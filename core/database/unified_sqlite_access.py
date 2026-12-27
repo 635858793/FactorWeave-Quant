@@ -44,6 +44,24 @@ class UnifiedSQLiteAccess:
     _lock = threading.Lock()
     
     def __init__(self, db_path: str, enable_foreign_keys: bool = True):
+        # 2026-12-26 端到端实测修复: 同名文件曾被 DuckDB 组件写入
+        # (factorweave_system.sqlite 实为 DuckDB 格式), SQLite 打开即
+        # "file is not a database" 拖崩下载面板。检测文件头, 非 SQLite
+        # 则隔离改名保留数据, 再新建真正的 SQLite 文件。
+        import os
+        if db_path != ":memory:":
+            parent = os.path.dirname(os.path.abspath(db_path))
+            os.makedirs(parent, exist_ok=True)
+            if os.path.isfile(db_path) and os.path.getsize(db_path) > 0:
+                with open(db_path, "rb") as _f:
+                    _header = _f.read(16)
+                if not _header.startswith(b"SQLite format 3"):
+                    _bak = db_path + ".non-sqlite.bak"
+                    if not os.path.exists(_bak):
+                        os.rename(db_path, _bak)
+                        logger.error(f"数据库文件非SQLite格式,已隔离: {db_path} -> {_bak}")
+                    else:
+                        logger.error(f"数据库文件非SQLite格式且备份已存在: {db_path}")
         self.db_path = db_path
         self.enable_foreign_keys = enable_foreign_keys
         self._local = threading.local()
@@ -76,12 +94,18 @@ class UnifiedSQLiteAccess:
     def _configure_connection(self, conn: sqlite3.Connection):
         """配置连接参数（启用WAL、外键、性能优化）"""
         try:
-            conn.execute(f"PRAGMA journal_mode={self._config['journal_mode']}")
-            conn.execute(f"PRAGMA synchronous={self._config['synchronous']}")
-            conn.execute(f"PRAGMA cache_size={self._config['cache_size']}")
-            conn.execute(f"PRAGMA temp_store={self._config['temp_store']}")
-            conn.execute(f"PRAGMA mmap_size={self._config['mmap_size']}")
-            conn.execute(f"PRAGMA busy_timeout={self._config['busy_timeout']}")
+            def _pragma_enum(key, allowed, default):
+                v = str(self._config.get(key, default)).upper()
+                return v if v in allowed else default
+            conn.execute("PRAGMA journal_mode=" + _pragma_enum(
+                'journal_mode', {'DELETE','TRUNCATE','PERSIST','MEMORY','WAL','OFF'}, 'WAL'))
+            conn.execute("PRAGMA synchronous=" + _pragma_enum(
+                'synchronous', {'OFF','NORMAL','FULL','EXTRA','0','1','2','3'}, 'NORMAL'))
+            conn.execute(f"PRAGMA cache_size={int(self._config['cache_size'])}")
+            conn.execute("PRAGMA temp_store=" + _pragma_enum(
+                'temp_store', {'DEFAULT','FILE','MEMORY','0','1','2'}, 'MEMORY'))
+            conn.execute(f"PRAGMA mmap_size={int(self._config['mmap_size'])}")
+            conn.execute(f"PRAGMA busy_timeout={int(self._config['busy_timeout'])}")
             
             if self.enable_foreign_keys:
                 conn.execute("PRAGMA foreign_keys=ON")
