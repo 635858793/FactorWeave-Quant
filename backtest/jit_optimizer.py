@@ -13,6 +13,7 @@ from pathlib import Path
 import time
 import threading
 import shutil
+from core.cost_model import DEFAULT_COST_MODEL
 
 class JITOptimizer:
     """JIT编译优化器"""
@@ -87,9 +88,7 @@ class JITOptimizer:
         test_signals = np.array([0, 1, 0, -1, 0])
 
         # 触发编译
-        _ = optimized_backtest_core(
-            test_prices, test_signals, 100000.0, 1.0, 0.001, 0.001
-        )
+        _ = optimized_backtest_core(test_prices, test_signals, 100000.0, 1.0)
 
         self._compiled_functions['backtest_core'] = optimized_backtest_core
 
@@ -210,54 +209,46 @@ class JITOptimizer:
                 self._performance_boost = 50.0
 
     def _benchmark_python_backtest(self, prices: np.ndarray, signals: np.ndarray) -> float:
-        """基准测试Python版本的回测函数"""
+        """Python reference loop with identical CostModel math to the njit core."""
         start = time.time()
+        cm = DEFAULT_COST_MODEL
         n = len(prices)
         positions = np.zeros(n)
         capital = np.zeros(n)
         returns = np.zeros(n)
-
         initial_capital = 100000.0
         position_size = 1.0
-        commission_pct = 0.001
-        slippage_pct = 0.001
-
         capital[0] = initial_capital
         current_position = 0.0
         current_capital = initial_capital
-
         for i in range(1, n):
-            signal = signals[i]
+            signal = signals[i-1]  # causal: signal from prior bar, execute this bar
             price = prices[i]
-
             if signal == 1 and current_position == 0:
-                trade_cost = price * (commission_pct + slippage_pct)
-                shares = (current_capital * position_size) / (price + trade_cost)
+                shares = cm.affordable_shares(current_capital * position_size, price)
+                current_capital -= cm.buy_cost(shares, price)
                 current_position = shares
-                current_capital -= shares * (price + trade_cost)
             elif signal == -1 and current_position > 0:
-                trade_cost = price * (commission_pct + slippage_pct)
-                current_capital += current_position * (price - trade_cost)
-                current_position = 0
-
+                current_capital += cm.sell_proceeds(current_position, price)
+                current_position = 0.0
+            elif signal == -1 and current_position == 0 and cm.allow_short:
+                exec_price = cm.execution_price(price, False)
+                shares = (current_capital * position_size) / exec_price
+                current_capital += cm.sell_proceeds(shares, price)
+                current_position = -shares
+            elif signal == 1 and current_position < 0:
+                current_capital -= cm.buy_cost(abs(current_position), price)
+                current_position = 0.0
             positions[i] = current_position
-
-            if current_position > 0:
-                equity = current_capital + current_position * price
-            else:
-                equity = current_capital
-
-            capital[i] = equity
-
+            capital[i] = current_capital + current_position * price
             if capital[i-1] != 0:
                 returns[i] = (capital[i] - capital[i-1]) / capital[i-1]
-
         return time.time() - start
 
     def _benchmark_jit_backtest(self, prices: np.ndarray, signals: np.ndarray) -> float:
         """基准测试JIT版本的回测函数"""
         start = time.time()
-        _ = optimized_backtest_core(prices, signals, 100000.0, 1.0, 0.001, 0.001)
+        _ = optimized_backtest_core(prices, signals, 100000.0, 1.0)
         return time.time() - start
 
     def _benchmark_python_risk(self, returns: np.ndarray) -> float:
@@ -594,61 +585,58 @@ class JITOptimizer:
 @njit(cache=True, fastmath=True, parallel=False)  # 序列依赖，不能并行
 def optimized_backtest_core(prices: np.ndarray, signals: np.ndarray,
                             initial_capital: float, position_size: float,
-                            commission_pct: float, slippage_pct: float) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """
-    优化的回测核心计算
-    """
+                            commission_pct: float = DEFAULT_COST_MODEL.commission_pct,
+                            slippage_pct: float = DEFAULT_COST_MODEL.slippage_pct,
+                            min_commission: float = DEFAULT_COST_MODEL.min_commission,
+                            stamp_tax_pct: float = DEFAULT_COST_MODEL.stamp_tax_pct,
+                            transfer_fee_pct: float = DEFAULT_COST_MODEL.transfer_fee_pct,
+                            allow_short: bool = DEFAULT_COST_MODEL.allow_short) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """JIT backtest core. Costs mirror core.cost_model.CostModel exactly:
+    adverse slippage, min commission, sell-only stamp tax, transfer fee;
+    A-share short opening rejected unless allow_short."""
     n = len(prices)
     positions = np.zeros(n, dtype=np.float64)
     capital = np.zeros(n, dtype=np.float64)
     returns = np.zeros(n, dtype=np.float64)
-
     capital[0] = initial_capital
     current_position = 0.0
     current_capital = initial_capital
-
     for i in range(1, n):
-        signal = signals[i]
+        signal = signals[i-1]  # causal: signal from prior bar, execute this bar
         price = prices[i]
-
-        # 处理交易信号
-        if signal == 1 and current_position == 0:  # 买入信号且无持仓
-            trade_cost = price * (commission_pct + slippage_pct)
-            denominator = max(price + trade_cost, 1e-10)
-            shares = (current_capital * position_size) / denominator
+        if signal == 1 and current_position == 0:  # buy open (no stamp)
+            exec_price = price * (1.0 + slippage_pct)
+            budget = current_capital * position_size
+            shares = budget / (exec_price * (1.0 + commission_pct + transfer_fee_pct))
+            if shares * exec_price * commission_pct < min_commission:
+                shares = (budget - min_commission) / (exec_price * (1.0 + transfer_fee_pct)) if budget > min_commission else 0.0
+            value = shares * exec_price
+            fee = max(value * commission_pct, min_commission) + value * transfer_fee_pct
             current_position = shares
-            current_capital -= shares * (price + trade_cost)
-        elif signal == -1 and current_position > 0:  # 卖出信号且有多头持仓
-            trade_cost = price * (commission_pct + slippage_pct)
-            current_capital += current_position * (price - trade_cost)
-            current_position = 0
-        elif signal == -1 and current_position == 0:  # 做空信号且无持仓
-            trade_cost = price * (commission_pct + slippage_pct)
-            denominator = max(price - trade_cost, 1e-10)
-            shares = (current_capital * position_size) / denominator
+            current_capital -= value + fee
+        elif signal == -1 and current_position > 0:  # sell close (stamp)
+            exec_price = price * (1.0 - slippage_pct)
+            value = current_position * exec_price
+            fee = max(value * commission_pct, min_commission) + value * (stamp_tax_pct + transfer_fee_pct)
+            current_capital += value - fee
+            current_position = 0.0
+        elif signal == -1 and current_position == 0 and allow_short:  # short open (stamp)
+            exec_price = price * (1.0 - slippage_pct)
+            shares = (current_capital * position_size) / exec_price
+            value = shares * exec_price
+            fee = max(value * commission_pct, min_commission) + value * (stamp_tax_pct + transfer_fee_pct)
             current_position = -shares
-            current_capital += shares * (price - trade_cost)
-        elif signal == 1 and current_position < 0:  # 买入信号且有做空持仓(平空买入)
-            trade_cost = price * (commission_pct + slippage_pct)
-            current_capital -= abs(current_position) * (price + trade_cost)
-            current_position = 0
-
+            current_capital += value - fee
+        elif signal == 1 and current_position < 0:  # cover (no stamp)
+            exec_price = price * (1.0 + slippage_pct)
+            value = abs(current_position) * exec_price
+            fee = max(value * commission_pct, min_commission) + value * transfer_fee_pct
+            current_capital -= value + fee
+            current_position = 0.0
         positions[i] = current_position
-
-        # 计算当前权益（做多：资金+持仓市值；做空：资金-持仓负债）
-        if current_position > 0:
-            equity = current_capital + current_position * price
-        elif current_position < 0:
-            equity = current_capital + current_position * price
-        else:
-            equity = current_capital
-
-        capital[i] = equity
-
-        # 计算收益率
+        capital[i] = current_capital + current_position * price
         if capital[i-1] != 0:
             returns[i] = (capital[i] - capital[i-1]) / capital[i-1]
-
     return positions, capital, returns
 
 # 并行优化的风险指标计算
