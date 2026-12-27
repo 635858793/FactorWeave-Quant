@@ -164,8 +164,9 @@ class BacktestResultManager:
                     cm = get_connection_manager()
                     with cm.get_connection(self._db_path) as _:
                         pass
-            except Exception:
-                pass
+            except Exception as e:
+                # 连接归还失败会泄漏连接池，后续回测落盘可能阻塞，必须留痕
+                logger.warning(f"释放 DuckDB 连接失败: {e}")
     
     def _execute_sql(self, sql: str, params: list = None) -> Any:
         """执行 SQL 并返回结果"""
@@ -192,8 +193,8 @@ class BacktestResultManager:
             logger.error(f"SQL执行失败: {sql[:100]}... 错误: {e}")
             try:
                 conn.rollback()
-            except Exception:
-                pass
+            except Exception as rb_e:
+                logger.warning(f"SQL失败后回滚也失败，连接状态可能不一致: {rb_e}")
             raise
         finally:
             self._release_duckdb_connection(conn)

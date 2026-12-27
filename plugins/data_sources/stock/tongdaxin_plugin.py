@@ -39,6 +39,36 @@ from plugins.plugin_interface import PluginLifecycle
 
 logger = logger.bind(module=__name__)
 
+# --- HTTP CONNECT 隧道支持（2026-12-26 端到端实测修复）---
+# 直连 TCP 7709 在受限网络/VM 里会被 RST；若环境有 https_proxy，
+# 对通达信端口走 CONNECT 隧道。无代理环境零影响；TDX_NO_PROXY=1 可关。
+import os as _os
+if _os.environ.get("TDX_NO_PROXY") != "1":
+    _proxy_url = _os.environ.get("TDX_HTTP_PROXY") or _os.environ.get("https_proxy") or _os.environ.get("HTTPS_PROXY")
+    if _proxy_url and not getattr(socket.socket.connect, "_tdx_tunnel", False):
+        from urllib.parse import urlparse as _urlparse
+        _p = _urlparse(_proxy_url)
+        if _p.hostname and _p.port:
+            _orig_connect = socket.socket.connect
+            def _tdx_tunnel_connect(self, address, _orig=_orig_connect, _ph=_p.hostname, _pp=_p.port):
+                ip, port = address
+                if port not in (7709, 7727, 7711):
+                    return _orig(self, address)
+                _orig(self, (_ph, _pp))
+                self.sendall(f"CONNECT {ip}:{port} HTTP/1.1\r\nHost: {ip}:{port}\r\n\r\n".encode())
+                buf = b""
+                while b"\r\n\r\n" not in buf:
+                    chunk = self.recv(4096)
+                    if not chunk:
+                        raise ConnectionError("proxy closed during CONNECT")
+                    buf += chunk
+                if b" 200 " not in buf.split(b"\r\n")[0]:
+                    raise ConnectionError(f"proxy CONNECT rejected: {buf[:120]!r}")
+                return None
+            _tdx_tunnel_connect._tdx_tunnel = True
+            socket.socket.connect = _tdx_tunnel_connect
+            logger.info("通达信插件: 已启用 HTTP CONNECT 隧道 (7709/7727/7711)")
+
 # 检查pytdx库
 try:
     from pytdx.hq import TdxHq_API
@@ -46,6 +76,54 @@ try:
     from pytdx.crawler.history_financial_crawler import HistoryFinancialListCrawler
     PYTDX_AVAILABLE = True
     logger.info("pytdx 数据源可用")
+    # --- SetupCmd3 毒化握手修复（2026-12-26 实测）---
+    # pytdx 默认 setup() 发送 SetupCmd1/2/3；其中 Cmd3(0x1899 伪登录)
+    # 自 2026-09 起被通达信服务器降级：发送后 bars/quotes/list 全部返回空，
+    # 仅 count/finance/xdxr 正常（社区 2026-12-22 二分实测 + 本机复现：
+    # 带 Cmd3 bars=0，去掉后 180.153.18.170 日K/五档真实返回）。
+    # 只保留 Cmd1+Cmd2。
+    try:
+        from pytdx.parser.setup_commands import SetupCmd1 as _SC1, SetupCmd2 as _SC2
+        def _tdx_setup_no_cmd3(self):
+            _SC1(self.client).call_api()
+            _SC2(self.client).call_api()
+        TdxHq_API.setup = _tdx_setup_no_cmd3
+        logger.info("通达信插件: 已禁用 SetupCmd3 毒化握手 (仅 SetupCmd1+2)")
+    except Exception as _e:
+        logger.warning(f"通达信插件: SetupCmd3 修复未生效: {_e}")
+    # --- 证券列表整页丢失修复（2026-12-27 批量选择全量复测实测）---
+    # pytdx GetSecurityList 对 8 字节名称字段做严格 GBK 解码；名称超长被
+    # 截断在多字节字符中间时（如 "ChatGPT\xb8"、"算力ETF\xd3"）抛
+    # UnicodeDecodeError，整页 1000 只证券被上层吞掉返回 None，插件静默
+    # 跳过该页。实测 SH 缺 1148 只（含 688981 中芯国际）、SZ 缺 3008 只，
+    # 两台服务器一致。改容错解码后 SH 28148/SZ 25008 与证券总数精确吻合。
+    try:
+        import struct as _struct
+        from collections import OrderedDict as _OrderedDict
+        from pytdx.parser.get_security_list import GetSecurityList as _GSL
+        from pytdx.helper import get_volume as _get_volume
+        def _tdx_parse_security_list_tolerant(self, body_buf):
+            pos = 0
+            (num,) = _struct.unpack("<H", body_buf[:2])
+            pos += 2
+            stocks = []
+            for _i in range(num):
+                one_bytes = body_buf[pos:pos + 29]
+                (code, volunit, name_bytes, _r1, decimal_point,
+                 pre_close_raw, _r2) = _struct.unpack("<6sH8s4sBI4s", one_bytes)
+                stocks.append(_OrderedDict([
+                    ('code', code.decode("utf-8", errors="ignore").strip("\x00")),
+                    ('volunit', volunit),
+                    ('decimal_point', decimal_point),
+                    ('name', name_bytes.decode("gbk", errors="ignore").rstrip("\x00")),
+                    ('pre_close', _get_volume(pre_close_raw)),
+                ]))
+                pos += 29
+            return stocks
+        _GSL.parseResponse = _tdx_parse_security_list_tolerant
+        logger.info("通达信插件: 已启用证券列表容错解码 (防整页丢失)")
+    except Exception as _e:
+        logger.warning(f"通达信插件: 证券列表容错解码修复未生效: {_e}")
 except ImportError:
     PYTDX_AVAILABLE = False
     logger.error("pytdx 库未安装，插件无法工作。请安装: pip install pytdx")
@@ -150,23 +228,35 @@ class ConnectionPool:
         if not server_list:
             return []
 
-        # 并行测试所有服务器
+        # 并行测试服务器，早停：够用即返回，不等全部探测完
+        # （2026-12-26 实测：等全部 35 台含超时服务器需 ~21s，
+        #  超过上层 TET 10s 超时导致已取到的数据被跳过）
         successful_servers = []
         max_workers = min(len(server_list), 20)
+        target = min(self.max_connections, 8)
+        deadline = time.time() + 10
 
-        with ThreadPoolExecutor(max_workers=max_workers) as executor:
+        executor = ThreadPoolExecutor(max_workers=max_workers)
+        try:
             future_to_server = {
                 executor.submit(self._test_server_performance, server): server
                 for server in server_list
             }
-
-            for future in as_completed(future_to_server):
+            for future in as_completed(future_to_server, timeout=max(1, deadline - time.time())):
                 try:
                     result = future.result()
                     if result['success']:
                         successful_servers.append(result)
+                        if len(successful_servers) >= target:
+                            break
                 except Exception:
                     continue
+                if time.time() > deadline:
+                    break
+        except Exception:
+            pass
+        finally:
+            executor.shutdown(wait=False, cancel_futures=True)
 
         # 按响应时间排序，选择前max_connections个
         successful_servers.sort(key=lambda x: x['response_time'])
@@ -1954,8 +2044,9 @@ class TongdaxinStockPlugin(IDataSourcePlugin):
             return prefix in ('600', '601', '603', '605', '688', '689')
         elif market == 'SZ':
             # 深圳A股：000xxx(主板), 002xxx(中小板), 003xxx(主板), 300xxx(创业板)
-            # 扩展：001xxx(主板), 004xxx(主板), 可能还有其他A股代码段
-            return prefix in ('000', '001', '002', '003', '004', '300')
+            # 扩展：001xxx(主板), 004xxx(主板), 301xxx(创业板, 2026-12-27
+            # 全量复测发现漏过滤: 原始列表 301 共 476 只被全部排除)
+            return prefix in ('000', '001', '002', '003', '004', '300', '301')
 
         return False
 
@@ -3889,6 +3980,16 @@ class TongdaxinStockPlugin(IDataSourcePlugin):
         """加载默认服务器列表 - 优化顺序，最快服务器优先"""
         # 按照历史测试的响应时间排序，最快的服务器放在前面
         self.server_list = [
+            # 2026-12-26 逐台实测 bars 非空置顶（去 SetupCmd3 后，茅台日K真实返回，按耗时排序）
+            ('60.191.117.167', 7709),   # 1.53s
+            ('180.153.18.170', 7709),   # 1.87s
+            ('218.75.126.9', 7709),     # 1.89s
+            ('101.33.225.16', 7709),    # 1.90s
+            ('115.238.56.198', 7709),   # 2.00s
+            ('110.41.147.114', 7709),   # 2.00s
+            ('110.41.2.72', 7709),      # 2.20s
+            ('60.12.136.250', 7709),    # 2.29s
+            ('115.238.90.165', 7709),   # 2.52s
             # 第一梯队：超快服务器 (1-2ms)
             ('180.153.18.170', 7709),  # 上海电信主站Z1 - 1ms
             ('218.6.170.47', 7709),    # 上证云成都电信一 - 1ms
@@ -3933,8 +4034,19 @@ class TongdaxinStockPlugin(IDataSourcePlugin):
             ("218.108.47.69", 7709),
             ("223.94.89.115", 7709),
             ("218.57.11.101", 7709),
-            ("58.58.33.123", 7709)
+            ("58.58.33.123", 7709),
+            # 2026-12-15 社区更新的通达信双线主站（injoyai/tdx#79，待逐台实测 bars 非空）
+            ("110.41.147.114", 7709), ("110.41.2.72", 7709), ("101.33.225.16", 7709),
+            ("175.178.112.197", 7709), ("175.178.128.227", 7709), ("43.139.95.83", 7709),
+            ("124.223.163.242", 7709), ("122.51.120.217", 7709), ("62.234.50.143", 7709),
+            ("81.70.151.186", 7709), ("159.75.29.111", 7709), ("119.97.185.59", 7709),
         ]
+        # 去重保序（旧列表有大量重复项，浪费连接池探测）
+        seen = set(); deduped = []
+        for _srv in self.server_list:
+            if _srv not in seen:
+                seen.add(_srv); deduped.append(_srv)
+        self.server_list = deduped
 
         # 将默认服务器保存到数据库
         try:

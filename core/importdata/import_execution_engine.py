@@ -2804,6 +2804,7 @@ class DataImportExecutionEngine(QObject):
                 data_type = data_type_str
             
 
+            data_type = str(data_type).replace(" ", "")  # 'K 线数据'/'K线数据' 统一
             if data_type == "K线数据":
                 logger.info("开始导入K线数据")
                 self._import_kline_data(task_config, result)

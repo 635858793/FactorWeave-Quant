@@ -1070,21 +1070,34 @@ class RealtimeWriteMonitoringWidget(QWidget):
             logger.error(f"更新下载进度失败: {e}")
 
     def update_display(self):
-        """更新显示"""
-        self.progress_bar.setValue(int(self.write_data.get('progress', 0)))
-
-        speed = self.write_data.get('speed', 0)
+        """更新显示（数值可能为 dict，如 get_memory_usage 返回结构，须容错提取）"""
+        def _num(v, *keys):
+            if isinstance(v, dict):
+                for k in keys:
+                    if isinstance(v.get(k), (int, float)):
+                        return float(v[k])
+                for x in v.values():
+                    if isinstance(x, (int, float)):
+                        return float(x)
+                return 0.0
+            try:
+                return float(v)
+            except (TypeError, ValueError):
+                return 0.0
+        self.progress_bar.setValue(int(_num(self.write_data.get('progress', 0))))
+        speed = _num(self.write_data.get('speed', 0))
         self.speed_label.setText(f"{speed:.0f} 条/秒")
-
-        success = self.write_data.get('success', 0)
+        success = int(_num(self.write_data.get('success', 0)))
         self.success_label.setText(str(success))
-
-        failure = self.write_data.get('failure', 0)
+        failure = int(_num(self.write_data.get('failure', 0)))
         if failure > 0:
             self.failure_label.setStyleSheet("color: red; font-weight: bold;")
         self.failure_label.setText(str(failure))
-
-        memory = self.write_data.get('memory_usage', 0)
+        memory = _num(self.write_data.get('memory_usage', 0),
+                      'rss_mb', 'process_mb', 'used_mb', 'memory_mb', 'rss', 'used', 'current')
+        # 若为字节量级则换算 MB
+        if memory > 1024 * 1024:
+            memory = memory / (1024 * 1024)
         self.memory_label.setText(f"{memory:.1f} MB")
 
     def update_queue_stats(self, queue_stats: Dict[str, Any]):

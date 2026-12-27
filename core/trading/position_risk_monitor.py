@@ -193,8 +193,9 @@ class PositionRiskMonitor:
                 df = dm.get_kdata(stock_code, period='D', count=120)
                 if df is not None and not df.empty:
                     return self._normalize_kdata(df)
-        except Exception:
-            pass
+        except Exception as e:
+            # 风控取数失败会降级固定比例止损，必须留痕，不能静默
+            logger.warning(f"风控K线获取失败(UnifiedDataManager) {stock_code}: {e}")
 
         try:
             from core.services.stock_service import StockService
@@ -205,8 +206,8 @@ class PositionRiskMonitor:
                 df = stock_service.get_kdata(stock_code, period='D', count=120)
                 if df is not None and not df.empty:
                     return self._normalize_kdata(df)
-        except Exception:
-            pass
+        except Exception as e:
+            logger.warning(f"风控K线获取失败(StockService) {stock_code}: {e}")
 
         return None
 

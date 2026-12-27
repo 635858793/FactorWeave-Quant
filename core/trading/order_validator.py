@@ -315,6 +315,9 @@ class OrderValidator:
         仅当有明确成交数据时才熔断。
         """
         try:
+            from core.quant_rules import is_closing_order
+            if is_closing_order(getattr(request, 'order_type', None)):
+                return ValidationResult(passed=True)  # 熔断只拦开仓, 永不阻平仓
             threshold = self._config.get('max_daily_loss_ratio', 0.05)
             if not threshold or threshold <= 0:
                 return ValidationResult(passed=True)

@@ -45,6 +45,8 @@ class SimpleDuckDBManager:
 
     def copy_from_dataframe(self, df: pd.DataFrame, table_name: str):
         """从DataFrame复制数据到表"""
+        from core.quant_rules import validate_sql_identifier
+        table_name = validate_sql_identifier(table_name)
         self.conn.register(f"temp_{table_name}", df)
         self.conn.execute(f"INSERT INTO {table_name} SELECT * FROM temp_{table_name}")
         self.conn.unregister(f"temp_{table_name}")

@@ -336,7 +336,12 @@ class SectorDataService:
             pd.DataFrame: 查询结果
         """
         try:
-            # 构造SQL查询
+            from core.quant_rules import validate_sql_identifier
+            sort_by = validate_sql_identifier(sort_by, allowlist={
+                'main_net_inflow','retail_net_inflow','total_turnover','stock_count',
+                'rise_count','fall_count','avg_change_pct','rank_by_amount',
+                'rank_by_ratio','data_quality_score','trade_date'})
+            # 构造SQL查询（值走绑定参数，排序列走白名单）
             sql = f"""
             SELECT 
                 sector_id,
@@ -355,7 +360,7 @@ class SectorDataService:
                 data_source,
                 data_quality_score
             FROM sector_fund_flow_daily 
-            WHERE trade_date = '{target_date}'
+            WHERE trade_date = ?
             ORDER BY {sort_by} DESC
             LIMIT 100
             """
@@ -366,7 +371,7 @@ class SectorDataService:
                 return pd.DataFrame()
 
             with self.duckdb_manager.get_connection(self._get_sector_database_path()) as conn:
-                df = conn.execute(sql).fetchdf()
+                df = conn.execute(sql, [target_date]).fetchdf()
 
             if df.empty:
                 logger.debug(f"板块排行榜无数据: date={target_date}, sort_by={sort_by}")
@@ -408,9 +413,9 @@ class SectorDataService:
                 rank_by_amount,
                 data_source
             FROM sector_fund_flow_daily 
-            WHERE sector_id = '{sector_id}' 
-              AND trade_date >= '{start_date}' 
-              AND trade_date <= '{end_date}'
+            WHERE sector_id = ?
+              AND trade_date >= ?
+              AND trade_date <= ?
             ORDER BY trade_date ASC
             """
 
@@ -420,7 +425,7 @@ class SectorDataService:
                 return pd.DataFrame()
 
             with self.duckdb_manager.get_connection(self._get_sector_database_path()) as conn:
-                df = conn.execute(sql).fetchdf()
+                df = conn.execute(sql, [sector_id, str(start_date), str(end_date)]).fetchdf()
 
             if df.empty:
                 logger.debug(f"板块趋势无数据: sector_id={sector_id}, period={period}")
@@ -460,8 +465,8 @@ class SectorDataService:
                 active_degree,
                 data_source
             FROM sector_fund_flow_intraday 
-            WHERE sector_id = '{sector_id}' 
-              AND trade_date = '{date}'
+            WHERE sector_id = ?
+              AND trade_date = ?
             ORDER BY trade_time ASC
             """
 
@@ -471,7 +476,7 @@ class SectorDataService:
                 return pd.DataFrame()
 
             with self.duckdb_manager.get_connection(self._get_sector_database_path()) as conn:
-                df = conn.execute(sql).fetchdf()
+                df = conn.execute(sql, [sector_id, date]).fetchdf()
 
             if df.empty:
                 logger.debug(f"板块分时无数据: sector_id={sector_id}, date={date}")

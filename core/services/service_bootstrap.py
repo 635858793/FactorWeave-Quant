@@ -1262,7 +1262,7 @@ class ServiceBootstrap:
             completeness_checker = DataCompletenessChecker(
                 db_manager=unified_data_manager.duckdb_manager,
                 event_bus=event_bus,
-                db_path="data/factorweave_system.sqlite"
+                db_path="data/factorweave_analytics.duckdb"  # 2026-12-26修复: DuckDB不得指向SQLite文件
             )
             self.service_container.register_instance(
                 DataCompletenessChecker,
@@ -1290,7 +1290,7 @@ class ServiceBootstrap:
             update_recorder = IncrementalUpdateRecorder(
                 db_manager=unified_data_manager.duckdb_manager,
                 event_bus=event_bus,
-                db_path="data/factorweave_system.sqlite"
+                db_path="data/factorweave_analytics.duckdb"  # 2026-12-26修复: DuckDB不得指向SQLite文件
             )
             self.service_container.register_instance(
                 IncrementalUpdateRecorder,

@@ -111,9 +111,15 @@ class PluginCenter:
         count = 0
         all_instances = self.get_all_plugin_instances()
         for plugin_name, plugin_instance in all_instances.items():
-            if plugin_name not in self.data_source_plugins and self._is_data_source_plugin(plugin_instance):
-                self._register_data_source_plugin(plugin_name, plugin_instance)
-                count += 1
+            # 单插件隔离：个别插件 get_plugin_info/适配器递归爆栈时
+            # 不能中断其余插件注册（2026-12-26 实测：eastmoney 后
+            # RecursionError 导致 tongdaxin 等后续插件全部未注册）
+            try:
+                if plugin_name not in self.data_source_plugins and self._is_data_source_plugin(plugin_instance):
+                    if self._register_data_source_plugin(plugin_name, plugin_instance):
+                        count += 1
+            except Exception as e:
+                logger.error(f"同步插件失败 {plugin_name}: {e}")
         if count > 0:
             self._build_capability_indexes()
         return count

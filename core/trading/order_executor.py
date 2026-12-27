@@ -1782,7 +1782,8 @@ class OrderExecutor:
             from core.config import config_manager
             trading_cfg = config_manager.get('trading', {})
             return trading_cfg.get('commission_rate', 0.0003)
-        except Exception:
+        except Exception as e:
+            logger.warning(f"读取佣金率配置失败，回退默认 0.0003，成本测算可能偏差: {e}")
             return 0.0003
 
     def _unfreeze_order_funds(self, order) -> None:

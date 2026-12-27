@@ -412,11 +412,22 @@ class TradingService(BaseService, ModeAwareMixin):
             logger.error(f"Failed to initialize default portfolio: {e}")
 
     def create_order(self, symbol: str, symbol_name: str, order_type: OrderType,
-                     side: OrderSide, quantity: int, price: Optional[Decimal] = None) -> Tuple[bool, str]:
-        """创建订单"""
+                     side: OrderSide, quantity: int, price: Optional[Decimal] = None,
+                     client_order_id: Optional[str] = None) -> Tuple[bool, str]:
+        """创建订单. client_order_id 幂等: 同键重试返回原订单, 不重复下单."""
         try:
-            # 创建订单
-            order_id = str(uuid.uuid4())
+            if client_order_id:
+                from core.quant_rules import IdempotencyRegistry
+                reg = getattr(self, '_idempotency', None)
+                if reg is None:
+                    reg = self._idempotency = IdempotencyRegistry()
+                existing, is_new = reg.claim(str(client_order_id), str(uuid.uuid4()))
+                if not is_new:
+                    logger.info(f"幂等命中 client_order_id, 返回原订单 {existing}")
+                    return True, existing
+                order_id = existing
+            else:
+                order_id = str(uuid.uuid4())
             order = TradingOrder(
                 order_id=order_id,
                 symbol=symbol,

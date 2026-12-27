@@ -164,6 +164,9 @@ class UIBusinessLogicAdapter(QObject):
 
     def __init__(self, parent=None):
         super().__init__(parent)
+        # 全类方法使用 self.logger，此前从未赋值，任一方法走到日志行即
+        # AttributeError（2026-12-27 AI页签实测：get_current_task_config 等）
+        self.logger = logger
 
         # 服务容器
         self.service_container: Optional[ServiceContainer] = None

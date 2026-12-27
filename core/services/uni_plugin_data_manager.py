@@ -1432,8 +1432,8 @@ class UniPluginDataManager:
                         from core.plugin_types import Period
                         period = params.get('period') or params.get('frequency') or params.get('freq') or 'D'
                         persist_df['frequency'] = Period.to_duckdb_frequency(period)
-                    except Exception:
-                        pass
+                    except Exception as e:
+                        logger.warning(f"插件K线落库 frequency 补齐失败 period={period}: {e}")
             elif data_type == DataType.FUNDAMENTAL:
                 # 基本面落库：补 symbol 列（fundamentals 表主键）
                 if 'symbol' not in persist_df.columns:

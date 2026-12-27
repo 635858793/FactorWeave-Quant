@@ -53,7 +53,7 @@ class DataCompletenessChecker:
         self._cache = {}
         self._cache_ttl = 300  # 5 minutes
         # Use provided db_path or default to system database
-        self.db_path = db_path or "data/factorweave_system.sqlite"
+        self.db_path = db_path or "data/factorweave_analytics.duckdb"  # 2026-12-26修复: DuckDB不得指向SQLite文件
 
     async def check_completeness(
         self,

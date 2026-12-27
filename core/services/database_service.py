@@ -1200,8 +1200,9 @@ class DatabaseService(BaseService):
             if connection and connection.db_type == DatabaseType.SQLITE and saved_isolation_level is not None:
                 try:
                     connection.connection.isolation_level = saved_isolation_level
-                except Exception:
-                    pass
+                except Exception as e:
+                    # 恢复失败会污染连接池中该连接的事务语义，必须留痕
+                    logger.warning(f"恢复 SQLite isolation_level 失败，连接可能被污染: {e}")
 
             # 清理事务资源
             with self._transaction_lock:

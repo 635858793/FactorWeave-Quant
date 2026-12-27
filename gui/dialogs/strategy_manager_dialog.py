@@ -696,8 +696,32 @@ class StrategyManagerDialog(BaseDialog):
             logger.warning(f"无法获取服务容器: {e}")
             self.service_container = None
 
-        self.strategy_service = strategy_service if strategy_service else (self.service_container.resolve(StrategyService) if self.service_container else None)
-        self.database_service = database_service if database_service else (self.service_container.resolve(DatabaseService) if CORE_AVAILABLE and self.service_container else None)
+        # resolve 未注册服务会抛 ValueError（bootstrap 只在 main.py 跑，
+        # 单独打开对话框时容器为空，2026-12-27 实测）；逐个护栏 +
+        # DatabaseService 按 bootstrap 方式懒注册并 initialize
+        def _resolve(cls):
+            try:
+                if self.service_container and self.service_container.is_registered(cls):
+                    return self.service_container.resolve(cls)
+            except Exception as e:
+                logger.warning(f"解析 {cls.__name__} 失败: {e}")
+            return None
+
+        self.strategy_service = strategy_service or _resolve(StrategyService)
+        self.database_service = database_service or _resolve(DatabaseService)
+        if self.database_service is None and CORE_AVAILABLE and self.service_container:
+            try:
+                from core.containers.service_container import ServiceScope
+                container = self.service_container
+                container.register(
+                    DatabaseService, scope=ServiceScope.SINGLETON,
+                    factory=lambda: DatabaseService(service_container=container))
+                self.database_service = container.resolve(DatabaseService)
+                self.database_service.initialize()
+                logger.info("DatabaseService 懒注册并初始化完成")
+            except Exception as e:
+                logger.warning(f"DatabaseService 懒注册失败: {e}")
+                self.database_service = None
         self.workspace_manager = WorkspaceManager()
         self._strategy_event_handler = None
         logger.info(f"服务初始化完成: strategy_service={self.strategy_service is not None}, database_service={self.database_service is not None}")

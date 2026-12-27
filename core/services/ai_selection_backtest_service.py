@@ -459,8 +459,16 @@ class AISelectionBacktestService:
                                      strategy: SelectionStrategy,
                                      data: pd.DataFrame,
                                      start_date: datetime,
-                                     end_date: datetime) -> pd.DataFrame:
-        """生成AI选股信号"""
+                                     end_date: datetime,
+                                     score_as_of=None) -> pd.DataFrame:
+        """生成AI选股信号 (point-in-time).
+
+        select_stocks() returns *current* scores. Applying them to every
+        historical bar is lookahead/backfill. Scores only take effect on
+        bars >= score_as_of; with no score_as_of they are treated as known
+        today, so a purely historical window gets zero signals and an
+        explicit flag instead of fabricated alpha. Pass score_as_of (date
+        the scores were actually computed) for a valid historical run."""
         try:
             logger.info(f"生成AI选股信号 - 策略: {strategy.value}")
 
@@ -481,7 +489,18 @@ class AISelectionBacktestService:
                 except Exception as ai_err:
                     logger.warning(f"调用AI选股服务失败: {ai_err}")
 
-            data_filtered['score'] = data_filtered['symbol'].map(stock_scores).fillna(0.0)
+            from core.quant_rules import parse_date as _pd_date
+            _as_of = _pd_date(score_as_of) if score_as_of is not None else None
+            _raw = data_filtered['symbol'].map(stock_scores)
+            if _as_of is None:
+                if stock_scores:
+                    logger.warning("AI选股评分无score_as_of: 当前评分不得回填历史, 历史信号置0 (point-in-time)")
+                data_filtered['score'] = 0.0
+                data_filtered['pit_flag'] = 'score_as_of_missing_zeroed'
+            else:
+                _dates = pd.to_datetime(data_filtered['date']).dt.date
+                data_filtered['score'] = _raw.where(_dates >= _as_of, 0.0).fillna(0.0)
+                data_filtered['pit_flag'] = 'point_in_time_ok'
             data_filtered['ai_signal'] = np.select(
                 [data_filtered['score'] > 0.6, data_filtered['score'] < 0.3],
                 [1, -1],

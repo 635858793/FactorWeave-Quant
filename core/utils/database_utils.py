@@ -249,7 +249,7 @@ def build_select_query(table_name: str, columns: Optional[List[str]] = None,
         _validate_identifier(table_name, ALLOWED_TABLE_NAME_PATTERN, "table name")
 
         if columns:
-            columns_str = ', '.join(f'"{col}"' for col in columns)
+            columns_str = ', '.join('"%s"' % _validate_identifier(col, ALLOWED_TABLE_NAME_PATTERN, 'column') for col in columns)
         else:
             columns_str = '*'
 
@@ -261,10 +261,10 @@ def build_select_query(table_name: str, columns: Optional[List[str]] = None,
             for column, value in where_conditions.items():
                 if isinstance(value, (list, tuple)):
                     placeholders = ', '.join(['?' for _ in value])
-                    where_clauses.append(f'"{column}" IN ({placeholders})')
+                    _validate_identifier(column, ALLOWED_TABLE_NAME_PATTERN, 'column'); where_clauses.append(f'"{column}" IN ({placeholders})')
                     params.extend(value)
                 else:
-                    where_clauses.append(f'"{column}" = ?')
+                    _validate_identifier(column, ALLOWED_TABLE_NAME_PATTERN, 'column'); where_clauses.append(f'"{column}" = ?')
                     params.append(value)
 
             if where_clauses:
@@ -282,7 +282,7 @@ def build_select_query(table_name: str, columns: Optional[List[str]] = None,
 
     except Exception as e:
         logger.error(f"构建SELECT查询失败: {e}")
-        return f'SELECT * FROM "{table_name}"', []
+        raise
 
 def build_insert_query(table_name: str, data: Dict[str, Any],
                        on_conflict: str = 'REPLACE') -> Tuple[str, List[Any]]:
@@ -306,7 +306,7 @@ def build_insert_query(table_name: str, data: Dict[str, Any],
         columns = list(data.keys())
         values = list(data.values())
 
-        columns_str = ', '.join(f'"{col}"' for col in columns)
+        columns_str = ', '.join('"%s"' % _validate_identifier(col, ALLOWED_TABLE_NAME_PATTERN, 'column') for col in columns)
         placeholders = ', '.join(['?' for _ in columns])
 
         if on_conflict.upper() == 'REPLACE':
@@ -320,7 +320,7 @@ def build_insert_query(table_name: str, data: Dict[str, Any],
 
     except Exception as e:
         logger.error(f"构建INSERT查询失败: {e}")
-        return f'INSERT INTO "{table_name}" DEFAULT VALUES', []
+        raise
 
 def build_update_query(table_name: str, data: Dict[str, Any],
                        where_conditions: Dict[str, Any]) -> Tuple[str, List[Any]]:
@@ -347,14 +347,14 @@ def build_update_query(table_name: str, data: Dict[str, Any],
         set_clauses = []
         set_values = []
         for column, value in data.items():
-            set_clauses.append(f'"{column}" = ?')
+            _validate_identifier(column, ALLOWED_TABLE_NAME_PATTERN, 'column'); set_clauses.append(f'"{column}" = ?')
             set_values.append(value)
 
         # 构建WHERE子句
         where_clauses = []
         where_values = []
         for column, value in where_conditions.items():
-            where_clauses.append(f'"{column}" = ?')
+            _validate_identifier(column, ALLOWED_TABLE_NAME_PATTERN, 'column'); where_clauses.append(f'"{column}" = ?')
             where_values.append(value)
 
         query = f'UPDATE "{table_name}" SET {", ".join(set_clauses)} WHERE {" AND ".join(where_clauses)}'
@@ -364,7 +364,7 @@ def build_update_query(table_name: str, data: Dict[str, Any],
 
     except Exception as e:
         logger.error(f"构建UPDATE查询失败: {e}")
-        return f'UPDATE "{table_name}" SET id = id', []
+        raise
 
 def execute_query(db_path: str, query: str, params: Optional[List[Any]] = None,
                   fetch_results: bool = True) -> Optional[pd.DataFrame]:
@@ -589,7 +589,7 @@ def create_index(db_path: str, table_name: str, columns: List[str],
 
         _validate_identifier(index_name, ALLOWED_INDEX_NAME_PATTERN, "index name")
 
-        columns_str = ', '.join(f'"{col}"' for col in columns)
+        columns_str = ', '.join('"%s"' % _validate_identifier(col, ALLOWED_TABLE_NAME_PATTERN, 'column') for col in columns)
         unique_str = 'UNIQUE ' if unique else ''
 
         query = f'CREATE {unique_str}INDEX IF NOT EXISTS "{index_name}" ON "{table_name}" ({columns_str})'

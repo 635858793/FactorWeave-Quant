@@ -726,7 +726,8 @@ class OrderRepository:
                     deleted = True
                     logger.info(f"订单删除成功: {order_id} → {pool_name}")
                     break
-                except Exception:
+                except Exception as e:
+                    logger.warning(f"订单删除失败 order_id={order_id} pool={pool_name}: {e}")
                     continue
 
             if deleted:

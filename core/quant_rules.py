@@ -1,0 +1,218 @@
+"""A-share trading/adjustment rules, pure stdlib (no GUI/heavy deps).
+
+Single source for: price limits, suspension, T+1, adjustment factors,
+point-in-time scores, panel grouping, risk-never-blocks-closing,
+transaction costs (core.cost_model.CostModel, re-exported here),
+order idempotency, SQL identifier validation.
+Red-up/green-down is a UI convention and lives in gui/styles/dense_tokens.
+"""
+from __future__ import annotations
+
+import hashlib
+import re
+import threading
+from dataclasses import dataclass, field
+from datetime import date, datetime
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+
+from core.cost_model import (  # noqa: F401  (single cost source, re-exported)
+    A_SHARE_COST_MODEL, DEFAULT_COST_MODEL, CostModel, FeeBreakdown,
+    resolve_cost_model,
+)
+
+
+# ---------- price limit / suspension / T+1 ----------
+def price_limit_pct(code: str, is_st: bool = False) -> Optional[float]:
+    """Daily limit fraction; None = no limit (BJ new listings first day etc. caller decides)."""
+    c = "".join(ch for ch in str(code) if ch.isdigit())[-6:]
+    if is_st:
+        return 0.05
+    if c.startswith(("688", "689", "300", "301")):  # STAR / ChiNext
+        return 0.20
+    if c.startswith(("4", "8", "920")):  # Beijing
+        return 0.30
+    return 0.10
+
+
+def limit_prices(prev_close: float, code: str, is_st: bool = False) -> Tuple[Optional[float], Optional[float]]:
+    pct = price_limit_pct(code, is_st)
+    if pct is None or prev_close <= 0:
+        return None, None
+    # A-share tick rounding to 0.01
+    return round(prev_close * (1 + pct) + 1e-9, 2), round(prev_close * (1 - pct) + 1e-9, 2)
+
+
+def is_suspended(volume: Optional[float] = None, tradestatus: Any = None) -> bool:
+    if tradestatus is not None and str(tradestatus) in ("0", "False", "false", "停牌"):
+        return True
+    return volume is not None and float(volume) <= 0
+
+
+@dataclass(frozen=True)
+class Tradeability:
+    can_buy: bool
+    can_sell: bool
+    reason: str = ""
+
+
+def tradeability(code: str, price: float, prev_close: Optional[float] = None,
+                 volume: Optional[float] = None, tradestatus: Any = None,
+                 is_st: bool = False, sellable_qty: Optional[float] = None) -> Tradeability:
+    """Limit-up blocks buys (queue), limit-down blocks sells, suspension blocks both,
+    T+1: sellable_qty is quantity bought before today."""
+    if is_suspended(volume, tradestatus):
+        return Tradeability(False, False, "suspended")
+    can_buy = can_sell = True
+    reason = ""
+    if prev_close:
+        up, down = limit_prices(prev_close, code, is_st)
+        if up is not None and price >= up - 1e-9:
+            can_buy, reason = False, "limit_up"
+        if down is not None and price <= down + 1e-9:
+            can_sell, reason = False, "limit_down"
+    if sellable_qty is not None and sellable_qty <= 0:
+        can_sell = False
+        reason = reason or "t_plus_1"
+    return Tradeability(can_buy, can_sell, reason)
+
+
+def sellable_quantity(lots: Iterable[Tuple[date, float]], today: date) -> float:
+    """T+1: only lots bought strictly before today are sellable (A-share cash equity)."""
+    return sum(q for d, q in lots if d < today)
+
+
+# ---------- adjustment (复权) ----------
+@dataclass
+class CorpAction:
+    ex_date: date                      # 除权除息日 (not announcement date)
+    cash_per_share: float = 0.0        # 每股现金分红
+    bonus_ratio: float = 0.0           # 每股送转股 (0.5 = 10送5)
+    rights_ratio: float = 0.0          # 每股配股
+    rights_price: float = 0.0          # 配股价
+    ref_close: Optional[float] = None  # 除权前一交易日收盘; needed for cash/rights factor
+
+
+def action_multiplier(a: CorpAction) -> float:
+    """HFQ factor multiplier stepping up on ex_date.
+
+    Theoretical ex price = (ref - cash + rights_ratio*rights_price)/(1+bonus+rights).
+    Multiplier = ref / ex_price. Without ref_close, cash/rights cannot be
+    factored exactly -> only share-count part is applied (caller must flag).
+    """
+    share = 1.0 + a.bonus_ratio + a.rights_ratio
+    if a.ref_close and a.ref_close > 0 and (a.cash_per_share or a.rights_ratio):
+        ex = (a.ref_close - a.cash_per_share + a.rights_ratio * a.rights_price) / share
+        if ex > 0:
+            return a.ref_close / ex
+    return share
+
+
+def adjustment_factors(dates: Sequence[date], actions: Sequence[CorpAction],
+                       adj_type: str = "hfq") -> List[float]:
+    """Each action applied exactly once, from its ex_date onward (HFQ).
+    QFQ = HFQ / latest HFQ so the most recent price is unchanged."""
+    acts = sorted(actions, key=lambda a: a.ex_date)
+    out, cum, i = [], 1.0, 0
+    for d in dates:
+        while i < len(acts) and acts[i].ex_date <= d:
+            cum *= action_multiplier(acts[i])
+            i += 1
+        out.append(cum)
+    if adj_type == "qfq" and out:
+        latest = out[-1]
+        out = [f / latest for f in out]
+    elif adj_type == "none":
+        out = [1.0] * len(out)
+    return out
+
+
+# ---------- point-in-time / panel ----------
+def point_in_time_score(score: Optional[float], score_as_of: Optional[date],
+                        bar_date: date) -> Optional[float]:
+    """A score known at score_as_of may only affect bars on/after that date.
+    Unknown as-of (live 'current' score) must never backfill history."""
+    if score is None or score_as_of is None or bar_date < score_as_of:
+        return None
+    return score
+
+
+def assert_panel_grouped(rows: Sequence[Dict[str, Any]], code_key: str = "symbol",
+                         date_key: str = "date") -> None:
+    """Guard 面板串股: within a code dates strictly increase; no interleaving back."""
+    seen, last_code, last_date = set(), None, None
+    for r in rows:
+        code, d = r[code_key], r[date_key]
+        if code != last_code:
+            if code in seen:
+                raise ValueError(f"panel interleaved: {code} reappears (串股风险)")
+            seen.add(code)
+            last_code, last_date = code, None
+        if last_date is not None and d <= last_date:
+            raise ValueError(f"panel dates not increasing for {code}: {d} <= {last_date}")
+        last_date = d
+
+
+# ---------- risk: never block closing ----------
+CLOSING_SIDES = {"sell", "cover", "close", "close_long", "close_short", "reduce"}
+
+
+def is_closing_order(side: Any) -> bool:
+    s = getattr(side, "value", side)
+    return str(s).strip().lower() in CLOSING_SIDES
+
+
+def risk_gate(side: Any, circuit_breaker_tripped: bool) -> Tuple[bool, str]:
+    """Circuit breakers stop opening risk; they must never trap a position."""
+    if circuit_breaker_tripped and not is_closing_order(side):
+        return False, "circuit_breaker_opening_blocked"
+    return True, "closing_always_allowed" if circuit_breaker_tripped else "ok"
+
+
+# ---------- order idempotency ----------
+class IdempotencyRegistry:
+    """client_order_id -> order_id; retry with same key returns original, never duplicates."""
+
+    def __init__(self, max_entries: int = 100_000):
+        self._map: Dict[str, str] = {}
+        self._lock = threading.Lock()
+        self._max = max_entries
+
+    @staticmethod
+    def derive_key(account: str, symbol: str, side: str, qty: float,
+                   price: Optional[float], client_nonce: str) -> str:
+        raw = f"{account}|{symbol}|{side}|{qty}|{price}|{client_nonce}"
+        return hashlib.sha256(raw.encode()).hexdigest()[:32]
+
+    def claim(self, key: str, order_id: str) -> Tuple[str, bool]:
+        """Returns (order_id, is_new)."""
+        with self._lock:
+            if key in self._map:
+                return self._map[key], False
+            if len(self._map) >= self._max:
+                self._map.pop(next(iter(self._map)))
+            self._map[key] = order_id
+            return order_id, True
+
+
+# ---------- SQL identifiers (values must stay bound parameters) ----------
+_IDENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def validate_sql_identifier(name: str, allowlist: Optional[Iterable[str]] = None) -> str:
+    if not _IDENT.match(str(name)):
+        raise ValueError(f"unsafe SQL identifier: {name!r}")
+    if allowlist is not None and name not in set(allowlist):
+        raise ValueError(f"SQL identifier not in allowlist: {name!r}")
+    return name
+
+
+def quote_sql_identifier(name: str, allowlist: Optional[Iterable[str]] = None) -> str:
+    return '"' + validate_sql_identifier(name, allowlist) + '"'
+
+
+def parse_date(v: Any) -> date:
+    if isinstance(v, datetime):
+        return v.date()
+    if isinstance(v, date):
+        return v
+    return datetime.fromisoformat(str(v)[:10]).date()

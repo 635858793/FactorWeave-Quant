@@ -160,21 +160,33 @@ def _financial_table_row_count(operations, db_path: str, table_name: str) -> int
         return 0
 
 
+_fallback_unified_manager = None
+
+
 def get_unified_data_manager() -> Optional['UnifiedDataManager']:
     """
     获取统一数据管理器的实例
 
-    Returns:
-        统一数据管理器实例，如果未注册则返回None
+    优先从服务容器解析；未注册时（独立面板/脚本/下载任务等
+    未走完整 bootstrap 的场景）自建单例兜底并尝试注册回容器，
+    不再返回 None 导致取数链 'NoneType' 断裂（2026-12-26 实测）。
     """
+    global _fallback_unified_manager
     try:
         container = get_service_container()
         if container:
             return container.resolve(UnifiedDataManager)
-        return None
     except Exception as e:
-        logger.error(f"获取统一数据管理器失败: {e}")
-        return None
+        logger.warning(f"服务容器未注册 UnifiedDataManager，自建兜底实例: {e}")
+    if _fallback_unified_manager is None:
+        _fallback_unified_manager = UnifiedDataManager()
+        try:
+            container = get_service_container()
+            if container is not None and hasattr(container, 'register_instance'):
+                container.register_instance(UnifiedDataManager, _fallback_unified_manager)
+        except Exception as e:
+            logger.warning(f"兜底 UnifiedDataManager 注册回容器失败，后续可能多实例: {e}")
+    return _fallback_unified_manager
 
 
 class DataRequestStatus(Enum):
@@ -785,6 +797,14 @@ class UnifiedDataManager:
             if plugin_manager is None:
                 plugin_manager = PluginManager()
                 logger.warning("使用新创建的PluginManager实例（非单例）")
+            # 未走完整 bootstrap 时插件尚未加载，UniPlugin 注册会发现 0 个插件
+            # 导致下载链无数据源（2026-12-26 实测）；先加载全部插件再注册。
+            try:
+                if not plugin_manager.get_all_plugins():
+                    plugin_manager.initialize()
+                    logger.info(f"PluginManager延迟加载完成: {len(plugin_manager.get_all_plugins())} 个插件")
+            except Exception as e:
+                logger.warning(f"PluginManager延迟加载失败: {e}")
 
             # 创建数据源路由器（R275 扩展: 从配置读取健康检查间隔/熔断阈值；
             # R279 改为优先复用 DI 容器单例，消除实例分裂）
@@ -1048,8 +1068,9 @@ class UnifiedDataManager:
             try:
                 from core.plugin_types import Period
                 persist_df['frequency'] = Period.to_duckdb_frequency(period)
-            except Exception:
-                pass
+            except Exception as e:
+                # frequency 缺失落库后按频率查不到，必须留痕
+                logger.warning(f"K线落库 frequency 补齐失败 {stock_code} period={period}: {e}")
         if 'data_source' in persist_df.columns:
             persist_df['data_source'] = persist_df['data_source'].fillna(data_source or 'tet_plugin')
         else:
@@ -1419,6 +1440,10 @@ class UnifiedDataManager:
                 return cached_data
 
             # 2. 使用UniPluginDataManager获取数据
+            # 未走完整 bootstrap 时 _uni_plugin_manager 为 None，延迟创建
+            # （与 get_fundamental_data 路径一致，2026-12-26 下载链实测修复）
+            if self._uni_plugin_manager is None:
+                self._create_uni_plugin_manager_if_needed()
             if self._uni_plugin_manager:
                 try:
                     from ..plugin_types import AssetType
@@ -1768,12 +1793,13 @@ class UnifiedDataManager:
                     CASE WHEN sector IS NOT NULL AND sector != '' THEN sector ELSE NULL END as sector,
                     listing_date as list_date,
                     listing_status as status
-                FROM {table_name} 
-                WHERE market = '{market.upper()}' 
+                FROM {table_name}
+                WHERE market = ?
                   AND listing_status = 'active'
-                  AND asset_type = '{asset_type_value}'
+                  AND asset_type = ?
                 ORDER BY symbol
                 """
+                query_params = [market.upper(), asset_type_value]
             else:
                 query = f"""
                 SELECT DISTINCT 
@@ -1784,11 +1810,12 @@ class UnifiedDataManager:
                     CASE WHEN sector IS NOT NULL AND sector != '' THEN sector ELSE NULL END as sector,
                     listing_date as list_date,
                     listing_status as status
-                FROM {table_name} 
+                FROM {table_name}
                 WHERE listing_status = 'active'
-                  AND asset_type = '{asset_type_value}'
+                  AND asset_type = ?
                 ORDER BY symbol
                 """
+                query_params = [asset_type_value]
 
             import sys
             import io
@@ -1802,10 +1829,10 @@ class UnifiedDataManager:
                 sys.stdout = captured_stdout
                 sys.stderr = captured_stderr
 
-                result = self.duckdb_operations.query_data(
+                result = self.duckdb_operations.execute_query(
                     database_path=self.asset_manager.get_database_path(asset_type_enum),
-                    table_name=table_name,
-                    custom_sql=query
+                    query=query,
+                    params=query_params
                 )
             finally:
                 sys.stdout = old_stdout
@@ -3618,9 +3645,11 @@ class UnifiedDataManager:
                     return
                 for legacy in legacy_tables:
                     try:
+                        from ..quant_rules import validate_sql_identifier
                         result = self.duckdb_operations.execute_sql(
                             db_path,
-                            f"INSERT INTO {ensured} SELECT * FROM {legacy} "
+                            f"INSERT INTO {validate_sql_identifier(ensured)} "
+                            f"SELECT * FROM {validate_sql_identifier(legacy)} "
                             f"ON CONFLICT (symbol, report_date, report_type) DO NOTHING",
                         )
                         if result is not None and not getattr(result, "success", True):
@@ -4435,12 +4464,12 @@ class UnifiedDataManager:
                         data_source,
                         ROW_NUMBER() OVER (PARTITION BY symbol ORDER BY timestamp DESC) as rn
                     FROM historical_kline_data
-                    WHERE symbol IN ({','.join([f"'{s}'" for s in symbols])})
+                    WHERE symbol IN ({','.join(['?'] * len(symbols))})
                       AND frequency = ?
                       AND (frequency <> '1d' OR CAST(timestamp AS TIME) = TIME '00:00:00')
             """
 
-            query_params = [frequency]
+            query_params = list(symbols) + [frequency]
 
             if start_date:
                 base_query += " AND timestamp >= ?"

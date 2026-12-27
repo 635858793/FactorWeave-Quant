@@ -151,6 +151,28 @@ class DependencyResolver:
 
         return circular_deps
 
+    def detect_cycles(self, dependencies: Dict[Any, Any]) -> List[List[Any]]:
+        """检测任意依赖图 {node: [deps]} 中的环（UI 依赖可视化调用，此前缺失）。"""
+        cycles: List[List[Any]] = []
+        visited, stack = set(), []
+
+        def dfs(node):
+            if node in stack:
+                cycles.append(stack[stack.index(node):] + [node])
+                return
+            if node in visited:
+                return
+            visited.add(node)
+            stack.append(node)
+            for dep in dependencies.get(node, []) or []:
+                dfs(dep)
+            stack.pop()
+
+        for n in list(dependencies.keys()):
+            if n not in visited:
+                dfs(n)
+        return cycles
+
     def get_initialization_order(self) -> List[Type]:
         """获取初始化顺序（拓扑排序）"""
         in_degree = defaultdict(int)

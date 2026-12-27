@@ -168,14 +168,8 @@ def identify_trend_reversal(df, price_col='close', short_window=20, long_window=
     result_df.loc[(ma_cross_bull | rsi_bull) & price_higher_low, 'trend_reversal'] = 1
     result_df.loc[(ma_cross_bear | rsi_bear) & price_lower_high, 'trend_reversal'] = -1
 
-    # 确认反转信号 (向量化)
-    future_5d_ret = price_series.shift(-5) / price_series - 1
-
-    bull_to_cancel = (result_df['trend_reversal'] == 1) & (future_5d_ret < signal_threshold)
-    bear_to_cancel = (result_df['trend_reversal'] == -1) & (future_5d_ret > -signal_threshold)
-
-    result_df.loc[bull_to_cancel, 'trend_reversal'] = 0
-    result_df.loc[bear_to_cancel, 'trend_reversal'] = 0
+    # Causal only: do NOT cancel signals using future returns (lookahead).
+    # Confirmation, if needed, must use trailing data available at signal time.
 
     return result_df
 

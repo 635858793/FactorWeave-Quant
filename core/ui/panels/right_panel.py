@@ -662,7 +662,6 @@ class RightPanel(BasePanel):
                 self._professional_tabs.append(self._pattern_tab)
             except Exception as e:
                 logger.error(f"创建形态分析标签页失败: {e}")
-                import traceback
                 logger.error(traceback.format_exc())
 
             # 趋势分析 - 异步初始化
@@ -676,7 +675,6 @@ class RightPanel(BasePanel):
                 self._professional_tabs.append(self._trend_tab)
             except Exception as e:
                 logger.error(f"创建趋势分析标签页失败: {e}")
-                import traceback
                 logger.error(traceback.format_exc())
 
             # 波浪分析 - 异步初始化
@@ -690,7 +688,6 @@ class RightPanel(BasePanel):
                 self._professional_tabs.append(self._wave_tab)
             except Exception as e:
                 logger.error(f"创建波浪分析标签页失败: {e}")
-                import traceback
                 logger.error(traceback.format_exc())
            
             try:

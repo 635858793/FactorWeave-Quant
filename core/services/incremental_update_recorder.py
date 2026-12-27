@@ -110,7 +110,7 @@ class IncrementalUpdateRecorder:
         self._active_tasks = {}
         self._task_counter = 0
         # Use provided db_path or default to system database
-        self.db_path = db_path or "data/factorweave_system.sqlite"
+        self.db_path = db_path or "data/factorweave_analytics.duckdb"  # 2026-12-26修复: DuckDB不得指向SQLite文件
 
         # Initialize database tables
         self._initialize_tables()
