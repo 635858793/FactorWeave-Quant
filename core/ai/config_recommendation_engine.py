@@ -188,6 +188,20 @@ class ConfigRecommendationEngine:
         try:
             db = self._get_db()
             with db.get_connection() as conn:
+                # 表不存在时先建表（全新库实测 no such table 刷 ERROR，
+                # 2026-12-27）；无历史数据走下方空 DataFrame 降级，不假装有数据
+                conn.execute("""
+                    CREATE TABLE IF NOT EXISTS config_performance_history (
+                        config_hash TEXT,
+                        performance_data TEXT,
+                        execution_time REAL,
+                        success_rate REAL,
+                        error_rate REAL,
+                        throughput REAL,
+                        created_at TEXT DEFAULT CURRENT_TIMESTAMP
+                    )
+                """)
+                conn.commit()
                 # 加载配置性能历史数据
                 query = """
                     SELECT 
@@ -255,9 +269,10 @@ class ConfigRecommendationEngine:
                     unique_values = data[feature].dropna().unique()
                     try:
                         encoded_values = self.label_encoders[feature].transform(data[feature].fillna('unknown'))
-                    except ValueError:
-                        # 处理新类别
-                        all_classes = list(self.label_encoders[feature].classes_) + list(unique_values)
+                    except (ValueError, AttributeError):
+                        # 处理新类别；编码器未训练时无 classes_（无历史数据实测）
+                        existing = list(getattr(self.label_encoders[feature], 'classes_', []))
+                        all_classes = existing + [v for v in unique_values if v not in existing] + ['unknown']
                         self.label_encoders[feature].fit(all_classes)
                         encoded_values = self.label_encoders[feature].transform(data[feature].fillna('unknown'))
                     
