@@ -371,12 +371,68 @@ class MainWindowCoordinator(BaseCoordinator):
 
             # 设置工具栏
             self._setup_toolbar()
+            self._setup_xiami_enhancements()
 
             logger.info("Main window setup completed")
 
         except Exception as e:
             logger.error(f"Failed to setup main window: {e}")
             raise
+
+    def _setup_xiami_enhancements(self) -> None:
+        """虾米增强接入: 高密度token QSS + 任务中心Dock + Ctrl+K命令面板。
+        全部功能保留; 任一失败降级不影响主窗口。FACTOR_DENSE=0 可关QSS。"""
+        try:
+            if os.environ.get("FACTOR_DENSE", "1") != "0":
+                from gui.styles.dense_tokens import build_qss
+                app = QApplication.instance()
+                if app is not None:
+                    app.setStyleSheet((app.styleSheet() or "") + "\n" + build_qss())
+            from gui.widgets.task_center_panel import TaskCenterPanel
+            self._task_center = TaskCenterPanel(self._main_window)
+            dock = QDockWidget("任务中心", self._main_window)
+            dock.setObjectName("xiami_task_center_dock")
+            dock.setAccessibleName("任务中心面板")
+            dock.setWidget(self._task_center)
+            dock.setFeatures(QDockWidget.DockWidgetClosable | QDockWidget.DockWidgetMovable | QDockWidget.DockWidgetFloatable)
+            self._main_window.addDockWidget(Qt.BottomDockWidgetArea, dock)
+            dock.hide()  # 默认收起, 状态栏按钮/Ctrl+J 打开, 不挤K线
+            self._task_dock = dock
+            btn = QPushButton("任务")
+            btn.setToolTip("任务中心 (Ctrl+J)")
+            btn.setAccessibleName("打开任务中心")
+            btn.clicked.connect(lambda: dock.setVisible(not dock.isVisible()))
+            self._status_bar.addPermanentWidget(btn)
+            from PyQt5.QtWidgets import QShortcut
+            from PyQt5.QtGui import QKeySequence
+            QShortcut(QKeySequence("Ctrl+J"), self._main_window).activated.connect(
+                lambda: dock.setVisible(not dock.isVisible()))
+            # Ctrl+K: 注册全部菜单动作(递归), 功能不冻结
+            from gui.widgets.command_palette import CommandPalette
+            self._palette = CommandPalette(self._main_window)
+            def _walk(menu, prefix=""):
+                for act in menu.actions():
+                    if act.menu() is not None:
+                        _walk(act.menu(), prefix + act.text().replace("&", "") + " / ")
+                    elif act.text():
+                        name = prefix + act.text().replace("&", "")
+                        self._palette.register(name, act.trigger)
+            mb = self._main_window.menuBar()
+            if mb is not None:
+                for act in mb.actions():
+                    if act.menu() is not None:
+                        _walk(act.menu(), act.text().replace("&", "") + " / ")
+            QShortcut(QKeySequence("Ctrl+K"), self._main_window).activated.connect(
+                lambda: (self._palette.show(), self._palette.input.setFocus()))
+            try:
+                from gui.accessibility import apply_accessible_names
+                _n = apply_accessible_names(self._main_window)
+                logger.info(f"无障碍标签补齐 {_n} 个控件")
+            except Exception as _e:
+                logger.debug(f"无障碍标签跳过: {_e}")
+            logger.info(f"虾米增强接入完成: 任务中心Dock + Ctrl+K({len(self._palette._actions)}动作) + 高密度QSS")
+        except Exception as e:
+            logger.warning(f"虾米增强接入降级(不影响主窗口): {e}")
 
     def _setup_menu_bar(self) -> None:
         """设置菜单栏 - 使用MainMenuBar"""
