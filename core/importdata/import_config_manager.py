@@ -147,6 +147,10 @@ class ImportTaskConfig:
     skip_latest_data: bool = True  # 跳过最新数据
     # 基本面数据下载配置
     enable_fundamental_download: bool = False  # 是否同时下载基本面数据（仅在 K 线数据下载时有效）
+    # 下载模式配置（full/incremental/smart_fill/gap_fill，UI 单选此前丢失）
+    download_mode: str = "full"
+    completion_strategy: str = "全部补全"
+    gap_threshold: int = 30
     created_at: str = field(default_factory=lambda: datetime.now().isoformat())
     updated_at: str = field(default_factory=lambda: datetime.now().isoformat())
 
