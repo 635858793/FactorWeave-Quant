@@ -26,6 +26,7 @@ from datetime import datetime, date
 from contextlib import contextmanager
 import json
 
+from ..quant_rules import validate_sql_identifier
 from .duckdb_manager import DuckDBConnectionManager, get_connection_manager
 from .table_manager import DynamicTableManager, TableType, get_table_manager
 
@@ -410,7 +411,8 @@ class DuckDBOperations:
 
     def _insert_batch(self, conn, table_name: str, batch_data: pd.DataFrame):
         """插入单个批次数据"""
-        columns = list(batch_data.columns)
+        _validate_table_name(table_name)
+        columns = [validate_sql_identifier(str(c)) for c in batch_data.columns]
         columns_str = ', '.join(f'"{col}"' for col in columns)
 
         conn.register('temp_batch', batch_data)
@@ -420,7 +422,9 @@ class DuckDBOperations:
     def _upsert_batch(self, conn, table_name: str, batch_data: pd.DataFrame,
                       conflict_columns: List[str]):
         """Upsert单个批次数据"""
-        columns = list(batch_data.columns)
+        _validate_table_name(table_name)
+        columns = [validate_sql_identifier(str(c)) for c in batch_data.columns]
+        conflict_columns = [validate_sql_identifier(str(c)) for c in conflict_columns]
 
         conflict_cols = ', '.join(f'"{col}"' for col in conflict_columns)
 
@@ -515,6 +519,7 @@ class DuckDBOperations:
 
     def _build_query_sql(self, table_name: str, query_filter: Optional[QueryFilter]) -> tuple:
         """构建查询SQL，返回(sql, params)元组以支持参数化查询"""
+        _validate_table_name(table_name)
         sql_parts = [f"SELECT * FROM {table_name}"]
         where_conditions = []
         params = []
@@ -600,12 +605,12 @@ class DuckDBOperations:
             set_clauses = []
             params = []
             for key, value in update_data.items():
-                set_clauses.append(f"{key} = ?")
+                set_clauses.append(f"{validate_sql_identifier(str(key))} = ?")
                 params.append(value)
 
             where_parts = []
             for key, value in where_conditions.items():
-                where_parts.append(f"{key} = ?")
+                where_parts.append(f"{validate_sql_identifier(str(key))} = ?")
                 params.append(value)
 
             set_clause = ", ".join(set_clauses)
@@ -643,7 +648,7 @@ class DuckDBOperations:
             where_parts = []
             params = []
             for key, value in where_conditions.items():
-                where_parts.append(f"{key} = ?")
+                where_parts.append(f"{validate_sql_identifier(str(key))} = ?")
                 params.append(value)
 
             where_clause = " AND ".join(where_parts)
