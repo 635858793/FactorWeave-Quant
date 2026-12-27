@@ -131,6 +131,11 @@ class UserBehaviorStorage:
         self._ensure_database()
         self._lock = threading.Lock()
 
+    def _get_db(self) -> UnifiedSQLiteAccess:
+        # 此前缺失该方法，_ensure_database/画像读写全部 AttributeError
+        # （2026-12-27 AI页签行为学习实测）
+        return UnifiedSQLiteAccess.get_instance(self.db_path)
+
     def _get_default_db_path(self) -> str:
         """获取默认数据库路径"""
         app_data_dir = Path.home() / ".FactorWeave-Quant" / "user_behavior"
