@@ -144,11 +144,20 @@ else:
     _default_key_warning = True
 
 
+from core.api_tenancy import TenantStore, hash_key as _hash_key
+_tenants = TenantStore()
+_tenants.register_hash("legacy", os.environ.get("HIKYUU_PLAN", "free"), _hash_key(API_KEY))
+
 class SecurityMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request: Request, call_next):
         if request.url.path.startswith("/api/"):
-            if request.headers.get("X-API-Key") != API_KEY:
+            _tenant = _tenants.authenticate(request.headers.get("X-API-Key"))
+            if _tenant is None:
                 return JSONResponse(status_code=401, content={"detail": "Invalid or missing API key"})
+            _allowed, _usage = _tenants.meter(_tenant)
+            request.state.usage = _usage
+            if not _allowed:
+                return JSONResponse(status_code=429, content={"detail": "Monthly quota exceeded", "usage": _usage})
             client_ip = request.client.host if request.client else "unknown"
             if not rate_limit_check(client_ip):
                 return JSONResponse(status_code=429, content={"detail": "Rate limit exceeded. Max 60 requests per minute."})
@@ -171,6 +180,12 @@ app.add_middleware(
 @app.get("/")
 def read_root():
     return {"message": "FactorWeave-Quant量化交易API服务"}
+
+
+@app.get("/api/usage")
+def usage(request: Request):
+    """Tenant plan/quota/usage (metering skeleton; billing charges later)."""
+    return getattr(request.state, "usage", {"detail": "no usage recorded"})
 
 
 @app.get("/api/health")
@@ -2504,6 +2519,6 @@ async def clear_hybrid_cache():
 if __name__ == "__main__":
     if _default_key_warning:
         import sys
-        print(f"WARNING: HIKYUU_API_KEY not set, using auto-generated key: {API_KEY}", file=sys.stderr)
+        print("WARNING: HIKYUU_API_KEY not set; auto-generated key not printed. Set env for production.", file=sys.stderr)
         print("Set HIKYUU_API_KEY environment variable for production use.", file=sys.stderr)
     uvicorn.run(app, host="0.0.0.0", port=8000)
