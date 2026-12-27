@@ -1,3 +1,21 @@
+# FactorWeave-Quant
+
+> **状态 (2026-12-27 审计后)**: V10.4.0 本地开发线。PyQt 桌面端为主界面，FastAPI 为托管/API 骨架。
+> 回测已加因果执行（信号次 bar 成交）、涨跌停/停牌/T+1 门控、复权因子修正、AI 选股 point-in-time；
+> 历史回测结果仍**不可直接用于资金决策**，需用真实数据全量复验。工具用途，不构成投资建议、不荐股。
+> 下文历史性能数字（如 API 1.5ms、准确率提升）为早期自测口径，未经独立复现，请勿引用为承诺。
+
+## 5 分钟跑通（无 GUI/ML/券商依赖）
+```bash
+pip install -r requirements-base.txt   # 托管/API 最小依赖
+python examples/demo_backtest.py       # 合成数据演示因果+涨跌停/停牌/T+1+复权
+python -m pytest tests/test_causal_no_lookahead.py tests/test_quant_rules_all.py -q
+```
+桌面端: `pip install -r requirements-gui.txt` 后 `python main.py`（高密度 UI，红涨绿跌，Ctrl+K 命令面板，Ctrl+J 任务中心）。
+API: `HIKYUU_API_KEY=<your-key> uvicorn api_server:app --port 8000`，用量见 `GET /api/usage`。
+Docker: `DATABASE_URL=... POSTGRES_PASSWORD=... docker compose up backend`。
+
+---
 <div align="center">
   <img src="icons/logo.png" alt="FactorWeave-Quant Logo" width="180">
   <h3>FactorWeave-Quant - 因子编织量化交易系统</h3>
