@@ -105,6 +105,21 @@ jobs:
           echo ""
           echo "HVD-32 9 指标元数据 100% 完整, 检查通过"
 
+  causal-gate:
+    name: 因果回测门禁
+    runs-on: ubuntu-latest
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 设置 Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: 运行因果回测门禁
+        run: pip install pytest pandas numpy loguru && pytest tests/test_causal_no_lookahead.py tests/test_quant_rules_all.py tests/test_cost_model.py -q
+
   critical-risk-gate:
     name: "P0致命风险门禁 (风控/止损/安全)"
     runs-on: ubuntu-latest
