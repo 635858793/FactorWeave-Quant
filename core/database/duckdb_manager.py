@@ -25,6 +25,19 @@ import json
 import os
 
 
+def _duckdb_connect(db_path, read_only=False):
+    """2026-12-26实测修复: DuckDB无法解析带认证的http_proxy环境变量,
+    建连即InvalidInputException并拖死下载面板。建连期间临时移除代理变量。"""
+    _saved = {}
+    for _k in list(os.environ):
+        if _k.lower() in ("http_proxy", "https_proxy", "all_proxy"):
+            _saved[_k] = os.environ.pop(_k)
+    try:
+        return duckdb.connect(db_path, read_only=read_only)
+    finally:
+        os.environ.update(_saved)
+
+
 @dataclass
 class DuckDBConfig:
     """DuckDB配置参数"""
@@ -159,7 +172,7 @@ class DuckDBConnectionPool:
                 try:
                     sys.stdout = captured_stdout
                     sys.stderr = captured_stderr
-                    conn = duckdb.connect(db_path, read_only=False)
+                    conn = _duckdb_connect(db_path, read_only=False)
                 finally:
                     sys.stdout = old_stdout
                     sys.stderr = old_stderr
@@ -191,7 +204,7 @@ class DuckDBConnectionPool:
                         logger.info(f"已将损坏文件重命名为备份: {backup_path}")
 
                         # 尝试创建新的数据库
-                        conn = duckdb.connect(db_path, read_only=False)
+                        conn = _duckdb_connect(db_path, read_only=False)
                         logger.info("成功创建新数据库文件")
 
                     except PermissionError as pe:
@@ -202,7 +215,7 @@ class DuckDBConnectionPool:
                             logger.info("已删除损坏的数据库文件")
 
                             # 尝试创建新的数据库
-                            conn = duckdb.connect(db_path, read_only=False)
+                            conn = _duckdb_connect(db_path, read_only=False)
                             logger.info("成功创建新数据库文件")
 
                         except Exception as delete_error:
@@ -255,7 +268,7 @@ class DuckDBConnectionPool:
                         logger.info("WAL文件清理完成，重新尝试连接...")
 
                         # 重新尝试连接
-                        conn = duckdb.connect(db_path, read_only=False)
+                        conn = _duckdb_connect(db_path, read_only=False)
                         logger.info("成功连接数据库（清理WAL后）")
 
                     except Exception as wal_error:
