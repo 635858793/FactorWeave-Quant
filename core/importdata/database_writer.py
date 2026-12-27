@@ -30,6 +30,9 @@ class DatabaseWriterThread(threading.Thread):
 
         self._total_writes = 0
         self._failed_writes = 0
+        # 修复：补充真实记录数统计（落库成功/失败的记录条数），供监控面板计算真实速度
+        self._total_records = 0
+        self._failed_records = 0
         self._queue_peak = 0
         self._stats_lock = threading.RLock()
 
@@ -42,6 +45,10 @@ class DatabaseWriterThread(threading.Thread):
         self._flush_timeout_medium = 1.0
         self._flush_timeout_urgent = 0.5
         self._buffer_timestamps: Dict[str, float] = {}
+        self._buffer_data_types: Dict[str, Any] = {}
+
+        self._failed_tasks: List = []
+        self._max_retry_queue = 200
 
         from ..asset_database_manager import AssetSeparatedDatabaseManager
         self._asset_manager = AssetSeparatedDatabaseManager()
@@ -71,7 +78,13 @@ class DatabaseWriterThread(threading.Thread):
 
             return True
         except Exception as e:
-            logger.error(f"放入写入任务失败: {e} | 队列大小:{self.write_queue.qsize()}")
+            # R292 修复：失败日志补充写线程存活状态，便于定位"队列无人消费"
+            # （写线程已死但引擎未重建）与"队列满载"两类静默丢数据场景。
+            try:
+                writer_alive = self.is_alive()
+            except Exception:
+                writer_alive = False
+            logger.error(f"放入写入任务失败: {e} | 队列大小:{self.write_queue.qsize()} | 写入线程存活:{writer_alive}")
             return False
 
     def run(self):
@@ -80,6 +93,7 @@ class DatabaseWriterThread(threading.Thread):
         last_timeout_check = time.time()
 
         while not self._stop_event.is_set() or not self.write_queue.empty():
+            task = None
             try:
                 current_time = time.time()
                 queue_size = self.write_queue.qsize()
@@ -95,20 +109,37 @@ class DatabaseWriterThread(threading.Thread):
                     last_timeout_check = time.time()
                     continue
 
-                success = self._write_task_to_database(task)
-
-                with self._stats_lock:
-                    if success:
-                        self._total_writes += 1
-                    else:
+                try:
+                    success = self._write_task_to_database(task)
+                    with self._stats_lock:
+                        if success:
+                            self._total_writes += 1
+                        else:
+                            self._failed_writes += 1
+                except Exception as e:
+                    # 修复：写入任务抛出异常时，也必须计入失败并保证 task_done() 被调用，
+                    # 否则 queue.join() 会永久阻塞，且统计失真
+                    logger.error(f"写入任务异常: {e}", exc_info=True)
+                    if task is not None:
+                        self._failed_tasks.append(task)
+                        if len(self._failed_tasks) > self._max_retry_queue:
+                            oldest = self._failed_tasks.pop(0)
+                            stock_code = oldest.buffer_key if hasattr(oldest, 'buffer_key') else 'unknown'
+                            logger.warning(f"重试队列已满，丢弃最旧任务: {stock_code}")
+                    with self._stats_lock:
                         self._failed_writes += 1
-
-                self.write_queue.task_done()
+                finally:
+                    # 修复：无论成功/失败/异常都必须调用 task_done()
+                    self.write_queue.task_done()
 
             except Exception as e:
-                logger.error(f"DatabaseWriterThread 执行错误: {e}")
-                import traceback
-                logger.error(traceback.format_exc())
+                logger.error(f"写入任务失败: {e}", exc_info=True)
+                if task is not None:
+                    self._failed_tasks.append(task)
+                    if len(self._failed_tasks) > self._max_retry_queue:
+                        oldest = self._failed_tasks.pop(0)
+                        stock_code = oldest.buffer_key if hasattr(oldest, 'buffer_key') else 'unknown'
+                        logger.warning(f"重试队列已满，丢弃最旧任务: {stock_code}")
 
         self._flush_merge_buffer()
 
@@ -140,11 +171,13 @@ class DatabaseWriterThread(threading.Thread):
                             from ..plugin_types import AssetType, DataType
                             asset_type_str = parts[0]
                             asset_type = AssetType(asset_type_str)
-                            data_type = DataType.HISTORICAL_KLINE
+                            data_type = self._buffer_data_types.get(buffer_key, DataType.HISTORICAL_KLINE)
 
                             self._flush_buffer_key(buffer_key, asset_type, data_type)
                             if buffer_key in self._buffer_timestamps:
                                 del self._buffer_timestamps[buffer_key]
+                            if buffer_key in self._buffer_data_types:
+                                del self._buffer_data_types[buffer_key]
                     except Exception as e:
                         logger.debug(f"刷新超时缓冲区失败: {buffer_key}, {e}")
         except Exception as e:
@@ -167,6 +200,7 @@ class DatabaseWriterThread(threading.Thread):
 
                 self._merge_buffer[task.buffer_key].append(task.data)
                 self._buffer_timestamps[task.buffer_key] = time.time()
+                self._buffer_data_types[task.buffer_key] = task.data_type
 
                 if len(self._merge_buffer[task.buffer_key]) >= current_batch_threshold:
                     result = self._flush_buffer_key(task.buffer_key, task.asset_type, task.data_type)
@@ -209,8 +243,16 @@ class DatabaseWriterThread(threading.Thread):
                 write_speed = record_count / write_duration if write_duration > 0 else 0
                 logger.info(f"[写入线程] 写入成功: {buffer_key}, {record_count}条记录, 耗时: {write_duration:.2f}秒, 速度: {write_speed:.1f}条/秒")
                 del self._merge_buffer[buffer_key]
+                with self._stats_lock:
+                    self._total_records += record_count
             else:
-                logger.error(f"❌ [写入线程] 写入失败: {buffer_key}")
+                # 修复：写入失败时也必须清空缓冲区，
+                # 否则旧数据残留与新数据合并会造成重复写入（数据重复），
+                # 或反复失败导致缓冲区无限增长（内存泄漏）
+                logger.error(f"❌ [写入线程] 写入失败: {buffer_key}, 丢弃 {record_count}条记录 (待任务级重试)")
+                del self._merge_buffer[buffer_key]
+                with self._stats_lock:
+                    self._failed_records += record_count
 
             return success
 
@@ -275,13 +317,16 @@ class DatabaseWriterThread(threading.Thread):
 
     def get_stats(self) -> Dict[str, Any]:
         with self._stats_lock:
-            merge_buffer_size = sum(len(buffer_list) for buffer_list in self._merge_buffer.values())
+            with self._merge_lock:
+                merge_buffer_size = sum(len(buffer_list) for buffer_list in self._merge_buffer.values())
 
             return {
                 'queue_size': self.write_queue.qsize(),
                 'queue_peak': self._queue_peak,
                 'total_writes': self._total_writes,
                 'failed_writes': self._failed_writes,
+                'total_records': self._total_records,
+                'failed_records': self._failed_records,
                 'merge_buffer_size': merge_buffer_size,
                 'is_stopped': self._stopped
             }

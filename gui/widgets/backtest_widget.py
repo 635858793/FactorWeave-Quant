@@ -128,28 +128,35 @@ class RealTimeChart(QWidget):
     # 新增信号：图表展示完成
     chart_display_completed = pyqtSignal()
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, service_container=None):
         super().__init__(parent)  # parent 可以为 None，由 layout 系统管理
-        # parent_widget 会在外部设置，用于访问其他面板
-        self.parent_widget = None
+        self.service_container = service_container
         self.pending_data = []  # 待显示的完整数据集（用于渐进式加载）
         self.displayed_count = 0  # 已显示的数据点数量
         self.animation_timer = QTimer()  # 动画定时器
         self.animation_timer.timeout.connect(self._incremental_update)
-        
-        # 模式选择器
+
+        # 模式选择器（R257 完善实现：可见 + 接入 trading_service.set_mode + 实盘强确认）
+        # 原 R256 时代为孤儿控件（从未 addWidget），现接入完整功能链
         self.mode_label = QLabel("交易模式:")
         self.mode_selector = QComboBox()
-        self.mode_selector.addItems(['回测模式', '实盘模式', '混合模式'])
-        self.mode_selector.setToolTip("选择回测/实盘/混合模式")
-        self.mode_selector.currentTextChanged.connect(self.on_mode_changed)
-        self.current_mode = TradingMode.BACKTEST  # 默认回测模式
-        
+        self.mode_selector.addItems(['模拟交易', '实盘交易'])
+        self.mode_selector.setToolTip("切换模拟/实盘交易模式（实盘需二次确认，涉及真实资金）")
+        self.mode_selector.currentTextChanged.connect(self._on_trading_mode_changed)
+
         self.init_ui()
+        self._sync_mode_from_service()
 
     def init_ui(self):
         """初始化UI"""
         layout = QVBoxLayout(self)
+
+        # 模式选择行（R257：控件可见，与 TradingPanel 模式控件共享同一 TradingService）
+        mode_row = QHBoxLayout()
+        mode_row.addWidget(self.mode_label)
+        mode_row.addWidget(self.mode_selector)
+        mode_row.addStretch(1)
+        layout.addLayout(mode_row)
 
         if UNIFIED_CHART_AVAILABLE:
             # 使用统一图表服务
@@ -199,15 +206,81 @@ class RealTimeChart(QWidget):
         if UNIFIED_CHART_AVAILABLE and hasattr(self, 'chart_widget'):
             self.chart_widget.apply_theme(theme)
 
-    def on_mode_changed(self, mode_text: str):
-        """处理模式切换"""
-        mode_map = {
-            '回测模式': TradingMode.BACKTEST,
-            '实盘模式': TradingMode.LIVE,
-            '混合模式': getattr(TradingMode, 'HYBRID', TradingMode.BACKTEST)
-        }
-        self.current_mode = mode_map.get(mode_text, TradingMode.BACKTEST)
-        logger.info(f"切换交易模式：{mode_text} -> {self.current_mode.value}")
+    # ==================== R257 完善实现：交易模式功能链 ====================
+    # 与 TradingPanel 模式控件 (trading_panel.py:206-222) 共享同一 TradingService，
+    # 经 set_mode → _sync_order_executor_trading_mode → OrderExecutor 模式闸门 统一放行/拦截。
+    # 实盘切换必须强确认（真实资金风险），服务缺失/异常一律回退模拟且不崩溃。
+
+    def _get_trading_service(self):
+        """获取 TradingService（容器 try_resolve 优先，全局容器兜底）"""
+        try:
+            from core.services.trading_service import TradingService
+            container = self.service_container
+            if container is None:
+                from core.containers import get_service_container
+                container = get_service_container()
+            if container is None:
+                return None
+            resolve = getattr(container, 'try_resolve', None) or getattr(container, 'resolve', None)
+            if resolve is None:
+                return None
+            return resolve(TradingService)
+        except Exception as e:
+            logger.warning(f"获取TradingService失败: {e}")
+            return None
+
+    def _sync_mode_from_service(self):
+        """初始化/外部切换后同步当前交易模式到控件（只读回写，blockSignals 防递归）"""
+        service = self._get_trading_service()
+        if service is None:
+            self.mode_selector.setEnabled(False)
+            return
+        try:
+            mode = service.get_mode()
+            target = '实盘交易' if getattr(mode, 'value', '') == 'live' else '模拟交易'
+            self._revert_mode_combo(target)
+            self.mode_selector.setEnabled(True)
+        except Exception as e:
+            logger.warning(f"同步交易模式失败: {e}")
+            self.mode_selector.setEnabled(False)
+
+    def _on_trading_mode_changed(self, mode_text: str):
+        """处理图表区交易模式切换（实盘强确认 + set_mode 联动）"""
+        service = self._get_trading_service()
+        if service is None:
+            logger.warning("TradingService 不可用，图表区交易模式切换回退模拟")
+            self._revert_mode_combo('模拟交易')
+            return
+        try:
+            if mode_text == '实盘交易':
+                if not self._confirm_enter_live_mode():
+                    self._revert_mode_combo('模拟交易')
+                    return
+                service.set_mode(TradingMode.LIVE)
+            else:
+                service.set_mode(TradingMode.PAPER)
+        except Exception as e:
+            logger.error(f"切换交易模式失败: {e}")
+            self._revert_mode_combo('模拟交易')
+
+    def _confirm_enter_live_mode(self) -> bool:
+        """实盘模式强确认（真实资金风险提示，默认 No）"""
+        reply = QMessageBox.warning(
+            self,
+            "确认切换到实盘交易",
+            "切换到实盘交易后，订单将发送至真实经纪商账户，涉及真实资金风险！\n\n是否确认继续？",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No
+        )
+        return reply == QMessageBox.Yes
+
+    def _revert_mode_combo(self, target_text: str):
+        """回退模式控件到指定项（blockSignals 防递归触发）"""
+        self.mode_selector.blockSignals(True)
+        idx = self.mode_selector.findText(target_text)
+        if idx >= 0:
+            self.mode_selector.setCurrentIndex(idx)
+        self.mode_selector.blockSignals(False)
 
     def start_progressive_display(self, data_points: List[Dict], batch_size: int = 10, interval_ms: int = 50):
         """启动渐进式动态展示"""
@@ -422,36 +495,38 @@ class MetricsPanel(QWidget):
     def update_metrics(self, metrics: Dict):
         """更新指标表格"""
         try:
+            def _fmt(key, fmt_str):
+                if key not in metrics:
+                    return "--"
+                return fmt_str.format(metrics[key])
+
+            def _fmt_pct(key):
+                return _fmt(key, "{:.2%}")
+
+            def _fmt_f3(key):
+                return _fmt(key, "{:.3f}")
+
+            def _fmt_f2(key):
+                return _fmt(key, "{:.2f}")
+
+            def _fmt_f0(key):
+                return _fmt(key, "{:.0f}")
+
             total_return = metrics.get('total_return', 0)
             annualized_return = metrics.get('annualized_return', 0)
             sharpe_ratio = metrics.get('sharpe_ratio', 0)
-            sortino_ratio = metrics.get('sortino_ratio', 0)
             max_drawdown = metrics.get('max_drawdown', 0)
             win_rate = metrics.get('win_rate', 0)
 
-            var_95 = metrics.get('var_95', 0)
-            beta = metrics.get('beta', 0)
-            skew = metrics.get('skew', 0)
-            kurtosis = metrics.get('kurtosis', 0)
-            volatility = metrics.get('volatility', 0)
-            alpha = metrics.get('alpha', 0)
-
-            trade_count = metrics.get('trade_count', 0)
-            profit_loss_ratio = metrics.get('profit_loss_ratio', 0)
-            expectancy = metrics.get('expectancy', 0)
-            max_consecutive_wins = metrics.get('max_consecutive_wins', 0)
-            avg_holding_period = metrics.get('avg_holding_period', 0)
-            turnover_rate = metrics.get('turnover_rate', 0)
-
             table_data = [
-                [f"{total_return:.2%}", f"{annualized_return:.2%}", f"{sharpe_ratio:.3f}",
-                 f"{max_drawdown:.2%}", f"{win_rate:.2%}"],
-                [f"VaR: {var_95:.2%}", f"β: {beta:.3f}", f"偏度: {skew:.2f}",
-                 f"峰度: {kurtosis:.2f}", f"波动率: {volatility:.2%}"],
-                [f"交易: {trade_count}次", f"盈亏比: {profit_loss_ratio:.2f}", f"期望: {expectancy:.2%}",
-                 f"连胜: {max_consecutive_wins}次", f"持仓: {avg_holding_period:.0f}天"],
-                [f"换手: {turnover_rate:.2%}", f"α: {alpha:.3f}", f"Sortino: {sortino_ratio:.3f}",
-                 f"盈利因子: {profit_loss_ratio:.2f}", f"期望收益: {annualized_return:.2%}"]
+                [_fmt_pct('total_return'), _fmt_pct('annualized_return'), _fmt_f3('sharpe_ratio'),
+                 _fmt_pct('max_drawdown'), _fmt_pct('win_rate')],
+                [f"VaR: {_fmt_pct('var_95')}", f"β: {_fmt_f3('beta')}", f"偏度: {_fmt_f2('skew')}",
+                 f"峰度: {_fmt_f2('kurtosis')}", f"波动率: {_fmt_pct('volatility')}"],
+                [f"交易: {_fmt_f0('trade_count')}次", f"盈亏比: {_fmt_f2('profit_loss_ratio')}", f"期望: {_fmt_pct('expectancy')}",
+                 f"连胜: {_fmt_f0('max_consecutive_wins')}次", f"持仓: {_fmt_f0('avg_holding_period')}天"],
+                [f"换手: {_fmt_pct('turnover_rate')}", f"α: {_fmt_f3('alpha')}", f"Sortino: {_fmt_f3('sortino_ratio')}",
+                 f"盈利因子: {_fmt_f2('profit_factor')}", f"期望收益: {_fmt_pct('annualized_return')}"]
             ]
 
             for row in range(4):
@@ -460,17 +535,16 @@ class MetricsPanel(QWidget):
                     if item:
                         item.setText(table_data[row][col])
 
-                        # 根据数值和行设置颜色
-                        if row == 0:  # 核心指标行（重要指标，颜色动态变化）
-                            if col == 0:  # 总收益率
+                        if row == 0:
+                            if col == 0:
                                 color = "#10b981" if total_return >= 0 else "#ef4444"
-                            elif col == 1:  # 年化收益
+                            elif col == 1:
                                 color = "#10b981" if annualized_return >= 0 else "#ef4444"
-                            elif col == 2:  # Sharpe比率
+                            elif col == 2:
                                 color = "#10b981" if sharpe_ratio >= 1.0 else "#f59e0b" if sharpe_ratio >= 0.5 else "#ef4444"
-                            elif col == 3:  # 最大回撤
+                            elif col == 3:
                                 color = "#10b981" if max_drawdown <= 0.1 else "#f59e0b" if max_drawdown <= 0.2 else "#ef4444"
-                            else:  # 胜率
+                            else:
                                 color = "#10b981" if win_rate >= 0.6 else "#f59e0b" if win_rate >= 0.5 else "#ef4444"
 
                             item.setForeground(QColor(color))
@@ -479,14 +553,14 @@ class MetricsPanel(QWidget):
                             font.setPointSize(11)
                             item.setFont(font)
 
-                        elif row == 1:  # 风险指标行
-                            item.setForeground(QColor("#fbbf24"))  # 统一黄色
+                        elif row == 1:
+                            item.setForeground(QColor("#fbbf24"))
                             font = item.font()
                             font.setPointSize(10)
                             item.setFont(font)
 
-                        elif row == 2:  # 交易指标行
-                            item.setForeground(QColor("#34d399"))  # 统一绿色
+                        elif row == 2:
+                            item.setForeground(QColor("#34d399"))
                             font = item.font()
                             font.setPointSize(10)
                             item.setFont(font)
@@ -1168,8 +1242,8 @@ class ControlPanel(QWidget):
             try:
                 self.start_backtest.disconnect()
                 self.stop_backtest.disconnect()
-            except:
-                pass
+            except Exception as e:
+                logger.debug(f"断开回测信号失败: {e}")
             
             super().closeEvent(event)
         except Exception as e:
@@ -1534,7 +1608,7 @@ class ControlPanel(QWidget):
     def _open_parameter_optimization(self):
         """打开参数优化功能"""
         try:
-            from gui.dialogs.enhanced_strategy_manager_dialog import EnhancedStrategyManagerDialog
+            from gui.dialogs.strategy_manager_dialog import StrategyManagerDialog
             
             parent_widget = self.parent()
             while parent_widget and not hasattr(parent_widget, '_main_window'):
@@ -1542,7 +1616,7 @@ class ControlPanel(QWidget):
             
             main_window = parent_widget._main_window if parent_widget else None
             
-            dialog = EnhancedStrategyManagerDialog(main_window)
+            dialog = StrategyManagerDialog(main_window)
             dialog._switch_view('optimization')
             dialog.show()
             logger.info("参数优化功能已打开")
@@ -1554,7 +1628,7 @@ class ControlPanel(QWidget):
     def _open_strategy_comparison(self):
         """打开策略对比功能"""
         try:
-            from gui.dialogs.enhanced_strategy_manager_dialog import EnhancedStrategyManagerDialog
+            from gui.dialogs.strategy_manager_dialog import StrategyManagerDialog
             
             parent_widget = self.parent()
             while parent_widget and not hasattr(parent_widget, '_main_window'):
@@ -1562,7 +1636,7 @@ class ControlPanel(QWidget):
             
             main_window = parent_widget._main_window if parent_widget else None
             
-            dialog = EnhancedStrategyManagerDialog(main_window)
+            dialog = StrategyManagerDialog(main_window)
             dialog._switch_view('library')
             dialog.show()
             logger.info("策略对比功能已打开")
@@ -1580,8 +1654,6 @@ class AlertsPanel(QWidget):
         # parent_widget 会在外部设置，用于访问其他面板
         self.parent_widget = None
         self.alerts = []
-        self.risk_metrics_history = []
-        self.max_history_points = 50
         self.init_ui()
 
     def init_ui(self):
@@ -1640,70 +1712,6 @@ class AlertsPanel(QWidget):
         clear_button.clicked.connect(self.clear_alerts)
         layout.addWidget(clear_button)
 
-    def _init_risk_chart(self):
-        """初始化风险指标图表"""
-        self.risk_figure.clear()
-        
-        self.risk_ax = self.risk_figure.add_subplot(111)
-        self.risk_ax.set_facecolor('#1e2329')
-        self.risk_ax.tick_params(colors='white')
-        self.risk_ax.spines['bottom'].set_color('white')
-        self.risk_ax.spines['top'].set_color('white')
-        self.risk_ax.spines['left'].set_color('white')
-        self.risk_ax.spines['right'].set_color('white')
-        self.risk_ax.set_xlabel('时间点', color='white')
-        self.risk_ax.set_ylabel('指标值', color='white')
-        self.risk_ax.set_title('风险指标实时趋势', color='white')
-        
-        self.risk_canvas.draw()
-
-    def _update_risk_chart(self):
-        """更新风险指标图表"""
-        try:
-            if not self.risk_metrics_history:
-                return
-            
-            self.risk_ax.clear()
-            self.risk_ax.set_facecolor('#1e2329')
-            self.risk_ax.tick_params(colors='white')
-            self.risk_ax.spines['bottom'].set_color('white')
-            self.risk_ax.spines['top'].set_color('white')
-            self.risk_ax.spines['left'].set_color('white')
-            self.risk_ax.spines['right'].set_color('white')
-            
-            x = range(len(self.risk_metrics_history))
-            
-            var_values = [m.get('var_95', 0) * 100 for m in self.risk_metrics_history]
-            cvar_values = [m.get('cvar_95', 0) * 100 for m in self.risk_metrics_history]
-            drawdown_values = [m.get('max_drawdown', 0) * 100 for m in self.risk_metrics_history]
-            sharpe_values = [m.get('sharpe_ratio', 0) for m in self.risk_metrics_history]
-            
-            self.risk_ax.plot(x, var_values, 'r-', label='VaR(95%)', linewidth=2)
-            self.risk_ax.plot(x, cvar_values, 'orange', label='CVaR(95%)', linewidth=2)
-            self.risk_ax.plot(x, drawdown_values, 'y-', label='最大回撤', linewidth=2)
-            
-            ax2 = self.risk_ax.twinx()
-            ax2.plot(x, sharpe_values, 'g-', label='夏普比率', linewidth=2)
-            ax2.tick_params(colors='white')
-            ax2.spines['right'].set_color('white')
-            ax2.set_ylabel('夏普比率', color='white')
-            
-            self.risk_ax.set_xlabel('时间点', color='white')
-            self.risk_ax.set_ylabel('风险指标 (%)', color='white')
-            self.risk_ax.set_title('风险指标实时趋势', color='white')
-            
-            lines1, labels1 = self.risk_ax.get_legend_handles_labels()
-            lines2, labels2 = ax2.get_legend_handles_labels()
-            self.risk_ax.legend(lines1 + lines2, labels1 + labels2, loc='upper left', 
-                               facecolor='#2d3748', edgecolor='white', labelcolor='white')
-            
-            self.risk_ax.grid(True, alpha=0.3, color='white')
-            
-            self.risk_figure.tight_layout()
-            self.risk_canvas.draw()
-        except RuntimeError:
-            pass
-
     def add_alert(self, level: str, message: str):
         """添加预警"""
         try:
@@ -1749,12 +1757,8 @@ class AlertsPanel(QWidget):
             pass
 
     def update_risk_metrics(self, risk_metrics: Dict):
-        """更新风险指标显示"""
+        """更新风险指标显示（QLabel 标量展示）"""
         try:
-            self.risk_metrics_history.append(risk_metrics.copy())
-            if len(self.risk_metrics_history) > self.max_history_points:
-                self.risk_metrics_history.pop(0)
-            
             if not hasattr(self, 'risk_group'):
                 self.risk_group = QGroupBox("风险指标")
                 risk_layout = QFormLayout(self.risk_group)
@@ -1793,9 +1797,6 @@ class AlertsPanel(QWidget):
             self.sharpe_label.setText(f"{sharpe_ratio:.3f}")
             sharpe_color = "#10b981" if sharpe_ratio > 1.0 else "#f59e0b" if sharpe_ratio > 0 else "#ef4444"
             self.sharpe_label.setStyleSheet(f"color: {sharpe_color}; font-weight: bold;")
-            
-            if hasattr(self, 'risk_ax') and self.risk_ax is not None:
-                self._update_risk_chart()
             
         except RuntimeError as e:
             if "wrapped C/C++ object" in str(e):
@@ -1872,14 +1873,11 @@ class ProfessionalBacktestWidget(QWidget):
         # 初始化风险管理器
         try:
             from core.risk_manager import RiskManager
-            from core.risk_metrics import RiskMetricsCalculator
             self.risk_manager = RiskManager()
-            self.risk_metrics_calculator = RiskMetricsCalculator()
             logger.info("风险管理器初始化成功")
         except Exception as e:
             logger.warning(f"无法初始化风险管理器: {e}")
             self.risk_manager = None
-            self.risk_metrics_calculator = None
 
         # 风险监控相关变量
         self.risk_metrics = {}
@@ -1901,25 +1899,6 @@ class ProfessionalBacktestWidget(QWidget):
         self.request_ui_update.connect(self._on_backtest_completed, Qt.QueuedConnection)
         self.request_progress_update.connect(self._on_progress_update, Qt.QueuedConnection)
         self.request_alert.connect(self._on_alert_request, Qt.QueuedConnection)
-        
-        # 模式管理
-        self.current_mode = TradingMode.BACKTEST  # 默认回测模式
-
-    def on_mode_changed(self, mode_text: str):
-        """处理模式切换"""
-        mode_map = {
-            '回测模式': TradingMode.BACKTEST,
-            '实盘模式': TradingMode.LIVE,
-            '混合模式': getattr(TradingMode, 'HYBRID', TradingMode.BACKTEST)
-        }
-        self.current_mode = mode_map.get(mode_text, TradingMode.BACKTEST)
-        logger.info(f"ProfessionalBacktestWidget 切换交易模式：{mode_text} -> {self.current_mode.value}")
-        
-        # 根据模式调整配置
-        if self.current_mode == TradingMode.LIVE:
-            logger.info("实盘模式：启用严格风控和性能优化")
-        elif self.current_mode == TradingMode.BACKTEST:
-            logger.info("回测模式：使用完整计算")
 
     def closeEvent(self, event):
         """窗口关闭事件处理 - 确保正确清理资源"""
@@ -1936,6 +1915,13 @@ class ProfessionalBacktestWidget(QWidget):
 
             if hasattr(self, 'chart_widget') and self.chart_widget and hasattr(self.chart_widget, 'animation_timer'):
                 self.chart_widget.animation_timer.stop()
+
+            # HVD-241-P0-C-3 (R241-C 子智能体): 宿主2 risk_manager (L1877 创建) 关闭时释放
+            if hasattr(self, 'risk_manager') and self.risk_manager and hasattr(self.risk_manager, 'dispose'):
+                try:
+                    self.risk_manager.dispose()
+                except Exception as e:
+                    logger.warning(f"risk_manager dispose 失败: {e}")
 
             super().closeEvent(event)
             logger.info("ProfessionalBacktestWidget 清理完成")
@@ -1958,6 +1944,13 @@ class ProfessionalBacktestWidget(QWidget):
 
             if hasattr(self, 'chart_widget') and self.chart_widget and hasattr(self.chart_widget, 'animation_timer'):
                 self.chart_widget.animation_timer.stop()
+
+            # HVD-241-P0-C-3 (R241-C 子智能体): 宿主2 risk_manager 关闭时释放
+            if hasattr(self, 'risk_manager') and self.risk_manager and hasattr(self.risk_manager, 'dispose'):
+                try:
+                    self.risk_manager.dispose()
+                except Exception as e:
+                    logger.warning(f"risk_manager dispose 失败: {e}")
 
             logger.info("ProfessionalBacktestWidget _cleanup_before_close 完成")
         except Exception as e:
@@ -2068,8 +2061,9 @@ class ProfessionalBacktestWidget(QWidget):
         right_layout.addWidget(self.metrics_panel)
 
         # 图表区域（占用剩余空间的主要部分）
-        self.chart_widget = RealTimeChart()  # 不设置 parent，让 layout 系统自动管理
-        self.chart_widget.parent_widget = self  # 保存父组件引用
+        # R257 完善实现：注入 service_container 使图表区模式控件接入全局交易模式服务
+        self.chart_widget = RealTimeChart(
+            service_container=getattr(self, 'service_container', None))  # 不设置 parent，让 layout 系统自动管理
         self.chart_widget.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.chart_widget.setMinimumHeight(400)
         # ✅ 连接图表展示完成信号，在图表展示完成后才切换按钮状态
@@ -2466,13 +2460,24 @@ class ProfessionalBacktestWidget(QWidget):
                 if self.monitor and hasattr(self.monitor, '_is_running') and self.monitor._is_running:
                     logger.info("复用已有监控器，先停止")
                     self.monitor.stop_monitoring()
-                    import time
-                    time.sleep(0.1)
-                    self.monitor = self._get_monitor()  # 重新获取
+                    QTimer.singleShot(100, lambda: self._do_continue_backtest(stock_data, params, stock_code))
+                    return
             except Exception as e:
                 logger.warning(f'获取监控器失败: {e}，创建新的监控器')
                 self.monitor = self._get_monitor()
 
+            self._do_continue_backtest(stock_data, params, stock_code)
+
+        except Exception as e:
+            logger.error(f"启动回测失败: {e}")
+            self.error_occurred.emit(f"启动回测失败: {str(e)}")
+            self.control_panel.on_stop_backtest()
+            self.control_panel.reset_progress()
+
+    def _do_continue_backtest(self, stock_data, params, stock_code):
+        """异步继续回测启动（在监控器停止后调用）"""
+        try:
+            self.monitor = self._get_monitor()
             self.current_data = stock_data
 
             engine_type = "向量化引擎" if params.get('use_vectorized_engine', True) else "标准引擎"
@@ -2484,7 +2489,6 @@ class ProfessionalBacktestWidget(QWidget):
             if getattr(self, '_is_closing', False):
                 return
             self.alerts_panel.add_alert('info', f'回测已启动，使用{engine_type}，数据: {stock_code}')
-
         except Exception as e:
             logger.error(f"启动回测失败: {e}")
             self.error_occurred.emit(f"启动回测失败: {str(e)}")
@@ -2778,7 +2782,7 @@ class ProfessionalBacktestWidget(QWidget):
 
             price_data = kdata[close_col]
             if hasattr(price_data, 'fillna'):
-                price_data = price_data.fillna(method='ffill').fillna(method='bfill')
+                price_data = price_data.fillna(method='ffill')
 
             kdata = kdata.copy()
             kdata['close'] = price_data
@@ -3052,6 +3056,8 @@ class ProfessionalBacktestWidget(QWidget):
                 return
             import time
 
+            self.backtest_completed.emit(results)
+
             # 记录执行时间
             self.execution_time = time.time() - self.start_time if hasattr(self, 'start_time') else 0.0
 
@@ -3123,11 +3129,6 @@ class ProfessionalBacktestWidget(QWidget):
                 if hasattr(self, 'metrics_panel') and self.metrics_panel:
                     self.metrics_panel.update_metrics(results)
                     logger.info("回测指标面板已更新")
-                
-                # 更新风险指标面板（如果存在）
-                if hasattr(self, 'risk_metrics_panel') and self.risk_metrics_panel:
-                    self.risk_metrics_panel.update_risk_metrics(results)
-                    logger.info("风险指标面板已更新")
                 
                 # 更新图表 - 使用事件驱动的实时推送方式
                 if hasattr(self, 'chart_widget') and self.chart_widget:
@@ -3245,8 +3246,8 @@ class ProfessionalBacktestWidget(QWidget):
             try:
                 self.control_panel.update_progress(0, "回测失败", f"回测完成处理失败：{str(e)}")
                 self.control_panel.on_stop_backtest()
-            except:
-                pass
+            except Exception as e:
+                logger.warning(f"回测失败后通知UI失败: {e}")
 
     def _on_progress_update(self, progress: int, stage: str, message: str):
         """进度更新槽函数（在主线程执行）"""
@@ -3319,8 +3320,8 @@ class ProfessionalBacktestWidget(QWidget):
             if os.path.exists(temp_path):
                 try:
                     os.unlink(temp_path)
-                except:
-                    pass
+                except Exception as e:
+                    logger.debug(f"清理临时文件失败: {e}")
             raise RuntimeError(f"保存到本地文件失败: {e}")
 
     def stop_backtest(self):
@@ -3372,8 +3373,8 @@ class ProfessionalBacktestWidget(QWidget):
         from PyQt5.QtCore import QThread
         
         # 检查是否已有清理线程在运行（防止重复创建）
-        if hasattr(self, '_cleanup_worker') and self._cleanup_worker is not None:
-            if self._cleanup_worker.isRunning():
+        if hasattr(self, '_cleanup_thread') and self._cleanup_thread is not None:
+            if self._cleanup_thread.isRunning():
                 logger.warning("已有清理线程在运行，跳过")
                 return
         
@@ -3405,12 +3406,32 @@ class ProfessionalBacktestWidget(QWidget):
         
         # 创建工作线程并保存引用
         try:
-            self._cleanup_worker = QThread()
-            self._cleanup_worker.run = wait_thread
-            self._cleanup_worker.finished.connect(self._on_cleanup_worker_finished)
+            from PyQt5.QtCore import QObject
+
+            def after_wait():
+                """R247 修复: wait_thread 执行完成后退出线程事件循环。
+
+                原实现 started.connect(lambda: wait_thread()) 执行完后线程进入
+                事件循环永不退出, finished 永不发射, QThread 引用永不清理;
+                backtest_widget 被销毁 (主窗口关闭) 时 QThread 仍运行
+                -> "QThread: Destroyed while thread is still running" 崩溃。
+                """
+                try:
+                    wait_thread()
+                finally:
+                    try:
+                        self._cleanup_thread.quit()
+                    except Exception as e:
+                        logger.debug(f"退出清理线程异常: {e}")
+
+            self._cleanup_worker = QObject()
+            self._cleanup_thread = QThread()
+            self._cleanup_worker.moveToThread(self._cleanup_thread)
+            self._cleanup_thread.started.connect(after_wait)
+            self._cleanup_thread.finished.connect(self._on_cleanup_worker_finished)
             
             # 启动工作线程
-            self._cleanup_worker.start()
+            self._cleanup_thread.start()
             logger.info("已启动异步线程清理任务")
         except Exception as e:
             logger.error(f"启动清理线程失败：{e}")
@@ -3422,6 +3443,7 @@ class ProfessionalBacktestWidget(QWidget):
         """清理工作线程完成后的处理"""
         logger.debug("清理工作线程已结束")
         self._cleanup_worker = None
+        self._cleanup_thread = None
     
     def _cleanup_thread_sync(self, update_ui=True):
         """同步清理监控线程（用于窗口关闭等场景）
@@ -3824,58 +3846,6 @@ class ProfessionalBacktestWidget(QWidget):
                 self.alerts_panel.add_alert('warning', f"夏普比率 {sharpe:.2f} 低于 {sharpe_threshold:.2f}")
         except Exception as e:
             logger.error(f"检查关键预警失败: {e}")
-
-    def _calculate_and_update_risk_metrics(self, data: Dict):
-        """计算并更新风险指标 - 性能优化版本"""
-        try:
-            if not self.risk_metrics_calculator:
-                return
-            
-            if 'returns' not in data or not data['returns']:
-                return
-            
-            returns = data.get('returns', [])
-            if len(returns) < 10:
-                return
-            
-            returns_tuple = tuple(returns[-100:]) if len(returns) > 100 else tuple(returns)
-            returns_hash = hash(returns_tuple)
-            
-            if hasattr(self, '_last_risk_returns_hash') and self._last_risk_returns_hash == returns_hash:
-                return
-            
-            self._last_risk_returns_hash = returns_hash
-            
-            import pandas as pd
-            import numpy as np
-            returns_series = pd.Series(returns)
-            
-            var_95 = self.risk_metrics_calculator.calculate_value_at_risk(returns_series, 0.95)
-            cvar_95 = self.risk_metrics_calculator.calculate_conditional_var(returns_series, 0.95)
-            max_drawdown = data.get('max_drawdown', 0)
-            volatility = data.get('volatility', 0)
-            sharpe_ratio = data.get('sharpe_ratio', 0)
-            
-            new_metrics = {
-                'var_95': var_95,
-                'cvar_95': cvar_95,
-                'max_drawdown': max_drawdown,
-                'volatility': volatility,
-                'sharpe_ratio': sharpe_ratio
-            }
-            
-            if hasattr(self, 'risk_metrics') and self.risk_metrics == new_metrics:
-                return
-            
-            self.risk_metrics = new_metrics
-            
-            self._check_risk_alerts()
-            
-            if hasattr(self, 'alerts_panel') and self.alerts_panel:
-                self.alerts_panel.update_risk_metrics(self.risk_metrics)
-                
-        except Exception as e:
-            logger.error(f"计算风险指标失败: {e}")
 
     def _check_risk_alerts(self):
         """检查风险预警"""

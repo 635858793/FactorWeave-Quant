@@ -8,11 +8,12 @@ CTP（综合交易平台）是中国期货市场的主要交易接口，支持�
 """
 
 from typing import Dict, Optional, List, Any
+from datetime import datetime
 from loguru import logger
 import threading
 import time
 
-from core.trading.order_models import Order, OrderStatus
+from core.trading.order_models import Order, OrderStatus, OrderType
 from core.trading.trading_types import ExecutionResult, ExecutionStatus, TradingInterface
 from core.trading.interfaces.ctp_config import CTPConfig, get_ctp_config
 
@@ -29,6 +30,19 @@ try:
 except ImportError:
     EVENT_BUS_AVAILABLE = False
     logger.warning("EventBus不可用，将使用基本模式")
+
+
+class _MinimalContract:
+    """最小合约对象 (兼容 ctpbee ContractData 的 symbol/exchange/local_symbol 接口)
+
+    R261-P0-D: 合约回填未完成时, 保证 action.buy/short/sell/cover 的 origin 参数
+    仍携带 .symbol/.exchange 属性而不中断报单.
+    """
+
+    def __init__(self, symbol: str, exchange: Any = 'SHFE'):
+        self.symbol = symbol
+        self.exchange = exchange
+        self.local_symbol = f"{symbol}.{exchange}"
 
 
 class TradingApi(CtpbeeApi if CTP_AVAILABLE else object):
@@ -96,6 +110,7 @@ class CTPTradingInterface(TradingInterface):
         self._orders: Dict[str, Order] = {}
         self._exchange_order_map: Dict[str, str] = {}
         self._order_lock = threading.RLock()
+        self._processed_trades: set = set()
 
         self._app: Optional[CtpBee] = None
         self._api: Optional[TradingApi] = None
@@ -309,29 +324,55 @@ class CTPTradingInterface(TradingInterface):
                     error_code="INVALID_CONTRACT"
                 )
 
-            direction, offset = self._parse_order_direction(order.order_direction)
+            # R261-P0-C: Order 模型无 order_direction 字段 (order_models.py:55-84),
+            # 方向解析必须基于 order_type (BUY/SELL/SHORT/COVER)
+            direction, offset = self._parse_order_direction(order.order_type)
 
+            # R261-P0-B: ctpbee send_order 在返回前会同步预发 SUBMITTING 回报
+            # (td_api.py:550-551), 早于下方 map 写入. 先将本地订单登记并预置
+            # SUBMITTED 状态, 使该竞态窗口内的首个回报不致命 (兜底日志)
+            with self._order_lock:
+                self._orders[order.order_id] = order
+                if order.order_status in (OrderStatus.PENDING, OrderStatus.FAILED):
+                    order.order_status = OrderStatus.SUBMITTED
+
+            # R257-P0: 捕获 CTP 侧订单号 (ctpbee action 返回值), 供回报回调反查本地订单
+            # 注意: 返回值可能是字符串/对象/None (ctpbee 版本差异), 用 try/except 保守处理,
+            # 拿不到字符串订单号时仅记 debug 日志, 不阻断主流程
+            ctpbee_order_id = None
             try:
+                # R261-P0-D: ctpbee level.py 无 buy_open/sell_open/buy_close/sell_close,
+                # action 接口为 buy/short/sell/cover(price, volume, origin), origin 需含
+                # .symbol/.exchange (level.py:82-83 等); origin 从本地合约表解析
+                origin = self._resolve_origin(order.stock_code)
                 if direction == Direction.LONG:
                     if offset == Offset.OPEN:
-                        self._api.action.buy_open(order.price, order.order_quantity, order.stock_code)
+                        ctpbee_order_id = self._api.action.buy(order.order_price, order.order_quantity, origin)
                     else:
-                        self._api.action.buy_close(order.price, order.order_quantity, order.stock_code)
+                        ctpbee_order_id = self._api.action.cover(order.order_price, order.order_quantity, origin)
                 else:
                     if offset == Offset.OPEN:
-                        self._api.action.sell_open(order.price, order.order_quantity, order.stock_code)
+                        ctpbee_order_id = self._api.action.short(order.order_price, order.order_quantity, origin)
                     else:
-                        self._api.action.sell_close(order.price, order.order_quantity, order.stock_code)
+                        ctpbee_order_id = self._api.action.sell(order.order_price, order.order_quantity, origin)
 
                 with self._order_lock:
-                    self._orders[order.order_id] = order
+                    if ctpbee_order_id and isinstance(ctpbee_order_id, str):
+                        # R261-P0-A: ctpbee 返回 local_order_id 带 gateway 前缀
+                        # ("ctp.0_1_3", constant.py:415), 而回报回调 order_id 无前缀
+                        # ("0_1_3", td_api.py:377/549). 剥离前缀归一化后再存 map
+                        normalized_id = ctpbee_order_id.split('.', 1)[-1]
+                        self._exchange_order_map[normalized_id] = order.order_id
+                    else:
+                        logger.debug(f"CTP下单未返回字符串订单号({ctpbee_order_id!r}), 跳过交易所映射: {order.order_id}")
 
                 logger.info(f"CTP订单提交成功: {order.order_id}")
 
                 return ExecutionResult(
                     order_id=order.order_id,
                     status=ExecutionStatus.SUCCESS,
-                    message="订单提交成功"
+                    message="订单提交成功",
+                    exchange_order_id=ctpbee_order_id if isinstance(ctpbee_order_id, str) else None
                 )
 
             except Exception as e:
@@ -387,8 +428,22 @@ class CTPTradingInterface(TradingInterface):
                 if order_id in self._orders:
                     order = self._orders[order_id]
                     try:
-                        self._api.action.cancel_order(order.stock_code, order_id)
-                        logger.info(f"CTP订单取消成功: {order_id}")
+                        # R257-P1: 撤单必须传 CTP 侧订单号 (本地 UUID 与 CTP 订单号不相交)
+                        # _exchange_order_map 语义为 exchange_id -> local_id, 此处按 local_id 反查;
+                        # get(order_id) 兜底兼容直接命中场景
+                        ctpbee_id = order_id
+                        for _ex_id, _local_id in self._exchange_order_map.items():
+                            if _local_id == order_id:
+                                ctpbee_id = _ex_id
+                                break
+                        ctpbee_id = self._exchange_order_map.get(order_id, ctpbee_id)
+                        # R261-P0-E: ctpbee level.py:310 cancel_order(cancel_req) 为单参,
+                        # 需构造 CancelRequest(symbol/exchange/order_id), 而非传 (stock_code, ctpbee_id)
+                        origin = self._resolve_origin(order.stock_code)
+                        cancel_req = self._make_cancel_request(
+                            order.stock_code, getattr(origin, 'exchange', 'SHFE'), ctpbee_id)
+                        self._api.action.cancel_order(cancel_req)
+                        logger.info(f"CTP订单取消成功: {order_id} -> {ctpbee_id}")
                         return ExecutionResult(
                             order_id=order_id,
                             status=ExecutionStatus.SUCCESS,
@@ -468,9 +523,101 @@ class CTPTradingInterface(TradingInterface):
                 error_code="QUERY_FAILED"
             )
 
+    def query_fund_info(self, account_id: str):
+        """
+        查询账户资金信息（基类接口适配）
+
+        Args:
+            account_id: 账户ID
+
+        Returns:
+            FundInfo 或 Dict: 资金信息
+        """
+        try:
+            from core.trading.account_models import FundInfo
+            account_data = self.get_account()
+            if not account_data:
+                return None
+            # R273-F2: 原传 available_cash/frozen_cash/total_profit_loss/today_profit_loss
+            # 等 FundInfo 不存在的字段 → 必抛 TypeError 被下方 except 吞掉返回 None。
+            # 现按 FundInfo 真实字段 (account_models.py:452-466) 映射。
+            total_assets = account_data.get('balance', 0)
+            available = account_data.get('available', 0)
+            return FundInfo(
+                account_id=account_id,
+                total_balance=total_assets,
+                available_balance=available,
+                frozen_balance=account_data.get('frozen_cash', 0),
+                market_value=0.0,
+                total_assets=total_assets,
+                profit_loss=0.0,
+                profit_loss_ratio=0.0,
+                margin_used=0.0,
+                margin_available=available,
+                maintenance_margin=0.0,
+                update_time=datetime.now()
+            )
+        except Exception as e:
+            logger.error(f"查询CTP账户资金信息失败: {e}")
+            return None
+
+    def query_positions(self, account_id: str):
+        """
+        查询账户持仓信息（基类接口适配）
+
+        Args:
+            account_id: 账户ID
+
+        Returns:
+            List[Position]: 持仓列表
+        """
+        try:
+            from core.trading.account_models import Position, PositionSide
+            raw_positions = self.get_position()
+            positions = []
+            for symbol, pos_data in raw_positions.items():
+                long_qty = pos_data.get('long_pos', 0)
+                short_qty = pos_data.get('short_pos', 0)
+                if long_qty > 0:
+                    positions.append(Position(
+                        position_id=f"{account_id}_{symbol}_L",
+                        account_id=account_id,
+                        stock_code=symbol,
+                        stock_name=symbol,
+                        position_side=PositionSide.LONG,
+                        quantity=long_qty,
+                        available_quantity=long_qty - pos_data.get('long_frozen', 0),
+                        cost_price=0.0,
+                        current_price=0.0,
+                        market_value=0.0,
+                        profit_loss=0.0,
+                        profit_loss_ratio=0.0,
+                        update_time=datetime.now()
+                    ))
+                if short_qty > 0:
+                    positions.append(Position(
+                        position_id=f"{account_id}_{symbol}_S",
+                        account_id=account_id,
+                        stock_code=symbol,
+                        stock_name=symbol,
+                        position_side=PositionSide.SHORT,
+                        quantity=short_qty,
+                        available_quantity=short_qty - pos_data.get('short_frozen', 0),
+                        cost_price=0.0,
+                        current_price=0.0,
+                        market_value=0.0,
+                        profit_loss=0.0,
+                        profit_loss_ratio=0.0,
+                        update_time=datetime.now()
+                    ))
+            return positions
+        except Exception as e:
+            logger.error(f"查询CTP账户持仓信息失败: {e}")
+            return []
+
     def get_position(self, symbol: str = None) -> Dict[str, Any]:
         """
-        获取持仓信息
+        获取持仓信息（原始CTP格式）
 
         Args:
             symbol: 合约代码，如果为None则返回所有持仓
@@ -511,7 +658,7 @@ class CTPTradingInterface(TradingInterface):
 
     def get_account(self) -> Dict[str, Any]:
         """
-        获取账户资金信息
+        获取账户资金信息（原始CTP格式）
 
         Returns:
             Dict: 账户资金信息
@@ -558,23 +705,65 @@ class CTPTradingInterface(TradingInterface):
             return False
         return True
 
-    def _parse_order_direction(self, direction: str) -> tuple:
-        """解析订单方向"""
+    def _parse_order_direction(self, direction) -> tuple:
+        """解析订单方向 (R261-P0-C: 基于 OrderType 枚举 BUY/SELL/SHORT/COVER)
+
+        Order 模型无 order_direction 字段, 方向只能由 order_type 推导:
+        - BUY   (买开)  -> (LONG,  OPEN)
+        - SHORT (卖开)  -> (SHORT, OPEN)
+        - SELL  (平多)  -> (SHORT, CLOSE)
+        - COVER (平空)  -> (LONG,  CLOSE)
+        """
         if not CTP_AVAILABLE:
             return (None, None)
 
-        direction_upper = direction.upper() if isinstance(direction, str) else str(direction)
+        if isinstance(direction, str):
+            direction_upper = direction.upper()
+        else:
+            value = getattr(direction, 'value', None)
+            direction_upper = str(value or direction).upper()
 
         if direction_upper in ['BUY', 'BUY_OPEN', 'B']:
             return (Direction.LONG, Offset.OPEN)
-        elif direction_upper in ['SELL', 'SELL_OPEN', 'S']:
+        elif direction_upper in ['SHORT', 'SELL_OPEN', 'S']:
             return (Direction.SHORT, Offset.OPEN)
-        elif direction_upper in ['BUY_CLOSE', 'BC']:
+        elif direction_upper in ['COVER', 'BUY_CLOSE', 'BC']:
             return (Direction.LONG, Offset.CLOSE)
-        elif direction_upper in ['SELL_CLOSE', 'SC']:
+        elif direction_upper in ['SELL', 'SELL_CLOSE', 'SC']:
             return (Direction.SHORT, Offset.CLOSE)
         else:
             return (Direction.LONG, Offset.OPEN)
+
+    def _resolve_origin(self, stock_code: str):
+        """解析 ctpbee 合约对象 (action.buy/short/sell/cover 的 origin 参数)
+
+        R261-P0-D: ctpbee level.py 的 buy/short/sell/cover 需要 origin 携带
+        .symbol/.exchange (level.py:82-83 等). 按交易所后缀遍历本地合约表,
+        未找到时回退最小合约对象, 保证报单不中断.
+        """
+        if self._contracts:
+            for exchange in ('SHFE', 'DCE', 'CZCE', 'CFFEX', 'INE', 'CTP'):
+                contract = self._contracts.get(f"{stock_code}.{exchange}")
+                if contract is not None:
+                    return contract
+        return _MinimalContract(stock_code)
+
+    @staticmethod
+    def _make_cancel_request(symbol: str, exchange: Any, order_id: str) -> Any:
+        """构造撤单请求 (鸭子类型兼容 ctpbee CancelRequest)
+
+        R261-P0-E: ctpbee td_api.py:554-571 仅使用 req.symbol / req.order_id /
+        req.exchange.value, 无 isinstance 检查, 故携带同名属性的简单对象即可.
+        """
+        class _CancelRequest:
+            __slots__ = ('symbol', 'exchange', 'order_id')
+
+            def __init__(self, symbol_, exchange_, order_id_):
+                self.symbol = symbol_
+                self.exchange = exchange_
+                self.order_id = order_id_
+
+        return _CancelRequest(symbol, exchange, order_id)
 
     def _create_app(self):
         """创建CtpBee应用"""
@@ -636,37 +825,58 @@ class CTPTradingInterface(TradingInterface):
             logger.debug(f"CTP订单状态回调: {order.order_id}, status={order.status}")
 
             with self._order_lock:
-                if order.order_id in self._orders:
-                    local_order = self._orders[order.order_id]
+                # R257-P0: 回报回调的 order_id 是 CTP 侧订单号, 与本地 UUID 不相交,
+                # 必须经 _exchange_order_map 反查本地订单; `or ctpbee_id` 兜底兼容直接命中场景
+                # R261-P0-A: 归一化剥离 gateway 前缀 ("ctp.0_1_3" -> "0_1_3", 与 submit 侧对称)
+                ctpbee_id = order.order_id.split('.', 1)[-1]
+                local_id = self._exchange_order_map.get(ctpbee_id) or ctpbee_id
 
-                    status_map = {
-                        'SUBMITTING': OrderStatus.PENDING,
-                        'SUBMITTED': OrderStatus.SUBMITTED,
-                        'PARTTRADED': OrderStatus.PARTIALLY_FILLED,
-                        'ALLTRADED': OrderStatus.FILLED,
-                        'CANCELLED': OrderStatus.CANCELLED,
-                        'NOTTRADED': OrderStatus.PENDING,
-                    }
+                if local_id not in self._orders:
+                    logger.warning(f"CTP回报未匹配到本地订单: {ctpbee_id}")
+                    return
 
-                    new_status = status_map.get(order.status, OrderStatus.UNKNOWN)
-                    old_status = local_order.order_status
+                local_order = self._orders[local_id]
 
-                    if old_status != new_status:
-                        local_order.order_status = new_status
-                        logger.info(f"订单状态更新: {order.order_id} {old_status.value} -> {new_status.value}")
+                # R261-P1: ctpbee Status 枚举 (constant.py:60-63) 无 'SUBMITTED',
+                # 该键为死键 (永不出现), 移除避免误导
+                status_map = {
+                    'SUBMITTING': OrderStatus.PENDING,
+                    'PARTTRADED': OrderStatus.PARTIALLY_FILLED,
+                    'ALLTRADED': OrderStatus.FILLED,
+                    'CANCELLED': OrderStatus.CANCELLED,
+                    'NOTTRADED': OrderStatus.PENDING,
+                    'REJECTED': OrderStatus.REJECTED,
+                }
 
-                        if self.event_bus and EVENT_BUS_AVAILABLE:
-                            try:
-                                self.event_bus.publish(
-                                    'order_status_changed',
-                                    order_id=order.order_id,
-                                    old_status=old_status.value,
-                                    new_status=new_status.value,
-                                    filled_quantity=order.traded_volume,
-                                    remaining_quantity=order.volume - order.traded_volume
-                                )
-                            except Exception as e:
-                                logger.error(f"发布订单状态变更事件失败: {e}")
+                # R257-P0: 默认值 OrderStatus.UNKNOWN 不存在于枚举, 改用 FAILED
+                new_status = status_map.get(order.status, OrderStatus.FAILED)
+                old_status = local_order.order_status
+
+                if old_status != new_status:
+                    local_order.order_status = new_status
+                    logger.info(f"订单状态更新: {local_id} {old_status.value} -> {new_status.value}")
+
+                    if self.event_bus and EVENT_BUS_AVAILABLE:
+                        try:
+                            # R257-P1: ctpbee 字段名兼容 (traded_volume 可能不存在, 回退 traded)
+                            traded_volume = getattr(order, 'traded_volume', getattr(order, 'traded', 0))
+                            volume = getattr(order, 'volume', 0)
+                            self.event_bus.publish(
+                                'order_status_changed',
+                                order_id=local_id,
+                                old_status=old_status.value,
+                                new_status=new_status.value,
+                                filled_quantity=traded_volume,
+                                remaining_quantity=volume - traded_volume
+                            )
+                        except Exception as e:
+                            logger.error(f"发布订单状态变更事件失败: {e}")
+
+                # R257-P2: 终态清理, 防止 _orders/_exchange_order_map 内存累积
+                if new_status in (OrderStatus.FILLED, OrderStatus.CANCELLED,
+                                  OrderStatus.REJECTED, OrderStatus.EXPIRED):
+                    self._exchange_order_map.pop(ctpbee_id, None)
+                    self._orders.pop(local_id, None)
 
         except Exception as e:
             logger.error(f"处理CTP订单状态回调失败: {e}")
@@ -677,32 +887,49 @@ class CTPTradingInterface(TradingInterface):
             logger.debug(f"CTP成交回报回调: {trade.order_id}, price={trade.price}, volume={trade.volume}")
 
             with self._order_lock:
-                if trade.order_id in self._orders:
-                    order = self._orders[trade.order_id]
+                # R261-P1: 同一成交可能重复回调 (重连/查询补偿), 按 trade_id 去重;
+                # trade_id 缺失时 (None) 不去重, 兼容旧式回报
+                trade_id = getattr(trade, 'trade_id', None)
+                if trade_id is not None:
+                    if trade_id in self._processed_trades:
+                        logger.debug(f"重复成交回报已忽略: {trade_id}")
+                        return
+                    self._processed_trades.add(trade_id)
 
-                    order.filled_quantity += trade.volume
-                    if order.filled_quantity > 0:
-                        total_amount = order.filled_price * (order.filled_quantity - trade.volume) + trade.price * trade.volume
-                        order.filled_price = total_amount / order.filled_quantity
+                # R257-P0: 同 _on_order_data, 经 _exchange_order_map 反查本地订单
+                # R261-P0-A: 归一化剥离 gateway 前缀
+                ctpbee_id = trade.order_id.split('.', 1)[-1]
+                local_id = self._exchange_order_map.get(ctpbee_id) or ctpbee_id
 
-                    if order.filled_quantity >= order.order_quantity:
-                        order.order_status = OrderStatus.FILLED
-                        logger.info(f"订单完全成交: {trade.order_id}")
+                if local_id not in self._orders:
+                    logger.warning(f"CTP成交回报未匹配到本地订单: {ctpbee_id}")
+                    return
 
-                    logger.info(f"成交回报: {trade.order_id} 价格={trade.price:.2f} 数量={trade.volume}")
+                order = self._orders[local_id]
 
-                    if self.event_bus and EVENT_BUS_AVAILABLE:
-                        try:
-                            self.event_bus.publish(
-                                'order_filled',
-                                order_id=trade.order_id,
-                                trade_price=trade.price,
-                                trade_volume=trade.volume,
-                                filled_quantity=order.filled_quantity,
-                                avg_price=order.filled_price
-                            )
-                        except Exception as e:
-                            logger.error(f"发布成交事件失败: {e}")
+                order.filled_quantity += trade.volume
+                if order.filled_quantity > 0:
+                    total_amount = order.filled_price * (order.filled_quantity - trade.volume) + trade.price * trade.volume
+                    order.filled_price = total_amount / order.filled_quantity
+
+                if order.filled_quantity >= order.order_quantity:
+                    order.order_status = OrderStatus.FILLED
+                    logger.info(f"订单完全成交: {local_id}")
+
+                logger.info(f"成交回报: {local_id} 价格={trade.price:.2f} 数量={trade.volume}")
+
+                if self.event_bus and EVENT_BUS_AVAILABLE:
+                    try:
+                        self.event_bus.publish(
+                            'order_filled',
+                            order_id=local_id,
+                            trade_price=trade.price,
+                            trade_volume=trade.volume,
+                            filled_quantity=order.filled_quantity,
+                            avg_price=order.filled_price
+                        )
+                    except Exception as e:
+                        logger.error(f"发布成交事件失败: {e}")
 
         except Exception as e:
             logger.error(f"处理CTP成交回报回调失败: {e}")

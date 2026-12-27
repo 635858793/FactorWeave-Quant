@@ -95,69 +95,50 @@ class AdjustmentCalculator:
         
         return result
     
-    def _apply_adjustment(self, 
-                         kdata: pd.DataFrame, 
-                         events: list, 
-                         adj_type: str) -> pd.DataFrame:
-        """应用复权计算"""
-        
+    def _apply_adjustment(self, kdata, events: list, adj_type: str):
+        """Each corporate action applied once from its ex-date (dividend_date,
+        fallback announcement_date). HFQ factor steps up; QFQ normalised so
+        latest price unchanged. Fixes prior bug: all past events re-multiplied
+        on every date ((1+r)^n), qfq/hfq inverted, index assumed dates."""
+        from core.quant_rules import CorpAction, adjustment_factors, parse_date
         result = kdata.copy()
-        
-        dates = result.index if isinstance(result.index, pd.DatetimeIndex) else pd.to_datetime(result.index)
-        
-        sorted_events = sorted(events, key=lambda e: pd.to_datetime(e.announcement_date))
-        
-        factors = []
-        cumulative_factor = 1.0
-        
-        for date in dates:
-            for event in sorted_events:
-                event_date = pd.to_datetime(event.announcement_date)
-                if event_date <= date:
-                    cumulative_factor *= self._calculate_factor_from_event(event, adj_type)
-            
-            factors.append(cumulative_factor)
-        
-        result['adj_factor'] = factors
-        
-        if adj_type == 'qfq':
-            result['adj_close'] = result['close'] * factors
-        elif adj_type == 'hfq':
-            latest_factor = factors[-1] if factors else 1.0
-            if latest_factor > 0:
-                result['adj_close'] = result['close'] * (latest_factor / np.array(factors))
-            else:
-                result['adj_close'] = result['close']
+        if 'date' in result.columns:
+            dates = [parse_date(d) for d in result['date']]
+        elif 'trade_date' in result.columns:
+            dates = [parse_date(d) for d in result['trade_date']]
         else:
-            result['adj_close'] = result['close']
-        
+            dates = [parse_date(d) for d in result.index]
+        closes = [float(c) for c in result['close']]
+        actions, approx = [], False
+        for e in events:
+            ex = parse_date(getattr(e, 'dividend_date', None) or e.announcement_date)
+            ref = None
+            for d, c in zip(dates, closes):
+                if d < ex:
+                    ref = c
+            cash = float(getattr(e, 'cash_dividend', 0) or 0)
+            # dividend service stores per-share; guard legacy per-10 values > ref
+            if ref and cash > ref:
+                cash = cash / 10.0
+            if cash and not ref:
+                approx = True
+            actions.append(CorpAction(
+                ex_date=ex, cash_per_share=cash,
+                bonus_ratio=float(getattr(e, 'bonus_shares', 0) or 0)
+                + float(getattr(e, 'stock_dividend', 0) or 0),
+                rights_ratio=float(getattr(e, 'stock_split', 0) or 0),
+                rights_price=float(getattr(e, 'rights_issue_price', 0) or 0),
+                ref_close=ref))
+        factors = adjustment_factors(dates, actions, adj_type)
+        result['adj_factor'] = factors
+        result['adj_close'] = [c * f for c, f in zip(closes, factors)]
+        for col in ('open', 'high', 'low'):
+            if col in result.columns:
+                result[f'adj_{col}'] = [float(v) * f for v, f in zip(result[col], factors)]
         result['adj_type'] = adj_type
-        result['adj_source'] = 'calculated'
-        
+        result['adj_source'] = 'calculated_approx_no_ref' if approx else 'calculated'
         return result
-    
-    def _calculate_factor_from_event(self, event: DividendEvent, adj_type: str) -> float:
-        """从分红事件计算复权因子"""
-        
-        total_ratio = 0.0
-        
-        if event.cash_dividend > 0:
-            total_ratio += event.cash_dividend / 10.0
-        
-        if event.bonus_shares > 0:
-            total_ratio += event.bonus_shares
-        
-        if event.stock_dividend > 0:
-            total_ratio += event.stock_dividend
-        
-        if event.stock_split > 0:
-            total_ratio += event.stock_split
-        
-        if total_ratio <= 0:
-            return 1.0
-        
-        return 1.0 + total_ratio
-    
+
     def batch_calculate(self, 
                        kdata_dict: Dict[str, pd.DataFrame], 
                        adj_type: str = 'qfq') -> Dict[str, pd.DataFrame]:
@@ -212,14 +193,14 @@ class AdjustmentCalculator:
             }
         
         price_diff = (adjusted['adj_close'].values - original['close'].values)
+        diff_steps = np.diff(price_diff)
+        nonzero_mask = diff_steps != 0
         
         if adj_type == 'qfq':
-            is_increasing = all(price_diff[i] <= price_diff[i+1] 
-                              for i in range(len(price_diff)-1) if price_diff[i+1] != price_diff[i])
+            is_increasing = not np.any(diff_steps[nonzero_mask] > 0) if np.any(nonzero_mask) else True
             expected_direction = 'decrease'
         else:
-            is_increasing = all(price_diff[i] >= price_diff[i+1] 
-                              for i in range(len(price_diff)-1) if price_diff[i+1] != price_diff[i])
+            is_increasing = not np.any(diff_steps[nonzero_mask] < 0) if np.any(nonzero_mask) else True
             expected_direction = 'increase'
         
         return {

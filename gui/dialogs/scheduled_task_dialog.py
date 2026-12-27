@@ -14,7 +14,7 @@
 """
 
 from PyQt5.QtWidgets import (
-    QDialog, QVBoxLayout, QHBoxLayout, QGridLayout, QFormLayout,
+    QVBoxLayout, QHBoxLayout, QGridLayout, QFormLayout,
     QLabel, QPushButton, QComboBox, QLineEdit, QSpinBox, QCheckBox,
     QGroupBox, QRadioButton, QDialogButtonBox, QMessageBox,
     QDateTimeEdit, QTabWidget, QWidget, QTextEdit, QTableWidget,
@@ -27,6 +27,8 @@ from loguru import logger
 from typing import Optional, List, Dict, Any
 from datetime import datetime
 
+from .base_dialog import BaseDialog
+
 try:
     from croniter import croniter
     CRONITER_AVAILABLE = True
@@ -35,22 +37,24 @@ except ImportError:
     logger.warning("croniter 未安装，Cron表达式验证功能受限")
 
 
-class ScheduledTaskDialog(QDialog):
+class ScheduledTaskDialog(BaseDialog):
     """定时任务配置对话框"""
 
     task_scheduled = pyqtSignal(str, str)  # task_id, schedule_cron
 
     def __init__(self, config_manager, import_engine=None, parent=None, preselected_task_ids=None):
-        super().__init__(parent)
+        super().__init__(
+            parent,
+            title="⏰ 定时任务配置",
+            min_size=(700, 650),
+            size=(700, 650),
+            settings_key="ScheduledTaskDialog"
+        )
         self.config_manager = config_manager
         self.import_engine = import_engine
         self.preselected_task_ids = preselected_task_ids or []
         self.selected_task_ids = []
         self.schedule_cron = None
-
-        self.setWindowTitle("⏰ 定时任务配置")
-        self.setModal(True)
-        self.resize(700, 650)
 
         self._create_ui()
 
@@ -859,15 +863,35 @@ class ScheduledTaskDialog(QDialog):
                 QMessageBox.warning(self, "错误", "找不到任务")
                 return
 
-            if self.import_engine:
-                success = self.import_engine.start_import_task(target_task.task_id)
-                if success:
-                    logger.info(f"立即执行任务: {task_name}")
-                    QMessageBox.information(self, "成功", f"任务 \"{task_name}\" 已启动")
-                else:
-                    QMessageBox.warning(self, "失败", "任务启动失败")
+            engine = self.import_engine
+            if engine is None:
+                # R293 修复: 复用 scheduled_task_executor.py L216-229 懒加载模式，
+                # coordinator 打开「定时导入任务」时未注入 import_engine，导致
+                # "立即执行"恒提示"导入引擎不可用"; 此处自动创建引擎使手动执行可用
+                try:
+                    from core.importdata.import_execution_engine import DataImportExecutionEngine
+                    logger.info("导入引擎未设置，自动创建导入引擎实例...")
+                    engine = DataImportExecutionEngine(
+                        config_manager=self.config_manager,
+                        max_workers=8
+                    )
+                    self.import_engine = engine
+                    logger.info("导入引擎自动创建成功")
+                except Exception as e:
+                    logger.error(f"创建导入引擎失败: {e}")
+                    QMessageBox.warning(self, "错误", f"导入引擎创建失败: {e}")
+                    return
+
+            start_task = getattr(engine, 'start_task', None)
+            if start_task is None:
+                QMessageBox.warning(self, "错误", "导入引擎不支持启动任务")
+                return
+            success = start_task(target_task.task_id)
+            if success:
+                logger.info(f"立即执行任务: {task_name}")
+                QMessageBox.information(self, "成功", f"任务 \"{task_name}\" 已启动")
             else:
-                QMessageBox.warning(self, "错误", "导入引擎不可用")
+                QMessageBox.warning(self, "失败", "任务启动失败")
 
         except Exception as e:
             logger.error(f"立即执行任务失败: {e}")

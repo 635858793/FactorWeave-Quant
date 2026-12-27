@@ -92,33 +92,6 @@ class EastMoneyStockPlugin(IDataSourcePlugin):
             '33': '科创板'
         }
 
-    def get_plugin_info(self) -> PluginInfo:
-        """获取插件信息"""
-        return PluginInfo(
-            id=self.plugin_id,
-            name=self.name,
-            version=self.version,
-            description=self.description,
-            author=self.author,
-            supported_asset_types=[AssetType.STOCK_A],
-            supported_data_types=[
-                DataType.HISTORICAL_KLINE,
-                DataType.REAL_TIME_QUOTE,
-                DataType.FUNDAMENTAL,
-                DataType.ASSET_LIST,          # 资产列表
-                DataType.FUND_FLOW,           # 资金流数据
-                DataType.SECTOR_FUND_FLOW     # 板块资金流
-            ],
-            capabilities={
-                "markets": ["SH", "SZ"],
-                "frequencies": ["1m", "5m", "15m", "30m", "60m", "D"],
-                "real_time_support": True,
-                "historical_data": True,
-                "fundamental_data": True,
-                "max_history_years": 10
-            }
-        )
-
     def connect(self, **kwargs) -> bool:
         """连接数据源"""
         try:
@@ -214,32 +187,6 @@ class EastMoneyStockPlugin(IDataSourcePlugin):
                 message=f"东方财富健康检查失败: {e}",
                 response_time=(time.time() - start_time) * 1000
             )
-
-    def get_plugin_info(self) -> PluginInfo:
-        """获取插件信息"""
-        return PluginInfo(
-            id="eastmoney_stock_plugin",
-            name=self.name,
-            version=self.version,
-            description=self.description,
-            author=self.author,
-            supported_asset_types=[AssetType.STOCK_A],
-            supported_data_types=[
-                DataType.HISTORICAL_KLINE,
-                DataType.REAL_TIME_QUOTE,
-                DataType.FUNDAMENTAL,
-                DataType.TRADE_TICK
-            ],
-            capabilities={
-                "markets": ["SH", "SZ"],
-                "frequencies": ["1m", "5m", "15m", "30m", "60m", "D"],
-                "real_time_support": True,
-                "historical_data": True,
-                "fundamental_data": True,
-                "tick_data": True,
-                "max_history_years": 10
-            }
-        )
 
     def get_supported_asset_types(self) -> List[AssetType]:
         """获取支持的资产类型"""
@@ -410,14 +357,13 @@ class EastMoneyStockPlugin(IDataSourcePlugin):
             df = self.get_stock_list()
             if not df.empty:
                 # 转换为标准格式
-                assets = []
-                for _, row in df.iterrows():
-                    assets.append({
-                        'symbol': row.get('代码', ''),
-                        'name': row.get('名称', ''),
-                        'market': row.get('市场', 'A股'),
-                        'asset_type': 'stock'
-                    })
+                if '市场' not in df.columns:
+                    df['市场'] = 'A股'
+                assets = df.assign(
+                    symbol=df['代码'],
+                    market=df['市场'],
+                    asset_type='stock'
+                ).rename(columns={'名称': 'name'})[['symbol', 'name', 'market', 'asset_type']].to_dict('records')
                 return assets
 
         return []
@@ -441,16 +387,25 @@ class EastMoneyStockPlugin(IDataSourcePlugin):
             # 频率映射
             freq_map = {
                 'D': 'daily',
+                'd': 'daily',
                 '1d': 'daily',
                 'daily': 'daily',
                 '1': 'daily',
                 'W': 'weekly',
+                'w': 'weekly',
                 '1w': 'weekly',
                 'weekly': 'weekly',
                 'M': 'monthly',
+                'm': 'monthly',
                 '1M': 'monthly',
-                '1m': '1min',
                 'monthly': 'monthly',
+                '1m': '1min',
+                '5m': '5min',
+                '15m': '15min',
+                '30m': '30min',
+                '60m': '60min',
+                '1H': '60min',
+                '1h': '60min',
                 '1min': '1min',
                 '5min': '5min',
                 '15min': '15min',
@@ -521,7 +476,7 @@ class EastMoneyStockPlugin(IDataSourcePlugin):
             supported_data_types=[DataType.HISTORICAL_KLINE, DataType.REAL_TIME_QUOTE, DataType.FUNDAMENTAL],
             capabilities={
                 'supported_assets': [AssetType.STOCK_A],
-                'supported_frequencies': ['daily', 'weekly', 'monthly'],
+                'supported_frequencies': ['1min', '5min', '15min', '30min', '60min', 'daily', 'weekly', 'monthly'],
                 'requires_auth': False,
                 'rate_limit': '100/minute'
             }
@@ -706,23 +661,23 @@ class EastMoneyStockPlugin(IDataSourcePlugin):
 
                     if klines:
                         # 解析K线数据
-                        records = []
-                        for kline in klines:
-                            parts = kline.split(',')
-                            if len(parts) >= 11:
-                                records.append({
-                                    'datetime': parts[0],
-                                    'open': float(parts[1]),
-                                    'close': float(parts[2]),
-                                    'high': float(parts[3]),
-                                    'low': float(parts[4]),
-                                    'volume': int(parts[5]),
-                                    'amount': float(parts[6]),
-                                    'amplitude': float(parts[7]) if len(parts) > 7 else 0,
-                                    'pct_change': float(parts[8]) if len(parts) > 8 else 0,
-                                    'change': float(parts[9]) if len(parts) > 9 else 0,
-                                    'turnover': float(parts[10]) if len(parts) > 10 else 0
-                                })
+                        records = [
+                            {
+                                'datetime': parts[0],
+                                'open': float(parts[1]),
+                                'close': float(parts[2]),
+                                'high': float(parts[3]),
+                                'low': float(parts[4]),
+                                'volume': int(parts[5]),
+                                'amount': float(parts[6]),
+                                'amplitude': float(parts[7]) if len(parts) > 7 else 0,
+                                'pct_change': float(parts[8]) if len(parts) > 8 else 0,
+                                'change': float(parts[9]) if len(parts) > 9 else 0,
+                                'turnover': float(parts[10]) if len(parts) > 10 else 0
+                            }
+                            for parts in (kline.split(',') for kline in klines)
+                            if len(parts) >= 11
+                        ]
 
                         df = pd.DataFrame(records)
                         if not df.empty:
@@ -868,7 +823,7 @@ class EastMoneyStockPlugin(IDataSourcePlugin):
             supported_data_types=[DataType.HISTORICAL_KLINE, DataType.REAL_TIME_QUOTE, DataType.SECTOR_FUND_FLOW, DataType.FUNDAMENTAL],
             capabilities={
                 "markets": ["SH", "SZ"],
-                "frequencies": ["1m", "5m", "15m", "30m", "60m", "D"],
+                "frequencies": ["1m", "5m", "15m", "30m", "60m", "D", "W", "M"],
                 "real_time_support": True,
                 "historical_data": True,
                 "max_history_years": 10,
@@ -1091,21 +1046,21 @@ class EastMoneyStockPlugin(IDataSourcePlugin):
                             try:
                                 fundamental_data['roe'] = float(item['ROE']) / 100
                             except (ValueError, TypeError):
-                                pass
+                                self.logger.debug(f"字段解析失败: ROE={item['ROE']}")
 
                         # 提取总资产收益率
                         if 'ROA' in item:
                             try:
                                 fundamental_data['roa'] = float(item['ROA']) / 100
                             except (ValueError, TypeError):
-                                pass
+                                self.logger.debug(f"字段解析失败: ROA={item['ROA']}")
 
                         # 提取资产负债率
                         if 'DEBT_RATIO' in item:
                             try:
                                 fundamental_data['debt_ratio'] = float(item['DEBT_RATIO']) / 100
                             except (ValueError, TypeError):
-                                pass
+                                self.logger.debug(f"字段解析失败: DEBT_RATIO={item['DEBT_RATIO']}")
 
                         self.logger.debug(f"成功获取财务指标数据: {symbol}")
             except Exception as e:
@@ -1137,8 +1092,8 @@ class EastMoneyStockPlugin(IDataSourcePlugin):
                                 fundamental_data['pe_ratio'] = float(pe_value)
                                 self.logger.debug(f"成功获取市盈率: {pe_value}")
                         except (ValueError, TypeError):
-                            pass
-                    
+                                self.logger.debug(f"字段解析失败: 市盈率={pe_value}")
+
                     # 提取市净率
                     if 'f57' in item:
                         try:
@@ -1147,7 +1102,7 @@ class EastMoneyStockPlugin(IDataSourcePlugin):
                                 fundamental_data['pb_ratio'] = float(pb_value)
                                 self.logger.debug(f"成功获取市净率: {pb_value}")
                         except (ValueError, TypeError):
-                            pass
+                                self.logger.debug(f"字段解析失败: 市净率={pb_value}")
 
                         self.logger.debug(f"成功获取估值指标数据: {symbol}")
             except Exception as e:

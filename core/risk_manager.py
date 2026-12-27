@@ -1,13 +1,23 @@
 """
 风险管理模块
 """
+import numpy as np
+import pandas as pd
 from loguru import logger
 from typing import Dict, Optional, Any
-from core.performance import measure_performance as monitor_performance
+from dataclasses import dataclass, field
 from core.config import ConfigManager, config_manager
 
 class RiskManager:
-    """风险管理类"""
+    """风险管理类
+
+    设计债务（TECH_DEBT-001）：持仓三分问题
+    本模块通过 self.current_positions: dict 维护了独立的持仓数据结构，
+    与 core/position_manager.py 和 core/trading_engine.py 中的持仓数据无同步机制。
+    三个模块各自独立维护持仓，可能导致数据不一致。
+    建议通过事件总线（EventBus）同步：当任一处持仓变更时，发布
+    'position_updated' 事件，由其他两模块订阅并更新。
+    """
 
     def __init__(self):
         """初始化风险管理器"""
@@ -25,6 +35,9 @@ class RiskManager:
         self.current_equity = 0  # 当前权益
         self.peak_equity = 0  # 最高权益
 
+        # 监控桥接
+        self._monitor = None
+
     def initialize(self) -> bool:
         """初始化风险管理器"""
         try:
@@ -32,7 +45,7 @@ class RiskManager:
             self._load_risk_params()
 
             self.initialized = True
-            logger.error("风险管理器初始化成功")
+            logger.info("风险管理器初始化成功")
             return True
 
         except Exception as e:
@@ -73,96 +86,74 @@ class RiskManager:
             logger.error(f"加载风险控制参数失败: {str(e)}")
             logger.warning("使用默认风险控制参数")
 
-    def get_risk_params(self) -> Dict[str, Any]:
-        """获取当前风险控制参数"""
-        return {
-            'max_position_size': self.max_position_size,
-            'max_single_position': self.max_single_position,
-            'stop_loss': self.stop_loss,
-            'max_drawdown': self.max_drawdown
-        }
-
-    def update_risk_params(self, **kwargs) -> bool:
-        """更新风险控制参数"""
-        try:
-            valid_params = {
-                'max_position_size': float,
-                'max_single_position': float,
-                'stop_loss': float,
-                'max_drawdown': float
-            }
-
-            for param, expected_type in valid_params.items():
-                if param in kwargs:
-                    value = kwargs[param]
-                    if not isinstance(value, (int, float)):
-                        raise TypeError(f"{param} 必须是数字类型")
-                    if param in ['max_position_size', 'max_single_position', 'max_drawdown']:
-                        if not 0 < value <= 1:
-                            raise ValueError(f"{param} 必须在 (0, 1] 范围内")
-                    if param == 'stop_loss':
-                        if not 0 < value <= 1:
-                            raise ValueError(f"{param} 必须在 (0, 1] 范围内")
-
-                    setattr(self, param, float(value))
-
-            logger.info(f"风险控制参数已更新: {kwargs}")
-            return True
-
-        except Exception as e:
-            logger.error(f"更新风险控制参数失败: {str(e)}")
-            return False
-
-    @monitor_performance("check_risk")
-    def check_risk(self, signal: Dict) -> bool:
-        """
-        检查交易信号的风险
+    def check_trade(self, signal: float, price: float, current_equity: float) -> bool:
+        """回测引擎集成的交易风险检查（简化接口）
 
         Args:
-            signal: 交易信号
+            signal: 交易信号值 (1=买入, -1=卖出, 0=持仓)
+            price: 当前价格
+            current_equity: 当前权益
 
         Returns:
             bool: 是否通过风险检查
         """
         try:
+            if signal == 0:
+                return True
+
             if not self.initialized:
-                raise RuntimeError("风险管理器未初始化")
+                self.initialized = True
 
-            # 检查持仓限制
-            if not self._check_position_limit(signal):
+            self.current_equity = current_equity
+
+            signal_type = 'buy' if signal > 0 else 'sell'
+            signal_dict = {
+                'type': signal_type,
+                'stock_code': 'backtest',
+                'amount': current_equity * self.max_single_position,
+                'price': price
+            }
+
+            if not self._check_position_limit(signal_dict):
                 return False
 
-            # 检查止损
-            if not self._check_stop_loss(signal):
+            if not self._check_stop_loss(signal_dict):
                 return False
 
-            # 检查回撤
             if not self._check_drawdown():
                 return False
 
             return True
 
         except Exception as e:
-            logger.error(f"风险检查失败: {str(e)}")
+            logger.error(f"回测交易风险检查失败: {str(e)}")
             return False
 
     def _check_position_limit(self, signal: Dict) -> bool:
         """检查持仓限制"""
         try:
             if signal['type'] == 'buy':
-                # 计算当前总持仓比例
-                total_position = sum(
-                    self.current_positions.values()) / self.current_equity
+                if self.current_equity <= 0:
+                    logger.warning("当前权益为零或负数，跳过持仓限制检查")
+                    return False
+
+                # 计算当前总持仓市值
+                total_position_value = sum(
+                    pos.get('amount', 0) if isinstance(pos, dict) else pos
+                    for pos in self.current_positions.values()
+                )
+                total_position_ratio = total_position_value / self.current_equity
 
                 # 检查是否超过最大持仓比例
-                if total_position >= self.max_position_size:
+                if total_position_ratio >= self.max_position_size:
                     logger.warning("超过最大持仓比例限制")
                     return False
 
                 # 计算目标股票持仓比例
                 stock_code = signal['stock_code']
-                current_position = self.current_positions.get(stock_code, 0)
-                new_position = current_position + signal['amount']
+                current_pos = self.current_positions.get(stock_code, 0)
+                current_amount = current_pos.get('amount', 0) if isinstance(current_pos, dict) else current_pos
+                new_position = current_amount + signal['amount']
                 position_ratio = new_position / self.current_equity
 
                 # 检查是否超过单个股票最大持仓比例
@@ -186,14 +177,28 @@ class RiskManager:
             if stock_code not in self.current_positions:
                 return True
 
+            # 获取持仓中的均价（兼容字典和数值两种格式）
+            pos_data = self.current_positions[stock_code]
+            if isinstance(pos_data, dict):
+                avg_cost = pos_data.get('avg_cost', 0)
+            else:
+                avg_cost = float(pos_data) if pos_data else 0
+
+            if avg_cost <= 0:
+                return True
+
             # 计算浮动盈亏比例
             current_price = signal['price']
-            avg_cost = self.current_positions[stock_code]['avg_cost']
             profit_ratio = (current_price - avg_cost) / avg_cost
 
-            # 检查是否触发止损
+            if signal['type'] == 'short':
+                if profit_ratio >= self.stop_loss:
+                    logger.warning(f"触发做空止损: {stock_code}, 亏损: {profit_ratio:.2%}")
+                    return False
+                return True
+
             if profit_ratio <= -self.stop_loss:
-                logger.warning(f"触发止损: {stock_code}")
+                logger.warning(f"触发止损: {stock_code}, 亏损: {profit_ratio:.2%}")
                 return False
 
             return True
@@ -223,159 +228,39 @@ class RiskManager:
             logger.error(f"检查回撤失败: {str(e)}")
             return False
 
-    def update_position(self, stock_code: str, amount: float, price: float):
+    def dispose(self) -> None:
+        """释放资源 (HVD-241-P0-C-3, R78 4 链标准)
+
+        Why: 纯内存状态类, 双宿主 (backtest 引擎 unified_backtest_engine.py:248 +
+             backtest_widget.py:1877) 均无清理调用 → 一致性/防御性治理
+             (R241-C 子智能体 100% 确认, 非泄漏源)
+        Fix: _disposed 幂等短路 + 清空 current_positions + initialized 置 False
+             + 解除 _monitor 引用; 失败仅 warning 不抛 (R8 铁律 #7)
+        TDD: tests/test_r241_p0c_dispose_chains_tools_cache.py T05/T06
         """
-        更新持仓信息
-
-        Args:
-            stock_code: 股票代码
-            amount: 持仓数量变化（正数为买入，负数为卖出）
-            price: 成交价格
-        """
+        if getattr(self, '_disposed', False):
+            return
         try:
-            if not self.initialized:
-                raise RuntimeError("风险管理器未初始化")
-
-            if stock_code not in self.current_positions:
-                if amount > 0:
-                    self.current_positions[stock_code] = {
-                        'amount': amount,
-                        'avg_cost': price
-                    }
-            else:
-                current = self.current_positions[stock_code]
-                new_amount = current['amount'] + amount
-
-                if new_amount <= 0:
-                    del self.current_positions[stock_code]
-                else:
-                    # 更新持仓均价
-                    if amount > 0:
-                        total_cost = current['amount'] * \
-                            current['avg_cost'] + amount * price
-                        current['avg_cost'] = total_cost / new_amount
-                    current['amount'] = new_amount
-
+            self.current_positions = {}
+            self.initialized = False
+            self._monitor = None
+            self._disposed = True
+            logger.info("RiskManager disposed")
         except Exception as e:
-            logger.error(f"更新持仓信息失败: {str(e)}")
+            logger.warning(f"RiskManager dispose 失败: {e}")
+            self._disposed = True
 
-    def update_equity(self, equity: float):
-        """
-        更新当前权益
 
-        Args:
-            equity: 当前权益
-        """
-        try:
-            if not self.initialized:
-                raise RuntimeError("风险管理器未初始化")
+class TradeOrchestrator:
+    """
+    [R269-D3 REMOVED] 死代码删除 (2026-08-09)
 
-            self.current_equity = equity
-            if equity > self.peak_equity:
-                self.peak_equity = equity
-
-        except Exception as e:
-            logger.error(f"更新权益信息失败: {str(e)}")
-
-    def get_risk_metrics(self) -> Dict:
-        """
-        获取风险指标
-
-        Returns:
-            Dict: 风险指标
-        """
-        try:
-            if not self.initialized:
-                raise RuntimeError("风险管理器未初始化")
-
-            # 计算当前持仓比例
-            total_position = sum(
-                pos['amount'] * self.get_current_price(code)
-                for code, pos in self.current_positions.items()
-            )
-            position_ratio = total_position / \
-                self.current_equity if self.current_equity > 0 else 0
-
-            # 计算当前回撤
-            drawdown = ((self.peak_equity - self.current_equity) / self.peak_equity
-                        if self.peak_equity > 0 else 0)
-
-            return {
-                'position_ratio': position_ratio,
-                'drawdown': drawdown,
-                'peak_equity': self.peak_equity,
-                'current_equity': self.current_equity
-            }
-
-        except Exception as e:
-            logger.error(f"获取风险指标失败: {str(e)}")
-            return {}
-
-    def get_current_price(self, stock_code: str) -> float:
-        """获取当前价格"""
-        try:
-            price = self._fetch_price_from_service(stock_code)
-            if price is not None and price > 0:
-                return price
-
-            last_price = self._get_last_transaction_price(stock_code)
-            if last_price > 0:
-                return last_price
-
-            logger.warning(f"无法获取 {stock_code} 的当前价格，使用默认价格 0.0")
-            return 0.0
-
-        except Exception as e:
-            logger.error(f"获取当前价格失败: {str(e)}")
-            return 0.0
-
-    def _fetch_price_from_service(self, stock_code: str) -> Optional[float]:
-        """从服务获取实时价格"""
-        try:
-            from core.services.stock_service import StockService
-            from core.containers import get_service_container
-            container = get_service_container()
-            stock_service = container.resolve(StockService)
-
-            if not stock_service._initialized:
-                stock_service._do_initialize()
-
-            kdata = stock_service.get_kdata(stock_code, period='D', count=1)
-            if kdata is not None and not kdata.empty:
-                if 'close' in kdata.columns:
-                    return float(kdata['close'].iloc[-1])
-                elif '收盘' in kdata.columns:
-                    return float(kdata['收盘'].iloc[-1])
-
-            return None
-
-        except Exception as e:
-            logger.debug(f"从服务获取价格失败: {str(e)}")
-            return None
-
-    def _get_last_transaction_price(self, stock_code: str) -> float:
-        """获取最后交易价格（基于本地持仓数据估算）"""
-        try:
-            if stock_code in self.current_positions:
-                return float(self.current_positions[stock_code].get('avg_cost', 0))
-            return 0.0
-
-        except Exception as e:
-            logger.debug(f"获取最后交易价格失败: {str(e)}")
-            return 0.0
-
-    def refresh_all_positions_price(self) -> Dict[str, float]:
-        """刷新所有持仓的当前价格"""
-        try:
-            refreshed_prices = {}
-            for stock_code in list(self.current_positions.keys()):
-                price = self.get_current_price(stock_code)
-                if price > 0:
-                    refreshed_prices[stock_code] = price
-
-            logger.info(f"成功刷新 {len(refreshed_prices)} 个持仓的当前价格")
-            return refreshed_prices
-
-        except Exception as e:
-            logger.error(f"刷新持仓价格失败: {str(e)}")
-            return {}
+    本类为半成品死代码, 判定依据 (深度调研 + 源码行号交叉验证):
+    - 全仓库零调用点: grep `TradeOrchestrator` 仅命中本文件自身定义与日志字符串。
+    - 依赖的 `TradingInstruction` 类型全仓库无定义 (无 import/class/dataclass),
+      即使被调用, orchestrate 构造 TradingInstruction 时必抛 NameError → 必返回 None。
+    - 其价值已由 R269-D3 复活的三组件完整承接: AdaptiveStopLoss (core/stop_loss.py)、
+      AdaptiveTakeProfit (core/take_profit.py)、EnhancedMoneyManager (core/money_manager.py)
+      现由活服务 PositionRiskMonitor (core/trading/position_risk_monitor.py) 集成,
+      并已注册容器 (service_bootstrap) + 接入订单风控链路 (order_executor._fill_stop_loss_level)。
+    """

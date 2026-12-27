@@ -862,18 +862,10 @@ class DataImportExecutionEngine(QObject):
             return []
 
     def _send_subtask_to_node(self, subtask: ImportTaskConfig, node: Dict[str, Any]) -> bool:
-        """发送子任务到分布式节点"""
         try:
             node_info = node['node_info']
-
-            # 这里应该通过网络发送任务到远程节点
-            # 由于这是集成现有功能，我们模拟发送过程
-            logger.info(f"发送子任务 {subtask.task_id} 到节点 {node_info.node_id}")
-
-            # 更新节点任务计数
-            node['task_count'] += 1
-
-            return True
+            logger.warning(f"分布式任务分发引擎不可用，子任务 {subtask.task_id} 无法发送到节点 {node_info.node_id}。请配置分布式服务。")
+            return False
 
         except Exception as e:
             logger.error(f"发送子任务到节点失败: {e}")
@@ -1066,8 +1058,10 @@ class DataImportExecutionEngine(QObject):
             统计字典，包含：
             - queue_size: 队列当前大小
             - queue_peak: 队列峰值大小
-            - total_writes: 总写入次数
-            - failed_writes: 失败写入次数
+            - total_writes: 总写入任务次数
+            - failed_writes: 失败写入任务次数
+            - total_records: 成功落库记录总数
+            - failed_records: 落库失败记录总数
             - merge_buffer_size: 合并缓冲区大小
             - is_stopped: 是否已停止
         """
@@ -1079,6 +1073,8 @@ class DataImportExecutionEngine(QObject):
                 'queue_peak': 0,
                 'total_writes': 0,
                 'failed_writes': 0,
+                'total_records': 0,
+                'failed_records': 0,
                 'merge_buffer_size': 0,
                 'is_stopped': True
             }
@@ -1701,7 +1697,7 @@ class DataImportExecutionEngine(QObject):
                     grouped = data.groupby('symbol')
                     
                     # 向量化计算缺失值和完整性评分
-                    missing_counts = grouped.apply(lambda x: x.isnull().sum().sum())
+                    missing_counts = data.isnull().groupby(data['symbol']).sum().sum(axis=1)
                     total_cells = grouped.size()
                     completeness_scores = 1.0 - (missing_counts / total_cells)
                     
@@ -1744,6 +1740,34 @@ class DataImportExecutionEngine(QObject):
                                      anomaly_count, missing_count, completeness_score, details)
                                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                                 """, records)
+                                # R287 P0-2：同步维护 monitor_latest 物化表（每 symbol+data_source+
+                                # frequency 仅保留最近一次评估，替代视图内全表 GROUP BY 子查询）
+                                try:
+                                    conn.execute("""
+                                        CREATE TABLE IF NOT EXISTS monitor_latest (
+                                            symbol VARCHAR NOT NULL,
+                                            data_source VARCHAR NOT NULL,
+                                            frequency VARCHAR NOT NULL DEFAULT '1d',
+                                            check_date DATE NOT NULL,
+                                            quality_score DECIMAL(5,2),
+                                            anomaly_count INTEGER DEFAULT 0,
+                                            missing_count INTEGER DEFAULT 0,
+                                            completeness_score DECIMAL(5,2),
+                                            details TEXT,
+                                            PRIMARY KEY (symbol, data_source, frequency)
+                                        )
+                                    """)
+                                    # records 元素顺序：monitor_id, symbol, data_source, check_date,
+                                    # frequency, quality_score, anomaly_count, missing_count,
+                                    # completeness_score, details
+                                    conn.executemany("""
+                                        INSERT OR REPLACE INTO monitor_latest
+                                        (symbol, data_source, frequency, check_date, quality_score,
+                                         anomaly_count, missing_count, completeness_score, details)
+                                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                    """, [[r[1], r[2], r[4], r[3], r[5], r[6], r[7], r[8], r[9]] for r in records])
+                                except Exception as ml_error:
+                                    logger.warning(f"[质量评分写入] 同步维护monitor_latest失败: {ml_error}")
                                 total_written += len(records)
                                 logger.debug(f"[质量评分写入] 批量写入{asset_type.value}: {len(records)}条记录")
                         except Exception as e:
@@ -1826,8 +1850,9 @@ class DataImportExecutionEngine(QObject):
             # 方法2: 检查数据新鲜度（及时性）
             if 'datetime' in data.columns and not data.empty:
                 try:
-                    latest_time = pd.to_datetime(data['datetime']).max()
-                    earliest_time = pd.to_datetime(data['datetime']).min()
+                    datetime_series = pd.to_datetime(data['datetime'])
+                    latest_time = datetime_series.max()
+                    earliest_time = datetime_series.min()
                     current_time = pd.Timestamp.now()
                     delay_minutes = (current_time - latest_time).total_seconds() / 60
                     time_span_days = (latest_time - earliest_time).days
@@ -2579,6 +2604,20 @@ class DataImportExecutionEngine(QObject):
             logger.error(f"停止所有任务失败: {e}")
             return False
 
+    def _ensure_db_writer_thread(self):
+        """确保数据库写入线程存活（R292 修复：防止连续任务写线程死亡导致数据丢失）
+
+        DatabaseWriterThread 在每次任务结束的 finally 中被 stop（保证 merge buffer
+        完全刷新），同一引擎连续执行第二个任务时写线程已死，put_write_task 入队无人
+        消费 → 数据静默丢失。任务执行前调用本方法：线程非存活则重建新实例并 start
+        （threading.Thread 不可复用，只能重建）。
+        """
+        if not hasattr(self, 'db_writer_thread') or not self.db_writer_thread.is_alive():
+            logger.warning("检测到 DatabaseWriterThread 已停止，重建写入线程（防止数据静默丢失）")
+            self.db_writer_thread = DatabaseWriterThread()
+            self.db_writer_thread.start()
+            logger.info("DatabaseWriterThread 已重新启动")
+
     def _execute_task(self, task_config: ImportTaskConfig, result: TaskExecutionResult):
         """
         执行任务的核心逻辑
@@ -2588,6 +2627,13 @@ class DataImportExecutionEngine(QObject):
             result: 任务执行结果
         """
         try:
+            # R292 修复：DatabaseWriterThread 在每次任务结束的 finally 中被 stop
+            # （保证 merge buffer 完全刷新、防止数据丢失），但同一引擎连续执行第二个
+            # 任务时写线程已死 → _save_kdata_to_database 的 put_write_task 入队无人
+            # 消费 → 数据静默丢失。任务执行前检测线程存活，非存活则重建新实例
+            # （threading.Thread 不可复用，只能重建后重新 start）。
+            self._ensure_db_writer_thread()
+
             logger.info(f" 开始执行任务: {task_config.task_id}")
             logger.info(f" 任务名称: {task_config.name}")
             
@@ -2758,6 +2804,7 @@ class DataImportExecutionEngine(QObject):
                 data_type = data_type_str
             
 
+            data_type = str(data_type).replace(" ", "")  # 'K 线数据'/'K线数据' 统一
             if data_type == "K线数据":
                 logger.info("开始导入K线数据")
                 self._import_kline_data(task_config, result)
@@ -2890,7 +2937,18 @@ class DataImportExecutionEngine(QObject):
 
             # 标准化数据字段，确保与表结构匹配
             # 修复：传递data_source参数，确保保存到数据库的数据包含正确的数据源标识
-            kdata = self._standardize_kline_data_fields(kdata, data_source=task_config.data_source)
+            # R292 修复：frequency 从任务配置推导（DataFrequency.value → DuckDB 格式）。
+            # 此前 _standardize_kline_data_fields 内部硬编码 '1d'，导致分钟任务的数据
+            # 落库为 frequency='1d'，污染日线视图（展示"数据多但日期集中"）。
+            from core.plugin_types import Period as _PeriodCls
+            try:
+                _task_frequency = _PeriodCls.to_duckdb_frequency(str(task_config.frequency.value))
+            except Exception:
+                # R292 修复：兜底不再固定 '1d'（避免分钟任务异常时静默标为日线污染日线视图），
+                # 从任务配置原始值回退（to_duckdb_frequency 内部已对未知值归一为 '1d'）。
+                _task_frequency = str(getattr(task_config.frequency, 'value', '1d'))
+            kdata = self._standardize_kline_data_fields(
+                kdata, data_source=task_config.data_source, frequency=_task_frequency)
 
             # 使用任务配置中的资产类型，不再进行推断
             asset_type = task_config.asset_type
@@ -3332,8 +3390,16 @@ class DataImportExecutionEngine(QObject):
             logger.error(f"立即写入数据失败: {e}")
             return False
 
-    def _standardize_kline_data_fields(self, df, data_source: str = None) -> 'pd.DataFrame':
-        """标准化K线数据字段，确保与表结构匹配"""
+    def _standardize_kline_data_fields(self, df, data_source: str = None, frequency: str = '1d') -> 'pd.DataFrame':
+        """标准化K线数据字段，确保与表结构匹配
+
+        Args:
+            df: 输入K线数据
+            data_source: 数据源标识
+            frequency: 落库频率（DuckDB 格式 1d/1w/1M/1min/...），
+                       R292 修复：必须由调用方从任务配置推导后传入，
+                       避免分钟数据被默认值 '1d' 误标为日线（污染日线视图）。
+        """
         import pandas as pd  # 在函数开头导入，避免后续引用错误
 
         try:
@@ -3402,7 +3468,7 @@ class DataImportExecutionEngine(QObject):
                 # 元数据（6个）
                 'name': None,
                 'market': None,
-                'frequency': '1d',      # 🔧 修复：频率字段默认值为'1d'
+                'frequency': frequency,  # R292 修复：频率字段由任务配置推导（不再恒为'1d'）
                 'period': None,
                 'data_source': data_source if data_source else 'unknown',  # 修复：使用传入的data_source参数，而不是硬编码'unknown'
                 'created_at': None,
@@ -3488,7 +3554,13 @@ class DataImportExecutionEngine(QObject):
 
             # 确保datetime字段格式正确且不为空
             if 'datetime' in df.columns:
-                df['datetime'] = pd.to_datetime(df['datetime'], errors='coerce')
+                # R292 修复：数值型 datetime（如 20240814）直接 pd.to_datetime 会按纳秒
+                # 解释为 1970 假象，先转字符串按 YYYYMMDD 解析（与
+                # unified_data_manager._standardize_kdata_format 一致）。
+                if pd.api.types.is_numeric_dtype(df['datetime']):
+                    df['datetime'] = pd.to_datetime(df['datetime'].astype(str), errors='coerce')
+                else:
+                    df['datetime'] = pd.to_datetime(df['datetime'], errors='coerce')
                 # 删除datetime为空的行（数据库NOT NULL约束）
                 null_datetime_count = df['datetime'].isna().sum()
                 if null_datetime_count > 0:
@@ -3598,34 +3670,38 @@ class DataImportExecutionEngine(QObject):
                     if not asset_list_df.empty:
                         # 准备映射字典
                         symbol_to_info = {}
-                        for _, row in asset_list_df.iterrows():
-                            symbol = row.get('symbol', row.get('code', ''))
-                            symbol_to_info[symbol] = {
-                                'name': row.get('name', ''),
-                                'market': row.get('market', '')
-                            }
+                        if 'symbol' in asset_list_df.columns:
+                            sym_col = 'symbol'
+                        elif 'code' in asset_list_df.columns:
+                            sym_col = 'code'
+                        else:
+                            sym_col = asset_list_df.columns[0]
+                        for row in asset_list_df.itertuples(index=False):
+                            key = getattr(row, sym_col, '')
+                            name_val = str(getattr(row, 'name', '')) if pd.notna(getattr(row, 'name', None)) else ''
+                            market_val = str(getattr(row, 'market', '')) if pd.notna(getattr(row, 'market', None)) else ''
+                            if key:
+                                symbol_to_info[key] = {'name': name_val, 'market': market_val}
 
                         # 补全name字段
                         if 'name' in df.columns:
-                            def enrich_name(row):
-                                if pd.notna(row['name']) and row['name']:
-                                    return row['name']  # 已有name，保持不变
-                                info = symbol_to_info.get(row['symbol'], {})
-                                return info.get('name', None)
-
-                            df['name'] = df.apply(enrich_name, axis=1)
+                            missing_name = df['name'].isna() | (df['name'] == '')
+                            if missing_name.any():
+                                lookup = df.loc[missing_name, 'symbol'].map(
+                                    lambda s: symbol_to_info.get(s, {}).get('name', None)
+                                )
+                                df.loc[missing_name, 'name'] = lookup
                             enriched_count = df['name'].notna().sum()
                             logger.info(f"从资产列表补全了 {enriched_count} 条记录的name字段")
 
                         # 补全market字段
                         if 'market' in df.columns:
-                            def enrich_market(row):
-                                if pd.notna(row['market']) and row['market']:
-                                    return row['market']  # 已有market，保持不变
-                                info = symbol_to_info.get(row['symbol'], {})
-                                return info.get('market', None)
-
-                            df['market'] = df.apply(enrich_market, axis=1)
+                            missing_market = df['market'].isna() | (df['market'] == '')
+                            if missing_market.any():
+                                lookup = df.loc[missing_market, 'symbol'].map(
+                                    lambda s: symbol_to_info.get(s, {}).get('market', None)
+                                )
+                                df.loc[missing_market, 'market'] = lookup
                             enriched_count = df['market'].notna().sum()
                             logger.info(f"从资产列表补全了 {enriched_count} 条记录的market字段")
                     else:
@@ -3638,34 +3714,33 @@ class DataImportExecutionEngine(QObject):
 
             # 策略2: 从symbol推断market（作为后备或补充）
             if 'market' in df.columns:
-                def infer_market_from_symbol(row):
-                    """从symbol推断market"""
-                    # 如果已有有效market，保持不变
-                    if pd.notna(row['market']) and row['market'] and row['market'] != 'unknown':
-                        return row['market']
+                # 向量化: 基于symbol的前缀/后缀批量推断market
+                symbols = df['symbol'].astype(str)
+                result_market = pd.Series('unknown', index=df.index)
 
-                    symbol = str(row['symbol'])
+                # 保留已有有效market
+                if 'market' in df.columns:
+                    existing_valid = df['market'].notna() & (df['market'] != '') & (df['market'] != 'unknown')
+                    result_market[existing_valid] = df.loc[existing_valid, 'market']
 
-                    # 根据后缀判断
-                    if symbol.endswith('.SH'):
-                        return 'SH'
-                    elif symbol.endswith('.SZ'):
-                        return 'SZ'
-                    elif symbol.endswith('.BJ'):
-                        return 'BSE'
+                # 后缀推断
+                unknown_mask = result_market == 'unknown'
+                result_market[unknown_mask & symbols.str.endswith('.SH')] = 'SH'
+                unknown_mask = result_market == 'unknown'
+                result_market[unknown_mask & symbols.str.endswith('.SZ')] = 'SZ'
+                unknown_mask = result_market == 'unknown'
+                result_market[unknown_mask & symbols.str.endswith('.BJ')] = 'BSE'
 
-                    # 根据前缀判断（去除后缀后）
-                    code = symbol.split('.')[0]
-                    if code.startswith('6'):
-                        return 'SH'  # 沪市A股
-                    elif code.startswith(('0', '3')):
-                        return 'SZ'  # 深市A股/创业板
-                    elif code.startswith(('4', '8', '9')):
-                        return 'BSE'  # 北交所（43xxxx-89xxxx, 92xxxx-92xxxx）
+                # 前缀推断
+                unknown_mask = result_market == 'unknown'
+                if unknown_mask.any():
+                    codes = symbols[unknown_mask].str.split('.').str[0]
+                    first_char = codes.str[0]
+                    result_market[unknown_mask & (first_char == '6')] = 'SH'
+                    result_market[unknown_mask & first_char.isin(['0', '3'])] = 'SZ'
+                    result_market[unknown_mask & first_char.isin(['4', '8', '9'])] = 'BSE'
 
-                    return 'unknown'
-
-                df['market'] = df.apply(infer_market_from_symbol, axis=1)
+                df['market'] = result_market
                 inferred_count = (df['market'] != 'unknown').sum()
                 logger.info(f"从symbol推断了 {inferred_count} 条记录的market字段")
 
@@ -4997,6 +5072,16 @@ class DataImportExecutionEngine(QObject):
     def cleanup(self):
         """清理资源"""
         try:
+            # 取消事件总线订阅
+            try:
+                if hasattr(self, 'event_bus') and self.event_bus:
+                    self.event_bus.unsubscribe("import_task_started", self._handle_import_task_started_event)
+                    self.event_bus.unsubscribe("import_task_progress", self._handle_import_task_progress_event)
+                    self.event_bus.unsubscribe("import_task_completed", self._handle_import_task_completed_event)
+                    self.event_bus.unsubscribe("import_task_failed", self._handle_import_task_failed_event)
+            except Exception as e:
+                logger.error(f"取消事件订阅失败: {e}")
+
             # 停止进度定时器
             if self.progress_timer.isActive():
                 self.progress_timer.stop()

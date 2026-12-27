@@ -16,7 +16,6 @@
 """
 
 import sys
-import logging
 import math
 from typing import Dict, List, Optional, Any, Tuple
 from dataclasses import dataclass, field
@@ -54,11 +53,11 @@ try:
     from loguru import logger
     CORE_AVAILABLE = True
 except ImportError as e:
-    logger = logging.getLogger(__name__)
+    logger = None
+    print(f"导入核心组件失败: {e}")
     CORE_AVAILABLE = False
-    logger.warning(f"核心异常检测服务不可用: {e}")
 
-logger = logger.bind(module=__name__) if hasattr(logger, 'bind') else logging.getLogger(__name__)
+logger = logger.bind(module=__name__) if logger else None
 
 
 class AnomalySeverity(Enum):
@@ -271,6 +270,22 @@ class AnomalyChart(QGraphicsView):
 class AnomalySeverityPie(QWidget):
     """异常严重程度饼图"""
 
+    _SEVERITY_COLORS = {
+        AnomalySeverity.LOW: QColor(52, 152, 219),
+        AnomalySeverity.MEDIUM: QColor(241, 196, 15),
+        AnomalySeverity.HIGH: QColor(230, 126, 34),
+        AnomalySeverity.CRITICAL: QColor(231, 76, 60)
+    }
+    _SEVERITY_NAMES = {
+        AnomalySeverity.LOW: "低",
+        AnomalySeverity.MEDIUM: "中",
+        AnomalySeverity.HIGH: "高",
+        AnomalySeverity.CRITICAL: "严重"
+    }
+    _DEFAULT_COLOR = QColor(128, 128, 128)
+    _PEN_WHITE = QPen(Qt.white, 2)
+    _FONT_LEGEND = QFont("Arial", 8)
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self.severity_counts: Dict[AnomalySeverity, int] = {}
@@ -292,55 +307,35 @@ class AnomalySeverityPie(QWidget):
             painter.drawText(self.rect(), Qt.AlignCenter, "暂无数据")
             return
 
-        # 计算总数
         total = sum(self.severity_counts.values())
 
-        # 绘制区域
         rect = self.rect().adjusted(20, 20, -20, -20)
 
-        # 颜色映射
-        colors = {
-            AnomalySeverity.LOW: QColor(52, 152, 219),
-            AnomalySeverity.MEDIUM: QColor(241, 196, 15),
-            AnomalySeverity.HIGH: QColor(230, 126, 34),
-            AnomalySeverity.CRITICAL: QColor(231, 76, 60)
-        }
-
-        # 绘制饼图
         start_angle = 0
         for severity, count in self.severity_counts.items():
             if count > 0:
                 span_angle = int(360 * count / total * 16)
-                color = colors.get(severity, QColor(128, 128, 128))
+                color = self._SEVERITY_COLORS.get(severity, self._DEFAULT_COLOR)
 
                 painter.setBrush(QBrush(color))
-                painter.setPen(QPen(Qt.white, 2))
+                painter.setPen(self._PEN_WHITE)
                 painter.drawPie(rect, start_angle, span_angle)
 
                 start_angle += span_angle
 
-        # 绘制图例
         legend_y = rect.bottom() + 10
         legend_x = rect.left()
 
-        severity_names = {
-            AnomalySeverity.LOW: "低",
-            AnomalySeverity.MEDIUM: "中",
-            AnomalySeverity.HIGH: "高",
-            AnomalySeverity.CRITICAL: "严重"
-        }
-
-        painter.setFont(QFont("Arial", 8))
+        painter.setFont(self._FONT_LEGEND)
         for severity, count in self.severity_counts.items():
             if count > 0:
-                color = colors.get(severity, QColor(128, 128, 128))
+                color = self._SEVERITY_COLORS.get(severity, self._DEFAULT_COLOR)
 
-                # 颜色块
                 color_rect = QRectF(legend_x, legend_y, 10, 10)
                 painter.fillRect(color_rect, color)
 
                 # 标签
-                text = f"{severity_names.get(severity, severity.value)}: {count}"
+                text = f"{self._SEVERITY_NAMES.get(severity, severity.value)}: {count}"
                 painter.drawText(legend_x + 15, legend_y + 8, text)
 
                 legend_y += 15
@@ -354,6 +349,7 @@ class AnomalyDetailsDialog(QDialog):
 
     def __init__(self, anomaly: AnomalyResult, parent=None):
         super().__init__(parent)
+        self.setAttribute(Qt.WA_DeleteOnClose)
         self.anomaly = anomaly
         self.setup_ui()
 
@@ -1004,105 +1000,21 @@ class AnomalyDetectionDisplay(QWidget):
         self.detection_timer.start(15000)  # 每15秒更新一次
 
     def load_sample_data(self):
-        """加载示例数据"""
-        # 生成示例异常数据
-        self.generate_sample_anomalies()
+        logger.warning("异常检测引擎不可用，无法生成真实异常数据。请配置异常检测引擎以获取真实数据。")
+        self.anomalies = []
+        self.update_displays()
 
     def generate_sample_anomalies(self):
-        """生成示例异常数据"""
-        import random
-
-        sample_anomalies = [
-            AnomalyResult(
-                "anomaly_001", AnomalyType.OUTLIER, AnomalySeverity.HIGH,
-                "price", 1500.00, 100.00, 0.92,
-                "价格值超出正常范围", "建议检查数据源，可能存在录入错误",
-                {"row_id": 12345, "expected_range": "0-1000"}
-            ),
-            AnomalyResult(
-                "anomaly_002", AnomalyType.MISSING_DATA, AnomalySeverity.CRITICAL,
-                "symbol", None, "股票代码", 0.98,
-                "股票代码字段为空", "必须填入有效的股票代码",
-                {"row_id": 12350, "required": True}
-            ),
-            AnomalyResult(
-                "anomaly_003", AnomalyType.DUPLICATE, AnomalySeverity.MEDIUM,
-                "record_id", "REC_001", None, 0.85,
-                "发现重复记录", "建议删除重复记录或合并相关数据",
-                {"duplicate_count": 3, "original_row": 10001}
-            ),
-            AnomalyResult(
-                "anomaly_004", AnomalyType.FORMAT_ERROR, AnomalySeverity.MEDIUM,
-                "date", "2024/01/15", "2024-01-15", 0.88,
-                "日期格式不符合标准", "建议将日期格式统一为YYYY-MM-DD",
-                {"expected_format": "YYYY-MM-DD"}
-            ),
-            AnomalyResult(
-                "anomaly_005", AnomalyType.RANGE_ERROR, AnomalySeverity.LOW,
-                "volume", -100, ">= 0", 0.75,
-                "交易量不能为负数", "建议将负数值设为0或检查数据来源",
-                {"min_allowed": 0}
-            ),
-            AnomalyResult(
-                "anomaly_006", AnomalyType.PATTERN_ERROR, AnomalySeverity.HIGH,
-                "phone", "1234567890", "^\\d{3}-\\d{4}-\\d{4}$", 0.90,
-                "电话号码格式不正确", "建议使用标准格式：XXX-XXXX-XXXX",
-                {"pattern": "^\\d{3}-\\d{4}-\\d{4}$"}
-            )
-        ]
-
-        # 设置随机检测时间
-        for i, anomaly in enumerate(sample_anomalies):
-            anomaly.detected_at = datetime.now() - timedelta(hours=random.randint(1, 48))
-
-            # 随机设置一些异常为已修复
-            if random.random() < 0.3:
-                anomaly.status = AnomalyStatus.FIXED
-                anomaly.resolution_note = "自动修复"
-
-        self.anomalies = sample_anomalies
+        logger.warning("generate_sample_anomalies 不再生成假异常数据。请配置异常检测引擎。")
+        self.anomalies = []
         self.update_displays()
 
     def update_anomaly_detection(self):
-        """更新异常检测"""
-        # 模拟新异常的产生
-        import random
-
-        if random.random() < 0.1:  # 10%概率产生新异常
-            new_anomaly = self.generate_random_anomaly()
-            self.anomalies.append(new_anomaly)
-            self.anomaly_history.append(new_anomaly)
-
-            # 更新显示
-            self.update_displays()
-
-            # 检查是否需要通知
-            if self.should_notify_anomaly(new_anomaly):
-                self.show_anomaly_notification(new_anomaly)
-
-        # 更新状态
         self.last_detection_label.setText(f"最后检测: {datetime.now().strftime('%H:%M:%S')}")
 
-    def generate_random_anomaly(self) -> AnomalyResult:
-        """生成随机异常"""
-        import random
-
-        types = list(AnomalyType)
-        severities = list(AnomalySeverity)
-        columns = ["price", "volume", "symbol", "date", "amount"]
-
-        anomaly_type = random.choice(types)
-        severity = random.choice(severities)
-        column = random.choice(columns)
-
-        return AnomalyResult(
-            f"anomaly_{int(datetime.now().timestamp())}",
-            anomaly_type, severity, column,
-            f"异常值_{random.randint(1000, 9999)}",
-            confidence=random.uniform(0.7, 0.98),
-            description=f"在{column}列检测到{anomaly_type.value}异常",
-            suggestion="建议进行人工检查和处理"
-        )
+    def generate_random_anomaly(self) -> Optional[AnomalyResult]:
+        logger.warning("异常检测随机模拟数据不可用")
+        return None
 
     def update_displays(self):
         """更新所有显示"""
@@ -1177,7 +1089,7 @@ class AnomalyDetectionDisplay(QWidget):
         self.recent_anomalies_list.clear()
 
         # 按时间排序，取最近的10个
-        recent = sorted(self.anomalies, key=lambda a: a.detected_at, reverse=True)[:10]
+        recent = heapq.nlargest(10, self.anomalies, key=lambda a: a.detected_at)
 
         for anomaly in recent:
             severity_icons = {
@@ -1359,16 +1271,9 @@ class AnomalyDetectionDisplay(QWidget):
             self.show_anomaly_details(anomaly_id)
 
     def start_anomaly_detection(self):
-        """开始异常检测"""
         try:
-            if self.anomaly_detector:
-                # 调用实际的异常检测逻辑
-                pass
-
-            # 模拟检测过程
-            self.last_detection_label.setText(f"最后检测: {datetime.now().strftime('%H:%M:%S')}")
-            QMessageBox.information(self, "检测完成", "异常检测已完成，发现了新的异常")
-            logger.info("用户启动了异常检测")
+            logger.warning("异常检测引擎不可用，无法执行真实检测。请配置异常检测引擎以获取真实数据。")
+            QMessageBox.warning(self, "引擎不可用", "异常检测引擎当前不可用。\n请配置异常检测引擎。")
 
         except Exception as e:
             QMessageBox.critical(self, "检测失败", f"异常检测失败: {e}")
@@ -1466,13 +1371,10 @@ class AnomalyDetectionDisplay(QWidget):
             QMessageBox.information(self, "操作完成", f"已成功忽略 {len(selected_rows)} 个异常")
 
     def update_trends(self):
-        """更新趋势分析"""
-        # 这里可以根据选择的时间范围和维度更新趋势分析
         period = self.trend_period_combo.currentText()
         dimension = self.trend_dimension_combo.currentText()
-
-        # 模拟更新趋势分析内容
-        QMessageBox.information(self, "趋势更新", f"已更新 {period} 的 {dimension} 趋势分析")
+        logger.warning(f"趋势分析引擎不可用，无法更新 {period} 的 {dimension} 趋势分析。请配置异常检测引擎以获取真实趋势。")
+        QMessageBox.warning(self, "引擎不可用", f"趋势分析引擎不可用，无法更新 {period} 的 {dimension} 趋势分析。")
 
     def apply_detection_config(self):
         """应用检测配置"""
@@ -1513,22 +1415,19 @@ class AnomalyDetectionDisplay(QWidget):
         QMessageBox.information(self, "重置完成", "检测配置已重置为默认值")
 
     def test_detection_config(self):
-        """测试检测配置"""
         try:
-            # 使用当前配置进行测试检测
             config = {
                 'sensitivity': self.sensitivity_slider.value(),
                 'confidence_threshold': self.confidence_threshold_spin.value()
             }
-
-            # 模拟测试过程
-            test_anomalies = 3
-            QMessageBox.information(
-                self, "测试完成",
-                f"配置测试完成\n"
+            logger.warning(f"异常检测测试引擎不可用，无法执行真实测试。配置: {config}")
+            QMessageBox.warning(
+                self, "引擎不可用",
+                f"异常检测测试引擎当前不可用，无法执行真实测试。\n\n"
+                f"当前配置:\n"
                 f"敏感度: {config['sensitivity']}\n"
-                f"置信度阈值: {config['confidence_threshold']:.2f}\n"
-                f"测试检测到 {test_anomalies} 个异常"
+                f"置信度阈值: {config['confidence_threshold']:.2f}\n\n"
+                f"请配置异常检测引擎以启用测试功能。"
             )
 
         except Exception as e:

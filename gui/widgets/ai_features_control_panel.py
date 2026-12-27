@@ -16,7 +16,6 @@ AI功能控制面板
 """
 
 import sys
-import logging
 from typing import Dict, List, Optional, Any, Tuple
 from dataclasses import dataclass, field
 from enum import Enum
@@ -55,11 +54,65 @@ try:
     from loguru import logger
     CORE_AVAILABLE = True
 except ImportError as e:
-    logger = logging.getLogger(__name__)
+    logger = None
+    print(f"导入核心组件失败: {e}")
     CORE_AVAILABLE = False
-    logger.warning(f"AI核心服务不可用: {e}")
 
-logger = logger.bind(module=__name__) if hasattr(logger, 'bind') else logging.getLogger(__name__)
+logger = logger.bind(module=__name__) if logger else None
+
+
+def _resolve_or_register_service(service_cls, factory=None, initialize=False):
+    """从服务容器解析服务；未注册时按 service_bootstrap 的方式懒注册。
+
+    根因（2026-12-27 实测）：bootstrap_services() 只在 main.py 调用，
+    下载页/AI页签单独实例化时容器为空，resolve 直接抛
+    "Service X is not registered"，AI 页签全部控件降级/抛内部错误。
+    与 UnifiedDataManager 昨晚的自建兜底同一路线；构造失败返回 None，
+    调用方诚实降级，不假成功。
+    """
+    try:
+        from core.containers import get_service_container
+        from core.containers.service_container import ServiceScope
+        container = get_service_container()
+        if container is None:
+            return None
+        if not container.is_registered(service_cls):
+            if factory is not None:
+                container.register(service_cls, scope=ServiceScope.SINGLETON,
+                                   factory=factory)
+            else:
+                container.register(service_cls, scope=ServiceScope.SINGLETON)
+            logger.info(f"{service_cls.__name__} 未注册，已懒注册单例")
+            svc = container.resolve(service_cls)
+            if initialize and hasattr(svc, 'initialize'):
+                svc.initialize()
+            return svc
+        return container.resolve(service_cls)
+    except Exception as e:
+        if logger:
+            logger.warning(f"{service_cls.__name__} 初始化失败: {e}")
+        return None
+
+
+def _resolve_ai_prediction_service():
+    if not CORE_AVAILABLE:
+        return None
+    return _resolve_or_register_service(AIPredictionService)
+
+
+def _resolve_database_service():
+    try:
+        from core.services.database_service import DatabaseService
+        from core.containers import get_service_container
+        container = get_service_container()
+        return _resolve_or_register_service(
+            DatabaseService,
+            factory=lambda: DatabaseService(service_container=container),
+            initialize=True)
+    except Exception as e:
+        if logger:
+            logger.warning(f"DatabaseService 初始化失败: {e}")
+        return None
 
 
 class AIServiceStatus(Enum):
@@ -110,16 +163,8 @@ class AIStatusWidget(QWidget):
         self.initialize_services()
 
     def initialize_services(self):
-        """初始化AI服务"""
-        if CORE_AVAILABLE:
-            try:
-                from core.containers import get_service_container
-                container = get_service_container()
-                self.ai_prediction_service = container.resolve(AIPredictionService)
-                logger.info("从服务容器获取AI预测服务成功")
-            except Exception as e:
-                logger.warning(f"AI预测服务初始化失败: {e}")
-                self.ai_prediction_service = None
+        """初始化AI服务（容器未注册时懒注册，见 _resolve_or_register_service）"""
+        self.ai_prediction_service = _resolve_ai_prediction_service()
 
     def setup_ui(self):
         """设置UI"""
@@ -517,7 +562,18 @@ class AIStatusWidget(QWidget):
                     # 修复：通过UI适配器触发模型重训练
                     if self.ui_adapter and hasattr(self.ui_adapter, 'retrain_ai_models'):
                         try:
-                            self.ui_adapter.retrain_ai_models()
+                            started = self.ui_adapter.retrain_ai_models()
+                            if not started:
+                                # 服务无重训练方法时适配器返回 False，
+                                # 此前忽略返回值假报"训练开始"（2026-12-27）
+                                self._restore_models_after_training()
+                                QMessageBox.warning(
+                                    self, "训练不可用",
+                                    "AI预测服务未提供模型重训练接口"
+                                    "（trigger_ai_model_retrain/retrain_models 均不存在），"
+                                    "本次未启动任何训练。"
+                                )
+                                return
                             logger.info("AI模型重训练已通过UI适配器触发")
                             QMessageBox.information(self, "训练开始", "AI模型重训练已开始，请稍候...")
 
@@ -629,16 +685,8 @@ class PredictionDisplayWidget(QWidget):
         self.initialize_services()
 
     def initialize_services(self):
-        """初始化AI服务"""
-        if CORE_AVAILABLE:
-            try:
-                from core.containers import get_service_container
-                container = get_service_container()
-                self.ai_prediction_service = container.resolve(AIPredictionService)
-                logger.info("从服务容器获取AI预测服务成功")
-            except Exception as e:
-                logger.warning(f"AI预测服务初始化失败: {e}")
-                self.ai_prediction_service = None
+        """初始化AI服务（容器未注册时懒注册，见 _resolve_or_register_service）"""
+        self.ai_prediction_service = _resolve_ai_prediction_service()
 
     def setup_ui(self):
         """设置UI"""
@@ -1366,16 +1414,8 @@ class AIFeaturesControlPanel(QWidget):
         self.setup_connections()
 
     def _init_ai_prediction_service(self):
-        """初始化AI预测服务"""
-        if CORE_AVAILABLE:
-            try:
-                from core.containers import get_service_container
-                container = get_service_container()
-                self.ai_prediction_service = container.resolve(AIPredictionService)
-                logger.info("从服务容器获取AI预测服务成功")
-            except Exception as e:
-                logger.warning(f"AI预测服务初始化失败: {e}")
-                self.ai_prediction_service = None
+        """初始化AI预测服务（容器未注册时懒注册）"""
+        self.ai_prediction_service = _resolve_ai_prediction_service()
 
     def setup_ui(self):
         """设置UI"""
@@ -1811,9 +1851,13 @@ class AIFeaturesControlPanel(QWidget):
     def open_strategy_management_dialog(self):
         """打开策略管理对话框"""
         try:
-            from gui.dialogs.ai_strategy_management_dialog import AIStrategyManagementDialog
+            from gui.dialogs.strategy_manager_dialog import StrategyManagerDialog
 
-            dialog = AIStrategyManagementDialog(self, database_service=self.ui_adapter.database_service if self.ui_adapter else None)
+            # ui_adapter 无 database_service 属性（2026-12-27 实测直取抛
+            # AttributeError）；优先适配器上的（若有），否则懒注册解析
+            db_service = getattr(self.ui_adapter, 'database_service', None) \
+                or _resolve_database_service()
+            dialog = StrategyManagerDialog(self, database_service=db_service)
             dialog.strategy_selected.connect(self.on_strategy_selected)
             dialog.strategy_updated.connect(self.on_strategy_updated)
             dialog.exec_()
@@ -1826,8 +1870,10 @@ class AIFeaturesControlPanel(QWidget):
     def on_strategy_selected(self, strategy_id: str):
         """策略选择事件处理"""
         try:
-            if self.ui_adapter and hasattr(self.ui_adapter, 'database_service'):
-                strategy = self.ui_adapter.database_service.get_ai_strategy(strategy_id)
+            db_service = getattr(self.ui_adapter, 'database_service', None) \
+                or _resolve_database_service()
+            if db_service:
+                strategy = db_service.get_ai_strategy(strategy_id)
                 if strategy:
                     self.current_strategy_id_label.setText(strategy.get('id', ''))
                     self.current_strategy_name_label.setText(strategy.get('name', ''))
@@ -1847,8 +1893,10 @@ class AIFeaturesControlPanel(QWidget):
     def refresh_strategy_stats(self):
         """刷新策略统计信息"""
         try:
-            if self.ui_adapter and hasattr(self.ui_adapter, 'database_service'):
-                strategies = self.ui_adapter.database_service.get_all_ai_strategies()
+            db_service = getattr(self.ui_adapter, 'database_service', None) \
+                or _resolve_database_service()
+            if db_service:
+                strategies = db_service.get_all_ai_strategies()
 
                 total = len(strategies)
                 active = sum(1 for s in strategies if s.get('status') == 'active')
@@ -1857,10 +1905,16 @@ class AIFeaturesControlPanel(QWidget):
                 self.total_strategies_label.setText(str(total))
                 self.active_strategies_label.setText(str(active))
                 self.inactive_strategies_label.setText(str(inactive))
+            else:
+                # 数据库服务不可用时明示，不留假 0
+                self.total_strategies_label.setText("服务不可用")
+                self.active_strategies_label.setText("-")
+                self.inactive_strategies_label.setText("-")
 
         except Exception as e:
             if logger:
                 logger.error(f"刷新策略统计信息失败: {e}")
+            self.total_strategies_label.setText("读取失败")
 
     def get_recommendations(self):
         """修复：获取配置推荐（连接真实推荐引擎）"""
@@ -1911,7 +1965,7 @@ class AIFeaturesControlPanel(QWidget):
             # 根据推荐类型选择策略
             strategy_map = {
                 "参数优化": RecommendationStrategy.BALANCED,
-                "性能调优": RecommendationStrategy.PERFORMANCE_FOCUSED,
+                "性能调优": RecommendationStrategy.PERFORMANCE_FIRST,
                 "资源配置": RecommendationStrategy.RESOURCE_EFFICIENT,
                 "调度策略": RecommendationStrategy.BALANCED,
                 "数据源选择": RecommendationStrategy.BALANCED
@@ -1932,8 +1986,13 @@ class AIFeaturesControlPanel(QWidget):
             if recommendation:
                 result_lines = ["当前推荐配置：\n"]
 
-                # 修复：ConfigRecommendation是dataclass，recommended_config是ImportTaskConfig对象
+                # recommended_config 实际为 Dict（引擎定义 Dict[str, Any]），
+                # 此前按对象属性访问抛 AttributeError（2026-12-27 实测）
                 rec_config = recommendation.recommended_config
+                def _cfg(key, default=None):
+                    if isinstance(rec_config, dict):
+                        return rec_config.get(key, default)
+                    return getattr(rec_config, key, default)
                 confidence = recommendation.confidence_score
                 expected_perf = recommendation.expected_performance
                 rationale = recommendation.optimization_rationale
@@ -1945,29 +2004,29 @@ class AIFeaturesControlPanel(QWidget):
                 changes_count = 0
 
                 # 批处理大小推荐
-                if rec_config.batch_size != task_config.batch_size:
+                if _cfg('batch_size') != task_config.batch_size:
                     changes_count += 1
                     result_lines.append(f"{changes_count}. 批处理大小优化")
-                    result_lines.append(f"   • 建议值: {rec_config.batch_size} (当前: {task_config.batch_size})")
+                    result_lines.append(f"   • 建议值: {_cfg('batch_size')} (当前: {task_config.batch_size})")
                     if expected_perf and 'throughput' in expected_perf:
                         result_lines.append(f"   • 预期吞吐量: {expected_perf.get('throughput', 0):.2f}")
                     result_lines.append(f"   • 置信度: {confidence:.1%}\n")
 
                 # 工作线程数推荐
-                if rec_config.max_workers != task_config.max_workers:
+                if _cfg('max_workers') != task_config.max_workers:
                     changes_count += 1
                     result_lines.append(f"{changes_count}. 工作线程数调整")
-                    result_lines.append(f"   • 建议值: {rec_config.max_workers} (当前: {task_config.max_workers})")
+                    result_lines.append(f"   • 建议值: {_cfg('max_workers')} (当前: {task_config.max_workers})")
                     if expected_perf and 'execution_time' in expected_perf:
                         exec_time = expected_perf.get('execution_time', 0)
                         result_lines.append(f"   • 预期执行时间: {exec_time:.2f}秒")
                     result_lines.append(f"   • 置信度: {confidence:.1%}\n")
 
                 # 数据源推荐
-                if rec_config.data_source != task_config.data_source:
+                if _cfg('data_source') != task_config.data_source:
                     changes_count += 1
                     result_lines.append(f"{changes_count}. 数据源选择")
-                    result_lines.append(f"   • 推荐: {rec_config.data_source} (当前: {task_config.data_source})")
+                    result_lines.append(f"   • 推荐: {_cfg('data_source')} (当前: {task_config.data_source})")
                     result_lines.append(f"   • 置信度: {confidence:.1%}\n")
 
                 # 成功率预测
@@ -2032,6 +2091,10 @@ class AIFeaturesControlPanel(QWidget):
                 try:
                     # 修复：rec是ConfigRecommendation对象，recommended_config是ImportTaskConfig对象
                     rec_config = rec.recommended_config
+                    def _cfg(key, default=None, _c=rec_config):
+                        if isinstance(_c, dict):
+                            return _c.get(key, default)
+                        return getattr(_c, key, default)
 
                     # 修复：通过UI适配器应用推荐配置
                     if self.ui_adapter:
@@ -2040,21 +2103,21 @@ class AIFeaturesControlPanel(QWidget):
                             try:
                                 # 将ImportTaskConfig转换为字典
                                 config_dict = {
-                                    'task_id': rec_config.task_id,
-                                    'name': rec_config.name,
-                                    'symbols': rec_config.symbols,
-                                    'data_source': rec_config.data_source,
-                                    'asset_type': rec_config.asset_type,
-                                    'data_type': rec_config.data_type,
-                                    'frequency': rec_config.frequency,
-                                    'mode': rec_config.mode,
-                                    'batch_size': rec_config.batch_size,
-                                    'max_workers': rec_config.max_workers
+                                    'task_id': _cfg('task_id'),
+                                    'name': _cfg('name'),
+                                    'symbols': _cfg('symbols'),
+                                    'data_source': _cfg('data_source'),
+                                    'asset_type': _cfg('asset_type'),
+                                    'data_type': _cfg('data_type'),
+                                    'frequency': _cfg('frequency'),
+                                    'mode': _cfg('mode'),
+                                    'batch_size': _cfg('batch_size'),
+                                    'max_workers': _cfg('max_workers')
                                 }
                                 success = self.ui_adapter.apply_task_config(config_dict)
                                 if success:
                                     applied_count += 1
-                                    logger.info(f"已应用推荐配置: {rec_config.task_id}")
+                                    logger.info(f"已应用推荐配置: {_cfg('task_id')}")
                             except Exception as e:
                                 logger.warning(f"应用任务配置失败: {e}，尝试更新当前配置")
                                 # 降级：尝试更新当前配置
@@ -2069,9 +2132,9 @@ class AIFeaturesControlPanel(QWidget):
                                             from core.importdata.import_config_manager import ImportTaskConfig
                                             if isinstance(current_config, ImportTaskConfig):
                                                 # 更新配置参数（rec_config是ImportTaskConfig对象）
-                                                current_config.batch_size = rec_config.batch_size
-                                                current_config.max_workers = rec_config.max_workers
-                                                current_config.data_source = rec_config.data_source
+                                                current_config.batch_size = _cfg('batch_size')
+                                                current_config.max_workers = _cfg('max_workers')
+                                                current_config.data_source = _cfg('data_source')
 
                                                 success = self.ui_adapter.update_task_config(current_config)
                                                 if success:
@@ -2094,9 +2157,9 @@ class AIFeaturesControlPanel(QWidget):
                                     from core.importdata.import_config_manager import ImportTaskConfig
                                     if isinstance(current_config, ImportTaskConfig):
                                         # 更新配置参数
-                                        current_config.batch_size = rec_config.batch_size
-                                        current_config.max_workers = rec_config.max_workers
-                                        current_config.data_source = rec_config.data_source
+                                        current_config.batch_size = _cfg('batch_size')
+                                        current_config.max_workers = _cfg('max_workers')
+                                        current_config.data_source = _cfg('data_source')
 
                                         success = self.ui_adapter.update_task_config(current_config)
                                         if success:
@@ -2106,9 +2169,9 @@ class AIFeaturesControlPanel(QWidget):
                                         # 尝试将rec_config转换为字典并应用
                                         try:
                                             config_dict = {
-                                                'batch_size': rec_config.batch_size,
-                                                'max_workers': rec_config.max_workers,
-                                                'data_source': rec_config.data_source
+                                                'batch_size': _cfg('batch_size'),
+                                                'max_workers': _cfg('max_workers'),
+                                                'data_source': _cfg('data_source')
                                             }
                                             # 如果current_config是字典，直接更新
                                             if isinstance(current_config, dict):
@@ -2123,9 +2186,8 @@ class AIFeaturesControlPanel(QWidget):
                                 import traceback
                                 logger.error(traceback.format_exc())
                     else:
-                        # 如果没有UI适配器，直接显示消息
-                        logger.info("推荐配置已记录，但无法自动应用（UI适配器不可用）")
-                        applied_count += 1  # 至少记录已尝试应用
+                        # 无UI适配器即未真正应用，不计入成功（此前假成功）
+                        logger.warning("推荐配置未应用：UI适配器不可用")
 
                 except Exception as e:
                     logger.warning(f"应用推荐失败: {e}")

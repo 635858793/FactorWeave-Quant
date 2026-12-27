@@ -91,7 +91,11 @@ class WenhuaPlugin(HTTPAPIPluginTemplate):
                 '1hour': '60', '2hour': '120', '4hour': '240',
                 'daily': 'D', 'D': 'D',
                 'weekly': 'W', 'W': 'W',
-                'monthly': 'M', 'M': 'M'
+                'monthly': 'M', 'M': 'M',
+                # R275 补齐系统标准周期键（UDM/Period 传值），防静默回退日线
+                '1': '1', '5': '5', '15': '15', '30': '30', '60': '60',
+                '1m': '1', '5m': '5', '15m': '15', '30m': '30', '60m': '60',
+                '1H': '60', '1h': '60'
             },
 
             # 期货品种分类
@@ -186,17 +190,18 @@ class WenhuaPlugin(HTTPAPIPluginTemplate):
             ping_response = self._request('GET', ping_endpoint, use_cache=False)
 
             if ping_response is None:
-                self.logger.warning("文华财经API Ping失败，可能需要账号认证")
-                # 即使ping失败也继续，因为可能需要认证
-                return True
+                self.logger.warning("文华财经API Ping失败，服务器不可达")
+                # R248: 原实现"ping失败也返回True"导致连接验证形同虚设，
+                # 与 R247 验证标准不一致（服务器不可达应判连接失败）
+                return False
 
             self.logger.info(f"文华财经API连接成功")
             return True
 
         except Exception as e:
             self.logger.error(f"测试连接失败: {e}")
-            # 对于文华财经，即使测试失败也返回True，因为可能需要特殊认证
-            return True
+            # R248: 原实现异常时也返回True，改为失败（服务器不可达不应误判已连接）
+            return False
 
     def _sign_request(
         self,
@@ -260,8 +265,8 @@ class WenhuaPlugin(HTTPAPIPluginTemplate):
                 self.logger.info("获取文华财经合约信息成功")
                 return response
 
-            # 如果API调用失败，返回模拟数据
-            self.logger.warning("无法从文华财经API获取合约信息，返回模拟数据")
+            # 如果API调用失败，返回空合约列表（不返回硬编码mock数据以避免品种参数错误）
+            self.logger.warning("无法从文华财经API获取合约信息，返回空合约列表")
             return self._get_mock_instruments_info()
 
         except Exception as e:
@@ -269,38 +274,14 @@ class WenhuaPlugin(HTTPAPIPluginTemplate):
             return self._get_mock_instruments_info()
 
     def _get_mock_instruments_info(self) -> Dict[str, Any]:
-        """获取模拟合约信息（用于测试或API不可用时）"""
-        mock_data = {'data': []}
-
-        for symbol in self.major_symbols:
-            # 解析合约代码
-            commodity = ''.join([c for c in symbol if c.isalpha()])
-            contract = ''.join([c for c in symbol if c.isdigit()])
-
-            # 确定交易所
-            exchange = 'SHFE'  # 默认上期所
-            for cat, items in self.config['commodity_categories'].items():
-                if commodity in items:
-                    if cat == 'financial':
-                        exchange = 'CFFEX'
-                    elif cat == 'agriculture':
-                        exchange = 'CZCE'
-                    break
-
-            mock_data['data'].append({
-                'symbol': symbol,
-                'commodity': commodity,
-                'contract': contract,
-                'exchange': exchange,
-                'exchange_name': self.config['exchange_mapping'].get(exchange, ''),
-                'name': f'{commodity}{contract}',
-                'multiplier': 10,  # 合约乘数
-                'price_tick': 1,   # 最小变动价位
-                'margin_rate': 0.1,  # 保证金率
-                'status': 'trading',
-            })
-
-        return mock_data
+        """获取模拟合约信息（用于测试或API不可用时）
+        
+        注意：因不同品种的乘数、最小变动价位、保证金率差异巨大，
+        硬编码mock数据会产生错误数据，此处返回空列表。
+        请确保API可用以获取准确的合约信息。
+        """
+        self.logger.warning("合约信息API不可用，不返回硬编码mock数据，以避免各品种乘数/保证金率等参数错误")
+        return {'data': []}
 
     def get_symbol_list(self) -> pd.DataFrame:
         """

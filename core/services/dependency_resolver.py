@@ -59,7 +59,8 @@ class DependencyResolver:
                  event_bus: Optional[EventBus] = None):
         """初始化依赖解析器"""
         self._service_container = service_container or get_service_container()
-        self._event_bus = event_bus or get_event_bus()
+        # HVD-241-P1-B: event_bus or → is not None (EventBus __len__ falsy 陷阱, R240-P0-007)
+        self._event_bus = event_bus if event_bus is not None else get_event_bus()
 
         self._dependency_graph: Dict[Type, ServiceNode] = {}
         self._lock = threading.RLock()
@@ -149,6 +150,28 @@ class DependencyResolver:
                 dfs(service_type, [])
 
         return circular_deps
+
+    def detect_cycles(self, dependencies: Dict[Any, Any]) -> List[List[Any]]:
+        """检测任意依赖图 {node: [deps]} 中的环（UI 依赖可视化调用，此前缺失）。"""
+        cycles: List[List[Any]] = []
+        visited, stack = set(), []
+
+        def dfs(node):
+            if node in stack:
+                cycles.append(stack[stack.index(node):] + [node])
+                return
+            if node in visited:
+                return
+            visited.add(node)
+            stack.append(node)
+            for dep in dependencies.get(node, []) or []:
+                dfs(dep)
+            stack.pop()
+
+        for n in list(dependencies.keys()):
+            if n not in visited:
+                dfs(n)
+        return cycles
 
     def get_initialization_order(self) -> List[Type]:
         """获取初始化顺序（拓扑排序）"""

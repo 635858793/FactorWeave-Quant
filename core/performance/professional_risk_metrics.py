@@ -68,7 +68,8 @@ class ProfessionalRiskMetrics:
                                     returns: pd.Series,
                                     confidence_levels: List[float] = None,
                                     time_horizons: List[int] = None,
-                                    method: str = 'parametric') -> Dict[str, Dict]:
+                                    method: str = 'parametric',
+                                    random_state: int = None) -> Dict[str, Dict]:
         """
         计算符合CFA/FRM标准的综合VaR
 
@@ -111,7 +112,8 @@ class ProfessionalRiskMetrics:
             elif method == 'historical':
                 results = self._calculate_historical_var(returns, confidence_levels, time_horizons)
             elif method == 'monte_carlo':
-                results = self._calculate_monte_carlo_var(returns, confidence_levels, time_horizons)
+                results = self._calculate_monte_carlo_var(returns, confidence_levels, time_horizons,
+                                                          random_state=random_state)
             else:
                 raise ValueError(f"不支持的VaR计算方法: {method}")
 
@@ -229,20 +231,27 @@ class ProfessionalRiskMetrics:
                                    returns: pd.Series,
                                    confidence_levels: List[float],
                                    time_horizons: List[int],
-                                   num_simulations: int = 10000) -> Dict[str, Dict]:
+                                   num_simulations: int = 10000,
+                                   random_state: int = None) -> Dict[str, Dict]:
         """
         蒙特卡洛VaR计算
 
         基于专业风险管理标准的MC模拟
         """
+        rng = np.random.RandomState(random_state)
         results = {}
 
-        # 估计返回分布参数
-        daily_mean = returns.mean()
-        daily_vol = returns.std()
+        # 过滤NaN并估计返回分布参数
+        clean_returns = returns.dropna()
+        if len(clean_returns) < 2:
+            logger.warning("蒙特卡洛VaR: 清理后数据不足")
+            return results
+
+        daily_mean = clean_returns.mean()
+        daily_vol = clean_returns.std()
 
         # 检验正态性假设
-        _, p_value = stats.normaltest(returns.dropna())
+        _, p_value = stats.normaltest(clean_returns)
         distribution_type = 'normal' if p_value > 0.05 else 'empirical'
 
         for conf in confidence_levels:
@@ -252,15 +261,16 @@ class ProfessionalRiskMetrics:
                 # 蒙特卡洛模拟
                 if distribution_type == 'normal':
                     # 使用正态分布模拟
-                    simulated_returns = np.random.normal(
+                    simulated_returns = rng.normal(
                         daily_mean * horizon,
                         daily_vol * np.sqrt(horizon),
                         num_simulations
                     )
                 else:
                     # 使用经验分布重采样
-                    simulated_returns = np.random.choice(
-                        returns.values,
+                    clean_values = clean_returns.values
+                    simulated_returns = rng.choice(
+                        clean_values,
                         size=(num_simulations, horizon),
                         replace=True
                     ).sum(axis=1)
@@ -447,7 +457,7 @@ class ProfessionalRiskMetrics:
                 # Sharpe比率的标准误
                 sharpe_se = np.sqrt((1 + 0.5 * sharpe_ratio**2) / n)
                 # 95%置信区间
-                confidence_95 = 1.96 * sharpe_se
+                confidence_95 = stats.norm.ppf(0.975) * sharpe_se
             else:
                 confidence_95 = float('inf')
 

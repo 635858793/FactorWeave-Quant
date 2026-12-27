@@ -11,7 +11,7 @@ WebGPU状态对话框
 
 from typing import Dict, Any, Optional
 from PyQt5.QtWidgets import (
-    QDialog, QVBoxLayout, QHBoxLayout, QGroupBox, QFormLayout,
+    QVBoxLayout, QHBoxLayout, QGroupBox, QFormLayout,
     QComboBox, QCheckBox, QPushButton, QProgressBar, QLabel,
     QTextEdit, QMessageBox, QSplitter, QFrame, QTabWidget,
     QTableWidget, QTableWidgetItem, QHeaderView, QSlider,
@@ -21,15 +21,19 @@ from PyQt5.QtWidgets import (
 from PyQt5.QtCore import Qt, pyqtSignal, QTimer
 from PyQt5.QtGui import QFont, QIcon, QPalette, QColor
 
+from .base_dialog import BaseDialog
 
-class WebGPUStatusDialog(QDialog):
+
+class WebGPUStatusDialog(BaseDialog):
     """WebGPU状态对话框"""
 
     def __init__(self, parent=None):
-        super().__init__(parent)
-        self.setWindowTitle("WebGPU状态")
-        self.setMinimumSize(900, 700)
-        self.setModal(True)
+        super().__init__(
+            parent,
+            title="WebGPU状态",
+            min_size=(900, 700),
+            settings_key="WebGPUStatusDialog"
+        )
 
         self._create_widgets()
         self._load_status()
@@ -117,16 +121,25 @@ class WebGPUStatusDialog(QDialog):
             webgpu_manager = get_webgpu_manager()
 
             if webgpu_manager and webgpu_manager._initialized:
-                self.webgpu_enabled_label.setText("已启用")
+                self.webgpu_enabled_label.setText("渲染后端已就绪")
                 self.webgpu_enabled_label.setStyleSheet("color: #28a745; font-weight: bold;")
                 self.backend_label.setText(webgpu_manager.current_backend)
-                self.renderer_label.setText("WebGPU渲染器")
+                self.renderer_label.setText("fallback/CPU 渲染器")
 
-                # 获取GPU信息
-                gpu_info = webgpu_manager._webgpu_renderer.get_gpu_info()
+                # 获取GPU信息（WebGPU 假渲染器已移除，改用环境检测的真实 GPU 信息）
+                gpu_info = {}
+                env = getattr(webgpu_manager, '_environment', None)
+                if env is not None:
+                    caps = getattr(env, 'gpu_capabilities', None)
+                    if caps is not None:
+                        gpu_info = {
+                            'name': caps.adapter_name or '未知',
+                            'memory_mb': caps.memory_mb or 0,
+                            'features': caps.webgpu_features or [],
+                        }
                 self.gpu_name_label.setText(gpu_info.get('name', '未知'))
                 self.gpu_memory_label.setText(f"{gpu_info.get('memory_mb', 0)} MB")
-                self.gpu_features_label.setText(", ".join(gpu_info.get('features', [])))
+                self.gpu_features_label.setText(", ".join(gpu_info.get('features', [])) or "无")
 
                 # 获取性能指标
                 stats = webgpu_manager._performance_stats

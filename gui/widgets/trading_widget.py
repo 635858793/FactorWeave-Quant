@@ -13,6 +13,7 @@ import time
 from datetime import datetime
 from PyQt5.QtWebEngineWidgets import QWebEngineView
 import threading
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import pandas as pd
 import plotly.graph_objs as go
 import plotly.io as pio
@@ -137,6 +138,7 @@ class TradingWidget(QWidget):
                 logger.warning(f"获取ThemeManager失败: {e}")
         
         self.process_manager = AnalysisProcessManager()
+        self._position_price_timer = None
 
         try:
             # 初始化服务
@@ -144,6 +146,9 @@ class TradingWidget(QWidget):
 
             # 初始化UI
             self.init_ui()
+
+            # 初始化持仓价格定时刷新器
+            self._init_position_price_timer()
 
             # 连接信号
             self.connect_signals()
@@ -214,9 +219,6 @@ class TradingWidget(QWidget):
             params_group = QGroupBox("参数设置")
             params_layout = QFormLayout(params_group)
 
-            # 添加参数控件
-            self.param_controls = {}
-
             # 创建交易按钮
             buttons_layout = QHBoxLayout()
 
@@ -236,6 +238,100 @@ class TradingWidget(QWidget):
             layout.addWidget(strategy_group)
             layout.addWidget(params_group)
             layout.addLayout(buttons_layout)
+
+            # 创建分析操作按钮
+            analysis_buttons_layout = QHBoxLayout()
+            self.signal_btn = QPushButton("计算信号")
+            analysis_buttons_layout.addWidget(self.signal_btn)
+            self.backtest_btn = QPushButton("运行回测")
+            analysis_buttons_layout.addWidget(self.backtest_btn)
+            layout.addLayout(analysis_buttons_layout)
+
+            # 创建策略参数输入控件
+            strategy_params_group = QGroupBox("策略参数")
+            strategy_params_layout = QFormLayout(strategy_params_group)
+
+            self.ma_short_spin = QSpinBox()
+            self.ma_short_spin.setRange(2, 120)
+            self.ma_short_spin.setValue(5)
+            strategy_params_layout.addRow("MA短周期:", self.ma_short_spin)
+
+            self.ma_long_spin = QSpinBox()
+            self.ma_long_spin.setRange(5, 250)
+            self.ma_long_spin.setValue(10)
+            strategy_params_layout.addRow("MA长周期:", self.ma_long_spin)
+
+            self.macd_short_spin = QSpinBox()
+            self.macd_short_spin.setRange(5, 50)
+            self.macd_short_spin.setValue(7)
+            strategy_params_layout.addRow("MACD快线:", self.macd_short_spin)
+
+            self.macd_long_spin = QSpinBox()
+            self.macd_long_spin.setRange(10, 100)
+            self.macd_long_spin.setValue(26)
+            strategy_params_layout.addRow("MACD慢线:", self.macd_long_spin)
+
+            self.macd_signal_spin = QSpinBox()
+            self.macd_signal_spin.setRange(2, 20)
+            self.macd_signal_spin.setValue(9)
+            strategy_params_layout.addRow("MACD信号:", self.macd_signal_spin)
+
+            self.kdj_n_spin = QSpinBox()
+            self.kdj_n_spin.setRange(3, 30)
+            self.kdj_n_spin.setValue(9)
+            strategy_params_layout.addRow("KDJ N:", self.kdj_n_spin)
+
+            self.kdj_m1_spin = QSpinBox()
+            self.kdj_m1_spin.setRange(1, 10)
+            self.kdj_m1_spin.setValue(3)
+            strategy_params_layout.addRow("KDJ M1:", self.kdj_m1_spin)
+
+            self.kdj_m2_spin = QSpinBox()
+            self.kdj_m2_spin.setRange(1, 10)
+            self.kdj_m2_spin.setValue(3)
+            strategy_params_layout.addRow("KDJ M2:", self.kdj_m2_spin)
+
+            # 回测参数
+            backtest_params_group = QGroupBox("回测参数")
+            backtest_params_layout = QFormLayout(backtest_params_group)
+
+            self.initial_cash_spin = QDoubleSpinBox()
+            self.initial_cash_spin.setRange(1000, 100000000)
+            self.initial_cash_spin.setValue(100000.0)
+            self.initial_cash_spin.setPrefix("¥")
+            backtest_params_layout.addRow("初始资金:", self.initial_cash_spin)
+
+            self.commission_spin = QDoubleSpinBox()
+            self.commission_spin.setRange(0.0, 0.1)
+            self.commission_spin.setSingleStep(0.0001)
+            self.commission_spin.setDecimals(6)
+            self.commission_spin.setValue(0.0003)
+            backtest_params_layout.addRow("佣金率:", self.commission_spin)
+
+            self.slippage_spin = QDoubleSpinBox()
+            self.slippage_spin.setRange(0.0, 0.1)
+            self.slippage_spin.setSingleStep(0.0001)
+            self.slippage_spin.setDecimals(6)
+            self.slippage_spin.setValue(0.0001)
+            backtest_params_layout.addRow("滑点:", self.slippage_spin)
+
+            layout.addWidget(strategy_params_group)
+            layout.addWidget(backtest_params_group)
+
+            # 填充 param_controls 字典
+            self.param_controls = {
+                'ma_short': self.ma_short_spin,
+                'ma_long': self.ma_long_spin,
+                'macd_short': self.macd_short_spin,
+                'macd_long': self.macd_long_spin,
+                'macd_signal': self.macd_signal_spin,
+                'kdj_n': self.kdj_n_spin,
+                'kdj_m1': self.kdj_m1_spin,
+                'kdj_m2': self.kdj_m2_spin,
+                'initial_cash': self.initial_cash_spin,
+                'commission_rate': self.commission_spin,
+                'slippage': self.slippage_spin,
+            }
 
             # 新增：创建绩效指标表格并放入滚动区
             self.performance_table = QTableWidget()
@@ -292,11 +388,6 @@ class TradingWidget(QWidget):
             # 连接策略选择信号
             self.strategy_combo.currentTextChanged.connect(
                 self.on_strategy_changed)
-
-            # 连接按钮信号
-            self.buy_button.clicked.connect(self.execute_buy)
-            self.sell_button.clicked.connect(self.execute_sell)
-            self.cancel_button.clicked.connect(self.cancel_order)
 
             logger.info("信号连接完成")
 
@@ -367,12 +458,11 @@ class TradingWidget(QWidget):
                 quantity = quantity_spin.value()
                 amount = current_price * quantity
 
-                # 创建订单
                 from core.services.trading_service import TradingOrder, OrderType, OrderSide
                 from decimal import Decimal
 
                 order = TradingOrder(
-                    order_id=f"order_{datetime.now().strftime('%Y%m%d%H%M%S')}",
+                    order_id=f"order_{datetime.now().strftime('%Y%m%d%H%M%S%f')}",
                     symbol=self.current_stock,
                     symbol_name=self.current_stock,
                     order_type=OrderType.MARKET,
@@ -381,11 +471,10 @@ class TradingWidget(QWidget):
                     price=Decimal(str(current_price))
                 )
 
-                # 使用交易确认与风控服务验证订单
                 if self._trading_confirmation_service:
                     try:
                         confirmation_result = self._trading_confirmation_service.confirm_order(order)
-                        
+
                         if not confirmation_result.get('approved', False):
                             error_msg = confirmation_result.get('error', '订单验证失败')
                             QMessageBox.warning(self, "买入失败", f"订单验证失败: {error_msg}")
@@ -395,7 +484,34 @@ class TradingWidget(QWidget):
                         QMessageBox.warning(self, "买入失败", f"订单验证异常: {str(e)}")
                         return
 
-                # 执行买入逻辑
+                if self._trading_service:
+                    try:
+                        success, result = self._trading_service.create_order(
+                            symbol=self.current_stock,
+                            symbol_name=self.current_stock,
+                            order_type=OrderType.MARKET,
+                            side=OrderSide.BUY,
+                            quantity=quantity,
+                            price=Decimal(str(current_price))
+                        )
+                        if not success:
+                            QMessageBox.warning(self, "买入失败", f"创建订单失败: {result}")
+                            return
+                        order_id = result
+
+                        success, message = self._trading_service.execute_order(
+                            order_id, Decimal(str(current_price))
+                        )
+                        if not success:
+                            QMessageBox.warning(self, "买入失败", f"执行订单失败: {message}")
+                            return
+                    except Exception as e:
+                        logger.error(f"交易服务调用异常: {e}")
+                        QMessageBox.warning(self, "买入失败", f"交易服务异常: {str(e)}")
+                        return
+                else:
+                    logger.warning("TradingService 不可用，仅记录本地交易")
+
                 trade_record = {
                     'time': datetime.now(),
                     'stock_code': self.current_stock,
@@ -403,16 +519,11 @@ class TradingWidget(QWidget):
                     'price': current_price,
                     'quantity': quantity,
                     'amount': amount,
-                    'fee': amount * 0.0003  # 假设手续费为0.03%
+                    'fee': amount * 0.0003
                 }
 
-                # 更新持仓
                 self._update_position(trade_record)
-
-                # 记录交易
                 self._record_trade(trade_record)
-
-                # 发送信号
                 self.trade_executed.emit(trade_record)
 
                 QMessageBox.information(self, "买入成功",
@@ -475,8 +586,9 @@ class TradingWidget(QWidget):
             quantity_layout = QHBoxLayout()
             quantity_layout.addWidget(QLabel("卖出数量:"))
             quantity_spin = QSpinBox()
-            quantity_spin.setRange(100, position['quantity'])
-            quantity_spin.setValue(min(100, position['quantity']))
+            sell_min_qty = min(100, position['quantity'])
+            quantity_spin.setRange(sell_min_qty, position['quantity'])
+            quantity_spin.setValue(sell_min_qty)
             quantity_spin.setSingleStep(100)
             quantity_layout.addWidget(quantity_spin)
             layout.addLayout(quantity_layout)
@@ -525,12 +637,11 @@ class TradingWidget(QWidget):
                 quantity = quantity_spin.value()
                 amount = current_price * quantity
 
-                # 创建订单
                 from core.services.trading_service import TradingOrder, OrderType, OrderSide
                 from decimal import Decimal
 
                 order = TradingOrder(
-                    order_id=f"order_{datetime.now().strftime('%Y%m%d%H%M%S')}",
+                    order_id=f"order_{datetime.now().strftime('%Y%m%d%H%M%S%f')}",
                     symbol=self.current_stock,
                     symbol_name=self.current_stock,
                     order_type=OrderType.MARKET,
@@ -539,11 +650,10 @@ class TradingWidget(QWidget):
                     price=Decimal(str(current_price))
                 )
 
-                # 使用交易确认与风控服务验证订单
                 if self._trading_confirmation_service:
                     try:
                         confirmation_result = self._trading_confirmation_service.confirm_order(order)
-                        
+
                         if not confirmation_result.get('approved', False):
                             error_msg = confirmation_result.get('error', '订单验证失败')
                             QMessageBox.warning(self, "卖出失败", f"订单验证失败: {error_msg}")
@@ -553,7 +663,34 @@ class TradingWidget(QWidget):
                         QMessageBox.warning(self, "卖出失败", f"订单验证异常: {str(e)}")
                         return
 
-                # 执行卖出逻辑
+                if self._trading_service:
+                    try:
+                        success, result = self._trading_service.create_order(
+                            symbol=self.current_stock,
+                            symbol_name=self.current_stock,
+                            order_type=OrderType.MARKET,
+                            side=OrderSide.SELL,
+                            quantity=quantity,
+                            price=Decimal(str(current_price))
+                        )
+                        if not success:
+                            QMessageBox.warning(self, "卖出失败", f"创建订单失败: {result}")
+                            return
+                        order_id = result
+
+                        success, message = self._trading_service.execute_order(
+                            order_id, Decimal(str(current_price))
+                        )
+                        if not success:
+                            QMessageBox.warning(self, "卖出失败", f"执行订单失败: {message}")
+                            return
+                    except Exception as e:
+                        logger.error(f"交易服务调用异常: {e}")
+                        QMessageBox.warning(self, "卖出失败", f"交易服务异常: {str(e)}")
+                        return
+                else:
+                    logger.warning("TradingService 不可用，仅记录本地交易")
+
                 trade_record = {
                     'time': datetime.now(),
                     'stock_code': self.current_stock,
@@ -561,13 +698,10 @@ class TradingWidget(QWidget):
                     'price': current_price,
                     'quantity': quantity,
                     'amount': amount,
-                    'fee': amount * 0.0003  # 假设手续费为0.03%
+                    'fee': amount * 0.0003
                 }
 
-                # 更新持仓
                 self._update_position(trade_record)
-
-                # 记录交易
                 self._record_trade(trade_record)
 
                 # 发送信号
@@ -611,9 +745,9 @@ class TradingWidget(QWidget):
             order_table.setColumnCount(5)
             order_table.setHorizontalHeaderLabels(
                 ["订单ID", "股票代码", "类型", "价格", "数量"])
+            order_table.setRowCount(len(pending_orders))
 
             for i, order in enumerate(pending_orders):
-                order_table.insertRow(i)
                 order_table.setItem(i, 0, QTableWidgetItem(str(order['id'])))
                 order_table.setItem(
                     i, 1, QTableWidgetItem(order['stock_code']))
@@ -640,10 +774,19 @@ class TradingWidget(QWidget):
                 current_row = order_table.currentRow()
                 if current_row >= 0:
                     order = pending_orders[current_row]
-                    self._cancel_order(order['id'])
-                    QMessageBox.information(
-                        self, "撤单成功", f"订单 {order['id']} 已撤销")
-                    cancel_dialog.accept()
+                    try:
+                        self._cancel_order(order['id'])
+                        QMessageBox.information(
+                            self, "撤单成功", f"订单 {order['id']} 已撤销")
+                        cancel_dialog.accept()
+                    except Exception as e:
+                        reply = QMessageBox.question(
+                            self, "撤单失败",
+                            f"撤销订单 {order['id']} 失败:\n{str(e)}\n\n是否重试？",
+                            QMessageBox.Yes | QMessageBox.No
+                        )
+                        if reply == QMessageBox.Yes:
+                            cancel_selected()
                 else:
                     QMessageBox.warning(self, "撤单失败", "请选择要撤销的订单")
 
@@ -651,10 +794,21 @@ class TradingWidget(QWidget):
                 reply = QMessageBox.question(self, "确认撤单", "确定要撤销所有订单吗？",
                                              QMessageBox.Yes | QMessageBox.No)
                 if reply == QMessageBox.Yes:
+                    failed_orders = []
                     for order in pending_orders:
-                        self._cancel_order(order['id'])
-                    QMessageBox.information(
-                        self, "撤单成功", f"已撤销 {len(pending_orders)} 个订单")
+                        try:
+                            self._cancel_order(order['id'])
+                        except Exception as e:
+                            failed_orders.append(order['id'])
+                            logger.error(f"撤单失败 {order['id']}: {e}")
+                    if failed_orders:
+                        QMessageBox.warning(
+                            self, "部分撤单失败",
+                            f"以下订单撤单失败: {', '.join(failed_orders)}"
+                        )
+                    else:
+                        QMessageBox.information(
+                            self, "撤单成功", f"已撤销 {len(pending_orders)} 个订单")
                     cancel_dialog.accept()
 
             cancel_btn.clicked.connect(cancel_selected)
@@ -684,8 +838,7 @@ class TradingWidget(QWidget):
                 code = stock_info
             if not isinstance(code, str) or not code.strip():
                 self.current_stock = None
-                if True:  # 使用Loguru日志
-                    log_structured("update_stock: 股票信息无效，未能提取到股票代码", level="error")
+                logger.error("update_stock: 股票信息无效，未能提取到股票代码")
                 QMessageBox.warning(
                     self, "股票选择错误", "update_stock：未能提取到有效的股票代码，请重新选择股票！")
                 return
@@ -710,32 +863,27 @@ class TradingWidget(QWidget):
         try:
             self.current_signals = signals
 
-            # 清空信号表格
-            self.signal_table.setRowCount(0)
+            self.signal_table.setRowCount(len(signals))
 
-            # 添加信号数据
-            for signal in signals:
-                row = self.signal_table.rowCount()
-                self.signal_table.insertRow(row)
-
+            for i, signal in enumerate(signals):
                 self.signal_table.setItem(
-                    row, 0,
+                    i, 0,
                     QTableWidgetItem(signal['time'].strftime('%Y-%m-%d'))
                 )
                 self.signal_table.setItem(
-                    row, 1,
+                    i, 1,
                     QTableWidgetItem(signal['type'])
                 )
                 self.signal_table.setItem(
-                    row, 2,
+                    i, 2,
                     QTableWidgetItem(signal['signal'])
                 )
                 self.signal_table.setItem(
-                    row, 3,
+                    i, 3,
                     QTableWidgetItem(f"{signal['price']:.3f}")
                 )
                 self.signal_table.setItem(
-                    row, 4,
+                    i, 4,
                     QTableWidgetItem(f"{signal['strength']:.4f}")
                 )
 
@@ -754,29 +902,24 @@ class TradingWidget(QWidget):
             perf = results.get('performance') or results.get('metrics') or {}
             risk = results.get('risk', {})
             trades = results.get('trades', [])
-            # 绩效表格
-            self.performance_table.setRowCount(0)
+            perf_items = list(perf.items())
+            self.performance_table.setRowCount(len(perf_items))
             font_bold = QFont()
             font_bold.setBold(True)
-            for i, (k, v) in enumerate(perf.items()):
-                row = self.performance_table.rowCount()
-                self.performance_table.insertRow(row)
+            for i, (k, v) in enumerate(perf_items):
                 item0 = QTableWidgetItem(str(k))
                 item1 = QTableWidgetItem(
                     f"{v:.4f}" if isinstance(v, float) else str(v))
-                # 彩色分组
                 if '率' in k or 'return' in k:
                     item1.setForeground(
                         QColor('green') if v >= 0 else QColor('red'))
-                # 斑马纹
-                if row % 2 == 0:
+                if i % 2 == 0:
                     item0.setBackground(QBrush(QColor(245, 245, 250)))
                     item1.setBackground(QBrush(QColor(245, 245, 250)))
-                # 加粗
                 item0.setFont(font_bold)
                 item1.setFont(font_bold)
-                self.performance_table.setItem(row, 0, item0)
-                self.performance_table.setItem(row, 1, item1)
+                self.performance_table.setItem(i, 0, item0)
+                self.performance_table.setItem(i, 1, item1)
             self.performance_table.setSortingEnabled(True)
             self.performance_table.setSelectionBehavior(
                 QAbstractItemView.SelectRows)
@@ -785,23 +928,21 @@ class TradingWidget(QWidget):
             self.performance_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
             self.performance_table.setStyleSheet(
                 "QTableWidget {border-radius: 8px; border: 1px solid #d0d0d0; background: #fff;}")
-            # 风险表格
-            self.risk_table.setRowCount(0)
-            for i, (k, v) in enumerate(risk.items()):
-                row = self.risk_table.rowCount()
-                self.risk_table.insertRow(row)
+            risk_items = list(risk.items())
+            self.risk_table.setRowCount(len(risk_items))
+            for i, (k, v) in enumerate(risk_items):
                 item0 = QTableWidgetItem(str(k))
                 item1 = QTableWidgetItem(
                     f"{v:.4f}" if isinstance(v, float) else str(v))
                 if 'drawdown' in k or '风险' in k:
                     item1.setForeground(QColor('red'))
-                if row % 2 == 0:
+                if i % 2 == 0:
                     item0.setBackground(QBrush(QColor(245, 245, 250)))
                     item1.setBackground(QBrush(QColor(245, 245, 250)))
                 item0.setFont(font_bold)
                 item1.setFont(font_bold)
-                self.risk_table.setItem(row, 0, item0)
-                self.risk_table.setItem(row, 1, item1)
+                self.risk_table.setItem(i, 0, item0)
+                self.risk_table.setItem(i, 1, item1)
             self.risk_table.setSortingEnabled(True)
             self.risk_table.setSelectionBehavior(QAbstractItemView.SelectRows)
             self.risk_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
@@ -889,45 +1030,38 @@ class TradingWidget(QWidget):
         perf_table = QTableWidget()
         perf_table.setColumnCount(2)
         perf_table.setHorizontalHeaderLabels(["绩效指标", "数值"])
-        for k, v in perf.items():
-            row = perf_table.rowCount()
-            perf_table.insertRow(row)
-            item0 = QTableWidgetItem(str(k))
-            item1 = QTableWidgetItem(
-                f"{v:.4f}" if isinstance(v, float) else str(v))
-            perf_table.setItem(row, 0, item0)
-            perf_table.setItem(row, 1, item1)
+        perf_items = list(perf.items())
+        perf_table.setRowCount(len(perf_items))
+        for i, (k, v) in enumerate(perf_items):
+            perf_table.setItem(i, 0, QTableWidgetItem(str(k)))
+            perf_table.setItem(i, 1, QTableWidgetItem(
+                f"{v:.4f}" if isinstance(v, float) else str(v)))
         perf_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
         layout.addWidget(QLabel("绩效指标："))
         layout.addWidget(perf_table)
-        # 风险
         risk = results.get('risk', {})
         risk_table = QTableWidget()
         risk_table.setColumnCount(2)
         risk_table.setHorizontalHeaderLabels(["风险指标", "数值"])
-        for k, v in risk.items():
-            row = risk_table.rowCount()
-            risk_table.insertRow(row)
-            item0 = QTableWidgetItem(str(k))
-            item1 = QTableWidgetItem(
-                f"{v:.4f}" if isinstance(v, float) else str(v))
-            risk_table.setItem(row, 0, item0)
-            risk_table.setItem(row, 1, item1)
+        risk_items = list(risk.items())
+        risk_table.setRowCount(len(risk_items))
+        for i, (k, v) in enumerate(risk_items):
+            risk_table.setItem(i, 0, QTableWidgetItem(str(k)))
+            risk_table.setItem(i, 1, QTableWidgetItem(
+                f"{v:.4f}" if isinstance(v, float) else str(v)))
         risk_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
         layout.addWidget(QLabel("风险指标："))
         layout.addWidget(risk_table)
-        # 交易明细
         trades = results.get('trades', [])
         if trades:
             trades_table = QTableWidget()
             trades_table.setColumnCount(len(trades[0]))
             trades_table.setHorizontalHeaderLabels(list(trades[0].keys()))
-            for trade in trades:
-                row = trades_table.rowCount()
-                trades_table.insertRow(row)
+            trades_table.setRowCount(len(trades))
+            for i, trade in enumerate(trades):
                 for col, k in enumerate(trade.keys()):
                     trades_table.setItem(
-                        row, col, QTableWidgetItem(str(trade[k])))
+                        i, col, QTableWidgetItem(str(trade[k])))
             trades_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
             layout.addWidget(QLabel("交易明细："))
             layout.addWidget(trades_table)
@@ -1077,7 +1211,7 @@ class TradingWidget(QWidget):
         try:
             strategy_name = self.strategy_combo.currentText()
             if not strategy_name or strategy_name == "自定义策略":
-                QMessageBox.warning(self, "提示", "请选择一个有效的策略。")
+                QTimer.singleShot(0, lambda: QMessageBox.warning(self, "提示", "请选择一个有效的策略。"))
                 return None
 
             logger.info(f"开始计算信号，策略: {strategy_name}")
@@ -1086,7 +1220,7 @@ class TradingWidget(QWidget):
             if self._trading_service and hasattr(self._trading_service, 'calculate_signals'):
                 signals = self._trading_service.calculate_signals(
                     stock_code=self.current_stock.strip(),
-                    kdata=kdata,
+                    kdata=self._kdata_cache.get(self.current_stock.strip()) if hasattr(self, '_kdata_cache') else None,
                     strategy=strategy_name
                 )
             else:
@@ -1098,8 +1232,8 @@ class TradingWidget(QWidget):
 
             logger.info(f"成功计算 {len(signals)} 个信号")
 
-            # 更新UI
-            self.update_signals(signals)
+            # 更新UI —— 通过QTimer.singleShot调度回主线程执行
+            QTimer.singleShot(0, lambda s=signals: self.update_signals(s))
 
             return {"signals": signals}
         except Exception as e:
@@ -1140,6 +1274,29 @@ class TradingWidget(QWidget):
         except Exception as e:
             logger.error(f"处理策略变更失败: {str(e)}")
 
+    def update_parameters_visibility(self):
+        """根据当前选择的策略显示/隐藏对应的参数控件"""
+        strategy_name = self.strategy_combo.currentText() if hasattr(self, 'strategy_combo') else ""
+
+        if hasattr(self, 'ma_short_spin'):
+            self.ma_short_spin.setVisible(strategy_name == "MA策略")
+        if hasattr(self, 'ma_long_spin'):
+            self.ma_long_spin.setVisible(strategy_name == "MA策略")
+
+        if hasattr(self, 'macd_short_spin'):
+            self.macd_short_spin.setVisible(strategy_name == "MACD策略")
+        if hasattr(self, 'macd_long_spin'):
+            self.macd_long_spin.setVisible(strategy_name == "MACD策略")
+        if hasattr(self, 'macd_signal_spin'):
+            self.macd_signal_spin.setVisible(strategy_name == "MACD策略")
+
+        if hasattr(self, 'kdj_n_spin'):
+            self.kdj_n_spin.setVisible(strategy_name == "KDJ策略")
+        if hasattr(self, 'kdj_m1_spin'):
+            self.kdj_m1_spin.setVisible(strategy_name == "KDJ策略")
+        if hasattr(self, 'kdj_m2_spin'):
+            self.kdj_m2_spin.setVisible(strategy_name == "KDJ策略")
+
     def refresh(self) -> None:
         """
         刷新交易控件内容，异常只记录日志不抛出。
@@ -1171,7 +1328,7 @@ class TradingWidget(QWidget):
         try:
             if not self.current_stock or not isinstance(self.current_stock, str) or not self.current_stock.strip():
                 logger.warning("请先选择股票")
-                QMessageBox.warning(self, "回测错误", "未选择有效的股票代码，请先选择股票！")
+                QTimer.singleShot(0, lambda: QMessageBox.warning(self, "回测错误", "未选择有效的股票代码，请先选择股票！"))
                 return
             strategy = self.strategy_combo.currentText()
             params = {}
@@ -1237,50 +1394,39 @@ class TradingWidget(QWidget):
             if kdata is None or kdata.empty:
                 raise ValueError("无法获取股票数据 - 所有数据源都失败")
 
-                # 生成交易信号（简化版）
-                signal_data = kdata.copy()
-                signal_data['signal'] = 0
+            signal_data = kdata.copy()
+            signal_data['signal'] = 0
 
-                # 根据策略生成信号
-                if strategy == "均线策略":
-                    ma_short = signal_data['close'].rolling(window=5).mean()
-                    ma_long = signal_data['close'].rolling(window=20).mean()
-                    signal_data.loc[ma_short > ma_long, 'signal'] = 1
-                    signal_data.loc[ma_short < ma_long, 'signal'] = -1
+            if strategy == "均线策略":
+                ma_short = signal_data['close'].rolling(window=5).mean()
+                ma_long = signal_data['close'].rolling(window=20).mean()
+                signal_data.loc[ma_short > ma_long, 'signal'] = 1
+                signal_data.loc[ma_short < ma_long, 'signal'] = -1
 
-                # 创建回测引擎
-                engine = UnifiedBacktestEngine(
-                    backtest_level=BacktestLevel.PROFESSIONAL)
+            engine = UnifiedBacktestEngine(
+                backtest_level=BacktestLevel.PROFESSIONAL)
 
-                # 运行回测
-                result = engine.run_backtest(
-                    data=signal_data,
-                    initial_capital=params['initial_cash'],
-                    position_size=0.9,
-                    commission_pct=params['commission_rate'],
-                    slippage_pct=params['slippage']
-                )
+            result = engine.run_backtest(
+                data=signal_data,
+                initial_capital=params['initial_cash'],
+                position_size=0.9,
+                commission_pct=params['commission_rate'],
+                slippage_pct=params['slippage']
+            )
 
-                # 提取结果
-                backtest_result = result['backtest_result']
-                risk_metrics = result['risk_metrics']
+            metrics = {
+                'total_return': result.get('total_return', 0.0),
+                'annual_return': result.get('annualized_return', 0.0),
+                'max_drawdown': result.get('max_drawdown', 0.0),
+                'sharpe_ratio': result.get('sharpe_ratio', 0.0),
+                'volatility': result.get('volatility', 0.0),
+                'win_rate': result.get('win_rate', 0.0),
+                'profit_loss_ratio': result.get('profit_factor', 0.0),
+                'final_capital': result.get('final_equity', params['initial_cash']),
+                'total_trades': result.get('total_trades', 0)
+            }
 
-                # 转换为兼容格式
-                metrics = {
-                    'total_return': risk_metrics.total_return,
-                    'annual_return': risk_metrics.annualized_return,
-                    'max_drawdown': risk_metrics.max_drawdown,
-                    'sharpe_ratio': risk_metrics.sharpe_ratio,
-                    'volatility': risk_metrics.volatility,
-                    'win_rate': getattr(risk_metrics, 'win_rate', 0),
-                    'profit_loss_ratio': getattr(risk_metrics, 'profit_loss_ratio', 0),
-                    'final_capital': backtest_result['capital'].iloc[-1],
-                    'total_trades': len(backtest_result[backtest_result['signal'] != 0])
-                }
-            else:
-                raise ValueError("无法获取主窗口或股票数据")
-
-            self.update_backtest_results(metrics)
+            QTimer.singleShot(0, lambda m=metrics: self.update_backtest_results(m))
             logger.info("回测完成")
         except Exception as e:
             error_msg = f"回测失败: {str(e)}"
@@ -1299,38 +1445,84 @@ class TradingWidget(QWidget):
         self.process_manager.add_step(AnalysisStep('signal_gen', '信号生成'))
         self.process_manager.add_step(AnalysisStep('performance', '绩效计算'))
         self.process_manager.add_step(AnalysisStep('result', '结果展示'))
-        # 参数校验
-        self.process_manager.start_step('param_check')
-        # ...参数校验逻辑...
-        # 校验通过
-        self.process_manager.finish_step('param_check', success=True)
-        self.analysis_progress.emit(
-            {'step_id': 'param_check', 'status': 'success', 'msg': '参数校验通过'})
-        # 数据加载
-        self.process_manager.start_step('data_load')
-        # ...数据加载逻辑...
-        self.process_manager.finish_step('data_load', success=True)
-        self.analysis_progress.emit(
-            {'step_id': 'data_load', 'status': 'success', 'msg': '数据加载完成'})
-        # 信号生成
-        self.process_manager.start_step('signal_gen')
-        # ...信号生成逻辑...
-        self.process_manager.finish_step('signal_gen', success=True)
-        self.analysis_progress.emit(
-            {'step_id': 'signal_gen', 'status': 'success', 'msg': '信号生成完成'})
-        # 绩效计算
-        self.process_manager.start_step('performance')
-        # ...绩效计算逻辑...
-        self.process_manager.finish_step('performance', success=True)
-        self.analysis_progress.emit(
-            {'step_id': 'performance', 'status': 'success', 'msg': '绩效计算完成'})
-        # 结果展示
-        self.process_manager.start_step('result')
-        # ...结果展示逻辑...
-        self.process_manager.finish_step('result', success=True)
-        self.analysis_progress.emit(
-            {'step_id': 'result', 'status': 'success', 'msg': '结果展示完成'})
-        # ... existing code ...
+
+        try:
+            self.process_manager.start_step('param_check')
+            if not self.current_stock or not isinstance(self.current_stock, str) or not self.current_stock.strip():
+                self.process_manager.finish_step('param_check', success=False, error='未选择有效的股票代码')
+                self.analysis_progress.emit(
+                    {'step_id': 'param_check', 'status': 'failed', 'msg': '参数校验失败：未选择有效的股票代码'})
+                return {'error': '未选择有效的股票代码'}
+            self.process_manager.finish_step('param_check', success=True)
+            self.analysis_progress.emit(
+                {'step_id': 'param_check', 'status': 'success', 'msg': f'参数校验通过: {self.current_stock.strip()}'})
+
+            self.process_manager.start_step('data_load')
+            kdata = None
+            from core.containers import get_service_container
+            from core.services import StockService, AssetService
+            from core.plugin_types import AssetType
+            service_container = get_service_container()
+            try:
+                asset_service = service_container.resolve(AssetService)
+                if asset_service:
+                    kdata = asset_service.get_historical_data(
+                        symbol=self.current_stock.strip(), asset_type=AssetType.STOCK_A, period='D')
+            except Exception:
+                pass
+            if kdata is None or (hasattr(kdata, 'empty') and kdata.empty):
+                stock_service = service_container.get_service(StockService)
+                if stock_service:
+                    kdata = stock_service.get_kdata(self.current_stock.strip())
+            if kdata is None or kdata.empty:
+                self.process_manager.finish_step('data_load', success=False, error='无法获取股票数据')
+                self.analysis_progress.emit(
+                    {'step_id': 'data_load', 'status': 'failed', 'msg': '数据加载失败'})
+                return {'error': '无法获取股票数据'}
+            self.process_manager.finish_step('data_load', success=True)
+            self.analysis_progress.emit(
+                {'step_id': 'data_load', 'status': 'success', 'msg': f'数据加载完成: {len(kdata)} 条'})
+
+            self.process_manager.start_step('signal_gen')
+            try:
+                signals_result = self._calculate_signals_impl()
+                if signals_result and signals_result.get('error'):
+                    self.process_manager.finish_step('signal_gen', success=False, error=signals_result['error'])
+                    self.analysis_progress.emit(
+                        {'step_id': 'signal_gen', 'status': 'failed', 'msg': signals_result['error']})
+                    return {'error': signals_result['error']}
+                self.process_manager.finish_step('signal_gen', success=True)
+                self.analysis_progress.emit(
+                    {'step_id': 'signal_gen', 'status': 'success', 'msg': '信号生成完成'})
+            except Exception as e:
+                self.process_manager.finish_step('signal_gen', success=False, error=str(e))
+                self.analysis_progress.emit(
+                    {'step_id': 'signal_gen', 'status': 'failed', 'msg': f'信号生成失败: {e}'})
+                return {'error': str(e)}
+
+            self.process_manager.start_step('performance')
+            try:
+                self._run_backtest_impl()
+                self.process_manager.finish_step('performance', success=True)
+                self.analysis_progress.emit(
+                    {'step_id': 'performance', 'status': 'success', 'msg': '绩效计算完成'})
+            except Exception as e:
+                self.process_manager.finish_step('performance', success=False, error=str(e))
+                self.analysis_progress.emit(
+                    {'step_id': 'performance', 'status': 'failed', 'msg': f'绩效计算失败: {e}'})
+                return {'error': str(e)}
+
+            self.process_manager.start_step('result')
+            self.process_manager.finish_step('result', success=True)
+            self.analysis_progress.emit(
+                {'step_id': 'result', 'status': 'success', 'msg': '结果展示完成'})
+            return {'status': 'completed'}
+
+        except Exception as e:
+            logger.error(f"分析流程异常: {e}")
+            self.analysis_progress.emit(
+                {'step_id': 'result', 'status': 'failed', 'msg': f'分析失败: {e}'})
+            return {'error': str(e)}
 
     def set_parameters(self, params: Dict[str, Any]):
         """
@@ -1791,58 +1983,60 @@ class TradingWidget(QWidget):
                     progress_callback(0, total)
                 return [{'error': f'celery分布式执行失败: {str(e)}'}]
         else:
-            # 本地多线程
-            def worker():
-                done = 0
+            # 本地多线程 - 使用ThreadPoolExecutor确保结果可靠返回
+            futures = []
+            with ThreadPoolExecutor(max_workers=os.cpu_count() or 4) as executor:
                 for code in stock_list:
                     for strategy in strategy_list:
                         for params in param_grid:
-                            try:
-                                # 使用服务容器获取交易服务
-                                from core.containers import get_service_container
-                                from core.services.trading_service import TradingService
-                                service_container = get_service_container()
-                                ts = service_container.resolve(TradingService)
-                                if not ts:
-                                    results.append({'code': code, 'strategy': strategy, 'params': params, 'error': '交易服务不可用'})
-                                    done += 1
-                                    if progress_callback:
-                                        progress_callback(done, total)
-                                    continue
-
-                                if ts and hasattr(ts, 'set_current_stock'):
-                                    ts.set_current_stock(code)
-                                if ts and hasattr(ts, 'get_kdata'):
-                                    kdata = ts.get_kdata(code)
-                                p = dict(params)
-                                p['strategy'] = strategy
-                                # 使用直接调用 UnifiedBacktestEngine 的方式
+                            def task(c=code, s=strategy, p=params):
                                 try:
-                                    from backtest.unified_backtest_engine import UnifiedBacktestEngine, BacktestLevel
-                                    if kdata is not None and not kdata.empty:
-                                        signal_data = kdata.copy()
-                                        signal_data['signal'] = 0
-                                        engine = UnifiedBacktestEngine(backtest_level=BacktestLevel.PROFESSIONAL)
-                                        result = engine.run_backtest(
-                                            data=signal_data,
-                                            initial_capital=p.get('initial_cash', 100000),
-                                            commission_pct=p.get('commission_rate', 0.001),
-                                            slippage_pct=p.get('slippage', 0.001)
-                                        )
-                                        res = result.to_dict() if hasattr(result, 'to_dict') else result
-                                    else:
-                                        res = {'error': '无法获取股票数据'}
+                                    from core.containers import get_service_container as _gsc
+                                    from core.services.trading_service import TradingService
+                                    service_container = _gsc()
+                                    ts = service_container.resolve(TradingService)
+                                    if not ts:
+                                        return {'code': c, 'strategy': s, 'params': p, 'error': '交易服务不可用'}
+
+                                    kdata = None
+                                    if ts and hasattr(ts, 'set_current_stock'):
+                                        ts.set_current_stock(c)
+                                    if ts and hasattr(ts, 'get_kdata'):
+                                        kdata = ts.get_kdata(c)
+                                    pdict = dict(p)
+                                    pdict['strategy'] = s
+                                    try:
+                                        from backtest.unified_backtest_engine import UnifiedBacktestEngine, BacktestLevel
+                                        if kdata is not None and not kdata.empty:
+                                            signal_data = kdata.copy()
+                                            signal_data['signal'] = 0
+                                            engine = UnifiedBacktestEngine(backtest_level=BacktestLevel.PROFESSIONAL)
+                                            result = engine.run_backtest(
+                                                data=signal_data,
+                                                initial_capital=pdict.get('initial_cash', 100000),
+                                                commission_pct=pdict.get('commission_rate', 0.001),
+                                                slippage_pct=pdict.get('slippage', 0.001)
+                                            )
+                                            res = result.to_dict() if hasattr(result, 'to_dict') else result
+                                        else:
+                                            res = {'error': '无法获取股票数据'}
+                                    except Exception as e:
+                                        res = {'error': f'回测执行失败: {str(e)}'}
+                                    return {'code': c, 'strategy': s, 'params': pdict, 'result': res}
                                 except Exception as e:
-                                    res = {'error': f'回测执行失败: {str(e)}'}
-                                results.append(
-                                    {'code': code, 'strategy': strategy, 'params': p, 'result': res})
-                            except Exception as e:
-                                results.append(
-                                    {'code': code, 'strategy': strategy, 'params': params, 'error': str(e)})
-                            done += 1
-                            if progress_callback:
-                                progress_callback(done, total)
-            threading.Thread(target=worker, daemon=True).start()
+                                    return {'code': c, 'strategy': s, 'params': p, 'error': str(e)}
+
+                            futures.append(executor.submit(task))
+
+                import os
+                done = 0
+                for future in as_completed(futures):
+                    result = future.result()
+                    results.append(result)
+                    done += 1
+                    if progress_callback:
+                        progress_callback(done, total)
+
             return results
 
     def register_custom_indicator(self, name: str, func):
@@ -1871,12 +2065,12 @@ class TradingWidget(QWidget):
 
             def show_group(title, data):
                 if data:
-                    text = f"<b>{title}：</b><br>"
-                    for k, v in data.items():
-                        if isinstance(v, float):
-                            text += f"{k}: {v:.4f}<br>"
-                        else:
-                            text += f"{k}: {v}<br>"
+                    lines = [f"<b>{title}：</b>"]
+                    lines.extend(
+                        f"{k}: {v:.4f}" if isinstance(v, float) else f"{k}: {v}"
+                        for k, v in data.items()
+                    )
+                    text = "<br>".join(lines) + "<br>"
                     self.results_area.append(text)
             show_group("收益类指标", perf)
             show_group("风险类指标", risk)
@@ -1922,10 +2116,30 @@ class TradingWidget(QWidget):
                 chart_widget.plot_group_comparison(group_results)
 
     # 交易功能辅助方法
-    def _get_current_price(self) -> Optional[float]:
+    def _init_position_price_timer(self):
+        """初始化持仓价格定时批量刷新器"""
+        self._position_price_timer = QTimer(self)
+        self._position_price_timer.timeout.connect(self._refresh_all_positions_prices)
+        self._position_price_timer.start(5000)
+
+    def _refresh_all_positions_prices(self):
+        """定时批量刷新所有持仓的实时价格"""
+        if not self.current_positions:
+            return
+        try:
+            for position in self.current_positions:
+                price = self._get_current_price(stock_code=position.get('stock_code'))
+                if price is not None:
+                    position['current_price'] = price
+            self._update_position_table()
+        except Exception as e:
+            logger.error(f"批量刷新持仓价格失败: {e}")
+
+    def _get_current_price(self, stock_code: Optional[str] = None) -> Optional[float]:
         """获取当前股票价格"""
         try:
-            if not self.current_stock:
+            target_stock = stock_code if stock_code else self.current_stock
+            if not target_stock:
                 return None
 
             #  尝试从AssetService获取实时/历史价格（TET模式优先）
@@ -1941,11 +2155,11 @@ class TradingWidget(QWidget):
                     # 首先尝试获取实时数据
                     try:
                         realtime_data = asset_service.get_real_time_data(
-                            symbols=[self.current_stock],
+                            symbols=[target_stock],
                             asset_type=AssetType.STOCK_A
                         )
-                        if realtime_data and self.current_stock in realtime_data:
-                            quote = realtime_data[self.current_stock]
+                        if realtime_data and target_stock in realtime_data:
+                            quote = realtime_data[target_stock]
                             if quote and 'price' in quote:
                                 return float(quote['price'])
                     except Exception:
@@ -1953,7 +2167,7 @@ class TradingWidget(QWidget):
 
                     # 如果没有实时数据，使用最新的K线数据
                     kdata = asset_service.get_historical_data(
-                        symbol=self.current_stock,
+                        symbol=target_stock,
                         asset_type=AssetType.STOCK_A,
                         period='D'
                     )
@@ -1972,7 +2186,7 @@ class TradingWidget(QWidget):
                 uni_plugin = data_manager.get_uni_plugin_manager()
                 if uni_plugin:
                     realtime_result = uni_plugin.get_real_time_data(
-                        symbols=[self.current_stock],
+                        symbols=[target_stock],
                         asset_type=AssetType.STOCK_A
                     )
                     if realtime_result is not None and not realtime_result.empty:
@@ -1980,7 +2194,7 @@ class TradingWidget(QWidget):
                         return float(row.get('price', row.get('current_price', 0)))
 
                 # 如果没有实时数据，使用最新的K线数据
-                kdata = data_manager.get_kdata(self.current_stock, period='D')
+                kdata = data_manager.get_kdata(target_stock, period='D')
                 if kdata is not None and len(kdata) > 0:
                     if hasattr(kdata, 'iloc'):  # DataFrame
                         return float(kdata.iloc[-1]['close'])
@@ -2052,9 +2266,8 @@ class TradingWidget(QWidget):
     def _record_trade(self, trade_record: Dict[str, Any]):
         """记录交易记录"""
         try:
-            # 添加到交易记录表格
             row = self.trade_table.rowCount()
-            self.trade_table.insertRow(row)
+            self.trade_table.setRowCount(row + 1)
 
             self.trade_table.setItem(row, 0, QTableWidgetItem(
                 trade_record['time'].strftime('%Y-%m-%d %H:%M:%S')
@@ -2072,7 +2285,6 @@ class TradingWidget(QWidget):
             self.trade_table.setItem(
                 row, 6, QTableWidgetItem(f"{trade_record['fee']:.2f}"))
 
-            # 调整列宽
             self.trade_table.resizeColumnsToContents()
 
         except Exception as e:
@@ -2081,84 +2293,92 @@ class TradingWidget(QWidget):
     def _update_position_table(self):
         """更新持仓表格显示"""
         try:
-            # 清空表格
-            self.position_table.setRowCount(0)
+            self.position_table.setRowCount(len(self.current_positions))
 
-            # 添加持仓数据
-            for position in self.current_positions:
-                row = self.position_table.rowCount()
-                self.position_table.insertRow(row)
-
-                # 获取当前价格
-                current_price = self._get_current_price(
-                ) if position['stock_code'] == self.current_stock else position['current_price']
-                if current_price:
+            for i, position in enumerate(self.current_positions):
+                current_price = self._get_current_price(stock_code=position['stock_code'])
+                if current_price is not None:
                     position['current_price'] = current_price
+                else:
+                    current_price = position.get('current_price', 0)
 
-                # 计算盈亏
-                profit_loss = (
-                    current_price - position['cost']) / position['cost'] * 100 if position['cost'] > 0 else 0
+                if position['cost'] > 0 and current_price is not None:
+                    profit_loss = (current_price - position['cost']) / position['cost'] * 100
+                else:
+                    profit_loss = 0.0
 
                 self.position_table.setItem(
-                    row, 0, QTableWidgetItem(position['stock_code']))
+                    i, 0, QTableWidgetItem(position['stock_code']))
                 self.position_table.setItem(
-                    row, 1, QTableWidgetItem(position['stock_name']))
+                    i, 1, QTableWidgetItem(position['stock_name']))
                 self.position_table.setItem(
-                    row, 2, QTableWidgetItem(str(position['quantity'])))
+                    i, 2, QTableWidgetItem(str(position['quantity'])))
                 self.position_table.setItem(
-                    row, 3, QTableWidgetItem(f"{position['cost']:.2f}"))
+                    i, 3, QTableWidgetItem(f"{position['cost']:.2f}"))
                 self.position_table.setItem(
-                    row, 4, QTableWidgetItem(f"{current_price:.2f}"))
+                    i, 4, QTableWidgetItem(f"{current_price:.2f}" if current_price else "N/A"))
 
-                # 设置盈亏颜色
                 profit_item = QTableWidgetItem(f"{profit_loss:.2f}%")
                 if profit_loss > 0:
                     profit_item.setForeground(QColor('red'))
                 elif profit_loss < 0:
                     profit_item.setForeground(QColor('green'))
-                self.position_table.setItem(row, 5, profit_item)
+                self.position_table.setItem(i, 5, profit_item)
 
-            # 调整列宽
             self.position_table.resizeColumnsToContents()
 
         except Exception as e:
             logger.error(f"更新持仓表格失败: {str(e)}")
 
     def _get_pending_orders(self) -> List[Dict[str, Any]]:
-        """获取待处理订单列表"""
         try:
-            # 这里返回模拟的订单数据
-            # 在实际应用中，应该从交易接口获取真实的订单数据
-            return [
-                {
-                    'id': '12345',
-                    'stock_code': 'sh000001',
-                    'type': 'BUY',
-                    'price': 3.25,
-                    'quantity': 1000,
-                    'status': 'PENDING'
-                },
-                {
-                    'id': '12346',
-                    'stock_code': 'sz000002',
-                    'type': 'SELL',
-                    'price': 15.80,
-                    'quantity': 500,
-                    'status': 'PENDING'
-                }
-            ]
+            if self._trading_service:
+                active_orders = self._trading_service.get_active_orders()
+                return [
+                    {
+                        'id': o.order_id,
+                        'stock_code': o.symbol,
+                        'type': o.side.value.upper(),
+                        'price': float(o.price) if o.price else 0.0,
+                        'quantity': o.quantity,
+                        'status': o.status.value.upper()
+                    }
+                    for o in active_orders
+                ]
+            return []
 
         except Exception as e:
             logger.error(f"获取待处理订单失败: {str(e)}")
             return []
 
     def _cancel_order(self, order_id: str):
-        """撤销指定订单"""
-        try:
-            # 这里实现撤单逻辑
-            # 在实际应用中，应该调用交易接口撤销订单
-            logger.info(f"撤销订单 {order_id}")
+        max_retries = 2
+        last_error = None
 
-        except Exception as e:
-            logger.error(f"撤销订单失败: {str(e)}")
-            raise
+        for attempt in range(max_retries + 1):
+            try:
+                if self._trading_service:
+                    success, message = self._trading_service.cancel_order(order_id)
+                    if success:
+                        logger.info(f"订单已撤销: {order_id}")
+                        return
+                    else:
+                        logger.warning(f"撤销订单失败: {order_id}, 原因: {message} (尝试 {attempt + 1}/{max_retries + 1})")
+                        last_error = RuntimeError(f"撤销订单失败: {message}")
+                        if attempt < max_retries:
+                            time.sleep(0.5)
+                            continue
+                        raise last_error
+                else:
+                    logger.warning(f"TradingService 不可用，无法撤销订单: {order_id}")
+                    raise RuntimeError("TradingService 不可用")
+
+            except RuntimeError:
+                raise
+            except Exception as e:
+                logger.error(f"撤销订单失败: {str(e)} (尝试 {attempt + 1}/{max_retries + 1})")
+                last_error = e
+                if attempt < max_retries:
+                    time.sleep(0.5)
+                    continue
+                raise

@@ -1,0 +1,161 @@
+"""Unified A-share transaction CostModel: single source for all backtest engines.
+
+Pure stdlib (no GUI/heavy deps) so it imports headless and its scalars can be
+passed into numba njit cores (unified / vectorized / jit / ultra), which mirror
+the formulas here exactly:
+
+- commission: 0.025% (万2.5, current mainstream retail rate), min 5 CNY/trade
+- stamp tax: 0.05% SELL side only (halved from 0.1% in Aug 2023; buys pay 0)
+- transfer fee (过户费): 0.001% (万0.1) both sides
+- slippage: 0.1% adverse (buy fills higher, sell fills lower) -- a modelling
+  assumption, not a statutory fee; kept at the engines' previous default
+- A-share cash equity cannot open shorts: allow_short=False by default.
+  Margin/futures-style shorting stays available only when explicitly enabled
+  (allow_short=True); margin requirements themselves are NOT modelled.
+
+Fee base is the executed (post-slippage) trade value. Explicit per-call
+overrides (legacy commission_pct=... kwargs) still win over these defaults;
+see resolve_cost_model().
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, replace
+from typing import Any, Dict, Optional, Tuple
+
+__all__ = [
+    "CostModel", "FeeBreakdown", "DEFAULT_COST_MODEL", "A_SHARE_COST_MODEL",
+    "resolve_cost_model",
+]
+
+
+@dataclass(frozen=True)
+class FeeBreakdown:
+    commission: float = 0.0
+    stamp_tax: float = 0.0
+    transfer_fee: float = 0.0
+
+    @property
+    def total(self) -> float:
+        return self.commission + self.stamp_tax + self.transfer_fee
+
+
+@dataclass(frozen=True)
+class CostModel:
+    commission_pct: float = 0.00025    # 万2.5
+    min_commission: float = 5.0        # CNY per trade
+    stamp_tax_pct: float = 0.0005      # 0.05%, sell side only
+    slippage_pct: float = 0.001        # 0.1% adverse
+    transfer_fee_pct: float = 0.00001  # 万0.1, both sides
+    allow_short: bool = False          # A-share cash equity: no short opening
+
+    def __post_init__(self) -> None:
+        for name in ("commission_pct", "stamp_tax_pct", "slippage_pct",
+                     "transfer_fee_pct"):
+            v = getattr(self, name)
+            if not (0.0 <= float(v) < 1.0):
+                raise ValueError(f"{name} must be in [0, 1): {v!r}")
+        if float(self.min_commission) < 0:
+            raise ValueError(f"min_commission must be >= 0: {self.min_commission!r}")
+
+    # ---- prices / fees -------------------------------------------------
+    def execution_price(self, price: float, is_buy: bool) -> float:
+        """Slippage is always adverse: buys fill up, sells fill down."""
+        return price * (1.0 + self.slippage_pct) if is_buy \
+            else price * (1.0 - self.slippage_pct)
+
+    def fees(self, trade_value: float, is_sell: bool) -> FeeBreakdown:
+        """Fees on an executed trade value. Stamp tax is sell-only; a
+        zero-value (non-)trade pays nothing, not even min commission."""
+        value = abs(float(trade_value))
+        if value <= 0:
+            return FeeBreakdown()
+        return FeeBreakdown(
+            commission=max(value * self.commission_pct, self.min_commission),
+            stamp_tax=value * self.stamp_tax_pct if is_sell else 0.0,
+            transfer_fee=value * self.transfer_fee_pct,
+        )
+
+    def fees_for(self, shares: float, price: float, is_buy: bool) -> FeeBreakdown:
+        """Fees for `shares` at reference `price` (slippage applied first)."""
+        value = abs(float(shares)) * self.execution_price(price, is_buy)
+        return self.fees(value, is_sell=not is_buy)
+
+    def buy_cost(self, shares: float, price: float) -> float:
+        """Total cash out to buy `shares` at reference `price`."""
+        value = abs(float(shares)) * self.execution_price(price, True)
+        return value + self.fees(value, is_sell=False).total
+
+    def sell_proceeds(self, shares: float, price: float) -> float:
+        """Net cash in from selling `shares` at reference `price`."""
+        value = abs(float(shares)) * self.execution_price(price, False)
+        return value - self.fees(value, is_sell=True).total
+
+    def cash_delta(self, shares: float, price: float, is_buy: bool) -> float:
+        """Signed cash change of a transaction (buy < 0, sell > 0)."""
+        return -self.buy_cost(shares, price) if is_buy \
+            else self.sell_proceeds(shares, price)
+
+    def affordable_shares(self, budget: float, price: float) -> float:
+        """Fractional shares buyable with `budget` incl. slippage/fees.
+
+        Exact under the min-commission kink: buy_cost(result) == budget
+        (when budget exceeds the minimum commission)."""
+        if budget <= 0 or price <= 0:
+            return 0.0
+        exec_price = self.execution_price(price, True)
+        shares = budget / (exec_price * (1.0 + self.commission_pct
+                                         + self.transfer_fee_pct))
+        if shares * exec_price * self.commission_pct >= self.min_commission:
+            return shares
+        if budget <= self.min_commission:
+            return 0.0
+        return (budget - self.min_commission) / (
+            exec_price * (1.0 + self.transfer_fee_pct))
+
+    # ---- short-opening gate --------------------------------------------
+    def can_open(self, signal: float, position: float) -> bool:
+        """Whether `signal` may open a position from flat. Closing an
+        existing position is never gated here."""
+        if position != 0 or signal == 0:
+            return False
+        return signal > 0 or self.allow_short
+
+    def check_open(self, signal: float, position: float) -> None:
+        if position == 0 and signal < 0 and not self.allow_short:
+            raise ValueError(
+                "A-share cash equity cannot open a short position; "
+                "pass allow_short=True only for margin/futures modelling")
+
+    # ---- plumbing --------------------------------------------------------
+    def with_overrides(self, **overrides: Any) -> "CostModel":
+        clean = {k: v for k, v in overrides.items() if v is not None}
+        return replace(self, **clean) if clean else self
+
+    def as_njit_args(self) -> Tuple[float, float, float, float, float, bool]:
+        """Scalar tuple for njit cores, in signature order:
+        (commission_pct, slippage_pct, min_commission, stamp_tax_pct,
+         transfer_fee_pct, allow_short)."""
+        return (self.commission_pct, self.slippage_pct, self.min_commission,
+                self.stamp_tax_pct, self.transfer_fee_pct, self.allow_short)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "commission_pct": self.commission_pct,
+            "min_commission": self.min_commission,
+            "stamp_tax_pct": self.stamp_tax_pct,
+            "slippage_pct": self.slippage_pct,
+            "transfer_fee_pct": self.transfer_fee_pct,
+            "allow_short": self.allow_short,
+        }
+
+
+DEFAULT_COST_MODEL = CostModel()
+A_SHARE_COST_MODEL = DEFAULT_COST_MODEL
+
+
+def resolve_cost_model(cost_model: Optional[CostModel] = None,
+                       **overrides: Any) -> CostModel:
+    """Engine entry-point helper: explicit model and/or legacy fee kwargs
+    (None = not supplied) resolve to one CostModel; defaults otherwise."""
+    base = cost_model if cost_model is not None else DEFAULT_COST_MODEL
+    return base.with_overrides(**overrides)

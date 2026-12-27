@@ -91,7 +91,11 @@ class HuobiPlugin(HTTPAPIPluginTemplate):
                 '1hour': '60min', '4hour': '4hour',
                 'daily': '1day', 'D': '1day',
                 'weekly': '1week', 'W': '1week',
-                'monthly': '1mon', 'M': '1mon'
+                'monthly': '1mon', 'M': '1mon',
+                # R275 补齐系统标准周期键（UDM/Period 传值），防静默回退日线
+                '1': '1min', '5': '5min', '15': '15min', '30': '30min', '60': '60min',
+                '1m': '1min', '5m': '5min', '15m': '15min', '30m': '30min', '60m': '60min',
+                '1H': '60min', '1h': '60min'
             },
 
             # 限流配置（火币：100次/10秒）
@@ -261,19 +265,19 @@ class HuobiPlugin(HTTPAPIPluginTemplate):
             if not symbols_info or 'data' not in symbols_info:
                 return pd.DataFrame()
 
-            symbols_data = []
-
-            for symbol_info in symbols_info['data']:
-                if symbol_info.get('state') == 'online':
-                    symbols_data.append({
-                        'symbol': symbol_info.get('symbol', ''),
-                        'base_asset': symbol_info.get('base-currency', ''),
-                        'quote_asset': symbol_info.get('quote-currency', ''),
-                        'status': symbol_info.get('state', ''),
-                        'price_precision': symbol_info.get('price-precision', 8),
-                        'amount_precision': symbol_info.get('amount-precision', 8),
-                        'value_precision': symbol_info.get('value-precision', 8),
-                    })
+            symbols_data = [
+                {
+                    'symbol': symbol_info.get('symbol', ''),
+                    'base_asset': symbol_info.get('base-currency', ''),
+                    'quote_asset': symbol_info.get('quote-currency', ''),
+                    'status': symbol_info.get('state', ''),
+                    'price_precision': symbol_info.get('price-precision', 8),
+                    'amount_precision': symbol_info.get('amount-precision', 8),
+                    'value_precision': symbol_info.get('value-precision', 8),
+                }
+                for symbol_info in symbols_info['data']
+                if symbol_info.get('state') == 'online'
+            ]
 
             df = pd.DataFrame(symbols_data)
             self.logger.info(f"获取火币交易对列表成功，共 {len(df)} 个交易对")
@@ -532,10 +536,11 @@ class HuobiPlugin(HTTPAPIPluginTemplate):
                 return pd.DataFrame()
 
             # 展开嵌套的data结构
-            trades = []
-            for item in data:
-                for trade in item.get('data', []):
-                    trades.append(trade)
+            trades = [
+                trade
+                for item in data
+                for trade in item.get('data', [])
+            ]
 
             df = pd.DataFrame(trades)
 

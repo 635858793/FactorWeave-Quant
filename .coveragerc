@@ -1,0 +1,47 @@
+[run]
+source = core
+omit =
+    */tests/*
+    */test_*
+    */__pycache__/*
+    */migrations/*
+    */venv/*
+    */.venv/*
+branch = True
+parallel = True
+concurrency = thread
+
+[report]
+exclude_lines =
+    pragma: no cover
+    def __repr__
+    if self.debug:
+    if settings.DEBUG
+    raise AssertionError
+    raise NotImplementedError
+    if 0:
+    if __name__ == .__main__.:
+    class .*\bProtocol\):
+    @(abc\.)?abstractmethod
+    @abstractmethod
+    if TYPE_CHECKING:
+    \.\.\.
+show_missing = True
+precision = 2
+fail_under = 80
+
+[html]
+directory = htmlcov
+title = Hikyuu UI Test Coverage Report
+
+[xml]
+output = coverage.xml
+output_dir = .
+
+[json]
+output = coverage.json
+output_dir = .
+
+[coverage:lcov]
+output = coverage.lcov
+output_dir = .

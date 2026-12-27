@@ -12,7 +12,7 @@ from enum import Enum
 import statistics
 
 from core.trading.order_models import Order, OrderFill, OrderQuery, OrderType, OrderStatus
-from core.trading.order_repository import OrderRepository
+from core.trading.order_repository import OrderRepository, get_order_repository
 from core.containers import ServiceContainer
 from core.events import EventBus
 from core.plugin_types import AssetType
@@ -158,7 +158,8 @@ class OrderAnalyzer:
 
     def _initialize(self):
         """初始化"""
-        self.repository = OrderRepository(self.service_container, self.event_bus)
+        # R255-P2: 共用模块级单例, 保证 OrderCache 一致性
+        self.repository = get_order_repository(self.service_container, self.event_bus)
 
     def analyze_order_execution(self, period: AnalysisPeriod = AnalysisPeriod.DAY,
                              start_time: Optional[datetime] = None,
@@ -194,11 +195,11 @@ class OrderAnalyzer:
             fill_rate = filled_orders / total_orders if total_orders > 0 else 0
 
             # 6. 计算平均执行时间
-            execution_times = []
-            for order in period_orders:
-                if order.execute_time and order.create_time:
-                    execution_time = (order.execute_time - order.create_time).total_seconds()
-                    execution_times.append(execution_time)
+            execution_times = [
+                (order.execute_time - order.create_time).total_seconds()
+                for order in period_orders
+                if order.execute_time and order.create_time
+            ]
 
             avg_execution_time = statistics.mean(execution_times) if execution_times else 0
 
@@ -263,11 +264,11 @@ class OrderAnalyzer:
                 return self._empty_slippage_analysis(period.value)
 
             # 4. 计算滑点（假设滑点 = (成交价格 - 订单价格) / 订单价格）
-            slippages = []
-            for order in period_orders:
-                if order.order_price > 0 and order.filled_price > 0:
-                    slippage = (order.filled_price - order.order_price) / order.order_price
-                    slippages.append(slippage)
+            slippages = [
+                (order.filled_price - order.order_price) / order.order_price
+                for order in period_orders
+                if order.order_price > 0 and order.filled_price > 0
+            ]
 
             if not slippages:
                 logger.warning("没有可计算的滑点数据")
@@ -628,11 +629,11 @@ class OrderAnalyzer:
 
         fill_rate = filled_orders / total_orders if total_orders > 0 else 0
 
-        execution_times = []
-        for order in orders:
-            if order.execute_time and order.create_time:
-                execution_time = (order.execute_time - order.create_time).total_seconds()
-                execution_times.append(execution_time)
+        execution_times = [
+            (order.execute_time - order.create_time).total_seconds()
+            for order in orders
+            if order.execute_time and order.create_time
+        ]
 
         avg_execution_time = statistics.mean(execution_times) if execution_times else 0
 

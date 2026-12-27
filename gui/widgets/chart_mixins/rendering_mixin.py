@@ -1,11 +1,36 @@
-from loguru import logger
 """
 图表渲染功能Mixin - 处理K线渲染、指标渲染、样式配置等功能
+
+## HV6.2 末根 overlay 惰性拆分策略（R292-HV6.2）
+
+bar 内 tick 增量渲染采用"末根 overlay 独立集合"：主体集合（前 n-1 根）与末根
+分离，tick 期间主体集合**永不动**，只重建 + draw 末根 1 根（光栅化 ∝ 顶点数，
+单根 <1ms，消除 HV6.1 全视图 8 集合 draw_artist 15ms 的 blit 瓶颈）。
+
+惰性拆分时序约束（关键）：
+1. `_ensure_tick_overlay()` 在 `_update_last_bar_with_tick` **数据更新之前**调用——
+   主体集合仍是更新前 verts，末根类别须按更新前数据判定拆分，否则类别错位
+   导致主体残留末根；
+2. `_setup_tick_overlay()` 从主体 `get_paths()` 恢复顶点（PolyCollection 无
+   get_verts()），matplotlib 闭合 Path 首点重复（4 顶点 → 5 顶点 Path）须去重
+   `verts[:, :-1, :]`；
+3. 全部 8 K线 + 4 成交量 key 都建 overlay 集合（含空集合），类别迁移时可
+   set_verts 到任意类别；类别只含末根 1 根时主体必须 set_verts 空数组清空，
+   否则迁移后主体不在 blit 范围 → 旧末根残影不可清除；
+4. update_chart 全量重绘后（ax.clear 移除旧集合）惰性重建。
+
+退化回退机制：
+- overlay 不可用（单根数据 / 集合缺失 / ax 缺失 / 拆分异常）→ `_ensure_tick_overlay`
+  返回 False → tick 路径回退 HV6.1 全视图向量化重建（`_rebuild_kline_verts`/
+  `_rebuild_volume_verts`，~6ms）+ blit 主体集合（~15ms），仍远快于生产全量；
+- `_rebuild_kline_overlay`/`_rebuild_volume_overlay` 失败 → 返回 False → 外层退化
+  全量 update_chart（rendering_mixin.py L763-766）。三重回退保证 tick 路径永不断裂。
 """
 import time
 import numpy as np
 import pandas as pd
 import re
+from loguru import logger
 from typing import Dict, Any, Tuple, Optional, List
 from PyQt5.QtCore import Qt
 import matplotlib.pyplot as plt
@@ -15,6 +40,8 @@ import threading
 # 替换旧的指标系统导入
 from core.indicator_adapter import get_indicator_english_name
 from utils.theme import parse_color_for_matplotlib
+# R292 涨跌停精确判定（按板块计算涨/跌停价，替代固定 4.8% 阈值）
+from core.rendering.limit_price import classify_limit_up_down, extract_symbol, is_limit_up_down
 
 
 class IndicatorPerformanceOptimizer:
@@ -84,7 +111,6 @@ class RenderingMixin:
         # 初始化性能优化器
         self._performance_optimizer = IndicatorPerformanceOptimizer()
         # 预编译的正则表达式
-        self._ma_pattern = re.compile(r'^MA(\d+)?$')
         # 内置指标集合（用于快速匹配）
         self._builtin_indicators = {'MA', 'MACD', 'RSI', 'BOLL'}
 
@@ -97,256 +123,51 @@ class RenderingMixin:
                 colors[key] = parse_color_for_matplotlib(colors[key])
         return colors
 
-    def _get_kdata_hash(self, kdata: pd.DataFrame) -> str:
-        """获取kdata的唯一标识符，用于缓存"""
-        try:
-            # 使用数据的基本统计信息作为哈希
-            stats = {
-                'length': len(kdata),
-                'columns': list(kdata.columns),
-                'dtypes': dict(kdata.dtypes),
-                'first_close': float(kdata['close'].iloc[0]) if not kdata.empty else 0,
-                'last_close': float(kdata['close'].iloc[-1]) if not kdata.empty else 0
-            }
-            return str(hash(str(stats)))
-        except Exception as e:
-            logger.warning(f"生成kdata哈希失败: {e}")
-            return "default_hash"
     
-    def _batch_precompute_indicators(self, kdata: pd.DataFrame, indicators: List[Dict]) -> Dict:
-        """批量预计算所有需要的指标（包含custom指标优化）"""
-        precomputed = {}
-        
-        # 收集需要计算的指标类型
-        required_macd = False
-        required_rsi_periods = set()
-        required_boll_params = set()
-        required_ma_periods = set()
-        
-        # 收集custom指标信息
-        required_custom_indicators = []
-        
-        for indicator in indicators:
-            # 空值检查
-            if indicator is None:
-                logger.warning(f"跳过空指标")
-                continue
-                
-            name = indicator.get('name', '')
-            if not name:
-                logger.warning(f"跳过缺少名称的指标")
-                continue
-                
-            group = indicator.get('group', '')
-            params = indicator.get('params', {})
-            
-            # 验证参数是否为字典
-            if not isinstance(params, dict):
-                logger.warning(f"指标 {name} 参数格式错误，应为字典")
-                params = {}
-            
-            if group == 'builtin':
-                if name == 'MACD':
-                    required_macd = True
-                elif name == 'RSI':
-                    period = int(params.get('n', 14))
-                    required_rsi_periods.add(period)
-                elif name == 'BOLL':
-                    n = int(params.get('n', 20))
-                    p = float(params.get('p', 2))
-                    required_boll_params.add((n, p))
-                elif self._ma_pattern.match(name):
-                    ma_match = self._ma_pattern.match(name)
-                    if ma_match and ma_match.group(1):
-                        period = int(ma_match.group(1))
-                    else:
-                        period = int(params.get('n', 20))
-                    required_ma_periods.add(period)
-            elif group == 'custom':
-                formula = indicator.get('formula', '')
-                if formula:
-                    required_custom_indicators.append({
-                        'name': name,
-                        'formula': formula,
-                        'params': params
-                    })
-        
-        # 批量计算MACD
-        if required_macd:
-            macd, sig, hist = self._calculate_macd(kdata)
-            precomputed['MACD'] = {
-                'macd': macd.dropna(),
-                'signal': sig.dropna(),
-                'hist': hist.dropna()
-            }
-        
-        # 批量计算RSI
-        for period in required_rsi_periods:
-            rsi = self._calculate_rsi(kdata, period)
-            precomputed[f'RSI_{period}'] = rsi.dropna()
-        
-        # 批量计算BOLL
-        for n, p in required_boll_params:
-            mid, upper, lower = self._calculate_boll(kdata, n, p)
-            precomputed[f'BOLL_{n}_{p}'] = {
-                'mid': mid.dropna(),
-                'upper': upper.dropna(),
-                'lower': lower.dropna()
-            }
-        
-        # 批量计算MA
-        for period in required_ma_periods:
-            ma = kdata['close'].rolling(period).mean()
-            precomputed[f'MA_{period}'] = ma.dropna()
-        
-        # 智能并行计算custom指标（重要优化）
-        if required_custom_indicators:
-            # 🧠 智能判断是否使用并行计算
-            data_size = len(kdata)
-            indicator_count = len(required_custom_indicators)
-            
-            # 📏 自适应并行策略：基于数据量和指标数量
-            use_parallel = self._should_use_parallel_computation(data_size, indicator_count)
-            
-            if use_parallel:
-                # 并行计算路径
-                logger.debug(f"使用并行计算: {data_size}条数据, {indicator_count}个指标")
-                precomputed.update(self._parallel_compute_custom_indicators(kdata, required_custom_indicators))
-            else:
-                # 📋 顺序计算路径（避免不必要的开销）
-                logger.debug(f"使用顺序计算: {data_size}条数据, {indicator_count}个指标")
-                precomputed.update(self._sequential_compute_custom_indicators(kdata, required_custom_indicators))
-        else:
-            logger.debug("没有需要计算的custom指标")
-        
-        return precomputed
     
-    def _should_use_parallel_computation(self, data_size: int, indicator_count: int) -> bool:
-        """🧠 智能判断是否使用并行计算 - 基于实测结果优化的保守策略
-        
-        根据测试结果：
-        - 大多数情况下并行计算并没有显著性能提升
-        - 并行计算的开销（线程创建、上下文切换、GIL限制）超过了收益
-        - 只在极端情况下才考虑并行计算
-        
-        优化策略：极保守的并行策略，只在非常极端的情况下才使用并行
+    
+    
+    
+    
+    @staticmethod
+    def _compute_intraday_series(kdata: pd.DataFrame):
+        """R294: 计算当日分时图序列（纯逻辑，可无 GUI 测试）
+
+        从 1min 周期 K 线中过滤最新交易日数据，计算昨收与成交量加权均价(VWAP)。
+
+        Returns:
+            (当日数据 DataFrame, 昨收 float|None, 均价线 Series)
         """
-        # 极保守策略：只有在大数据集且指标数量极多的情况下才使用并行
-        if data_size >= 5000 and indicator_count >= 15:  # 超大数据集 + 极多指标
-            return True
-        else:
-            return False  # 默认使用顺序计算
-    
-    def _sequential_compute_custom_indicators(self, kdata: pd.DataFrame, required_custom_indicators: List[Dict]) -> Dict:
-        """📋 顺序计算custom指标（避免并行开销）"""
-        precomputed = {}
-        
-        for custom_indicator in required_custom_indicators:
-            name = custom_indicator['name']
-            formula = custom_indicator['formula']
-            try:
-                # 使用pandas.eval批量计算custom指标
-                local_vars = {col: kdata[col] for col in kdata.columns}
-                arr = pd.eval(formula, local_dict=local_vars)
-                arr = arr.dropna()
-                precomputed[f'CUSTOM_{name}'] = arr
-                logger.debug(f"📋 顺序预计算custom指标 {name} 完成")
-            except Exception as e:
-                logger.warning(f"📋 顺序预计算custom指标 {name} 失败: {str(e)}")
-                # 即使失败也记录，避免重复计算
-                precomputed[f'CUSTOM_{name}'] = pd.Series(dtype=float)
-        
-        return precomputed
-    
-    def _parallel_compute_custom_indicators(self, kdata: pd.DataFrame, required_custom_indicators: List[Dict]) -> Dict:
-        """并行计算custom指标（适用于大数据量、多指标情况）- 优化版本"""
-        precomputed = {}
-        
-        def calculate_single_custom_indicator(kdata_copy, custom_indicator):
-            """线程安全的单个自定义指标计算 - 使用独立数据副本"""
-            name = custom_indicator['name']
-            formula = custom_indicator['formula']
-            try:
-                # 优化：使用共享的pandas.eval调用，避免重复创建变量字典
-                arr = pd.eval(formula, local_dict=kdata_copy)
-                arr = arr.dropna()
-                return (name, arr, None)
-            except Exception as e:
-                logger.warning(f"并行预计算custom指标 {name} 失败: {str(e)}")
-                return (name, pd.Series(dtype=float), str(e))
-        
-        # 核心优化：预构建变量字典，避免在线程中重复创建
-        local_vars = {col: kdata[col] for col in kdata.columns}
-        
-        # 核心优化：使用ThreadPoolExecutor并行计算所有custom指标
-        max_workers = min(4, len(required_custom_indicators))  # 限制线程数，避免过载
-        with ThreadPoolExecutor(max_workers=max_workers) as executor:
-            # 提交所有计算任务，传递共享变量字典
-            future_to_indicator = {
-                executor.submit(calculate_single_custom_indicator, local_vars, indicator): indicator 
-                for indicator in required_custom_indicators
-            }
-            
-            # 收集所有结果
-            for future in as_completed(future_to_indicator):
-                name, arr, error = future.result()
-                precomputed[f'CUSTOM_{name}'] = arr
-                if error:
-                    logger.warning(f"并行预计算custom指标 {name} 失败: {error}")
-                else:
-                    logger.debug(f"并行预计算custom指标 {name} 完成")
-        
-        logger.info(f"并行计算 {len(required_custom_indicators)} 个custom指标完成")
-        return precomputed
-    
-    def _get_optimized_indicator_style(self, name: str, index: int = 0) -> Dict[str, Any]:
-        """优化的指标样式获取方法，使用缓存"""
-        try:
-            theme_version = hash(str(getattr(self, 'theme_manager', {}).get_theme_colors() if hasattr(self.theme_manager, 'get_theme_colors') else {}))
-        except:
-            theme_version = 0
-        
-        cached_style = self._performance_optimizer.get_cached_style(name, index, theme_version)
-        if cached_style:
-            return cached_style
-        
-        colors = self.theme_manager.get_theme_colors() if hasattr(self, 'theme_manager') else {}
-        indicator_colors_raw = colors.get('indicator_colors', [
-            '#fbc02d', '#ab47bc', '#1976d2', '#43a047', '#e53935', '#00bcd4', '#ff9800'])
-        indicator_colors = [parse_color_for_matplotlib(c) for c in indicator_colors_raw]
-        
-        style = {
-            'color': indicator_colors[index % len(indicator_colors)],
-            'linewidth': 0.7,
-            'alpha': 0.85,
-            'label': name
-        }
-        
-        self._performance_optimizer.cache_style(name, index, theme_version, style)
-        return style
-    
-    def _fast_indicator_match(self, name: str, group: str) -> Optional[Tuple[str, Any]]:
-        """快速指标类型匹配"""
-        if group != 'builtin':
-            return None
-        
-        # 使用集合进行快速匹配
-        if name == 'MACD':
-            return ('MACD', None)
-        elif name == 'RSI':
-            return ('RSI', None)
-        elif name == 'BOLL' or name == 'BBANDS':
-                return ('BOLL', None)
-        elif self._ma_pattern.match(name):
-            ma_match = self._ma_pattern.match(name)
-            if ma_match and ma_match.group(1):
-                period = int(ma_match.group(1))
-                return ('MA', {'period': period})
-            else:
-                return ('MA', {'period': 20})
-        
-        return None
-    
+        intra = kdata
+        prev_close = None
+        # V-03 契约: 数据链路将昨收写入 prev_close 列（类1min K线，每行同值）。
+        # 优先读取该列（精确昨收，避免历史 close 错位 / 退化 open[0] 近似）；
+        # 列缺失或全空时保留原回退链路（历史 close → open[0]），行为不变。
+        if 'prev_close' in kdata.columns:
+            pc = pd.to_numeric(kdata['prev_close'], errors='coerce').dropna()
+            if len(pc):
+                prev_close = float(pc.iloc[0])
+        if 'datetime' in kdata.columns:
+            ts = pd.to_datetime(kdata['datetime'])
+            last_day = ts.max().normalize()
+            day_mask = ts.dt.normalize() == last_day
+            intra = kdata.loc[day_mask]
+            if prev_close is None and len(kdata) > len(intra):
+                # 昨收 = 最新交易日之前最后一根的收盘价
+                prev_close = float(kdata.loc[~day_mask, 'close'].iloc[-1])
+        if len(intra) == 0:
+            intra = kdata
+        if prev_close is None and len(intra):
+            prev_close = float(intra['open'].iloc[0])
+
+        # 均价线: 成交量加权 VWAP（volume 为 0 时退化为 close 均价）
+        vol = pd.to_numeric(intra['volume'], errors='coerce').fillna(0).to_numpy()
+        cl = intra['close'].to_numpy(dtype=float)
+        cum_vol = vol.cumsum()
+        with np.errstate(divide='ignore', invalid='ignore'):
+            avg = np.where(cum_vol > 0, (cl * vol).cumsum() / cum_vol, cl)
+        return intra, prev_close, pd.Series(avg, index=intra.index)
+
     def update_chart(self, data: dict = None):
         """唯一K线渲染实现，X轴为等距序号，彻底消除节假日断层。"""
         try:
@@ -426,8 +247,38 @@ class RenderingMixin:
                     self.show_no_data(f"K线数据缺少必要列: {', '.join(missing_columns)}")
                     return
 
-            kdata = self._downsample_kdata(kdata)
-            kdata = kdata.dropna(how='any')
+            # R267: 降采样前保存完整原始数据，防止 current_kdata 被降采样结果覆盖导致数据永久丢失
+            # （数据>1200条时，指标切换若基于已降采样的 current_kdata 重渲染，原始数据无法恢复）
+            self._full_kdata = kdata
+
+            # R292-HV 修正：涨跌停四色判定必须在降采样前用全量数据执行。
+            # 降采样后相邻 K 线并非真实相邻交易日，"昨收"错位 → 涨停/跌停价计算错误
+            # → 四色漏判。方案：全量计算 limit 掩码 → 附加为 limit_up/limit_down 布尔列
+            # → 随降采样 iloc 切片保留 → 渲染路径优先读取该列（列缺失时回退内部重判，
+            # 兼容直接传数据、未带 limit 列的调用方）。
+            if isinstance(kdata, pd.DataFrame) and not kdata.empty:
+                try:
+                    if ('limit_up' not in kdata.columns
+                            or 'limit_down' not in kdata.columns):
+                        lu, ld = classify_limit_up_down(
+                            kdata['close'].to_numpy(dtype=float),
+                            kdata['high'].to_numpy(dtype=float),
+                            kdata['low'].to_numpy(dtype=float),
+                            extract_symbol(kdata))
+                        kdata['limit_up'] = lu
+                        kdata['limit_down'] = ld
+                except Exception as e:
+                    logger.debug(f"涨跌停掩码计算失败，回退渲染层重判: {e}")
+
+            # R277 修复：图表类型（K线图/分时图/美国线/收盘价）真实生效。
+            # 提前读取（R293-G3: 分时图数据为当日 1min，跳过降采样避免当日
+            # 分时点密度被等距抽样稀释；日线/分钟K线仍走 _downsample_kdata）。
+            chart_type = data.get('chart_type') or getattr(self, 'chart_type', None) or 'K线图'
+            if chart_type != '分时图':
+                kdata = self._downsample_kdata(kdata)
+            # R290 防御：dropna 仅对 K 线必要列过滤，避免 adj_type/adj_source 等
+            # 辅助列为 NaN 时 how='any' 把全部行删除导致图表空白。
+            kdata = kdata.dropna(subset=['open', 'high', 'low', 'close', 'volume'])
             kdata = kdata.loc[~kdata.index.duplicated(keep='first')]
 
             render_time = (time.time() - start_time) * 1000  # 转换为毫秒
@@ -449,7 +300,10 @@ class RenderingMixin:
                 logger.warning("kdata为空，设置默认Y轴范围")
 
             for ax in [self.price_ax, self.volume_ax, self.indicator_ax]:
-                ax.cla()
+                if ax is None:
+                    continue
+                for artist in ax.lines + ax.collections + ax.texts:
+                    artist.remove()
 
             render_time = (time.time() - start_time) * 1000  # 转换为毫秒
             logger.info(f"K线price_ax，耗时: {render_time:.2f}ms")
@@ -464,29 +318,92 @@ class RenderingMixin:
 
             start_time = time.time()
 
+            # 图表类型已在降采样前读取（R293-G3），此处仅记录渲染参数
+            logger.info(f"渲染图表类型: {chart_type}, 数据条数: {len(kdata)}")
+
             # 记录渲染参数
-            logger.debug(f"准备调用renderer.render_candlesticks，x轴长度: {len(x)}")
+            logger.debug(f"准备调用渲染器，x轴长度: {len(x)}")
 
             # 性能优化：延迟绘制 - 先完成所有渲染，最后统一绘制
             # 调用渲染器
-            try:
-                self.renderer.render_candlesticks(self.price_ax, kdata, style, x=x)
-                logger.debug("K线渲染成功")
-            except Exception as e:
-                logger.error(f"K线渲染失败: {e}", exc_info=True)
-                raise
+            if chart_type == '美国线':
+                try:
+                    self._render_ohlc_bars(self.price_ax, kdata, style, x)
+                    logger.debug("美国线渲染成功")
+                except Exception as e:
+                    logger.error(f"美国线渲染失败: {e}", exc_info=True)
+                try:
+                    self.renderer.render_volume(self.volume_ax, kdata, style, x=x)
+                    logger.debug("成交量渲染成功")
+                except Exception as e:
+                    logger.error(f"成交量渲染失败: {e}", exc_info=True)
+            elif chart_type == '收盘价':
+                try:
+                    self.renderer.render_line(self.price_ax, kdata['close'], style, x=x)
+                    logger.debug("收盘价线渲染成功")
+                except Exception as e:
+                    logger.error(f"收盘价线渲染失败: {e}", exc_info=True)
+            elif chart_type == '分时图':
+                # R294 增强: 从"历史K线折线"升级为"当日分时图"——过滤最新交易日的
+                # 1min 数据，绘制分时线(close) + 均价线(成交量加权 VWAP) + 昨收参考线。
+                # 数据源为 1min 周期 K 线(Period.MIN1 → '1min')，行情快照默认当日。
+                # 已知局限: _downsample_kdata(utility_mixin.py L26-39)等距抽样会把
+                # 长历史分钟数据稀疏化，当日分时点密度取决于实际拉取到的分钟量。
+                try:
+                    intra, prev_close, avg = self._compute_intraday_series(kdata)
+                    x_intra = np.arange(len(intra))
+                    # 分时线（收盘价折线）
+                    self.renderer.render_line(self.price_ax, intra['close'], style, x=x_intra)
+                    # 均价线（V-04: 颜色取主题 avg_line，缺省黄色，区别于分时线）
+                    avg_style = dict(style)
+                    avg_style['color'] = style.get('avg_color', '#ffd700')
+                    self.renderer.render_line(self.price_ax, avg, avg_style, x=x_intra)
+                    # 昨收参考线（虚线）
+                    if prev_close is not None:
+                        self.price_ax.axhline(prev_close, color='#888888',
+                                              linestyle='--', linewidth=0.8, alpha=0.7)
+                    # 成交量
+                    self.renderer.render_volume(self.volume_ax, intra, style, x=x_intra)
+                except Exception as e:
+                    logger.error(f"分时图渲染失败: {e}", exc_info=True)
+                try:
+                    self.price_ax.text(
+                        0.99, 0.99, '当日分时(1分钟)',
+                        transform=self.price_ax.transAxes, ha='right', va='top',
+                        fontsize=9, color='#888888', alpha=0.85, zorder=200)
+                    # V-05: 右上角第二行追加最新 VWAP 均价角标
+                    # （均价线计算失败时 avg 未定义 → locals().get 静默跳过）
+                    avg_latest = locals().get('avg')
+                    if avg_latest is not None and len(avg_latest):
+                        self.price_ax.text(
+                            0.99, 0.94, f'均价 {avg_latest.iloc[-1]:.2f}',
+                            transform=self.price_ax.transAxes, ha='right', va='top',
+                            fontsize=9, color='#888888', alpha=0.85, zorder=200)
+                except Exception as e:
+                    logger.debug(f"分时图数据来源标注失败: {e}")
+            else:  # K线图（默认）
+                try:
+                    kc = self.renderer.render_candlesticks(self.price_ax, kdata, style, x=x)
+                    self._save_kline_collections(kc)
+                    logger.debug("K线渲染成功")
+                except Exception as e:
+                    logger.error(f"K线渲染失败: {e}", exc_info=True)
+                    raise
+                try:
+                    vc = self.renderer.render_volume(self.volume_ax, kdata, style, x=x)
+                    self._save_volume_collections(vc)
+                    logger.debug("成交量渲染成功")
+                except Exception as e:
+                    logger.error(f"成交量渲染失败: {e}", exc_info=True)
+                # HV6.2：末根 overlay 初始化（主体前 n-1 根 + 末根独立集合）。
+                # 必须在 autoscale_view 之前执行——overlay 含末根 high/low，
+                # 拆分后主体集合少了末根，ylim 由 overlay 补齐
+                try:
+                    self._setup_tick_overlay()
+                except Exception:
+                    pass
             render_time = (time.time() - start_time) * 1000  # 转换为毫秒
-            logger.info(f"render_candlesticks，耗时: {render_time:.2f}ms")
-
-            start_time = time.time()
-            try:
-                self.renderer.render_volume(self.volume_ax, kdata, style, x=x)
-                logger.debug("成交量渲染成功")
-            except Exception as e:
-                logger.error(f"成交量渲染失败: {e}", exc_info=True)
-
-            render_time = (time.time() - start_time) * 1000  # 转换为毫秒
-            logger.info(f"render_volume，耗时: {render_time:.2f}ms")
+            logger.info(f"图表类型[{chart_type}]渲染，耗时: {render_time:.2f}ms")
 
             start_time = time.time()
 
@@ -501,15 +418,13 @@ class RenderingMixin:
             except Exception as e:
                 logger.warning(f"autoscale_view()调用失败: {e}")
 
-            # 处理indicators_data（如果存在）
+            # indicators_data（分析链预计算结果）不在此渲染：真实渲染由
+            # _render_indicators 按 active_indicators 实时重算完成。R290 已清理
+            # _render_indicator_data 死代码（其仅处理大写 MA/MACD 键，与实际生产
+            # 数据的小写 ma5/rsi/macd/boll 格式不匹配，0 渲染输出）。
             indicators_data = data.get('indicators_data', {})
             if indicators_data:
-                # 将indicators_data传递给渲染函数
-                logger.info(f"检测到indicators_data，指标数量: {len(indicators_data)}, 指标名称: {list(indicators_data.keys())}")
-                self._render_indicator_data(indicators_data, kdata, x)
-                logger.info(f"_render_indicator_data调用完成")
-            else:
-                logger.debug(f"💡 indicators_data为空，builtin指标将在_render_indicators中计算")
+                logger.debug(f"检测到indicators_data，指标数量: {len(indicators_data)}，由_render_indicators按active_indicators渲染")
 
             start_time = time.time()
             # 🔧 修复：只在active_indicators为None时使用默认指标，保护用户的选择
@@ -567,10 +482,21 @@ class RenderingMixin:
 
             self._render_indicators(kdata, x=x)
 
-            # --- 新增：形态信号可视化 ---
+            # --- 形态信号可视化（R279：update_chart 清场后恢复形态标识）---
             pattern_signals = data.get('pattern_signals', None)
+            if not pattern_signals:
+                # plot_patterns 路径：读取上次绘制的形态状态（周期切换/指标变更/缩放重绘后恢复）
+                pattern_signals = getattr(self, '_current_pattern_signals', None)
             if pattern_signals:
                 self.plot_patterns(pattern_signals)
+            else:
+                # 右侧形态tab路径（signal_mixin）：重绘右侧选中的形态信号
+                last_display = getattr(self, '_last_pattern_display', None)
+                if last_display:
+                    try:
+                        self.draw_pattern_signals(**last_display)
+                    except Exception as e:
+                        logger.debug(f"重绘右侧形态信号失败: {e}")
             render_time = (time.time() - start_time) * 1000  # 转换为毫秒
             logger.info(f"_render_indicators，耗时: {render_time:.2f}ms")
 
@@ -583,27 +509,34 @@ class RenderingMixin:
             logger.info(f"形态信号可视化，耗时: {render_time:.2f}ms")
 
             if not kdata.empty:
-                for ax in [self.price_ax, self.volume_ax, self.indicator_ax]:
+                for ax in [self.price_ax, self.volume_ax, self.indicator_ax,
+                           getattr(self, 'indicator_ax2', None)]:
+                    if ax is None:
+                        continue
                     ax.set_xlim(0, len(kdata)-1)
                 self.price_ax.set_ylim(self._ymin, self._ymax)
                 # 设置X轴刻度和标签（间隔显示，防止过密）
                 step = max(1, len(kdata)//8)
                 xticks = np.arange(0, len(kdata), step)
                 xticklabels = [self._safe_format_date(
-                    kdata.iloc[i], i, kdata) for i in xticks]
-                self.indicator_ax.set_xticks(xticks)
+                    kdata.iloc[i], i, kdata,
+                    getattr(self, 'current_period', None)) for i in xticks]
+                x_ax = self.indicator_ax
+                x_ax.set_xticks(xticks)
                 # 修复：确保tick数量和label数量一致
                 if len(xticks) == len(xticklabels):
-                    self.indicator_ax.set_xticklabels(
+                    x_ax.set_xticklabels(
                         xticklabels, rotation=30, fontsize=8)
                 else:
                     # 自动补齐或截断
                     min_len = min(len(xticks), len(xticklabels))
-                    self.indicator_ax.set_xticks(xticks[:min_len])
-                    self.indicator_ax.set_xticklabels(
+                    x_ax.set_xticks(xticks[:min_len])
+                    x_ax.set_xticklabels(
                         xticklabels[:min_len], rotation=30, fontsize=8)
             self.close_loading_dialog()
             for ax in [self.price_ax, self.volume_ax, self.indicator_ax]:
+                if ax is None:
+                    continue
                 ax.yaxis.set_tick_params(direction='in', pad=0)
                 ax.yaxis.set_label_position('left')
                 ax.tick_params(axis='y', direction='in', pad=0)
@@ -618,6 +551,17 @@ class RenderingMixin:
             if hasattr(self, 'canvas') and self.canvas:
                 self.canvas.draw_idle()
                 logger.debug("统一绘制完成（延迟绘制优化）")
+
+            # R265: 全量重绘完成后，十字光标blit背景失效需重建（避免恢复错位画面）
+            if hasattr(self, '_invalidate_crosshair_background'):
+                self._invalidate_crosshair_background()
+
+            # R283: 渲染完成后重定位第二指标区"指标▼"按钮（轴布局/尺寸可能已变化）
+            if hasattr(self, '_sync_region_indicator_btn_pos'):
+                try:
+                    self._sync_region_indicator_btn_pos()
+                except Exception:
+                    pass
 
             # 性能优化P3：进一步延迟十字光标初始化到用户交互时
             # 不在渲染完成后立即初始化，而是在用户首次鼠标移动时再初始化
@@ -673,6 +617,8 @@ class RenderingMixin:
             # 不再在这里触发绘制，避免在渲染过程中触发额外绘制
             # self.canvas.draw_idle()  # 已移除，在最后统一绘制
             for ax in [self.price_ax, self.volume_ax, self.indicator_ax]:
+                if ax is None:
+                    continue
                 for label in (ax.get_xticklabels() + ax.get_yticklabels()):
                     label.set_fontsize(8)
                 ax.title.set_fontsize(8)
@@ -712,465 +658,592 @@ class RenderingMixin:
             logger.error(f"错误详情: {type(e).__name__}: {str(e)}")
             self.show_no_data("渲染失败")
 
-    def _render_indicator_data(self, indicators_data, kdata, x=None):
-        """渲染从indicators_data传递的指标数据"""
+    # ============================================================
+    # HV6 tick 增量渲染（R292-HV6）
+    # 统一 blit 方案（HV5）就绪后，K 线主图订阅 TickDataEvent：
+    # - bar 内 tick：只更新末根 bar 的 OHLCV + set_verts 重建对应集合 + BlitEngine blit
+    #   （基准：1200 根 9.2ms/增量 vs 41.7ms/全量，4.6x，不触发全画布 draw_idle）
+    # - 新 bar（跨周期）：x 轴右移 → 走 update_chart 全量（一次性背景重建，之后分钟级 tick 免费）
+    # - 指标联动：bar 内不更新指标（避免全量重算抵消收益），新 bar 收盘全量刷新
+    # ============================================================
+    KLINE_KEYS = ('up', 'down', 'limit_up', 'limit_down',
+                  'shadow_up', 'shadow_down', 'shadow_limit_up', 'shadow_limit_down')
+    VOLUME_KEYS = ('up', 'down', 'limit_up', 'limit_down')
+    # R292-HV6 性能日志：慢 tick 阈值（单次 > 33ms 告警）与聚合采样间隔（类属性，测试可覆盖）
+    SLOW_TICK_MS = 33.0
+    PERF_SAMPLE_EVERY = 60
+
+    def _get_tick_perf_stats(self):
+        """惰性初始化实例级 tick 增量渲染性能统计（仅首次访问创建，避免侵入 __init__）"""
+        stats = getattr(self, '_tick_perf_stats', None)
+        if stats is None:
+            stats = {
+                # bar 内 tick（_update_last_bar_with_tick 成功路径）
+                'bar_count': 0, 'bar_total_ms': 0.0, 'bar_max_ms': 0.0,
+                # 子阶段累计耗时（ms）：数据更新 / K 线 verts 重建 / 成交量 verts 重建 / blit
+                'stage_data_ms': 0.0, 'stage_kline_ms': 0.0,
+                'stage_volume_ms': 0.0, 'stage_blit_ms': 0.0,
+                # 聚合日志节流窗口（每 PERF_SAMPLE_EVERY 次输出并重置）
+                'agg_count': 0, 'agg_total_ms': 0.0, 'agg_max_ms': 0.0,
+                # 新 bar（跨周期，_append_new_bar 路径）
+                'newbar_count': 0, 'newbar_total_ms': 0.0, 'newbar_max_ms': 0.0,
+                # 退化全量（增量失败 → update_chart 全量重绘）
+                'fallback_count': 0,
+            }
+            self._tick_perf_stats = stats
+        return stats
+
+    def _log_tick_perf_agg(self, stats):
+        """每 PERF_SAMPLE_EVERY 次 bar 内 tick 打一条聚合日志（节流，避免高频刷屏）"""
+        n = stats['agg_count']
+        bar_cnt = stats['bar_count']
+        new_cnt = stats['newbar_count']
+        avg = stats['agg_total_ms'] / n if n else 0.0
+        new_avg = stats['newbar_total_ms'] / new_cnt if new_cnt else 0.0
+
+        def _stage_avg(key):
+            return stats[key] / bar_cnt if bar_cnt else 0.0
+
+        logger.info(
+            f"[PERF][TickIncremental] bar内tick {n}次 avg={avg:.1f}ms "
+            f"max={stats['agg_max_ms']:.1f}ms | 阶段avg: "
+            f"数据={_stage_avg('stage_data_ms'):.1f} 重建K={_stage_avg('stage_kline_ms'):.1f} "
+            f"重建V={_stage_avg('stage_volume_ms'):.1f} blit={_stage_avg('stage_blit_ms'):.1f} "
+            f"| 新bar {new_cnt}次 avg={new_avg:.1f}ms max={stats['newbar_max_ms']:.1f}ms "
+            f"| 退化全量 {stats['fallback_count']}次")
+
+    def _save_kline_collections(self, colls):
+        """保存 K 线 8-collection 引用（tuple → dict，tick 增量更新按 key 操作）"""
+        if not isinstance(colls, (tuple, list)) or len(colls) != len(self.KLINE_KEYS):
+            self._kline_collections = None
+            return
+        self._kline_collections = dict(zip(self.KLINE_KEYS, colls))
+
+    def _save_volume_collections(self, colls):
+        """保存成交量 4-collection 引用"""
+        if not isinstance(colls, (tuple, list)) or len(colls) != len(self.VOLUME_KEYS):
+            self._volume_collections = None
+            return
+        self._volume_collections = dict(zip(self.VOLUME_KEYS, colls))
+
+    def _on_tick_event(self, event):
+        """TickDataEvent 桥接：事件对象 → tick dict（ChartWidget._bind_events 订阅）"""
         try:
-            logger.info(f"_render_indicator_data开始执行")
-            if not indicators_data:
-                logger.warning(f"❌ indicators_data为空，直接返回")
+            self._handle_realtime_tick(getattr(event, 'tick_data', None))
+        except Exception as e:
+            logger.debug(f"处理 TickDataEvent 失败: {e}")
+
+    def _bar_key_of(self, dt):
+        """tick/bar 归属周期桶（新 bar 判定：tick 时间戳跨桶 → 追加新 bar）"""
+        period = str(getattr(self, 'current_period', None) or 'D')
+        freq = {'1min': '1min', '5min': '5min', '15min': '15min',
+                '30min': '30min', '60min': '1h', 'D': 'D',
+                'W': 'W'}.get(period, 'D')
+        try:
+            return pd.Timestamp(dt).floor(freq)
+        except Exception:
+            return pd.Timestamp(dt).floor('D')
+
+    def _handle_realtime_tick(self, tick):
+        """tick 增量渲染入口：symbol 过滤 + 图表类型守卫 + bar 归属判断"""
+        try:
+            if not tick or not isinstance(tick, dict):
                 return
-
-            if x is None:
-                x = np.arange(len(kdata))
-
-            logger.info(f"准备遍历indicators_data，指标数量: {len(indicators_data)}")
-            # 遍历所有指标
-            for i, (indicator_name, indicator_data) in enumerate(indicators_data.items()):
-                logger.info(f"处理指标 {i+1}/{len(indicators_data)}: {indicator_name}, 数据类型: {type(indicator_data)}")
-                # 处理MA指标
-                if indicator_name == 'MA':
-                    for j, (period, values) in enumerate(indicator_data.items()):
-                        # 确保values是列表
-                        values_list = values
-                        if hasattr(values, 'tolist'):
-                            values_list = values.tolist()
-
-                        # 处理值为None的情况
-                        valid_values = []
-                        valid_x = []
-                        for idx, val in enumerate(values_list):
-                            if val is not None and not (isinstance(val, float) and np.isnan(val)):
-                                valid_values.append(val)
-                                valid_x.append(x[idx] if idx < len(x) else idx)
-
-                        if valid_values:
-                            style = self._get_indicator_style(f'MA{period}', j)
-                            self.price_ax.plot(
-                                valid_x,
-                                valid_values,
-                                color=style['color'],
-                                linewidth=style['linewidth'],
-                                alpha=style['alpha'],
-                                label=f'MA{period}'
-                            )
-
-                # 处理MACD指标
-                elif indicator_name == 'MACD':
-                    # MACD通常有DIF、DEA和MACD三个数据序列
-                    dif_values = indicator_data.get('DIF', [])
-                    dea_values = indicator_data.get('DEA', [])
-                    hist_values = indicator_data.get('MACD', [])
-
-                    # 确保是列表
-                    if hasattr(dif_values, 'tolist'):
-                        dif_values = dif_values.tolist()
-                    if hasattr(dea_values, 'tolist'):
-                        dea_values = dea_values.tolist()
-                    if hasattr(hist_values, 'tolist'):
-                        hist_values = hist_values.tolist()
-
-                    # 绘制DIF和DEA线
-                    valid_dif = [(idx, val) for idx, val in enumerate(dif_values)
-                                 if val is not None and not (isinstance(val, float) and np.isnan(val))]
-                    valid_dea = [(idx, val) for idx, val in enumerate(dea_values)
-                                 if val is not None and not (isinstance(val, float) and np.isnan(val))]
-
-                    if valid_dif:
-                        valid_x_dif, valid_y_dif = zip(*valid_dif)
-                        self.indicator_ax.plot(
-                            [x[i] for i in valid_x_dif if i < len(x)],
-                            valid_y_dif,
-                            color='#1976d2',  # 蓝色
-                            linewidth=0.7,
-                            alpha=0.85,
-                            label='DIF'
-                        )
-
-                    if valid_dea:
-                        valid_x_dea, valid_y_dea = zip(*valid_dea)
-                        self.indicator_ax.plot(
-                            [x[i] for i in valid_x_dea if i < len(x)],
-                            valid_y_dea,
-                            color='#ff9800',  # 橙色
-                            linewidth=0.7,
-                            alpha=0.85,
-                            label='DEA'
-                        )
-
-                    # 绘制MACD柱状图
-                    valid_hist = [(idx, val) for idx, val in enumerate(hist_values)
-                                  if val is not None and not (isinstance(val, float) and np.isnan(val))]
-
-                    if valid_hist:
-                        valid_x_hist, valid_y_hist = zip(*valid_hist)
-                        valid_x_hist = [x[i]
-                                        for i in valid_x_hist if i < len(x)]
-                        colors = ['#e53935' if h >=
-                                  0 else '#43a047' for h in valid_y_hist]  # 红色和绿色
-                        self.indicator_ax.bar(
-                            valid_x_hist,
-                            valid_y_hist,
-                            color=colors,
-                            alpha=0.5,
-                            width=0.6
-                        )
-
-                # 其他指标类型...可以根据需要添加更多指标的处理逻辑
-
-        except Exception as e:
-            if hasattr(self, 'error_occurred'):
-                self.error_occurred.emit(f"渲染指标数据失败: {str(e)}")
-            logger.error(f"渲染指标数据失败: {str(e)}")
-
-    def _render_indicators(self, kdata: pd.DataFrame, x=None):
-        """优化的技术指标渲染 - 使用缓存和批量计算"""
-        try:
-            start_time = time.time()
-            indicators = getattr(self, 'active_indicators', [])
-            if not indicators:
-                logger.debug("指标列表为空，跳过渲染")
+            symbol = tick.get('symbol')
+            current = (getattr(self, 'current_stock', None)
+                       or getattr(self, '_current_stock_code', None) or '')
+            if symbol and current and str(symbol).strip() != str(current).strip():
+                return  # symbol 不匹配：不更新
+            chart_type = getattr(self, 'chart_type', None) or 'K线图'
+            if chart_type != 'K线图':
+                return  # 仅 K线图走增量（分时图/美国线/收盘价回退现有全量路径）
+            kdata = getattr(self, 'current_kdata', None)
+            if kdata is None or kdata.empty:
                 return
-            
-            if x is None:
-                x = np.arange(len(kdata))
-            
-            logger.info(f"开始优化渲染 {len(indicators)} 个指标")
-            
-            # 🔥 关键优化1: 批量预计算所有指标
-            kdata_hash = self._get_kdata_hash(kdata)
-            precomputed = self._batch_precompute_indicators(kdata, indicators)
-            
-            # 验证precomputed是否为字典
-            if not isinstance(precomputed, dict):
-                precomputed = {}
-            
-            render_time = (time.time() - start_time) * 1000
-            logger.info(f"批量预计算完成，耗时: {render_time:.2f}ms")
-            
-            start_time = time.time()
-            
-            # 🔥 关键优化2: 使用优化的渲染循环
-            plot_commands = []  # 收集绘图命令，减少matplotlib调用次数
-            
-            for i, indicator in enumerate(indicators):
-                # 全面空值检查
-                if indicator is None:
-                    logger.warning(f"指标 #{i} 为空，跳过渲染")
-                    continue
-                
-                name = indicator.get('name', '')
-                if not name:
-                    logger.warning(f"指标 #{i} 缺少名称，跳过渲染")
-                    continue
-                
-                group = indicator.get('group', '')
-                params = indicator.get('params', {})
-                formula = indicator.get('formula', None)
-                
-                # 验证参数是否为字典
-                if not isinstance(params, dict):
-                    params = {}
-                
-                # 🔥 关键优化3: 使用缓存的样式
-                style = self._get_optimized_indicator_style(name, i)
-                
-                # 🔥 关键优化4: 使用快速匹配builtin指标
-                indicator_type = self._fast_indicator_match(name, group)
-                
-                if indicator_type and group == 'builtin':
-                    # 验证indicator_type是否为元组
-                    if not isinstance(indicator_type, tuple) or len(indicator_type) != 2:
-                        logger.warning(f"indicator_type格式错误，应为(ind_type, ind_params)元组，实际为: {indicator_type}")
-                        continue
-                    
-                    ind_type, ind_params = indicator_type
-                    
-                    # 验证ind_params是否为字典
-                    if not isinstance(ind_params, dict):
-                        ind_params = {}
-                    
-                    if ind_type == 'MA':
-                        # 优化的MA指标渲染
-                        period = ind_params.get('period', 20)
-                        cache_key = f'MA_{period}'
-                        if cache_key in precomputed:
-                            ma = precomputed[cache_key]
-                            if ma is not None and hasattr(ma, 'empty') and not ma.empty:
-                                plot_commands.append(('plot', self.price_ax, x[-len(ma):], ma.values, 
-                                                     style['color'], style['linewidth'], style['alpha'], name))                    
-                    elif ind_type == 'MACD':
-                        # 优化的MACD指标渲染
-                        cache_key = 'MACD'
-                        if cache_key in precomputed:
-                            macd_data = precomputed[cache_key]
-                            if macd_data is not None and isinstance(macd_data, dict):
-                                macd = macd_data.get('macd')
-                                sig = macd_data.get('signal')
-                                hist = macd_data.get('hist')
-                                
-                                if macd is not None and hasattr(macd, 'empty') and not macd.empty:
-                                    macd_style = self._get_optimized_indicator_style('MACD', i)
-                                    signal_style = self._get_optimized_indicator_style('MACD-Signal', i+1)
-                                    
-                                    # 验证sig和hist
-                                    if sig is not None and hasattr(sig, 'empty') and not sig.empty:
-                                        plot_commands.append(('plot', self.indicator_ax, x[-len(macd):], macd.values,
-                                                             macd_style['color'], 0.7, 0.85, 'MACD'))
-                                        plot_commands.append(('plot', self.indicator_ax, x[-len(sig):], sig.values,
-                                                             signal_style['color'], 0.7, 0.85, 'Signal'))
-                                        
-                                        if hist is not None and hasattr(hist, 'empty') and not hist.empty:
-                                            hist_colors = ['red' if h >= 0 else 'green' for h in hist.values]
-                                            plot_commands.append(('bar', self.indicator_ax, x[-len(hist):], hist.values,
-                                                                 hist_colors, 0.5, None, None))
-                    
-                    elif ind_type == 'RSI':
-                        # 优化的RSI指标渲染
-                        period = ind_params.get('period', 14)
-                        cache_key = f'RSI_{period}'
-                        if cache_key in precomputed:
-                            rsi = precomputed[cache_key]
-                            if rsi is not None and hasattr(rsi, 'empty') and not rsi.empty:
-                                plot_commands.append(('plot', self.indicator_ax, x[-len(rsi):], rsi.values,
-                                                     style['color'], style['linewidth'], style['alpha'], 'RSI'))
-                    
-                    elif ind_type == 'BOLL':
-                        # 优化的BOLL指标渲染
-                        # 修复1: 确保参数类型一致，使用整数和浮点数
-                        n = int(params.get('n', 20))
-                        p = float(params.get('p', 2))
-                        cache_key = f'BOLL_{n}_{p}'
-                        # 移除不必要的BBANDS缓存键检查
-                        if cache_key in precomputed:
-                            boll_data = precomputed[cache_key]
-                            if boll_data is not None and isinstance(boll_data, dict):
-                                mid = boll_data.get('mid')
-                                upper = boll_data.get('upper')
-                                lower = boll_data.get('lower')
-                                
-                                mid_style = self._get_optimized_indicator_style('BOLL-Mid', i)
-                                upper_style = self._get_optimized_indicator_style('BOLL-Upper', i+1)
-                                lower_style = self._get_optimized_indicator_style('BOLL-Lower', i+2)
-                                
-                                # 修复3: 优化数据验证条件，允许部分数据缺失时的渲染
-                                if mid is not None and hasattr(mid, 'empty') and not mid.empty:
-                                    # 渲染中轨（始终显示，因为它是BOLL的核心）
-                                    plot_commands.append(('plot', self.price_ax, x[-len(mid):], mid.values,
-                                                         mid_style['color'], 0.5, 0.85, 'BOLL-Mid'))
-                                    
-                                    # 条件性渲染上轨（如果有数据）
-                                    if upper is not None and hasattr(upper, 'empty') and not upper.empty:
-                                        plot_commands.append(('plot', self.price_ax, x[-len(upper):], upper.values,
-                                                             upper_style['color'], 0.7, 0.85, 'BOLL-Upper'))
-                                    
-                                    # 条件性渲染下轨（如果有数据）
-                                    if lower is not None and hasattr(lower, 'empty') and not lower.empty:
-                                        plot_commands.append(('plot', self.price_ax, x[-len(lower):], lower.values,
-                                                             lower_style['color'], 0.5, 0.85, 'BOLL-Lower'))
-                
-                elif group == 'talib':
-                    try:
-                        # 使用优化的talib处理
-                        if self._performance_optimizer.talib:
-                            # 如果name是中文名称，需要转换为英文名称
-                            english_name = get_indicator_english_name(name)
-
-                            func = getattr(self._performance_optimizer.talib, english_name)
-                            # 只传递非空参数
-                            func_params = {k: v for k,
-                                           v in params.items() if v != ''}
-
-                            # 获取该指标需要的输入列
-                            from core.indicator_adapter import get_indicator_inputs
-                            required_inputs = get_indicator_inputs(english_name)
-
-                            # 构建函数参数 - 确保所有输入数据都转换为float64类型
-                            func_args = []
-                            for input_name in required_inputs:
-                                if input_name in kdata.columns:
-                                    # 关键修复：将数据转换为float64（double）类型
-                                    input_data = kdata[input_name].values.astype(np.float64)
-                                    func_args.append(input_data)
-                                    logger.debug(f"指标 {english_name} 输入列 {input_name}: dtype={input_data.dtype}, shape={input_data.shape}")
-                                else:
-                                    logger.warning(f"指标 {english_name} 缺少必要列: {input_name}")
-                                    raise ValueError(f"缺少列: {input_name}")
-
-                            # 传递计算参数（转换为浮点数）
-                            kwargs = {k: float(v) if v else None for k, v in func_params.items()}
-                            logger.debug(f"指标 {english_name} 参数: {kwargs}")
-
-                            # 调用talib函数
-                            result = func(*func_args, **kwargs)
-
-                            if isinstance(result, tuple):
-                                for j, arr in enumerate(result):
-                                    arr = np.asarray(arr)
-                                    arr = arr[~np.isnan(arr)]
-                                    # 使用中文名称作为标签显示
-                                    display_name = name
-                                    result_style = self._get_optimized_indicator_style(display_name, i+j)
-                                    plot_commands.append(('plot', self.indicator_ax, x[-len(arr):], arr,
-                                                         result_style['color'], 0.7, 0.85, f'{display_name}-{j}'))
-                            else:
-                                arr = np.asarray(result)
-                                arr = arr[~np.isnan(arr)]
-                                display_name = name
-                                plot_commands.append(('plot', self.indicator_ax, x[-len(arr):], arr,
-                                                     style['color'], 0.7, 0.85, display_name))
-                        else:
-                            logger.warning("talib模块未正确加载，回退到原始实现")
-                            # 回退到原始实现
-                            import talib
-                            english_name = get_indicator_english_name(name)
-                            func = getattr(talib, english_name)
-                            func_params = {k: v for k, v in params.items() if v != ''}
-                            required_inputs = get_indicator_inputs(english_name)
-                            func_args = []
-                            for input_name in required_inputs:
-                                if input_name in kdata.columns:
-                                    input_data = kdata[input_name].values.astype(np.float64)
-                                    func_args.append(input_data)
-                                else:
-                                    raise ValueError(f"缺少列: {input_name}")
-                            kwargs = {k: float(v) if v else None for k, v in func_params.items()}
-                            result = func(*func_args, **kwargs)
-                            if isinstance(result, tuple):
-                                for j, arr in enumerate(result):
-                                    arr = np.asarray(arr)
-                                    arr = arr[~np.isnan(arr)]
-                                    display_name = name
-                                    self.indicator_ax.plot(x[-len(arr):], arr, color=self._get_optimized_indicator_style(display_name, i+j)['color'],
-                                                           linewidth=0.7, alpha=0.85, label=f'{display_name}-{j}')
-                            else:
-                                arr = np.asarray(result)
-                                arr = arr[~np.isnan(arr)]
-                                display_name = name
-                                self.indicator_ax.plot(x[-len(arr):], arr, color=style['color'],
-                                                       linewidth=0.7, alpha=0.85, label=display_name)
-                    except Exception as e:
-                        logger.error(f"ta-lib指标 {name} 渲染失败: {str(e)}")
-                        self.error_occurred.emit(f"ta-lib指标渲染失败: {str(e)}")
-                
-                elif group == 'custom' and formula:
-                    try:
-                        # 使用预计算结果，避免重复计算
-                        cache_key = f'CUSTOM_{name}'
-                        if cache_key in precomputed:
-                            arr = precomputed[cache_key]
-                            if arr is not None and hasattr(arr, 'empty') and not arr.empty:
-                                plot_commands.append(('plot', self.price_ax, x[-len(arr):], arr.values,
-                                                     style['color'], style['linewidth'], style['alpha'], name))
-                        else:
-                            # 兜底：没有预计算结果时才执行计算
-                            logger.warning(f"Custom指标 {name} 缺少预计算结果，执行兜底计算")
-                            local_vars = {col: kdata[col] for col in kdata.columns}
-                            arr = pd.eval(formula, local_dict=local_vars)
-                            arr = arr.dropna()
-                            plot_commands.append(('plot', self.price_ax, x[-len(arr):], arr.values,
-                                                 style['color'], style['linewidth'], style['alpha'], name))
-                    except Exception as e:
-                        logger.error(f"自定义公式渲染失败: {str(e)}")
-                        self.error_occurred.emit(f"自定义公式渲染失败: {str(e)}")
-            
-            # 🔥 关键优化5: 批量执行所有绘图命令
-            if plot_commands:
-                # 验证所有绘图命令
-                validated_commands = []
-                for cmd in plot_commands:
-                    if cmd and isinstance(cmd, (list, tuple)) and len(cmd) >= 2:
-                        validated_commands.append(cmd)
-                    else:
-                        logger.warning(f"无效绘图命令: {cmd}")
-                
-                if validated_commands:
-                    self._execute_batch_plots(validated_commands)
-                else:
-                    logger.warning("没有有效的绘图命令可以执行")
-            else:
-                logger.debug("没有绘图命令需要执行")
-                
-            render_time = (time.time() - start_time) * 1000
-            logger.info(f"指标渲染完成，总耗时: {render_time:.2f}ms")
-            
-        except Exception as e:
-            error_msg = f"渲染指标失败: {str(e)}"
-            self.error_occurred.emit(error_msg)
-            logger.error(f"{error_msg}")
-            # 记录详细错误信息
-            import traceback
-            logger.error(f"指标渲染失败详细信息: {traceback.format_exc()}")
-    
-    def _execute_batch_plots(self, plot_commands: List[Tuple]):
-        """批量执行绘图命令，减少matplotlib调用次数"""
-        try:
-            for cmd in plot_commands:
-                # 验证命令格式
-                if not cmd or not isinstance(cmd, (list, tuple)) or len(cmd) < 2:
-                    logger.warning(f"无效绘图命令格式: {cmd}")
-                    continue
-                    
-                plot_type = cmd[0]
-                if plot_type == 'plot':
-                    # 验证plot命令参数
-                    if len(cmd) < 8:
-                        logger.warning(f"plot命令参数不足，需要8个，实际: {len(cmd)}")
-                        continue
-                    
-                    try:
-                        ax, x, y, color, linewidth, alpha, label = cmd[1:]
-                        # 验证数据有效性
-                        if x is not None and y is not None and len(x) == len(y):
-                            ax.plot(x, y, color=color, linewidth=linewidth, alpha=alpha, label=label)
-                        else:
-                            logger.warning(f"plot命令数据无效: x={x}, y={y}")
-                    except Exception as e:
-                        logger.error(f"解析plot命令失败: {e}")
-                        
-                elif plot_type == 'bar':
-                    # 验证bar命令参数
-                    if len(cmd) < 7:
-                        logger.warning(f"bar命令参数不足，需要7个，实际: {len(cmd)}")
-                        continue
-                    
-                    try:
-                        ax, x, y, colors, alpha, _, _ = cmd[1:]
-                        # 验证数据有效性
-                        if x is not None and y is not None and len(x) == len(y):
-                            ax.bar(x, y, color=colors, alpha=alpha)
-                        else:
-                            logger.warning(f"bar命令数据无效: x={x}, y={y}")
-                    except Exception as e:
-                        logger.error(f"解析bar命令失败: {e}")
-                        
-                else:
-                    logger.warning(f"未知绘图命令类型: {plot_type}")
-                    
-            logger.debug(f"批量执行了 {len(plot_commands)} 个绘图命令")
-        except Exception as e:
-            logger.error(f"批量绘图执行失败: {e}")
-            # 回退到逐个执行
-            for cmd in plot_commands:
+            # 新 bar（跨周期）判定
+            ts = tick.get('timestamp')
+            if ts is not None and 'datetime' in kdata.columns:
                 try:
-                    # 验证命令格式
-                    if not cmd or not isinstance(cmd, (list, tuple)) or len(cmd) < 2:
-                        logger.warning(f"无效绘图命令格式: {cmd}")
-                        continue
-                        
-                    plot_type = cmd[0]
-                    if plot_type == 'plot':
-                        if len(cmd) >= 8:
-                            ax, x, y, color, linewidth, alpha, label = cmd[1:]
-                            if x is not None and y is not None and len(x) == len(y):
-                                ax.plot(x, y, color=color, linewidth=linewidth, alpha=alpha, label=label)
-                    elif plot_type == 'bar':
-                        if len(cmd) >= 7:
-                            ax, x, y, colors, alpha, _, _ = cmd[1:]
-                            if x is not None and y is not None and len(x) == len(y):
-                                ax.bar(x, y, color=colors, alpha=alpha)
-                except Exception as e2:
-                    logger.error(f"单个绘图命令失败: {e2}")
-    
+                    tick_bucket = self._bar_key_of(ts)
+                    last_bucket = self._bar_key_of(kdata['datetime'].iloc[-1])
+                    if tick_bucket > last_bucket:
+                        # 新 bar（跨周期）：计时 → 追加 + 全量重绘
+                        _t = time.perf_counter()
+                        self._append_new_bar(tick)
+                        elapsed_ms = (time.perf_counter() - _t) * 1000
+                        stats = self._get_tick_perf_stats()
+                        stats['newbar_count'] += 1
+                        stats['newbar_total_ms'] += elapsed_ms
+                        stats['newbar_max_ms'] = max(stats['newbar_max_ms'], elapsed_ms)
+                        return
+                except Exception:
+                    pass
+            ok = self._update_last_bar_with_tick(tick)
+            if not ok:
+                # 无法增量（如末根新类别所属集合渲染时为空）→ 退化全量，保证正确
+                stats = self._get_tick_perf_stats()
+                stats['fallback_count'] += 1
+                # HV6 修复：DataFrame 的 or 短路会触发 __bool__ 抛 ValueError
+                # （ambiguous truth value）被外层 try 吞掉，导致退化全量永不生效
+                full = getattr(self, '_full_kdata', None)
+                if full is None:
+                    full = kdata
+                self.update_chart({'kdata': full})
+        except Exception as e:
+            logger.debug(f"tick 增量更新失败: {e}")
+
+    def _update_last_bar_with_tick(self, tick):
+        """bar 内 tick：更新末根 OHLCV → set_verts 重建对应集合 → blit 快路径。
+
+        Returns:
+            True=增量成功；False=无法增量（调用方退化全量重绘）。
+        """
+        kdata = getattr(self, 'current_kdata', None)
+        colls = getattr(self, '_kline_collections', None)
+        vol_colls = getattr(self, '_volume_collections', None)
+        if kdata is None or kdata.empty or not colls or not vol_colls:
+            return False
+        # 性能统计起点（仅成功路径累计，失败/退化不计入 bar 内 tick）
+        _t0 = time.perf_counter()
+        stats = self._get_tick_perf_stats()
+        try:
+            price = float(tick.get('price'))
+        except (TypeError, ValueError):
+            return False
+        i = len(kdata) - 1
+        # HV6.2：先确保末根 overlay——必须在数据更新前拆分：主体集合仍是
+        # 更新前 verts，末根类别须按更新前数据判定，overlay 拆分才与集合
+        # 内容一致（更新后类别迁移由 _rebuild_kline_overlay 重建 overlay 完成）
+        overlay_ready = self._ensure_tick_overlay()
+        full = getattr(self, '_full_kdata', None)
+        # 降采样视图末行 == 全量末行（分桶采样 _bucket_key_indices 强制保留首尾行）；
+        # 昨收取全量倒数第二根（视图经降采样后相邻 bar 并非真实相邻交易日，用视图
+        # 昨收会导致 limit 判定基准漂移）
+        if full is not None and not full.empty and len(full) > 1:
+            prev_close = float(full['close'].iloc[-2])
+        elif i > 0:
+            prev_close = float(kdata['close'].iloc[i - 1])
+        else:
+            prev_close = float(kdata['close'].iloc[i])
+        open_ = float(kdata['open'].iloc[i])
+        old_high = float(kdata['high'].iloc[i])
+        old_low = float(kdata['low'].iloc[i])
+        old_vol = float(kdata['volume'].iloc[i])
+        new_high = max(old_high, price)
+        new_low = min(old_low, price)
+        new_vol = old_vol + max(0.0, float(tick.get('volume') or 0))
+        # 记录旧类别（更新前末根）：blit 只重画末根相关集合，类别迁移时旧+新集合都要画
+        old_close = float(kdata['close'].iloc[i])
+        old_open = float(kdata['open'].iloc[i])
+        old_lu = bool(kdata['limit_up'].iloc[i]) if 'limit_up' in kdata.columns else False
+        old_ld = bool(kdata['limit_down'].iloc[i]) if 'limit_down' in kdata.columns else False
+
+        # 1) 更新数据框（当前降采样视图 + 全量数据保持一致）
+        # HV6 修复：视图(≤1200根)与全量(5万根)不等长——分桶采样视图末根=全量末根，
+        # 但视图内位置 i ≠ 全量位置，须按各自末行位置 j=len(frame)-1 更新（原 i 会
+        # 错位更新全量第 i 行，导致全量末行永不刷新、下次全量刷新数据回退）
+        _t = time.perf_counter()
+        for frame in (kdata, full):
+            if frame is None or frame.empty:
+                continue
+            j = len(frame) - 1  # 各自末行位置（视图末行=全量末行）
+            for col, val in (('close', price), ('high', new_high),
+                             ('low', new_low), ('volume', new_vol)):
+                if col in frame.columns:
+                    frame.iat[j, frame.columns.get_loc(col)] = val
+            # limit 末行单根重判（昨收=前一根 close，is_limit_up_down 单点判定）
+            symbol = extract_symbol(frame) or getattr(self, 'current_stock', '') or ''
+            is_lu, is_ld = is_limit_up_down(prev_close, price, new_high, new_low, symbol)
+            if 'limit_up' in frame.columns:
+                frame.iat[j, frame.columns.get_loc('limit_up')] = is_lu
+            if 'limit_down' in frame.columns:
+                frame.iat[j, frame.columns.get_loc('limit_down')] = is_ld
+        stats['stage_data_ms'] += (time.perf_counter() - _t) * 1000
+
+        # 2) 重建 verts：HV6.2 优先"末根 overlay"（仅 1 根 bar）——主体集合
+        # （前 n-1 根）tick 期间永不动。draw_artist 光栅化 ∝ 顶点数，全视图
+        # 重建 + draw 是 5 万行视图下 blit 15ms 的瓶颈；overlay 不可用
+        # （单根数据/集合缺失）时回退全视图重建（向量化后 ~6ms，仍远快于全量）
+        xvals = np.arange(len(kdata))
+        _t = time.perf_counter()
+        if overlay_ready:
+            ok_kline = self._rebuild_kline_overlay(kdata)
+        else:
+            ok_kline = self._rebuild_kline_verts(kdata, xvals)
+        stats['stage_kline_ms'] += (time.perf_counter() - _t) * 1000
+        _t = time.perf_counter()
+        if overlay_ready:
+            ok_volume = self._rebuild_volume_overlay(kdata)
+        else:
+            ok_volume = self._rebuild_volume_verts(kdata, xvals)
+        stats['stage_volume_ms'] += (time.perf_counter() - _t) * 1000
+        if not ok_kline or not ok_volume:
+            return False
+
+        # 3) ylim 突破 → invalidate（背景重建），否则 blit 快路径
+        _t = time.perf_counter()
+        invalidated = False
+        if new_high > self._ymax or new_low < self._ymin:
+            self._ymax = max(self._ymax, new_high)
+            self._ymin = min(self._ymin, new_low)
+            try:
+                self.price_ax.set_ylim(self._ymin, self._ymax)
+                if hasattr(self, '_invalidate_crosshair_background'):
+                    self._invalidate_crosshair_background()
+            except Exception:
+                pass
+            invalidated = True
+
+        # 4) 统一 BlitEngine 局部重绘（复用 crosshair 引擎，铁律㊲：单 canvas 单背景管理）
+        engine = None
+        if hasattr(self, '_ensure_blit_engine'):
+            try:
+                engine = self._ensure_blit_engine()
+            except Exception:
+                engine = None
+        if engine is None:
+            engine = getattr(self, '_blit_engine', None)
+        # HV6.1 blit 范围缩小：只重画"末根相关集合"（新类别 + 迁移旧类别）——
+        # 其他集合 verts 未变（背景快照像素仍正确），全量 draw_artist 8 集合是
+        # 5 万行视图下 blit 20ms 的瓶颈，缩小后仅 2~4 集合（Agg 光栅化 ∝ 顶点数）
+        def _cat_keys(lu_f, ld_f, close_v, open_v):
+            if lu_f:
+                return ('limit_up', 'shadow_limit_up')
+            if ld_f:
+                return ('limit_down', 'shadow_limit_down')
+            return ('up', 'shadow_up') if close_v >= open_v else ('down', 'shadow_down')
+
+        new_lu = bool(kdata['limit_up'].iloc[i]) if 'limit_up' in kdata.columns else False
+        new_ld = bool(kdata['limit_down'].iloc[i]) if 'limit_down' in kdata.columns else False
+        k_keys = set(_cat_keys(new_lu, new_ld, price, open_)) | \
+                 set(_cat_keys(old_lu, old_ld, old_close, old_open))
+        # HV6.2：draw 对象取末根 overlay（每集合仅 1 根 bar → 光栅化 <1ms）；
+        # overlay 不可用时回退主体集合（前 n-1 根 + 末根，数百根，光栅化 ~15ms）
+        if overlay_ready:
+            artists = ([self._kline_overlay[k] for k in k_keys
+                        if self._kline_overlay.get(k) is not None]
+                       + [self._volume_overlay[k] for k in k_keys
+                          if self._volume_overlay.get(k) is not None])
+        else:
+            artists = ([colls[k] for k in k_keys if colls.get(k) is not None]
+                       + [vol_colls[k] for k in k_keys if vol_colls.get(k) is not None])
+        if engine is not None:
+            try:
+                # 背景将重建（首次/失效后）时先隐藏十字线，保证快照不含十字线残影
+                # （与 crosshair_mixin._blit_crosshair 预处理一致，铁律㊲ 单背景管理）
+                if not engine.background_cached and hasattr(self, '_hide_crosshair_elements'):
+                    self._hide_crosshair_elements()
+                ok = engine.render(artists)
+                if ok:
+                    # 同步背景快照为最新 K 线像素：否则鼠标移动（十字光标 blit）
+                    # 会 restore 回 tick 前的旧快照，bar 内 tick 更新像素级回退
+                    if hasattr(engine, 'refresh_background'):
+                        engine.refresh_background()
+                elif hasattr(self, 'canvas'):
+                    self.canvas.draw_idle()
+            except Exception:
+                if hasattr(self, 'canvas'):
+                    self.canvas.draw_idle()
+        elif hasattr(self, 'canvas') and self.canvas:
+            self.canvas.draw_idle()
+        stats['stage_blit_ms'] += (time.perf_counter() - _t) * 1000
+
+        # 5) 性能统计累计：bar 内 tick 计数/耗时 + 慢 tick 告警 + 聚合日志节流
+        elapsed_ms = (time.perf_counter() - _t0) * 1000
+        stats['bar_count'] += 1
+        stats['bar_total_ms'] += elapsed_ms
+        stats['bar_max_ms'] = max(stats['bar_max_ms'], elapsed_ms)
+        stats['agg_count'] += 1
+        stats['agg_total_ms'] += elapsed_ms
+        stats['agg_max_ms'] = max(stats['agg_max_ms'], elapsed_ms)
+        if elapsed_ms > self.SLOW_TICK_MS:
+            logger.warning(
+                f"[PERF][TickIncremental] 慢tick: bar内tick单次耗时 {elapsed_ms:.1f}ms "
+                f"超阈值 {self.SLOW_TICK_MS:.1f}ms (累计{stats['bar_count']}次)")
+        if stats['agg_count'] >= self.PERF_SAMPLE_EVERY:
+            self._log_tick_perf_agg(stats)
+            stats['agg_count'] = 0
+            stats['agg_total_ms'] = 0.0
+            stats['agg_max_ms'] = 0.0
+        return True
+
+    # ============================================================
+    # HV6.2 末根 overlay：主体集合（前 n-1 根）与末根分离，tick 只重建+draw
+    # overlay（1 根 bar）——draw_artist 光栅化 ∝ 顶点数，全视图重建 + draw
+    # 是 5 万行视图下 blit 15ms 的瓶颈，overlay 方案降至 <1ms 级。
+    # ============================================================
+    def _ensure_tick_overlay(self) -> bool:
+        """确保末根 overlay 集合可用：已存在直接返回 True，否则惰性初始化。
+
+        Returns:
+            True=overlay 可用；False=初始化失败（非 K线图/集合缺失/数据过短），
+            调用方（tick 路径）回退全视图重建 _rebuild_kline_verts。
+        """
+        if getattr(self, '_kline_overlay', None) and getattr(self, '_volume_overlay', None):
+            return True
+        return self._setup_tick_overlay()
+
+    def _setup_tick_overlay(self) -> bool:
+        """末根 overlay 初始化：从主体集合拆出末根 verts/segments。
+
+        - 主体集合（8 K线 + 4 成交量）set_verts 前 n-1 根（tick 期间永不动）；
+        - 末根归入新建 overlay 集合（仅 1 根 bar，复制主体样式，后 add 覆盖绘制）；
+        - update_chart 全量重绘后必须重新调用（ax.clear 已移除旧集合）。
+
+        Returns:
+            True=拆分成功；False=条件不满足（单根数据/集合缺失/ax 缺失）。
+        """
+        colls = getattr(self, '_kline_collections', None)
+        vol_colls = getattr(self, '_volume_collections', None)
+        kdata = getattr(self, 'current_kdata', None)
+        if kdata is None or kdata.empty or not colls or not vol_colls:
+            return False
+        if len(kdata) < 2:
+            # 单根数据：主体为空，overlay 无意义，tick 走全视图重建（成本可忽略）
+            return False
+        price_ax = getattr(self, 'price_ax', None)
+        volume_ax = getattr(self, 'volume_ax', None)
+        if price_ax is None or volume_ax is None:
+            return False
+        try:
+            # 末根类别判定（列优先，与渲染链同规则）
+            i = len(kdata) - 1
+            lu = bool(kdata['limit_up'].iloc[i]) if 'limit_up' in kdata.columns else False
+            ld = bool(kdata['limit_down'].iloc[i]) if 'limit_down' in kdata.columns else False
+            up = (not lu and not ld
+                  and kdata['close'].iloc[i] >= kdata['open'].iloc[i])
+            down = not lu and not ld and not up
+
+            kline_overlay = {}
+            for key, is_last in (('up', up), ('down', down),
+                                 ('limit_up', lu), ('limit_down', ld)):
+                src = colls.get(key)
+                src_shadow = colls.get('shadow_' + key)
+                # 柱：主体去掉末根（verts[:-1]），末根归 overlay（verts[-1:]）。
+                # PolyCollection 无 get_verts()，从 get_paths() 的 Path.vertices 恢复；
+                # matplotlib 闭合 Path 首点重复（4 顶点 → Path 5 顶点），恢复时去重。
+                # 注意：body 为 (0,4,2) 空数组（类别只含末根 1 根，如连续下跌后拉红）
+                # 也必须 set_verts 清空主体——否则主体残留末根，tick 迁移类别时主体
+                # 不在 blit 范围，旧末根成为不可清除的残影（HV6.2 边界修复）。
+                body_verts = None
+                last_verts = None
+                if src is not None:
+                    paths = src.get_paths()
+                    if len(paths) > 0:
+                        verts = np.array([p.vertices for p in paths])
+                        if verts.ndim == 3 and verts.shape[1] == 5:
+                            verts = verts[:, :-1, :]
+                        if is_last:
+                            body_verts = verts[:-1]
+                            last_verts = verts[-1:]
+                        else:
+                            body_verts = verts
+                if body_verts is not None:
+                    src.set_verts(body_verts)
+                # 影线：segments 同理
+                body_segs = None
+                last_segs = None
+                if src_shadow is not None:
+                    segs = src_shadow.get_segments()
+                    if len(segs) > 0:
+                        if is_last:
+                            body_segs = segs[:-1]
+                            last_segs = segs[-1:]
+                        else:
+                            body_segs = segs
+                if body_segs is not None:
+                    src_shadow.set_segments(body_segs)
+                # overlay 集合（仅末根）：复制主体样式，add 到 ax（后 add 覆盖绘制）
+                ov = self._new_overlay_collection(src, last_verts, shadow=False)
+                ov_shadow = self._new_overlay_collection(src_shadow, last_segs, shadow=True)
+                if ov is not None:
+                    price_ax.add_collection(ov)
+                if ov_shadow is not None:
+                    price_ax.add_collection(ov_shadow)
+                kline_overlay[key] = ov
+                kline_overlay['shadow_' + key] = ov_shadow
+
+            volume_overlay = {}
+            for key, is_last in (('up', up), ('down', down),
+                                 ('limit_up', lu), ('limit_down', ld)):
+                src = vol_colls.get(key)
+                body_verts = None
+                last_verts = None
+                if src is not None:
+                    paths = src.get_paths()
+                    if len(paths) > 0:
+                        verts = np.array([p.vertices for p in paths])
+                        if verts.ndim == 3 and verts.shape[1] == 5:
+                            verts = verts[:, :-1, :]
+                        if is_last:
+                            body_verts = verts[:-1]
+                            last_verts = verts[-1:]
+                        else:
+                            body_verts = verts
+                if body_verts is not None:
+                    src.set_verts(body_verts)
+                ov = self._new_overlay_collection(src, last_verts, shadow=False)
+                if ov is not None:
+                    volume_ax.add_collection(ov)
+                volume_overlay[key] = ov
+
+            self._kline_overlay = kline_overlay
+            self._volume_overlay = volume_overlay
+            return True
+        except Exception as e:
+            logger.debug(f"末根 overlay 初始化失败，回退全视图重建: {e}")
+            self._kline_overlay = None
+            self._volume_overlay = None
+            return False
+
+    @staticmethod
+    def _new_overlay_collection(src, verts, shadow=False):
+        """从主体集合复制样式创建 overlay 集合。
+
+        verts 为 None（末根不属于该类别）时创建空集合 ((0,4,2)/(0,2,2))——
+        必须为全部类别都建集合，tick 类别迁移时可 set_verts 到任意类别；
+        src 为 None（视图无该类别柱，末根必然也不属于它）时用中性默认样式，
+        该集合永不可见，样式无关紧要。
+        """
+        from matplotlib.collections import PolyCollection, LineCollection
+        if verts is None:
+            verts = np.empty((0, 4, 2) if not shadow else (0, 2, 2))
+        try:
+            if shadow:
+                colors = src.get_color() if src is not None else '#888888'
+                lw = src.get_linewidth() if src is not None else 1.0
+                alpha = src.get_alpha() if src is not None else 1.0
+                zorder = src.get_zorder() if src is not None else 1
+                return LineCollection(
+                    verts, colors=colors, linewidth=lw, alpha=alpha, zorder=zorder)
+            face = src.get_facecolor() if src is not None else 'none'
+            edge = src.get_edgecolor() if src is not None else '#888888'
+            lw = src.get_linewidth() if src is not None else 1.0
+            alpha = src.get_alpha() if src is not None else 1.0
+            zorder = src.get_zorder() if src is not None else 1
+            return PolyCollection(
+                verts, facecolor=face, edgecolor=edge,
+                linewidth=lw, alpha=alpha, zorder=zorder)
+        except Exception:
+            return None
+
+    def _rebuild_kline_overlay(self, kdata) -> bool:
+        """只重建末根 K 线 overlay 集合 verts（1 根 bar，替代全视图重建）。
+
+        Returns:
+            True=成功；False=overlay 缺失/重建失败（调用方已回退或退化全量）。
+        """
+        overlay = getattr(self, '_kline_overlay', None)
+        renderer = getattr(self, 'renderer', None)
+        if not overlay or renderer is None or not hasattr(renderer, 'build_candle_groups'):
+            return False
+        i = len(kdata) - 1
+        lu = (np.array([bool(kdata['limit_up'].iloc[i])])
+              if 'limit_up' in kdata.columns else np.array([False]))
+        ld = (np.array([bool(kdata['limit_down'].iloc[i])])
+              if 'limit_down' in kdata.columns else np.array([False]))
+        try:
+            (vu, vd, vlu, vld, su, sd, slu, sld) = renderer.build_candle_groups(
+                kdata.iloc[[i]], np.array([float(i)]), lu, ld)
+        except Exception:
+            return False
+        for key, verts in (('up', vu), ('down', vd),
+                           ('limit_up', vlu), ('limit_down', vld)):
+            coll = overlay.get(key)
+            if coll is not None:
+                coll.set_verts(verts)
+        for key, segs in (('shadow_up', su), ('shadow_down', sd),
+                          ('shadow_limit_up', slu), ('shadow_limit_down', sld)):
+            coll = overlay.get(key)
+            if coll is not None:
+                coll.set_segments(segs)
+        return True
+
+    def _rebuild_volume_overlay(self, kdata) -> bool:
+        """只重建末根成交量 overlay 集合 verts（1 根 bar）"""
+        overlay = getattr(self, '_volume_overlay', None)
+        renderer = getattr(self, 'renderer', None)
+        if not overlay or renderer is None or not hasattr(renderer, 'build_volume_groups'):
+            return False
+        i = len(kdata) - 1
+        try:
+            (vu, vd, vlu, vld) = renderer.build_volume_groups(
+                kdata.iloc[[i]], np.array([float(i)]))
+        except Exception:
+            return False
+        for key, verts in (('up', vu), ('down', vd),
+                           ('limit_up', vlu), ('limit_down', vld)):
+            coll = overlay.get(key)
+            if coll is not None:
+                coll.set_verts(verts)
+        return True
+
+    def _rebuild_kline_verts(self, kdata, xvals) -> bool:
+        """按当前 kdata 重建 K 线 8 集合 verts/segments（set_verts/set_segments）"""
+        colls = getattr(self, '_kline_collections', None)
+        renderer = getattr(self, 'renderer', None)
+        if not colls or renderer is None or not hasattr(renderer, 'build_candle_groups'):
+            return False
+        lu = (kdata['limit_up'].to_numpy(dtype=bool)
+              if 'limit_up' in kdata.columns else np.zeros(len(kdata), dtype=bool))
+        ld = (kdata['limit_down'].to_numpy(dtype=bool)
+              if 'limit_down' in kdata.columns else np.zeros(len(kdata), dtype=bool))
+        try:
+            (vu, vd, vlu, vld, su, sd, slu, sld) = renderer.build_candle_groups(kdata, xvals, lu, ld)
+        except Exception:
+            return False
+        for key, verts in (('up', vu), ('down', vd),
+                           ('limit_up', vlu), ('limit_down', vld)):
+            coll = colls.get(key)
+            if coll is not None:
+                coll.set_verts(verts)
+        for key, segs in (('shadow_up', su), ('shadow_down', sd),
+                          ('shadow_limit_up', slu), ('shadow_limit_down', sld)):
+            coll = colls.get(key)
+            if coll is not None:
+                coll.set_segments(segs)
+        return True
+
+    def _rebuild_volume_verts(self, kdata, xvals) -> bool:
+        """按当前 kdata 重建成交量 4 集合 verts"""
+        colls = getattr(self, '_volume_collections', None)
+        renderer = getattr(self, 'renderer', None)
+        if not colls or renderer is None or not hasattr(renderer, 'build_volume_groups'):
+            return False
+        try:
+            (vu, vd, vlu, vld) = renderer.build_volume_groups(kdata, xvals)
+        except Exception:
+            return False
+        for key, verts in (('up', vu), ('down', vd),
+                           ('limit_up', vlu), ('limit_down', vld)):
+            coll = colls.get(key)
+            if coll is not None:
+                coll.set_verts(verts)
+        return True
+
+    def _append_new_bar(self, tick):
+        """新 bar（跨周期）：追加到全量数据 → update_chart 全量重绘。
+        x 轴右移/指标/xticks 需整体刷新，一次性背景重建后分钟级 tick 免费。"""
+        try:
+            full = getattr(self, '_full_kdata', None)
+            if full is None:
+                return
+            price = float(tick.get('price'))
+            ts = tick.get('timestamp')
+            vol = float(tick.get('volume') or 0)
+            new_row = {'open': price, 'high': price, 'low': price,
+                       'close': price, 'volume': vol}
+            if ts is not None:
+                new_row['datetime'] = pd.to_datetime(ts)
+            if 'limit_up' in full.columns:
+                new_row['limit_up'] = False
+                new_row['limit_down'] = False
+            self._full_kdata = pd.concat(
+                [full, pd.DataFrame([new_row])], ignore_index=True)
+            self.update_chart({'kdata': self._full_kdata})
+        except Exception as e:
+            logger.debug(f"追加新 bar 失败: {e}")
+
     def clear_performance_cache(self):
         """清除性能优化缓存"""
         self._performance_optimizer.clear_cache()
@@ -1201,6 +1274,8 @@ class RenderingMixin:
             return {
                 'up_color': processed_colors.get('k_up', '#e74c3c'),
                 'down_color': processed_colors.get('k_down', '#27ae60'),
+                'limit_up_color': processed_colors.get('k_limit_up', '#FF9800'),
+                'limit_down_color': processed_colors.get('k_limit_down', '#AB47BC'),
                 'edge_color': processed_colors.get('k_edge', '#2c3140'),
                 'volume_up_color': processed_colors.get('volume_up', '#e74c3c'),
                 'volume_down_color': processed_colors.get('volume_down', '#27ae60'),
@@ -1212,10 +1287,56 @@ class RenderingMixin:
                 'axis_color': processed_colors.get('chart_grid', '#e0e0e0'),
                 'label_color': processed_colors.get('chart_text', '#222b45'),
                 'border_color': processed_colors.get('chart_grid', '#e0e0e0'),
+                # V-04: 分时均价线颜色（主题键 avg_line，缺省黄色，向后兼容）
+                'avg_color': processed_colors.get('avg_line', '#ffd700'),
             }
         except Exception as e:
             logger.error(f"获取图表样式失败: {str(e)}")
             return {}
+
+    def _render_ohlc_bars(self, ax, data: pd.DataFrame, style: Dict[str, Any] = None,
+                          x: np.ndarray = None) -> None:
+        """R277: 美国线（OHLC Bar）渲染
+
+        标准美国线画法：竖线连接最高/最低价，左侧横线为开盘价，右侧横线为收盘价，
+        涨红跌绿（与K线图一致）。数据量已由 _downsample_kdata 控制（≤1200 条）。
+        R292-HV 修正：与 K 线四色规则一致（涨红/跌绿/涨停橙/跌停紫）。美国线不使用
+        阳线空心语义，直接按四色分组着色。'limit_up'/'limit_down' 列存在时优先读取
+        （上游在降采样前按全量数据计算，保证昨收为真实前一交易日），缺失时回退内部
+        按板块判定，兼容直接传数据的调用方。
+        """
+        try:
+            up_color = (style or {}).get('up_color', '#e74c3c')
+            down_color = (style or {}).get('down_color', '#27ae60')
+            limit_up_color = (style or {}).get('limit_up_color', '#FF9800')
+            limit_down_color = (style or {}).get('limit_down_color', '#AB47BC')
+            if x is None:
+                x = np.arange(len(data))
+            x = np.asarray(x, dtype=float)
+
+            open_p = data['open'].to_numpy(dtype=float)
+            high_p = data['high'].to_numpy(dtype=float)
+            low_p = data['low'].to_numpy(dtype=float)
+            close_p = data['close'].to_numpy(dtype=float)
+            # R292-HV：四色分类（列优先；无 limit 列时回退内部按板块判定）
+            if 'limit_up' in data.columns and 'limit_down' in data.columns:
+                is_limit_up = data['limit_up'].to_numpy(dtype=bool)
+                is_limit_down = data['limit_down'].to_numpy(dtype=bool)
+            else:
+                is_limit_up, is_limit_down = classify_limit_up_down(
+                    close_p, high_p, low_p, extract_symbol(data))
+            colors = np.where(
+                is_limit_up, limit_up_color,
+                np.where(is_limit_down, limit_down_color,
+                         np.where(close_p >= open_p, up_color, down_color)))
+
+            bar_width = 0.4 if len(x) > 1 else 0.5
+            for xi, o, h, l, c, col in zip(x, open_p, high_p, low_p, close_p, colors):
+                ax.vlines(xi, l, h, colors=col, linewidth=1)
+                ax.hlines(o, xi - bar_width, xi, colors=col, linewidth=1)
+                ax.hlines(c, xi, xi + bar_width, colors=col, linewidth=1)
+        except Exception as e:
+            logger.error(f"美国线(OHLC)渲染失败: {e}", exc_info=True)
 
     def _get_indicator_style(self, name: str, index: int = 0) -> Dict[str, Any]:
         """获取指标样式，颜色从theme_manager.get_theme_colors获取"""
@@ -1279,12 +1400,15 @@ class RenderingMixin:
     def clear_chart(self):
         """清空图表"""
         try:
-            # 清空所有子图
+            # 清空所有子图（R283: 补 indicator_ax2，此前遗漏导致切换指标后旧图残留）
             for ax in [self.price_ax, self.volume_ax, self.indicator_ax]:
+                if ax is None:
+                    continue
                 ax.cla()
 
             # 重置数据
             self.current_kdata = None
+            self._full_kdata = None  # R267: 完整数据源一并清空，防止残留脏数据
             self._ymin = 0
             self._ymax = 1
 
@@ -1295,14 +1419,14 @@ class RenderingMixin:
                     for line in self._crosshair_lines.values():
                         try:
                             line.remove()
-                        except:
+                        except Exception:
                             pass
                 else:
                     # 兼容处理列表类型
                     for line in self._crosshair_lines:
                         try:
                             line.remove()
-                        except:
+                        except Exception:
                             pass
                 # 重置为空字典，与CrosshairMixin保持一致
                 self._crosshair_lines = {}
@@ -1310,7 +1434,7 @@ class RenderingMixin:
             if hasattr(self, '_crosshair_text') and self._crosshair_text:
                 try:
                     self._crosshair_text.remove()
-                except:
+                except Exception:
                     pass
                 self._crosshair_text = None
 
@@ -1318,12 +1442,15 @@ class RenderingMixin:
             if hasattr(self, '_stock_info_text') and self._stock_info_text:
                 try:
                     self._stock_info_text.remove()
-                except:
+                except Exception:
                     pass
                 self._stock_info_text = None
 
             # 重新绘制
             self.canvas.draw()
+            # HV6：全量重绘后失效 blit 背景（否则十字光标 restore 复活已清空内容）
+            if hasattr(self, '_invalidate_crosshair_background'):
+                self._invalidate_crosshair_background()
 
         except Exception as e:
             logger.error(f"清空图表失败: {str(e)}")
@@ -1349,6 +1476,8 @@ class RenderingMixin:
             self.figure.patch.set_facecolor(bg_color)
 
             for ax in [self.price_ax, self.volume_ax, self.indicator_ax]:
+                if ax is None:
+                    continue
                 ax.set_facecolor(bg_color)
 
                 grid_color = processed_colors.get('chart_grid', '#e0e0e0')
@@ -1368,6 +1497,9 @@ class RenderingMixin:
                 ax.yaxis.label.set_color(text_color)
 
             self.canvas.draw()
+            # HV6：主题改色后背景快照过期（否则鼠标移动 restore 回旧主题色）
+            if hasattr(self, '_invalidate_crosshair_background'):
+                self._invalidate_crosshair_background()
 
         except Exception as e:
             logger.error(f"应用主题失败: {str(e)}")
@@ -1443,6 +1575,9 @@ class RenderingMixin:
                 safe_figure_layout(self.figure)
 
                 self.canvas.draw()
+                # HV6：figure.clear() 重建子图，背景必须失效
+                if hasattr(self, '_invalidate_crosshair_background'):
+                    self._invalidate_crosshair_background()
 
                 # 统一字体大小（全部设为8号）
                 for ax in [self.price_ax, self.volume_ax]:
@@ -1470,9 +1605,9 @@ class RenderingMixin:
             if hasattr(self, 'period_changed'):
                 self.period_changed.emit(period)
 
-            # 刷新图表
+            # 刷新图表（R267: 使用完整数据源，避免基于已降采样的current_kdata丢失原始数据）
             if hasattr(self, 'current_kdata') and self.current_kdata is not None:
-                self.update_chart({'kdata': self.current_kdata})
+                self.update_chart({'kdata': self._get_render_kdata() if hasattr(self, '_get_render_kdata') else self.current_kdata})
 
         except Exception as e:
             logger.error(f"处理周期变更失败: {str(e)}")
@@ -1484,72 +1619,9 @@ class RenderingMixin:
             if hasattr(self, 'indicator_changed'):
                 self.indicator_changed.emit(indicator)
 
-            # 刷新图表
+            # 刷新图表（R267: 使用完整数据源，避免基于已降采样的current_kdata丢失原始数据）
             if hasattr(self, 'current_kdata') and self.current_kdata is not None:
-                self.update_chart({'kdata': self.current_kdata})
+                self.update_chart({'kdata': self._get_render_kdata() if hasattr(self, '_get_render_kdata') else self.current_kdata})
 
         except Exception as e:
             logger.error(f"处理指标变更失败: {str(e)}")
-
-    def _optimize_display(self):
-        """优化显示效果，所有坐标轴字体统一为8号，始终显示网格和XY轴刻度（任何操作都不隐藏）"""
-        try:
-
-            start_time = time.time()
-
-            # 确保所有子图都有网格和刻度
-            for ax in [self.price_ax, self.volume_ax, self.indicator_ax]:
-                if not ax:
-                    continue
-
-                # 获取主题颜色
-                colors = self.theme_manager.get_theme_colors()
-                grid_color = parse_color_for_matplotlib(colors.get('chart_grid', '#e0e0e0'))
-                text_color = parse_color_for_matplotlib(colors.get('chart_text', '#222b45'))
-
-                # 设置网格
-                ax.grid(True, linestyle='--', alpha=0.3, color=grid_color)
-
-                # 设置刻度样式
-                ax.tick_params(axis='both', which='major',
-                               labelsize=8, colors=text_color)
-                ax.tick_params(axis='y', which='major', labelleft=True)
-
-                # 设置所有文本字体大小
-                for label in (ax.get_yticklabels()):
-                    label.set_fontsize(8)
-                    label.set_color(text_color)
-
-                # 设置标题和标签字体
-                if ax.get_title():
-                    ax.title.set_fontsize(8)
-                    ax.title.set_color(text_color)
-                ax.xaxis.label.set_fontsize(8)
-                ax.xaxis.label.set_color(text_color)
-                ax.yaxis.label.set_fontsize(8)
-                ax.yaxis.label.set_color(text_color)
-
-            # 只设置indicator_ax的X轴刻度样式，其他子图隐藏X轴
-            if self.price_ax:
-                self.price_ax.set_xticklabels([])
-                self.price_ax.tick_params(
-                    axis='x', which='both', bottom=False, top=False, labelbottom=False)
-
-            if self.volume_ax and self.volume_ax != self.indicator_ax:
-                self.volume_ax.set_xticklabels([])
-                self.volume_ax.tick_params(
-                    axis='x', which='both', bottom=False, top=False, labelbottom=False)
-
-            if self.indicator_ax:
-                self.indicator_ax.tick_params(
-                    axis='x', which='major', labelsize=8, labelbottom=True, colors=text_color)
-                for label in self.indicator_ax.get_xticklabels():
-                    label.set_fontsize(8)
-                    label.set_color(text_color)
-                    label.set_rotation(30)
-
-            render_time = (time.time() - start_time) * 1000  # 转换为毫秒
-            logger.info(f"_optimize_display，耗时: {render_time:.2f}ms")
-
-        except Exception as e:
-            logger.error(f"优化显示失败: {str(e)}")

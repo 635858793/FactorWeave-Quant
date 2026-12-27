@@ -94,7 +94,7 @@ class AccountManager:
         Returns:
             bool: 是否初始化成功
         """
-        return len(self._accounts) >= 0
+        return len(self._accounts) > 0
 
     def refresh_accounts(self) -> bool:
         """从数据库刷新所有账户数据
@@ -902,11 +902,26 @@ class AccountManager:
         Returns:
             TradingInterface: 交易接口实例
         """
-        from core.trading.order_executor import OrderExecutor
-        
-        # 获取OrderExecutor
-        order_executor = self.service_container.resolve(OrderExecutor)
-        
+        from core.trading.order_service import OrderService
+
+        # R254-P1 修复: 经 OrderService 公开接口获取交易接口, 消除对
+        # OrderExecutor._trading_interfaces 私有属性的跨类访问 (第二份重复实现)。
+        # 接口字段初始化 (account_id/password/server 等) 已由
+        # order_executor._load_account_info_to_interfaces (order_executor.py:440-489)
+        # 在 OrderExecutor 初始化阶段统一负责, 不再在本方法内改写。
+        # 兼容旧容器 mock (仅有 resolve 属性, 无 try_resolve): 优先 getattr 回退 resolve。
+        try:
+            resolve_order_service = getattr(
+                self.service_container, 'try_resolve', self.service_container.resolve)
+            order_service = resolve_order_service(OrderService)
+        except Exception as e:
+            logger.warning(f"OrderService 解析失败，跳过账户交易接口获取: {account.account_id}, 错误: {e}")
+            return None
+
+        if not order_service:
+            logger.warning(f"OrderService 不可用，跳过账户交易接口获取: {account.account_id}")
+            return None
+
         # 根据账户类型获取资产类型
         if account.account_type == "股票账户":
             from core.plugin_types import AssetType
@@ -917,31 +932,135 @@ class AccountManager:
         else:
             from core.plugin_types import AssetType
             asset_type = AssetType.CRYPTO
-        
-        # 从OrderExecutor获取对应的交易接口
-        trading_interface = order_executor._trading_interfaces.get(asset_type)
-        if trading_interface:
-            # 根据交易接口类型初始化账户信息
-            if account.trading_interface_type == TradingInterfaceType.XTP_PRO:
-                from core.trading.interfaces.xtp_pro_trading_interface import XTPProTradingInterface
-                if isinstance(trading_interface, XTPProTradingInterface):
-                    trading_interface.account_id = account.xtp_account_id
-                    trading_interface.password = account.xtp_password
-                    trading_interface.server_address = account.xtp_server_address
-                    trading_interface.trade_server = account.xtp_server_address
-                    trading_interface.quote_server = account.xtp_server_address
-                    logger.info(f"使用账户信息初始化XTP Pro接口: {account.account_id}")
-            elif account.trading_interface_type == TradingInterfaceType.CTP:
-                from core.trading.interfaces.ctp_trading_interface import CTPTradingInterface
-                if isinstance(trading_interface, CTPTradingInterface):
-                    trading_interface.broker_id = account.ctp_broker_id
-                    trading_interface.investor_id = account.ctp_investor_id
-                    trading_interface.password = account.ctp_password
-                    trading_interface.trade_front = account.ctp_trade_front
-                    trading_interface.quote_front = account.ctp_quote_front
-                    logger.info(f"使用账户信息初始化CTP接口: {account.account_id}")
-        
-        return trading_interface
+
+        # 经 OrderService 公开接口获取交易接口 (OrderService → OrderExecutor.get_trading_interface)
+        try:
+            return order_service.get_trading_interface(asset_type)
+        except Exception as e:
+            logger.warning(f"获取账户交易接口失败: {account.account_id}, 错误: {e}")
+            return None
+
+    def freeze_cash(self, account_id: str, amount: float) -> bool:
+        """
+        冻结资金（开仓时调用）
+
+        Args:
+            account_id: 账户ID
+            amount: 冻结金额
+
+        Returns:
+            bool: 是否冻结成功
+        """
+        try:
+            if amount <= 0:
+                logger.warning(f"冻结金额必须大于0: {amount}")
+                return False
+
+            with self._account_lock:
+                account = self._accounts.get(account_id)
+                if not account:
+                    logger.warning(f"账户不存在: {account_id}")
+                    return False
+
+                if account.available_balance < amount:
+                    logger.warning(f"可用资金不足: 需要{amount:.2f}, 可用{account.available_balance:.2f}")
+                    return False
+
+                account.available_balance -= amount
+                account.frozen_balance += amount
+
+                self.repository.save_account(account)
+                logger.info(f"资金冻结成功: account={account_id}, amount={amount:.2f}, "
+                            f"available={account.available_balance:.2f}, frozen={account.frozen_balance:.2f}")
+
+            self.event_bus.publish('cash_frozen', account_id=account_id, amount=amount,
+                                   available_balance=account.available_balance,
+                                   frozen_balance=account.frozen_balance)
+            return True
+
+        except Exception as e:
+            logger.error(f"冻结资金失败: {e}")
+            return False
+
+    def unfreeze_cash(self, account_id: str, amount: float) -> bool:
+        """
+        解冻资金（平仓/撤单时调用）
+
+        Args:
+            account_id: 账户ID
+            amount: 解冻金额
+
+        Returns:
+            bool: 是否解冻成功
+        """
+        try:
+            if amount <= 0:
+                logger.warning(f"解冻金额必须大于0: {amount}")
+                return False
+
+            with self._account_lock:
+                account = self._accounts.get(account_id)
+                if not account:
+                    logger.warning(f"账户不存在: {account_id}")
+                    return False
+
+                if account.frozen_balance < amount:
+                    logger.warning(f"冻结资金不足: 需要解冻{amount:.2f}, 已冻结{account.frozen_balance:.2f}")
+                    account.available_balance += account.frozen_balance
+                    account.frozen_balance = 0.0
+                else:
+                    account.available_balance += amount
+                    account.frozen_balance -= amount
+
+                self.repository.save_account(account)
+                logger.info(f"资金解冻成功: account={account_id}, amount={amount:.2f}, "
+                            f"available={account.available_balance:.2f}, frozen={account.frozen_balance:.2f}")
+
+            self.event_bus.publish('cash_unfrozen', account_id=account_id, amount=amount,
+                                   available_balance=account.available_balance,
+                                   frozen_balance=account.frozen_balance)
+            return True
+
+        except Exception as e:
+            logger.error(f"解冻资金失败: {e}")
+            return False
+
+    def update_available_balance(self, account_id: str, delta: float) -> bool:
+        """
+        更新可用余额（盈亏结算时调用）
+
+        Args:
+            account_id: 账户ID
+            delta: 变动金额（正数为增加，负数为减少）
+
+        Returns:
+            bool: 是否更新成功
+        """
+        try:
+            with self._account_lock:
+                account = self._accounts.get(account_id)
+                if not account:
+                    logger.warning(f"账户不存在: {account_id}")
+                    return False
+
+                new_available = account.available_balance + delta
+                if new_available < 0:
+                    logger.warning(f"更新后可用余额为负: account={account_id}, delta={delta:.2f}")
+                    return False
+
+                account.available_balance = new_available
+                account.balance += delta
+                account.update_time = datetime.now()
+
+                self.repository.save_account(account)
+                logger.debug(f"可用余额更新: account={account_id}, delta={delta:.2f}, "
+                             f"available={account.available_balance:.2f}")
+
+            return True
+
+        except Exception as e:
+            logger.error(f"更新可用余额失败: {e}")
+            return False
 
     def _setup_position_sync_handlers(self):
         """设置持仓同步事件处理器"""
@@ -1061,5 +1180,19 @@ class AccountManager:
                     logger.error(f"强制同步持仓失败 {account_id}: {e}")
                     results[account_id] = False
             return results
+
+    def shutdown(self):
+        """关闭账户管理器"""
+        try:
+            self.disable_realtime_sync()
+            try:
+                self.event_bus.unsubscribe('order_submitted_success', self._on_order_submitted)
+                self.event_bus.unsubscribe('order_cancelled', self._on_order_cancelled)
+                self.event_bus.unsubscribe('position_updated', self._on_position_updated)
+            except Exception as e:
+                logger.error(f"取消事件订阅失败: {e}")
+            logger.info("账户管理器已关闭")
+        except Exception as e:
+            logger.error(f"关闭账户管理器失败: {e}")
 
 

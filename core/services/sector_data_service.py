@@ -127,6 +127,23 @@ class SectorDataService:
             logger.error(f"验证板块表结构失败: {e}")
             raise
 
+    def _get_sector_database_path(self) -> str:
+        """
+        获取板块资金流数据所在数据库文件路径
+
+        优先通过资产数据库管理器解析 SECTOR 资产类型的数据库文件；
+        解析失败时降级为当前目录下的默认板块数据库文件。
+
+        Returns:
+            str: 数据库文件路径
+        """
+        try:
+            from ..asset_database_manager import get_asset_database_manager
+            return get_asset_database_manager().get_database_path(AssetType.SECTOR)
+        except Exception as e:
+            logger.warning(f"解析板块数据库路径失败，使用默认路径: {e}")
+            return "sector_data.duckdb"
+
     def get_sector_fund_flow_ranking(self, date_range: str, sort_by: str = 'main_net_inflow') -> pd.DataFrame:
         """
         获取板块资金流排行榜
@@ -319,7 +336,12 @@ class SectorDataService:
             pd.DataFrame: 查询结果
         """
         try:
-            # 构造SQL查询
+            from core.quant_rules import validate_sql_identifier
+            sort_by = validate_sql_identifier(sort_by, allowlist={
+                'main_net_inflow','retail_net_inflow','total_turnover','stock_count',
+                'rise_count','fall_count','avg_change_pct','rank_by_amount',
+                'rank_by_ratio','data_quality_score','trade_date'})
+            # 构造SQL查询（值走绑定参数，排序列走白名单）
             sql = f"""
             SELECT 
                 sector_id,
@@ -338,18 +360,29 @@ class SectorDataService:
                 data_source,
                 data_quality_score
             FROM sector_fund_flow_daily 
-            WHERE trade_date = '{target_date}'
+            WHERE trade_date = ?
             ORDER BY {sort_by} DESC
             LIMIT 100
             """
 
-            # 执行查询（这里需要实际的数据库连接实现）
-            # 临时返回空DataFrame，实际实现时需要连接DuckDB执行查询
-            logger.warning("数据库查询功能待实现，返回空结果")
-            return pd.DataFrame()
+            # 执行查询：通过DuckDB连接管理器执行SQL并返回DataFrame
+            if not self.duckdb_manager:
+                logger.warning("DuckDB管理器不可用，返回空结果")
+                return pd.DataFrame()
+
+            with self.duckdb_manager.get_connection(self._get_sector_database_path()) as conn:
+                df = conn.execute(sql, [target_date]).fetchdf()
+
+            if df.empty:
+                logger.debug(f"板块排行榜无数据: date={target_date}, sort_by={sort_by}")
+            return df
 
         except Exception as e:
-            logger.error(f"数据库查询板块排行榜失败: {e}")
+            # 表不存在属正常降级场景，仅记录warning；其余错误记录error
+            if "does not exist" in str(e) or "Table with name" in str(e) or "Catalog Error" in str(e):
+                logger.warning(f"板块资金流表不存在，返回空结果（降级）: {e}")
+            else:
+                logger.error(f"数据库查询板块排行榜失败: {e}")
             return pd.DataFrame()
 
     def _query_trend_from_database(self, sector_id: str, period: int) -> pd.DataFrame:
@@ -380,18 +413,30 @@ class SectorDataService:
                 rank_by_amount,
                 data_source
             FROM sector_fund_flow_daily 
-            WHERE sector_id = '{sector_id}' 
-              AND trade_date >= '{start_date}' 
-              AND trade_date <= '{end_date}'
+            WHERE sector_id = ?
+              AND trade_date >= ?
+              AND trade_date <= ?
             ORDER BY trade_date ASC
             """
 
-            # 执行查询（这里需要实际的数据库连接实现）
-            logger.warning("数据库查询功能待实现，返回空结果")
-            return pd.DataFrame()
+            # 执行查询：通过DuckDB连接管理器执行SQL并返回DataFrame
+            if not self.duckdb_manager:
+                logger.warning("DuckDB管理器不可用，返回空结果")
+                return pd.DataFrame()
+
+            with self.duckdb_manager.get_connection(self._get_sector_database_path()) as conn:
+                df = conn.execute(sql, [sector_id, str(start_date), str(end_date)]).fetchdf()
+
+            if df.empty:
+                logger.debug(f"板块趋势无数据: sector_id={sector_id}, period={period}")
+            return df
 
         except Exception as e:
-            logger.error(f"数据库查询板块趋势失败: {e}")
+            # 表不存在属正常降级场景，仅记录warning；其余错误记录error
+            if "does not exist" in str(e) or "Table with name" in str(e) or "Catalog Error" in str(e):
+                logger.warning(f"板块资金流表不存在，返回空结果（降级）: {e}")
+            else:
+                logger.error(f"数据库查询板块趋势失败: {e}")
             return pd.DataFrame()
 
     def _query_intraday_from_database(self, sector_id: str, date: str) -> pd.DataFrame:
@@ -420,17 +465,29 @@ class SectorDataService:
                 active_degree,
                 data_source
             FROM sector_fund_flow_intraday 
-            WHERE sector_id = '{sector_id}' 
-              AND trade_date = '{date}'
+            WHERE sector_id = ?
+              AND trade_date = ?
             ORDER BY trade_time ASC
             """
 
-            # 执行查询（这里需要实际的数据库连接实现）
-            logger.warning("数据库查询功能待实现，返回空结果")
-            return pd.DataFrame()
+            # 执行查询：通过DuckDB连接管理器执行SQL并返回DataFrame
+            if not self.duckdb_manager:
+                logger.warning("DuckDB管理器不可用，返回空结果")
+                return pd.DataFrame()
+
+            with self.duckdb_manager.get_connection(self._get_sector_database_path()) as conn:
+                df = conn.execute(sql, [sector_id, date]).fetchdf()
+
+            if df.empty:
+                logger.debug(f"板块分时无数据: sector_id={sector_id}, date={date}")
+            return df
 
         except Exception as e:
-            logger.error(f"数据库查询板块分时数据失败: {e}")
+            # 表不存在属正常降级场景，仅记录warning；其余错误记录error
+            if "does not exist" in str(e) or "Table with name" in str(e) or "Catalog Error" in str(e):
+                logger.warning(f"板块资金流表不存在，返回空结果（降级）: {e}")
+            else:
+                logger.error(f"数据库查询板块分时数据失败: {e}")
             return pd.DataFrame()
 
     def _import_via_tet_pipeline(self, source: str, start_date: str, end_date: str) -> Dict[str, Any]:
@@ -598,30 +655,35 @@ class SectorDataService:
         """
         try:
             # 创建标准化数据框
-            standardized_data = []
             current_date = datetime.now().strftime('%Y-%m-%d')
 
-            for _, row in df.iterrows():
-                record = {
-                    'date': current_date,
-                    'sector_name': row.get('名称', ''),
-                    'sector_code': row.get('代码', ''),
-                    'period': period,
-                    'main_net_inflow': self._safe_float_convert(row.get('主力净流入', 0)),
-                    'main_net_inflow_ratio': self._safe_float_convert(row.get('主力净流入占比', 0)),
-                    'super_large_net_inflow': self._safe_float_convert(row.get('超大单净流入', 0)),
-                    'large_net_inflow': self._safe_float_convert(row.get('大单净流入', 0)),
-                    'medium_net_inflow': self._safe_float_convert(row.get('中单净流入', 0)),
-                    'small_net_inflow': self._safe_float_convert(row.get('小单净流入', 0)),
-                    'change_percent': self._safe_float_convert(row.get('涨跌幅', 0)),
-                    'turnover_rate': self._safe_float_convert(row.get('换手率', 0)),
-                    'volume': self._safe_float_convert(row.get('成交量', 0)),
-                    'amount': self._safe_float_convert(row.get('成交额', 0)),
-                    'created_at': datetime.now().isoformat()
-                }
-                standardized_data.append(record)
+            result = {}
+            result['date'] = current_date
+            result['period'] = period
+            result['created_at'] = datetime.now().isoformat()
 
-            return pd.DataFrame(standardized_data)
+            result['sector_name'] = df['名称'].fillna('') if '名称' in df.columns else pd.Series('', index=df.index)
+            result['sector_code'] = df['代码'].fillna('') if '代码' in df.columns else pd.Series('', index=df.index)
+
+            float_field_map = {
+                '主力净流入': 'main_net_inflow',
+                '主力净流入占比': 'main_net_inflow_ratio',
+                '超大单净流入': 'super_large_net_inflow',
+                '大单净流入': 'large_net_inflow',
+                '中单净流入': 'medium_net_inflow',
+                '小单净流入': 'small_net_inflow',
+                '涨跌幅': 'change_percent',
+                '换手率': 'turnover_rate',
+                '成交量': 'volume',
+                '成交额': 'amount',
+            }
+            for src_col, dst_col in float_field_map.items():
+                if src_col in df.columns:
+                    result[dst_col] = pd.to_numeric(df[src_col], errors='coerce').fillna(0.0)
+                else:
+                    result[dst_col] = pd.Series(0.0, index=df.index)
+
+            return pd.DataFrame(result)
 
         except Exception as e:
             logger.error(f"标准化板块数据失败: {e}")
@@ -664,24 +726,43 @@ class SectorDataService:
                 logger.warning("DuckDB管理器不可用，无法插入数据")
                 return 0
 
-            # 获取数据库连接
-            conn = self.duckdb_manager.get_connection()
-            if not conn:
-                logger.warning("无法获取数据库连接")
-                return 0
-
             # 插入到日度表（主要用于板块资金流）
             table_name = "sector_fund_flow_daily"
 
-            # 构建插入SQL
+            # ===== 列名对齐（P0-2 修复）=====
+            # 权威列定义见 core/database/table_manager.py 的 SECTOR_FUND_FLOW_DAILY 表。
+            # 原实现插入列（date/period/main_net_inflow_ratio/super_large_net_inflow 等）
+            # 在表结构中不存在，导致 executemany 抛异常被吞掉、导入恒失败。
+            # 修复策略（表结构为权威，改插入列名）：
+            #   1) 数据源列 → 表列映射：
+            #      date→trade_date, change_percent→avg_change_pct, amount→total_turnover
+            #   2) 以下数据源列在表中无对应列，直接丢弃：
+            #      period, main_net_inflow_ratio, super_large_net_inflow,
+            #      large_net_inflow, medium_net_inflow, small_net_inflow,
+            #      turnover_rate, volume
+            #   3) 表结构必填列（sector_id/data_source）若数据源未提供则自动补齐
+            if 'date' in data.columns and 'trade_date' not in data.columns:
+                data = data.rename(columns={'date': 'trade_date'})
+            if 'change_percent' in data.columns and 'avg_change_pct' not in data.columns:
+                data = data.rename(columns={'change_percent': 'avg_change_pct'})
+            if 'amount' in data.columns and 'total_turnover' not in data.columns:
+                data = data.rename(columns={'amount': 'total_turnover'})
+
+            if 'sector_id' not in data.columns:
+                if 'sector_code' in data.columns:
+                    data['sector_id'] = data['sector_code'].fillna('')
+                else:
+                    data['sector_id'] = ''
+            if 'data_source' not in data.columns:
+                data['data_source'] = 'akshare'
+
+            # 最终插入列（全部为表结构真实存在的列）
             columns = [
-                'date', 'sector_name', 'sector_code', 'period',
-                'main_net_inflow', 'main_net_inflow_ratio',
-                'super_large_net_inflow', 'large_net_inflow',
-                'medium_net_inflow', 'small_net_inflow',
-                'change_percent', 'turnover_rate',
-                'volume', 'amount', 'created_at'
+                'sector_id', 'sector_name', 'sector_code', 'trade_date',
+                'main_net_inflow', 'avg_change_pct', 'total_turnover',
+                'data_source', 'created_at'
             ]
+            columns = [c for c in columns if c in data.columns]
 
             placeholders = ', '.join(['?' for _ in columns])
             column_names = ', '.join(columns)
@@ -692,13 +773,11 @@ class SectorDataService:
             """
 
             # 准备批量插入的数据
-            records = []
-            for _, row in data.iterrows():
-                record = tuple(row[col] for col in columns)
-                records.append(record)
+            records = [tuple(x) for x in data[columns].values.tolist()]
 
-            # 执行批量插入
-            conn.executemany(insert_sql, records)
+            # 执行批量插入（get_connection 为上下文管理器，必须用 with 获取连接）
+            with self.duckdb_manager.get_connection(self._get_sector_database_path()) as conn:
+                conn.executemany(insert_sql, records)
 
             logger.info(f"成功插入 {len(records)} 条板块资金流数据到表 {table_name}")
             return len(records)

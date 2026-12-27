@@ -2201,20 +2201,20 @@ class AISelectionIntegrationService:
                     risk_assessment["volatility"] = "moderate"
                 else:
                     risk_assessment["volatility"] = "high"
-        except Exception:
-            pass
+        except Exception as e:
+            logger.warning(f"波动率风险评估失败 {stock_code}，保留默认 moderate: {e}")
         
         # 计算流动性
         try:
-            if 'volume' in key_indicators and key_indicators["Volume_Ratio"] > 0:
+            if key_indicators.get("Volume_Ratio", 0) > 0:
                 if key_indicators["Volume_Ratio"] >= 1.5:
                     risk_assessment["liquidity"] = "excellent"
                 elif key_indicators["Volume_Ratio"] >= 1.0:
                     risk_assessment["liquidity"] = "good"
                 else:
                     risk_assessment["liquidity"] = "moderate"
-        except Exception:
-            pass
+        except Exception as e:
+            logger.warning(f"流动性风险评估失败 {stock_code}，保留默认 good: {e}")
         
         return SelectionExplanation(
             stock_code=stock_code,

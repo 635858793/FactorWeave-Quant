@@ -69,6 +69,23 @@ from .unified_monitor import (
     measure_data_load
 )
 
+# R243-B-002 (2026-08-04): 补全统一资源监控/数据更新管理器导出
+from .resource_monitor import (
+    UnifiedResourceMonitor,
+    ResourceAlert,
+    ResourceUsage,
+    ResourceThreshold,
+    ResourceType,
+    AlertSeverity,
+    get_resource_monitor,
+    initialize_resource_monitor,
+)
+from .data_update_manager import (
+    PerformanceDataUpdateManager,
+    UpdateStrategy,
+    get_data_update_manager,
+)
+
 # 向后兼容别名
 PerformanceMonitor = UnifiedPerformanceMonitor
 
@@ -99,7 +116,20 @@ __all__ = [
     'get_performance_monitor',
     'measure_performance',
     'measure_event',
-    'measure_data_load'
+    'measure_data_load',
+
+    # R243-B-002: 统一资源监控/数据更新管理器导出
+    'UnifiedResourceMonitor',
+    'ResourceAlert',
+    'ResourceUsage',
+    'ResourceThreshold',
+    'ResourceType',
+    'AlertSeverity',
+    'get_resource_monitor',
+    'initialize_resource_monitor',
+    'PerformanceDataUpdateManager',
+    'UpdateStrategy',
+    'get_data_update_manager'
 ]
 
 # 版本信息

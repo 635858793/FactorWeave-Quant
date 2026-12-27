@@ -272,7 +272,7 @@ class ServiceContainer:
                     try:
                         dependency = self.resolve(param.annotation)
                         injected_kwargs[param.name] = dependency
-                    except:
+                    except Exception:
                         # 如果按类型解析失败，尝试按名称解析
                         if self._registry.get_service_info_by_name(param.name):
                             injected_kwargs[param.name] = self.resolve_by_name(
@@ -319,11 +319,17 @@ class ServiceContainer:
         Returns:
             是否成功移除
         """
-        # 这个功能需要在ServiceRegistry中实现
-        # 暂时返回False
-        logger.warning(
-            f"Remove service '{name}' is not implemented in new architecture")
-        return False
+        service_info = self._registry.get_service_info_by_name(name)
+        if service_info is None:
+            return False
+
+        service_type = service_info.service_type
+        success = self._registry.unregister(service_type)
+        if success:
+            with self._lock:
+                self._instances.pop(service_type, None)
+            logger.debug(f"Removed service '{name}' ({service_type.__name__})")
+        return success
 
     def clear(self) -> None:
         """
@@ -464,17 +470,23 @@ class ServiceContainer:
         return constructor(**kwargs)
 
     def _dispose_instance(self, instance: Any) -> None:
-        """释放实例资源"""
-        if hasattr(instance, 'dispose'):
-            try:
-                instance.dispose()
-            except Exception as e:
-                logger.error(f"Error disposing instance: {e}")
-        elif hasattr(instance, 'close'):
-            try:
-                instance.close()
-            except Exception as e:
-                logger.error(f"Error closing instance: {e}")
+        """释放实例资源
+
+        R238-P1-4: 扩展支持 cleanup/shutdown 4 链 (R233 §13.4 P0 必修 + R234 子组件释放 4 步法).
+        修复前仅认 dispose/close, TradingEngine/TradingController 只有 cleanup → 容器关闭时永不清理.
+        按序调用所有存在的清理方法, 每个失败仅 warning 不抛 (R78 幂等防御).
+        """
+        for method_name in ('dispose', 'close', 'shutdown', 'cleanup'):
+            if hasattr(instance, method_name):
+                try:
+                    method = getattr(instance, method_name)
+                    # R222-B-2: classmethod descriptor 处理 (raw classmethod 在 __dict__ 中)
+                    if isinstance(instance, type) and isinstance(method, classmethod):
+                        method.__func__(instance)
+                    else:
+                        method()
+                except Exception as e:
+                    logger.error(f"Error calling {method_name} on instance: {e}")
 
     def _enter_scope(self, scope_name: str) -> None:
         """进入作用域"""

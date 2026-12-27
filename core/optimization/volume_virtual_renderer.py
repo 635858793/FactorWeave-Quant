@@ -8,127 +8,69 @@
 实现IVirtualRenderer通用接口，支持统一管理和扩展
 
 作者: FactorWeave-Quant团队
-版本: 2.0
+版本: 2.1
 """
 
 import numpy as np
 import pandas as pd
 from typing import Dict, Any, List, Optional, Tuple, Union, Callable
-from dataclasses import dataclass
-from PyQt5.QtCore import QObject, pyqtSignal, QRectF, QPointF, QTimer
-from PyQt5.QtWidgets import QWidget
+from PyQt5.QtCore import QRectF
 from loguru import logger
 import time
-from collections import deque
-import threading
-# 导入虚拟滚动模块
 import sys
 import os
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from core.advanced_optimization.performance.virtualization import (
-    VirtualScrollRenderer, 
-    VirtualizationConfig, 
+    VirtualizationConfig,
     RenderChunk,
-    ViewportState,
-    IVirtualRenderer,
     VirtualRenderStyle
 )
 
-class VolumeVirtualRenderer(QObject):
-    """成交量虚拟滚动渲染器，实现IVirtualRenderer接口"""
-    
-    # 信号定义
-    data_rendered = pyqtSignal(int, object)  # chunk_id, RenderChunk
-    rendering_progress = pyqtSignal(float)  # 进度百分比
-    performance_warning = pyqtSignal(str, float)  # 警告信息, 数值
-    virtual_scroll_enabled = pyqtSignal(bool)  # 虚拟滚动状态变化
-    
-    def __init__(self, 
+from core.optimization.render_utils import normalize_value
+from core.optimization.base_virtual_renderer import BaseVirtualRenderer
+
+
+class VolumeVirtualRenderer(BaseVirtualRenderer):
+    """成交量虚拟滚动渲染器，继承自BaseVirtualRenderer"""
+
+    _chart_type_name: str = "成交量"
+    _data_attr_name: str = "volume_data"
+    _default_chunk_size: int = 2000
+    _default_overlap_size: int = 200
+    _default_max_visible_chunks: int = 3
+
+    def __init__(self,
                  config: Optional[VirtualizationConfig] = None,
                  style: Optional[VirtualRenderStyle] = None):
-        super().__init__()
-        
-        # 配置和样式
-        self.config = config or self._create_optimized_config()
-        self.style = style or VirtualRenderStyle()
-        
-        # 虚拟滚动渲染器
-        self.virtual_renderer = VirtualScrollRenderer(self.config)
-        self.virtual_renderer.data_rendered.connect(self.data_rendered.emit)
-        self.virtual_renderer.performance_warning.connect(self.performance_warning.emit)
-        
-        # 成交量数据缓存
         self.volume_data = None
         self.volume_axis = None
-        
-        # 渲染状态
-        self._is_enabled = True
-        self._total_data_points = 0
-        self.rendered_chunks = {}
-        
-        # 性能统计
-        self.render_stats = {
-            'total_render_time_ms': 0.0,
-            'chunks_rendered': 0,
-            'data_points_processed': 0,
-            'memory_usage_estimate_mb': 0.0
-        }
-        
-        logger.info("成交量虚拟滚动渲染器初始化完成，配置: {}".format({
-            'chunk_size': self.config.chunk_size,
-            'adaptive_quality': self.config.adaptive_quality,
-            'cache_size': self.config.cache_size
-        }))
-    
-    def _create_optimized_config(self) -> VirtualizationConfig:
-        """创建优化的虚拟滚动配置"""
-        return VirtualizationConfig(
-            # 针对成交量数据优化的配置
-            chunk_size=2000,  # 更大的块大小适合成交量数据
-            overlap_size=200,  # 适中的重叠区域
-            max_visible_chunks=3,  # 只显示3个块
-            
-            # 性能配置
-            max_render_time_ms=8.33,  # 120fps目标
-            memory_threshold_mb=50,   # 50MB内存限制
-            cleanup_threshold=0.7,    # 70%内存使用率时清理
-            
-            # 质量配置
-            adaptive_quality=True,
-            min_quality=0.5,
-            quality_levels=[1, 2, 4, 8],  # 4个质量级别
-            
-            # 交互配置
-            scroll_threshold=30,
-            preload_distance=500,
-            
-            # 缓存配置
-            cache_size=50,  # 缓存50个块
-            cache_policy="lru"  # LRU缓存策略
-        )
-    
-    def enable_virtual_scrolling(self, enabled: bool):
-        """启用/禁用虚拟滚动"""
-        self._is_enabled = enabled
-        self.virtual_scroll_enabled.emit(enabled)
-        self.virtual_renderer.enable_virtual_scrolling(enabled)
-        
-        if not enabled:
-            # 禁用时清理所有缓存
-            self.cleanup()
-        
-        logger.info(f"成交量虚拟滚动{'启用' if enabled else '禁用'}")
+        super().__init__(config=config, style=style)
     
     def set_data_source(self, data: Union[np.ndarray, pd.DataFrame, pd.Series]):
         """设置数据源，实现IVirtualRenderer接口"""
         self.volume_data = data
-        
+        # 数据源更新后清掉旧数据渲染的块记录，避免切周期/刷行情后渲染过期数据
+        self.rendered_chunks.clear()
+
         if isinstance(data, pd.DataFrame) and len(data) > 0:
             self._total_data_points = len(data)
-            volumes = data['volume'].values
-            self.virtual_renderer.set_data_source(volumes)
-            
+            if 'volume' in data.columns:
+                volumes = data['volume'].values
+                self.virtual_renderer.set_data_source(volumes)
+            else:
+                volumes = data.iloc[:, 0].values
+                self.virtual_renderer.set_data_source(volumes)
+                logger.warning("DataFrame没有'volume'列，使用第一列作为成交量数据")
+
+            logger.info(f"成交量虚拟滚动数据源已设置: {self._total_data_points}个数据点")
+        elif isinstance(data, pd.Series):
+            self._total_data_points = len(data)
+            self.virtual_renderer.set_data_source(data.values)
+            logger.info(f"成交量虚拟滚动数据源已设置: {self._total_data_points}个数据点")
+        elif isinstance(data, np.ndarray):
+            self._total_data_points = len(data)
+            self.virtual_renderer.set_data_source(data)
             logger.info(f"成交量虚拟滚动数据源已设置: {self._total_data_points}个数据点")
         else:
             self._total_data_points = 0
@@ -138,47 +80,63 @@ class VolumeVirtualRenderer(QObject):
         """兼容旧接口，设置成交量数据和轴"""
         self.volume_data = volume_data
         self.volume_axis = volume_axis
+        self.rendered_chunks.clear()
         self.set_data_source(volume_data)
-    
-    def render_with_virtual_scroll(self, ax, data: pd.DataFrame, 
+
+    def _resolve_volume_colors(self, style) -> Tuple[str, str, str, str]:
+        """解析成交量四色：volume_* 专属键优先，未设置回退 K 线同款 up/down 键。
+
+        Returns:
+            (up_color, down_color, limit_up_color, limit_down_color)
+        """
+        up_color = getattr(style, 'volume_up_color', None) or getattr(style, 'up_color', '#ff0000')
+        down_color = getattr(style, 'volume_down_color', None) or getattr(style, 'down_color', '#00ff00')
+        limit_up_color = getattr(style, 'limit_up_color', '#FF9800')
+        limit_down_color = getattr(style, 'limit_down_color', '#AB47BC')
+        return up_color, down_color, limit_up_color, limit_down_color
+
+    def _classify_volume_colors(self, data) -> Optional[np.ndarray]:
+        """按涨跌/涨跌停分类成交量柱子颜色类别（与 K 线四色判定一致）。
+
+        类别编码：0=跌绿 1=涨红 2=涨停橙 3=跌停紫。
+        数据非 DataFrame 或缺 open/close 列时返回 None（调用方降级单色/两色，不报错）。
+        """
+        if data is None or not hasattr(data, 'columns') or len(data) == 0:
+            return None
+        if 'open' not in data.columns or 'close' not in data.columns:
+            return None
+        closes = data['close'].values.astype(np.float64)
+        opens = data['open'].values.astype(np.float64)
+        categories = np.where(closes >= opens, 1, 0).astype(np.int8)
+        if 'high' in data.columns and 'low' in data.columns:
+            from core.rendering.limit_price import classify_limit_up_down, extract_symbol
+            # R292-HV：列优先读取 limit 掩码（与 optimization/chart_renderer.py
+            # K线/成交量一致）。'limit_up'/'limit_down' 列由上游在降采样前按全量数据
+            # 计算并随切片保留；降采样后重判的"昨收"会错位导致与K线颜色不一致。
+            if 'limit_up' in data.columns and 'limit_down' in data.columns:
+                is_limit_up = data['limit_up'].to_numpy(dtype=bool)
+                is_limit_down = data['limit_down'].to_numpy(dtype=bool)
+            else:
+                highs = data['high'].values.astype(np.float64)
+                lows = data['low'].values.astype(np.float64)
+                is_limit_up, is_limit_down = classify_limit_up_down(
+                    closes, highs, lows, extract_symbol(data))
+            # 优先级：涨停 → limit_up_color、跌停 → limit_down_color，与 K 线一致
+            categories = np.where(is_limit_down, 3, np.where(is_limit_up, 2, categories))
+        return categories
+
+    def render_with_virtual_scroll(self, ax, data: pd.DataFrame,
                                         style: Dict[str, Any] = None,
-                                        x: np.ndarray = None, 
+                                        x: np.ndarray = None,
                                         use_datetime_axis: bool = True) -> bool:
         """使用虚拟滚动渲染成交量，实现IVirtualRenderer接口"""
-        if not self._is_enabled or self.volume_data is None:
-            # 降级到常规渲染
-            logger.info(f"成交量虚拟滚动未启用或数据源为空，降级到常规渲染")
-            return self._render_volume_regular(ax, data, style, x, use_datetime_axis)
-        
-        try:
-            start_time = time.time()
-            
-            logger.info(f"开始使用虚拟滚动渲染成交量: {len(data)}个数据点")
-            
-            # 更新视口信息
-            visible_rect = self._get_visible_rect(ax)
-            self.virtual_renderer.update_viewport(visible_rect)
-            
-            # 检查数据量是否需要虚拟滚动
-            if self._total_data_points < self.config.chunk_size * 2:
-                # 数据量不大，使用常规渲染
-                logger.info(f"成交量数据量较小({self._total_data_points} < {self.config.chunk_size * 2})，使用常规渲染")
-                return self._render_volume_regular(ax, data, style, x, use_datetime_axis)
-            
-            # 使用虚拟滚动渲染
-            success = self._render_volume_virtual(ax, data, style, x, use_datetime_axis)
-            
-            render_time = time.time() - start_time
-            self.render_stats['total_render_time_ms'] += render_time * 1000
-            self.render_stats['data_points_processed'] += len(data)
-            
-            logger.info(f"成交量虚拟滚动渲染完成: {render_time*1000:.2f}ms, 渲染块数量: {len(self.rendered_chunks)}")
-            return success
-            
-        except Exception as e:
-            logger.error(f"虚拟滚动成交量渲染失败: {e}")
-            # 降级到常规渲染
-            return self._render_volume_regular(ax, data, style, x, use_datetime_axis)
+        return super().render_with_virtual_scroll(ax, data, style=style, x=x, use_datetime_axis=use_datetime_axis)
+
+    def _render_regular(self, ax, data, style, x, use_datetime_axis) -> bool:
+        return self._render_volume_regular(ax, data, style, x, use_datetime_axis)
+
+    def _render_virtual(self, ax, data, style, x, use_datetime_axis) -> bool:
+        return self._render_volume_virtual(ax, data, style, x, use_datetime_axis)
     
     def _render_volume_regular(self, ax, data: pd.DataFrame, 
                               style: Dict[str, Any] = None,
@@ -206,8 +164,15 @@ class VolumeVirtualRenderer(QObject):
                 # 创建柱子顶点
                 verts = []
                 colors = []
-                
-                for x_val, volume in zip(x_values, volumes):
+
+                # R292 四色：涨红/跌绿/涨停橙/跌停紫（数据含 open/close 时生效，判定与 K 线一致）
+                up_color, down_color, limit_up_color, limit_down_color = \
+                    self._resolve_volume_colors(current_style)
+                # 类别编码 0=跌 1=涨 2=涨停 3=跌停（与 _classify_volume_colors / _render_chunk 一致）
+                category_colors = (down_color, up_color, limit_up_color, limit_down_color)
+                categories = self._classify_volume_colors(data)
+
+                for i, (x_val, volume) in enumerate(zip(x_values, volumes)):
                     if volume > current_style.min_visible_value:
                         left = x_val - current_style.width / 2
                         right = x_val + current_style.width / 2
@@ -216,8 +181,10 @@ class VolumeVirtualRenderer(QObject):
                             (left, 0), (left, volume), (right, volume), (right, 0)
                         ])
                         
-                        # 处理颜色
-                        if callable(current_style.color):
+                        # 处理颜色：有 open/close 列 → 四色；否则保持原 callable/单色逻辑
+                        if categories is not None and not callable(current_style.color):
+                            colors.append(category_colors[int(categories[i])])
+                        elif callable(current_style.color):
                             normalized_volume = volume / max(volumes) if max(volumes) > 0 else 0
                             colors.append(current_style.color(normalized_volume))
                         else:
@@ -265,8 +232,8 @@ class VolumeVirtualRenderer(QObject):
             
             # 获取当前可见的渲染块
             visible_rect = self._get_visible_rect(ax)
-            chunk_start = max(0, int(visible_rect.y() / self.config.chunk_size) - 1)
-            chunk_end = int((visible_rect.y() + visible_rect.height()) / self.config.chunk_size) + 1
+            chunk_start = max(0, int(visible_rect.x() / self.config.chunk_size) - 1)
+            chunk_end = int((visible_rect.x() + visible_rect.width()) / self.config.chunk_size) + 1
             
             rendered_any = False
             
@@ -307,8 +274,8 @@ class VolumeVirtualRenderer(QObject):
             logger.error(f"虚拟滚动成交量渲染失败: {e}")
             return False
     
-    def _get_chunk_data(self, chunk_id: int) -> Optional[np.ndarray]:
-        """获取指定块的成交量数据"""
+    def _get_chunk_data(self, chunk_id: int) -> Optional[Union[np.ndarray, pd.DataFrame]]:
+        """获取指定块的数据（DataFrame 时保留 open/close 等列供四色判定）"""
         if self.volume_data is None:
             return None
         
@@ -319,14 +286,26 @@ class VolumeVirtualRenderer(QObject):
         if start_idx >= end_idx:
             return None
         
-        chunk_data = self.volume_data.iloc[start_idx:end_idx]['volume'].values
+        # 切片 DataFrame 子集（含 volume 及 open/close/high/low/symbol 列），
+        # 供 _render_chunk 做四色分类；无 open/close 列时等价旧行为（仅 volume）
+        if isinstance(self.volume_data, pd.DataFrame):
+            chunk_data = self.volume_data.iloc[start_idx:end_idx]
+            if 'volume' in chunk_data.columns:
+                volume_col = chunk_data['volume'].values.astype(np.float64)
+            else:
+                volume_col = chunk_data.iloc[:, 0].values.astype(np.float64)
+        else:
+            chunk_data = np.asarray(self.volume_data[start_idx:end_idx], dtype=np.float64)
+            volume_col = chunk_data
+        
+        max_vol = float(volume_col.max()) if len(volume_col) > 0 else 0.0
         
         # 创建RenderChunk并添加到缓存
         chunk = RenderChunk(
             start_index=start_idx,
             end_index=end_idx,
             data_points=chunk_data,
-            bounding_rect=QRectF(start_idx, 0, len(chunk_data), max(chunk_data) if len(chunk_data) > 0 else 0),
+            bounding_rect=QRectF(start_idx, 0, len(volume_col), max_vol),
             render_time=0.0,
             quality_level=self.virtual_renderer.quality_level
         )
@@ -335,14 +314,14 @@ class VolumeVirtualRenderer(QObject):
         
         return chunk_data
     
-    def _render_chunk(self, ax, chunk_data: np.ndarray, 
+    def _render_chunk(self, ax, chunk_data, 
                      style: VirtualRenderStyle, chunk_id: int, 
                      x: np.ndarray = None, use_datetime_axis: bool = True) -> bool:
-        """渲染单个数据块"""
+        """渲染单个数据块（兼容 DataFrame 切片与 ndarray 两种 chunk 数据）"""
         try:
             from matplotlib.collections import PolyCollection
             
-            if len(chunk_data) == 0:
+            if chunk_data is None or len(chunk_data) == 0:
                 logger.debug(f"跳过空数据块渲染: {chunk_id}")
                 return False
             
@@ -352,18 +331,34 @@ class VolumeVirtualRenderer(QObject):
             chunk_size = self.config.chunk_size
             base_index = chunk_id * chunk_size
             
+            # 提取成交量列：DataFrame 优先取 volume 列，ndarray 即成交量数组
+            if isinstance(chunk_data, pd.DataFrame):
+                if 'volume' in chunk_data.columns:
+                    volumes = chunk_data['volume'].values.astype(np.float64)
+                else:
+                    volumes = chunk_data.iloc[:, 0].values.astype(np.float64)
+            else:
+                volumes = np.asarray(chunk_data, dtype=np.float64)
+            
             # 准备X轴数据
-            if x is not None and len(x) > base_index + len(chunk_data):
+            if x is not None and len(x) > base_index + len(volumes):
                 # 使用提供的X轴数据
-                chunk_x = x[base_index:base_index + len(chunk_data)]
+                chunk_x = x[base_index:base_index + len(volumes)]
             else:
                 # 使用默认的X轴数据
-                chunk_x = np.arange(base_index, base_index + len(chunk_data))
+                chunk_x = np.arange(base_index, base_index + len(volumes))
             
             verts = []
             colors = []
             
-            for i, (x_val, volume) in enumerate(zip(chunk_x, chunk_data)):
+            # R292 四色：涨红/跌绿/涨停橙/跌停紫（chunk 带 open/close 列时生效）
+            up_color, down_color, limit_up_color, limit_down_color = \
+                self._resolve_volume_colors(style)
+            # 索引与 _classify_volume_colors 类别编码一致：0=跌 1=涨 2=涨停 3=跌停
+            category_colors = (down_color, up_color, limit_up_color, limit_down_color)
+            categories = self._classify_volume_colors(chunk_data)
+            
+            for i, (x_val, volume) in enumerate(zip(chunk_x, volumes)):
                 if volume > style.min_visible_value:
                     left = x_val - style.width / 2
                     right = x_val + style.width / 2
@@ -372,9 +367,11 @@ class VolumeVirtualRenderer(QObject):
                         (left, 0), (left, volume), (right, volume), (right, 0)
                     ])
                     
-                    # 处理颜色
-                    if callable(style.color):
-                        normalized_volume = volume / max(chunk_data) if max(chunk_data) > 0 else 0
+                    # 处理颜色：有 open/close 列 → 四色；否则保持原 callable/单色逻辑
+                    if categories is not None and not callable(style.color):
+                        colors.append(category_colors[int(categories[i])])
+                    elif callable(style.color):
+                        normalized_volume = normalize_value(volume, max(volumes))
                         colors.append(style.color(normalized_volume))
                     else:
                         colors.append(style.color)
@@ -392,16 +389,16 @@ class VolumeVirtualRenderer(QObject):
                 
                 # 调试模式下显示块边界
                 if style.show_chunks:
-                    self._draw_chunk_boundary(ax, base_index, len(chunk_data), 
+                    self._draw_chunk_boundary(ax, base_index, len(volumes), 
                                             style.chunk_border_color, 
                                             style.chunk_border_width)
                 
                 render_time = (time.time() - render_start) * 1000
-                logger.debug(f"块渲染完成: ID={chunk_id}, 数据点={len(chunk_data)}, 柱子数={len(verts)}, 耗时={render_time:.2f}ms")
+                logger.debug(f"块渲染完成: ID={chunk_id}, 数据点={len(volumes)}, 柱子数={len(verts)}, 耗时={render_time:.2f}ms")
                 
                 return True
             
-            logger.debug(f"块渲染无可见元素: ID={chunk_id}, 数据点={len(chunk_data)}")
+            logger.debug(f"块渲染无可见元素: ID={chunk_id}, 数据点={len(volumes)}")
             return False
             
         except Exception as e:
@@ -409,71 +406,19 @@ class VolumeVirtualRenderer(QObject):
             return False
     
     def _get_visible_rect(self, ax) -> QRectF:
-        """获取当前可见区域"""
-        if ax is None:
-            return QRectF(0, 0, 100, 100)
-        
-        try:
-            # 获取当前轴的显示范围
-            xlim = ax.get_xlim()
-            ylim = ax.get_ylim()
-            
-            return QRectF(xlim[0], ylim[0], xlim[1] - xlim[0], ylim[1] - ylim[0])
-            
-        except Exception as e:
-            logger.warning(f"获取可见区域失败: {e}")
-            return QRectF(0, 0, 100, 100)
-    
-    def _draw_chunk_boundary(self, ax, start_index: int, length: int, 
+        return super()._get_visible_rect(ax)
+
+    def _draw_chunk_boundary(self, ax, start_index: int, length: int,
                            color: str, width: float):
-        """绘制块边界（调试用）"""
-        try:
-            import matplotlib.patches as patches
-            
-            rect = patches.Rectangle(
-                (start_index - 0.5, 0),
-                length + 1,
-                max(ax.get_ylim()) if ax.get_ylim()[1] > 0 else 100,
-                linewidth=width,
-                edgecolor=color,
-                facecolor='none',
-                alpha=0.3
-            )
-            ax.add_patch(rect)
-            
-        except Exception as e:
-            logger.warning(f"绘制块边界失败: {e}")
-    
-    def get_performance_stats(self) -> Dict[str, Any]:
-        """获取性能统计信息，实现IVirtualRenderer接口"""
-        stats = self.render_stats.copy()
-        
-        # 添加虚拟滚动统计
-        if hasattr(self.virtual_renderer, 'get_performance_stats'):
-            virtual_stats = self.virtual_renderer.get_performance_stats()
-            stats.update(virtual_stats)
-        
-        # 添加总体统计
-        stats.update({
-            'total_data_points': self._total_data_points,
-            'virtual_scrolling_enabled': self._is_enabled,
-            'rendered_chunks_count': len(self.rendered_chunks),
-            'memory_estimate_mb': len(self.rendered_chunks) * 0.1  # 估算
-        })
-        
-        return stats
-    
+        from core.optimization.render_utils import draw_chunk_boundary
+        draw_chunk_boundary(ax, start_index, length, color, width, y_min=0)
+
     def cleanup(self):
-        """清理资源，实现IVirtualRenderer接口"""
+        """清理资源"""
         logger.info("清理成交量虚拟滚动渲染器资源")
-        
-        if self._is_enabled and hasattr(self.virtual_renderer, 'cleanup'):
-            self.virtual_renderer.cleanup()
-        
-        self.rendered_chunks.clear()
         self.volume_data = None
         self.volume_axis = None
-        
+        super().cleanup()
         logger.info("成交量虚拟滚动渲染器资源清理完成")
     
     def update_viewport(self, visible_rect: QRectF):
@@ -489,80 +434,6 @@ class VolumeVirtualRenderer(QObject):
     def total_data_points(self) -> int:
         """总数据点数量，实现IVirtualRenderer接口"""
         return self._total_data_points
-    
-    def _render_volume_regular(self, ax, data: pd.DataFrame, 
-                              style: Dict[str, Any] = None,
-                              x: np.ndarray = None, 
-                              use_datetime_axis: bool = True) -> bool:
-        """常规渲染（降级方案）"""
-        try:
-            start_time = time.time()
-            
-            if ax and len(data) > 0:
-                from matplotlib.collections import PolyCollection
-                
-                # 获取数据
-                x_values = x if x is not None else np.arange(len(data))
-                volumes = data['volume'].values
-                
-                # 样式处理
-                current_style = self.style
-                if style:
-                    # 使用字典更新样式
-                    for key, value in style.items():
-                        if hasattr(current_style, key):
-                            setattr(current_style, key, value)
-                
-                # 创建柱子顶点
-                verts = []
-                colors = []
-                
-                for x_val, volume in zip(x_values, volumes):
-                    if volume > current_style.min_visible_value:
-                        left = x_val - current_style.width / 2
-                        right = x_val + current_style.width / 2
-                        
-                        verts.append([
-                            (left, 0), (left, volume), (right, volume), (right, 0)
-                        ])
-                        
-                        # 处理颜色
-                        if callable(current_style.color):
-                            normalized_volume = volume / max(volumes) if max(volumes) > 0 else 0
-                            colors.append(current_style.color(normalized_volume))
-                        else:
-                            colors.append(current_style.color)
-                
-                if verts:
-                    # 创建PolyCollection
-                    collection = PolyCollection(
-                        verts, 
-                        facecolors=colors if colors else current_style.color,
-                        edgecolors=current_style.edge_color,
-                        linewidths=current_style.edge_width,
-                        alpha=current_style.alpha
-                    )
-                    
-                    ax.add_collection(collection)
-                    
-                    if current_style.show_chunks:
-                        self._render_chunk_boundaries(ax)
-                    
-                    ax.autoscale_view()
-                    
-                    render_time = time.time() - start_time
-                    logger.debug(f"常规成交量渲染完成: {len(verts)}个柱子，耗时 {render_time*1000:.2f}ms")
-            
-            return True
-            
-        except Exception as e:
-            logger.error(f"常规成交量渲染失败: {e}")
-            return False
-    
-    def _render_chunk_boundaries(self, ax):
-        """渲染所有块边界（调试用）"""
-        # 简化实现，实际项目中可以根据需要实现
-        pass
 
 # 便捷函数
 def create_volume_virtual_renderer(data: pd.DataFrame, 

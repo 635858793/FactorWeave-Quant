@@ -28,6 +28,7 @@ from core.data_source_extensions import IDataSourcePlugin, PluginInfo, HealthChe
 from core.plugin_types import PluginType, AssetType, DataType
 from plugins.plugin_interface import PluginLifecycle
 from plugins.data_sources.utils.retry_helper import retry_on_connection_error, log_execution_time
+from plugins.templates.standard_data_source_plugin import PluginConnectionError
 from loguru import logger
 
 # 检查akshare库
@@ -133,8 +134,9 @@ class AKSharePlugin(IDataSourcePlugin):
             "markets": ["CN"],  # 中国市场
             "asset_types": ["stock", "sector"],
             "data_types": ["sector_fund_flow", "real_time_quote", "asset_list", "fundamental"],
+            "frequencies": ["1m", "5m", "15m", "30m", "60m", "D", "W", "M"],  # 支持8种周期
             "real_time_support": True,
-            "historical_data": False,  # 主要提供当日数据
+            "historical_data": True,  # 支持历史K线数据
             "sector_fund_flow": True,
             "rate_limit": "无限制",
             "cache_enabled": True,
@@ -162,7 +164,7 @@ class AKSharePlugin(IDataSourcePlugin):
             supported_data_types=self.get_supported_data_types(),
             capabilities={
                 'real_time': True,
-                'historical': False,
+                'historical': True,
                 'sector_fund_flow': True,
                 'asset_list': True,
                 'fundamental': True,
@@ -334,32 +336,28 @@ class AKSharePlugin(IDataSourcePlugin):
                 self.logger.warning("AKShare未返回板块资金流数据")
                 return pd.DataFrame()
 
-            # 数据标准化
-            standardized_data = []
-            for idx, row in raw_data.iterrows():
-                try:
-                    sector_info = {
-                        'sector_code': f'AK_{idx+1:03d}',
-                        'sector_name': str(row.get('名称', '')),
-                        'change_percent': self._safe_float(row.get('今日涨跌幅', 0)),
-                        'main_net_inflow': self._safe_float(row.get('今日主力净流入-净额', 0)),
-                        'main_net_inflow_pct': self._safe_float(row.get('今日主力净流入-净占比', 0)),
-                        'super_large_net_inflow': self._safe_float(row.get('今日超大单净流入-净额', 0)),
-                        'super_large_net_inflow_pct': self._safe_float(row.get('今日超大单净流入-净占比', 0)),
-                        'large_net_inflow': self._safe_float(row.get('今日大单净流入-净额', 0)),
-                        'large_net_inflow_pct': self._safe_float(row.get('今日大单净流入-净占比', 0)),
-                        'medium_net_inflow': self._safe_float(row.get('今日中单净流入-净额', 0)),
-                        'medium_net_inflow_pct': self._safe_float(row.get('今日中单净流入-净占比', 0)),
-                        'small_net_inflow': self._safe_float(row.get('今日小单净流入-净额', 0)),
-                        'small_net_inflow_pct': self._safe_float(row.get('今日小单净流入-净占比', 0)),
-                        'top_stock': str(row.get('今日主力净流入最大股', '')),
-                        'timestamp': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
-                        'data_source': 'akshare'
-                    }
-                    standardized_data.append(sector_info)
-                except Exception as e:
-                    self.logger.warning(f"处理第{idx}行数据时出错: {e}")
-                    continue
+            # 数据标准化（向量化处理）
+            raw_data = raw_data.reset_index(drop=True)
+            standardized_data = raw_data.apply(
+                lambda row: {
+                    'sector_code': f'AK_{int(row.name) + 1:03d}',
+                    'sector_name': str(row.get('名称', '')),
+                    'change_percent': self._safe_float(row.get('今日涨跌幅', 0)),
+                    'main_net_inflow': self._safe_float(row.get('今日主力净流入-净额', 0)),
+                    'main_net_inflow_pct': self._safe_float(row.get('今日主力净流入-净占比', 0)),
+                    'super_large_net_inflow': self._safe_float(row.get('今日超大单净流入-净额', 0)),
+                    'super_large_net_inflow_pct': self._safe_float(row.get('今日超大单净流入-净占比', 0)),
+                    'large_net_inflow': self._safe_float(row.get('今日大单净流入-净额', 0)),
+                    'large_net_inflow_pct': self._safe_float(row.get('今日大单净流入-净占比', 0)),
+                    'medium_net_inflow': self._safe_float(row.get('今日中单净流入-净额', 0)),
+                    'medium_net_inflow_pct': self._safe_float(row.get('今日中单净流入-净占比', 0)),
+                    'small_net_inflow': self._safe_float(row.get('今日小单净流入-净额', 0)),
+                    'small_net_inflow_pct': self._safe_float(row.get('今日小单净流入-净占比', 0)),
+                    'top_stock': str(row.get('今日主力净流入最大股', '')),
+                    'timestamp': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
+                    'data_source': 'akshare'
+                }, axis=1
+            ).tolist()
 
             if not standardized_data:
                 self.logger.warning("没有有效的板块数据")
@@ -378,6 +376,11 @@ class AKSharePlugin(IDataSourcePlugin):
             self.logger.error(f"获取AKShare板块资金流数据失败: {e}")
             import traceback
             self.logger.error(traceback.format_exc())
+            # R286: 连接类故障（RemoteDisconnected/超时等确定性故障）必须向上传播，
+            # 否则被吞成"空数据"后 TET failover 只能按统计型失败累积 3 次才熔断；
+            # 传播后 pipeline 依据"数据源连接失败"关键字即时 mark_unavailable。
+            if isinstance(e, (ConnectionError, TimeoutError, OSError)):
+                raise PluginConnectionError(f"数据源连接失败: {e}") from e
             return pd.DataFrame()
 
     def _safe_float(self, value) -> float:
@@ -448,16 +451,12 @@ class AKSharePlugin(IDataSourcePlugin):
                 import akshare as ak
                 stock_list = ak.stock_info_a_code_name()
                 if not stock_list.empty:
-                    assets = []
-                    for _, row in stock_list.iterrows():
-                        assets.append({
-                            'symbol': row.get('code', ''),
-                            'name': row.get('name', ''),
-                            'market': 'A股',
-                            'asset_type': 'stock',
-                            'code': row.get('code', ''),
-                            'category': '股票'
-                        })
+                    assets = stock_list.assign(
+                        symbol=stock_list['code'],
+                        market='A股',
+                        asset_type='stock',
+                        category='股票'
+                    )[['symbol', 'name', 'market', 'asset_type', 'code', 'category']].to_dict('records')
                     self.logger.info(f"AKShare获取股票列表成功: {len(assets)} 只股票")
                     return assets
             return []
@@ -489,6 +488,8 @@ class AKSharePlugin(IDataSourcePlugin):
             symbol_clean = symbol.split('.')[0] if '.' in symbol else symbol
 
             # 转换频率参数
+            # 分钟线映射到AKShare分钟接口的period参数（'1'/'5'/'15'/'30'/'60'）
+            # 支持 Period 枚举值（1m/5m/15m/30m/1H）、常用简写（1min/60min等）及数字字符串
             period_map = {
                 'D': 'daily',
                 'd': 'daily',
@@ -498,7 +499,25 @@ class AKSharePlugin(IDataSourcePlugin):
                 'm': 'monthly',
                 'daily': 'daily',
                 'weekly': 'weekly',
-                'monthly': 'monthly'
+                'monthly': 'monthly',
+                '1m': '1',
+                '1min': '1',
+                '1': '1',
+                '5m': '5',
+                '5min': '5',
+                '5': '5',
+                '15m': '15',
+                '15min': '15',
+                '15': '15',
+                '30m': '30',
+                '30min': '30',
+                '30': '30',
+                '60m': '60',
+                '60min': '60',
+                '60': '60',
+                '1H': '60',      # Period.MIN60 枚举值
+                '1h': '60',
+                'hourly': '60'
             }
             period = period_map.get(freq, 'daily')
 
@@ -540,6 +559,14 @@ class AKSharePlugin(IDataSourcePlugin):
             ak_start_date = format_date(start_date)
             ak_end_date = format_date(end_date)
 
+            # 转换日期格式（AKShare分钟线需要'YYYY-MM-DD HH:MM:SS'格式）
+            def format_minute_date(date_input):
+                """将各种日期格式转换为AKShare分钟线要求的'YYYY-MM-DD 09:30:00'格式"""
+                ymd = format_date(date_input)
+                if not ymd:
+                    return None
+                return f'{ymd[:4]}-{ymd[4:6]}-{ymd[6:8]} 09:30:00'
+
             # 调用AKShare获取K线数据（带自动重试机制）
             self.logger.debug(f"从AKShare获取K线数据: {symbol_clean}, 周期: {period}, 范围: {ak_start_date}-{ak_end_date}")
 
@@ -560,7 +587,19 @@ class AKSharePlugin(IDataSourcePlugin):
                     'both': 'qfq'   # 默认前复权
                 }
                 adjust = adjustment_map.get(adjustment, '')
-                
+
+                # 分钟线走东方财富分钟行情接口（period参数为'1'/'5'/'15'/'30'/'60'）
+                if period in ('1', '5', '15', '30', '60'):
+                    minute_start = format_minute_date(start_date)
+                    minute_end = format_minute_date(end_date)
+                    return ak.stock_zh_a_hist_min_em(
+                        symbol=symbol_clean,
+                        period=period,
+                        start_date=minute_start,
+                        end_date=minute_end,
+                        adjust=adjust  # 分钟线支持''/qfq/hfq
+                    )
+
                 return ak.stock_zh_a_hist(
                     symbol=symbol_clean,
                     period=period,
@@ -577,15 +616,18 @@ class AKSharePlugin(IDataSourcePlugin):
                 return pd.DataFrame()
 
             # 标准化列名（AKShare返回的是中文列名）
-            # 预期列名：日期, 开盘, 收盘, 最高, 最低, 成交量, 成交额, 振幅, 涨跌幅, 涨跌额, 换手率
+            # 日线/周线/月线预期列名：日期, 开盘, 收盘, 最高, 最低, 成交量, 成交额, 振幅, 涨跌幅, 涨跌额, 换手率
+            # 分钟线预期列名：时间, 开盘, 收盘, 最高, 最低, 成交量, 成交额, 均价
             column_mapping = {
                 '日期': 'datetime',
+                '时间': 'datetime',  # 分钟线时间列
                 '开盘': 'open',
                 '收盘': 'close',
                 '最高': 'high',
                 '最低': 'low',
                 '成交量': 'volume',
                 '成交额': 'amount',
+                '均价': 'avg_price',
                 '振幅': 'amplitude',
                 '涨跌幅': 'pct_change',
                 '涨跌额': 'change',
@@ -675,11 +717,10 @@ class AKSharePlugin(IDataSourcePlugin):
 
                 if df is not None and not df.empty:
                     # 将DataFrame转换为字典，便于查找
-                    info_dict = {}
-                    for _, row in df.iterrows():
-                        item = str(row.get('item', '')).strip()
-                        value = row.get('value', None)
-                        info_dict[item] = value
+                    info_dict = pd.Series(
+                        df['value'].values,
+                        index=df['item'].astype(str).str.strip()
+                    ).to_dict()
 
                     # 提取总股本
                     if '总股本' in info_dict:
@@ -743,7 +784,7 @@ class AKSharePlugin(IDataSourcePlugin):
                                 fundamental_data['roe'] = float(roe_value) / 100  # 转换为小数
                                 self.logger.debug(f"成功获取净资产收益率: {roe_value}")
                         except (ValueError, TypeError):
-                            pass
+                            self.logger.debug(f"字段解析失败: 净资产收益率={roe_value}")
 
                     # 查找总资产收益率指标 - 尝试多个可能的名称
                     roa_row = financial_abstract_df[financial_abstract_df['指标'].str.contains('总资产报酬率|总资产收益率', na=False)]
@@ -758,7 +799,7 @@ class AKSharePlugin(IDataSourcePlugin):
                                     fundamental_data['roa'] = float(roa_value) / 100  # 转换为小数
                                     self.logger.debug(f"成功获取总资产收益率: {roa_value}")
                         except (ValueError, TypeError):
-                            pass
+                            self.logger.debug(f"字段解析失败: 总资产收益率={roa_value}")
 
                     # 查找资产负债率指标
                     debt_ratio_row = financial_abstract_df[financial_abstract_df['指标'].str.contains('资产负债率', na=False)]
@@ -769,7 +810,7 @@ class AKSharePlugin(IDataSourcePlugin):
                                 fundamental_data['debt_ratio'] = float(debt_ratio_value) / 100  # 转换为小数
                                 self.logger.debug(f"成功获取资产负债率: {debt_ratio_value}")
                         except (ValueError, TypeError):
-                            pass
+                            self.logger.debug(f"字段解析失败: 资产负债率={debt_ratio_value}")
 
                     self.logger.info(f"成功从财务摘要获取部分财务指标数据")
             except Exception as e:
@@ -792,7 +833,7 @@ class AKSharePlugin(IDataSourcePlugin):
                                 fundamental_data['pe_ratio'] = float(pe_value)
                                 self.logger.debug(f"成功获取市盈率: {pe_value}")
                         except (KeyError, ValueError, TypeError):
-                            pass
+                            self.logger.debug(f"字段解析失败: 市盈率={pe_value}")
                         
                         try:
                             pb_value = stock_row.iloc[0]['市净率']
@@ -800,7 +841,7 @@ class AKSharePlugin(IDataSourcePlugin):
                                 fundamental_data['pb_ratio'] = float(pb_value)
                                 self.logger.debug(f"成功获取市净率: {pb_value}")
                         except (KeyError, ValueError, TypeError):
-                            pass
+                            self.logger.debug(f"字段解析失败: 市净率={pb_value}")
                         
                         self.logger.info(f"成功从实时行情获取估值指标数据")
             except Exception as e:

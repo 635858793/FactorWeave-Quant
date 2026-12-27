@@ -1,4 +1,3 @@
-from loguru import logger
 """
 图表控件模块 - 基于Mixin模式的重构版本
 
@@ -13,6 +12,7 @@ from core.metrics.app_metrics_service import measure
 from optimization.progressive_loading_manager import load_chart_progressive, get_progressive_loader
 from gui.widgets.async_data_processor import AsyncDataProcessor
 from utils.config_manager import ConfigManager
+from loguru import logger
 
 # 延迟导入主题管理器，避免在模块级别导入时崩溃
 THEME_MANAGER_AVAILABLE = False
@@ -35,19 +35,8 @@ from .chart_mixins import (
     SignalMixin, ExportMixin, UtilityMixin
 )
 from core.events import PatternSignalsDisplayEvent
-# 从专门的文件导入ChartRenderer相关组件
-from .chart_renderer import ChartRenderer
-try:
-    from .chart_renderer import RenderPriority
-except ImportError:
-    # 如果没有RenderPriority，创建一个简单的枚举
-    from enum import IntEnum
-
-    class RenderPriority(IntEnum):
-        LOW = 1
-        NORMAL = 2
-        HIGH = 3
 import traceback
+from collections import deque
 from typing import Optional, List, Dict, Any
 from PyQt5.QtCore import pyqtSignal, QTimer, QMutex, QMutexLocker, Qt
 from PyQt5.QtWidgets import QWidget
@@ -74,11 +63,11 @@ class ChartWidget(QWidget, BaseMixin, UIMixin, RenderingMixin, IndicatorMixin,
     chart_updated = pyqtSignal(dict)  # 图表更新信号
     error_occurred = pyqtSignal(str)  # 错误信号
     zoom_changed = pyqtSignal(float)  # 缩放变更信号
-    request_indicator_dialog = pyqtSignal()
     request_stat_dialog = pyqtSignal(tuple)  # (start_idx, end_idx)
     pattern_selected = pyqtSignal(int)  # 新增：主图高亮信号，参数为K线索引
     chart_type_changed = pyqtSignal(str)  # 新增：图表类型变更信号
     time_range_changed = pyqtSignal(str)  # 新增：时间范围变更信号
+    region_indicator_selected = pyqtSignal(str, object)  # R283+: (region, indicator_names: list) 指标区菜单多选指标
 
     # 渐进式加载信号
     progressive_loading_progress = pyqtSignal(int, str)  # 进度, 阶段名称
@@ -127,6 +116,7 @@ class ChartWidget(QWidget, BaseMixin, UIMixin, RenderingMixin, IndicatorMixin,
             self.current_period = 'D'
             self._update_lock = QMutex()
             self._render_lock = QMutex()
+            self._update_queue = deque()
             self.crosshair_enabled = True
             self.active_indicators = None  # 初始化为None，用于区分"未设置"vs"用户设置"
             logger.info(f"ChartWidget __init__: crosshair_enabled 设置为 {self.crosshair_enabled}")
@@ -139,7 +129,10 @@ class ChartWidget(QWidget, BaseMixin, UIMixin, RenderingMixin, IndicatorMixin,
 
             # 5. 在UI元素创建后，显式初始化RenderingMixin（用于修复性能优化器初始化问题）
             logger.info("ChartWidget __init__: 正在初始化 RenderingMixin...")
-            self.__class__.__bases__[3].__init__(self)  # RenderingMixin.__init__(self)
+            for base in self.__class__.__mro__:
+                if base.__name__ == 'RenderingMixin':
+                    base.__init__(self)
+                    break
             logger.info("ChartWidget __init__: RenderingMixin 初始化完成")
 
             # 6. 在UI元素创建后，再初始化依赖它们的Mixin
@@ -223,7 +216,11 @@ class ChartWidget(QWidget, BaseMixin, UIMixin, RenderingMixin, IndicatorMixin,
         try:
             if hasattr(self, 'event_bus') and self.event_bus:
                 self.event_bus.subscribe(PatternSignalsDisplayEvent, self._handle_pattern_signals_display)
-                logger.info("成功订阅 PatternSignalsDisplayEvent")
+                # HV6：tick 增量渲染（bar 内更新末根 K 线，避免每 tick 全量重绘）
+                if hasattr(self, '_on_tick_event'):
+                    from core.events.event_bus import TickDataEvent
+                    self.event_bus.subscribe(TickDataEvent, self._on_tick_event)
+                logger.info("成功订阅 PatternSignalsDisplayEvent + TickDataEvent")
             else:
                 logger.debug("event_bus 不可用，跳过事件订阅（独立模式运行）")
                 # 在独立模式下，不需要事件总线
@@ -410,6 +407,19 @@ class ChartWidget(QWidget, BaseMixin, UIMixin, RenderingMixin, IndicatorMixin,
         except Exception as e:
             logger.error(f"重新加载图表数据失败: {str(e)}")
             self.error_occurred.emit(f"重新加载图表数据失败: {str(e)}")
+
+    def load_data(self, stock_code: str = None, time_range: int = 365, force_reload: bool = False) -> None:
+        if not stock_code:
+            stock_code = getattr(self, '_current_stock_code', None)
+        if not stock_code:
+            logger.warning("ChartWidget.load_data: 无股票代码")
+            return
+        from core.coordinators.main_window_coordinator import MainWindowCoordinator
+        coordinator = MainWindowCoordinator.get_instance()
+        if coordinator and hasattr(coordinator, 'request_chart_data'):
+            coordinator.request_chart_data(stock_code, time_range, force_reload)
+        else:
+            logger.warning("ChartWidget.load_data: 无法获取coordinator")
 
     def _on_render_progress(self, progress: int, message: str):
         """处理渲染进度"""
@@ -667,6 +677,20 @@ class ChartWidget(QWidget, BaseMixin, UIMixin, RenderingMixin, IndicatorMixin,
                     logger.error(f"不支持的K线数据类型: {type(kdata)}")
                 return
 
+            # R267: 完整数据源与渲染数据同步（增量推送路径不走update_chart，需在此保存完整数据）
+            self._full_kdata = self.current_kdata
+
+            # R292 B3：形态防御——增量推送/缓存等路径可能偶发传入索引形态
+            # （datetime 在索引而非列），若不加处理，下方会走数字索引X轴 +
+            # 渲染器 date2num(索引) 画蜡烛 → 蜡烛数值约 73 万级出视野，
+            # 表现为偶发数据范围/展示错乱。此处统一还原为 datetime 列 + 数字索引。
+            if 'datetime' not in self.current_kdata.columns and isinstance(
+                    self.current_kdata.index, pd.DatetimeIndex):
+                self.current_kdata['datetime'] = self.current_kdata.index
+                self.current_kdata = self.current_kdata.reset_index(drop=True)
+                self._full_kdata = self.current_kdata
+                logger.info("R292防御: 检测到datetime在索引，已还原为列")
+
             # 获取样式
             style = self._get_chart_style()
             if True:  # 使用Loguru日志
@@ -707,25 +731,31 @@ class ChartWidget(QWidget, BaseMixin, UIMixin, RenderingMixin, IndicatorMixin,
             if True:  # 使用Loguru日志
                 logger.info(f"设置Y轴范围: {ymin - margin} - {ymax + margin}")
 
-            # 修复：X轴范围设置
-            if not use_datetime_axis:
-                # 数字索引X轴：手动设置范围
-                self.price_ax.set_xlim(0, len(self.current_kdata) - 1)
-            else:
-                # datetime X轴：显式设置X轴范围，确保K线图正确显示
+            # R292 修复：X轴范围必须与渲染器蜡烛坐标一致。
+            # 渲染器（GPU arange / CPU fallback）均以 0~N-1 序号画蜡烛，
+            # 此前此处对 datetime 轴设置 mdates.date2num（约 73 万级）的 xlim，
+            # 与蜡烛坐标完全错位 → 渐进式加载路径 K 线不可见/展示错乱。
+            # 统一为数字序号范围，并按 _safe_format_date 生成日期刻度标签。
+            n = len(self.current_kdata)
+            self.price_ax.set_xlim(-0.5, n - 0.5)
+            if use_datetime_axis:
                 try:
-                    # 导入matplotlib.dates
-                    import matplotlib.dates as mdates
-                    datetime_series = pd.to_datetime(self.current_kdata['datetime'])
-                    x_min = mdates.date2num(datetime_series.min())
-                    x_max = mdates.date2num(datetime_series.max())
-                    # 添加2%边距，确保K线图完全可见
-                    margin = (x_max - x_min) * 0.04 if x_max > x_min else 1.0
-                    self.price_ax.set_xlim(x_min - margin, x_max + margin)
-                    logger.debug(f"datetime X轴范围已设置: {datetime_series.min()} ~ {datetime_series.max()}")
+                    step = max(1, n // 8)
+                    xticks = np.arange(0, n, step)
+                    xticklabels = [self._safe_format_date(
+                        self.current_kdata.iloc[i], i, self.current_kdata,
+                        getattr(self, 'current_period', None)) for i in xticks]
+                    self.price_ax.set_xticks(xticks)
+                    if len(xticks) == len(xticklabels):
+                        self.price_ax.set_xticklabels(
+                            xticklabels, rotation=30, fontsize=8)
+                    else:
+                        min_len = min(len(xticks), len(xticklabels))
+                        self.price_ax.set_xticks(xticks[:min_len])
+                        self.price_ax.set_xticklabels(
+                            xticklabels[:min_len], rotation=30, fontsize=8)
                 except Exception as e:
-                    logger.warning(f"⚠️ 设置datetime X轴范围失败: {e}，使用autoscale_view()")
-                    # 失败时使用autoscale_view()作为后备
+                    logger.warning(f"⚠️ 设置X轴日期标签失败: {e}，使用autoscale_view()")
                     self.price_ax.autoscale_view()
 
             # 更新画布
@@ -1168,7 +1198,37 @@ class ChartWidget(QWidget, BaseMixin, UIMixin, RenderingMixin, IndicatorMixin,
         except Exception as e:
             logger.error(f"清空数据失败：{e}")
 
+    def _cleanup_resources(self):
+        try:
+            if hasattr(self, 'event_bus') and self.event_bus:
+                self.event_bus.unsubscribe(PatternSignalsDisplayEvent, self._handle_pattern_signals_display)
+                if hasattr(self, '_on_tick_event'):
+                    from core.events.event_bus import TickDataEvent
+                    self.event_bus.unsubscribe(TickDataEvent, self._on_tick_event)
+        except Exception as e:
+            logger.error(f"取消事件订阅失败: {e}")
+        if hasattr(self, 'renderer') and self.renderer:
+            try:
+                self.renderer.blockSignals(True)
+                self.renderer.disconnect()
+            except Exception as e:
+                logger.debug(f"断开渲染器信号失败: {e}")
+            self.renderer = None
+        if hasattr(self, 'canvas') and self.canvas:
+            try:
+                self.canvas.close()
+            except Exception as e:
+                logger.debug(f"关闭canvas失败: {e}")
+            self.canvas = None
+        if hasattr(self, 'figure'):
+            try:
+                from matplotlib import pyplot
+                pyplot.close(self.figure)
+            except Exception as e:
+                logger.debug(f"关闭matplotlib图形失败: {e}")
+            self.figure = None
+
     def closeEvent(self, event):
         logger.info("ChartWidget closeEvent 触发")
-        self.__del__()
+        self._cleanup_resources()
         super().closeEvent(event)

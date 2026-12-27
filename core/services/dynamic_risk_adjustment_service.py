@@ -8,6 +8,7 @@ from enum import Enum
 from loguru import logger
 import json
 import pickle
+from utils.safe_pickle import safe_load
 from collections import deque
 import statistics
 from sklearn.ensemble import RandomForestRegressor
@@ -15,7 +16,7 @@ from sklearn.preprocessing import StandardScaler
 import warnings
 warnings.filterwarnings('ignore')
 
-from .advanced_risk_control_service import AdvancedRiskControlService, AdvancedRiskMetrics, MarketRegime, RiskLevel
+from .advanced_risk_control_service import MarketRegime
 
 
 class AdjustmentStrategy(Enum):
@@ -671,7 +672,7 @@ class DynamicRiskAdjustmentEngine:
         """加载状态"""
         try:
             with open(filepath, 'rb') as f:
-                state_data = pickle.load(f)
+                state_data = safe_load(f)
             
             self.base_params = state_data.get('base_params', self.base_params)
             self.current_params = state_data.get('current_params', self.current_params)
@@ -716,238 +717,3 @@ class DynamicRiskAdjustmentEngine:
             
         except Exception as e:
             logger.error(f"加载状态失败: {e}")
-
-
-class DynamicRiskAdjustmentService:
-    """动态风险调整服务"""
-    
-    def __init__(self, service_container=None):
-        self.service_container = service_container
-        self.adjustment_engine = DynamicRiskAdjustmentEngine()
-        
-        # 服务状态
-        self.is_running = False
-        self.monitoring_task = None
-        self._stop_event = asyncio.Event()
-        
-        # 监控参数
-        self.monitoring_interval = 60  # 秒
-        self.evaluation_window = 300   # 评估窗口（秒）
-        
-        # 集成的高级风险控制服务
-        self.advanced_risk_service = None
-        
-        # 如果有服务容器，尝试获取高级风险控制服务
-        if self.service_container:
-            try:
-                self.advanced_risk_service = self.service_container.get('AdvancedRiskControlService')
-            except:
-                pass
-    
-    async def start_monitoring(self):
-        """启动动态风险调整监控"""
-        try:
-            if not self.is_running:
-                self.is_running = True
-                self._stop_event.clear()
-                self.monitoring_task = asyncio.create_task(self._monitoring_loop())
-                logger.info("动态风险调整监控已启动")
-                
-        except Exception as e:
-            logger.error(f"启动动态风险调整监控失败: {e}")
-    
-    async def stop_monitoring(self):
-        """停止动态风险调整监控"""
-        try:
-            if self.is_running:
-                self.is_running = False
-                self._stop_event.set()
-                if self.monitoring_task:
-                    await self.monitoring_task
-                    self.monitoring_task = None
-                logger.info("动态风险调整监控已停止")
-                
-        except Exception as e:
-            logger.error(f"停止动态风险调整监控失败: {e}")
-    
-    async def _monitoring_loop(self):
-        """监控循环"""
-        while not self._stop_event.is_set():
-            try:
-                # 获取当前市场条件
-                market_conditions = await self._get_current_market_conditions()
-                
-                # 获取性能指标
-                performance_metrics = await self._get_current_performance_metrics()
-                
-                # 评估是否需要调整
-                need_adjustment, triggered_rules = self.adjustment_engine.evaluate_adjustment_need(
-                    market_conditions, performance_metrics
-                )
-                
-                # 如果需要调整，执行调整
-                if need_adjustment:
-                    success = self.adjustment_engine.execute_adjustment(
-                        triggered_rules, market_conditions, performance_metrics
-                    )
-                    
-                    if success:
-                        logger.info(f"执行了 {len(triggered_rules)} 个风险参数调整")
-                
-                # 添加性能指标到历史
-                if performance_metrics:
-                    self.adjustment_engine.add_performance_metric(performance_metrics)
-                
-                await asyncio.sleep(self.monitoring_interval)
-                
-            except asyncio.CancelledError:
-                break
-            except Exception as e:
-                logger.error(f"动态风险调整监控循环异常: {e}")
-                await asyncio.sleep(self.monitoring_interval)
-    
-    async def _get_current_market_conditions(self) -> Dict[str, Any]:
-        """获取当前市场条件"""
-        try:
-            # 如果有高级风险控制服务，获取其数据
-            if self.advanced_risk_service:
-                risk_assessment = self.advanced_risk_service.get_current_risk_assessment()
-                
-                if risk_assessment.get('status') == 'success':
-                    market_conditions = {
-                        'risk_score': risk_assessment.get('risk_score', 0),
-                        'market_regime': risk_assessment.get('market_regime', 'neutral'),
-                        'volatility': risk_assessment.get('advanced_metrics', {}).get('volatility_forecast', 0.2),
-                        'drawdown': risk_assessment.get('advanced_metrics', {}).get('drawdown_risk', 0),
-                        'correlation_breakdown': risk_assessment.get('advanced_metrics', {}).get('correlation_breakdown', 0),
-                        'liquidity_risk': risk_assessment.get('advanced_metrics', {}).get('liquidity_at_risk', 0),
-                        'herding_risk': risk_assessment.get('advanced_metrics', {}).get('herding_risk', 0),
-                        'sentiment_risk': risk_assessment.get('advanced_metrics', {}).get('sentiment_risk', 0),
-                        'timestamp': datetime.now().isoformat()
-                    }
-                    
-                    # 获取历史数据用于比较
-                    historical_data = self.advanced_risk_service.export_risk_data(hours=24)
-                    if historical_data:
-                        market_conditions['historical_volatility'] = statistics.mean([
-                            data['advanced_metrics']['volatility_forecast'] 
-                            for data in historical_data[-10:]
-                        ])
-                    
-                    return market_conditions
-            
-            # 如果没有高级风险控制服务，返回默认条件
-            return {
-                'risk_score': 0.5,
-                'market_regime': 'neutral',
-                'volatility': 0.2,
-                'drawdown': 0,
-                'correlation_breakdown': 0,
-                'liquidity_risk': 0,
-                'timestamp': datetime.now().isoformat()
-            }
-            
-        except Exception as e:
-            logger.error(f"获取市场条件失败: {e}")
-            return {}
-    
-    async def _get_current_performance_metrics(self) -> Optional[PerformanceMetrics]:
-        """获取当前性能指标"""
-        try:
-            # 这里应该从实际的交易系统或回测系统获取性能数据
-            # 为了演示，生成模拟数据
-            
-            # 模拟计算一些指标
-            current_time = datetime.now()
-            
-            # 模拟收益率（随机生成）
-            return_rate = np.random.normal(0.001, 0.02)  # 日收益率
-            
-            # 模拟波动率
-            volatility = abs(np.random.normal(0.15, 0.05))
-            
-            # 计算夏普比率（简化版）
-            risk_free_rate = 0.02 / 252  # 年化2%转换为日收益率
-            excess_return = return_rate - risk_free_rate
-            sharpe_ratio = excess_return / volatility if volatility > 0 else 0
-            
-            # 模拟最大回撤
-            max_drawdown = np.random.uniform(-0.1, 0)
-            
-            # 模拟胜率
-            win_rate = np.random.uniform(0.4, 0.8)
-            
-            # 模拟平均交易收益
-            avg_trade_return = np.random.normal(0.001, 0.01)
-            
-            # 风险评分（从市场条件中获取）
-            market_conditions = await self._get_current_market_conditions()
-            risk_score = market_conditions.get('risk_score', 0.5)
-            
-            performance_metrics = PerformanceMetrics(
-                timestamp=current_time,
-                risk_score=risk_score,
-                return_rate=return_rate,
-                volatility=volatility,
-                sharpe_ratio=sharpe_ratio,
-                max_drawdown=max_drawdown,
-                win_rate=win_rate,
-                avg_trade_return=avg_trade_return
-            )
-            
-            return performance_metrics
-            
-        except Exception as e:
-            logger.error(f"获取性能指标失败: {e}")
-            return None
-    
-    def get_current_adjustment_status(self) -> Dict[str, Any]:
-        """获取当前调整状态"""
-        try:
-            status = {
-                'is_running': self.is_running,
-                'current_params': self.adjustment_engine.current_params.copy(),
-                'current_strategy': self.adjustment_engine.current_strategy.value,
-                'adjustment_statistics': self.adjustment_engine.get_adjustment_statistics(hours=24),
-                'recent_adjustments': len(self.adjustment_engine.adjustment_history),
-                'performance_history_size': len(self.adjustment_engine.performance_history)
-            }
-            
-            return status
-            
-        except Exception as e:
-            logger.error(f"获取调整状态失败: {e}")
-            return {'status': 'error', 'message': str(e)}
-    
-    def force_adjustment(self, adjustments: Dict[str, float], reason: str = "手动调整") -> bool:
-        """强制执行参数调整"""
-        try:
-            # 保存调整前参数
-            before_params = self.adjustment_engine.current_params.copy()
-            
-            # 应用调整
-            for param, value in adjustments.items():
-                if param in self.adjustment_engine.current_params:
-                    self.adjustment_engine.current_params[param] = value
-            
-            # 记录调整历史
-            adjustment_record = AdjustmentHistory(
-                timestamp=datetime.now(),
-                strategy=AdjustmentStrategy.CONSERVATIVE,  # 手动调整视为保守策略
-                trigger=AdjustmentTrigger.TIME_BASED,
-                before_params=before_params,
-                after_params=self.adjustment_engine.current_params.copy(),
-                market_conditions={'reason': reason},
-                performance_impact=0.0,
-                success=True,
-                notes=f"手动调整: {reason}"
-            )
-            
-            self.adjustment_engine.adjustment_history.append(adjustment_record)
-            
-            logger.info(f"手动参数调整完成: {adjustments}")
-            return True
-            
-        except Exception as e:
-            logger.error(f"手动调整失败: {e}")
-            return False

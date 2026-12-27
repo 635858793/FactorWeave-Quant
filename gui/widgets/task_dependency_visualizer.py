@@ -16,7 +16,6 @@
 
 import sys
 import math
-import logging
 from typing import Dict, List, Set, Tuple, Optional, Any
 from dataclasses import dataclass, field
 from enum import Enum
@@ -47,11 +46,11 @@ try:
     from loguru import logger
     CORE_AVAILABLE = True
 except ImportError as e:
-    logger = logging.getLogger(__name__)
+    logger = None
+    print(f"导入核心组件失败: {e}")
     CORE_AVAILABLE = False
-    logger.warning(f"核心服务不可用: {e}")
 
-logger = logger.bind(module=__name__) if hasattr(logger, 'bind') else logging.getLogger(__name__)
+logger = logger.bind(module=__name__) if logger else None
 
 
 class NodeType(Enum):

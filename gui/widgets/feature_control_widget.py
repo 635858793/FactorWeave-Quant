@@ -15,7 +15,6 @@
 """
 
 import sys
-import logging
 from typing import Dict, List, Optional, Any
 from dataclasses import dataclass
 from enum import Enum
@@ -53,11 +52,11 @@ try:
     from loguru import logger
     CORE_AVAILABLE = True
 except ImportError as e:
-    logger = logging.getLogger(__name__)
+    logger = None
+    print(f"导入核心组件失败: {e}")
     CORE_AVAILABLE = False
-    logger.warning(f"功能控制服务不可用: {e}")
 
-logger = logger.bind(module=__name__) if hasattr(logger, 'bind') else logging.getLogger(__name__)
+logger = logger.bind(module=__name__) if logger else None
 
 
 class FeatureToggleDelegate(QStyledItemDelegate):

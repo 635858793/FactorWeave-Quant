@@ -22,24 +22,45 @@ except ImportError:
     logger.warning("Ta-lib 库不可用，使用自定义实现")
 
 
+# 渲染判组唯一来源（R282 统一 left_panel/middle_panel 判组口径）：
+# 这些指标在 indicator_mixin 有专门渲染分支（MA/MACD/RSI/BOLL + 本地 KDJ），
+# 其余一律走 TA-Lib 通用分支（talib 组）。
+# 注意：CCI/OBV 不在此列（R242 起有意改走 talib 组 + TA-Lib 直算），
+# left_panel 的 UI 分组（type）与渲染判组无关，事件只传递指标名。
+BUILTIN_INDICATORS = frozenset({'MA', 'MACD', 'RSI', 'BOLL', 'KDJ'})
+
+
 def get_talib_real_indicator_list():
-    """获取Ta-lib指标列表"""
+    """获取Ta-lib指标列表（动态枚举：TA-Lib支持哪些图表指标就展示哪些，随TA-Lib版本自动扩展）
+
+    R264 由硬编码46个改为动态枚举 talib.get_functions()：
+    - 排除形态识别（CDL*，由形态识别系统处理）
+    - 排除不适合图表叠加的非分析类（数学运算/数学变换/统计/周期/价格变换/MAVP）
+    保留 Overlap/Momentum/Volume/Volatility/部分统计类 = 图表指标全集（约59个）。
+    计算端 TALIB_OUTPUT_MAP（unified_indicator_service.py）已同步覆盖该全集，
+    新增TA-Lib函数时：若属于保留类会自动进入列表，计算端补一行输出映射即可。
+    """
     if TALIB_AVAILABLE and talib:
         try:
-            # 返回Ta-lib中的主要指标
-            return [
-                'SMA', 'EMA', 'WMA', 'DEMA', 'TEMA', 'TRIMA',
-                'KAMA', 'MAMA', 'T3',
-                'MACD', 'MACDEXT', 'MACDFIX',
-                'RSI', 'STOCH', 'STOCHF', 'STOCHRSI',
-                'WILLR', 'ADX', 'ADXR', 'APO', 'AROON', 'AROONOSC',
-                'BOP', 'CCI', 'CMO', 'DX', 'MFI', 'MINUS_DI',
-                'MINUS_DM', 'MOM', 'PLUS_DI', 'PLUS_DM', 'PPO',
-                'ROC', 'ROCP', 'ROCR', 'ROCR100', 'TRIX', 'ULTOSC',
-                'BBANDS', 'DEMA', 'EMA', 'HT_TRENDLINE', 'KAMA',
-                'MA', 'MIDPOINT', 'MIDPRICE', 'SAR', 'SAREXT',
-                'SMA', 'T3', 'TEMA', 'TRIMA', 'WMA'
-            ]
+            # 不适合图表叠加的指标（Math/Stat/Cycle/PriceTransform/MAVP）
+            excluded = {
+                # Math Operators（数值运算，非行情分析指标）
+                'ADD', 'DIV', 'MAX', 'MAXINDEX', 'MIN', 'MININDEX', 'MINMAX',
+                'MINMAXINDEX', 'MULT', 'SUB', 'SUM',
+                # Math Transform（数学变换）
+                'ACOS', 'ASIN', 'ATAN', 'CEIL', 'COS', 'COSH', 'EXP', 'FLOOR',
+                'LN', 'LOG10', 'SIN', 'SINH', 'SQRT', 'TAN', 'TANH',
+                # Statistic Functions（统计类保留 LINEARREG*/STDDEV/TSF/VAR，排除双输入 BETA/CORREL）
+                'BETA', 'CORREL',
+                # Cycle Indicators（周期类，HT_TRENDLINE 已在 Overlap 中保留）
+                'HT_DCPERIOD', 'HT_DCPHASE', 'HT_PHASOR', 'HT_SINE', 'HT_TRENDMODE',
+                # Price Transform（价格变换，非分析指标）
+                'AVGPRICE', 'MEDPRICE', 'TYPPRICE', 'WCLPRICE',
+                # MAVP 需要周期数组参数，UI 无法配置
+                'MAVP',
+            }
+            return [f for f in talib.get_functions()
+                    if not f.startswith('CDL') and f not in excluded]
         except Exception as e:
             logger.error(f"获取Ta-lib指标列表失败: {e}")
 
@@ -139,8 +160,8 @@ def calc_rsi(close: pd.Series, n: int = 14) -> pd.Series:
         else:
             # 自定义RSI实现
             delta = close.diff()
-            gain = (delta.where(delta > 0, 0)).rolling(window=n).mean()
-            loss = (-delta.where(delta < 0, 0)).rolling(window=n).mean()
+            gain = (delta.where(delta > 0, 0)).ewm(alpha=1/n, adjust=False).mean()
+            loss = (-delta.where(delta < 0, 0)).ewm(alpha=1/n, adjust=False).mean()
             rs = gain / loss
             rsi = 100 - (100 / (1 + rs))
             return rsi.rename(f"RSI{n}")
@@ -152,10 +173,25 @@ def calc_rsi(close: pd.Series, n: int = 14) -> pd.Series:
 
 
 def calc_kdj(high: pd.Series, low: pd.Series, close: pd.Series, n: int = 9, m1: int = 3, m2: int = 3):
-    """计算KDJ指标"""
+    """
+    统一的KDJ指标计算函数（优先使用ta-lib，自动回退纯pandas实现）
+
+    参数:
+        high: 最高价序列
+        low: 最低价序列
+        close: 收盘价序列
+        n: RSV计算周期（默认9）
+        m1: K值平滑周期（默认3）
+        m2: D值平滑周期（默认3）
+
+    返回:
+        Tuple[pd.Series, pd.Series, pd.Series]: (K, D, J) 序列
+    """
     try:
         if TALIB_AVAILABLE and talib:
-            k, d = talib.STOCH(high.values, low.values, close.values,
+            k, d = talib.STOCH(high.values.astype('float64'),
+                               low.values.astype('float64'),
+                               close.values.astype('float64'),
                                fastk_period=n, slowk_period=m1, slowd_period=m2)
             k_series = pd.Series(k, index=close.index, name='K')
             d_series = pd.Series(d, index=close.index, name='D')
@@ -163,12 +199,14 @@ def calc_kdj(high: pd.Series, low: pd.Series, close: pd.Series, n: int = 9, m1: 
             j_series.name = 'J'
             return k_series, d_series, j_series
         else:
-            # 自定义KDJ实现
             lowest_low = low.rolling(window=n).min()
             highest_high = high.rolling(window=n).max()
-            rsv = 100 * (close - lowest_low) / (highest_high - lowest_low)
-            k = rsv.ewm(alpha=1/m1).mean()
-            d = k.ewm(alpha=1/m2).mean()
+            denom = highest_high - lowest_low
+            rsv = pd.Series(50.0, index=close.index)
+            nonzero_mask = denom != 0
+            rsv[nonzero_mask] = 100 * ((close[nonzero_mask] - lowest_low[nonzero_mask]) / denom[nonzero_mask])
+            k = rsv.ewm(alpha=1 / m1, adjust=False).mean()
+            d = k.ewm(alpha=1 / m2, adjust=False).mean()
             j = 3 * k - 2 * d
             return k.rename('K'), d.rename('D'), j.rename('J')
     except Exception as e:
@@ -179,6 +217,49 @@ def calc_kdj(high: pd.Series, low: pd.Series, close: pd.Series, n: int = 9, m1: 
                 empty_series.rename('J'))
 
 
+def calc_kdj_dataframe(df: pd.DataFrame, n: int = 9, m1: int = 3, m2: int = 3) -> pd.DataFrame:
+    """
+    统一的KDJ指标计算函数 - DataFrame输入/输出版本
+    内部调用calc_kdj实现
+
+    参数:
+        df: 包含high、low、close列的DataFrame
+        n: RSV计算周期（默认9）
+        m1: K值平滑周期（默认3）
+        m2: D值平滑周期（默认3）
+
+    返回:
+        DataFrame: 原始df加K、D、J列
+    """
+    k, d, j = calc_kdj(df['high'], df['low'], df['close'], n=n, m1=m1, m2=m2)
+    result = df.copy()
+    result['K'] = k
+    result['D'] = d
+    result['J'] = j
+    return result
+
+
+def calc_kdj_dict(high: pd.Series, low: pd.Series, close: pd.Series,
+                  window: int = 9, k_smooth: int = 3, d_smooth: int = 3) -> dict:
+    """
+    统一的KDJ指标计算函数 - 字典输出版本
+    内部调用calc_kdj实现
+
+    参数:
+        high: 最高价序列
+        low: 最低价序列
+        close: 收盘价序列
+        window: RSV计算周期（默认9）
+        k_smooth: K值平滑周期（默认3）
+        d_smooth: D值平滑周期（默认3）
+
+    返回:
+        Dict[str, pd.Series]: {'K': ..., 'D': ..., 'J': ...}
+    """
+    k, d, j = calc_kdj(high, low, close, n=window, m1=k_smooth, m2=d_smooth)
+    return {'K': k, 'D': d, 'J': j}
+
+
 # 导出函数列表
 __all__ = [
     'get_talib_real_indicator_list',
@@ -187,5 +268,7 @@ __all__ = [
     'calc_macd',
     'calc_rsi',
     'calc_kdj',
+    'calc_kdj_dataframe',
+    'calc_kdj_dict',
     'TALIB_AVAILABLE'
 ]

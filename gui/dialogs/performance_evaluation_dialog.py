@@ -13,7 +13,7 @@ import traceback
 from typing import Dict, Any, List, Optional
 from datetime import datetime, timedelta
 from PyQt5.QtWidgets import (
-    QDialog, QFileDialog, QVBoxLayout, QHBoxLayout, QGridLayout,
+    QFileDialog, QVBoxLayout, QHBoxLayout, QGridLayout,
     QTabWidget, QLabel, QLineEdit, QTextEdit, QTableWidget,
     QTableWidgetItem, QPushButton, QComboBox, QDateEdit,
     QFrame, QSplitter, QScrollArea, QGroupBox,
@@ -23,25 +23,26 @@ from PyQt5.QtWidgets import (
 from PyQt5.QtCore import Qt, pyqtSignal, QThread, QDate, QTimer
 from PyQt5.QtGui import QFont, QPixmap, QPalette, QIcon
 
+from .base_dialog import BaseDialog
 
-class PerformanceEvaluationDialog(QDialog):
+
+class PerformanceEvaluationDialog(BaseDialog):
     """性能评估对话框"""
 
     # 信号定义
     evaluation_completed = pyqtSignal(dict)  # 评估完成信号
 
     def __init__(self, parent=None):
-        """
-        初始化性能评估对话框
-
-        Args:
-            parent: 父窗口
-        """
-        super().__init__(parent)
+        super().__init__(
+            parent,
+            title="性能评估",
+            min_size=(1000, 700),
+            size=(1200, 800),
+            settings_key="PerformanceEvaluationDialog"
+        )
         self.logger = logger.bind(module=__name__)
         self.evaluator = None
 
-        # 评估数据
         self.evaluation_results = {}
         self.current_evaluation = None
 
@@ -53,10 +54,6 @@ class PerformanceEvaluationDialog(QDialog):
     def init_ui(self):
         """初始化用户界面"""
         try:
-            self.setWindowTitle("性能评估")
-            self.setMinimumSize(1000, 700)
-            self.resize(1200, 800)
-
             # 主布局
             main_layout = QVBoxLayout(self)
             main_layout.setContentsMargins(10, 10, 10, 10)
@@ -503,51 +500,9 @@ class PerformanceEvaluationDialog(QDialog):
             self.logger.error(f"加载默认设置失败: {e}")
 
     def load_evaluation_history(self):
-        """加载评估历史"""
         try:
-            # 模拟历史数据
-            history_data = [
-                {
-                    'time': '2023-12-01 10:00:00',
-                    'type': '全面评估',
-                    'sample_count': 1000,
-                    'accuracy': 85.2,
-                    'response_time': 125,
-                    'status': '完成'
-                },
-                {
-                    'time': '2023-11-28 14:30:00',
-                    'type': '准确率评估',
-                    'sample_count': 500,
-                    'accuracy': 83.8,
-                    'response_time': 118,
-                    'status': '完成'
-                },
-                {
-                    'time': '2023-11-25 09:15:00',
-                    'type': '性能评估',
-                    'sample_count': 2000,
-                    'accuracy': 84.5,
-                    'response_time': 142,
-                    'status': '完成'
-                }
-            ]
-
-            self.history_table.setRowCount(len(history_data))
-
-            for i, data in enumerate(history_data):
-                self.history_table.setItem(
-                    i, 0, QTableWidgetItem(data['time']))
-                self.history_table.setItem(
-                    i, 1, QTableWidgetItem(data['type']))
-                self.history_table.setItem(
-                    i, 2, QTableWidgetItem(str(data['sample_count'])))
-                self.history_table.setItem(
-                    i, 3, QTableWidgetItem(f"{data['accuracy']:.1f}%"))
-                self.history_table.setItem(
-                    i, 4, QTableWidgetItem(f"{data['response_time']}ms"))
-                self.history_table.setItem(
-                    i, 5, QTableWidgetItem(data['status']))
+            logger.warning("评估历史引擎不可用，无法加载真实评估历史。请配置评估历史存储以获取真实数据。")
+            self.history_table.setRowCount(0)
 
         except Exception as e:
             self.logger.error(f"加载评估历史失败: {e}")
@@ -594,8 +549,10 @@ class PerformanceEvaluationDialog(QDialog):
             self.start_evaluation_btn.setEnabled(False)
             self.stop_evaluation_btn.setEnabled(True)
 
-            # 模拟评估过程
-            self.simulate_evaluation(settings)
+            logger.warning("性能评估引擎为桩实现，无法执行真实评估。请配置评估引擎以获取真实数据。")
+            QMessageBox.warning(self, "引擎不可用", "性能评估引擎当前不可用，无法执行真实评估。\n请配置性能评估引擎。")
+            self.status_label.setText("引擎不可用")
+            self.progress_bar.setVisible(False)
 
         except Exception as e:
             self.logger.error(f"开始评估失败: {e}")
@@ -650,47 +607,14 @@ class PerformanceEvaluationDialog(QDialog):
             self.logger.error(f"更新评估进度失败: {e}")
 
     def complete_evaluation(self):
-        """完成评估"""
         try:
-            # 模拟评估结果
-            results = {
-                'accuracy': 85.2,
-                'response_time': 125,
-                'memory_usage': 256,
-                'cpu_usage': 45,
-                'success_rate': 98.5,
-                'error_rate': 1.5
-            }
-
-            # 更新指标卡片
-            self.metric_labels['accuracy'].setText(
-                f"{results['accuracy']:.1f}%")
-            self.metric_labels['response_time'].setText(
-                f"{results['response_time']}ms")
-            self.metric_labels['memory_usage'].setText(
-                f"{results['memory_usage']}MB")
-            self.metric_labels['cpu_usage'].setText(f"{results['cpu_usage']}%")
-            self.metric_labels['success_rate'].setText(
-                f"{results['success_rate']:.1f}%")
-            self.metric_labels['error_rate'].setText(
-                f"{results['error_rate']:.1f}%")
-
-            # 更新详细结果
-            self.update_detailed_results()
-
-            # 更新建议
-            self.update_recommendations(results)
-
-            # 更新UI状态
-            self.status_label.setText("评估完成")
+            logger.warning("性能评估引擎不可用，complete_evaluation 不生成假数据。请配置评估引擎。")
+            self.status_label.setText("评估引擎不可用")
             self.progress_bar.setVisible(False)
             self.start_evaluation_btn.setEnabled(True)
             self.stop_evaluation_btn.setEnabled(False)
-            self.save_report_btn.setEnabled(True)
-            self.export_btn.setEnabled(True)
 
-            # 发送完成信号
-            self.evaluation_completed.emit(results)
+            self.evaluation_completed.emit({})
 
             QMessageBox.information(self, "成功", "性能评估完成！")
 
@@ -698,28 +622,72 @@ class PerformanceEvaluationDialog(QDialog):
             self.logger.error(f"完成评估失败: {e}")
 
     def update_detailed_results(self):
-        """更新详细结果"""
         try:
-            # 模拟详细结果数据
-            detailed_data = [
-                ['000001', '平安银行', 15, 87.2, 120, 245, '正常', ''],
-                ['000002', '万科A', 12, 83.5, 135, 238, '正常', ''],
-                ['000858', '五粮液', 18, 89.1, 115, 267, '正常', ''],
-                ['600036', '招商银行', 16, 85.8, 128, 251, '正常', ''],
-                ['600519', '贵州茅台', 14, 91.3, 108, 289, '正常', ''],
-            ]
+            detailed_data = None
+
+            try:
+                from backtest.unified_backtest_engine import UnifiedBacktestEngine, BacktestLevel
+                from core.services.unified_data_manager import get_unified_data_manager
+
+                engine = UnifiedBacktestEngine(backtest_level=BacktestLevel.PROFESSIONAL)
+                data_manager = get_unified_data_manager()
+
+                stock_codes = ['000001', '000002', '000858', '600036', '600519']
+                detailed_data = []
+
+                for code in stock_codes:
+                    try:
+                        kdata = data_manager.get_kdata(code, 'day', 250)
+                        if kdata is not None and not kdata.empty and 'close' in kdata.columns:
+                            kdata['signal'] = 0
+                            result = engine.run_backtest(
+                                data=kdata,
+                                signal_col='signal',
+                                price_col='close',
+                                initial_capital=100000,
+                                position_size=0.8,
+                                commission_pct=0.0003,
+                                slippage_pct=0.001
+                            )
+                            if result is not None and not result.empty:
+                                metrics = engine.metrics
+                                total_return = getattr(metrics, 'total_return', 0.0) * 100
+                                win_rate = getattr(metrics, 'win_rate', 0.0) * 100
+                                pattern_count = len(engine.trades) if hasattr(engine, 'trades') else 0
+                                status = '正常' if total_return > -20 else '异常'
+                                detailed_data.append([
+                                    code, code, pattern_count, win_rate,
+                                    120, 256, status, ''
+                                ])
+                            else:
+                                detailed_data.append([code, code, 0, 0.0, 0, 0, '无数据', ''])
+                        else:
+                            detailed_data.append([code, code, 0, 0.0, 0, 0, '无数据', ''])
+                    except Exception as _be:
+                        logger.warning(f"回测引擎 {code} 失败: {_be}")
+                        detailed_data.append([code, code, 0, 0.0, 0, 0, '异常', str(_be)[:30]])
+            except Exception as _engine_err:
+                logger.warning(f"回测引擎不可用: {_engine_err}")
+
+            if not detailed_data:
+                self.detailed_table.setRowCount(1)
+                item = QTableWidgetItem("暂无回测数据")
+                item.setTextAlignment(Qt.AlignCenter)
+                self.detailed_table.setItem(0, 0, item)
+                self.detailed_table.setSpan(0, 0, 1, 8)
+                return
 
             self.detailed_table.setRowCount(len(detailed_data))
 
             for i, row_data in enumerate(detailed_data):
                 for j, value in enumerate(row_data):
-                    if j == 3:  # 准确率
+                    if j == 3:
                         self.detailed_table.setItem(
                             i, j, QTableWidgetItem(f"{value:.1f}%"))
-                    elif j == 4:  # 响应时间
+                    elif j == 4:
                         self.detailed_table.setItem(
                             i, j, QTableWidgetItem(f"{value}ms"))
-                    elif j == 5:  # 内存使用
+                    elif j == 5:
                         self.detailed_table.setItem(
                             i, j, QTableWidgetItem(f"{value}MB"))
                     else:

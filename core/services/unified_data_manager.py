@@ -9,7 +9,7 @@ from loguru import logger
 import threading
 import time
 import re
-from typing import Dict, Any, Optional, List, Callable, Set, Union
+from typing import Dict, Any, Optional, List, Callable, Set, Union, Tuple
 from datetime import datetime, timedelta
 from concurrent.futures import ThreadPoolExecutor, Future
 from dataclasses import dataclass
@@ -18,14 +18,72 @@ import pandas as pd
 import asyncio
 from asyncio import Future as AsyncioFuture
 import numpy as np
-import sqlite3
 import os
 import traceback
 
-from ..events import EventBus, DataUpdateEvent
-from ..containers import ServiceContainer, get_service_container
-from ..plugin_types import AssetType, DataType
-from ..tet_data_pipeline import TETDataPipeline, StandardQuery, StandardData
+from ..database.unified_sqlite_access import UnifiedSQLiteAccess
+
+
+def _build_data_source_router():
+    """从系统配置构造 DataSourceRouter（R275 扩展: 健康检查间隔 + 熔断阈值可配置化）
+
+    读取 DataConfig（config/data 段）中的 health_check_interval 与 circuit_* 字段，
+    配置缺失/异常时回退到 DataSourceRouter 默认值，不影响启动。
+    """
+    from ..data_source_router import DataSourceRouter, CircuitBreakerConfig
+    from utils.config_types import DataConfig
+
+    data_config = DataConfig()
+    try:
+        from core.config import get_config_manager
+        config_mgr = get_config_manager()
+        data_cfg = config_mgr.get('data')
+        if isinstance(data_cfg, dict):
+            data_config = DataConfig.from_dict(data_cfg)
+    except Exception as e:
+        logger.warning(f"读取数据源路由配置失败，使用默认值: {e}")
+
+    return DataSourceRouter(
+        health_check_interval=data_config.health_check_interval,
+        circuit_breaker_config=CircuitBreakerConfig(
+            failure_threshold=data_config.circuit_failure_threshold,
+            failure_rate_threshold=data_config.circuit_failure_rate,
+            recovery_timeout_ms=data_config.circuit_recovery_timeout_ms,
+            half_open_max_calls=data_config.circuit_half_open_max_calls,
+            sliding_window_size=data_config.circuit_sliding_window_size,
+        )
+    )
+
+try:
+    from ..events import EventBus, DataUpdateEvent
+    EVENTS_AVAILABLE = True
+except ImportError as e:
+    logger.warning(f"events模块导入失败: {e}")
+    EventBus = None
+    DataUpdateEvent = None
+    EVENTS_AVAILABLE = False
+
+try:
+    from ..containers import ServiceContainer, get_service_container
+except ImportError as e:
+    logger.warning(f"containers模块导入失败: {e}")
+    ServiceContainer = None
+    get_service_container = None
+
+try:
+    from ..plugin_types import AssetType, DataType
+except ImportError as e:
+    logger.warning(f"plugin_types模块导入失败: {e}")
+    AssetType = None
+    DataType = None
+
+try:
+    from ..tet_data_pipeline import TETDataPipeline, StandardQuery, StandardData
+except ImportError as e:
+    logger.warning(f"tet_data_pipeline模块导入失败: {e}")
+    TETDataPipeline = None
+    StandardQuery = None
+    StandardData = None
 
 try:
     from .asset_fallback_loader import AssetFallbackLoader
@@ -58,21 +116,77 @@ except ImportError as e:
 DB_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(__file__))), 'data', 'factorweave_system.sqlite')
 
 
+# ---- R257 跨组件财报表名治理：分裂期旧表惰性迁移 ----
+# 统一插件名 DEFAULT_FINANCIAL_PLUGIN 定义于 core/database/table_manager.py
+_financial_migration_done = False
+_financial_migration_lock = threading.Lock()
+
+# R257 治理前两组件各自生成的旧财报表名（SIMPLE 模式 {data_type}_{plugin_name}_default）
+_LEGACY_FINANCIAL_TABLES = (
+    "financial_statement_unified_data_manager_default",
+    "financial_statement_enhanced_duckdb_downloader_default",
+)
+
+
+def _financial_table_row_count(operations, db_path: str, table_name: str) -> int:
+    """查询 duckdb_tables() 中指定表是否存在（COUNT(*)）；异常/空结果安全返回 0。
+
+    兼容 execute_query 返回 list[dict] 或 DataFrame 两种 data 格式。
+    """
+    try:
+        result = operations.execute_query(
+            db_path,
+            "SELECT COUNT(*) AS cnt FROM duckdb_tables() WHERE table_name = ?",
+            [table_name],
+        )
+        if result is None or not getattr(result, "success", False):
+            return 0
+        data = getattr(result, "data", None)
+        if data is None:
+            return 0
+        if isinstance(data, list):
+            if not data:
+                return 0
+            first = data[0]
+            if isinstance(first, dict):
+                return int(first.get("cnt", 0))
+            return int(first[0]) if first else 0
+        if getattr(data, "empty", True):
+            return 0
+        if "cnt" in getattr(data, "columns", []):
+            return int(data["cnt"].iloc[0])
+        return int(data.iloc[0, 0])
+    except Exception:
+        return 0
+
+
+_fallback_unified_manager = None
+
+
 def get_unified_data_manager() -> Optional['UnifiedDataManager']:
     """
     获取统一数据管理器的实例
 
-    Returns:
-        统一数据管理器实例，如果未注册则返回None
+    优先从服务容器解析；未注册时（独立面板/脚本/下载任务等
+    未走完整 bootstrap 的场景）自建单例兜底并尝试注册回容器，
+    不再返回 None 导致取数链 'NoneType' 断裂（2026-12-26 实测）。
     """
+    global _fallback_unified_manager
     try:
         container = get_service_container()
         if container:
             return container.resolve(UnifiedDataManager)
-        return None
     except Exception as e:
-        logger.error(f"获取统一数据管理器失败: {e}")
-        return None
+        logger.warning(f"服务容器未注册 UnifiedDataManager，自建兜底实例: {e}")
+    if _fallback_unified_manager is None:
+        _fallback_unified_manager = UnifiedDataManager()
+        try:
+            container = get_service_container()
+            if container is not None and hasattr(container, 'register_instance'):
+                container.register_instance(UnifiedDataManager, _fallback_unified_manager)
+        except Exception as e:
+            logger.warning(f"兜底 UnifiedDataManager 注册回容器失败，后续可能多实例: {e}")
+    return _fallback_unified_manager
 
 
 class DataRequestStatus(Enum):
@@ -139,6 +253,11 @@ class DataRequest:
                      param_tuple))
 
 
+# 线程本地防重入守卫 (R204-P0-3): 阻断 UDM get_stock_list → get_asset_list → StockService →
+# StockManager → DataAccess → StockRepository → data_manager.get_stock_list 无限递归环
+_recursion_guard = threading.local()
+
+
 class UnifiedDataManager:
     """
     统一数据管理器
@@ -155,6 +274,10 @@ class UnifiedDataManager:
     9. 行业数据管理
     10. SQLite数据库支持
     """
+
+    # R285 修复4：DB 直读质量门槛（0-100 口径，与落库准入阈值一致）。
+    # DB 命中但质量分低于该值时视为"低质量单份数据"，触发回源重拉。
+    _DB_QUALITY_MIN_SCORE = 60.0
 
     def __init__(self, service_container: ServiceContainer = None, event_bus: EventBus = None, max_workers: int = 3):
         """
@@ -183,6 +306,21 @@ class UnifiedDataManager:
 
         self._cache_ttl = 300  # 5分钟缓存TTL
 
+        # R263 增量更新状态：防止无谓的重复联网拉取
+        # _kdata_history_exhausted: {(asset,freq) -> datetime} 历史已到尽头（再往前拉无数据）
+        # _kdata_incremental_checked: {(asset,freq) -> datetime} 最近一次增量检查时间（TTL内不重复）
+        self._kdata_history_exhausted: Dict[str, datetime] = {}
+        self._kdata_incremental_checked: Dict[str, datetime] = {}
+        self._kdata_incremental_ttl = 6 * 3600  # 增量检查间隔 6 小时
+
+        # R238-P1-3 修复: clear_cache/_get_from_cache 依赖的缓存属性必须在 __init__ 定义,
+        # 否则 dispose 调用 clear_cache 时抛 AttributeError (生产关闭路径必崩)
+        self._cache_lock = threading.Lock()
+        self._data_cache: Dict[str, Any] = {}
+        self._cache_timestamps: Dict[str, float] = {}
+
+        self._stock_info_cache = None
+
         # SQL注入防护：允许的列名白名单
         self._ALLOWED_STOCK_COLUMNS = frozenset({
             'code', 'name', 'industry', 'area', 'market', 'list_date',
@@ -206,13 +344,14 @@ class UnifiedDataManager:
         except Exception as e:
             logger.warning(f"获取统一缓存服务失败: {e}，将使用延迟初始化")
 
-        # 数据库连接
+        # 数据库连接（兼容模式：提供与sqlite3.connect相同的接口）
         try:
-            self.conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+            self.db_access = UnifiedSQLiteAccess.get_instance(DB_PATH)
+            # 兼容旧代码：提供一个获取连接的上下文管理器
             self._db_lock = threading.Lock()
         except Exception as e:
             logger.error(f"数据库连接失败: {e}")
-            self.conn = None
+            self.db_access = None
             self._db_lock = None
 
         # 初始化UniPluginDataManager (延迟模式)
@@ -272,8 +411,9 @@ class UnifiedDataManager:
             from ..tet_data_pipeline import TETDataPipeline
             from ..data_source_router import DataSourceRouter
 
-            # 创建数据源路由器
-            data_source_router = DataSourceRouter()
+            # 创建数据源路由器（R275 扩展: 从配置读取健康检查间隔/熔断阈值；
+            # R279 改为优先复用 DI 容器单例，消除实例分裂）
+            data_source_router = self._resolve_or_create_data_source_router()
 
             # 初始化TET管道
             self.tet_pipeline = TETDataPipeline(data_source_router)
@@ -565,49 +705,70 @@ class UnifiedDataManager:
             logger.warning(f"⚠️ StockService初始化失败: {e}")
 
     def _get_quality_score_from_cache(self, symbol: str, frequency: str, 
-                                       data_source: str, check_date: str) -> Optional[float]:
+                                       data_source: str = '', check_date: str = '') -> Optional[float]:
         """
         从缓存获取质量评分
-        
+
+        R287 P0-1 修复：缓存键统一为 symbol+frequency。读路径 _get_db_quality_score
+        仅按 symbol+frequency 查询"最近一次质量分"（SQL 不区分 data_source/check_date），
+        原 4 元组 key 与读路径不匹配导致缓存从未命中、每次直查 DB。data_source/check_date
+        参数保留仅为兼容写路径调用点，实际不再参与 key 计算。
+
         Args:
             symbol: 股票代码
             frequency: 频率
-            data_source: 数据源
-            check_date: 检查日期
-            
+            data_source: 数据源（兼容保留，不参与 key）
+            check_date: 检查日期（兼容保留，不参与 key）
+
         Returns:
             质量评分，如果缓存不存在或已过期则返回None
         """
-        cache_key = f"{symbol}_{frequency}_{data_source}_{check_date}"
-        
-        with self._quality_cache_lock:
-            if cache_key in self._quality_score_cache:
-                cached_data = self._quality_score_cache[cache_key]
-                if (datetime.now() - cached_data['timestamp']).seconds < self._quality_cache_ttl:
+        cache = getattr(self, '_quality_score_cache', None)
+        if cache is None:
+            return None
+        lock = getattr(self, '_quality_cache_lock', None)
+        if lock is None:
+            return None
+        ttl = getattr(self, '_quality_cache_ttl', 300)
+        cache_key = f"{symbol}_{frequency}"
+
+        with lock:
+            if cache_key in cache:
+                cached_data = cache[cache_key]
+                if (datetime.now() - cached_data['timestamp']).total_seconds() < ttl:
                     logger.debug(f"[质量评分缓存] 命中缓存: {cache_key}")
                     return cached_data['score']
                 else:
-                    del self._quality_score_cache[cache_key]
+                    del cache[cache_key]
                     logger.debug(f"[质量评分缓存] 缓存过期: {cache_key}")
-        
+
         return None
 
     def _set_quality_score_to_cache(self, symbol: str, frequency: str, 
-                                    data_source: str, check_date: str, score: float):
+                                    data_source: str = '', check_date: str = '', score: float = None):
         """
         将质量评分存入缓存
-        
+
+        R287 P0-1 修复：与 _get_quality_score_from_cache 对齐，key 统一为 symbol+frequency
+        （语义即"该 symbol+frequency 最近一次质量分"，data_source/check_date 不再参与）。
+
         Args:
             symbol: 股票代码
             frequency: 频率
-            data_source: 数据源
-            check_date: 检查日期
+            data_source: 数据源（兼容保留，不参与 key）
+            check_date: 检查日期（兼容保留，不参与 key）
             score: 质量评分
         """
-        cache_key = f"{symbol}_{frequency}_{data_source}_{check_date}"
-        
-        with self._quality_cache_lock:
-            self._quality_score_cache[cache_key] = {
+        cache = getattr(self, '_quality_score_cache', None)
+        if cache is None:
+            return
+        lock = getattr(self, '_quality_cache_lock', None)
+        if lock is None:
+            return
+        cache_key = f"{symbol}_{frequency}"
+
+        with lock:
+            cache[cache_key] = {
                 'score': score,
                 'timestamp': datetime.now()
             }
@@ -636,8 +797,18 @@ class UnifiedDataManager:
             if plugin_manager is None:
                 plugin_manager = PluginManager()
                 logger.warning("使用新创建的PluginManager实例（非单例）")
+            # 未走完整 bootstrap 时插件尚未加载，UniPlugin 注册会发现 0 个插件
+            # 导致下载链无数据源（2026-12-26 实测）；先加载全部插件再注册。
+            try:
+                if not plugin_manager.get_all_plugins():
+                    plugin_manager.initialize()
+                    logger.info(f"PluginManager延迟加载完成: {len(plugin_manager.get_all_plugins())} 个插件")
+            except Exception as e:
+                logger.warning(f"PluginManager延迟加载失败: {e}")
 
-            data_source_router = DataSourceRouter()
+            # 创建数据源路由器（R275 扩展: 从配置读取健康检查间隔/熔断阈值；
+            # R279 改为优先复用 DI 容器单例，消除实例分裂）
+            data_source_router = self._resolve_or_create_data_source_router()
             tet_pipeline = TETDataPipeline(data_source_router)
 
             # 创建UniPluginDataManager
@@ -772,7 +943,7 @@ class UnifiedDataManager:
     def get_kdata(self, stock_code: str, period: str = 'D', count: int = 365,
                   asset_type: AssetType = AssetType.STOCK_A) -> pd.DataFrame:
         """
-        获取K线数据 - 统一接口（优化：支持多资产类型 + 集成DuckDB智能路由）
+        获取K线数据 - 统一接口（DB优先架构：DuckDB优先 → 插件补齐 → 落库 → 返回）
 
         Args:
             stock_code: 股票代码（或其他资产代码）
@@ -793,42 +964,414 @@ class UnifiedDataManager:
                 logger.debug(f"缓存命中: {stock_code} ({asset_type.value})")
                 return cached_data
 
-            # 2. 初始化df变量
+            # 2. 优先从DuckDB获取（DB优先）
             df = pd.DataFrame()
-
-            # 3. 修复：始终尝试从DuckDB获取数据（支持多资产类型）
             if self.duckdb_available:
                 logger.debug(f"尝试从DuckDB获取K线数据: {stock_code}, period={period}, count={count}, asset_type={asset_type.value}")
                 df = self._get_kdata_from_duckdb(stock_code, period, count, asset_type=asset_type)
 
                 if not df.empty:
-                    logger.info(f"从DuckDB获取数据成功: {stock_code} ({asset_type.value}), 记录数={len(df)}")
-                    self._cache_data(cache_key, df)
-                    return df
-                else:
-                    logger.warning(f"DuckDB中没有数据: {stock_code} ({asset_type.value})")
+                    # R285 修复4：DB 直读质量校验——DB 只有一份低质量数据时，
+                    # 无条件返回会让坏数据直达图表。识别后置空走插件补齐链路重拉
+                    # （原 R264 只处理"空"不处理"低质量"，此处补全）。
+                    from core.plugin_types import Period
+                    frequency = Period.to_duckdb_frequency(period)
+                    db_score = self._get_db_quality_score(stock_code, frequency, asset_type)
+                    if db_score is not None and db_score < self._DB_QUALITY_MIN_SCORE:
+                        logger.warning(f"DB中 {stock_code} ({frequency}) 数据质量分偏低 "
+                                       f"{db_score:.1f} < {self._DB_QUALITY_MIN_SCORE}，触发回源重拉")
+                        df = pd.DataFrame()
+                    else:
+                        # R263 增量更新：DB 命中后按需补齐（隔天增量 / 历史不足），
+                        # 修复"隔天数据不更新"与"重启后重新联网拉全量"两个缺陷
+                        merged_df = self._incremental_fill_kdata(stock_code, period, count, df, asset_type)
+                        if merged_df is not None and not merged_df.empty:
+                            df = merged_df
+                        if len(df) > count:
+                            df = df.tail(count).reset_index(drop=True)
+                        logger.info(f"从DuckDB获取数据成功: {stock_code} ({asset_type.value}), 记录数={len(df)}")
+                        self._cache_data(cache_key, df)
+                        return df
+                logger.warning(f"DuckDB中没有数据，尝试通过数据源插件补齐: {stock_code} ({asset_type.value})")
             else:
-                logger.warning("DuckDB不可用，无法获取数据")
+                logger.warning("DuckDB不可用，尝试通过数据源插件补齐")
 
-            # 4. 如果DuckDB没有数据，返回空DataFrame
-            df = pd.DataFrame()
+            # 3. 插件补齐 + 落库（DB缺失数据的回退链路，补齐后写入historical_kline_data）
+            if df.empty:
+                try:
+                    fallback_df, plugin_id = self._fetch_kdata_from_tet(stock_code, period, count, asset_type)
+                    if fallback_df is not None and not fallback_df.empty:
+                        df = fallback_df
+                        # 落库（统一表名 historical_kline_data，INSERT OR REPLACE 幂等）
+                        try:
+                            if self.asset_manager is not None:
+                                self._persist_kdata_to_duckdb(df, stock_code, period, asset_type,
+                                                              data_source=plugin_id)
+                        except Exception as e:
+                            logger.warning(f"补齐数据落库失败: {stock_code} - {e}")
+                        self._cache_data(cache_key, df)
+                        logger.info(f"插件补齐并落库成功: {stock_code} ({asset_type.value}), 来源={plugin_id}, 记录数={len(df)}")
+                        return df
+                except Exception as e:
+                    logger.error(f"插件补齐K线数据失败: {stock_code} - {e}")
 
-            # 4. 数据标准化和清洗
-            if not df.empty:
-                df = self._standardize_kdata_format(df, stock_code)
-
-                # 5. 智能存储：大数据存储到DuckDB
-                if self.duckdb_available and len(df) > 1000:
-                    self._store_to_duckdb(df, stock_code, period)
-
-                # 6. 缓存数据
-                self._cache_data(cache_key, df)
-
-            return df
+            logger.warning(f"数据库与插件均无数据: {stock_code} ({asset_type.value})")
+            return pd.DataFrame()
 
         except Exception as e:
             logger.error(f"获取K线数据失败: {stock_code} ({asset_type.value}) - {e}")
             return pd.DataFrame()
+
+    def _persist_kdata_to_duckdb(self, df: pd.DataFrame, stock_code: str, period: str,
+                                 asset_type: AssetType, data_source: Optional[str] = None) -> None:
+        """R263: K线数据统一落库（统一表名 historical_kline_data，INSERT OR REPLACE 幂等）
+
+        get_kdata 全量补齐与 _incremental_fill_kdata 增量合并均复用此方法，
+        保证"获取后必入库、重复入库幂等"。
+
+        R275 修复：
+        - data_source 支持真实插件 id 溯源（TET failover 成功源），替代恒硬编码 'tet_plugin'；
+        - 兼容插件返回的 datetime 索引 df（东财/baostock 均 set_index('datetime')），
+          否则 timestamp 列缺失 → 违反 NOT NULL 约束 → 落库失败。
+        """
+        if df is None or df.empty or self.asset_manager is None:
+            return
+        persist_df = df.copy()
+        # 时间列统一为timestamp（DuckDB K线表结构）
+        if 'timestamp' not in persist_df.columns:
+            # 兼容插件返回的 datetime 索引（datetime 在 index 而非 columns）
+            if 'datetime' not in persist_df.columns and 'date' not in persist_df.columns:
+                if isinstance(persist_df.index, pd.DatetimeIndex) or persist_df.index.name in ('datetime', 'date'):
+                    persist_df = persist_df.reset_index()
+                    # R277: 无命名 DatetimeIndex reset_index 后新列为 'index'，
+                    # 统一改名为 datetime，否则 timestamp 无法生成 → 落库数据无时间戳
+                    if 'index' in persist_df.columns:
+                        persist_df = persist_df.rename(columns={'index': 'datetime'})
+            # R290: 新增 timestamp 后删除 datetime/date 列，避免 DataFrame 同时携带
+            # datetime+timestamp 两列，被 asset_database_manager._filter_dataframe_columns
+            # 的 datetime→timestamp 映射再次 rename 成重复列 → DuckDB 报
+            # "Binder Error: Duplicate column name timestamp in INSERT"。
+            if 'datetime' in persist_df.columns:
+                persist_df['timestamp'] = pd.to_datetime(persist_df['datetime'])
+                persist_df = persist_df.drop(columns=['datetime'])
+            elif 'date' in persist_df.columns:
+                persist_df['timestamp'] = pd.to_datetime(persist_df['date'])
+                persist_df = persist_df.drop(columns=['date'])
+        # 补齐关键列，保证落库后可按symbol/frequency查询
+        # R291 修复：列"存在但全为 NaN"（如增量行缺 symbol）时原判断不生效，
+        # symbol/data_source 以 NULL 直插违反 NOT NULL 约束 → 改用 fillna 兜底。
+        if 'symbol' in persist_df.columns:
+            persist_df['symbol'] = persist_df['symbol'].fillna(stock_code)
+        else:
+            persist_df['symbol'] = stock_code
+        if 'frequency' not in persist_df.columns:
+            try:
+                from core.plugin_types import Period
+                persist_df['frequency'] = Period.to_duckdb_frequency(period)
+            except Exception as e:
+                # frequency 缺失落库后按频率查不到，必须留痕
+                logger.warning(f"K线落库 frequency 补齐失败 {stock_code} period={period}: {e}")
+        if 'data_source' in persist_df.columns:
+            persist_df['data_source'] = persist_df['data_source'].fillna(data_source or 'tet_plugin')
+        else:
+            persist_df['data_source'] = data_source or 'tet_plugin'
+        # R289: 落库关键节点计时（对齐 asset_database_manager._upsert_data 的
+        # write_duration/write_speed 模式），用于排查"获取快/落库慢"的性能瓶颈。
+        persist_start = time.time()
+        try:
+            self.asset_manager.store_standardized_data(
+                persist_df, asset_type, DataType.HISTORICAL_KLINE)
+            persist_duration = time.time() - persist_start
+            persist_speed = len(persist_df) / persist_duration if persist_duration > 0 else 0
+            if persist_duration > 1.0:
+                logger.warning(
+                    f"[K线落库] 写入较慢: {stock_code} {period}, "
+                    f"{len(persist_df)}行, 耗时: {persist_duration:.2f}秒, 速度: {persist_speed:.1f}行/秒")
+            else:
+                logger.debug(
+                    f"[K线落库] {stock_code} {period} 成功写入 {len(persist_df)} 行, "
+                    f"耗时: {persist_duration:.2f}秒, 速度: {persist_speed:.1f}行/秒")
+        except Exception:
+            persist_duration = time.time() - persist_start
+            logger.error(
+                f"[K线落库] 失败: {stock_code} {period}, "
+                f"耗时: {persist_duration:.2f}秒, {len(persist_df)}行")
+            raise
+
+    def _resolve_or_create_data_source_router(self):
+        """R279：优先复用 DI 容器 DataSourceRouter 单例（消除 router 实例分裂）。
+
+        此前 UDM 初始化 tet_pipeline 用 _build_data_source_router() 自建 router，
+        与 service_bootstrap 注册的 DI 单例是不同实例 → mark_unavailable 写在
+        UDM 实例 B 上，走到实例 A/C/D 的请求看不到熔断状态，切换股票后失效。
+        统一为容器单例后，熔断/健康状态跨服务、跨请求共享。
+        """
+        try:
+            from ..data_source_router import DataSourceRouter
+            if (self.service_container is not None
+                    and self.service_container.is_registered(DataSourceRouter)):
+                return self.service_container.resolve(DataSourceRouter)
+        except Exception as e:
+            logger.warning(f"从容器获取 DataSourceRouter 失败，回退自建: {e}")
+        return _build_data_source_router()
+
+    def _get_enhanced_quality_monitor(self):
+        """R278：惰性获取增强数据质量监控器（DI 单例，未注册/不可用时返回 None）"""
+        try:
+            from ..containers import get_service_container
+            from core.services.enhanced_data_quality_monitor import EnhancedDataQualityMonitor
+            container = get_service_container()
+            if container is None or not container.is_registered(EnhancedDataQualityMonitor):
+                return None
+            return container.resolve(EnhancedDataQualityMonitor)
+        except Exception as e:
+            logger.debug(f"获取增强数据质量监控器失败: {e}")
+            return None
+
+    def _incremental_fill_kdata(self, stock_code: str, period: str, count: int,
+                                db_df: pd.DataFrame,
+                                asset_type: AssetType) -> Optional[pd.DataFrame]:
+        """R263 增量更新：DB 命中后按需补齐缺口数据，合并去重并落库
+
+        场景A（隔天增量）：DB 最新K线日期 < 今天 → 只拉最新日期之后的新K线
+             （东财 beg=最新日期+1天，TET管道 L523-524 透传 start_date）
+        场景B（历史不足）：DB 条数 < count → 只拉 DB 最早日期之前的缺口历史
+             （东财 end=最早日期-1天，透传 end_date）
+        合并结果按 datetime 去重升序；有新增则 upsert 回库（幂等）。
+        拉取失败/无新增时静默返回 None，不影响主流程返回 DB 数据。
+
+        Args:
+            stock_code: 股票代码
+            period: 周期
+            count: 请求条数
+            db_df: DB 已读到的 K 线（升序）
+            asset_type: 资产类型
+
+        Returns:
+            Optional[pd.DataFrame]: 增量合并后的完整数据（升序）；无需增量或失败返回 None
+        """
+        try:
+            if db_df is None or db_df.empty or 'datetime' not in db_df.columns:
+                return None
+
+            ts_series = pd.to_datetime(db_df['datetime'])
+            latest_ts = pd.Timestamp(ts_series.max())
+            earliest_ts = pd.Timestamp(ts_series.min())
+
+            # 增量检查频率限制：TTL 内不重复联网检查（隔天更新自然被覆盖）
+            try:
+                from core.plugin_types import Period
+                freq = Period.to_duckdb_frequency(period)
+            except Exception:
+                freq = str(period)
+            check_key = f"{asset_type.value}|{stock_code}|{freq}"
+            now = datetime.now()
+            last_check = self._kdata_incremental_checked.get(check_key)
+            if last_check and (now - last_check).total_seconds() < self._kdata_incremental_ttl:
+                return None
+            self._kdata_incremental_checked[check_key] = now
+
+            today = datetime.now().date()
+            # R287 P2-a：记录 (df, plugin_id) 元组，落库时透传真实成功源
+            new_parts: List[Tuple[pd.DataFrame, Optional[str]]] = []
+
+            # 场景A：隔天增量（DB 最新K线日期 < 今天）
+            if latest_ts.date() < today:
+                start_date = (latest_ts + pd.Timedelta(days=1)).strftime('%Y%m%d')
+                logger.info(f"[增量更新-隔天] {stock_code} {period} 最新={latest_ts.date()} < 今天={today}，"
+                            f"拉取 {start_date} 起的新数据")
+                new_df, new_plugin_id = self._fetch_kdata_from_tet(
+                    stock_code, period, count, asset_type, start_date=start_date)
+                if new_df is not None and not new_df.empty:
+                    new_parts.append((new_df, new_plugin_id))
+            else:
+                # R294 修复: 分钟线"当天内"增量补齐——原实现仅 latest_ts.date() < today
+                # 才触发，DB 已有当日部分分钟数据时，当天新产生的分钟永远无法增量拉取。
+                # 分钟频率下: 最新时刻落后当前时刻 >= 2 个周期时长即重拉当天数据，
+                # 由下游按 datetime 精确去重(L1208-1210)只插入新时刻，实现按时刻增量;
+                # TET/东财增量参数仅支持日期粒度(东财 beg=YYYYMMDD)，当天重拉+精确
+                # 去重即达到时刻级增量效果；2 周期阈值避免每次刷新都重拉当天全量。
+                intraday_minutes = {
+                    '1min': 1, '5min': 5, '15min': 15,
+                    '30min': 30, '60min': 60,
+                }.get(freq)
+                if intraday_minutes is not None:
+                    span = pd.Timedelta(minutes=2 * intraday_minutes)
+                    if latest_ts < now - span:
+                        start_date = latest_ts.strftime('%Y%m%d')
+                        logger.info(f"[增量更新-分钟当天] {stock_code} {period} 最新={latest_ts} "
+                                    f"落后>={2 * intraday_minutes}分钟，重拉当天 {start_date} 增量")
+                        new_df, new_plugin_id = self._fetch_kdata_from_tet(
+                            stock_code, period, count, asset_type, start_date=start_date)
+                        if new_df is not None and not new_df.empty:
+                            new_parts.append((new_df, new_plugin_id))
+
+            # 场景B：历史补齐（DB 条数 < count，且历史未耗尽）
+            if len(db_df) < count and not self._kdata_history_exhausted.get(check_key):
+                end_date = (earliest_ts - pd.Timedelta(days=1)).strftime('%Y%m%d')
+                logger.info(f"[增量更新-历史] {stock_code} {period} DB={len(db_df)}条 < count={count}，"
+                            f"拉取 {end_date} 前的缺口历史")
+                history_df, history_plugin_id = self._fetch_kdata_from_tet(
+                    stock_code, period, count, asset_type, end_date=end_date)
+                if history_df is not None and not history_df.empty:
+                    new_parts.append((history_df, history_plugin_id))
+
+            if not new_parts:
+                return None
+
+            # 合并（以 datetime 为键，升序排列）
+            merged = pd.concat([db_df] + [part[0] for part in new_parts], ignore_index=True)
+            merged['datetime'] = pd.to_datetime(merged['datetime'])
+
+            # R291 修复：列补齐提前到 all_new 切片之前。
+            # 原 R290 补齐只作用于重新赋值后的 merged，而落库用的是先前的
+            # all_new 切片（缺少 symbol/code/data_source/adj_type 补齐与 NaN 兜底），
+            # 导致新增行 symbol 为 NULL 违反 NOT NULL 约束、整批落库失败。
+            # 补齐后 all_new 与 merged 均含完整列，切片/落库一致。
+            persist_source = next((pid for _, pid in reversed(new_parts) if pid), None)
+            for _col, _default in (('adj_type', 'none'), ('adj_source', 'plugin'),
+                                   ('data_quality_score', 0.0),
+                                   ('code', stock_code), ('symbol', stock_code),
+                                   ('data_source', persist_source or 'tet_plugin')):
+                if _col not in merged.columns:
+                    merged[_col] = _default
+                else:
+                    merged[_col] = merged[_col].fillna(_default)
+
+            # R292 修复：日线/周/月线按日期粒度去重。
+            # 此前用精确 datetime 相等比较（isin），DB 存 00:00:00 而新拉取行带
+            # 时刻（如 15:00:00）或历史遗留分钟垃圾行时同日不去重 → 同日多行堆积，
+            # 日线展示"数据多但日期集中"。按日期粒度比较后同日只保留一行。
+            _day_level = freq in ('1d', '1w', '1M')
+            if _day_level:
+                db_keys = set(pd.to_datetime(ts_series).dt.date)
+                merged_dates = pd.to_datetime(merged['datetime']).dt.date
+                all_new = merged[~merged_dates.isin(db_keys)]
+            else:
+                db_keys = set(ts_series)
+                all_new = merged[~merged['datetime'].isin(db_keys)]
+            if all_new.empty:
+                # 无新增：若场景B曾拉取仍未扩展历史，标记历史尽头，避免重复全量拉取
+                if len(db_df) < count:
+                    self._kdata_history_exhausted[check_key] = now
+                    logger.info(f"[增量更新] {stock_code} {period} 历史已到尽头，短期内不再拉取")
+                return None
+
+            merged['_r292_dup_key'] = (
+                pd.to_datetime(merged['datetime']).dt.date if _day_level
+                else merged['datetime'])
+            merged = (merged.drop_duplicates(subset=['_r292_dup_key'], keep='last')
+                      .drop(columns=['_r292_dup_key'])
+                      .sort_values(by='datetime', ascending=True)
+                      .reset_index(drop=True))
+
+            # 有新增 → 落库（R287 P2-a 修复）
+            # 原实现：a) 落库 merged 全量（DB 已有行被重复 upsert，白写）；b) 未传
+            # data_source → _persist_kdata_to_duckdb 恒回退 'tet_plugin'，与 DB 中
+            # 既有 (symbol, 'tongdaxin', ...) 主键不匹配 → 主键错配插入重复行。
+            # 现改为：只插新增行 all_new + 透传 TET failover 真实成功源 plugin_id。
+            try:
+                self._persist_kdata_to_duckdb(
+                    all_new, stock_code, period, asset_type, data_source=persist_source)
+            except Exception as e:
+                logger.warning(f"[增量更新] 落库失败: {stock_code} {period} - {e}")
+
+            logger.info(f"[增量更新] {stock_code} {period} 合并完成: {len(db_df)} → {len(merged)} 条")
+            return merged
+
+        except Exception as e:
+            logger.error(f"[增量更新] 失败: {stock_code} {period} - {e}")
+            return None
+
+    def _fetch_kdata_from_tet(self, stock_code: str, period: str, count: int,
+                              asset_type: AssetType, start_date: str = None,
+                              end_date: str = None) -> Optional[Tuple[pd.DataFrame, Optional[str]]]:
+        """
+        通过TET数据管道从插件数据源补齐K线数据（DuckDB无数据时的网络回退）
+
+        R263 增量更新：支持 start_date/end_date 区间透传（TET管道 L523-524 →
+        插件适配器 get_kdata → 东财 beg/end 参数），仅拉取缺口数据。
+
+        R275 溯源：返回 (df, plugin_id)，plugin_id 为 TET failover 实际成功源
+        （source_info.provider / metadata.failover.successful_source），
+        供落库时 data_source 列记录真实来源，替代恒 'tet_plugin'。
+
+        Args:
+            stock_code: 股票代码（或其他资产代码）
+            period: 周期
+            count: 数据条数
+            asset_type: 资产类型
+            start_date: 增量拉取起始日期（YYYYMMDD，东财 beg 格式；None 表示从头）
+            end_date: 增量拉取截止日期（YYYYMMDD，东财 end 格式；None 表示到最新）
+
+        Returns:
+            Optional[Tuple[pd.DataFrame, Optional[str]]]: (数据, 成功插件id)；失败返回 (None, None)
+        """
+        try:
+            if not getattr(self, 'tet_enabled', False) or not getattr(self, 'tet_pipeline', None):
+                logger.warning(f"TET数据管道不可用，无法补齐K线数据: {stock_code}")
+                return None, None
+
+            # 构造标准化查询（period传给query，count放extra_params，增量区间透传）
+            from core.tet_data_pipeline import StandardQuery
+            query = StandardQuery(
+                symbol=stock_code,
+                asset_type=asset_type,
+                data_type=DataType.HISTORICAL_KLINE,
+                period=period,
+                start_date=start_date,
+                end_date=end_date,
+                extra_params={'count': count}
+            )
+
+            result = self.tet_pipeline.process(query)
+            if result is None:
+                return None, None
+
+            # 兼容StandardData（.data字段为DataFrame）与直接DataFrame两种返回
+            if hasattr(result, 'data'):
+                df = result.data
+            elif isinstance(result, pd.DataFrame):
+                df = result
+            else:
+                logger.warning(f"TET返回了不支持的数据类型: {type(result)}，无法补齐: {stock_code}")
+                return None, None
+
+            if df is None or not isinstance(df, pd.DataFrame) or df.empty:
+                logger.warning(f"TET插件补齐数据为空: {stock_code}")
+                return None, None
+
+            # 提取实际成功的数据源插件id（用于落库溯源）
+            plugin_id = None
+            try:
+                if hasattr(result, 'source_info') and isinstance(result.source_info, dict):
+                    plugin_id = result.source_info.get('provider')
+                if not plugin_id and hasattr(result, 'metadata'):
+                    failover = result.metadata.get('failover', {})
+                    plugin_id = failover.get('successful_source') if isinstance(failover, dict) else None
+            except Exception:
+                plugin_id = None
+
+            # R291/R292 修复：TET 标准化（_standardize_data_types）与各插件（东财/sina等）
+            # 将 datetime/date set_index 到索引，导致后续 concat 合并时新增行 datetime 列
+            # 全为 NaN → 落库违反 NOT NULL 约束。原 R291 仅对 index.name 为
+            # ('datetime','date') 或 DatetimeIndex 时 reset_index()，但无命名 DatetimeIndex
+            # 会生成 'index' 列而非 'datetime'，sina 的 'date' 索引生成 'date' 列仍缺
+            # datetime → 偶发数据形态/范围错乱。统一走 _standardize_kdata_format 出口。
+            if 'datetime' not in df.columns:
+                try:
+                    standardized = self._standardize_kdata_format(df, stock_code)
+                    if (standardized is not None and not standardized.empty
+                            and 'datetime' in standardized.columns):
+                        df = standardized
+                except Exception as std_error:
+                    logger.warning(f"TET补齐数据标准化失败，保留原始形态: {stock_code} - {std_error}")
+
+            return df.copy(), plugin_id
+
+        except Exception as e:
+            logger.error(f"TET插件补齐K线数据失败: {stock_code} - {e}")
+            return None, None
 
     def get_kline_data(self, stock_code: str, period: str = 'D', count: int = 365,
                        asset_type=None, **kwargs) -> pd.DataFrame:
@@ -897,6 +1440,10 @@ class UnifiedDataManager:
                 return cached_data
 
             # 2. 使用UniPluginDataManager获取数据
+            # 未走完整 bootstrap 时 _uni_plugin_manager 为 None，延迟创建
+            # （与 get_fundamental_data 路径一致，2026-12-26 下载链实测修复）
+            if self._uni_plugin_manager is None:
+                self._create_uni_plugin_manager_if_needed()
             if self._uni_plugin_manager:
                 try:
                     from ..plugin_types import AssetType
@@ -1246,12 +1793,13 @@ class UnifiedDataManager:
                     CASE WHEN sector IS NOT NULL AND sector != '' THEN sector ELSE NULL END as sector,
                     listing_date as list_date,
                     listing_status as status
-                FROM {table_name} 
-                WHERE market = '{market.upper()}' 
+                FROM {table_name}
+                WHERE market = ?
                   AND listing_status = 'active'
-                  AND asset_type = '{asset_type_value}'
+                  AND asset_type = ?
                 ORDER BY symbol
                 """
+                query_params = [market.upper(), asset_type_value]
             else:
                 query = f"""
                 SELECT DISTINCT 
@@ -1262,11 +1810,12 @@ class UnifiedDataManager:
                     CASE WHEN sector IS NOT NULL AND sector != '' THEN sector ELSE NULL END as sector,
                     listing_date as list_date,
                     listing_status as status
-                FROM {table_name} 
+                FROM {table_name}
                 WHERE listing_status = 'active'
-                  AND asset_type = '{asset_type_value}'
+                  AND asset_type = ?
                 ORDER BY symbol
                 """
+                query_params = [asset_type_value]
 
             import sys
             import io
@@ -1280,10 +1829,10 @@ class UnifiedDataManager:
                 sys.stdout = captured_stdout
                 sys.stderr = captured_stderr
 
-                result = self.duckdb_operations.query_data(
+                result = self.duckdb_operations.execute_query(
                     database_path=self.asset_manager.get_database_path(asset_type_enum),
-                    table_name=table_name,
-                    custom_sql=query
+                    query=query,
+                    params=query_params
                 )
             finally:
                 sys.stdout = old_stdout
@@ -1312,6 +1861,64 @@ class UnifiedDataManager:
             logger.error(f"从DuckDB获取{asset_type}资产列表失败: {e}")
             return pd.DataFrame()
 
+    def _get_db_quality_score(self, symbol: str, frequency: str,
+                              asset_type: AssetType = AssetType.STOCK_A) -> Optional[float]:
+        """R285 修复4：查询 data_quality_monitor 该 symbol+frequency 最近一次质量分
+
+        读前质量校验（DB 直读不再无条件信任）：
+        - 返回该 symbol+frequency 最近一次（MAX check_date）评估的质量分（0-100）
+        - 无评估记录返回 None（不触发回源，保持现状）
+        - 查询失败/DB 不可用返回 None（安全降级，不阻断）
+
+        R287 P0-1 修复：接通质量分缓存——先查 _get_quality_score_from_cache
+        （key=symbol+frequency，TTL=300s），命中则跳过 DB 查询；未命中才直查
+        data_quality_monitor，结果写回缓存。避免窗口内多次调用（get_kdata /
+        get_asset_data 主链路）反复全量直查 DB。
+        """
+        # P0-1：优先查缓存（symbol+frequency 统一 key）
+        cached = self._get_quality_score_from_cache(symbol, frequency)
+        if cached is not None:
+            logger.debug(f"[读前质量校验-缓存] 命中 {symbol}/{frequency}: score={cached}")
+            return cached
+
+        try:
+            if not self.duckdb_available or not self.duckdb_operations or self.asset_manager is None:
+                return None
+            database_path = self.asset_manager.get_database_path(asset_type)
+            _q_start = time.perf_counter()
+            result = self.duckdb_operations.execute_query(
+                database_path=database_path,
+                query="""
+                    SELECT quality_score FROM data_quality_monitor
+                    WHERE symbol = ? AND frequency = ?
+                    ORDER BY check_date DESC
+                    LIMIT 1
+                """,
+                params=[symbol, frequency]
+            )
+            _q_elapsed = (time.perf_counter() - _q_start) * 1000
+            logger.debug(f"[读前质量校验-DB] {symbol}/{frequency} 查询耗时 {_q_elapsed:.1f}ms")
+            if result is None or not getattr(result, 'success', False):
+                return None
+            data = getattr(result, 'data', None)
+            if data is None:
+                return None
+            if isinstance(data, pd.DataFrame):
+                if data.empty:
+                    return None
+                val = data['quality_score'].iloc[0]
+            else:
+                if not data:
+                    return None
+                val = data[0].get('quality_score') if isinstance(data[0], dict) else data[0][0]
+            score = float(val) if pd.notna(val) else None
+            if score is not None:
+                self._set_quality_score_to_cache(symbol, frequency, '', '', score)
+            return score
+        except Exception as e:
+            logger.debug(f"DB质量分查询失败: {symbol}/{frequency} - {e}")
+            return None
+
     def _get_kdata_from_duckdb(self, stock_code: str, period: str, count: int, data_source: str = None, asset_type: AssetType = None) -> pd.DataFrame:
         """优化：从DuckDB获取K线数据（使用视图自动选择最优质量数据）"""
         try:
@@ -1328,6 +1935,13 @@ class UnifiedDataManager:
             from core.plugin_types import Period
             frequency = Period.to_duckdb_frequency(period)
             logger.debug(f"周期映射: {period} -> {frequency}")
+
+            # R246 修复: 直接使用存储侧统一表名, 与 AssetSeparatedDatabaseManager.
+            # _generate_table_name (asset_database_manager.py L1479) 保持一致。
+            # 此前调用 generate_table_name 生成 "kline_data_default_t_1min_all" 等动态表名,
+            # 与存储侧 "historical_kline_data" 不一致, 视图查询必然抛
+            # "Table with name kline_data_default_* does not exist" Catalog Error。
+            table_name = "historical_kline_data"
 
             # 优化：在CTE中添加WHERE条件，提前过滤数据，减少JOIN的数据量
             view_query = f"""
@@ -1357,14 +1971,26 @@ class UnifiedDataManager:
                                 -- 其次按更新时间排序（降序，最新的优先）
                                 hkd.updated_at DESC
                         ) as quality_rank
-                    FROM historical_kline_data hkd
-                    LEFT JOIN data_quality_monitor dqm ON (
-                        hkd.symbol = dqm.symbol 
-                        AND hkd.data_source = dqm.data_source 
-                        AND DATE(hkd.timestamp) = dqm.check_date
+                    FROM {table_name} hkd
+                    -- R285 修复：JOIN 断链（与 unified_best_quality_kline 视图一致）——
+                    -- 原条件 DATE(hkd.timestamp) = dqm.check_date 中 check_date 为落库
+                    -- 评估当天日期，历史 K 线（timestamp=交易日）永远无法命中，质量分恒
+                    -- NULL → 回退硬编码数据源优先级。改为关联每 symbol+data_source+
+                    -- frequency 最近一次评估记录，使质量优选对历史数据真正生效。
+                    -- R287 P0-2：JOIN 目标改为物化表 monitor_latest（每 symbol+data_source+
+                    -- frequency 仅一行，落库时同步维护），消除每次查询的全表 GROUP BY 聚合。
+                    LEFT JOIN monitor_latest dqm ON (
+                        hkd.symbol = dqm.symbol
+                        AND hkd.data_source = dqm.data_source
                         AND hkd.frequency = dqm.frequency
                     )
+                    -- R292 修复：日线查询隔离分钟垃圾行。
+                    -- 根因：import_execution_engine 曾将分钟K线以 frequency='1d' 落库
+                    -- （_standardize_kline_data_fields 硬编码默认 '1d'），导致日线视图混入
+                    -- 大量同日期不同时刻（09:31~15:00）的分钟行 → 展示"数据多但日期集中"。
+                    -- 日线/周/月线的合法 timestamp 恒为 00:00:00，此处仅对 '1d' 做时刻过滤。
                     WHERE hkd.symbol = ? AND hkd.frequency = ?
+                      AND (hkd.frequency <> '1d' OR CAST(hkd.timestamp AS TIME) = TIME '00:00:00')
                 )
                 SELECT 
                     symbol as code, 
@@ -1380,11 +2006,14 @@ class UnifiedDataManager:
 
             try:
                 # 先尝试质量优选视图
+                _vq_start = time.perf_counter()
                 result = self.duckdb_operations.execute_query(
                     database_path=database_path,
                     query=view_query,
                     params=[stock_code, frequency, count]
                 )
+                _vq_elapsed = (time.perf_counter() - _vq_start) * 1000
+                logger.debug(f"[视图查询-DB] {stock_code}/{frequency} 耗时 {_vq_elapsed:.1f}ms")
 
                 if result.success and result.data is not None:
                     if isinstance(result.data, pd.DataFrame):
@@ -1394,20 +2023,26 @@ class UnifiedDataManager:
 
                     if not df.empty:
                         logger.info(f"[视图查询成功（质量优选）]: {stock_code}, frequency={frequency}, {len(df)} 条记录")
-                        # 为视图结果添加data_source列，默认值为'best_quality'
-                        df['data_source'] = 'best_quality'
+                        # R285 修复：不再把 data_source 强制覆盖为 'best_quality' 伪源。
+                        # 视图 SELECT hkd.* 已透传真实数据源，覆盖会污染溯源：
+                        # 增量合并（_incremental_fill_kdata）→ _persist_kdata_to_duckdb
+                        # 落库时 data_source 主键列保留伪值 → DB 出现 best_quality 假源。
+                        if 'data_source' not in df.columns:
+                            df['data_source'] = 'best_quality'
                         
-                        # 缓存质量评分（从查询结果中提取）
-                        if 'quality_score' in df.columns:
-                            for idx, row in df.iterrows():
-                                check_date = row['datetime'].date() if pd.notna(row['datetime']) else datetime.now().date()
-                                self._set_quality_score_to_cache(
-                                    symbol=stock_code,
-                                    frequency=frequency,
-                                    data_source='best_quality',
-                                    check_date=check_date.isoformat(),
-                                    score=row.get('quality_score', 0.0)
-                                )
+                        # 仅缓存最新一条记录的评分（数据按timestamp DESC排序，iloc[0]即最新）
+                        if 'quality_score' in df.columns and len(df) > 0:
+                            latest_ts = df['datetime'].iloc[0]
+                            latest_score = df['quality_score'].iloc[0]
+                            check_date = pd.Timestamp(latest_ts).date() if pd.notna(latest_ts) else datetime.now().date()
+                            real_source = str(df['data_source'].iloc[0]) if 'data_source' in df.columns else 'best_quality'
+                            self._set_quality_score_to_cache(
+                                symbol=stock_code,
+                                frequency=frequency,
+                                data_source=real_source,
+                                check_date=check_date.isoformat(),
+                                score=float(latest_score) if pd.notna(latest_score) else 0.0
+                            )
                         
                         # 修复：对从DuckDB获取的数据进行标准化和排序
                         df = self._standardize_kdata_format(df, stock_code)
@@ -1433,6 +2068,8 @@ class UnifiedDataManager:
                     FROM historical_kline_data
                     WHERE symbol = ? 
                       AND frequency = ?
+                      -- R292 修复：与视图查询一致，日线隔离分钟垃圾行
+                      AND (frequency <> '1d' OR CAST(timestamp AS TIME) = TIME '00:00:00')
                     ORDER BY timestamp DESC 
                     LIMIT ?
                 """
@@ -1474,41 +2111,6 @@ class UnifiedDataManager:
             import traceback
             logger.error(traceback.format_exc())
             return pd.DataFrame()
-
-    def _store_to_duckdb(self, data: pd.DataFrame, stock_code: str, period: str):
-        """存储数据到DuckDB"""
-        try:
-            if not self.duckdb_operations or data.empty:
-                return
-
-            # 识别资产类型
-            asset_type = self.asset_identifier.identify_asset_type(stock_code)
-            db_path = self.asset_manager.get_database_path(asset_type)
-
-            table_name = f"kline_data_{period.lower()}"
-
-            # 确保表存在
-            if self.table_manager:
-                from ..database.table_manager import TableType
-                actual_table_name = self.table_manager.ensure_table_exists(
-                    db_path, TableType.KLINE_DATA, "unified_data_manager", period
-                )
-                if actual_table_name:
-                    table_name = actual_table_name
-
-            # 插入数据（使用upsert避免重复）
-            result = self.duckdb_operations.insert_dataframe(
-                database_path=db_path,
-                table_name=table_name,
-                data=data,
-                upsert=True
-            )
-
-            if result.success:
-                logger.info(f" 数据存储到DuckDB成功: {stock_code}, {len(data)}条")
-
-        except Exception as e:
-            logger.warning(f"DuckDB数据存储失败: {e}")
 
     async def _store_asset_list_to_duckdb(self, data: pd.DataFrame, asset_type: AssetType, market: str = None):
         """存储资产列表到DuckDB（异步后备机制数据持久化）"""
@@ -1628,7 +2230,20 @@ class UnifiedDataManager:
                     return pd.DataFrame()
             else:
                 # 确保datetime列是datetime类型
-                df['datetime'] = pd.to_datetime(df['datetime'])
+                # R292 修复：数值型日期（如 20240814）会被 pd.to_datetime 按纳秒
+                # 时间戳解释为 1970-01-01 → 所有日期基本相同。先转字符串按
+                # YYYYMMDD 解析；同时清理上游 errors='coerce' 残留的 NaT 日期行。
+                _dt_series = df['datetime']
+                if pd.api.types.is_numeric_dtype(_dt_series):
+                    df['datetime'] = pd.to_datetime(
+                        _dt_series.astype(str), errors='coerce')
+                else:
+                    df['datetime'] = pd.to_datetime(_dt_series, errors='coerce')
+                _na_mask = df['datetime'].isna()
+                if _na_mask.any():
+                    logger.warning(
+                        f"K线数据包含 {int(_na_mask.sum())} 行无效datetime，已移除")
+                    df = df[~_na_mask]
                 # 修复：如果datetime同时是索引名，重置索引避免歧义
                 if df.index.name == 'datetime' or isinstance(df.index, pd.DatetimeIndex):
                     df = df.reset_index(drop=True)
@@ -1663,7 +2278,7 @@ class UnifiedDataManager:
             if 'amount' not in df.columns:
                 df['amount'] = 0.0
 
-            # 数据类型转换
+            # 数据类型转换 — pd.to_numeric本身已是C级优化，直接逐列调用
             for col in ['open', 'high', 'low', 'close', 'volume', 'amount']:
                 if col in df.columns:
                     df[col] = pd.to_numeric(df[col], errors='coerce')
@@ -1672,9 +2287,6 @@ class UnifiedDataManager:
             # 这是解决K线数据展示顺序错乱问题的关键修复
             if 'datetime' in df.columns and not df.empty:
                 try:
-                    # 确保datetime列是datetime类型（之前已经处理过，这里再次确认）
-                    df['datetime'] = pd.to_datetime(df['datetime'])
-                    # 按datetime升序排序（时间从旧到新）
                     df = df.sort_values(by='datetime', ascending=True).reset_index(drop=True)
                     logger.debug(f"K线数据已按时间升序排序: {stock_code}, 记录数={len(df)}, 时间范围={df['datetime'].min()} ~ {df['datetime'].max()}")
                 except Exception as sort_error:
@@ -1687,17 +2299,30 @@ class UnifiedDataManager:
             logger.error(f"标准化K线数据格式失败: {e}")
             return pd.DataFrame()
 
-    def get_stock_info(self, stock_code: str) -> Optional[Dict[str, Any]]:
-        """获取股票信息"""
-        try:
-            # FactorWeave-Quant已移除，使用TET框架获取股票信息
+    def invalidate_stock_info_cache(self):
+        """使股票信息缓存失效，下次调用 get_stock_info() 将重新加载全表"""
+        self._stock_info_cache = None
+        logger.debug("股票信息缓存已失效")
 
-            # 从股票列表中查找
-            stock_list = self.get_stock_list()
-            if not stock_list.empty:
-                matches = stock_list[stock_list['code'] == stock_code]
-                if not matches.empty:
-                    return matches.iloc[0].to_dict()
+    def get_stock_info(self, stock_code: str) -> Optional[Dict[str, Any]]:
+        """获取股票信息（带内存缓存，首次调用加载全表并 set_index('code')，后续 O(1) 查找）"""
+        try:
+            if self._stock_info_cache is None:
+                stock_list = self.get_stock_list()
+                if stock_list.empty:
+                    self._stock_info_cache = pd.DataFrame()
+                else:
+                    self._stock_info_cache = stock_list.set_index('code')
+                    logger.debug(f"股票信息缓存已初始化，共 {len(self._stock_info_cache)} 条记录")
+
+            if self._stock_info_cache.empty:
+                return None
+
+            if stock_code in self._stock_info_cache.index:
+                record = self._stock_info_cache.loc[stock_code]
+                if isinstance(record, pd.DataFrame):
+                    return record.iloc[0].to_dict()
+                return record.to_dict()
 
             return None
 
@@ -1808,15 +2433,24 @@ class UnifiedDataManager:
 
             else:
                 logger.info("降级到传统数据源模式获取资金流数据")
-                # 使用传统数据源获取资金流数据
-                fund_flow_data = self._get_fund_flow_legacy()
 
-            # 如果所有数据都为空，生成模拟数据用于测试
+            # 所有数据源均无资金流数据：返回空结构（不再注入模拟数据，避免干扰真实场景）
             if (fund_flow_data['sector_flow_rank'].empty and
                 fund_flow_data['individual_flow'].empty and
                     not fund_flow_data['market_flow']):
-                logger.info("生成模拟资金流数据用于测试")
-                fund_flow_data = self._generate_mock_fund_flow_data()
+                logger.warning("所有数据源均无资金流数据，返回空结构。请配置资金流向数据源以获取真实数据。")
+                fund_flow_data = {
+                    'sector_flow_rank': pd.DataFrame(),
+                    'individual_flow': pd.DataFrame(),
+                    'market_flow': {
+                        'total_net_inflow': None,
+                        'main_net_inflow': None,
+                        'retail_net_inflow': None,
+                        'north_fund_inflow': None,
+                        'timestamp': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
+                        'market_status': 'open' if 9 <= datetime.now().hour <= 15 else 'closed'
+                    }
+                }
 
             return fund_flow_data
 
@@ -1828,82 +2462,19 @@ class UnifiedDataManager:
                 'market_flow': {}
             }
 
-    def _generate_mock_fund_flow_data(self) -> Dict[str, Any]:
-        """生成模拟资金流数据用于测试"""
-        import random
-        from datetime import datetime, timedelta
-
-        try:
-            logger.warning("资金流向数据不可用，返回空数据。请配置资金流向数据源以获取真实数据。")
-
-            sector_df = pd.DataFrame(columns=['sector_name', 'net_inflow', 'main_inflow', 'main_outflow',
-                                               'retail_inflow', 'retail_outflow', 'change_rate', 'rank'])
-            individual_df = pd.DataFrame(columns=['symbol', 'name', 'net_inflow', 'main_inflow', 'main_outflow',
-                                                   'price', 'change_rate', 'volume'])
-            market_flow = {
-                'total_net_inflow': None,
-                'main_net_inflow': None,
-                'retail_net_inflow': None,
-                'north_fund_inflow': None,
-                'timestamp': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
-                'market_status': 'open' if 9 <= datetime.now().hour <= 15 else 'closed'
-            }
-
-            logger.info(f"资金流数据: 板块{len(sector_df)}个, 个股{len(individual_df)}个（数据源未配置）")
-
-            return {
-                'sector_flow_rank': sector_df,
-                'individual_flow': individual_df,
-                'market_flow': market_flow
-            }
-
-        except Exception as e:
-            logger.error(f"生成模拟资金流数据失败: {e}")
-            return {
-                'sector_flow_rank': pd.DataFrame(),
-                'individual_flow': pd.DataFrame(),
-                'market_flow': {}
-            }
-
-    def _get_fund_flow_legacy(self) -> Dict[str, Any]:
-        """传统数据源获取资金流数据"""
-        try:
-            # 资金流数据通过TET框架获取
-            fund_flow_data = {
-                'sector_flow_rank': pd.DataFrame(),
-                'individual_flow': pd.DataFrame(),
-                'market_flow': {}
-            }
-            return fund_flow_data
-
-        except Exception as e:
-            logger.error(f"传统数据源获取资金流数据失败: {e}")
-            return {
-                'sector_flow_rank': pd.DataFrame(),
-                'individual_flow': pd.DataFrame(),
-                'market_flow': {}
-            }
-
-
-
-        except Exception as e:
-            logger.error(f"生成模拟资金流数据失败: {e}")
-            return {
-                'sector_flow_rank': pd.DataFrame(),
-                'individual_flow': pd.DataFrame(),
-                'market_flow': {}
-            }
-
     def test_connection(self) -> bool:
         """测试数据源连接"""
         try:
-            # FactorWeave-Quant已移除，使用TET框架测试连接
+            if not self._data_sources:
+                logger.warning("无可用数据源，连接测试失败")
+                return False
+
             if self._current_source in self._data_sources:
-                # 尝试获取股票列表来测试连接
                 test_list = self._data_sources[self._current_source].get_stock_list('sh')
                 return not test_list.empty
             else:
-                return True  # 模拟模式总是可用
+                logger.warning(f"当前数据源 {self._current_source} 未在可用数据源中找到")
+                return False
 
         except Exception as e:
             logger.error(f"测试数据源连接失败: {e}")
@@ -1930,9 +2501,7 @@ class UnifiedDataManager:
             if hasattr(self, '_executor'):
                 self._executor.shutdown(wait=True)
 
-            # 关闭数据库连接
-            if self.conn:
-                self.conn.close()
+            # UnifiedSQLiteAccess 自动管理连接，无需手动关闭
 
             logger.info("统一数据管理器资源清理完成")
 
@@ -1955,6 +2524,14 @@ class UnifiedDataManager:
         """
         import pandas as pd
         from ..plugin_types import AssetType
+
+        # 防重入保护 (R204-P0-3): 统一入口阻断所有资产类型的递归环
+        # (stock/index/fund/bond 的 _get_xxx_asset_list → xxx_service → StockRepository
+        #  → data_manager.get_stock_list → get_asset_list → _legacy_get_asset_list 回环)
+        if getattr(_recursion_guard, 'in_legacy_get_asset_list', False):
+            logger.warning("检测到 _legacy_get_asset_list 递归重入，已阻断循环（返回空列表）")
+            return pd.DataFrame(columns=['code', 'name', 'market', 'industry', 'sector', 'list_date', 'status', 'asset_type'])
+        _recursion_guard.in_legacy_get_asset_list = True
 
         try:
             asset_type_value = asset_type.value if hasattr(asset_type, 'value') else str(asset_type)
@@ -1992,6 +2569,8 @@ class UnifiedDataManager:
             import traceback
             logger.error(traceback.format_exc())
             return pd.DataFrame(columns=['code', 'name', 'market', 'industry', 'sector', 'list_date', 'status', 'asset_type'])
+        finally:
+            _recursion_guard.in_legacy_get_asset_list = False
 
     def _get_sector_asset_list(self, asset_type: AssetType, market: str = None) -> pd.DataFrame:
         """获取板块资产列表"""
@@ -2029,9 +2608,26 @@ class UnifiedDataManager:
     def _get_stock_asset_list(self, asset_type: AssetType, market: str = None) -> pd.DataFrame:
         """获取股票资产列表"""
         import pandas as pd
+        # 防重入保护 (R204-P0-3): 阻断 get_asset_list → StockService → StockManager →
+        # DataAccess → StockRepository → data_manager.get_stock_list → get_asset_list 无限递归环
+        if getattr(_recursion_guard, 'in_get_stock_asset_list', False):
+            logger.warning("检测到 _get_stock_asset_list 递归重入，已阻断循环（返回空列表）")
+            return pd.DataFrame(columns=['code', 'name', 'market', 'industry', 'sector', 'list_date', 'status', 'asset_type'])
+        _recursion_guard.in_get_stock_asset_list = True
         try:
-            if hasattr(self, '_stock_service') and self._stock_service is not None:
-                if hasattr(self._stock_service, 'get_stock_list'):
+            stock_service_ready = (
+                hasattr(self, '_stock_service') and self._stock_service is not None
+                and hasattr(self._stock_service, 'get_stock_list')
+            )
+            if stock_service_ready:
+                # R244-P0-2 修复: StockService 初始化期间(_do_initialize → _load_stock_list
+                # → DataAccess → StockRepository → data_manager.get_stock_list)会自我调用
+                # 回同一尚未初始化完成的实例，_ensure_initialized() 抛 "Service StockService
+                # is not initialized"，导致传统后备数据源在启动期失效并产生 ERROR 日志。
+                # 未初始化完成时跳过服务路径（走 DuckDB/空后备），初始化完成后自动恢复。
+                if not getattr(self._stock_service, '_initialized', False):
+                    logger.debug(f"StockService 尚未初始化完成，跳过服务路径获取{asset_type}资产列表")
+                else:
                     stock_list = self._stock_service.get_stock_list()
 
                     if stock_list is None:
@@ -2079,6 +2675,8 @@ class UnifiedDataManager:
         except Exception as e:
             logger.error(f"获取股票资产列表失败: {e}")
             return pd.DataFrame(columns=['code', 'name', 'market', 'industry', 'sector', 'list_date', 'status', 'asset_type'])
+        finally:
+            _recursion_guard.in_get_stock_asset_list = False
 
     def _filter_stocks_by_asset_type(self, df: pd.DataFrame, asset_type: AssetType) -> pd.DataFrame:
         """
@@ -2203,57 +2801,6 @@ class UnifiedDataManager:
 
         return pd.DataFrame(columns=['code', 'name', 'market', 'industry', 'sector', 'list_date', 'status', 'asset_type'])
 
-    def get_asset_list_legacy_tet(self, asset_type: AssetType, market: str = None) -> List[Dict[str, Any]]:
-        """
-        获取资产列表（兼容接口）- 重定向到DuckDB优先方法
-
-        Args:
-            asset_type: 资产类型
-            market: 市场过滤
-
-        Returns:
-            List[Dict]: 标准化的资产列表
-        """
-        if self.tet_enabled and self.tet_pipeline:
-            try:
-                # 懒加载检查：如果插件还没发现，重新尝试发现
-                if not self._plugins_discovered:
-                    logger.info("TET管道首次使用，重新尝试插件发现...")
-                    self._auto_discover_data_source_plugins()
-
-                logger.info("使用TET数据管道获取股票列表（插件化架构）")
-                query = StandardQuery(
-                    symbol="",  # 资产列表查询不需要具体symbol
-                    asset_type=asset_type,
-                    data_type=DataType.ASSET_LIST,
-                    market=market
-                )
-
-                result = self.tet_pipeline.process(query)
-
-                # 检查结果是否为空
-                if not result.data or len(result.data) == 0:
-                    logger.warning("TET管道返回空数据")
-                    raise Exception("TET管道返回空数据")
-
-                return self._format_asset_list(result.data)
-
-            except Exception as e:
-                logger.warning(f"TET模式获取资产列表失败: {e}")
-                logger.info("降级到传统数据源模式")
-
-        # 重定向到新的统一资产列表方法（DuckDB优先）
-        logger.info("重定向到DuckDB优先的资产列表方法")
-        asset_type_str = asset_type.value.lower()
-        df = self.get_asset_list(asset_type=asset_type_str, market=market)
-
-        # 转换DataFrame为List[Dict]格式以保持接口兼容性
-        if not df.empty:
-            return df.to_dict('records')
-        else:
-            logger.warning(f"DuckDB中没有{asset_type_str}资产数据")
-            return []
-
     def get_current_source(self) -> str:
         """获取当前数据源"""
         return getattr(self, '_current_source', 'tet_framework')
@@ -2315,25 +2862,101 @@ class UnifiedDataManager:
                 count = extra_params.pop('count', None)
                 if count is not None:
                     extra_params['count'] = count
+
+                # R284 修复：K线主链路 DB 优先——切换股票时先查 DuckDB，
+                # DB 命中即返回（数据不满足 count 时由 _incremental_fill_kdata
+                # 自动回源补齐并更新数据库，复用 R263 增量闭环）；
+                # 仅 DB 空时才走 TET 网络管道。
+                # 背景：get_asset_data 原实现无任何 DB 查询，直接 tet_pipeline.process，
+                # TET 内存缓存键含 symbol（tet_data_pipeline.py L1252-1263）且 TTL 仅 5 分钟，
+                # 切换不同股票必然 miss → 每次都重新联网遍历数据源（DB 明明已落库 1,129,151 条）。
+                if (data_type == DataType.HISTORICAL_KLINE and self.duckdb_available
+                        and not extra_params.get('start_date') and not extra_params.get('end_date')):
+                    db_count = int(count or 365)
+                    db_df = self._get_kdata_from_duckdb(
+                        symbol, period, db_count, asset_type=asset_type)
+                    if not db_df.empty:
+                        # R285 修复4：DB 直读质量校验——DB 只有一份低质量数据时
+                        # 不直接返回（会让坏数据直达图表），置空走下方 TET 网络管道
+                        # 重拉并落库覆盖。
+                        from core.plugin_types import Period
+                        db_freq = Period.to_duckdb_frequency(period)
+                        db_score = self._get_db_quality_score(symbol, db_freq, asset_type)
+                        if db_score is not None and db_score < self._DB_QUALITY_MIN_SCORE:
+                            logger.warning(f" 主链路DB直读: {symbol} ({period}) 质量分偏低 "
+                                           f"{db_score:.1f}，改走TET网络管道重拉")
+                        else:
+                            # 数据不足/隔天增量：自动回源补齐 + 合并去重 + 落库更新
+                            merged_df = self._incremental_fill_kdata(
+                                symbol, period, db_count, db_df, asset_type)
+                            if merged_df is not None and not merged_df.empty:
+                                db_df = merged_df
+                            if len(db_df) > db_count:
+                                db_df = db_df.tail(db_count).reset_index(drop=True)
+                            logger.info(f" 主链路DB直读: {symbol} ({period}) | "
+                                        f"{len(db_df)} 条 | 免联网")
+                            return db_df
                 
                 query = StandardQuery(
                     symbol=symbol,
                     asset_type=asset_type,
                     data_type=data_type,
                     period=period,
+                    # R284: start_date/end_date 提为顶层字段——transform_query
+                    # (tet_data_pipeline.py L529-530) 只读 query.start_date/end_date，
+                    # 原实现仅放 extra_params 导致区间参数静默丢失。
+                    start_date=extra_params.get('start_date'),
+                    end_date=extra_params.get('end_date'),
                     extra_params=extra_params
                 )
 
                 result = self.tet_pipeline.process(query)
 
                 # 记录使用的数据源
+                data_source = None
                 if result and hasattr(result, 'source_info') and result.source_info:
-                    data_source = result.source_info.get('provider', 'Unknown')
+                    data_source = result.source_info.get('provider')
                     logger.info(f" TET数据获取成功: {symbol} | 数据源: {data_source} | 记录数: {len(result.data) if result.data is not None else 0}")
                 else:
                     logger.info(f" TET数据获取成功: {symbol} | 记录数: {len(result.data) if result.data is not None else 0}")
 
-                return result.data
+                # R277 修复：TET 成功获取的历史K线立即落库。
+                # 原实现仅 UDM.get_kdata 的 fallback 分支落库（_persist_kdata_to_duckdb），
+                # 而 UI 主链路（repository TET 模式 → AssetService → get_asset_data）成功后
+                # 直接返回不落库 → 重启后 DuckDB 仍无数据 → 每次都重新联网遍历数据源。
+                if (result and result.data is not None and not result.data.empty
+                        and data_type == DataType.HISTORICAL_KLINE):
+                    try:
+                        self._persist_kdata_to_duckdb(
+                            result.data, symbol, period, asset_type,
+                            data_source=data_source)
+                        logger.info(f" TET历史K线已落库: {symbol} ({period}) | "
+                                    f"{len(result.data)} 条 | 数据源: {data_source or 'Unknown'}")
+                    except Exception as persist_error:
+                        logger.warning(f" TET历史K线落库失败: {symbol} - {persist_error}")
+
+                    # R278 数据治理：TET 主链路灌入增强数据质量监控器（六维度评分 + 低分告警）。
+                    # 此前 monitor_data_quality 全项目零调用，监控器无真实数据可监控。
+                    try:
+                        from core.services.enhanced_data_quality_monitor import EnhancedDataQualityMonitor
+                        monitor = self._get_enhanced_quality_monitor()
+                        if monitor is not None:
+                            monitor.monitor_data_quality(
+                                data_source=data_source or 'tet_plugin',
+                                data_type='kline',
+                                data=result.data,
+                                symbol=symbol)
+                    except Exception as monitor_error:
+                        logger.debug(f"数据质量监控灌入失败: {symbol} - {monitor_error}")
+
+                # R292 B1：统一形态——TET 管道 _standardize_data_types 强制 datetime
+                # set_index 到索引（索引形态），直接返回会让 UI 判 'datetime' not in
+                # columns 走数字轴 + 渲染器 date2num(索引) 画蜡烛 → 蜡烛出视野、
+                # 图表范围偶发错乱。返回前统一还原为 datetime 列 + 数字索引。
+                try:
+                    return self._standardize_kdata_format(result.data, symbol)
+                except Exception:
+                    return result.data
 
             except Exception as e:
                 logger.warning(f" TET模式获取数据失败: {symbol} - {e}")
@@ -2352,20 +2975,81 @@ class UnifiedDataManager:
             logger.warning(f" 传统模式不支持资产类型: {asset_type.value} | 建议启用TET模式")
             return None
 
+    def _get_intraday_data(self, symbol: str, asset_type: AssetType = AssetType.STOCK_A,
+                           date: str = None, **kwargs) -> pd.DataFrame:
+        """获取分时数据（TET模式，R295-G4 数据链路层）
+
+        构造 StandardQuery(data_type=DataType.INTRADAY_DATA) 走 TET 管道：
+        tet_data_pipeline._extract_from_source else 兜底 (L844-853) 自动调
+        plugin.fetch_data(symbol, 'intraday_data', **extra_params) → 通达信
+        get_minute_time_data（pytdx 空/异常时降级腾讯分时源）。
+
+        Args:
+            symbol: 股票代码
+            asset_type: 资产类型（默认股票）
+            date: 交易日 YYYYMMDD, 默认实时分时 (透传 extra_params['date'])
+            **kwargs: 其他参数
+
+        Returns:
+            pd.DataFrame: index=datetime, 列 [price, vol, amount]; 失败返回空 DataFrame
+        """
+        try:
+            if not self.tet_enabled or not self.tet_pipeline:
+                logger.warning(f"TET模式未启用，无法获取分时数据: {symbol}")
+                return pd.DataFrame()
+
+            from ..tet_data_pipeline import StandardQuery
+            from ..plugin_types import DataType
+
+            extra_params = kwargs.copy()
+            if date:
+                extra_params['date'] = date
+
+            query = StandardQuery(
+                symbol=symbol,
+                asset_type=asset_type,
+                data_type=DataType.INTRADAY_DATA,
+                period='1min',  # 分时语义 (TET transform_query 仅透传 metadata)
+                extra_params=extra_params
+            )
+
+            result = self.tet_pipeline.process(query)
+            data = getattr(result, 'data', None)
+            if isinstance(data, pd.DataFrame) and not data.empty:
+                logger.info(f" TET分时数据获取成功: {symbol} | {len(data)} 点")
+                return data
+            logger.warning(f" TET分时数据为空: {symbol} {date or '实时'}")
+            return pd.DataFrame()
+
+        except Exception as e:
+            logger.warning(f" TET模式获取分时数据失败: {symbol} - {e}")
+            return pd.DataFrame()
+
+    def get_intraday_data(self, symbol: str, date: str = None,
+                          asset_type: AssetType = AssetType.STOCK_A, **kwargs) -> pd.DataFrame:
+        """获取分时数据（公有入口，R295-G4 图表层轮询调用）
+
+        薄封装 _get_intraday_data：构造 StandardQuery(INTRADAY_DATA) 走 TET 管道，
+        数据源层空/异常自动降级腾讯分时源。失败返回空 DataFrame
+        （index=DatetimeIndex，列 [price, vol, amount]）。
+        """
+        return self._get_intraday_data(symbol, asset_type=asset_type, date=date, **kwargs)
+
     def _format_asset_list(self, asset_data: pd.DataFrame) -> List[Dict[str, Any]]:
         """格式化资产列表为标准格式"""
         if asset_data.empty:
             return []
 
-        result = []
-        for _, row in asset_data.iterrows():
-            result.append({
-                'symbol': row.get('symbol', ''),
-                'name': row.get('name', ''),
-                'asset_type': row.get('asset_type', ''),
-                'market': row.get('market', ''),
-                'status': row.get('status', 'active')
-            })
+        cols = ['symbol', 'name', 'asset_type', 'market']
+        df = asset_data[cols].copy()
+        for c in cols:
+            if c not in df.columns:
+                df[c] = ''
+        if 'status' not in asset_data.columns:
+            df['status'] = 'active'
+        else:
+            df['status'] = asset_data['status']
+        result = df.fillna('').to_dict('records')
 
         return result
 
@@ -2562,7 +3246,7 @@ class UnifiedDataManager:
                         'enabled': True,
                         'database_path': str(getattr(self.duckdb_manager, 'db_path', 'unknown'))
                     }
-                except:
+                except Exception:
                     duckdb_stats = {'enabled': False}
             else:
                 duckdb_stats = {'enabled': False}
@@ -2642,7 +3326,7 @@ class UnifiedDataManager:
         if isinstance(end_date, str):
             try:
                 end_date = datetime.strptime(end_date, "%Y-%m-%d").date()
-            except:
+            except ValueError:
                 return True
 
         if isinstance(end_date, datetime):
@@ -2689,17 +3373,41 @@ class UnifiedDataManager:
                 "最近2年": 365 * 2,
                 "最近3年": 365 * 3,
                 "最近5年": 365 * 5,
-                "全部": 99999999999  # 表示所有可用数据
+                "全部": None  # 表示所有可用数据（不限制日期范围）
             }
 
             # 获取天数，默认为365天（约1年）
-            count = time_range_map.get(time_range, 365)
+            days = time_range_map.get(time_range, 365)
 
-            logger.info(f"请求数据：代码={stock_code}, 类型={data_type}, 周期={actual_period}, 时间范围={count}天, 资产类型={asset_type.value}")
+            # R277 修复：时间范围语义由"条数"改为"自然日日期区间"。
+            # 原实现把"最近1年"直接映射为 count=365（条数语义），而 365 条日线 ≈ 1.4-1.5 自然年，
+            # 导致"最近1年"实际显示约 1.5 年数据（起点提前约 6 个月）。
+            # 修复：按周期把自然日换算为"覆盖该区间所需K线根数"作为 LIMIT 上限（adjusted_count），
+            # 并在 _get_kdata 返回后按日期区间精确裁剪，保证起点/终点与用户选择一致。
+            start_date = None
+            end_date = None
+            count = days
+            if days is not None:
+                from datetime import datetime, timedelta
+                end_date = datetime.now()
+                start_date = end_date - timedelta(days=days)
+                count = self._calc_period_adjusted_count(days, actual_period)
+                logger.info(f"请求数据：代码={stock_code}, 类型={data_type}, 周期={actual_period}, "
+                            f"时间范围={days}天 ({start_date.strftime('%Y-%m-%d')} ~ {end_date.strftime('%Y-%m-%d')}), "
+                            f"覆盖条数={count}, 资产类型={asset_type.value}")
+            else:
+                logger.info(f"请求数据：代码={stock_code}, 类型={data_type}, 周期={actual_period}, "
+                            f"时间范围=全部, 资产类型={asset_type.value}")
 
             if data_type == 'kdata':
-                # 获取K线数据（传递资产类型）
-                return await self._get_kdata(stock_code, period=actual_period, count=count, asset_type=asset_type)
+                # 获取K线数据（传递资产类型与日期区间）
+                return await self._get_kdata(stock_code, period=actual_period, count=count,
+                                             asset_type=asset_type, start_date=start_date, end_date=end_date)
+            elif data_type in ('intraday', 'intraday_data', 'minute_time'):
+                # R295-G4 分时数据链路: 走 TET 管道 (StandardQuery INTRADAY_DATA)
+                # → plugin.fetch_data(symbol, 'intraday_data', date=...)
+                return self._get_intraday_data(
+                    stock_code, asset_type=asset_type, date=kwargs.get('date'))
             elif data_type == 'financial':
                 # 获取财务数据
                 return await self._get_financial_data(stock_code)
@@ -2775,14 +3483,17 @@ class UnifiedDataManager:
             return None
 
     async def _get_kdata(self, stock_code: str, period: str = 'D', count: int = 365,
-                         asset_type: AssetType = AssetType.STOCK_A) -> pd.DataFrame:
+                         asset_type: AssetType = AssetType.STOCK_A,
+                         start_date=None, end_date=None) -> pd.DataFrame:
         """获取K线数据（优化：支持多资产类型）
 
         Args:
             stock_code: 股票代码（或其他资产代码）
             period: 周期，如'D'、'W'、'M'
-            count: 获取的天数
+            count: 获取的条数（LIMIT 上限）
             asset_type: 资产类型（默认为股票）
+            start_date: R277 可选，日期区间起点（datetime/Timestamp/str），返回后按此精确裁剪
+            end_date: R277 可选，日期区间终点，返回后按此精确裁剪
 
         Returns:
             K线DataFrame
@@ -2795,7 +3506,8 @@ class UnifiedDataManager:
             chart_service = self.service_container.resolve(ChartService)
 
             if chart_service:
-                return await chart_service.get_kdata_async(stock_code, period, count, asset_type=asset_type)
+                df = await chart_service.get_kdata_async(stock_code, period, count, asset_type=asset_type)
+                return self._clip_kdata_by_date(df, start_date, end_date)
 
             # 如果没有ChartService，使用默认数据源
             # 注意：core.data_manager已迁移，使用当前实例
@@ -2803,7 +3515,8 @@ class UnifiedDataManager:
 
             if data_manager:
                 # 传递asset_type参数
-                return data_manager.get_kdata(stock_code, period, count, asset_type=asset_type)
+                df = data_manager.get_kdata(stock_code, period, count, asset_type=asset_type)
+                return self._clip_kdata_by_date(df, start_date, end_date)
 
             logger.error("无法获取K线数据：未找到数据服务")
             return pd.DataFrame()
@@ -2811,6 +3524,39 @@ class UnifiedDataManager:
         except Exception as e:
             logger.error(f"获取K线数据失败: {e}", exc_info=True)
             return pd.DataFrame()
+
+    @staticmethod
+    def _calc_period_adjusted_count(days: int, period: str) -> int:
+        """R277: 按周期把自然日天数换算为覆盖该区间的K线根数（LIMIT 上限，含冗余）
+
+        交易日约为自然日的 250/365 ≈ 0.685 倍，各周期每自然日的K线根数近似：
+        日线 0.7、周线 0.14、月线 0.03、60分钟 2.8、30分钟 5.6、15分钟 11、
+        5分钟 33、1分钟 165。取向上整数并保留冗余，确保 LIMIT 条数能覆盖
+        完整日期区间，随后由调用方按日期精确裁剪。
+        """
+        factor_map = {'1m': 170, '5m': 35, '15m': 12, '30m': 6, '1H': 3,
+                      'D': 1, 'W': 0.2, 'M': 0.05}
+        factor = factor_map.get(period, 1)
+        count = int(days * factor) + 20
+        return max(count, days)
+
+    @staticmethod
+    def _clip_kdata_by_date(df, start_date, end_date) -> pd.DataFrame:
+        """R277: 按日期区间裁剪K线数据（start_date/end_date 为 None 时不裁剪）"""
+        if df is None or df.empty or start_date is None or end_date is None:
+            return df if df is not None else pd.DataFrame()
+        try:
+            ts = pd.to_datetime(df['datetime']) if 'datetime' in df.columns else pd.to_datetime(df.index)
+            start_ts = pd.Timestamp(start_date)
+            end_ts = pd.Timestamp(end_date)
+            mask = (ts >= start_ts) & (ts <= end_ts)
+            clipped = df[mask].copy()
+            logger.info(f"按日期区间裁剪K线: 原 {len(df)} 条 -> {len(clipped)} 条 "
+                        f"({start_ts.date()} ~ {end_ts.date()})")
+            return clipped
+        except Exception as e:
+            logger.warning(f"按日期区间裁剪K线失败: {e}，返回原数据")
+            return df if df is not None else pd.DataFrame()
 
     async def _get_financial_data(self, stock_code: str) -> Dict[str, Any]:
         """获取财务数据（增强版：集成DuckDB存储）
@@ -2862,11 +3608,82 @@ class UnifiedDataManager:
             logger.error(f"获取财务数据失败: {e}", exc_info=True)
             return {}
 
+    def _migrate_legacy_financial_tables(self, db_path: str) -> None:
+        """R257：将分裂期旧财报表数据惰性合并到统一表（不 DROP 旧表，失败仅 warning 不阻断）。
+
+        旧表：financial_statement_unified_data_manager_default /
+              financial_statement_enhanced_duckdb_downloader_default
+        新表：DEFAULT_FINANCIAL_PLUGIN 统一生成（financial_statement_system_default）。
+        仅当检测到旧表存在时执行 INSERT INTO 新表 SELECT * FROM 旧表
+        ON CONFLICT (symbol, report_date, report_type) DO NOTHING；
+        列不匹配等失败仅 warning（列名对齐列入 R258）。
+        """
+        global _financial_migration_done
+        if _financial_migration_done or not self.duckdb_operations or not self.table_manager:
+            return
+        with _financial_migration_lock:
+            if _financial_migration_done:
+                return
+            try:
+                from ..database.table_manager import TableType, DEFAULT_FINANCIAL_PLUGIN
+                new_table = self.table_manager.generate_table_name(
+                    TableType.FINANCIAL_STATEMENT, DEFAULT_FINANCIAL_PLUGIN
+                )
+                legacy_tables = [
+                    legacy for legacy in _LEGACY_FINANCIAL_TABLES
+                    if legacy != new_table
+                    and _financial_table_row_count(self.duckdb_operations, db_path, legacy) > 0
+                ]
+                if not legacy_tables:
+                    _financial_migration_done = True
+                    return
+                ensured = self.table_manager.ensure_table_exists(
+                    db_path, TableType.FINANCIAL_STATEMENT, DEFAULT_FINANCIAL_PLUGIN
+                )
+                if not ensured:
+                    logger.warning("旧财报表迁移失败：统一新表创建失败，跳过合并（不阻断）")
+                    return
+                for legacy in legacy_tables:
+                    try:
+                        from ..quant_rules import validate_sql_identifier
+                        result = self.duckdb_operations.execute_sql(
+                            db_path,
+                            f"INSERT INTO {validate_sql_identifier(ensured)} "
+                            f"SELECT * FROM {validate_sql_identifier(legacy)} "
+                            f"ON CONFLICT (symbol, report_date, report_type) DO NOTHING",
+                        )
+                        if result is not None and not getattr(result, "success", True):
+                            logger.warning(
+                                f"旧财报表合并失败（列名不匹配等，R258 对齐列名）: {legacy} -> {ensured}")
+                        else:
+                            logger.info(f"旧财报表数据合并完成: {legacy} -> {ensured}")
+                    except Exception as e:
+                        logger.warning(f"旧财报表合并异常（不阻断，R258 对齐列名）: {legacy}: {e}")
+                _financial_migration_done = True
+            except Exception as e:
+                logger.warning(f"旧财报表迁移执行失败（不阻断）: {e}")
+
     async def _get_financial_from_duckdb(self, stock_code: str, asset_type: AssetType = None) -> Optional[Dict[str, Any]]:
         """从DuckDB获取财务数据"""
         try:
-            query = """
-                SELECT * FROM financial_statements 
+            # R257：入口惰性迁移旧财报表（幂等、失败不阻断）
+            try:
+                migration_asset_type = asset_type or AssetType.STOCK_A
+                self._migrate_legacy_financial_tables(
+                    self.asset_manager.get_database_path(migration_asset_type))
+            except Exception as e:
+                logger.warning(f"旧财报表迁移失败（不阻断）: {e}")
+            # 使用与写入一致的表名（与 ensure_table_exists 同一生成路径，保证读写同表）
+            if self.table_manager:
+                from ..database.table_manager import TableType, DEFAULT_FINANCIAL_PLUGIN
+                table_name = self.table_manager.generate_table_name(
+                    TableType.FINANCIAL_STATEMENT, DEFAULT_FINANCIAL_PLUGIN
+                )
+            else:
+                table_name = "financial_statements"
+
+            query = f"""
+                SELECT * FROM {table_name} 
                 WHERE symbol = ? 
                 ORDER BY report_date DESC 
                 LIMIT 1
@@ -2891,29 +3708,56 @@ class UnifiedDataManager:
     async def _store_financial_to_duckdb(self, stock_code: str, data: Dict[str, Any]):
         """存储财务数据到DuckDB"""
         try:
-            if not data:
+            # R258-P0: 空判断兼容 DataFrame 输入 (TET 管道 result.data 为 DataFrame,
+            # `if not data` 对 DataFrame 抛 "truth value ambiguous" → 直接吞掉返回)
+            if data is None:
+                return
+            if isinstance(data, pd.DataFrame):
+                if data.empty:
+                    return
+            elif not data:
                 return
 
             # 识别资产类型
             asset_type = self.asset_identifier.identify_asset_type(stock_code)
             db_path = self.asset_manager.get_database_path(asset_type)
 
-            # 确保财务数据表存在
+            # R257：入口惰性迁移旧财报表（幂等、失败不阻断）
+            try:
+                self._migrate_legacy_financial_tables(db_path)
+            except Exception as e:
+                logger.warning(f"旧财报表迁移失败（不阻断）: {e}")
+
+            # 确保财务数据表存在（返回实际表名，保证建表与插入使用同一表名）
             if self.table_manager:
-                from ..database.table_manager import TableType
-                if not self.table_manager.ensure_table_exists(
-                    db_path, TableType.FINANCIAL_STATEMENT, "unified_data_manager"
-                ):
+                from ..database.table_manager import TableType, DEFAULT_FINANCIAL_PLUGIN
+                table_name = self.table_manager.ensure_table_exists(
+                    db_path, TableType.FINANCIAL_STATEMENT, DEFAULT_FINANCIAL_PLUGIN
+                )
+                if not table_name:
                     logger.error("创建财务数据表失败")
                     return
+            else:
+                table_name = "financial_statements"
 
             # 转换为DataFrame并存储
-            df = pd.DataFrame([data])
+            # R258-P0 (交叉审查修正): 财务统一表主键 (symbol, report_date, report_type)
+            # (table_manager.py:287), 表无 update_time 列 —— conflict_columns 引用不存在的
+            # 列 → ON CONFLICT Binder Error → 全事务 ROLLBACK → 财务数据 0 行落库。
+            # 真实调用传 TET 管道 result.data (unified_data_manager.py:2963-2967, DataFrame),
+            # 需兼容 dict / DataFrame / list 三种输入。
+            if isinstance(data, pd.DataFrame):
+                df = data
+            elif isinstance(data, dict):
+                df = pd.DataFrame([data])
+            else:
+                df = pd.DataFrame(data)
             result = self.duckdb_operations.insert_dataframe(
                 database_path=db_path,
-                table_name="financial_statements",
+                table_name=table_name,
                 data=df,
-                upsert=True
+                upsert=True,
+                conflict_columns=['symbol', 'report_date', 'report_type']
             )
 
             if result.success:
@@ -3231,6 +4075,7 @@ class UnifiedDataManager:
                                 AND hkd.frequency = dqm.frequency
                             )
                             WHERE hkd.frequency = ?
+                              AND (hkd.frequency <> '1d' OR CAST(hkd.timestamp AS TIME) = TIME '00:00:00')
                             QUALIFY ROW_NUMBER() OVER (
                                 PARTITION BY hkd.symbol, hkd.timestamp, hkd.frequency 
                                 ORDER BY 
@@ -3390,24 +4235,29 @@ class UnifiedDataManager:
                         df = result_df
                         logger.info(f"批量查询成功: 共 {len(df)} 条记录, {df['code'].nunique()} 只股票")
 
-                        # 为视图结果添加data_source列
-                        df['data_source'] = 'best_quality'
+                        # R285 修复：不再强制覆盖 data_source 为 'best_quality' 伪源
+                        # （视图 SELECT hkd.* 已透传真实数据源，覆盖会污染溯源/落库主键）
+                        if 'data_source' not in df.columns:
+                            df['data_source'] = 'best_quality'
 
                         # ========== 数据标准化阶段性能监控 ==========
                         standardization_start = time.time()
                         
-                        # 缓存质量评分（从查询结果中提取）
-                        if 'quality_score' in df.columns:
+                        # 仅缓存最新一条记录的评分（数据按timestamp DESC排序，iloc[0]即最新）
+                        if 'quality_score' in df.columns and len(df) > 0:
                             cache_start = time.time()
-                            for idx, row in df.iterrows():
-                                check_date = row['datetime'].date() if pd.notna(row['datetime']) else datetime.now().date()
-                                self._set_quality_score_to_cache(
-                                    symbol=row['code'],
-                                    frequency=frequency,
-                                    data_source='best_quality',
-                                    check_date=check_date.isoformat(),
-                                    score=row.get('quality_score', 0.0)
-                                )
+                            latest_code = df['code'].iloc[0]
+                            latest_ts = df['datetime'].iloc[0]
+                            latest_score = df['quality_score'].iloc[0]
+                            check_date = pd.Timestamp(latest_ts).date() if pd.notna(latest_ts) else datetime.now().date()
+                            real_source = str(df['data_source'].iloc[0]) if 'data_source' in df.columns else 'best_quality'
+                            self._set_quality_score_to_cache(
+                                symbol=latest_code,
+                                frequency=frequency,
+                                data_source=real_source,
+                                check_date=check_date.isoformat(),
+                                score=float(latest_score) if pd.notna(latest_score) else 0.0
+                            )
                             cache_end = time.time()
                             logger.debug(f"⏱️ 质量评分缓存耗时: {cache_end - cache_start:.3f}秒")
 
@@ -3554,6 +4404,7 @@ class UnifiedDataManager:
                 FROM historical_kline_data
                 WHERE symbol = ? 
                   AND frequency = ?
+                  AND (frequency <> '1d' OR CAST(timestamp AS TIME) = TIME '00:00:00')
             """
 
             query_params = [symbol, frequency]
@@ -3613,11 +4464,12 @@ class UnifiedDataManager:
                         data_source,
                         ROW_NUMBER() OVER (PARTITION BY symbol ORDER BY timestamp DESC) as rn
                     FROM historical_kline_data
-                    WHERE symbol IN ({','.join([f"'{s}'" for s in symbols])})
+                    WHERE symbol IN ({','.join(['?'] * len(symbols))})
                       AND frequency = ?
+                      AND (frequency <> '1d' OR CAST(timestamp AS TIME) = TIME '00:00:00')
             """
 
-            query_params = [frequency]
+            query_params = list(symbols) + [frequency]
 
             if start_date:
                 base_query += " AND timestamp >= ?"
@@ -3792,6 +4644,9 @@ class UnifiedDataManager:
         Returns:
             是否成功取消
         """
+        # 路径A防死锁(R238-P0-2): _cleanup_resources 内部会再次获取 request_tracker_lock,
+        # 若在锁内调用将同线程重入普通 Lock → 死锁. 故仅锁内取消任务, 清理移到锁块外.
+        found_in_tracker = False
         with self.request_tracker_lock:
             if request_id in self.request_tracker:
                 task = self.request_tracker[request_id].get('task')
@@ -3799,13 +4654,14 @@ class UnifiedDataManager:
                     task.cancel()
                     logger.info(f"Request {request_id} cancelled")
 
-                # 清理资源
-                self._cleanup_resources(request_id)
-
                 # 更新统计信息
                 self._stats['requests_cancelled'] += 1
+                found_in_tracker = True
 
-                return True
+        if found_in_tracker:
+            # 锁外清理资源 (避免重入 request_tracker_lock 死锁)
+            self._cleanup_resources(request_id)
+            return True
 
         with self._request_lock:
             # 检查待处理请求
@@ -4109,13 +4965,17 @@ class UnifiedDataManager:
         """清理资源"""
         logger.info("Disposing unified data manager")
 
-        # 取消所有待处理请求
+        # 路径B防死锁(R238-P0-2): cancel_request 内部会获取 _request_lock,
+        # 若在此锁内调用将同线程重入普通 Lock → 死锁. 故仅锁内收集 request_id, 锁外逐个取消.
+        request_ids_to_cancel = []
         with self._request_lock:
-            for request in list(self._pending_requests.values()):
-                self.cancel_request(request.request_id)
+            request_ids_to_cancel.extend(
+                request.request_id for request in self._pending_requests.values())
+            request_ids_to_cancel.extend(
+                request.request_id for request in self._active_requests.values())
 
-            for request in list(self._active_requests.values()):
-                self.cancel_request(request.request_id)
+        for request_id in request_ids_to_cancel:
+            self.cancel_request(request_id)
 
         # 关闭线程池
         self._executor.shutdown(wait=True)
@@ -4134,7 +4994,7 @@ class UnifiedDataManager:
                 try:
                     from ..plugin_manager import PluginManager
                     plugin_manager = self.service_container.resolve(PluginManager)
-                except:
+                except Exception:
                     logger.warning("无法获取插件管理器，跳过插件自动发现")
                     return
 
@@ -4239,8 +5099,8 @@ class UnifiedDataManager:
                 from core.containers import get_service_container
                 container = get_service_container()
                 plugin_manager = container.resolve(PluginManager) if container else None
-            except:
-                pass
+            except Exception as e:
+                logger.debug(f"无法通过ServiceContainer获取PluginManager: {e}")
 
         if not plugin_manager:
             logger.warning("⚠️ 插件管理器未初始化，无法注册插件")
@@ -4342,44 +5202,6 @@ class UnifiedDataManager:
             logger.error(traceback.format_exc())
             return registered_count
 
-    def _create_fallback_data_source_DEPRECATED(self) -> None:
-        """创建基本回退数据源，确保TET管道有可用的数据源"""
-        try:
-            # 创建一个简单的回退数据源类
-            class FallbackDataSource:
-                def __init__(self):
-                    # 传统数据源fallback
-                    self.name = "fallback_source"
-                    self.priority = 999  # 最低优先级
-                    self.weight = 0.1
-
-                def get_stock_list(self, market='all'):
-                    return pd.DataFrame()
-
-                def get_kdata(self, symbol, period, start_date, end_date):
-                    return pd.DataFrame()
-
-            fallback_source = FallbackDataSource()
-
-            # 尝试注册到TET管道
-            if hasattr(self, 'tet_pipeline') and self.tet_pipeline and hasattr(self.tet_pipeline, 'router'):
-                success = self.tet_pipeline.router.register_data_source(
-                    "fallback_source",
-                    fallback_source,
-                    priority=999,  # 最低优先级
-                    weight=0.1
-                )
-
-                if success:
-                    logger.info("创建回退数据源成功")
-                else:
-                    logger.warning("创建回退数据源失败")
-            else:
-                logger.warning("TET管道不可用，无法注册回退数据源")
-
-        except Exception as e:
-            logger.error(f" 创建回退数据源异常: {e}")
-
     def _extend_akshare_plugin_for_sector_flow(self, akshare_plugin) -> None:
         """扩展AkShare插件以支持SECTOR_FUND_FLOW数据类型"""
         try:
@@ -4474,22 +5296,73 @@ class UnifiedDataManager:
             logger.error(f" 获取资产路由优先级失败: {e}")
             return []
 
+    def get_data_source_priorities(self) -> Dict[str, List[str]]:
+        """
+        获取数据源优先级配置（PluginManager.switch_data_source 数据源切换使用）
+
+        R275 修复：该方法此前不存在，导致 plugin_manager.py L1220-1231 的
+        switch_data_source hasattr 判断为 False → 切换静默跳过、TET 路由优先级永不变。
+        返回值以 TET 路由器实际生效的 asset_priorities 为准，保证短名/完整 plugin_id 一致。
+        """
+        try:
+            router = self.data_source_router
+            if router is not None and getattr(router, 'asset_priorities', None):
+                merged = dict(self._data_source_priorities)
+                for at, priorities in router.asset_priorities.items():
+                    merged[at.value if hasattr(at, 'value') else str(at)] = list(priorities)
+                return merged
+        except Exception as e:
+            logger.error(f"获取数据源优先级失败: {e}")
+        return dict(self._data_source_priorities)
+
+    def set_data_source_priority(self, asset_type: Union[str, AssetType], priorities: List[str]) -> bool:
+        """
+        设置数据源优先级，并同步到 TET 路由器（使切换真实影响 failover 路由顺序）
+
+        R275 修复：PluginManager.switch_data_source 调用的该方法此前缺失，
+        现已补齐并将优先级写入 DataSourceRouter.asset_priorities（_get_available_sources
+        优先使用配置的优先级列表），数据源切换不再是"假实现"。
+        """
+        try:
+            asset_key = asset_type.value if hasattr(asset_type, 'value') else str(asset_type)
+            self._data_source_priorities[asset_key] = list(priorities)
+
+            try:
+                from ..plugin_types import AssetType as _AssetType
+                asset_enum = asset_type if isinstance(asset_type, _AssetType) else _AssetType(asset_key)
+                router = self.data_source_router
+                if router is not None:
+                    router.set_asset_priorities(asset_enum, list(priorities))
+            except Exception as e:
+                logger.warning(f"同步数据源优先级到TET路由器失败: {e}")
+
+            logger.info(f"数据源优先级已更新: {asset_key} -> {list(priorities)}")
+            return True
+        except Exception as e:
+            logger.error(f"设置数据源优先级失败: {e}")
+            return False
+
     def _initialize_sector_service(self):
         """
         初始化板块数据服务
         """
         try:
             # 延迟导入避免循环依赖
-            from .sector_data_service import get_sector_data_service
+            from .sector_data_service import SectorDataService, get_sector_data_service
 
-            # 获取缓存管理器
-            cache_manager = getattr(self, 'cache_manager', None)
-
-            # 初始化板块数据服务
-            self._sector_data_service = get_sector_data_service(
-                cache_manager=cache_manager,
-                tet_pipeline=self.tet_pipeline
-            )
+            # 优先从服务容器解析（服务注册铁律，R253 P1 修复）
+            container = getattr(self, 'service_container', None)
+            if container is not None and container.is_registered(SectorDataService):
+                self._sector_data_service = container.resolve(SectorDataService)
+                logger.info("板块数据服务从服务容器解析成功")
+            else:
+                # 容器不可用时回退到模块级单例工厂
+                cache_manager = getattr(self, 'cache_manager', None)
+                self._sector_data_service = get_sector_data_service(
+                    cache_manager=cache_manager,
+                    tet_pipeline=self.tet_pipeline
+                )
+                logger.info("板块数据服务通过模块级工厂初始化成功")
 
             logger.info("板块数据服务初始化成功")
 
@@ -4614,22 +5487,29 @@ class UnifiedDataManager:
                 else:
                     logger.warning(f"DuckDB添加失败，尝试SQLite: {stock_code}")
 
-            if self.conn and self._db_lock:
+            if self.db_access and self._db_lock:
                 with self._db_lock:
-                    cursor = self.conn.cursor()
-                    cursor.execute('''
-                        INSERT OR REPLACE INTO stocks (code, name, market, industry, list_date, delist_date, status)
-                        VALUES (?, ?, ?, ?, ?, ?, ?)
-                    ''', (
-                        stock_data.get('code'),
-                        stock_data.get('name'),
-                        stock_data.get('market'),
-                        stock_data.get('industry'),
-                        stock_data.get('list_date'),
-                        stock_data.get('delist_date'),
-                        stock_data.get('status', 'active')
-                    ))
-                    self.conn.commit()
+                    with self.db_access.get_connection() as conn:
+                        cursor = conn.cursor()
+                        cursor.execute('''
+                            INSERT INTO stocks (code, name, market, industry, list_date, delist_date, status)
+                            VALUES (?, ?, ?, ?, ?, ?, ?)
+                            ON CONFLICT(code) DO UPDATE SET
+                                name = excluded.name,
+                                market = excluded.market,
+                                industry = excluded.industry,
+                                list_date = excluded.list_date,
+                                delist_date = excluded.delist_date,
+                                status = excluded.status
+                        ''', (
+                            stock_data.get('code'),
+                            stock_data.get('name'),
+                            stock_data.get('market'),
+                            stock_data.get('industry'),
+                            stock_data.get('list_date'),
+                            stock_data.get('delist_date'),
+                            stock_data.get('status', 'active')
+                        ))
 
                 logger.info(f"股票信息已添加到SQLite: {stock_code}")
                 self._cache_data(cache_key, stock_data)
@@ -4661,27 +5541,27 @@ class UnifiedDataManager:
                         self._cache_data(cache_key, cached_data)
                     return True
 
-            if self.conn and self._db_lock:
+            if self.db_access and self._db_lock:
                 with self._db_lock:
-                    cursor = self.conn.cursor()
-                    # SQL注入防护：验证列名白名单
-                    validated_keys = self._validate_columns(list(data.keys()), self._ALLOWED_STOCK_COLUMNS)
-                    if not validated_keys:
-                        logger.error(f"股票数据列名验证失败，无有效列: {list(data.keys())}")
-                        return False
-                    set_clause = ', '.join([f"{key} = ?" for key in validated_keys])
-                    sql = f"UPDATE stocks SET {set_clause} WHERE code = ?"
-                    params = [data[key] for key in validated_keys] + [stock_code]
-                    cursor.execute(sql, params)
-                    self.conn.commit()
+                    with self.db_access.get_connection() as conn:
+                        cursor = conn.cursor()
+                        # SQL注入防护：验证列名白名单
+                        validated_keys = self._validate_columns(list(data.keys()), self._ALLOWED_STOCK_COLUMNS)
+                        if not validated_keys:
+                            logger.error(f"股票数据列名验证失败，无有效列: {list(data.keys())}")
+                            return False
+                        set_clause = ', '.join([f"{key} = ?" for key in validated_keys])
+                        sql = f"UPDATE stocks SET {set_clause} WHERE code = ?"
+                        params = [data[key] for key in validated_keys] + [stock_code]
+                        cursor.execute(sql, params)
 
-                    if cursor.rowcount > 0:
-                        logger.info(f"股票信息已在SQLite更新: {stock_code}")
-                        cached_data = self._get_cached_data(cache_key)
-                        if cached_data:
-                            cached_data.update(data)
-                            self._cache_data(cache_key, cached_data)
-                        return True
+                        if cursor.rowcount > 0:
+                            logger.info(f"股票信息已在SQLite更新: {stock_code}")
+                            cached_data = self._get_cached_data(cache_key)
+                            if cached_data:
+                                cached_data.update(data)
+                                self._cache_data(cache_key, cached_data)
+                            return True
 
             logger.error("数据库不可用，无法更新股票信息")
             return False
@@ -4706,15 +5586,15 @@ class UnifiedDataManager:
                     logger.info(f"股票信息已从DuckDB删除: {stock_code}")
                     deleted = True
 
-            if self.conn and self._db_lock:
+            if self.db_access and self._db_lock:
                 with self._db_lock:
-                    cursor = self.conn.cursor()
-                    cursor.execute("DELETE FROM stocks WHERE code = ?", (stock_code,))
-                    self.conn.commit()
+                    with self.db_access.get_connection() as conn:
+                        cursor = conn.cursor()
+                        cursor.execute("DELETE FROM stocks WHERE code = ?", (stock_code,))
 
-                    if cursor.rowcount > 0:
-                        logger.info(f"股票信息已从SQLite删除: {stock_code}")
-                        deleted = True
+                        if cursor.rowcount > 0:
+                            logger.info(f"股票信息已从SQLite删除: {stock_code}")
+                            deleted = True
 
             if deleted:
                 self._invalidate_cache(cache_key)
@@ -4728,36 +5608,72 @@ class UnifiedDataManager:
             return False
 
     def add_kline(self, stock_code: str, period: str, data: pd.DataFrame) -> bool:
-        """添加K线数据"""
         try:
             if not stock_code or data.empty:
                 logger.error("股票代码或K线数据无效")
                 return False
 
             cache_key = f"kdata_{stock_code}_{period}"
+            total_input = len(data)
 
             if self.duckdb_available and self.duckdb_operations:
-                success = self.duckdb_operations.insert_kline_data(stock_code, period, data)
+                # R251 修复: insert_kline_data 已补齐, 传入资产库路径使写入/读取库一致
+                asset_type = self.asset_identifier.identify_asset_type(stock_code)
+                db_path = self.asset_manager.get_database_path(asset_type)
+                result = self.duckdb_operations.insert_kline_data(
+                    stock_code, period, data, database_path=db_path
+                )
+                success = result.success if hasattr(result, 'success') else bool(result)
                 if success:
-                    logger.info(f"K线数据已添加到DuckDB: {stock_code} ({period}), {len(data)} 条")
+                    logger.info(f"K线数据已添加到DuckDB: {stock_code} ({period}), {total_input} 条")
                     self._cache_data(cache_key, data)
                     return True
 
-            if self.conn and self._db_lock:
+            if self.db_access and self._db_lock:
                 with self._db_lock:
-                    cursor = self.conn.cursor()
-                    for _, row in data.iterrows():
-                        cursor.execute('''
-                            INSERT OR REPLACE INTO kline (stock_code, period, trade_date, open, high, low, close, volume, amount)
-                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        ''', (
-                            stock_code, period, row.get('trade_date'),
-                            row.get('open'), row.get('high'), row.get('low'),
-                            row.get('close'), row.get('volume'), row.get('amount')
-                        ))
-                    self.conn.commit()
+                    with self.db_access.get_connection() as conn:
+                        cursor = conn.cursor()
 
-                logger.info(f"K线数据已添加到SQLite: {stock_code} ({period}), {len(data)} 条")
+                        cursor.execute(
+                            "SELECT COUNT(*) FROM kline WHERE stock_code = ? AND period = ?",
+                            (stock_code, period)
+                        )
+                        before_count = cursor.fetchone()[0]
+
+                        inserted = 0
+                        records = [
+                            (stock_code, period, row.trade_date, row.open, row.high,
+                             row.low, row.close, row.volume, row.amount)
+                            for row in data.itertuples(index=False)
+                        ]
+                        cursor.executemany('''
+                            INSERT INTO kline (stock_code, period, trade_date, open, high, low, close, volume, amount)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            ON CONFLICT(stock_code, period, trade_date) DO UPDATE SET
+                                open = excluded.open,
+                                high = excluded.high,
+                                low = excluded.low,
+                                close = excluded.close,
+                                volume = excluded.volume,
+                                amount = excluded.amount
+                        ''', records)
+                        inserted = len(records)
+
+                        cursor.execute(
+                            "SELECT COUNT(*) FROM kline WHERE stock_code = ? AND period = ?",
+                            (stock_code, period)
+                        )
+                        after_count = cursor.fetchone()[0]
+                        new_records = after_count - before_count
+                        duplicates = total_input - new_records
+
+                if duplicates > 0:
+                    logger.info(
+                        f"K线数据已添加到SQLite: {stock_code} ({period}), "
+                        f"总: {total_input} 条, 新增: {new_records} 条, 重复(跳过): {duplicates} 条"
+                    )
+                else:
+                    logger.info(f"K线数据已添加到SQLite: {stock_code} ({period}), {total_input} 条")
                 self._cache_data(cache_key, data)
                 return True
 
@@ -4796,33 +5712,39 @@ class UnifiedDataManager:
             deleted = False
 
             if self.duckdb_available and self.duckdb_operations:
-                success = self.duckdb_operations.delete_kline_data(stock_code, period, start_date, end_date)
+                # R251 修复: delete_kline_data 已补齐(签名 stock_code/period/database_path),
+                # start_date/end_date 仅作用于 SQLite 分支
+                asset_type = self.asset_identifier.identify_asset_type(stock_code)
+                db_path = self.asset_manager.get_database_path(asset_type)
+                success = self.duckdb_operations.delete_kline_data(
+                    stock_code, period, database_path=db_path
+                )
                 if success:
                     logger.info(f"K线数据已从DuckDB删除: {stock_code}")
                     deleted = True
 
-            if self.conn and self._db_lock:
+            if self.db_access and self._db_lock:
                 with self._db_lock:
-                    cursor = self.conn.cursor()
-                    sql = "DELETE FROM kline WHERE stock_code = ?"
-                    params = [stock_code]
+                    with self.db_access.get_connection() as conn:
+                        cursor = conn.cursor()
+                        sql = "DELETE FROM kline WHERE stock_code = ?"
+                        params = [stock_code]
 
-                    if period:
-                        sql += " AND period = ?"
-                        params.append(period)
-                    if start_date:
-                        sql += " AND trade_date >= ?"
-                        params.append(start_date)
-                    if end_date:
-                        sql += " AND trade_date <= ?"
-                        params.append(end_date)
+                        if period:
+                            sql += " AND period = ?"
+                            params.append(period)
+                        if start_date:
+                            sql += " AND trade_date >= ?"
+                            params.append(start_date)
+                        if end_date:
+                            sql += " AND trade_date <= ?"
+                            params.append(end_date)
 
-                    cursor.execute(sql, params)
-                    self.conn.commit()
+                        cursor.execute(sql, params)
 
-                    if cursor.rowcount > 0:
-                        logger.info(f"K线数据已从SQLite删除: {stock_code}")
-                        deleted = True
+                        if cursor.rowcount > 0:
+                            logger.info(f"K线数据已从SQLite删除: {stock_code}")
+                            deleted = True
 
             if deleted:
                 self._invalidate_cache(cache_pattern)
@@ -4836,7 +5758,6 @@ class UnifiedDataManager:
             return False
 
     def add_market_data(self, market_data: Dict[str, Any]) -> bool:
-        """添加行情数据"""
         try:
             if not market_data or 'code' not in market_data:
                 logger.error("行情数据无效，必须包含 'code' 字段")
@@ -4853,22 +5774,40 @@ class UnifiedDataManager:
                     self._cache_data(cache_key, market_data)
                     return True
 
-            if self.conn and self._db_lock:
+            if self.db_access and self._db_lock:
                 with self._db_lock:
-                    cursor = self.conn.cursor()
-                    cursor.execute('''
-                        INSERT OR REPLACE INTO market (code, trade_date, open, high, low, close, volume, amount, change_pct)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    ''', (
-                        stock_code, trade_date,
-                        market_data.get('open'), market_data.get('high'),
-                        market_data.get('low'), market_data.get('close'),
-                        market_data.get('volume'), market_data.get('amount'),
-                        market_data.get('change_pct')
-                    ))
-                    self.conn.commit()
+                    with self.db_access.get_connection() as conn:
+                        cursor = conn.cursor()
 
-                logger.info(f"行情数据已添加到SQLite: {stock_code} ({trade_date})")
+                        cursor.execute(
+                            "SELECT COUNT(*) FROM market WHERE code = ? AND trade_date = ?",
+                            (stock_code, trade_date)
+                        )
+                        existed = cursor.fetchone()[0] > 0
+
+                        cursor.execute('''
+                            INSERT INTO market (code, trade_date, open, high, low, close, volume, amount, change_pct)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            ON CONFLICT(code, trade_date) DO UPDATE SET
+                                open = excluded.open,
+                                high = excluded.high,
+                                low = excluded.low,
+                                close = excluded.close,
+                                volume = excluded.volume,
+                                amount = excluded.amount,
+                                change_pct = excluded.change_pct
+                        ''', (
+                            stock_code, trade_date,
+                            market_data.get('open'), market_data.get('high'),
+                            market_data.get('low'), market_data.get('close'),
+                            market_data.get('volume'), market_data.get('amount'),
+                            market_data.get('change_pct')
+                        ))
+
+                if existed:
+                    logger.info(f"行情数据已更新(覆盖重复): {stock_code} ({trade_date})")
+                else:
+                    logger.info(f"行情数据已添加到SQLite: {stock_code} ({trade_date})")
                 self._cache_data(cache_key, market_data)
                 return True
 
@@ -4903,29 +5842,29 @@ class UnifiedDataManager:
                         self._cache_data(cache_key, cached_data)
                     return True
 
-            if self.conn and self._db_lock:
+            if self.db_access and self._db_lock:
                 with self._db_lock:
-                    cursor = self.conn.cursor()
-                    # SQL注入防护：验证列名白名单
-                    data_keys = [key for key in data.keys() if key != 'trade_date']
-                    validated_keys = self._validate_columns(data_keys, self._ALLOWED_MARKET_COLUMNS)
-                    if not validated_keys:
-                        logger.error(f"行情数据列名验证失败，无有效列: {data_keys}")
-                        return False
-                    set_clause = ', '.join([f"{key} = ?" for key in validated_keys])
-                    sql = f"UPDATE market SET {set_clause} WHERE code = ? AND trade_date = ?"
-                    params = [data[key] for key in validated_keys]
-                    params.extend([index_code, trade_date])
-                    cursor.execute(sql, params)
-                    self.conn.commit()
+                    with self.db_access.get_connection() as conn:
+                        cursor = conn.cursor()
+                        # SQL注入防护：验证列名白名单
+                        data_keys = [key for key in data.keys() if key != 'trade_date']
+                        validated_keys = self._validate_columns(data_keys, self._ALLOWED_MARKET_COLUMNS)
+                        if not validated_keys:
+                            logger.error(f"行情数据列名验证失败，无有效列: {data_keys}")
+                            return False
+                        set_clause = ', '.join([f"{key} = ?" for key in validated_keys])
+                        sql = f"UPDATE market SET {set_clause} WHERE code = ? AND trade_date = ?"
+                        params = [data[key] for key in validated_keys]
+                        params.extend([index_code, trade_date])
+                        cursor.execute(sql, params)
 
-                    if cursor.rowcount > 0:
-                        logger.info(f"行情数据已在SQLite更新: {index_code} ({trade_date})")
-                        cached_data = self._get_cached_data(cache_key)
-                        if cached_data:
-                            cached_data.update(data)
-                            self._cache_data(cache_key, cached_data)
-                        return True
+                        if cursor.rowcount > 0:
+                            logger.info(f"行情数据已在SQLite更新: {index_code} ({trade_date})")
+                            cached_data = self._get_cached_data(cache_key)
+                            if cached_data:
+                                cached_data.update(data)
+                                self._cache_data(cache_key, cached_data)
+                            return True
 
             logger.error("数据库不可用，无法更新行情数据")
             return False
@@ -4950,22 +5889,22 @@ class UnifiedDataManager:
                     logger.info(f"行情数据已从DuckDB删除: {index_code}")
                     deleted = True
 
-            if self.conn and self._db_lock:
+            if self.db_access and self._db_lock:
                 with self._db_lock:
-                    cursor = self.conn.cursor()
-                    sql = "DELETE FROM market WHERE code = ?"
-                    params = [index_code]
+                    with self.db_access.get_connection() as conn:
+                        cursor = conn.cursor()
+                        sql = "DELETE FROM market WHERE code = ?"
+                        params = [index_code]
 
-                    if date:
-                        sql += " AND trade_date = ?"
-                        params.append(date)
+                        if date:
+                            sql += " AND trade_date = ?"
+                            params.append(date)
 
-                    cursor.execute(sql, params)
-                    self.conn.commit()
+                        cursor.execute(sql, params)
 
-                    if cursor.rowcount > 0:
-                        logger.info(f"行情数据已从SQLite删除: {index_code}")
-                        deleted = True
+                        if cursor.rowcount > 0:
+                            logger.info(f"行情数据已从SQLite删除: {index_code}")
+                            deleted = True
 
             if deleted:
                 self._invalidate_cache(cache_pattern)

@@ -92,7 +92,11 @@ class OKXPlugin(HTTPAPIPluginTemplate):
                 '1hour': '1H', '2hour': '2H', '4hour': '4H', '6hour': '6H', '12hour': '12H',
                 'daily': '1D', 'D': '1D',
                 'weekly': '1W', 'W': '1W',
-                'monthly': '1M', 'M': '1M'
+                'monthly': '1M', 'M': '1M',
+                # R275 补齐系统标准周期键（UDM/Period 传值），防静默回退日线
+                '1': '1m', '5': '5m', '15': '15m', '30': '30m', '60': '60m',
+                '1m': '1m', '5m': '5m', '15m': '15m', '30m': '30m', '60m': '60m',
+                '1H': '1H', '1h': '1H'
             },
 
             # 限流配置（OKX：20次/2秒）
@@ -278,10 +282,8 @@ class OKXPlugin(HTTPAPIPluginTemplate):
             if not instruments_info or 'data' not in instruments_info:
                 return pd.DataFrame()
 
-            symbols_data = []
-
-            for inst in instruments_info['data']:
-                symbols_data.append({
+            symbols_data = [
+                {
                     'symbol': inst.get('instId', ''),
                     'base_asset': inst.get('baseCcy', ''),
                     'quote_asset': inst.get('quoteCcy', ''),
@@ -290,7 +292,9 @@ class OKXPlugin(HTTPAPIPluginTemplate):
                     'tick_size': float(inst.get('tickSz', 0)),
                     'lot_size': float(inst.get('lotSz', 0)),
                     'min_size': float(inst.get('minSz', 0)),
-                })
+                }
+                for inst in instruments_info['data']
+            ]
 
             df = pd.DataFrame(symbols_data)
             self.logger.info(f"获取OKX交易对列表成功，共 {len(df)} 个交易对")

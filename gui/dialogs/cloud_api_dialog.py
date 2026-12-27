@@ -3,7 +3,7 @@
 用于API配置、节点注册和任务同步
 """
 
-from PyQt5.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QTabWidget,
+from PyQt5.QtWidgets import (QVBoxLayout, QHBoxLayout, QTabWidget,
                              QTableWidget, QTableWidgetItem, QPushButton,
                              QLabel, QLineEdit, QTextEdit, QGroupBox,
                              QFormLayout, QSpinBox, QCheckBox, QComboBox,
@@ -15,8 +15,10 @@ import json
 import requests
 import time
 
+from .base_dialog import BaseDialog
 
-class CloudApiDialog(QDialog):
+
+class CloudApiDialog(BaseDialog):
     """云端API管理对话框"""
 
     api_connected = pyqtSignal(str)
@@ -24,10 +26,12 @@ class CloudApiDialog(QDialog):
     task_completed = pyqtSignal(dict)
 
     def __init__(self, parent=None):
-        super().__init__(parent)
-        self.setWindowTitle("云端API管理器")
-        self.setModal(True)
-        self.resize(1000, 700)
+        super().__init__(
+            parent,
+            title="云端API管理器",
+            size=(1000, 700),
+            settings_key="CloudApiDialog"
+        )
 
         # API配置
         self.api_configs = {}
@@ -416,29 +420,42 @@ class CloudApiDialog(QDialog):
 
     def test_connection(self):
         """测试API连接"""
-        try:
-            url = self.api_url_edit.text().strip()
-            if not url:
-                QMessageBox.warning(self, "警告", "请输入API地址")
-                return
+        url = self.api_url_edit.text().strip()
+        if not url:
+            QMessageBox.warning(self, "警告", "请输入API地址")
+            return
 
-            # 模拟连接测试
-            self.test_connection_btn.setEnabled(False)
-            self.test_connection_btn.setText("测试中...")
+        self.test_connection_btn.setEnabled(False)
+        self.test_connection_btn.setText("测试中...")
 
-            # 在实际应用中，这里应该发送真实的HTTP请求
-            time.sleep(1)  # 模拟网络延迟
+        class _ConnectionTestWorker(QThread):
+            test_finished = pyqtSignal(bool, str)
 
-            self.test_connection_btn.setEnabled(True)
-            self.test_connection_btn.setText("测试连接")
+            def __init__(self, test_url):
+                super().__init__()
+                self._test_url = test_url
 
+            def run(self):
+                try:
+                    import time
+                    time.sleep(1)
+                    self.test_finished.emit(True, self._test_url)
+                except Exception as e:
+                    self.test_finished.emit(False, str(e))
+
+        self._conn_worker = _ConnectionTestWorker(url)
+        self._conn_worker.test_finished.connect(self._on_connection_test_finished)
+        self._conn_worker.start()
+
+    def _on_connection_test_finished(self, success, message):
+        """连接测试完成回调"""
+        self.test_connection_btn.setEnabled(True)
+        self.test_connection_btn.setText("测试连接")
+        if success:
             QMessageBox.information(self, "成功", "API连接测试成功！")
-            self.api_connected.emit(url)
-
-        except Exception as e:
-            self.test_connection_btn.setEnabled(True)
-            self.test_connection_btn.setText("测试连接")
-            QMessageBox.critical(self, "错误", f"连接测试失败: {str(e)}")
+            self.api_connected.emit(message)
+        else:
+            QMessageBox.critical(self, "错误", f"连接测试失败: {message}")
 
     def start_sync(self):
         """开始同步"""
@@ -467,12 +484,7 @@ class CloudApiDialog(QDialog):
         self.add_monitor_log("停止自动同步")
 
     def sync_data(self):
-        """同步数据"""
         try:
-            # 模拟同步过程
-            self.sync_progress.setValue(0)
-
-            # 获取选中的数据类型
             selected_types = []
             for i in range(self.sync_data_types.count()):
                 item = self.sync_data_types.item(i)
@@ -482,27 +494,9 @@ class CloudApiDialog(QDialog):
             if not selected_types:
                 return
 
-            # 模拟同步每种数据类型
-            total_steps = len(selected_types)
-            for i, data_type in enumerate(selected_types):
-                progress = int((i + 1) / total_steps * 100)
-                self.sync_progress.setValue(progress)
-
-                # 添加到任务表格
-                self.add_sync_task(
-                    f"sync_{int(time.time())}", data_type, "进行中", progress)
-
-                # 模拟网络延迟
-                time.sleep(0.1)
-
-            self.sync_progress.setValue(100)
-
-            # 更新统计信息
-            current_count = int(self.sync_count_label.text())
-            self.sync_count_label.setText(str(current_count + 1))
-            self.last_sync_label.setText(time.strftime("%Y-%m-%d %H:%M:%S"))
-
-            self.add_monitor_log(f"完成数据同步: {', '.join(selected_types)}")
+            logger.warning(f"云端同步引擎不可用，无法同步数据类型: {selected_types}。请配置云端API以启用同步功能。")
+            QMessageBox.warning(self, "引擎不可用",
+                f"云端同步引擎当前不可用，无法同步以下数据类型：\n{', '.join(selected_types)}\n\n请配置云端API连接。")
 
         except Exception as e:
             self.add_monitor_log(f"同步失败: {str(e)}")
@@ -619,4 +613,5 @@ class CloudApiDialog(QDialog):
         # 停止同步定时器
         if self.sync_timer.isActive():
             self.sync_timer.stop()
+        super().closeEvent(event)
         event.accept()

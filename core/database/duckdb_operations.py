@@ -9,12 +9,16 @@ DuckDB数据操作接口
 - 事务管理
 - 查询性能监控
 
+注意: update_data 和 delete_data 方法当前无调用方，仅为死代码保留。
+      如后续启用，需确保 where_conditions 使用 Dict[str, Any] 参数化查询格式。
+
 作者: FactorWeave-Quant团队
 版本: 1.0
 """
 
 import time
 import pandas as pd
+import re
 from typing import Dict, Any, Optional, List, Tuple, Union
 from pathlib import Path
 from dataclasses import dataclass
@@ -22,8 +26,37 @@ from datetime import datetime, date
 from contextlib import contextmanager
 import json
 
+from ..quant_rules import validate_sql_identifier
 from .duckdb_manager import DuckDBConnectionManager, get_connection_manager
 from .table_manager import DynamicTableManager, TableType, get_table_manager
+
+
+_SAFE_TABLE_NAME_PATTERN = re.compile(r'^[a-zA-Z_][a-zA-Z0-9_]*$')
+
+# R251 修复: K线统一表名与表结构列
+# 与 asset_database_manager._generate_table_name (L1479) 保持一致, 所有资产类型统一。
+KLINE_TABLE_NAME = 'historical_kline_data'
+# historical_kline_data 表结构列 (对齐 asset_database_manager._generate_create_table_sql 的
+# DataType.HISTORICAL_KLINE 分支, L1548-1571)
+KLINE_TABLE_COLUMNS = {
+    'symbol', 'data_source', 'timestamp', 'frequency',
+    'open', 'high', 'low', 'close', 'volume', 'amount',
+    'turnover', 'adj_close', 'adj_factor', 'adj_type', 'adj_source',
+    'turnover_rate', 'vwap',
+}
+# 上游字段 -> 表字段 列名映射
+KLINE_COLUMN_MAPPING = {
+    'code': 'symbol',
+    'date': 'timestamp',
+    'datetime': 'timestamp',
+}
+
+
+def _validate_table_name(table_name: str) -> str:
+    """校验表名，防止SQL注入"""
+    if not _SAFE_TABLE_NAME_PATTERN.match(table_name):
+        raise ValueError(f"非法的表名: '{table_name}'，只允许字母、数字和下划线，且不能以数字开头")
+    return table_name
 
 
 @dataclass
@@ -103,6 +136,8 @@ class DuckDBOperations:
         start_time = time.time()
 
         try:
+            _validate_table_name(table_name)
+
             if data.empty:
                 return InsertResult(
                     success=True,
@@ -115,8 +150,13 @@ class DuckDBOperations:
             batch_count = (total_rows + batch_size - 1) // batch_size
             rows_inserted = 0
             failed_batches = []
+            skipped_batches = []  # R258-P0: 全列漂移跳过批次 (不记 failed, 避免连带回滚有效批次)
 
             with self.connection_manager.get_connection(database_path) as conn:
+                # R258-P0: 查询表结构存在的列 (过滤上游漂移列, 如财务 total_revenue 等
+                # 不在统一表 schema 的列)。查询失败返回 None → 不过滤 (保持原行为)。
+                table_columns = self._get_table_columns(conn, table_name)
+
                 # 开始事务
                 conn.execute("BEGIN TRANSACTION")
 
@@ -124,6 +164,23 @@ class DuckDBOperations:
                     for i in range(0, total_rows, batch_size):
                         batch_data = data.iloc[i:i + batch_size]
                         batch_index = i // batch_size
+
+                        # R258-P0: 过滤表结构不存在的列 (防止 Binder Error → 全事务
+                        # ROLLBACK → 整批数据 0 行落库, 参照 K线 keep_columns 先例 :355-357)
+                        if table_columns is not None:
+                            drop_cols = [c for c in batch_data.columns if c not in table_columns]
+                            if drop_cols:
+                                keep_cols = [c for c in batch_data.columns if c in table_columns]
+                                batch_data = batch_data[keep_cols] if keep_cols else batch_data.iloc[0:0]
+                                if batch_data.empty:
+                                    # R258-P0 (交叉审查 P2): 全列漂移 = 数据本身无法落库
+                                    # (上游漂移), 跳过不记 failed → 避免 ROLLBACK 连带丢弃
+                                    # 同事务中本可成功的有效批次
+                                    skipped_batches.append(batch_index)
+                                    logger.warning(
+                                        f"批次 {batch_index} 全列漂移跳过 (列不在表结构): {drop_cols}")
+                                    continue
+                                logger.debug(f"过滤漂移列 {table_name}: {drop_cols}")
 
                         try:
                             if upsert and conflict_columns:
@@ -138,10 +195,12 @@ class DuckDBOperations:
                         except Exception as e:
                             logger.error(f"批次 {batch_index} 插入失败: {e}")
                             failed_batches.append(batch_index)
-                            # 继续处理下一批次
 
-                    # 提交事务
-                    conn.execute("COMMIT")
+                    if failed_batches:
+                        conn.execute("ROLLBACK")
+                        rows_inserted = 0
+                    else:
+                        conn.execute("COMMIT")
 
                     execution_time = time.time() - start_time
 
@@ -178,24 +237,183 @@ class DuckDBOperations:
                 error_message=str(e)
             )
 
+    # ------------------------------------------------------------------
+    # R251 修复: K线数据专用接口, 统一读写 historical_kline_data 表
+    # (与 asset_database_manager._generate_table_name 一致, 与读取端
+    #  unified_data_manager._get_kdata_from_duckdb 的表名保持一致)
+    # ------------------------------------------------------------------
+
+    def insert_kline_data(self, stock_code: str, period: str, data: pd.DataFrame,
+                          database_path: Optional[str] = None) -> InsertResult:
+        """
+        将K线DataFrame写入统一 historical_kline_data 表
+
+        Args:
+            stock_code: 股票/资产代码
+            period: 周期 (D/W/M/1/5/15/30/60 等, 内部转 DuckDB frequency)
+            data: K线DataFrame (支持 code/date/datetime 列名, 内部自动映射)
+            database_path: 数据库路径(不传则使用默认资产库路径)
+
+        Returns:
+            插入结果
+        """
+        try:
+            if data is None or data.empty:
+                return InsertResult(success=True, rows_inserted=0, execution_time=0.0, batch_count=0)
+
+            if not database_path:
+                database_path = self._get_default_asset_database_path()
+                if not database_path:
+                    return InsertResult(
+                        success=False, rows_inserted=0, execution_time=0.0, batch_count=0,
+                        error_message="无法解析默认资产数据库路径"
+                    )
+
+            prepared = self._prepare_kline_dataframe(data, stock_code, period)
+            if prepared.empty:
+                return InsertResult(
+                    success=False, rows_inserted=0, execution_time=0.0, batch_count=0,
+                    error_message=f"K线数据列无法映射到 {KLINE_TABLE_NAME} 表结构: {list(data.columns)}"
+                )
+
+            return self.insert_dataframe(
+                database_path=database_path,
+                table_name=KLINE_TABLE_NAME,
+                data=prepared,
+                upsert=True,
+                conflict_columns=['symbol', 'data_source', 'timestamp', 'frequency']
+            )
+
+        except Exception as e:
+            logger.error(f"插入K线数据失败 {stock_code} ({period}): {e}")
+            return InsertResult(
+                success=False, rows_inserted=0, execution_time=0.0, batch_count=0,
+                error_message=str(e)
+            )
+
+    def delete_kline_data(self, stock_code: str, period: str,
+                          database_path: Optional[str] = None) -> bool:
+        """
+        删除指定股票指定周期的历史K线数据
+
+        Args:
+            stock_code: 股票/资产代码
+            period: 周期 (D/W/M/1/5/15/30/60 等, 内部转 DuckDB frequency)
+            database_path: 数据库路径(不传则使用默认资产库路径)
+
+        Returns:
+            bool: 删除是否成功
+        """
+        try:
+            if not stock_code:
+                return False
+
+            from ..plugin_types import Period
+            frequency = Period.to_duckdb_frequency(period) if period else None
+
+            if not database_path:
+                database_path = self._get_default_asset_database_path()
+            if not database_path:
+                logger.error("无法解析默认资产数据库路径，删除K线数据失败")
+                return False
+
+            with self.connection_manager.get_connection(database_path) as conn:
+                if frequency:
+                    conn.execute(
+                        f"DELETE FROM {KLINE_TABLE_NAME} WHERE symbol = ? AND frequency = ?",
+                        [stock_code, frequency]
+                    )
+                else:
+                    conn.execute(
+                        f"DELETE FROM {KLINE_TABLE_NAME} WHERE symbol = ?",
+                        [stock_code]
+                    )
+
+            logger.info(f"K线数据已从DuckDB删除: {stock_code}, frequency={frequency}")
+            return True
+
+        except Exception as e:
+            logger.error(f"删除K线数据失败 {stock_code} ({period}): {e}")
+            return False
+
+    def _prepare_kline_dataframe(self, data: pd.DataFrame, stock_code: str, period: str) -> pd.DataFrame:
+        """
+        将K线DataFrame列名映射到 historical_kline_data 表结构
+
+        - code → symbol, date/datetime → timestamp
+        - 补充 symbol / timestamp / frequency / data_source 列
+        - 仅保留表结构存在的列
+        """
+        try:
+            if data is None or data.empty:
+                return data if data is not None else pd.DataFrame()
+
+            prepared = data.copy()
+
+            # 1. 列名统一映射: code→symbol, date/datetime→timestamp
+            for src, dst in KLINE_COLUMN_MAPPING.items():
+                if src in prepared.columns and dst not in prepared.columns:
+                    prepared = prepared.rename(columns={src: dst})
+
+            # 2. 保证关键列存在
+            if 'symbol' not in prepared.columns:
+                prepared['symbol'] = stock_code
+
+            if 'timestamp' not in prepared.columns:
+                if 'datetime' in prepared.columns:
+                    prepared['timestamp'] = pd.to_datetime(prepared['datetime'])
+                else:
+                    logger.warning(f"K线数据缺少时间列: {list(prepared.columns)}")
+                    return pd.DataFrame()
+            else:
+                prepared['timestamp'] = pd.to_datetime(prepared['timestamp'])
+
+            if 'frequency' not in prepared.columns:
+                from ..plugin_types import Period
+                prepared['frequency'] = Period.to_duckdb_frequency(period)
+
+            if 'data_source' not in prepared.columns:
+                prepared['data_source'] = 'unified_data_manager'
+
+            # 3. 仅保留表结构存在的列
+            keep_columns = [col for col in prepared.columns if col in KLINE_TABLE_COLUMNS]
+            return prepared[keep_columns].copy()
+
+        except Exception as e:
+            logger.error(f"K线数据列名映射失败 {stock_code}: {e}")
+            return pd.DataFrame()
+
+    def _get_default_asset_database_path(self) -> Optional[str]:
+        """获取默认资产数据库路径(STOCK_A), 供未显式传入 database_path 时使用"""
+        try:
+            from ..asset_database_manager import get_asset_database_manager
+            from ..plugin_types import AssetType
+            return get_asset_database_manager().get_database_path(AssetType.STOCK_A)
+        except Exception as e:
+            logger.warning(f"获取默认资产数据库路径失败: {e}")
+            return None
+
+    def _get_table_columns(self, conn, table_name: str) -> Optional[List[str]]:
+        """查询表结构存在的列名列表 (R258-P0: 用于过滤上游漂移列)
+
+        查询失败返回 None → 调用方不过滤 (保持原行为, 不阻断主链路)。
+        """
+        try:
+            rows = conn.execute(
+                "SELECT column_name FROM information_schema.columns "
+                "WHERE table_name = ?",
+                [table_name],
+            ).fetchall()
+            return [r[0] for r in rows]
+        except Exception as e:
+            logger.warning(f"查询表结构列失败 {table_name}: {e}")
+            return None
+
     def _insert_batch(self, conn, table_name: str, batch_data: pd.DataFrame):
         """插入单个批次数据"""
-        # 使用DuckDB的高效批量插入，明确指定列名
-        columns = list(batch_data.columns)
-
-        # 修复：过滤SQL关键字和函数名，并用双引号引用列名
-        sql_keywords = {
-            'CURRENT_TIMESTAMP', 'NOW', 'CURRENT_DATE', 'CURRENT_TIME',
-            'DEFAULT', 'NULL', 'TRUE', 'FALSE', 'SELECT', 'INSERT', 'UPDATE',
-            'DELETE', 'FROM', 'WHERE', 'ORDER', 'GROUP', 'BY', 'HAVING',
-            'LIMIT', 'OFFSET', 'AS', 'ON', 'IN', 'EXISTS', 'LIKE', 'AND', 'OR', 'NOT'
-        }
-        safe_columns = [col for col in columns if col.upper() not in sql_keywords]
-        if len(safe_columns) != len(columns):
-            removed_cols = [col for col in columns if col.upper() in sql_keywords]
-            logger.warning(f"[批量插入] 过滤掉SQL关键字列名: {removed_cols}")
-
-        columns_str = ', '.join(f'"{col}"' for col in safe_columns)
+        _validate_table_name(table_name)
+        columns = [validate_sql_identifier(str(c)) for c in batch_data.columns]
+        columns_str = ', '.join(f'"{col}"' for col in columns)
 
         conn.register('temp_batch', batch_data)
         conn.execute(f"INSERT INTO {table_name} ({columns_str}) SELECT {columns_str} FROM temp_batch")
@@ -204,36 +422,22 @@ class DuckDBOperations:
     def _upsert_batch(self, conn, table_name: str, batch_data: pd.DataFrame,
                       conflict_columns: List[str]):
         """Upsert单个批次数据"""
-        # 构建upsert SQL
-        columns = list(batch_data.columns)
+        _validate_table_name(table_name)
+        columns = [validate_sql_identifier(str(c)) for c in batch_data.columns]
+        conflict_columns = [validate_sql_identifier(str(c)) for c in conflict_columns]
 
-        # 修复：过滤SQL关键字和函数名，并用双引号引用列名
-        sql_keywords = {
-            'CURRENT_TIMESTAMP', 'NOW', 'CURRENT_DATE', 'CURRENT_TIME',
-            'DEFAULT', 'NULL', 'TRUE', 'FALSE', 'SELECT', 'INSERT', 'UPDATE',
-            'DELETE', 'FROM', 'WHERE', 'ORDER', 'GROUP', 'BY', 'HAVING',
-            'LIMIT', 'OFFSET', 'AS', 'ON', 'IN', 'EXISTS', 'LIKE', 'AND', 'OR', 'NOT'
-        }
-        safe_columns = [col for col in columns if col.upper() not in sql_keywords]
-        if len(safe_columns) != len(columns):
-            removed_cols = [col for col in columns if col.upper() in sql_keywords]
-            logger.warning(f"[批量Upsert] 过滤掉SQL关键字列名: {removed_cols}")
+        conflict_cols = ', '.join(f'"{col}"' for col in conflict_columns)
 
-        conflict_cols = ', '.join(f'"{col}"' for col in conflict_columns if col.upper() not in sql_keywords)
-
-        # 构建UPDATE SET子句
         update_clauses = []
-        for col in safe_columns:
+        for col in columns:
             if col not in conflict_columns:
                 update_clauses.append(f'"{col}" = EXCLUDED."{col}"')
 
         update_set = ', '.join(update_clauses)
 
-        # 注册临时表
         conn.register('temp_batch', batch_data)
 
-        # 执行upsert
-        columns_str = ', '.join(f'"{col}"' for col in safe_columns)
+        columns_str = ', '.join(f'"{col}"' for col in columns)
         upsert_sql = f"""
         INSERT INTO {table_name} ({columns_str})
         SELECT {columns_str} FROM temp_batch
@@ -262,16 +466,19 @@ class DuckDBOperations:
         start_time = time.time()
 
         try:
+            _validate_table_name(table_name)
+
             with self.connection_manager.get_connection(database_path) as conn:
                 if custom_sql:
-                    # 使用自定义SQL
                     query_sql = custom_sql
+                    query_params = None
                 else:
-                    # 构建查询SQL
-                    query_sql = self._build_query_sql(table_name, query_filter)
+                    query_sql, query_params = self._build_query_sql(table_name, query_filter)
 
-                # 执行查询
-                result_df = conn.execute(query_sql).df()
+                if query_params:
+                    result_df = conn.execute(query_sql, query_params).df()
+                else:
+                    result_df = conn.execute(query_sql).df()
 
                 execution_time = time.time() - start_time
 
@@ -310,25 +517,30 @@ class DuckDBOperations:
                 error_message=str(e)
             )
 
-    def _build_query_sql(self, table_name: str, query_filter: Optional[QueryFilter]) -> str:
-        """构建查询SQL"""
+    def _build_query_sql(self, table_name: str, query_filter: Optional[QueryFilter]) -> tuple:
+        """构建查询SQL，返回(sql, params)元组以支持参数化查询"""
+        _validate_table_name(table_name)
         sql_parts = [f"SELECT * FROM {table_name}"]
         where_conditions = []
+        params = []
 
         if query_filter:
             # 符号过滤
             if query_filter.symbols:
-                symbols_str = "', '".join(query_filter.symbols)
-                where_conditions.append(f"symbol IN ('{symbols_str}')")
+                placeholders = ", ".join(["?"] * len(query_filter.symbols))
+                where_conditions.append(f"symbol IN ({placeholders})")
+                params.extend(query_filter.symbols)
 
             # 日期范围过滤
             if query_filter.start_date:
                 start_date_str = self._format_date(query_filter.start_date)
-                where_conditions.append(f"{query_filter.date_column} >= '{start_date_str}'")
+                where_conditions.append(f"{query_filter.date_column} >= ?")
+                params.append(start_date_str)
 
             if query_filter.end_date:
                 end_date_str = self._format_date(query_filter.end_date)
-                where_conditions.append(f"{query_filter.date_column} <= '{end_date_str}'")
+                where_conditions.append(f"{query_filter.date_column} <= ?")
+                params.append(end_date_str)
 
             # 自定义WHERE条件
             if query_filter.where_conditions:
@@ -338,12 +550,15 @@ class DuckDBOperations:
             if query_filter.additional_filters:
                 for key, value in query_filter.additional_filters.items():
                     if isinstance(value, str):
-                        where_conditions.append(f"{key} = '{value}'")
+                        where_conditions.append(f"{key} = ?")
+                        params.append(value)
                     elif isinstance(value, (int, float)):
-                        where_conditions.append(f"{key} = {value}")
+                        where_conditions.append(f"{key} = ?")
+                        params.append(value)
                     elif isinstance(value, list):
-                        values_str = "', '".join(str(v) for v in value)
-                        where_conditions.append(f"{key} IN ('{values_str}')")
+                        placeholders = ", ".join(["?"] * len(value))
+                        where_conditions.append(f"{key} IN ({placeholders})")
+                        params.extend([str(v) for v in value])
 
         # 添加WHERE子句
         if where_conditions:
@@ -357,7 +572,7 @@ class DuckDBOperations:
         if query_filter and query_filter.limit:
             sql_parts.append(f"LIMIT {query_filter.limit}")
 
-        return " ".join(sql_parts)
+        return " ".join(sql_parts), params
 
     def _format_date(self, date_value: Union[str, datetime, date]) -> str:
         """格式化日期"""
@@ -371,7 +586,7 @@ class DuckDBOperations:
             return str(date_value)
 
     def update_data(self, database_path: str, table_name: str,
-                    update_data: Dict[str, Any], where_conditions: List[str]) -> bool:
+                    update_data: Dict[str, Any], where_conditions: Dict[str, Any]) -> bool:
         """
         更新数据
 
@@ -379,29 +594,32 @@ class DuckDBOperations:
             database_path: 数据库路径
             table_name: 表名
             update_data: 更新数据字典
-            where_conditions: WHERE条件列表
+            where_conditions: WHERE条件字典 (key=column, value=condition_value)
 
         Returns:
             更新是否成功
         """
         try:
-            # 构建UPDATE SQL
+            _validate_table_name(table_name)
+
             set_clauses = []
+            params = []
             for key, value in update_data.items():
-                if isinstance(value, str):
-                    set_clauses.append(f"{key} = '{value}'")
-                elif value is None:
-                    set_clauses.append(f"{key} = NULL")
-                else:
-                    set_clauses.append(f"{key} = {value}")
+                set_clauses.append(f"{validate_sql_identifier(str(key))} = ?")
+                params.append(value)
+
+            where_parts = []
+            for key, value in where_conditions.items():
+                where_parts.append(f"{validate_sql_identifier(str(key))} = ?")
+                params.append(value)
 
             set_clause = ", ".join(set_clauses)
-            where_clause = " AND ".join(where_conditions)
+            where_clause = " AND ".join(where_parts)
 
             update_sql = f"UPDATE {table_name} SET {set_clause} WHERE {where_clause}"
 
             with self.connection_manager.get_connection(database_path) as conn:
-                result = conn.execute(update_sql)
+                result = conn.execute(update_sql, params)
                 affected_rows = result.fetchall() if hasattr(result, 'fetchall') else 0
 
                 logger.info(f"数据更新完成: {table_name}, 影响 {affected_rows} 行")
@@ -412,24 +630,32 @@ class DuckDBOperations:
             return False
 
     def delete_data(self, database_path: str, table_name: str,
-                    where_conditions: List[str]) -> bool:
+                    where_conditions: Dict[str, Any]) -> bool:
         """
         删除数据
 
         Args:
             database_path: 数据库路径
             table_name: 表名
-            where_conditions: WHERE条件列表
+            where_conditions: WHERE条件字典 (key=column, value=condition_value)
 
         Returns:
             删除是否成功
         """
         try:
-            where_clause = " AND ".join(where_conditions)
+            _validate_table_name(table_name)
+
+            where_parts = []
+            params = []
+            for key, value in where_conditions.items():
+                where_parts.append(f"{validate_sql_identifier(str(key))} = ?")
+                params.append(value)
+
+            where_clause = " AND ".join(where_parts)
             delete_sql = f"DELETE FROM {table_name} WHERE {where_clause}"
 
             with self.connection_manager.get_connection(database_path) as conn:
-                result = conn.execute(delete_sql)
+                result = conn.execute(delete_sql, params)
                 affected_rows = result.fetchall() if hasattr(result, 'fetchall') else 0
 
                 logger.info(f"数据删除完成: {table_name}, 影响 {affected_rows} 行")
@@ -484,7 +710,7 @@ class DuckDBOperations:
                 # 尝试获取DataFrame结果
                 try:
                     result_df = result.df()
-                except:
+                except Exception:
                     # 如果不是SELECT语句，创建空DataFrame
                     result_df = pd.DataFrame()
 
@@ -524,6 +750,8 @@ class DuckDBOperations:
             统计信息
         """
         try:
+            _validate_table_name(table_name)
+
             with self.connection_manager.get_connection(database_path) as conn:
                 # 获取行数
                 row_count = conn.execute(f"SELECT COUNT(*) FROM {table_name}").fetchone()[0]
@@ -565,6 +793,8 @@ class DuckDBOperations:
             优化是否成功
         """
         try:
+            _validate_table_name(table_name)
+
             with self.connection_manager.get_connection(database_path) as conn:
                 # DuckDB的优化操作
                 conn.execute(f"ANALYZE {table_name}")
@@ -649,34 +879,24 @@ class DuckDBOperations:
             查询结果
         """
         try:
-            # 如果有参数，替换占位符
-            if params:
-                # 将?占位符替换为实际值
-                formatted_query = query
-                for i, param in enumerate(params):
-                    # 处理datetime对象，转换为ISO格式字符串并加引号
-                    if isinstance(param, (datetime, pd.Timestamp)):
-                        formatted_query = formatted_query.replace('?', f"'{param.isoformat()}'", 1)
-                    # 处理字符串参数，需要加引号
-                    elif isinstance(param, str):
-                        formatted_query = formatted_query.replace('?', f"'{param}'", 1)
-                    # 处理其他类型，直接转换为字符串
-                    else:
-                        formatted_query = formatted_query.replace('?', str(param), 1)
-            else:
-                formatted_query = query
+            start_time = time.time()
 
-            # 使用query_data执行查询
-            # 从查询中提取表名（简单处理）
-            table_name = self._extract_table_name(formatted_query)
+            with self.connection_manager.get_connection(database_path) as conn:
+                if params:
+                    result = conn.execute(query, params).fetchdf()
+                else:
+                    result = conn.execute(query).fetchdf()
 
-            result = self.query_data(
-                database_path=database_path,
-                table_name=table_name,
-                custom_sql=formatted_query
+            execution_time = time.time() - start_time
+
+            return QueryResult(
+                data=result,
+                execution_time=execution_time,
+                row_count=len(result),
+                columns=list(result.columns) if not result.empty else [],
+                query_sql=query,
+                success=True
             )
-
-            return result
 
         except Exception as e:
             logger.error(f"执行查询失败: {e}")

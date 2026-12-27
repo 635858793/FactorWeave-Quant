@@ -11,7 +11,7 @@ import pandas as pd
 from typing import Dict, Any, List, Optional
 from datetime import datetime, timedelta
 from PyQt5.QtWidgets import (
-    QDialog, QVBoxLayout, QHBoxLayout, QTabWidget, QWidget,
+    QVBoxLayout, QHBoxLayout, QTabWidget, QWidget,
     QTableWidget, QTableWidgetItem, QLabel, QLineEdit, QComboBox,
     QGroupBox, QFormLayout, QPushButton, QDateEdit, QSpinBox,
     QHeaderView, QFileDialog, QMessageBox, QProgressDialog,
@@ -20,6 +20,8 @@ from PyQt5.QtWidgets import (
 )
 from PyQt5.QtCore import Qt, pyqtSignal, QDate, QThread, pyqtSlot
 from PyQt5.QtGui import QFont, QPixmap
+
+from .base_dialog import BaseDialog
 
 logger = logger
 
@@ -51,12 +53,12 @@ class DataUpdateThread(QThread):
                 progress = int((i + 1) / total * 100)
                 self.progress_updated.emit(progress)
 
-            self.finished_signal.emit(True, "数据更新完成")
+            self.finished_signal.emit(False, "数据更新引擎不可用，无法执行真实数据更新。请配置数据源连接。")
 
         except Exception as e:
             self.finished_signal.emit(False, f"数据更新失败: {e}")
 
-class HistoryDataDialog(QDialog):
+class HistoryDataDialog(BaseDialog):
     """历史数据管理对话框"""
 
     # 信号
@@ -72,7 +74,13 @@ class HistoryDataDialog(QDialog):
             parent: 父窗口
             stock_service: 股票服务
         """
-        super().__init__(parent)
+        super().__init__(
+            parent,
+            title="历史数据管理",
+            min_size=(1000, 800),
+            size=(1000, 800),
+            settings_key="HistoryDataDialog"
+        )
         self.stock_service = stock_service
         self.current_stock = None
         self.current_data = None
@@ -82,10 +90,6 @@ class HistoryDataDialog(QDialog):
 
     def _setup_ui(self) -> None:
         """设置UI"""
-        self.setWindowTitle("历史数据管理")
-        self.setModal(True)
-        self.resize(1000, 800)
-
         layout = QVBoxLayout(self)
 
         # 创建选项卡
@@ -599,10 +603,8 @@ class HistoryDataDialog(QDialog):
 
             progress.close()
 
-            # 发送导入完成信号
-            self.data_imported.emit(file_path)
-
-            QMessageBox.information(self, "成功", f"数据导入完成\n文件: {file_path}")
+            logger.warning("数据导入引擎不可用，无法执行真实导入。请配置数据导入引擎。")
+            QMessageBox.warning(self, "引擎不可用", f"数据导入引擎当前不可用，无法导入:\n{file_path}")
 
         except Exception as e:
             logger.error(f"导入数据失败: {e}")
@@ -800,3 +802,11 @@ class HistoryDataDialog(QDialog):
         """毫秒级睡眠"""
         import time
         time.sleep(msecs / 1000.0)
+
+    def closeEvent(self, event):
+        """关闭事件处理（R248 修复：更新中关闭对话框前先停止更新线程，避免 QThread GC 崩溃）"""
+        try:
+            self._stop_update()
+        except Exception as e:
+            logger.error(f"关闭对话框停止更新线程异常: {e}")
+        super().closeEvent(event)

@@ -392,7 +392,9 @@ class DatabaseMaintenanceEngine:
             for table in tables_result:
                 table_name = table[0]
                 try:
-                    count_result = conn.execute(f"SELECT COUNT(*) FROM {table_name}").fetchone()
+                    from .quant_rules import validate_sql_identifier
+                    count_result = conn.execute(
+                        f"SELECT COUNT(*) FROM {validate_sql_identifier(table_name)}").fetchone()
                     record_count += count_result[0] if count_result else 0
                 except Exception as e:
                     issues.append(f"无法统计表 {table_name} 的记录数: {e}")

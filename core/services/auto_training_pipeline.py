@@ -107,7 +107,8 @@ class AutoTrainingPipeline:
         if not self._container:
             raise ValueError("无法获取服务容器，请确保服务容器已初始化")
         
-        self._event_bus = event_bus or get_event_bus()
+        # HVD-241-P1-B: event_bus or → is not None (EventBus __len__ falsy 陷阱, R240-P0-007)
+        self._event_bus = event_bus if event_bus is not None else get_event_bus()
         
         # 解析核心依赖服务
         self._data_collector = self._container.resolve(TrainingDataCollector)
@@ -532,9 +533,9 @@ class AutoTrainingPipeline:
                 model_path = version_info['model_path']
                 
                 # 加载模型
-                import pickle
+                from utils.safe_pickle import safe_load
                 with open(model_path, 'rb') as f:
-                    model = pickle.load(f)
+                    model = safe_load(f)
                 
                 # 更新 AI 选股器
                 # 这里需要根据实际情况更新

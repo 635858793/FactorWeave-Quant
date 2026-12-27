@@ -95,6 +95,18 @@ class VirtualRenderStyle:
     # 特定图表类型样式（可选）
     candle_up_color: str = '#ff0000'  # K线阳线颜色
     candle_down_color: str = '#00ff00'  # K线阴线颜色
+    candle_limit_up_color: str = '#FF9800'  # K线涨停颜色（橙色）
+    candle_limit_down_color: str = '#AB47BC'  # K线跌停颜色（紫色）
+
+    # 成交量四色（R292：涨红/跌绿/涨停橙/跌停紫，与 K 线判定一致）
+    # volume_* 专属键优先，未设置时回退到 K 线同款 up/down 键
+    up_color: str = '#ff0000'  # 涨（红）
+    down_color: str = '#00ff00'  # 跌（绿）
+    limit_up_color: str = '#FF9800'  # 涨停（橙）
+    limit_down_color: str = '#AB47BC'  # 跌停（紫）
+    volume_up_color: Optional[str] = None  # 成交量专属涨色，None 时回退 up_color
+    volume_down_color: Optional[str] = None  # 成交量专属跌色，None 时回退 down_color
+
     line_style: str = '-'  # 折线图线条样式
     point_size: float = 2.0  # 散点图点大小
 
@@ -446,7 +458,7 @@ class ViewportTracker:
         if len(recent_scrolls) < 2:
             return self.last_visible_rect
             
-        avg_velocity = sum(s['velocity'] for s in recent_scrolls) / len(recent_scrolls)
+        avg_velocity = np.mean([s['velocity'] for s in recent_scrolls])
         predicted_y = self.last_visible_rect.y() + avg_velocity * 0.016  # 预测下一帧（60fps）
         
         return QRectF(
@@ -515,8 +527,8 @@ class ChunkRenderer:
             else:
                 quality_level = 1
             
-            # 聚合数据
-            aggregated_data, actual_quality = self.aggregator.aggregate_chunk(
+            # 聚合数据（aggregate_chunk 返回单值 np.ndarray，L336-370；勿双值解包）
+            aggregated_data = self.aggregator.aggregate_chunk(
                 data, start_idx, end_idx, quality_level)
             
             # 创建渲染块
@@ -590,23 +602,8 @@ class VirtualScrollRenderer(QObject):
         self._cache_hit_count = 0
         self._cache_miss_count = 0
         
-        # WebGPU渲染器集成
-        try:
-            from core.webgpu import GPURendererConfig, WebGPURenderer
-            self.webgpu_renderer = WebGPURenderer(GPURendererConfig(
-                preferred_backend="moderngl"  # 尝试使用ModernGL后端
-            ))
-            # 尝试初始化WebGPU渲染器
-            self.gpu_acceleration_enabled = self.webgpu_renderer.initialize()
-            self.gpu_acceleration_toggled.emit(self.gpu_acceleration_enabled)
-            
-            if self.gpu_acceleration_enabled:
-                logger.info("WebGPU渲染器集成成功，将使用GPU加速渲染")
-            else:
-                logger.warning("⚠️ WebGPU渲染器初始化失败，将使用CPU渲染")
-        except Exception as e:
-            logger.warning(f"WebGPU渲染器集成失败: {e}")
-            self.gpu_acceleration_enabled = False
+        # WebGPU 假渲染器集成已按架构决策移除，统一走 CPU 渲染路径
+        self.gpu_acceleration_enabled = False
         
         # 性能监控
         self.render_times = deque(maxlen=100)
@@ -744,7 +741,7 @@ class VirtualScrollRenderer(QObject):
     
     def _render_loop(self):
         """渲染循环"""
-        if not self.data_source is not None:
+        if self.data_source is None:
             return
         
         frame_start_time = time.time()
@@ -777,7 +774,7 @@ class VirtualScrollRenderer(QObject):
             self._adaptive_quality_adjustment()
         
         # 性能监控
-        avg_frame_time = sum(self.frame_times) / len(self.frame_times)
+        avg_frame_time = np.mean(self.frame_times)
         if avg_frame_time > self.config.max_render_time_ms:
             self.performance_warning.emit(
                 f"平均帧时间过长: {avg_frame_time:.1f}ms", avg_frame_time)
@@ -787,7 +784,7 @@ class VirtualScrollRenderer(QObject):
         if len(self.frame_times) < 10:  # 至少10帧数据
             return
         
-        avg_frame_time = sum(self.frame_times) / len(self.frame_times)
+        avg_frame_time = np.mean(self.frame_times)
         
         if avg_frame_time > self.config.max_render_time_ms * 1.5:
             # 性能严重不达标，大幅降低质量
@@ -805,7 +802,7 @@ class VirtualScrollRenderer(QObject):
     def get_performance_stats(self) -> Dict[str, Any]:
         """获取性能统计，包括缓存统计信息"""
         stats = {
-            'avg_render_time_ms': sum(self.render_times) / len(self.render_times) if self.render_times else 0.0,
+            'avg_render_time_ms': np.mean(self.render_times) if self.render_times else 0.0,
             'max_render_time_ms': max(self.render_times) if self.render_times else 0.0,
             'min_render_time_ms': min(self.render_times) if self.render_times else 0.0,
             'current_quality_level': self.quality_level,
@@ -814,7 +811,7 @@ class VirtualScrollRenderer(QObject):
             'total_data_points': self._total_data_points,
             'virtual_scrolling_enabled': self._is_enabled,
             'gpu_acceleration_enabled': self.gpu_acceleration_enabled,
-            'frame_rate': 1.0 / (sum(self.frame_times) / len(self.frame_times) / 1000.0) if self.frame_times else 0.0
+            'frame_rate': 1.0 / (np.mean(self.frame_times) / 1000.0) if self.frame_times else 0.0
         }
         
         # 添加缓存统计
@@ -844,15 +841,9 @@ class VirtualScrollRenderer(QObject):
         self.render_times.clear()
         self.frame_times.clear()
         self._clear_cache()  # 清除缓存
-        
-        # 清理WebGPU资源
-        if hasattr(self, 'webgpu_renderer') and self.webgpu_renderer:
-            try:
-                self.webgpu_renderer.cleanup()
-                logger.debug("WebGPU资源已清理")
-            except Exception as e:
-                logger.warning(f"清理WebGPU资源失败: {e}")
-        
+
+        # WebGPU 假渲染器已移除，无需清理 GPU 资源
+
         logger.info("虚拟滚动渲染器资源清理完成")
 
 # 便捷函数

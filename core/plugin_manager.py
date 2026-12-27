@@ -341,7 +341,7 @@ class PluginManager:
                     try:
                         import json
                         dependencies = json.loads(dependencies_str) if dependencies_str else []
-                    except:
+                    except Exception:
                         dependencies = []
 
                     # 创建插件信息对象 - 使用正确的字段名称
@@ -450,11 +450,20 @@ class PluginManager:
         data_source_keywords = [
             'akshare', 'wind', 'tushare', 'yahoo', 'bond', 'forex',
             'mysteel', 'wenhua', 'tongdaxin', 'custom_data', 'factorweave_data',
-            'eastmoney', 'sina'  # 添加eastmoney和sina关键字
+            'eastmoney', 'sina',  # 添加eastmoney和sina关键字
+            # R275 补齐缺失关键词：baostock/miniqmt/level2/crypto系 此前只能创建
+            # 虚拟实例（PluginInfo 被当实例塞入 plugin_instances），PluginCenter
+            # 判定非数据源插件 → 不入注册表 → TET 路由缺失该数据源 → 业务断链
+            'baostock', 'miniqmt', 'level2', 'crypto', 'binance', 'okx',
+            'coinbase', 'huobi', 'universal',
         ]
         indicator_keywords = ['talib', 'indicator', 'indicators']
 
         plugin_name_lower = plugin_name.lower()
+        # R275 兜底：load_all_plugins 命名约定为 data_sources.{category}.{stem}，
+        # 凡属该命名空间的一律按真实插件加载，避免后续新增分类再次漏配关键词
+        if plugin_name_lower.startswith('data_sources.'):
+            return True
         return any(keyword in plugin_name_lower for keyword in data_source_keywords) or any(keyword in plugin_name_lower for keyword in indicator_keywords)
 
     def _load_real_plugin_instance(self, plugin_name: str):
@@ -835,7 +844,7 @@ class PluginManager:
                     # 从plugin_instances中获取插件实例
                     plugin_instance = self.plugin_instances.get(plugin_name)
 
-                    if plugin_instance and self._is_data_source_plugin_instance(plugin_instance):
+                    if plugin_instance and self._is_data_source_plugin(plugin_instance):
                         if hasattr(target_manager, 'register_data_source_plugin'):
                             success = target_manager.register_data_source_plugin(
                                 plugin_name,
@@ -868,46 +877,49 @@ class PluginManager:
         except Exception as e:
             logger.error(f"注册数据源插件到管理器失败: {e}")
 
-    def _is_data_source_plugin(self, plugin_info: PluginInfo) -> bool:
-        """检查插件是否是数据源插件"""
-        try:
-            # 检查插件类型
-            if plugin_info.plugin_type and 'DATA_SOURCE' in str(plugin_info.plugin_type).upper():
-                return True
+    def _is_data_source_plugin(self, plugin_instance, plugin_type=None) -> bool:
+        """
+        检查插件是否为数据源插件
 
-            # 检查插件实例是否实现了数据源接口
-            if plugin_info.instance:
+        Args:
+            plugin_instance: 插件实例
+            plugin_type: 插件类型（可选）
+
+        Returns:
+            bool: 是否为数据源插件
+        """
+        try:
+            if plugin_type:
+                plugin_type_str = str(plugin_type).lower()
+                if 'data_source' in plugin_type_str:
+                    return True
+
+            if hasattr(plugin_instance, 'plugin_type'):
+                instance_type = str(plugin_instance.plugin_type).lower()
+                if 'data_source' in instance_type:
+                    return True
+
+            try:
                 from .data_source_extensions import IDataSourcePlugin
-                if isinstance(plugin_info.instance, IDataSourcePlugin):
+                if isinstance(plugin_instance, IDataSourcePlugin):
                     return True
+            except ImportError:
+                pass
 
-                # 检查是否有必要的数据源方法
-                required_methods = ['get_asset_list', 'get_kdata', 'health_check']
-                if all(hasattr(plugin_info.instance, method) for method in required_methods):
-                    return True
-
-        except Exception as e:
-            logger.warning(f"检查数据源插件时出错: {e}")
-
-        return False
-
-    def _is_data_source_plugin_instance(self, plugin_instance) -> bool:
-        """检查插件实例是否是数据源插件"""
-        try:
-            # 检查插件实例是否实现了数据源接口
-            from .data_source_extensions import IDataSourcePlugin
-            if isinstance(plugin_instance, IDataSourcePlugin):
+            class_name = plugin_instance.__class__.__name__.lower()
+            if any(keyword in class_name for keyword in ['datasource', 'data_source']):
                 return True
 
-            # 检查是否有必要的数据源方法
-            required_methods = ['get_asset_list', 'get_kdata', 'health_check']
-            if all(hasattr(plugin_instance, method) for method in required_methods):
+            data_source_methods = ['get_stock_data', 'get_kline_data', 'fetch_data', 'get_data', 'get_plugin_info',
+                                   'get_asset_list', 'get_kdata', 'health_check']
+            if any(hasattr(plugin_instance, method) for method in data_source_methods):
                 return True
 
-        except Exception as e:
-            logger.warning(f"检查数据源插件实例时出错: {e}")
+            return False
 
-        return False
+        except Exception as e:
+            logger.warning(f"检查数据源插件失败: {e}")
+            return False
 
     def _load_data_source_configs_from_db(self):
         """从数据库加载数据源配置"""
@@ -1326,82 +1338,6 @@ class PluginManager:
             logger.error(f"获取数据源插件统计信息失败: {str(e)}")
             return {}
 
-    def enable_data_source_plugin(self, plugin_id: str) -> bool:
-        """
-        启用数据源插件
-
-        Args:
-            plugin_id: 插件ID
-
-        Returns:
-            bool: 启用是否成功
-        """
-        try:
-            if plugin_id not in self.data_source_plugins:
-                logger.error(f"数据源插件不存在: {plugin_id}")
-                return False
-
-            plugin_info = self.data_source_plugins[plugin_id]
-
-            # 连接插件
-            if hasattr(plugin_info.instance, 'connect'):
-                if plugin_info.instance.connect():
-                    logger.info(f"数据源插件已启用: {plugin_id}")
-
-                    # 发送启用事件
-                    if self.event_bus:
-                        self.event_bus.publish('plugin_enabled', plugin_id=plugin_id, timestamp=datetime.now().isoformat())
-
-                    return True
-                else:
-                    logger.error(f"数据源插件连接失败: {plugin_id}")
-                    return False
-            else:
-                logger.warning(f"数据源插件不支持连接操作: {plugin_id}")
-                return True  # 认为已启用
-
-        except Exception as e:
-            logger.error(f"启用数据源插件失败 {plugin_id}: {str(e)}")
-            return False
-
-    def disable_data_source_plugin(self, plugin_id: str) -> bool:
-        """
-        禁用数据源插件
-
-        Args:
-            plugin_id: 插件ID
-
-        Returns:
-            bool: 禁用是否成功
-        """
-        try:
-            if plugin_id not in self.data_source_plugins:
-                logger.error(f"数据源插件不存在: {plugin_id}")
-                return False
-
-            plugin_info = self.data_source_plugins[plugin_id]
-
-            # 断开插件连接
-            if hasattr(plugin_info.instance, 'disconnect'):
-                if plugin_info.instance.disconnect():
-                    logger.info(f"数据源插件已禁用: {plugin_id}")
-
-                    # 发送禁用事件
-                    if self.event_bus:
-                        self.event_bus.publish('plugin_disabled', plugin_id=plugin_id, timestamp=datetime.now().isoformat())
-
-                    return True
-                else:
-                    logger.error(f"数据源插件断开失败: {plugin_id}")
-                    return False
-            else:
-                logger.warning(f"数据源插件不支持断开操作: {plugin_id}")
-                return True  # 认为已禁用
-
-        except Exception as e:
-            logger.error(f"禁用数据源插件失败 {plugin_id}: {str(e)}")
-            return False
-
     def get_data_source_plugins(self) -> Dict[str, PluginInfo]:
         """
         获取所有数据源插件
@@ -1732,7 +1668,9 @@ class PluginManager:
         try:
             # 检查插件是否已加载
             if plugin_name in self.loaded_plugins:
-                logger.warning(f"插件已加载: {plugin_name}")
+                # R292 修复: 幂等重复加载分支为正常路径, 原 WARNING 级别误用
+                # (与 L1990 成功日志 info 约定不一致, 且启动时刷屏掩盖真实告警)
+                logger.info(f"插件已加载: {plugin_name}")
                 return True
 
             # 加载插件模块
@@ -1846,16 +1784,19 @@ class PluginManager:
                             cfg = self.db_service.get_plugin_config_json(plugin_name) or {}
                         else:
                             cfg = {}
-                        ok = plugin_instance.initialize(cfg)
+                        ok = plugin_instance.initialize(config=cfg)
                         if not ok:
                             logger.warning(f"插件初始化返回失败: {plugin_name}")
                     else:
-                        # 旧逻辑：不再传入 PluginContext，直接尝试无参
+                        # 旧逻辑：不再传入 PluginContext，使用 config=None
                         try:
-                            plugin_instance.initialize()
+                            plugin_instance.initialize(config=None)
                         except TypeError:
-                            # 某些旧插件需要 context，这里不再支持，标记加载但未初始化
-                            logger.warning(f"旧式插件需要上下文，已跳过初始化: {plugin_name}")
+                            # 兼容调用：某些旧插件需要 context，尝试无参调用
+                            try:
+                                plugin_instance.initialize()
+                            except TypeError:
+                                logger.warning(f"旧式插件需要上下文，已跳过初始化: {plugin_name}")
                 except Exception as e:
                     logger.error(f"插件初始化失败 {plugin_name}: {e}")
                     return False
@@ -2184,7 +2125,7 @@ class PluginManager:
                 attr = getattr(module, attr_name)
                 if (isinstance(attr, type) and
                     hasattr(attr, '_plugin_metadata') and
-                        attr.__name__ not in excluded_class_names):
+                        attr.__name__ not in excluded_class_names and not attr.__name__.endswith('Config')):
                     logger.info(f"找到带有_plugin_metadata属性的插件类: {attr.__name__}")
                     return attr
 
@@ -2193,7 +2134,7 @@ class PluginManager:
                 attr = getattr(module, attr_name)
                 if (isinstance(attr, type) and
                     hasattr(attr, '_strategy_name') and
-                        attr.__name__ not in excluded_class_names):
+                        attr.__name__ not in excluded_class_names and not attr.__name__.endswith('Config')):
                     logger.info(f"找到策略类: {attr.__name__} (策略名: {attr._strategy_name})")
                     return attr
 
@@ -2202,7 +2143,7 @@ class PluginManager:
                 attr = getattr(module, attr_name)
                 if (isinstance(attr, type) and
                     hasattr(attr, '__bases__') and
-                        attr.__name__ not in excluded_class_names):
+                        attr.__name__ not in excluded_class_names and not attr.__name__.endswith('Config')):
                     # 检查基类名称
                     for base in attr.__bases__:
                         if base.__name__ == 'BaseStrategy':
@@ -2214,7 +2155,7 @@ class PluginManager:
                 attr = getattr(module, attr_name)
                 if (isinstance(attr, type) and
                     hasattr(attr, '__bases__') and
-                        attr.__name__ not in excluded_class_names):
+                        attr.__name__ not in excluded_class_names and not attr.__name__.endswith('Config')):
                     # 检查基类名称
                     for base in attr.__bases__:
                         if base.__name__ == 'IPlugin' or 'Plugin' in base.__name__:
@@ -2233,7 +2174,7 @@ class PluginManager:
                 attr = getattr(module, attr_name)
                 if (isinstance(attr, type) and
                     'Plugin' in attr.__name__ and
-                        attr.__name__ not in excluded_class_names):
+                        attr.__name__ not in excluded_class_names and not attr.__name__.endswith('Config')):
                     # 检查是否是枚举类型
                     if hasattr(attr, '__members__'):
                         # logger.info(f"跳过枚举类型: {attr.__name__}")
@@ -2789,54 +2730,6 @@ class PluginManager:
             self.plugin_hooks[hook_name] = []
 
         self.plugin_hooks[hook_name].append(callback)
-
-    def _is_data_source_plugin(self, plugin_instance, plugin_type=None) -> bool:
-        """
-        检查插件是否为数据源插件
-
-        Args:
-            plugin_instance: 插件实例
-            plugin_type: 插件类型（可选）
-
-        Returns:
-            bool: 是否为数据源插件
-        """
-        try:
-            # 方法1：检查plugin_type字符串
-            if plugin_type:
-                plugin_type_str = str(plugin_type).lower()
-                if 'data_source' in plugin_type_str:
-                    return True
-
-            # 方法2：检查插件实例的plugin_type属性
-            if hasattr(plugin_instance, 'plugin_type'):
-                instance_type = str(plugin_instance.plugin_type).lower()
-                if 'data_source' in instance_type:
-                    return True
-
-            # 方法3：检查是否实现了IDataSourcePlugin接口
-            try:
-                from .data_source_extensions import IDataSourcePlugin
-                if isinstance(plugin_instance, IDataSourcePlugin):
-                    return True
-            except ImportError:
-                pass
-
-            # 方法4：检查插件类名
-            class_name = plugin_instance.__class__.__name__.lower()
-            if any(keyword in class_name for keyword in ['datasource', 'data_source']):
-                return True
-
-            # 方法5：检查是否有数据源相关方法
-            data_source_methods = ['get_stock_data', 'get_kline_data', 'fetch_data', 'get_data', 'get_plugin_info']
-            if any(hasattr(plugin_instance, method) for method in data_source_methods):
-                return True
-
-            return False
-
-        except Exception as e:
-            logger.warning(f"检查数据源插件失败: {e}")
-            return False
 
     def sync_data_sources_to_unified_manager(self) -> bool:
         """

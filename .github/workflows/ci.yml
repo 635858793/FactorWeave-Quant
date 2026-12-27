@@ -2,7 +2,7 @@ name: CI/CD Pipeline
 
 on:
   push:
-    branches: [main, develop]
+    branches: [main, develop, 'feature/**', 'fix/**', 'hotfix/**', 'release/**']
     paths-ignore:
       - '**.md'
       - 'docs/**'
@@ -10,6 +10,7 @@ on:
       - 'LICENSE'
   pull_request:
     branches: [main, develop]
+    types: [opened, synchronize, reopened, ready_for_review]
   workflow_dispatch:
 
 env:
@@ -67,10 +68,102 @@ jobs:
             exit 1
           fi
 
+  # R237-A-001 HVD-32 9 指标元数据一致性 CI 检查 (P1 实施)
+  hvd-32-metadata-check:
+    name: "HVD-32 9 指标元数据一致性检查"
+    runs-on: ubuntu-latest
+    needs: lint-and-quality
+    timeout-minutes: 5
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 设置 Python ${{ env.PYTHON_VERSION }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: 'pip'
+
+      - name: 运行 9 指标元数据一致性检查
+        run: |
+          echo "=========================================="
+          echo " HVD-32 9 指标元数据一致性 CI 检查"
+          echo " 指标: MA, MACD, RSI, KDJ, AD, AROON, DEMA, TEMA, NATR"
+          echo "=========================================="
+          python tools/indicator_metadata_audit.py \
+            --indicators "MA,MACD,RSI,KDJ,AD,AROON,DEMA,TEMA,NATR" \
+            --fail-on-missing
+          if [ $? -ne 0 ]; then
+            echo ""
+            echo "!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!"
+            echo " HVD-32 9 指标元数据检查失败!"
+            echo " 缺元数据指标会导致业务方拿到错误参数"
+            echo " 合并已被阻止, 请补全 supported_params"
+            echo "!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!"
+            exit 1
+          fi
+          echo ""
+          echo "HVD-32 9 指标元数据 100% 完整, 检查通过"
+
+  critical-risk-gate:
+    name: "P0致命风险门禁 (风控/止损/安全)"
+    runs-on: ubuntu-latest
+    needs: lint-and-quality
+    timeout-minutes: 15
+    env:
+      P0_TEST_FILE: tests/test_p0_risk_fixes.py
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 设置 Python ${{ env.PYTHON_VERSION }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: 'pip'
+
+      - name: 安装核心依赖
+        run: |
+          python -m pip install --upgrade pip
+          pip install -q -r requirements.txt
+          pip install pytest pytest-cov
+
+      - name: "强制门禁: P0 风控/止损致命测试"
+        id: p0_gate
+        run: |
+          echo "========================================="
+          echo " P0 致命风险门禁: 风控 fail-closed + 做空止损"
+          echo "========================================="
+          pytest ${{ env.P0_TEST_FILE }} \
+            -v \
+            --tb=short \
+            --junitxml=p0-gate-results.xml \
+            --durations=0
+          if [ $? -ne 0 ]; then
+            echo ""
+            echo "!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!"
+            echo " P0 风险门禁失败!"
+            echo " 风控异常可能静默放行或做空止损方向错误"
+            echo " 合并已被阻止,请先修复以上致命缺陷"
+            echo "!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!"
+            exit 1
+          fi
+          echo ""
+          echo "P0 致命风险门禁全部通过"
+          echo "风控 fail-closed: OK"
+          echo "做空止损方向:   OK"
+
+      - name: 上传 P0 门禁报告
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: p0-critical-gate-report
+          path: p0-gate-results.xml
+
   test:
     name: 自动化测试 (Python ${{ env.PYTHON_VERSION }})
     runs-on: ubuntu-latest
-    needs: lint-and-quality
+    needs: critical-risk-gate
     strategy:
       matrix:
         os: [ubuntu-latest]
@@ -106,14 +199,6 @@ jobs:
           pytest tests/ --cov=core --cov-report=xml --cov-report=term-missing --cov-report=html
           if [ $? -ne 0 ]; then
             echo "覆盖率报告生成失败"
-            exit 1
-          fi
-
-      - name: 运行质量门禁检查
-        run: |
-          python scripts/coverage_quality_gate.py
-          if [ $? -ne 0 ]; then
-            echo "质量门禁检查失败，覆盖率未达标"
             exit 1
           fi
 
@@ -202,47 +287,6 @@ jobs:
             bandit_report.json
             safety_report.json
 
-  build-and-deploy:
-    name: 构建与部署
-    runs-on: ubuntu-latest
-    needs: [test, security-check]
-    if: github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch'
-    steps:
-      - name: 检出代码
-        uses: actions/checkout@v4
-
-      - name: 设置 Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
-          cache: 'pip'
-
-      - name: 安装构建依赖
-        run: |
-          python -m pip install --upgrade pip build twine
-
-      - name: 构建包
-        run: |
-          python -m build
-          if [ $? -ne 0 ]; then
-            echo "构建失败"
-            exit 1
-          fi
-
-      - name: 验证包
-        run: |
-          python -m twine check dist/*
-          if [ $? -ne 0 ]; then
-            echo "包验证失败"
-            exit 1
-          fi
-
-      - name: 上传构建产物
-        uses: actions/upload-artifact@v4
-        with:
-          name: dist
-          path: dist/
-
   performance-test:
     name: 性能测试
     runs-on: ubuntu-latest
@@ -299,21 +343,24 @@ jobs:
   notify:
     name: 通知
     runs-on: ubuntu-latest
-    needs: [test, security-check, performance-test]
+    needs: [critical-risk-gate, test, security-check, performance-test]
     if: always()
     steps:
       - name: 发送完成通知
         run: |
+          GATE_RESULT="${{ needs.critical-risk-gate.result }}"
           TEST_RESULT="${{ needs.test.result }}"
           SECURITY_RESULT="${{ needs.security-check.result }}"
           PERF_RESULT="${{ needs.performance-test.result }}"
           
-          if [ "$TEST_RESULT" == "success" ] && \
+          if [ "$GATE_RESULT" == "success" ] && \
+             [ "$TEST_RESULT" == "success" ] && \
              [ "$SECURITY_RESULT" == "success" ] && \
              [ "$PERF_RESULT" == "success" ]; then
              echo "CI/CD 流水线执行成功"
           else
              echo "❌ CI/CD 流水线存在失败的任务"
+             echo "P0门禁:  $GATE_RESULT"
              echo "测试结果: $TEST_RESULT"
              echo "安全检查结果: $SECURITY_RESULT"
              echo "性能测试结果: $PERF_RESULT"

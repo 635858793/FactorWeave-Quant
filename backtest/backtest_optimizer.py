@@ -20,6 +20,8 @@ import warnings
 from dataclasses import dataclass
 from enum import Enum
 from core.performance_optimizer import ProfessionalPerformanceOptimizer, OptimizationLevel
+from .jit_optimizer import jit_optimizer, optimized_backtest_core
+from core.cost_model import DEFAULT_COST_MODEL, resolve_cost_model
 
 class BacktestOptimizationLevel(Enum):
     """回测优化级别枚举"""
@@ -50,67 +52,140 @@ class VectorizedBacktestEngine:
         self.logger = logger
 
     @staticmethod
-    @jit(nopython=True, parallel=True, cache=True, fastmath=True)  # 启用并行、缓存和快速数学
+    @jit(nopython=True, cache=True, fastmath=True)
     def _vectorized_backtest_core(prices: np.ndarray, signals: np.ndarray,
                                   initial_capital: float, position_size: float,
-                                  commission_pct: float, slippage_pct: float) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """
-        向量化回测核心计算（Numba JIT编译）
-
-        Args:
-            prices: 价格数组
-            signals: 信号数组
-            initial_capital: 初始资金
-            position_size: 仓位大小
-            commission_pct: 手续费比例
-            slippage_pct: 滑点比例
-
-        Returns:
-            Tuple: (持仓数组, 资金数组, 收益数组)
-        """
+                                  commission_pct: float = DEFAULT_COST_MODEL.commission_pct,
+                                  slippage_pct: float = DEFAULT_COST_MODEL.slippage_pct,
+                                  min_commission: float = DEFAULT_COST_MODEL.min_commission,
+                                  stamp_tax_pct: float = DEFAULT_COST_MODEL.stamp_tax_pct,
+                                  transfer_fee_pct: float = DEFAULT_COST_MODEL.transfer_fee_pct,
+                                  allow_short: bool = DEFAULT_COST_MODEL.allow_short) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Legacy njit core. Costs mirror core.cost_model.CostModel exactly:
+        adverse slippage, min commission, sell-only stamp tax, transfer fee,
+        A-share no short opening unless allow_short."""
         n = len(prices)
         positions = np.zeros(n)
         capital = np.zeros(n)
         returns = np.zeros(n)
-
         capital[0] = initial_capital
         current_position = 0.0
         current_capital = initial_capital
-
-        for i in range(1, n):  # 修复：使用range而不是prange
-            signal = signals[i]
+        for i in range(1, n):
+            signal = signals[i-1]  # causal: signal from prior bar, execute this bar
             price = prices[i]
-
-            # 处理交易信号（简化逻辑）
-            if signal == 1 and current_position == 0:  # 买入信号且无持仓
-                # 计算交易成本
-                trade_cost = price * (commission_pct + slippage_pct)
-                shares = (current_capital * position_size) / (price + trade_cost)
+            if signal == 1 and current_position == 0:  # buy open
+                exec_price = price * (1.0 + slippage_pct)
+                budget = current_capital * position_size
+                shares = budget / (exec_price * (1.0 + commission_pct + transfer_fee_pct))
+                if shares * exec_price * commission_pct < min_commission:
+                    shares = (budget - min_commission) / (exec_price * (1.0 + transfer_fee_pct)) if budget > min_commission else 0.0
+                value = shares * exec_price
+                fee = max(value * commission_pct, min_commission) + value * transfer_fee_pct
                 current_position = shares
-                current_capital -= shares * (price + trade_cost)
-            elif signal == -1 and current_position > 0:  # 卖出信号且有持仓
-                # 计算交易成本
-                trade_cost = price * (commission_pct + slippage_pct)
-                current_capital += current_position * (price - trade_cost)
-                current_position = 0
-
+                current_capital -= value + fee
+            elif signal == -1 and current_position > 0:  # sell close (stamp tax)
+                exec_price = price * (1.0 - slippage_pct)
+                value = current_position * exec_price
+                fee = max(value * commission_pct, min_commission) + value * (stamp_tax_pct + transfer_fee_pct)
+                current_capital += value - fee
+                current_position = 0.0
+            elif signal == -1 and current_position == 0 and allow_short:  # short open (sell side: stamp)
+                exec_price = price * (1.0 - slippage_pct)
+                shares = (current_capital * position_size) / exec_price
+                value = shares * exec_price
+                fee = max(value * commission_pct, min_commission) + value * (stamp_tax_pct + transfer_fee_pct)
+                current_position = -shares
+                current_capital += value - fee
+            elif signal == 1 and current_position < 0:  # cover (buy side: no stamp)
+                exec_price = price * (1.0 + slippage_pct)
+                value = abs(current_position) * exec_price
+                fee = max(value * commission_pct, min_commission) + value * transfer_fee_pct
+                current_capital -= value + fee
+                current_position = 0.0
             positions[i] = current_position
+            capital[i] = current_capital + current_position * price
+            if capital[i-1] != 0:
+                returns[i] = (capital[i] - capital[i-1]) / capital[i-1]
+        return positions, capital, returns
 
-            # 计算当前权益
-            if current_position > 0:
-                equity = current_capital + current_position * price
-            elif current_position < 0:
-                equity = current_capital - current_position * price
-            else:
-                equity = current_capital
 
-            capital[i] = equity
-
-            # 计算收益率
+    @staticmethod
+    @njit(cache=True, fastmath=True)
+    def _core_state(prices, signals, can_buy, can_sell, bar_day,
+                    init_cash, init_position, init_buy_day,
+                    position_size,
+                    commission_pct=DEFAULT_COST_MODEL.commission_pct,
+                    slippage_pct=DEFAULT_COST_MODEL.slippage_pct,
+                    prev_signal=0.0,
+                    min_commission=DEFAULT_COST_MODEL.min_commission,
+                    stamp_tax_pct=DEFAULT_COST_MODEL.stamp_tax_pct,
+                    transfer_fee_pct=DEFAULT_COST_MODEL.transfer_fee_pct,
+                    allow_short=DEFAULT_COST_MODEL.allow_short):
+        """Stateful causal core: limit/suspension/T+1 gated, chunk-carryable.
+        Costs mirror core.cost_model.CostModel (min commission, sell-only
+        stamp, transfer fee, adverse slippage); A-share short opening is
+        rejected unless allow_short. Returns positions, equity, returns,
+        end_cash, end_position, end_buy_day."""
+        n = len(prices)
+        positions = np.zeros(n); capital = np.zeros(n); returns = np.zeros(n)
+        cash = init_cash; pos = init_position; buy_day = init_buy_day
+        for i in range(n):
+            price = prices[i]
+            signal = prev_signal if i == 0 else signals[i-1]  # causal
+            if signal == 1 and pos == 0 and can_buy[i]:
+                exec_price = price * (1.0 + slippage_pct)
+                budget = cash * position_size
+                shares = budget / (exec_price * (1.0 + commission_pct + transfer_fee_pct))
+                if shares * exec_price * commission_pct < min_commission:
+                    shares = (budget - min_commission) / (exec_price * (1.0 + transfer_fee_pct)) if budget > min_commission else 0.0
+                value = shares * exec_price
+                fee = max(value * commission_pct, min_commission) + value * transfer_fee_pct
+                pos = shares; cash -= value + fee; buy_day = bar_day[i]
+            elif signal == -1 and pos > 0 and can_sell[i] and bar_day[i] > buy_day:
+                exec_price = price * (1.0 - slippage_pct)
+                value = pos * exec_price
+                fee = max(value * commission_pct, min_commission) + value * (stamp_tax_pct + transfer_fee_pct)
+                cash += value - fee; pos = 0.0
+            elif signal == -1 and pos == 0 and can_sell[i] and allow_short:
+                exec_price = price * (1.0 - slippage_pct)
+                shares = (cash * position_size) / exec_price
+                value = shares * exec_price
+                fee = max(value * commission_pct, min_commission) + value * (stamp_tax_pct + transfer_fee_pct)
+                pos = -shares; cash += value - fee; buy_day = bar_day[i]
+            elif signal == 1 and pos < 0 and can_buy[i]:
+                exec_price = price * (1.0 + slippage_pct)
+                value = abs(pos) * exec_price
+                fee = max(value * commission_pct, min_commission) + value * transfer_fee_pct
+                cash -= value + fee; pos = 0.0
+            positions[i] = pos
+            capital[i] = cash + pos * price
             if i > 0 and capital[i-1] != 0:
                 returns[i] = (capital[i] - capital[i-1]) / capital[i-1]
+        return positions, capital, returns, cash, pos, buy_day
 
-        return positions, capital, returns
+    @staticmethod
+    def _tradeability_arrays(data, prices, code=None):
+        from core.quant_rules import tradeability
+        n = len(prices)
+        can_buy = np.ones(n, dtype=np.bool_); can_sell = np.ones(n, dtype=np.bool_)
+        vols = data['volume'].values if 'volume' in data.columns else [None]*n
+        stats = data['tradestatus'].values if 'tradestatus' in data.columns else [None]*n
+        codes = data['symbol'].values if 'symbol' in data.columns else [code or '600000']*n
+        sts = data['is_st'].values if 'is_st' in data.columns else [False]*n
+        for i in range(n):
+            prev = prices[i-1] if i > 0 else None
+            t = tradeability(str(codes[i]), float(prices[i]), prev,
+                             None if vols[i] is None else float(vols[i]), stats[i], bool(sts[i]))
+            can_buy[i], can_sell[i] = t.can_buy, t.can_sell
+        return can_buy, can_sell
+
+    @staticmethod
+    def _bar_days(data):
+        for col in ('date', 'trade_date', 'datetime'):
+            if col in data.columns:
+                return pd.to_datetime(data[col]).dt.date.map(lambda d: d.toordinal()).values.astype(np.int64)
+        return np.arange(len(data), dtype=np.int64)  # daily bars assumed
 
     @staticmethod
     @njit(cache=True, fastmath=True)
@@ -119,124 +194,115 @@ class VectorizedBacktestEngine:
         initial_capital: float, position_size: float,
         commission_pct: float, slippage_pct: float,
         stop_loss_pct: float, take_profit_pct: float,
-        max_holding_periods: int
+        max_holding_periods: int,
+        min_commission: float = DEFAULT_COST_MODEL.min_commission,
+        stamp_tax_pct: float = DEFAULT_COST_MODEL.stamp_tax_pct,
+        transfer_fee_pct: float = DEFAULT_COST_MODEL.transfer_fee_pct,
+        allow_short: bool = DEFAULT_COST_MODEL.allow_short
     ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-        """
-        向量化回测核心计算（支持止损/止盈/持有期）- JIT编译
-
-        Args:
-            prices: 价格数组
-            signals: 信号数组
-            initial_capital: 初始资金
-            position_size: 仓位大小
-            commission_pct: 手续费比例
-            slippage_pct: 滑点比例
-            stop_loss_pct: 止损比例 (-1表示不启用)
-            take_profit_pct: 止盈比例 (-1表示不启用)
-            max_holding_periods: 最大持有期 (-1表示不启用)
-
-        Returns:
-            Tuple: (持仓数组, 资金数组, 收益数组, 退出原因数组, 持有期数组)
-        """
+        """Risk-exit njit core. Costs mirror core.cost_model.CostModel;
+        A-share short opening rejected unless allow_short.
+        stop/take/holding < 0 disables that exit."""
         n = len(prices)
         positions = np.zeros(n)
         capital = np.zeros(n)
         returns = np.zeros(n)
         exit_reasons = np.zeros(n)
         holding_periods = np.zeros(n, dtype=np.int64)
-
         capital[0] = initial_capital
         current_position = 0.0
         current_capital = initial_capital
         entry_price = 0.0
         holding_days = 0
-
         use_stop_loss = stop_loss_pct >= 0
         use_take_profit = take_profit_pct >= 0
         use_max_holding = max_holding_periods >= 0
-
         for i in range(1, n):
             price = prices[i]
-            signal = signals[i]
+            signal = signals[i-1]  # causal: signal from prior bar, execute this bar
             exit_reason = 0
-
             if current_position != 0:
                 holding_days += 1
                 holding_periods[i] = holding_days
             else:
                 holding_days = 0
                 holding_periods[i] = 0
-
+            # risk exits (sell long = stamp side; cover short = buy side)
             if current_position > 0:
-                if use_stop_loss and price <= entry_price * (1 - stop_loss_pct):
-                    exit_reason = 1
-                    current_capital += current_position * price * (1 - commission_pct - slippage_pct)
-                    current_position = 0
-                elif use_take_profit and price >= entry_price * (1 + take_profit_pct):
-                    exit_reason = 2
-                    current_capital += current_position * price * (1 - commission_pct - slippage_pct)
-                    current_position = 0
-                elif use_max_holding and holding_days >= max_holding_periods:
-                    exit_reason = 3
-                    current_capital += current_position * price * (1 - commission_pct - slippage_pct)
-                    current_position = 0
+                if (use_stop_loss and price <= entry_price * (1 - stop_loss_pct)) or \
+                   (use_take_profit and price >= entry_price * (1 + take_profit_pct)) or \
+                   (use_max_holding and holding_days >= max_holding_periods):
+                    exit_reason = 1 if (use_stop_loss and price <= entry_price * (1 - stop_loss_pct)) else (2 if (use_take_profit and price >= entry_price * (1 + take_profit_pct)) else 3)
+                    exec_price = price * (1.0 - slippage_pct)
+                    value = current_position * exec_price
+                    fee = max(value * commission_pct, min_commission) + value * (stamp_tax_pct + transfer_fee_pct)
+                    current_capital += value - fee
+                    current_position = 0.0
             elif current_position < 0:
-                if use_stop_loss and price >= entry_price * (1 + stop_loss_pct):
-                    exit_reason = 1
-                    current_capital += abs(current_position) * price * (1 - commission_pct - slippage_pct)
-                    current_position = 0
-                elif use_take_profit and price <= entry_price * (1 - take_profit_pct):
-                    exit_reason = 2
-                    current_capital += abs(current_position) * price * (1 - commission_pct - slippage_pct)
-                    current_position = 0
-                elif use_max_holding and holding_days >= max_holding_periods:
-                    exit_reason = 3
-                    current_capital += abs(current_position) * price * (1 - commission_pct - slippage_pct)
-                    current_position = 0
-
-            # 如果没有退出，检查交易信号
-            if current_position == 0:
+                if (use_stop_loss and price >= entry_price * (1 + stop_loss_pct)) or \
+                   (use_take_profit and price <= entry_price * (1 - take_profit_pct)) or \
+                   (use_max_holding and holding_days >= max_holding_periods):
+                    exit_reason = 1 if (use_stop_loss and price >= entry_price * (1 + stop_loss_pct)) else (2 if (use_take_profit and price <= entry_price * (1 - take_profit_pct)) else 3)
+                    exec_price = price * (1.0 + slippage_pct)
+                    value = abs(current_position) * exec_price
+                    fee = max(value * commission_pct, min_commission) + value * transfer_fee_pct
+                    current_capital -= value + fee
+                    current_position = 0.0
+            # signal exits (previously a -1 signal never closed a long here;
+            # only risk exits did). No same-bar reversal after a signal exit.
+            if current_position > 0 and signal == -1:
+                exec_price = price * (1.0 - slippage_pct)
+                value = current_position * exec_price
+                fee = max(value * commission_pct, min_commission) + value * (stamp_tax_pct + transfer_fee_pct)
+                current_capital += value - fee
+                current_position = 0.0
+                exit_reason = 4
+            elif current_position < 0 and signal == 1:
+                exec_price = price * (1.0 + slippage_pct)
+                value = abs(current_position) * exec_price
+                fee = max(value * commission_pct, min_commission) + value * transfer_fee_pct
+                current_capital -= value + fee
+                current_position = 0.0
+                exit_reason = 4
+            elif current_position == 0 and exit_reason == 0:  # one txn/bar: no same-bar re-entry after any exit
                 if signal == 1:
-                    trade_cost = price * (commission_pct + slippage_pct)
-                    shares = (current_capital * position_size) / (price + trade_cost)
+                    exec_price = price * (1.0 + slippage_pct)
+                    budget = current_capital * position_size
+                    shares = budget / (exec_price * (1.0 + commission_pct + transfer_fee_pct))
+                    if shares * exec_price * commission_pct < min_commission:
+                        shares = (budget - min_commission) / (exec_price * (1.0 + transfer_fee_pct)) if budget > min_commission else 0.0
+                    value = shares * exec_price
+                    fee = max(value * commission_pct, min_commission) + value * transfer_fee_pct
                     current_position = shares
-                    current_capital -= shares * (price + trade_cost)
-                    entry_price = price + trade_cost
+                    current_capital -= value + fee
+                    entry_price = exec_price
                     holding_days = 0
-                elif signal == -1:
-                    trade_cost = price * (commission_pct + slippage_pct)
-                    shares = (current_capital * position_size) / (price + trade_cost)
+                elif signal == -1 and allow_short:
+                    exec_price = price * (1.0 - slippage_pct)
+                    shares = (current_capital * position_size) / exec_price
+                    value = shares * exec_price
+                    fee = max(value * commission_pct, min_commission) + value * (stamp_tax_pct + transfer_fee_pct)
                     current_position = -shares
-                    current_capital -= shares * (price + trade_cost)
-                    entry_price = price + trade_cost
+                    current_capital += value - fee
+                    entry_price = exec_price
                     holding_days = 0
-
             positions[i] = current_position
-
-            # 计算当前权益
-            if current_position > 0:
-                equity = current_capital + current_position * price
-            elif current_position < 0:
-                equity = current_capital - current_position * price
-            else:
-                equity = current_capital
-
-            capital[i] = equity
+            capital[i] = current_capital + current_position * price
             exit_reasons[i] = exit_reason
-
-            # 计算收益率
             if i > 0 and capital[i-1] != 0:
                 returns[i] = (capital[i] - capital[i-1]) / capital[i-1]
-
         return positions, capital, returns, exit_reasons, holding_periods
 
     def run_vectorized_backtest_with_risk(
         self, data: pd.DataFrame, signal_col: str = 'signal',
         price_col: str = 'close', initial_capital: float = 100000,
-        position_size: float = 1.0, commission_pct: float = 0.001,
-        slippage_pct: float = 0.001, stop_loss_pct: Optional[float] = None,
+        position_size: float = 1.0, commission_pct: float = None,
+        slippage_pct: float = None, stop_loss_pct: Optional[float] = None,
         take_profit_pct: Optional[float] = None,
-        max_holding_periods: Optional[int] = None
+        max_holding_periods: Optional[int] = None,
+        min_commission: float = None, stamp_tax_pct: float = None,
+        transfer_fee_pct: float = None, allow_short: bool = None,
+        cost_model=None
     ) -> pd.DataFrame:
         """
         运行支持止损/止盈/持有期的向量化回测
@@ -269,9 +335,15 @@ class VectorizedBacktestEngine:
             tp_pct = -1.0 if take_profit_pct is None else float(take_profit_pct)
             max_hp = -1 if max_holding_periods is None else int(max_holding_periods)
 
+            cm = resolve_cost_model(cost_model, commission_pct=commission_pct,
+                slippage_pct=slippage_pct, min_commission=min_commission,
+                stamp_tax_pct=stamp_tax_pct, transfer_fee_pct=transfer_fee_pct,
+                allow_short=allow_short)
             positions, capital, returns, exit_reasons, holding_periods = self._vectorized_backtest_with_risk(
                 prices, signals, initial_capital, position_size,
-                commission_pct, slippage_pct, sl_pct, tp_pct, max_hp
+                cm.commission_pct, cm.slippage_pct, sl_pct, tp_pct, max_hp,
+                cm.min_commission, cm.stamp_tax_pct, cm.transfer_fee_pct,
+                cm.allow_short
             )
 
             result = data.copy()
@@ -290,8 +362,14 @@ class VectorizedBacktestEngine:
 
     def run_vectorized_backtest(self, data: pd.DataFrame, signal_col: str = 'signal',
                                 price_col: str = 'close', initial_capital: float = 100000,
-                                position_size: float = 1.0, commission_pct: float = 0.001,
-                                slippage_pct: float = 0.001) -> pd.DataFrame:
+                                position_size: float = 1.0, commission_pct: float = None,
+                                slippage_pct: float = None, code: str = None,
+                                init_cash: float = None, init_position: float = 0.0,
+                                init_buy_day: int = -1, prev_signal: float = 0.0,
+                                return_state: bool = False,
+                                min_commission: float = None, stamp_tax_pct: float = None,
+                                transfer_fee_pct: float = None, allow_short: bool = None,
+                                cost_model=None):
         """
         运行向量化回测
 
@@ -318,29 +396,19 @@ class VectorizedBacktestEngine:
             if np.any(np.isnan(signals)) or np.any(np.isinf(signals)):
                 raise ValueError("信号数据包含NaN或无穷大值")
 
-            # 运行向量化回测
-            # 使用优化的JIT函数
-            from .jit_optimizer import jit_optimizer, optimized_backtest_core
-
-            # 尝试使用预编译函数，如果失败则使用原始函数
-            try:
-                jit_func = jit_optimizer.get_function('backtest_core')
-                if jit_func:
-                    positions, capital, returns = jit_func(
-                        prices, signals, initial_capital, position_size,
-                        commission_pct, slippage_pct
-                    )
-                else:
-                    positions, capital, returns = optimized_backtest_core(
-                        prices, signals, initial_capital, position_size,
-                        commission_pct, slippage_pct
-                    )
-            except Exception as jit_error:
-                self.logger.warning(f"JIT优化函数失败，使用原始函数: {jit_error}")
-                positions, capital, returns = self._vectorized_backtest_core(
-                    prices, signals, initial_capital, position_size, commission_pct, slippage_pct
-                )
-
+            can_buy, can_sell = self._tradeability_arrays(data, prices, code)
+            cm = resolve_cost_model(cost_model, commission_pct=commission_pct,
+                slippage_pct=slippage_pct, min_commission=min_commission,
+                stamp_tax_pct=stamp_tax_pct, transfer_fee_pct=transfer_fee_pct,
+                allow_short=allow_short)
+            positions, capital, returns, end_cash, end_pos, end_buy_day = self._core_state(
+                prices, signals, can_buy, can_sell, self._bar_days(data),
+                float(initial_capital if init_cash is None else init_cash),
+                float(init_position), int(init_buy_day),
+                position_size, cm.commission_pct, cm.slippage_pct,
+                float(prev_signal), cm.min_commission, cm.stamp_tax_pct,
+                cm.transfer_fee_pct, cm.allow_short)
+            self._last_state = (end_cash, end_pos, end_buy_day)
             # 构建结果DataFrame
             result = data.copy()
             result['position'] = positions
@@ -348,7 +416,8 @@ class VectorizedBacktestEngine:
             result['returns'] = returns
             result['cumulative_returns'] = (
                 1 + pd.Series(returns)).cumprod() - 1
-
+            if return_state:
+                return result, self._last_state
             return result
 
         except Exception as e:
@@ -476,30 +545,38 @@ class ParallelBacktestEngine:
 
             self.logger.info(f"开始参数优化 - 参数组合数: {len(param_combinations)}")
 
-            # 时间序列交叉验证
-            fold_size = len(data) // cv_folds
+            # 严格时间序列前向交叉验证（Walk-Forward, 不shuffle）
+            fold_size = len(data) // (cv_folds + 1)
+            if fold_size < 2:
+                self.logger.error(f"数据量不足，无法进行{cv_folds}折交叉验证")
+                return {
+                    'best_params': None,
+                    'best_score': None,
+                    'all_results': [],
+                    'optimization_metric': optimization_metric
+                }
+
             optimization_results = []
 
             for params in param_combinations:
                 fold_scores = []
 
-                for fold in range(cv_folds):
-                    # 划分训练和测试集
-                    start_idx = fold * fold_size
-                    end_idx = start_idx + fold_size * 2  # 使用两个fold的数据
+                for fold in range(1, cv_folds + 1):
+                    train_end = fold * fold_size
+                    test_start = train_end
+                    test_end = min(test_start + fold_size, len(data))
 
-                    if end_idx > len(data):
+                    if test_end <= test_start:
                         break
 
-                    fold_data = data.iloc[start_idx:end_idx]
+                    train_data = data.iloc[:train_end]
+                    test_data = data.iloc[test_start:test_end]
 
                     try:
-                        # 运行回测
-                        data_with_signals = strategy_func(fold_data, **params)
+                        data_with_signals = strategy_func(test_data, **params)
                         result = self.vectorized_engine.run_vectorized_backtest(
                             data_with_signals)
 
-                        # 计算评估指标
                         score = self._calculate_optimization_metric(
                             result, optimization_metric)
                         fold_scores.append(score)
@@ -603,20 +680,21 @@ class MemoryOptimizedBacktestEngine:
                 self.logger.info(
                     f"开始分块回测 - 数据长度: {len(data)}, 块大小: {self.chunk_size}")
 
-                # 初始化结果列表
                 result_chunks = []
+                carry_cash = float(kwargs.pop('initial_capital', 100000))
+                carry_pos, carry_buy_day, prev_signal = 0.0, -1, 0.0
+                warmup = int(kwargs.pop('warmup', 250))
 
                 # 分块处理
                 for i in range(0, len(data), self.chunk_size):
                     chunk_end = min(i + self.chunk_size, len(data))
 
                     # 使用智能数据复制策略
-                    chunk_data = global_data_manager.get_data_copy(
-                        data.iloc[i:chunk_end], copy_strategy='smart'
-                    )
-
-                    # 应用策略
-                    chunk_with_signals = strategy_func(chunk_data, **kwargs)
+                    warm_start = max(0, i - warmup)
+                    warm_data = global_data_manager.get_data_copy(
+                        data.iloc[warm_start:chunk_end], copy_strategy='smart')
+                    warm_signals = strategy_func(warm_data, **kwargs)
+                    chunk_with_signals = warm_signals.iloc[i - warm_start:].copy()
 
                     # 运行回测
                     vectorized_engine = VectorizedBacktestEngine(
@@ -628,8 +706,18 @@ class MemoryOptimizedBacktestEngine:
                         cleanup_func=lambda x: setattr(x, '_cleanup_flag', True)
                     )
 
-                    chunk_result = vectorized_engine.run_vectorized_backtest(
-                        chunk_with_signals)
+                    chunk_result, (carry_cash, carry_pos, carry_buy_day) = \
+                        vectorized_engine.run_vectorized_backtest(
+                            chunk_with_signals, init_cash=carry_cash,
+                            init_position=carry_pos, init_buy_day=int(carry_buy_day),
+                            prev_signal=prev_signal, return_state=True, **{
+                                k: v for k, v in kwargs.items()
+                                if k in ('signal_col','price_col','position_size',
+                                         'commission_pct','slippage_pct','code','min_commission',
+                                         'stamp_tax_pct','transfer_fee_pct',
+                                         'allow_short','cost_model')})
+                    if 'signal' in chunk_with_signals.columns and len(chunk_with_signals):
+                        prev_signal = float(chunk_with_signals['signal'].iloc[-1])
 
                     result_chunks.append(chunk_result)
 
@@ -659,17 +747,19 @@ class MemoryOptimizedBacktestEngine:
                 raise
 
     def _recalculate_cumulative_metrics(self, result: pd.DataFrame) -> pd.DataFrame:
-        """重新计算累积指标"""
+        """重新计算累积指标（向量化版本）"""
         try:
             if 'returns' in result.columns:
-                result['cumulative_returns'] = (
-                    1 + result['returns']).cumprod() - 1
+                result['cumulative_returns'] = (1 + result['returns']).cumprod() - 1
 
             if 'capital' in result.columns:
-                # 确保资金连续性
-                for i in range(1, len(result)):
-                    if pd.isna(result.loc[i, 'capital']) or result.loc[i, 'capital'] == 0:
-                        result.loc[i, 'capital'] = result.loc[i-1, 'capital']
+                capital = result['capital']
+                mask = capital.isna() | (capital == 0)
+                if mask.any():
+                    good_mask = ~mask
+                    if good_mask.any():
+                        capital[mask] = capital[good_mask].iloc[-1]
+                    result['capital'] = capital.fillna(method='ffill')
 
             return result
 

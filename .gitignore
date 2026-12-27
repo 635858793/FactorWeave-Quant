@@ -28,6 +28,8 @@ logs/*
 .trae
 .claude/*
 .trae/*
+.codegraph
+.codegraph/*
 .spec-workflow
 .spec-workflow/*
 *.duckdb
@@ -41,10 +43,18 @@ config/.llm_key
 *.sqlite-shm
 *.db-wal
 *.db-shm
-.gitignore
 performance_reports/*
-*.md
-!README.md
 web/*
+!web/index.html
 
 .memory/memory.jsonl
+
+# ==== R237-A CWE-798 凭据不入库铁律 (R235 §14.1 #1 强制) ====
+# 6 防御性模式: 真实密钥禁止入库
+*.key
+config/jwt_secret.key
+config/.llm_key
+config/*.pem
+config/*.crt
+config/*_secret.*
+config/*_password.*

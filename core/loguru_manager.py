@@ -12,7 +12,7 @@ import json
 from datetime import datetime
 
 from .loguru_performance_sink import get_performance_sink, LoguruPerformanceSink
-from gui.loguru_qt_handler import get_qt_handler, LoguruQtHandler
+# Qt handler imported lazily in _setup_qt_handler: core must import headless (hosted/API).
 
 class LoguruManager:
     """Loguru统一管理器 - 纯净无兼容层实现"""
@@ -21,7 +21,7 @@ class LoguruManager:
         self.is_initialized = False
         self.sink_handlers = {}
         self.config = self._get_default_config()
-        self.qt_handler: Optional[LoguruQtHandler] = None
+        self.qt_handler = None
         self.performance_sink: Optional[LoguruPerformanceSink] = None
         
         # 初始化时移除默认处理器
@@ -215,6 +215,7 @@ class LoguruManager:
     def _setup_qt_integration(self):
         """设置Qt UI集成"""
         try:
+            from gui.loguru_qt_handler import get_qt_handler
             self.qt_handler = get_qt_handler()
             logger.debug("Qt UI集成设置完成")
         except Exception as e:

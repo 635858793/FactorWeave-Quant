@@ -25,11 +25,7 @@ from datetime import datetime, timedelta
 from dataclasses import dataclass
 from enum import Enum
 
-try:
-    from loguru import logger
-except ImportError:
-    import logging
-    logger = logging.getLogger(__name__)
+from loguru import logger
 
 from PyQt5.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QGridLayout,
@@ -251,9 +247,25 @@ class BatchSelectionDialog(QDialog):
         super().__init__(parent)
         self.asset_type = asset_type
         self.selected_codes = []
+        # 按代码保持选中集：表格选中是行号级的，搜索过滤重填后选中行会
+        # 漂移到别的代码（2026-12-27 全量复测截图实测：搜 600519 选中后
+        # 清搜索，选中变成第 1 行 600000）
+        self._selected_code_set = set()
+        self._populating = False
         self.all_items = []
         self.loading_worker = None
         self.progress_dialog = None
+        self.load_error = None
+        self.data_source_label = ""
+        # 在 GUI 线程捕获所选数据源：工作线程里读父窗口 combo 是跨线程
+        # 访问 Qt 控件（2026-12-27 批量选择实测修复）
+        self.selected_display_name = None
+        self.selected_plugin_name = None
+        parent_widget = parent
+        if parent_widget is not None and hasattr(parent_widget, 'data_source_combo'):
+            self.selected_display_name = parent_widget.data_source_combo.currentText()
+            mapping = getattr(parent_widget, 'data_source_mapping', {}) or {}
+            self.selected_plugin_name = mapping.get(self.selected_display_name)
 
         self.setWindowTitle(f"批量选择{asset_type}代码")
         self.setModal(True)
@@ -289,6 +301,7 @@ class BatchSelectionDialog(QDialog):
 
         # 连接行点击事件
         self.item_list.itemClicked.connect(self.on_row_clicked)
+        self.item_list.itemSelectionChanged.connect(self._sync_selected_codes)
 
         # 设置列宽
         header = self.item_list.horizontalHeader()
@@ -389,6 +402,14 @@ class BatchSelectionDialog(QDialog):
 
             # 更新UI
             self.populate_table(self.all_items)
+            if self.data_source_label:
+                self.stats_label.setText(
+                    f"共 {len(self.all_items)} 项（来源：{self.data_source_label}），已选择 0 项")
+            if not self.all_items:
+                # 在 GUI 线程如实报错（工作线程禁止弹 QMessageBox）
+                QMessageBox.warning(
+                    self, "数据获取失败",
+                    self.load_error or "无法获取股票列表数据：所选数据源与本地库均无数据。")
 
         except Exception as e:
             logger.error(f"处理加载完成事件失败: {e}") if logger else None
@@ -414,21 +435,23 @@ class BatchSelectionDialog(QDialog):
     def get_stock_data(self):
         """获取股票数据 - 根据用户选择的数据源"""
         try:
-            # 获取父窗口中用户选择的数据源
-            selected_data_source = None
-            selected_plugin_name = None
+            # 数据源已在对话框构造时（GUI线程）捕获，工作线程不再读父窗口控件
+            selected_plugin_name = self.selected_plugin_name
+            logger.info(f"开始获取股票数据: 显示名={self.selected_display_name} 插件={selected_plugin_name}") if logger else None
 
-            logger.info("开始获取股票数据...") if logger else None
-
-            if hasattr(self.parent(), 'data_source_combo') and hasattr(self.parent(), 'data_source_mapping'):
-                selected_display_name = self.parent().data_source_combo.currentText()
-                selected_plugin_name = self.parent().data_source_mapping.get(selected_display_name)
-                logger.info(f"父窗口数据源信息: combo={hasattr(self.parent(), 'data_source_combo')}, mapping={hasattr(self.parent(), 'data_source_mapping')}") if logger else None
-                logger.info(f"选择的显示名称: {selected_display_name}") if logger else None
-                logger.info(f"映射的插件名称: {selected_plugin_name}") if logger else None
-                logger.info(f"完整映射表: {self.parent().data_source_mapping}") if logger else None
-            else:
-                logger.warning("父窗口缺少必要属性") if logger else None
+            def _normalize(rows):
+                out = []
+                for r in rows or []:
+                    if isinstance(r, dict):
+                        code = str(r.get('code') or r.get('symbol') or '').strip()
+                        name = str(r.get('name') or code).strip()
+                    else:
+                        code, name = str(r).strip(), str(r).strip()
+                    if code:
+                        out.append({"code": code, "name": name,
+                                    "category": (r.get('category') or r.get('industry') or '其他')
+                                    if isinstance(r, dict) else '其他'})
+                return out
 
             # 方案1: 优先通过选定的插件获取（符合业务逻辑）
             if selected_plugin_name:
@@ -437,11 +460,25 @@ class BatchSelectionDialog(QDialog):
                 from core.plugin_manager import PluginManager
 
                 try:
-                    # 通过ServiceContainer获取PluginManager实例
+                    # PluginManager 未注册时懒创建+加载插件并回注册容器
+                    # （bootstrap 只在 main.py 跑；此前 resolve 直接抛
+                    # "Service PluginManager is not registered"，批量选择
+                    # 永远拿不到真实列表，2026-12-27 实测）
                     from core.containers import get_service_container
                     container = get_service_container()
-                    plugin_manager = container.resolve(PluginManager) if container else None
-                    logger.info(f"PluginManager实例: {plugin_manager is not None}") if logger else None
+                    plugin_manager = None
+                    if container is not None and container.is_registered(PluginManager):
+                        plugin_manager = container.resolve(PluginManager)
+                    if plugin_manager is None:
+                        plugin_manager = PluginManager()
+                        if container is not None:
+                            try:
+                                container.register_instance(PluginManager, plugin_manager)
+                            except Exception:
+                                pass
+                    if not plugin_manager.get_all_plugins():
+                        plugin_manager.initialize()
+                    logger.info(f"PluginManager插件数: {len(plugin_manager.get_all_plugins())}") if logger else None
 
                     if plugin_manager:
                         plugin = plugin_manager.get_plugin(selected_plugin_name)
@@ -467,12 +504,14 @@ class BatchSelectionDialog(QDialog):
                                             }
                                             stock_list.append(stock_info)
                                         logger.info(f"从插件DataFrame获取股票数据: {len(stock_list)} 只") if logger else None
-                                        return stock_list
+                                        self.data_source_label = self.selected_display_name or selected_plugin_name
+                                        return _normalize(stock_list)
                                 else:  # 列表格式
                                     logger.info(f"get_stock_list返回列表: {len(stock_list_data) if stock_list_data else 0} 条数据") if logger else None
                                     if stock_list_data:
                                         logger.info(f"直接从插件获取股票数据: {len(stock_list_data)} 只") if logger else None
-                                        return stock_list_data
+                                        self.data_source_label = self.selected_display_name or selected_plugin_name
+                                        return _normalize(stock_list_data)
                             elif hasattr(plugin, 'get_asset_list'):
                                 logger.info("插件有get_asset_list方法") if logger else None
                                 from core.plugin_types import AssetType
@@ -480,7 +519,8 @@ class BatchSelectionDialog(QDialog):
                                 logger.info(f"get_asset_list返回: {len(asset_list_data) if asset_list_data else 0} 条数据") if logger else None
                                 if asset_list_data:
                                     logger.info(f"从插件获取资产数据: {len(asset_list_data)} 只") if logger else None
-                                    return asset_list_data
+                                    self.data_source_label = self.selected_display_name or selected_plugin_name
+                                    return _normalize(asset_list_data)
                             else:
                                 logger.warning("插件没有get_stock_list或get_asset_list方法") if logger else None
                         else:
@@ -551,33 +591,29 @@ class BatchSelectionDialog(QDialog):
                         stock_list.append(stock_info)
 
                     logger.info(f"成功获取股票数据: {len(stock_list)} 只股票") if logger else None
-                    return stock_list
+                    self.data_source_label = "本地DuckDB已落盘数据（所选数据源未返回列表）"
+                    return _normalize(stock_list)
                 else:
                     logger.warning("UnifiedDataManager返回空DataFrame") if logger else None
 
-            # 失败提示
+            # 失败：本方法在工作线程执行，禁止弹 QMessageBox；
+            # 错误文本交回 GUI 线程 on_loading_finished 如实展示
             logger.error("所有方案都无法获取股票数据") if logger else None
-            from PyQt5.QtWidgets import QMessageBox
-            QMessageBox.warning(
-                self,
-                "数据获取失败",
-                f"无法获取股票列表数据。\n\n"
-                f"可能原因:\n"
-                f"1. 数据源插件未正确注册或初始化\n"
-                f"2. DuckDB数据库为空，需先导入数据\n"
-                f"3. 网络连接问题（如使用在线数据源）\n\n"
-                f"建议:\n"
-                f"• 检查插件状态\n"
-                f"• 尝试运行数据导入\n"
-                f"• 查看日志了解详细错误"
+            self.load_error = (
+                "无法获取股票列表数据。\n\n"
+                f"所选数据源: {self.selected_display_name or '未选择'}"
+                f"（插件 {selected_plugin_name or '无'}）未返回列表，"
+                "本地 DuckDB 也无已落盘股票。\n\n"
+                "可能原因:\n"
+                "1. 数据源插件未正确注册或初始化\n"
+                "2. DuckDB数据库为空，需先导入数据\n"
+                "3. 网络连接问题（如使用在线数据源）"
             )
             return []
 
         except Exception as e:
             logger.error(f"获取股票数据失败: {e}", exc_info=True) if logger else None
-            from PyQt5.QtWidgets import QMessageBox
-            QMessageBox.critical(self, "错误", f"获取股票数据时发生错误:\n{str(e)}")
-            logger.error(f"Get stock data error: {str(e)}", exc_info=True) if logger else None
+            self.load_error = f"获取股票数据时发生错误:\n{str(e)}"
             return []
 
     def get_index_data(self):
@@ -794,7 +830,9 @@ class BatchSelectionDialog(QDialog):
 
         # 性能优化：暂停UI更新
         self.item_list.setUpdatesEnabled(False)
+        self._populating = True
         try:
+            self.item_list.clearSelection()
             self.item_list.setRowCount(len(items))
 
             for row, item in enumerate(items):
@@ -806,11 +844,32 @@ class BatchSelectionDialog(QDialog):
                 name_item = QTableWidgetItem(item["name"])
                 self.item_list.setItem(row, 1, name_item)
 
+                # 按代码恢复选中状态（防过滤重填后选中行漂移）
+                if item["code"] in self._selected_code_set:
+                    self.item_list.setRangeSelected(
+                        QTableWidgetSelectionRange(
+                            row, 0, row, self.item_list.columnCount() - 1), True)
+
             logger.info("🔍 [INFO] 表格填充完成，调用update_stats") if logger else None
             self.update_stats()
         finally:
+            self._populating = False
             # 恢复UI更新
             self.item_list.setUpdatesEnabled(True)
+
+    def _sync_selected_codes(self):
+        """可见行选中变化时同步代码选中集（重填期间不触发）"""
+        if getattr(self, '_populating', False):
+            return
+        for row in range(self.item_list.rowCount()):
+            code_item = self.item_list.item(row, 0)
+            if not code_item:
+                continue
+            if code_item.isSelected():
+                self._selected_code_set.add(code_item.text())
+            else:
+                self._selected_code_set.discard(code_item.text())
+        self.update_stats()
 
     def filter_items(self, text):
         """过滤项目"""
@@ -826,55 +885,43 @@ class BatchSelectionDialog(QDialog):
         self.populate_table(filtered_items)
 
     def on_row_clicked(self, item):
-        """行点击事件 - 切换选中状态"""
-        row = item.row()
-        # 如果行已选中，则取消选中；否则选中
-        if self.item_list.item(row, 0).isSelected():
-            self.item_list.setRangeSelected(
-                QTableWidgetSelectionRange(row, 0, row, self.item_list.columnCount() - 1),
-                False
-            )
-        else:
-            self.item_list.setRangeSelected(
-                QTableWidgetSelectionRange(row, 0, row, self.item_list.columnCount() - 1),
-                True
-            )
+        """行点击事件 - 只更新统计
+
+        MultiSelection 模式下 Qt 原生点击已切换选中状态；此处再手动
+        toggle 一次会互相抵消，导致鼠标永远选不中任何行
+        （2026-12-27 批量选择全量复测 QTest 真点击实测）。"""
         self.update_stats()
 
     def select_all(self):
-        """全选"""
+        """全选（当前可见行）"""
         self.item_list.selectAll()
         self.update_stats()
 
     def clear_all(self):
-        """清空选择"""
+        """清空选择（全部代码选中集）"""
+        self._selected_code_set.clear()
         self.item_list.clearSelection()
         self.update_stats()
 
     def update_stats(self):
-        """更新统计信息（优化版）"""
+        """更新统计信息（已选按代码集计，过滤视图下不丢失）"""
         total = self.item_list.rowCount()
-        selected = len(self.item_list.selectedItems()) // self.item_list.columnCount()  # 每行有2列，所以除以列数
+        selected = len(getattr(self, '_selected_code_set', set()))
 
         stats_text = f"共 {total} 项，已选择 {selected} 项"
         self.stats_label.setText(stats_text)
 
     def get_selected_codes(self):
-        """获取选中的代码（优化版）"""
-        selected_codes = []
-        selected_rows = set()
-
-        # 收集所有选中的行号
-        for item in self.item_list.selectedItems():
-            selected_rows.add(item.row())
-
-        # 按行号排序后获取代码
-        for row in sorted(selected_rows):
-            code_item = self.item_list.item(row, 0)  # 第0列是代码
-            if code_item:
-                selected_codes.append(code_item.text())
-
-        return selected_codes
+        """获取选中的代码（按全量列表顺序，跨搜索过滤保持）"""
+        if getattr(self, '_selected_code_set', None):
+            ordered = [it["code"] for it in self.all_items
+                       if it["code"] in self._selected_code_set]
+            if ordered:
+                return ordered
+        selected_rows = {item.row() for item in self.item_list.selectedItems()}
+        return [self.item_list.item(row, 0).text()
+                for row in sorted(selected_rows)
+                if self.item_list.item(row, 0)]
 
 
 class EnhancedDataImportWidget(QWidget):
@@ -1340,13 +1387,16 @@ class EnhancedDataImportWidget(QWidget):
 
         # 数据类型
         self.data_type_combo = QComboBox()
-        self.data_type_combo.addItems(["K 线数据", "分笔数据", "财务数据", "基本面数据"])
+        self.data_type_combo.addItems(["K线数据", "分笔数据", "财务数据", "基本面数据"])
         basic_layout.addRow("📈 数据类型:", self.data_type_combo)
 
         # 数据频率
         from core.plugin_types import Period
         self.frequency_combo = QComboBox()
         self.frequency_combo.addItems(Period.all_periods())
+        _daily_idx = self.frequency_combo.findText("日线")
+        if _daily_idx >= 0:
+            self.frequency_combo.setCurrentIndex(_daily_idx)
         basic_layout.addRow("⏱️ 数据频率:", self.frequency_combo)
 
         # 基本面数据下载开关（新增）
@@ -1413,8 +1463,10 @@ class EnhancedDataImportWidget(QWidget):
             ("间隙填充", "gap_fill", "填充特定范围内的数据间隙")
         ]
 
+        self.mode_radio_buttons = {}
         for i, (label, value, tooltip) in enumerate(modes):
             radio_btn = QRadioButton(label)
+            self.mode_radio_buttons[value] = radio_btn
             radio_btn.setToolTip(tooltip)
             radio_btn.setProperty("mode_value", value)
             self.mode_button_group.addButton(radio_btn, i)
@@ -1907,7 +1959,7 @@ class EnhancedDataImportWidget(QWidget):
         date_layout = QFormLayout(date_group)
 
         self.start_date = QDateEdit()
-        self.start_date.setDate(QDate.currentDate().addMonths(-6))
+        self.start_date.setDate(QDate.currentDate().addMonths(-12))  # 与初始化一致
         self.start_date.setCalendarPopup(True)
         date_layout.addRow("开始日期:", self.start_date)
 
@@ -2792,12 +2844,11 @@ class EnhancedDataImportWidget(QWidget):
                 conn = conn_manager.get_connection()
                 try:
                     # 计算指定日期范围内的数据记录数
-                    result = conn.execute(f"""
-                        SELECT COUNT(*) as count FROM {table_name}
-                        WHERE symbol = '{symbol}'
-                        AND datetime >= '{start_date.strftime('%Y-%m-%d')}'
-                        AND datetime <= '{end_date.strftime('%Y-%m-%d')}'
-                    """).fetchall()
+                    result = conn.execute(
+                        f"SELECT COUNT(*) as count FROM {table_name} "
+                        "WHERE symbol = ? AND datetime >= ? AND datetime <= ?",
+                        [symbol, start_date.strftime('%Y-%m-%d'), end_date.strftime('%Y-%m-%d')]
+                    ).fetchall()
 
                     if result:
                         actual_records = result[0][0]
@@ -3056,9 +3107,7 @@ class EnhancedDataImportWidget(QWidget):
                     self.download_service.download_incremental_data(
                         symbols=symbols_to_fix,
                         end_date=datetime.now(),
-                        strategy=DownloadStrategy.GAP_FILL,
-                        skip_weekends=True,
-                        skip_holidays=True
+                        strategy=DownloadStrategy.GAP_FILL
                     )
                 )
 
@@ -3118,9 +3167,7 @@ class EnhancedDataImportWidget(QWidget):
                     self.download_service.download_incremental_data(
                         symbols=[symbol],
                         end_date=datetime.now(),
-                        strategy=DownloadStrategy.LATEST_ONLY,
-                        skip_weekends=True,
-                        skip_holidays=True
+                        strategy=DownloadStrategy.LATEST_ONLY
                     )
                 )
 
@@ -3680,6 +3727,14 @@ class EnhancedDataImportWidget(QWidget):
         self._queue_monitor_start_time = None
         self.queue_monitor_timer.start(1000)  # 1秒更新一次队列统计
 
+        # 修复：启动K线下载监控面板自身的刷新定时器（此前 start_monitoring 从未被调用，
+        # 导致监控面板的"成功/失败/内存"标签永远停留在0，只有速度/队列能被动更新）
+        if hasattr(self, 'download_monitoring') and self.download_monitoring:
+            try:
+                self.download_monitoring.start_monitoring()
+            except Exception as e:
+                logger.debug(f"启动下载监控定时器失败: {e}")
+
         # IP监控更新计数器，用于降低更新频率
         self._ip_monitor_update_counter = 0
         self._ip_monitor_update_interval = 3  # 每3秒更新一次IP监控（降低频率）
@@ -3750,8 +3805,8 @@ class EnhancedDataImportWidget(QWidget):
                 pool_stats = provider.get_pool_status()
                 if hasattr(self, 'download_monitoring') and hasattr(self.download_monitoring, 'update_instance_pool_stats'):
                     self.download_monitoring.update_instance_pool_stats(pool_stats)
-            except Exception:
-                pass
+            except Exception as e:
+                logger.debug(f"更新实例池统计失败: {e}")
 
             # 新增：更新数据库连接池使用统计
             try:
@@ -3926,6 +3981,7 @@ class EnhancedDataImportWidget(QWidget):
                 Period.DAY.value: DataFrequency.DAILY,
                 Period.WEEK.value: DataFrequency.WEEKLY,
                 Period.MONTH.value: DataFrequency.MONTHLY,
+                Period.MIN1.value: DataFrequency.MINUTE_1,
                 Period.MIN5.value: DataFrequency.MINUTE_5,
                 Period.MIN15.value: DataFrequency.MINUTE_15,
                 Period.MIN30.value: DataFrequency.MINUTE_30,
@@ -3967,13 +4023,6 @@ class EnhancedDataImportWidget(QWidget):
                     timeout=self.timeout_spin.value() if hasattr(self, 'timeout_spin') else 60,
                     progress_interval=self.progress_interval_spin.value() if hasattr(self, 'progress_interval_spin') else 5,
                     validate_data=self.validate_data_cb.isChecked() if hasattr(self, 'validate_data_cb') else True,
-                    # 间隙填充专用配置
-                    gap_fill_mode=True,
-                    gap_threshold_days=gap_threshold,
-                    gap_fill_threshold=gap_threshold,
-                    auto_fill_gaps=True,
-                    skip_weekends=True,
-                    skip_holidays=True,
                     # 复选框配置
                     check_completeness=check_completeness,
                     skip_latest_data=skip_latest_data
@@ -4004,13 +4053,6 @@ class EnhancedDataImportWidget(QWidget):
                     timeout=self.timeout_spin.value() if hasattr(self, 'timeout_spin') else 60,
                     progress_interval=self.progress_interval_spin.value() if hasattr(self, 'progress_interval_spin') else 5,
                     validate_data=self.validate_data_cb.isChecked() if hasattr(self, 'validate_data_cb') else True,
-                    # 智能补全专用配置
-                    smart_fill_mode=True,
-                    completion_strategy=strategy,
-                    recent_days_only=30,
-                    auto_fill_gaps=True,
-                    skip_weekends=True,
-                    skip_holidays=True,
                     # 复选框配置
                     check_completeness=check_completeness,
                     skip_latest_data=skip_latest_data
@@ -4030,7 +4072,7 @@ class EnhancedDataImportWidget(QWidget):
                     data_type=self.data_type_combo.currentText() if hasattr(self, 'data_type_combo') else "K线数据",
                     data_usage=data_usage,
                     frequency=frequency,
-                    mode=ImportMode.INCREMENTAL,  # 使用INCREMENTAL模式
+                    mode=ImportMode.MANUAL,  # ImportMode 无 INCREMENTAL，模式由 download_mode 区分
                     batch_size=self.batch_size_spin.value(),
                     max_workers=self.workers_spin.value(),
                     start_date=self.start_date.date().toString("yyyy-MM-dd"),
@@ -4043,8 +4085,6 @@ class EnhancedDataImportWidget(QWidget):
                     validate_data=self.validate_data_cb.isChecked() if hasattr(self, 'validate_data_cb') else True,
                     # 增量下载专用配置
                     incremental_days=incremental_days,
-                    skip_weekends=True,
-                    skip_holidays=True,
                     # 复选框配置
                     check_completeness=check_completeness,
                     skip_latest_data=skip_latest_data
@@ -4203,6 +4243,21 @@ class EnhancedDataImportWidget(QWidget):
                     'task_name': self.task_name_edit.text() if hasattr(self, 'task_name_edit') else ''
                 }
                 self.download_monitoring.update_progress(progress_data)
+
+                # 修复：同步任务真实成功/失败数到监控面板（此前 update_write_stats 从未被调用，
+                # 监控面板的"成功/失败/内存"标签永远为0）
+                try:
+                    task_status = self.import_engine.get_task_status(task_id) if self.import_engine else None
+                    if task_status:
+                        write_stats = {
+                            'success': getattr(task_status, 'processed_records', 0),
+                            'failure': getattr(task_status, 'failed_records', 0),
+                        }
+                        if self.memory_manager and hasattr(self.memory_manager, 'get_memory_usage'):
+                            write_stats['memory_usage'] = self.memory_manager.get_memory_usage()
+                        self.download_monitoring.update_write_stats(write_stats)
+                except Exception as e:
+                    logger.debug(f"同步任务统计到监控面板失败: {e}")
             except Exception as e:
                 logger.error(f"更新下载监控失败: {e}") if logger else None
 
@@ -4319,8 +4374,8 @@ class EnhancedDataImportWidget(QWidget):
                 if hasattr(label, 'setText'):
                     label.setText(text)
                     return True
-        except Exception:
-            pass
+        except Exception as e:
+            logger.debug(f"设置标签文本失败: {e}")
         return False
 
     def update_nodes_table(self, nodes_data: List[Dict]):
@@ -4594,12 +4649,16 @@ class EnhancedDataImportWidget(QWidget):
             if not task_config_dict.get('symbols'):
                 QMessageBox.warning(self, "提示", "请先输入或选择股票代码")
                 return
+            _sd, _ed = task_config_dict.get('start_date'), task_config_dict.get('end_date')
+            if _sd and _ed and _sd > _ed:
+                QMessageBox.warning(self, "提示", f"开始日期 {_sd} 不能晚于结束日期 {_ed}")
+                return
 
             # 检查是否启用基本面数据下载（仅当数据类型为 K 线数据时）
             enable_fundamental = (
                 hasattr(self, 'fundamental_data_download_cb') and 
                 self.fundamental_data_download_cb.isChecked() and
-                task_config_dict.get('data_type') == 'K 线数据'
+                str(task_config_dict.get('data_type','')).replace(' ','') == 'K线数据'
             )
 
             # 将基本面数据下载配置传递到任务配置中
@@ -4619,19 +4678,12 @@ class EnhancedDataImportWidget(QWidget):
             symbols_text = self.symbols_edit.toPlainText().strip() if hasattr(self, 'symbols_edit') else ""
             symbols = []
             if symbols_text:
-                lines = symbols_text.split('\n')
-                for line in lines:
-                    line = line.strip()
-                    if line:
-                        # 提取代码部分（去掉名称）
-                        if '（' in line:
-                            code = line.split('（')[0].strip()
-                        elif '(' in line:
-                            code = line.split('(')[0].strip()
-                        else:
-                            code = line
-                        if code:
-                            symbols.append(code)
+                import re as _re
+                # 支持换行/空格/逗号/分号分隔，去重保序，去掉括号内名称
+                for token in _re.split(r'[\s,;，；]+', symbols_text):
+                    code = _re.split(r'[（(]', token.strip())[0].strip()
+                    if code and code not in symbols:
+                        symbols.append(code)
 
             # 频率映射（使用统一的 Period 枚举类）
             from core.plugin_types import Period
@@ -4682,7 +4734,14 @@ class EnhancedDataImportWidget(QWidget):
                 'end_date': self.end_date.date().toString("yyyy-MM-dd") if hasattr(self, 'end_date') else None,
                 
                 # 基本面数据下载配置
-                'enable_fundamental_download': self.fundamental_data_download_cb.isChecked() if hasattr(self, 'fundamental_data_download_cb') else False
+                'enable_fundamental_download': self.fundamental_data_download_cb.isChecked() if hasattr(self, 'fundamental_data_download_cb') else False,
+                # 下载模式配置（此前创建任务时丢失，模式选择不生效）
+                'download_mode': getattr(self, 'current_download_mode', 'full'),
+                'incremental_days': self.incremental_days_spin.value() if hasattr(self, 'incremental_days_spin') else 7,
+                'completion_strategy': self.completion_strategy_combo.currentText() if hasattr(self, 'completion_strategy_combo') else '全部补全',
+                'gap_threshold': self.gap_threshold_spin.value() if hasattr(self, 'gap_threshold_spin') else 30,
+                'check_completeness': self.check_completeness_cb.isChecked() if hasattr(self, 'check_completeness_cb') else True,
+                'skip_latest_data': self.skip_latest_data_cb.isChecked() if hasattr(self, 'skip_latest_data_cb') else True,
             }
 
             return config
@@ -4711,18 +4770,11 @@ class EnhancedDataImportWidget(QWidget):
         try:
             # 频率字符串到枚举的映射
             frequency_str = task_config_dict.get('frequency', '1d')
-            frequency_map = {
-                '1d': DataFrequency.DAILY,
-                '1w': DataFrequency.WEEKLY,
-                '1m': DataFrequency.MONTHLY,
-                '5m': DataFrequency.MINUTE_5,
-                '15m': DataFrequency.MINUTE_15,
-                '30m': DataFrequency.MINUTE_30,
-                '60m': DataFrequency.HOUR_1,
-                '1min': DataFrequency.MINUTE_1,
-                'daily': DataFrequency.DAILY
-            }
-            frequency_enum = frequency_map.get(frequency_str, DataFrequency.DAILY)
+            # R292 修复：使用 import_config_manager 的完整映射（覆盖分钟/月线，
+            # 此前缺 '5min'/'15min'/'30min'/'60min'/'1M' 键 → 选分钟/月线创建任务
+            # 静默降级为日线；'1m' 误映射 MONTHLY 修正为 1 分钟）。
+            from core.importdata.import_config_manager import DUCKDB_FREQUENCY_TO_DATA_FREQUENCY
+            frequency_enum = DUCKDB_FREQUENCY_TO_DATA_FREQUENCY.get(frequency_str, DataFrequency.DAILY)
 
             # 转换为ImportTaskConfig对象
             task_config = ImportTaskConfig(
@@ -4746,7 +4798,15 @@ class EnhancedDataImportWidget(QWidget):
                 timeout=task_config_dict.get('timeout', 60),  # 优化：默认超时从300秒减少到60秒
                 progress_interval=task_config_dict.get('progress_interval', 5),
                 validate_data=task_config_dict.get('validate_data', True),
-                enable_fundamental_download=task_config_dict.get('enable_fundamental_download', False)  # 添加基本面数据下载配置
+                enable_fundamental_download=task_config_dict.get('enable_fundamental_download', False),  # 添加基本面数据下载配置
+                download_mode=task_config_dict.get('download_mode', 'full'),
+                incremental_days=task_config_dict.get('incremental_days', 7),
+                completion_strategy=task_config_dict.get('completion_strategy', '全部补全'),
+                gap_threshold=task_config_dict.get('gap_threshold', 30),
+                check_completeness=task_config_dict.get('check_completeness', True),
+                skip_latest_data=task_config_dict.get('skip_latest_data', True),
+                force_full_update=(task_config_dict.get('download_mode', 'full') == 'full'),
+                enable_incremental=(task_config_dict.get('download_mode', 'full') != 'full'),
             )
 
             # 添加任务到配置管理器
@@ -4846,13 +4906,16 @@ class EnhancedDataImportWidget(QWidget):
                         status_text = "未开始"
 
                     # 计算成功数和失败数
+                    # 修复：TaskExecutionResult.processed_records 只累计"成功"的记录，
+                    # 原先 success_count = processed_records - failed_records 会把失败重复扣减，
+                    # 当失败数 > 成功数时出现负数。正确语义：processed_records 本身就是成功数。
                     success_count = 0
                     failure_count = 0
                     if task_status:
                         if hasattr(task_status, 'processed_records'):
                             total_processed = task_status.processed_records
                             failed = getattr(task_status, 'failed_records', 0)
-                            success_count = total_processed - failed
+                            success_count = total_processed
                             failure_count = failed
                         elif hasattr(task_status, 'success_count'):
                             success_count = task_status.success_count
@@ -4866,7 +4929,7 @@ class EnhancedDataImportWidget(QWidget):
 
                     # 基本面下载状态
                     fundamental_status = ""
-                    if task.data_type == "K 线数据":
+                    if str(task.data_type).replace(" ","") == "K线数据":
                         if hasattr(task, 'enable_fundamental_download') and task.enable_fundamental_download:
                             fundamental_status = "✓ 同步下载"
                         else:
@@ -5063,13 +5126,14 @@ class EnhancedDataImportWidget(QWidget):
                 status_text = "未开始"
 
             # 计算成功数和失败数
+            # 修复：processed_records 本身就是成功数，减去 failed_records 会导致成功数出现负数
             success_count = 0
             failure_count = 0
             if task_status:
                 if hasattr(task_status, 'processed_records'):
                     total_processed = task_status.processed_records
                     failed = getattr(task_status, 'failed_records', 0)
-                    success_count = total_processed - failed
+                    success_count = total_processed
                     failure_count = failed
                 elif hasattr(task_status, 'success_count'):
                     success_count = task_status.success_count
@@ -5831,8 +5895,8 @@ class EnhancedDataImportWidget(QWidget):
             if self.theme_manager and hasattr(self.theme_manager, 'theme_changed'):
                 try:
                     self.theme_manager.theme_changed.disconnect()
-                except:
-                    pass
+                except Exception as e:
+                    logger.debug(f"断开主题信号失败: {e}")
 
             logger.info("资源清理完成") if logger else None
 
@@ -6122,7 +6186,7 @@ class EnhancedDataImportWidget(QWidget):
             try:
                 start_dt = dt.strptime(task.start_date, "%Y-%m-%d")
                 start_date_edit.setDate(QDate(start_dt.year, start_dt.month, start_dt.day))
-            except:
+            except Exception:
                 start_date_edit.setDate(QDate.currentDate().addMonths(-3))
             date_layout.addWidget(start_date_edit)
 
@@ -6134,7 +6198,7 @@ class EnhancedDataImportWidget(QWidget):
             try:
                 end_dt = dt.strptime(task.end_date, "%Y-%m-%d")
                 end_date_edit.setDate(QDate(end_dt.year, end_dt.month, end_dt.day))
-            except:
+            except Exception:
                 end_date_edit.setDate(QDate.currentDate())
             date_layout.addWidget(end_date_edit)
 
@@ -6208,6 +6272,7 @@ class EnhancedDataImportWidget(QWidget):
                         Period.DAY.value: DataFrequency.DAILY,
                         Period.WEEK.value: DataFrequency.WEEKLY,
                         Period.MONTH.value: DataFrequency.MONTHLY,
+                        Period.MIN1.value: DataFrequency.MINUTE_1,
                         Period.MIN5.value: DataFrequency.MINUTE_5,
                         Period.MIN15.value: DataFrequency.MINUTE_15,
                         Period.MIN30.value: DataFrequency.MINUTE_30,
@@ -6296,7 +6361,7 @@ class EnhancedDataImportWidget(QWidget):
                 return f"{seconds/60:.1f}m"
             else:
                 return f"{seconds/3600:.1f}h"
-        except:
+        except Exception:
             return "0s"
 
     def _on_task_double_clicked(self, item):
@@ -6501,14 +6566,22 @@ class EnhancedDataImportWidget(QWidget):
                 QMessageBox.warning(self, "验证失败", "请输入股票代码")
                 return
 
-            symbols = [s.strip() for s in symbols_text.split('\n') if s.strip()]
+            import re as _re
+            symbols = []
+            for _tok in _re.split(r'[\s,;，；]+', symbols_text):
+                _code = _re.split(r'[（(]', _tok.strip())[0].strip()
+                if _code and _code not in symbols:
+                    symbols.append(_code)
+            if self.start_date.date() > self.end_date.date():
+                QMessageBox.warning(self, "验证失败", "开始日期不能晚于结束日期")
+                return
             if len(symbols) == 0:
                 QMessageBox.warning(self, "验证失败", "未检测到有效的股票代码")
                 return
 
             # 验证数据源连接
             data_source = self.data_source_combo.currentText()
-            if data_source == "通达信":
+            if "通达信" in data_source:
                 # 验证通达信连接
                 try:
                     from core.services.unified_data_manager import get_unified_data_manager
@@ -6568,12 +6641,25 @@ class EnhancedDataImportWidget(QWidget):
                 self.task_desc_edit.clear()
                 self.asset_type_combo.setCurrentIndex(0)
                 self.data_type_combo.setCurrentIndex(0)
-                self.frequency_combo.setCurrentIndex(0)
+                _di = self.frequency_combo.findText("日线")
+                self.frequency_combo.setCurrentIndex(_di if _di >= 0 else 0)
+                if hasattr(self, 'data_usage_combo'):
+                    self.data_usage_combo.setCurrentIndex(0)
                 self.symbols_edit.clear()
+                # 下载模式与增量选项一并重置（此前残留）
+                self.current_download_mode = "full"
+                if hasattr(self, 'mode_radio_buttons') and 'full' in self.mode_radio_buttons:
+                    self.mode_radio_buttons['full'].setChecked(True)
+                    self._on_mode_button_clicked(self.mode_radio_buttons['full'])
+                for _attr, _val in [('incremental_days_spin',7),('gap_threshold_spin',30)]:
+                    if hasattr(self, _attr): getattr(self,_attr).setValue(_val)
+                if hasattr(self,'completion_strategy_combo'): self.completion_strategy_combo.setCurrentIndex(0)
+                for _attr,_val in [('check_completeness_cb',True),('skip_latest_data_cb',True),('fundamental_data_download_cb',False)]:
+                    if hasattr(self,_attr): getattr(self,_attr).setChecked(_val)
 
                 # 重置数据源配置
                 self.data_source_combo.setCurrentIndex(0)
-                self.start_date.setDate(QDate.currentDate().addMonths(-6))
+                self.start_date.setDate(QDate.currentDate().addMonths(-12))  # 与初始化一致
                 self.end_date.setDate(QDate.currentDate())
 
                 # 重置合并后的高级配置
@@ -6617,22 +6703,25 @@ class EnhancedDataImportWidget(QWidget):
     def on_asset_type_changed(self, asset_type: str):
         """资产类型变化处理"""
         try:
-            # 根据资产类型调整数据类型选项
-            if asset_type == "股票":
-                self.data_type_combo.clear()
-                self.data_type_combo.addItems(["K线数据", "分笔数据", "财务数据", "基本面数据"])
-            elif asset_type == "期货":
-                self.data_type_combo.clear()
-                self.data_type_combo.addItems(["K线数据", "分笔数据", "持仓数据"])
-            elif asset_type == "基金":
-                self.data_type_combo.clear()
-                self.data_type_combo.addItems(["K线数据", "净值数据", "持仓数据"])
-            elif asset_type == "债券":
-                self.data_type_combo.clear()
-                self.data_type_combo.addItems(["K线数据", "收益率数据"])
-            elif asset_type == "指数":
-                self.data_type_combo.clear()
-                self.data_type_combo.addItems(["K线数据", "成分股数据"])
+            # 根据资产类型调整数据类型选项（下拉实际值: A股/美股/港股/期货/基金/债券/指数/加密货币）
+            _stock_types = ["K线数据", "分笔数据", "财务数据", "基本面数据"]
+            _type_map = {
+                "A股": _stock_types, "美股": _stock_types, "港股": _stock_types,
+                "股票": _stock_types,
+                "期货": ["K线数据", "分笔数据", "持仓数据"],
+                "基金": ["K线数据", "净值数据", "持仓数据"],
+                "债券": ["K线数据", "收益率数据"],
+                "指数": ["K线数据", "成分股数据"],
+                "加密货币": ["K线数据", "分笔数据"],
+            }
+            _items = _type_map.get(asset_type, _stock_types)
+            _prev = self.data_type_combo.currentText().replace(" ", "")
+            self.data_type_combo.blockSignals(True)
+            self.data_type_combo.clear()
+            self.data_type_combo.addItems(_items)
+            _idx = self.data_type_combo.findText(_prev)
+            self.data_type_combo.setCurrentIndex(_idx if _idx >= 0 else 0)
+            self.data_type_combo.blockSignals(False)
 
             logger.debug(f"资产类型变化: {asset_type}") if logger else None
 

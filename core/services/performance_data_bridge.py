@@ -21,7 +21,8 @@ class PerformanceDataBridge:
     """性能数据桥接器"""
 
     def __init__(self, event_bus: Optional[EventBus] = None):
-        self.event_bus = event_bus or get_event_bus()
+        # HVD-241-P1-B: event_bus or → is not None (EventBus __len__ falsy 陷阱, R240-P0-007)
+        self.event_bus = event_bus if event_bus is not None else get_event_bus()
         self.deep_analysis_service = get_deep_analysis_service()
         self._running = False
         self._collection_thread = None
@@ -149,11 +150,9 @@ class PerformanceDataBridge:
             self.deep_analysis_service.record_metric("disk_usage", disk_percent, "system")
 
         except ImportError:
-            # 如果psutil不可用，生成模拟数据
-            import random
-            self.deep_analysis_service.record_metric("cpu_usage", random.uniform(20, 80), "system")
-            self.deep_analysis_service.record_metric("memory_usage", random.uniform(30, 70), "system")
-            self.deep_analysis_service.record_metric("disk_usage", random.uniform(40, 90), "system")
+            self.deep_analysis_service.record_metric("cpu_usage", 0.0, "system")
+            self.deep_analysis_service.record_metric("memory_usage", 0.0, "system")
+            self.deep_analysis_service.record_metric("disk_usage", 0.0, "system")
 
         except Exception as e:
             try:

@@ -6,7 +6,7 @@ by identifying missing dates and gaps in the data timeline.
 """
 
 import asyncio
-import logging
+from loguru import logger
 from datetime import datetime, timedelta
 from typing import List, Dict, Set, Optional, Tuple
 from dataclasses import dataclass
@@ -16,7 +16,7 @@ from ..database.duckdb_manager import DuckDBConnectionManager
 from ..events.event_bus import EventBus
 from ..events.types import DataIntegrityEvent
 
-logger = logging.getLogger(__name__)
+
 
 
 @dataclass
@@ -53,7 +53,7 @@ class DataCompletenessChecker:
         self._cache = {}
         self._cache_ttl = 300  # 5 minutes
         # Use provided db_path or default to system database
-        self.db_path = db_path or "data/factorweave_system.sqlite"
+        self.db_path = db_path or "data/factorweave_analytics.duckdb"  # 2026-12-26修复: DuckDB不得指向SQLite文件
 
     async def check_completeness(
         self,

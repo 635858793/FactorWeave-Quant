@@ -1008,14 +1008,14 @@ class RealtimeWriteMonitoringWidget(QWidget):
             if success:
                 logger.info(f"数据库连接池大小已更新为: {new_pool_size}")
 
-                # 显示提示
+                # 显示提示 (HVD-E: update_pool_size 已改为运行时重建全部连接池,
+                # 不再需要重启生效; 重建为 EAGER 建池, 界面可能短暂无响应)
                 from PyQt5.QtWidgets import QMessageBox
                 QMessageBox.information(
                     None,
                     "配置已更新",
                     f"数据库连接池大小已设置为: {new_pool_size}\n\n"
-                    f"注意：此配置将在下次创建新连接池时生效。\n"
-                    f"如需立即生效，请重启应用程序。"
+                    f"已立即生效（重建连接池期间界面可能短暂无响应）。"
                 )
             else:
                 from PyQt5.QtWidgets import QMessageBox
@@ -1070,21 +1070,34 @@ class RealtimeWriteMonitoringWidget(QWidget):
             logger.error(f"更新下载进度失败: {e}")
 
     def update_display(self):
-        """更新显示"""
-        self.progress_bar.setValue(int(self.write_data.get('progress', 0)))
-
-        speed = self.write_data.get('speed', 0)
+        """更新显示（数值可能为 dict，如 get_memory_usage 返回结构，须容错提取）"""
+        def _num(v, *keys):
+            if isinstance(v, dict):
+                for k in keys:
+                    if isinstance(v.get(k), (int, float)):
+                        return float(v[k])
+                for x in v.values():
+                    if isinstance(x, (int, float)):
+                        return float(x)
+                return 0.0
+            try:
+                return float(v)
+            except (TypeError, ValueError):
+                return 0.0
+        self.progress_bar.setValue(int(_num(self.write_data.get('progress', 0))))
+        speed = _num(self.write_data.get('speed', 0))
         self.speed_label.setText(f"{speed:.0f} 条/秒")
-
-        success = self.write_data.get('success', 0)
+        success = int(_num(self.write_data.get('success', 0)))
         self.success_label.setText(str(success))
-
-        failure = self.write_data.get('failure', 0)
+        failure = int(_num(self.write_data.get('failure', 0)))
         if failure > 0:
             self.failure_label.setStyleSheet("color: red; font-weight: bold;")
         self.failure_label.setText(str(failure))
-
-        memory = self.write_data.get('memory_usage', 0)
+        memory = _num(self.write_data.get('memory_usage', 0),
+                      'rss_mb', 'process_mb', 'used_mb', 'memory_mb', 'rss', 'used', 'current')
+        # 若为字节量级则换算 MB
+        if memory > 1024 * 1024:
+            memory = memory / (1024 * 1024)
         self.memory_label.setText(f"{memory:.1f} MB")
 
     def update_queue_stats(self, queue_stats: Dict[str, Any]):
@@ -1095,8 +1108,10 @@ class RealtimeWriteMonitoringWidget(QWidget):
             queue_stats: {
                 'queue_size': int,           # 队列当前大小
                 'queue_peak': int,           # 队列峰值
-                'total_writes': int,         # 总写入次数
-                'failed_writes': int,        # 失败写入次数
+                'total_writes': int,         # 总写入任务次数
+                'failed_writes': int,        # 失败写入任务次数
+                'total_records': int,        # 成功落库记录总数（真实记录数）
+                'failed_records': int,       # 落库失败记录总数
                 'merge_buffer_size': int,    # 合并缓冲区大小
                 'is_stopped': bool           # 是否已停止
             }
@@ -1120,34 +1135,39 @@ class RealtimeWriteMonitoringWidget(QWidget):
             if hasattr(self, 'merge_buffer_label'):
                 self.merge_buffer_label.setText(str(merge_buffer_size))
 
-            # 更新总写入数
+            # 更新已写入记录数（修复：使用真实落库记录数，而非写入任务次数）
             total_writes = queue_stats.get('total_writes', 0)
             failed_writes = queue_stats.get('failed_writes', 0)
+            # 优先使用真实记录数（新统计字段），兼容旧统计只有任务次数的情况
+            total_records = queue_stats.get('total_records', total_writes)
+            failed_records = queue_stats.get('failed_records', failed_writes)
             if hasattr(self, 'total_writes_label'):
-                if failed_writes > 0:
-                    self.total_writes_label.setText(f"{total_writes} (失败:{failed_writes})")
+                if failed_records > 0:
+                    self.total_writes_label.setText(f"{total_records} (失败:{failed_records})")
                     self.total_writes_label.setStyleSheet("color: red; font-weight: bold;")
                 else:
-                    self.total_writes_label.setText(str(total_writes))
+                    self.total_writes_label.setText(str(total_records))
                     self.total_writes_label.setStyleSheet("color: darkgreen;")
 
-            # 修复：基于total_writes计算写入速度（已写入的数据速度）
+            # 修复：基于真实落库记录数(total_records)计算写入速度（条/秒），
+            # 原先基于total_writes（写入任务次数），任务大多仅进入合并缓冲未落库，
+            # 导致速度恒为0且单位与"条/秒"不一致
             import time
             current_time = time.time()
 
             # 初始化速度计算数据
             if self._write_speed_calc_data['last_time'] is None:
                 self._write_speed_calc_data['last_time'] = current_time
-                self._write_speed_calc_data['last_total_writes'] = total_writes
+                self._write_speed_calc_data['last_total_writes'] = total_records
                 self._write_speed_calc_data['last_speed'] = 0
             else:
                 # 计算时间差
                 time_delta = current_time - self._write_speed_calc_data['last_time']
                 if time_delta > 0.1:  # 至少0.1秒才更新速度，避免抖动
-                    # 计算写入次数增量
-                    writes_delta = total_writes - self._write_speed_calc_data['last_total_writes']
+                    # 计算记录数增量
+                    writes_delta = total_records - self._write_speed_calc_data['last_total_writes']
                     if writes_delta > 0:
-                        # 计算速度（写入次数/秒）
+                        # 计算速度（条/秒）
                         speed = writes_delta / time_delta
                         # 使用指数移动平均平滑速度
                         alpha = 0.3  # 平滑因子
@@ -1160,12 +1180,12 @@ class RealtimeWriteMonitoringWidget(QWidget):
 
                     # 更新记录
                     self._write_speed_calc_data['last_time'] = current_time
-                    self._write_speed_calc_data['last_total_writes'] = total_writes
+                    self._write_speed_calc_data['last_total_writes'] = total_records
 
-                # 更新速度显示（使用已写入速度）
+                # 更新速度显示（使用真实落库速度，单位统一为条/秒）
                 if hasattr(self, 'speed_label'):
                     write_speed = self._write_speed_calc_data['last_speed']
-                    speed_text = f"{write_speed:.1f} 次/秒" if write_speed > 0 else "0 次/秒"
+                    speed_text = f"{write_speed:.1f} 条/秒"
                     self.speed_label.setText(speed_text)
                     # 根据速度调整颜色
                     if write_speed > 10:
@@ -1202,3 +1222,9 @@ class RealtimeWriteMonitoringWidget(QWidget):
         # 清空错误日志后，禁用重新下载按钮
         self.redownload_all_btn.setEnabled(False)
         self.write_data.clear()
+        # 修复：重置速度计算状态，避免跨任务的速度/计数残留
+        self._write_speed_calc_data = {
+            'last_time': None,
+            'last_total_writes': 0,
+            'last_speed': 0
+        }

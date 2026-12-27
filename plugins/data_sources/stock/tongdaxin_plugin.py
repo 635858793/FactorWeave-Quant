@@ -39,6 +39,36 @@ from plugins.plugin_interface import PluginLifecycle
 
 logger = logger.bind(module=__name__)
 
+# --- HTTP CONNECT 隧道支持（2026-12-26 端到端实测修复）---
+# 直连 TCP 7709 在受限网络/VM 里会被 RST；若环境有 https_proxy，
+# 对通达信端口走 CONNECT 隧道。无代理环境零影响；TDX_NO_PROXY=1 可关。
+import os as _os
+if _os.environ.get("TDX_NO_PROXY") != "1":
+    _proxy_url = _os.environ.get("TDX_HTTP_PROXY") or _os.environ.get("https_proxy") or _os.environ.get("HTTPS_PROXY")
+    if _proxy_url and not getattr(socket.socket.connect, "_tdx_tunnel", False):
+        from urllib.parse import urlparse as _urlparse
+        _p = _urlparse(_proxy_url)
+        if _p.hostname and _p.port:
+            _orig_connect = socket.socket.connect
+            def _tdx_tunnel_connect(self, address, _orig=_orig_connect, _ph=_p.hostname, _pp=_p.port):
+                ip, port = address
+                if port not in (7709, 7727, 7711):
+                    return _orig(self, address)
+                _orig(self, (_ph, _pp))
+                self.sendall(f"CONNECT {ip}:{port} HTTP/1.1\r\nHost: {ip}:{port}\r\n\r\n".encode())
+                buf = b""
+                while b"\r\n\r\n" not in buf:
+                    chunk = self.recv(4096)
+                    if not chunk:
+                        raise ConnectionError("proxy closed during CONNECT")
+                    buf += chunk
+                if b" 200 " not in buf.split(b"\r\n")[0]:
+                    raise ConnectionError(f"proxy CONNECT rejected: {buf[:120]!r}")
+                return None
+            _tdx_tunnel_connect._tdx_tunnel = True
+            socket.socket.connect = _tdx_tunnel_connect
+            logger.info("通达信插件: 已启用 HTTP CONNECT 隧道 (7709/7727/7711)")
+
 # 检查pytdx库
 try:
     from pytdx.hq import TdxHq_API
@@ -46,6 +76,54 @@ try:
     from pytdx.crawler.history_financial_crawler import HistoryFinancialListCrawler
     PYTDX_AVAILABLE = True
     logger.info("pytdx 数据源可用")
+    # --- SetupCmd3 毒化握手修复（2026-12-26 实测）---
+    # pytdx 默认 setup() 发送 SetupCmd1/2/3；其中 Cmd3(0x1899 伪登录)
+    # 自 2026-09 起被通达信服务器降级：发送后 bars/quotes/list 全部返回空，
+    # 仅 count/finance/xdxr 正常（社区 2026-12-22 二分实测 + 本机复现：
+    # 带 Cmd3 bars=0，去掉后 180.153.18.170 日K/五档真实返回）。
+    # 只保留 Cmd1+Cmd2。
+    try:
+        from pytdx.parser.setup_commands import SetupCmd1 as _SC1, SetupCmd2 as _SC2
+        def _tdx_setup_no_cmd3(self):
+            _SC1(self.client).call_api()
+            _SC2(self.client).call_api()
+        TdxHq_API.setup = _tdx_setup_no_cmd3
+        logger.info("通达信插件: 已禁用 SetupCmd3 毒化握手 (仅 SetupCmd1+2)")
+    except Exception as _e:
+        logger.warning(f"通达信插件: SetupCmd3 修复未生效: {_e}")
+    # --- 证券列表整页丢失修复（2026-12-27 批量选择全量复测实测）---
+    # pytdx GetSecurityList 对 8 字节名称字段做严格 GBK 解码；名称超长被
+    # 截断在多字节字符中间时（如 "ChatGPT\xb8"、"算力ETF\xd3"）抛
+    # UnicodeDecodeError，整页 1000 只证券被上层吞掉返回 None，插件静默
+    # 跳过该页。实测 SH 缺 1148 只（含 688981 中芯国际）、SZ 缺 3008 只，
+    # 两台服务器一致。改容错解码后 SH 28148/SZ 25008 与证券总数精确吻合。
+    try:
+        import struct as _struct
+        from collections import OrderedDict as _OrderedDict
+        from pytdx.parser.get_security_list import GetSecurityList as _GSL
+        from pytdx.helper import get_volume as _get_volume
+        def _tdx_parse_security_list_tolerant(self, body_buf):
+            pos = 0
+            (num,) = _struct.unpack("<H", body_buf[:2])
+            pos += 2
+            stocks = []
+            for _i in range(num):
+                one_bytes = body_buf[pos:pos + 29]
+                (code, volunit, name_bytes, _r1, decimal_point,
+                 pre_close_raw, _r2) = _struct.unpack("<6sH8s4sBI4s", one_bytes)
+                stocks.append(_OrderedDict([
+                    ('code', code.decode("utf-8", errors="ignore").strip("\x00")),
+                    ('volunit', volunit),
+                    ('decimal_point', decimal_point),
+                    ('name', name_bytes.decode("gbk", errors="ignore").rstrip("\x00")),
+                    ('pre_close', _get_volume(pre_close_raw)),
+                ]))
+                pos += 29
+            return stocks
+        _GSL.parseResponse = _tdx_parse_security_list_tolerant
+        logger.info("通达信插件: 已启用证券列表容错解码 (防整页丢失)")
+    except Exception as _e:
+        logger.warning(f"通达信插件: 证券列表容错解码修复未生效: {_e}")
 except ImportError:
     PYTDX_AVAILABLE = False
     logger.error("pytdx 库未安装，插件无法工作。请安装: pip install pytdx")
@@ -150,23 +228,35 @@ class ConnectionPool:
         if not server_list:
             return []
 
-        # 并行测试所有服务器
+        # 并行测试服务器，早停：够用即返回，不等全部探测完
+        # （2026-12-26 实测：等全部 35 台含超时服务器需 ~21s，
+        #  超过上层 TET 10s 超时导致已取到的数据被跳过）
         successful_servers = []
         max_workers = min(len(server_list), 20)
+        target = min(self.max_connections, 8)
+        deadline = time.time() + 10
 
-        with ThreadPoolExecutor(max_workers=max_workers) as executor:
+        executor = ThreadPoolExecutor(max_workers=max_workers)
+        try:
             future_to_server = {
                 executor.submit(self._test_server_performance, server): server
                 for server in server_list
             }
-
-            for future in as_completed(future_to_server):
+            for future in as_completed(future_to_server, timeout=max(1, deadline - time.time())):
                 try:
                     result = future.result()
                     if result['success']:
                         successful_servers.append(result)
+                        if len(successful_servers) >= target:
+                            break
                 except Exception:
                     continue
+                if time.time() > deadline:
+                    break
+        except Exception:
+            pass
+        finally:
+            executor.shutdown(wait=False, cancel_futures=True)
 
         # 按响应时间排序，选择前max_connections个
         successful_servers.sort(key=lambda x: x['response_time'])
@@ -176,7 +266,13 @@ class ConnectionPool:
         return best_servers
 
     def _test_server_performance(self, server: tuple) -> dict:
-        """测试单个服务器的性能"""
+        """测试单个服务器的性能（R249 修复：TCP + 数据访问级双重验证）
+
+        原实现仅 TCP connect_ex 验证, 会把"TCP 可连但 get_security_bars 返回空"
+        的服务器（如 R247 实测 218.6.170.47:7709）选入连接池, 导致并发分批取数
+        命中坏连接持续返回空数据。升级为 get_security_bars 实际取数验证,
+        与插件 _validate_connection_quality/_test_data_access 判定标准一致。
+        """
         try:
             start_time = time.time()
             sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -184,15 +280,52 @@ class ConnectionPool:
             result = sock.connect_ex(server)
             sock.close()
 
-            if result == 0:
-                response_time = time.time() - start_time
+            if result != 0:
                 return {
                     'server': server,
-                    'response_time': response_time,
-                    'success': True
+                    'response_time': float('inf'),
+                    'success': False
                 }
-        except Exception:
-            pass
+
+            # 数据级验证：TCP 可连不代表可取数（R247 教训）
+            if not PYTDX_AVAILABLE:
+                return {
+                    'server': server,
+                    'response_time': float('inf'),
+                    'success': False
+                }
+
+            api_client = TdxHq_API()
+            if not api_client.connect(*server):
+                logger.debug(f"通达信连接失败: {server}")
+                return {
+                    'server': server,
+                    'response_time': float('inf'),
+                    'success': False
+                }
+
+            try:
+                test_data = api_client.get_security_bars(
+                    category=9,  # 日线
+                    market=0,   # 深圳市场
+                    code='000001',
+                    start=0,
+                    count=1
+                )
+                if test_data and len(test_data) > 0:
+                    response_time = time.time() - start_time
+                    return {
+                        'server': server,
+                        'response_time': response_time,
+                        'success': True
+                    }
+            finally:
+                try:
+                    api_client.disconnect()
+                except Exception:
+                    pass
+        except Exception as e:
+            logger.debug(f"通达信连接测试失败: {e}")
 
         return {
             'server': server,
@@ -441,11 +574,35 @@ class ConnectionPool:
                     logger.info(f"IP {server_key} 限流已解除")
 
     def _is_connection_valid(self, connection_info: dict) -> bool:
-        """检查连接是否有效"""
+        """检查连接是否有效（R249 修复：socket + 数据访问级双重检查 + 30s 缓存）
+
+        原实现恒 return True, 无法识别"TCP 可连但数据不可用"或已断开的连接,
+        轮询命中后 get_security_bars 持续返回空数据。改为:
+        1. socket 级: is_connected()（pytdx 原生方法, 缺省时退化检查底层 client）
+        2. 数据级: get_security_count(0) > 0（带 30 秒缓存降低每次请求开销）
+        """
         try:
-            # 简单的有效性检查
             client = connection_info['client']
-            # 这里可以添加更复杂的连接检查逻辑
+
+            # 30 秒缓存：上次数据级验证成功后在窗口内直接复用结果
+            now = time.time()
+            last_check = connection_info.get('last_valid_check', 0)
+            if now - last_check < 30:
+                return True
+
+            # socket 级检查
+            if hasattr(client, 'is_connected'):
+                if not client.is_connected():
+                    return False
+            elif getattr(client, 'client', None) is None:
+                return False
+
+            # 数据级轻量检查：能取到证券数量才算有效连接（识别"TCP可连但数据不可用"）
+            count = client.get_security_count(0)
+            if count is None or count <= 0:
+                return False
+
+            connection_info['last_valid_check'] = now
             return True
         except Exception:
             return False
@@ -732,7 +889,7 @@ class TongdaxinStockPlugin(IDataSourcePlugin):
             ],
             capabilities={
                 "markets": ["SH", "SZ"],
-                "frequencies": ["1m", "5m", "15m", "30m", "60m", "D"],
+                "frequencies": ["1m", "5m", "15m", "30m", "60m", "D", "W", "M"],
                 "real_time_support": True,
                 "historical_data": True
             }
@@ -771,7 +928,7 @@ class TongdaxinStockPlugin(IDataSourcePlugin):
                 if self.api_client:
                     try:
                         self.api_client.disconnect()
-                    except:
+                    except Exception:
                         pass  # 忽略断开连接时的错误
                     self.api_client = None
                 return True
@@ -785,9 +942,17 @@ class TongdaxinStockPlugin(IDataSourcePlugin):
             with self.connection_lock:
                 if not self.api_client:
                     return False
+                # R247 修复: 连接防抖缓存。导入任务线程池并发高频调用 is_connected(),
+                # 每次网络测试 (2 次 get_security_bars 尝试) 耗时约 2 秒,
+                # 数千任务并发将形成连接风暴并冲击通达信服务器。
+                # 最近 30 秒内验证过连接成功则直接返回 True, 不再重复网络测试。
+                if self.last_success_time:
+                    elapsed = (datetime.now() - self.last_success_time).total_seconds()
+                    if elapsed < 30:
+                        return True
                 # 简单的连接测试
                 return self._test_connection()
-        except:
+        except Exception:
             return False
 
     def get_connection_info(self):
@@ -815,18 +980,17 @@ class TongdaxinStockPlugin(IDataSourcePlugin):
             if stock_df is None or stock_df.empty:
                 return []
 
-            # 转换为标准格式
-            asset_list = []
-            for _, row in stock_df.iterrows():
-                asset_info = {
-                    "symbol": row.get('code', ''),
-                    "name": row.get('name', ''),
-                    "market": row.get('market', ''),
-                    "asset_type": asset_type.value,
-                    "currency": "CNY",
-                    "exchange": row.get('market', '')
-                }
-                asset_list.append(asset_info)
+            for col in ('code', 'name', 'market'):
+                if col not in stock_df.columns:
+                    stock_df[col] = ''
+
+            stock_df['asset_type'] = asset_type.value
+            stock_df['currency'] = 'CNY'
+            stock_df['exchange'] = stock_df['market']
+
+            asset_list = stock_df[['code', 'name', 'market', 'asset_type', 'currency', 'exchange']].rename(
+                columns={'code': 'symbol'}
+            ).to_dict('records')
 
             return asset_list
         except Exception as e:
@@ -847,11 +1011,27 @@ class TongdaxinStockPlugin(IDataSourcePlugin):
         """
         try:
             # 转换频率参数
+            # R292 修复：period_map 补充 '1min'，此前 get_kdata(freq='1min') 因缺键
+            # 静默降级为日线，与 get_kline_data(period='1min')（分钟数据）行为不一致。
+            # R292 追加：补齐 Period.to_frequency 输出全集的反向键（'weekly'/'monthly'/
+            # 'daily'/'5min'/'15min'/'30min'/'60min'），未命中频率由静默默认日线改为
+            # logger.warning 提示，避免查询静默降级难排查。
             period_map = {
-                "1m": "1min", "5m": "5min", "15m": "15min", "30m": "30min",
-                "60m": "1hour", "D": "daily", "W": "weekly", "M": "monthly"
+                "1m": "1min", "1min": "1min", "5m": "5min", "15m": "15min", "30m": "30min",
+                "60m": "60min", "1H": "60min", "1h": "60min",
+                # R292 修复：补充 DuckDB 频率格式键（1d/1w/1M），
+                # 此前 get_kdata(freq='1M') 缺键静默降级为日线，与 get_kline_data 月线行为不一致。
+                "D": "daily", "1d": "daily",
+                "W": "weekly", "1w": "weekly",
+                "M": "monthly", "1M": "monthly",
+                # R292 修复：Period.to_frequency 输出全集反向键
+                "daily": "daily", "weekly": "weekly", "monthly": "monthly",
+                "5min": "5min", "15min": "15min", "30min": "30min", "60min": "60min",
             }
-            period = period_map.get(freq, "daily")
+            period = period_map.get(freq)
+            if period is None:
+                self.logger.warning(f"无法识别的K线频率: {freq!r}，回退为日线（请检查调用方频率参数）")
+                period = "daily"
 
             # 调用现有的get_kline_data方法
             return self.get_kline_data(
@@ -901,7 +1081,8 @@ class TongdaxinStockPlugin(IDataSourcePlugin):
             DataType.HISTORICAL_KLINE,
             DataType.REAL_TIME_QUOTE,
             DataType.FUNDAMENTAL,
-            DataType.TRADE_TICK
+            DataType.TRADE_TICK,
+            DataType.INTRADAY_DATA  # R295-G4 分时数据 (get_minute_time_data)
         ]
 
     def get_supported_adjustment_types(self) -> List[str]:
@@ -1043,7 +1224,7 @@ class TongdaxinStockPlugin(IDataSourcePlugin):
                 if self.api_client:
                     try:
                         self.api_client.disconnect()
-                    except:
+                    except Exception:
                         pass
                     self.api_client = None
 
@@ -1226,6 +1407,8 @@ class TongdaxinStockPlugin(IDataSourcePlugin):
 
                             if test_result:
                                 logger.debug("连接测试成功")
+                                # R247 修复: 记录成功时间, 供 is_connected() 防抖缓存使用
+                                self.last_success_time = datetime.now()
                                 return True
                             else:
                                 logger.warning(f"数据访问测试失败 (尝试 {attempt + 1}/{max_retries})")
@@ -1315,7 +1498,7 @@ class TongdaxinStockPlugin(IDataSourcePlugin):
             if self.api_client:
                 try:
                     self.api_client.disconnect()
-                except:
+                except Exception:
                     pass
                 self.api_client = None
             return False
@@ -1369,7 +1552,7 @@ class TongdaxinStockPlugin(IDataSourcePlugin):
                 else:
                     try:
                         self.api_client.disconnect()
-                    except:
+                    except Exception:
                         pass
             return False
 
@@ -1378,11 +1561,26 @@ class TongdaxinStockPlugin(IDataSourcePlugin):
             return False
 
     def _quick_validate_connection(self) -> bool:
-        """快速连接质量验证 - 简化版本"""
+        """快速连接质量验证 - 数据访问级验证（R247 修复）
+
+        原实现仅验证 get_security_count(0) > 0, 无法识别"TCP可连但数据不可用"的服务器
+        （实测 218.6.170.47:7709 count=23890 但 get_security_bars 返回空）。
+        必须使用 get_security_bars 实际取数验证, 与 _test_connection/_test_data_access
+        的判定标准保持一致, 避免 connect() 选中取不到数据的服务器。
+        """
         try:
-            # 使用更简单的测试，减少验证时间
-            result = self.api_client.get_security_count(0)
-            return result is not None and result > 0
+            # 双重验证：计数 + 实际取数
+            count = self.api_client.get_security_count(0)
+            if count is None or count <= 0:
+                return False
+            test_data = self.api_client.get_security_bars(
+                category=9,  # 日线
+                market=0,   # 深圳市场
+                code='000001',
+                start=0,
+                count=1
+            )
+            return bool(test_data)
         except Exception:
             return False
 
@@ -1417,7 +1615,7 @@ class TongdaxinStockPlugin(IDataSourcePlugin):
                             logger.debug(f"连接质量验证失败: {host}:{port}")
                             try:
                                 self.api_client.disconnect()
-                            except:
+                            except Exception:
                                 pass
 
                 except Exception as e:
@@ -1540,11 +1738,24 @@ class TongdaxinStockPlugin(IDataSourcePlugin):
             }
 
     def _validate_connection_quality(self):
-        """验证连接质量"""
+        """验证连接质量（R247 修复：使用数据访问级验证）
+
+        原实现仅验证 get_security_count(0) > 0, 对"TCP可连但数据不可用"的服务器
+        （如 218.6.170.47:7709 count=23890 但 get_security_bars 返回空）会误判可用。
+        升级为 get_security_bars 实际取数验证, 与 _test_data_access 判定标准一致。
+        """
         try:
-            # 简单的数据请求测试
-            result = self.api_client.get_security_count(0)
-            return result is not None and result > 0
+            count = self.api_client.get_security_count(0)
+            if count is None or count <= 0:
+                return False
+            test_data = self.api_client.get_security_bars(
+                category=9,  # 日线
+                market=0,   # 深圳市场
+                code='000001',
+                start=0,
+                count=1
+            )
+            return bool(test_data)
         except Exception as e:
             logger.debug(f"连接质量验证失败: {e}")
             return False
@@ -1833,8 +2044,9 @@ class TongdaxinStockPlugin(IDataSourcePlugin):
             return prefix in ('600', '601', '603', '605', '688', '689')
         elif market == 'SZ':
             # 深圳A股：000xxx(主板), 002xxx(中小板), 003xxx(主板), 300xxx(创业板)
-            # 扩展：001xxx(主板), 004xxx(主板), 可能还有其他A股代码段
-            return prefix in ('000', '001', '002', '003', '004', '300')
+            # 扩展：001xxx(主板), 004xxx(主板), 301xxx(创业板, 2026-12-27
+            # 全量复测发现漏过滤: 原始列表 301 共 476 只被全部排除)
+            return prefix in ('000', '001', '002', '003', '004', '300', '301')
 
         return False
 
@@ -1887,6 +2099,7 @@ class TongdaxinStockPlugin(IDataSourcePlugin):
                     '15min': 1,   # 15分钟
                     '30min': 2,   # 30分钟
                     '60min': 3,   # 60分钟
+                    '1hour': 3,   # 60分钟（兼容直接调用入口，防止静默降级为日线）
                     'daily': 9,   # 日线
                     'weekly': 5,  # 周线
                     'monthly': 6  # 月线
@@ -2832,6 +3045,100 @@ class TongdaxinStockPlugin(IDataSourcePlugin):
             logger.error(f"最终格式化失败: {e}")
             return pd.DataFrame()
 
+    # A股 240 分钟分时点: 上午 09:31-11:30 (120) + 下午 13:01-15:00 (120)
+    _INTRADAY_MORNING_MINUTES = 120
+    _INTRADAY_AFTERNOON_MINUTES = 120
+
+    @staticmethod
+    def _generate_intraday_timestamps(trade_date: str) -> List[datetime]:
+        """生成 A股 240 分钟分时时刻序列 (09:31-11:30, 13:01-15:00)
+
+        pytdx get_minute_time_data 仅返回 price/vol, 不携带时刻,
+        由客户端按交易日生成完整时刻序列 (R293-G4 数据源层契约)。
+        """
+        base = datetime.strptime(trade_date, '%Y%m%d')
+        timestamps = []
+        for i in range(TongdaxinStockPlugin._INTRADAY_MORNING_MINUTES):
+            timestamps.append(base.replace(hour=9, minute=31) + timedelta(minutes=i))
+        for i in range(TongdaxinStockPlugin._INTRADAY_AFTERNOON_MINUTES):
+            timestamps.append(base.replace(hour=13, minute=1) + timedelta(minutes=i))
+        return timestamps
+
+    def get_minute_time_data(self, symbol: str, date: str = None) -> pd.DataFrame:
+        """获取当日 (或指定日期) 分时数据
+
+        pytdx 分时接口约束 (pytdx/parser/get_minute_time_data.py 实证):
+        - get_minute_time_data(market, code) 仅返回 price/vol 两字段,
+          无 datetime/amount -> 本方法补充时刻序列 + amount=price*vol 近似,
+          供上层计算均价线(VWAP)。
+        - date 传值时走 get_history_minute_time_data(market, code, date)
+          取历史分时。
+
+        Args:
+            symbol: 股票代码 (600000 / 000001 / 600000.SH 均可)
+            date: 交易日 YYYYMMDD, 默认当日实时分时
+
+        Returns:
+            pd.DataFrame: index=datetime (分钟时刻), 列 [price, vol, amount]
+            失败/空数据返回空 DataFrame
+        """
+        try:
+            if not PYTDX_AVAILABLE:
+                logger.error("pytdx 库不可用，无法获取分时数据")
+                # 降级由 TET 管道 failover 到腾讯独立插件 (tencent_plugin)，插件间隔离
+                return pd.DataFrame()
+
+            market, code = self._convert_symbol_to_tdx_format(symbol)
+            trade_date = date or datetime.now().strftime('%Y%m%d')
+
+            def _fetch(api_client):
+                if date:
+                    return api_client.get_history_minute_time_data(market, code, trade_date)
+                return api_client.get_minute_time_data(market, code)
+
+            # 优先连接池, 否则单连接 (与 _fetch_single_batch/get_real_time_data 同构)
+            if self.use_connection_pool and self.connection_pool:
+                with self.connection_pool.get_connection() as api_client:
+                    raw = _fetch(api_client)
+            else:
+                if not self._ensure_connection():
+                    logger.error(f"无法连接到通达信服务器，获取 {symbol} 分时数据失败")
+                    return pd.DataFrame()
+                with self.connection_lock:
+                    raw = _fetch(self.api_client)
+
+            if not raw:
+                logger.warning(f"分时数据为空: {symbol} {trade_date}")
+                # 降级由 TET 管道 failover 到腾讯独立插件 (tencent_plugin)，插件间隔离
+                return pd.DataFrame()
+
+            timestamps = self._generate_intraday_timestamps(trade_date)
+            rows = []
+            for idx, item in enumerate(raw):
+                ts = timestamps[idx] if idx < len(timestamps) else timestamps[-1] + timedelta(minutes=idx - len(timestamps) + 1)
+                price = float(item.get('price', 0))
+                vol = int(item.get('vol', 0))
+                rows.append({
+                    'datetime': ts,
+                    'price': price,
+                    'vol': vol,
+                    'amount': round(price * vol, 2),
+                })
+
+            df = pd.DataFrame(rows)
+            if df.empty:
+                return df
+            df = df.set_index('datetime')
+            self.request_count += 1
+            logger.info(f"获取分时数据成功: {symbol} {trade_date} {len(df)} 点")
+            return df
+
+        except Exception as e:
+            self.last_error = str(e)
+            logger.error(f"获取分时数据失败 {symbol}: {e}")
+            # 降级由 TET 管道 failover 到腾讯独立插件 (tencent_plugin)，插件间隔离
+            return pd.DataFrame()
+
     def get_real_time_data(self, symbols: List[str]) -> Dict[str, Any]:
         """获取实时行情数据"""
         try:
@@ -2929,6 +3236,13 @@ class TongdaxinStockPlugin(IDataSourcePlugin):
                     return df
                 else:
                     return pd.DataFrame()
+
+            elif data_type in ('minute_time', 'intraday', 'intraday_data'):
+                # R295-G4 分时数据源层: 实时分时 (get_minute_time_data) /
+                # 历史分时 (date 传 YYYYMMDD), 时刻由客户端生成。
+                # 'intraday_data' 为 DataType.INTRADAY_DATA 的枚举 value,
+                # TET 管道 _extract_from_source else 兜底传 original_query.data_type.value。
+                return self.get_minute_time_data(symbol, date=kwargs.get('date'))
 
             elif data_type == 'stock_list':
                 return self.get_stock_list()
@@ -3666,6 +3980,16 @@ class TongdaxinStockPlugin(IDataSourcePlugin):
         """加载默认服务器列表 - 优化顺序，最快服务器优先"""
         # 按照历史测试的响应时间排序，最快的服务器放在前面
         self.server_list = [
+            # 2026-12-26 逐台实测 bars 非空置顶（去 SetupCmd3 后，茅台日K真实返回，按耗时排序）
+            ('60.191.117.167', 7709),   # 1.53s
+            ('180.153.18.170', 7709),   # 1.87s
+            ('218.75.126.9', 7709),     # 1.89s
+            ('101.33.225.16', 7709),    # 1.90s
+            ('115.238.56.198', 7709),   # 2.00s
+            ('110.41.147.114', 7709),   # 2.00s
+            ('110.41.2.72', 7709),      # 2.20s
+            ('60.12.136.250', 7709),    # 2.29s
+            ('115.238.90.165', 7709),   # 2.52s
             # 第一梯队：超快服务器 (1-2ms)
             ('180.153.18.170', 7709),  # 上海电信主站Z1 - 1ms
             ('218.6.170.47', 7709),    # 上证云成都电信一 - 1ms
@@ -3710,8 +4034,19 @@ class TongdaxinStockPlugin(IDataSourcePlugin):
             ("218.108.47.69", 7709),
             ("223.94.89.115", 7709),
             ("218.57.11.101", 7709),
-            ("58.58.33.123", 7709)
+            ("58.58.33.123", 7709),
+            # 2026-12-15 社区更新的通达信双线主站（injoyai/tdx#79，待逐台实测 bars 非空）
+            ("110.41.147.114", 7709), ("110.41.2.72", 7709), ("101.33.225.16", 7709),
+            ("175.178.112.197", 7709), ("175.178.128.227", 7709), ("43.139.95.83", 7709),
+            ("124.223.163.242", 7709), ("122.51.120.217", 7709), ("62.234.50.143", 7709),
+            ("81.70.151.186", 7709), ("159.75.29.111", 7709), ("119.97.185.59", 7709),
         ]
+        # 去重保序（旧列表有大量重复项，浪费连接池探测）
+        seen = set(); deduped = []
+        for _srv in self.server_list:
+            if _srv not in seen:
+                seen.add(_srv); deduped.append(_srv)
+        self.server_list = deduped
 
         # 将默认服务器保存到数据库
         try:

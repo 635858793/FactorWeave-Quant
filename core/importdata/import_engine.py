@@ -1,10 +1,12 @@
-from loguru import logger
 #!/usr/bin/env python3
 """
-数据导入引擎核心组件
+数据导入引擎核心组件 (已弃用)
 
 实现实时流、批量导入、智能路由等功能
 对标Bloomberg Terminal和Wind万得的数据导入能力
+
+DEPRECATED: 此模块为开发早期的stub实现，已被 import_execution_engine.py 替代。
+请使用 core.importdata.import_execution_engine.DataImportExecutionEngine
 """
 
 import asyncio
@@ -16,6 +18,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from queue import Queue, Empty
 import pandas as pd
+from loguru import logger
 
 
 @dataclass
@@ -48,7 +51,7 @@ class DataBuffer:
             with self._lock:
                 self._total_items += 1
             return True
-        except:
+        except Exception:
             return False
 
     def get(self, timeout: float = 1.0) -> Optional[Any]:
@@ -92,18 +95,14 @@ class DataImportEngine:
         logger.info("数据导入引擎初始化完成")
 
     async def start_import_task(self, task_id: str) -> ImportResult:
-        """启动导入任务"""
         try:
             self.active_tasks[task_id] = True
-
-            # 模拟导入过程
-            await asyncio.sleep(1)
-
+            logger.warning(f"数据导入引擎为桩实现，导入任务 {task_id} 未能执行真实导入。请配置真实数据导入引擎。")
             return ImportResult(
                 task_id=task_id,
-                success=True,
-                records_imported=1000,
-                message="导入成功"
+                success=False,
+                errors=["数据导入引擎为桩实现，未执行真实导入"],
+                message="导入引擎为桩实现，请配置真实数据导入引擎"
             )
 
         except Exception as e:

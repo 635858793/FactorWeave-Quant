@@ -31,6 +31,20 @@ except ImportError:
     logger.warning("httpx未安装，分布式HTTP调用功能不可用，将使用本地执行模式")
     HTTP_CLIENT_AVAILABLE = False
 
+# R240-P0: CWE-918 SSRF 防御接入 (节点健康检查 sink L397/473)
+from core.security.url_validator import SSRFBlockedError, assert_safe_url as _uv_assert
+
+
+def _assert_node_url_safe(url: str) -> bool:
+    """节点健康检查 URL 安全校验 (R240-P0, L397/473 sink 接入)
+
+    分布式集群节点常部署于内网 → mode="lan_ok" 允许 RFC1918 私有段,
+    仍拦截回环/链路本地/元数据 (127.0.0.1, 169.254.169.254 等) —
+    防攻击者注册伪节点将请求指向本机/云元数据.
+    """
+    _uv_assert(url, dns_resolve=False, mode="lan_ok")
+    return True
+
 @dataclass
 class NodeInfo:
     """节点信息"""
@@ -67,6 +81,9 @@ class NodeInfo:
         if 'last_heartbeat' in data and data['last_heartbeat']:
             data['last_heartbeat'] = datetime.fromisoformat(
                 data['last_heartbeat'])
+        if 'created_at' in data and data['created_at']:
+            data['created_at'] = datetime.fromisoformat(
+                data['created_at'])
         return cls(**data)
 
 
@@ -295,13 +312,13 @@ class DistributedTaskScheduler:
                     node_id=node_id,
                     ip_address=host,
                     port=port,
-                    status="wait",
+                    status="active",
                     node_type=node_type,
                     cpu_usage=0.0,
                     memory_usage=0.0,
                     task_count=0,
                     last_heartbeat=datetime.now(),
-                    capabilities=[""]
+                    capabilities=["data_fetch", "data_process"]
                 )
                 self.nodes[node_id] = new_node
                 logger.info(f"添加节点: {node_id} ({host}:{port})")
@@ -392,6 +409,8 @@ class DistributedTaskScheduler:
 
             # 使用正确的health端点
             url = f"http://{node.ip_address}:{node.port}/api/v1/health"
+            # R240-P0: SSRF 校验节点 URL (lan_ok: 允许内网, 拦回环/元数据)
+            _assert_node_url_safe(url)
             response = requests.get(url, timeout=1)  # 短超时避免长时间阻塞
 
             if response.status_code == 200:
@@ -411,7 +430,7 @@ class DistributedTaskScheduler:
                         logger.info(f"节点 {node.node_id} 能力已获取: {node.capabilities}")
 
                 return
-        except:
+        except Exception:
             # HTTP调用失败，继续fallback逻辑
             pass
 
@@ -468,6 +487,8 @@ class DistributedTaskScheduler:
             try:
                 # 真实HTTP请求测试节点健康
                 url = f"http://{node.ip_address}:{node.port}/api/v1/health"
+                # R240-P0: SSRF 校验节点 URL (lan_ok: 允许内网, 拦回环/元数据)
+                _assert_node_url_safe(url)
                 response = requests.get(url, timeout=5)
                 response_time = (time.time() - start_time) * 1000
 
@@ -850,7 +871,7 @@ class DistributedTaskScheduler:
 
                 price_data = kdata[close_col].copy()
                 if hasattr(price_data, 'fillna'):
-                    price_data = price_data.fillna(method='ffill').fillna(method='bfill')
+                    price_data = price_data.fillna(method='ffill')
 
                 kdata = kdata.copy()
                 kdata['close'] = price_data
@@ -1683,14 +1704,14 @@ class DistributedService:
             logger.info(f"⚠️  Fallback: 本地执行任务 {task.task_id} (类型: {task.task_type})")
 
             # 从队列中移除
-            if task in self.task_queue:
-                self.task_queue.remove(task)
+            if task in self.task_scheduler.task_queue:
+                self.task_scheduler.task_queue.remove(task)
 
             # 标记为本地执行
             task.status = "running_locally"
             task.assigned_node = "local"
             task.start_time = datetime.now()
-            self.running_tasks[task.task_id] = task
+            self.task_scheduler.running_tasks[task.task_id] = task
 
             # 创建虚拟本地节点
             local_node = NodeInfo(
@@ -1702,8 +1723,8 @@ class DistributedService:
             )
 
             # 提交到线程池执行（使用相同的执行逻辑）
-            future = self.executor.submit(
-                self._execute_task_on_node, task, local_node)
+            future = self.task_scheduler.executor.submit(
+                self.task_scheduler._execute_task_on_node, task, local_node)
 
             logger.info(f"任务 {task.task_id} 已提交本地执行")
 
@@ -1713,6 +1734,6 @@ class DistributedService:
             task.error_message = f"本地执行失败: {str(e)}"
             task.end_time = datetime.now()
 
-            if task.task_id in self.running_tasks:
-                del self.running_tasks[task.task_id]
-            self.completed_tasks.append(task)
+            if task.task_id in self.task_scheduler.running_tasks:
+                del self.task_scheduler.running_tasks[task.task_id]
+            self.task_scheduler.completed_tasks.append(task)

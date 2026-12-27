@@ -19,7 +19,6 @@ from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg as FigureCanvas
 from core.config import ConfigManager
 from utils.theme import parse_color_for_matplotlib
 from ..async_data_processor import AsyncDataProcessor
-from ..chart_renderer import ChartRenderer
 
 THEME_MANAGER_AVAILABLE = False
 get_theme_manager = None
@@ -137,6 +136,9 @@ class BaseMixin:
             self.figure.subplots_adjust(
                 left=0.04, right=0.99, top=0.99, bottom=0.06, hspace=0.00)
             self.canvas.draw_idle()
+            # HV6：初始主题绘制后失效 blit 背景（与 apply_theme 一致）
+            if hasattr(self, '_invalidate_crosshair_background'):
+                self._invalidate_crosshair_background()
         except Exception as e:
             logger.error(f"应用初始主题失败: {str(e)}")
 

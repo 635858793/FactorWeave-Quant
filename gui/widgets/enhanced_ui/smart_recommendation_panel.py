@@ -31,7 +31,10 @@ from core.services.bettafish_monitoring_service import BettaFishMonitoringServic
 from gui.widgets.enhanced_ui.hybrid_recommendation_workers import (
     HybridRecommendationWorker, CacheWarmupWorker, CacheClearWorker, CacheStatsWorker
 )
-from gui.widgets.bettafish_dashboard import BettaFishDashboard
+try:
+    from gui.widgets.bettafish_dashboard import BettaFishDashboard
+except ImportError:
+    BettaFishDashboard = None
 from core.services.config_service import ConfigService
 
 
@@ -730,10 +733,10 @@ class SmartRecommendationPanel(QWidget):
                     except Exception as e:
                         self.finished.emit(False, f"连接错误: {str(e)}")
             
-            # 创建并启动测试线程
-            test_worker = ConnectionTestWorker(test_url)
-            test_worker.finished.connect(self._on_connection_test_finished)
-            test_worker.start()
+            # 创建并启动测试线程（保存引用，以便关闭时能停止线程）
+            self._connection_test_worker = ConnectionTestWorker(test_url)
+            self._connection_test_worker.finished.connect(self._on_connection_test_finished)
+            self._connection_test_worker.start()
             
         except Exception as e:
             logger.error(f"启动连接测试失败: {e}")
@@ -1115,17 +1118,22 @@ class SmartRecommendationPanel(QWidget):
         widget = QWidget()
         layout = QVBoxLayout(widget)
         
+        if BettaFishDashboard is None:
+            info_frame = QFrame()
+            info_layout = QVBoxLayout(info_frame)
+            info_label = QLabel("BettaFish仪表板组件暂不可用")
+            info_label.setAlignment(Qt.AlignCenter)
+            info_label.setStyleSheet("color: #888; font-size: 14px;")
+            info_layout.addWidget(info_label)
+            layout.addWidget(info_frame)
+            return widget
+        
         try:
-            # 创建BettaFish仪表板组件
+            # 创建BettaFish仪表板组件 (监控服务由 Dashboard 内部从容器自解析, 无需外部传入)
             if self._bettafish_agent:
                 self.bettafish_dashboard = BettaFishDashboard(
                     parent=widget, 
                     bettafish_agent=self._bettafish_agent
-                )
-            elif self._monitoring_service:
-                self.bettafish_dashboard = BettaFishDashboard(
-                    parent=widget, 
-                    monitoring_service=self._monitoring_service
                 )
             else:
                 # 如果没有提供BettaFish相关组件，显示提示信息
@@ -1192,6 +1200,10 @@ class SmartRecommendationPanel(QWidget):
                 logger.info("从服务容器获取BettaFish监控服务成功")
             
             # 重新创建仪表板
+            if BettaFishDashboard is None:
+                logger.warning("BettaFishDashboard 组件不可用，跳过仪表板重建")
+                return
+            
             if hasattr(self, 'bettafish_dashboard'):
                 self.bettafish_dashboard.setParent(None)
                 
@@ -1999,11 +2011,9 @@ class SmartRecommendationPanel(QWidget):
                 content_layout.addWidget(no_data_label)
             else:
                 # 添加统计信息
-                for key, value in stats.items():
-                    # 格式化键名
+                for idx, (key, value) in enumerate(stats.items()):
                     formatted_key = key.replace('_', ' ').title()
                     
-                    # 创建统计项
                     item_layout = QHBoxLayout()
                     
                     key_label = QLabel(f"{formatted_key}:")
@@ -2014,7 +2024,6 @@ class SmartRecommendationPanel(QWidget):
                     value_label.setFont(QFont("Arial", 10))
                     value_label.setStyleSheet("color: #2C3E50;")
                     
-                    # 根据数据类型设置颜色
                     if isinstance(value, (int, float)):
                         if 'size' in key.lower() or 'count' in key.lower():
                             value_label.setStyleSheet("color: #E67E22; font-weight: bold;")
@@ -2027,8 +2036,7 @@ class SmartRecommendationPanel(QWidget):
                     item_layout.addWidget(value_label)
                     item_layout.addStretch()
                     
-                    # 添加分隔线
-                    if list(stats.keys()).index(key) < len(stats) - 1:
+                    if idx < len(stats) - 1:
                         separator = QLabel()
                         separator.setFixedHeight(1)
                         separator.setStyleSheet("background-color: #E0E0E0; margin: 5px 0px;")
@@ -3760,12 +3768,14 @@ class SmartRecommendationPanel(QWidget):
 
             # 步骤 2: 清理 Worker 对象
             # Worker 对象通常包含信号连接，需要先断开连接再删除对象
+            # 注意：必须先停止运行中的线程再删除，否则对运行中 QThread 直接
+            # deleteLater() 会导致崩溃（R247 已确认的崩溃根因）
             workers = [
-                'hybrid_worker',          # 混合推荐工作线程
-                'cache_warmup_worker',    # 缓存预热工作线程
-                'cache_clear_worker',      # 缓存清理工作线程
-                'cache_stats_worker',      # 缓存统计工作线程
-                '_recommendation_worker'    # 推荐加载工作线程
+                'hybrid_worker',          # 混合推荐工作线程（QRunnable，线程池运行）
+                'cache_warmup_worker',    # 缓存预热工作线程（QRunnable，线程池运行）
+                'cache_clear_worker',      # 缓存清理工作线程（QRunnable，线程池运行）
+                'cache_stats_worker',      # 缓存统计工作线程（QRunnable，线程池运行）
+                '_recommendation_worker'    # 推荐加载工作线程（QThread）
             ]
 
             for worker_name in workers:
@@ -3778,12 +3788,48 @@ class SmartRecommendationPanel(QWidget):
                             worker.signals.disconnect()  # 断开所有信号连接
                         except Exception as e:
                             logger.warning(f"断开 {worker_name} 信号连接失败: {e}")
-                    
-                    # 步骤 2.2: 删除 Worker 对象
+
+                    # 步骤 2.2: 停止 Worker（先停止再删除，防止崩溃）
+                    try:
+                        if isinstance(worker, QThread):
+                            # QThread 子类：优先调用 stop()，否则请求中断
+                            if hasattr(worker, 'stop') and callable(getattr(worker, 'stop')):
+                                try:
+                                    worker.stop()
+                                except Exception:
+                                    worker.requestInterruption()
+                            else:
+                                worker.requestInterruption()
+                            if not worker.wait(3000):
+                                logger.warning(f"{worker_name} 3秒内未停止，继续等待至多5秒")
+                                worker.wait(5000)
+                        elif hasattr(worker, 'cancel') and callable(getattr(worker, 'cancel')):
+                            # QRunnable（线程池模式）：标记取消，由 QThreadPool 自动回收
+                            worker.cancel()
+                    except Exception as e:
+                        logger.warning(f"停止 {worker_name} 失败: {e}")
+
+                    # 步骤 2.3: 删除 Worker 对象
                     # deleteLater() 会安排对象在下一个事件循环中删除
-                    worker.deleteLater()
+                    # 注意：QRunnable 无 deleteLater 方法，由 QThreadPool 执行完成后自动删除
+                    if hasattr(worker, 'deleteLater'):
+                        worker.deleteLater()
                     setattr(self, worker_name, None)  # 清除引用
                     logger.debug(f"{worker_name} 已清理")
+
+            # 步骤 3: 停止并清理连接测试线程（ConnectionTestWorker）
+            if getattr(self, '_connection_test_worker', None) is not None:
+                try:
+                    if self._connection_test_worker.isRunning():
+                        self._connection_test_worker.requestInterruption()
+                        if not self._connection_test_worker.wait(3000):
+                            logger.warning("连接测试线程3秒内未停止，继续等待至多5秒")
+                            self._connection_test_worker.wait(5000)
+                    self._connection_test_worker.deleteLater()
+                except Exception as e:
+                    logger.warning(f"停止连接测试线程失败: {e}")
+                self._connection_test_worker = None
+                logger.debug("连接测试线程已清理")
 
             logger.info("资源清理完成")
         except Exception as e:

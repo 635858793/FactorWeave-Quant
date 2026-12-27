@@ -27,37 +27,37 @@ from core.services.service_bootstrap import bootstrap_services
 from core.graceful_shutdown import shutdown_manager  # 优雅关闭管理器
 logger.info("所有模块导入完成")
 logger.info("开始导入Qt相关模块...")
-try:
-    logger.info("导入 PyQt5.QtWidgets...")
-    from PyQt5.QtWidgets import QApplication, QMessageBox
-    logger.info("✓ PyQt5.QtWidgets 导入完成")
-    
-    logger.info("导入 PyQt5.QtCore...")
-    from PyQt5.QtCore import Qt
-    logger.info("✓ PyQt5.QtCore 导入完成")
-    
-    logger.info("导入 PyQt5.QtGui...")
-    from PyQt5.QtGui import QIcon
-    logger.info("✓ PyQt5.QtGui 导入完成")
-    
-    logger.info("导入 qasync...")
-    from qasync import QEventLoop
-    logger.info("✓ qasync 导入完成")
-    
-    logger.info("✓ Qt相关模块导入完成")
-    
-    # 设置Qt应用程序属性
-    logger.info("设置Qt应用程序属性...")
-    QApplication.setAttribute(Qt.AA_EnableHighDpiScaling, True)
-    QApplication.setAttribute(Qt.AA_UseHighDpiPixmaps, True)
-    # 设置OpenGL上下文共享，解决QtWebEngineWidgets问题
-    QApplication.setAttribute(Qt.AA_ShareOpenGLContexts, True)
-    logger.info("✓ Qt应用程序属性设置完成")
 
+try:
+    from PyQt5.QtWidgets import QApplication, QMessageBox
 except ImportError as e:
-    logger.info(f"PyQt5导入失败: {e}")
-    logger.info("请安装PyQt5: pip install PyQt5")
+    logger.error(f"PyQt5.QtWidgets 导入失败: {e}")
+    logger.error("请安装PyQt5: pip install PyQt5")
+    QApplication = None
+    QMessageBox = None
+
+try:
+    from PyQt5.QtCore import Qt
+except ImportError as e:
+    logger.error(f"PyQt5.QtCore 导入失败: {e}")
+    logger.error("请安装PyQt5: pip install PyQt5")
+    Qt = None
+
+try:
+    from PyQt5.QtGui import QIcon
+except ImportError as e:
+    logger.warning(f"PyQt5.QtGui 导入失败: {e}")
+    QIcon = None
+
+try:
+    from qasync import QEventLoop
+except ImportError as e:
+    logger.warning(f"qasync 导入失败: {e}")
+    logger.warning("请安装qasync: pip install qasync")
     QEventLoop = None
+
+if QApplication is not None and Qt is not None:
+    QApplication.setAttribute(Qt.AA_UseHighDpiPixmaps, True)
 
 class FactorWeaveQuantApplication:
     """
@@ -144,6 +144,14 @@ class FactorWeaveQuantApplication:
         os.makedirs(cache_dir, exist_ok=True)
         os.environ["QTWEBENGINE_CHROMIUM_FLAGS"] = f"--user-data-dir={cache_dir}"
 
+        # 初始化高DPI支持（必须在QApplication创建前调用）
+        try:
+            from gui.utils.display_optimization import setup_high_dpi_support
+            setup_high_dpi_support()
+            logger.info("✓ 高DPI支持已设置")
+        except Exception as e:
+            logger.warning(f"高DPI支持设置失败: {e}")
+
         # 创建应用程序实例
         self.app = QApplication(sys.argv)
         self.app.setApplicationName("FactorWeave-Quant")
@@ -152,16 +160,9 @@ class FactorWeaveQuantApplication:
 
         # 设置应用程序图标
         icon_path = project_root / "icons" / "logo.png"
-        if icon_path.exists():
+        # R292: QIcon 可能为 None (QtGui 导入失败时 L50), 防 TypeError
+        if icon_path.exists() and QIcon is not None:
             self.app.setWindowIcon(QIcon(str(icon_path)))
-
-        # 初始化显示优化管理器（响应式UI支持）
-        try:
-            from gui.utils.display_optimization import setup_high_dpi_support
-            setup_high_dpi_support()
-            logger.info("✓ 显示优化管理器已初始化")
-        except Exception as e:
-            logger.warning(f"显示优化管理器初始化失败: {e}")
 
         # 初始化全局字体管理器（字体缩放功能）
         try:
@@ -312,8 +313,18 @@ class FactorWeaveQuantApplication:
 
             if self.service_container:
                 # 清理所有服务
-                self.service_container.dispose()
-                logger.info("服务容器已清理")
+                # R238-NEW-P0 修复 (2026-08-01): 优先使用 LIFO shutdown_all_services
+                # Why: 原 dispose() 按 dict 迭代无顺序, 不更新服务状态, 依赖关系破坏风险
+                #      (R229-HVD-002 启动/关闭对称铁律)
+                # Fix: UnifiedServiceContainer.shutdown_all_services() 按启动逆序 LIFO 关闭
+                #      + 更新 ServiceStatus.DISPOSED + 清理 _initialized_services 跟踪
+                # TDD: tests/test_r238_a_main_cleanup_lifo.py
+                if hasattr(self.service_container, 'shutdown_all_services'):
+                    self.service_container.shutdown_all_services()
+                    logger.info("服务容器已清理 (shutdown_all_services, LIFO)")
+                else:
+                    self.service_container.dispose()
+                    logger.info("服务容器已清理")
 
             # 关闭Qt日志处理器
             if self.qt_handler:
@@ -335,7 +346,8 @@ class FactorWeaveQuantApplication:
         if self.app:
             QMessageBox.critical(None, title, message)
         else:
-            logger.info(f"错误: {title} - {message}")
+            # R292: 无 GUI 时错误必须用 error 级别 (原为 info, 启动失败信息被淹没)
+            logger.error(f"错误: {title} - {message}")
 
 
 def main():
@@ -359,14 +371,55 @@ def main():
         except Exception as e:
             logger.warning(f"注册DuckDB清理失败: {e}")
 
+        # 检查核心依赖是否可用
+        if QApplication is None:
+            logger.error("PyQt5 未正确安装，无法创建 Qt 应用程序")
+            logger.error("请执行: pip install PyQt5")
+            sys.exit(1)
+
+        if Qt is None:
+            logger.error("PyQt5.QtCore 未正确安装，无法创建 Qt 应用程序")
+            logger.error("请执行: pip install PyQt5")
+            sys.exit(1)
+
         # 创建并运行应用程序
         if QEventLoop is not None:
             logger.info("开始创建QApplication实例...")
-            
+
+            # 初始化高DPI支持（必须在QApplication创建前调用）
+            try:
+                from gui.utils.display_optimization import setup_high_dpi_support
+                setup_high_dpi_support()
+                logger.info("高DPI支持已设置")
+            except Exception as e:
+                logger.warning(f"高DPI支持设置失败: {e}")
+
             # 创建QApplication实例
             app = QApplication(sys.argv)
+            app.setApplicationName("FactorWeave-Quant")
+            app.setApplicationVersion("2.0")
+            app.setOrganizationName("FactorWeave 团队")
+
+            cache_dir = os.path.join(os.path.expanduser("~"), ".factorweave", "cache")
+            os.makedirs(cache_dir, exist_ok=True)
+            os.environ["QTWEBENGINE_CHROMIUM_FLAGS"] = f"--user-data-dir={cache_dir}"
             logger.info("QApplication实例创建完成")
-            
+
+            icon_path = project_root / "icons" / "logo.png"
+            # R292: QIcon 可能为 None (QtGui 导入失败时 L50), 防 TypeError
+            if icon_path.exists() and QIcon is not None:
+                app.setWindowIcon(QIcon(str(icon_path)))
+                logger.info("应用程序图标已设置")
+            else:
+                logger.warning(f"应用程序图标不存在: {icon_path}")
+
+            try:
+                from gui.utils.global_font_manager import get_global_font_manager
+                font_manager = get_global_font_manager()
+                logger.info(f"全局字体管理器已初始化，当前字体大小: {font_manager.get_font_size()}")
+            except Exception as e:
+                logger.warning(f"全局字体管理器初始化失败: {e}")
+
             # WebGPU硬件加速渲染初始化（在QApplication创建后进行）
             try:
                 from optimization.webgpu_chart_renderer import get_webgpu_chart_renderer
@@ -396,6 +449,51 @@ def main():
             factorweave_app.app = app  # Pass app instance
             logger.info("FactorWeaveQuantApplication实例创建完成")
 
+            # R238-A-002 修复 (2026-08-02): 容器级 handler 注册到优雅关闭管理器
+            # Why: 信号退出路径 (SIGTERM/SIGINT/SIGBREAK) 只执行 _cleanup_handlers 列表
+            #      (graceful_shutdown.py:61), main.py:461 _cleanup() 不执行
+            #      → OrderService/OrderMonitor 等全部容器服务 dispose 链不触发 (HVD-238-A-002)
+            # Fix: 注册容器级 handler; LIFO 逆序执行 (graceful_shutdown.py:106) 先于 DuckDB
+            #      handler 执行 → "先关业务服务 (用 DB), 再关 DuckDB" 依赖顺序天然满足
+            def _shutdown_service_container():
+                try:
+                    container = factorweave_app.service_container
+                    if container is not None:
+                        if hasattr(container, 'shutdown_all_services'):
+                            container.shutdown_all_services()
+                        else:
+                            container.dispose()
+                except Exception as e:
+                    logger.error(f"服务容器优雅关闭失败: {e}")
+
+            shutdown_manager.register_cleanup_handler(
+                _shutdown_service_container,
+                name="ServiceContainer(全部业务服务 LIFO dispose 链)"
+            )
+            logger.info("已注册服务容器优雅关闭处理器")
+
+            # HVD-241-P0-C-1 修复 (2026-08-02): PerformanceMonitor (QObject) dispose 链闭合
+            # Why: core/webgpu/fallback.py:43 模块导入即创建全局单例, 2 个 QTimer
+            #      (monitoring_timer 每 5 秒 + report_timer 每 5 分钟) 启动后永不停
+            #      → dispose() (performance_monitor.py:243-284) 全项目 0 业务调用方
+            #      → 退出链断在调用端 (R241-C 子智能体 100% 确认 P0)
+            # Fix: 注册 graceful_shutdown handler, 信号退出路径同样覆盖
+            #      (graceful_shutdown.py:61 LIFO 执行, 先于 DuckDB handler)
+            def _dispose_performance_monitor():
+                try:
+                    from core.monitoring.performance_monitor import get_performance_monitor
+                    mon = get_performance_monitor()
+                    if mon is not None and hasattr(mon, 'dispose'):
+                        mon.dispose()
+                except Exception as e:
+                    logger.warning(f"PerformanceMonitor dispose 失败: {e}")
+
+            shutdown_manager.register_cleanup_handler(
+                _dispose_performance_monitor,
+                name="PerformanceMonitor(QTimer 链)"
+            )
+            logger.info("已注册 PerformanceMonitor 优雅关闭处理器")
+
             # 优雅地退出
             app.aboutToQuit.connect(event_loop.stop)
 
@@ -413,17 +511,15 @@ def main():
             sys.exit(0) # Let the application exit naturally
 
         else:
-            # Fallback for systems without qasync
-            logger.error(
-                "qasync is not installed. Please install it with 'pip install qasync'")
-            app = FactorWeaveQuantApplication()
-            # This part will likely not work correctly without an event loop manager.
-            exit_code = app.run()
-            sys.exit(exit_code)
+            logger.error("qasync 未安装，应用程序需要 qasync 来管理异步事件循环")
+            logger.error("请执行: pip install qasync")
+            logger.error("程序无法在没有 qasync 的情况下运行，正在退出")
+            sys.exit(1)
 
     except Exception as e:
-        logger.info(f"程序启动失败: {e}")
-        logger.info(traceback.format_exc())
+        # R292: 启动失败用 error 级别记录 (原为 info, 掩盖异常严重性)
+        logger.error(f"程序启动失败: {e}")
+        logger.error(traceback.format_exc())
         sys.exit(1)
 
 

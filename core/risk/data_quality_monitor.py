@@ -337,26 +337,21 @@ class DataQualityMonitor:
         if len(available_fields) < len(required_fields):
             return 0.5  # 缺少必需字段
         
-        for _, row in df.iterrows():
-            total_checks += 1
-            
-            # 检查 high >= max(open, close) 和 low <= min(open, close)
-            open_price = row.get('open', 0)
-            high_price = row.get('high', 0)
-            low_price = row.get('low', 0)
-            close_price = row.get('close', 0)
-            
-            if pd.isna(open_price) or pd.isna(high_price) or pd.isna(low_price) or pd.isna(close_price):
-                accuracy_issues += 1
-                continue
-            
-            if high_price < max(open_price, close_price) or low_price > min(open_price, close_price):
-                accuracy_issues += 1
-            
-            # 检查价格是否为负数
-            if any(price < 0 for price in [open_price, high_price, low_price, close_price]):
-                accuracy_issues += 1
-        
+        total_checks = len(df)
+
+        nan_mask = df[available_fields].isna().any(axis=1)
+        accuracy_issues += nan_mask.sum()
+
+        valid_mask = ~nan_mask
+        if valid_mask.any():
+            max_oc = df.loc[valid_mask, ['open', 'close']].max(axis=1)
+            min_oc = df.loc[valid_mask, ['open', 'close']].min(axis=1)
+            ohlc_issue = (df.loc[valid_mask, 'high'] < max_oc) | (df.loc[valid_mask, 'low'] > min_oc)
+            accuracy_issues += ohlc_issue.sum()
+
+            neg_price = (df.loc[valid_mask, available_fields] < 0).any(axis=1)
+            accuracy_issues += neg_price.sum()
+
         return 1.0 - (accuracy_issues / total_checks) if total_checks > 0 else 1.0
     
     def _assess_quote_accuracy(self, df: pd.DataFrame) -> float:
@@ -364,18 +359,18 @@ class DataQualityMonitor:
         accuracy_issues = 0
         total_checks = len(df)
         
-        for _, row in df.iterrows():
-            # 检查价格字段
-            price = row.get('price', 0)
-            if pd.isna(price) or price <= 0:
-                accuracy_issues += 1
-                continue
-            
-            # 检查涨跌幅是否合理（不超过±20%）
-            change_pct = row.get('change_pct', 0)
-            if not pd.isna(change_pct) and abs(change_pct) > 20:
-                accuracy_issues += 1
-        
+        if 'price' in df.columns:
+            price_issue = df['price'].isna() | (df['price'] <= 0)
+        else:
+            price_issue = pd.Series(True, index=df.index)
+        accuracy_issues += price_issue.sum()
+
+        valid_price_mask = ~price_issue
+        if valid_price_mask.any() and 'change_pct' in df.columns:
+            change_pct = df.loc[valid_price_mask, 'change_pct']
+            change_issue = change_pct.notna() & (change_pct.abs() > 20)
+            accuracy_issues += change_issue.sum()
+
         return 1.0 - (accuracy_issues / total_checks) if total_checks > 0 else 1.0
     
     def _assess_generic_accuracy(self, df: pd.DataFrame) -> float:
@@ -415,8 +410,14 @@ class DataQualityMonitor:
                             consistency_score *= 0.9
             
             # 检查时间序列一致性
+            # R285 修复：落库侧列名为 timestamp（historical_kline_data），原仅检查
+            # 'datetime' 导致一致性检查对落库数据恒跳过 → consistency 恒 1.0 失真。
+            time_col = None
             if 'datetime' in df.columns or df.index.name == 'datetime':
                 time_col = df.index if df.index.name == 'datetime' else df['datetime']
+            elif 'timestamp' in df.columns:
+                time_col = df['timestamp']
+            if time_col is not None:
                 if len(time_col) > 1:
                     # 检查时间间隔一致性
                     time_diffs = time_col.diff().dropna()
@@ -463,6 +464,12 @@ class DataQualityMonitor:
                     latest_time = df[col].max()
                     if pd.notna(latest_time):
                         time_diff = (current_time - pd.to_datetime(latest_time)).total_seconds()
+                        # R285 修复：历史回填豁免——落库评估（backfill=True）时，K线
+                        # 最新交易日早于当天是历史补齐/增量回填的正常状态（如场景B 拉
+                        # 更早历史），原逻辑按时间差剧烈降分（>600s 即归 0）会把合法
+                        # 的历史回填数据判为"质量极差"，污染质量优选。回填场景给中性分。
+                        if context.get('backfill'):
+                            return 0.8
                         return 1.0 - min(time_diff / self.thresholds.timeliness_critical, 1.0)
             
             # 默认时效性评分
@@ -481,36 +488,34 @@ class DataQualityMonitor:
         try:
             # 根据数据类型进行特定的有效性检查
             if data_type.lower() in ["kline", "ohlc", "kdata"]:
-                for _, row in df.iterrows():
-                    total_checks += 1
-                    
-                    # 检查价格合理性
-                    for price_col in ['open', 'high', 'low', 'close']:
-                        if price_col in df.columns:
-                            price = row.get(price_col)
-                            if pd.notna(price) and (price <= 0 or price > 10000):  # 价格范围检查
-                                validity_issues += 1
-                                break
-                    
-                    # 检查成交量合理性
-                    if 'volume' in df.columns:
-                        volume = row.get('volume')
-                        if pd.notna(volume) and volume < 0:
-                            validity_issues += 1
+                total_checks = len(df)
+
+                price_cols = [col for col in ['open', 'high', 'low', 'close'] if col in df.columns]
+                if price_cols:
+                    price_issue = pd.Series(False, index=df.index)
+                    for col in price_cols:
+                        col_issue = df[col].notna() & ((df[col] <= 0) | (df[col] > 10000))
+                        price_issue = price_issue | col_issue
+                    validity_issues += price_issue.sum()
+
+                if 'volume' in df.columns:
+                    volume_issue = df['volume'].notna() & (df['volume'] < 0)
+                    validity_issues += volume_issue.sum()
             
             elif data_type.lower() in ["quote", "real_time"]:
-                for _, row in df.iterrows():
-                    total_checks += 1
-                    
-                    # 检查股票代码格式
-                    symbol = row.get('symbol', '')
-                    if symbol and not self._is_valid_symbol(symbol):
-                        validity_issues += 1
-                    
-                    # 检查价格合理性
-                    price = row.get('price')
-                    if pd.notna(price) and (price <= 0 or price > 10000):
-                        validity_issues += 1
+                total_checks = len(df)
+
+                if 'symbol' in df.columns:
+                    combined_pattern = r'^(\d{6}\.(SH|SZ|BJ)|\d{1,5}\.HK|[A-Z]{1,5}\.US)$'
+                    symbol_series = df['symbol'].astype(str)
+                    non_empty = symbol_series != ''
+                    if non_empty.any():
+                        invalid_symbol = non_empty & ~symbol_series.str.match(combined_pattern).fillna(False)
+                        validity_issues += invalid_symbol.sum()
+
+                if 'price' in df.columns:
+                    price_issue = df['price'].notna() & ((df['price'] <= 0) | (df['price'] > 10000))
+                    validity_issues += price_issue.sum()
             
             validity_score = 1.0 - (validity_issues / max(total_checks, 1))
             

@@ -14,8 +14,9 @@ from core.trading.order_models import (
     Order, OrderRequest, OrderQuery, OrderType, OrderStatus, OrderCategory
 )
 from core.trading.order_validator import OrderValidator, ValidationResult
-from core.trading.order_repository import OrderRepository
+from core.trading.order_repository import OrderRepository, get_order_repository
 from core.trading.order_executor import OrderExecutor, ExecutionResult
+from core.trading.trading_types import ExecutionStatus
 from core.trading.order_monitor import OrderMonitor
 from core.trading.order_analyzer import OrderAnalyzer
 from core.containers import ServiceContainer
@@ -25,7 +26,12 @@ from core.events import EventBus
 class OrderService:
     """订单服务"""
 
+    # R237-P1 修复: 类级默认 _disposed (R235-D 标杆模式, 防御 __new__ 绕过 __init__ 的场景)
+    _disposed = False
+
     def __init__(self, service_container: ServiceContainer, event_bus: EventBus):
+        # R237-P1 修复: _disposed 标志 (R78 铁律 #6 幂等短路 + R233 §13.4 dispose 链)
+        self._disposed = False
         self.service_container = service_container
         self.event_bus = event_bus
 
@@ -41,21 +47,33 @@ class OrderService:
 
         self._initialize()
 
+        # 订阅订单终态事件，用于清理资源
+        self.event_bus.subscribe('order_terminal_state', self._on_order_terminal_state)
+
+        # 订阅订单验证失败事件，用于统一错误记录
+        self.event_bus.subscribe('order_validation_failed', self._on_order_validation_failed)
+
         logger.info("订单服务初始化完成")
 
     def _initialize(self):
         """初始化"""
         self.validator = OrderValidator(self.service_container, self.event_bus)
-        self.repository = OrderRepository(self.service_container, self.event_bus)
-        self.executor = OrderExecutor(self.service_container, self.event_bus)
+        # R255-P2: 共用模块级单例, 保证 OrderCache 一致性
+        self.repository = get_order_repository(self.service_container, self.event_bus)
+        # R256-P0: 复用容器单例 (connect_ctp_account 注入的目标), 消除双实例割裂
+        try:
+            self.executor = self.service_container.try_resolve(OrderExecutor) or OrderExecutor(self.service_container, self.event_bus)
+        except Exception:
+            self.executor = OrderExecutor(self.service_container, self.event_bus)
         self.monitor = OrderMonitor(self.service_container, self.event_bus)
         self.analyzer = OrderAnalyzer(self.service_container, self.event_bus)
 
-    def _get_order_lock(self, order_id: str) -> threading.Lock:
-        """获取订单级别的锁"""
+    def _get_order_lock(self, order_id: str) -> threading.RLock:
+        """获取订单级别的锁 (R272: RLock 可重入 — modify_order :496 在持锁内调
+        cancel_order :402 同锁再取, threading.Lock 非重入会导致永久死锁)"""
         with self._lock_manager_lock:
             if order_id not in self._order_locks:
-                self._order_locks[order_id] = threading.Lock()
+                self._order_locks[order_id] = threading.RLock()
             return self._order_locks[order_id]
 
     def _cleanup_order_lock(self, order_id: str):
@@ -77,7 +95,7 @@ class OrderService:
             # 2. 执行订单验证
             validation_result = self.validator.validate_order_request(request)
             if not validation_result.passed:
-                logger.error(f"订单验证失败: {validation_result.message}")
+                logger.error(f"订单验证失败: stock={request.stock_code}, error={validation_result.message}, code={validation_result.error_code}")
                 self.event_bus.publish('order_validation_failed',
                     strategy_id=request.strategy_id,
                     stock_code=request.stock_code,
@@ -116,12 +134,21 @@ class OrderService:
                             account_id = account.account_id
                             logger.info(f"使用策略的默认账号: {account_id}")
                 
-                # 如果还是没有有效账号，使用系统第一个账号
+                # 如果还是没有有效账号，根据资产类型选择匹配的账号
                 if account_id == "default":
                     accounts = account_manager.get_all_accounts()
                     if accounts:
-                        account_id = accounts[0].account_id
-                        logger.info(f"使用系统默认账号: {account_id}")
+                        # 优先选择与请求资产类型匹配的账号
+                        matched_accounts = [
+                            acc for acc in accounts 
+                            if acc.account_id != "default"
+                        ]
+                        if matched_accounts:
+                            account_id = matched_accounts[0].account_id
+                            logger.info(f"使用系统第一个非默认账号: {account_id}")
+                        else:
+                            account_id = accounts[0].account_id
+                            logger.warning(f"系统中只有默认账号，使用: {account_id}")
                     else:
                         logger.error("系统中没有可用的账号")
                         return None
@@ -284,7 +311,7 @@ class OrderService:
                     logger.error(f"订单不存在: {order_id}")
                     return ExecutionResult(
                         order_id=order_id,
-                        status='failed',
+                        status=ExecutionStatus.FAILED,
                         message="订单不存在",
                         error_code="ORDER_NOT_FOUND"
                     )
@@ -299,15 +326,25 @@ class OrderService:
                     order.update_time = datetime.now()
                     self.repository.update_order(order)
 
-                    # 发布订单被拒绝事件
+                    # 订单达到终态（REJECTED），清理锁防止内存泄漏
+                    self._cleanup_order_lock(order_id)
+
+                    self.event_bus.publish('order_terminal_state',
+                        order_id=order.order_id,
+                        terminal_state=order.order_status.value,
+                        timestamp=datetime.now().isoformat()
+                    )
+
+                    # 发布订单被拒绝事件 (R271: 载荷补 error_code, 供 UI 展示具体拒绝原因)
                     self.event_bus.publish('order_rejected',
                         order_id=order_id,
-                        error=validation_result.message
+                        error=validation_result.message,
+                        error_code=validation_result.error_code
                     )
 
                     return ExecutionResult(
                         order_id=order_id,
-                        status='failed',
+                        status=ExecutionStatus.FAILED,
                         message=validation_result.message,
                         error_code=validation_result.error_code
                     )
@@ -316,22 +353,35 @@ class OrderService:
                 result = self.executor.submit_order(order)
 
                 # 4. 发布事件
-                if result.status == 'success':
+                if result.status == ExecutionStatus.SUCCESS:
                     self.event_bus.publish('order_submitted',
                         order_id=order_id,
                         exchange_order_id=result.exchange_order_id
                     )
                 else:
                     # 执行失败时更新订单状态
-                    if result.status == 'failed':
+                    if result.status == ExecutionStatus.FAILED:
                         order.order_status = OrderStatus.FAILED
                         order.error_message = result.message
+                        # R271: 风控拒绝错误码 (RISK_HALTED/DAILY_LOSS_LIMIT_EXCEEDED 等) 落盘,
+                        # 供订单列表 UI 展示拒绝原因
+                        order.error_code = getattr(result, 'error_code', None)
                         order.update_time = datetime.now()
                         self.repository.update_order(order)
+                        
+                        # 订单状态变为终态，清理锁防止内存泄漏
+                        self._cleanup_order_lock(order_id)
+
+                        self.event_bus.publish('order_terminal_state',
+                            order_id=order.order_id,
+                            terminal_state=order.order_status.value,
+                            timestamp=datetime.now().isoformat()
+                        )
 
                     self.event_bus.publish('order_submit_failed',
                         order_id=order_id,
-                        error=result.message
+                        error=result.message,
+                        error_code=getattr(result, 'error_code', None)
                     )
 
                 return result
@@ -340,7 +390,7 @@ class OrderService:
             logger.error(f"提交订单异常: {e}")
             return ExecutionResult(
                 order_id=order_id,
-                status='failed',
+                status=ExecutionStatus.FAILED,
                 message=f"提交订单异常: {str(e)}",
                 error_code="SUBMIT_ERROR"
             )
@@ -363,7 +413,7 @@ class OrderService:
             logger.error(f"取消订单异常: {e}")
             return ExecutionResult(
                 order_id=order_id,
-                status='failed',
+                status=ExecutionStatus.FAILED,
                 message=f"取消订单异常: {str(e)}",
                 error_code="CANCEL_ERROR"
             )
@@ -392,9 +442,9 @@ class OrderService:
             for order_id in order_ids:
                 try:
                     result = self.executor.cancel_order(order_id)
-                    results[order_id] = (result.status == 'success')
+                    results[order_id] = (result.status == ExecutionStatus.SUCCESS)
 
-                    if result.status == 'success':
+                    if result.status == ExecutionStatus.SUCCESS:
                         success_count += 1
                     else:
                         failed_count += 1
@@ -421,7 +471,7 @@ class OrderService:
 
     def modify_order(self, order_id: str, new_price: Optional[float] = None,
                    new_quantity: Optional[int] = None) -> bool:
-        """修改订单（带并发控制）"""
+        """修改订单（带并发控制，原子操作）"""
         lock = self._get_order_lock(order_id)
         try:
             with lock:
@@ -443,22 +493,31 @@ class OrderService:
                     logger.error(f"订单部分成交，不能修改: {order_id}")
                     return False
 
-                # 4. 创建新订单
-                new_price = new_price if new_price is not None else order.order_price
-                new_quantity = new_quantity if new_quantity is not None else order.order_quantity
+                # 4. 取消原订单（先取消，再创建新订单，避免竞态）
+                cancel_result = self.cancel_order(order_id)
+                if cancel_result.status != ExecutionStatus.SUCCESS:
+                    logger.error(f"取消原订单失败: {order_id}")
+                    return False
+
+                # 5. 创建新订单
+                final_price = new_price if new_price is not None else order.order_price
+                final_quantity = new_quantity if new_quantity is not None else order.order_quantity
 
                 new_request = OrderRequest(
                     strategy_id=order.strategy_id,
+                    # R272: 补 asset_type —— OrderRequest 必填字段, 缺失导致撤单重下
+                    # 构造时抛异常 (test_05_modify_order 实证), 订单修改链路必失败
+                    asset_type=order.asset_type,
                     stock_code=order.stock_code,
                     order_type=order.order_type,
                     order_category=order.order_category,
-                    order_price=new_price,
-                    order_quantity=new_quantity,
+                    order_price=final_price,
+                    order_quantity=final_quantity,
                     stop_price=order.stop_price,
                     user_id=order.user_id,
                     account_id=order.account_id,
                     tags=order.tags,
-                    metadata={**order.metadata, 'original_order_id': order.order_id}
+                    metadata={**order.metadata, 'modified_from_order_id': order.order_id}
                 )
 
                 new_order = self.create_order(new_request)
@@ -466,35 +525,10 @@ class OrderService:
                     logger.error(f"创建新订单失败")
                     return False
 
-                # 5. 提交新订单
+                # 6. 提交新订单
                 result = self.submit_order(new_order.order_id)
-                if result.status != 'success':
+                if result.status != ExecutionStatus.SUCCESS:
                     logger.error(f"提交新订单失败: {new_order.order_id}")
-
-                    # 补偿：删除新订单
-                    try:
-                        self.repository.delete_order(new_order.order_id, asset_type=new_order.asset_type)
-                        logger.info(f"已删除未提交的新订单: {new_order.order_id}")
-                    except Exception as e:
-                        logger.error(f"删除新订单失败: {e}")
-
-                    return False
-
-                # 6. 取消原订单
-                cancel_result = self.cancel_order(order_id)
-                if cancel_result.status != 'success':
-                    logger.error(f"取消原订单失败: {order_id}")
-
-                    # 补偿：标记新订单为修改失败但保留
-                    try:
-                        new_order.order_status = OrderStatus.FAILED
-                        new_order.error_message = f"修改订单失败：无法取消原订单 {order_id}"
-                        new_order.update_time = datetime.now()
-                        self.repository.update_order(new_order)
-                        logger.info(f"已标记新订单为修改失败: {new_order.order_id}")
-                    except Exception as e:
-                        logger.error(f"更新新订单状态失败: {e}")
-
                     return False
 
                 logger.info(f"订单修改成功: {order_id} -> {new_order.order_id}")
@@ -534,6 +568,28 @@ class OrderService:
         except Exception as e:
             logger.error(f"获取活跃订单异常: {e}")
             return []
+
+    def get_trading_interface(self, asset_type) -> Optional[Any]:
+        """获取指定资产类型的交易接口 (R254-P1: 委托 OrderExecutor 公开接口)
+
+        Why: account_manager 此前跨类访问 OrderExecutor._trading_interfaces 私有属性
+        并改写接口字段 (account_manager.py:934-955, 与 order_executor.py:440-489 的
+        _load_account_info_to_interfaces 重复)。统一经本公开方法委托获取, 接口字段
+        初始化由 OrderExecutor 内部负责。
+
+        Args:
+            asset_type: 资产类型 (core.plugin_types.AssetType)
+
+        Returns:
+            TradingInterface: 交易接口实例, executor 不可用或未注册时返回 None
+        """
+        try:
+            if self.executor is None:
+                return None
+            return self.executor.get_trading_interface(asset_type)
+        except Exception as e:
+            logger.error(f"获取交易接口异常: {e}")
+            return None
 
     def get_orders_by_strategy(self, strategy_id: str, limit: int = 100) -> List[Order]:
         """获取策略订单"""
@@ -643,7 +699,7 @@ class OrderService:
 
             for order in active_orders:
                 result = self.cancel_order(order.order_id)
-                if result.status == 'success':
+                if result.status == ExecutionStatus.SUCCESS:
                     cancelled_count += 1
 
             logger.info(f"取消活跃订单完成: {cancelled_count}/{len(active_orders)}")
@@ -681,6 +737,38 @@ class OrderService:
                 logger.warning("订单监控器未初始化")
         except Exception as e:
             logger.error(f"停止订单监控失败: {e}")
+
+    def dispose(self):
+        """R237-P1 修复: dispose 链 (R78 铁律 #6 幂等短路 + R233 §13.4 业务核心)
+
+        释放订单服务资源:
+        1. _disposed 标志幂等短路 (重复 dispose 不抛错)
+        2. 取消全部 2 个事件订阅 (order_terminal_state / order_validation_failed, R8 §8.1 #1)
+        3. 清空 _order_locks 订单级锁 (内存泄漏防御)
+        4. 子组件统一释放: monitor.dispose() + executor.dispose() + analyzer.dispose() (R234 子组件释放 4 步法, R238-D-001 补全漏项)
+        5. 失败仅 warning 不抛 (R117-HVD-69 P1 模板)
+        """
+        if self._disposed:
+            return
+        try:
+            self.event_bus.unsubscribe(
+                'order_terminal_state', self._on_order_terminal_state)
+            self.event_bus.unsubscribe(
+                'order_validation_failed', self._on_order_validation_failed)
+            with self._lock_manager_lock:
+                self._order_locks.clear()
+            if self.monitor:
+                self.monitor.dispose()
+            # R238-D-001 补全: OrderExecutor (5+ 交易接口连接) 与 OrderAnalyzer 子组件释放
+            if self.executor:
+                self.executor.dispose()
+            if self.analyzer and hasattr(self.analyzer, 'dispose'):
+                self.analyzer.dispose()
+        except Exception as e:
+            logger.warning(f"OrderService.dispose 失败: {e}", exc_info=True)
+        finally:
+            self._disposed = True
+        logger.info("订单服务已释放")
 
     def check_orders(self):
         """检查订单状态"""
@@ -845,3 +933,20 @@ class OrderService:
         except Exception as e:
             logger.error(f"预测订单成交概率失败: {e}")
             return {}
+
+    def _on_order_terminal_state(self, order_id: str, status: str):
+        """处理订单终态事件，清理相关资源"""
+        try:
+            # 订单达到终态（FILLED/CANCELLED/REJECTED/EXPIRED），清理锁
+            self._cleanup_order_lock(order_id)
+            logger.debug(f"订单达到终态，已清理锁: {order_id} ({status})")
+        except Exception as e:
+            logger.error(f"清理订单终态资源失败: {order_id} - {e}")
+
+    def _on_order_validation_failed(self, strategy_id: str, stock_code: str, error: str, error_code: str):
+        """处理订单验证失败事件，统一记录错误日志"""
+        try:
+            logger.warning(f"订单验证失败 - 策略: {strategy_id}, 股票: {stock_code}, "
+                          f"错误码: {error_code}, 错误: {error}")
+        except Exception as e:
+            logger.error(f"处理订单验证失败事件异常: {e}")

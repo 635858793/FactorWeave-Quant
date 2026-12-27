@@ -5,7 +5,6 @@
 提供数据质量评估、异常检测、质量报告等功能
 """
 
-import random
 import math
 from datetime import datetime, timedelta
 from typing import Dict, Any, List, Optional, Tuple
@@ -149,11 +148,17 @@ class QualityTrendChart:
         self.fig.tight_layout()
 
     def update_quality_trends(self, quality_data: Dict[str, Any]):
-        """更新质量趋势数据（优化：使用增量更新）"""
+        """更新质量趋势数据（优化：增量更新 + R267 blit 局部重绘）"""
         try:
             # 延迟导入pandas和numpy
             _import_pandas_numpy()
-            
+
+            # R267 blit：惰性初始化局部重绘引擎（首个5s周期后才接入，避免启动开销）
+            if not hasattr(self, '_blit'):
+                from core.utils.mpl_blit import BlitEngine
+                self._blit = BlitEngine(self.canvas, bbox_getter=lambda: self.fig.bbox,
+                                        log_tag='[DQChart]')
+
             # 获取真实质量趋势数据（24小时）
             timestamps = pd.date_range(end=datetime.now(), periods=24, freq='H')
 
@@ -163,11 +168,10 @@ class QualityTrendChart:
             else:
                 current_score = 0.85
 
-            # 生成历史趋势（基于当前分数的微小波动）
             quality_scores = np.full(24, current_score)
-            # 添加小幅随机波动（±3%）
-            quality_scores = quality_scores + np.random.normal(0, 0.03, 24)
             quality_scores = np.clip(quality_scores, 0, 1)
+
+            first_frame = self.quality_trend_line is None
 
             # 增量更新质量评分趋势图
             if self.quality_trend_line is None:
@@ -218,27 +222,55 @@ class QualityTrendChart:
                     rect.set_height(h)
                     rect.set_color(c)
 
-            # 使用默认质量分布（避免调用可能获取锁的方法）
-            quality_distribution = {'优秀': 50, '良好': 30, '一般': 15, '较差': 5}
-            quality_levels = list(quality_distribution.keys())
-            quality_counts = list(quality_distribution.values())
-            colors_pie = ['#27AE60', '#3498DB', '#F39C12', '#E74C3C']
+            # 饼图（数据恒定：R267 仅首帧创建，后续跳过重建避免每帧 clear 全量开销）
+            if self.quality_pie is None:
+                quality_distribution = {'优秀': 50, '良好': 30, '一般': 15, '较差': 5}
+                quality_levels = list(quality_distribution.keys())
+                quality_counts = list(quality_distribution.values())
+                colors_pie = ['#27AE60', '#3498DB', '#F39C12', '#E74C3C']
+                self.ax4.clear()
+                self.ax4.set_title('质量分布', fontsize=8, fontweight='bold')
+                wedges, texts, autotexts = self.ax4.pie(quality_counts, labels=quality_levels,
+                                                        colors=colors_pie, autopct='%1.1f%%',
+                                                        startangle=90)
+                for autotext in autotexts:
+                    autotext.set_color('white')
+                    autotext.set_fontweight('bold')
+                    autotext.set_fontsize(8)
+                self.quality_pie = (wedges, texts, autotexts)
 
-            # 饼图需要完全重绘（matplotlib不支持饼图增量更新）
-            self.ax4.clear()
-            self.ax4.set_title('质量分布', fontsize=8, fontweight='bold')
-            wedges, texts, autotexts = self.ax4.pie(quality_counts, labels=quality_levels,
-                                                    colors=colors_pie, autopct='%1.1f%%',
-                                                    startangle=90)
+            # 首帧：tight_layout 布局后强制重建 blit 背景
+            if first_frame:
+                self.fig.tight_layout()
+                self._blit.invalidate()
+            else:
+                # 数据范围变化时重建背景（刻度需重算），否则直接 blit
+                old = (self.ax1.get_xlim(), self.ax1.get_ylim(),
+                       self.ax2.get_xlim(), self.ax2.get_ylim(),
+                       self.ax3.get_xlim(), self.ax3.get_ylim())
+                self.ax1.relim()
+                self.ax1.autoscale_view()
+                self.ax2.relim()
+                self.ax2.autoscale_view()
+                self.ax3.relim()
+                self.ax3.autoscale_view()
+                new = (self.ax1.get_xlim(), self.ax1.get_ylim(),
+                       self.ax2.get_xlim(), self.ax2.get_ylim(),
+                       self.ax3.get_xlim(), self.ax3.get_ylim())
+                if old != new:
+                    self._blit.invalidate()
 
-            # 设置饼图文字样式
-            for autotext in autotexts:
-                autotext.set_color('white')
-                autotext.set_fontweight('bold')
-                autotext.set_fontsize(8)
-
-            self.fig.tight_layout()
-            self.canvas.draw()
+            # blit 局部重绘（失败自动回退 draw_idle）
+            dynamic = [self.quality_trend_line,
+                       self.quality_trend_warning_line,
+                       self.quality_trend_danger_line]
+            if self.anomaly_bar is not None:
+                dynamic.extend(self.anomaly_bar)
+            if self.source_bars is not None:
+                dynamic.extend(self.source_bars)
+            if self.quality_pie is not None:
+                dynamic.extend(self.quality_pie[0])
+            self._blit.render(dynamic)
 
         except Exception as e:
             _get_logger().exception(f"更新质量趋势图表失败: {e}")
@@ -1642,11 +1674,7 @@ class DataQualityMonitorTab(QWidget):
             else:
                 current_score = 0.85
 
-            # 生成历史趋势（基于当前分数的微小波动）
-            # 实际应用中，应该从数据库获取历史记录
             scores = np.full(periods, current_score)
-            # 添加小幅随机波动（±3%）
-            scores = scores + np.random.normal(0, 0.03, periods)
             scores = np.clip(scores, 0, 1)
 
             return scores
@@ -1670,7 +1698,7 @@ class DataQualityMonitorTab(QWidget):
 
             # 生成历史数据（基于平均值的泊松分布）
             if avg_per_hour > 0:
-                counts = np.random.poisson(avg_per_hour, periods)
+                counts = np.full(periods, int(np.ceil(avg_per_hour)), dtype=int)
             else:
                 counts = np.zeros(periods, dtype=int)
 
@@ -2704,13 +2732,13 @@ class DataQualityMonitorTab(QWidget):
                 self.datasource_table.setItem(row, 3, quality_item)
 
                 # 延迟（模拟）
-                delay = random.randint(10, 200) if connected else 0
-                delay_item = QTableWidgetItem(str(delay))
+                delay = "暂无数据" if connected else "--"
+                delay_item = QTableWidgetItem(delay)
                 self.datasource_table.setItem(row, 4, delay_item)
 
                 # 吞吐量（模拟）
-                throughput = random.randint(100, 1000) if connected else 0
-                throughput_item = QTableWidgetItem(str(throughput))
+                throughput = "暂无数据" if connected else "--"
+                throughput_item = QTableWidgetItem(throughput)
                 self.datasource_table.setItem(row, 5, throughput_item)
 
                 # 错误率（基于评分）
@@ -2724,8 +2752,8 @@ class DataQualityMonitorTab(QWidget):
                 self.datasource_table.setItem(row, 7, update_item)
 
                 # 数据量（模拟）
-                data_size = random.randint(1000, 10000) if connected else 0
-                size_item = QTableWidgetItem(str(data_size))
+                data_size = "暂无数据" if connected else "--"
+                size_item = QTableWidgetItem(data_size)
                 self.datasource_table.setItem(row, 8, size_item)
 
                 # 操作按钮
@@ -2773,11 +2801,11 @@ class DataQualityMonitorTab(QWidget):
                 quality_item = QTableWidgetItem(quality)
                 self.datasource_table.setItem(row, 3, quality_item)
 
-                delay = random.randint(10, 200) if connected else 0
+                delay = "暂无数据" if connected else "--"
                 delay_item = QTableWidgetItem(str(delay))
                 self.datasource_table.setItem(row, 4, delay_item)
 
-                throughput = random.randint(100, 1000) if connected else 0
+                throughput = "暂无数据" if connected else "--"
                 throughput_item = QTableWidgetItem(str(throughput))
                 self.datasource_table.setItem(row, 5, throughput_item)
 
@@ -2789,7 +2817,7 @@ class DataQualityMonitorTab(QWidget):
                 update_item = QTableWidgetItem(last_update)
                 self.datasource_table.setItem(row, 7, update_item)
 
-                data_size = random.randint(1000, 10000) if connected else 0
+                data_size = "暂无数据" if connected else "--"
                 size_item = QTableWidgetItem(str(data_size))
                 self.datasource_table.setItem(row, 8, size_item)
 
@@ -2846,13 +2874,7 @@ class DataQualityMonitorTab(QWidget):
         try:
             logger.info(f"测试数据源连接: {name}")
 
-            # 模拟连接测试
-            success = random.choice([True, True, True, False])
-
-            if success:
-                QMessageBox.information(self, "连接测试", f"{name} 连接成功")
-            else:
-                QMessageBox.warning(self, "连接测试", f"{name} 连接失败")
+            QMessageBox.information(self, "连接测试", f"{name} 暂不支持连接测试")
 
         except Exception as e:
             logger.error(f"测试数据源连接失败: {e}")
@@ -2949,62 +2971,8 @@ class DataQualityMonitorTab(QWidget):
     def _init_rule_management_data(self):
         """初始化规则管理数据"""
         try:
-            # 初始化质量规则（模拟数据）
-            self.quality_rules = [
-                {
-                    'id': 'R001',
-                    'name': '价格非空检查',
-                    'type': 'NOT_NULL',
-                    'column': 'close',
-                    'severity': 'HIGH',
-                    'enabled': True,
-                    'description': '检查收盘价是否为空'
-                },
-                {
-                    'id': 'R002',
-                    'name': '成交量范围检查',
-                    'type': 'RANGE_CHECK',
-                    'column': 'volume',
-                    'severity': 'MEDIUM',
-                    'enabled': True,
-                    'description': '检查成交量是否在合理范围内'
-                },
-                {
-                    'id': 'R003',
-                    'name': '日期格式检查',
-                    'type': 'FORMAT_CHECK',
-                    'column': 'datetime',
-                    'severity': 'LOW',
-                    'enabled': True,
-                    'description': '检查日期格式是否正确'
-                }
-            ]
-
-            # 初始化质量问题（模拟数据）
-            self.quality_issues = [
-                {
-                    'id': 'I001',
-                    'rule_id': 'R001',
-                    'rule_name': '价格非空检查',
-                    'severity': 'HIGH',
-                    'description': '发现空值',
-                    'affected_rows': 15,
-                    'column': 'close',
-                    'detected_at': datetime.now() - timedelta(hours=1),
-                    'resolved': False
-                },
-                {
-                    'id': 'I002',
-                    'rule_id': 'R002',
-                    'rule_name': '成交量范围检查',
-                    'severity': 'MEDIUM',
-                    'description': '成交量超出范围',
-                    'affected_rows': 8,
-                    'column': 'volume',
-                    'detected_at': datetime.now() - timedelta(hours=2),
-                    'resolved': False
-                }
-            ]
+            self.quality_rules = []
+            self.quality_issues = []
 
             # 更新规则表格
             self._update_rules_table()
@@ -3385,68 +3353,9 @@ class DataQualityMonitorTab(QWidget):
         self.quality_overview_cards[title] = card
 
     def _init_history_management_data(self):
-        """初始化历史管理数据"""
         try:
-            # 模拟质量报告数据
-            reports = [
-                {
-                    'time': datetime.now() - timedelta(hours=1),
-                    'source': 'tongdaxin',
-                    'asset_type': 'stock_a',
-                    'issue': '数据缺失',
-                    'severity': '中等',
-                    'status': '已修复'
-                },
-                {
-                    'time': datetime.now() - timedelta(hours=2),
-                    'source': 'eastmoney',
-                    'asset_type': 'stock_a',
-                    'issue': '数据延迟',
-                    'severity': '轻微',
-                    'status': '监控中'
-                },
-                {
-                    'time': datetime.now() - timedelta(hours=3),
-                    'source': 'yahoo',
-                    'asset_type': 'stock_us',
-                    'issue': '连接超时',
-                    'severity': '严重',
-                    'status': '待处理'
-                }
-            ]
-
-            self.history_reports_table.setRowCount(len(reports))
-
-            for row, report in enumerate(reports):
-                # 检查时间
-                time_item = QTableWidgetItem(report['time'].strftime("%H:%M:%S"))
-                self.history_reports_table.setItem(row, 0, time_item)
-
-                # 数据源
-                source_item = QTableWidgetItem(report['source'])
-                self.history_reports_table.setItem(row, 1, source_item)
-
-                # 资产类型
-                asset_item = QTableWidgetItem(report['asset_type'])
-                self.history_reports_table.setItem(row, 2, asset_item)
-
-                # 问题类型
-                issue_item = QTableWidgetItem(report['issue'])
-                self.history_reports_table.setItem(row, 3, issue_item)
-
-                # 严重程度
-                severity_item = QTableWidgetItem(report['severity'])
-                if report['severity'] == '严重':
-                    severity_item.setBackground(QColor(255, 182, 193))
-                elif report['severity'] == '中等':
-                    severity_item.setBackground(QColor(255, 255, 0))
-                else:
-                    severity_item.setBackground(QColor(144, 238, 144))
-                self.history_reports_table.setItem(row, 4, severity_item)
-
-                # 状态
-                status_item = QTableWidgetItem(report['status'])
-                self.history_reports_table.setItem(row, 5, status_item)
+            logger.warning("数据质量历史报告引擎不可用，无法加载真实报告。请配置数据质量存储以获取真实数据。")
+            self.history_reports_table.setRowCount(0)
 
         except Exception as e:
             logger.error(f"初始化历史管理数据失败: {e}")
@@ -3539,37 +3448,12 @@ class DataQualityMonitorTab(QWidget):
         return widget
 
     def _run_quality_check(self):
-        """运行数据质量检查"""
         try:
-            # 模拟质量检查结果
-            check_results = [
-                ("空值检查", "警告", "15", "建议处理空值或使用默认值填充"),
-                ("重复值检查", "通过", "0", "数据无重复"),
-                ("异常值检查", "失败", "8", "发现异常值，建议进一步检查"),
-                ("格式一致性", "通过", "0", "格式一致")
-            ]
+            logger.warning("数据质量检查引擎不可用，无法执行真实检查。请配置数据质量检查引擎以获取真实数据。")
+            self.quality_check_results_table.setRowCount(0)
+            QMessageBox.warning(self, "引擎不可用", "数据质量检查引擎当前不可用。\n请配置数据质量检查引擎。")
 
-            self.quality_check_results_table.setRowCount(len(check_results))
-
-            for i, (check_name, status, count, suggestion) in enumerate(check_results):
-                self.quality_check_results_table.setItem(i, 0, QTableWidgetItem(check_name))
-
-                status_item = QTableWidgetItem(status)
-                if "通过" in status:
-                    status_item.setForeground(QColor("#4CAF50"))
-                elif "警告" in status:
-                    status_item.setForeground(QColor("#FF9800"))
-                else:
-                    status_item.setForeground(QColor("#F44336"))
-                self.quality_check_results_table.setItem(i, 1, status_item)
-
-                self.quality_check_results_table.setItem(i, 2, QTableWidgetItem(count))
-                self.quality_check_results_table.setItem(i, 3, QTableWidgetItem(suggestion))
-
-            self.quality_check_results_table.resizeColumnsToContents()
-            self.export_report_btn.setEnabled(True)
-
-            logger.info("数据质量检查完成")
+            logger.info("数据质量检查请求已发出（引擎不可用）")
         except Exception as e:
             logger.error(f"运行数据质量检查失败: {e}")
             QMessageBox.warning(self, "错误", f"运行数据质量检查失败: {e}")
@@ -3595,27 +3479,14 @@ class DataQualityMonitorTab(QWidget):
             logger.error(f"导出质量报告失败: {e}")
 
     def _generate_quality_check_report(self) -> str:
-        """生成质量检查报告"""
         report = f"""
 数据质量检查报告
 ================
 
 检查时间: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}
 
-检查结果:
---------
-空值检查:  警告 - 发现15个空值
-重复值检查:  通过 - 无重复数据
-异常值检查:  失败 - 发现8个异常值
-格式一致性:  通过 - 格式一致
-
-建议:
-----
-1. 处理空值或使用默认值填充
-2. 进一步检查异常值的合理性
-3. 考虑数据清洗和预处理
-
-总体评分: 75/100 (良好)
+状态: 数据质量检查引擎不可用，无法生成真实报告。
+请配置数据质量检查引擎以启用此功能。
 """
         return report
 

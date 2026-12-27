@@ -4,7 +4,6 @@ BettaFish监控服务集成
 """
 
 import asyncio
-import logging
 from typing import Dict, Any, Optional, List
 from loguru import logger
 
@@ -13,14 +12,16 @@ from .bettafish_advanced_monitoring_service import (
     BettaFishAdvancedMonitoringService, EmailAlertChannel, SMSAlertChannel, WebhookAlertChannel
 )
 from .service_bootstrap import ServiceBootstrap
-from .event_bus import EventBus
+from core.events.event_bus import EventBus, get_event_bus
 
 
 class BettaFishMonitoringIntegration:
     """BettaFish监控服务集成"""
     
-    def __init__(self, event_bus: Optional[EventBus] = None):
-        self.event_bus = event_bus or EventBus()
+    def __init__(self, event_bus = None):
+        # 注意: 不能用 `event_bus or get_event_bus()`, EventBus 定义了 __len__,
+        # 空实例 len=0 为 falsy, 会静默忽略传入实例改用全局单例
+        self.event_bus = event_bus if event_bus is not None else get_event_bus()
         self.advanced_monitoring_service: Optional[BettaFishAdvancedMonitoringService] = None
         self.is_initialized = False
         self.integration_config = {}
@@ -292,14 +293,24 @@ class BettaFishMonitoringIntegration:
         try:
             if not self.is_initialized:
                 return
-            
-            # 停止监控服务
+
+            try:
+                self.event_bus.unsubscribe("service.started", self._on_service_started)
+                self.event_bus.unsubscribe("service.stopped", self._on_service_stopped)
+                self.event_bus.unsubscribe("service.error", self._on_service_error)
+                self.event_bus.unsubscribe("bettafish.agent.started", self._on_bettafish_agent_started)
+                self.event_bus.unsubscribe("bettafish.agent.stopped", self._on_bettafish_agent_stopped)
+                self.event_bus.unsubscribe("bettafish.analysis.completed", self._on_bettafish_analysis_completed)
+                self.event_bus.unsubscribe("bettafish.analysis.failed", self._on_bettafish_analysis_failed)
+            except Exception as e:
+                logger.error(f"Failed to unsubscribe event listeners: {e}")
+
             if self.advanced_monitoring_service:
                 await self.advanced_monitoring_service.shutdown()
-            
+
             self.is_initialized = False
             logger.info("BettaFish monitoring integration shutdown complete")
-            
+
         except Exception as e:
             logger.error(f"Error during shutdown: {e}")
 
@@ -391,7 +402,7 @@ async def create_test_monitoring_integration() -> BettaFishMonitoringIntegration
     }
     
     # 创建事件总线
-    event_bus = EventBus()
+    event_bus = get_event_bus()
     
     # 初始化监控集成服务
     integration = await initialize_bettafish_monitoring_integration(

@@ -1,11 +1,16 @@
-from loguru import logger
 """
 重构后的分析控件模块 - 使用模块化标签页组件
 """
 import matplotlib
 matplotlib.use('Agg')
 from utils.manager_factory import get_config_manager
-from analysis.pattern_manager import PatternManager
+from loguru import logger
+
+try:
+    from analysis.pattern_manager import PatternManager
+except ImportError:
+    PatternManager = None
+    logger.warning("PatternManager导入失败，形态识别功能将受限")
 from .analysis_tabs import (
     TechnicalAnalysisTab,
     PatternAnalysisTab,
@@ -27,7 +32,6 @@ from datetime import *
 import pandas as pd
 from PyQt5.QtGui import QColor, QKeySequence
 
-from .matplot_lib_widget import *
 import akshare as ak
 from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg as FigureCanvas
 from matplotlib.figure import Figure
@@ -69,6 +73,7 @@ from bs4 import BeautifulSoup
 from analysis.pattern_recognition import PatternRecognizer
 from core.services.unified_data_manager import get_unified_data_manager
 # 移除旧的形态特征导入
+from optimization.update_throttler import get_update_throttler
 # 定义ALL_PATTERN_TYPES常量
 ALL_PATTERN_TYPES = [
     'CDLHAMMER', 'CDLENGULFING', 'CDLDOJI', 'CDLMORNINGSTAR', 'CDLEVENINGSTAR',
@@ -126,7 +131,11 @@ class AnalysisWidget(QWidget):
                 self.service_container = None
 
         # 初始化更新节流器
-        self.update_throttler = get_update_throttler()
+        try:
+            self.update_throttler = get_update_throttler()
+        except (NameError, Exception):
+            self.update_throttler = None
+            logger.debug("更新节流器不可用，将使用默认更新策略")
 
         # 图表更新防抖
         self.chart_update_timer = QTimer()
@@ -711,6 +720,20 @@ class AnalysisWidget(QWidget):
             logger.error(f"K线数据预处理失败: {e}")
             return None
 
+    def _execute_chart_update(self) -> None:
+        """执行挂起的图表更新 (chart_update_timer 防抖到点回调, R260 补齐缺失方法)
+
+        R244-R259 遗留 P1: 构造时 chart_update_timer.timeout 连接此方法但类中无定义
+        → 定时器触发即 AttributeError。防抖配套: 取 _pending_chart_update 执行后置 None。
+        """
+        pending = getattr(self, '_pending_chart_update', None)
+        self._pending_chart_update = None
+        if callable(pending):
+            try:
+                pending()
+            except Exception as e:
+                logger.error(f"图表更新执行失败: {e}")
+
     def refresh_current_tab(self):
         """刷新当前标签页 - 优化版本"""
         try:
@@ -782,11 +805,21 @@ class AnalysisWidget(QWidget):
             logger.error(f"批量更新指标失败: {str(e)}")
 
     def _calculate_single_indicator(self, indicator: str):
-        """计算单个指标"""
         try:
-            # 这里应该调用实际的指标计算逻辑
-            # 暂时返回None作为占位符
-            return None
+            if self.current_kdata is None or self.current_kdata.empty:
+                logger.warning(f"无可用K线数据，无法计算指标 {indicator}")
+                return None
+
+            required_columns = ['open', 'high', 'low', 'close', 'volume']
+            if not all(col in self.current_kdata.columns for col in required_columns):
+                logger.warning(f"K线数据缺少必要列，无法计算指标 {indicator}")
+                return None
+
+            result = calculate_indicator(indicator, self.current_kdata)
+            if result is None:
+                logger.warning(f"指标 {indicator} 计算结果为空")
+                return None
+            return result
         except Exception as e:
             logger.error(f"计算指标 {indicator} 失败: {str(e)}")
             return None

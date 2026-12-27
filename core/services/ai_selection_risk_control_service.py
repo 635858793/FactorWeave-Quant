@@ -12,7 +12,7 @@ AI选股风险控制和合规检查服务
 日期: 2025-12-07
 """
 
-import logging
+from loguru import logger
 import json
 import numpy as np
 import pandas as pd
@@ -30,9 +30,6 @@ from collections import defaultdict
 # 现有风险控制和合规组件
 from ..risk.compliance_audit_logger import (
     ComplianceLevel, AuditLevel, AuditRecord, EventType, ComplianceFlag
-)
-from ..risk_control import (
-    RiskMonitor, RiskReportGenerator, RiskControlStrategy
 )
 
 # AI选股相关服务
@@ -59,7 +56,7 @@ from ..ai.personalized_stock_selection_engine import (
 # 指标计算服务
 from .enhanced_indicator_service import EnhancedIndicatorService
 
-logger = logging.getLogger(__name__)
+
 
 
 class RiskControlLevel(Enum):
@@ -296,15 +293,6 @@ class AISelectionRiskControlService:
         self._personalization_engine = personalization_engine
         self._indicator_service = indicator_service
         self._risk_control_level = risk_control_level
-        
-        # 风险监控器
-        self._risk_monitor = RiskMonitor()
-        
-        # 风险报告生成器
-        self._report_generator = RiskReportGenerator()
-        
-        # 风险控制管理器
-        self._risk_control_manager = RiskControlStrategy()
         
         # 风险历史记录
         self._risk_history: List[AIStockRiskMetrics] = []
@@ -2184,16 +2172,17 @@ class AISelectionRiskControlService:
             returns_df = pd.DataFrame(returns_data)
             correlation_matrix = returns_df.corr()
             
-            # 检查是否有异常高的相关性
-            high_correlations = []
+            cols = correlation_matrix.columns
+            corr_values = correlation_matrix.values
+            n = len(cols)
             
-            for i in range(len(correlation_matrix.columns)):
-                for j in range(i+1, len(correlation_matrix.columns)):
-                    corr_value = correlation_matrix.iloc[i, j]
-                    if abs(corr_value) > 0.9:  # 相关性超过0.9
-                        stock1 = correlation_matrix.columns[i]
-                        stock2 = correlation_matrix.columns[j]
-                        high_correlations.append(f"{stock1}-{stock2}: {corr_value:.3f}")
+            i_idx, j_idx = np.triu_indices(n, k=1)
+            high_corr_mask = np.abs(corr_values[i_idx, j_idx]) > 0.9
+            
+            high_correlations = []
+            for ii, jj, mask in zip(i_idx, j_idx, high_corr_mask):
+                if mask:
+                    high_correlations.append(f"{cols[ii]}-{cols[jj]}: {corr_values[ii, jj]:.3f}")
             
             detected = len(high_correlations) > len(selected_stocks) * 0.3  # 超过30%的股票对有高相关性
             
@@ -2657,48 +2646,17 @@ class AISelectionRiskControlService:
             }
 
     def _mitigate_overall_risk(self, actions: List[str], current_portfolio: Optional[Dict[str, float]], execution_constraints: Dict[str, Any]) -> Dict[str, Any]:
-        """缓解总体风险"""
         try:
-            executed_actions = []
-            
-            for action in actions:
-                if '降低单只股票仓位' in action and current_portfolio:
-                    # 模拟降低单只股票仓位
-                    max_position = max(current_portfolio.values()) if current_portfolio else 0
-                    if max_position > 0.1:  # 如果最大仓位超过10%
-                        executed_actions.append({
-                            'type': 'reduce_position_size',
-                            'description': f'将最大仓位从{max_position:.1%}降低至8%',
-                            'estimated_risk_reduction': 0.15
-                        })
-                
-                elif '增加股票数量' in action:
-                    # 模拟增加股票数量
-                    current_count = len(current_portfolio) if current_portfolio else 0
-                    if current_count < 20:
-                        executed_actions.append({
-                            'type': 'increase_diversification',
-                            'description': f'将股票数量从{current_count}增加至25',
-                            'estimated_risk_reduction': 0.1
-                        })
-                
-                elif '重新评估选股标准' in action:
-                    executed_actions.append({
-                        'type': 'rebalance_criteria',
-                        'description': '重新平衡技术指标权重',
-                        'estimated_risk_reduction': 0.05
-                    })
-            
+            logger.warning("总体风险缓解功能依赖真实交易执行引擎，当前无法执行真实缓解操作。")
             return {
-                'success': len(executed_actions) > 0,
+                'success': False,
                 'action': {
                     'category': 'overall_risk',
                     'title': '总体风险缓解',
-                    'executed_actions': executed_actions
+                    'executed_actions': []
                 },
-                'error': '' if len(executed_actions) > 0 else '无需执行任何操作'
+                'error': '风险缓解引擎不可用，无法执行真实操作'
             }
-            
         except Exception as e:
             return {
                 'success': False,

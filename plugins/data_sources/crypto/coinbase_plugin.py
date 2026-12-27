@@ -89,6 +89,10 @@ class CoinbasePlugin(HTTPAPIPluginTemplate):
                 '1min': 60, '5min': 300, '15min': 900, '30min': 1800,
                 '1hour': 3600, '6hour': 21600,
                 'daily': 86400, 'D': 86400,
+                # R275 补齐系统标准周期键（UDM/Period 传值），防静默回退日线
+                '1': 60, '5': 300, '15': 900, '30': 1800, '60': 3600,
+                '1m': 60, '5m': 300, '15m': 900, '30m': 1800, '60m': 3600,
+                '1H': 3600, '1h': 3600,
             },
 
             # 限流配置（Coinbase：10次/秒 公共端点）
@@ -254,20 +258,20 @@ class CoinbasePlugin(HTTPAPIPluginTemplate):
             if not products_info:
                 return pd.DataFrame()
 
-            symbols_data = []
-
-            for product in products_info:
-                if product.get('status') == 'online' and not product.get('trading_disabled', False):
-                    symbols_data.append({
-                        'symbol': product.get('id', ''),
-                        'base_asset': product.get('base_currency', ''),
-                        'quote_asset': product.get('quote_currency', ''),
-                        'status': product.get('status', ''),
-                        'base_min_size': float(product.get('base_min_size', 0)),
-                        'base_max_size': float(product.get('base_max_size', 0)),
-                        'quote_increment': float(product.get('quote_increment', 0)),
-                        'base_increment': float(product.get('base_increment', 0)),
-                    })
+            symbols_data = [
+                {
+                    'symbol': product.get('id', ''),
+                    'base_asset': product.get('base_currency', ''),
+                    'quote_asset': product.get('quote_currency', ''),
+                    'status': product.get('status', ''),
+                    'base_min_size': float(product.get('base_min_size', 0)),
+                    'base_max_size': float(product.get('base_max_size', 0)),
+                    'quote_increment': float(product.get('quote_increment', 0)),
+                    'base_increment': float(product.get('base_increment', 0)),
+                }
+                for product in products_info
+                if product.get('status') == 'online' and not product.get('trading_disabled', False)
+            ]
 
             df = pd.DataFrame(symbols_data)
             self.logger.info(f"获取Coinbase交易对列表成功，共 {len(df)} 个交易对")

@@ -26,7 +26,7 @@ from enum import Enum
 
 from ..database.duckdb_manager import get_connection_manager
 from ..database.duckdb_operations import get_duckdb_operations
-from ..database.table_manager import DynamicTableManager
+from ..database.table_manager import DynamicTableManager, DEFAULT_FINANCIAL_PLUGIN
 from ..plugin_types import AssetType, DataType
 from ..tet_data_pipeline import StandardQuery, TETDataPipeline
 from ..data_source_router import DataSourceRouter
@@ -91,6 +91,39 @@ class EnhancedDuckDBDataDownloader:
 
         logger.info("EnhancedDuckDBDataDownloader 初始化完成")
 
+    async def _retry_async_with_backoff(
+        self,
+        coro_func,
+        max_retries: int = 3,
+        initial_delay: float = 2.0,
+        backoff_factor: float = 1.5,
+        timeout: float = 30.0
+    ):
+        last_exception = None
+        delay = initial_delay
+        for attempt in range(max_retries):
+            try:
+                return await asyncio.wait_for(coro_func(), timeout=timeout)
+            except asyncio.TimeoutError:
+                last_exception = TimeoutError(f"操作超时 (>{timeout}秒)")
+                logger.warning(f"请求超时 (尝试 {attempt + 1}/{max_retries})")
+            except Exception as e:
+                last_exception = e
+                error_str = str(e).lower()
+                is_transient = any(kw in error_str for kw in [
+                    'connection', 'timeout', 'disconnect', 'refused',
+                    'reset', 'broken pipe', 'timed out', 'aborted',
+                    'closed connection', 'without response'
+                ])
+                if not is_transient and attempt < max_retries - 1:
+                    raise
+                logger.warning(f"下载请求失败 (尝试 {attempt + 1}/{max_retries}): {e}")
+            if attempt < max_retries - 1:
+                logger.info(f"等待 {delay:.1f} 秒后重试...")
+                await asyncio.sleep(delay)
+                delay *= backoff_factor
+        raise last_exception
+
     async def download_historical_kline_data(self,
                                              symbols: List[str],
                                              period: str = 'D',
@@ -122,11 +155,16 @@ class EnhancedDuckDBDataDownloader:
 
         results = {}
 
+        # Phase 1: 批量获取所有symbol的最新日期 (单次查询消除N+1)
+        latest_dates = {}
+        if not force_update:
+            latest_dates = await self._get_latest_data_dates_batch(symbols, period, asset_type)
+
         for symbol in symbols:
             try:
                 # 检查是否需要更新
                 if not force_update:
-                    latest_date = await self._get_latest_data_date(symbol, period, asset_type)
+                    latest_date = latest_dates.get(symbol)
                     if latest_date and (end_date - latest_date).days < 1:
                         logger.debug(f"股票 {symbol} 数据已是最新，跳过下载")
                         continue
@@ -331,7 +369,9 @@ class EnhancedDuckDBDataDownloader:
         end_date: datetime,
         strategy: DownloadStrategy = None,
         task_name: str = None,
-        progress_callback: callable = None
+        progress_callback: callable = None,
+        period: str = "D",
+        asset_type: AssetType = AssetType.STOCK_A
     ) -> Dict[str, Any]:
         """
         智能增量下载功能
@@ -342,6 +382,8 @@ class EnhancedDuckDBDataDownloader:
             strategy: 下载策略
             task_name: 任务名称
             progress_callback: 进度回调
+            period: 周期（标准 Period 值，如 'D'/'W'/'M'/'5m'/'1H'，默认日线）
+            asset_type: 资产类型（默认 A 股）
 
         Returns:
             Dict: 下载结果统计
@@ -349,8 +391,12 @@ class EnhancedDuckDBDataDownloader:
         start_time = datetime.now()
 
         if not self.incremental_analyzer or not self.completeness_checker or not self.update_recorder:
-            logger.error("缺少必要的组件进行智能增量下载")
-            raise RuntimeError("智能增量下载需要配置 incremental_analyzer, completeness_checker, update_recorder")
+            # R254 修复：三组件缺失不再直接 raise，降级为朴素增量路径
+            logger.warning(
+                "智能增量下载组件缺失（incremental_analyzer/completeness_checker/update_recorder），"
+                "降级为朴素增量路径（download_historical_kline_data + download_fundamental_data）"
+            )
+            return await self._degraded_incremental_download(symbols, end_date)
 
         if strategy is None:
             strategy = DownloadStrategy.LATEST_ONLY
@@ -358,16 +404,17 @@ class EnhancedDuckDBDataDownloader:
         task_name = task_name or f"智能增量下载 - {datetime.now().strftime('%Y-%m-%d %H:%M')}"
 
         # 创建任务跟踪
-        task_id = self.update_recorder.create_update_task(
-            task_name=task_name,
-            symbols=symbols,
-            date_range=(end_date - timedelta(days=30), end_date),
-            update_type=UpdateType.INCREMENTAL,
-            strategy=strategy.value
-        )
-
-        # 开始任务
-        self.update_recorder.start_task(task_id)
+        task_id = None
+        if self.update_recorder:
+            task_id = self.update_recorder.create_update_task(
+                task_name=task_name,
+                symbols=symbols,
+                date_range=(end_date - timedelta(days=30), end_date),
+                update_type=UpdateType.INCREMENTAL,
+                strategy=strategy.value
+            )
+            # 开始任务
+            self.update_recorder.start_task(task_id)
 
         try:
             # 分析增量需求
@@ -404,7 +451,7 @@ class EnhancedDuckDBDataDownloader:
                 batch = download_plan.symbols_to_download[i:i + self.config['batch_size']]
 
                 batch_results = await self._download_symbol_batch(
-                    batch, download_plan.download_ranges, strategy
+                    batch, download_plan.download_ranges, strategy, period, asset_type
                 )
 
                 # 更新统计信息
@@ -417,10 +464,11 @@ class EnhancedDuckDBDataDownloader:
                 total_symbols = len(download_plan.symbols_to_download)
                 progress = (completed_symbols / total_symbols) * 100
 
-                self.update_recorder.update_task_progress(
-                    task_id, completed_symbols, success_count, failed_count,
-                    skipped_count, total_records, progress
-                )
+                if self.update_recorder:
+                    self.update_recorder.update_task_progress(
+                        task_id, completed_symbols, success_count, failed_count,
+                        skipped_count, total_records, progress
+                    )
 
                 # 调用进度回调
                 if progress_callback:
@@ -428,7 +476,8 @@ class EnhancedDuckDBDataDownloader:
 
             # 完成任务
             execution_time = (datetime.now() - start_time).total_seconds()
-            self.update_recorder.complete_task(task_id, total_records, execution_time)
+            if self.update_recorder:
+                self.update_recorder.complete_task(task_id, total_records, execution_time)
 
             return {
                 'task_id': task_id,
@@ -441,22 +490,80 @@ class EnhancedDuckDBDataDownloader:
 
         except Exception as e:
             logger.error(f"智能增量下载失败: {str(e)}")
-            self.update_recorder.fail_task(task_id, str(e))
+            if self.update_recorder:
+                self.update_recorder.fail_task(task_id, str(e))
             raise
+
+    async def _degraded_incremental_download(self, symbols: List[str], end_date: datetime) -> Dict[str, Any]:
+        """降级增量下载：三组件缺失时复用朴素增量路径（download_historical_kline_data + download_fundamental_data）
+
+        R254 修复：三组件缺失时不再 raise RuntimeError，走此降级路径保证下载链路可用。
+
+        Returns:
+            Dict: 与 download_incremental_data 主路径同构的结果统计（task_id=None）
+        """
+        start_time = datetime.now()
+        success_count = 0
+        failed_count = 0
+        total_records = 0
+        errors = []
+
+        try:
+            kline_results = await self.download_historical_kline_data(
+                symbols=symbols,
+                period='D',
+                start_date=end_date - timedelta(days=30),
+                end_date=end_date,
+                force_update=False
+            )
+            success_count += len(kline_results)
+            total_records += sum(len(df) for df in kline_results.values() if df is not None and not df.empty)
+        except Exception as e:
+            errors.append(f"K线数据更新失败: {e}")
+            logger.error(f"降级增量下载 - K线数据更新失败: {e}")
+
+        try:
+            fundamental_results = await self.download_fundamental_data(
+                symbols=symbols[:20],
+                data_types=['financial_statement']
+            )
+            success_count += len(fundamental_results)
+        except Exception as e:
+            errors.append(f"基本面数据更新失败: {e}")
+            logger.error(f"降级增量下载 - 基本面数据更新失败: {e}")
+
+        execution_time = (datetime.now() - start_time).total_seconds()
+        logger.warning(
+            f"降级增量下载完成: 成功={success_count}, 记录数={total_records}, "
+            f"耗时={execution_time:.2f}s, 错误={errors}"
+        )
+        return {
+            'task_id': None,
+            'success_count': success_count,
+            'failed_count': failed_count,
+            'skipped_count': 0,
+            'total_records': total_records,
+            'execution_time': execution_time,
+            'errors': errors
+        }
 
     async def _download_symbol_batch(
         self,
         symbols: List[str],
         download_ranges: Dict[str, Tuple[datetime, datetime]],
-        strategy: DownloadStrategy
+        strategy: DownloadStrategy,
+        period: str = "D",
+        asset_type: AssetType = AssetType.STOCK_A
     ) -> Dict[str, int]:
         """
         下载一批符号数据
 
         Args:
-            symbols: 符号列表
-            download_ranges: 下载范围
+            symbols: 股票符号列表
+            download_ranges: 下载范围字典
             strategy: 下载策略
+            period: 周期（标准 Period 值，默认日线）
+            asset_type: 资产类型（默认 A 股）
 
         Returns:
             Dict: 批下载结果
@@ -470,7 +577,7 @@ class EnhancedDuckDBDataDownloader:
         tasks = []
         for symbol in symbols:
             task = self._download_single_symbol(
-                symbol, download_ranges[symbol], strategy
+                symbol, download_ranges[symbol], strategy, period, asset_type
             )
             tasks.append(task)
 
@@ -503,7 +610,9 @@ class EnhancedDuckDBDataDownloader:
         self,
         symbol: str,
         download_range: Tuple[datetime, datetime],
-        strategy: DownloadStrategy
+        strategy: DownloadStrategy,
+        period: str = "D",
+        asset_type: AssetType = AssetType.STOCK_A
     ) -> Dict[str, int]:
         """
         下载单个符号数据
@@ -512,6 +621,8 @@ class EnhancedDuckDBDataDownloader:
             symbol: 股票符号
             download_range: 下载范围
             strategy: 下载策略
+            period: 周期（标准 Period 值，如 'D'/'W'/'M'/'5m'/'1H'，默认日线）
+            asset_type: 资产类型（默认 A 股）
 
         Returns:
             Dict: 下载结果
@@ -519,40 +630,49 @@ class EnhancedDuckDBDataDownloader:
         start_date, end_date = download_range
 
         try:
-            # 构建查询
+            # R292 修复：period/asset_type 从调用方透传，不再硬编码日线 + A 股，
+            # 否则分钟/周/月线或非 A 股资产的增量任务按日线 frequency 落库
+            # 污染日线视图，或写入错误的数据库文件。
+            from ..plugin_types import Period as _PeriodCls
+            query_period = _PeriodCls.to_duckdb_frequency(period) if period else '1d'
             query = StandardQuery(
                 symbol=symbol,
                 data_type=DataType.HISTORICAL_KLINE,
-                asset_type=AssetType.STOCK_A,
+                asset_type=asset_type,
                 start_date=start_date,
                 end_date=end_date,
-                extra_params={'period': 'D'}  # 日线数据
+                extra_params={'period': query_period}
             )
 
-            # 获取数据源
             if self.data_source_router:
-                data_source = self.data_source_router.get_best_data_source('HISTORICAL_KLINE')
-            else:
-                # 通过插件管理器获取
                 context = await self.uni_plugin_manager.create_request_context(query)
-                data = await self.uni_plugin_manager.execute_data_request(context)
+                data = await self._retry_async_with_backoff(
+                    lambda ctx=context: self.uni_plugin_manager.execute_data_request(ctx),
+                    max_retries=self.config.get('retry_count', 3),
+                    timeout=self.config.get('timeout', 30.0)
+                )
+            else:
+                context = await self.uni_plugin_manager.create_request_context(query)
+                data = await self._retry_async_with_backoff(
+                    lambda ctx=context: self.uni_plugin_manager.execute_data_request(ctx),
+                    max_retries=self.config.get('retry_count', 3),
+                    timeout=self.config.get('timeout', 30.0)
+                )
 
             if data is None or data.empty:
                 logger.info(f"未获取到 {symbol} 的数据 (范围: {start_date} 到 {end_date})")
                 return {'records_count': 0}
 
-            # 转换数据格式
             if hasattr(data, 'empty') and data.empty:
                 return {'records_count': 0}
 
-            # 数据质量验证
             cleaned_data = self._validate_and_clean_kline_data(data, symbol)
             if cleaned_data.empty:
                 logger.warning(f"{symbol} 数据质量验证失败")
                 return {'records_count': 0}
 
-            # 存储数据（智能增量存储）
-            records_count = await self._store_kline_data_incremental(cleaned_data, symbol, strategy)
+            records_count = await self._store_kline_data_incremental(
+                cleaned_data, symbol, strategy, period, asset_type)
 
             logger.info(f"下载并存储 {symbol} 数据: {records_count} 条")
 
@@ -565,7 +685,9 @@ class EnhancedDuckDBDataDownloader:
     async def download_incremental_update_all_data(
         self,
         days: int = 7,
-        progress_callback: callable = None
+        progress_callback: callable = None,
+        period: str = "D",
+        asset_type: AssetType = AssetType.STOCK_A
     ) -> Dict[str, Any]:
         """
         全量智能增量更新所有数据
@@ -573,6 +695,8 @@ class EnhancedDuckDBDataDownloader:
         Args:
             days: 回溯天数
             progress_callback: 进度回调
+            period: 周期（标准 Period 值，如 'D'/'W'/'M'/'5m'/'1H'，默认日线）
+            asset_type: 资产类型（默认 A 股）
 
         Returns:
             Dict: 更新结果统计
@@ -582,7 +706,7 @@ class EnhancedDuckDBDataDownloader:
 
         # 获取数据库中的所有股票代码
         try:
-            stock_df = await self._get_symbols_from_database()
+            stock_df = await self._get_symbols_from_database(asset_type)
             symbols = stock_df['code'].tolist() if not stock_df.empty else []
         except Exception as e:
             logger.error(f"获取股票列表失败: {e}")
@@ -604,7 +728,9 @@ class EnhancedDuckDBDataDownloader:
             end_date=end_date,
             strategy=DownloadStrategy.LATEST_ONLY,
             task_name=f"全量增量更新 - {days} 天",
-            progress_callback=progress_callback
+            progress_callback=progress_callback,
+            period=period,
+            asset_type=asset_type
         )
 
     async def check_and_fill_data_gaps(
@@ -702,7 +828,8 @@ class EnhancedDuckDBDataDownloader:
         self,
         symbol: str,
         download_range: Tuple[datetime, datetime],
-        strategy: DownloadStrategy
+        strategy: DownloadStrategy,
+        period: str = "D"
     ) -> pd.DataFrame:
         """
         下载单个符号原始数据（辅助方法）
@@ -711,6 +838,7 @@ class EnhancedDuckDBDataDownloader:
             symbol: 股票符号
             download_range: 下载范围
             strategy: 下载策略
+            period: 频率（标准 Period 值，如 'D'/'W'/'M'/'5m'/'15m'/'30m'/'1H'）
 
         Returns:
             DataFrame: 原始数据
@@ -723,15 +851,25 @@ class EnhancedDuckDBDataDownloader:
             asset_type=AssetType.STOCK_A,
             start_date=start_date,
             end_date=end_date,
-            extra_params={'period': 'D'}
+            extra_params={'period': period}
         )
 
         if self.data_source_router:
-            data_source = self.data_source_router.get_best_data_source('HISTORICAL_KLINE')
-            if self.tet_pipeline:
-                data = await self.tet_pipeline.process_request(query, data_source)
+            # R275: 原 get_best_data_source 方法不存在（全局无定义）→ AttributeError；
+            # 改用 get_available_sources（含 R275 熔断过滤）取健康可用源
+            try:
+                available = self.data_source_router.get_available_sources(query)
+            except Exception:
+                available = []
+            data_source = available[0] if available else None
+            if data_source is None or not self.tet_pipeline:
+                if not self.tet_pipeline:
+                    raise RuntimeError("tet_pipeline 未配置")
+                # 无健康可用源：降级走插件管理器统一执行
+                context = await self.uni_plugin_manager.create_request_context(query)
+                data = await self.uni_plugin_manager.execute_data_request(context)
             else:
-                raise RuntimeError("tet_pipeline 未配置")
+                data = await self.tet_pipeline.process_request(query, data_source)
         else:
             # 通过插件管理器获取
             context = await self.uni_plugin_manager.create_request_context(query)
@@ -756,7 +894,9 @@ class EnhancedDuckDBDataDownloader:
         self,
         data: pd.DataFrame,
         symbol: str,
-        strategy: DownloadStrategy
+        strategy: DownloadStrategy,
+        period: str = "D",
+        asset_type: AssetType = AssetType.STOCK_A
     ) -> int:
         """
         智能增量存储K线数据
@@ -765,6 +905,8 @@ class EnhancedDuckDBDataDownloader:
             data: K线数据
             symbol: 股票符号
             strategy: 下载策略
+            period: 周期 (标准 Period 值, 默认日线)
+            asset_type: 资产类型（默认 A 股）
 
         Returns:
             int: 存储的记录数
@@ -772,73 +914,38 @@ class EnhancedDuckDBDataDownloader:
         if data.empty:
             return 0
 
-        # 按日期排序
-        data = data.sort_values('datetime')
+        if 'datetime' in data.columns:
+            data = data.sort_values('datetime')
 
-        # 分块批量插入
-        chunk_size = 1000
-        total_stored = 0
+        # R292 修复：db_path 使用传入的 asset_type，
+        # 此前硬编码 STOCK_A 导致非 A 股资产增量数据写入错误数据库文件。
+        db_path = self.asset_db_manager.get_database_path(asset_type)
 
-        for i in range(0, len(data), chunk_size):
-            chunk = data.iloc[i:i + chunk_size]
+        # R251 修复: 统一写入 historical_kline_data 表并完成列名映射,
+        # 此前写入 kline_data_daily 表导致读取端(historical_kline_data)查不到数据
+        store_data = self._prepare_kline_data_for_storage(data, symbol, period)
+        if store_data.empty:
+            logger.warning(f"存储 {symbol} 数据失败: 列名无法映射到 historical_kline_data 表结构")
+            return 0
 
-            # 转换为元组列表
-            records = []
-            for _, row in chunk.iterrows():
-                records.append((
-                    row['symbol'],
-                    row['datetime'],
-                    row['open'],
-                    row['high'],
-                    row['low'],
-                    row['close'],
-                    row['volume'],
-                    row['amount']
-                ))
+        result = self.duckdb_operations.insert_dataframe(
+            database_path=db_path,
+            table_name='historical_kline_data',
+            data=store_data,
+            batch_size=1000,
+            upsert=True,
+            conflict_columns=['symbol', 'data_source', 'timestamp', 'frequency']
+        )
 
-            # 智能冲突解决
-            try:
-                for record in records:
-                    query = """
-                    INSERT INTO kline_data_daily
-                    (symbol, datetime, open, high, low, close, volume, amount)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(symbol, datetime) DO UPDATE SET
-                        open = excluded.open,
-                        high = excluded.high,
-                        low = excluded.low,
-                        close = excluded.close,
-                        volume = excluded.volume,
-                        amount = excluded.amount
-                    """
-                    self.duckdb_operations.execute_query(self.asset_db_manager.get_database_path(AssetType.STOCK_A), query, record)
+        if result.success:
+            return result.rows_inserted
 
-                total_stored += len(records)
+        if result.failed_batches:
+            logger.error(f"批量存储 {symbol} 部分失败: {len(result.failed_batches)} 个批次失败, 错误: {result.error_message}")
+        else:
+            logger.error(f"批量存储 {symbol} 数据失败: {result.error_message}")
 
-            except Exception as e:
-                logger.error(f"批量存储 {symbol} 数据失败: {str(e)}")
-                # 尝试单条插入
-                for record in records:
-                    try:
-                        query = """
-                        INSERT INTO kline_data_daily
-                        (symbol, datetime, open, high, low, close, volume, amount)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                        ON CONFLICT(symbol, datetime) DO UPDATE SET
-                            open = excluded.open,
-                            high = excluded.high,
-                            low = excluded.low,
-                            close = excluded.close,
-                            volume = excluded.volume,
-                            amount = excluded.amount
-                        """
-                        self.duckdb_operations.execute_query(self.asset_db_manager.get_database_path(AssetType.STOCK_A), query, record)
-                        total_stored += 1
-                    except Exception as inner_e:
-                        logger.warning(f"存储 {symbol} 单条记录失败: {str(inner_e)}")
-                        continue
-
-        return total_stored
+        return result.rows_inserted
 
     def _validate_and_clean_kline_data(self, data: pd.DataFrame, symbol: str) -> pd.DataFrame:
         """验证和清洗K线数据"""
@@ -904,6 +1011,37 @@ class EnhancedDuckDBDataDownloader:
             logger.error(f"股票列表数据验证失败: {e}")
             return pd.DataFrame()
 
+    async def _get_latest_data_dates_batch(self, symbols: List[str], period: str, asset_type: AssetType = AssetType.STOCK_A) -> Dict[str, datetime]:
+        """批量获取多只股票的最新数据日期 (单次GROUP BY查询消除N+1)"""
+        try:
+            db_path = self.asset_db_manager.get_database_path(asset_type)
+            if not db_path or not symbols:
+                return {}
+
+            # R251 修复: 统一读取 historical_kline_data 表, 并按 frequency 过滤(与写入端一致)
+            from ..plugin_types import Period
+            frequency = Period.to_duckdb_frequency(period)
+            placeholders = ','.join(['?' for _ in symbols])
+            query = f"""
+                SELECT symbol, MAX(timestamp) as latest_date
+                FROM historical_kline_data
+                WHERE symbol IN ({placeholders}) AND frequency = ?
+                GROUP BY symbol
+            """
+            params = symbols + [frequency]
+
+            result = self.duckdb_operations.execute_query(db_path, query, params)
+            if not result.empty:
+                filtered = result.dropna(subset=['latest_date'])
+                if not filtered.empty:
+                    dates = pd.to_datetime(filtered['latest_date'])
+                    return dict(zip(filtered['symbol'], dates))
+
+        except Exception as e:
+            logger.debug(f"批量获取最新数据日期失败: {e}")
+
+        return {}
+
     async def _get_latest_data_date(self, symbol: str, period: str, data_category: str, asset_type: AssetType = AssetType.STOCK_A) -> Optional[datetime]:
         """获取最新数据日期"""
         try:
@@ -911,13 +1049,16 @@ class EnhancedDuckDBDataDownloader:
             if not db_path:
                 return None
 
+            # R251 修复: 统一读取 historical_kline_data 表, 并按 frequency 过滤(与写入端一致)
+            from ..plugin_types import Period
+            frequency = Period.to_duckdb_frequency(period)
             query = f"""
-                SELECT MAX(datetime) as latest_date 
-                FROM kline_data_{period.lower()} 
-                WHERE symbol = ?
+                SELECT MAX(timestamp) as latest_date 
+                FROM historical_kline_data 
+                WHERE symbol = ? AND frequency = ?
             """
 
-            result = self.duckdb_operations.execute_query(db_path, query, [symbol])
+            result = self.duckdb_operations.execute_query(db_path, query, [symbol, frequency])
             if not result.empty and result.iloc[0]['latest_date']:
                 return pd.to_datetime(result.iloc[0]['latest_date'])
 
@@ -930,22 +1071,27 @@ class EnhancedDuckDBDataDownloader:
         """存储K线数据到DuckDB"""
         try:
             db_path = self.asset_db_manager.get_database_path(asset_type)
-            table_name = f"kline_data_{period.lower()}"
 
-            # 确保表存在
-            await self.table_manager.ensure_table_exists(
-                db_path, 'kline', 'enhanced_duckdb_downloader', period
-            )
+            # R251 修复: 统一写入 historical_kline_data 表并完成列名映射。
+            # 此前使用 kline_data_{period} 动态表名, 读取端(historical_kline_data)查不到。
+            # 统一表由 asset_database_manager 初始化时确保存在, 不再走动态表 ensure。
+            table_name = 'historical_kline_data'
+
+            store_data = self._prepare_kline_data_for_storage(data, symbol, period)
+            if store_data.empty:
+                logger.warning(f"存储K线数据失败 {symbol}: 列名无法映射到 {table_name} 表结构")
+                return
 
             # 插入数据
             result = self.duckdb_operations.insert_dataframe(
                 database_path=db_path,
                 table_name=table_name,
-                dataframe=data,
-                conflict_resolution='replace'
+                data=store_data,
+                upsert=True,
+                conflict_columns=['symbol', 'data_source', 'timestamp', 'frequency']
             )
 
-            if result.get('success'):
+            if result.success:
                 logger.debug(f"K线数据存储成功: {symbol}, {len(data)} 条")
             else:
                 logger.warning(f"K线数据存储失败: {symbol}")
@@ -953,24 +1099,99 @@ class EnhancedDuckDBDataDownloader:
         except Exception as e:
             logger.error(f"存储K线数据失败 {symbol}: {e}")
 
+    def _prepare_kline_data_for_storage(self, data: pd.DataFrame, symbol: str, period: str) -> pd.DataFrame:
+        """
+        将K线DataFrame列名映射到 historical_kline_data 表结构 (R251 修复)
+
+        - code → symbol, date/datetime → timestamp
+        - 补充 symbol / timestamp / frequency / data_source 列
+        - 仅保留表结构存在的列, 与读取端视图(expect symbol/timestamp/open/high/low/close/volume/amount)对齐
+        """
+        try:
+            if data is None or data.empty:
+                return data if data is not None else pd.DataFrame()
+
+            prepared = data.copy()
+
+            # R275: 兼容插件返回的 datetime 索引（东财/baostock 均 set_index('datetime')），
+            # 否则下方列映射/时间列检测全部落空 → 落库失败
+            if ('timestamp' not in prepared.columns
+                    and 'datetime' not in prepared.columns
+                    and 'date' not in prepared.columns
+                    and (isinstance(prepared.index, pd.DatetimeIndex)
+                         or prepared.index.name in ('datetime', 'date'))):
+                prepared = prepared.reset_index()
+                # R292 修复：无命名 DatetimeIndex reset_index 后新列为 'index'，
+                # 统一改名为 datetime（与 unified_data_manager._persist_kdata_to_duckdb 一致），
+                # 否则时间列检测落空 → 数据被静默丢弃（返回空 DataFrame）。
+                if 'index' in prepared.columns and 'datetime' not in prepared.columns:
+                    prepared = prepared.rename(columns={'index': 'datetime'})
+
+            # 1. 列名统一映射: code→symbol, date/datetime→timestamp
+            for src, dst in [('code', 'symbol'), ('date', 'timestamp'), ('datetime', 'timestamp')]:
+                if src in prepared.columns and dst not in prepared.columns:
+                    prepared = prepared.rename(columns={src: dst})
+
+            # 2. 保证关键列存在
+            if 'symbol' not in prepared.columns:
+                prepared['symbol'] = symbol
+
+            if 'timestamp' not in prepared.columns:
+                if 'datetime' in prepared.columns:
+                    prepared['timestamp'] = pd.to_datetime(prepared['datetime'])
+                else:
+                    logger.warning(f"K线数据缺少时间列: {list(prepared.columns)}")
+                    return pd.DataFrame()
+            else:
+                prepared['timestamp'] = pd.to_datetime(prepared['timestamp'])
+
+            if 'frequency' not in prepared.columns:
+                from ..plugin_types import Period
+                prepared['frequency'] = Period.to_duckdb_frequency(period)
+
+            if 'data_source' not in prepared.columns:
+                prepared['data_source'] = 'enhanced_duckdb_downloader'
+
+            # 3. 仅保留表结构存在的列
+            kline_columns = {
+                'symbol', 'data_source', 'timestamp', 'frequency',
+                'open', 'high', 'low', 'close', 'volume', 'amount',
+                'turnover', 'adj_close', 'adj_factor', 'adj_type', 'adj_source',
+                'turnover_rate', 'vwap',
+            }
+            keep_columns = [col for col in prepared.columns if col in kline_columns]
+            return prepared[keep_columns].copy()
+
+        except Exception as e:
+            logger.error(f"K线数据落库列名映射失败 {symbol}: {e}")
+            return pd.DataFrame()
+
     async def _store_fundamental_data_to_duckdb(self, data: Any, symbol: str, data_type: str, asset_type: AssetType = AssetType.STOCK_A):
         """存储基本面数据到DuckDB"""
         try:
             db_path = self.asset_db_manager.get_database_path(asset_type)
 
-            if data_type == 'financial_statement':
-                table_name = "financial_statements"
-            elif data_type == 'announcement':
-                table_name = "company_announcements"
-            elif data_type == 'analyst_rating':
-                table_name = "analyst_ratings"
-            else:
+            # 数据类型字符串 -> TableType 枚举映射（保证 ensure 建表与 insert 使用同一表名）
+            from ..database.table_manager import TableType
+            table_type_map = {
+                'financial_statement': TableType.FINANCIAL_STATEMENT,
+                'announcement': TableType.ANNOUNCEMENT,
+                'analyst_rating': None,  # 无对应TableType，保持原硬编码表名行为
+            }
+            table_type = table_type_map.get(data_type)
+            if data_type not in table_type_map:
                 return
 
-            # 确保表存在
-            await self.table_manager.ensure_table_exists(
-                db_path, data_type, 'enhanced_duckdb_downloader'
-            )
+            # 确保表存在（同步调用，返回实际表名；R257 起 financial/announcement 统一插件名）
+            if table_type is not None:
+                table_name = self.table_manager.ensure_table_exists(
+                    db_path, table_type, DEFAULT_FINANCIAL_PLUGIN
+                )
+                if not table_name:
+                    logger.error(f"创建基本面数据表失败: {data_type}")
+                    return
+            else:
+                table_name = "analyst_ratings"
 
             # 转换数据格式
             if isinstance(data, dict):
@@ -981,17 +1202,28 @@ class EnhancedDuckDBDataDownloader:
                 df = data
 
             df['symbol'] = symbol
-            df['update_time'] = datetime.now()
+
+            # R258-P0 (交叉审查修正): 财务统一表主键 (symbol, report_date, report_type)
+            # (table_manager.py:287), 表无 update_time 列 —— 此前补 update_time + 
+            # conflict_columns=['symbol','update_time'] 引用不存在列 → ON CONFLICT Binder Error
+            # → 全事务 ROLLBACK → 财务数据 0 行落库。防御性补齐主键列默认值 (插件标准输出
+            # 已含 report_date/report_type: eastmoney_unified_plugin.py 财务输出同款)。
+            for _col in ('report_date', 'report_type'):
+                if _col not in df.columns:
+                    df[_col] = (
+                        pd.Timestamp(datetime.now()).date() if _col == 'report_date' else 'annual'
+                    )
 
             # 插入数据
             result = self.duckdb_operations.insert_dataframe(
                 database_path=db_path,
                 table_name=table_name,
-                dataframe=df,
-                conflict_resolution='replace'
+                data=df,
+                upsert=True,
+                conflict_columns=['symbol', 'report_date', 'report_type']
             )
 
-            if result.get('success'):
+            if result.success:
                 logger.debug(f"基本面数据存储成功: {symbol} {data_type}")
 
         except Exception as e:
@@ -1016,11 +1248,12 @@ class EnhancedDuckDBDataDownloader:
             result = self.duckdb_operations.insert_dataframe(
                 database_path=db_path,
                 table_name=table_name,
-                dataframe=data,
-                conflict_resolution='replace'
+                data=data,
+                upsert=True,
+                conflict_columns=['code']
             )
 
-            if result.get('success'):
+            if result.success:
                 logger.debug(f"股票列表存储成功: {len(data)} 只股票")
 
         except Exception as e:
@@ -1110,11 +1343,21 @@ class EnhancedDuckDBDataDownloader:
 
             logger.info(f"开始下载股票: {symbol} ({data_type}, {frequency})")
 
-            # 获取下载范围
             end_date = datetime.now()
-            start_date = end_date - timedelta(days=30)  # 默认下载最近30天
 
-            # 从断点状态获取日期范围
+            # 频率映射：兼容中文（日线/周线/月线/5分钟等）与标准 Period 值（D/W/M/5m/1H 等）
+            from core.plugin_types import Period
+            period = Period.normalize(frequency) if frequency else "D"
+            valid_periods = {p.value for p in Period}
+            if period not in valid_periods:
+                logger.warning(f"无法识别的下载频率: {frequency}，回退为日线")
+                period = "D"
+            latest_db_date = await self._get_latest_data_date(symbol, period, "kline")
+            if latest_db_date:
+                start_date = latest_db_date + timedelta(days=1)
+            else:
+                start_date = end_date - timedelta(days=30)
+
             if resume_state and hasattr(resume_state, 'metadata'):
                 metadata = resume_state.metadata
                 if 'last_download_date' in metadata:
@@ -1123,7 +1366,7 @@ class EnhancedDuckDBDataDownloader:
 
             # 下载原始数据
             raw_data = await self._download_single_symbol_data(
-                symbol, (start_date, end_date), DownloadStrategy.LATEST_ONLY
+                symbol, (start_date, end_date), DownloadStrategy.LATEST_ONLY, period
             )
 
             if raw_data is None or raw_data.empty:
@@ -1135,7 +1378,7 @@ class EnhancedDuckDBDataDownloader:
 
             # 增量存储数据
             records_count = await self._store_kline_data_incremental(
-                cleaned_data, symbol, DownloadStrategy.LATEST_ONLY
+                cleaned_data, symbol, DownloadStrategy.LATEST_ONLY, period
             )
 
             # 更新断点状态
@@ -1178,7 +1421,34 @@ def get_enhanced_duckdb_downloader(uni_plugin_manager: UniPluginDataManager = No
     if _enhanced_duckdb_downloader is None:
         if uni_plugin_manager is None:
             raise ValueError("首次创建需要提供 uni_plugin_manager")
-        _enhanced_duckdb_downloader = EnhancedDuckDBDataDownloader(uni_plugin_manager)
+
+        # R254 修复：三组件未显式传入时，尝试从服务容器 resolve，
+        # 避免 unified_data_manager 持有的裸实例与容器完整实例分裂
+        incremental_analyzer = None
+        completeness_checker = None
+        update_recorder = None
+        try:
+            from core.containers import get_service_container
+            from .incremental_data_analyzer import IncrementalDataAnalyzer
+            from .data_completeness_checker import DataCompletenessChecker
+            from .incremental_update_recorder import IncrementalUpdateRecorder
+            container = get_service_container()
+            if container is not None:
+                if container.is_registered(IncrementalDataAnalyzer):
+                    incremental_analyzer = container.resolve(IncrementalDataAnalyzer)
+                if container.is_registered(DataCompletenessChecker):
+                    completeness_checker = container.resolve(DataCompletenessChecker)
+                if container.is_registered(IncrementalUpdateRecorder):
+                    update_recorder = container.resolve(IncrementalUpdateRecorder)
+        except Exception as e:
+            logger.warning(f"从服务容器解析增量组件失败，保持 None（走降级路径）: {e}")
+
+        _enhanced_duckdb_downloader = EnhancedDuckDBDataDownloader(
+            uni_plugin_manager,
+            incremental_analyzer=incremental_analyzer,
+            completeness_checker=completeness_checker,
+            update_recorder=update_recorder
+        )
 
     return _enhanced_duckdb_downloader
 

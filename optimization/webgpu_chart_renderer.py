@@ -15,7 +15,13 @@ import os
 
 # 导入现有渲染器
 from .chart_renderer import ChartRenderer as BaseChartRenderer
-from core.webgpu import get_webgpu_manager, WebGPUConfig, RenderBackend
+try:
+    from core.webgpu import get_webgpu_manager, WebGPUConfig, RenderBackend
+except ImportError:
+    get_webgpu_manager = None
+    WebGPUConfig = None
+    RenderBackend = None
+    logger.warning("webgpu_chart_renderer: core.webgpu 模块不可用，WebGPU加速功能禁用")
 
 logger = logger
 
@@ -47,6 +53,10 @@ class WebGPUChartRenderer(BaseChartRenderer):
         self._webgpu_initialized = False
         self._current_backend = "matplotlib"  # 默认后端
         self._webgpu_lock = threading.Lock()
+        # GPU 渲染性能看门狗: 单次 WebGPU 渲染耗时超过阈值(秒)判定为性能异常,
+        # 自动降级到 matplotlib, 避免每次渲染都卡顿(日志中曾出现 75s 渲染空档)
+        self._render_timeout_threshold = 5.0
+        self._webgpu_degraded = False
 
         # 移除复杂的性能统计
 
@@ -135,7 +145,9 @@ class WebGPUChartRenderer(BaseChartRenderer):
         # 如果WebGPU渲染失败或未使用，调用父类matplotlib实现
         if not webgpu_success:
             # 修复：传递use_datetime_axis参数给父类
-            super().render_candlesticks(ax, data, style, x, use_datetime_axis)
+            # HV6：透传父类 collections 返回（tick 增量渲染依赖引用保存）
+            return super().render_candlesticks(ax, data, style, x, use_datetime_axis)
+        return None
 
     def render_volume(self, ax, data: pd.DataFrame, style: Dict[str, Any] = None, x: np.ndarray = None, use_datetime_axis: bool = True):
         """
@@ -171,9 +183,11 @@ class WebGPUChartRenderer(BaseChartRenderer):
         # 如果WebGPU渲染失败或未使用，调用父类matplotlib实现
         if not webgpu_success:
             # 直接使用原有matplotlib实现
-            super().render_volume(ax, data, style, x, use_datetime_axis)
+            # HV6：透传父类 collections 返回（tick 增量渲染依赖引用保存）
+            return super().render_volume(ax, data, style, x, use_datetime_axis)
+        return None
 
-    def render_line(self, ax, data: pd.Series, style: Dict[str, Any] = None):
+    def render_line(self, ax, data: pd.Series, style: Dict[str, Any] = None, x: np.ndarray = None, use_datetime_axis: bool = True):
         """
         渲染线图 - WebGPU加速版本
 
@@ -181,6 +195,8 @@ class WebGPUChartRenderer(BaseChartRenderer):
             ax: matplotlib轴对象
             data: 数据序列
             style: 样式字典
+            x: 可选，X轴数据（与其他渲染器接口对齐；为None时按索引/日期自动推导）
+            use_datetime_axis: 是否使用datetime X轴（预留，与其他渲染器对齐）
         """
         # 首先检查数据有效性
         if data is None or data.empty:
@@ -193,7 +209,7 @@ class WebGPUChartRenderer(BaseChartRenderer):
             # 记录WebGPU渲染前的状态
             initial_collections = len(ax.collections) if hasattr(ax, 'collections') else 0
             
-            webgpu_success = self._try_webgpu_render('line', ax, data, style)
+            webgpu_success = self._try_webgpu_render('line', ax, data, style, x, use_datetime_axis)
             
             # 检查WebGPU渲染是否真正生效
             if webgpu_success and hasattr(ax, 'collections'):
@@ -205,14 +221,15 @@ class WebGPUChartRenderer(BaseChartRenderer):
         # 如果WebGPU渲染失败或未使用，调用父类matplotlib实现
         if not webgpu_success:
             # 直接使用原有matplotlib实现
-            super().render_line(ax, data, style)
+            super().render_line(ax, data, style, x, use_datetime_axis)
 
     def _should_use_webgpu(self) -> bool:
         """判断是否应该使用WebGPU"""
         return (self.enable_webgpu and
                 self._webgpu_initialized and
                 self._webgpu_manager and
-                self._current_backend != "matplotlib")
+                self._current_backend != "matplotlib" and
+                not self._webgpu_degraded)
 
     def _try_webgpu_render(self, render_type: str, ax, data, style: Dict[str, Any], x: np.ndarray = None, use_datetime_axis: bool = True) -> bool:
         """
@@ -234,6 +251,7 @@ class WebGPUChartRenderer(BaseChartRenderer):
 
         try:
             # 调用WebGPU管理器进行渲染
+            render_start = time.time()
             if render_type == 'candlesticks':
                 success = self._webgpu_manager.render_candlesticks(ax, data, style, x, use_datetime_axis)
             elif render_type == 'volume':
@@ -243,6 +261,18 @@ class WebGPUChartRenderer(BaseChartRenderer):
             else:
                 logger.warning(f"不支持的WebGPU渲染类型: {render_type}")
                 return False
+            elapsed = time.time() - render_start
+
+            # 性能看门狗: 渲染"成功"但耗时异常 → 自动降级到 matplotlib,
+            # 避免后续每次渲染都长时间卡顿
+            if success and elapsed > self._render_timeout_threshold:
+                logger.warning(
+                    f"WebGPU {render_type} 渲染耗时 {elapsed:.1f}s 超过阈值 "
+                    f"{self._render_timeout_threshold:.1f}s, 自动降级到 matplotlib"
+                )
+                self._webgpu_degraded = True
+                self._current_backend = "matplotlib"
+                success = False
 
             return success
 

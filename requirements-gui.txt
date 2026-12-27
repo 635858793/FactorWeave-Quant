@@ -1,0 +1,7 @@
+-r requirements-base.txt
+PyQt5>=5.15.7
+PyQtWebEngine>=5.15.6
+qasync>=0.27.1
+pyqtgraph>=0.13.0
+matplotlib>=3.8.2
+plotly>=5.18.0

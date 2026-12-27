@@ -24,12 +24,11 @@ from collections import defaultdict
 from loguru import logger
 
 from .base_service import BaseService
-from ..database.duckdb_manager import DuckDBConnectionManager
-from ..database.duckdb_operations import DuckDBOperations
+from .db_utils import configure_connection
+# R292: DuckDBConnectionManager / DuckDBOperations import 已删除 —
+# _duckdb_manager 与 _duckdb_operations 冗余实例均已清理 (业务走 get_connection_manager() /
+# get_duckdb_operations() 模块级单例)
 from ..database.sqlite_extensions import SQLiteExtensionManager
-from ..database.duckdb_performance_optimizer import (
-    DuckDBPerformanceOptimizer, WorkloadType, DuckDBConfig
-)
 from ..asset_database_manager import AssetSeparatedDatabaseManager
 # from ..enhanced_asset_database_manager import EnhancedAssetDatabaseManager  # 已集成到DatabaseService
 from ..database.factorweave_analytics_db import FactorWeaveAnalyticsDB
@@ -424,8 +423,6 @@ class DatabaseService(BaseService):
         self._service_container = service_container or get_service_container()
 
         # 核心组件
-        self._duckdb_manager: Optional[DuckDBConnectionManager] = None
-        self._duckdb_operations: Optional[DuckDBOperations] = None
         self._sqlite_manager: Optional[SQLiteExtensionManager] = None
         self._asset_db_manager: Optional[AssetSeparatedDatabaseManager] = None
         # self._enhanced_asset_manager: Optional[EnhancedAssetDatabaseManager] = None  # 已集成
@@ -439,9 +436,6 @@ class DatabaseService(BaseService):
         
         # 自适应连接池管理器（支持多个连接池）
         self._adaptive_managers: Dict[str, 'AdaptiveConnectionPoolManager'] = {}
-
-        # 性能优化器
-        self._performance_optimizers: Dict[str, DuckDBPerformanceOptimizer] = {}
 
         # 事务管理
         self._active_transactions: Dict[str, TransactionMetrics] = {}
@@ -561,10 +555,7 @@ class DatabaseService(BaseService):
         try:
             logger.info("Initializing DatabaseService core components...")
 
-            # 1. 初始化DuckDB管理器
-            self._initialize_duckdb_managers()
-
-            # 2. 初始化SQLite管理器
+            # 1. 初始化SQLite管理器
             self._initialize_sqlite_managers()
 
             # 3. 初始化资产数据库管理器
@@ -588,34 +579,16 @@ class DatabaseService(BaseService):
             # 10. 初始化交易账户相关数据表
             self._initialize_trade_account_tables()
 
-            # 11. 初始化性能优化器
-            self._initialize_performance_optimizers()
-
-            # 12. 启动后台任务
+            # 11. 启动后台任务
             self._start_background_tasks()
 
-            # 13. 验证数据库连接
+            # 12. 验证数据库连接
             self._validate_database_connections()
 
             logger.info("DatabaseService initialized successfully with full database management capabilities")
 
         except Exception as e:
             logger.error(f"❌ Failed to initialize DatabaseService: {e}")
-            raise
-
-    def _initialize_duckdb_managers(self) -> None:
-        """初始化DuckDB管理器"""
-        try:
-            # 创建DuckDB连接管理器
-            self._duckdb_manager = DuckDBConnectionManager()
-
-            # 创建DuckDB操作器
-            self._duckdb_operations = DuckDBOperations()
-
-            logger.info("✓ DuckDB managers initialized")
-
-        except Exception as e:
-            logger.error(f"Failed to initialize DuckDB managers: {e}")
             raise
 
     def _initialize_sqlite_managers(self) -> None:
@@ -713,14 +686,6 @@ class DatabaseService(BaseService):
         except Exception as e:
             logger.error(f"Failed to initialize order databases: {e}")
             raise
-
-    def _initialize_performance_optimizers(self) -> None:
-        """初始化性能优化器（临时禁用 - v2.2架构修复）"""
-        try:
-            logger.info(f"Performance optimizers initialization skipped (architecture refactoring planned for v2.2)")
-
-        except Exception as e:
-            logger.error(f"Failed to initialize performance optimizers: {e}")
 
     def _start_background_tasks(self) -> None:
         """启动后台任务"""
@@ -855,15 +820,11 @@ class DatabaseService(BaseService):
                 # 设置自动提交模式（相当于 autocommit=True）
                 connection.isolation_level = None
 
-                # 应用配置
-                if config.enable_wal:
-                    connection.execute("PRAGMA journal_mode=WAL")
+                # 应用数据库配置（外键约束、WAL模式、性能优化）
+                configure_connection(connection)
 
                 if config.auto_vacuum:
                     connection.execute("PRAGMA auto_vacuum=INCREMENTAL")
-
-                connection.execute(f"PRAGMA synchronous=NORMAL")
-                connection.execute(f"PRAGMA cache_size=10000")
 
                 return connection
 
@@ -1167,6 +1128,7 @@ class DatabaseService(BaseService):
         """
         transaction_id = str(uuid.uuid4())
         connection = None
+        saved_isolation_level = None
 
         try:
             with self._transaction_lock:
@@ -1177,6 +1139,12 @@ class DatabaseService(BaseService):
             # 获取事务连接
             connection = self._get_connection_from_pool(pool_name)
             self._transaction_connections[transaction_id] = connection
+
+            # 开始事务前检查 autocommit 状态（SQLite），若为 autocommit 则先关闭
+            if connection.db_type == DatabaseType.SQLITE:
+                saved_isolation_level = connection.connection.isolation_level
+                if saved_isolation_level is None:
+                    connection.connection.isolation_level = ''
 
             # 开始事务
             if connection.db_type == DatabaseType.DUCKDB:
@@ -1228,6 +1196,14 @@ class DatabaseService(BaseService):
             raise
 
         finally:
+            # 恢复 SQLite 连接的原始 isolation_level
+            if connection and connection.db_type == DatabaseType.SQLITE and saved_isolation_level is not None:
+                try:
+                    connection.connection.isolation_level = saved_isolation_level
+                except Exception as e:
+                    # 恢复失败会污染连接池中该连接的事务语义，必须留痕
+                    logger.warning(f"恢复 SQLite isolation_level 失败，连接可能被污染: {e}")
+
             # 清理事务资源
             with self._transaction_lock:
                 if transaction_id in self._active_transactions:
@@ -1378,6 +1354,20 @@ class DatabaseService(BaseService):
 
         except Exception as e:
             logger.error(f"Backup operation failed: {e}")
+
+    def backup_now(self) -> None:
+        """立即执行数据库备份（公开接口）
+
+        包装私有方法 _perform_backup，供外部（如数据管理对话框）调用。
+        """
+        self._perform_backup()
+
+    def optimize_now(self) -> None:
+        """立即执行数据库优化（检查点）（公开接口）
+
+        包装私有方法 _perform_checkpoint，供外部（如数据管理对话框）调用。
+        """
+        self._perform_checkpoint()
 
     def _maintain_connection_pools(self) -> None:
         """维护连接池"""
@@ -3236,7 +3226,7 @@ class DatabaseService(BaseService):
         
         for result_id, results in all_results.items():
             comparison['stock_counts'][result_id] = len(results)
-            comparison['avg_scores'][result_id] = sum(r['score'] for r in results) / len(results)
+            comparison['avg_scores'][result_id] = np.mean([r['score'] for r in results])
             comparison['score_ranges'][result_id] = {
                 'min': min(r['score'] for r in results),
                 'max': max(r['score'] for r in results)
@@ -4015,7 +4005,7 @@ class DatabaseService(BaseService):
 
                 if param_names:
                     placeholders = ','.join(['?' for _ in param_names])
-                    sql = f"DELETE FROM strategy_parameters WHERE strategy_id = ? AND param_name IN ({placeholders})"
+                    sql = "DELETE FROM strategy_parameters WHERE strategy_id = ? AND param_name IN (" + placeholders + ")"
                     cursor.execute(sql, [strategy_id] + param_names)
                 else:
                     sql = "DELETE FROM strategy_parameters WHERE strategy_id = ?"
@@ -4434,3 +4424,4 @@ class DatabaseService(BaseService):
         with self.get_connection(pool_name) as conn:
             for index_sql in indices:
                 conn.execute(index_sql)
+

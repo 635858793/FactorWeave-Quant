@@ -52,7 +52,7 @@ class LogHandler:
         """移除处理器"""
         try:
             logger.remove(self.handler_id)
-        except:
+        except Exception:
             pass
 
     def update_level(self, level: str):
@@ -61,7 +61,7 @@ class LogHandler:
             # 移除旧的handler
             try:
                 logger.remove(self.handler_id)
-            except:
+            except Exception:
                 pass
 
             # 添加新的handler with new level
@@ -97,25 +97,18 @@ class LogWidget(QTextEdit):
 
         self.log_appended.connect(self._append_log_safe)
 
-        self._pending_logs: list = []
-        self._flush_timer = QTimer(self)
-        self._flush_timer.setSingleShot(True)
-        self._flush_timer.timeout.connect(self._flush_pending_logs)
-
     def append_log(self, message: str, level: str = 'INFO'):
-        """添加日志消息 - 批量发送，减少信号频率"""
-        color = self.level_colors.get(level, self.palette().text().color().name())
-        formatted_msg = f'<span style="color: {color};">[{level}] {message}</span>'
-        self._pending_logs.append((formatted_msg, level))
-        if not self._flush_timer.isActive():
-            self._flush_timer.start(100)
+        """添加日志消息 - 通过信号安全追加
 
-    def _flush_pending_logs(self):
-        """批量刷新待处理的日志"""
-        logs = self._pending_logs
-        self._pending_logs = []
-        for formatted_msg, level in logs:
-            self.log_appended.emit(formatted_msg, level)
+        Why 修复 (R290): 原实现用 _flush_timer 批量刷新，但运行期日志大量来自后台
+        工作线程，QTimer 无法在非拥有线程 start()，定时器永不触发，日志永久堆积在
+        _pending_logs，导致 GUI 日志面板启动后不再刷新。
+        Fix: 直接 emit log_appended 信号，跨线程自动 QueuedConnection 到主线程执行，
+        Qt 信号发射本身线程安全，后台线程日志可正常显示。
+        """
+        color = self.level_colors.get(level, '#CCCCCC')
+        formatted_msg = f'<span style="color: {color};">[{level}] {message}</span>'
+        self.log_appended.emit(formatted_msg, level)
 
     @pyqtSlot(str, str)
     def _append_log_safe(self, formatted_msg: str, level: str):
@@ -412,6 +405,9 @@ class BottomPanel(BasePanel):
             # 调整面板大小为最小高度
             self._root_frame.setFixedHeight(0)
 
+            # 调用生命周期回调
+            self.on_hide()
+
             # 发送隐藏信号
             self.panel_hidden.emit()
 
@@ -426,6 +422,9 @@ class BottomPanel(BasePanel):
 
             # 恢复面板大小 - 使用响应式布局
             self._update_responsive_layout()
+
+            # 调用生命周期回调
+            self.on_show()
 
             logger.debug("日志面板已显示")
 

@@ -10,6 +10,7 @@ from typing import Dict, Any, List, Optional
 from datetime import datetime
 from decimal import Decimal
 import asyncio
+import types
 
 from PyQt5.QtWidgets import (
     QAbstractItemView, QWidget, QVBoxLayout, QHBoxLayout, QGroupBox, QFormLayout,
@@ -33,6 +34,49 @@ from core.events import EventBus, StockSelectedEvent, TradeExecutedEvent, Positi
 # 纯Loguru架构，移除旧的日志导入
 logger = logger
 
+# R272: 持仓敞口预警阈值 — 净敞口绝对值 / 总资产 超过该比例时 exposure_label 红色高亮 + tooltip
+_EXPOSURE_WARN_RATIO = 0.3
+
+
+def _select_asset_type_for_account(account_id) -> 'AssetType':
+    """R254-P1: 根据账户上下文选择下单资产类型
+
+    有 ctp_account_id (期货/期权账户) → AssetType.FUTURES;
+    无 CTP 账户 (股票上下文) → AssetType.STOCK_A。
+
+    修复前 trading_panel.py:680 硬编码 AssetType.FUTURES → 股票账户订单写入
+    futures_orders DuckDB 池 (database_service.py:532-534 池名按 asset_type 派生)
+    → 跨池错位, 股票订单无法按 stock_a 池查询/撤单。
+    """
+    from core.plugin_types import AssetType
+    return AssetType.FUTURES if account_id else AssetType.STOCK_A
+
+
+def _position_to_render_row(position):
+    """R255-P1: 统一持仓渲染字段 (双源适配)
+
+    内存路径 Position (trading_service.Position) 字段为 symbol/avg_cost/profit_loss_pct;
+    AccountManager Position (account_models.Position) 字段为 stock_code/cost_price/
+    profit_loss_ratio。二者统一为渲染所需字段, 未知字段以 getattr 降级, 不抛异常。
+    """
+    if hasattr(position, 'symbol') and hasattr(position, 'avg_cost'):
+        return position  # 内存路径 Position 直接可用
+    return types.SimpleNamespace(
+        symbol=getattr(position, 'symbol', None) or getattr(position, 'stock_code', ''),
+        symbol_name=getattr(position, 'symbol_name', None) or getattr(position, 'stock_name', ''),
+        quantity=getattr(position, 'quantity', 0),
+        avg_cost=float(getattr(position, 'avg_cost', 0.0) or getattr(position, 'cost_price', 0.0) or 0.0),
+        current_price=float(getattr(position, 'current_price', 0.0) or 0.0),
+        market_value=float(getattr(position, 'market_value', 0.0) or 0.0),
+        profit_loss=float(getattr(position, 'profit_loss', 0.0) or 0.0),
+        profit_loss_pct=float(
+            getattr(position, 'profit_loss_pct', None)
+            if hasattr(position, 'profit_loss_pct')
+            else (getattr(position, 'profit_loss_ratio', 0.0) or 0.0)
+        ),
+    )
+
+
 class TradingPanel(QWidget):
     """
     交易面板
@@ -51,7 +95,8 @@ class TradingPanel(QWidget):
     def __init__(self,
                  trading_service: TradingService,
                  event_bus: EventBus,
-                 parent: Optional[QWidget] = None):
+                 parent: Optional[QWidget] = None,
+                 service_container=None):
         """
         初始化交易面板
 
@@ -59,11 +104,15 @@ class TradingPanel(QWidget):
             trading_service: 交易服务
             event_bus: 事件总线
             parent: 父窗口
+            service_container: 服务容器 (R253-P0-B: 供 OrderService/AccountManager 解析, 默认 None 兼容旧调用)
         """
         super().__init__(parent)
 
         self.trading_service = trading_service
         self.event_bus = event_bus
+        # R253-P0-B 修复: _service_container 赋值 (此前全文件无赋值 → _load_ctp_accounts
+        # :742-745 hasattr 判断恒短路 → CTP 账户加载逻辑不可达)
+        self._service_container = service_container
         # 纯Loguru架构，移除log_manager依赖
 
         # 当前状态
@@ -157,6 +206,24 @@ class TradingPanel(QWidget):
         ctp_control_layout.addStretch()
         stock_layout.addRow("CTP账户:", ctp_control_layout)
 
+        # 交易模式选择 (R256-P0 断点A 修复: GUI 实盘入口)
+        # 断点A 实证: order_executor.py:340 默认 paper + :1013 真实接口非 live 一律
+        # MODE_BLOCKED (真实资金安全闸门); 放行链 trading_service.set_mode (:325) →
+        # _sync_order_executor_trading_mode (:357-374) → OrderExecutor.set_trading_mode
+        # (:1522) 此前 GUI 无调用入口 → 实盘能力断链。本控件为显式入口:
+        # 切实盘强确认后联动 set_mode(LIVE), 切模拟直接 set_mode(PAPER)。
+        mode_control_layout = QHBoxLayout()
+        self.trading_mode_combo = QComboBox()
+        self.trading_mode_combo.addItems(["模拟交易", "实盘交易"])
+        self.trading_mode_combo.setCurrentIndex(0)  # 默认模拟交易 (安全默认)
+        self.trading_mode_combo.setToolTip(
+            "交易模式切换: 实盘模式需强确认; 真实 CTP/XTP 接口仅在实盘模式放行 "
+            "(order_executor.py:1013 模式闸门)")
+        self.trading_mode_combo.currentTextChanged.connect(self._on_trading_mode_changed)
+        mode_control_layout.addWidget(self.trading_mode_combo)
+        mode_control_layout.addStretch()
+        stock_layout.addRow("交易模式:", mode_control_layout)
+
         layout.addWidget(stock_group)
 
         # 交易操作区
@@ -204,6 +271,12 @@ class TradingPanel(QWidget):
         self.buy_quantity_spin.setSingleStep(100)
         buy_layout.addWidget(self.buy_quantity_spin)
 
+        # R271: 资金管理生产消费点 — PositionRiskMonitor.calculate_position_size 建议下单量
+        self.suggest_quantity_btn = QPushButton("建议数量")
+        self.suggest_quantity_btn.setToolTip("基于资金管理 (每笔风险金额/止损距离) 计算建议买入量")
+        self.suggest_quantity_btn.clicked.connect(self._on_suggest_quantity_clicked)
+        buy_layout.addWidget(self.suggest_quantity_btn)
+
         self.buy_button = QPushButton("买入")
         self.buy_button.setStyleSheet("""
             QPushButton {
@@ -234,6 +307,12 @@ class TradingPanel(QWidget):
         self.sell_quantity_spin.setValue(100)
         self.sell_quantity_spin.setSingleStep(100)
         sell_layout.addWidget(self.sell_quantity_spin)
+
+        # R272: 资金管理消费延伸 — 卖出侧建议平仓量 (对称买入侧 R271 suggest_quantity_btn)
+        self.suggest_sell_quantity_btn = QPushButton("建议平仓")
+        self.suggest_sell_quantity_btn.setToolTip("基于资金管理风控目标持仓量, 建议减仓或全部平仓")
+        self.suggest_sell_quantity_btn.clicked.connect(self._on_suggest_sell_quantity_clicked)
+        sell_layout.addWidget(self.suggest_sell_quantity_btn)
 
         self.sell_button = QPushButton("卖出")
         self.sell_button.setStyleSheet("""
@@ -267,6 +346,10 @@ class TradingPanel(QWidget):
 
         self.total_assets_label = QLabel("--")
         cash_layout.addRow("总资产:", self.total_assets_label)
+
+        # R271: 资金管理生产消费点 — PositionRiskMonitor.calculate_exposure 多空敞口
+        self.exposure_label = QLabel("多: -- / 空: -- / 净: --")
+        cash_layout.addRow("多空敞口:", self.exposure_label)
 
         layout.addWidget(cash_group)
 
@@ -448,6 +531,13 @@ class TradingPanel(QWidget):
             self.refresh_position_btn.clicked.connect(self._refresh_positions)
             self.refresh_history_btn.clicked.connect(self._refresh_history)
 
+            # R255-P1: CTP 账户切换时刷新持仓 (双源切换后按新账户拉取真实持仓)
+            if hasattr(self, 'ctp_account_combo') and self.ctp_account_combo is not None:
+                try:
+                    self.ctp_account_combo.currentIndexChanged.connect(self._refresh_positions)
+                except Exception as e:
+                    logger.warning(f"连接CTP账户切换刷新信号失败: {e}")
+
             # 连接清空按钮
             self.clear_position_btn.clicked.connect(self._on_clear_positions)
 
@@ -565,6 +655,217 @@ class TradingPanel(QWidget):
             logger.error(f"Buy button click failed: {e}")
             self.error_occurred.emit(f"买入操作失败: {e}")
 
+    def _resolve_position_risk_monitor(self):
+        """R271: 解析 PositionRiskMonitor (容器 SINGLETON, service_bootstrap.py:1536-1544)。
+
+        失败返回 None (不抛异常, 风控降级放行原则)。
+        """
+        try:
+            if self._service_container is None:
+                return None
+            from core.trading.position_risk_monitor import PositionRiskMonitor
+            resolve = getattr(
+                self._service_container, 'try_resolve', self._service_container.resolve)
+            return resolve(PositionRiskMonitor)
+        except Exception as e:
+            logger.warning(f"解析 PositionRiskMonitor 失败: {e}")
+            return None
+
+    @pyqtSlot()
+    def _on_suggest_quantity_clicked(self) -> None:
+        """R271: 资金管理生产消费点 — calculate_position_size 建议下单量。
+
+        输入: 当前价格 + 可用资金 + 止损参考价 (无止损位时固定 2% 风险降级);
+        输出: 建议数量写入 buy_quantity_spin。计算失败仅提示, 不阻断手动下单。
+        """
+        try:
+            if not self._current_stock_code:
+                QMessageBox.warning(self, "建议数量", "请先选择股票")
+                return
+
+            current_price = self._get_current_price()
+            if not current_price:
+                current_price = float(self.price_spin.value())
+                if current_price <= 0:
+                    QMessageBox.warning(self, "建议数量", "无法获取当前价格")
+                    return
+            else:
+                # R272: _get_current_price 返回 Decimal (L1237), 统一转 float
+                # 避免 Decimal * float 抛 TypeError (原 R271 实现此路径必失败)
+                current_price = float(current_price)
+
+            if not self._portfolio:
+                QMessageBox.warning(self, "建议数量", "无法获取投资组合信息")
+                return
+            available_cash = float(self._portfolio.available_cash)
+
+            monitor = self._resolve_position_risk_monitor()
+            if monitor is None:
+                QMessageBox.warning(self, "建议数量", "风控服务未就绪 (PositionRiskMonitor 未注册)")
+                return
+
+            # 无止损位时固定 2% 风险降级 (对应 EnhancedMoneyManager 默认 risk_per_trade=0.02)
+            stop_loss_price = current_price * 0.98
+            size = monitor.calculate_position_size(
+                current_price=current_price,
+                stop_loss_price=stop_loss_price,
+                available_cash=available_cash)
+
+            if size and size > 0:
+                self.buy_quantity_spin.setValue(int(size))
+                QMessageBox.information(
+                    self, "建议数量",
+                    f"基于资金管理的建议买入量: {int(size)} 股\n"
+                    f"当前价格: ¥{current_price:.2f}\n"
+                    f"止损参考: ¥{stop_loss_price:.2f} (2% 风险)")
+            else:
+                QMessageBox.warning(
+                    self, "建议数量",
+                    "资金管理计算无有效建议 (可用资金不足或止损距离为零)")
+
+        except Exception as e:
+            logger.error(f"建议数量计算失败: {e}")
+            QMessageBox.warning(self, "建议数量", f"计算失败: {e}")
+
+    def _compute_exposure(self) -> Dict[str, float]:
+        """R272: 计算多空敞口市值 (long/short/net), 供展示文本与预警比例共用。
+
+        适配: PositionManager.calculate_exposure (position_manager.py:101-102) 消费
+        position_type 字段; 系统 Position 模型 (account_models.Position :364 side /
+        trading_service.Position :127-137 无方向) 结构不同 → 统一转换为 position_type。
+        数据源1: 账户真实持仓 (含 side); 数据源2: 内存持仓 (无方向, 全按多头)。
+        失败返回全 0 (不抛异常, 风控降级放行原则)。
+        """
+        try:
+            monitor = self._resolve_position_risk_monitor()
+            if monitor is None:
+                return {'long': 0.0, 'short': 0.0, 'net': 0.0}
+
+            from core.trading_engine import PositionType
+
+            positions = []
+            # 数据源1: AccountManager 账户持仓 (account_models.Position, 含 side)
+            account_positions = None
+            if self._service_container is not None:
+                account_id = None
+                if hasattr(self, 'ctp_account_combo') and self.ctp_account_combo is not None:
+                    try:
+                        account_id = self.ctp_account_combo.currentData()
+                    except Exception:
+                        account_id = None
+                if account_id:
+                    try:
+                        from core.trading.account_manager import AccountManager
+                        resolve_am = getattr(
+                            self._service_container, 'try_resolve', self._service_container.resolve)
+                        account_manager = resolve_am(AccountManager)
+                        if account_manager is not None:
+                            account_positions = account_manager.get_account_positions(account_id)
+                    except Exception as e:
+                        logger.warning(f"AccountManager 持仓查询失败, 回退内存持仓: {e}")
+
+            if account_positions:
+                for p in account_positions:
+                    side_val = getattr(getattr(p, 'side', None), 'value', None)
+                    positions.append(types.SimpleNamespace(
+                        quantity=p.quantity,
+                        current_price=float(p.current_price),
+                        position_type=(
+                            PositionType.LONG if side_val == 'long' else PositionType.SHORT)))
+            elif self._portfolio and self._portfolio.positions:
+                # 数据源2: 内存持仓 (trading_service.Position 无 side, 全按多头)
+                for p in self._portfolio.positions.values():
+                    positions.append(types.SimpleNamespace(
+                        quantity=p.quantity,
+                        current_price=float(p.current_price),
+                        position_type=PositionType.LONG))
+
+            if not positions:
+                return {'long': 0.0, 'short': 0.0, 'net': 0.0}
+
+            return monitor.calculate_exposure(positions)
+        except Exception as e:
+            logger.warning(f"敞口计算失败: {e}")
+            return {'long': 0.0, 'short': 0.0, 'net': 0.0}
+
+    def _compute_exposure_display(self) -> str:
+        """R271: 资金管理生产消费点 — calculate_exposure 多空敞口市值展示 (文本格式保持 R271)。"""
+        result = self._compute_exposure()
+        if not (result.get('long') or result.get('short') or result.get('net')):
+            return "多: -- / 空: -- / 净: --"
+        return (f"多: ¥{result.get('long', 0.0):,.0f} / "
+                f"空: ¥{result.get('short', 0.0):,.0f} / "
+                f"净: ¥{result.get('net', 0.0):,.0f}")
+
+    def _compute_net_exposure(self) -> float:
+        """R272: 净敞口市值 (供敞口预警: 净敞口/总资产比例判断)。"""
+        return float(self._compute_exposure().get('net', 0.0) or 0.0)
+
+    @pyqtSlot()
+    def _on_suggest_sell_quantity_clicked(self) -> None:
+        """R272: 资金管理消费延伸 — 卖出侧建议平仓量。
+
+        对称买入侧 (R271 _on_suggest_quantity_clicked): 用 PositionRiskMonitor.
+        calculate_position_size 计算风控目标持仓量 target, 与当前持仓量比较:
+        - 持仓 > target → 建议减仓量 (position.quantity - target) 写入 sell_quantity_spin;
+        - 持仓 <= target → 建议全部平仓 (position.quantity) 写入 spin。
+        monitor 不可用 → 降级直接建议全部平仓。任何异常仅 logger.warning, 不阻断手动下单。
+        """
+        try:
+            if not self._current_stock_code:
+                QMessageBox.warning(self, "建议平仓", "请先选择股票")
+                return
+
+            current_price = self._get_current_price()
+            if not current_price:
+                current_price = float(self.price_spin.value())
+                if current_price <= 0:
+                    QMessageBox.warning(self, "建议平仓", "无法获取当前价格")
+                    return
+            current_price = float(current_price)
+
+            position = self.trading_service.get_position(self._current_stock_code)
+            if not position or position.quantity <= 0:
+                QMessageBox.warning(self, "建议平仓", "当前无持仓")
+                return
+
+            monitor = self._resolve_position_risk_monitor()
+            if monitor is None:
+                # 降级: 直接建议全部平仓 (风控降级放行原则)
+                self.sell_quantity_spin.setValue(int(position.quantity))
+                QMessageBox.information(
+                    self, "建议平仓",
+                    f"风控服务未就绪, 建议全部平仓: {int(position.quantity)} 股")
+                return
+
+            if not self._portfolio:
+                QMessageBox.warning(self, "建议平仓", "无法获取投资组合信息")
+                return
+            available_cash = float(self._portfolio.available_cash)
+
+            # 与买入侧对称参数: 无止损位时固定 2% 风险降级
+            stop_loss_price = current_price * 0.98
+            target = monitor.calculate_position_size(
+                current_price=current_price,
+                stop_loss_price=stop_loss_price,
+                available_cash=available_cash)
+
+            if position.quantity > target:
+                reduce = position.quantity - target
+                self.sell_quantity_spin.setValue(int(reduce))
+                QMessageBox.information(
+                    self, "建议平仓",
+                    f"持仓 {int(position.quantity)} 股超过风控目标 {int(target)} 股, "
+                    f"建议减仓 {int(reduce)} 股")
+            else:
+                self.sell_quantity_spin.setValue(int(position.quantity))
+                QMessageBox.information(
+                    self, "建议平仓",
+                    f"持仓未超风控目标, 可全部平仓: {int(position.quantity)} 股")
+
+        except Exception as e:
+            logger.warning(f"建议平仓计算失败: {e}")
+
     @pyqtSlot()
     def _on_sell_clicked(self) -> None:
         """处理卖出按钮点击"""
@@ -633,7 +934,9 @@ class TradingPanel(QWidget):
             finished = pyqtSignal(object)
             error = pyqtSignal(str)
 
-            def __init__(self, trading_service, action, stock_code, stock_name, quantity, current_price=None, is_limit_order=False):
+            def __init__(self, trading_service, action, stock_code, stock_name, quantity,
+                         current_price=None, is_limit_order=False,
+                         service_container=None, account_id=None):
                 super().__init__()
                 self.trading_service = trading_service
                 self.action = action
@@ -642,8 +945,70 @@ class TradingPanel(QWidget):
                 self.quantity = quantity
                 self.current_price = current_price
                 self.is_limit_order = is_limit_order
+                self.service_container = service_container
+                self.account_id = account_id
 
             def run(self):
+                # R253-P1-C: OrderService 可用且账户有效时, 走真实落库链路
+                # (create_order + submit_order), 替代 TradingService 内存模拟盘
+                if self.service_container is not None and self.account_id:
+                    order_service = None
+                    try:
+                        from core.trading.order_service import OrderService
+                        resolve_order_service = getattr(
+                            self.service_container, 'try_resolve', self.service_container.resolve)
+                        order_service = resolve_order_service(OrderService)
+                    except Exception as e:
+                        logger.warning(f"解析 OrderService 失败, 回退内存模拟路径: {e}")
+                        order_service = None
+
+                    if order_service is not None:
+                        try:
+                            from core.trading.order_models import (
+                                OrderRequest,
+                                OrderType as CoreOrderType,
+                                OrderCategory as CoreOrderCategory,
+                            )
+
+                            order_request = OrderRequest(
+                                strategy_id='default',
+                                # R254-P1: asset_type 按账户上下文选择 (此前硬编码 FUTURES
+                                # → 股票账户订单写入 futures_orders 池, 跨池错位)
+                                asset_type=_select_asset_type_for_account(self.account_id),
+                                stock_code=self.stock_code,
+                                order_type=(CoreOrderType.BUY if self.action == 'BUY'
+                                            else CoreOrderType.SELL),
+                                order_category=(CoreOrderCategory.LIMIT if self.is_limit_order
+                                                else CoreOrderCategory.MARKET),
+                                order_price=float(self.current_price) if self.current_price else 0.0,
+                                order_quantity=self.quantity,
+                                user_id='default_user',
+                                account_id=self.account_id,
+                            )
+                            order = order_service.create_order(order_request)
+                            if order is None:
+                                self.error.emit("订单创建失败（OrderService 返回 None）")
+                                return
+                            result = order_service.submit_order(order.order_id)
+                            # 保持现有 UI 展示逻辑: 复用 TradeRecord 形状通知界面刷新
+                            trade_record = TradeRecord(
+                                symbol=self.stock_code,
+                                stock_name=self.stock_name,
+                                action='buy' if self.action == 'BUY' else 'sell',
+                                quantity=self.quantity,
+                                price=float(self.current_price) if self.current_price else 0.0,
+                                status='executed',
+                                order_id=order.order_id,
+                            )
+                            logger.info(
+                                f"OrderService 下单成功: {order.order_id} ({result.status.value if hasattr(result, 'status') else 'ok'})")
+                            self.finished.emit(trade_record)
+                            return
+                        except Exception as e:
+                            self.error.emit(f"订单提交失败: {e}")
+                            return
+
+                # 回退路径: TradingService 内存模拟盘
                 try:
                     loop = asyncio.new_event_loop()
                     asyncio.set_event_loop(loop)
@@ -668,10 +1033,20 @@ class TradingPanel(QWidget):
                 finally:
                     loop.close()
 
+        # 从 CTP 账户下拉框取当前选中账户 (R253-P1-C: 无有效账户时走内存模拟回退)
+        account_id = None
+        if hasattr(self, 'ctp_account_combo') and self.ctp_account_combo is not None:
+            try:
+                account_id = self.ctp_account_combo.currentData()
+            except Exception:
+                account_id = None
+
         # 创建并启动工作线程
         self.trade_worker = TradeWorker(
             self.trading_service, action,
-            self._current_stock_code, self._current_stock_name, quantity, current_price, is_limit_order
+            self._current_stock_code, self._current_stock_name, quantity, current_price, is_limit_order,
+            service_container=getattr(self, '_service_container', None),
+            account_id=account_id,
         )
         self.trade_worker.finished.connect(self._on_trade_finished)
         self.trade_worker.error.connect(self._on_trade_error)
@@ -739,6 +1114,9 @@ class TradingPanel(QWidget):
             from core.trading.account_manager import AccountManager
             from core.trading.account_models import TradingInterfaceType
             
+            if not hasattr(self, '_service_container') or self._service_container is None:
+                logger.warning("服务容器不可用，跳过CTP账户加载")
+                return
             account_manager = self._service_container.resolve(AccountManager)
             accounts = account_manager.get_all_accounts()
             
@@ -943,6 +1321,25 @@ class TradingPanel(QWidget):
             self.available_cash_label.setText(f"¥{self._portfolio.available_cash:,.2f}")
             self.total_assets_label.setText(f"¥{self._portfolio.total_assets:,.2f}")
 
+            # R271: 资金管理生产消费点 — 多空敞口刷新
+            self.exposure_label.setText(self._compute_exposure_display())
+
+            # R272: 资金管理消费延伸 — 净敞口占总资产比例预警 (超阈值红色高亮 + tooltip)
+            total_assets = getattr(self._portfolio, 'total_assets', None)
+            if not total_assets:
+                total_assets = getattr(self._portfolio, 'available_cash', None) or 0
+            total_assets = float(total_assets)
+            net_exposure = self._compute_net_exposure()
+            if total_assets > 0 and abs(net_exposure) / total_assets > _EXPOSURE_WARN_RATIO:
+                self.exposure_label.setStyleSheet("color: #e74c3c; font-weight: bold;")
+                self.exposure_label.setToolTip(
+                    f"净敞口 ¥{net_exposure:,.0f} 占总资产比例 "
+                    f"{abs(net_exposure) / total_assets * 100:.1f}%, "
+                    f"超过阈值 {_EXPOSURE_WARN_RATIO * 100:.0f}%, 建议降低风险敞口")
+            else:
+                self.exposure_label.setStyleSheet("")
+                self.exposure_label.setToolTip("")
+
             # 更新组合概览
             self.total_assets_overview_label.setText(f"¥{self._portfolio.total_assets:,.2f}")
             self.available_cash_overview_label.setText(f"¥{self._portfolio.available_cash:,.2f}")
@@ -1012,21 +1409,53 @@ class TradingPanel(QWidget):
             logger.error(f"Failed to update portfolio chart: {e}")
 
     def _refresh_positions(self) -> None:
-        """刷新持仓表格"""
+        """刷新持仓表格 (R255-P1 双源切换)
+
+        优先: 有 account_id (ctp_account_combo 当前选中) 且
+        AccountManager.get_account_positions 返回非空 → 渲染真实账户持仓;
+        回退: AccountManager 空/异常/无 account_id → TradingService 内存持仓
+        (参考 _refresh_orders :1208-1228 的降级模式)。
+        """
         if not self._portfolio:
             return
 
         try:
-            positions = self._portfolio.positions
-            position_list = list(positions.values())
+            positions = None
+            # 数据源1: AccountManager 真实持仓 (账户级, DuckDB positions 表 + 接口同步)
+            if hasattr(self, '_service_container') and self._service_container is not None:
+                account_id = None
+                if hasattr(self, 'ctp_account_combo') and self.ctp_account_combo is not None:
+                    try:
+                        account_id = self.ctp_account_combo.currentData()
+                    except Exception:
+                        account_id = None
+                if account_id:
+                    try:
+                        from core.trading.account_manager import AccountManager
+                        resolve_am = getattr(
+                            self._service_container, 'try_resolve', self._service_container.resolve)
+                        account_manager = resolve_am(AccountManager)
+                        if account_manager is not None:
+                            am_positions = account_manager.get_account_positions(account_id)
+                            if am_positions:
+                                positions = [_position_to_render_row(p) for p in am_positions]
+                    except Exception as e:
+                        logger.warning(f"AccountManager 持仓查询失败, 回退内存持仓: {e}")
+                        positions = None
+
+            # 数据源2 (回退): TradingService 内存持仓
+            if positions is None:
+                positions = list(self._portfolio.positions.values())
+
+            position_list = positions
             self.position_table.setRowCount(len(position_list))
 
             for row, position in enumerate(position_list):
-                # 股票代码
-                self.position_table.setItem(row, 0, QTableWidgetItem(position.stock_code))
+                # 股票代码 (R252-F2: Position 字段为 symbol, 原 stock_code 不存在 → AttributeError)
+                self.position_table.setItem(row, 0, QTableWidgetItem(position.symbol))
 
-                # 股票名称
-                self.position_table.setItem(row, 1, QTableWidgetItem(position.stock_name))
+                # 股票名称 (R252-F2: 字段为 symbol_name)
+                self.position_table.setItem(row, 1, QTableWidgetItem(position.symbol_name))
 
                 # 持仓数量
                 self.position_table.setItem(row, 2, QTableWidgetItem(str(position.quantity)))
@@ -1054,51 +1483,272 @@ class TradingPanel(QWidget):
         except Exception as e:
             logger.error(f"Failed to refresh positions: {e}")
 
-    def _refresh_history(self) -> None:
-        """刷新交易历史表格"""
+    def _on_trading_mode_changed(self, mode_text: str) -> None:
+        """R256-P0 断点A 修复: GUI 交易模式切换 → TradingService.set_mode 联动。
+
+        断点A 实证 (R255 结论 + R256/R257 复核修正, 全部源码行号):
+        - order_executor.py:340 默认 _trading_mode='paper'; :1013 真实 CTP/XTP
+          接口在非 live 模式一律 MODE_BLOCKED —— 真实资金安全拦截闸门 (拦截报单)。
+        - 勘误 (R257): 真实闸门是 OrderExecutor._trading_mode, MODE_BLOCKED 是拦截
+          而非关闭风险控制; trading_service._trading_config["enable_risk_control"]
+          字段全项目 0 消费者, 并非风控闸门。
+        - 放行链已存在: trading_service.set_mode (:325) → _sync_order_executor_trading_mode
+          (:357-374) → OrderExecutor.set_trading_mode('live') (:1522)。
+        - 断链 (R257 已清理): backtest_widget.py 死代码模式控件/on_mode_changed
+          已删除; 本面板此前无任何交易模式控件。
+        - 修复: 切实盘强确认后联动 set_mode(LIVE), 切模拟直接 set_mode(PAPER);
+          交易服务缺失 / set_mode 异常 → 不崩溃, 选择器回退模拟。
+        """
         try:
+            from core.trading.trading_mode import TradingMode
+            if mode_text == "实盘交易":
+                if not self._confirm_enter_live_mode():
+                    self._revert_mode_combo("模拟交易")
+                    return
+                target_mode = TradingMode.LIVE
+            else:
+                target_mode = TradingMode.PAPER
+
+            if self.trading_service is None or not hasattr(self.trading_service, 'set_mode'):
+                logger.warning("交易服务不可用, 交易模式切换失败, 回退模拟交易")
+                self._revert_mode_combo("模拟交易")
+                return
+
+            self.trading_service.set_mode(target_mode)
+            logger.info(f"交易模式已切换: {mode_text} -> {target_mode.value}")
+        except Exception as e:
+            logger.error(f"交易模式切换失败: {e}, 回退模拟交易")
+            self._revert_mode_combo("模拟交易")
+
+    def _confirm_enter_live_mode(self) -> bool:
+        """实盘模式强确认 (R256-P0): 真实资金风险提示, 返回是否确认。
+
+        独立方法便于测试与后续扩展 (如输入确认文本二次校验)。
+        """
+        from PyQt5.QtWidgets import QMessageBox
+        ret = QMessageBox.warning(
+            self,
+            "切换实盘模式",
+            "即将切换到实盘交易模式!\n\n"
+            "风险提示:\n"
+            "1. 实盘模式下, 已连接的真实 CTP/XTP 接口将允许真实报单\n"
+            "2. 请确保账户环境、合约与风控配置正确\n"
+            "3. 实盘下单不可逆, 请谨慎操作\n\n"
+            "是否确认切换到实盘模式?",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        return ret == QMessageBox.Yes
+
+    def _revert_mode_combo(self, target_text: str) -> None:
+        """回退交易模式选择器 (确认取消/切换失败时), blockSignals 防递归触发"""
+        if hasattr(self, 'trading_mode_combo') and self.trading_mode_combo is not None:
+            try:
+                self.trading_mode_combo.blockSignals(True)
+                idx = self.trading_mode_combo.findText(target_text)
+                if idx >= 0:
+                    self.trading_mode_combo.setCurrentIndex(idx)
+            finally:
+                self.trading_mode_combo.blockSignals(False)
+
+    def _refresh_history(self) -> None:
+        """刷新交易历史表格 (R256-P1: 双源切换)
+
+        优先: 真实已成交订单 (OrderService.query_orders FILLED) → 渲染落库成交
+        (core.trading.order_models.Order); OrderService 不可解析/异常/空结果时
+        回退内存路径 (trading_service.get_trade_history, 模拟成交记录)。
+        (参考 _refresh_orders :1266-1338 的降级模式)
+        """
+        try:
+            core_orders = None
+            if hasattr(self, '_service_container') and self._service_container is not None:
+                try:
+                    from core.trading.order_service import OrderService
+                    from core.trading.order_models import OrderQuery, OrderStatus
+                    resolve_order_service = getattr(
+                        self._service_container, 'try_resolve', self._service_container.resolve)
+                    order_service = resolve_order_service(OrderService)
+                    if order_service is not None:
+                        account_id = None
+                        if hasattr(self, 'ctp_account_combo') and self.ctp_account_combo is not None:
+                            try:
+                                account_id = self.ctp_account_combo.currentData()
+                            except Exception:
+                                account_id = None
+                        core_orders = order_service.query_orders(OrderQuery(
+                            order_statuses=[OrderStatus.FILLED],
+                            limit=100,
+                            sort_by='create_time',
+                            sort_order='desc',
+                            account_id=account_id,
+                        ))
+                except Exception as e:
+                    logger.warning(f"解析 OrderService 失败, 回退内存成交历史路径: {e}")
+                    core_orders = None
+
+            if core_orders is not None and len(core_orders) > 0:
+                self._render_core_history(core_orders)
+                return
+
+            # 降级提示 (仅当曾尝试 OrderService)
+            if hasattr(self, '_service_container') and self._service_container is not None:
+                logger.warning("OrderService 已成交订单为空或不可用, 回退内存成交历史路径")
+
+            # 回退路径: TradingService 内存模拟盘
             history = self.trading_service.get_trade_history(limit=100)
             self.history_table.setRowCount(len(history))
 
             for row, record in enumerate(history):
-                # 交易ID
-                self.history_table.setItem(row, 0, QTableWidgetItem(record.trade_id[:8]))
+                # 表头: 时间/交易编号/股票代码/股票名称/操作/价格/数量/金额/状态
+                # R252-F4: 修复前填充顺序与表头错位 (col0=交易ID...col7=时间), 现对齐表头
+
+                # 时间
+                time_str = record.timestamp.strftime("%Y-%m-%d %H:%M:%S")
+                self.history_table.setItem(row, 0, QTableWidgetItem(time_str))
+
+                # 交易编号
+                self.history_table.setItem(row, 1, QTableWidgetItem(record.trade_id[:8]))
 
                 # 股票代码
-                self.history_table.setItem(row, 1, QTableWidgetItem(record.symbol))
+                self.history_table.setItem(row, 2, QTableWidgetItem(record.symbol))
 
                 # 股票名称
-                self.history_table.setItem(row, 2, QTableWidgetItem(record.stock_name))
+                self.history_table.setItem(row, 3, QTableWidgetItem(record.stock_name))
 
                 # 操作类型
                 action_text = "买入" if record.action == "buy" else "卖出"
-                self.history_table.setItem(row, 3, QTableWidgetItem(action_text))
-
-                # 数量
-                self.history_table.setItem(row, 4, QTableWidgetItem(str(record.quantity)))
+                self.history_table.setItem(row, 4, QTableWidgetItem(action_text))
 
                 # 价格
                 self.history_table.setItem(row, 5, QTableWidgetItem(f"{record.price:.2f}"))
 
-                # 金额
-                self.history_table.setItem(row, 6, QTableWidgetItem(f"{record.total_amount:.2f}"))
+                # 数量
+                self.history_table.setItem(row, 6, QTableWidgetItem(str(record.quantity)))
 
-                # 时间
-                time_str = record.timestamp.strftime("%Y-%m-%d %H:%M:%S")
-                self.history_table.setItem(row, 7, QTableWidgetItem(time_str))
+                # 金额
+                self.history_table.setItem(row, 7, QTableWidgetItem(f"{record.total_amount:.2f}"))
+
+                # 状态
+                status_text = {
+                    "executed": "已成交",
+                    "pending": "待确认",
+                    "failed": "失败",
+                }.get(record.status, str(record.status))
+                self.history_table.setItem(row, 8, QTableWidgetItem(status_text))
 
         except Exception as e:
             logger.error(f"Failed to refresh history: {e}")
 
+    def _render_core_history(self, orders) -> None:
+        """渲染 core.trading.order_models.Order 已成交订单列表 (R256-P1 真实落库数据源)
+
+        列映射 (与表头 时间/交易编号/股票代码/股票名称/操作/价格/数量/金额/状态 对齐):
+        col0 execute_time (可能为 None, order_models.py:69 → 显示 --) /
+        col1 order_id[:8] / col2 stock_code / col3 stock_code (Order 模型无
+        stock_name, 降级显示 code) / col4 order_type.value (买/卖映射) /
+        col5 filled_price / col6 filled_quantity / col7 filled_price*filled_quantity /
+        col8 order_status.value (8 值映射中文, 参照 _render_core_orders :1351-1361)
+        """
+        self.history_table.setRowCount(len(orders))
+
+        # OrderStatus 8 值中文文案 (core.trading.order_models.OrderStatus)
+        core_status_text = {
+            'pending': '待成交',
+            'submitted': '已提交',
+            'partially_filled': '部分成交',
+            'filled': '已成交',
+            'cancelled': '已取消',
+            'rejected': '已拒绝',
+            'expired': '已过期',
+            'failed': '失败',
+        }
+        # OrderType 方向中文文案 (buy/sell/short/cover)
+        core_direction_text = {
+            'buy': '买入',
+            'sell': '卖出',
+            'short': '卖空',
+            'cover': '买平',
+        }
+
+        for row, order in enumerate(orders):
+            # 时间 (execute_time 可能为 None)
+            if order.execute_time is not None:
+                time_str = order.execute_time.strftime("%Y-%m-%d %H:%M:%S")
+            else:
+                time_str = "--"
+            self.history_table.setItem(row, 0, QTableWidgetItem(time_str))
+
+            # 交易编号
+            self.history_table.setItem(row, 1, QTableWidgetItem(order.order_id[:8]))
+
+            # 股票代码
+            self.history_table.setItem(row, 2, QTableWidgetItem(order.stock_code))
+
+            # 股票名称 (Order 模型无 stock_name → 降级显示 code)
+            self.history_table.setItem(row, 3, QTableWidgetItem(order.stock_code))
+
+            # 操作类型 (order_type.value 映射 买/卖)
+            type_value = getattr(order.order_type, 'value', order.order_type)
+            direction_text = core_direction_text.get(type_value, str(type_value))
+            self.history_table.setItem(row, 4, QTableWidgetItem(direction_text))
+
+            # 价格 (成交价, 判 None)
+            filled_price = order.filled_price
+            price_text = f"{filled_price:.2f}" if filled_price is not None else "--"
+            self.history_table.setItem(row, 5, QTableWidgetItem(price_text))
+
+            # 数量 (成交数量)
+            self.history_table.setItem(row, 6, QTableWidgetItem(str(order.filled_quantity)))
+
+            # 金额 = filled_price * filled_quantity (判 None)
+            filled_quantity = order.filled_quantity if order.filled_quantity is not None else 0
+            amount = (filled_price if filled_price is not None else 0.0) * filled_quantity
+            self.history_table.setItem(row, 7, QTableWidgetItem(f"{amount:.2f}"))
+
+            # 状态 (order_status.value 8 值映射中文)
+            status_value = getattr(order.order_status, 'value', order.order_status)
+            status_text = core_status_text.get(status_value, str(status_value))
+            self.history_table.setItem(row, 8, QTableWidgetItem(status_text))
+
     def _refresh_orders(self) -> None:
         """刷新订单表格"""
         try:
+            # R254-P1: OrderService 可解析且查询返回非空时, 切换为真实落库订单数据源
+            # (core.trading.order_models.Order); OrderService 不可用或空结果时回退内存路径
+            # (trading_service.get_active_orders 惰性读取, 避免切换后仍查询内存模拟盘)
+            core_orders = None
+            if hasattr(self, '_service_container') and self._service_container is not None:
+                try:
+                    from core.trading.order_service import OrderService
+                    resolve_order_service = getattr(
+                        self._service_container, 'try_resolve', self._service_container.resolve)
+                    order_service = resolve_order_service(OrderService)
+                    if order_service is not None:
+                        account_id = None
+                        if hasattr(self, 'ctp_account_combo') and self.ctp_account_combo is not None:
+                            try:
+                                account_id = self.ctp_account_combo.currentData()
+                            except Exception:
+                                account_id = None
+                        core_orders = order_service.get_active_orders(account_id)
+                except Exception as e:
+                    logger.warning(f"解析 OrderService 失败, 回退内存订单路径: {e}")
+                    core_orders = None
+
+            if core_orders is not None and len(core_orders) > 0:
+                self._render_core_orders(core_orders)
+                return
+
+            # 回退路径: TradingService 内存模拟盘
             orders = self.trading_service.get_active_orders()
+
             self.orders_table.setRowCount(len(orders))
 
             for row, order in enumerate(orders):
-                # 订单ID
-                self.orders_table.setItem(row, 0, QTableWidgetItem(order.order_id[:8]))
+                # 订单ID (R252-F3: 展示截断 8 位, 完整 order_id 存入 UserRole 供撤销使用)
+                order_id_item = QTableWidgetItem(order.order_id[:8])
+                order_id_item.setData(Qt.UserRole, order.order_id)
+                self.orders_table.setItem(row, 0, order_id_item)
 
                 # 股票
                 self.orders_table.setItem(row, 1, QTableWidgetItem(f"{order.symbol_name}({order.symbol})"))
@@ -1134,6 +1784,78 @@ class TradingPanel(QWidget):
         except Exception as e:
             logger.error(f"Failed to refresh orders: {e}")
 
+    def _render_core_orders(self, orders) -> None:
+        """渲染 core.trading.order_models.Order 订单列表 (R254-P1 真实落库数据源)
+
+        列映射 (与表头 订单ID/股票/类型/方向/数量/价格/状态/创建时间 对齐):
+        col0 order_id / col1 stock_code (Order 模型无 symbol_name, 降级显示 code) /
+        col2 order_category.value / col3 order_type.value(映射 买/卖) /
+        col4 order_quantity / col5 order_price / col6 order_status.value(8 值映射中文) /
+        col7 create_time
+        """
+        self.orders_table.setRowCount(len(orders))
+
+        # OrderStatus 8 值中文文案 (core.trading.order_models.OrderStatus)
+        core_status_text = {
+            'pending': '待成交',
+            'submitted': '已提交',
+            'partially_filled': '部分成交',
+            'filled': '已成交',
+            'cancelled': '已取消',
+            'rejected': '已拒绝',
+            'expired': '已过期',
+            'failed': '失败',
+        }
+        # OrderType 方向中文文案 (buy/sell/short/cover)
+        core_direction_text = {
+            'buy': '买入',
+            'sell': '卖出',
+            'short': '卖空',
+            'cover': '买平',
+        }
+        # OrderCategory 类别中文文案 (market/limit/stop/stop_limit) - R255-P1
+        core_category_text = {
+            'market': '市价单',
+            'limit': '限价单',
+            'stop': '止损单',
+            'stop_limit': '止损限价单',
+        }
+
+        for row, order in enumerate(orders):
+            # 订单ID (保持 R252-F3 模式: 展示截断 8 位, 完整 order_id 存入 UserRole 供撤销使用)
+            order_id_item = QTableWidgetItem(order.order_id[:8])
+            order_id_item.setData(Qt.UserRole, order.order_id)
+            self.orders_table.setItem(row, 0, order_id_item)
+
+            # 股票 (Order 模型无 symbol_name, 降级显示 code)
+            self.orders_table.setItem(row, 1, QTableWidgetItem(order.stock_code))
+
+            # 类型 (order_category.value → 中文映射, 未知值保留原值)
+            category_value = getattr(order.order_category, 'value', order.order_category)
+            category_text = core_category_text.get(category_value, str(category_value))
+            self.orders_table.setItem(row, 2, QTableWidgetItem(category_text))
+
+            # 方向 (order_type.value 映射 买/卖)
+            type_value = getattr(order.order_type, 'value', order.order_type)
+            direction_text = core_direction_text.get(type_value, str(type_value))
+            self.orders_table.setItem(row, 3, QTableWidgetItem(direction_text))
+
+            # 数量
+            self.orders_table.setItem(row, 4, QTableWidgetItem(str(order.order_quantity)))
+
+            # 价格
+            price_text = f"{order.order_price:.2f}" if order.order_price else "--"
+            self.orders_table.setItem(row, 5, QTableWidgetItem(price_text))
+
+            # 状态 (order_status.value 8 值映射中文)
+            status_value = getattr(order.order_status, 'value', order.order_status)
+            status_text = core_status_text.get(status_value, str(status_value))
+            self.orders_table.setItem(row, 6, QTableWidgetItem(status_text))
+
+            # 创建时间
+            time_str = order.create_time.strftime("%Y-%m-%d %H:%M:%S")
+            self.orders_table.setItem(row, 7, QTableWidgetItem(time_str))
+
     def _on_order_selection_changed(self) -> None:
         """处理订单选择变化"""
         try:
@@ -1152,10 +1874,10 @@ class TradingPanel(QWidget):
                 QMessageBox.warning(self, "提示", "请先选择要撤销的订单")
                 return
 
-            # 获取订单ID
+            # 获取订单ID (R252-F3: 优先从 UserRole 读完整 ID, 表格文本是截断的 8 位无法匹配)
             row = selected_rows[0].row()
             order_id_item = self.orders_table.item(row, 0)
-            order_id = order_id_item.text()
+            order_id = order_id_item.data(Qt.UserRole) or order_id_item.text()
 
             # 确认撤销
             reply = QMessageBox.question(
@@ -1166,13 +1888,39 @@ class TradingPanel(QWidget):
             )
 
             if reply == QMessageBox.Yes:
-                success, message = self.trading_service.cancel_order(order_id)
-                
-                if success:
-                    QMessageBox.information(self, "成功", message)
-                    self._refresh_orders()
+                # R253-P1-C: OrderService 可用时优先走真实撤单链路, 否则回退 TradingService
+                order_service = None
+                if getattr(self, '_service_container', None) is not None:
+                    try:
+                        from core.trading.order_service import OrderService
+                        resolve_order_service = getattr(
+                            self._service_container, 'try_resolve', self._service_container.resolve)
+                        order_service = resolve_order_service(OrderService)
+                    except Exception as e:
+                        logger.warning(f"解析 OrderService 失败, 回退 TradingService 撤销: {e}")
+                        order_service = None
+
+                if order_service is not None:
+                    try:
+                        from core.trading.trading_types import ExecutionStatus
+                        result = order_service.cancel_order(order_id)
+                        if getattr(result, 'status', None) == ExecutionStatus.SUCCESS:
+                            QMessageBox.information(self, "成功", "订单已撤销")
+                        else:
+                            msg = getattr(result, 'message', None) or '撤销失败'
+                            QMessageBox.warning(self, "失败", str(msg))
+                        self._refresh_orders()
+                    except Exception as e:
+                        logger.error(f"OrderService 撤销订单失败: {e}")
+                        QMessageBox.critical(self, "错误", f"撤销订单失败: {e}")
                 else:
-                    QMessageBox.warning(self, "失败", message)
+                    success, message = self.trading_service.cancel_order(order_id)
+
+                    if success:
+                        QMessageBox.information(self, "成功", message)
+                        self._refresh_orders()
+                    else:
+                        QMessageBox.warning(self, "失败", message)
 
         except Exception as e:
             logger.error(f"Failed to cancel order: {e}")

@@ -12,6 +12,7 @@ from analysis.pattern_manager import PatternManager
 from optimization.version_manager import VersionManager
 from optimization.auto_tuner import AlgorithmAutoTuner
 from optimization.main_controller import OptimizationController
+from optimization.algorithm_optimizer import PerformanceEvaluator
 from core.services import (
     ConfigService, StockService,
     ChartService, AnalysisService
@@ -1233,7 +1234,9 @@ class FactorWeaveQuantLauncher:
                 app = QApplication([])
 
             window = QMainWindow()
-            widget = AnalysisWidget(window)
+            # R260: 修复参数错位 — AnalysisWidget 构造签名 (config_manager, service_container)，
+            # 原将 QMainWindow 传给 config_manager 位置导致各 tab 收到错误对象
+            widget = AnalysisWidget()
             window.setCentralWidget(widget)
             window.setWindowTitle("数据可视化")
             window.show()
@@ -1262,12 +1265,12 @@ class FactorWeaveQuantLauncher:
         """列出已安装插件"""
         print("启动插件管理界面...")
         try:
-            from gui.dialogs.plugin_manager_dialog import PluginManagerDialog
+            from gui.dialogs.plugin_manager_dialog_unified import PluginManagerDialogUnified
 
             if not QApplication.instance():
                 app = QApplication([])
 
-            dialog = PluginManagerDialog(None)
+            dialog = PluginManagerDialogUnified(None)
             dialog.show_installed_plugins()
             dialog.exec_()
 

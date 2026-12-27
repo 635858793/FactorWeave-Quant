@@ -9,6 +9,7 @@ Transform-Extract-Transform数据处理管道
 
 import time
 import asyncio
+import concurrent.futures
 from typing import Dict, Any, Optional, List, Tuple, Union
 import pandas as pd
 from dataclasses import dataclass, field
@@ -100,6 +101,16 @@ class TETDataPipeline:
         # 异步处理
         self._executor = ThreadPoolExecutor(max_workers=4)
 
+        # 单数据源尝试超时（秒）: 防止单个数据源挂起
+        # (如本地数据缺失重试循环/网络半开连接) 长时间阻塞故障转移流程
+        self._per_source_timeout = 10.0
+
+        # R283: 数据源失败冷却（秒）。不可用源在冷却期内直接快速失败，不执行
+        # 真实 connect（HTTP 探测最长 10s 超时），避免每次股票切换全流程串行
+        # 等待慢源。熔断恢复期(默认 60s)的 HALF_OPEN 放行也被冷却期拦截为快速失败。
+        self._source_cooldown_seconds = 300
+        self._source_cooldowns: Dict[str, float] = {}
+
         # 性能统计
         self._stats = {
             "total_requests": 0,
@@ -127,7 +138,11 @@ class TETDataPipeline:
                 # 日期/时间
                 't': 'datetime', 'time': 'datetime', 'Time': 'datetime', 'timestamp': 'datetime', 'date': 'datetime', '日期': 'datetime',
                 # 其他常见字段
-                'vwap': 'vwap', 'VWAP': 'vwap', 'adj_close': 'adj_close'
+                'vwap': 'vwap', 'VWAP': 'vwap', 'adj_close': 'adj_close',
+                # 复权元数据字段直通: 无显式规则时 adj_type/adj_source 会被
+                # 模糊匹配误映射到 adj_close, 导致最终字段出现重复的 adj_close 列
+                'adj_type': 'adj_type', 'adj_source': 'adj_source',
+                'adj_factor': 'adj_factor'
             },
 
             # 实时数据映射
@@ -162,7 +177,7 @@ class TETDataPipeline:
                 'cash_and_equivalents': 'cash_and_equivalents', '货币资金': 'cash_and_equivalents', '现金及现金等价物': 'cash_and_equivalents',
                 'accounts_receivable': 'accounts_receivable', '应收账款': 'accounts_receivable', '应收账款净额': 'accounts_receivable',
                 'inventory': 'inventory', '存货': 'inventory', '存货净额': 'inventory',
-                'fixed_assets': 'fixed_assets', '固定资产': 'fixed_assets', '固定资产净额': 'fixed_assets',
+                'fixed_assets': 'fixed_assets', '固定资产': 'fixed_assets', '固定资产净额': 'fixed_assets', 'intangible_assets': 'intangible_assets',
 
                 'total_liabilities': 'total_liabilities', '负债总计': 'total_liabilities', '总负债': 'total_liabilities',
                 'current_liabilities': 'current_liabilities', '流动负债': 'current_liabilities', '流动负债合计': 'current_liabilities',
@@ -171,13 +186,16 @@ class TETDataPipeline:
                 'short_term_debt': 'short_term_debt', '短期借款': 'short_term_debt', '短期债务': 'short_term_debt',
                 'long_term_debt': 'long_term_debt', '长期借款': 'long_term_debt', '长期债务': 'long_term_debt',
 
-                'shareholders_equity': 'shareholders_equity', '股东权益': 'shareholders_equity', '净资产': 'shareholders_equity',
+                'shareholders_equity': 'shareholders_equity', '股东权益': 'shareholders_equity', '净资产': 'shareholders_equity', 'total_equity': 'shareholders_equity',
                 'paid_in_capital': 'paid_in_capital', '实收资本': 'paid_in_capital', '股本': 'paid_in_capital',
                 'retained_earnings': 'retained_earnings', '留存收益': 'retained_earnings', '未分配利润': 'retained_earnings',
 
                 # 利润表字段映射
-                'operating_revenue': 'operating_revenue', '营业收入': 'operating_revenue', 'revenue': 'operating_revenue', '总收入': 'operating_revenue',
-                'operating_costs': 'operating_costs', '营业成本': 'operating_costs', 'cost_of_sales': 'operating_costs',
+                # R258-P0: 补 'total_revenue' 键 —— 插件产出 eastmoney_unified_plugin.py:440
+                # TOTAL_OPERATE_INCOME 即营业收入总额,
+                # 缺映射时标准化失败 → 落库 Binder Error → 全事务 ROLLBACK (财务数据 0 行落库)
+                'operating_revenue': 'operating_revenue', '营业收入': 'operating_revenue', 'revenue': 'operating_revenue', '总收入': 'operating_revenue', 'total_revenue': 'operating_revenue',
+                'operating_costs': 'operating_costs', '营业成本': 'operating_costs', 'cost_of_sales': 'operating_costs', 'operating_cost': 'operating_costs',
                 'gross_profit': 'gross_profit', '毛利润': 'gross_profit', '毛利': 'gross_profit',
                 'operating_expenses': 'operating_expenses', '营业费用': 'operating_expenses', '期间费用': 'operating_expenses',
                 'selling_expenses': 'selling_expenses', '销售费用': 'selling_expenses', '销售成本': 'selling_expenses',
@@ -185,7 +203,7 @@ class TETDataPipeline:
                 'rd_expenses': 'rd_expenses', '研发费用': 'rd_expenses', 'r_and_d': 'rd_expenses',
                 'financial_expenses': 'financial_expenses', '财务费用': 'financial_expenses', '利息费用': 'financial_expenses',
                 'operating_profit': 'operating_profit', '营业利润': 'operating_profit', '经营利润': 'operating_profit',
-                'profit_before_tax': 'profit_before_tax', '利润总额': 'profit_before_tax', '税前利润': 'profit_before_tax',
+                'profit_before_tax': 'profit_before_tax', '利润总额': 'profit_before_tax', '税前利润': 'profit_before_tax', 'total_profit': 'profit_before_tax',
                 'income_tax': 'income_tax', '所得税费用': 'income_tax', '税费': 'income_tax',
                 'net_profit': 'net_profit', '净利润': 'net_profit', 'profit': 'net_profit', '净收益': 'net_profit',
                 'net_profit_attributable_to_parent': 'net_profit_attributable_to_parent', '归母净利润': 'net_profit_attributable_to_parent',
@@ -551,7 +569,21 @@ class TETDataPipeline:
                 return pd.DataFrame(), {}, failover_result
         else:
             # 只有在没有指定数据源时才获取所有可用数据源
-            available_sources = self.router.get_available_sources(routing_request)
+            # R286 修复1：优先使用"健康度+质量画像"加权排序的候选源（质量高者先尝试），
+            # 替代此前的 get_available_sources 纯熔断过滤（默认源恒第一、failover 顺序碰运气）。
+            # 兼容性：旧 router 无该方法、或返回非 list（如测试 MagicMock）时回退默认顺序。
+            available_sources = None
+            get_sources = getattr(self.router, 'get_prioritized_sources', None)
+            if callable(get_sources):
+                try:
+                    candidate = get_sources(routing_request)
+                except Exception as source_error:
+                    self.logger.debug(f"数据源质量加权排序失败，回退默认顺序: {source_error}")
+                    candidate = None
+                if isinstance(candidate, list):
+                    available_sources = candidate
+            if available_sources is None:
+                available_sources = self.router.get_available_sources(routing_request)
 
             if not available_sources:
                 failover_result = FailoverResult(
@@ -565,6 +597,7 @@ class TETDataPipeline:
                 return pd.DataFrame(), {}, failover_result
 
         # 尝试每个数据源
+        per_source_timeout = self._per_source_timeout
         for source_id in available_sources:
             attempts += 1
 
@@ -579,18 +612,52 @@ class TETDataPipeline:
                     failed_sources.append(source_id)
                     continue
 
-                # 检查连接状态
-                if not adapter.is_connected():
-                    if not adapter.connect():
-                        error_msg = f"数据源连接失败: {source_id}"
-                        error_messages.append(error_msg)
-                        failed_sources.append(source_id)
-                        continue
-
-                # 提取数据
-                raw_data = self._extract_from_source(adapter, routing_request, original_query)
+                # 将"连接检查 + 连接 + 提取"放入子线程并限定单源超时,
+                # 防止单个数据源挂起(如本地数据缺失重试循环/网络半开连接)
+                # 长时间阻塞整个故障转移流程
+                executor = ThreadPoolExecutor(max_workers=1)
+                try:
+                    future = executor.submit(
+                        self._try_source_once, adapter, routing_request, original_query)
+                    raw_data = future.result(timeout=per_source_timeout)
+                except concurrent.futures.TimeoutError:
+                    error_msg = f"数据源 {source_id} 尝试超过 {per_source_timeout:.1f}s, 已跳过"
+                    error_messages.append(error_msg)
+                    failed_sources.append(source_id)
+                    self.logger.warning(error_msg)
+                    # R283: 超时=确定性故障（网络黑洞/接口挂起），即时熔断 + 冷却，
+                    # 不再等待 3 次连续失败才熔断（前 2 次切换股票必然全量扫描慢源）。
+                    try:
+                        self.router.mark_unavailable(source_id)
+                    except Exception:
+                        pass
+                    self._source_cooldowns[source_id] = time.time() + self._source_cooldown_seconds
+                    continue
+                finally:
+                    # 不等待超时后可能遗留的子线程, 避免阻塞主流程
+                    executor.shutdown(wait=False)
 
                 if raw_data is not None and not raw_data.empty:
+                    # R285 修复3：TET failover 质量门槛——"非空"不等于"可用"。
+                    # 此前只要非空即判定成功：字段残缺/OHLC 逻辑异常的 K 线也会被
+                    # 采用，且失败转移无质量加权（默认源永远第一）。对 HISTORICAL_KLINE
+                    # 增加轻量质量校验，不合格视为该源失败，继续尝试下一数据源。
+                    if (original_query.data_type == DataType.HISTORICAL_KLINE
+                            and not self._is_kline_quality_acceptable(raw_data)):
+                        error_msg = (f"数据源 {source_id} 返回的K线数据质量不合格"
+                                     f"（必需字段/OHLC逻辑/负值校验未通过）")
+                        error_messages.append(error_msg)
+                        failed_sources.append(source_id)
+                        # 与空数据一致：写回 router 视为失败，累积健康指标
+                        try:
+                            self.router.record_request_result(source_id, success=False,
+                                                       response_time_ms=(time.time() - start_time) * 1000,
+                                                       error=error_msg)
+                        except Exception:
+                            pass
+                        self.logger.warning(error_msg)
+                        continue
+
                     provider_info = {
                         'provider': source_id,
                         'plugin_info': adapter.get_plugin_info(),
@@ -607,17 +674,46 @@ class TETDataPipeline:
                     )
 
                     self.logger.info(f"数据提取成功: {source_id} (尝试{attempts}次)")
+                    # R277: 成功写回 router（熔断恢复/健康指标提升）
+                    try:
+                        self.router.record_request_result(source_id, success=True,
+                                                   response_time_ms=(time.time() - start_time) * 1000)
+                    except Exception:
+                        pass
+                    # R283: 真实请求成功清除失败冷却
+                    self._source_cooldowns.pop(source_id, None)
                     return raw_data, provider_info, failover_result
                 else:
                     error_msg = f"数据源返回空数据: {source_id}"
                     error_messages.append(error_msg)
                     failed_sources.append(source_id)
+                    # R277: 空数据写回 router（视为失败，累积健康指标）
+                    try:
+                        self.router.record_request_result(source_id, success=False,
+                                                   response_time_ms=(time.time() - start_time) * 1000,
+                                                   error=error_msg)
+                    except Exception:
+                        pass
 
             except Exception as e:
                 error_msg = f"数据源异常 {source_id}: {str(e)}"
                 error_messages.append(error_msg)
                 failed_sources.append(source_id)
                 self.logger.warning(error_msg)
+                # R277: 异常写回 router。
+                # 连接失败（RemoteDisconnected 等确定性故障）即时熔断（mark_unavailable），
+                # 其余统计型失败走 record_request 累积，达到阈值后熔断。
+                try:
+                    if "数据源连接失败" in str(e):
+                        self.router.mark_unavailable(source_id)
+                    else:
+                        self.router.record_request_result(source_id, success=False,
+                                                   response_time_ms=(time.time() - start_time) * 1000,
+                                                   error=error_msg)
+                    # R283: 连接/提取异常均进入失败冷却，冷却期内不再真实 connect
+                    self._source_cooldowns[source_id] = time.time() + self._source_cooldown_seconds
+                except Exception:
+                    pass
 
         # 所有数据源都失败
         self._stats["fallback_used"] += 1
@@ -632,6 +728,49 @@ class TETDataPipeline:
         )
 
         return pd.DataFrame(), {}, failover_result
+
+    def _is_kline_quality_acceptable(self, df: pd.DataFrame) -> bool:
+        """R285 修复3：K线数据轻量质量门槛（必需列 + OHLC 逻辑 + 无负值）
+
+        TET failover 主链路性能敏感，不做完整六维评分；校验口径与落库侧
+        AssetDatabaseManager._validate_kline_data_quality 保持一致，
+        通过才视为"可用数据"（否则继续故障转移下一数据源）。
+        """
+        try:
+            required = ['open', 'high', 'low', 'close']
+            if df is None or df.empty:
+                return False
+            if not all(col in df.columns for col in required):
+                return False
+            # OHLC 逻辑：high >= max(open,close,low) 且 low <= min(open,close,high)
+            if (df['high'] < df[['open', 'close', 'low']].max(axis=1)).any():
+                return False
+            if (df['low'] > df[['open', 'close', 'high']].min(axis=1)).any():
+                return False
+            # 价格/成交量无负值
+            check_cols = required + (['volume'] if 'volume' in df.columns else [])
+            for col in check_cols:
+                if (df[col] < 0).any():
+                    return False
+            return True
+        except Exception:
+            return False
+
+    def _try_source_once(self, adapter: DataSourcePluginAdapter,
+                         routing_request: RoutingRequest,
+                         original_query: StandardQuery) -> pd.DataFrame:
+        """在子线程中执行单次数据源尝试（连接检查 + 连接 + 提取）"""
+        # R283: 失败冷却——冷却期内的源直接快速失败（Raise，不执行真实 connect），
+        # 避免不可用源每次切换股票都吃满 10s HTTP 探测超时（串行 failover 下
+        # N 个慢源 = N×10s）。熔断 HALF_OPEN 放行（60s 恢复期）同样被冷却期拦截。
+        cooldown_until = self._source_cooldowns.get(adapter.plugin_id, 0)
+        if time.time() < cooldown_until:
+            raise RuntimeError(
+                f"数据源连接失败: {adapter.plugin_id} (冷却期内，跳过连接)")
+        if not adapter.is_connected():
+            if not adapter.connect():
+                raise RuntimeError(f"数据源连接失败: {adapter.plugin_id}")
+        return self._extract_from_source(adapter, routing_request, original_query)
 
     def _extract_from_source(self, adapter: DataSourcePluginAdapter,
                              routing_request: RoutingRequest,
@@ -653,7 +792,8 @@ class TETDataPipeline:
                 freq=original_query.period,
                 start_date=original_query.start_date,
                 end_date=original_query.end_date,
-                count=original_query.extra_params.get('count')
+                count=original_query.extra_params.get('count'),
+                asset_type=original_query.asset_type  # R275: 透传资产类型，适配器签名自适应
             )
         elif original_query.data_type == DataType.REAL_TIME_QUOTE:
             return adapter.get_real_time_quotes([original_query.symbol])
@@ -869,36 +1009,33 @@ class TETDataPipeline:
 
             mapped_data['symbol'] = mapped_data['symbol'].apply(standardize_symbol)
 
-            # 4. 推断market字段
-            def infer_market(row):
-                """从symbol推断market"""
-                # 如果已有market字段且有效，保持不变
-                if 'market' in row and row['market'] and pd.notna(row['market']):
-                    return row['market']
+            # 4. 向量化推断market字段
+            symbols = mapped_data['symbol'].astype(str)
+            result_market = pd.Series('unknown', index=mapped_data.index)
 
-                # 从symbol推断
-                symbol = row['symbol']
-                if not symbol or pd.isna(symbol):
-                    return 'unknown'
+            # 保留已有有效market
+            if 'market' in mapped_data.columns:
+                existing_valid = mapped_data['market'].notna() & (mapped_data['market'] != '') & (mapped_data['market'] != 'unknown')
+                result_market[existing_valid] = mapped_data.loc[existing_valid, 'market']
 
-                if symbol.endswith('.SH'):
-                    return 'SH'
-                elif symbol.endswith('.SZ'):
-                    return 'SZ'
-                elif symbol.endswith('.BJ'):
-                    return 'BJ'
+            # 后缀推断
+            unknown_mask = result_market == 'unknown'
+            result_market[unknown_mask & symbols.str.endswith('.SH')] = 'SH'
+            unknown_mask = result_market == 'unknown'
+            result_market[unknown_mask & symbols.str.endswith('.SZ')] = 'SZ'
+            unknown_mask = result_market == 'unknown'
+            result_market[unknown_mask & symbols.str.endswith('.BJ')] = 'BSE'
 
-                code = symbol.split('.')[0]
-                if code.startswith('6'):
-                    return 'SH'
-                elif code.startswith(('0', '3')):
-                    return 'SZ'
-                elif code.startswith(('4', '8', '9')):
-                    return 'BSE'
+            # 前缀推断
+            unknown_mask = result_market == 'unknown'
+            if unknown_mask.any():
+                codes = symbols[unknown_mask].str.split('.').str[0]
+                first_char = codes.str[0]
+                result_market[unknown_mask & (first_char == '6')] = 'SH'
+                result_market[unknown_mask & first_char.isin(['0', '3'])] = 'SZ'
+                result_market[unknown_mask & first_char.isin(['4', '8', '9'])] = 'BSE'
 
-                return 'unknown'
-
-            mapped_data['market'] = mapped_data.apply(infer_market, axis=1)
+            mapped_data['market'] = result_market
 
             # 5. 补全可选字段（删除了不使用的name_en, full_name, short_name字段）
             optional_fields = {
@@ -1126,7 +1263,7 @@ class TETDataPipeline:
                             numeric_data = pd.to_numeric(data[field], errors='coerce')
                             valid_ratio = numeric_data.notna().sum() / len(data)
                             consistency_score *= valid_ratio
-                        except:
+                        except Exception:
                             consistency_score *= 0.5
                 else:
                     consistency_score *= 0.8  # 缺少必需字段

@@ -19,7 +19,14 @@ RESTful API主服务
     # 混合推荐
     curl -X POST http://localhost:8000/api/hybrid/recommendation -H "Content-Type: application/json" -d '{"user_id": "user_1", "context": {"risk_level": "medium"}, "stock_codes": ["000001", "000002"]}'
 """
-from fastapi import FastAPI, Query, HTTPException, BackgroundTasks
+import os
+import secrets
+from collections import defaultdict
+
+from fastapi import FastAPI, Query, HTTPException, BackgroundTasks, Request
+from fastapi.responses import JSONResponse
+from fastapi.middleware.cors import CORSMiddleware
+from starlette.middleware.base import BaseHTTPMiddleware
 from typing import List, Dict, Any, Optional
 import uvicorn
 import asyncio
@@ -55,13 +62,16 @@ from core.services.strategy_service import StrategyService
 
 data_manager = get_unified_data_manager()
 
-# 获取混合推荐引擎实例
+# 获取混合推荐引擎实例 (HVD-241-P2-C: 查询名必须匹配注册名)
+# Why: register 默认名 = class.__name__ = 'HybridRecommendationEngine' (service_registry.py:98),
+#      原查询 'hybrid_recommendation_engine' (snake_case) → get_service_info_by_name 字典直查
+#      永不命中 → HTTP API 永久 503 (R241-D 子智能体 + 主智能体验证)
 async def get_hybrid_engine():
     """获取混合推荐引擎实例"""
     try:
         container = get_service_container()
         if container:
-            engine = container.get_service('hybrid_recommendation_engine')
+            engine = container.get_service('HybridRecommendationEngine')
             if engine and hasattr(engine, 'is_initialized') and engine.is_initialized:
                 return engine
         return None
@@ -69,13 +79,13 @@ async def get_hybrid_engine():
         logger.error(f"获取混合推荐引擎失败: {e}")
         return None
 
-# 获取策略服务实例
+# 获取策略服务实例 (HVD-241-P2-C: 同上, 查询名 'strategy_service' → 注册名 'StrategyService')
 def get_strategy_service() -> Optional[StrategyService]:
     """获取策略服务实例"""
     try:
         container = get_service_container()
         if container:
-            service = container.get_service('strategy_service')
+            service = container.get_service('StrategyService')
             if service:
                 return service
         return None
@@ -83,12 +93,99 @@ def get_strategy_service() -> Optional[StrategyService]:
         logger.error(f"获取策略服务失败: {e}")
         return None
 
+
+_rate_limit_store = defaultdict(list)
+
+
+def rate_limit_check(client_ip: str, max_requests: int = 60, window: int = 60) -> bool:
+    now = time.time()
+    _rate_limit_store[client_ip] = [t for t in _rate_limit_store[client_ip] if now - t < window]
+    if len(_rate_limit_store[client_ip]) >= max_requests:
+        return False
+    _rate_limit_store[client_ip].append(now)
+    return True
+
+
+def _generate_backtest_risk_report(returns, portfolio_weights=None, trading_volumes=None):
+    """R273-C (2026-08-09): 回测结果后处理 → RiskEvaluator 四维综合风险报告。
+
+    Why: RiskEvaluator.generate_comprehensive_risk_report 此前全仓库 0 消费
+         (R273 高价值死代码, 价值 7/10, 无同等功能等价物), 接入回测接口形成
+         真实调用链: 回测完成 → 提取 returns 序列 → 生成综合风险报告 → 附加结果。
+    Args:
+        returns: 策略收益率序列 (pd.Series)
+        portfolio_weights: 组合权重 dict (组合回测时传入, 触发集中度 HHI 评估)
+        trading_volumes: 交易量序列 (可选, 触发流动性评估)
+    Returns:
+        综合风险报告 dict (market/concentration/liquidity/operational 四维 +
+        risk_summary/recommendations/overall_risk_level); 失败降级返回 None,
+        不阻断回测结果返回 (db_path 默认 data/factorweave_system.sqlite,
+        生产环境存在; 缺失时模型风险指标内部降级跳过)。
+    """
+    try:
+        from evaluation.risk_evaluation import create_risk_evaluator
+        evaluator = create_risk_evaluator()
+        return evaluator.generate_comprehensive_risk_report(
+            returns=returns,
+            portfolio_weights=portfolio_weights,
+            trading_volumes=trading_volumes
+        )
+    except Exception as e:
+        logger.warning(f"生成回测风险报告失败(降级, 不影响回测结果): {e}")
+        return None
+
+
+_default_key_warning = False
+_env_key = os.environ.get("HIKYUU_API_KEY")
+if _env_key:
+    API_KEY = _env_key
+else:
+    API_KEY = secrets.token_urlsafe(32)
+    _default_key_warning = True
+
+
+from core.api_tenancy import TenantStore, hash_key as _hash_key
+_tenants = TenantStore()
+_tenants.register_hash("legacy", os.environ.get("HIKYUU_PLAN", "free"), _hash_key(API_KEY))
+
+class SecurityMiddleware(BaseHTTPMiddleware):
+    async def dispatch(self, request: Request, call_next):
+        if request.url.path.startswith("/api/"):
+            _tenant = _tenants.authenticate(request.headers.get("X-API-Key"))
+            if _tenant is None:
+                return JSONResponse(status_code=401, content={"detail": "Invalid or missing API key"})
+            _allowed, _usage = _tenants.meter(_tenant)
+            request.state.usage = _usage
+            if not _allowed:
+                return JSONResponse(status_code=429, content={"detail": "Monthly quota exceeded", "usage": _usage})
+            client_ip = request.client.host if request.client else "unknown"
+            if not rate_limit_check(client_ip):
+                return JSONResponse(status_code=429, content={"detail": "Rate limit exceeded. Max 60 requests per minute."})
+        response = await call_next(request)
+        return response
+
+
 app = FastAPI(title="FactorWeave-Quant量化交易API", version="1.0.0")
+
+app.add_middleware(SecurityMiddleware)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["http://localhost:5173", "http://127.0.0.1:8000"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 
 @app.get("/")
 def read_root():
     return {"message": "FactorWeave-Quant量化交易API服务"}
+
+
+@app.get("/api/usage")
+def usage(request: Request):
+    """Tenant plan/quota/usage (metering skeleton; billing charges later)."""
+    return getattr(request.state, "usage", {"detail": "no usage recorded"})
 
 
 @app.get("/api/health")
@@ -134,6 +231,16 @@ def run_backtest(params: Dict[str, Any]):
         if UnifiedBacktestEngine is None:
             return {"result": "error", "error": "回测引擎不可用", "metrics": {}}
 
+        # R273-B (2026-08-09): 组合回测分支 —— 多股票组合权重 + D/M/Q/BH 再平衡。
+        # Why: PortfolioBacktestEngine 此前全仓库 0 消费 (R273 高价值死代码,
+        #      价值 8/10, 无同等功能等价物), 接入回测接口形成真实调用链。
+        # 请求格式: { 'portfolio_mode': True,
+        #             'portfolio_data': {code: List[Dict] 或 {data: List[Dict]}},
+        #             'portfolio_weights': {code: weight}, 'rebalance_frequency': 'M',
+        #             'initial_capital': 1000000, 'backtest_level': 'professional' }
+        if params.get('portfolio_mode') and params.get('portfolio_data'):
+            return _run_portfolio_backtest(params)
+
         stock_data = params.get('data', [])
         if not stock_data:
             return {"result": "error", "error": "数据不能为空", "metrics": {}}
@@ -176,11 +283,114 @@ def run_backtest(params: Dict[str, Any]):
             max_holding_periods=max_holding_periods
         )
 
+        # R273-C (2026-08-09): 回测结果后处理 → RiskEvaluator 综合风险报告
+        # (从策略净值曲线提取收益序列, 生成四维风险评估附加到结果)。
+        try:
+            equity_curve = result.get('equity_curve') if isinstance(result, dict) else None
+            if equity_curve is not None and len(equity_curve) > 1:
+                returns_series = pd.Series(equity_curve).pct_change().dropna()
+                if len(returns_series) > 1:
+                    result['risk_report'] = _generate_backtest_risk_report(returns_series)
+        except Exception as risk_err:
+            logger.warning(f"回测风险报告附加失败(降级, 不影响回测结果): {risk_err}")
+
         logger.info(f"回测完成，结果: {list(result.keys()) if isinstance(result, dict) else '非dict'}")
         return {"result": "success", "metrics": result}
 
     except Exception as e:
         logger.error(f"回测执行失败: {e}")
+        return {"result": "error", "error": str(e), "metrics": {}}
+
+
+def _run_portfolio_backtest(params: Dict[str, Any]) -> Dict[str, Any]:
+    """R273-B (2026-08-09): 组合回测执行 —— 真实调用链:
+    create_portfolio_backtest_engine → run_portfolio_backtest → 风险报告后处理。
+
+    请求格式:
+        portfolio_mode: True (run_backtest 分支已校验)
+        portfolio_data: {code: List[Dict]} 或 {code: {data: List[Dict]}},
+                        每行含 date + close (或 returns)
+        portfolio_weights: {code: 权重}
+        rebalance_frequency: 'D'|'M'|'Q'|'BH' (默认 'M')
+        initial_capital: 初始资金 (默认 1000000)
+        backtest_level: 'basic'|'professional'|'institutional'|'investment_bank'
+    """
+    try:
+        from backtest.unified_backtest_engine import create_portfolio_backtest_engine
+
+        portfolio_data_raw = params.get('portfolio_data') or {}
+        if not isinstance(portfolio_data_raw, dict) or not portfolio_data_raw:
+            return {"result": "error", "error": "组合数据不能为空", "metrics": {}}
+
+        weights = params.get('portfolio_weights') or {}
+        if not weights:
+            return {"result": "error", "error": "组合权重不能为空", "metrics": {}}
+
+        # {code: List[Dict] 或 {data: List[Dict]}} → {code: DataFrame(index=DatetimeIndex)}
+        portfolio_data = {}
+        first_volumes = None
+        for code, rows in portfolio_data_raw.items():
+            if isinstance(rows, dict):
+                rows = rows.get('data', [])
+            if not rows:
+                continue
+            df = pd.DataFrame(rows)
+            if 'date' in df.columns:
+                df['date'] = pd.to_datetime(df['date'])
+                df.set_index('date', inplace=True)
+            elif not isinstance(df.index, pd.DatetimeIndex):
+                df.index = pd.to_datetime(df.index)
+            if 'close' not in df.columns and 'returns' not in df.columns:
+                continue
+            if 'volume' in df.columns and first_volumes is None:
+                first_volumes = pd.Series(df['volume'].values, index=df.index, dtype=float)
+            portfolio_data[code] = df
+
+        if not portfolio_data:
+            return {"result": "error", "error": "组合数据缺少 close/returns 列", "metrics": {}}
+
+        level = params.get('backtest_level', 'professional')
+        initial_capital = float(params.get('initial_capital', 1000000))
+        rebalance_frequency = params.get('rebalance_frequency', 'M')
+
+        # 真实实例化 + 真实组合回测
+        engine = create_portfolio_backtest_engine(level=level)
+        result = engine.run_portfolio_backtest(
+            portfolio_data=portfolio_data,
+            weights=weights,
+            rebalance_frequency=rebalance_frequency,
+            initial_capital=initial_capital
+        )
+
+        portfolio_metrics = result.get('portfolio_metrics', {})
+        portfolio_result = result.get('portfolio_result')
+
+        # 构建 JSON 安全返回 (DataFrame 不直接序列化)
+        metrics = {
+            'portfolio_mode': True,
+            'portfolio_metrics': portfolio_metrics,
+            'weights': result.get('weights', {}),
+            'stocks': list(portfolio_data.keys()),
+            'rebalance_frequency': rebalance_frequency,
+            'initial_capital': initial_capital,
+        }
+        if portfolio_result is not None and len(portfolio_result) > 0:
+            metrics['final_equity'] = float(portfolio_result['portfolio_value'].iloc[-1])
+            metrics['equity_curve'] = [float(x) for x in portfolio_result['portfolio_value'].tolist()]
+
+            # R273-C: 组合收益序列 → 综合风险报告 (含集中度 HHI + 流动性)
+            returns_series = portfolio_result['portfolio_returns'].dropna()
+            if len(returns_series) > 1:
+                metrics['risk_report'] = _generate_backtest_risk_report(
+                    returns_series,
+                    portfolio_weights=weights,
+                    trading_volumes=first_volumes
+                )
+
+        return {"result": "success", "metrics": metrics}
+
+    except Exception as e:
+        logger.error(f"组合回测执行失败: {e}")
         return {"result": "error", "error": str(e), "metrics": {}}
 
 
@@ -2306,79 +2516,9 @@ async def clear_hybrid_cache():
 # 后续可扩展：用户认证、插件注册、WebHook等
 
 
-def _kdata_preprocess(df, context="分析"):
-    """K线数据预处理：检查并修正所有关键字段，统一处理datetime字段"""
-
-    if not isinstance(df, pd.DataFrame):
-        return df
-
-    # 检查datetime是否在索引中或列中
-    has_datetime = False
-    datetime_in_index = False
-
-    # 检查datetime是否在索引中
-    if isinstance(df.index, pd.DatetimeIndex) or (hasattr(df.index, 'name') and df.index.name == 'datetime'):
-        has_datetime = True
-        datetime_in_index = True
-    # 检查datetime是否在列中
-    elif 'datetime' in df.columns:
-        has_datetime = True
-        datetime_in_index = False
-
-    # 如果datetime不存在，尝试从索引推断或创建
-    if not has_datetime:
-        if isinstance(df.index, pd.DatetimeIndex):
-            # 索引是DatetimeIndex但名称不是datetime，复制到列中
-            df = df.copy()
-            df['datetime'] = df.index
-            has_datetime = True
-            logger.info(f"[{context}] 从DatetimeIndex推断datetime字段")
-        else:
-            # 完全没有datetime信息，需要补全
-            logger.info(f"[{context}] 缺少datetime字段，自动补全")
-            df = df.copy()
-            df['datetime'] = pd.date_range(
-                start='2023-01-01', periods=len(df), freq='D')
-            has_datetime = True
-
-    # 检查其他必要字段
-    required_cols = ['code', 'open', 'high', 'low', 'close', 'volume']
-    missing_cols = [col for col in required_cols if col not in df.columns]
-    if missing_cols:
-        logger.info(f"[{context}] 缺少字段: {missing_cols}，自动补全为默认值")
-        df = df.copy()
-        for col in missing_cols:
-            if col == 'code':
-                df['code'] = ''
-            elif col == 'volume':
-                df[col] = 0.0
-            elif col in ['open', 'high', 'low', 'close']:
-                # 用收盘价填充其他价格字段
-                if 'close' in df.columns:
-                    df[col] = df['close']
-                else:
-                    df[col] = 0.0
-            else:
-                df[col] = 0.0
-
-    # 检查数值字段异常
-    for col in ['open', 'high', 'low', 'close', 'volume']:
-        if col in df.columns:
-            before = len(df)
-            df = df[df[col].notna() & (df[col] >= 0)]
-            after = len(df)
-            if after < before:
-                logger.info(f"[{context}] 已过滤{before-after}行{col}异常数据")
-
-    # 检查code字段
-    if 'code' in df.columns:
-        df = df[df['code'].notna() & (df['code'] != '')]
-
-    if df.empty:
-        logger.info(f"[{context}] 数据全部无效，返回空")
-
-    return df.reset_index(drop=True)
-
-
 if __name__ == "__main__":
+    if _default_key_warning:
+        import sys
+        print("WARNING: HIKYUU_API_KEY not set; auto-generated key not printed. Set env for production.", file=sys.stderr)
+        print("Set HIKYUU_API_KEY environment variable for production use.", file=sys.stderr)
     uvicorn.run(app, host="0.0.0.0", port=8000)
