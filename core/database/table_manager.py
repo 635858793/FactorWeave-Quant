@@ -21,6 +21,7 @@ import json
 import re
 from datetime import datetime, date
 
+from ..quant_rules import validate_sql_identifier
 from .duckdb_manager import DuckDBConnectionManager, get_connection_manager
 from ..plugin_types import DataType
 from .unified_table_name_generator import UnifiedTableNameGenerator, generate_table_name
@@ -1157,7 +1158,8 @@ CREATE TABLE {table_name} (
             删除是否成功
         """
         try:
-            table_name = self.generate_table_name(table_type, plugin_name, period)
+            table_name = validate_sql_identifier(
+                self.generate_table_name(table_type, plugin_name, period))
 
             if not self.table_exists(database_path, table_name):
                 logger.info(f"表不存在: {table_name}")
@@ -1189,6 +1191,7 @@ CREATE TABLE {table_name} (
             表信息
         """
         try:
+            validate_sql_identifier(table_name)
             with self.connection_manager.get_connection(database_path) as conn:
                 # 获取表结构信息
                 columns_info = conn.execute(f"DESCRIBE {table_name}").fetchall()
@@ -1267,6 +1270,7 @@ CREATE TABLE {table_name} (
             迁移是否成功
         """
         try:
+            validate_sql_identifier(table_name)
             with self.connection_manager.get_connection(database_path) as conn:
                 # 获取当前表结构
                 current_columns = conn.execute(f"DESCRIBE {table_name}").fetchall()
@@ -1277,6 +1281,10 @@ CREATE TABLE {table_name} (
 
                 for column_name, column_type in new_schema.columns.items():
                     if column_name not in current_column_names:
+                        validate_sql_identifier(column_name)
+                        if not re.fullmatch(r"[A-Za-z]+( [A-Za-z]+)*(\(\d+(,\d+)?\))?",
+                                            str(column_type).strip()):
+                            raise ValueError(f"unsafe column type: {column_type!r}")
                         # 添加新列
                         migration_sqls.append(f"ALTER TABLE {table_name} ADD COLUMN {column_name} {column_type}")
 
