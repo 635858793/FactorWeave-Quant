@@ -43,11 +43,9 @@ config/.llm_key
 *.sqlite-shm
 *.db-wal
 *.db-shm
-.gitignore
 performance_reports/*
-*.md
-!README.md
 web/*
+!web/index.html
 
 .memory/memory.jsonl
 
