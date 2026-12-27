@@ -21,6 +21,7 @@ from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
 import hashlib  # 哈希计算
+from core.cost_model import DEFAULT_COST_MODEL, resolve_cost_model
 # 纯Loguru架构，移除旧的日志导入
 
 # 可选依赖 - GPU和分布式计算
@@ -258,57 +259,77 @@ class UltraPerformanceOptimizer:
             logger.error(f"计算环境初始化失败: {e}")
 
     @staticmethod
+    def _resolve_cost(kwargs):
+        """kwargs cost_model / legacy fee kwargs -> one CostModel (defaults
+        from core.cost_model, shared with every other engine)."""
+        return resolve_cost_model(
+            kwargs.get('cost_model'),
+            commission_pct=kwargs.get('commission_pct'),
+            slippage_pct=kwargs.get('slippage_pct'),
+            min_commission=kwargs.get('min_commission'),
+            stamp_tax_pct=kwargs.get('stamp_tax_pct'),
+            transfer_fee_pct=kwargs.get('transfer_fee_pct'),
+            allow_short=kwargs.get('allow_short'))
+
+    @staticmethod
     @njit(cache=True, fastmath=True)
     def _ultra_fast_backtest_core(prices: np.ndarray,
                                   signals: np.ndarray,
                                   initial_capital: float,
                                   position_size: float,
-                                  commission_pct: float) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """
-        超高速回测核心（Numba优化）
-        使用快速数学运算
-        """
+                                  commission_pct: float = DEFAULT_COST_MODEL.commission_pct,
+                                  slippage_pct: float = DEFAULT_COST_MODEL.slippage_pct,
+                                  min_commission: float = DEFAULT_COST_MODEL.min_commission,
+                                  stamp_tax_pct: float = DEFAULT_COST_MODEL.stamp_tax_pct,
+                                  transfer_fee_pct: float = DEFAULT_COST_MODEL.transfer_fee_pct,
+                                  allow_short: bool = DEFAULT_COST_MODEL.allow_short) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Ultra njit core. Costs mirror core.cost_model.CostModel exactly
+        (previously commission-only, and full-size buys never filled because
+        shares were sized before adding commission). A-share short opening
+        rejected unless allow_short; one transaction per bar."""
         n = len(prices)
         positions = np.zeros(n, dtype=np.float64)
         capital = np.zeros(n, dtype=np.float64)
         returns = np.zeros(n, dtype=np.float64)
-
         capital[0] = initial_capital
-
-        # 向量化计算持仓和收益
         current_position = 0.0
         current_cash = initial_capital
-
         for i in range(1, n):
-            signal = signals[i]
+            signal = signals[i-1]  # causal: signal from prior bar, execute this bar
             price = prices[i]
-
-            # 处理交易信号
-            if signal != 0 and signal != positions[i-1]:
-                if signal == 1:  # 买入
-                    shares = (current_cash * position_size) / price
-                    cost = shares * price * (1 + commission_pct)
-                    if cost <= current_cash:
-                        current_position = shares
-                        current_cash -= cost
-                elif signal == -1:  # 卖出
-                    if current_position > 0:
-                        proceeds = current_position * \
-                            price * (1 - commission_pct)
-                        current_cash += proceeds
-                        current_position = 0
-
+            if signal == 1 and current_position == 0:  # buy open (no stamp)
+                exec_price = price * (1.0 + slippage_pct)
+                budget = current_cash * position_size
+                shares = budget / (exec_price * (1.0 + commission_pct + transfer_fee_pct))
+                if shares * exec_price * commission_pct < min_commission:
+                    shares = (budget - min_commission) / (exec_price * (1.0 + transfer_fee_pct)) if budget > min_commission else 0.0
+                value = shares * exec_price
+                fee = max(value * commission_pct, min_commission) + value * transfer_fee_pct
+                current_position = shares
+                current_cash -= value + fee
+            elif signal == -1 and current_position > 0:  # sell close (stamp)
+                exec_price = price * (1.0 - slippage_pct)
+                value = current_position * exec_price
+                fee = max(value * commission_pct, min_commission) + value * (stamp_tax_pct + transfer_fee_pct)
+                current_cash += value - fee
+                current_position = 0.0
+            elif signal == -1 and current_position == 0 and allow_short:  # short open (stamp)
+                exec_price = price * (1.0 - slippage_pct)
+                shares = (current_cash * position_size) / exec_price
+                value = shares * exec_price
+                fee = max(value * commission_pct, min_commission) + value * (stamp_tax_pct + transfer_fee_pct)
+                current_position = -shares
+                current_cash += value - fee
+            elif signal == 1 and current_position < 0:  # cover (no stamp)
+                exec_price = price * (1.0 + slippage_pct)
+                value = abs(current_position) * exec_price
+                fee = max(value * commission_pct, min_commission) + value * transfer_fee_pct
+                current_cash -= value + fee
+                current_position = 0.0
             positions[i] = current_position
-
-            # 计算总权益
-            market_value = current_position * price
-            total_equity = current_cash + market_value
-            capital[i] = total_equity
-
-            # 计算收益率
+            capital[i] = current_cash + current_position * price
             if capital[i-1] != 0:
                 returns[i] = (capital[i] - capital[i-1]) / capital[i-1]
-
         return positions, capital, returns
 
     def _gpu_accelerated_backtest(self, data: pd.DataFrame, **kwargs) -> pd.DataFrame:
@@ -321,42 +342,56 @@ class UltraPerformanceOptimizer:
             prices_gpu = cp.asarray(data['close'].values, dtype=cp.float64)
             signals_gpu = cp.asarray(data['signal'].values, dtype=cp.float64)
 
-            # GPU核函数
+            # GPU核函数 (mirrors _ultra_fast_backtest_core / CostModel math)
+            cm = self._resolve_cost(kwargs)
+
             @cp.fuse()
-            def gpu_backtest_kernel(prices, signals, initial_capital, position_size, commission_pct):
+            def gpu_backtest_kernel(prices, signals, initial_capital, position_size,
+                                    commission_pct, slippage_pct, min_commission,
+                                    stamp_tax_pct, transfer_fee_pct, allow_short):
                 n = len(prices)
                 positions = cp.zeros(n, dtype=cp.float64)
                 capital = cp.zeros(n, dtype=cp.float64)
                 returns = cp.zeros(n, dtype=cp.float64)
-
                 capital[0] = initial_capital
                 current_position = 0.0
                 current_cash = initial_capital
-
                 for i in range(1, n):
-                    signal = signals[i]
+                    signal = signals[i-1]  # causal: signal from prior bar, execute this bar
                     price = prices[i]
-
-                    if signal != 0:
-                        if signal == 1 and current_position <= 0:
-                            shares = (current_cash * position_size) / price
-                            cost = shares * price * (1 + commission_pct)
-                            if cost <= current_cash:
-                                current_position = shares
-                                current_cash -= cost
-                        elif signal == -1 and current_position > 0:
-                            proceeds = current_position * \
-                                price * (1 - commission_pct)
-                            current_cash += proceeds
-                            current_position = 0
-
+                    if signal == 1 and current_position == 0:
+                        exec_price = price * (1.0 + slippage_pct)
+                        budget = current_cash * position_size
+                        shares = budget / (exec_price * (1.0 + commission_pct + transfer_fee_pct))
+                        if shares * exec_price * commission_pct < min_commission:
+                            shares = (budget - min_commission) / (exec_price * (1.0 + transfer_fee_pct)) if budget > min_commission else 0.0
+                        value = shares * exec_price
+                        fee = max(value * commission_pct, min_commission) + value * transfer_fee_pct
+                        current_position = shares
+                        current_cash -= value + fee
+                    elif signal == -1 and current_position > 0:
+                        exec_price = price * (1.0 - slippage_pct)
+                        value = current_position * exec_price
+                        fee = max(value * commission_pct, min_commission) + value * (stamp_tax_pct + transfer_fee_pct)
+                        current_cash += value - fee
+                        current_position = 0.0
+                    elif signal == -1 and current_position == 0 and allow_short:
+                        exec_price = price * (1.0 - slippage_pct)
+                        shares = (current_cash * position_size) / exec_price
+                        value = shares * exec_price
+                        fee = max(value * commission_pct, min_commission) + value * (stamp_tax_pct + transfer_fee_pct)
+                        current_position = -shares
+                        current_cash += value - fee
+                    elif signal == 1 and current_position < 0:
+                        exec_price = price * (1.0 + slippage_pct)
+                        value = abs(current_position) * exec_price
+                        fee = max(value * commission_pct, min_commission) + value * transfer_fee_pct
+                        current_cash -= value + fee
+                        current_position = 0.0
                     positions[i] = current_position
-                    market_value = current_position * price
-                    capital[i] = current_cash + market_value
-
+                    capital[i] = current_cash + current_position * price
                     if capital[i-1] != 0:
                         returns[i] = (capital[i] - capital[i-1]) / capital[i-1]
-
                 return positions, capital, returns
 
             # 执行GPU计算
@@ -364,7 +399,7 @@ class UltraPerformanceOptimizer:
                 prices_gpu, signals_gpu,
                 kwargs.get('initial_capital', 100000),
                 kwargs.get('position_size', 1.0),
-                kwargs.get('commission_pct', 0.001)
+                *cm.as_njit_args()
             )
 
             # 将结果转回CPU
@@ -390,11 +425,12 @@ class UltraPerformanceOptimizer:
             signals = data['signal'].values.astype(np.float64)
 
             # 调用优化的核心函数
+            cm = self._resolve_cost(kwargs)
             positions, capital, returns = self._ultra_fast_backtest_core(
                 prices, signals,
                 kwargs.get('initial_capital', 100000),
                 kwargs.get('position_size', 1.0),
-                kwargs.get('commission_pct', 0.001)
+                *cm.as_njit_args()
             )
 
             # 构建结果
@@ -509,11 +545,12 @@ class UltraPerformanceOptimizer:
                 signals = async_io_cache.read_hdf5_async(temp_file, 'signals')
 
                 # 执行回测
+                cm = self._resolve_cost(kwargs)
                 positions, capital, returns = self._ultra_fast_backtest_core(
                     prices, signals,
                     kwargs.get('initial_capital', 100000),
                     kwargs.get('position_size', 1.0),
-                    kwargs.get('commission_pct', 0.001)
+                    *cm.as_njit_args()
                 )
 
                 # 构建结果（使用智能复制策略）
