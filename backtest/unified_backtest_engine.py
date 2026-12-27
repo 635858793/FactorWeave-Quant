@@ -18,6 +18,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 from loguru import logger
+from core.cost_model import DEFAULT_COST_MODEL, resolve_cost_model
 
 
 try:
@@ -319,9 +320,9 @@ class UnifiedBacktestEngine:
                      price_col: str = 'close',
                      initial_capital: float = 100000,
                      position_size: float = 1.0,
-                     commission_pct: float = 0.001,
-                     slippage_pct: float = 0.001,
-                     min_commission: float = 5.0,
+                     commission_pct: float = None,
+                     slippage_pct: float = None,
+                     min_commission: float = None,
                      stop_loss_pct: Optional[float] = None,
                      take_profit_pct: Optional[float] = None,
                      max_holding_periods: Optional[int] = None,
@@ -329,7 +330,11 @@ class UnifiedBacktestEngine:
                      benchmark_data: Optional[pd.DataFrame] = None,
                      execution_model: str = 'fixed',
                      progress_callback=None,
-                     mode_context: Optional[ModeContext] = None) -> Dict[str, Any]:
+                     mode_context: Optional[ModeContext] = None,
+                     stamp_tax_pct: float = None,
+                     transfer_fee_pct: float = None,
+                     allow_short: bool = None,
+                     cost_model=None) -> Dict[str, Any]:
         """
         运行统一回测
 
@@ -354,6 +359,13 @@ class UnifiedBacktestEngine:
         Returns:
             包含回测结果的 Dict
         """
+        # One CostModel for both paths (previously the vectorized path never
+        # received stamp tax / min commission, so its stamp tax was 0).
+        cm = resolve_cost_model(cost_model, commission_pct=commission_pct,
+            slippage_pct=slippage_pct, min_commission=min_commission,
+            stamp_tax_pct=stamp_tax_pct, transfer_fee_pct=transfer_fee_pct,
+            allow_short=allow_short)
+        self.cost_model = cm
         try:
             engine_type = "向量化引擎" if self.use_vectorized_engine and self.vectorized_engine else "标准引擎"
             self.logger.info(f"开始统一回测，级别：{self.backtest_level.value}，引擎：{engine_type}，成交模型：{execution_model}")
@@ -408,16 +420,18 @@ class UnifiedBacktestEngine:
                 self.logger.info("选择向量化引擎执行回测")
                 results = self._run_vectorized_backtest(
                     processed_data, signal_col, price_col, initial_capital,
-                    position_size, commission_pct, slippage_pct, min_commission,
-                    stop_loss_pct, take_profit_pct, max_holding_periods
+                    position_size, cm.commission_pct, cm.slippage_pct,
+                    cm.min_commission, stop_loss_pct, take_profit_pct,
+                    max_holding_periods, cost_model=cm
                 )
             else:
                 # 使用标准引擎（支持止损/止盈/持有期）
                 self.logger.info("选择标准引擎执行回测")
                 results = self._run_core_backtest(
                     processed_data, signal_col, price_col, initial_capital,
-                    position_size, commission_pct, slippage_pct, min_commission,
-                    stop_loss_pct, take_profit_pct, max_holding_periods, enable_compound
+                    position_size, cm.commission_pct, cm.slippage_pct,
+                    cm.min_commission, stop_loss_pct, take_profit_pct,
+                    max_holding_periods, enable_compound, cost_model=cm
                 )
 
             # 计算风险指标
@@ -448,6 +462,7 @@ class UnifiedBacktestEngine:
                 'win_rate': self.metrics.win_rate if self.metrics is not None else 0,
                 'max_drawdown': self.metrics.max_drawdown if self.metrics is not None else 0,
                 'profit_factor': self.metrics.profit_factor if self.metrics is not None else 0,
+                'cost_model': cm.to_dict(),
             }
             
             # 添加风险指标到结果中
@@ -565,10 +580,15 @@ class UnifiedBacktestEngine:
 
     def _run_vectorized_backtest(self, data: pd.DataFrame, signal_col: str, price_col: str,
                                  initial_capital: float, position_size: float,
-                                 commission_pct: float, slippage_pct: float, min_commission: float,
+                                 commission_pct: float = None, slippage_pct: float = None,
+                                 min_commission: float = None,
                                  stop_loss_pct: Optional[float] = None,
                                  take_profit_pct: Optional[float] = None,
-                                 max_holding_periods: Optional[int] = None) -> pd.DataFrame:
+                                 max_holding_periods: Optional[int] = None,
+                                 stamp_tax_pct: float = None,
+                                 transfer_fee_pct: float = None,
+                                 allow_short: bool = None,
+                                 cost_model=None) -> pd.DataFrame:
         """
         使用向量化引擎运行回测
 
@@ -585,6 +605,10 @@ class UnifiedBacktestEngine:
         Returns:
             包含回测结果的DataFrame
         """
+        cm = resolve_cost_model(cost_model, commission_pct=commission_pct,
+            slippage_pct=slippage_pct, min_commission=min_commission,
+            stamp_tax_pct=stamp_tax_pct, transfer_fee_pct=transfer_fee_pct,
+            allow_short=allow_short)
         try:
             self.logger.info("使用向量化引擎执行回测")
 
@@ -600,8 +624,7 @@ class UnifiedBacktestEngine:
                     price_col=price_col,
                     initial_capital=initial_capital,
                     position_size=position_size,
-                    commission_pct=commission_pct,
-                    slippage_pct=slippage_pct,
+                    cost_model=cm,
                     stop_loss_pct=stop_loss_pct,
                     take_profit_pct=take_profit_pct,
                     max_holding_periods=max_holding_periods
@@ -614,8 +637,7 @@ class UnifiedBacktestEngine:
                     price_col=price_col,
                     initial_capital=initial_capital,
                     position_size=position_size,
-                    commission_pct=commission_pct,
-                    slippage_pct=slippage_pct
+                    cost_model=cm
                 )
 
             # 转换结果格式以兼容统一回测引擎的期望格式
@@ -625,57 +647,54 @@ class UnifiedBacktestEngine:
             if 'equity' not in results.columns and 'capital' in results.columns:
                 results['equity'] = results['capital']
 
-            # 添加交易记录（买入卖出配对，计算trade_profit）
+            # Trade reconstruction with the same CostModel (sell-side changes
+            # pay stamp tax; buy-side changes do not; min commission applies).
+            # Engines are all-in/all-out, so pairing is FIFO whole-position.
             self.trades = []
             if 'position' in results.columns:
                 position_changes = results['position'].diff()
                 trade_mask = position_changes.abs() > 0.001
                 if trade_mask.any():
                     trade_indices = np.where(trade_mask)[0]
-                    open_trades = []  # FIFO栈：记录开仓信息
+                    open_trades = []
                     for i in trade_indices:
                         change = position_changes.iloc[i]
                         price = results.iloc[i][price_col] if price_col in results.columns else 0
-                        capital = results.iloc[i]['capital'] if 'capital' in results.columns else 0
                         current_date = results.index[i] if hasattr(results.index, '__getitem__') else i
-
-                        if change > 0:  # 买入/开多
-                            direction = 1
-                            commission = max(abs(change) * price * commission_pct, min_commission)
-                            trade_info = {
+                        is_sell_txn = change < 0
+                        fees = cm.fees(abs(change) * price, is_sell=is_sell_txn)
+                        closing = open_trades and (
+                            (open_trades[0]['direction'] > 0 and is_sell_txn) or
+                            (open_trades[0]['direction'] < 0 and not is_sell_txn))
+                        if closing:
+                            entry = open_trades.pop(0)
+                            shares = entry['shares']
+                            direction = entry['direction']
+                            gross = (price - entry['entry_price']) * shares * direction
+                            total_fees = entry['fees_total'] + fees.total
+                            self.trades.append({
+                                'entry_date': entry['entry_date'],
+                                'entry_price': entry['entry_price'],
+                                'exit_date': current_date,
+                                'exit_price': price,
+                                'shares': shares,
+                                'direction': direction,
+                                'commission': entry['commission'] + fees.commission,
+                                'stamp_tax': entry['stamp_tax'] + fees.stamp_tax,
+                                'transfer_fee': entry['transfer_fee'] + fees.transfer_fee,
+                                'trade_profit': gross - total_fees,
+                            })
+                        else:
+                            open_trades.append({
                                 'entry_date': current_date,
                                 'entry_price': price,
                                 'shares': abs(change),
-                                'direction': direction,
-                                'commission': commission,
-                            }
-                            open_trades.append(trade_info)
-                        else:  # 卖出/平多
-                            if open_trades:
-                                entry_trade = open_trades.pop(0)  # FIFO匹配
-                                exit_price = price
-                                entry_price = entry_trade['entry_price']
-                                shares = entry_trade['shares']
-                                direction = entry_trade['direction']
-                                commission = entry_trade['commission'] + max(abs(change) * price * commission_pct, min_commission)
-                                entry_date = entry_trade['entry_date']
-
-                                if direction > 0:
-                                    trade_profit = (exit_price - entry_price) * shares - commission
-                                else:
-                                    trade_profit = (entry_price - exit_price) * shares - commission
-
-                                trade_info = {
-                                    'entry_date': entry_date,
-                                    'entry_price': entry_price,
-                                    'exit_date': current_date,
-                                    'exit_price': exit_price,
-                                    'shares': shares,
-                                    'direction': direction,
-                                    'commission': commission,
-                                    'trade_profit': trade_profit,
-                                }
-                                self.trades.append(trade_info)
+                                'direction': 1 if change > 0 else -1,
+                                'commission': fees.commission,
+                                'stamp_tax': fees.stamp_tax,
+                                'transfer_fee': fees.transfer_fee,
+                                'fees_total': fees.total,
+                            })
 
             # 向量化计算持仓每日盈亏（做多+做空）
             if 'position' in results.columns and price_col in results.columns:
@@ -715,8 +734,8 @@ class UnifiedBacktestEngine:
             self.logger.info("降级使用标准引擎")
             return self._run_core_backtest(
                 data, signal_col, price_col, initial_capital,
-                position_size, commission_pct, slippage_pct, min_commission,
-                None, None, None, True  # 使用默认参数
+                position_size, cm.commission_pct, cm.slippage_pct,
+                cm.min_commission, None, None, None, True, cost_model=cm
             )
 
     def _ensure_datetime_index(self, data: pd.DataFrame):
@@ -836,11 +855,17 @@ class UnifiedBacktestEngine:
             return df
 
     def _run_core_backtest(self, data: pd.DataFrame, signal_col: str, price_col: str,
-                           initial_capital: float, position_size: float, commission_pct: float,
-                           slippage_pct: float, min_commission: float,
-                           stop_loss_pct: Optional[float], take_profit_pct: Optional[float],
-                           max_holding_periods: Optional[int], enable_compound: bool,
-                           stamp_tax_pct: float = 0.001) -> pd.DataFrame:
+                           initial_capital: float, position_size: float,
+                           commission_pct: float = None, slippage_pct: float = None,
+                           min_commission: float = None,
+                           stop_loss_pct: Optional[float] = None,
+                           take_profit_pct: Optional[float] = None,
+                           max_holding_periods: Optional[int] = None,
+                           enable_compound: bool = True,
+                           stamp_tax_pct: float = None,
+                           transfer_fee_pct: float = None,
+                           allow_short: bool = None,
+                           cost_model=None) -> pd.DataFrame:
         """运行核心回测逻辑（基于修复版引擎）"""
 
         # 复制数据用于回测
@@ -867,7 +892,10 @@ class UnifiedBacktestEngine:
 
         # 预提取numpy数组，避免循环内pandas .iloc开销（性能提升约40-60%）
         # 预提取numpy数组和不变常量，避免循环内重复计算
-        cost_factor = commission_pct + slippage_pct
+        cm = resolve_cost_model(cost_model, commission_pct=commission_pct,
+            slippage_pct=slippage_pct, min_commission=min_commission,
+            stamp_tax_pct=stamp_tax_pct, transfer_fee_pct=transfer_fee_pct,
+            allow_short=allow_short)
         price_array = results[price_col].astype(float).values
         signal_array = results[signal_col].astype(float).values
         date_index = results.index
@@ -920,7 +948,9 @@ class UnifiedBacktestEngine:
             # 处理交易信号
             self._process_trading_signals(
                 results, i, trade_state, current_signal, current_price,
-                exit_triggered, exit_reason, enable_compound, commission_pct, slippage_pct, min_commission, position_size, stamp_tax_pct
+                exit_triggered, exit_reason, enable_compound, cm.commission_pct,
+                cm.slippage_pct, cm.min_commission, position_size,
+                cm.stamp_tax_pct, cost_model=cm
             )
 
             # 更新账户状态
@@ -947,11 +977,12 @@ class UnifiedBacktestEngine:
         columns_to_add = [
             'position', 'entry_price', 'entry_date', 'exit_price', 'exit_date',
             'holding_periods', 'exit_reason', 'capital', 'equity', 'returns',
-            'trade_profit', 'commission', 'shares', 'trade_value'
+            'trade_profit', 'commission', 'stamp_tax', 'transfer_fee',
+            'shares', 'trade_value'
         ]
 
         for col in columns_to_add:
-            if col in ['entry_price', 'exit_price', 'trade_profit', 'commission', 'returns', 'trade_value']:
+            if col in ['entry_price', 'exit_price', 'trade_profit', 'commission', 'stamp_tax', 'transfer_fee', 'returns', 'trade_value']:
                 results[col] = 0.0
             elif col in ['entry_date', 'exit_date', 'exit_reason']:
                 results[col] = None
@@ -1006,7 +1037,7 @@ class UnifiedBacktestEngine:
 
     def _calculate_execution_price(self, results: pd.DataFrame, i: int, 
                                    base_price: float, is_buy: bool, 
-                                   slippage_pct: float = 0.001) -> float:
+                                   slippage_pct: float = None) -> float:
         """
         计算实际成交价格（P0-3修复：支持多种成交模型）
         
@@ -1020,6 +1051,8 @@ class UnifiedBacktestEngine:
         Returns:
             float: 实际成交价格
         """
+        if slippage_pct is None:
+            slippage_pct = DEFAULT_COST_MODEL.slippage_pct
         execution_model = self._execution_model_cached
         
         if execution_model == 'vwap':
@@ -1039,7 +1072,7 @@ class UnifiedBacktestEngine:
 
     def _calculate_vwap_price(self, results: pd.DataFrame, i: int,
                               base_price: float, is_buy: bool,
-                              slippage_pct: float = 0.001) -> float:
+                              slippage_pct: float = None) -> float:
         """
         计算VWAP成交价格（成交量加权平均价格）
         
@@ -1055,6 +1088,8 @@ class UnifiedBacktestEngine:
         Returns:
             float: VWAP成交价格
         """
+        if slippage_pct is None:
+            slippage_pct = DEFAULT_COST_MODEL.slippage_pct
         try:
             if i > 0:
                 prev_row = results.iloc[i - 1]
@@ -1101,7 +1136,7 @@ class UnifiedBacktestEngine:
     
     def _calculate_random_price(self, results: pd.DataFrame, i: int,
                                 base_price: float, is_buy: bool,
-                                slippage_pct: float = 0.001) -> float:
+                                slippage_pct: float = None) -> float:
         """
         计算随机成交价格（模拟日内波动成交，使用前一日高低价避免look-ahead bias）
         
@@ -1115,6 +1150,8 @@ class UnifiedBacktestEngine:
         Returns:
             float: 随机成交价格
         """
+        if slippage_pct is None:
+            slippage_pct = DEFAULT_COST_MODEL.slippage_pct
         try:
             if i > 0:
                 prev_row = results.iloc[i - 1]
@@ -1151,149 +1188,136 @@ class UnifiedBacktestEngine:
     def _process_trading_signals(self, results: pd.DataFrame, i: int,
                                  trade_state: Dict[str, Any], signal: float,
                                  price: float, exit_triggered: bool, exit_reason: str,
-                                 enable_compound: bool, commission_pct: float = 0.001,
-                                 slippage_pct: float = 0.001, min_commission: float = 5.0,
-                                 position_size: float = 1.0, stamp_tax_pct: float = 0.001):
-        """处理交易信号"""
-        current_date = results.index[i]
-
-        # 如果需要平仓（信号变化或触发退出条件）
+                                 enable_compound: bool, commission_pct: float = None,
+                                 slippage_pct: float = None, min_commission: float = None,
+                                 position_size: float = 1.0, stamp_tax_pct: float = None,
+                                 transfer_fee_pct: float = None,
+                                 allow_short: bool = None, cost_model=None):
+        """处理交易信号. Costs from one CostModel; A-share short opening is
+        rejected unless allow_short (closing is never gated)."""
+        cm = resolve_cost_model(cost_model, commission_pct=commission_pct,
+            slippage_pct=slippage_pct, min_commission=min_commission,
+            stamp_tax_pct=stamp_tax_pct, transfer_fee_pct=transfer_fee_pct,
+            allow_short=allow_short)
         if trade_state['position'] != 0 and (signal == -trade_state['position'] or exit_triggered):
             self._execute_close_position(
-                results, i, trade_state, price, exit_reason or 'Signal', commission_pct, slippage_pct, min_commission, stamp_tax_pct)
-
-        # 如果需要开仓（当前无持仓且有信号）
-        if trade_state['position'] == 0 and signal != 0:
+                results, i, trade_state, price, exit_reason or 'Signal',
+                cost_model=cm)
+        if trade_state['position'] == 0 and signal != 0 and cm.can_open(signal, 0):
             self._execute_open_position(
-                results, i, trade_state, signal, price, enable_compound, commission_pct, slippage_pct, min_commission, position_size, stamp_tax_pct)
+                results, i, trade_state, signal, price, enable_compound,
+                position_size=position_size, cost_model=cm)
 
     def _execute_open_position(self, results: pd.DataFrame, i: int,
                                trade_state: Dict[str, Any], signal: float,
                                price: float, enable_compound: bool,
-                               commission_pct: float = 0.001, slippage_pct: float = 0.001,
-                               min_commission: float = 5.0, position_size: float = 0.9,
-                               stamp_tax_pct: float = 0.001):
-        """执行开仓"""
+                               commission_pct: float = None, slippage_pct: float = None,
+                               min_commission: float = None, position_size: float = 0.9,
+                               stamp_tax_pct: float = None,
+                               transfer_fee_pct: float = None,
+                               allow_short: bool = None, cost_model=None):
+        """执行开仓 (long by default; short only if CostModel.allow_short)."""
+        cm = resolve_cost_model(cost_model, commission_pct=commission_pct,
+            slippage_pct=slippage_pct, min_commission=min_commission,
+            stamp_tax_pct=stamp_tax_pct, transfer_fee_pct=transfer_fee_pct,
+            allow_short=allow_short)
+        if not cm.can_open(signal, trade_state['position']):
+            return  # A-share: short opening rejected, stay flat
         current_date = results.index[i]
         t_exec = time.perf_counter()
         direction = "LONG" if signal > 0 else "SHORT"
-
-        actual_price = self._calculate_execution_price(results, i, price, signal > 0, slippage_pct)
-        
-        if signal > 0:
-            trade_state['position'] = 1
-        else:
-            trade_state['position'] = -1
-
-        # 复利计算：使用当前总权益计算仓位
-        if enable_compound:
-            available_capital = trade_state['current_equity'] * position_size
-        else:
-            available_capital = trade_state['current_capital'] * position_size
-
-        # 计算可买股数 - 添加极端价格保护（预留佣金空间）
-        if actual_price <= 0:
+        is_buy = signal > 0
+        actual_price = self._calculate_execution_price(
+            results, i, price, is_buy, cm.slippage_pct)
+        available_capital = (trade_state['current_equity'] if enable_compound
+                             else trade_state['current_capital']) * position_size
+        if actual_price <= 0 or available_capital <= 0:
             shares = 0
+        elif is_buy:
+            # exact incl. min commission/transfer at the actual fill price
+            # (vwap/random models differ from fixed slippage); int shares
+            shares = int(available_capital / (actual_price * (
+                1.0 + cm.commission_pct + cm.transfer_fee_pct)))
+            if shares * actual_price * cm.commission_pct < cm.min_commission:
+                shares = int((available_capital - cm.min_commission) / (
+                    actual_price * (1.0 + cm.transfer_fee_pct))) \
+                    if available_capital > cm.min_commission else 0
         else:
-            adjusted_price = actual_price * (1 + commission_pct)
-            raw_shares = available_capital / adjusted_price
-            if raw_shares > 1e9:
-                shares = int(1e9)
-            elif raw_shares < 0:
-                shares = 0
-            else:
-                shares = int(raw_shares)
-
+            shares = int(available_capital / actual_price)
         if shares > 0:
             trade_value = shares * actual_price
-            commission = max(trade_value * commission_pct, min_commission)
-            is_sell = signal < 0
-            stamp_tax = trade_value * stamp_tax_pct if is_sell else 0.0
-            total_cost = trade_value + commission
-
-            # 更新交易状态
+            fees = cm.fees(trade_value, is_sell=not is_buy)
+            trade_state['position'] = 1 if is_buy else -1
             trade_state['entry_price'] = actual_price
             trade_state['entry_date'] = current_date
             trade_state['shares'] = shares
             trade_state['entry_value'] = trade_value
             trade_state['holding_periods'] = 0
-
-            # 更新资金
-            if signal > 0:
-                trade_state['current_capital'] -= total_cost
+            if is_buy:
+                trade_state['current_capital'] -= trade_value + fees.total
             else:
-                trade_state['current_capital'] += (trade_value - commission - stamp_tax)
-
-            # 记录到结果中 - 确保数据类型正确
+                trade_state['current_capital'] += trade_value - fees.total
             results.loc[results.index[i], 'position'] = int(trade_state['position'])
             results.loc[results.index[i], 'entry_price'] = float(actual_price)
             results.loc[results.index[i], 'entry_date'] = current_date
             results.loc[results.index[i], 'shares'] = int(shares)
-            results.loc[results.index[i], 'commission'] = float(commission)
-            results.loc[results.index[i], 'trade_value'] = float(trade_value)
-
-            # 记录交易
-            trade = {
+            results.loc[results.index[i], 'commission'] = float(fees.commission)
+            if 'stamp_tax' in results.columns:
+                results.loc[results.index[i], 'stamp_tax'] = float(fees.stamp_tax)
+            if 'transfer_fee' in results.columns:
+                results.loc[results.index[i], 'transfer_fee'] = float(fees.transfer_fee)
+            self.trades.append({
                 'entry_date': current_date,
                 'entry_price': actual_price,
                 'position': trade_state['position'],
                 'shares': shares,
-                'commission': commission,
-                'stamp_tax': stamp_tax,
-                'entry_value': trade_value
-            }
-            self.trades.append(trade)
-
+                'commission': fees.commission,
+                'stamp_tax': fees.stamp_tax,
+                'transfer_fee': fees.transfer_fee,
+                'entry_value': trade_value,
+            })
             t_elapsed = time.perf_counter() - t_exec
             if t_elapsed > 0.001:
-                self.logger.debug(f"[交易执行] OPEN {direction} | price={actual_price:.4f} | shares={shares} | commission={commission:.2f} | 耗时={t_elapsed*1000:.2f}ms")
+                self.logger.debug(f"[交易执行] OPEN {direction} | price={actual_price:.4f} | shares={shares} | commission={fees.commission:.2f} | stamp={fees.stamp_tax:.2f} | 耗时={t_elapsed*1000:.2f}ms")
 
     def _execute_close_position(self, results: pd.DataFrame, i: int,
                                 trade_state: Dict[str, Any], price: float, exit_reason: str,
-                                commission_pct: float = 0.001, slippage_pct: float = 0.001,
-                                min_commission: float = 5.0, stamp_tax_pct: float = 0.001):
-        """执行平仓"""
+                                commission_pct: float = None, slippage_pct: float = None,
+                                min_commission: float = None, stamp_tax_pct: float = None,
+                                transfer_fee_pct: float = None,
+                                allow_short: bool = None, cost_model=None):
+        """执行平仓. Sell-close pays stamp tax; cover (buy) does not."""
         if trade_state['position'] == 0:
             return
-
+        cm = resolve_cost_model(cost_model, commission_pct=commission_pct,
+            slippage_pct=slippage_pct, min_commission=min_commission,
+            stamp_tax_pct=stamp_tax_pct, transfer_fee_pct=transfer_fee_pct,
+            allow_short=allow_short)
         current_date = results.index[i]
-        t_exec = time.perf_counter()
-        prev_position = trade_state['position']
-        prev_shares = trade_state.get('shares', 0)
-
         is_sell = trade_state['position'] > 0
-        actual_price = self._calculate_execution_price(results, i, price, not is_sell, slippage_pct)
-        
+        actual_price = self._calculate_execution_price(
+            results, i, price, not is_sell, cm.slippage_pct)
         trade_value = trade_state['shares'] * actual_price
-        commission = max(trade_value * commission_pct, min_commission)
-        stamp_tax = trade_value * stamp_tax_pct if is_sell else 0.0
-
-        # 计算交易收益
+        fees = cm.fees(trade_value, is_sell=is_sell)
         if trade_state['position'] > 0:
-            trade_profit = trade_state['shares'] * \
-                (actual_price - trade_state['entry_price'])
+            trade_profit = trade_state['shares'] * (actual_price - trade_state['entry_price'])
         else:
-            trade_profit = trade_state['shares'] * \
-                (trade_state['entry_price'] - actual_price)
-
-        # 扣除手续费
-        net_profit = trade_profit - commission - stamp_tax
-
-        # 更新资金
-        if trade_state['position'] > 0:
-            trade_state['current_capital'] += (trade_state['shares'] * actual_price - commission - stamp_tax)
+            trade_profit = trade_state['shares'] * (trade_state['entry_price'] - actual_price)
+        net_profit = trade_profit - fees.total
+        if is_sell:
+            trade_state['current_capital'] += trade_value - fees.total
         else:
-            trade_state['current_capital'] -= (trade_value + commission)
-
-        # 记录到结果中
+            trade_state['current_capital'] -= trade_value + fees.total
         results.loc[results.index[i], 'exit_price'] = float(actual_price)
         results.loc[results.index[i], 'exit_date'] = current_date
         results.loc[results.index[i], 'exit_reason'] = exit_reason
         results.loc[results.index[i], 'trade_profit'] = float(net_profit)
-        results.loc[results.index[i], 'commission'] += float(commission)
+        results.loc[results.index[i], 'commission'] += float(fees.commission)
+        if 'stamp_tax' in results.columns:
+            results.loc[results.index[i], 'stamp_tax'] += float(fees.stamp_tax)
+        if 'transfer_fee' in results.columns:
+            results.loc[results.index[i], 'transfer_fee'] += float(fees.transfer_fee)
         results.loc[results.index[i], 'holding_periods'] = int(trade_state['holding_periods'])
-
-        # 更新最后一笔交易记录
         if self.trades:
             self.trades[-1].update({
                 'exit_date': current_date,
@@ -1301,11 +1325,10 @@ class UnifiedBacktestEngine:
                 'exit_reason': exit_reason,
                 'holding_periods': trade_state['holding_periods'],
                 'trade_profit': net_profit,
-                'exit_commission': commission,
-                'exit_stamp_tax': stamp_tax
+                'exit_commission': fees.commission,
+                'exit_stamp_tax': fees.stamp_tax,
+                'exit_transfer_fee': fees.transfer_fee,
             })
-
-        # 重置持仓状态
         trade_state['position'] = 0
         trade_state['entry_price'] = 0.0
         trade_state['entry_date'] = None
