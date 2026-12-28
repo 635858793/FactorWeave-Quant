@@ -4,7 +4,42 @@
 
 import numpy as np
 import pandas as pd
-from loguru import logger
+try:
+    from loguru import logger
+except ImportError:
+    import logging
+    logger = logging.getLogger(__name__)
+
+
+def _causal_min_hold(signal: pd.Series, min_hold_periods: int) -> pd.Series:
+    """Causal version of the min-hold filter.
+
+    The old filter cancelled a signal whose TOTAL run length (including
+    future bars) was < min_hold -- lookahead: bar t's signal depended on
+    bar t+1. Here a new signal only takes effect after it has persisted
+    for ``min_hold_periods`` consecutive bars (confirmation delay), and
+    dropping back to 0/flat is immediate. Only past/current bars are used.
+    """
+    if min_hold_periods <= 1:
+        return signal
+    out = np.zeros(len(signal), dtype=float)
+    current = 0.0
+    pending = 0.0
+    pending_len = 0
+    for i, v in enumerate(signal.values):
+        if v == current:
+            pending, pending_len = v, 0
+        elif v == 0:
+            current, pending, pending_len = 0.0, 0.0, 0
+        else:
+            if v == pending:
+                pending_len += 1
+            else:
+                pending, pending_len = v, 1
+            if pending_len >= min_hold_periods:
+                current, pending, pending_len = v, v, 0
+        out[i] = current
+    return pd.Series(out, index=signal.index)
 
 def generate_enhanced_trading_signals(df):
     """
@@ -49,20 +84,8 @@ def generate_enhanced_trading_signals(df):
     # 计算信号变化
     result_df['signal_change'] = result_df['signal'].diff().fillna(0)
 
-    # 信号消除 - 当信号持续少于min_hold_periods天时取消信号
-    min_hold_periods = 2
-
-    buy_signals = result_df['signal'] == 1
-    buy_runs = buy_signals.astype(int).diff().ne(0).cumsum()
-    buy_run_lengths = buy_signals.groupby(buy_runs).transform('sum')
-    short_buy_mask = buy_signals & (buy_run_lengths < min_hold_periods)
-    result_df.loc[short_buy_mask, 'signal'] = 0
-
-    sell_signals = result_df['signal'] == -1
-    sell_runs = sell_signals.astype(int).diff().ne(0).cumsum()
-    sell_run_lengths = sell_signals.groupby(sell_runs).transform('sum')
-    short_sell_mask = sell_signals & (sell_run_lengths < min_hold_periods)
-    result_df.loc[short_sell_mask, 'signal'] = 0
+    # 因果最小持有过滤（确认延迟），不再用未来 run 长度取消信号
+    result_df['signal'] = _causal_min_hold(result_df['signal'], 2)
 
     # 应用市场状态过滤（如果有）
     if 'market_state' in result_df.columns:
@@ -77,7 +100,9 @@ def generate_enhanced_trading_signals(df):
     signals = result_df['signal'].values
     changed = np.concatenate([[True], signals[1:] != signals[:-1]])
     result_df['trade_signal'] = np.where(changed, signals, 0)
-    result_df['position'] = result_df['trade_signal'].replace(0, np.nan).ffill().fillna(0).astype(int)
+    # Position IS the signal state (1 long / -1 short-or-exit / 0 flat).
+    # The old ffill-of-nonzero meant position never returned to flat.
+    result_df['position'] = result_df['signal'].astype(int)
 
     return result_df
 
@@ -195,6 +220,6 @@ def optimize_signal_generation(df):
     signals = result_df['final_signal'].values
     changed = np.concatenate([[True], signals[1:] != signals[:-1]])
     result_df['trade_signal'] = np.where(changed, signals, 0)
-    result_df['position'] = result_df['trade_signal'].replace(0, np.nan).ffill().fillna(0).astype(int)
+    result_df['position'] = result_df['final_signal'].astype(int)
 
     return result_df

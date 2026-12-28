@@ -54,8 +54,12 @@ class CostModel:
             v = getattr(self, name)
             if not (0.0 <= float(v) < 1.0):
                 raise ValueError(f"{name} must be in [0, 1): {v!r}")
-        if float(self.min_commission) < 0:
-            raise ValueError(f"min_commission must be >= 0: {self.min_commission!r}")
+        # NaN comparisons are False, so check finiteness explicitly:
+        # CostModel(min_commission=nan) used to be accepted.
+        import math
+        if not math.isfinite(float(self.min_commission)) \
+                or float(self.min_commission) < 0:
+            raise ValueError(f"min_commission must be finite >= 0: {self.min_commission!r}")
 
     # ---- prices / fees -------------------------------------------------
     def execution_price(self, price: float, is_buy: bool) -> float:

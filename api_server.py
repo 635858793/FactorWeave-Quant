@@ -150,7 +150,7 @@ _tenants.register_hash("legacy", os.environ.get("HIKYUU_PLAN", "free"), _hash_ke
 
 class SecurityMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request: Request, call_next):
-        if request.url.path.startswith("/api/"):
+        if request.url.path.startswith("/api/") and request.url.path != "/api/health":
             _tenant = _tenants.authenticate(request.headers.get("X-API-Key"))
             if _tenant is None:
                 return JSONResponse(status_code=401, content={"detail": "Invalid or missing API key"})
@@ -216,7 +216,7 @@ def run_backtest(params: Dict[str, Any]):
             'signal_col': str,       # 信号列名，默认'signal'
             'price_col': str,        # 价格列名，默认'close'
             'initial_capital': float,# 初始资金，默认100000
-            'commission_pct': float, # 手续费比例，默认0.001
+            'commission_pct': float, # 手续费比例，默认万2.5(CostModel)
             'slippage_pct': float,  # 滑点比例，默认0.001
             'stop_loss_pct': float,  # 止损比例（可选）
             'take_profit_pct': float,# 止盈比例（可选）
@@ -258,8 +258,10 @@ def run_backtest(params: Dict[str, Any]):
 
         price_col = params.get('price_col', 'close')
         initial_capital = params.get('initial_capital', 100000)
-        commission_pct = params.get('commission_pct', 0.001)
-        slippage_pct = params.get('slippage_pct', 0.001)
+        # None -> UnifiedBacktestEngine CostModel defaults (万2.5/滑点0.1%);
+        # explicit 0.001 here used to override them with the old 0.1% rate.
+        commission_pct = params.get('commission_pct')
+        slippage_pct = params.get('slippage_pct')
         
         stop_loss_pct = params.get('stop_loss_pct')
         take_profit_pct = params.get('take_profit_pct')
@@ -794,8 +796,8 @@ def ai_optimize_params(params: Dict[str, Any]):
                     signal_col='signal',
                     price_col=price_col,
                     initial_capital=initial_capital,
-                    commission_pct=0.001,
-                    slippage_pct=0.001
+                    commission_pct=None,  # CostModel defaults
+                    slippage_pct=None
                 )
 
                 score = result.get('sharpe_ratio', 0)

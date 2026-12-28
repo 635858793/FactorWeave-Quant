@@ -50,8 +50,17 @@ def calculate_atr(df: pd.DataFrame, timeperiod: int = 14) -> pd.DataFrame:
             tr3 = (low - close.shift(1)).abs()
             tr = pd.DataFrame({'tr1': tr1, 'tr2': tr2, 'tr3': tr3}).max(axis=1)
 
-            # 计算ATR
-            atr = tr.ewm(alpha=1.0/timeperiod, adjust=False).mean()
+            # Wilder ATR: SMA of first `timeperiod` TRs (bars 1..period)
+            # seeds the recursion; first value at index=timeperiod, as
+            # TA-Lib. ewm-from-bar-1 understated early ATR.
+            tr_arr = tr.values.astype('float64')
+            atr_arr = np.full(len(tr_arr), np.nan)
+            if len(tr_arr) > timeperiod and timeperiod > 0:
+                atr_arr[timeperiod] = np.mean(tr_arr[1:timeperiod + 1])
+                for i in range(timeperiod + 1, len(tr_arr)):
+                    atr_arr[i] = (atr_arr[i - 1] * (timeperiod - 1)
+                                  + tr_arr[i]) / timeperiod
+            atr = pd.Series(atr_arr, index=close.index)
 
             result['ATR'] = atr
 
@@ -92,8 +101,17 @@ def calculate_natr(df: pd.DataFrame, timeperiod: int = 14) -> pd.DataFrame:
             tr3 = (low - close.shift(1)).abs()
             tr = pd.DataFrame({'tr1': tr1, 'tr2': tr2, 'tr3': tr3}).max(axis=1)
 
-            # 计算ATR
-            atr = tr.ewm(alpha=1.0/timeperiod, adjust=False).mean()
+            # Wilder ATR: SMA of first `timeperiod` TRs (bars 1..period)
+            # seeds the recursion; first value at index=timeperiod, as
+            # TA-Lib. ewm-from-bar-1 understated early ATR.
+            tr_arr = tr.values.astype('float64')
+            atr_arr = np.full(len(tr_arr), np.nan)
+            if len(tr_arr) > timeperiod and timeperiod > 0:
+                atr_arr[timeperiod] = np.mean(tr_arr[1:timeperiod + 1])
+                for i in range(timeperiod + 1, len(tr_arr)):
+                    atr_arr[i] = (atr_arr[i - 1] * (timeperiod - 1)
+                                  + tr_arr[i]) / timeperiod
+            atr = pd.Series(atr_arr, index=close.index)
 
             natr = 100 * atr / close.replace(0, np.nan)
 
@@ -128,7 +146,8 @@ def calculate_stddev(df: pd.DataFrame, timeperiod: int = 5, nbdev: float = 1.0) 
             )
         else:
             # 使用pandas实现
-            stddev = close.rolling(window=timeperiod).std() * nbdev
+            # Population std (ddof=0) like TA-Lib STDDEV/BBANDS
+            stddev = close.rolling(window=timeperiod).std(ddof=0) * nbdev
 
             result['STDDEV'] = stddev
 

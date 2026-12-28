@@ -184,10 +184,10 @@ class CommissionCalculator(QDialog):
         # 佣金费率
         rate_layout.addWidget(QLabel("佣金费率:"), 0, 0)
         self.commission_rate = QDoubleSpinBox()
-        self.commission_rate.setRange(0.0001, 0.01)
+        self.commission_rate.setRange(0.0, 1.0)  # 百分比单位: 0.025 = 0.025% = 万2.5
         self.commission_rate.setDecimals(4)
         self.commission_rate.setSuffix("%")
-        self.commission_rate.setSingleStep(0.0001)
+        self.commission_rate.setSingleStep(0.005)
         rate_layout.addWidget(self.commission_rate, 0, 1)
 
         # 最低佣金
@@ -201,7 +201,7 @@ class CommissionCalculator(QDialog):
         # 印花税费率（仅卖出）
         rate_layout.addWidget(QLabel("印花税费率:"), 2, 0)
         self.stamp_tax_rate = QDoubleSpinBox()
-        self.stamp_tax_rate.setRange(0.0, 0.01)
+        self.stamp_tax_rate.setRange(0.0, 1.0)  # 百分比单位: 0.05 = 0.05%
         self.stamp_tax_rate.setDecimals(4)
         self.stamp_tax_rate.setSuffix("%")
         rate_layout.addWidget(self.stamp_tax_rate, 2, 1)
@@ -209,7 +209,7 @@ class CommissionCalculator(QDialog):
         # 过户费费率
         rate_layout.addWidget(QLabel("过户费费率:"), 3, 0)
         self.transfer_fee_rate = QDoubleSpinBox()
-        self.transfer_fee_rate.setRange(0.0, 0.01)
+        self.transfer_fee_rate.setRange(0.0, 1.0)  # 百分比单位: 0.001 = 0.001% = 万0.1
         self.transfer_fee_rate.setDecimals(4)
         self.transfer_fee_rate.setSuffix("%")
         rate_layout.addWidget(self.transfer_fee_rate, 3, 1)
@@ -280,6 +280,12 @@ class CommissionCalculator(QDialog):
         """连接信号"""
         self.stock_price.valueChanged.connect(self._update_trade_amount)
         self.quantity.valueChanged.connect(self._update_trade_amount)
+        # 任一输入变化即重算, 避免结果区停留在旧值/空值
+        for _w in (self.stock_price, self.quantity, self.commission_rate,
+                   self.min_commission, self.stamp_tax_rate,
+                   self.transfer_fee_rate):
+            _w.valueChanged.connect(self._calculate_fees)
+        self.trade_type.currentTextChanged.connect(self._calculate_fees)
         self.calculate_btn.clicked.connect(self._calculate_fees)
         self.reset_btn.clicked.connect(self._reset_values)
 
@@ -289,14 +295,23 @@ class CommissionCalculator(QDialog):
         self.stock_price.setValue(10.00)
         self.quantity.setValue(1000)
 
-        # 设置默认费率
-        self.commission_rate.setValue(0.03)  # 万分之3
-        self.min_commission.setValue(5.0)    # 最低5元
-        self.stamp_tax_rate.setValue(0.1)    # 千分之1
-        self.transfer_fee_rate.setValue(0.002)  # 万分之0.2
+        # 设置默认费率: 与 core.cost_model.DEFAULT_COST_MODEL 单一口径一致
+        # (佣金万2.5/最低5元/印花税0.05%仅卖出/过户费万0.1), 百分比单位
+        try:
+            from core.cost_model import DEFAULT_COST_MODEL as _cm
+            self.commission_rate.setValue(_cm.commission_pct * 100)
+            self.min_commission.setValue(_cm.min_commission)
+            self.stamp_tax_rate.setValue(_cm.stamp_tax_pct * 100)
+            self.transfer_fee_rate.setValue(_cm.transfer_fee_pct * 100)
+        except Exception:
+            self.commission_rate.setValue(0.025)  # 万2.5
+            self.min_commission.setValue(5.0)
+            self.stamp_tax_rate.setValue(0.05)    # 0.05% (2023-08减半)
+            self.transfer_fee_rate.setValue(0.001)  # 万0.1
 
-        # 更新交易金额
+        # 更新交易金额并立即算出默认结果 (此前打开时结果区为空)
         self._update_trade_amount()
+        self._calculate_fees()
 
         # 设置券商对比信息
         self._set_broker_comparison()
@@ -371,10 +386,10 @@ class CommissionCalculator(QDialog):
 主要券商费率对比（仅供参考）：
 
 券商          佣金费率    最低佣金    印花税      过户费
-华泰证券      万2.5      5元        千1(卖)     万0.2
-中信证券      万2.5      5元        千1(卖)     万0.2  
-国泰君安      万2.5      5元        千1(卖)     万0.2
-招商证券      万2.5      5元        千1(卖)     万0.2
+华泰证券      万2.5      5元        0.05%(卖)  万0.1
+中信证券      万2.5      5元        0.05%(卖)  万0.1
+国泰君安      万2.5      5元        0.05%(卖)  万0.1
+招商证券      万2.5      5元        0.05%(卖)  万0.1
 
 注：实际费率请以券商最新公布为准
         """
@@ -386,8 +401,8 @@ class CommissionCalculator(QDialog):
 股票交易费用计算说明：
 
 1. 佣金：由证券公司收取，买卖双向收取
-2. 印花税：由国家征收，仅卖出时收取，费率千分之1
-3. 过户费：由中国结算收取，买卖双向收取，费率万分之0.2
+2. 印花税：由国家征收，仅卖出时收取，费率0.05%（2023年8月起减半）
+3. 过户费：由中国结算收取，买卖双向收取，费率万分之0.1
 
 计算公式：
 - 佣金 = max(交易金额 × 佣金费率, 最低佣金)

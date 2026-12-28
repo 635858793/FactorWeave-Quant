@@ -4,8 +4,11 @@
 
 import numpy as np
 import pandas as pd
-import matplotlib.pyplot as plt
-from loguru import logger
+try:
+    from loguru import logger
+except ImportError:
+    import logging
+    logger = logging.getLogger(__name__)
 
 def detect_market_regime(df, price_col='close', window=200, threshold=0.1, regime_window=20):
     """
@@ -60,12 +63,11 @@ def detect_market_regime(df, price_col='close', window=200, threshold=0.1, regim
     # 默认已经设置为0
 
     # 平滑市场状态，避免频繁切换
+    # fillna BEFORE astype(int): warmup NaNs made this raise
+    # IntCastingNaNError on every call.
     result_df['market_state'] = result_df['raw_market_state'].rolling(
         window=regime_window
-    ).mean().round(0).astype(int)
-
-    # 填充NaN值
-    result_df['market_state'] = result_df['market_state'].fillna(0)
+    ).mean().round(0).fillna(0).astype(int)
 
     return result_df
 

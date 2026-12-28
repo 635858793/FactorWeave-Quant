@@ -23,14 +23,17 @@ from core.cost_model import (  # noqa: F401  (single cost source, re-exported)
 
 # ---------- price limit / suspension / T+1 ----------
 def price_limit_pct(code: str, is_st: bool = False) -> Optional[float]:
-    """Daily limit fraction; None = no limit (BJ new listings first day etc. caller decides)."""
+    """Daily limit fraction by board. ST only narrows the MAIN board to
+    5%: ChiNext/STAR ST shares still move 20% and Beijing ST 30% (the old
+    code returned 5% for every ST share). New-listing no-limit windows are
+    the caller's decision."""
     c = "".join(ch for ch in str(code) if ch.isdigit())[-6:]
-    if is_st:
-        return 0.05
     if c.startswith(("688", "689", "300", "301")):  # STAR / ChiNext
         return 0.20
     if c.startswith(("4", "8", "920")):  # Beijing
         return 0.30
+    if is_st:
+        return 0.05
     return 0.10
 
 
@@ -38,14 +41,22 @@ def limit_prices(prev_close: float, code: str, is_st: bool = False) -> Tuple[Opt
     pct = price_limit_pct(code, is_st)
     if pct is None or prev_close <= 0:
         return None, None
-    # A-share tick rounding to 0.01
-    return round(prev_close * (1 + pct) + 1e-9, 2), round(prev_close * (1 - pct) + 1e-9, 2)
+    # A-share tick rounding to 0.01, half-up (exchange rule); Python
+    # round() is banker's rounding and misprices exact .005 cases.
+    from decimal import Decimal, ROUND_HALF_UP
+    def _tick(v: float) -> float:
+        return float(Decimal(str(v)).quantize(
+            Decimal("0.01"), rounding=ROUND_HALF_UP))
+    return _tick(prev_close * (1 + pct)), _tick(prev_close * (1 - pct))
 
 
 def is_suspended(volume: Optional[float] = None, tradestatus: Any = None) -> bool:
     if tradestatus is not None and str(tradestatus) in ("0", "False", "false", "停牌"):
         return True
-    return volume is not None and float(volume) <= 0
+    if volume is None:
+        return False
+    v = float(volume)
+    return v != v or v <= 0  # NaN volume = no trade data, treat suspended
 
 
 @dataclass(frozen=True)
@@ -60,6 +71,10 @@ def tradeability(code: str, price: float, prev_close: Optional[float] = None,
                  is_st: bool = False, sellable_qty: Optional[float] = None) -> Tradeability:
     """Limit-up blocks buys (queue), limit-down blocks sells, suspension blocks both,
     T+1: sellable_qty is quantity bought before today."""
+    import math
+    if price is None or not math.isfinite(float(price)) or float(price) <= 0:
+        # NaN price used to pass every comparison -> tradeable both ways.
+        return Tradeability(False, False, "invalid_price")
     if is_suspended(volume, tradestatus):
         return Tradeability(False, False, "suspended")
     can_buy = can_sell = True
@@ -99,11 +114,16 @@ def action_multiplier(a: CorpAction) -> float:
     Multiplier = ref / ex_price. Without ref_close, cash/rights cannot be
     factored exactly -> only share-count part is applied (caller must flag).
     """
+    if a.cash_per_share < 0 or a.bonus_ratio < 0 or a.rights_ratio < 0 \
+            or a.rights_price < 0:
+        raise ValueError(f"negative corporate-action term: {a!r}")
     share = 1.0 + a.bonus_ratio + a.rights_ratio
     if a.ref_close and a.ref_close > 0 and (a.cash_per_share or a.rights_ratio):
         ex = (a.ref_close - a.cash_per_share + a.rights_ratio * a.rights_price) / share
-        if ex > 0:
-            return a.ref_close / ex
+        if ex <= 0:
+            raise ValueError(
+                f"cash dividend >= ref close (unit error, per-10?): {a!r}")
+        return a.ref_close / ex
     return share
 
 
@@ -111,6 +131,14 @@ def adjustment_factors(dates: Sequence[date], actions: Sequence[CorpAction],
                        adj_type: str = "hfq") -> List[float]:
     """Each action applied exactly once, from its ex_date onward (HFQ).
     QFQ = HFQ / latest HFQ so the most recent price is unchanged."""
+    adj_type = str(adj_type).lower()
+    if adj_type not in ("hfq", "qfq", "none"):
+        raise ValueError(f"unknown adj_type: {adj_type!r} (want qfq/hfq/none)")
+    dates = list(dates)
+    if any(dates[i] > dates[i + 1] for i in range(len(dates) - 1)):
+        # Cumulative scan assumes ascending dates; unsorted input silently
+        # produced wrong factors. Sort upstream, don't guess here.
+        raise ValueError("adjustment_factors: dates must be ascending")
     acts = sorted(actions, key=lambda a: a.ex_date)
     out, cum, i = [], 1.0, 0
     for d in dates:
@@ -173,6 +201,8 @@ class IdempotencyRegistry:
     """client_order_id -> order_id; retry with same key returns original, never duplicates."""
 
     def __init__(self, max_entries: int = 100_000):
+        if max_entries < 1:
+            raise ValueError(f"max_entries must be >= 1: {max_entries}")
         self._map: Dict[str, str] = {}
         self._lock = threading.Lock()
         self._max = max_entries
@@ -216,3 +246,32 @@ def parse_date(v: Any) -> date:
     if isinstance(v, date):
         return v
     return datetime.fromisoformat(str(v)[:10]).date()
+
+
+def corp_action_from_dividend_event(event: Any,
+                                    ref_close: Optional[float] = None
+                                    ) -> CorpAction:
+    """Map a DividendEvent (AKShare stock_dividend_cnftp fields) to a
+    CorpAction without double counting.
+
+    Field semantics: stock_dividend = 每股送股比例， stock_split is filled
+    from 每股转增比例 (capitalisation issue, despite the name), and
+    bonus_shares = 送转股比例 = 送股 + 转增. The old mapping summed
+    bonus_shares + stock_dividend AND put stock_split in rights_ratio,
+    counting 转增 twice and inventing a rights issue. Rights issues are
+    not in this feed, so rights_ratio stays 0.
+    """
+    ex_raw = getattr(event, "dividend_date", None) or getattr(
+        event, "announcement_date", None)
+    bonus = (float(getattr(event, "stock_dividend", 0) or 0)
+             + float(getattr(event, "stock_split", 0) or 0))
+    if bonus == 0.0:
+        bonus = float(getattr(event, "bonus_shares", 0) or 0)
+    return CorpAction(
+        ex_date=parse_date(ex_raw),
+        cash_per_share=float(getattr(event, "cash_dividend", 0) or 0),
+        bonus_ratio=bonus,
+        rights_ratio=0.0,
+        rights_price=0.0,
+        ref_close=ref_close,
+    )

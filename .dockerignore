@@ -1,0 +1,5 @@
+config/*.key
+config/.llm_key
+.git
+__pycache__
+*.pyc

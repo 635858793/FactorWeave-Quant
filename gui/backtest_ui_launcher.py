@@ -91,7 +91,7 @@ except ImportError:
                 },
                 'backtest': {
                     'default_capital': 100000,
-                    'commission_pct': 0.001
+                    'commission_pct': 0.00025  # CostModel 万2.5
                 }
             }
 

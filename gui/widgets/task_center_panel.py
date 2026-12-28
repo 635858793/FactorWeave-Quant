@@ -19,6 +19,16 @@ class TaskCenterPanel(QWidget):
         self.summary = QLabel("0 运行 · 0 完成"); self.summary.setObjectName("muted")
         head.addWidget(self.title); head.addStretch(); head.addWidget(self.summary)
         lay.addLayout(head)
+        # 暂停/取消/清理: 对选中任务发信号 (此前只有信号声明、无按钮, 永远发不出)
+        btns = QHBoxLayout()
+        self.pause_btn = QPushButton("暂停"); self.pause_btn.setAccessibleName("暂停选中任务")
+        self.cancel_btn = QPushButton("取消"); self.cancel_btn.setAccessibleName("取消选中任务")
+        self.clear_btn = QPushButton("清理已完成"); self.clear_btn.setAccessibleName("清理已完成任务")
+        self.pause_btn.clicked.connect(lambda: self._emit_selected(self.pause_requested))
+        self.cancel_btn.clicked.connect(lambda: self._emit_selected(self.cancel_requested))
+        self.clear_btn.clicked.connect(self.clear_finished)
+        for b in (self.pause_btn, self.cancel_btn, self.clear_btn): btns.addWidget(b)
+        btns.addStretch(); lay.addLayout(btns)
         self.tree = QTreeWidget(); self.tree.setAccessibleName("任务列表")
         self.tree.setHeaderLabels(["任务", "状态", "进度", "剩余"])
         self.tree.setColumnWidth(0, 220); self.tree.setAlternatingRowColors(True)
@@ -26,7 +36,32 @@ class TaskCenterPanel(QWidget):
         lay.addWidget(self.tree)
         self._items = {}
 
+    def _emit_selected(self, signal):
+        it = self.tree.currentItem()
+        while it is not None and it.parent() is not None:
+            it = it.parent()
+        if it is not None:
+            tid = it.data(0, Qt.UserRole)
+            if tid is not None: signal.emit(str(tid))
+
+    def clear_finished(self):
+        for tid, it in list(self._items.items()):
+            if it.text(1) in ("完成", "失败", "已取消"):
+                self.tree.takeTopLevelItem(self.tree.indexOfTopLevelItem(it))
+                del self._items[tid]
+        self._refresh_summary()
+
+    def remove(self, tid):
+        it = self._items.pop(tid, None)
+        if it is not None:
+            self.tree.takeTopLevelItem(self.tree.indexOfTopLevelItem(it))
+            self._refresh_summary()
+
     def upsert(self, tid, title, progress=0, status="运行", eta="", detail=""):
+        # 进度钳位 0-100 并取整 (此前 150% / 33.333% 原样显示)
+        try: progress = int(round(float(progress)))
+        except (TypeError, ValueError): progress = 0
+        progress = max(0, min(100, progress))
         it = self._items.get(tid)
         if it is None:
             it = QTreeWidgetItem([title, status, f"{progress}%", eta])

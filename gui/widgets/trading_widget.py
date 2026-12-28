@@ -38,6 +38,15 @@ def _import_theme_manager():
 # log_structured已替换为直接的logger调用
 from core.containers import get_service_container
 
+def _trade_fee(amount, is_sell):
+    """本地交易记录费用: CostModel 全口径 (佣金万2.5最低5元+印花0.05%仅卖+过户万0.1)。
+    此前只算 amount*0.0003, 小额单漏最低佣金、卖出漏印花税。"""
+    try:
+        from core.cost_model import DEFAULT_COST_MODEL
+        return DEFAULT_COST_MODEL.fees(amount, is_sell=is_sell).total
+    except Exception:
+        return max(amount * 0.00025, 5.0) + (amount * 0.0005 if is_sell else 0.0) + amount * 0.00001
+
 
 class AnalysisStep:
     def __init__(self, step_id: str, name: str):
@@ -305,14 +314,14 @@ class TradingWidget(QWidget):
             self.commission_spin.setRange(0.0, 0.1)
             self.commission_spin.setSingleStep(0.0001)
             self.commission_spin.setDecimals(6)
-            self.commission_spin.setValue(0.0003)
+            self.commission_spin.setValue(0.00025)  # CostModel 万2.5
             backtest_params_layout.addRow("佣金率:", self.commission_spin)
 
             self.slippage_spin = QDoubleSpinBox()
             self.slippage_spin.setRange(0.0, 0.1)
             self.slippage_spin.setSingleStep(0.0001)
             self.slippage_spin.setDecimals(6)
-            self.slippage_spin.setValue(0.0001)
+            self.slippage_spin.setValue(0.001)  # CostModel 滑点 0.1%
             backtest_params_layout.addRow("滑点:", self.slippage_spin)
 
             layout.addWidget(strategy_params_group)
@@ -519,7 +528,7 @@ class TradingWidget(QWidget):
                     'price': current_price,
                     'quantity': quantity,
                     'amount': amount,
-                    'fee': amount * 0.0003
+                    'fee': _trade_fee(amount, is_sell=False)
                 }
 
                 self._update_position(trade_record)
@@ -698,7 +707,7 @@ class TradingWidget(QWidget):
                     'price': current_price,
                     'quantity': quantity,
                     'amount': amount,
-                    'fee': amount * 0.0003
+                    'fee': _trade_fee(amount, is_sell=True)
                 }
 
                 self._update_position(trade_record)
@@ -1259,8 +1268,8 @@ class TradingWidget(QWidget):
 
             # 重置回测参数
             self.initial_cash_spin.setValue(100000.0)
-            self.commission_spin.setValue(0.0003)
-            self.slippage_spin.setValue(0.0001)
+            self.commission_spin.setValue(0.00025)  # CostModel 万2.5
+            self.slippage_spin.setValue(0.001)  # CostModel 滑点 0.1%
 
         except Exception as e:
             logger.info(f"重置参数失败: {str(e)}")
@@ -1346,9 +1355,9 @@ class TradingWidget(QWidget):
             params['initial_cash'] = self.initial_cash_spin.value() if hasattr(
                 self, 'initial_cash_spin') and self.initial_cash_spin is not None else 100000.0
             params['commission_rate'] = self.commission_spin.value() if hasattr(
-                self, 'commission_spin') and self.commission_spin is not None else 0.0003
+                self, 'commission_spin') and self.commission_spin is not None else 0.00025
             params['slippage'] = self.slippage_spin.value() if hasattr(
-                self, 'slippage_spin') and self.slippage_spin is not None else 0.0001
+                self, 'slippage_spin') and self.slippage_spin is not None else 0.001
             logger.info(f"开始回测 - 策略: {strategy}")
 
             # 使用统一回测引擎
@@ -1864,7 +1873,7 @@ class TradingWidget(QWidget):
                             result = engine.run_backtest(
                                 data=signal_data,
                                 initial_capital=p.get('initial_cash', 100000),
-                                commission_pct=p.get('commission_rate', 0.001),
+                                commission_pct=p.get('commission_rate', 0.00025),
                                 slippage_pct=p.get('slippage', 0.001)
                             )
                             res = result.to_dict() if hasattr(result, 'to_dict') else result
@@ -1915,7 +1924,7 @@ class TradingWidget(QWidget):
                             result = engine.run_backtest(
                                 data=signal_data,
                                 initial_capital=p.get('initial_cash', 100000),
-                                commission_pct=p.get('commission_rate', 0.001),
+                                commission_pct=p.get('commission_rate', 0.00025),
                                 slippage_pct=p.get('slippage', 0.001)
                             )
                             res = result.to_dict() if hasattr(result, 'to_dict') else result
@@ -1963,7 +1972,7 @@ class TradingWidget(QWidget):
                             result = engine.run_backtest(
                                 data=signal_data,
                                 initial_capital=p.get('initial_cash', 100000),
-                                commission_pct=p.get('commission_rate', 0.001),
+                                commission_pct=p.get('commission_rate', 0.00025),
                                 slippage_pct=p.get('slippage', 0.001)
                             )
                             res = result.to_dict() if hasattr(result, 'to_dict') else result
@@ -2014,7 +2023,7 @@ class TradingWidget(QWidget):
                                             result = engine.run_backtest(
                                                 data=signal_data,
                                                 initial_capital=pdict.get('initial_cash', 100000),
-                                                commission_pct=pdict.get('commission_rate', 0.001),
+                                                commission_pct=pdict.get('commission_rate', 0.00025),
                                                 slippage_pct=pdict.get('slippage', 0.001)
                                             )
                                             res = result.to_dict() if hasattr(result, 'to_dict') else result

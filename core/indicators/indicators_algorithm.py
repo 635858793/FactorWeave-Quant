@@ -1,8 +1,22 @@
-from loguru import logger
 """
 FactorWeave-Quant 指标算法模块
 提供技术指标计算功能，支持ta-lib和自定义实现
+
+Indicator conventions (single source; library/data_calculations delegate):
+- RSI: Wilder seeding, first value at index `n`, warmup NaN, flat -> 50,
+  all-gain -> 100, all-loss -> 0. (TA-Lib branch kept; it seeds the same
+  way except flat series, normalised below.)
+- MACD: EMA adjust=False (recursive, Chinese-software style); histogram
+  = 2*(DIF-DEA) everywhere, including the TA-Lib branch.
+- KDJ: RSV over `n` bars (warmup NaN), K/D seeded at 50 with alpha=1/m
+  recursion. Never TA-Lib STOCH (SMA smoothing != KDJ EMA smoothing, so
+  results used to change with TA-Lib availability).
 """
+try:
+    from loguru import logger
+except ImportError:  # headless: indicators must import without loguru
+    import logging
+    logger = logging.getLogger(__name__)
 
 import numpy as np
 import pandas as pd
@@ -123,18 +137,21 @@ def calc_macd(close: pd.Series, fast=12, slow=26, signal=9):
 
         if TALIB_AVAILABLE and talib:
             macd, macdsignal, macdhist = talib.MACD(
-                close.values, fastperiod=fast, slowperiod=slow, signalperiod=signal)
+                close.values.astype('float64'), fastperiod=fast,
+                slowperiod=slow, signalperiod=signal)
             idx = close.index
             return (pd.Series(macd, index=idx, name="MACD"),
                     pd.Series(macdsignal, index=idx, name="MACD_signal"),
-                    pd.Series(macdhist, index=idx, name="MACD_hist"))
+                    # TA-Lib hist is DIF-DEA; app convention is 2*(DIF-DEA)
+                    pd.Series(2.0 * macdhist, index=idx, name="MACD_hist"))
         else:
-            # 自定义MACD实现
-            ema_fast = close.ewm(span=fast).mean()
-            ema_slow = close.ewm(span=slow).mean()
+            # Recursive EMA (adjust=False), matching Chinese software and
+            # the JIT core; adjust=True weighted history differently.
+            ema_fast = close.ewm(span=fast, adjust=False).mean()
+            ema_slow = close.ewm(span=slow, adjust=False).mean()
             macd = ema_fast - ema_slow
-            signal_line = macd.ewm(span=signal).mean()
-            histogram = macd - signal_line
+            signal_line = macd.ewm(span=signal, adjust=False).mean()
+            histogram = 2.0 * (macd - signal_line)
             return (macd.rename("MACD"),
                     signal_line.rename("MACD_signal"),
                     histogram.rename("MACD_hist"))
@@ -155,16 +172,29 @@ def calc_rsi(close: pd.Series, n: int = 14) -> pd.Series:
         if not isinstance(close, pd.Series):
             raise TypeError("calc_rsi: close参数必须为pd.Series类型")
 
-        if TALIB_AVAILABLE and talib:
-            return pd.Series(talib.RSI(close.values, timeperiod=n), index=close.index, name=f"RSI{n}")
-        else:
-            # 自定义RSI实现
-            delta = close.diff()
-            gain = (delta.where(delta > 0, 0)).ewm(alpha=1/n, adjust=False).mean()
-            loss = (-delta.where(delta < 0, 0)).ewm(alpha=1/n, adjust=False).mean()
-            rs = gain / loss
-            rsi = 100 - (100 / (1 + rs))
-            return rsi.rename(f"RSI{n}")
+        if n <= 0:
+            raise ValueError(f"RSI period must be > 0: {n}")
+        values = close.astype('float64').values
+        out = np.full(len(values), np.nan)
+        if len(values) > n:
+            deltas = np.diff(values)
+            gains = np.where(deltas > 0, deltas, 0.0)
+            losses = np.where(deltas < 0, -deltas, 0.0)
+            # Wilder seeding: SMA of first n deltas, then recursion.
+            # (ewm-from-bar-1 gave a value at bar 1 from a single delta.)
+            avg_gain = float(np.mean(gains[:n]))
+            avg_loss = float(np.mean(losses[:n]))
+            for i in range(n, len(values)):
+                if i > n:
+                    avg_gain = (avg_gain * (n - 1) + gains[i - 1]) / n
+                    avg_loss = (avg_loss * (n - 1) + losses[i - 1]) / n
+                if avg_loss == 0.0:
+                    out[i] = 100.0 if avg_gain > 0.0 else 50.0
+                elif avg_gain == 0.0:
+                    out[i] = 0.0
+                else:
+                    out[i] = 100.0 - 100.0 / (1.0 + avg_gain / avg_loss)
+        return pd.Series(out, index=close.index, name=f"RSI{n}")
     except Exception as e:
         logger.error(f"计算RSI指标失败: {e}")
         return pd.Series([float('nan')] * len(close), index=close.index, name=f"RSI{n}")
@@ -188,27 +218,33 @@ def calc_kdj(high: pd.Series, low: pd.Series, close: pd.Series, n: int = 9, m1: 
         Tuple[pd.Series, pd.Series, pd.Series]: (K, D, J) 序列
     """
     try:
-        if TALIB_AVAILABLE and talib:
-            k, d = talib.STOCH(high.values.astype('float64'),
-                               low.values.astype('float64'),
-                               close.values.astype('float64'),
-                               fastk_period=n, slowk_period=m1, slowd_period=m2)
-            k_series = pd.Series(k, index=close.index, name='K')
-            d_series = pd.Series(d, index=close.index, name='D')
-            j_series = 3 * k_series - 2 * d_series
-            j_series.name = 'J'
-            return k_series, d_series, j_series
-        else:
-            lowest_low = low.rolling(window=n).min()
-            highest_high = high.rolling(window=n).max()
-            denom = highest_high - lowest_low
-            rsv = pd.Series(50.0, index=close.index)
-            nonzero_mask = denom != 0
-            rsv[nonzero_mask] = 100 * ((close[nonzero_mask] - lowest_low[nonzero_mask]) / denom[nonzero_mask])
-            k = rsv.ewm(alpha=1 / m1, adjust=False).mean()
-            d = k.ewm(alpha=1 / m2, adjust=False).mean()
-            j = 3 * k - 2 * d
-            return k.rename('K'), d.rename('D'), j.rename('J')
+        if n <= 0 or m1 <= 0 or m2 <= 0:
+            raise ValueError(f"KDJ periods must be > 0: {n}/{m1}/{m2}")
+        # Chinese KDJ: RSV, then K/D EMA recursion seeded at 50.
+        # Not TA-Lib STOCH: its SMA smoothing gave different K/D whenever
+        # TA-Lib happened to be installed.
+        lowest_low = low.rolling(window=n).min()
+        highest_high = high.rolling(window=n).max()
+        denom = highest_high - lowest_low
+        rsv = pd.Series(np.nan, index=close.index, dtype='float64')
+        valid = denom.notna() & (denom != 0)
+        rsv.loc[valid] = (100.0 * (close[valid] - lowest_low[valid])
+                          / denom[valid])
+        rsv.loc[denom == 0] = 50.0  # flat window: neutral RSV
+        k_vals = np.full(len(close), np.nan)
+        d_vals = np.full(len(close), np.nan)
+        k_prev = d_prev = 50.0
+        rsv_arr = rsv.values
+        for i in range(len(close)):
+            if np.isnan(rsv_arr[i]):
+                continue  # warmup stays NaN; seed untouched
+            k_prev = (1.0 - 1.0 / m1) * k_prev + rsv_arr[i] / m1
+            d_prev = (1.0 - 1.0 / m2) * d_prev + k_prev / m2
+            k_vals[i], d_vals[i] = k_prev, d_prev
+        k = pd.Series(k_vals, index=close.index, name='K')
+        d = pd.Series(d_vals, index=close.index, name='D')
+        j = (3 * k - 2 * d).rename('J')
+        return k, d, j
     except Exception as e:
         logger.error(f"计算KDJ指标失败: {e}")
         empty_series = pd.Series([float('nan')] * len(close), index=close.index)

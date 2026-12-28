@@ -611,7 +611,9 @@ def optimized_backtest_core(prices: np.ndarray, signals: np.ndarray,
             if shares * exec_price * commission_pct < min_commission:
                 shares = (budget - min_commission) / (exec_price * (1.0 + transfer_fee_pct)) if budget > min_commission else 0.0
             value = shares * exec_price
-            fee = max(value * commission_pct, min_commission) + value * transfer_fee_pct
+            # Zero-share (budget <= min commission) is a non-trade: no fee.
+            fee = (max(value * commission_pct, min_commission)
+                   + value * transfer_fee_pct) if shares > 0 else 0.0
             current_position = shares
             current_capital -= value + fee
         elif signal == -1 and current_position > 0:  # sell close (stamp)
@@ -622,9 +624,17 @@ def optimized_backtest_core(prices: np.ndarray, signals: np.ndarray,
             current_position = 0.0
         elif signal == -1 and current_position == 0 and allow_short:  # short open (stamp)
             exec_price = price * (1.0 - slippage_pct)
-            shares = (current_capital * position_size) / exec_price
+            # Size incl. fees (was budget/exec_price, fees then overdrew).
+            budget = current_capital * position_size
+            shares = budget / (exec_price * (1.0 + commission_pct
+                                             + stamp_tax_pct + transfer_fee_pct))
+            if shares * exec_price * commission_pct < min_commission:
+                shares = (budget - min_commission) / (
+                    exec_price * (1.0 + stamp_tax_pct + transfer_fee_pct)
+                ) if budget > min_commission else 0.0
             value = shares * exec_price
-            fee = max(value * commission_pct, min_commission) + value * (stamp_tax_pct + transfer_fee_pct)
+            fee = (max(value * commission_pct, min_commission)
+                   + value * (stamp_tax_pct + transfer_fee_pct)) if shares > 0 else 0.0
             current_position = -shares
             current_capital += value - fee
         elif signal == 1 and current_position < 0:  # cover (no stamp)
@@ -646,17 +656,17 @@ def calculate_sharpe_ratio_jit(returns: np.ndarray, risk_free_rate: float = 0.02
     if len(returns) == 0:
         return 0.0
 
+    n = len(returns)
+    if n < 2:
+        return 0.0
     mean_return = np.mean(returns)
-    std_return = np.std(returns)
-
+    # Sample std (ddof=1), matching core.risk_metrics.sharpe_ratio.
+    var = np.sum((returns - mean_return) ** 2) / (n - 1)
+    std_return = np.sqrt(var)
     if std_return == 0:
         return 0.0
-
-    # 年化处理
-    annualized_return = mean_return * 252
-    annualized_std = std_return * np.sqrt(252)
-
-    return (annualized_return - risk_free_rate) / annualized_std
+    excess_mean = mean_return - risk_free_rate / 252.0
+    return excess_mean / std_return * np.sqrt(252.0)
 
 @njit(cache=True, fastmath=True)
 def calculate_max_drawdown_jit(returns: np.ndarray) -> float:
@@ -666,9 +676,10 @@ def calculate_max_drawdown_jit(returns: np.ndarray) -> float:
 
     cumulative = np.cumprod(1 + returns)
 
-    # 手动实现 accumulate，因为 Numba 不支持 np.maximum.accumulate
+    # Peak seeded with starting equity 1.0: a first-bar loss is a real
+    # drawdown (was 0). Mirrors core.risk_metrics.max_drawdown.
     running_max = np.zeros_like(cumulative)
-    running_max[0] = cumulative[0]
+    running_max[0] = max(1.0, cumulative[0])
     for i in range(1, len(cumulative)):
         running_max[i] = max(running_max[i-1], cumulative[i])
 
@@ -682,15 +693,24 @@ def calculate_volatility_jit(returns: np.ndarray) -> float:
     if len(returns) == 0:
         return 0.0
 
-    return np.std(returns) * np.sqrt(252)
+    n = len(returns)
+    if n < 2:
+        return 0.0
+    mean_return = np.mean(returns)
+    var = np.sum((returns - mean_return) ** 2) / (n - 1)  # ddof=1
+    return np.sqrt(var) * np.sqrt(252.0)
 
 # 技术指标函数
 @njit(cache=True, fastmath=True, parallel=True)
 def moving_average_jit(prices: np.ndarray, window: int) -> np.ndarray:
     """移动平均（JIT优化）"""
     n = len(prices)
-    ma = np.zeros(n)
-
+    # Warmup is NaN, not 0: price > MA(0) fired spurious buy signals.
+    ma = np.empty(n)
+    for i in prange(n):
+        ma[i] = np.nan
+    if window <= 0:
+        return ma
     for i in prange(window-1, n):
         ma[i] = np.mean(prices[i-window+1:i+1])
 
@@ -700,32 +720,32 @@ def moving_average_jit(prices: np.ndarray, window: int) -> np.ndarray:
 def rsi_jit(prices: np.ndarray, window: int = 14) -> np.ndarray:
     """RSI指标（JIT优化）"""
     n = len(prices)
-    rsi = np.zeros(n)
-
-    if n < window + 1:
+    # Warmup NaN (was 0 = permanent oversold signal); Wilder seeding:
+    # first RSI at index `window` from the SMA of the first `window`
+    # deltas, then Wilder recursion. Flat series -> 50, all-gain -> 100.
+    rsi = np.empty(n)
+    for i in range(n):
+        rsi[i] = np.nan
+    if window <= 0 or n < window + 1:
         return rsi
 
-    # 计算价格变化
     deltas = np.diff(prices)
-
-    # 分离涨跌
     gains = np.where(deltas > 0, deltas, 0.0)
     losses = np.where(deltas < 0, -deltas, 0.0)
 
-    # 计算初始平均涨跌幅
     avg_gain = np.mean(gains[:window])
     avg_loss = np.mean(losses[:window])
-
-    # 计算RSI
-    for i in range(window, n-1):
-        avg_gain = (avg_gain * (window - 1) + gains[i]) / window
-        avg_loss = (avg_loss * (window - 1) + losses[i]) / window
-
-        if avg_loss == 0:
-            rsi[i+1] = 100.0
+    for i in range(window, n):
+        if i > window:
+            avg_gain = (avg_gain * (window - 1) + gains[i - 1]) / window
+            avg_loss = (avg_loss * (window - 1) + losses[i - 1]) / window
+        if avg_loss == 0.0:
+            rsi[i] = 100.0 if avg_gain > 0.0 else 50.0
+        elif avg_gain == 0.0:
+            rsi[i] = 0.0
         else:
             rs = avg_gain / avg_loss
-            rsi[i+1] = 100.0 - (100.0 / (1.0 + rs))
+            rsi[i] = 100.0 - (100.0 / (1.0 + rs))
 
     return rsi
 

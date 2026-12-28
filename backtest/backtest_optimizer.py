@@ -22,6 +22,7 @@ from enum import Enum
 from core.performance_optimizer import ProfessionalPerformanceOptimizer, OptimizationLevel
 from .jit_optimizer import jit_optimizer, optimized_backtest_core
 from core.cost_model import DEFAULT_COST_MODEL, resolve_cost_model
+from core import risk_metrics as _rm
 
 class BacktestOptimizationLevel(Enum):
     """回测优化级别枚举"""
@@ -624,22 +625,16 @@ class ParallelBacktestEngine:
             if len(returns) == 0:
                 return 0.0
 
+            # Single metric source: core.risk_metrics (geometric
+            # annualisation, first-bar drawdown counts, sample std).
             if metric == 'sharpe_ratio':
-                return returns.mean() / returns.std() * np.sqrt(252) if returns.std() != 0 else 0.0
+                return _rm.sharpe_ratio(returns.values)
             elif metric == 'total_return':
-                return (1 + returns).prod() - 1
+                return _rm.total_return(returns.values)
             elif metric == 'max_drawdown':
-                cumulative = (1 + returns).cumprod()
-                running_max = cumulative.cummax()
-                drawdown = (cumulative - running_max) / running_max
-                return -drawdown.min()  # 返回负值，因为我们要最大化
+                return -_rm.max_drawdown(returns.values)  # 负值供最大化
             elif metric == 'calmar_ratio':
-                total_return = (1 + returns).prod() - 1
-                cumulative = (1 + returns).cumprod()
-                running_max = cumulative.cummax()
-                drawdown = (cumulative - running_max) / running_max
-                max_drawdown = abs(drawdown.min())
-                return total_return / max_drawdown if max_drawdown != 0 else 0.0
+                return _rm.calmar_ratio(returns.values)
             else:
                 return 0.0
 
@@ -933,8 +928,8 @@ class ProfessionalBacktestOptimizer:
                 if 'returns' in result.columns:
                     returns = result['returns'].dropna()
                     if len(returns) > 0:
-                        sharpe = returns.mean() / returns.std() * np.sqrt(252) if returns.std() != 0 else 0
-                        total_return = (1 + returns).prod() - 1
+                        sharpe = _rm.sharpe_ratio(returns.values)
+                        total_return = _rm.total_return(returns.values)
 
                         performance_metrics.append({
                             'key': key,

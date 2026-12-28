@@ -1381,13 +1381,9 @@ class AISelectionIntegrationService:
             return 50.0
     
     def _calculate_rsi(self, prices: pd.Series, period: int = 14) -> pd.Series:
-        """计算RSI指标"""
-        delta = prices.diff()
-        gain = (delta.where(delta > 0, 0)).rolling(window=period).mean()
-        loss = (-delta.where(delta < 0, 0)).rolling(window=period).mean()
-        rs = gain / loss
-        rsi = 100 - (100 / (1 + rs))
-        return rsi
+        """RSI via single Wilder source (was Cutler rolling-mean variant)."""
+        from core.indicators.indicators_algorithm import calc_rsi
+        return calc_rsi(prices.astype('float64'), n=period)
     
     def _calculate_macd_signal(self, prices: pd.Series) -> str:
         """计算MACD信号"""

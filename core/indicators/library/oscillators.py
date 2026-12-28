@@ -20,87 +20,33 @@ except ImportError:
     TALIB_AVAILABLE = False
 
 def calculate_macd(df: pd.DataFrame, fastperiod: int = 12, slowperiod: int = 26, signalperiod: int = 9) -> pd.DataFrame:
-    """
-    计算MACD指标
-
-    参数:
-        df: 包含close列的DataFrame
-        fastperiod: 快速EMA周期
-        slowperiod: 慢速EMA周期
-        signalperiod: 信号线周期
-
-    返回:
-        DataFrame: 添加了MACD、MACDSignal、MACDHist列的DataFrame
-    """
+    """MACD via the single source (core.indicators.indicators_algorithm):
+    recursive EMA, histogram = 2*(DIF-DEA) with or without TA-Lib."""
     result = df.copy()
     try:
-        close = df['close']
-
-        if TALIB_AVAILABLE:
-            macd, macdsignal, macdhist = talib.MACD(
-                close.values,
-                fastperiod=fastperiod,
-                slowperiod=slowperiod,
-                signalperiod=signalperiod
-            )
-            result['MACD'] = pd.Series(macd, index=close.index)
-            result['MACDSignal'] = pd.Series(macdsignal, index=close.index)
-            result['MACDHist'] = pd.Series(macdhist, index=close.index)
-        else:
-            # 使用pandas实现
-            exp1 = close.ewm(span=fastperiod, adjust=False).mean()
-            exp2 = close.ewm(span=slowperiod, adjust=False).mean()
-            macd = exp1 - exp2
-            macdsignal = macd.ewm(span=signalperiod, adjust=False).mean()
-            macdhist = macd - macdsignal
-
-            result['MACD'] = macd
-            result['MACDSignal'] = macdsignal
-            result['MACDHist'] = macdhist
-
-    except Exception as e:
-        # 返回全NaN
+        from core.indicators.indicators_algorithm import calc_macd
+        dif, dea, hist = calc_macd(df['close'].astype('float64'),
+                                   fast=fastperiod, slow=slowperiod,
+                                   signal=signalperiod)
+        result['MACD'] = dif.values
+        result['MACDSignal'] = dea.values
+        result['MACDHist'] = hist.values
+    except Exception:
         for col in ['MACD', 'MACDSignal', 'MACDHist']:
             result[col] = pd.Series([float('nan')] * len(df), index=df.index)
-
     return result
 
 def calculate_rsi(df: pd.DataFrame, timeperiod: int = 14) -> pd.DataFrame:
-    """
-    计算RSI指标
-
-    参数:
-        df: 包含close列的DataFrame
-        timeperiod: 计算周期
-
-    返回:
-        DataFrame: 添加了RSI列的DataFrame
-    """
+    """RSI via the single Wilder source: warmup NaN, flat -> 50,
+    all-gain -> 100 (the old fallback returned NaN for all-gain/flat
+    because avg_loss 0 was replaced with NaN)."""
     result = df.copy()
     try:
-        close = df['close']
-
-        if TALIB_AVAILABLE:
-            rsi = talib.RSI(close.values, timeperiod=timeperiod)
-            result['RSI'] = pd.Series(rsi, index=close.index)
-        else:
-            # 使用pandas实现
-            delta = close.diff()
-            gain = delta.where(delta > 0, 0)
-            loss = -delta.where(delta < 0, 0)
-
-            avg_gain = gain.ewm(alpha=1/timeperiod, adjust=False).mean()
-            avg_loss = loss.ewm(alpha=1/timeperiod, adjust=False).mean()
-
-            rs = avg_gain / avg_loss.replace(0, np.nan)
-            rsi = 100 - (100 / (1 + rs))
-
-            result['RSI'] = rsi
-
-    except Exception as e:
-        # 返回全NaN
+        from core.indicators.indicators_algorithm import calc_rsi
+        result['RSI'] = calc_rsi(df['close'].astype('float64'),
+                                 n=timeperiod).values
+    except Exception:
         result['RSI'] = pd.Series([float('nan')] * len(df), index=df.index)
-
     return result
 
 def calculate_kdj(df: pd.DataFrame, fastk_period: int = 9, slowk_period: int = 3, slowd_period: int = 3) -> pd.DataFrame:
@@ -202,9 +148,10 @@ def calculate_stoch(df: pd.DataFrame, fastk_period: int = 5, slowk_period: int =
 
             # 计算FastK
             denom = high_max - low_min
-            fastk = pd.Series(np.nan, index=close.index)
-            nonzero_mask = denom != 0
+            fastk = pd.Series(np.nan, index=close.index, dtype='float64')
+            nonzero_mask = denom.notna() & (denom != 0)
             fastk[nonzero_mask] = 100 * ((close[nonzero_mask] - low_min[nonzero_mask]) / denom[nonzero_mask])
+            fastk[denom == 0] = 50.0  # flat window: neutral
 
             # 计算SlowK (FastK的移动平均)
             if slowk_matype == 0:  # SMA

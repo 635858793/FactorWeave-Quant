@@ -99,8 +99,11 @@ class CalculatorDialog(BaseDialog):
 
             if text == "=":
                 try:
-                    expression = self.display.text()
-                    if not re.match(r'^[0-9+\-*/.()\s]*$', expression):
+                    expression = self.display.text().strip()
+                    # 禁 ** 连乘 (9**9**9 会冻住 UI) 与超长表达式
+                    if (not expression or len(expression) > 100
+                            or '**' in expression
+                            or not re.match(r'^[0-9+\-*/.()\s]*$', expression)):
                         self.display.setText("非法输入")
                         return
                     result = eval(expression, {"__builtins__": {}}, {})

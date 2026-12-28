@@ -369,14 +369,11 @@ class MainToolBar(QToolBar):
             return self._get_fallback_content()
 
     def _get_fallback_content(self):
-        """Get fallback content when no real data is available"""
-        return {
-            'type': 'toolbar_export',
-            'timestamp': pd.Timestamp.now().isoformat() if 'pandas' in dir() else str(datetime.now()),
-            'symbol': getattr(self, '_last_symbol', 'N/A'),
-            'data': {},
-            'note': '当前无实时数据，这是占位导出内容'
-        }
+        """无真实数据时返回 None, 由 save_file 明示警告。
+
+        此前返回占位 dict 冒充保存成功, 且引用未导入的 pd/datetime
+        直接 NameError 使保存崩溃。"""
+        return None
 
     def _save_csv_content(self, file_path: str, content: dict):
         """Save content as CSV file
@@ -403,10 +400,16 @@ class MainToolBar(QToolBar):
     def show_settings(self):
         """Show settings dialog"""
         try:
-            if hasattr(self.parent(), 'show_settings'):
-                self.parent().show_settings()
+            parent = self.parentWidget()
+            if parent is not None and hasattr(parent, 'show_settings'):
+                parent.show_settings()
+                return
+            # 父窗口未注入时直接打开真设置对话框, 不再静默无反应
+            from gui.dialogs.settings_dialog import SettingsDialog
+            SettingsDialog(parent=parent or self).exec_()
         except Exception as e:
             logger.error(f"显示设置对话框失败：{str(e)}")
+            QMessageBox.critical(self, "错误", f"打开设置失败：{e}")
 
     def analyze_stock(self):
         """分析当前股票（委托父窗口处理）"""
@@ -463,99 +466,27 @@ class MainToolBar(QToolBar):
                 parent.on_search(query)
             else:
                 logger.info(f"搜索 '{query}'：父窗口不支持搜索操作")
+                QMessageBox.information(self, "提示", "搜索暂不可用：主窗口未接入搜索处理")
         except Exception as e:
             logger.error(f"搜索股票失败：{str(e)}")
 
     def show_calculator(self):
-        """Show calculator"""
+        """打开计算器 (委托真对话框; 此前内联版按钮未接任何信号, 点了没反应)"""
         try:
-            dialog = QDialog(self)
-            dialog.setWindowTitle("计算器")
-            dialog.setMinimumSize(300, 400)
-
-            layout = QVBoxLayout(dialog)
-            layout.setContentsMargins(10, 10, 10, 10)
-            layout.setSpacing(10)
-
-            # Add calculator display
-            display = QLineEdit()
-            display.setReadOnly(True)
-            display.setAlignment(Qt.AlignRight)
-            layout.addWidget(display)
-
-            # Add calculator buttons
-            buttons = [
-                ['7', '8', '9', '/'],
-                ['4', '5', '6', '*'],
-                ['1', '2', '3', '-'],
-                ['0', '.', '=', '+']
-            ]
-
-            for row in buttons:
-                button_row = QHBoxLayout()
-                for text in row:
-                    button = QPushButton(text)
-                    button.setMinimumSize(50, 50)
-                    button_row.addWidget(button)
-                layout.addLayout(button_row)
-
-            # 显示对话框并居中
-            dialog.show()
-            LogWidget().center_dialog(dialog, self)
-            dialog.exec_()
-
+            from gui.dialogs.calculator_dialog import CalculatorDialog
+            CalculatorDialog(parent=self.parentWidget() or self).exec_()
         except Exception as e:
             logger.error(f"显示计算器失败：{str(e)}")
+            QMessageBox.critical(self, "错误", f"打开计算器失败：{e}")
 
     def show_converter(self):
-        """Show unit converter"""
+        """打开单位转换器 (委托真对话框; 此前内联版按钮未接任何信号, 点了没反应)"""
         try:
-            dialog = QDialog(self)
-            dialog.setWindowTitle("单位转换器")
-            dialog.setMinimumSize(400, 300)
-
-            layout = QVBoxLayout(dialog)
-            layout.setContentsMargins(10, 10, 10, 10)
-            layout.setSpacing(10)
-
-            # Add input fields
-            input_group = QGroupBox("输入")
-            input_layout = QFormLayout(input_group)
-
-            input_value = QLineEdit()
-            input_value.setAlignment(Qt.AlignRight)
-            input_unit = QComboBox()
-            input_unit.addItems(["元", "美元", "欧元", "英镑"])
-            input_layout.addRow("数值:", input_value)
-            input_layout.addRow("单位:", input_unit)
-
-            layout.addWidget(input_group)
-
-            # Add output fields
-            output_group = QGroupBox("输出")
-            output_layout = QFormLayout(output_group)
-
-            output_value = QLineEdit()
-            output_value.setReadOnly(True)
-            output_value.setAlignment(Qt.AlignRight)
-            output_unit = QComboBox()
-            output_unit.addItems(["元", "美元", "欧元", "英镑"])
-            output_layout.addRow("数值:", output_value)
-            output_layout.addRow("单位:", output_unit)
-
-            layout.addWidget(output_group)
-
-            # Add convert button
-            convert_button = QPushButton("转换")
-            layout.addWidget(convert_button)
-
-            # 显示对话框并居中
-            dialog.show()
-            LogWidget().center_dialog(dialog, self)
-            dialog.exec_()
-
+            from gui.dialogs.converter_dialog import ConverterDialog
+            ConverterDialog(parent=self.parentWidget() or self).exec_()
         except Exception as e:
             logger.error(f"显示单位转换器失败：{str(e)}")
+            QMessageBox.critical(self, "错误", f"打开单位转换器失败：{e}")
 
     def resizeEvent(self, event):
         """窗口大小改变事件处理"""

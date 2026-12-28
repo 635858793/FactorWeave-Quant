@@ -14,6 +14,14 @@ from loguru import logger
 from core.services.dividend_data_service import get_dividend_service, DividendEvent
 
 
+def _with_cash(event, cash):
+    """Copy of a dividend event with corrected per-share cash."""
+    import copy
+    clone = copy.copy(event)
+    clone.cash_dividend = cash
+    return clone
+
+
 class AdjustmentCalculator:
     """
     复权计算引擎
@@ -100,7 +108,9 @@ class AdjustmentCalculator:
         fallback announcement_date). HFQ factor steps up; QFQ normalised so
         latest price unchanged. Fixes prior bug: all past events re-multiplied
         on every date ((1+r)^n), qfq/hfq inverted, index assumed dates."""
-        from core.quant_rules import CorpAction, adjustment_factors, parse_date
+        from core.quant_rules import (adjustment_factors,
+                                      corp_action_from_dividend_event,
+                                      parse_date)
         result = kdata.copy()
         if 'date' in result.columns:
             dates = [parse_date(d) for d in result['date']]
@@ -111,24 +121,22 @@ class AdjustmentCalculator:
         closes = [float(c) for c in result['close']]
         actions, approx = [], False
         for e in events:
-            ex = parse_date(getattr(e, 'dividend_date', None) or e.announcement_date)
-            ref = None
-            for d, c in zip(dates, closes):
-                if d < ex:
-                    ref = c
+            ex = parse_date(getattr(e, 'dividend_date', None)
+                            or e.announcement_date)
+            # Ref close = last bar strictly before ex-date, by date (not
+            # by row order, which broke on unsorted input).
+            prior = [(d, c) for d, c in zip(dates, closes) if d < ex]
+            ref = max(prior)[1] if prior else None
             cash = float(getattr(e, 'cash_dividend', 0) or 0)
             # dividend service stores per-share; guard legacy per-10 values > ref
             if ref and cash > ref:
                 cash = cash / 10.0
+                e = _with_cash(e, cash)
             if cash and not ref:
                 approx = True
-            actions.append(CorpAction(
-                ex_date=ex, cash_per_share=cash,
-                bonus_ratio=float(getattr(e, 'bonus_shares', 0) or 0)
-                + float(getattr(e, 'stock_dividend', 0) or 0),
-                rights_ratio=float(getattr(e, 'stock_split', 0) or 0),
-                rights_price=float(getattr(e, 'rights_issue_price', 0) or 0),
-                ref_close=ref))
+            # Single field mapping (no double-counted 转增, no invented
+            # rights issue): core.quant_rules.corp_action_from_dividend_event
+            actions.append(corp_action_from_dividend_event(e, ref_close=ref))
         factors = adjustment_factors(dates, actions, adj_type)
         result['adj_factor'] = factors
         result['adj_close'] = [c * f for c, f in zip(closes, factors)]
