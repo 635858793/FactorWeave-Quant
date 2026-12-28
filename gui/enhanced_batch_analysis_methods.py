@@ -416,7 +416,7 @@ class EnhancedBatchAnalysisMixin:
                                         if isinstance(result, pd.DataFrame):
                                             # 从 DataFrame 中提取指标
                                             final_capital = result['capital'].iloc[-1] if 'capital' in result.columns else initial_capital
-                                            total_return = ((final_capital - initial_capital) / initial_capital * 100) if initial_capital > 0 else 0
+                                            total_return = ((final_capital - initial_capital) / initial_capital) if initial_capital > 0 else 0  # fraction; _format_pct multiplies
                                             max_dd = (result['capital'].cummax() - result['capital']).max() if 'capital' in result.columns else 0
                                             
                                             # 计算交易次数
@@ -429,7 +429,7 @@ class EnhancedBatchAnalysisMixin:
                                                 'strategy': strategy,
                                                 'return_rate': total_return,
                                                 'sharpe_ratio': 0.0,  # 需要单独计算
-                                                'max_drawdown': max_dd / initial_capital * 100 if initial_capital > 0 else 0,
+                                                'max_drawdown': max_dd / initial_capital if initial_capital > 0 else 0,
                                                 'win_rate': 0.0,  # 需要从交易记录计算
                                                 'total_trades': total_trades,
                                                 'final_capital': final_capital,
@@ -594,7 +594,7 @@ class EnhancedBatchAnalysisMixin:
 
         self.batch_tasks_table.setItem(row, 0, QTableWidgetItem(result['stock_code']))
         self.batch_tasks_table.setItem(row, 1, QTableWidgetItem(result['stock_name']))
-        self.batch_tasks_table.setItem(row, 2, QTableWidgetItem(result['strategy']))
+        self.batch_tasks_table.setItem(row, 2, QTableWidgetItem(str(result['strategy'])))
         self.batch_tasks_table.setItem(row, 3, QTableWidgetItem("完成"))
         self.batch_tasks_table.setItem(row, 4, QTableWidgetItem("100%"))
         self.batch_tasks_table.setItem(row, 5, QTableWidgetItem(result['analysis_time']))
@@ -615,7 +615,7 @@ class EnhancedBatchAnalysisMixin:
 
         self.batch_results_table.setItem(row, 0, QTableWidgetItem(result['stock_code']))
         self.batch_results_table.setItem(row, 1, QTableWidgetItem(result['stock_name']))
-        self.batch_results_table.setItem(row, 2, QTableWidgetItem(result['strategy']))
+        self.batch_results_table.setItem(row, 2, QTableWidgetItem(str(result['strategy'])))
         self.batch_results_table.setItem(row, 3, QTableWidgetItem(self._format_pct(result['return_rate'])))
         self.batch_results_table.setItem(row, 4, QTableWidgetItem(
             'N/A' if result['sharpe_ratio'] is None else str(result['sharpe_ratio'])))

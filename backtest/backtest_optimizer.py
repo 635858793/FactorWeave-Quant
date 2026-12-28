@@ -61,7 +61,8 @@ class VectorizedBacktestEngine:
                                   min_commission: float = DEFAULT_COST_MODEL.min_commission,
                                   stamp_tax_pct: float = DEFAULT_COST_MODEL.stamp_tax_pct,
                                   transfer_fee_pct: float = DEFAULT_COST_MODEL.transfer_fee_pct,
-                                  allow_short: bool = DEFAULT_COST_MODEL.allow_short) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+                                  allow_short: bool = DEFAULT_COST_MODEL.allow_short,
+                                  lot_size: float = float(DEFAULT_COST_MODEL.lot_size)) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Legacy njit core. Costs mirror core.cost_model.CostModel exactly:
         adverse slippage, min commission, sell-only stamp tax, transfer fee,
         A-share no short opening unless allow_short."""
@@ -81,8 +82,9 @@ class VectorizedBacktestEngine:
                 shares = budget / (exec_price * (1.0 + commission_pct + transfer_fee_pct))
                 if shares * exec_price * commission_pct < min_commission:
                     shares = (budget - min_commission) / (exec_price * (1.0 + transfer_fee_pct)) if budget > min_commission else 0.0
+                shares = np.floor(shares / lot_size) * lot_size if lot_size > 1 else shares
                 value = shares * exec_price
-                fee = max(value * commission_pct, min_commission) + value * transfer_fee_pct
+                fee = (max(value * commission_pct, min_commission) + value * transfer_fee_pct) if shares > 0 else 0.0
                 current_position = shares
                 current_capital -= value + fee
             elif signal == -1 and current_position > 0:  # sell close (stamp tax)
@@ -94,8 +96,9 @@ class VectorizedBacktestEngine:
             elif signal == -1 and current_position == 0 and allow_short:  # short open (sell side: stamp)
                 exec_price = price * (1.0 - slippage_pct)
                 shares = (current_capital * position_size) / exec_price
+                shares = np.floor(shares / lot_size) * lot_size if lot_size > 1 else shares
                 value = shares * exec_price
-                fee = max(value * commission_pct, min_commission) + value * (stamp_tax_pct + transfer_fee_pct)
+                fee = (max(value * commission_pct, min_commission) + value * (stamp_tax_pct + transfer_fee_pct)) if shares > 0 else 0.0
                 current_position = -shares
                 current_capital += value - fee
             elif signal == 1 and current_position < 0:  # cover (buy side: no stamp)
@@ -122,7 +125,8 @@ class VectorizedBacktestEngine:
                     min_commission=DEFAULT_COST_MODEL.min_commission,
                     stamp_tax_pct=DEFAULT_COST_MODEL.stamp_tax_pct,
                     transfer_fee_pct=DEFAULT_COST_MODEL.transfer_fee_pct,
-                    allow_short=DEFAULT_COST_MODEL.allow_short):
+                    allow_short=DEFAULT_COST_MODEL.allow_short,
+                    lot_size=float(DEFAULT_COST_MODEL.lot_size)):
         """Stateful causal core: limit/suspension/T+1 gated, chunk-carryable.
         Costs mirror core.cost_model.CostModel (min commission, sell-only
         stamp, transfer fee, adverse slippage); A-share short opening is
@@ -140,8 +144,9 @@ class VectorizedBacktestEngine:
                 shares = budget / (exec_price * (1.0 + commission_pct + transfer_fee_pct))
                 if shares * exec_price * commission_pct < min_commission:
                     shares = (budget - min_commission) / (exec_price * (1.0 + transfer_fee_pct)) if budget > min_commission else 0.0
+                shares = np.floor(shares / lot_size) * lot_size if lot_size > 1 else shares
                 value = shares * exec_price
-                fee = max(value * commission_pct, min_commission) + value * transfer_fee_pct
+                fee = (max(value * commission_pct, min_commission) + value * transfer_fee_pct) if shares > 0 else 0.0
                 pos = shares; cash -= value + fee; buy_day = bar_day[i]
             elif signal == -1 and pos > 0 and can_sell[i] and bar_day[i] > buy_day:
                 exec_price = price * (1.0 - slippage_pct)
@@ -151,8 +156,9 @@ class VectorizedBacktestEngine:
             elif signal == -1 and pos == 0 and can_sell[i] and allow_short:
                 exec_price = price * (1.0 - slippage_pct)
                 shares = (cash * position_size) / exec_price
+                shares = np.floor(shares / lot_size) * lot_size if lot_size > 1 else shares
                 value = shares * exec_price
-                fee = max(value * commission_pct, min_commission) + value * (stamp_tax_pct + transfer_fee_pct)
+                fee = (max(value * commission_pct, min_commission) + value * (stamp_tax_pct + transfer_fee_pct)) if shares > 0 else 0.0
                 pos = -shares; cash += value - fee; buy_day = bar_day[i]
             elif signal == 1 and pos < 0 and can_buy[i]:
                 exec_price = price * (1.0 + slippage_pct)
@@ -199,7 +205,8 @@ class VectorizedBacktestEngine:
         min_commission: float = DEFAULT_COST_MODEL.min_commission,
         stamp_tax_pct: float = DEFAULT_COST_MODEL.stamp_tax_pct,
         transfer_fee_pct: float = DEFAULT_COST_MODEL.transfer_fee_pct,
-        allow_short: bool = DEFAULT_COST_MODEL.allow_short
+        allow_short: bool = DEFAULT_COST_MODEL.allow_short,
+        lot_size: float = float(DEFAULT_COST_MODEL.lot_size)
     ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         """Risk-exit njit core. Costs mirror core.cost_model.CostModel;
         A-share short opening rejected unless allow_short.
@@ -272,8 +279,9 @@ class VectorizedBacktestEngine:
                     shares = budget / (exec_price * (1.0 + commission_pct + transfer_fee_pct))
                     if shares * exec_price * commission_pct < min_commission:
                         shares = (budget - min_commission) / (exec_price * (1.0 + transfer_fee_pct)) if budget > min_commission else 0.0
+                    shares = np.floor(shares / lot_size) * lot_size if lot_size > 1 else shares
                     value = shares * exec_price
-                    fee = max(value * commission_pct, min_commission) + value * transfer_fee_pct
+                    fee = (max(value * commission_pct, min_commission) + value * transfer_fee_pct) if shares > 0 else 0.0
                     current_position = shares
                     current_capital -= value + fee
                     entry_price = exec_price
@@ -281,8 +289,9 @@ class VectorizedBacktestEngine:
                 elif signal == -1 and allow_short:
                     exec_price = price * (1.0 - slippage_pct)
                     shares = (current_capital * position_size) / exec_price
+                    shares = np.floor(shares / lot_size) * lot_size if lot_size > 1 else shares
                     value = shares * exec_price
-                    fee = max(value * commission_pct, min_commission) + value * (stamp_tax_pct + transfer_fee_pct)
+                    fee = (max(value * commission_pct, min_commission) + value * (stamp_tax_pct + transfer_fee_pct)) if shares > 0 else 0.0
                     current_position = -shares
                     current_capital += value - fee
                     entry_price = exec_price
@@ -303,7 +312,7 @@ class VectorizedBacktestEngine:
         max_holding_periods: Optional[int] = None,
         min_commission: float = None, stamp_tax_pct: float = None,
         transfer_fee_pct: float = None, allow_short: bool = None,
-        cost_model=None
+        lot_size: int = None, cost_model=None
     ) -> pd.DataFrame:
         """
         运行支持止损/止盈/持有期的向量化回测
@@ -339,12 +348,12 @@ class VectorizedBacktestEngine:
             cm = resolve_cost_model(cost_model, commission_pct=commission_pct,
                 slippage_pct=slippage_pct, min_commission=min_commission,
                 stamp_tax_pct=stamp_tax_pct, transfer_fee_pct=transfer_fee_pct,
-                allow_short=allow_short)
+                allow_short=allow_short, lot_size=lot_size)
             positions, capital, returns, exit_reasons, holding_periods = self._vectorized_backtest_with_risk(
                 prices, signals, initial_capital, position_size,
                 cm.commission_pct, cm.slippage_pct, sl_pct, tp_pct, max_hp,
                 cm.min_commission, cm.stamp_tax_pct, cm.transfer_fee_pct,
-                cm.allow_short
+                cm.allow_short, float(cm.lot_size)
             )
 
             result = data.copy()
@@ -370,7 +379,7 @@ class VectorizedBacktestEngine:
                                 return_state: bool = False,
                                 min_commission: float = None, stamp_tax_pct: float = None,
                                 transfer_fee_pct: float = None, allow_short: bool = None,
-                                cost_model=None):
+                                lot_size: int = None, cost_model=None):
         """
         运行向量化回测
 
@@ -401,14 +410,14 @@ class VectorizedBacktestEngine:
             cm = resolve_cost_model(cost_model, commission_pct=commission_pct,
                 slippage_pct=slippage_pct, min_commission=min_commission,
                 stamp_tax_pct=stamp_tax_pct, transfer_fee_pct=transfer_fee_pct,
-                allow_short=allow_short)
+                allow_short=allow_short, lot_size=lot_size)
             positions, capital, returns, end_cash, end_pos, end_buy_day = self._core_state(
                 prices, signals, can_buy, can_sell, self._bar_days(data),
                 float(initial_capital if init_cash is None else init_cash),
                 float(init_position), int(init_buy_day),
                 position_size, cm.commission_pct, cm.slippage_pct,
                 float(prev_signal), cm.min_commission, cm.stamp_tax_pct,
-                cm.transfer_fee_pct, cm.allow_short)
+                cm.transfer_fee_pct, cm.allow_short, float(cm.lot_size))
             self._last_state = (end_cash, end_pos, end_buy_day)
             # 构建结果DataFrame
             result = data.copy()
@@ -717,7 +726,7 @@ class MemoryOptimizedBacktestEngine:
                     result_chunks.append(chunk_result)
 
                     # 显式清理变量（资源管理器会确保彻底清理）
-                    del chunk_data, chunk_with_signals, vectorized_engine
+                    del chunk_with_signals, vectorized_engine
 
                     # 每处理10个块进行一次内存检查
                     if (i // self.chunk_size) % 10 == 0:

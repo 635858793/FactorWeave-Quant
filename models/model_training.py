@@ -245,7 +245,7 @@ def prevent_overfitting(X_train, y_train, X_test, y_test):
 
     # 划分验证集
     X_train_sub, X_val, y_train_sub, y_val = train_test_split(
-        X_train, y_train, test_size=0.2, random_state=42, stratify=y_train
+        X_train, y_train, test_size=0.2, shuffle=False  # temporal
     )
 
     # 初始化基础模型

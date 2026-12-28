@@ -269,7 +269,7 @@ class UltraPerformanceOptimizer:
             min_commission=kwargs.get('min_commission'),
             stamp_tax_pct=kwargs.get('stamp_tax_pct'),
             transfer_fee_pct=kwargs.get('transfer_fee_pct'),
-            allow_short=kwargs.get('allow_short'))
+            allow_short=kwargs.get('allow_short'), lot_size=kwargs.get('lot_size'))
 
     @staticmethod
     @njit(cache=True, fastmath=True)
@@ -282,7 +282,8 @@ class UltraPerformanceOptimizer:
                                   min_commission: float = DEFAULT_COST_MODEL.min_commission,
                                   stamp_tax_pct: float = DEFAULT_COST_MODEL.stamp_tax_pct,
                                   transfer_fee_pct: float = DEFAULT_COST_MODEL.transfer_fee_pct,
-                                  allow_short: bool = DEFAULT_COST_MODEL.allow_short) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+                                  allow_short: bool = DEFAULT_COST_MODEL.allow_short,
+                                  lot_size: float = float(DEFAULT_COST_MODEL.lot_size)) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Ultra njit core. Costs mirror core.cost_model.CostModel exactly
         (previously commission-only, and full-size buys never filled because
         shares were sized before adding commission). A-share short opening
@@ -303,8 +304,9 @@ class UltraPerformanceOptimizer:
                 shares = budget / (exec_price * (1.0 + commission_pct + transfer_fee_pct))
                 if shares * exec_price * commission_pct < min_commission:
                     shares = (budget - min_commission) / (exec_price * (1.0 + transfer_fee_pct)) if budget > min_commission else 0.0
+                shares = np.floor(shares / lot_size) * lot_size if lot_size > 1 else shares
                 value = shares * exec_price
-                fee = max(value * commission_pct, min_commission) + value * transfer_fee_pct
+                fee = (max(value * commission_pct, min_commission) + value * transfer_fee_pct) if shares > 0 else 0.0
                 current_position = shares
                 current_cash -= value + fee
             elif signal == -1 and current_position > 0:  # sell close (stamp)
@@ -316,8 +318,9 @@ class UltraPerformanceOptimizer:
             elif signal == -1 and current_position == 0 and allow_short:  # short open (stamp)
                 exec_price = price * (1.0 - slippage_pct)
                 shares = (current_cash * position_size) / exec_price
+                shares = np.floor(shares / lot_size) * lot_size if lot_size > 1 else shares
                 value = shares * exec_price
-                fee = max(value * commission_pct, min_commission) + value * (stamp_tax_pct + transfer_fee_pct)
+                fee = (max(value * commission_pct, min_commission) + value * (stamp_tax_pct + transfer_fee_pct)) if shares > 0 else 0.0
                 current_position = -shares
                 current_cash += value - fee
             elif signal == 1 and current_position < 0:  # cover (no stamp)
@@ -348,7 +351,7 @@ class UltraPerformanceOptimizer:
             @cp.fuse()
             def gpu_backtest_kernel(prices, signals, initial_capital, position_size,
                                     commission_pct, slippage_pct, min_commission,
-                                    stamp_tax_pct, transfer_fee_pct, allow_short):
+                                    stamp_tax_pct, transfer_fee_pct, allow_short, lot_size):
                 n = len(prices)
                 positions = cp.zeros(n, dtype=cp.float64)
                 capital = cp.zeros(n, dtype=cp.float64)
@@ -365,8 +368,9 @@ class UltraPerformanceOptimizer:
                         shares = budget / (exec_price * (1.0 + commission_pct + transfer_fee_pct))
                         if shares * exec_price * commission_pct < min_commission:
                             shares = (budget - min_commission) / (exec_price * (1.0 + transfer_fee_pct)) if budget > min_commission else 0.0
+                        shares = cp.floor(shares / lot_size) * lot_size if lot_size > 1 else shares
                         value = shares * exec_price
-                        fee = max(value * commission_pct, min_commission) + value * transfer_fee_pct
+                        fee = (max(value * commission_pct, min_commission) + value * transfer_fee_pct) if shares > 0 else 0.0
                         current_position = shares
                         current_cash -= value + fee
                     elif signal == -1 and current_position > 0:
@@ -378,8 +382,9 @@ class UltraPerformanceOptimizer:
                     elif signal == -1 and current_position == 0 and allow_short:
                         exec_price = price * (1.0 - slippage_pct)
                         shares = (current_cash * position_size) / exec_price
+                        shares = cp.floor(shares / lot_size) * lot_size if lot_size > 1 else shares
                         value = shares * exec_price
-                        fee = max(value * commission_pct, min_commission) + value * (stamp_tax_pct + transfer_fee_pct)
+                        fee = (max(value * commission_pct, min_commission) + value * (stamp_tax_pct + transfer_fee_pct)) if shares > 0 else 0.0
                         current_position = -shares
                         current_cash += value - fee
                     elif signal == 1 and current_position < 0:

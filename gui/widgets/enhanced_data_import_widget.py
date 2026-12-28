@@ -5479,7 +5479,7 @@ class EnhancedDataImportWidget(QWidget):
             for task_id in selected_task_ids:
                 if self.ui_adapter:
                     try:
-                        self.ui_adapter.pause_task(task_id)
+                        self.ui_adapter.pause_import_task(task_id)
                         success_count += 1
                     except Exception as e:
                         logger.warning(f"暂停任务 {task_id} 失败: {e}") if logger else None
@@ -5513,7 +5513,7 @@ class EnhancedDataImportWidget(QWidget):
                 for task_id in selected_task_ids:
                     if self.ui_adapter:
                         try:
-                            self.ui_adapter.cancel_task(task_id)
+                            self.ui_adapter.cancel_import_task(task_id)
                             success_count += 1
                         except Exception as e:
                             logger.warning(f"取消任务 {task_id} 失败: {e}") if logger else None
@@ -5558,7 +5558,7 @@ class EnhancedDataImportWidget(QWidget):
 
             if self.ui_adapter:
                 try:
-                    task_id = self.ui_adapter.create_task(
+                    task_id = self.ui_adapter.create_import_task(
                         name=task_config['name'],
                         config=task_config
                     )

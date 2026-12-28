@@ -25,6 +25,10 @@ from .plugin_types import AssetType, DataType
 from .asset_database_manager import get_asset_database_manager
 from .asset_type_identifier import get_asset_type_identifier
 from .data_router import DataSource
+from .quant_rules import validate_sql_identifier as _ident
+
+def _esc(v):
+    return str(v).replace("'", "''")
 
 logger = logger.bind(module=__name__)
 
@@ -65,27 +69,32 @@ class QueryFilter:
 
     def to_sql_condition(self) -> str:
         """转换为SQL条件"""
+        _ident(str(self.field))
+        if self.operator not in ("=", "!=", ">", "<", ">=", "<=", "IN", "NOT IN", "LIKE", "BETWEEN"):
+            raise ValueError(f"unsafe operator: {self.operator!r}")
+        if self.logic_operator not in ("AND", "OR"):
+            raise ValueError(f"unsafe logic_operator: {self.logic_operator!r}")
         if self.operator == "IN":
             if isinstance(self.value, (list, tuple)):
-                values = "', '".join(str(v) for v in self.value)
+                values = "', '".join(str(v).replace("'", "''") for v in self.value)
                 return f"{self.field} IN ('{values}')"
             else:
-                return f"{self.field} IN ('{self.value}')"
+                return f"{self.field} IN ('{str(self.value).replace(chr(39), chr(39)*2)}')"
         elif self.operator == "NOT IN":
             if isinstance(self.value, (list, tuple)):
-                values = "', '".join(str(v) for v in self.value)
+                values = "', '".join(str(v).replace("'", "''") for v in self.value)
                 return f"{self.field} NOT IN ('{values}')"
             else:
-                return f"{self.field} NOT IN ('{self.value}')"
+                return f"{self.field} NOT IN ('{str(self.value).replace(chr(39), chr(39)*2)}')"
         elif self.operator == "LIKE":
-            return f"{self.field} LIKE '{self.value}'"
+            return f"{self.field} LIKE '{_esc(self.value)}'"
         elif self.operator == "BETWEEN":
             if isinstance(self.value, (list, tuple)) and len(self.value) == 2:
-                return f"{self.field} BETWEEN '{self.value[0]}' AND '{self.value[1]}'"
+                return f"{self.field} BETWEEN '{_esc(self.value[0])}' AND '{_esc(self.value[1])}'"
             else:
                 raise ValueError("BETWEEN operator requires a list/tuple with 2 values")
         else:
-            return f"{self.field} {self.operator} '{self.value}'"
+            return f"{self.field} {self.operator} '{_esc(self.value)}'"
 
 @dataclass
 class QuerySort:
@@ -95,7 +104,7 @@ class QuerySort:
 
     def to_sql_order(self) -> str:
         """转换为SQL排序"""
-        return f"{self.field} {self.order.value.upper()}"
+        return f"{_ident(str(self.field))} {self.order.value.upper()}"
 
 @dataclass
 class QueryAggregation:
@@ -114,9 +123,9 @@ class QueryAggregation:
         elif agg_func == "VAR":
             agg_func = "VARIANCE"
 
-        sql_agg = f"{agg_func}({self.field})"
+        sql_agg = f"{agg_func}({_ident(str(self.field))})"
         if self.alias:
-            sql_agg += f" AS {self.alias}"
+            sql_agg += f" AS {_ident(str(self.alias))}"
 
         return sql_agg
 
@@ -446,7 +455,7 @@ class CrossAssetQueryEngine:
 
             # 添加GROUP BY字段
             if request.group_by:
-                select_parts.extend(request.group_by)
+                select_parts.extend(_ident(str(g)) for g in request.group_by)
 
             # 添加聚合字段
             for agg in request.aggregations:
@@ -457,9 +466,9 @@ class CrossAssetQueryEngine:
         elif request.fields:
             # 指定字段
             if request.distinct:
-                return f"DISTINCT {', '.join(request.fields)}"
+                return f"DISTINCT {', '.join(_ident(str(f)) for f in request.fields)}"
             else:
-                return ", ".join(request.fields)
+                return ", ".join(_ident(str(f)) for f in request.fields)
 
         else:
             # 所有字段
@@ -474,10 +483,10 @@ class CrossAssetQueryEngine:
 
         # 时间范围条件
         if request.start_date:
-            conditions.append(f"timestamp >= '{request.start_date}'")
+            conditions.append(f"timestamp >= '{str(request.start_date).replace(chr(39), chr(39)*2)}'")
 
         if request.end_date:
-            conditions.append(f"timestamp <= '{request.end_date}'")
+            conditions.append(f"timestamp <= '{str(request.end_date).replace(chr(39), chr(39)*2)}'")
 
         # 交易符号条件
         if request.symbols:
@@ -489,7 +498,7 @@ class CrossAssetQueryEngine:
                     asset_symbols.append(symbol)
 
             if asset_symbols:
-                symbols_str = "', '".join(asset_symbols)
+                symbols_str = "', '".join(str(x).replace("'", "''") for x in asset_symbols)
                 conditions.append(f"symbol IN ('{symbols_str}')")
 
         # 自定义过滤条件
@@ -503,7 +512,7 @@ class CrossAssetQueryEngine:
     def _build_group_by_clause(self, request: CrossAssetQueryRequest) -> str:
         """构建GROUP BY子句"""
         if request.group_by:
-            return ", ".join(request.group_by)
+            return ", ".join(_ident(str(g)) for g in request.group_by)
         return ""
 
     def _build_order_by_clause(self, request: CrossAssetQueryRequest) -> str:
@@ -517,9 +526,9 @@ class CrossAssetQueryEngine:
         """构建LIMIT子句"""
         if request.limit is not None:
             if request.offset > 0:
-                return f"LIMIT {request.limit} OFFSET {request.offset}"
+                return f"LIMIT {int(request.limit)} OFFSET {int(request.offset)}"
             else:
-                return f"LIMIT {request.limit}"
+                return f"LIMIT {int(request.limit)}"
         return ""
 
     def _estimate_query_cost(self, sql_query: str, asset_type: AssetType) -> float:

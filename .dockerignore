@@ -3,3 +3,10 @@ config/.llm_key
 .git
 __pycache__
 *.pyc
+.env
+.env.*
+tests/
+data/
+*.duckdb
+*.sqlite
+*.db

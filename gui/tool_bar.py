@@ -169,7 +169,7 @@ class MainToolBar(QToolBar):
         self.calculator_action = QAction(
             QIcon("icons/calculator.png"), "计算器", self)
         self.calculator_action.setStatusTip("打开计算器")
-        self.calculator_action.setShortcut("Ctrl+K")
+        # Ctrl+K reserved for command palette (ambiguity kills both)
         self.calculator_action.triggered.connect(self.show_calculator)
         self.addAction(self.calculator_action)
 

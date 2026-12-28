@@ -16,8 +16,6 @@ from core.services.unified_data_manager import UnifiedDataManager, get_unified_d
 from core.services.asset_service import AssetService
 from core.plugin_types import AssetType, DataType
 from core.tet_data_pipeline import StandardQuery
-from gui.widgets.signal_aggregator import SignalAggregator, AggregatedAlert
-from gui.widgets.signal_detectors.base_detector import SignalDetectorRegistry
 
 
 
@@ -265,6 +263,8 @@ class IntegratedSignalAggregatorService(CacheableService, ConfigurableService):
         self.tet_data_provider: Optional[TETDataProvider] = None
 
         # 信号聚合器
+        from gui.widgets.signal_aggregator import SignalAggregator
+        from gui.widgets.signal_detectors.base_detector import SignalDetectorRegistry
         self.signal_aggregator = SignalAggregator()
         self.detector_registry = SignalDetectorRegistry()
 
@@ -315,7 +315,7 @@ class IntegratedSignalAggregatorService(CacheableService, ConfigurableService):
             logger.error(f" 服务初始化失败: {e}")
             raise
 
-    async def analyze_stock_signals(self, symbol: str, asset_type: AssetType = AssetType.STOCK_A) -> List[AggregatedAlert]:
+    async def analyze_stock_signals(self, symbol: str, asset_type: AssetType = AssetType.STOCK_A) -> List[Any]:
         """分析股票信号（TET模式）"""
         try:
             logger.info(f" 开始TET模式信号分析: {symbol}")

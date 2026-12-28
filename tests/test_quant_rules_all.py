@@ -111,12 +111,19 @@ def test_tenancy_quota_and_key_not_stored():
 
 def test_core_gui_coupling_ratchet_and_headless_import():
     import re
-    count = 0
+    # Honest ratchet: count ALL gui/PyQt refs (incl. indented lazy) and
+    # top-level refs outside the presentation dirs misplaced under core/.
+    total = top_nonui = 0
     for f in (ROOT / "core").rglob("*.py"):
-        count += len(re.findall(r"^(from gui|import gui)", f.read_text(errors="ignore"), re.M))  # import-time only
-    assert count <= 11, f"core->gui top-level imports grew: {count} > 11 (ratchet)"
-    src = (ROOT / "core/loguru_manager.py").read_text(errors="ignore")
-    assert "\nfrom gui" not in src  # lazy only
+        src = f.read_text(errors="ignore")
+        total += len(re.findall(r"(from gui|import gui|from PyQt5|import PyQt5)", src))
+        if not any(x in str(f) for x in ("coordinators", "core/ui", "ui_integration")):
+            top_nonui += len(re.findall(
+                r"^(from gui|import gui|from PyQt5|import PyQt5)", src, re.M))
+    assert total <= 265, f"core gui/PyQt refs grew: {total} > 265 (ratchet)"
+    assert top_nonui <= 44, f"non-UI core top-level Qt/gui grew: {top_nonui} > 44"
+    # Real headless import of pure modules (not string assertions).
+    import core.cost_model, core.api_tenancy, core.risk_metrics  # noqa: F401
 
 
 def test_docker_and_coverage_config():
@@ -128,7 +135,8 @@ def test_docker_and_coverage_config():
     assert (ROOT / ".coveragerc").exists()
     assert "[coverage:" not in (ROOT / "pytest.ini").read_text()
     compose = (ROOT / "docker-compose.yml").read_text()
-    assert "${POSTGRES_PASSWORD" in compose and "${DATABASE_URL" in compose
+    assert "postgres" not in compose and "redis" not in compose  # unused services removed
+    assert "nginx/ssl" not in compose  # missing ssl dir broke startup
 
 
 if __name__ == "__main__":

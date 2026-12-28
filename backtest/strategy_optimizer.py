@@ -447,10 +447,18 @@ class StrategyParameterOptimizer:
         test_size: int = 63,
         step_size: int = 63,
         anchored: bool = True,
+        purge_bars: int = 0,
         config: Optional[OptimizationConfig] = None
     ) -> Dict[str, Any]:
         if config is None:
             config = OptimizationConfig()
+        if train_size <= 0 or test_size <= 0 or step_size <= 0:
+            raise ValueError("train/test/step sizes must be positive")
+        if purge_bars < 0 or purge_bars >= train_size:
+            raise ValueError("purge_bars must be in [0, train_size)")
+        # purge_bars: drop the last purge_bars of train so labels whose
+        # horizon reaches into the test window cannot leak (set >= label
+        # horizon, e.g. 5 for 5-day forward-return labels).
 
         results: Dict[str, Any] = {
             "windows": [],
@@ -464,10 +472,11 @@ class StrategyParameterOptimizer:
         window_index = 0
 
         while start_idx + train_size + test_size <= total_bars:
+            train_end = start_idx + train_size - purge_bars
             if anchored:
-                train_data = data.iloc[:start_idx + train_size]
+                train_data = data.iloc[:train_end]
             else:
-                train_data = data.iloc[start_idx:start_idx + train_size]
+                train_data = data.iloc[start_idx:train_end]
 
             test_data = data.iloc[start_idx + train_size:start_idx + train_size + test_size]
 
@@ -612,7 +621,7 @@ class StrategyParameterOptimizer:
             is_overfit = True
 
         if walk_forward_result:
-            oos_sharpe = walk_forward_result.get('aggregate_metrics', {}).get('sharpe_ratio', 0)
+            oos_sharpe = walk_forward_result.get('aggregate_metrics', {}).get('avg_sharpe', 0)
             if train_sharpe > 0 and oos_sharpe > 0:
                 degradation = (train_sharpe - oos_sharpe) / train_sharpe
                 if degradation > 0.5:

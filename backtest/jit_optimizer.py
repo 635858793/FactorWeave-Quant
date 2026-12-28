@@ -225,7 +225,7 @@ class JITOptimizer:
             signal = signals[i-1]  # causal: signal from prior bar, execute this bar
             price = prices[i]
             if signal == 1 and current_position == 0:
-                shares = cm.affordable_shares(current_capital * position_size, price)
+                shares = cm.affordable_lot_shares(current_capital * position_size, price)
                 current_capital -= cm.buy_cost(shares, price)
                 current_position = shares
             elif signal == -1 and current_position > 0:
@@ -590,7 +590,8 @@ def optimized_backtest_core(prices: np.ndarray, signals: np.ndarray,
                             min_commission: float = DEFAULT_COST_MODEL.min_commission,
                             stamp_tax_pct: float = DEFAULT_COST_MODEL.stamp_tax_pct,
                             transfer_fee_pct: float = DEFAULT_COST_MODEL.transfer_fee_pct,
-                            allow_short: bool = DEFAULT_COST_MODEL.allow_short) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+                            allow_short: bool = DEFAULT_COST_MODEL.allow_short,
+                                  lot_size: float = float(DEFAULT_COST_MODEL.lot_size)) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     """JIT backtest core. Costs mirror core.cost_model.CostModel exactly:
     adverse slippage, min commission, sell-only stamp tax, transfer fee;
     A-share short opening rejected unless allow_short."""
@@ -610,6 +611,7 @@ def optimized_backtest_core(prices: np.ndarray, signals: np.ndarray,
             shares = budget / (exec_price * (1.0 + commission_pct + transfer_fee_pct))
             if shares * exec_price * commission_pct < min_commission:
                 shares = (budget - min_commission) / (exec_price * (1.0 + transfer_fee_pct)) if budget > min_commission else 0.0
+            shares = np.floor(shares / lot_size) * lot_size if lot_size > 1 else shares
             value = shares * exec_price
             # Zero-share (budget <= min commission) is a non-trade: no fee.
             fee = (max(value * commission_pct, min_commission)
@@ -632,6 +634,7 @@ def optimized_backtest_core(prices: np.ndarray, signals: np.ndarray,
                 shares = (budget - min_commission) / (
                     exec_price * (1.0 + stamp_tax_pct + transfer_fee_pct)
                 ) if budget > min_commission else 0.0
+            shares = np.floor(shares / lot_size) * lot_size if lot_size > 1 else shares
             value = shares * exec_price
             fee = (max(value * commission_pct, min_commission)
                    + value * (stamp_tax_pct + transfer_fee_pct)) if shares > 0 else 0.0
