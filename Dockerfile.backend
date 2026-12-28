@@ -6,7 +6,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends gcc g++ \
 COPY requirements-base.txt .
 RUN pip install --no-cache-dir -r requirements-base.txt
 COPY . .
-RUN mkdir -p data logs
+RUN mkdir -p data logs && useradd -m appuser && chown -R appuser /app
+USER appuser
 EXPOSE 8000
 HEALTHCHECK --interval=30s --timeout=5s CMD python -c "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8000/api/health')" || exit 1
 CMD ["uvicorn", "api_server:app", "--host", "0.0.0.0", "--port", "8000"]

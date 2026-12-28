@@ -192,7 +192,7 @@ def test_njit_cores_agree_with_cost_model_and_each_other():
         return  # extraction needs numpy; unit/source guards above still ran
     prices = np.array([10.0, 10.0, 10.0, 11.0, 11.0])
     signals = np.array([1.0, 0.0, 0.0, -1.0, 0.0])  # buy bar1@10, sell bar4@11
-    expected = CM.sell_proceeds(CM.affordable_shares(100_000.0, 10.0), 11.0)
+    expected = 100_000.0 - CM.buy_cost(CM.affordable_lot_shares(100_000.0, 10.0), 10.0) + CM.sell_proceeds(CM.affordable_lot_shares(100_000.0, 10.0), 11.0)
     finals = {}
     for name, run in _cores():
         pos, cap = run(prices, signals, 100_000.0)
@@ -221,12 +221,45 @@ def test_njit_cores_reject_short_opening_and_min_commission():
     # min commission binds on a small account, identically in every core
     prices2 = np.array([10.0, 10.0, 10.0, 10.0, 10.0])
     signals2 = np.array([1.0, 0.0, 0.0, -1.0, 0.0])
-    expected = CM.sell_proceeds(CM.affordable_shares(1_000.0, 10.0), 10.0)
+    # 1000 CNY cannot afford one 100-share lot at 10 (100*10.01+fees>1000):
+    # whole-lot rule => no trade, capital intact in every core.
+    expected = 1_000.0
     assert CM.fees(1_000, is_sell=True).commission == 5.0  # min, not 0.25
     for name, run in _cores():
         _pos, cap = run(prices2, signals2, 1_000.0)
         assert approx(cap[-1], expected, 1e-9), (name, cap[-1], expected)
 
+
+
+
+def test_lot_size_whole_lot_opening():
+    assert CM.lot_size == 100
+    assert CM.round_down_lot(250) == 200
+    assert CM.round_down_lot(99) == 0
+    assert CM.affordable_lot_shares(100_000.0, 10.0) == 9900.0
+    assert CM.affordable_lot_shares(500.0, 10.0) == 0.0  # <1 lot: no trade
+    assert CostModel(lot_size=200).round_down_lot(450) == 400  # 科创板
+    assert CostModel(lot_size=1).round_down_lot(250.5) == 250.5  # fractional opt-out
+    for bad in (-100, 2.5):
+        try:
+            CostModel(lot_size=bad); raise AssertionError(bad)
+        except ValueError:
+            pass
+
+
+def test_njit_cores_whole_lot_and_small_capital_no_fee():
+    try:
+        import numpy as np
+    except ImportError:
+        return
+    prices = np.array([10.0, 10.0, 11.0, 11.0])
+    signals = np.array([1.0, 0.0, -1.0, 0.0])
+    for name, run in _cores():
+        pos, cap = run(prices, signals, 100_000.0)
+        assert pos[1] == 9900.0, (name, pos)  # whole lots only
+        pos, cap = run(prices, signals, 500.0)  # cannot afford 1 lot
+        assert all(p == 0 for p in pos), (name, pos)
+        assert approx(cap[-1], 500.0), (name, cap)  # no min-commission leak
 
 if __name__ == "__main__":
     tests = [(n, f) for n, f in sorted(globals().items())

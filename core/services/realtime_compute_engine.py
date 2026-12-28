@@ -705,11 +705,21 @@ class RealtimeComputeEngine:
             if len(formula_code) > 500:
                 logger.warning("公式代码过长")
                 return None
-            # 安全的命名空间，只包含必要的函数和模块
+            # AST whitelist: no attribute escape via pd/np/talib modules.
+            import ast as _ast
+            _tree = _ast.parse(formula_code, mode='eval')
+            _ok_names = {'df','price','volume','open','high','low','close',
+                         'abs','max','min','sum','len','round','float','int'}
+            _ok_attrs = {'rolling','ewm','expanding','mean','std','sum','min',
+                         'max','shift','diff','pct_change','iloc','values','tail','head'}
+            for _n in _ast.walk(_tree):
+                if isinstance(_n, _ast.Name) and _n.id not in _ok_names:
+                    logger.warning(f"公式包含禁用名称: {_n.id}"); return None
+                if isinstance(_n, _ast.Attribute) and _n.attr not in _ok_attrs:
+                    logger.warning(f"公式包含禁用属性: {_n.attr}"); return None
+                if isinstance(_n, (_ast.Import, _ast.ImportFrom, _ast.Lambda)):
+                    return None
             safe_namespace = {
-                'pd': pd,
-                'np': np,
-                'talib': talib,
                 'abs': abs,
                 'max': max,
                 'min': min,

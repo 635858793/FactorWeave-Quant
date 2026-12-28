@@ -47,6 +47,7 @@ class CostModel:
     slippage_pct: float = 0.001        # 0.1% adverse
     transfer_fee_pct: float = 0.00001  # 万0.1, both sides
     allow_short: bool = False          # A-share cash equity: no short opening
+    lot_size: int = 100                # A-share buy lot (科创板200/美股1 via override; 0/1=fractional-off)
 
     def __post_init__(self) -> None:
         for name in ("commission_pct", "stamp_tax_pct", "slippage_pct",
@@ -60,6 +61,8 @@ class CostModel:
         if not math.isfinite(float(self.min_commission)) \
                 or float(self.min_commission) < 0:
             raise ValueError(f"min_commission must be finite >= 0: {self.min_commission!r}")
+        if int(self.lot_size) != self.lot_size or int(self.lot_size) < 0:
+            raise ValueError(f"lot_size must be a non-negative int: {self.lot_size!r}")
 
     # ---- prices / fees -------------------------------------------------
     def execution_price(self, price: float, is_buy: bool) -> float:
@@ -116,6 +119,17 @@ class CostModel:
         return (budget - self.min_commission) / (
             exec_price * (1.0 + self.transfer_fee_pct))
 
+    def round_down_lot(self, shares: float) -> float:
+        """Floor an opening quantity to whole lots (odd-lot sells stay legal:
+        closing is never rounded). lot_size<=1 disables rounding."""
+        if self.lot_size <= 1 or shares <= 0:
+            return float(shares)
+        import math
+        return float(math.floor(shares / self.lot_size) * self.lot_size)
+
+    def affordable_lot_shares(self, budget: float, price: float) -> float:
+        return self.round_down_lot(self.affordable_shares(budget, price))
+
     # ---- short-opening gate --------------------------------------------
     def can_open(self, signal: float, position: float) -> bool:
         """Whether `signal` may open a position from flat. Closing an
@@ -135,12 +149,13 @@ class CostModel:
         clean = {k: v for k, v in overrides.items() if v is not None}
         return replace(self, **clean) if clean else self
 
-    def as_njit_args(self) -> Tuple[float, float, float, float, float, bool]:
+    def as_njit_args(self) -> Tuple[float, float, float, float, float, bool, float]:
         """Scalar tuple for njit cores, in signature order:
         (commission_pct, slippage_pct, min_commission, stamp_tax_pct,
-         transfer_fee_pct, allow_short)."""
+         transfer_fee_pct, allow_short, lot_size)."""
         return (self.commission_pct, self.slippage_pct, self.min_commission,
-                self.stamp_tax_pct, self.transfer_fee_pct, self.allow_short)
+                self.stamp_tax_pct, self.transfer_fee_pct, self.allow_short,
+                float(self.lot_size))
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -150,6 +165,7 @@ class CostModel:
             "slippage_pct": self.slippage_pct,
             "transfer_fee_pct": self.transfer_fee_pct,
             "allow_short": self.allow_short,
+            "lot_size": self.lot_size,
         }
 
 

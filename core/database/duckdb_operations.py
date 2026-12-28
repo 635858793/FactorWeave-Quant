@@ -470,7 +470,11 @@ class DuckDBOperations:
 
             with self.connection_manager.get_connection(database_path) as conn:
                 if custom_sql:
-                    query_sql = custom_sql
+                    # Read-only guard: single SELECT/WITH, no statement stacking.
+                    stripped = custom_sql.strip().rstrip(';')
+                    if ';' in stripped or not re.match(r'(?is)^(select|with)\b', stripped):
+                        raise ValueError("custom_sql must be a single read-only SELECT")
+                    query_sql = stripped
                     query_params = None
                 else:
                     query_sql, query_params = self._build_query_sql(table_name, query_filter)
@@ -534,30 +538,31 @@ class DuckDBOperations:
             # 日期范围过滤
             if query_filter.start_date:
                 start_date_str = self._format_date(query_filter.start_date)
-                where_conditions.append(f"{query_filter.date_column} >= ?")
+                where_conditions.append(f"{validate_sql_identifier(str(query_filter.date_column))} >= ?")
                 params.append(start_date_str)
 
             if query_filter.end_date:
                 end_date_str = self._format_date(query_filter.end_date)
-                where_conditions.append(f"{query_filter.date_column} <= ?")
+                where_conditions.append(f"{validate_sql_identifier(str(query_filter.date_column))} <= ?")
                 params.append(end_date_str)
 
-            # 自定义WHERE条件
+            # Raw where_conditions are an injection channel: reject them.
+            # Use additional_filters (parameterised) instead.
             if query_filter.where_conditions:
-                where_conditions.extend(query_filter.where_conditions)
+                raise ValueError("raw where_conditions not allowed; use additional_filters")
 
             # 额外过滤条件
             if query_filter.additional_filters:
                 for key, value in query_filter.additional_filters.items():
                     if isinstance(value, str):
-                        where_conditions.append(f"{key} = ?")
+                        where_conditions.append(f"{validate_sql_identifier(str(key))} = ?")
                         params.append(value)
                     elif isinstance(value, (int, float)):
-                        where_conditions.append(f"{key} = ?")
+                        where_conditions.append(f"{validate_sql_identifier(str(key))} = ?")
                         params.append(value)
                     elif isinstance(value, list):
                         placeholders = ", ".join(["?"] * len(value))
-                        where_conditions.append(f"{key} IN ({placeholders})")
+                        where_conditions.append(f"{validate_sql_identifier(str(key))} IN ({placeholders})")
                         params.extend([str(v) for v in value])
 
         # 添加WHERE子句
@@ -566,11 +571,16 @@ class DuckDBOperations:
 
         # 添加ORDER BY
         if query_filter and query_filter.order_by:
-            sql_parts.append(f"ORDER BY {query_filter.order_by}")
+            parts = str(query_filter.order_by).strip().split()
+            col = validate_sql_identifier(parts[0])
+            direction = parts[1].upper() if len(parts) > 1 else "ASC"
+            if direction not in ("ASC", "DESC") or len(parts) > 2:
+                raise ValueError(f"unsafe order_by: {query_filter.order_by!r}")
+            sql_parts.append(f"ORDER BY {col} {direction}")
 
         # 添加LIMIT
         if query_filter and query_filter.limit:
-            sql_parts.append(f"LIMIT {query_filter.limit}")
+            sql_parts.append(f"LIMIT {int(query_filter.limit)}")
 
         return " ".join(sql_parts), params
 

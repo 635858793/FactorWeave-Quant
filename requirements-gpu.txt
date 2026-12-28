@@ -19,8 +19,6 @@ numpy>=1.21.0
 scipy>=1.15.0
 
 # 系统监控
-psutil>=6.0.0
-nvidia-ml-py3>=12.560.30
 
 # Windows特定优化
 pywin32>=306

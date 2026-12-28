@@ -56,11 +56,19 @@ except ImportError:
 
 # 假设有全局data_manager实例
 from core.services.unified_data_manager import get_unified_data_manager
-from core.services.hybrid_recommendation_engine import HybridRecommendationEngine
 from core.containers import get_service_container
-from core.services.strategy_service import StrategyService
 
-data_manager = get_unified_data_manager()
+class _LazyDataManager:
+    """Import/init DB on first use, not at module import (Docker health)."""
+    _real = None
+    def _get(self):
+        if _LazyDataManager._real is None:
+            _LazyDataManager._real = get_unified_data_manager()
+        return _LazyDataManager._real
+    def __getattr__(self, name):
+        return getattr(self._get(), name)
+
+data_manager = _LazyDataManager()
 
 # 获取混合推荐引擎实例 (HVD-241-P2-C: 查询名必须匹配注册名)
 # Why: register 默认名 = class.__name__ = 'HybridRecommendationEngine' (service_registry.py:98),
@@ -80,7 +88,7 @@ async def get_hybrid_engine():
         return None
 
 # 获取策略服务实例 (HVD-241-P2-C: 同上, 查询名 'strategy_service' → 注册名 'StrategyService')
-def get_strategy_service() -> Optional[StrategyService]:
+def get_strategy_service():
     """获取策略服务实例"""
     try:
         container = get_service_container()
@@ -99,6 +107,10 @@ _rate_limit_store = defaultdict(list)
 
 def rate_limit_check(client_ip: str, max_requests: int = 60, window: int = 60) -> bool:
     now = time.time()
+    if len(_rate_limit_store) > 10000:  # bound memory under IP churn
+        for ip in [k for k, v in _rate_limit_store.items()
+                   if not v or now - v[-1] >= window]:
+            del _rate_limit_store[ip]
     _rate_limit_store[client_ip] = [t for t in _rate_limit_store[client_ip] if now - t < window]
     if len(_rate_limit_store[client_ip]) >= max_requests:
         return False
@@ -145,7 +157,7 @@ else:
 
 
 from core.api_tenancy import TenantStore, hash_key as _hash_key
-_tenants = TenantStore()
+_tenants = TenantStore(db_path=os.environ.get("FACTOR_TENANT_DB", "data/tenants.sqlite"))
 _tenants.register_hash("legacy", os.environ.get("HIKYUU_PLAN", "free"), _hash_key(API_KEY))
 
 class SecurityMiddleware(BaseHTTPMiddleware):
@@ -154,13 +166,19 @@ class SecurityMiddleware(BaseHTTPMiddleware):
             _tenant = _tenants.authenticate(request.headers.get("X-API-Key"))
             if _tenant is None:
                 return JSONResponse(status_code=401, content={"detail": "Invalid or missing API key"})
-            _allowed, _usage = _tenants.meter(_tenant)
+            _allowed, _usage = _tenants.check_quota(_tenant)
             request.state.usage = _usage
             if not _allowed:
                 return JSONResponse(status_code=429, content={"detail": "Monthly quota exceeded", "usage": _usage})
             client_ip = request.client.host if request.client else "unknown"
             if not rate_limit_check(client_ip):
                 return JSONResponse(status_code=429, content={"detail": "Rate limit exceeded. Max 60 requests per minute."})
+            response = await call_next(request)
+            # Meter only successful non-usage requests (429/500/usage free).
+            if response.status_code < 400 and request.url.path != "/api/usage":
+                _ok, _usage = _tenants.meter(_tenant)
+                request.state.usage = _usage
+            return response
         response = await call_next(request)
         return response
 
@@ -190,7 +208,13 @@ def usage(request: Request):
 
 @app.get("/api/health")
 def health_check():
-    return {"status": "healthy", "service": "FactorWeave-Quant UI API"}
+    degraded = []
+    if UnifiedBacktestEngine is None:
+        degraded.append("backtest_engine_unavailable")
+    if _default_key_warning:
+        degraded.append("api_key_not_configured")
+    return {"status": "degraded" if degraded else "healthy",
+            "service": "FactorWeave-Quant UI API", "degraded": degraded}
 
 
 @app.get("/api/stock/list", response_model=List[Dict[str, Any]])

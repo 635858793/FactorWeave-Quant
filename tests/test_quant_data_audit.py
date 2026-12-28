@@ -108,7 +108,7 @@ def test_jit_core_zero_share_buy_free_and_short_sized():
     assert approx(cap[-1], 4.0)
     # short opening sized incl. fees: capital never goes negative
     pos, cap, _ret = core(np.array([10.0, 10.0, 10.0]),
-                          np.array([-1.0, 0.0, 0.0]), 1000.0, 1.0,
+                          np.array([-1.0, 0.0, 0.0]), 100000.0, 1.0,  # whole-lot: 1000 cannot open 1 lot at 10
                           allow_short=True)
     assert pos[1] < 0 and cap[1] >= 0
 

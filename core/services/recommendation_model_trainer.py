@@ -579,12 +579,12 @@ class RecommendationModelTrainer:
             y = self.training_data[self.target_column]
 
             X_train, X_temp, y_train, y_temp = train_test_split(
-                X, y, test_size=1-job.model_config.train_ratio, random_state=42
+                X, y, test_size=1-job.model_config.train_ratio, shuffle=False  # temporal
             )
 
             val_ratio = job.model_config.validation_ratio / (1 - job.model_config.train_ratio)
             X_val, X_test, y_val, y_test = train_test_split(
-                X_temp, y_temp, test_size=1-val_ratio, random_state=42
+                X_temp, y_temp, test_size=1-val_ratio, shuffle=False  # temporal
             )
 
             job.training_data_size = len(X_train)

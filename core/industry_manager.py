@@ -356,7 +356,7 @@ class IndustryManager(QObject):
             industry_params["fs"] = "m:0+t:6,m:0+t:80,m:1+t:2,m:1+t:23,m:0+t:81+s:2048"
 
             response = requests.get(
-                base_url, headers=headers, params=industry_params)
+                base_url, headers=headers, params=industry_params, timeout=10)
             if response.status_code == 200:
                 data = response.json()
                 if data['rc'] == 0 and 'data' in data and 'diff' in data['data']:
@@ -549,7 +549,7 @@ class IndustryManager(QObject):
                 "_": int(time.time() * 1000)
             }
 
-            response = requests.get(url, headers=headers, params=params)
+            response = requests.get(url, headers=headers, params=params, timeout=10)
             if response.status_code == 200:
                 # 解析数据
                 text = response.text
@@ -588,7 +588,7 @@ class IndustryManager(QObject):
                 "random": str(time.time())
             }
 
-            response = requests.get(url, params=params)
+            response = requests.get(url, params=params, timeout=10)
             if response.status_code == 200:
                 data = response.json()
 
@@ -621,7 +621,7 @@ class IndustryManager(QObject):
                 "category": "industry"
             }
 
-            response = requests.get(url, params=params)
+            response = requests.get(url, params=params, timeout=10)
             if response.status_code == 200:
                 data = response.json()
 
@@ -892,7 +892,7 @@ class IndustryManager(QObject):
                     "fs": fs,
                     "fields": "f12,f14,f2,f3,f4,f5,f6,f7,f8,f9,f10,f13,f100,f103"
                 }
-                response = requests.get(url, headers=headers, params=params)
+                response = requests.get(url, headers=headers, params=params, timeout=10)
                 if response.status_code == 200:
                     data = response.json()
                     if data['rc'] == 0 and 'data' in data and 'diff' in data['data']:
@@ -930,7 +930,7 @@ class IndustryManager(QObject):
         if not url:
             return []
         try:
-            resp = requests.get(url)
+            resp = requests.get(url, timeout=10)
             data = resp.json()
             if data['rc'] == 0 and 'data' in data and 'diff' in data['data']:
                 return [{'code': item['f12'], 'name': item['f14']} for item in data['data']['diff']]
@@ -944,7 +944,7 @@ class IndustryManager(QObject):
         """
         url = f"http://push2.eastmoney.com/api/qt/clist/get?pn=1&pz=1000&po=1&np=1&ut=bd1d9ddb04089700cf9c27f6f7426281&fltt=2&invt=2&fid=f3&fs=b:{board_code}&fields=f12,f14"
         try:
-            resp = requests.get(url)
+            resp = requests.get(url, timeout=10)
             data = resp.json()
             if data['rc'] == 0 and 'data' in data and 'diff' in data['data']:
                 return [{'code': item['f12'], 'name': item['f14']} for item in data['data']['diff']]

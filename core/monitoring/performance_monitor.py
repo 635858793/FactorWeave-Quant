@@ -19,7 +19,14 @@ from pathlib import Path
 import json
 import numpy as np
 import pandas as pd
-from PyQt5.QtCore import QObject, pyqtSignal, QTimer
+try:
+    from PyQt5.QtCore import QObject, pyqtSignal, QTimer
+except ImportError:  # headless/API: monitoring must not require Qt
+    class QObject:  # minimal stand-in
+        def __init__(self, *a, **k): pass
+    def pyqtSignal(*a, **k):
+        return None
+    QTimer = object
 
 # loguru logger 已在第12行导入
 

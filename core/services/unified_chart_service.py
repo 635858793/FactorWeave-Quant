@@ -10,7 +10,6 @@ from typing import Dict, Any, Optional, List, Callable
 from PyQt5.QtCore import QObject, pyqtSignal, QTimer, QThread, pyqtSlot
 from PyQt5.QtWidgets import QWidget, QVBoxLayout
 
-from gui.widgets.chart_widget import ChartWidget
 from utils.config_manager import ConfigManager
 from utils.theme import get_theme_manager
 from core.metrics.app_metrics_service import measure
@@ -333,7 +332,7 @@ class UnifiedChartService(QObject):
 
         logger.info("统一图表服务初始化完成")
 
-    def create_chart_widget(self, parent=None, chart_id=None) -> ChartWidget:
+    def create_chart_widget(self, parent=None, chart_id=None):
         """
         创建并返回一个新的ChartWidget实例。
         如果提供了chart_id且已存在，则会替换掉旧的实例，确保总是返回一个新的、功能完好的控件。
@@ -351,6 +350,7 @@ class UnifiedChartService(QObject):
 
         # 始终创建并返回一个全新的实例
         logger.info(f"创建新的ChartWidget实例: {chart_id}")
+        from gui.widgets.chart_widget import ChartWidget
         widget = ChartWidget(
             parent=parent,
             config_manager=self.config_manager,
@@ -465,7 +465,7 @@ class UnifiedChartService(QObject):
             logger.error(f"设置图表主题失败: {e}")
             self.error_occurred.emit(f"设置图表主题失败: {e}")
 
-    def get_chart_widget(self, chart_id: str) -> Optional[ChartWidget]:
+    def get_chart_widget(self, chart_id: str):
         """获取图表控件
 
         Args:
@@ -634,7 +634,7 @@ def get_unified_chart_service(config_manager=None, theme_manager=None, data_sour
         )
     return _chart_service_instance
 
-def create_chart_widget(parent=None, chart_id=None, coordinator=None, **kwargs) -> ChartWidget:
+def create_chart_widget(parent=None, chart_id=None, coordinator=None, **kwargs):
     """
     创建一个新的ChartWidget实例。
     """
@@ -653,6 +653,7 @@ def create_chart_widget(parent=None, chart_id=None, coordinator=None, **kwargs) 
         data_manager = container.resolve(UnifiedDataManager)
 
         # 创建ChartWidget实例
+        from gui.widgets.chart_widget import ChartWidget
         chart = ChartWidget(
             parent=parent,
             config_manager=config_manager,

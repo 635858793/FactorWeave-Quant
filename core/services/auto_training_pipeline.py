@@ -341,7 +341,7 @@ class AutoTrainingPipeline:
             
             # 划分训练集和测试集
             X_train, X_test, y_train, y_test = train_test_split(
-                X, y, test_size=0.2, random_state=42, stratify=y
+                X, y, test_size=0.2, shuffle=False  # temporal: no shuffle leakage
             )
             
             # 在训练集上训练

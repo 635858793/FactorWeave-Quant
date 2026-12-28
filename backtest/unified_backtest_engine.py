@@ -1245,6 +1245,7 @@ class UnifiedBacktestEngine:
                     if available_capital > cm.min_commission else 0
         else:
             shares = int(available_capital / actual_price)
+        shares = int(cm.round_down_lot(shares))  # A-share whole-lot opening
         if shares > 0:
             trade_value = shares * actual_price
             fees = cm.fees(trade_value, is_sell=not is_buy)

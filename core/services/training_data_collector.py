@@ -214,8 +214,12 @@ class TrainingDataCollector:
             returns_5d = price_data['close'].pct_change(5)
             returns_20d = price_data['close'].pct_change(20)
             
-            # 标记标签（基于未来收益率）
-            current_return_20d = returns_20d.iloc[-1] if not returns_20d.empty else 0
+            # Label = FUTURE 20d return from sample point 20 bars ago;
+            # features below use only data up to that point (no identity leak).
+            if len(price_data) < 81:
+                return None
+            _base = price_data['close'].iloc[-21]
+            current_return_20d = price_data['close'].iloc[-1] / _base - 1 if _base else 0
             
             if min_return <= current_return_20d <= max_return:
                 label = 1.0  # 买入
@@ -225,7 +229,7 @@ class TrainingDataCollector:
                 label = 0.0  # 不买入
             
             # 计算技术指标
-            features = await self._calculate_features(price_data)
+            features = await self._calculate_features(price_data.iloc[:-20])
             
             # 获取基本面数据
             fundamental_data = await self._get_fundamental_data(stock_code)
