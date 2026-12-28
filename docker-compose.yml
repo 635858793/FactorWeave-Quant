@@ -7,6 +7,7 @@ services:
       - "8000:8000"
     environment:
       - DEBUG=False
+      - HIKYUU_API_KEY=${HIKYUU_API_KEY:?set HIKYUU_API_KEY}
       - HOST=0.0.0.0
       - PORT=8000
       - DATABASE_URL=${DATABASE_URL:?set DATABASE_URL}

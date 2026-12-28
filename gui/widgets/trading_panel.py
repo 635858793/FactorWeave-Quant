@@ -250,7 +250,8 @@ class TradingPanel(QWidget):
 
         from PyQt5.QtWidgets import QDoubleSpinBox
         self.price_spin = QDoubleSpinBox()
-        self.price_spin.setRange(0.01, 999999.99)
+        self.price_spin.setRange(0.0, 999999.99)  # 0=未输入; 此前min0.01钳位绕过<=0校验可误下0.01限价单
+        self.price_spin.setSpecialValueText("未输入")
         self.price_spin.setDecimals(2)
         self.price_spin.setValue(0.00)
         self.price_spin.setSingleStep(0.01)

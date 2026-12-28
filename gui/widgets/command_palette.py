@@ -19,7 +19,11 @@ class CommandPalette(QDialog):
         self.list.itemActivated.connect(lambda _: self._run_current())
 
     def register(self, name, callback):
-        self._actions[name] = callback; self._filter(self.input.text())
+        # 同名动作不互相覆盖: 追加序号后缀保留全部入口
+        unique, n = name, 2
+        while unique in self._actions:
+            unique = f"{name} ({n})"; n += 1
+        self._actions[unique] = callback; self._filter(self.input.text())
 
     def _filter(self, q):
         self.list.clear()

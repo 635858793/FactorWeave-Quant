@@ -29,6 +29,38 @@ class ZoomMixin:
         self.price_ax.callbacks.connect(
             'xlim_changed', self._refresh_x_date_ticks, weak=False)
 
+    def set_zoom_level(self, level):
+        """工具栏缩放按钮入口: level=1 全量, >1 放大(窗口=n/level), <1 还原全量。
+
+        以当前可见窗口中心为锚, 钳位到数据范围; 无数据时安全返回 False。
+        此前工具栏缩放只改自身计数并通知不存在的 on_zoom_changed, 图表纹丝不动。
+        """
+        kdata = getattr(self, "current_kdata", None)
+        ax = getattr(self, "price_ax", None)
+        if ax is None or kdata is None or len(kdata) < 2:
+            return False
+        try:
+            level = float(level)
+        except (TypeError, ValueError):
+            return False
+        n = len(kdata)
+        if level <= 1.0:
+            ax.set_xlim(-0.5, n - 0.5)
+        else:
+            window = max(10.0, n / level)
+            left, right = ax.get_xlim()
+            center = (left + right) / 2.0
+            lo = min(max(center - window / 2.0, -0.5), n - 0.5 - window)
+            ax.set_xlim(lo, lo + window)
+        if hasattr(self, "_limit_xlim"):
+            self._limit_xlim()
+        if hasattr(self, "_invalidate_crosshair_background"):
+            self._invalidate_crosshair_background()
+        canvas = getattr(self, "canvas", None)
+        if canvas is not None:
+            canvas.draw_idle()
+        return True
+
     def _on_zoom_press(self, event):
         """处理缩放按下事件"""
         if event.inaxes != self.price_ax or event.button != 1:

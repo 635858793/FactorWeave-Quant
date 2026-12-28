@@ -31,7 +31,11 @@ from .smart_recommendation_engine import (
 )
 from ..agents.bettafish_agent import BettaFishAgent, BettaFishSignal
 from ..monitoring.performance_monitor import PerformanceMonitor
-from ..gui.rendering.data_adapter import DataAdapter, DataValidationLevel
+try:
+    from ..gui.rendering.data_adapter import DataAdapter, DataValidationLevel
+except Exception:  # headless/API deployment without Qt
+    DataAdapter = None
+    DataValidationLevel = None
 from .cache_service import CacheService, CacheConfig, CacheStrategy, CacheLevel, CacheMetrics
 
 # 缓存配置
@@ -516,8 +520,9 @@ class HybridRecommendationEngine(BaseService):
         self.cache_metrics: Dict[str, CacheMetrics] = {}
         
         # 数据适配器 - 用于验证推荐数据
-        self.data_adapter = DataAdapter(event_bus)
-        self.data_adapter.validation_level = DataValidationLevel.MODERATE
+        self.data_adapter = DataAdapter(event_bus) if DataAdapter else None
+        if self.data_adapter is not None:
+            self.data_adapter.validation_level = DataValidationLevel.MODERATE
         
         # 性能监控
         self.performance_monitor = PerformanceMonitor()

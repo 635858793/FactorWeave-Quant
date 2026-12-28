@@ -562,13 +562,23 @@ class StrategyParameterOptimizer:
         avg_max_dd = sum(max_dd_values) / total_windows if total_windows > 0 else 0
         avg_win_rate = sum(win_rate_values) / total_windows if total_windows > 0 else 0
 
+        # Compounded OOS return and worst window DD: averages alone hide
+        # both (avg DD understates the worst window; avg return is not
+        # what sequential OOS windows earn). Note: if step_size <
+        # test_size the windows overlap and compounding double-counts --
+        # callers should use step_size >= test_size for this figure.
+        compounded = 1.0
+        for v in return_values:
+            compounded *= (1.0 + v)
         return {
             "total_windows": total_windows,
             "profitable_windows": profitable_windows,
             "profitable_ratio": profitable_windows / total_windows if total_windows > 0 else 0,
             "avg_sharpe": avg_sharpe,
             "avg_total_return": avg_return,
+            "compounded_oos_return": compounded - 1.0,
             "avg_max_drawdown": avg_max_dd,
+            "worst_max_drawdown": max(max_dd_values) if max_dd_values else 0,
             "avg_win_rate": avg_win_rate,
             "min_sharpe": min(sharpe_values) if sharpe_values else 0,
             "max_sharpe": max(sharpe_values) if sharpe_values else 0,

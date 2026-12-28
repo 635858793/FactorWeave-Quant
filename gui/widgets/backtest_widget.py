@@ -100,7 +100,7 @@ except ImportError:
             self.config = {
                 'backtest': {
                     'initial_capital': 100000,
-                    'commission_pct': 0.001,
+                    'commission_pct': 0.00025,  # CostModel 万2.5
                     'slippage_pct': 0.001
                 },
                 'ui': {
@@ -822,11 +822,12 @@ class ControlPanel(QWidget):
         self.position_size.setStyleSheet(input_style)
         params_layout.addRow("仓位大小:", self.position_size)
 
-        # 手续费率（用户输入 0.03 表示 0.03%）
+        # 手续费率（用户输入 0.025 表示 0.025% = 万2.5）
         self.commission_pct = QDoubleSpinBox()
-        self.commission_pct.setRange(0.001, 1.0)
-        self.commission_pct.setValue(0.03)
-        self.commission_pct.setDecimals(2)
+        self.commission_pct.setRange(0.0, 1.0)
+        self.commission_pct.setDecimals(3)  # 必须先于 setValue, 否则默认2位把0.025舍入成0.03
+        self.commission_pct.setSingleStep(0.005)
+        self.commission_pct.setValue(0.025)  # 万2.5, 与 CostModel 一致
         self.commission_pct.setSuffix("%")
         # 应用输入框样式
         self.commission_pct.setStyleSheet(input_style)
@@ -1399,6 +1400,10 @@ class ControlPanel(QWidget):
                 'initial_capital': self.initial_capital.value(),
                 'position_size': self.position_size.value() / 100,
                 'commission_pct': self.commission_pct.value() / 100,
+                'slippage_pct': (self.parent_widget.slippage.value() / 100
+                                 if getattr(self, 'parent_widget', None) is not None
+                                 and hasattr(self.parent_widget, 'slippage')
+                                 else 0.001),
                 'professional_level': self.professional_level.currentText(),
                 'performance_level': self.performance_level.currentText(),
                 'use_vectorized_engine': use_vectorized_engine,
@@ -1411,10 +1416,10 @@ class ControlPanel(QWidget):
                 'period': self.data_frequency.currentText(),
                 'benchmark': self.parent_widget.benchmark_index.currentText() if hasattr(self, 'parent_widget') and hasattr(self.parent_widget, 'benchmark_index') else '沪深300',
                 'risk_control': {
-                    'max_drawdown_limit': self.parent_widget.max_drawdown_limit.value() if hasattr(self, 'parent_widget') and hasattr(self.parent_widget, 'max_drawdown_limit') else 0.20,
-                    'stop_loss': self.parent_widget.stop_loss.value() if hasattr(self, 'parent_widget') and hasattr(self.parent_widget, 'stop_loss') else 0.10,
-                    'take_profit': self.parent_widget.take_profit.value() if hasattr(self, 'parent_widget') and hasattr(self.parent_widget, 'take_profit') else 0.20,
-                    'max_position_size': self.parent_widget.max_position_size.value() if hasattr(self, 'parent_widget') and hasattr(self.parent_widget, 'max_position_size') else 0.10,
+                    'max_drawdown_limit': self.parent_widget.max_drawdown_limit.value() / 100 if hasattr(self, 'parent_widget') and hasattr(self.parent_widget, 'max_drawdown_limit') else 0.20,
+                    'stop_loss': self.parent_widget.stop_loss.value() / 100 if hasattr(self, 'parent_widget') and hasattr(self.parent_widget, 'stop_loss') else 0.10,
+                    'take_profit': self.parent_widget.take_profit.value() / 100 if hasattr(self, 'parent_widget') and hasattr(self.parent_widget, 'take_profit') else 0.20,
+                    'max_position_size': self.parent_widget.max_position_size.value() / 100 if hasattr(self, 'parent_widget') and hasattr(self.parent_widget, 'max_position_size') else 0.10,
                     'max_holding_periods': self.parent_widget.max_holding_periods.value() if hasattr(self, 'parent_widget') and hasattr(self.parent_widget, 'max_holding_periods') else 0
                 }
             }
@@ -2010,6 +2015,26 @@ class ProfessionalBacktestWidget(QWidget):
         self.advanced_panel = self.create_advanced_panel()
         left_panel.addWidget(self.advanced_panel)
 
+        # 双份控件同步: 控制面板与时间/基准/高级面板各有一份日期/基准/手续费,
+        # 此前改一份另一份不变且参数只读其中一份 -> 改了等于没改。
+        def _sync_date(src, dst):
+            src.dateChanged.connect(
+                lambda d: dst.date() != d and dst.setDate(d))
+        _sync_date(self.control_panel.start_date, self.start_date)
+        _sync_date(self.start_date, self.control_panel.start_date)
+        _sync_date(self.control_panel.end_date, self.end_date)
+        _sync_date(self.end_date, self.control_panel.end_date)
+        self.benchmark_index.currentTextChanged.connect(
+            lambda t: self.control_panel.benchmark_index.setCurrentText(t))
+        self.control_panel.benchmark_index.currentTextChanged.connect(
+            lambda t: self.benchmark_index.setCurrentText(t))
+        self.commission.valueChanged.connect(
+            lambda v: abs(self.control_panel.commission_pct.value() - v) > 1e-9
+            and self.control_panel.commission_pct.setValue(v))
+        self.control_panel.commission_pct.valueChanged.connect(
+            lambda v: abs(self.commission.value() - v) > 1e-9
+            and self.commission.setValue(v))
+
         # 预警面板
         self.alerts_panel = AlertsPanel()  # 不设置 parent，让 layout 系统自动管理
         self.alerts_panel.parent_widget = self  # 保存父组件引用
@@ -2198,33 +2223,33 @@ class ProfessionalBacktestWidget(QWidget):
 
         # 最大回撤限制
         self.max_drawdown_limit = QDoubleSpinBox()
-        self.max_drawdown_limit.setRange(0.0, 1.0)
-        self.max_drawdown_limit.setSingleStep(0.01)
-        self.max_drawdown_limit.setValue(0.20)
+        self.max_drawdown_limit.setRange(0.0, 100.0)  # 百分比显示
+        self.max_drawdown_limit.setSingleStep(1.0)
+        self.max_drawdown_limit.setValue(20.0)
         self.max_drawdown_limit.setSuffix("%")
         layout.addRow("最大回撤限制:", self.max_drawdown_limit)
 
         # 止损设置
         self.stop_loss = QDoubleSpinBox()
-        self.stop_loss.setRange(0.0, 1.0)
-        self.stop_loss.setSingleStep(0.01)
-        self.stop_loss.setValue(0.10)
+        self.stop_loss.setRange(0.0, 100.0)
+        self.stop_loss.setSingleStep(1.0)
+        self.stop_loss.setValue(10.0)
         self.stop_loss.setSuffix("%")
         layout.addRow("止损比例:", self.stop_loss)
 
         # 止盈设置
         self.take_profit = QDoubleSpinBox()
-        self.take_profit.setRange(0.0, 5.0)
-        self.take_profit.setSingleStep(0.1)
-        self.take_profit.setValue(0.20)
+        self.take_profit.setRange(0.0, 500.0)
+        self.take_profit.setSingleStep(5.0)
+        self.take_profit.setValue(20.0)
         self.take_profit.setSuffix("%")
         layout.addRow("止盈比例:", self.take_profit)
 
         # 单笔最大投资比例
         self.max_position_size = QDoubleSpinBox()
-        self.max_position_size.setRange(0.01, 1.0)
-        self.max_position_size.setSingleStep(0.01)
-        self.max_position_size.setValue(0.10)
+        self.max_position_size.setRange(1.0, 100.0)
+        self.max_position_size.setSingleStep(1.0)
+        self.max_position_size.setValue(10.0)
         self.max_position_size.setSuffix("%")
         layout.addRow("单笔最大仓位:", self.max_position_size)
         
@@ -2246,17 +2271,19 @@ class ProfessionalBacktestWidget(QWidget):
 
         # 滑点设置
         self.slippage = QDoubleSpinBox()
-        self.slippage.setRange(0.0, 0.1)
-        self.slippage.setSingleStep(0.001)
-        self.slippage.setValue(0.001)
+        self.slippage.setRange(0.0, 10.0)  # 百分比: 0.1 = 0.1% (CostModel 滑点)
+        self.slippage.setDecimals(3)
+        self.slippage.setSingleStep(0.01)
+        self.slippage.setValue(0.1)
         self.slippage.setSuffix("%")
         layout.addRow("滑点:", self.slippage)
 
         # 手续费设置
         self.commission = QDoubleSpinBox()
-        self.commission.setRange(0.0, 0.01)
-        self.commission.setSingleStep(0.0001)
-        self.commission.setValue(0.0003)
+        self.commission.setRange(0.0, 1.0)  # 百分比, 与控制面板手续费率双向同步
+        self.commission.setDecimals(3)
+        self.commission.setSingleStep(0.005)
+        self.commission.setValue(0.025)
         self.commission.setSuffix("%")
         layout.addRow("手续费:", self.commission)
 
@@ -3586,7 +3613,7 @@ class ProfessionalBacktestWidget(QWidget):
                         data=data,
                         initial_capital=params.get('initial_capital', 100000),
                         position_size=params.get('position_size', 1.0),
-                        commission_pct=params.get('commission_pct', 0.001),
+                        commission_pct=params.get('commission_pct', 0.00025),
                         slippage_pct=params.get('slippage_pct', 0.001),
                         stop_loss_pct=stop_loss_pct if stop_loss_pct > 0 else None,
                         take_profit_pct=take_profit_pct if take_profit_pct > 0 else None,

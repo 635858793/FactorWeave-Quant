@@ -440,8 +440,11 @@ class ProfessionalRiskMetrics:
             daily_rf_rate = risk_free_rate / frequency
             excess_returns = returns - daily_rf_rate
 
-            # 年化指标
-            annualized_return = returns.mean() * frequency
+            # 年化指标: geometric (arithmetic mean*frequency overstates
+            # volatile series); Sharpe numerator stays mean-excess based.
+            from core import risk_metrics as _rm
+            annualized_return = _rm.annualized_return(
+                returns.values, periods_per_year=frequency)
             annualized_excess_return = excess_returns.mean() * frequency
             annualized_volatility = returns.std() * np.sqrt(frequency)
 
@@ -521,11 +524,9 @@ class ProfessionalRiskMetrics:
         self._validate_returns_input(returns)
 
         try:
-            # 计算累计净值曲线
+            # 计算累计净值曲线；峰值含初始净值 1.0，首日亏损计入回撤
             cumulative_returns = (1 + returns).cumprod()
-
-            # 计算历史最高点（滚动最大值）
-            rolling_max = cumulative_returns.expanding().max()
+            rolling_max = cumulative_returns.expanding().max().clip(lower=1.0)
 
             # 计算回撤序列
             drawdowns = (cumulative_returns - rolling_max) / rolling_max

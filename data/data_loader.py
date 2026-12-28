@@ -1,4 +1,3 @@
-from loguru import logger
 """
 Data Loader Module
 
@@ -15,7 +14,11 @@ import threading
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
-logger = logger
+try:
+    from loguru import logger
+except ImportError:  # headless import must not require loguru
+    import logging
+    logger = logging.getLogger(__name__)
 
 @dataclass
 class DataValidationResult:
@@ -298,6 +301,11 @@ def handle_outliers(df: pd.DataFrame, method: str = 'zscore', threshold: float =
     df_clean = df.copy()
 
     for col in df.select_dtypes(include=[np.number]).columns:
+        if col in ('open', 'high', 'low', 'close', 'volume'):
+            # Full-sample median replacement rewrites real prices (and
+            # leaks the future). Price outliers are a validation issue,
+            # not something to silently overwrite.
+            continue
         if method == 'zscore':
             # Z-score方法
             z_scores = np.abs((df[col] - df[col].mean()) / df[col].std())
@@ -414,10 +422,12 @@ def integrate_multiple_data_sources(df_kdata: pd.DataFrame,
         # 使用线程池处理数据对齐
         with ThreadPoolExecutor() as executor:
             # 提交数据对齐任务
+            # PIT lags: quarterly reports disclose up to ~1 month after
+            # period end (annual ~4 months); monthly macro ~2 weeks.
             fundamental_future = executor.submit(
-                align_and_process_data, fundamental_data, 'Q', 'ffill')
+                align_and_process_data, fundamental_data, 'Q', 'ffill', 45)
             macro_future = executor.submit(
-                align_and_process_data, macroeconomic_data, 'M', 'ffill')
+                align_and_process_data, macroeconomic_data, 'M', 'ffill', 15)
             sentiment_future = executor.submit(
                 align_and_process_data, sentiment_data, 'D', 'ffill')
 
@@ -483,16 +493,12 @@ def handle_missing_data(df: pd.DataFrame) -> pd.DataFrame:
     numeric_cols = df.select_dtypes(include=[np.number]).columns
     categorical_cols = df.select_dtypes(include=['object', 'category']).columns
 
-    # 对数值列使用前向填充和线性插值
-    df[numeric_cols] = df[numeric_cols].fillna(method='ffill')
-    df[numeric_cols] = df[numeric_cols].interpolate(method='linear')
-
-    # 对分类列使用前向填充
-    df[categorical_cols] = df[categorical_cols].fillna(method='ffill')
-
-    # 最后的缺失值用0填充
-    df = df.fillna(0)
-
+    # Causal fill only. Linear interpolation uses the NEXT bar (lookahead
+    # in any backtest) and 0-fill fabricates prices; both removed.
+    # Leading NaNs stay NaN.
+    df = df.copy()
+    df[numeric_cols] = df[numeric_cols].ffill()
+    df[categorical_cols] = df[categorical_cols].ffill()
     return df
 
 @lru_cache(maxsize=100)
@@ -652,27 +658,29 @@ def create_simulated_macroeconomic_data():
 
     return df
 
-def align_and_process_data(kdata, freq='D', method='ffill'):
-    """对数据进行对齐处理"""
-    if kdata.empty:
+def align_and_process_data(kdata, freq='D', method='ffill',
+                           availability_lag_days: int = 0):
+    """Align lower-frequency data onto a daily grid, point-in-time.
+
+    ``availability_lag_days`` shifts each observation's effective date:
+    a Q1 report (period end Mar 31) is only public weeks later, so using
+    it from Apr 1 leaks. Callers aligning fundamentals should pass a lag
+    covering the disclosure window (e.g. 45d quarterly, 15d monthly
+    macro); default 0 preserves the old behaviour for already-PIT data.
+    """
+    if kdata is None or kdata.empty:
         return None
-
-    # 获取K线数据的时间范围
-    start_date = kdata.index.min()
-    end_date = kdata.index.max()
-
-    # 创建完整的日期范围
-    date_range = pd.date_range(start=start_date, end=end_date, freq=freq)
-
-    # 重新索引数据并填充缺失值
-    reindexed_data = kdata.reindex(date_range, method=method)
-
-    # 将数据重采样到日频率
-    if freq != 'D':
-        reindexed_data = reindexed_data.resample('D').asfreq()
-        reindexed_data = reindexed_data.fillna(method=method)
-
-    return reindexed_data
+    data = kdata.sort_index()
+    if availability_lag_days:
+        data = data.copy()
+        data.index = data.index + pd.Timedelta(days=availability_lag_days)
+    daily = pd.date_range(start=data.index.min(), end=data.index.max(),
+                          freq='D')
+    # ffill only: value known on day t comes from observations effective
+    # on/before t. (reindex(method=...) + resample had the same effect
+    # but hid the PIT question entirely.)
+    return data.reindex(daily, method='ffill') if method == 'ffill' \
+        else data.reindex(daily)
 
 @retry_on_failure(max_retries=3)
 def fetch_fundamental_data_akshare(stock_code: str, use_cache: bool = True) -> pd.DataFrame:

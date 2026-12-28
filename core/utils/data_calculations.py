@@ -1,4 +1,3 @@
-from loguru import logger
 """
 数据计算工具函数库
 
@@ -19,6 +18,12 @@ from typing import Dict, List, Optional, Union, Tuple, Any
 from decimal import Decimal, ROUND_HALF_UP
 from datetime import datetime, date
 import warnings
+
+try:
+    from loguru import logger
+except ImportError:  # headless import must not require loguru
+    import logging
+    logger = logging.getLogger(__name__)
 
 # 抑制pandas性能警告
 warnings.filterwarnings('ignore', category=pd.errors.PerformanceWarning)
@@ -162,62 +167,20 @@ def calculate_moving_average(data: pd.Series, window: int,
         return pd.Series([np.nan] * len(data), index=data.index)
 
 def calculate_rsi(close: pd.Series, window: int = 14) -> pd.Series:
-    """
-    计算相对强弱指标(RSI)
-
-    Args:
-        close: 收盘价序列
-        window: 计算窗口期
-
-    Returns:
-        RSI序列
-    """
-    try:
-        delta = close.diff()
-        gain = (delta.where(delta > 0, 0)).ewm(alpha=1/window, adjust=False).mean()
-        loss = (-delta.where(delta < 0, 0)).ewm(alpha=1/window, adjust=False).mean()
-
-        rs = gain / loss
-        rsi = 100 - (100 / (1 + rs))
-        return rsi.fillna(50.0)  # 默认中性值
-    except Exception as e:
-        logger.error(f"计算RSI失败: {e}")
-        return pd.Series([50.0] * len(close), index=close.index)
+    """RSI via the single Wilder source (warmup NaN, flat 50, all-gain
+    100). Warmup is NOT filled with 50: a fabricated neutral RSI at bar 1
+    is indistinguishable from a real one downstream."""
+    from core.indicators.indicators_algorithm import calc_rsi
+    return calc_rsi(close.astype('float64'), n=window)
 
 def calculate_macd(close: pd.Series, fast: int = 12, slow: int = 26,
                    signal: int = 9) -> Dict[str, pd.Series]:
-    """
-    计算MACD指标
-
-    Args:
-        close: 收盘价序列
-        fast: 快线周期
-        slow: 慢线周期
-        signal: 信号线周期
-
-    Returns:
-        包含DIF、DEA、MACD的字典
-    """
-    try:
-        ema_fast = close.ewm(span=fast).mean()
-        ema_slow = close.ewm(span=slow).mean()
-
-        dif = ema_fast - ema_slow
-        dea = dif.ewm(span=signal).mean()
-        macd = (dif - dea) * 2
-
-        return {
-            'DIF': dif,
-            'DEA': dea,
-            'MACD': macd
-        }
-    except Exception as e:
-        logger.error(f"计算MACD失败: {e}")
-        return {
-            'DIF': pd.Series([0.0] * len(close), index=close.index),
-            'DEA': pd.Series([0.0] * len(close), index=close.index),
-            'MACD': pd.Series([0.0] * len(close), index=close.index)
-        }
+    """MACD via the single source: recursive EMA (adjust=False),
+    histogram = 2*(DIF-DEA), identical with/without TA-Lib."""
+    from core.indicators.indicators_algorithm import calc_macd
+    dif, dea, hist = calc_macd(close.astype('float64'), fast=fast,
+                               slow=slow, signal=signal)
+    return {'DIF': dif, 'DEA': dea, 'MACD': hist}
 
 def calculate_kdj(high: pd.Series, low: pd.Series, close: pd.Series,
                   window: int = 9, k_smooth: int = 3, d_smooth: int = 3) -> Dict[str, pd.Series]:
@@ -282,6 +245,15 @@ def calculate_technical_indicators(data: pd.DataFrame) -> pd.DataFrame:
         添加了技术指标的DataFrame
     """
     try:
+        # Panel guard （防串股）: rolling/cumsum indicators must never cross
+        # symbols. Multi-symbol input is computed per symbol.
+        for _key in ('symbol', 'code', 'ts_code'):
+            if _key in data.columns and data[_key].nunique() > 1:
+                parts = []
+                for _sym, _grp in data.groupby(_key, sort=False):
+                    parts.append(calculate_technical_indicators(_grp))
+                return pd.concat(parts).reindex(data.index) \
+                    if data.index.is_unique else pd.concat(parts)
         result = data.copy()
 
         # 基础验证
@@ -394,9 +366,13 @@ def normalize_financial_data(data: pd.DataFrame, method: str = 'zscore',
     """
     财务数据标准化
 
+    WARNING: 'zscore'/'minmax'/'robust' use full-sample statistics. Using
+    them as backtest/ML features leaks future information; use
+    'expanding_zscore' (causal, statistics from bars up to t only) there.
+
     Args:
         data: 财务数据DataFrame
-        method: 标准化方法 ('zscore', 'minmax', 'robust')
+        method: 标准化方法 ('zscore', 'minmax', 'robust', 'expanding_zscore')
         columns: 要标准化的列名列表，None表示所有数值列
 
     Returns:
@@ -434,6 +410,11 @@ def normalize_financial_data(data: pd.DataFrame, method: str = 'zscore',
                 else:
                     result[f'{col}_normalized'] = 0.0
 
+            elif method == 'expanding_zscore':
+                mean_val = result[col].expanding().mean()
+                std_val = result[col].expanding().std()
+                result[f'{col}_normalized'] = \
+                    (result[col] - mean_val) / std_val.replace(0, np.nan)
             elif method == 'robust':
                 # 鲁棒标准化（使用中位数和四分位距）
                 median_val = result[col].median()
@@ -555,14 +536,24 @@ def calculate_max_drawdown(cumulative_returns: pd.Series) -> Dict[str, float]:
         max_drawdown = drawdown.min()
         max_drawdown_idx = drawdown.idxmin()
 
-        # 找到回撤开始时间（最大回撤点之前的最高点）
-        peak_idx = rolling_max.loc[:max_drawdown_idx].idxmax()
-
+        # Peak/trough/recovery by position (duplicate index labels in a
+        # panel made .loc slicing pick the wrong rows).
+        trough_pos = int(np.argmin(drawdown.values))
+        peak_value = rolling_max.values[trough_pos]
+        peak_pos = int(np.argmax(
+            cumulative_returns.values[:trough_pos + 1] >= peak_value)) \
+            if trough_pos >= 0 else 0
+        recovery_pos = None
+        for pos in range(trough_pos + 1, len(cumulative_returns)):
+            if cumulative_returns.values[pos] >= peak_value:
+                recovery_pos = pos
+                break
+        idx = cumulative_returns.index
         return {
             'max_drawdown': max_drawdown,
-            'peak_date': peak_idx,
-            'trough_date': max_drawdown_idx,
-            'recovery_date': None  # 需要额外计算
+            'peak_date': idx[peak_pos],
+            'trough_date': idx[trough_pos],
+            'recovery_date': idx[recovery_pos] if recovery_pos is not None else None
         }
 
     except Exception as e:

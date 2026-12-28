@@ -24,15 +24,16 @@ class DividendEvent:
     dividend_date: Optional[str]
     cash_dividend: float  # 每股现金分红（元）
     stock_dividend: float  # 每股送股比例
-    stock_split: float  # 每股配股比例
+    stock_split: float  # 每股转增比例 (AKShare field; name is historical)
     split_ratio: float  # 拆股比例
     bonus_shares: float  # 送转股比例
     rights_issue_price: Optional[float]  # 配股价
     
     @property
     def total_dividend_ratio(self) -> float:
-        """总分红比例（现金+送转）"""
-        return self.cash_dividend + self.bonus_shares * 10
+        """送转比例合计（送股+转增；现金分红单位为元/股，不可与比例相加）"""
+        bonus = self.stock_dividend + self.stock_split
+        return bonus if bonus else self.bonus_shares
 
 
 class DividendDataService(BaseService):
@@ -173,125 +174,78 @@ class DividendDataService(BaseService):
         
         return events
     
-    def get_adjustment_factor(self, symbol: str, 
-                             start_date: str, 
+    def _corp_actions(self, events, prices=None):
+        """DividendEvents -> CorpActions (single mapping in quant_rules).
+
+        With a price series, ref_close is the last close before each
+        ex-date so cash dividends factor exactly; without prices the cash
+        part cannot be factored and only the share-count part applies.
+        """
+        from core.quant_rules import (corp_action_from_dividend_event,
+                                      parse_date)
+        actions = []
+        for e in events:
+            ref = None
+            if prices is not None and len(prices):
+                ex = parse_date(getattr(e, 'dividend_date', None)
+                                or e.announcement_date)
+                prior = [float(prices.iloc[i])
+                         for i, d in enumerate(prices.index)
+                         if parse_date(d) < ex]
+                ref = prior[-1] if prior else None
+            actions.append(corp_action_from_dividend_event(e, ref_close=ref))
+        return actions
+
+    def get_adjustment_factor(self, symbol: str,
+                             start_date: str,
                              end_date: str) -> pd.Series:
+        """HFQ adjustment factor per calendar day in [start, end].
+
+        Each event steps the factor once on its ex-date (the old loop
+        re-multiplied every past event on every day: (1+r)^days, keyed to
+        announcement date, cash dividends ignored).
         """
-        获取指定日期范围内的复权因子序列
-        
-        Args:
-            symbol: 股票代码
-            start_date: 开始日期 (YYYY-MM-DD)
-            end_date: 结束日期 (YYYY-MM-DD)
-            
-        Returns:
-            复权因子序列（与日期对应）
-        """
+        from core.quant_rules import adjustment_factors
         events = self.get_dividend_data(symbol)
-        
+        days = pd.date_range(start=start_date, end=end_date, freq='D')
         if not events:
-            return pd.Series([1.0])
-        
-        start_dt = pd.to_datetime(start_date)
-        end_dt = pd.to_datetime(end_date)
-        
-        factors = []
-        cumulative_factor = 1.0
-        
-        current_date = start_dt
-        while current_date <= end_dt:
-            for event in events:
-                event_date = pd.to_datetime(event.announcement_date)
-                if event_date <= current_date:
-                    factor = self._calculate_factor_from_event(event)
-                    cumulative_factor *= factor
-            
-            factors.append(cumulative_factor)
-            current_date += pd.Timedelta(days=1)
-        
-        return pd.Series(factors)
-    
+            return pd.Series([1.0] * len(days), index=days)
+        factors = adjustment_factors(
+            [d.date() for d in days], self._corp_actions(events), 'hfq')
+        return pd.Series(factors, index=days)
+
     def _calculate_factor_from_event(self, event: DividendEvent) -> float:
-        """从分红事件计算复权因子"""
-        if event.cash_dividend > 0:
-            return 1.0
-        
-        total_ratio = event.bonus_shares
-        if total_ratio > 0:
-            return 1.0 + total_ratio
-        
-        return 1.0
-    
-    def calculate_forward_adjustment(self, prices: pd.Series, 
+        """Single-event HFQ multiplier (share-count part; cash needs a
+        ref close, see _corp_actions with prices)."""
+        from core.quant_rules import action_multiplier
+        return action_multiplier(self._corp_actions([event])[0])
+
+    def calculate_forward_adjustment(self, prices: pd.Series,
                                     symbol: str) -> pd.Series:
-        """
-        计算前复权价格
-        
-        Args:
-            prices: 原始价格序列
-            symbol: 股票代码
-            
-        Returns:
-            前复权价格序列
-        """
-        events = self.get_dividend_data(symbol)
-        
-        if not events:
-            return prices
-        
-        dates = prices.index if hasattr(prices, 'index') else range(len(prices))
-        
-        adjusted = []
-        cumulative_factor = 1.0
-        
-        for i, date in enumerate(dates):
-            current_date = pd.to_datetime(date) if isinstance(date, str) else date
-            
-            for event in events:
-                event_date = pd.to_datetime(event.announcement_date)
-                if event_date <= current_date:
-                    factor = self._calculate_factor_from_event(event)
-                    cumulative_factor *= factor
-            
-            adjusted.append(prices.iloc[i] * cumulative_factor)
-        
-        return pd.Series(adjusted, index=dates)
-    
+        """前复权： latest price unchanged, history scaled down."""
+        return self._adjust(prices, symbol, 'qfq')
+
     def calculate_backward_adjustment(self, prices: pd.Series,
                                      symbol: str) -> pd.Series:
-        """
-        计算后复权价格
-        
-        Args:
-            prices: 原始价格序列
-            symbol: 股票代码
-            
-        Returns:
-            后复权价格序列
-        """
+        """后复权： earliest price unchanged, later prices scaled up."""
+        return self._adjust(prices, symbol, 'hfq')
+
+    def _adjust(self, prices: pd.Series, symbol: str,
+                adj_type: str) -> pd.Series:
+        from core.quant_rules import adjustment_factors, parse_date
         events = self.get_dividend_data(symbol)
-        
-        if not events:
+        if not events or len(prices) == 0:
             return prices
-        
-        dates = prices.index if hasattr(prices, 'index') else range(len(prices))
-        
-        adjusted = []
-        cumulative_factor = 1.0
-        
-        for i, date in enumerate(dates):
-            current_date = pd.to_datetime(date) if isinstance(date, str) else date
-            
-            for event in events:
-                event_date = pd.to_datetime(event.announcement_date)
-                if event_date <= current_date:
-                    factor = self._calculate_factor_from_event(event)
-                    cumulative_factor /= factor
-            
-            adjusted.append(prices.iloc[i] * cumulative_factor)
-        
-        return pd.Series(adjusted, index=dates)
-    
+        dates = [parse_date(d) for d in prices.index]
+        order = sorted(range(len(dates)), key=lambda i: dates[i])
+        sorted_dates = [dates[i] for i in order]
+        factors_sorted = adjustment_factors(
+            sorted_dates, self._corp_actions(events, prices), adj_type)
+        factors = [0.0] * len(dates)
+        for pos, idx in enumerate(order):
+            factors[idx] = factors_sorted[pos]
+        return prices * pd.Series(factors, index=prices.index)
+
     def clear_cache(self, symbol: Optional[str] = None):
         """
         清除缓存

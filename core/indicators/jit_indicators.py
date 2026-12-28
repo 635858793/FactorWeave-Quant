@@ -76,9 +76,9 @@ def calculate_sma_jit(prices: 'np.ndarray', period: int) -> 'np.ndarray':
         移动平均数组
     """
     n = len(prices)
-    sma = np.zeros(n, dtype=np.float64)
+    sma = np.full(n, np.nan, dtype=np.float64)  # warmup NaN, not 0
 
-    if n < period:
+    if period <= 0 or n < period:
         return sma
 
     running_sum = np.sum(prices[:period])
@@ -103,8 +103,10 @@ def calculate_ema_jit(prices: 'np.ndarray', period: int) -> 'np.ndarray':
     """
     n = len(prices)
     ema = np.zeros(n, dtype=np.float64)
+    if n == 0 or period <= 0:
+        return ema
     multiplier = 2.0 / (period + 1.0)
-    
+
     ema[0] = prices[0]
     for i in range(1, n):
         ema[i] = (prices[i] - ema[i - 1]) * multiplier + ema[i - 1]
@@ -123,9 +125,9 @@ def calculate_rsi_jit(prices: 'np.ndarray', period: int = 14) -> 'np.ndarray':
         RSI数组
     """
     n = len(prices)
-    rsi = np.zeros(n, dtype=np.float64)
+    rsi = np.full(n, np.nan, dtype=np.float64)  # warmup NaN, not 0
 
-    if n < period + 1:
+    if period <= 0 or n < period + 1:
         return rsi
 
     gains = np.zeros(n, dtype=np.float64)
@@ -151,12 +153,19 @@ def calculate_rsi_jit(prices: 'np.ndarray', period: int = 14) -> 'np.ndarray':
     avg_loss /= period
 
     # 合并循环2: Wilder指数平滑 + RSI计算 (单次遍历)
-    rsi[period] = 100.0 - (100.0 / (1.0 + avg_gain / avg_loss)) if avg_loss != 0.0 else 100.0
+    if avg_loss == 0.0:
+        rsi[period] = 100.0 if avg_gain > 0.0 else 50.0  # flat -> 50
+    elif avg_gain == 0.0:
+        rsi[period] = 0.0
+    else:
+        rsi[period] = 100.0 - (100.0 / (1.0 + avg_gain / avg_loss))
     for i in range(period + 1, n):
         avg_gain = (avg_gain * (period - 1) + gains[i]) / period
         avg_loss = (avg_loss * (period - 1) + losses[i]) / period
         if avg_loss == 0.0:
-            rsi[i] = 100.0
+            rsi[i] = 100.0 if avg_gain > 0.0 else 50.0
+        elif avg_gain == 0.0:
+            rsi[i] = 0.0
         else:
             rs = avg_gain / avg_loss
             rsi[i] = 100.0 - (100.0 / (1.0 + rs))
@@ -188,8 +197,8 @@ def calculate_macd_jit(prices: 'np.ndarray', fast_period: int = 12, slow_period:
     # 计算信号线
     signal = calculate_ema_jit(macd, signal_period)
     
-    # 计算柱状图
-    histogram = macd - signal
+    # 柱状图: 2*(DIF-DEA), Chinese-software convention used app-wide
+    histogram = 2.0 * (macd - signal)
     
     return macd, signal, histogram
 
@@ -206,9 +215,9 @@ def calculate_bollinger_bands_jit(prices: 'np.ndarray', period: int = 20, num_st
         (Upper, Middle, Lower)
     """
     n = len(prices)
-    upper = np.zeros(n, dtype=np.float64)
-    middle = np.zeros(n, dtype=np.float64)
-    lower = np.zeros(n, dtype=np.float64)
+    upper = np.full(n, np.nan, dtype=np.float64)
+    middle = np.full(n, np.nan, dtype=np.float64)
+    lower = np.full(n, np.nan, dtype=np.float64)
     
     for i in prange(period - 1, n):
         window = prices[i - period + 1:i + 1]
@@ -268,19 +277,20 @@ def calculate_stochastic_jit(high: 'np.ndarray', low: 'np.ndarray', close: 'np.n
         (K, D)
     """
     n = len(close)
-    k = np.zeros(n, dtype=np.float64)
-    d = np.zeros(n, dtype=np.float64)
-    
+    k = np.full(n, np.nan, dtype=np.float64)
+    d = np.full(n, np.nan, dtype=np.float64)
+
     for i in prange(k_period - 1, n):
         window_high = np.max(high[i - k_period + 1:i + 1])
         window_low = np.min(low[i - k_period + 1:i + 1])
-        
+
         if window_high == window_low:
-            k[i] = 100.0
+            k[i] = 50.0  # flat window: neutral, not 100
         else:
             k[i] = 100.0 * (close[i] - window_low) / (window_high - window_low)
-    
-    for i in prange(d_period - 1, n):
+
+    # D averages only valid K (warmup zeros used to drag it down)
+    for i in prange(k_period + d_period - 2, n):
         d[i] = np.mean(k[i - d_period + 1:i + 1])
     
     return k, d
@@ -299,14 +309,14 @@ def calculate_williams_r_jit(high: 'np.ndarray', low: 'np.ndarray', close: 'np.n
         Williams %R数组
     """
     n = len(close)
-    williams_r = np.zeros(n, dtype=np.float64)
+    williams_r = np.full(n, np.nan, dtype=np.float64)
     
     for i in prange(period - 1, n):
         window_high = np.max(high[i - period + 1:i + 1])
         window_low = np.min(low[i - period + 1:i + 1])
         
         if window_high == window_low:
-            williams_r[i] = -100.0
+            williams_r[i] = -50.0  # flat window: neutral
         else:
             williams_r[i] = -100.0 * (window_high - close[i]) / (window_high - window_low)
     

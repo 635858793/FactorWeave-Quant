@@ -4,7 +4,11 @@
 
 import numpy as np
 import pandas as pd
-from loguru import logger
+try:
+    from loguru import logger
+except ImportError:
+    import logging
+    logger = logging.getLogger(__name__)
 
 def filter_signals_by_strength(df, signal_col='signal', threshold=0.6, strength_cols=None):
     """

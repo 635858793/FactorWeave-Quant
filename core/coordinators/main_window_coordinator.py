@@ -462,6 +462,8 @@ class MainWindowCoordinator(BaseCoordinator):
             main_window.show_optimization = self.show_optimization
             main_window.search_stock = self.search_stock
             main_window.on_search = self.on_search
+            main_window.show_settings = self._on_settings
+            main_window.on_zoom_changed = self.on_zoom_changed
 
             toolbar = MainToolBar(main_window)
             main_window.addToolBar(toolbar)
@@ -3133,6 +3135,19 @@ FactorWeave-Quant  2.0 (重构版本)
     def on_search(self, query: str) -> None:
         """搜索股票（ToolBar委托别名）"""
         self._search_stock(query)
+
+    def on_zoom_changed(self, level: float) -> None:
+        """工具栏缩放委托: 转发到 middle 面板图表 (此前无接收端, 按钮空转)。"""
+        try:
+            middle = self.get_panel('middle')
+            chart_canvas = getattr(middle, 'chart_canvas', None)
+            chart_widget = getattr(chart_canvas, 'chart_widget', None)
+            if chart_widget is not None and hasattr(chart_widget, 'set_zoom_level'):
+                if chart_widget.set_zoom_level(level):
+                    return
+            logger.debug("缩放: 图表未就绪或无数据, 忽略")
+        except Exception as e:
+            logger.error(f"缩放转发失败: {e}")
 
     def _search_stock(self, query: str) -> None:
         """内部搜索股票实现"""

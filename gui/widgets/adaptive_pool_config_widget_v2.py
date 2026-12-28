@@ -116,31 +116,31 @@ class AdaptivePoolConfigWidget(QWidget):
 
         # 扩容阈值
         self.scale_up_threshold_spin = QDoubleSpinBox()
-        self.scale_up_threshold_spin.setRange(0.5, 1.0)
-        self.scale_up_threshold_spin.setSingleStep(0.05)
-        self.scale_up_threshold_spin.setValue(0.8)
+        self.scale_up_threshold_spin.setRange(50, 100)  # 百分比: 80 = 80%
+        self.scale_up_threshold_spin.setSingleStep(5)
+        self.scale_up_threshold_spin.setValue(80)
         self.scale_up_threshold_spin.setSuffix("%")
-        self.scale_up_threshold_spin.setDecimals(2)
+        self.scale_up_threshold_spin.setDecimals(0)
         self.scale_up_threshold_spin.setToolTip("使用率超过此值时触发扩容")
         layout.addRow("扩容触发 (usage):", self.scale_up_threshold_spin)
 
         # 缩容阈值
         self.scale_down_threshold_spin = QDoubleSpinBox()
-        self.scale_down_threshold_spin.setRange(0.1, 0.5)
-        self.scale_down_threshold_spin.setSingleStep(0.05)
-        self.scale_down_threshold_spin.setValue(0.3)
+        self.scale_down_threshold_spin.setRange(10, 50)
+        self.scale_down_threshold_spin.setSingleStep(5)
+        self.scale_down_threshold_spin.setValue(30)
         self.scale_down_threshold_spin.setSuffix("%")
-        self.scale_down_threshold_spin.setDecimals(2)
+        self.scale_down_threshold_spin.setDecimals(0)
         self.scale_down_threshold_spin.setToolTip("使用率低于此值时触发缩容")
         layout.addRow("缩容触发 (usage):", self.scale_down_threshold_spin)
 
         # 溢出阈值
         self.overflow_threshold_spin = QDoubleSpinBox()
-        self.overflow_threshold_spin.setRange(0.3, 1.0)
-        self.overflow_threshold_spin.setSingleStep(0.1)
-        self.overflow_threshold_spin.setValue(0.5)
+        self.overflow_threshold_spin.setRange(30, 100)
+        self.overflow_threshold_spin.setSingleStep(10)
+        self.overflow_threshold_spin.setValue(50)
         self.overflow_threshold_spin.setSuffix("%")
-        self.overflow_threshold_spin.setDecimals(2)
+        self.overflow_threshold_spin.setDecimals(0)
         self.overflow_threshold_spin.setToolTip("溢出连接超过pool_size的此比例时触发扩容")
         layout.addRow("溢出触发:", self.overflow_threshold_spin)
 

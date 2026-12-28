@@ -1,11 +1,16 @@
 import numpy as np
 import pandas as pd
-from sklearn.preprocessing import StandardScaler, RobustScaler
 from collections import Counter
-from scipy import stats
 import warnings
-from loguru import logger
 from typing import Any, Union
+
+# Heavy/optional deps are lazy: this module must import headless
+# (sklearn/scipy/loguru may be absent) for the data chain to be testable.
+try:
+    from loguru import logger
+except ImportError:
+    import logging
+    logger = logging.getLogger(__name__)
 
 def _is_repeat_string(value: Any) -> bool:
     """检测是否为重复字符串模式"""
@@ -70,15 +75,10 @@ def optimize_data_quality(df):
     # 复制DataFrame以避免修改原始数据
     df_clean = df.copy()
 
-    # 处理缺失值
-    # 对于时间序列数据，通常使用前向填充
-    df_clean = df_clean.fillna(method='ffill')
-
-    # 对于仍然存在的缺失值，使用均值填充
-    df_clean = df_clean.fillna(df_clean.mean())
-
-    # 对剩余的NaN（如果数据列全为NaN）用0填充
-    df_clean = df_clean.fillna(0)
+    # Causal fill only: forward-fill. Full-sample mean fill leaks the
+    # future into every bar; 0-fill fabricates prices. Leading NaNs stay
+    # NaN so downstream warmup handling sees them.
+    df_clean = df_clean.ffill()
 
     # 处理异常值
     for col in df_clean.select_dtypes(include=[np.number]).columns:
@@ -198,6 +198,7 @@ def prepare_features_and_labels(df, future_period=5, threshold=0.015):
     返回:
         DataFrame, list: 处理后的DataFrame和特征列表
     """
+    df = df.copy()  # never mutate the caller's frame
     # 创建未来收益率
     df['future_return'] = df['close'].shift(-future_period) / df['close'] - 1
 
@@ -221,16 +222,14 @@ def prepare_features_and_labels(df, future_period=5, threshold=0.015):
     # 对最近的future_period天的数据特殊处理
     latest_dates = df.index[-future_period:]
 
-    # 对最新数据，我们将NaN标签设为0（持有信号）
-    if len(latest_dates) > 0:
-        df.loc[latest_dates, 'target'] = df.loc[latest_dates,
-                                                'target'].fillna(0)
+    # Latest bars have no observable label yet: target stays NaN (marked
+    # is_latest below for prediction). Fabricating 0=hold labels poisoned
+    # training with fake samples. Exclude NaN-target rows when training.
 
-    # 对于预测特征中的NaN值，使用前向填充处理
-    df = df.fillna(method='ffill')
-
-    # 对剩余的NaN值使用均值填充
-    df = df.fillna(df.mean())
+    # Causal fill only (full-sample mean fill leaks the future).
+    feature_fill = [c for c in df.columns
+                    if c not in ('target', 'future_return')]
+    df[feature_fill] = df[feature_fill].ffill()
 
     # 选择特征列，排除标签和原始价格数据
     feature_columns = [col for col in df.columns if col not in [
@@ -283,8 +282,10 @@ def preprocess_data(df):
             except Exception:
                 warnings.warn("无法将索引转换为日期类型")
 
-    # 排序索引
+    # 排序索引；重复日期保留最后一条（双数据源重复落盘曾造成 52 行=26 根）
     result = result.sort_index()
+    if result.index.has_duplicates:
+        result = result[~result.index.duplicated(keep='last')]
 
     # 确保数据类型 - 先清理重复字符串
     for col in ['open', 'high', 'low', 'close']:
@@ -299,8 +300,8 @@ def preprocess_data(df):
         result['volume'] = _clean_repeat_strings_series(result['volume'], "data_preprocessing-volume")
         # 再转换为数值类型
         result['volume'] = pd.to_numeric(result['volume'], errors='coerce')
-        # 确保交易量非负
-        result['volume'] = result['volume'].abs()
+        # Negative volume is corrupt data, not a sign to flip: mark NaN.
+        result.loc[result['volume'] < 0, 'volume'] = np.nan
 
     # 检查数据一致性 - 向量化
     if all(col in result.columns for col in ['open', 'high', 'low', 'close']):
@@ -333,26 +334,22 @@ def preprocess_data(df):
         # 计算成交额
         result['volume_price'] = result['volume'] * result['close']
 
-    # 异常值检测和处理
+    # 异常值检测: flag only. The old code replaced outliers with the
+    # average of the previous AND NEXT bar (lookahead) and used a
+    # full-sample z-score, erasing genuine limit moves. Outlier returns
+    # become NaN; prices themselves are never rewritten here.
     for col in ['returns', 'log_returns']:
         if col in result.columns:
-            # Z-score方法检测异常值
-            z_scores = stats.zscore(result[col].dropna())
-            abs_z_scores = np.abs(z_scores)
-            filtered_entries = (abs_z_scores < 3)  # Z-score < 3 认为是正常值
-            outliers_indices = result[col].dropna()[~filtered_entries].index
-
-            if len(outliers_indices) > 0:
-                warnings.warn(f"检测到 {col} 列中有 {len(outliers_indices)} 个异常值")
-                # 使用前后值的平均值替代异常值
-                for idx in outliers_indices:
-                    idx_pos = result.index.get_loc(idx)
-                    if idx_pos > 0 and idx_pos < len(result) - 1:
-                        # 使用前后值的平均值
-                        prev_val = result[col].iloc[idx_pos - 1]
-                        next_val = result[col].iloc[idx_pos + 1]
-                        if not pd.isna(prev_val) and not pd.isna(next_val):
-                            result.loc[idx, col] = (prev_val + next_val) / 2
+            series = result[col]
+            med = series.median()
+            mad = (series - med).abs().median()
+            if mad and not pd.isna(mad) and mad > 0:
+                robust_z = 0.6745 * (series - med) / mad
+                outliers = robust_z.abs() > 10
+                if outliers.any():
+                    warnings.warn(
+                        f"检测到 {col} 列中有 {int(outliers.sum())} 个异常值，置NaN")
+                    result.loc[outliers, col] = np.nan
 
     # 如果有调整收盘价，计算调整后的开高低价
     if 'adj_close' in result.columns and 'close' in result.columns:
@@ -386,8 +383,12 @@ def create_features_targets(df, target_type='regression', lookahead_periods=5, t
     features = df.copy()
 
     # 从features中排除不应该用作特征的列
-    cols_to_exclude = ['returns', 'log_returns',
-                       'target', 'signal', 'position']
+    # Raw OHLCV/date/id columns are not features (price level leaks the
+    # label scale and does not generalise across symbols).
+    cols_to_exclude = ['returns', 'log_returns', 'target', 'signal',
+                       'position', 'open', 'high', 'low', 'close', 'volume',
+                       'date', 'datetime', 'symbol', 'code', 'ts_code',
+                       'future_return']
     feature_cols = [
         col for col in features.columns if col not in cols_to_exclude]
     features = features[feature_cols]
@@ -402,10 +403,13 @@ def create_features_targets(df, target_type='regression', lookahead_periods=5, t
             # 回归目标 - 直接使用未来收益率
             target = future_returns
         else:
-            # 分类目标 - 基于阈值创建三分类目标
-            target = pd.Series(0, index=df.index)  # 默认为持有(0)
-            target[future_returns > threshold] = 1  # 上涨超过阈值，买入(1)
-            target[future_returns < -threshold] = -1  # 下跌超过阈值，卖出(-1)
+            # 分类目标；末尾 lookahead 根未来收益未知 -> NaN 并在下方剔除
+            # (旧版默认 0=持有，把未知标签当真实样本训练)。
+            target = pd.Series(np.nan, index=df.index, dtype='float64')
+            known = future_returns.notna()
+            target[known] = 0
+            target[future_returns > threshold] = 1
+            target[future_returns < -threshold] = -1
     else:
         raise ValueError("DataFrame必须包含'close'列")
 

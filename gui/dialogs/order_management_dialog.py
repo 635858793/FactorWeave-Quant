@@ -1714,7 +1714,8 @@ class CreateOrderDialog(QDialog):
             # 止损价格
             form_layout.addWidget(QLabel("止损价格:"), 8, 0)
             self.stop_price_spin = QDoubleSpinBox()
-            self.stop_price_spin.setRange(0.01, 1000000.0)
+            self.stop_price_spin.setRange(0.0, 1000000.0)  # 0=无止损; 此前min0.01钳位使每单恒带stop_price=0.01
+            self.stop_price_spin.setSpecialValueText("无")
             self.stop_price_spin.setValue(0.0)
             self.stop_price_spin.setDecimals(2)
             self.stop_price_spin.setSingleStep(0.01)

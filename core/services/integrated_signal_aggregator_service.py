@@ -195,12 +195,11 @@ class TETDataProvider:
     def _calculate_rsi(self, prices: pd.Series, period: int = 14) -> float:
         """计算RSI"""
         try:
-            delta = prices.diff()
-            gain = (delta.where(delta > 0, 0)).ewm(alpha=1/period, adjust=False).mean()
-            loss = (-delta.where(delta < 0, 0)).ewm(alpha=1/period, adjust=False).mean()
-            rs = gain / loss
-            rsi = 100 - (100 / (1 + rs))
-            return float(rsi.iloc[-1]) if not rsi.empty else 50.0
+            from core.indicators.indicators_algorithm import calc_rsi
+            rsi = calc_rsi(prices.astype('float64'), n=period)
+            if rsi.empty or pd.isna(rsi.iloc[-1]):
+                return 50.0
+            return float(rsi.iloc[-1])
         except Exception:
             return 50.0
 

@@ -111,7 +111,7 @@ class TradingEngine:
 
         # 配置参数（按资产类型）
         self.commission_rates = {
-            AssetType.STOCK_A: 0.0003,      # A股佣金费率
+            AssetType.STOCK_A: 0.00025,     # A股佣金 万2.5 (core.cost_model)
             AssetType.STOCK_B: 0.0003,      # B股佣金费率
             AssetType.STOCK_H: 0.0003,      # H股佣金费率
             AssetType.STOCK_US: 0.001,       # 美股佣金费率
@@ -157,7 +157,7 @@ class TradingEngine:
         }
 
         self.stamp_tax_rates = {
-            AssetType.STOCK_A: 0.001,       # A股印花税率
+            AssetType.STOCK_A: 0.0005,      # A股印花税 0.05%卖出 (2023-08减半)
             AssetType.STOCK_B: 0.001,       # B股印花税率
             AssetType.STOCK_H: 0.001,       # H股印花税率
             AssetType.STOCK_US: 0.0,         # 美股印花税率
@@ -228,9 +228,9 @@ class TradingEngine:
         }
 
         # 默认配置（向后兼容）
-        self.commission_rate = 0.0003  # 佣金费率
-        self.min_commission = 5.0      # 最小佣金
-        self.stamp_tax_rate = 0.001    # 印花税率
+        self.commission_rate = 0.00025  # 佣金费率 万2.5
+        self.min_commission = 5.0       # 最小佣金
+        self.stamp_tax_rate = 0.0005    # 印花税率 0.05% (卖出)
 
         # 风险控制参数
         self.max_position_size = 1000000  # 最大仓位
@@ -487,15 +487,16 @@ class TradingEngine:
         min_commission = self.min_commissions.get(asset_type, self.min_commission)
         stamp_tax_rate = self.stamp_tax_rates.get(asset_type, self.stamp_tax_rate)
 
-        # 佣金
-        commission = max(price * volume * commission_rate, min_commission)
-
-        # 印花税（仅卖出时收取）
+        value = price * volume
+        if value <= 0:
+            return 0.0  # non-trade pays nothing, not even min commission
+        commission = max(value * commission_rate, min_commission)
         stamp_tax = 0.0
         if not is_buy:
-            stamp_tax = price * volume * stamp_tax_rate
-
-        return commission + stamp_tax
+            stamp_tax = value * stamp_tax_rate
+        # A-share transfer fee 过户费万0.1, both sides (was omitted)
+        transfer_fee = value * 0.00001 if asset_type == AssetType.STOCK_A else 0.0
+        return commission + stamp_tax + transfer_fee
 
     def _validate_signal(self, signal: TradingSignal) -> bool:
         """验证交易信号（支持资产类型）"""

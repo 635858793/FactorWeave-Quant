@@ -12,7 +12,7 @@ from PyQt5.QtWidgets import (
 from PyQt5.QtCore import Qt
 from PyQt5.QtGui import QKeySequence, QIcon
 import traceback
-from core.importdata.intelligent_config_manager import IntelligentConfigManager
+# (曾顶层导入 IntelligentConfigManager 但从未使用: 拖入 duckdb 等重链, 菜单栏导入即崩, 已移除)
 
 # 延迟导入主题管理器，避免在模块级别导入时崩溃
 THEME_MANAGER_AVAILABLE = False
@@ -1048,8 +1048,11 @@ class MainMenuBar(QMenuBar):
                     elif hasattr(self.coordinator, method_name):
                         action.triggered.connect(getattr(self.coordinator, method_name))
                     else:
-                        # 如果都没有对应方法，连接到一个默认的空方法
-                        action.triggered.connect(lambda: None)
+                        # 无处理方法: 明示禁用+告警, 不再静默连空函数冒充可用
+                        logger.warning(
+                            f"菜单动作无处理方法已禁用: {action_name} -> {method_name}")
+                        action.setEnabled(False)
+                        action.setStatusTip("该功能暂不可用")
 
         except Exception as e:
             logger.error(f"连接菜单信号失败: {str(e)}")

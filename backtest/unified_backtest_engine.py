@@ -19,6 +19,7 @@ import numpy as np
 import pandas as pd
 from loguru import logger
 from core.cost_model import DEFAULT_COST_MODEL, resolve_cost_model
+from core import risk_metrics as _rm
 
 
 try:
@@ -1387,12 +1388,13 @@ class UnifiedBacktestEngine:
             # 基础收益指标 - 添加详细错误处理
             try:
                 equity_values = results['equity'].astype('float64')
-                total_return = (equity_values.iloc[-1] / equity_values.iloc[0]) - 1
-                annualized_return = (1 + returns.mean()) ** 252 - 1
-
-                # 确保NumPy操作使用正确的数据类型
-                returns_std = float(returns.std())
-                volatility = returns_std * np.sqrt(252)
+                # Geometric annualisation via core.risk_metrics (single
+                # source). total_return from the return series includes the
+                # first bar vs initial capital; equity[0] is already after
+                # bar 1, so last/first would silently drop it.
+                total_return = _rm.total_return(returns.values)
+                annualized_return = _rm.annualized_return(returns.values)
+                volatility = _rm.volatility(returns.values)
 
                 self.logger.debug(f"基础指标计算完成 - 总收益: {total_return:.6f}, 年化收益: {annualized_return:.6f}, 波动率: {volatility:.6f}")
             except Exception as e:
@@ -1401,18 +1403,14 @@ class UnifiedBacktestEngine:
 
             # 风险调整收益指标
             risk_free_rate = 0.02
-            sharpe_ratio = safe_divide(annualized_return - risk_free_rate, volatility, 0.0)
+            sharpe_ratio = _rm.sharpe_ratio(returns.values, risk_free_rate)
 
             # 下行风险指标 - 添加类型安全处理
             try:
-                downside_returns_all = returns.astype('float64')
-                downside_mask = downside_returns_all < 0
-                if downside_mask.sum() > 0:
-                    downside_sq = (downside_returns_all[downside_mask] ** 2).mean()
-                    downside_deviation = np.sqrt(downside_sq) * np.sqrt(252)
-                else:
-                    downside_deviation = 0.0
-                sortino_ratio = safe_divide(annualized_return - risk_free_rate, downside_deviation, 0.0)
+                # Downside deviation over ALL bars (not only down days).
+                downside_deviation = _rm.downside_deviation(
+                    returns.values, target=risk_free_rate / 252)
+                sortino_ratio = _rm.sortino_ratio(returns.values, risk_free_rate)
 
                 self.logger.debug(f"下行风险指标计算完成 - 下行偏差: {downside_deviation:.6f}, Sortino比率: {sortino_ratio:.6f}")
             except Exception as e:
@@ -1422,11 +1420,10 @@ class UnifiedBacktestEngine:
 
             # 最大回撤 - 添加类型安全处理
             try:
-                returns_float = returns.astype('float64')
-                cumulative = (1 + returns_float).cumprod()
-                running_max = cumulative.cummax()
-                drawdown = (cumulative - running_max) / running_max
-                max_drawdown = abs(float(drawdown.min()))
+                # Peak seeded with starting equity: first-bar loss counts.
+                drawdown = pd.Series(
+                    _rm.drawdown_series(returns.values), index=returns.index)
+                max_drawdown = _rm.max_drawdown(returns.values)
 
                 self.logger.debug(f"最大回撤计算完成: {max_drawdown:.6f}")
             except Exception as e:
@@ -1436,13 +1433,14 @@ class UnifiedBacktestEngine:
                 drawdown)
 
             # Calmar比率
-            calmar_ratio = safe_divide(annualized_return, max_drawdown, 0.0)
+            calmar_ratio = _rm.calmar_ratio(returns.values)
 
             # VaR和CVaR - 添加类型安全处理
             try:
-                returns_array = np.array(returns, dtype=np.float64)
-                var_95 = abs(float(np.percentile(returns_array, 5)))  # VaR为正值表示损失
-                var_99 = abs(float(np.percentile(returns_array, 1)))  # 修复：保持一致性
+                # Signed VaR: -percentile (all-gain sample => negative,
+                # never abs() into a fabricated loss).
+                var_95, cvar_95 = _rm.var_cvar(returns.values, 0.95)
+                var_99, cvar_99 = _rm.var_cvar(returns.values, 0.99)
 
                 self.logger.debug(f"VaR计算完成 - VaR95: {var_95:.6f}, VaR99: {var_99:.6f}")
             except Exception as e:
@@ -1450,11 +1448,6 @@ class UnifiedBacktestEngine:
                 var_95 = 0.0
                 var_99 = 0.0
 
-            # 安全计算CVaR
-            var_95_mask = returns <= -var_95
-            var_99_mask = returns <= -var_99
-            cvar_95 = abs(returns[var_95_mask].mean()) if var_95_mask.sum() > 0 else 0
-            cvar_99 = abs(returns[var_99_mask].mean()) if var_99_mask.sum() > 0 else 0
 
             # 高阶矩
             skewness = stats.skew(returns) if len(returns) > 2 else 0
@@ -1609,10 +1602,12 @@ class UnifiedBacktestEngine:
                 excess_returns_array = np.array(excess_returns, dtype=np.float64)
                 excess_benchmark_array = np.array(excess_benchmark, dtype=np.float64)
 
-                covariance = float(np.cov(excess_returns_array, excess_benchmark_array)[0, 1])
-                benchmark_variance = float(np.var(excess_benchmark_array))
-                beta = safe_divide(covariance, benchmark_variance, 0.0)
-                alpha = float(excess_returns.mean()) - beta * float(excess_benchmark.mean())
+                # Matching ddof (was cov ddof=1 / var ddof=0, inflating
+                # beta by n/(n-1)).
+                beta, alpha_annual = _rm.beta_alpha(
+                    aligned_returns.values, aligned_benchmark.values,
+                    risk_free_rate)
+                alpha = alpha_annual / 252
 
                 self.logger.debug(f"Beta和Alpha计算完成 - Beta: {beta:.6f}, Alpha: {alpha:.6f}")
             except Exception as e:
@@ -1672,7 +1667,8 @@ class UnifiedBacktestEngine:
             if not self.trades:
                 return {'win_rate': 0, 'profit_factor': 0, 'recovery_factor': 0}
 
-            profits = np.array([t.get('trade_profit', np.nan) for t in self.trades if 'trade_profit' in t])
+            profits = np.array([t.get('trade_profit', np.nan) for t in self.trades if 'trade_profit' in t], dtype=float)
+            profits = profits[np.isfinite(profits)]  # open/NaN trades excluded
 
             if len(profits) == 0:
                 return {'win_rate': 0, 'profit_factor': 0, 'recovery_factor': 0}
@@ -1926,37 +1922,32 @@ class PortfolioBacktestEngine:
         weight_series = pd.Series(weights)
         return (returns_df * weight_series).sum(axis=1)
 
-    def _monthly_rebalance(self, returns_df: pd.DataFrame, weights: Dict[str, float]) -> pd.Series:
-        """每月再平衡"""
-        portfolio_returns = []
-        current_weights = pd.Series(weights)
-
-        for month_group in returns_df.groupby(pd.Grouper(freq='ME')):
-            month_data = month_group[1]
-            if len(month_data) == 0:
+    def _period_rebalance(self, returns_df: pd.DataFrame,
+                          weights: Dict[str, float], freq: str) -> pd.Series:
+        """Rebalance to target weights at each period start; weights DRIFT
+        within the period (holdings grow at their own returns). The old
+        implementation multiplied every bar by the target weights, which is
+        daily rebalancing regardless of the stated frequency."""
+        w = pd.Series(weights, dtype=float).reindex(returns_df.columns).fillna(0.0)
+        clean = returns_df.fillna(0.0)
+        out = pd.Series(0.0, index=returns_df.index)
+        for _key, period in clean.groupby(pd.Grouper(freq=freq)):
+            if len(period) == 0:
                 continue
+            holdings = (1.0 + period).cumprod() * w  # value per 1.0 capital
+            value = holdings.sum(axis=1)
+            prev = value.shift(1)
+            prev.iloc[0] = float(w.sum())  # capital at period start
+            out.loc[period.index] = (value / prev - 1.0).values
+        return out
 
-            # 月初重新平衡
-            month_returns = (month_data * current_weights).sum(axis=1)
-            portfolio_returns.extend(month_returns.tolist())
-
-        return pd.Series(portfolio_returns, index=returns_df.index)
+    def _monthly_rebalance(self, returns_df: pd.DataFrame, weights: Dict[str, float]) -> pd.Series:
+        """每月再平衡 (weights drift within the month)"""
+        return self._period_rebalance(returns_df, weights, 'ME')
 
     def _quarterly_rebalance(self, returns_df: pd.DataFrame, weights: Dict[str, float]) -> pd.Series:
-        """每季度再平衡"""
-        portfolio_returns = []
-        current_weights = pd.Series(weights)
-
-        for quarter_group in returns_df.groupby(pd.Grouper(freq='QE')):
-            quarter_data = quarter_group[1]
-            if len(quarter_data) == 0:
-                continue
-
-            # 季初重新平衡
-            quarter_returns = (quarter_data * current_weights).sum(axis=1)
-            portfolio_returns.extend(quarter_returns.tolist())
-
-        return pd.Series(portfolio_returns, index=returns_df.index)
+        """每季度再平衡 (weights drift within the quarter)"""
+        return self._period_rebalance(returns_df, weights, 'QE')
 
     def _buy_and_hold(self, returns_df: pd.DataFrame, weights: Dict[str, float]) -> pd.Series:
         """买入持有策略"""
@@ -1967,8 +1958,13 @@ class PortfolioBacktestEngine:
         portfolio_values = cumulative_returns * initial_weights
         total_value = portfolio_values.sum(axis=1)
 
-        # 计算组合收益率
-        portfolio_returns = total_value.pct_change().fillna(0)
+        # First bar return is vs initial capital (sum of weights), not 0.
+        portfolio_returns = total_value.pct_change()
+        if len(total_value):
+            base = float(initial_weights.sum())
+            portfolio_returns.iloc[0] = (
+                total_value.iloc[0] / base - 1.0) if base else 0.0
+        portfolio_returns = portfolio_returns.fillna(0)
 
         return portfolio_returns
 
@@ -1979,19 +1975,13 @@ class PortfolioBacktestEngine:
                 return {}
 
             # 基础指标
-            total_return = (1 + portfolio_returns).prod() - 1
-            annualized_return = (1 + portfolio_returns.mean()) ** 252 - 1
-            volatility = float(portfolio_returns.std()) * np.sqrt(252)
-
-            # 风险调整指标
+            _vals = portfolio_returns.values
+            total_return = _rm.total_return(_vals)
+            annualized_return = _rm.annualized_return(_vals)
+            volatility = _rm.volatility(_vals)
             risk_free_rate = 0.02
-            sharpe_ratio = safe_divide(annualized_return - risk_free_rate, volatility, 0.0)
-
-            # 最大回撤
-            cumulative = (1 + portfolio_returns).cumprod()
-            running_max = cumulative.cummax()
-            drawdown = (cumulative - running_max) / running_max
-            max_drawdown = abs(drawdown.min())
+            sharpe_ratio = _rm.sharpe_ratio(_vals, risk_free_rate)
+            max_drawdown = _rm.max_drawdown(_vals)
 
             return {
                 'total_return': total_return,
@@ -1999,7 +1989,7 @@ class PortfolioBacktestEngine:
                 'volatility': volatility,
                 'sharpe_ratio': sharpe_ratio,
                 'max_drawdown': max_drawdown,
-                'calmar_ratio': safe_divide(annualized_return, max_drawdown, 0.0)
+                'calmar_ratio': _rm.calmar_ratio(_vals)
             }
 
         except Exception as e:
