@@ -46,6 +46,7 @@ class DatabaseWriterThread(threading.Thread):
         self._flush_timeout_urgent = 0.5
         self._buffer_timestamps: Dict[str, float] = {}
         self._buffer_data_types: Dict[str, Any] = {}
+        self._buffer_asset_types: Dict[str, Any] = {}  # R3 structured, no split('_') parse
 
         self._failed_tasks: List = []
         self._max_retry_queue = 200
@@ -56,6 +57,9 @@ class DatabaseWriterThread(threading.Thread):
         logger.info("DatabaseWriterThread 初始化完成")
 
     def put_write_task(self, task, timeout: float = 5.0) -> bool:
+        if self._stop_event.is_set() or self._stopped:
+            logger.error("写入线程已停止, 拒绝入队 (原计成功丢数据)")
+            return False
         try:
             queue_size_before = self.write_queue.qsize()
             put_start_time = time.time()
@@ -166,11 +170,12 @@ class DatabaseWriterThread(threading.Thread):
 
                 for buffer_key in buffers_to_flush:
                     try:
-                        parts = buffer_key.split('_', 1)
-                        if len(parts) >= 1:
-                            from ..plugin_types import AssetType, DataType
-                            asset_type_str = parts[0]
-                            asset_type = AssetType(asset_type_str)
+                        # R3: buffer_key='stock_a_<task>' split('_',1) gave
+                        # AssetType('stock') ValueError swallowed, small
+                        # batches never flushed on timeout.
+                        from ..plugin_types import DataType
+                        asset_type = self._buffer_asset_types.get(buffer_key)
+                        if asset_type is not None:
                             data_type = self._buffer_data_types.get(buffer_key, DataType.HISTORICAL_KLINE)
 
                             self._flush_buffer_key(buffer_key, asset_type, data_type)
@@ -178,6 +183,7 @@ class DatabaseWriterThread(threading.Thread):
                                 del self._buffer_timestamps[buffer_key]
                             if buffer_key in self._buffer_data_types:
                                 del self._buffer_data_types[buffer_key]
+                            self._buffer_asset_types.pop(buffer_key, None)
                     except Exception as e:
                         logger.debug(f"刷新超时缓冲区失败: {buffer_key}, {e}")
         except Exception as e:
@@ -201,6 +207,7 @@ class DatabaseWriterThread(threading.Thread):
                 self._merge_buffer[task.buffer_key].append(task.data)
                 self._buffer_timestamps[task.buffer_key] = time.time()
                 self._buffer_data_types[task.buffer_key] = task.data_type
+                self._buffer_asset_types[task.buffer_key] = task.asset_type
 
                 if len(self._merge_buffer[task.buffer_key]) >= current_batch_threshold:
                     result = self._flush_buffer_key(task.buffer_key, task.asset_type, task.data_type)

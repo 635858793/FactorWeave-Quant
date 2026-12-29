@@ -1158,6 +1158,10 @@ class StrategyDebugger(QWidget, ThemeAwareWidget):
         self.init_ui()
         self._connect_theme_signals()
 
+    @property
+    def is_debugging(self):
+        return getattr(self, 'debug_state', DebugState.IDLE) not in (DebugState.IDLE, DebugState.STOPPED)
+
     def _init_theme_manager(self):
         """初始化主题管理器"""
         if self._theme_manager is None and THEME_AVAILABLE and get_theme_manager:

@@ -280,20 +280,12 @@ class UniPluginDataManager:
                 return self._infer_market_from_code(code)
 
             def _infer_market_from_code(self, code: str) -> tuple:
-                numeric_code = re.sub(r'[^\d]', '', code)
-                if not numeric_code:
-                    return f"{code}.SZ", "SZ"
-
-                if numeric_code.startswith('6'):
-                    return f"{numeric_code}.SH", "SH"
-                elif numeric_code.startswith(('00', '30')):
-                    return f"{numeric_code}.SZ", "SZ"
-                elif numeric_code.startswith('68'):
-                    return f"{numeric_code}.SH", "SH"
-                elif numeric_code.startswith(('8', '9')):
-                    return f"{numeric_code}.BJ", "BJ"
-                else:
-                    return f"{numeric_code}.SZ", "SZ"
+                from core.quant_rules import infer_market
+                digits = re.sub(r'[^\d]', '', str(code))
+                mkt = infer_market(code)
+                if mkt is None:
+                    return f"{digits}.SZ", "SZ"  # legacy caller expects tuple; unknown kept SZ but logged upstream
+                return f"{digits}.{mkt}", mkt
 
         return StockDataNormalizer()
 

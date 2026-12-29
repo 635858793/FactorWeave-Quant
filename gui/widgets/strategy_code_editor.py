@@ -740,9 +740,10 @@ class CodeEditor(QPlainTextEdit):
         self._completion_popup.completion_selected.connect(self._insert_completion)
         self._completion_popup.hide()
         
-        self._async_worker = AsyncCompletionWorker(self)
-        self._async_worker.completion_ready.connect(self._on_completion_ready)
-        self._async_worker.start()
+        # R3: 懒启动补全线程。构造期启动 QThread 且无 closeEvent 清理时,
+        # 编辑器被 GC 销毁会触发 "QThread: Destroyed while thread is still
+        # running" 进程 abort (旧测试 segfault 根因)。首次补全请求才启动。
+        self._async_worker = None
         
         self._current_request_id = 0
         self._pending_prefix = ''
@@ -768,6 +769,17 @@ class CodeEditor(QPlainTextEdit):
                 logger.warning(f"停止异步补全线程异常: {e}")
             finally:
                 self._async_worker = None
+
+    def _ensure_async_worker(self):
+        if self._async_worker is None:
+            self._async_worker = AsyncCompletionWorker(self)
+            self._async_worker.completion_ready.connect(self._on_completion_ready)
+            self._async_worker.start()
+        return self._async_worker
+
+    def closeEvent(self, event):
+        self.stop_async_worker()
+        super().closeEvent(event)
 
     def _init_theme(self):
         if self.theme_manager:
@@ -925,7 +937,7 @@ class CodeEditor(QPlainTextEdit):
         self._pending_prefix = prefix
         code = self.toPlainText()
         
-        self._current_request_id = self._async_worker.request_completion(
+        self._current_request_id = self._ensure_async_worker().request_completion(
             code, line, column, prefix, trigger_type
         )
             
@@ -2081,6 +2093,7 @@ class StrategyCodeEditor(QWidget):
                 self._status_label.setText(f'执行失败: {error[:50]}')
             else:
                 self._status_label.setText('代码已在安全沙箱中执行完成')
+                self.code_executed.emit(code)  # R3 notify listeners in safe mode too
         else:
             self.code_executed.emit(code)
             self._status_label.setText('正在运行代码...')

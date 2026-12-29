@@ -16,6 +16,7 @@ R237-B-R+1 交叉验证 - 4 源跨子智能体验证
 import os
 from pathlib import Path
 import pytest
+pytestmark = pytest.mark.skipif(not (__import__('pathlib').Path(__file__).parent.parent/'.trae').exists(), reason='.trae not in repo')
 
 ROOT = Path(__file__).parent.parent
 

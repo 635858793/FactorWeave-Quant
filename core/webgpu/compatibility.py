@@ -408,7 +408,7 @@ class GPUCompatibilityChecker:
             result = subprocess.run([
                 'wmic', 'path', 'win32_VideoController', 
                 'get', 'DriverVersion,Name'
-            ], capture_output=True, text=True, encoding='utf-8', errors='ignore')
+            ], capture_output=True, text=True, encoding='utf-8', errors='ignore', timeout=15)
             
             if result.returncode == 0:
                 lines = result.stdout.strip().split('\n')[1:]  # 跳过标题行
@@ -428,12 +428,12 @@ class GPUCompatibilityChecker:
             # 检查nvidia-smi
             if "nvidia" in vendor.lower():
                 result = subprocess.run(['nvidia-smi', '--query-gpu=driver_version', '--format=csv,noheader,nounits'], 
-                                      capture_output=True, text=True)
+                                      capture_output=True, text=True, timeout=15)
                 if result.returncode == 0:
                     return result.stdout.strip()
             
             # 检查lspci
-            result = subprocess.run(['lspci', '-v'], capture_output=True, text=True)
+            result = subprocess.run(['lspci', '-v'], capture_output=True, text=True, timeout=15)
             if result.returncode == 0:
                 # 简单的版本提取逻辑
                 return "unknown"
@@ -447,7 +447,7 @@ class GPUCompatibilityChecker:
         # macOS驱动版本检测逻辑
         try:
             result = subprocess.run(['system_profiler', 'SPDisplaysDataType', '-xml'], 
-                                  capture_output=True, text=True)
+                                  capture_output=True, text=True, timeout=15)
             if result.returncode == 0:
                 return "unknown"  # 简化实现
         except Exception:

@@ -18,6 +18,7 @@ import os
 import time
 import json
 import pytest
+pytestmark = pytest.mark.skipif(not (__import__('pathlib').Path(__file__).parent.parent/'.trae').exists(), reason='.trae not in repo')
 from pathlib import Path
 from datetime import datetime, timedelta
 

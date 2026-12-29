@@ -10,7 +10,7 @@ import json
 import csv
 import os
 import tempfile
-from datetime import datetime
+from datetime import datetime, timedelta
 from unittest.mock import MagicMock, patch, AsyncMock
 from PyQt5.QtWidgets import QApplication, QTableWidget
 from PyQt5.QtCore import Qt

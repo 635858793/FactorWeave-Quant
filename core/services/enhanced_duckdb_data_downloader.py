@@ -1208,11 +1208,13 @@ class EnhancedDuckDBDataDownloader:
             # conflict_columns=['symbol','update_time'] 引用不存在列 → ON CONFLICT Binder Error
             # → 全事务 ROLLBACK → 财务数据 0 行落库。防御性补齐主键列默认值 (插件标准输出
             # 已含 report_date/report_type: eastmoney_unified_plugin.py 财务输出同款)。
-            for _col in ('report_date', 'report_type'):
-                if _col not in df.columns:
-                    df[_col] = (
-                        pd.Timestamp(datetime.now()).date() if _col == 'report_date' else 'annual'
-                    )
+            # R3: missing report_date must NOT be fabricated as today
+            # (PIT poison: historical fundamentals look freshly reported).
+            if 'report_date' not in df.columns or df['report_date'].isna().all():
+                logger.error(f"基本面缺 report_date, 拒绝落库 {symbol} {data_type}")
+                return
+            if 'report_type' not in df.columns:
+                df['report_type'] = 'annual'
 
             # 插入数据
             result = self.duckdb_operations.insert_dataframe(

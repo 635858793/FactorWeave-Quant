@@ -52,6 +52,7 @@ class AccountManager:
         self._sync_timer = None
         self._realtime_sync_enabled = False
 
+        self._initialized = False
         self._load_accounts_from_database()
         
         self._setup_position_sync_handlers()
@@ -80,6 +81,8 @@ class AccountManager:
             else:
                 logger.info("✓ 从数据库加载账户完成，暂无账户数据")
 
+            # R3: 初始化成功与"有账户"是两回事; 空账户也是初始化成功。
+            self._initialized = True
             return True
 
         except Exception as e:
@@ -94,7 +97,7 @@ class AccountManager:
         Returns:
             bool: 是否初始化成功
         """
-        return len(self._accounts) > 0
+        return bool(getattr(self, '_initialized', False))
 
     def refresh_accounts(self) -> bool:
         """从数据库刷新所有账户数据

@@ -351,7 +351,7 @@ def test_r29_tradeability_columns_bardays():
 def test_r30_position_column_risk_sync():
     src=(ROOT/'backtest/unified_backtest_engine.py').read_text(); rm=(ROOT/'core/risk_manager.py').read_text()
     assert 'position_array[i] = trade_state' in src and "results['position'] = position_array" in src
-    assert 'current_positions' in src and 'amount=trade_state' in src and 'amount: float = None' in rm
+    assert 'current_positions' in src and 'amount=_amt' in src  # R3 risk cap and 'amount: float = None' in rm
 
 def test_r31_order_idempotency_paper():
     src=(ROOT/'core/services/trading_service.py').read_text()

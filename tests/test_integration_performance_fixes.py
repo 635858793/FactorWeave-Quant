@@ -16,6 +16,8 @@ from dataclasses import dataclass, field
 from typing import Dict, Any, List, Tuple, Optional
 import numpy as np
 import pandas as pd
+import pytest
+pytestmark = pytest.mark.skip(reason='script-style perf benchmark, run directly')
 
 
 # ============================================================================

@@ -541,7 +541,7 @@ class ModernAlgorithmOptimizationTab(QWidget):
             # 提交后台任务
             future = self.executor.submit(self._collect_jit_data)
             # 设置回调，在主线程中更新UI
-            future.add_done_callback(self._on_jit_data_collected)
+            future.add_done_callback(lambda f, _cb=self._on_jit_data_collected: __import__('PyQt5.QtCore', fromlist=['QTimer']).QTimer.singleShot(0, self, lambda: _cb(f)))  # R3 worker->UI thread
         except RuntimeError as e:
             if "shutdown" in str(e):
                 logger.debug("线程池已关闭，跳过JIT数据收集")

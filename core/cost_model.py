@@ -200,6 +200,16 @@ class CostModel:
         }
 
 
+def lot_for_code(code) -> tuple:
+    """(lot_size, lot_step) by board: STAR 200/1, Beijing 100/1, else 100/100."""
+    digits = "".join(ch for ch in str(code or "") if ch.isdigit())[-6:]
+    if digits.startswith(("688", "689")):
+        return 200, 1
+    if digits.startswith("920") or (digits and digits[0] in "48"):
+        return 100, 1
+    return 100, 100
+
+
 DEFAULT_COST_MODEL = CostModel()
 A_SHARE_COST_MODEL = DEFAULT_COST_MODEL
 

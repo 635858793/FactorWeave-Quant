@@ -1531,7 +1531,10 @@ class DataImportExecutionEngine(QObject):
             data_usage = self._infer_data_usage(data, task_id)
 
             # 优化2&3：检查缓存（相同数据源+日期）
-            cache_key = f"{data_source}_{datetime.now().date().isoformat()}"
+            # R3: key must include type+symbol fingerprint, was source+date
+            # reusing one score across symbols/ranges.
+            _syms = ",".join(sorted(map(str, data['symbol'].unique()))) if 'symbol' in data.columns else ""
+            cache_key = f"{data_source}_{data_type}_{_syms}_{len(data)}_{datetime.now().date().isoformat()}"
 
             if cache_key in self._quality_score_cache:
                 cached_data = self._quality_score_cache[cache_key]
@@ -1617,7 +1620,7 @@ class DataImportExecutionEngine(QObject):
                     
                     # 向量化计算缺失值和完整性评分
                     missing_counts = data.isnull().groupby(data['symbol']).sum().sum(axis=1)
-                    total_cells = grouped.size()
+                    total_cells = grouped.size() * len(data.columns)  # R3: 分母应为 cells=rows*cols, 原 rows 使完整性可为负
                     completeness_scores = 1.0 - (missing_counts / total_cells)
                     
                     # 批量生成记录
@@ -1638,7 +1641,9 @@ class DataImportExecutionEngine(QObject):
                                 data_source,
                                 date.today(),
                                 frequency,
-                                quality_score,
+                                # R3: 落库量纲统一 0-100 (视图兜底50-65/门槛60),
+                                # calculate_quality_score 产出 0-1, 原样落库使有评分源永远输给无评分源。
+                                quality_score * 100.0 if quality_score <= 1.0 else quality_score,
                                 0,  # anomaly_count
                                 missing_count,
                                 completeness_score,
@@ -2746,9 +2751,16 @@ class DataImportExecutionEngine(QObject):
                 # 不发送task_completed信号，因为任务是被取消的
                 return
 
-            # 任务完成
-            result.status = TaskExecutionStatus.COMPLETED
-            result.success = True
+            # R3: all-failed must not report COMPLETED/success
+            if getattr(result, 'failed_records', 0) and not getattr(result, 'processed_records', 0):
+                result.status = TaskExecutionStatus.FAILED
+                result.success = False
+            elif getattr(result, 'failed_records', 0):
+                result.status = TaskExecutionStatus.PARTIAL
+                result.success = False
+            else:
+                result.status = TaskExecutionStatus.COMPLETED
+                result.success = True
             result.end_time = datetime.now()
             result.execution_time = (result.end_time - result.start_time).total_seconds()
 
@@ -2837,7 +2849,7 @@ class DataImportExecutionEngine(QObject):
                 if task_config.task_id in self._running_tasks:
                     del self._running_tasks[task_config.task_id]
 
-    def _save_kdata_to_database(self, symbol: str, kdata: 'pd.DataFrame', task_config: ImportTaskConfig):
+    def _save_kdata_to_database(self, symbol: str, kdata: 'pd.DataFrame', task_config: ImportTaskConfig) -> bool:
         """保存K线数据到数据库（支持实时/批量模式）"""
         try:
             # 优化：复用AssetSeparatedDatabaseManager实例，避免重复创建
@@ -2922,11 +2934,13 @@ class DataImportExecutionEngine(QObject):
                 logger.debug(f"K线数据保存成功({mode}模式): {symbol}, {len(kdata)}条记录 | 队列:{queue_size_before}→{queue_size_after}")
             else:
                 logger.error(f"K线数据保存失败({mode}模式): {symbol}")
+            return bool(success)
 
         except Exception as e:
             logger.error(f"保存K线数据到数据库失败: {symbol}, {e}")
             import traceback
             logger.error(f"详细错误: {traceback.format_exc()}")
+            return False
 
     def _save_asset_metadata(self, symbol: str, asset_type, task_config: ImportTaskConfig, kdata: 'pd.DataFrame' = None):
         """
@@ -3753,6 +3767,13 @@ class DataImportExecutionEngine(QObject):
                     logger.warning(f"[复权计算失败] {symbol} 复权类型={adj_type}")
                     continue
 
+                # R3: calculator silently relabels qfq/hfq->none on no
+                # dividend/error; saving that as qfq/hfq duplicates none
+                # and counts fake adjustment success.
+                _actual_adj = str(calculated_kdata['adj_type'].iloc[0]) if 'adj_type' in calculated_kdata.columns and len(calculated_kdata) else adj_type
+                if _actual_adj != adj_type:
+                    logger.warning(f"[复权口径不一致] {symbol} 请求{adj_type} 实际{_actual_adj}, 跳过保存")
+                    continue
                 if 'adj_type' not in calculated_kdata.columns:
                     calculated_kdata['adj_type'] = adj_type
                 if 'adj_source' not in calculated_kdata.columns:
@@ -3797,7 +3818,7 @@ class DataImportExecutionEngine(QObject):
             # 修复：记录队列状态，便于分析性能问题
             queue_size_before = self.db_writer_thread.write_queue.qsize() if hasattr(self, 'db_writer_thread') else 0
 
-            self._save_kdata_to_database(symbol, kdata, task_config)
+            # R3: unadjusted kdata already enqueued above; duplicate enqueue removed.
 
             # 修复：只计算放入队列的时间，不包含等待队列消费的时间
             # 真正的数据库写入是异步的，在DatabaseWriterThread中完成

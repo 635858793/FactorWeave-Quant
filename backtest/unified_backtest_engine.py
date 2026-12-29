@@ -386,7 +386,31 @@ class UnifiedBacktestEngine:
             slippage_pct=slippage_pct, min_commission=min_commission,
             stamp_tax_pct=stamp_tax_pct, transfer_fee_pct=transfer_fee_pct,
             allow_short=allow_short)
+        # R3: 整手按板块推导 (科创200/1、北交100/1), 显式 cost_model 优先。
+        if cost_model is None:
+            try:
+                from core.cost_model import lot_for_code as _lot_for_code
+                _code = None
+                for _col in ('symbol', 'code', 'stock_code', 'ts_code'):
+                    if _col in data.columns and len(data):
+                        _code = str(data[_col].iloc[0]); break
+                if _code:
+                    _ls, _lst = _lot_for_code(_code)
+                    if (_ls, _lst) != (cm.lot_size, cm.effective_lot_step):
+                        cm = cm.with_overrides(lot_size=_ls, lot_step=_lst)
+            except Exception:
+                pass
         self.cost_model = cm
+        # R3: adjusted prices distort lot/min-commission/notional; label it.
+        self._adj_warning = None
+        try:
+            if 'adj_type' in data.columns:
+                _adjs = {str(x).lower() for x in data['adj_type'].dropna().unique()}
+                if _adjs - {'none', ''}:
+                    self._adj_warning = f"复权价回测({_adjs}): 整手/最低佣金/名义金额为近似"
+                    self.logger.warning(self._adj_warning)
+        except Exception:
+            pass
         try:
             engine_type = "向量化引擎" if self.use_vectorized_engine and self.vectorized_engine else "标准引擎"
             self.logger.info(f"开始统一回测，级别：{self.backtest_level.value}，引擎：{engine_type}，成交模型：{execution_model}")
@@ -979,7 +1003,12 @@ class UnifiedBacktestEngine:
             # 风险管理检查（StopLoss / PositionSizing）
             if has_risk_manager and current_signal != 0 and trade_state['position'] == 0:
                 t_risk_start = time.perf_counter()
-                risk_ok = self.risk_manager.check_trade(current_signal, current_price, trade_state['current_equity'], amount=trade_state['current_equity']*position_size)
+                # R3: amount=equity*position_size vs default single cap 0.1
+                # silently blocked every buy when position_size>0.1.
+                # Cap requested amount at the risk limit instead of rejecting.
+                _cap = getattr(self.risk_manager, 'max_single_position', 1.0)
+                _amt = trade_state['current_equity'] * min(position_size, _cap)
+                risk_ok = self.risk_manager.check_trade(current_signal, current_price, trade_state['current_equity'], amount=_amt)
                 t_risk_total += time.perf_counter() - t_risk_start
                 risk_check_count += 1
                 if not risk_ok:
@@ -1274,10 +1303,12 @@ class UnifiedBacktestEngine:
         from core.quant_rules import tradeability
         row = results.iloc[i]
         prev_close = None
+        _has_prev_col = any(_c in results.columns for _c in ('prev_close', 'pre_close'))
         for _c in ('prev_close', 'pre_close'):
             if _c in results.columns and pd.notna(row.get(_c)):
                 prev_close = float(row[_c]); break
-        if prev_close is None and i > 0 and 'close' in results.columns:
+        # R3: column present but missing that bar -> no fallback (ex-div).
+        if prev_close is None and not _has_prev_col and i > 0 and 'close' in results.columns:
             _pc = results['close'].iloc[i - 1]
             prev_close = float(_pc) if pd.notna(_pc) else None
         code = None
@@ -1296,7 +1327,7 @@ class UnifiedBacktestEngine:
         is_st = (_st.strip().lower() in ('1', 'true', 'yes', 'y', 'st')
                  if isinstance(_st, str)
                  else bool(_st) if pd.notna(_st) else False)
-        return tradeability(code or '600000', float(price), prev_close,
+        return tradeability(code or '', float(price), prev_close,  # R3 unknown code fail-closed
                             volume, row.get('tradestatus'), is_st)
 
     def _process_trading_signals(self, results: pd.DataFrame, i: int,
@@ -1384,7 +1415,13 @@ class UnifiedBacktestEngine:
                     actual_price * (1.0 + cm.transfer_fee_pct))) \
                     if available_capital > cm.min_commission else 0
         else:
-            shares = int(available_capital / actual_price)
+            # R3: short sizing incl. fees (align JIT), was budget/price overdraw.
+            shares = int(available_capital / (actual_price * (
+                1.0 + cm.commission_pct + cm.stamp_tax_pct + cm.transfer_fee_pct)))
+            if shares * actual_price * cm.commission_pct < cm.min_commission:
+                shares = int((available_capital - cm.min_commission) / (
+                    actual_price * (1.0 + cm.stamp_tax_pct + cm.transfer_fee_pct))) \
+                    if available_capital > cm.min_commission else 0
         shares = int(cm.round_down_lot(shares))  # A-share whole-lot opening
         if shares > 0:
             trade_value = shares * actual_price

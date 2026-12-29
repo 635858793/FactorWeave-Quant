@@ -484,7 +484,18 @@ class StockRepository(BaseRepository):
                 try:
                     raw = get_list_fn(industry=industry)
                     if raw is not None and (not hasattr(raw, 'empty') or not raw.empty):
-                        return self._convert_raw_to_stock_list(raw)
+                        # R3: data_manager 可能忽略 industry 参数返回全量,
+                        # 转换后统一后过滤, 不信任上游过滤。
+                        converted = self._convert_raw_to_stock_list(raw)
+                        il = industry.lower()
+                        filtered = [x for x in converted
+                                    if x.industry and il in x.industry.lower()]
+                        if filtered:
+                            return filtered
+                        # 上游确按行业过滤但 industry 字段为空时保留原结果
+                        if all(not x.industry for x in converted):
+                            return converted
+                        return filtered
                 except TypeError:
                     pass
 
@@ -652,8 +663,8 @@ class KlineRepository(BaseRepository):
             cache_key = f"{asset_type.value}_{params.stock_code}_{params.period}_{params.start_date}_{params.end_date}_{params.count}"
 
             # 检查缓存
-            if self._unified_cache is not None:
-                cached_data = self._unified_cache.get(cache_key, namespace=self._cache_namespace)
+            if getattr(self, '_unified_cache', None) is not None:
+                cached_data = self._unified_cache.get(cache_key, namespace=getattr(self, '_cache_namespace', 'kline_repository'))
             else:
                 cached_data = None
             if cached_data is not None:
@@ -754,9 +765,9 @@ class KlineRepository(BaseRepository):
             )
 
             # 缓存结果
-            if self._unified_cache is not None:
+            if getattr(self, '_unified_cache', None) is not None:
                 from datetime import timedelta
-                self._unified_cache.set(cache_key, kline_data, ttl=timedelta(minutes=5), namespace=self._cache_namespace)
+                self._unified_cache.set(cache_key, kline_data, ttl=timedelta(minutes=5), namespace=getattr(self, '_cache_namespace', 'kline_repository'))
             return kline_data
 
         except Exception as e:
@@ -794,12 +805,14 @@ class KlineRepository(BaseRepository):
 
             cache_key = f"default_{stock_code}_{period}_None_None_None"
             existing = None
-            if self._unified_cache is not None:
-                existing = self._unified_cache.get(cache_key, namespace=self._cache_namespace)
+            if getattr(self, '_unified_cache', None) is not None:
+                existing = self._unified_cache.get(cache_key, namespace=getattr(self, '_cache_namespace', 'kline_repository'))
+            if existing is None:
+                existing = getattr(self, '_cache', {}).get(cache_key)
             if existing:
                 existing.data = data
-                if self._unified_cache is not None:
-                    self._unified_cache.set(cache_key, existing, namespace=self._cache_namespace)
+                if getattr(self, '_unified_cache', None) is not None:
+                    self._unified_cache.set(cache_key, existing, namespace=getattr(self, '_cache_namespace', 'kline_repository'))
                 self.logger.debug(f"K线数据已更新（缓存）: {stock_code} {period}")
                 return True
 

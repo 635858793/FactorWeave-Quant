@@ -80,6 +80,8 @@ class TencentIntradayProvider:
         """
         try:
             market, code = cls._normalize_symbol(symbol)
+            if market is None:
+                return pd.DataFrame()  # R3 unknown market fail-closed
             url = f"{_TENCENT_MINUTE_URL}?code={market}{code}"
             resp = requests.get(url, timeout=_REQUEST_TIMEOUT)
             resp.raise_for_status()
@@ -180,23 +182,14 @@ class TencentIntradayProvider:
         return out
     @staticmethod
     def _normalize_symbol(symbol: str) -> tuple:
-        """归一化股票代码 → (市场前缀, 6位代码)
-
-        支持 600000 / 600000.SH / sh600000 / 600000.SH 等写法。
-        规则: 6/68 开头 → sh, 00/01/30 开头 → sz, 其余默认 sz。
-        """
-        s = str(symbol).strip().upper().replace('.SH', '').replace('.SZ', '')
-        s = s.replace('SH', '').replace('SZ', '')
-        if not s:
-            return 'sh', '000000'
-        code = s[-6:]
-        if s[:2] in ('SH', 'SZ'):
-            return s[:2].lower(), code
-        if code.startswith(_SH_PREFIXES):
-            return 'sh', code
-        if code.startswith(_SZ_PREFIXES):
-            return 'sz', code
-        return 'sz', code
+        """R3 single-source infer_market; unknown/empty -> (None, code)."""
+        from core.quant_rules import infer_market
+        raw = str(symbol or "").strip()
+        digits = "".join(ch for ch in raw if ch.isdigit())[-6:]
+        mkt = infer_market(raw)
+        if mkt is None:
+            return None, digits
+        return mkt.lower(), digits
 
     @staticmethod
     def _normalize_date(date: str) -> str:

@@ -97,7 +97,10 @@ class VectorizedBacktestEngine:
                 current_position = 0.0
             elif signal == -1 and current_position == 0 and allow_short:  # short open (sell side: stamp)
                 exec_price = price * (1.0 - slippage_pct)
-                shares = (current_capital * position_size) / exec_price
+                budget = current_capital * position_size
+                shares = budget / (exec_price * (1.0 + commission_pct + stamp_tax_pct + transfer_fee_pct))
+                if shares * exec_price * commission_pct < min_commission:
+                    shares = (budget - min_commission) / (exec_price * (1.0 + stamp_tax_pct + transfer_fee_pct)) if budget > min_commission else 0.0
                 shares = (lot_size + np.floor((shares - lot_size) / lot_step) * lot_step) if (lot_size > 1 and shares >= lot_size) else (0.0 if lot_size > 1 else shares)
                 value = shares * exec_price
                 fee = (max(value * commission_pct, min_commission) + value * (stamp_tax_pct + transfer_fee_pct)) if shares > 0 else 0.0
@@ -139,9 +142,14 @@ class VectorizedBacktestEngine:
         n = len(prices)
         positions = np.zeros(n); capital = np.zeros(n); returns = np.zeros(n)
         cash = init_cash; pos = init_position; buy_day = init_buy_day
+        pending = 0.0  # R3: blocked close/open carried, not lost next bar
         for i in range(n):
             price = prices[i]
             signal = prev_signal if i == 0 else signals[i-1]  # causal
+            if signal == 0.0 and pending != 0.0:
+                signal = pending
+            elif signal != 0.0:
+                pending = 0.0
             if signal == 1 and pos == 0 and can_buy[i]:
                 exec_price = price * (1.0 + slippage_pct)
                 budget = cash * position_size
@@ -159,16 +167,23 @@ class VectorizedBacktestEngine:
                 cash += value - fee; pos = 0.0
             elif signal == -1 and pos == 0 and can_sell[i] and allow_short:
                 exec_price = price * (1.0 - slippage_pct)
-                shares = (cash * position_size) / exec_price
+                budget = cash * position_size
+                shares = budget / (exec_price * (1.0 + commission_pct + stamp_tax_pct + transfer_fee_pct))
+                if shares * exec_price * commission_pct < min_commission:
+                    shares = (budget - min_commission) / (exec_price * (1.0 + stamp_tax_pct + transfer_fee_pct)) if budget > min_commission else 0.0
                 shares = (lot_size + np.floor((shares - lot_size) / lot_step) * lot_step) if (lot_size > 1 and shares >= lot_size) else (0.0 if lot_size > 1 else shares)
                 value = shares * exec_price
                 fee = (max(value * commission_pct, min_commission) + value * (stamp_tax_pct + transfer_fee_pct)) if shares > 0 else 0.0
                 pos = -shares; cash += value - fee; buy_day = bar_day[i]
-            elif signal == 1 and pos < 0 and can_buy[i]:
+            elif signal == 1 and pos < 0 and can_buy[i] and bar_day[i] > buy_day:  # R3 cover T+1
                 exec_price = price * (1.0 + slippage_pct)
                 value = abs(pos) * exec_price
                 fee = max(value * commission_pct, min_commission) + value * transfer_fee_pct
                 cash -= value + fee; pos = 0.0
+            if signal != 0.0 and ((pos > 0 and signal == -1) or (pos < 0 and signal == 1) or (pos == 0 and signal != 0.0)):
+                # desired transition did not happen (limit/suspension/T+1)
+                if not (pos == 0 and signal == -1 and not allow_short):
+                    pending = signal
             positions[i] = pos
             capital[i] = cash + pos * price
             if i > 0 and capital[i-1] != 0:
@@ -194,8 +209,14 @@ class VectorizedBacktestEngine:
         prevs = (data['prev_close'].values if 'prev_close' in data.columns
                  else data['pre_close'].values if 'pre_close' in data.columns else None)
         for i in range(n):
-            prev = float(prevs[i]) if prevs is not None else (prices[i-1] if i > 0 else None)
-            if prev is not None and (prev != prev or prev in (float('inf'),float('-inf')) or prev <= 0):
+            # R3: explicit prev_close column present but invalid that bar
+            # (ex-div/missing) -> no limit judgment, do NOT fall back to raw
+            # yesterday close (misjudges limit-down on ex-div day).
+            if prevs is not None:
+                prev = float(prevs[i])
+                if prev != prev or prev in (float('inf'), float('-inf')) or prev <= 0:
+                    prev = None
+            else:
                 prev = prices[i-1] if i > 0 else None
             _code = codes[i]
             if isinstance(_code, float) and _code == _code:
@@ -331,7 +352,10 @@ class VectorizedBacktestEngine:
                     holding_days = 0
                 elif signal == -1 and allow_short and (can_sell is None or can_sell[i]):
                     exec_price = price * (1.0 - slippage_pct)
-                    shares = (current_capital * position_size) / exec_price
+                    budget = current_capital * position_size
+                    shares = budget / (exec_price * (1.0 + commission_pct + stamp_tax_pct + transfer_fee_pct))
+                    if shares * exec_price * commission_pct < min_commission:
+                        shares = (budget - min_commission) / (exec_price * (1.0 + stamp_tax_pct + transfer_fee_pct)) if budget > min_commission else 0.0
                     shares = (lot_size + np.floor((shares - lot_size) / lot_step) * lot_step) if (lot_size > 1 and shares >= lot_size) else (0.0 if lot_size > 1 else shares)
                     value = shares * exec_price
                     fee = (max(value * commission_pct, min_commission) + value * (stamp_tax_pct + transfer_fee_pct)) if shares > 0 else 0.0

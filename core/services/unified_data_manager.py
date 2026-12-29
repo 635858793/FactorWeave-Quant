@@ -1170,9 +1170,7 @@ class UnifiedDataManager:
             last_check = self._kdata_incremental_checked.get(check_key)
             if last_check and (now - last_check).total_seconds() < self._kdata_incremental_ttl:
                 return None
-            self._kdata_incremental_checked[check_key] = now
-
-            today = datetime.now().date()
+            today = datetime.now().date()  # R3 TTL written only after fetch outcome
             # R287 P2-a：记录 (df, plugin_id) 元组，落库时透传真实成功源
             new_parts: List[Tuple[pd.DataFrame, Optional[str]]] = []
 
@@ -1208,7 +1206,8 @@ class UnifiedDataManager:
                             new_parts.append((new_df, new_plugin_id))
 
             # 场景B：历史补齐（DB 条数 < count，且历史未耗尽）
-            if len(db_df) < count and not self._kdata_history_exhausted.get(check_key):
+            _exh = self._kdata_history_exhausted.get(check_key)
+            if len(db_df) < count and not (_exh and (now - _exh).total_seconds() < 86400):
                 end_date = (earliest_ts - pd.Timedelta(days=1)).strftime('%Y%m%d')
                 logger.info(f"[增量更新-历史] {stock_code} {period} DB={len(db_df)}条 < count={count}，"
                             f"拉取 {end_date} 前的缺口历史")
@@ -1218,6 +1217,8 @@ class UnifiedDataManager:
                     new_parts.append((history_df, history_plugin_id))
 
             if not new_parts:
+                # fetch attempted, nothing new: still throttle, but shorter
+                self._kdata_incremental_checked[check_key] = now
                 return None
 
             # adj 口径一致性: 新拉 adj_type 与 DB 主口径不同则拒绝拼接
@@ -1284,12 +1285,13 @@ class UnifiedDataManager:
             # 现改为：只插新增行 all_new + 透传 TET failover 真实成功源 plugin_id。
             try:
                 # persist new dates AND corrected existing dates (upsert by PK)
-                _new_rows = merged.iloc[len(db_df):] if len(merged)>len(db_df) else all_new
+                _new_rows = all_new  # R3: tail slice missed history backfill at head
                 self._persist_kdata_to_duckdb(
                     _new_rows, stock_code, period, asset_type, data_source=persist_source)
             except Exception as e:
                 logger.warning(f"[增量更新] 落库失败: {stock_code} {period} - {e}")
 
+            self._kdata_incremental_checked[check_key] = now
             logger.info(f"[增量更新] {stock_code} {period} 合并完成: {len(db_df)} → {len(merged)} 条")
             return merged
 
@@ -1905,6 +1907,7 @@ class UnifiedDataManager:
                 query="""
                     SELECT quality_score FROM data_quality_monitor
                     WHERE symbol = ? AND frequency = ?
+                      AND check_date >= CURRENT_DATE - INTERVAL 30 DAY
                     ORDER BY check_date DESC
                     LIMIT 1
                 """,
@@ -2004,7 +2007,7 @@ class UnifiedDataManager:
                     -- 大量同日期不同时刻（09:31~15:00）的分钟行 → 展示"数据多但日期集中"。
                     -- 日线/周/月线的合法 timestamp 恒为 00:00:00，此处仅对 '1d' 做时刻过滤。
                     WHERE hkd.symbol = ? AND hkd.frequency = ?
-                      AND COALESCE(hkd.adj_type,'none') = (SELECT COALESCE(adj_type,'none') FROM historical_kline_data WHERE symbol=? AND frequency=? GROUP BY 1 ORDER BY COUNT(*) DESC LIMIT 1)
+                      AND COALESCE(hkd.adj_type,'none') = (SELECT COALESCE(adj_type,'none') FROM historical_kline_data WHERE symbol=? AND frequency=? GROUP BY 1 ORDER BY COUNT(*) DESC, COALESCE(adj_type,'none') LIMIT 1)
                       AND (hkd.frequency <> '1d' OR CAST(hkd.timestamp AS TIME) = TIME '00:00:00')
                 )
                 SELECT symbol as code, timestamp as datetime, open, high, low, close, volume, amount, data_source, adj_type
@@ -2078,7 +2081,7 @@ class UnifiedDataManager:
                         open, high, low, close, volume, amount, data_source, adj_type
                     FROM historical_kline_data
                     WHERE symbol = ? AND frequency = ?
-                      AND COALESCE(adj_type,'none') = (SELECT COALESCE(adj_type,'none') FROM historical_kline_data WHERE symbol=? AND frequency=? GROUP BY 1 ORDER BY COUNT(*) DESC LIMIT 1)
+                      AND COALESCE(adj_type,'none') = (SELECT COALESCE(adj_type,'none') FROM historical_kline_data WHERE symbol=? AND frequency=? GROUP BY 1 ORDER BY COUNT(*) DESC, COALESCE(adj_type,'none') LIMIT 1)
                       -- R292 修复：与视图查询一致，日线隔离分钟垃圾行
                       AND (frequency <> '1d' OR CAST(timestamp AS TIME) = TIME '00:00:00')
                     ORDER BY timestamp DESC 
