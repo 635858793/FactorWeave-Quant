@@ -157,7 +157,7 @@ def _cores():
 
     def run_state(prices, signals, capital, **kw):
         n = len(prices)
-        pos, cap, _r, _c, _p, _d = state(
+        pos, cap, _r, _c, _p, _d, _pending = state(  # R5: +pending
             prices, signals, np.ones(n, dtype=bool), np.ones(n, dtype=bool),
             np.arange(n, dtype=np.int64), float(capital), 0.0, -1, 1.0,
             kw.get("commission_pct", CM.commission_pct),

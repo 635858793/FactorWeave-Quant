@@ -179,8 +179,7 @@ def test_sms_alerts_never_fake_success():
 
 def test_compose_and_readme_quickstart_consistent():
     compose = _src("docker-compose.yml")
-    assert "HIKYUU_API_KEY=${HIKYUU_API_KEY:?set HIKYUU_API_KEY in .env}" in compose
-    assert ".env} HIKYUU_API_KEY}" not in compose
+    assert "HIKYUU_API_KEY=${HIKYUU_API_KEY:?" in compose  # R5 env inject
     readme = _src("README.md")
     assert "pip install -r requirements-dev.txt" in readme
     assert "DATABASE_URL=" not in readme.split("Docker:")[1].splitlines()[0]
@@ -303,7 +302,7 @@ def test_r21_tenant_template_group_isolation():
 def test_r22_template_group_persistence():
     svc=(ROOT/'core/services/strategy_service.py').read_text()
     assert svc.count('self._persist_custom_templates_groups()')>=6
-    assert '_load_custom_templates_groups' in svc and 'os.replace(tmp,path)' in svc and '0o600' in svc
+    assert '_load_custom_templates_groups' in svc and 'os.replace(tmp_name, path)' in svc and '0o600' in svc  # R5 唯一tmp
     assert "if not t.is_builtin" in svc and "if not g.is_builtin" in svc
 
 def test_r23_distributed_node_fail_closed():

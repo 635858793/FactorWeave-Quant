@@ -1752,7 +1752,7 @@ class BaseExportThread(QThread):
             logger.error(f"错误处理: {error_msg}")
 
             # 使用QTimer延迟显示错误，避免阻塞当前线程
-            QTimer.singleShot(0, lambda: self._show_error_safely(error_msg))
+            QTimer.singleShot(0, self, lambda: self._show_error_safely(error_msg))
 
         except Exception as e:
             # 如果错误处理本身出错，至少记录到日志

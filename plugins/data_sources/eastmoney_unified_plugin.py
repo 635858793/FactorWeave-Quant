@@ -324,34 +324,33 @@ class EastmoneyUnifiedPlugin(IDataSourcePlugin):
 
     # 基本面数据获取方法
     def _get_financial_statements(self, symbol: str, report_type: str, periods: int, asset_type: AssetType) -> List[Dict]:
-        """获取财务报表数据"""
+        """财务主要指标(东财 datacenter RPT_F10_FINANCE_MAINFINADATA)。
+
+        R5 实测: 原 BusinessAnalysis/PageAjax 无 'data' 键且无 NOTICE_DATE,
+        本路径恒返回[]。datacenter 接口真实返回 REPORT_DATE+NOTICE_DATE
+        (2026-12-29 以 600519.SH 实测字段存在), 公告日透传供 PIT 使用。
+        """
         try:
-            report_type_map = {
-                'income_statement': 'lrb',
-                'balance_sheet': 'zcfzb',
-                'cash_flow': 'xjllb'
-            }
-
-            report_code = report_type_map.get(report_type, 'lrb')
-
+            code = ''.join(ch for ch in str(symbol) if ch.isdigit())[-6:]
+            market = 'SH' if code[:1] in '69' else ('BJ' if code[:1] in '48' or code.startswith('920') else 'SZ')
             params = {
-                'code': symbol,
-                'type': report_code,
-                'reportDateType': '0',
-                'reportType': '1',
-                'dates': str(periods)
+                'type': 'RPT_F10_FINANCE_MAINFINADATA',
+                'sty': 'APP_F10_MAINFINADATA',
+                'quoteColumns': '',
+                'filter': f'(SECUCODE="{code}.{market}")',
+                'p': '1', 'ps': str(max(int(periods), 1)),
+                'sr': '-1', 'st': 'REPORT_DATE',
+                'source': 'HSF10', 'client': 'PC',
             }
-
-            response = self.session.get(self.api_endpoints['financial_statements'], params=params, timeout=15)
-
+            response = self.session.get(
+                'https://datacenter.eastmoney.com/securities/api/data/get',
+                params=params, timeout=15)
             if response.status_code == 200:
-                data = response.json()
-                if data and 'data' in data and data['data']:
-                    return self._parse_financial_data(data['data'], symbol, report_type)
-
+                rows = ((response.json().get('result') or {}).get('data') or [])
+                if rows:
+                    return self._parse_financial_data(rows, symbol, report_type)
         except Exception as e:
             self.logger.error(f"获取财务报表失败 {symbol}: {e}")
-
         return []
 
     # 工具方法
@@ -441,7 +440,10 @@ class EastmoneyUnifiedPlugin(IDataSourcePlugin):
             parsed_record = {
                 'symbol': symbol,
                 'report_type': report_type,
-                'report_date': record.get('REPORT_DATE', ''),
+                'report_date': str(record.get('REPORT_DATE', ''))[:10],
+                # R5: 公告日透传(实测字段 NOTICE_DATE), 缺失为None不编造
+                'announcement_date': (str(record['NOTICE_DATE'])[:10]
+                                      if record.get('NOTICE_DATE') else None),
                 'source': self.plugin_id,
                 'update_time': datetime.now().isoformat()
             }
@@ -449,9 +451,9 @@ class EastmoneyUnifiedPlugin(IDataSourcePlugin):
             # 根据报表类型解析字段
             if report_type == 'income_statement':
                 parsed_record.update({
-                    'total_revenue': self._safe_float(record.get('TOTAL_OPERATE_INCOME')),
-                    'net_profit': self._safe_float(record.get('NETPROFIT')),
-                    'eps': self._safe_float(record.get('BASIC_EPS'))
+                    'total_revenue': self._safe_float(record.get('TOTALOPERATEREVE') or record.get('TOTAL_OPERATE_INCOME')),
+                    'net_profit': self._safe_float(record.get('PARENTNETPROFIT') or record.get('NETPROFIT')),
+                    'eps': self._safe_float(record.get('EPSJB') or record.get('BASIC_EPS'))
                 })
             elif report_type == 'balance_sheet':
                 parsed_record.update({

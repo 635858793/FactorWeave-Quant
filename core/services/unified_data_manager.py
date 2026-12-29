@@ -942,7 +942,7 @@ class UnifiedDataManager:
         return '其他'
 
     def get_kdata(self, stock_code: str, period: str = 'D', count: int = 365,
-                  asset_type: AssetType = AssetType.STOCK_A) -> pd.DataFrame:
+                  asset_type: AssetType = AssetType.STOCK_A, adjustment: str = None) -> pd.DataFrame:
         """
         获取K线数据 - 统一接口（DB优先架构：DuckDB优先 → 插件补齐 → 落库 → 返回）
 
@@ -957,7 +957,7 @@ class UnifiedDataManager:
         """
         try:
             # 缓存键包含资产类型，避免跨资产混淆
-            cache_key = f"kdata_{asset_type.value}_{stock_code}_{period}_{count}"
+            cache_key = f"kdata_{asset_type.value}_{stock_code}_{period}_{count}_{adjustment}"
 
             # 1. 多级缓存检查（增强缓存策略）
             cached_data = self._get_cached_data(cache_key)
@@ -969,7 +969,7 @@ class UnifiedDataManager:
             df = pd.DataFrame()
             if self.duckdb_available:
                 logger.debug(f"尝试从DuckDB获取K线数据: {stock_code}, period={period}, count={count}, asset_type={asset_type.value}")
-                df = self._get_kdata_from_duckdb(stock_code, period, count, asset_type=asset_type)
+                df = self._get_kdata_from_duckdb(stock_code, period, count, asset_type=asset_type, adjustment=adjustment)
 
                 if not df.empty:
                     # R285 修复4：DB 直读质量校验——DB 只有一份低质量数据时，
@@ -1936,7 +1936,22 @@ class UnifiedDataManager:
             logger.debug(f"DB质量分查询失败: {symbol}/{frequency} - {e}")
             return None
 
-    def _get_kdata_from_duckdb(self, stock_code: str, period: str, count: int, data_source: str = None, asset_type: AssetType = None) -> pd.DataFrame:
+    def _ensure_kline_columns(self, database_path):
+        # R5: 存量库补列(幂等),使读回SELECT新列不报错;旧行NULL不回填
+        try:
+            if getattr(self, '_kline_cols_ensured', None) == database_path:
+                return
+            with self.duckdb_manager.get_connection(database_path) as conn:
+                for col, typ in [('adj_close','DOUBLE'),('adj_factor','DOUBLE'),
+                                 ('adj_source','VARCHAR'),('adj_type',"VARCHAR DEFAULT 'none'"),
+                                 ('prev_close','DOUBLE'),('is_st','BOOLEAN'),
+                                 ('tradestatus','SMALLINT')]:
+                    conn.execute(f"ALTER TABLE historical_kline_data ADD COLUMN IF NOT EXISTS {col} {typ}")
+            self._kline_cols_ensured = database_path
+        except Exception as e:
+            logger.debug(f"kline列迁移跳过: {e}")
+
+    def _get_kdata_from_duckdb(self, stock_code: str, period: str, count: int, data_source: str = None, asset_type: AssetType = None, adjustment: str = None) -> pd.DataFrame:
         """优化：从DuckDB获取K线数据（使用视图自动选择最优质量数据）"""
         try:
             if not self.duckdb_operations:
@@ -1959,6 +1974,12 @@ class UnifiedDataManager:
             # 与存储侧 "historical_kline_data" 不一致, 视图查询必然抛
             # "Table with name kline_data_default_* does not exist" Catalog Error。
             table_name = "historical_kline_data"
+            self._ensure_kline_columns(database_path)
+            # R5: 指定复权口径按口径过滤;未指定时行数优先、平票 none>qfq>hfq
+            # (原平票字母序 hfq 胜出且标签与价格名实不符)
+            _adj_filter = ("COALESCE(hkd.adj_type,'none') = ?" if adjustment else
+                "COALESCE(hkd.adj_type,'none') = (SELECT COALESCE(adj_type,'none') FROM historical_kline_data WHERE symbol=? AND frequency=? GROUP BY 1 ORDER BY COUNT(*) DESC, CASE COALESCE(adj_type,'none') WHEN 'none' THEN 0 WHEN 'qfq' THEN 1 ELSE 2 END LIMIT 1)")
+            _adj_params = [adjustment] if adjustment else [stock_code, frequency]
 
             # 优化：在CTE中添加WHERE条件，提前过滤数据，减少JOIN的数据量
             view_query = f"""
@@ -2007,10 +2028,10 @@ class UnifiedDataManager:
                     -- 大量同日期不同时刻（09:31~15:00）的分钟行 → 展示"数据多但日期集中"。
                     -- 日线/周/月线的合法 timestamp 恒为 00:00:00，此处仅对 '1d' 做时刻过滤。
                     WHERE hkd.symbol = ? AND hkd.frequency = ?
-                      AND COALESCE(hkd.adj_type,'none') = (SELECT COALESCE(adj_type,'none') FROM historical_kline_data WHERE symbol=? AND frequency=? GROUP BY 1 ORDER BY COUNT(*) DESC, COALESCE(adj_type,'none') LIMIT 1)
+                      AND {_adj_filter}
                       AND (hkd.frequency <> '1d' OR CAST(hkd.timestamp AS TIME) = TIME '00:00:00')
                 )
-                SELECT symbol as code, timestamp as datetime, open, high, low, close, volume, amount, data_source, adj_type
+                SELECT symbol as code, timestamp as datetime, open, high, low, close, volume, amount, data_source, adj_type, adj_close, adj_factor, adj_source, prev_close, is_st, tradestatus
                 FROM ranked_data 
                 WHERE quality_rank = 1
                 ORDER BY timestamp DESC 
@@ -2025,7 +2046,7 @@ class UnifiedDataManager:
                 result = self.duckdb_operations.execute_query(
                     database_path=database_path,
                     query=view_query,
-                    params=[stock_code, frequency, stock_code, frequency, count]
+                    params=[stock_code, frequency] + _adj_params + [count]
                 )
                 _vq_elapsed = (time.perf_counter() - _vq_start) * 1000
                 logger.debug(f"[视图查询-DB] {stock_code}/{frequency} 耗时 {_vq_elapsed:.1f}ms")
@@ -2078,10 +2099,11 @@ class UnifiedDataManager:
                     SELECT 
                         symbol as code, 
                         timestamp as datetime, 
-                        open, high, low, close, volume, amount, data_source, adj_type
+                        open, high, low, close, volume, amount, data_source, adj_type,
+                        adj_close, adj_factor, adj_source, prev_close, is_st, tradestatus
                     FROM historical_kline_data
                     WHERE symbol = ? AND frequency = ?
-                      AND COALESCE(adj_type,'none') = (SELECT COALESCE(adj_type,'none') FROM historical_kline_data WHERE symbol=? AND frequency=? GROUP BY 1 ORDER BY COUNT(*) DESC, COALESCE(adj_type,'none') LIMIT 1)
+                      AND {_adj_filter.replace('hkd.','')}
                       -- R292 修复：与视图查询一致，日线隔离分钟垃圾行
                       AND (frequency <> '1d' OR CAST(timestamp AS TIME) = TIME '00:00:00')
                     ORDER BY timestamp DESC 
@@ -2093,7 +2115,7 @@ class UnifiedDataManager:
                 result = self.duckdb_operations.execute_query(
                     database_path=database_path,
                     query=base_query,
-                    params=[stock_code, frequency, stock_code, frequency, count]
+                    params=[stock_code, frequency] + _adj_params + [count]
                 )
 
                 if result.success and result.data is not None:
@@ -2257,18 +2279,15 @@ class UnifiedDataManager:
                 df['symbol'] = df['code']
                 logger.debug(f"数据已包含code字段，添加symbol字段")
 
-            # 修复：确保adj_close和adj_factor字段存在（用于复权策略）
+            # R5: 不伪造复权价。仅 adj_type='none'(或无口径信息且来源为
+            # 不复权)时 adj_close=close/factor=1 成立;其余缺失保留NaN告警。
+            _adj_none = ('adj_type' not in df.columns) or df['adj_type'].fillna('none').eq('none').all()
             if 'adj_close' not in df.columns:
-                df['adj_close'] = df['close']
-                logger.debug("添加adj_close字段，使用close值")
-            
+                df['adj_close'] = df['close'] if _adj_none else np.nan
             if 'adj_factor' not in df.columns:
-                df['adj_factor'] = 1.0
-                logger.debug("添加adj_factor字段，默认值为1.0")
-
-            # 确保amount字段存在
+                df['adj_factor'] = 1.0 if _adj_none else np.nan
             if 'amount' not in df.columns:
-                df['amount'] = 0.0
+                df['amount'] = np.nan  # R5: 未知≠0成交额
 
             # 数据类型转换 — pd.to_numeric本身已是C级优化，直接逐列调用
             for col in ['open', 'high', 'low', 'close', 'volume', 'amount']:
@@ -3996,6 +4015,7 @@ class UnifiedDataManager:
 
             # 获取数据库路径
             database_path = self.asset_manager.get_database_path(asset_type)
+            self._ensure_kline_columns(database_path)
             logger.debug(f"使用数据库路径: {database_path}")
 
             # 性能优化：使用临时表替代IN子查询
@@ -4042,18 +4062,20 @@ class UnifiedDataManager:
                     SELECT 
                         code, 
                         datetime, 
-                        open, high, low, close, volume, amount
+                        open, high, low, close, volume, amount, adj_type, adj_close, adj_factor, adj_source, prev_close, is_st, tradestatus
                     FROM (
                         SELECT 
                             symbol as code, 
                             timestamp as datetime, 
-                            open, high, low, close, volume, amount,
+                            open, high, low, close, volume, amount, adj_type, adj_close, adj_factor, adj_source, prev_close, is_st, tradestatus,
                             ROW_NUMBER() OVER (PARTITION BY symbol ORDER BY timestamp DESC) as rn
                         FROM (
                             SELECT 
                                 hkd.symbol,
                                 hkd.timestamp,
                                 hkd.open, hkd.high, hkd.low, hkd.close, hkd.volume, hkd.amount,
+                                hkd.adj_type, hkd.adj_close, hkd.adj_factor, hkd.adj_source,
+                                hkd.prev_close, hkd.is_st, hkd.tradestatus,
                                 hkd.frequency,
                                 hkd.data_source,
                                 hkd.updated_at,
@@ -4070,7 +4092,8 @@ class UnifiedDataManager:
                               AND (hkd.frequency <> '1d' OR CAST(hkd.timestamp AS TIME) = TIME '00:00:00')
                             QUALIFY ROW_NUMBER() OVER (
                                 PARTITION BY hkd.symbol, hkd.timestamp, hkd.frequency 
-                                ORDER BY 
+                                ORDER BY
+                                    CASE COALESCE(hkd.adj_type,'none') WHEN 'none' THEN 0 WHEN 'qfq' THEN 1 ELSE 2 END,
                                     CASE 
                                         WHEN dqm.quality_score IS NOT NULL THEN dqm.quality_score
                                         WHEN hkd.data_source = 'tongdaxin' THEN 60.0
@@ -4271,14 +4294,13 @@ class UnifiedDataManager:
                                 df['symbol'] = df['code']
                             
                             # 4. 添加缺失的字段（向量化操作）
+                            _adj_none = ('adj_type' not in df.columns) or df['adj_type'].fillna('none').eq('none').all()
                             if 'adj_close' not in df.columns:
-                                df['adj_close'] = df['close']
-                            
+                                df['adj_close'] = df['close'] if _adj_none else np.nan
                             if 'adj_factor' not in df.columns:
-                                df['adj_factor'] = 1.0
-                            
+                                df['adj_factor'] = 1.0 if _adj_none else np.nan
                             if 'amount' not in df.columns:
-                                df['amount'] = 0.0
+                                df['amount'] = np.nan  # R5: 未知≠0
                             
                             # 5. 数据类型转换（向量化操作）
                             for col in ['open', 'high', 'low', 'close', 'volume', 'amount']:
@@ -4387,12 +4409,13 @@ class UnifiedDataManager:
                                        count: int = 365) -> pd.DataFrame:
         """从基础表查询单个股票的数据"""
         try:
+            self._ensure_kline_columns(database_path)
             base_query = f"""
                 SELECT 
                     symbol as code, 
                     timestamp as datetime, 
                     open, high, low, close, volume, amount,
-                    data_source
+                    data_source, adj_type, adj_close, adj_factor, adj_source, prev_close, is_st, tradestatus
                 FROM historical_kline_data
                 WHERE symbol = ? 
                   AND frequency = ?
@@ -4442,19 +4465,21 @@ class UnifiedDataManager:
                                          count: int = 365) -> Dict[str, pd.DataFrame]:
         """从基础表批量查询数据"""
         try:
+            self._ensure_kline_columns(database_path)
             base_query = f"""
                 SELECT 
                     code, 
                     datetime, 
                     open, high, low, close, volume, amount,
-                    data_source
+                    data_source, adj_type, adj_close, adj_factor, adj_source, prev_close, is_st, tradestatus
                 FROM (
                     SELECT 
                         symbol as code, 
                         timestamp as datetime, 
                         open, high, low, close, volume, amount,
-                        data_source,
-                        ROW_NUMBER() OVER (PARTITION BY symbol ORDER BY timestamp DESC) as rn
+                        data_source, adj_type, adj_close, adj_factor, adj_source, prev_close, is_st, tradestatus,
+                        ROW_NUMBER() OVER (PARTITION BY symbol ORDER BY timestamp DESC,
+                            CASE COALESCE(adj_type,'none') WHEN 'none' THEN 0 WHEN 'qfq' THEN 1 ELSE 2 END) as rn
                     FROM historical_kline_data
                     WHERE symbol IN ({','.join(['?'] * len(symbols))})
                       AND frequency = ?

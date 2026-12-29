@@ -133,7 +133,7 @@ class VectorizedBacktestEngine:
                     allow_short=DEFAULT_COST_MODEL.allow_short,
                     lot_size=float(DEFAULT_COST_MODEL.lot_size),
                     lot_step=float(DEFAULT_COST_MODEL.lot_size),
-                    prev_equity=0.0):
+                    prev_equity=0.0, init_pending=0.0):
         """Stateful causal core: limit/suspension/T+1 gated, chunk-carryable.
         Costs mirror core.cost_model.CostModel (min commission, sell-only
         stamp, transfer fee, adverse slippage); A-share short opening is
@@ -142,7 +142,7 @@ class VectorizedBacktestEngine:
         n = len(prices)
         positions = np.zeros(n); capital = np.zeros(n); returns = np.zeros(n)
         cash = init_cash; pos = init_position; buy_day = init_buy_day
-        pending = 0.0  # R3: blocked close/open carried, not lost next bar
+        pending = init_pending  # R3/R5: blocked carried, incl. across chunks
         for i in range(n):
             price = prices[i]
             signal = prev_signal if i == 0 else signals[i-1]  # causal
@@ -192,7 +192,7 @@ class VectorizedBacktestEngine:
                 # Q27: first bar of a chunk earns vs the previous
                 # chunk's closing equity, not a fabricated 0.
                 returns[i] = (capital[i] - prev_equity) / prev_equity
-        return positions, capital, returns, cash, pos, buy_day
+        return positions, capital, returns, cash, pos, buy_day, pending
 
     @staticmethod
     def _tradeability_arrays(data, prices, code=None):
@@ -295,12 +295,18 @@ class VectorizedBacktestEngine:
         entry_price = 0.0
         holding_days = 0
         buy_day = -1
+        pending = 0.0  # R5: blocked signal carried (mirror _core_state)
+        pending_risk_exit = False  # R5: blocked stop/take/holding exit intent
         use_stop_loss = stop_loss_pct >= 0
         use_take_profit = take_profit_pct >= 0
         use_max_holding = max_holding_periods >= 0
         for i in range(1, n):
             price = prices[i]
             signal = signals[i-1]  # causal: signal from prior bar, execute this bar
+            if signal == 0.0 and pending != 0.0:
+                signal = pending
+            elif signal != 0.0:
+                pending = 0.0
             exit_reason = 0
             if current_position != 0:
                 holding_days += 1
@@ -309,26 +315,33 @@ class VectorizedBacktestEngine:
                 holding_days = 0
                 holding_periods[i] = 0
             # risk exits (sell long = stamp side; cover short = buy side)
-            if current_position > 0 and (can_sell is None or can_sell[i]) and (bar_day is None or bar_day[i] > buy_day):
-                if (use_stop_loss and price <= entry_price * (1 - stop_loss_pct)) or \
+            _risk_long = current_position > 0 and ((use_stop_loss and price <= entry_price * (1 - stop_loss_pct)) or \
                    (use_take_profit and price >= entry_price * (1 + take_profit_pct)) or \
-                   (use_max_holding and holding_days >= max_holding_periods):
+                   (use_max_holding and holding_days >= max_holding_periods) or pending_risk_exit)
+            if _risk_long:
+                if (can_sell is None or can_sell[i]) and (bar_day is None or bar_day[i] > buy_day):
                     exit_reason = 1 if (use_stop_loss and price <= entry_price * (1 - stop_loss_pct)) else (2 if (use_take_profit and price >= entry_price * (1 + take_profit_pct)) else 3)
                     exec_price = price * (1.0 - slippage_pct)
                     value = current_position * exec_price
                     fee = max(value * commission_pct, min_commission) + value * (stamp_tax_pct + transfer_fee_pct)
                     current_capital += value - fee
                     current_position = 0.0
-            elif current_position < 0 and (can_buy is None or can_buy[i]) and (bar_day is None or bar_day[i] > buy_day):
-                if (use_stop_loss and price >= entry_price * (1 + stop_loss_pct)) or \
+                    pending_risk_exit = False
+                else:
+                    pending_risk_exit = True  # R5: 跌停挡住止损,意图不消失
+            elif current_position < 0 and ((use_stop_loss and price >= entry_price * (1 + stop_loss_pct)) or \
                    (use_take_profit and price <= entry_price * (1 - take_profit_pct)) or \
-                   (use_max_holding and holding_days >= max_holding_periods):
+                   (use_max_holding and holding_days >= max_holding_periods) or pending_risk_exit):
+                if (can_buy is None or can_buy[i]) and (bar_day is None or bar_day[i] > buy_day):
                     exit_reason = 1 if (use_stop_loss and price >= entry_price * (1 + stop_loss_pct)) else (2 if (use_take_profit and price <= entry_price * (1 - take_profit_pct)) else 3)
                     exec_price = price * (1.0 + slippage_pct)
                     value = abs(current_position) * exec_price
                     fee = max(value * commission_pct, min_commission) + value * transfer_fee_pct
                     current_capital -= value + fee
                     current_position = 0.0
+                    pending_risk_exit = False
+                else:
+                    pending_risk_exit = True
             # signal exits (previously a -1 signal never closed a long here;
             # only risk exits did). No same-bar reversal after a signal exit.
             if current_position > 0 and signal == -1 and (can_sell is None or can_sell[i]) and (bar_day is None or bar_day[i] > buy_day):
@@ -374,6 +387,9 @@ class VectorizedBacktestEngine:
                     entry_price = exec_price
                     buy_day = bar_day[i] if bar_day is not None else i
                     holding_days = 0
+            if signal != 0.0 and exit_reason == 0 and ((current_position > 0 and signal == -1) or (current_position < 0 and signal == 1) or (current_position == 0 and signal != 0.0)):
+                if not (current_position == 0 and signal == -1 and not allow_short):
+                    pending = signal  # R5: blocked transition carried
             positions[i] = current_position
             capital[i] = current_capital + current_position * price
             exit_reasons[i] = exit_reason
@@ -468,7 +484,8 @@ class VectorizedBacktestEngine:
                                 min_commission: float = None, stamp_tax_pct: float = None,
                                 transfer_fee_pct: float = None, allow_short: bool = None,
                                 lot_size: int = None, lot_step: int = None,
-                                prev_equity: float = None, cost_model=None):
+                                prev_equity: float = None, cost_model=None,
+                                init_pending: float = 0.0):
         """
         运行向量化回测
 
@@ -508,15 +525,15 @@ class VectorizedBacktestEngine:
                 slippage_pct=slippage_pct, min_commission=min_commission,
                 stamp_tax_pct=stamp_tax_pct, transfer_fee_pct=transfer_fee_pct,
                 allow_short=allow_short, lot_size=lot_size, lot_step=lot_step)
-            positions, capital, returns, end_cash, end_pos, end_buy_day = self._core_state(
+            positions, capital, returns, end_cash, end_pos, end_buy_day, end_pending = self._core_state(
                 prices, signals, can_buy, can_sell, self._bar_days(data),
                 float(initial_capital if init_cash is None else init_cash),
                 float(init_position), int(init_buy_day),
                 position_size, cm.commission_pct, cm.slippage_pct,
                 float(prev_signal), cm.min_commission, cm.stamp_tax_pct,
                 cm.transfer_fee_pct, cm.allow_short, float(cm.lot_size),
-                cm.effective_lot_step, float(prev_equity or 0.0))
-            self._last_state = (end_cash, end_pos, end_buy_day)
+                cm.effective_lot_step, float(prev_equity or 0.0), float(init_pending))
+            self._last_state = (end_cash, end_pos, end_buy_day, end_pending)
             # 构建结果DataFrame
             result = data.copy()
             result['position'] = positions
@@ -792,6 +809,7 @@ class MemoryOptimizedBacktestEngine:
                 result_chunks = []
                 carry_cash = float(kwargs.pop('initial_capital', 100000))
                 carry_pos, carry_buy_day, prev_signal = 0.0, -1, 0.0
+                carry_pending = 0.0  # R5: chunk-tail blocked signal
                 prev_equity = None  # Q27 chunk-boundary equity
                 warmup = int(kwargs.pop('warmup', 250))
 
@@ -819,11 +837,12 @@ class MemoryOptimizedBacktestEngine:
                         cleanup_func=lambda x: setattr(x, '_cleanup_flag', True)
                     )
 
-                    chunk_result, (carry_cash, carry_pos, carry_buy_day) = \
+                    chunk_result, (carry_cash, carry_pos, carry_buy_day, carry_pending) = \
                         vectorized_engine.run_vectorized_backtest(
                             chunk_with_signals, init_cash=carry_cash,
                             init_position=carry_pos, init_buy_day=int(carry_buy_day),
                             prev_signal=prev_signal, prev_equity=prev_equity,
+                            init_pending=carry_pending,
                             return_state=True, **{
                                 k: v for k, v in kwargs.items()
                                 if k in ('signal_col','price_col','position_size',

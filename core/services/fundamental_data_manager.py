@@ -55,7 +55,7 @@ class FundamentalDataManager:
         self.fundamental_plugins[plugin_id] = plugin
         logger.info(f"基本面数据源插件 '{plugin_id}' 已注册。")
 
-    async def get_financial_statements(self, symbol: str, report_type: str, periods: int, asset_type: AssetType, source_plugin_id: Optional[str] = None) -> Optional[pd.DataFrame]:
+    async def get_financial_statements(self, symbol: str, report_type: str, periods: int, asset_type: AssetType, source_plugin_id: Optional[str] = None, as_of=None) -> Optional[pd.DataFrame]:
         """
         获取财务报表数据
         通过TET框架统一调用插件API
@@ -84,6 +84,13 @@ class FundamentalDataManager:
                 # 处理返回的数据
                 processed_data = await self._process_financial_data(result, context.actual_plugin_id, symbol, report_type)
                 if processed_data is not None and not processed_data.empty:
+                    if as_of is not None:
+                        # R5 PIT: 历史回测只用 as_of 前已公告的报表
+                        from core.quant_rules import pit_filter_records
+                        kept = pit_filter_records(
+                            processed_data.to_dict('records'), as_of)
+                        processed_data = pd.DataFrame(kept)
+                        logger.info(f"PIT过滤 as_of={as_of}: 保留 {len(processed_data)} 条")
                     logger.info(f"通过TET框架成功获取 {len(processed_data)} 条财务数据")
                     return processed_data
                 else:

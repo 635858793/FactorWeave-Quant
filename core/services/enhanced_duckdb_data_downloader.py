@@ -934,7 +934,7 @@ class EnhancedDuckDBDataDownloader:
             data=store_data,
             batch_size=1000,
             upsert=True,
-            conflict_columns=['symbol', 'data_source', 'timestamp', 'frequency']
+            conflict_columns=['symbol', 'data_source', 'timestamp', 'frequency', 'adj_type']  # R5: 与PK一致
         )
 
         if result.success:
@@ -1088,7 +1088,7 @@ class EnhancedDuckDBDataDownloader:
                 table_name=table_name,
                 data=store_data,
                 upsert=True,
-                conflict_columns=['symbol', 'data_source', 'timestamp', 'frequency']
+                conflict_columns=['symbol', 'data_source', 'timestamp', 'frequency', 'adj_type']  # R5: 与PK一致
             )
 
             if result.success:
@@ -1152,12 +1152,16 @@ class EnhancedDuckDBDataDownloader:
             if 'data_source' not in prepared.columns:
                 prepared['data_source'] = 'enhanced_duckdb_downloader'
 
+            if 'adj_type' not in prepared.columns:
+                prepared['adj_type'] = 'none'  # R5: PK/冲突列必需
+
             # 3. 仅保留表结构存在的列
             kline_columns = {
                 'symbol', 'data_source', 'timestamp', 'frequency',
                 'open', 'high', 'low', 'close', 'volume', 'amount',
                 'turnover', 'adj_close', 'adj_factor', 'adj_type', 'adj_source',
                 'turnover_rate', 'vwap',
+                'prev_close', 'is_st', 'tradestatus',  # R5
             }
             keep_columns = [col for col in prepared.columns if col in kline_columns]
             return prepared[keep_columns].copy()

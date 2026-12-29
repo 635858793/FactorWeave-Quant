@@ -864,14 +864,14 @@ class SmartRecommendationPanel(QWidget):
 
         self.profile_labels = {}
         profile_items = [
-            ("用户类型", "user_type", "专业投资者"),
-            ("经验水平", "experience_level", "高级"),
-            ("风险偏好", "risk_preference", "中等"),
-            ("投资风格", "investment_style", "价值投资"),
-            ("关注板块", "focus_sectors", "科技、医药"),
-            ("使用时长", "usage_duration", "6个月"),
-            ("活跃度", "activity_level", "高"),
-            ("满意度", "satisfaction", "85%")
+            ("用户类型", "user_type", "未建立画像"),
+            ("经验水平", "experience_level", "未建立画像"),
+            ("风险偏好", "risk_preference", "未建立画像"),
+            ("投资风格", "investment_style", "未建立画像"),
+            ("关注板块", "focus_sectors", "未建立画像"),
+            ("使用时长", "usage_duration", "未建立画像"),
+            ("活跃度", "activity_level", "未建立画像"),
+            ("满意度", "satisfaction", "未建立画像")
         ]
 
         for i, (label, key, default_value) in enumerate(profile_items):

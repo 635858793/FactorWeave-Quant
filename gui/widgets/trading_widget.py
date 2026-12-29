@@ -1227,7 +1227,7 @@ class TradingWidget(QWidget):
         try:
             strategy_name = self.strategy_combo.currentText()
             if not strategy_name or strategy_name == "自定义策略":
-                QTimer.singleShot(0, lambda: QMessageBox.warning(self, "提示", "请选择一个有效的策略。"))
+                QTimer.singleShot(0, self, lambda: QMessageBox.warning(self, "提示", "请选择一个有效的策略。"))
                 return None
 
             logger.info(f"开始计算信号，策略: {strategy_name}")
@@ -1249,7 +1249,7 @@ class TradingWidget(QWidget):
             logger.info(f"成功计算 {len(signals)} 个信号")
 
             # 更新UI —— 通过QTimer.singleShot调度回主线程执行
-            QTimer.singleShot(0, lambda s=signals: self.update_signals(s))
+            QTimer.singleShot(0, self, lambda s=signals: self.update_signals(s))
 
             return {"signals": signals}
         except Exception as e:
@@ -1344,7 +1344,7 @@ class TradingWidget(QWidget):
         try:
             if not self.current_stock or not isinstance(self.current_stock, str) or not self.current_stock.strip():
                 logger.warning("请先选择股票")
-                QTimer.singleShot(0, lambda: QMessageBox.warning(self, "回测错误", "未选择有效的股票代码，请先选择股票！"))
+                QTimer.singleShot(0, self, lambda: QMessageBox.warning(self, "回测错误", "未选择有效的股票代码，请先选择股票！"))
                 return
             strategy = self.strategy_combo.currentText()
             params = {}
@@ -1442,7 +1442,7 @@ class TradingWidget(QWidget):
                 'total_trades': result.get('total_trades', 0)
             }
 
-            QTimer.singleShot(0, lambda m=metrics: self.update_backtest_results(m))
+            QTimer.singleShot(0, self, lambda m=metrics: self.update_backtest_results(m))
             logger.info("回测完成")
         except Exception as e:
             error_msg = f"回测失败: {str(e)}"

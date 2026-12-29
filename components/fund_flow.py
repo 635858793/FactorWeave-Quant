@@ -1433,7 +1433,7 @@ class FundFlowWidget(BaseAnalysisTab):
         """
         try:
             # 使用QTimer.singleShot确保在主线程中更新UI
-            QTimer.singleShot(0, lambda: self._update_ui_safely(data))
+            QTimer.singleShot(0, self, lambda: self._update_ui_safely(data))
 
         except Exception as e:
             logger.error(f"更新资金流向数据失败: {e}")
@@ -1464,7 +1464,7 @@ class FundFlowWidget(BaseAnalysisTab):
         """异步更新北向资金流向图表"""
         try:
             # 使用QTimer.singleShot确保在主线程中执行UI更新
-            QTimer.singleShot(0, lambda: self._update_north_flow_ui(data))
+            QTimer.singleShot(0, self, lambda: self._update_north_flow_ui(data))
         except Exception as e:
             logger.error(f"更新北向资金流向图表失败: {str(e)}")
 

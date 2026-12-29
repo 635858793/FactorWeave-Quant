@@ -1931,7 +1931,7 @@ class StrategyCodeEditor(QWidget):
                         'severity': 'warning'
                     })
 
-            QTimer.singleShot(0, lambda: self._update_errors_on_main_thread(errors))
+            QTimer.singleShot(0, self, lambda: self._update_errors_on_main_thread(errors))
 
         except ImportError:
             logger.debug("flake8库未安装，无法进行代码风格检查")

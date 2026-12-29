@@ -152,6 +152,8 @@ class TenantStore:
         if plan not in PLANS:
             raise ValueError(f"unknown plan {plan}")
         tenant_id = self._validate_tenant_id(tenant_id)
+        if tenant_id.lower() in ('legacy', 'admin', 'system', 'root'):
+            raise ValueError('reserved tenant_id')  # R5: legacy=管理员保留名
         raw = "fw_" + secrets.token_urlsafe(32)
         t = Tenant(tenant_id, plan, hash_key(raw))
         with self._lock:
