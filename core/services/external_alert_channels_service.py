@@ -205,10 +205,12 @@ class SMSAlertChannel(ExternalAlertChannel):
         return "短信"
 
     def is_available(self) -> bool:
-        return bool(self.to_numbers)
+        # No SMS provider is actually implemented in this channel yet;
+        # reporting available would silently swallow alerts as "sent".
+        return False
 
     async def send_alert(self, alert: AlertMessage) -> bool:
-        """通过短信发送告警"""
+        """通过短信发送告警（provider 未实现时明确失败，不假成功）"""
         try:
             if not self.is_available():
                 logger.warning("短信告警渠道配置不完整，无法发送")
@@ -239,27 +241,23 @@ class SMSAlertChannel(ExternalAlertChannel):
 
     async def _send_tencent_sms(self, message: str) -> bool:
         """发送腾讯云短信"""
-        logger.info(f"模拟发送腾讯云短信: {message}")
-        await asyncio.sleep(0.1)
-        return True
+        logger.error("腾讯云短信 provider 未实现，告警未发送")
+        return False
 
     async def _send_aliyun_sms(self, message: str) -> bool:
         """发送阿里云短信"""
-        logger.info(f"模拟发送阿里云短信: {message}")
-        await asyncio.sleep(0.1)
-        return True
+        logger.error("阿里云短信 provider 未实现，告警未发送")
+        return False
 
     async def _send_huawei_sms(self, message: str) -> bool:
         """发送华为云短信"""
-        logger.info(f"模拟发送华为云短信: {message}")
-        await asyncio.sleep(0.1)
-        return True
+        logger.error("华为云短信 provider 未实现，告警未发送")
+        return False
 
     async def _send_mock_sms(self, message: str) -> bool:
-        """模拟发送短信"""
-        logger.info(f"模拟发送短信: {message}")
-        await asyncio.sleep(0.1)
-        return True
+        """未实现 provider：明确失败，不假成功。"""
+        logger.error("短信 provider 未实现，告警未发送")
+        return False
 
 
 class WebhookAlertChannel(ExternalAlertChannel):

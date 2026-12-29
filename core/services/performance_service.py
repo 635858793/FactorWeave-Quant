@@ -611,21 +611,10 @@ class PerformanceService(BaseService):
                 # 实施CPU优化策略
                 before_value = cpu_usage
 
-                # 这里实现具体的CPU优化逻辑
-                # 例如：调整线程池大小、减少并发任务等
-
-                # 模拟优化效果（实际应用中应该有真实的优化算法）
-                after_value = cpu_usage * 0.9  # 假设减少10%
-
-                improvement = ((before_value - after_value) / before_value) * 100
-
-                return OptimizationResult(
-                    component="CPU",
-                    before_value=before_value,
-                    after_value=after_value,
-                    improvement_percent=improvement,
-                    method="Thread pool adjustment"
-                )
+                # No real CPU optimization action is wired here; do not
+                # report an assumed 10% improvement as if it happened.
+                logger.warning(f"CPU usage {cpu_usage}% high; no auto-optimization action available")
+                return None
 
         except Exception as e:
             logger.error(f"Error optimizing CPU usage: {e}")
@@ -641,21 +630,8 @@ class PerformanceService(BaseService):
                 # 实施内存优化策略
                 before_value = memory_usage
 
-                # 这里实现具体的内存优化逻辑
-                # 例如：清理缓存、回收内存等
-
-                # 模拟优化效果
-                after_value = memory_usage * 0.85  # 假设减少15%
-
-                improvement = ((before_value - after_value) / before_value) * 100
-
-                return OptimizationResult(
-                    component="Memory",
-                    before_value=before_value,
-                    after_value=after_value,
-                    improvement_percent=improvement,
-                    method="Cache cleanup and memory reclamation"
-                )
+                logger.warning(f"Memory usage {memory_usage}% high; no auto-optimization action available")
+                return None
 
         except Exception as e:
             logger.error(f"Error optimizing memory usage: {e}")
@@ -665,16 +641,7 @@ class PerformanceService(BaseService):
     def _optimize_cache_usage(self) -> Optional[OptimizationResult]:
         """优化缓存使用"""
         try:
-            # 实施缓存优化策略
-            # 这里实现具体的缓存优化逻辑
-
-            return OptimizationResult(
-                component="Cache",
-                before_value=100.0,
-                after_value=95.0,
-                improvement_percent=5.0,
-                method="Cache eviction policy optimization"
-            )
+            return None  # 无真实缓存优化动作，不报告假设的 5% 改善
 
         except Exception as e:
             logger.error(f"Error optimizing cache usage: {e}")

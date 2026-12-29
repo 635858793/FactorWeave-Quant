@@ -34,6 +34,18 @@ __all__ = [
 TRADING_DAYS = 252
 
 
+def _check_periods(periods_per_year: int) -> int:
+    if not isinstance(periods_per_year, (int, float)) or not math.isfinite(periods_per_year) or periods_per_year <= 0:
+        raise ValueError(f"periods_per_year must be positive: {periods_per_year!r}")
+    return periods_per_year
+
+
+def _check_rf(risk_free_rate: float) -> float:
+    if not isinstance(risk_free_rate, (int, float)) or not math.isfinite(risk_free_rate):
+        raise ValueError(f"risk_free_rate must be finite: {risk_free_rate!r}")
+    return float(risk_free_rate)
+
+
 def clean_returns(returns: Sequence[float]) -> np.ndarray:
     r = np.asarray(returns, dtype=float).ravel()
     return r[np.isfinite(r)]
@@ -49,6 +61,7 @@ def total_return(returns: Sequence[float]) -> float:
 def annualized_return(returns: Sequence[float],
                       periods_per_year: int = TRADING_DAYS) -> float:
     """Geometric (CAGR-style) annualisation of per-bar returns."""
+    _check_periods(periods_per_year)
     r = clean_returns(returns)
     if r.size == 0:
         return 0.0
@@ -60,6 +73,7 @@ def annualized_return(returns: Sequence[float],
 
 def volatility(returns: Sequence[float],
                periods_per_year: int = TRADING_DAYS) -> float:
+    _check_periods(periods_per_year)
     r = clean_returns(returns)
     if r.size < 2:
         return 0.0
@@ -68,12 +82,13 @@ def volatility(returns: Sequence[float],
 
 def sharpe_ratio(returns: Sequence[float], risk_free_rate: float = 0.02,
                  periods_per_year: int = TRADING_DAYS) -> float:
+    _check_periods(periods_per_year); _check_rf(risk_free_rate)
     r = clean_returns(returns)
     if r.size < 2:
         return 0.0
     excess = r - risk_free_rate / periods_per_year
     std = float(np.std(r, ddof=1))
-    if std == 0.0:
+    if std < 1e-12:  # constant returns: float residue gave Sharpe 8.6e16
         return 0.0
     return float(np.mean(excess) / std * math.sqrt(periods_per_year))
 
@@ -81,6 +96,7 @@ def sharpe_ratio(returns: Sequence[float], risk_free_rate: float = 0.02,
 def downside_deviation(returns: Sequence[float], target: float = 0.0,
                        periods_per_year: int = TRADING_DAYS) -> float:
     """Annualised downside deviation, denominator = all observations."""
+    _check_periods(periods_per_year)
     r = clean_returns(returns)
     if r.size == 0:
         return 0.0
@@ -91,14 +107,15 @@ def downside_deviation(returns: Sequence[float], target: float = 0.0,
 
 def sortino_ratio(returns: Sequence[float], risk_free_rate: float = 0.02,
                   periods_per_year: int = TRADING_DAYS) -> float:
+    _check_periods(periods_per_year); _check_rf(risk_free_rate)
     r = clean_returns(returns)
     if r.size == 0:
         return 0.0
     target = risk_free_rate / periods_per_year
     dd = downside_deviation(r, target=target,
                             periods_per_year=periods_per_year)
-    if dd == 0.0:
-        return 0.0
+    if dd < 1e-12:
+        return float("inf") if float(np.mean(r)) > target else 0.0
     excess_annual = float(np.mean(r) - target) * periods_per_year
     return float(excess_annual / dd)
 
@@ -136,23 +153,39 @@ def max_drawdown_duration(returns: Sequence[float]) -> int:
 
 def calmar_ratio(returns: Sequence[float],
                  periods_per_year: int = TRADING_DAYS) -> float:
+    _check_periods(periods_per_year)
     mdd = max_drawdown(returns)
-    if mdd == 0.0:
-        return 0.0
+    if mdd < 1e-12:
+        ann = annualized_return(returns, periods_per_year)
+        return float("inf") if ann > 0 else 0.0
     return float(annualized_return(returns, periods_per_year) / mdd)
 
 
 def var_cvar(returns: Sequence[float], confidence: float = 0.95
              ) -> Tuple[float, float]:
     """Historical VaR/CVaR as signed loss fractions (negative = gain)."""
+    if not (0.0 < float(confidence) < 1.0):
+        raise ValueError(f"confidence must be in (0,1): {confidence!r}")
     r = clean_returns(returns)
     if r.size == 0:
         return 0.0, 0.0
     pct = (1.0 - confidence) * 100.0
     threshold = float(np.percentile(r, pct))
-    tail = r[r <= threshold]
-    cvar = -float(np.mean(tail)) if tail.size else -threshold
-    return -threshold, cvar
+    # Q20: mass-weighted expected shortfall. Taking every return
+    # <= threshold lets ties at the threshold (e.g. many 0% bars)
+    # inflate the tail mass beyond alpha and dilute CVaR toward the
+    # threshold. Weight the boundary value fractionally so the tail
+    # mass is exactly alpha = 1-confidence.
+    alpha = 1.0 - float(confidence)
+    ordered = np.sort(r)
+    tail_mass = alpha * ordered.size
+    full = int(np.floor(tail_mass))
+    frac = tail_mass - full
+    tail_sum = float(np.sum(ordered[:full]))
+    if frac > 0 and full < ordered.size:
+        tail_sum += frac * float(ordered[full])
+    cvar = -(tail_sum / tail_mass) if tail_mass > 0 else -threshold
+    return -threshold, float(cvar)
 
 
 def omega_ratio(returns: Sequence[float], threshold: float = 0.0) -> float:
@@ -171,10 +204,12 @@ def beta_alpha(returns: Sequence[float], benchmark_returns: Sequence[float],
                risk_free_rate: float = 0.02,
                periods_per_year: int = TRADING_DAYS) -> Tuple[float, float]:
     """(beta, annualised alpha) with matching-ddof cov/var."""
+    _check_periods(periods_per_year); _check_rf(risk_free_rate)
     r = np.asarray(returns, dtype=float).ravel()
     b = np.asarray(benchmark_returns, dtype=float).ravel()
-    n = min(r.size, b.size)
-    r, b = r[:n], b[:n]
+    if r.size != b.size:
+        raise ValueError(
+            f"beta_alpha needs aligned equal-length series: {r.size} vs {b.size}")
     mask = np.isfinite(r) & np.isfinite(b)
     r, b = r[mask], b[mask]
     if r.size < 2:
@@ -192,6 +227,7 @@ def beta_alpha(returns: Sequence[float], benchmark_returns: Sequence[float],
 
 def summarize_returns(returns: Sequence[float], risk_free_rate: float = 0.02,
                       periods_per_year: int = TRADING_DAYS) -> Dict[str, float]:
+    _check_periods(periods_per_year); _check_rf(risk_free_rate)
     r = clean_returns(returns)
     var95, cvar95 = var_cvar(r, 0.95)
     var99, cvar99 = var_cvar(r, 0.99)

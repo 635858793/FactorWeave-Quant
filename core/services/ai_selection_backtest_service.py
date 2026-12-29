@@ -237,7 +237,7 @@ class AISelectionBacktestService:
                      start_date: datetime,
                      end_date: datetime,
                      personalized: bool = True,
-                     backtest_config: Optional[AISelectionBacktestConfig] = None) -> AISelectionBacktestResult:
+                     backtest_config: Optional[AISelectionBacktestConfig] = None, score_as_of=None) -> AISelectionBacktestResult:
         """
         运行AI选股回测
         
@@ -288,25 +288,30 @@ class AISelectionBacktestService:
                 strategy=selection_strategy,
                 data=historical_data,
                 start_date=start_date,
-                end_date=end_date
+                end_date=end_date,
+                score_as_of=score_as_of
             )
             
-            # 5. 运行统一回测
-            backtest_result_data = self.unified_engine.run_backtest(
-                data=ai_signals,
-                signal_col='ai_signal',
-                price_col='close',
-                initial_capital=backtest_config.initial_capital,
-                position_size=backtest_config.position_size,
-                commission_pct=backtest_config.commission_pct,
-                slippage_pct=backtest_config.slippage_pct,
-                min_commission=backtest_config.min_commission,
-                stop_loss_pct=backtest_config.stop_loss_pct,
-                take_profit_pct=backtest_config.take_profit_pct,
-                max_holding_periods=backtest_config.max_holding_periods,
-                enable_compound=backtest_config.enable_compound,
-                benchmark_data=historical_data[historical_data['symbol'] == backtest_config.benchmark_symbol]
-            )
+            # 5. 逐股回测后等权组合（禁止多股面板喂单股引擎串股）
+            bench = historical_data[historical_data['symbol'] == backtest_config.benchmark_symbol]
+            symbols = [x for x in ai_signals['symbol'].dropna().unique() if x != backtest_config.benchmark_symbol] or list(ai_signals['symbol'].dropna().unique())
+            equities=[]; last={}
+            for sym in symbols:
+                sub = ai_signals[ai_signals['symbol']==sym].sort_values('date')
+                if len(sub)<2: continue
+                r = self.unified_engine.run_backtest(data=sub, signal_col='ai_signal', price_col='close',
+                    initial_capital=backtest_config.initial_capital, position_size=backtest_config.position_size,
+                    commission_pct=backtest_config.commission_pct, slippage_pct=backtest_config.slippage_pct,
+                    min_commission=backtest_config.min_commission, stop_loss_pct=backtest_config.stop_loss_pct,
+                    take_profit_pct=backtest_config.take_profit_pct, max_holding_periods=backtest_config.max_holding_periods,
+                    enable_compound=backtest_config.enable_compound, benchmark_data=bench)
+                eq = r.get('equity_curve') if isinstance(r,dict) else None
+                if eq is not None and len(eq): equities.append(eq.rename(sym)); last=r
+            if not equities: raise ValueError("无可回测标的（逐股数据不足）")
+            panel = pd.concat(equities,axis=1).sort_index().ffill()
+            combined = panel.mean(axis=1)  # equal-weight, cash implicitly in each sleeve
+            backtest_result_data = dict(last); backtest_result_data['equity_curve']=combined
+            backtest_result_data['per_symbol_count']=len(equities)
             
             # 6. 计算AI选股特有指标
             ai_selection_metrics = self._calculate_ai_selection_metrics(
@@ -497,12 +502,18 @@ class AISelectionBacktestService:
                     logger.warning("AI选股评分无score_as_of: 当前评分不得回填历史, 历史信号置0 (point-in-time)")
                 data_filtered['score'] = 0.0
                 data_filtered['pit_flag'] = 'score_as_of_missing_zeroed'
+                _valid = pd.Series(False, index=data_filtered.index)
             else:
                 _dates = pd.to_datetime(data_filtered['date']).dt.date
+                _valid = _raw.notna() & (_dates >= _as_of)
                 data_filtered['score'] = _raw.where(_dates >= _as_of, 0.0).fillna(0.0)
                 data_filtered['pit_flag'] = 'point_in_time_ok'
+            # Q3: missing/zeroed score is NO signal (0), not a sell (-1).
+            # Only a genuine scored 0<score<0.3 is bearish.
             data_filtered['ai_signal'] = np.select(
-                [data_filtered['score'] > 0.6, data_filtered['score'] < 0.3],
+                [_valid & (data_filtered['score'] > 0.6),
+                 _valid & (data_filtered['score'] > 0)
+                 & (data_filtered['score'] < 0.3)],
                 [1, -1],
                 default=0
             )
@@ -532,7 +543,7 @@ class AISelectionBacktestService:
         try:
             if score > 0.6:
                 return 1
-            elif score < 0.3:
+            elif 0 < score < 0.3:  # score=0/missing = no signal, not sell
                 return -1
             else:
                 return 0
@@ -605,19 +616,16 @@ class AISelectionBacktestService:
                     base_performance = backtest_result['returns'].mean() * 252  # 年化收益
                     impact['base_performance'] = base_performance
 
-                    experience_bonus_map = {
-                        InvestmentExperience.BEGINNER: 0.0,
-                        InvestmentExperience.INTERMEDIATE: 0.01,
-                        InvestmentExperience.ADVANCED: 0.02,
-                        InvestmentExperience.PROFESSIONAL: 0.03,
-                    }
-                    experience_bonus = experience_bonus_map.get(
-                        profile.investment_experience, 0.0
-                    )
-                    risk_factor = profile.risk_tolerance_score
-                    personalization_bonus = risk_factor * 0.02 + experience_bonus
-                    impact['personalization_bonus'] = personalization_bonus
-                    impact['adjusted_performance'] = base_performance + personalization_bonus
+                    # Q6: no fabricated bonus. Personalization benefit
+                    # is only measurable by an A/B run (personalized vs
+                    # base criteria on the same window); until then it
+                    # is explicitly unmeasured, not invented from the
+                    # profile (experience/risk coefficients were made up).
+                    impact['personalization_bonus'] = None
+                    impact['adjusted_performance'] = None
+                    impact['personalization_measured'] = False
+                    impact['note'] = ('个性化收益未实测: 需同窗口个性化vs'
+                                      '基准A/B回测, 不按画像系数编造')
             
             logger.info("个性化影响计算完成")
             return impact
@@ -704,14 +712,21 @@ class AISelectionBacktestService:
             trades = 0
             daily_portfolio_values = {}
 
-            for date, day_data in ai_signals.groupby('date'):
+            _sig = ai_signals.sort_values(['symbol','date']).copy()
+            _sig['ai_signal'] = _sig.groupby('symbol')['ai_signal'].shift(1).fillna(0)  # causal next-bar
+            last_prices={}
+            for date, day_data in _sig.groupby('date'):
                 for row_dict in day_data.to_dict('records'):
+                    last_prices[row_dict['symbol']]=row_dict['close']
                     signal = row_dict['ai_signal']
                     price = row_dict['close']
 
-                    if signal != 0 and capital > 0:
+                    # Q4: direction matters. -1 was treated as a BUY
+                    # (signal != 0); now +1 buys, -1 closes any holding
+                    # (no short opening in this A-share simulation).
+                    if signal > 0 and capital > 0 and price > 0 and row_dict['symbol'] not in positions:
                         position_value = capital * config.position_size
-                        shares = int(position_value / price)
+                        shares = int(position_value / price // 100 * 100)
 
                         if shares > 0:
                             cost = shares * price * (1 + config.commission_pct)
@@ -719,12 +734,16 @@ class AISelectionBacktestService:
                                 capital -= cost
                                 positions[row_dict['symbol']] = positions.get(row_dict['symbol'], 0) + shares
                                 trades += 1
+                    elif signal < 0 and price > 0:
+                        held = positions.pop(row_dict['symbol'], 0)
+                        if held > 0:
+                            capital += held * price * (1 - config.commission_pct)
+                            trades += 1
 
                 day_total_value = capital
                 for symbol, held_shares in positions.items():
-                    symbol_rows = day_data[day_data['symbol'] == symbol]
-                    if not symbol_rows.empty:
-                        day_total_value += held_shares * symbol_rows.iloc[-1]['close']
+                    if symbol in last_prices:
+                        day_total_value += held_shares * last_prices[symbol]
                 daily_portfolio_values[date] = day_total_value
 
             final_value = capital
@@ -745,7 +764,7 @@ class AISelectionBacktestService:
                 cumulative = np.cumprod(1 + daily_returns)
                 running_max = np.maximum.accumulate(cumulative)
                 drawdowns = (cumulative - running_max) / running_max
-                max_drawdown = float(np.min(drawdowns))
+                max_drawdown = float(-np.min(drawdowns))  # positive convention
             else:
                 volatility = None
                 max_drawdown = None
@@ -843,78 +862,122 @@ class AISelectionBacktestService:
     def _calculate_factor_attribution(self,
                                     backtest_result: pd.DataFrame,
                                     ai_signals: pd.DataFrame) -> Dict[str, Any]:
-        """计算因子归因分析"""
+        """因子归因: only with a real benchmark/market return series.
+
+        Q6: the old code set market contribution = mean(returns)*n =
+        total return, so specific_return was identically 0 -- a fake
+        attribution. Without benchmark returns there is nothing to
+        attribute against; say so instead of fabricating. With a
+        benchmark column, beta is OLS-estimated and
+        specific = total - beta*sum(benchmark)."""
         try:
             if backtest_result is None or backtest_result.empty or 'returns' not in backtest_result.columns:
                 logger.warning("无法计算因子归因，回测结果数据不足")
-                return {}
-
-            returns = backtest_result['returns'].dropna()
-            if len(returns) < 5:
-                logger.warning("数据点不足，无法进行因子归因分析")
-                return {}
-
-            total_return = float(returns.sum())
-            market_return = float(returns.mean())
-
-            attribution = {
+                return {'available': False, 'reason': 'no_returns'}
+            bench_col = next((c for c in ('benchmark_returns',
+                                          'market_returns',
+                                          'benchmark_return')
+                              if c in backtest_result.columns), None)
+            if bench_col is None:
+                return {'available': False,
+                        'reason': 'no_benchmark_returns',
+                        'note': '无基准收益序列, 不编造市场/特异归因'}
+            df = backtest_result[['returns', bench_col]].dropna()
+            if len(df) < 5:
+                return {'available': False, 'reason': 'too_few_points'}
+            r = df['returns'].astype(float).values
+            m = df[bench_col].astype(float).values
+            var_m = float(np.var(m, ddof=1))
+            if var_m <= 0:
+                return {'available': False, 'reason': 'benchmark_flat'}
+            beta = float(np.cov(r, m, ddof=1)[0, 1] / var_m)
+            alpha_daily = float(np.mean(r) - beta * np.mean(m))
+            total_return = float(np.sum(r))
+            market_contrib = beta * float(np.sum(m))
+            specific = total_return - market_contrib
+            return {
+                'available': True,
+                'benchmark_column': bench_col,
                 'market': {
-                    'exposure': 1.0,
-                    'factor_return': market_return,
-                    'contribution': market_return * len(returns),
-                    'contribution_pct': (market_return * len(returns)) / total_return if total_return != 0 else 0
-                }
+                    'exposure': beta,
+                    'factor_return': float(np.sum(m)),
+                    'contribution': market_contrib,
+                    'contribution_pct': (market_contrib / total_return
+                                         if total_return != 0 else None),
+                },
+                'alpha_daily': alpha_daily,
+                'total_factor_contribution': market_contrib,
+                'specific_return': specific,
+                'total_return': total_return,
             }
-
-            attribution['total_factor_contribution'] = attribution['market']['contribution']
-            attribution['specific_return'] = total_return - attribution['market']['contribution']
-
-            logger.info("因子归因分析完成（基于市场因子模型）")
-            return attribution
-            
         except Exception as e:
             logger.error(f"因子归因分析失败: {e}")
-            return {}
-    
+            return {'available': False, 'reason': str(e)}
+
     def _calculate_selection_accuracy(self, ai_signals: pd.DataFrame) -> Dict[str, Any]:
-        """计算选股准确性"""
+        """选股准确性 from REALISED next-bar returns (Q5).
+
+        The old 'accuracy' was the share of high-confidence signals --
+        confidence grading itself, with zero outcome data. Now a signal
+        is correct iff the next bar (same symbol) moves its way:
+        +1 & fwd>0, or -1 & fwd<0. Last bar per symbol is unevaluable
+        and excluded (counted in n_unevaluated)."""
         try:
-            accuracy_metrics = {}
-
-            positive_signals = ai_signals[ai_signals['ai_signal'] > 0]
-            negative_signals = ai_signals[ai_signals['ai_signal'] < 0]
-            non_zero_signals = ai_signals[ai_signals['ai_signal'] != 0]
-
-            accuracy_metrics['total_signals'] = len(non_zero_signals)
-            accuracy_metrics['positive_signals'] = len(positive_signals)
-            accuracy_metrics['negative_signals'] = len(negative_signals)
-
-            if 'confidence' in ai_signals.columns and len(non_zero_signals) > 0:
-                high_conf_signals = non_zero_signals[non_zero_signals['confidence'] > 0.7]
-                high_conf_positive = high_conf_signals[high_conf_signals['ai_signal'] > 0]
-
-                accuracy_metrics['signal_accuracy'] = len(high_conf_signals) / len(non_zero_signals)
-                accuracy_metrics['precision'] = len(high_conf_positive) / len(high_conf_signals) if len(high_conf_signals) > 0 else 0.0
-                accuracy_metrics['recall'] = len(high_conf_signals) / len(non_zero_signals)
+            out: Dict[str, Any] = {'method': 'next_bar_realised'}
+            if ai_signals is None or ai_signals.empty or \
+                    'ai_signal' not in ai_signals.columns:
+                return {**out, 'available': False, 'total_signals': 0}
+            sig = ai_signals.copy()
+            out['total_signals'] = int((sig['ai_signal'] != 0).sum())
+            out['positive_signals'] = int((sig['ai_signal'] > 0).sum())
+            out['negative_signals'] = int((sig['ai_signal'] < 0).sum())
+            if 'close' not in sig.columns:
+                logger.warning("无close列, 无法计算真实后验准确率")
+                return {**out, 'available': False,
+                        'reason': 'no_close_for_realised_return'}
+            if 'symbol' in sig.columns and 'date' in sig.columns:
+                sig = sig.sort_values(['symbol', 'date'], kind='mergesort')
+                nxt = sig.groupby('symbol', sort=False)['close'].shift(-1)
+            elif 'date' in sig.columns:
+                sig = sig.sort_values('date', kind='mergesort')
+                nxt = sig['close'].shift(-1)
             else:
-                logger.warning("缺少置信度数据，无法计算真实准确率指标")
-                accuracy_metrics['signal_accuracy'] = 0.0
-                accuracy_metrics['precision'] = 0.0
-                accuracy_metrics['recall'] = 0.0
-
-            accuracy_metrics['f1_score'] = (
-                2 * (accuracy_metrics['precision'] * accuracy_metrics['recall']) /
-                (accuracy_metrics['precision'] + accuracy_metrics['recall'])
-                if (accuracy_metrics['precision'] + accuracy_metrics['recall']) > 0 else 0.0
-            )
-
-            logger.info("选股准确性计算完成")
-            return accuracy_metrics
-            
+                nxt = sig['close'].shift(-1)
+            fwd = nxt / sig['close'].astype(float) - 1.0
+            ev = sig[(sig['ai_signal'] != 0) & fwd.notna()]
+            fwd_ev = fwd.loc[ev.index]
+            out['n_evaluated'] = int(len(ev))
+            out['n_unevaluated'] = int(out['total_signals'] - len(ev))
+            if len(ev) == 0:
+                return {**out, 'available': False,
+                        'reason': 'no_evaluable_signals'}
+            hit = ((ev['ai_signal'] > 0) & (fwd_ev > 0)) | \
+                  ((ev['ai_signal'] < 0) & (fwd_ev < 0))
+            tp = int(((ev['ai_signal'] > 0) & (fwd_ev > 0)).sum())
+            pred_pos = int((ev['ai_signal'] > 0).sum())
+            actual_up = int((fwd_ev > 0).sum())
+            precision = tp / pred_pos if pred_pos else 0.0
+            recall = tp / actual_up if actual_up else 0.0
+            out.update({
+                'available': True,
+                'signal_accuracy': float(hit.mean()),
+                'precision': float(precision),
+                'recall': float(recall),
+                'f1_score': float(2 * precision * recall
+                                  / (precision + recall))
+                if (precision + recall) > 0 else 0.0,
+                'avg_fwd_return_positive': float(
+                    fwd_ev[ev['ai_signal'] > 0].mean())
+                if pred_pos else None,
+                'avg_fwd_return_negative': float(
+                    fwd_ev[ev['ai_signal'] < 0].mean())
+                if (ev['ai_signal'] < 0).any() else None,
+            })
+            return out
         except Exception as e:
             logger.error(f"计算选股准确性失败: {e}")
-            return {}
-    
+            return {'available': False, 'reason': str(e)}
+
     def _calculate_recommendation_quality(self, ai_signals: pd.DataFrame) -> Dict[str, Any]:
         """计算推荐质量"""
         try:
@@ -1086,7 +1149,7 @@ AI选股策略回测报告
    用户经验水平: {pers_impact.get('user_experience_level', 'N/A')}
    风险承受能力: {pers_impact.get('risk_tolerance_score', 0):.1f}
    投资风格: {pers_impact.get('investment_style', 'N/A')}
-   个性化收益调整: {pers_impact.get('personalization_bonus', 0):+.2%}
+   个性化收益调整: {'未实测(需A/B回测)' if pers_impact.get('personalization_bonus') is None else format(pers_impact['personalization_bonus'], '+.2%')}
 """
             
             # 选股准确性

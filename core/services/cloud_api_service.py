@@ -51,6 +51,7 @@ class SyncTask:
     task_type: str  # upload, download, sync
     resource_type: str  # config, data, strategy, indicator
     resource_id: str
+    payload: Optional[Dict[str, Any]] = None
     status: str = "pending"  # pending, running, completed, failed
     progress: float = 0.0
     created_time: Optional[datetime] = None
@@ -96,7 +97,7 @@ class CloudAPIClient:
                 "HMAC 凭据将明文传输. 仅限测试环境, 生产环境必须 enable_ssl=True"
             )
 
-    def _make_request(self, method: str, endpoint: str, data: Optional[Dict] = None) -> Dict[str, Any]:
+    def _make_request(self, method: str, endpoint: str, data: Optional[Dict] = None, params: Optional[Dict] = None) -> Dict[str, Any]:
         """
         发送API请求
 
@@ -108,17 +109,16 @@ class CloudAPIClient:
         Returns:
             响应数据
         """
-        url = urljoin(self.config.api_url, endpoint)
-        timestamp = str(int(time.time()))
-
-        # 生成认证头
-        headers = self.config.get_auth_headers(method, endpoint, timestamp)
+        # urljoin with a leading-slash endpoint discards any path prefix in
+        # api_url (e.g. https://host/prefix + /api/v1 -> https://host/api/v1).
+        url = self.config.api_url.rstrip('/') + '/' + endpoint.lstrip('/')
 
         for attempt in range(self.config.retry_count):
             try:
+                headers = self.config.get_auth_headers(method, endpoint, str(int(time.time())))
                 if method.upper() == 'GET':
                     response = self.session.get(
-                        url, headers=headers, timeout=self.config.timeout)
+                        url, headers=headers, params=params, timeout=self.config.timeout)
                 elif method.upper() == 'POST':
                     response = self.session.post(
                         url, headers=headers, json=data, timeout=self.config.timeout)
@@ -134,6 +134,14 @@ class CloudAPIClient:
                 response.raise_for_status()
                 return response.json()
 
+            except requests.exceptions.HTTPError as e:
+                status = e.response.status_code if e.response is not None else None
+                logger.warning(f"API请求失败 HTTP {status} (尝试 {attempt + 1}/{self.config.retry_count})")
+                if status is not None and 400 <= status < 500 and status != 429:
+                    raise  # client errors will not heal by retrying
+                if attempt == self.config.retry_count - 1:
+                    raise
+                time.sleep(2 ** attempt)
             except requests.exceptions.RequestException as e:
                 logger.warning(
                     f"API请求失败 (尝试 {attempt + 1}/{self.config.retry_count}): {e}")
@@ -170,14 +178,14 @@ class CloudAPIClient:
             logger.error(f"上传策略失败: {e}")
             return False
 
-    def download_strategies(self) -> List[Dict[str, Any]]:
-        """下载策略列表"""
+    def download_strategies(self) -> Optional[List[Dict[str, Any]]]:
+        """下载策略列表；失败返回 None（与真实空列表区分）。"""
         try:
             response = self._make_request('GET', '/api/v1/strategies')
             return response.get('data', [])
         except Exception as e:
             logger.error(f"下载策略失败: {e}")
-            return []
+            return None
 
     def upload_indicator(self, indicator_data: Dict[str, Any]) -> bool:
         """上传指标"""
@@ -189,14 +197,14 @@ class CloudAPIClient:
             logger.error(f"上传指标失败: {e}")
             return False
 
-    def download_indicators(self) -> List[Dict[str, Any]]:
-        """下载指标列表"""
+    def download_indicators(self) -> Optional[List[Dict[str, Any]]]:
+        """下载指标列表；失败返回 None（与真实空列表区分）。"""
         try:
             response = self._make_request('GET', '/api/v1/indicators')
             return response.get('data', [])
         except Exception as e:
             logger.error(f"下载指标失败: {e}")
-            return []
+            return None
 
     def sync_data(self, data_type: str, last_sync: Optional[datetime] = None) -> Dict[str, Any]:
         """同步数据"""
@@ -205,7 +213,7 @@ class CloudAPIClient:
             if last_sync:
                 params['since'] = last_sync.isoformat()
 
-            response = self._make_request('GET', '/api/v1/sync', params)
+            response = self._make_request('GET', '/api/v1/sync', params=params)
             return response.get('data', {})
         except Exception as e:
             logger.error(f"同步数据失败: {e}")
@@ -290,15 +298,10 @@ class CloudSyncManager:
     def _auto_sync(self):
         """自动同步"""
         try:
-            # 同步配置
-            self.sync_config()
-
-            # 同步策略
-            self.sync_strategies()
-
-            # 同步指标
-            self.sync_indicators()
-
+            results = [self.sync_config(), self.sync_strategies(), self.sync_indicators()]
+            if not all(results):
+                logger.warning(f"自动同步部分失败: {results}，不推进 last_sync_time")
+                return
             self.last_sync_time = datetime.now()
             logger.info("自动同步完成")
 
@@ -310,6 +313,8 @@ class CloudSyncManager:
         try:
             # 下载云端配置
             cloud_config = self.client.download_config()
+            if cloud_config is None:
+                return False
             if cloud_config:
                 # 触发配置更新回调
                 for callback in self.sync_callbacks:
@@ -329,6 +334,8 @@ class CloudSyncManager:
         try:
             # 下载云端策略
             cloud_strategies = self.client.download_strategies()
+            if cloud_strategies is None:
+                return False
             if cloud_strategies:
                 # 触发策略更新回调
                 for callback in self.sync_callbacks:
@@ -348,6 +355,8 @@ class CloudSyncManager:
         try:
             # 下载云端指标
             cloud_indicators = self.client.download_indicators()
+            if cloud_indicators is None:
+                return False
             if cloud_indicators:
                 # 触发指标更新回调
                 for callback in self.sync_callbacks:
@@ -392,15 +401,10 @@ class CloudSyncManager:
                 task.end_time = datetime.now()
 
     def _execute_upload_task(self, task: SyncTask):
-        """执行上传任务"""
-        # 这里应该根据resource_type和resource_id获取实际数据
-        # 为了演示，使用模拟数据
-        data = {
-            "id": task.resource_id,
-            "type": task.resource_type,
-            "data": {"mock": "data"}
-        }
-
+        """执行上传任务；必须携带真实 payload，绝不上传模拟数据。"""
+        if not isinstance(task.payload, dict) or not task.payload:
+            raise ValueError("上传任务缺少真实 payload，拒绝上传模拟/空数据")
+        data = {"id": task.resource_id, "type": task.resource_type, "data": task.payload}
         if task.resource_type == "config":
             success = self.client.upload_config(data)
         elif task.resource_type == "strategy":
@@ -409,7 +413,6 @@ class CloudSyncManager:
             success = self.client.upload_indicator(data)
         else:
             raise ValueError(f"不支持的资源类型: {task.resource_type}")
-
         if not success:
             raise Exception("上传失败")
 
@@ -437,21 +440,27 @@ class CloudSyncManager:
     def _execute_sync_task(self, task: SyncTask):
         """执行同步任务"""
         if task.resource_type == "config":
-            self.sync_config()
+            ok = self.sync_config()
         elif task.resource_type == "strategies":
-            self.sync_strategies()
+            ok = self.sync_strategies()
         elif task.resource_type == "indicators":
-            self.sync_indicators()
+            ok = self.sync_indicators()
         else:
-            raise ValueError(f"不支持的资源类型: {task.resource_type}")
+            ok = False
+        if not ok:
+            raise Exception(f"同步失败: {task.resource_type}")
 
-    def submit_upload_task(self, resource_type: str, resource_id: str) -> str:
-        """提交上传任务"""
+    def submit_upload_task(self, resource_type: str, resource_id: str,
+                           payload: Optional[Dict[str, Any]] = None) -> str:
+        """提交上传任务；payload 必填（真实数据），无 payload 直接拒绝。"""
+        if not isinstance(payload, dict) or not payload:
+            raise ValueError("submit_upload_task 需要非空真实 payload")
         task = SyncTask(
             task_id=f"upload_{resource_type}_{resource_id}_{int(time.time())}",
             task_type="upload",
             resource_type=resource_type,
-            resource_id=resource_id
+            resource_id=resource_id,
+            payload=dict(payload),
         )
 
         self.sync_tasks.append(task)

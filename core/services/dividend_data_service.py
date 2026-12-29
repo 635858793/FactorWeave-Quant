@@ -105,7 +105,10 @@ class DividendDataService(BaseService):
         if not symbol:
             return []
         
-        symbol = symbol.strip()
+        symbol = symbol.strip().lower()
+        for _p in ('sh','sz','bj'):
+            if symbol.startswith(_p) and symbol[2:].isdigit(): symbol=symbol[2:]; break
+        symbol=symbol.split('.')[0]
         
         if symbol in self._memory_cache:
             cache_time = self._memory_cache_time.get(symbol, 0)
@@ -120,8 +123,9 @@ class DividendDataService(BaseService):
             del self._memory_cache[oldest]
             del self._memory_cache_time[oldest]
 
-        self._memory_cache[symbol] = events
-        self._memory_cache_time[symbol] = time.time()
+        if events:  # empty may be fetch failure; never cache 7d
+            self._memory_cache[symbol] = events
+            self._memory_cache_time[symbol] = time.time()
         
         return events
     

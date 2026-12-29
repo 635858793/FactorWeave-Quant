@@ -149,7 +149,7 @@ class SMSAlertChannel(ExternalAlertChannel):
             elif self.provider.lower() == "huawei":
                 return await self._send_huawei_sms(message)
             else:
-                logger.warning(f"Unsupported SMS provider: {self.provider}, using mock implementation")
+                logger.error(f"Unsupported SMS provider: {self.provider}; alert NOT sent")
                 return await self._send_mock_sms(message)
             
         except Exception as e:
@@ -255,37 +255,21 @@ class SMSAlertChannel(ExternalAlertChannel):
                         return False
                         
         except ImportError:
-            logger.warning("aiohttp not available, falling back to mock SMS")
+            logger.error("aiohttp not available; SMS alert NOT sent")
             return await self._send_mock_sms(message)
         except Exception as e:
             logger.error(f"Failed to send Tencent SMS: {e}")
             return await self._send_mock_sms(message)
     
     async def _send_aliyun_sms(self, message: str) -> bool:
-        """发送阿里云SMS"""
-        try:
-            # 阿里云SMS API调用逻辑
-            # 这里实现阿里云SMS的API调用
-            
-            logger.info(f"SMS sent successfully via Aliyun for {len(self.to_numbers)} recipients")
-            return True
-            
-        except Exception as e:
-            logger.error(f"Failed to send Aliyun SMS: {e}")
-            return await self._send_mock_sms(message)
+        # Not implemented: never report a sent alert that was not sent.
+        logger.error("Aliyun SMS provider is not implemented; alert NOT sent")
+        return False
     
     async def _send_huawei_sms(self, message: str) -> bool:
-        """发送华为云SMS"""
-        try:
-            # 华为云SMS API调用逻辑
-            # 这里实现华为云SMS的API调用
-            
-            logger.info(f"SMS sent successfully via Huawei Cloud for {len(self.to_numbers)} recipients")
-            return True
-            
-        except Exception as e:
-            logger.error(f"Failed to send Huawei SMS: {e}")
-            return await self._send_mock_sms(message)
+        # Not implemented: never report a sent alert that was not sent.
+        logger.error("Huawei Cloud SMS provider is not implemented; alert NOT sent")
+        return False
     
     async def _send_mock_sms(self, message: str) -> bool:
         try:

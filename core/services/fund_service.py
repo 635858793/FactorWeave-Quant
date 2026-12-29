@@ -248,7 +248,7 @@ class FundService(CacheableService, ConfigurableService):
                     'code': fund_code,
                     'name': self.get_fund_info(fund_code).get('name', fund_code) if self.get_fund_info(fund_code) else fund_code,
                     'net_value': latest.get('close', 0),
-                    'acc_value': latest.get('close', 0) * 1.5,
+                    'acc_value': None,  # 累计净值无真实数据源，不以单位净值倍数冒充
                     'pct_change': ((latest.get('close', 0) - latest.get('open', 0)) / latest.get('open', 1) * 100) if latest.get('open', 0) else 0,
                 }
             return None

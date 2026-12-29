@@ -578,33 +578,9 @@ class IndicatorDependencyManager:
 
     async def _perform_calculation(self, config: IndicatorConfig, data_point: Dict[str, Any],
                                    dependencies: Dict[str, IndicatorValue]) -> Optional[IndicatorValue]:
-        """执行实际计算"""
-        try:
-            # 这里应该集成实际的指标计算逻辑
-            # 暂时返回模拟结果
-
-            from core.services.realtime_compute_engine import IndicatorValue
-
-            logger.warning("指标计算未集成实际计算引擎，返回NaN值")
-            mock_values = {
-                'value': np.nan,
-                'signal': 'neutral'
-            }
-
-            result = IndicatorValue(
-                symbol=config.symbol,
-                indicator_type=config.indicator_type,
-                timestamp=datetime.now(),
-                values=mock_values,
-                params=config.params,
-                calculation_time=datetime.now()
-            )
-
-            return result
-
-        except Exception as e:
-            logger.error(f"执行计算失败: {e}")
-            return None
+        """No real indicator engine is wired here; fail instead of NaN/neutral."""
+        logger.error("指标计算未集成实际计算引擎，返回 None（不以 NaN/neutral 冒充结果）")
+        return None
 
     def get_dependency_graph_info(self) -> Dict[str, Any]:
         """获取依赖图信息"""

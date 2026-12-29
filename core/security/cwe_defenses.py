@@ -651,7 +651,9 @@ def safe_extract_zip(
                     f"CWE-770: zip total uncompressed size {total_size} "
                     f"exceeds {max_total_size}"
                 )
-            # 4. 解压
+            # symlink member check (unix mode in external_attr)
+            if (info.external_attr >> 16) & 0o170000 == 0o120000:
+                raise PathTraversalError(f"symlink member rejected: {info.filename}")
             if info.is_dir():
                 target.mkdir(parents=True, exist_ok=True)
             else:

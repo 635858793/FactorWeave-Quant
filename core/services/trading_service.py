@@ -135,6 +135,8 @@ class Position:
     profit_loss: Optional[Decimal] = None  # 盈亏
     profit_loss_ratio: Optional[float] = None  # 盈亏比例
     last_update: datetime = field(default_factory=datetime.now)
+    available_quantity: Optional[int] = None  # T+1 sellable; None=legacy all sellable
+    buy_date: Optional[object] = None
 
     @property
     def avg_cost(self) -> float:
@@ -416,27 +418,22 @@ class TradingService(BaseService, ModeAwareMixin):
                      client_order_id: Optional[str] = None) -> Tuple[bool, str]:
         """创建订单. client_order_id 幂等: 同键重试返回原订单, 不重复下单."""
         try:
+            if isinstance(quantity,bool) or int(quantity)!=quantity or quantity<=0:
+                return False, "quantity must be positive int"
+            if price is not None and (not price.is_finite() or price<=0):
+                return False, "price must be positive finite"
+            fingerprint=(symbol,str(side),int(quantity),str(price))
             if client_order_id:
-                from core.quant_rules import IdempotencyRegistry
-                reg = getattr(self, '_idempotency', None)
-                if reg is None:
-                    reg = self._idempotency = IdempotencyRegistry()
-                existing, is_new = reg.claim(str(client_order_id), str(uuid.uuid4()))
-                if not is_new:
-                    logger.info(f"幂等命中 client_order_id, 返回原订单 {existing}")
-                    return True, existing
-                order_id = existing
-            else:
-                order_id = str(uuid.uuid4())
-            order = TradingOrder(
-                order_id=order_id,
-                symbol=symbol,
-                symbol_name=symbol_name,
-                order_type=order_type,
-                side=side,
-                quantity=quantity,
-                price=price
-            )
+                seen=getattr(self,'_idem_seen',None)
+                if seen is None: seen=self._idem_seen={}
+                if str(client_order_id) in seen:
+                    oid,fp=seen[str(client_order_id)]
+                    if fp!=fingerprint: return False, "client_order_id conflict: payload differs"
+                    return True, oid
+            order_id=str(uuid.uuid4())
+            order = TradingOrder(order_id=order_id,symbol=symbol,symbol_name=symbol_name,order_type=order_type,side=side,quantity=int(quantity),price=price)
+            if client_order_id:
+                self._idem_seen[str(client_order_id)]=(order_id,fingerprint)
 
             with self._order_lock:
                 self._orders[order_id] = order
@@ -451,7 +448,7 @@ class TradingService(BaseService, ModeAwareMixin):
             logger.error(f"Failed to create order: {e}")
             return False, f"Order creation failed: {e}"
 
-    async def execute_buy_order(self, stock_code: str, stock_name: str, quantity: int, price: Optional[Decimal] = None) -> TradeRecord:
+    async def execute_buy_order(self, stock_code: str, stock_name: str, quantity: int, price: Optional[Decimal] = None, client_order_id: Optional[str]=None) -> TradeRecord:
         """
         执行买入订单
 
@@ -480,7 +477,7 @@ class TradingService(BaseService, ModeAwareMixin):
                 order_type=order_type,
                 side=OrderSide.BUY,
                 quantity=quantity,
-                price=current_price
+                price=current_price, client_order_id=client_order_id
             )
 
             if not success:
@@ -513,7 +510,7 @@ class TradingService(BaseService, ModeAwareMixin):
             logger.error(f"Failed to execute buy order: {e}")
             raise
 
-    async def execute_sell_order(self, stock_code: str, stock_name: str, quantity: int, price: Optional[Decimal] = None) -> TradeRecord:
+    async def execute_sell_order(self, stock_code: str, stock_name: str, quantity: int, price: Optional[Decimal] = None, client_order_id: Optional[str]=None) -> TradeRecord:
         """
         执行卖出订单
 
@@ -547,7 +544,7 @@ class TradingService(BaseService, ModeAwareMixin):
                 order_type=order_type,
                 side=OrderSide.SELL,
                 quantity=quantity,
-                price=current_price
+                price=current_price, client_order_id=client_order_id
             )
 
             if not success:
@@ -590,13 +587,29 @@ class TradingService(BaseService, ModeAwareMixin):
                 order = self._orders[order_id]
                 if not order.is_active:
                     return False, f"Order is not active"
+                if order.quantity<=0 or filled_price is None or not filled_price.is_finite() or filled_price<=0:
+                    return False, "invalid quantity/price"
+                if order.side==OrderSide.BUY:
+                    if str(order.symbol).startswith(('688','689')):
+                        if order.quantity<200: return False, "STAR lot >=200"
+                    elif order.quantity%100!=0:
+                        return False, "buy quantity must be lot of 100"
+                if order.side==OrderSide.SELL:
+                    pos=self._positions.get(order.symbol)
+                    avail=0 if pos is None else (pos.quantity if pos.available_quantity is None else pos.available_quantity)
+                    if order.quantity>avail: return False, "insufficient sellable quantity (T+1/oversell)"
 
                 # 计算佣金
                 trade_amount = filled_price * order.quantity
-                commission = max(
-                    trade_amount * Decimal(str(self._trading_config["commission_rate"])),
-                    self._trading_config["min_commission"]
-                )
+                commission = max(trade_amount * Decimal(str(self._trading_config["commission_rate"])), self._trading_config["min_commission"])
+                commission += trade_amount * Decimal('0.00001')  # transfer fee
+                if order.side==OrderSide.SELL:
+                    commission += trade_amount * Decimal('0.0005')  # stamp tax sell-only
+                pf=self._portfolios.get(self._default_portfolio_id)
+                if order.side==OrderSide.BUY and pf is not None and trade_amount+commission>pf.cash:
+                    return False, "insufficient cash"
+                if pf is not None:
+                    pf.cash += (-(trade_amount+commission) if order.side==OrderSide.BUY else (trade_amount-commission))
 
                 # 更新订单
                 order.filled_quantity = order.quantity
@@ -643,12 +656,9 @@ class TradingService(BaseService, ModeAwareMixin):
             with self._position_lock:
                 if order.symbol not in self._positions:
                     if order.side == OrderSide.BUY:
-                        position = Position(
-                            symbol=order.symbol,
-                            symbol_name=order.symbol_name,
-                            quantity=order.quantity,
-                            cost_price=filled_price
-                        )
+                        position = Position(symbol=order.symbol,symbol_name=order.symbol_name,quantity=order.quantity,
+                            cost_price=(filled_price*order.quantity+commission)/order.quantity,
+                            available_quantity=0, buy_date=datetime.now().date())
                         self._positions[order.symbol] = position
                         self._trading_metrics.total_positions += 1
                 else:
@@ -660,11 +670,14 @@ class TradingService(BaseService, ModeAwareMixin):
                         new_cost = old_cost + (filled_price * order.quantity) + commission
                         new_quantity = position.quantity + order.quantity
                         position.cost_price = new_cost / new_quantity
+                        if position.available_quantity is None: position.available_quantity=position.quantity
                         position.quantity = new_quantity
+                        position.buy_date=datetime.now().date()
 
                     elif order.side == OrderSide.SELL:
-                        # 卖出：减少持仓
                         position.quantity -= order.quantity
+                        if position.available_quantity is not None:
+                            position.available_quantity -= order.quantity
 
                         if position.quantity <= 0:
                             del self._positions[order.symbol]
@@ -743,12 +756,6 @@ class TradingService(BaseService, ModeAwareMixin):
         """获取所有持仓"""
         with self._position_lock:
             return self._positions.copy()
-
-    def get_portfolio(self, portfolio_id: str = None) -> Optional[Portfolio]:
-        """获取投资组合"""
-        portfolio_id = portfolio_id or self._default_portfolio_id
-        with self._portfolio_lock:
-            return self._portfolios.get(portfolio_id)
 
     def update_market_data(self, symbol: str, price: Decimal):
         """更新市场数据"""

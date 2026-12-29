@@ -592,9 +592,6 @@ class IStrategyPlugin(ABC, ModeAwareMixin):
         return True, ""
 
 class StrategyPluginAdapter:
-    def __init__(self):
-        self.logger = logger.bind(module=self.__class__.__name__)
-
     """策略插件适配器"""
 
     def __init__(self, plugin: IStrategyPlugin, plugin_id: str):

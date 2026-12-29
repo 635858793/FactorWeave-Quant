@@ -32,16 +32,17 @@ class ParameterSpace:
     values: Optional[List[Any]] = None
     default: Any = None
     
-    def sample(self, method: str = "random") -> Any:
-        """从参数空间采样"""
+    def sample(self, method: str = "random", rng=None) -> Any:
+        """从参数空间采样 (own Generator; never reseed global RNG)"""
+        rng = rng if rng is not None else np.random.default_rng()
         if self.type == "uniform":
-            return np.random.uniform(self.low, self.high)
+            return rng.uniform(self.low, self.high)
         elif self.type == "loguniform":
-            return np.exp(np.random.uniform(np.log(self.low), np.log(self.high)))
+            return np.exp(rng.uniform(np.log(self.low), np.log(self.high)))
         elif self.type == "categorical":
-            return np.random.choice(self.values)
+            return rng.choice(self.values)
         elif self.type == "int_uniform":
-            return int(np.random.uniform(self.low, self.high))
+            return int(rng.uniform(self.low, self.high))
         return self.default
 
 
@@ -135,13 +136,13 @@ class AutoMLOptimizer:
         self.best_score = -float('inf') if objective == ObjectiveType.MAXIMIZE else float('inf')
         self.best_params: Dict[str, Any] = {}
         
-        np.random.seed(random_state)
+        self._rng = np.random.default_rng(random_state)
     
     def _sample_params(self) -> Dict[str, Any]:
         """随机采样参数"""
         params = {}
         for name, space in self.param_space.items():
-            params[name] = space.sample()
+            params[name] = space.sample(rng=self._rng)
         return params
     
     def _cross_validate(self, params: Dict[str, Any], X: np.ndarray, y: np.ndarray, 

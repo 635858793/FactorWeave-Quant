@@ -246,12 +246,14 @@ class FallbackService:
     async def _check_data_provider_health(self) -> Dict[str, Any]:
         """检查数据提供器健康"""
         try:
-            # 模拟数据提供器健康检查
+            from core.services.unified_data_manager import get_unified_data_manager
+            manager = get_unified_data_manager()
+            healthy = manager is not None
             return {
-                "healthy": True,
-                "error_count": 0,
-                "success_count": 1,
-                "metadata": {"data_source": "simulation"}
+                "healthy": healthy,
+                "error_count": 0 if healthy else 1,
+                "success_count": 1 if healthy else 0,
+                "metadata": {"data_source": type(manager).__name__ if manager else None}
             }
         except Exception as e:
             return {
@@ -264,12 +266,13 @@ class FallbackService:
     async def _check_analysis_service_health(self) -> Dict[str, Any]:
         """检查分析服务健康"""
         try:
-            # 模拟分析服务健康检查
+            from core.services.analysis_service import AnalysisService
+            healthy = AnalysisService is not None
             return {
-                "healthy": True,
-                "error_count": 0,
-                "success_count": 1,
-                "metadata": {"analysis_capability": "available"}
+                "healthy": healthy,
+                "error_count": 0 if healthy else 1,
+                "success_count": 1 if healthy else 0,
+                "metadata": {"analysis_capability": "importable" if healthy else "unavailable"}
             }
         except Exception as e:
             return {

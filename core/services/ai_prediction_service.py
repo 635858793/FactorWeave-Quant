@@ -2355,15 +2355,6 @@ class AIPredictionService(BaseService):
 
         return factors if factors else ["无明显风险因素"]
 
-    def _get_risk_recommendations(self, risk_score: float) -> List[str]:
-        """获取风险建议"""
-        if risk_score < 0.3:
-            return ["可以适度增加仓位", "注意止盈点设置"]
-        elif risk_score < 0.6:
-            return ["保持适中仓位", "设置止损点", "密切关注市场变化"]
-        else:
-            return ["建议减少仓位", "严格止损", "避免追涨杀跌", "等待更好时机"]
-
     # 后备预测方法
     def _get_fallback_pattern_prediction(self) -> Dict[str, Any]:
         """后备形态预测"""

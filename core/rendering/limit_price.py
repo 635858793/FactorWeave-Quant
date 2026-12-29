@@ -12,8 +12,8 @@
 - 创业板（30/31）：20%
 - 科创板（68/69）：20%
 - 北交所（43/83/87/88/920）：30%
-- ST/*ST（名称含 ST）：5%（渲染层一般无名称 → 按代码板块判定；
-  ST 5% 涨停不会命中代码板块的更高幅度价 → 漏判而非误判，安全侧）
+- ST/*ST（名称含 ST）：仅主板收窄为 5%；创业板/科创板 ST 仍 20%、
+  北交所 ST 仍 30%（与 core.quant_rules 单源一致，Q34）
 - 无涨跌幅限制（上市前 5 日/退市整理等）：无上市天数信息，无法识别，
   按代码板块判定（属已知局限，文档注明）
 
@@ -45,17 +45,13 @@ def get_limit_rate(symbol='', name='') -> float:
                 'SH600519' 等格式；空串默认按主板 10%。
         name: 股票名称，含 'ST'（不分大小写）时按 5%。
     """
-    if name and 'ST' in str(name).upper():
-        return 5.0
-    digits = ''.join(ch for ch in str(symbol) if ch.isdigit())
-    s = digits[-6:] if len(digits) >= 6 else digits
-    if s.startswith(('30', '31')):          # 创业板
-        return 20.0
-    if s.startswith(('68', '69')):          # 科创板
-        return 20.0
-    if s.startswith(('43', '83', '87', '88', '92')):  # 北交所
-        return 30.0
-    return 10.0                             # 主板（600/601/603/605/609、000/001/002/003）
+    # Q34: single source = core.quant_rules.price_limit_pct. The old
+    # local table gave every ST name 5% -- including ChiNext/STAR ST
+    # (still 20%) and Beijing ST (30%); ST narrows only the main board.
+    from core.quant_rules import price_limit_pct
+    is_st = bool(name and 'ST' in str(name).upper())
+    pct = price_limit_pct(str(symbol or ''), is_st=is_st)
+    return float(pct * 100.0) if pct is not None else 0.0
 
 
 def classify_limit_up_down(closes, highs, lows, symbol='', name=''):

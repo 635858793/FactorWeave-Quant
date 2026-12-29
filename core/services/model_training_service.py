@@ -1265,10 +1265,19 @@ class ModelTrainingService(BaseService):
         validation_ratio = min(max(validation_ratio, 0.05), 0.4)
         val_size = max(1, int(total * validation_ratio))
         train_size = max(1, total - val_size)
+        # Q17: purge the label horizon at the boundary. A training
+        # label at t reads prices up to t+horizon, so the last
+        # `horizon` training rows peek into the validation window.
+        _dc=config.get('data',{}) if isinstance(config.get('data',{}),dict) else {}
+        horizon = int(config.get('prediction_horizon', config.get('horizon', _dc.get('prediction_horizon', _dc.get('horizon',0)))) or 0)
+        purge = max(0, horizon)
+        train_end = max(1, train_size - purge) if purge else train_size
+        if purge and train_end >= train_size:
+            train_end = train_size  # too little data to purge; keep 1+
 
-        train_features = features[:train_size]
-        train_targets = targets[:train_size]
-        train_future_returns = future_returns[:train_size]
+        train_features = features[:train_end]
+        train_targets = targets[:train_end]
+        train_future_returns = future_returns[:train_end]
 
         val_features = features[train_size:]
         val_targets = targets[train_size:]
@@ -1321,20 +1330,24 @@ class ModelTrainingService(BaseService):
 
             if model.is_classifier:
                 gross_returns = float(np.mean(signals * returns_array))
-                trade_changes = np.abs(np.diff(signals, prepend=signals[0]))
+                trade_changes = np.abs(np.diff(signals, prepend=0.0))  # entry from flat costs too
             else:
                 signal_directions = np.sign(signals)
                 gross_returns = float(np.mean(signal_directions * returns_array))
-                trade_changes = np.abs(np.diff(signal_directions, prepend=signal_directions[0]))
+                trade_changes = np.abs(np.diff(signal_directions, prepend=0.0))
 
             avg_trades = float(np.mean(trade_changes))
-            total_cost = cost_per_trade * float(np.sum(trade_changes))
-            net_return = gross_returns - total_cost
+            # Q18: gross_returns is a per-step MEAN; subtracting the
+            # TOTAL cost over all steps mixed units and scaled the
+            # cost drag by n. Cost per step = cost * mean(changes).
+            cost_per_step = cost_per_trade * avg_trades
+            net_return = gross_returns - cost_per_step
 
             return {
                 'gross_return': gross_returns,
                 'net_return': net_return,
                 'avg_trades_per_step': avg_trades,
+                'cost_per_step': cost_per_step,
                 'cost_per_trade': cost_per_trade
             }
         except Exception as e:
@@ -1359,17 +1372,21 @@ class ModelTrainingService(BaseService):
 
         return signal * returns_array
 
-    def _compute_walkforward_statistics(self, signal_returns: np.ndarray) -> Dict[str, float]:
+    def _compute_walkforward_statistics(self, signal_returns: np.ndarray, horizon: int = 1) -> Dict[str, float]:
         if signal_returns is None or len(signal_returns) == 0:
             return {}
 
+        if horizon and horizon>1:
+            signal_returns = signal_returns[::int(horizon)]  # non-overlapping: overlapping horizon returns double-count
         cumulative = np.cumsum(signal_returns)
         total_return = float(cumulative[-1]) if len(cumulative) else 0.0
         mean_return = float(np.mean(signal_returns))
         std_return = float(np.std(signal_returns))
         sharpe = 0.0
         if std_return > 1e-9:
-            sharpe = float((mean_return / std_return) * math.sqrt(len(signal_returns)))
+            # Q18: annualised Sharpe scales by sqrt(periods/year);
+            # sqrt(n) is a t-statistic that grows with sample size.
+            sharpe = float((mean_return / std_return) * math.sqrt(252/max(1,horizon)))
 
         peak = np.maximum.accumulate(cumulative)
         drawdown = cumulative - peak
@@ -1438,13 +1455,14 @@ class ModelTrainingService(BaseService):
                 raise ValueError(f"数据长度不足，无法生成预测视窗({horizon})")
 
             close = df['close'].astype(float)
-            future_close = close.shift(-horizon)
-            future_return = ((future_close - close) / close.replace(0, np.nan)).fillna(0)
+            entry = close.shift(-1)  # signal at t close, enter next bar
+            future_close = close.shift(-(horizon+1))
+            future_return = ((future_close - entry) / entry.replace(0, np.nan)).fillna(0)
 
             aligned_future_return = future_return.iloc[:-horizon].fillna(0)
 
             if model_type == 'price':
-                target = (future_close - close).iloc[:-horizon].fillna(0)
+                target = (future_close - entry).iloc[:-horizon].fillna(0)
             else:
                 threshold = float(config.get('classification_threshold', 0.003))
                 labels = np.where(future_return > threshold, 1,
@@ -1922,7 +1940,7 @@ class ModelTrainingService(BaseService):
                 metrics.update(cost_metrics)
                 if evaluation_returns is not None and len(evaluation_returns) == len(predictions):
                     walk_returns = self._compute_signal_returns(model, predictions, evaluation_returns)
-                    walk_metrics = self._compute_walkforward_statistics(walk_returns)
+                    walk_metrics = self._compute_walkforward_statistics(walk_returns, horizon=int(config.get('prediction_horizon', (config.get('data',{}) or {}).get('prediction_horizon',1)) or 1))
                     if walk_metrics:
                         metrics['walk_forward'] = walk_metrics
             else:

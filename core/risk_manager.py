@@ -86,7 +86,17 @@ class RiskManager:
             logger.error(f"加载风险控制参数失败: {str(e)}")
             logger.warning("使用默认风险控制参数")
 
-    def check_trade(self, signal: float, price: float, current_equity: float) -> bool:
+    def reset(self) -> None:
+        """Q32: clear per-run state (positions/equity/peak) so a reused
+        manager does not judge a new backtest against the previous
+        run's peak equity. Config parameters are kept."""
+        self.current_positions = {}
+        self.current_equity = 0
+        self.peak_equity = 0
+
+    def check_trade(self, signal: float, price: float, current_equity: float,
+                    is_closing: bool = False,
+                    stock_code: str = 'backtest', amount: float = None) -> bool:
         """回测引擎集成的交易风险检查（简化接口）
 
         Args:
@@ -105,12 +115,20 @@ class RiskManager:
                 self.initialized = True
 
             self.current_equity = current_equity
+            self.peak_equity = max(getattr(self,'peak_equity',0) or 0, current_equity)
+
+            # Q32: risk rules gate OPENING only. Blocking a close
+            # (drawdown/stop-loss checks returning False on a sell)
+            # traps the position in exactly the loss it must exit.
+            if is_closing or (signal < 0
+                              and stock_code in self.current_positions):
+                return True
 
             signal_type = 'buy' if signal > 0 else 'sell'
             signal_dict = {
                 'type': signal_type,
-                'stock_code': 'backtest',
-                'amount': current_equity * self.max_single_position,
+                'stock_code': stock_code,
+                'amount': amount if amount is not None else current_equity * self.max_single_position,
                 'price': price
             }
 
