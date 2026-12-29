@@ -16,6 +16,7 @@ from PyQt5.QtCore import Qt, pyqtSignal
 from PyQt5.QtGui import QFont
 
 from .base_dialog import BaseDialog
+from core.utils.user_error import show_user_error
 
 logger = logger
 
@@ -508,7 +509,7 @@ class AlertRuleDialog(BaseDialog):
             )
 
         except Exception as e:
-            QMessageBox.critical(self, "测试失败", f"规则测试失败: {e}")
+            show_user_error(self, "测试失败", e, context='规则测试失败:', level='critical')
 
     def accept_rule(self):
         """接受规则"""

@@ -29,6 +29,7 @@ from core.events import get_event_bus
 from core.plugin_types import AssetType
 
 from .base_dialog import BaseDialog
+from core.utils.user_error import show_user_error
 
 
 class AccountManagementDialog(BaseDialog):
@@ -382,7 +383,7 @@ class AccountManagementDialog(BaseDialog):
                     QMessageBox.warning(self, '失败', '账户删除失败')
         except Exception as e:
             logger.error(f"删除账户失败: {e}")
-            QMessageBox.critical(self, '错误', f'删除账户失败: {str(e)}')
+            show_user_error(self, '错误', e, context='删除账户失败:', level='critical')
 
     def load_positions(self):
         """加载持仓列表"""
@@ -1348,7 +1349,7 @@ class CreateAccountDialog(QDialog):
 
         except Exception as e:
             logger.error(f"创建账户失败: {e}")
-            QMessageBox.critical(self, '错误', f'创建账户失败: {str(e)}')
+            show_user_error(self, '错误', e, context='创建账户失败:', level='critical')
 
 
 class AccountDetailDialog(QDialog):
@@ -1862,7 +1863,7 @@ class EditAccountDialog(QDialog):
 
         except Exception as e:
             logger.error(f"更新账户失败: {e}")
-            QMessageBox.critical(self, '错误', f'更新账户失败: {str(e)}')
+            show_user_error(self, '错误', e, context='更新账户失败:', level='critical')
 
 
     def show_simnow_config_dialog(self):
@@ -1898,7 +1899,7 @@ class EditAccountDialog(QDialog):
                     
         except Exception as e:
             logger.error(f"显示SimNow配置对话框失败: {e}")
-            QMessageBox.critical(self, "错误", f"显示SimNow配置对话框失败: {e}")
+            show_user_error(self, "错误", e, context='显示SimNow配置对话框失败:', level='critical')
 
 
 class SimNowConfigDialog(QDialog):

@@ -4,6 +4,7 @@ from PyQt5.QtWidgets import QDialog, QVBoxLayout, QHBoxLayout, QLabel, QSpinBox,
 from PyQt5.QtCore import Qt
 
 from .base_dialog import BaseDialog
+from core.utils.user_error import show_user_error
 
 SETTINGS_FILE = os.path.join(os.path.dirname(
     __file__), '../../config/interval_stat_settings.json')
@@ -285,7 +286,7 @@ class IntervalStatSettingsDialog(BaseDialog):
                 dlg = IntervalStatSettingsDialog(self.parent())
                 dlg.exec_()
             except Exception as e:
-                QMessageBox.warning(self, "导入失败", str(e))
+                show_user_error(self, "导入失败", e, context='', level='warning')
 
     def export_settings(self):
         file_path, _ = QFileDialog.getSaveFileName(
@@ -297,7 +298,7 @@ class IntervalStatSettingsDialog(BaseDialog):
                     json.dump(self.settings, f, ensure_ascii=False, indent=2)
                 QMessageBox.information(self, "导出成功", f"规则已导出到: {file_path}")
             except Exception as e:
-                QMessageBox.warning(self, "导出失败", str(e))
+                show_user_error(self, "导出失败", e, context='', level='warning')
 
     def save(self):
         if sum(slider.value() for slider in self.weight_sliders.values()) != 100:

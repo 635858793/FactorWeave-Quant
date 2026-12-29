@@ -58,6 +58,14 @@ except ImportError:
 # 假设有全局data_manager实例
 from core.services.unified_data_manager import get_unified_data_manager
 from core.containers import get_service_container
+from core.security.cwe_defenses import sanitize_error_message as _sanitize_err
+import math as _math
+def _safe_err(e): return _sanitize_err(e)
+def _json_safe(o):
+    if isinstance(o, float): return o if _math.isfinite(o) else None
+    if isinstance(o, dict): return {k: _json_safe(v) for k, v in o.items()}
+    if isinstance(o, (list, tuple)): return [_json_safe(v) for v in o]
+    return o
 
 class _LazyDataManager:
     """Import/init DB on first use, not at module import (Docker health)."""
@@ -336,13 +344,13 @@ def run_backtest(params: Dict[str, Any]):
             logger.warning(f"回测风险报告附加失败(降级, 不影响回测结果): {risk_err}")
 
         logger.info(f"回测完成，结果: {list(result.keys()) if isinstance(result, dict) else '非dict'}")
-        return {"result": "success", "metrics": result}
+        return {"result": "success", "metrics": _json_safe(result)}
 
     except HTTPException:
         raise
     except Exception as e:
         logger.error(f"回测执行失败: {e}")
-        return {"result": "error", "error": str(e), "metrics": {}}
+        return {"result": "error", "error": _safe_err(e), "metrics": {}}
 
 
 def _run_portfolio_backtest(params: Dict[str, Any]) -> Dict[str, Any]:
@@ -436,7 +444,7 @@ def _run_portfolio_backtest(params: Dict[str, Any]) -> Dict[str, Any]:
         raise
     except Exception as e:
         logger.error(f"组合回测执行失败: {e}")
-        return {"result": "error", "error": str(e), "metrics": {}}
+        return {"result": "error", "error": _safe_err(e), "metrics": {}}
 
 
 @app.post("/api/analyze")
@@ -489,7 +497,7 @@ def run_analysis(params: Dict[str, Any]):
         raise
     except Exception as e:
         logger.error(f"分析执行失败: {e}")
-        return {"result": "error", "error": str(e), "analysis": {}}
+        return {"result": "error", "error": _safe_err(e), "analysis": {}}
 
 
 @app.post("/api/ai/select_stocks")
@@ -640,7 +648,7 @@ def ai_recommend_strategy(params: Dict[str, Any]):
                 logger.error(f"评估策略 {strategy_id} 失败: {e}")
                 strategy_scores[strategy_id] = {
                     'score': 0.3,
-                    'error': str(e)
+                    'error': _safe_err(e)
                 }
         
         # 根据风险偏好调整评分
@@ -751,11 +759,11 @@ def ai_recommend_strategy(params: Dict[str, Any]):
         return {
             "recommended": recommended,
             "confidence": 0.3,
-            "reason": f"推荐过程出错: {str(e)}，返回默认策略",
+            "reason": "推荐过程出错，返回默认策略",
             "market_analysis": {},
             "strategy_scores": {},
             "risk_metrics": {},
-            "error": str(e)
+            "error": _safe_err(e)
         }
 
 
@@ -830,6 +838,8 @@ def ai_optimize_params(params: Dict[str, Any]):
         total_combinations = 1
         for v in param_values:
             total_combinations *= len(v)
+        if total_combinations > 10000:
+            return {"result": "error", "error": f"参数组合数 {total_combinations} 超过上限 10000", "best_params": {}, "best_score": 0, "history": []}
         logger.info(f"AI参数优化开始: 策略={strategy}, 参数组合数={total_combinations}")
 
         for idx, param_combo in enumerate(product(*param_values)):
@@ -901,7 +911,7 @@ def ai_optimize_params(params: Dict[str, Any]):
         logger.error(f"参数优化失败: {e}")
         return {
             "result": "error",
-            "error": str(e),
+            "error": _safe_err(e),
             "best_params": {},
             "best_score": 0,
             "history": []
@@ -1048,7 +1058,7 @@ def ai_diagnosis(params: Dict[str, Any]):
         logger.error(f"AI诊断失败: {e}")
         return {
             "diagnosis": "诊断过程出错",
-            "suggestion": f"请检查输入参数，错误信息: {str(e)[:50]}"
+            "suggestion": "请检查输入参数"
         }
 
 # ===========================================
@@ -1087,7 +1097,7 @@ def get_strategy_performance_metrics():
         raise
     except Exception as e:
         logger.error(f"获取性能指标失败: {e}")
-        raise HTTPException(status_code=500, detail=f"获取性能指标失败: {str(e)}")
+        raise HTTPException(status_code=500, detail="获取性能指标失败")
 
 
 @app.get("/api/strategy/performance/report")
@@ -1121,7 +1131,7 @@ def get_strategy_performance_report():
         raise
     except Exception as e:
         logger.error(f"获取性能报告失败: {e}")
-        raise HTTPException(status_code=500, detail=f"获取性能报告失败: {str(e)}")
+        raise HTTPException(status_code=500, detail="获取性能报告失败")
 
 
 @app.get("/api/strategy/performance/health")
@@ -1156,7 +1166,7 @@ def get_strategy_health_status():
         raise
     except Exception as e:
         logger.error(f"获取健康状态失败: {e}")
-        raise HTTPException(status_code=500, detail=f"获取健康状态失败: {str(e)}")
+        raise HTTPException(status_code=500, detail="获取健康状态失败")
 
 # ===========================================
 # 策略模板管理API
@@ -1225,7 +1235,7 @@ def get_strategy_templates(
         raise
     except Exception as e:
         logger.error(f"获取策略模板失败: {e}")
-        raise HTTPException(status_code=500, detail=f"获取策略模板失败: {str(e)}")
+        raise HTTPException(status_code=500, detail="获取策略模板失败")
 
 
 @app.get("/api/strategy/templates/{template_id}")
@@ -1273,7 +1283,7 @@ def get_strategy_template(template_id: str, request: Request):
         raise
     except Exception as e:
         logger.error(f"获取策略模板失败: {e}")
-        raise HTTPException(status_code=500, detail=f"获取策略模板失败: {str(e)}")
+        raise HTTPException(status_code=500, detail="获取策略模板失败")
 
 
 @app.post("/api/strategy/templates")
@@ -1344,7 +1354,7 @@ def create_strategy_template(params: Dict[str, Any], request: Request):
         raise
     except Exception as e:
         logger.error(f"创建策略模板失败: {e}")
-        raise HTTPException(status_code=500, detail=f"创建策略模板失败: {str(e)}")
+        raise HTTPException(status_code=500, detail="创建策略模板失败")
 
 
 @app.put("/api/strategy/templates/{template_id}")
@@ -1411,7 +1421,7 @@ def update_strategy_template(template_id: str, params: Dict[str, Any], request: 
         raise
     except Exception as e:
         logger.error(f"更新策略模板失败: {e}")
-        raise HTTPException(status_code=500, detail=f"更新策略模板失败: {str(e)}")
+        raise HTTPException(status_code=500, detail="更新策略模板失败")
 
 
 @app.delete("/api/strategy/templates/{template_id}")
@@ -1449,7 +1459,7 @@ def delete_strategy_template(template_id: str, request: Request):
         raise
     except Exception as e:
         logger.error(f"删除策略模板失败: {e}")
-        raise HTTPException(status_code=500, detail=f"删除策略模板失败: {str(e)}")
+        raise HTTPException(status_code=500, detail="删除策略模板失败")
 
 
 @app.post("/api/strategy/templates/{template_id}/apply")
@@ -1513,7 +1523,7 @@ def apply_strategy_template(template_id: str, params: Dict[str, Any], request: R
         raise
     except Exception as e:
         logger.error(f"应用策略模板失败: {e}")
-        raise HTTPException(status_code=500, detail=f"应用策略模板失败: {str(e)}")
+        raise HTTPException(status_code=500, detail="应用策略模板失败")
 
 
 # ===========================================
@@ -1561,7 +1571,7 @@ def get_strategy_groups(request: Request):
         raise
     except Exception as e:
         logger.error(f"获取策略分组失败: {e}")
-        raise HTTPException(status_code=500, detail=f"获取策略分组失败: {str(e)}")
+        raise HTTPException(status_code=500, detail="获取策略分组失败")
 
 
 @app.get("/api/strategy/groups/{group_id}")
@@ -1605,7 +1615,7 @@ def get_strategy_group(group_id: str, request: Request):
         raise
     except Exception as e:
         logger.error(f"获取策略分组失败: {e}")
-        raise HTTPException(status_code=500, detail=f"获取策略分组失败: {str(e)}")
+        raise HTTPException(status_code=500, detail="获取策略分组失败")
 
 
 @app.get("/api/strategy/groups/{group_id}/strategies")
@@ -1651,7 +1661,7 @@ def get_strategies_by_group(group_id: str, request: Request):
         raise
     except Exception as e:
         logger.error(f"获取分组策略失败: {e}")
-        raise HTTPException(status_code=500, detail=f"获取分组策略失败: {str(e)}")
+        raise HTTPException(status_code=500, detail="获取分组策略失败")
 
 
 @app.post("/api/strategy/groups")
@@ -1713,7 +1723,7 @@ def create_strategy_group(params: Dict[str, Any], request: Request):
         raise
     except Exception as e:
         logger.error(f"创建策略分组失败: {e}")
-        raise HTTPException(status_code=500, detail=f"创建策略分组失败: {str(e)}")
+        raise HTTPException(status_code=500, detail="创建策略分组失败")
 
 
 @app.put("/api/strategy/groups/{group_id}")
@@ -1776,7 +1786,7 @@ def update_strategy_group(group_id: str, params: Dict[str, Any], request: Reques
         raise
     except Exception as e:
         logger.error(f"更新策略分组失败: {e}")
-        raise HTTPException(status_code=500, detail=f"更新策略分组失败: {str(e)}")
+        raise HTTPException(status_code=500, detail="更新策略分组失败")
 
 
 @app.delete("/api/strategy/groups/{group_id}")
@@ -1814,7 +1824,7 @@ def delete_strategy_group(group_id: str, request: Request):
         raise
     except Exception as e:
         logger.error(f"删除策略分组失败: {e}")
-        raise HTTPException(status_code=500, detail=f"删除策略分组失败: {str(e)}")
+        raise HTTPException(status_code=500, detail="删除策略分组失败")
 
 
 @app.post("/api/strategy/{strategy_id:(?!batch$)[^/]+}/group")
@@ -1859,7 +1869,7 @@ def assign_strategy_to_group(strategy_id: str, params: Dict[str, Any], request: 
         raise
     except Exception as e:
         logger.error(f"分配策略到分组失败: {e}")
-        raise HTTPException(status_code=500, detail=f"分配策略到分组失败: {str(e)}")
+        raise HTTPException(status_code=500, detail="分配策略到分组失败")
 
 
 @app.get("/api/strategy/tags")
@@ -1889,7 +1899,7 @@ def get_all_strategy_tags(request: Request):
         raise
     except Exception as e:
         logger.error(f"获取策略标签失败: {e}")
-        raise HTTPException(status_code=500, detail=f"获取策略标签失败: {str(e)}")
+        raise HTTPException(status_code=500, detail="获取策略标签失败")
 
 
 @app.get("/api/strategy/tags/statistics")
@@ -1919,7 +1929,7 @@ def get_tag_statistics(request: Request):
         raise
     except Exception as e:
         logger.error(f"获取标签统计失败: {e}")
-        raise HTTPException(status_code=500, detail=f"获取标签统计失败: {str(e)}")
+        raise HTTPException(status_code=500, detail="获取标签统计失败")
 
 
 @app.get("/api/strategy/by-tags")
@@ -1972,7 +1982,7 @@ def get_strategies_by_tags(
         raise
     except Exception as e:
         logger.error(f"按标签获取策略失败: {e}")
-        raise HTTPException(status_code=500, detail=f"按标签获取策略失败: {str(e)}")
+        raise HTTPException(status_code=500, detail="按标签获取策略失败")
 
 
 @app.post("/api/strategy/{strategy_id:(?!batch$)[^/]+}/tags")
@@ -2018,7 +2028,7 @@ def add_strategy_tags(strategy_id: str, params: Dict[str, Any], request: Request
         raise
     except Exception as e:
         logger.error(f"添加策略标签失败: {e}")
-        raise HTTPException(status_code=500, detail=f"添加策略标签失败: {str(e)}")
+        raise HTTPException(status_code=500, detail="添加策略标签失败")
 
 
 @app.delete("/api/strategy/{strategy_id:(?!batch$)[^/]+}/tags")
@@ -2064,7 +2074,7 @@ def remove_strategy_tags(strategy_id: str, params: Dict[str, Any], request: Requ
         raise
     except Exception as e:
         logger.error(f"移除策略标签失败: {e}")
-        raise HTTPException(status_code=500, detail=f"移除策略标签失败: {str(e)}")
+        raise HTTPException(status_code=500, detail="移除策略标签失败")
 
 
 @app.post("/api/strategy/batch/group")
@@ -2107,7 +2117,7 @@ def batch_update_strategy_group(params: Dict[str, Any], request: Request):
         raise
     except Exception as e:
         logger.error(f"批量更新策略分组失败: {e}")
-        raise HTTPException(status_code=500, detail=f"批量更新策略分组失败: {str(e)}")
+        raise HTTPException(status_code=500, detail="批量更新策略分组失败")
 
 
 @app.post("/api/strategy/batch/tags")
@@ -2151,7 +2161,7 @@ def batch_add_strategy_tags(params: Dict[str, Any], request: Request):
         raise
     except Exception as e:
         logger.error(f"批量添加策略标签失败: {e}")
-        raise HTTPException(status_code=500, detail=f"批量添加策略标签失败: {str(e)}")
+        raise HTTPException(status_code=500, detail="批量添加策略标签失败")
 
 
 # ===========================================
@@ -2207,7 +2217,7 @@ def get_sector_fund_flow_ranking(
         raise
     except Exception as e:
         logger.error(f"获取板块资金流排行榜失败: {e}")
-        raise HTTPException(status_code=500, detail=f"获取板块资金流排行榜失败: {str(e)}")
+        raise HTTPException(status_code=500, detail="获取板块资金流排行榜失败")
 
 
 @app.get("/api/sector/fund-flow/trend/{sector_id}")
@@ -2258,7 +2268,7 @@ def get_sector_historical_trend(
         raise
     except Exception as e:
         logger.error(f"获取板块历史趋势失败: {e}")
-        raise HTTPException(status_code=500, detail=f"获取板块历史趋势失败: {str(e)}")
+        raise HTTPException(status_code=500, detail="获取板块历史趋势失败")
 
 
 @app.get("/api/sector/fund-flow/intraday/{sector_id}")
@@ -2321,7 +2331,7 @@ def get_sector_intraday_flow(
         raise
     except Exception as e:
         logger.error(f"获取板块分时资金流失败: {e}")
-        raise HTTPException(status_code=500, detail=f"获取板块分时资金流失败: {str(e)}")
+        raise HTTPException(status_code=500, detail="获取板块分时资金流失败")
 
 
 @app.post("/api/sector/fund-flow/import")
@@ -2396,7 +2406,7 @@ def import_sector_historical_data(params: Dict[str, Any]):
         raise
     except Exception as e:
         logger.error(f"导入板块历史数据失败: {e}")
-        raise HTTPException(status_code=500, detail=f"导入板块历史数据失败: {str(e)}")
+        raise HTTPException(status_code=500, detail="导入板块历史数据失败")
 
 
 @app.get("/api/sector/fund-flow/status")
@@ -2440,7 +2450,7 @@ def get_sector_service_status():
         logger.error(f"获取板块服务状态失败: {e}")
         return {
             "status": "error",
-            "message": f"获取服务状态失败: {str(e)}",
+            "message": "获取服务状态失败",
             "data_sources": []
         }
 
@@ -2611,7 +2621,7 @@ async def warm_hybrid_cache(params: Dict[str, Any]):
         raise
     except Exception as e:
         logger.error(f"缓存预热失败: {e}")
-        raise HTTPException(status_code=500, detail=f"缓存预热失败: {str(e)}")
+        raise HTTPException(status_code=500, detail="缓存预热失败")
 
 @app.delete("/api/hybrid/cache")
 async def clear_hybrid_cache():
@@ -2638,7 +2648,7 @@ async def clear_hybrid_cache():
         raise
     except Exception as e:
         logger.error(f"缓存清空失败: {e}")
-        raise HTTPException(status_code=500, detail=f"缓存清空失败: {str(e)}")
+        raise HTTPException(status_code=500, detail="缓存清空失败")
 
 # 后续可扩展：用户认证、插件注册、WebHook等
 

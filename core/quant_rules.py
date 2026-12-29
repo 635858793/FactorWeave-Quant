@@ -143,6 +143,10 @@ def tradeability(code: str, price: float, prev_close: Optional[float] = None,
         return Tradeability(False, False, "invalid_price")
     if is_suspended(volume, tradestatus):
         return Tradeability(False, False, "suspended")
+    if infer_market(code) is None:
+        return Tradeability(False, False, "unknown_code")
+    if prev_close is None:
+        return Tradeability(False, False, "missing_prev_close")
     can_buy = can_sell = True
     reason = ""
     if prev_close is not None:

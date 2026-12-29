@@ -717,7 +717,7 @@ class RealtimeComputeEngine:
                     logger.warning(f"公式包含禁用名称: {_n.id}"); return None
                 if isinstance(_n, _ast.Attribute) and _n.attr not in _ok_attrs:
                     logger.warning(f"公式包含禁用属性: {_n.attr}"); return None
-                if isinstance(_n, (_ast.Import, _ast.ImportFrom, _ast.Lambda)):
+                if isinstance(_n, (_ast.Import, _ast.ImportFrom, _ast.Lambda, _ast.Pow)):
                     return None
             safe_namespace = {
                 'abs': abs,

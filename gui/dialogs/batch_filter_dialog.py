@@ -22,6 +22,7 @@ from PyQt5.QtCore import Qt, pyqtSignal, QTimer, QDate
 from PyQt5.QtGui import QFont, QIcon, QPalette
 
 from .base_dialog import BaseDialog
+from core.utils.user_error import show_user_error
 
 logger = logger
 
@@ -778,7 +779,7 @@ class CompactAdvancedFilterDialog(BaseDialog):
             self.filters_applied.emit(filters)
             self.accept()
         except Exception as e:
-            QMessageBox.warning(self, "错误", f"应用筛选条件时出错:\n{e}")
+            show_user_error(self, "错误", e, context='应用筛选条件时出错:', level='warning')
 
     def update_preview_data(self, total_count, matched_count, sample_data):
         """更新预览数据"""

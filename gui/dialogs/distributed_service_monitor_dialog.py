@@ -15,6 +15,7 @@ from typing import List, Dict, Any
 import uuid
 
 from .base_dialog import BaseDialog
+from core.utils.user_error import show_user_error
 
 
 class NodeStatsWorker(QThread):
@@ -167,7 +168,7 @@ class CreateTaskDialog(QDialog):
             try:
                 json.loads(params_text)
             except json.JSONDecodeError as e:
-                QMessageBox.warning(self, "参数错误", f"任务参数JSON格式错误:\n{e}")
+                show_user_error(self, "参数错误", e, context='任务参数JSON格式错误:', level='warning')
                 return
 
         self.accept()
@@ -464,7 +465,7 @@ class DistributedServiceMonitorDialog(BaseDialog):
 
         except Exception as e:
             logger.error(f"刷新节点列表失败: {e}")
-            QMessageBox.warning(self, "错误", f"刷新节点列表失败: {e}")
+            show_user_error(self, "错误", e, context='刷新节点列表失败:', level='warning')
 
     def refresh_tasks(self):
         """刷新任务列表"""
@@ -630,7 +631,7 @@ class DistributedServiceMonitorDialog(BaseDialog):
 
             except Exception as e:
                 logger.error(f"添加节点失败: {e}")
-                QMessageBox.critical(self, "错误", f"添加节点失败: {e}")
+                show_user_error(self, "错误", e, context='添加节点失败:', level='critical')
 
     def remove_node(self):
         selected_rows = self.nodes_table.selectedItems()
@@ -656,7 +657,7 @@ class DistributedServiceMonitorDialog(BaseDialog):
                     QMessageBox.warning(self, "失败", "移除节点失败")
             except Exception as e:
                 logger.error(f"移除节点失败: {e}")
-                QMessageBox.critical(self, "错误", f"移除节点失败: {e}")
+                show_user_error(self, "错误", e, context='移除节点失败:', level='critical')
 
     def test_node(self):
         selected_rows = self.nodes_table.selectedItems()
@@ -685,7 +686,7 @@ class DistributedServiceMonitorDialog(BaseDialog):
 
         except Exception as e:
             logger.error(f"测试节点失败: {e}")
-            QMessageBox.critical(self, "错误", f"测试节点失败: {e}")
+            show_user_error(self, "错误", e, context='测试节点失败:', level='critical')
 
     def toggle_nodes_auto_refresh(self):
         if self.auto_refresh_nodes_btn.isChecked():
@@ -723,7 +724,7 @@ class DistributedServiceMonitorDialog(BaseDialog):
 
             except Exception as e:
                 logger.error(f"创建任务失败: {e}")
-                QMessageBox.critical(self, "错误", f"创建任务失败: {e}")
+                show_user_error(self, "错误", e, context='创建任务失败:', level='critical')
 
     def cancel_task(self):
         selected_rows = self.tasks_table.selectedItems()
@@ -749,7 +750,7 @@ class DistributedServiceMonitorDialog(BaseDialog):
                     QMessageBox.warning(self, "失败", "取消任务失败")
             except Exception as e:
                 logger.error(f"取消任务失败: {e}")
-                QMessageBox.critical(self, "错误", f"取消任务失败: {e}")
+                show_user_error(self, "错误", e, context='取消任务失败:', level='critical')
 
     def retry_task(self):
         selected_rows = self.tasks_table.selectedItems()
@@ -769,7 +770,7 @@ class DistributedServiceMonitorDialog(BaseDialog):
                 QMessageBox.warning(self, "失败", "重试任务失败")
         except Exception as e:
             logger.error(f"重试任务失败: {e}")
-            QMessageBox.critical(self, "错误", f"重试任务失败: {e}")
+            show_user_error(self, "错误", e, context='重试任务失败:', level='critical')
 
     def clear_queue(self):
         reply = QMessageBox.question(
@@ -784,7 +785,7 @@ class DistributedServiceMonitorDialog(BaseDialog):
                 self.refresh_all()
             except Exception as e:
                 logger.error(f"清空队列失败: {e}")
-                QMessageBox.critical(self, "错误", f"清空队列失败: {e}")
+                show_user_error(self, "错误", e, context='清空队列失败:', level='critical')
 
     def closeEvent(self, event):
         self.update_timer.stop()

@@ -28,6 +28,7 @@ from core.performance import get_performance_monitor
 from core.events import AnalysisCompleteEvent, UIDataReadyEvent
 from core.services.analysis_service import AnalysisService
 from core.services.backtest_result_manager import BacktestResultManager, BacktestResult
+from core.utils.user_error import show_user_error
 
 # 导入完整的技术分析标签页
 try:
@@ -2132,7 +2133,7 @@ class RightPanel(BasePanel):
         except Exception as e:
             logger.error(f"刷新行业数据失败: {e}")
             logger.error(traceback.format_exc())
-            QMessageBox.critical(self, "错误", f"刷新失败: {str(e)}")
+            show_user_error(self, "错误", e, context='刷新失败:', level='critical')
             
             refresh_btn = self.get_widget('refresh_industry_btn')
             if refresh_btn:
@@ -2181,7 +2182,7 @@ class RightPanel(BasePanel):
             logger.error(f"获取行业数据失败: {e}")
             logger.error(traceback.format_exc())
             from PyQt5.QtWidgets import QMessageBox
-            QMessageBox.critical(self, "错误", f"获取数据失败: {str(e)}")
+            show_user_error(self, "错误", e, context='获取数据失败:', level='critical')
             
             refresh_btn = self.get_widget('refresh_industry_btn')
             if refresh_btn:

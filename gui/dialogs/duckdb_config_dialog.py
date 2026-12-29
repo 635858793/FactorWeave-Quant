@@ -29,6 +29,7 @@ from PyQt5.QtCore import Qt, QThread, pyqtSignal, QTimer
 from PyQt5.QtGui import QFont, QIcon, QPixmap, QPalette, QColor
 
 from .base_dialog import BaseDialog
+from core.utils.user_error import show_user_error
 
 # 添加项目根目录到路径
 project_root = Path(__file__).parent.parent.parent
@@ -716,7 +717,7 @@ class DuckDBConfigDialog(BaseDialog):
 
         except Exception as e:
             logger.error(f"加载配置配置文件失败: {e}")
-            QMessageBox.warning(self, "错误", f"加载配置配置文件失败: {e}")
+            show_user_error(self, "错误", e, context='加载配置配置文件失败:', level='warning')
 
     def on_profile_selected(self):
         """配置选择事件"""
@@ -867,7 +868,7 @@ class DuckDBConfigDialog(BaseDialog):
 
         except Exception as e:
             logger.error(f"保存配置失败: {e}")
-            QMessageBox.warning(self, "错误", f"保存配置失败: {e}")
+            show_user_error(self, "错误", e, context='保存配置失败:', level='warning')
 
     def create_new_profile(self):
         """创建新配置"""
@@ -895,7 +896,7 @@ class DuckDBConfigDialog(BaseDialog):
 
         except Exception as e:
             logger.error(f"创建新配置失败: {e}")
-            QMessageBox.warning(self, "错误", f"创建新配置失败: {e}")
+            show_user_error(self, "错误", e, context='创建新配置失败:', level='warning')
 
     def clone_current_profile(self):
         """克隆当前配置"""
@@ -922,7 +923,7 @@ class DuckDBConfigDialog(BaseDialog):
 
         except Exception as e:
             logger.error(f"克隆配置失败: {e}")
-            QMessageBox.warning(self, "错误", f"克隆配置失败: {e}")
+            show_user_error(self, "错误", e, context='克隆配置失败:', level='warning')
 
     def delete_current_profile(self):
         """删除当前配置"""
@@ -955,7 +956,7 @@ class DuckDBConfigDialog(BaseDialog):
 
             except Exception as e:
                 logger.error(f"删除配置失败: {e}")
-                QMessageBox.warning(self, "错误", f"删除配置失败: {e}")
+                show_user_error(self, "错误", e, context='删除配置失败:', level='warning')
 
     def show_profile_context_menu(self, position):
         """显示配置右键菜单"""
@@ -999,7 +1000,7 @@ class DuckDBConfigDialog(BaseDialog):
 
         except Exception as e:
             logger.error(f"激活配置失败: {e}")
-            QMessageBox.warning(self, "错误", f"激活配置失败: {e}")
+            show_user_error(self, "错误", e, context='激活配置失败:', level='warning')
 
     def test_current_config(self):
         """测试当前配置"""
@@ -1060,7 +1061,7 @@ class DuckDBConfigDialog(BaseDialog):
 
         except Exception as e:
             logger.error(f"保存测试结果失败: {e}")
-            QMessageBox.warning(self, "警告", f"测试完成但保存结果失败: {e}")
+            show_user_error(self, "警告", e, context='测试完成但保存结果失败:', level='warning')
 
     def on_test_failed(self, error_message: str):
         """测试失败"""
@@ -1118,7 +1119,7 @@ class DuckDBConfigDialog(BaseDialog):
 
             except Exception as e:
                 logger.error(f"应用配置失败: {e}")
-                QMessageBox.warning(self, "错误", f"应用配置失败: {e}")
+                show_user_error(self, "错误", e, context='应用配置失败:', level='warning')
 
     def _apply_profile_to_manager(self, profile: 'DuckDBConfigProfile') -> bool:
         """R289：将高级配置 profile 注入全局 DuckDBConnectionManager（真正生效）
@@ -1211,7 +1212,7 @@ def show_duckdb_config_dialog(parent=None):
     except Exception as e:
         logger.error(f"显示DuckDB配置对话框失败: {e}")
         if parent:
-            QMessageBox.warning(parent, "错误", f"无法打开DuckDB配置对话框: {e}")
+            show_user_error(parent, "错误", e, context='无法打开DuckDB配置对话框:', level='warning')
         return QDialog.Rejected
 
 if __name__ == '__main__':

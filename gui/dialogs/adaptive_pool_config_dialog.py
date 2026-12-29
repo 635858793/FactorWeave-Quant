@@ -19,6 +19,7 @@ from loguru import logger
 from typing import Dict, Any
 
 from .base_dialog import BaseDialog
+from core.utils.user_error import show_user_error
 
 
 class AdaptivePoolConfigDialog(BaseDialog):
@@ -302,4 +303,4 @@ class AdaptivePoolConfigDialog(BaseDialog):
 
         except Exception as e:
             logger.error(f"保存配置失败: {e}")
-            QMessageBox.critical(self, "错误", f"保存配置失败: {e}")
+            show_user_error(self, "错误", e, context='保存配置失败:', level='critical')

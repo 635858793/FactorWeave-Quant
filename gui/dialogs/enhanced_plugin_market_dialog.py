@@ -23,6 +23,7 @@ from plugins.plugin_market import PluginMarket, PluginInfo as MarketPluginInfo
 from core.plugin_types import PluginType, PluginCategory
 from plugins.development.plugin_sdk import PluginSDK
 from core.plugin_manager import PluginManager, PluginInfo
+from core.utils.user_error import show_user_error
 
 class PluginSearchThread(QThread):
     """插件搜索线程"""
@@ -457,7 +458,7 @@ class EnhancedPluginMarketDialog(BaseDialog):
 
     def on_search_failed(self, error: str):
         """搜索失败处理"""
-        QMessageBox.warning(self, "搜索失败", f"搜索插件时发生错误:\n{error}")
+        show_user_error(self, "搜索失败", error, context='搜索插件时发生错误:', level='warning')
         self.status_label.setText("搜索失败")
 
     def display_plugins(self, plugins: List[MarketPluginInfo]):
@@ -493,7 +494,7 @@ class EnhancedPluginMarketDialog(BaseDialog):
                 self, "安装插件", f"插件 {plugin_name} 安装功能正在开发中")
             self.status_label.setText(f"插件 {plugin_name} 安装中...")
         except Exception as e:
-            QMessageBox.warning(self, "安装失败", f"安装插件时发生错误:\n{e}")
+            show_user_error(self, "安装失败", e, context='安装插件时发生错误:', level='warning')
 
     def show_plugin_details(self, plugin_name: str):
         """显示插件详情"""
@@ -502,7 +503,7 @@ class EnhancedPluginMarketDialog(BaseDialog):
             QMessageBox.information(
                 self, "插件详情", f"插件 {plugin_name} 的详情功能正在开发中")
         except Exception as e:
-            QMessageBox.warning(self, "错误", f"显示插件详情时发生错误:\n{e}")
+            show_user_error(self, "错误", e, context='显示插件详情时发生错误:', level='warning')
 
     def refresh_installed_plugins(self):
         """刷新已安装插件"""
@@ -568,7 +569,7 @@ class EnhancedPluginMarketDialog(BaseDialog):
             self.status_label.setText(f"已安装 {len(plugins)} 个插件")
 
         except Exception as e:
-            QMessageBox.warning(self, "错误", f"刷新已安装插件时发生错误:\n{e}")
+            show_user_error(self, "错误", e, context='刷新已安装插件时发生错误:', level='warning')
             import traceback
             print(f"刷新插件错误详情: {traceback.format_exc()}")
 
@@ -583,7 +584,7 @@ class EnhancedPluginMarketDialog(BaseDialog):
                 # 这里应该实现本地插件安装逻辑
                 QMessageBox.information(self, "安装插件", "本地插件安装功能正在开发中")
             except Exception as e:
-                QMessageBox.warning(self, "安装失败", f"安装本地插件时发生错误:\n{e}")
+                show_user_error(self, "安装失败", e, context='安装本地插件时发生错误:', level='warning')
 
     def create_plugin_project(self):
         """创建插件项目"""
@@ -616,7 +617,7 @@ class EnhancedPluginMarketDialog(BaseDialog):
             self.refresh_projects()
 
         except Exception as e:
-            QMessageBox.warning(self, "创建失败", f"创建插件项目时发生错误:\n{e}")
+            show_user_error(self, "创建失败", e, context='创建插件项目时发生错误:', level='warning')
 
     def refresh_projects(self):
         """刷新项目列表"""
@@ -638,7 +639,7 @@ class EnhancedPluginMarketDialog(BaseDialog):
             self.status_label.setText(f"找到 {len(projects)} 个开发项目")
 
         except Exception as e:
-            QMessageBox.warning(self, "错误", f"刷新项目列表时发生错误:\n{e}")
+            show_user_error(self, "错误", e, context='刷新项目列表时发生错误:', level='warning')
 
     def build_project(self):
         """构建项目"""
@@ -655,7 +656,7 @@ class EnhancedPluginMarketDialog(BaseDialog):
             QMessageBox.information(self, "构建成功", f"插件已构建:\n{output_file}")
 
         except Exception as e:
-            QMessageBox.warning(self, "构建失败", f"构建项目时发生错误:\n{e}")
+            show_user_error(self, "构建失败", e, context='构建项目时发生错误:', level='warning')
 
     def test_project(self):
         """测试项目"""
@@ -677,7 +678,7 @@ class EnhancedPluginMarketDialog(BaseDialog):
                 QMessageBox.warning(self, "测试失败", f"测试失败:\n{error_msg}")
 
         except Exception as e:
-            QMessageBox.warning(self, "测试失败", f"测试项目时发生错误:\n{e}")
+            show_user_error(self, "测试失败", e, context='测试项目时发生错误:', level='warning')
 
 if __name__ == "__main__":
     import sys

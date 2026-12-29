@@ -22,6 +22,7 @@ from PyQt5.QtCore import Qt, pyqtSignal, QDate, QThread, pyqtSlot
 from PyQt5.QtGui import QFont, QPixmap
 
 from .base_dialog import BaseDialog
+from core.utils.user_error import show_user_error
 
 logger = logger
 
@@ -488,7 +489,7 @@ class HistoryDataDialog(BaseDialog):
                 self.stats_label.setText("数据统计: 服务返回空数据")
         except Exception as e:
             logger.error(f"查询数据失败: {e}")
-            QMessageBox.critical(self, "错误", f"查询数据失败: {e}")
+            show_user_error(self, "错误", e, context='查询数据失败:', level='critical')
 
     def _generate_sample_data(self, stock_code: str, start_date: str, end_date: str) -> List[Dict]:
         """生成示例数据"""
@@ -585,7 +586,7 @@ class HistoryDataDialog(BaseDialog):
 
         except Exception as e:
             logger.error(f"预览数据失败: {e}")
-            QMessageBox.critical(self, "错误", f"预览数据失败: {e}")
+            show_user_error(self, "错误", e, context='预览数据失败:', level='critical')
 
 
     def _import_data(self) -> None:
@@ -695,7 +696,7 @@ class HistoryDataDialog(BaseDialog):
 
         except Exception as e:
             logger.error(f"导出数据失败: {e}")
-            QMessageBox.critical(self, "错误", f"导出数据失败: {e}")
+            show_user_error(self, "错误", e, context='导出数据失败:', level='critical')
 
     def _refresh_statistics(self) -> None:
         """刷新统计信息"""

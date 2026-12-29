@@ -30,6 +30,7 @@ from core.services.unified_data_manager import UnifiedDataManager
 from core.services.asset_service import AssetService
 from core.plugin_types import AssetType
 from core.indicators.indicators_algorithm import BUILTIN_INDICATORS
+from core.utils.user_error import show_user_error
 
 
 
@@ -965,9 +966,8 @@ class LeftPanel(BasePanel):
 
         except Exception as e:
             logger.error(f"显示高级搜索对话框失败: {e}")
-            from PyQt5.QtWidgets import QMessageBox
             main_window = self.coordinator.get_main_window() if self.coordinator else None
-            QMessageBox.critical(main_window, "错误", f"无法打开高级搜索对话框: {str(e)}")
+            show_user_error(main_window, "错误", e, context='无法打开高级搜索对话框:', level='critical')
 
     def _on_advanced_search(self, results: List[Dict[str, Any]]) -> None:
         """处理高级搜索结果"""
@@ -983,7 +983,6 @@ class LeftPanel(BasePanel):
     def _export_stock_data(self, stock_code: str, stock_name: str) -> None:
         """导出股票数据"""
         try:
-            from PyQt5.QtWidgets import QMessageBox
             import pandas as pd
             from datetime import datetime
 
@@ -1030,14 +1029,12 @@ class LeftPanel(BasePanel):
 
         except Exception as e:
             logger.error(f"导出股票数据失败: {e}")
-            from PyQt5.QtWidgets import QMessageBox
             main_window = self.coordinator.get_main_window() if self.coordinator else None
-            QMessageBox.critical(main_window, "错误", f"导出数据失败: {e}")
+            show_user_error(main_window, "错误", e, context='导出数据失败:', level='critical')
 
     def _add_to_watchlist(self, stock_code: str, stock_name: str) -> None:
         """添加到自选股"""
         try:
-            from PyQt5.QtWidgets import QMessageBox
 
             # 获取主窗口作为父窗口
             main_window = self.coordinator.get_main_window() if self.coordinator else None
@@ -1086,14 +1083,12 @@ class LeftPanel(BasePanel):
 
         except Exception as e:
             logger.error(f"添加到自选股失败: {e}")
-            from PyQt5.QtWidgets import QMessageBox
             main_window = self.coordinator.get_main_window() if self.coordinator else None
-            QMessageBox.critical(main_window, "错误", f"添加到自选股失败: {e}")
+            show_user_error(main_window, "错误", e, context='添加到自选股失败:', level='critical')
 
     def _add_to_portfolio(self, stock_code: str, stock_name: str) -> None:
         """添加到投资组合"""
         try:
-            from PyQt5.QtWidgets import QMessageBox
             from gui.dialogs.portfolio_dialog import PortfolioDialog
 
             # 获取主窗口作为父窗口
@@ -1129,9 +1124,8 @@ class LeftPanel(BasePanel):
 
         except Exception as e:
             logger.error(f"打开投资组合管理对话框失败: {e}")
-            from PyQt5.QtWidgets import QMessageBox
             main_window = self.coordinator.get_main_window() if self.coordinator else None
-            QMessageBox.critical(main_window, "错误", f"打开投资组合管理对话框失败: {e}")
+            show_user_error(main_window, "错误", e, context='打开投资组合管理对话框失败:', level='critical')
 
     def _analyze_stock(self, stock_code: str, stock_name: str) -> None:
         """技术分析股票"""
@@ -1156,12 +1150,8 @@ class LeftPanel(BasePanel):
 
         except Exception as e:
             logger.error(f"Failed to open technical analysis: {e}")
-            from PyQt5.QtWidgets import QMessageBox
             main_window = self.coordinator.get_main_window() if self.coordinator else None
-            QMessageBox.critical(
-                main_window, "错误",
-                f"打开技术分析失败: {str(e)}"
-            )
+            show_user_error(main_window, "错误", e, context='打开技术分析失败:', level='critical')
 
     def _backtest_stock(self, stock_code: str, stock_name: str) -> None:
         """策略回测"""
@@ -1183,12 +1173,8 @@ class LeftPanel(BasePanel):
 
         except Exception as e:
             logger.error(f"Failed to open strategy backtest: {e}")
-            from PyQt5.QtWidgets import QMessageBox
             main_window = self.coordinator.get_main_window() if self.coordinator else None
-            QMessageBox.critical(
-                main_window, "错误",
-                f"打开策略回测失败: {str(e)}"
-            )
+            show_user_error(main_window, "错误", e, context='打开策略回测失败:', level='critical')
 
     def _manage_history_data(self, stock_code: str, stock_name: str) -> None:
         """历史数据管理"""
@@ -1213,12 +1199,8 @@ class LeftPanel(BasePanel):
 
         except Exception as e:
             logger.error(f"Failed to open history data management: {e}")
-            from PyQt5.QtWidgets import QMessageBox
             main_window = self.coordinator.get_main_window() if self.coordinator else None
-            QMessageBox.critical(
-                main_window, "错误",
-                f"打开历史数据管理失败: {str(e)}"
-            )
+            show_user_error(main_window, "错误", e, context='打开历史数据管理失败:', level='critical')
 
     def _manage_strategy(self, stock_code: str, stock_name: str) -> None:
         """策略管理"""
@@ -1238,12 +1220,8 @@ class LeftPanel(BasePanel):
 
         except Exception as e:
             logger.error(f"Failed to open strategy management: {e}")
-            from PyQt5.QtWidgets import QMessageBox
             main_window = self.coordinator.get_main_window() if self.coordinator else None
-            QMessageBox.critical(
-                main_window, "错误",
-                f"打开策略管理失败: {str(e)}"
-            )
+            show_user_error(main_window, "错误", e, context='打开策略管理失败:', level='critical')
 
     def _update_stock_tree(self, stocks: List[Dict[str, Any]]) -> None:
         """更新股票列表树（从数据库加载已下载的资产）"""
@@ -1889,7 +1867,6 @@ class LeftPanel(BasePanel):
         try:
             # 简化导入路径
             from gui.dialogs.stock_detail_dialog import StockDetailDialog
-            from PyQt5.QtWidgets import QMessageBox
 
             # 获取主窗口作为父窗口
             main_window = self.coordinator.get_main_window() if self.coordinator else None
@@ -1935,9 +1912,8 @@ class LeftPanel(BasePanel):
 
         except Exception as e:
             logger.error(f"显示股票详情失败: {e}")
-            from PyQt5.QtWidgets import QMessageBox
             main_window = self.coordinator.get_main_window() if self.coordinator else None
-            QMessageBox.critical(main_window, "错误", f"显示股票详情失败: {e}")
+            show_user_error(main_window, "错误", e, context='显示股票详情失败:', level='critical')
 
     def _show_loading(self, show: bool) -> None:
         """显示/隐藏加载状态"""
@@ -2108,12 +2084,8 @@ class LeftPanel(BasePanel):
 
         except Exception as e:
             logger.error(f"Failed to open data quality check: {e}")
-            from PyQt5.QtWidgets import QMessageBox
             main_window = self.coordinator.get_main_window() if self.coordinator else None
-            QMessageBox.critical(
-                main_window, "错误",
-                f"打开数据质量检查失败: {str(e)}"
-            )
+            show_user_error(main_window, "错误", e, context='打开数据质量检查失败:', level='critical')
 
     def _show_calculator(self) -> None:
         """显示计算器"""
@@ -2137,12 +2109,8 @@ class LeftPanel(BasePanel):
 
         except Exception as e:
             logger.error(f"Failed to open calculator: {e}")
-            from PyQt5.QtWidgets import QMessageBox
             main_window = self.coordinator.get_main_window() if self.coordinator else None
-            QMessageBox.critical(
-                main_window, "错误",
-                f"打开计算器失败: {str(e)}"
-            )
+            show_user_error(main_window, "错误", e, context='打开计算器失败:', level='critical')
 
     def _show_converter(self) -> None:
         """显示单位转换器"""
@@ -2166,12 +2134,8 @@ class LeftPanel(BasePanel):
 
         except Exception as e:
             logger.error(f"Failed to open unit converter: {e}")
-            from PyQt5.QtWidgets import QMessageBox
             main_window = self.coordinator.get_main_window() if self.coordinator else None
-            QMessageBox.critical(
-                main_window, "错误",
-                f"打开单位转换器失败: {str(e)}"
-            )
+            show_user_error(main_window, "错误", e, context='打开单位转换器失败:', level='critical')
 
     def _create_indicator_section(self, parent_layout: QVBoxLayout) -> None:
         """创建指标列表区域"""
@@ -2554,11 +2518,7 @@ class LeftPanel(BasePanel):
                 logger.debug(f"创建指标参数对话框成功，选中指标: {selected_indicators}")
             except Exception as e:
                 logger.error(f"创建指标参数对话框失败: {e}")
-                QMessageBox.critical(
-                    self._root_frame,  # 使用_root_frame作为父窗口
-                    "错误",
-                    f"创建指标参数对话框失败: {e}"
-                )
+                show_user_error(self._root_frame, "错误", e, context='创建指标参数对话框失败:', level='critical')
                 return
 
             # 连接参数变化信号
@@ -2569,11 +2529,7 @@ class LeftPanel(BasePanel):
                 dialog.exec_()
             except Exception as e:
                 logger.error(f"显示指标参数对话框失败: {e}")
-                QMessageBox.critical(
-                    self._root_frame,  # 使用_root_frame作为父窗口
-                    "错误",
-                    f"显示指标参数对话框失败: {e}"
-                )
+                show_user_error(self._root_frame, "错误", e, context='显示指标参数对话框失败:', level='critical')
 
         except Exception as e:
             logger.error(f"显示指标参数对话框失败: {e}", exc_info=True)
@@ -2640,8 +2596,7 @@ class LeftPanel(BasePanel):
                 logger.error(f"Failed to save indicator combination: {name}")
 
         except Exception as e:
-            QMessageBox.critical(self._root_frame, "错误",
-                                 f"保存指标组合失败:\n{str(e)}")
+            show_user_error(self._root_frame, "错误", e, context='保存指标组合失败:', level='critical')
             logger.error(f"Failed to save indicator combination: {e}")
 
     def _load_indicator_combination_dialog(self) -> None:
@@ -2674,11 +2629,7 @@ class LeftPanel(BasePanel):
 
                 except Exception as e:
                     logger.error(f"Failed to apply combination selection: {e}")
-                    QMessageBox.critical(
-                        self._root_frame,
-                        "错误",
-                        f"应用组合选择失败:\n{str(e)}"
-                    )
+                    show_user_error(self._root_frame, "错误", e, context='应用组合选择失败:', level='critical')
 
             dialog.combination_selected.connect(on_combination_selected)
             dialog.exec_()
@@ -2690,11 +2641,7 @@ class LeftPanel(BasePanel):
                 "指标组合加载功能正在开发中，敬请期待！"
             )
         except Exception as e:
-            QMessageBox.critical(
-                self._root_frame,
-                "错误",
-                f"加载指标组合失败:\n{str(e)}"
-            )
+            show_user_error(self._root_frame, "错误", e, context='加载指标组合失败:', level='critical')
 
     def _delete_indicator_combination_dialog(self) -> None:
         """删除指标组合对话框"""
@@ -2756,11 +2703,7 @@ class LeftPanel(BasePanel):
 
         except Exception as e:
             logger.error(f"删除指标组合失败: {e}", exc_info=True)
-            QMessageBox.critical(
-                self._root_frame,
-                "错误",
-                f"删除指标组合失败: {e}"
-            )
+            show_user_error(self._root_frame, "错误", e, context='删除指标组合失败:', level='critical')
 
     def _clear_all_selected_indicators(self) -> None:
         """清除所有选中的指标"""

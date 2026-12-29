@@ -4391,7 +4391,12 @@ class DataImportExecutionEngine(QObject):
                 'circulating_shares': 'float_shares',
                 'total_market_cap': 'market_cap',
                 'industry': 'industry',
-                'list_date': 'list_date'
+                'list_date': 'list_date',
+                # R4 PIT: 公告日源字段映射 (东财 NOTICE_DATE 等), 无源字段保持缺失不编造
+                'NOTICE_DATE': 'announcement_date',
+                'notice_date': 'announcement_date',
+                '公告日期': 'announcement_date',
+                'announce_date': 'announcement_date',
             }
 
             # 重命名字段
@@ -4400,6 +4405,8 @@ class DataImportExecutionEngine(QObject):
             # 标准化 list_date 字段格式 (YYYYMMDD -> YYYY-MM-DD)
             if 'list_date' in fund_df.columns:
                 fund_df['list_date'] = fund_df['list_date'].apply(self._normalize_date_format)
+            if 'announcement_date' in fund_df.columns:
+                fund_df['announcement_date'] = fund_df['announcement_date'].apply(self._normalize_date_format)
 
             # 添加created_at字段
             fund_df['created_at'] = datetime.now()

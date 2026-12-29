@@ -33,6 +33,7 @@ from core.services.unified_data_manager import get_unified_data_manager
 from core.services.ai_prediction_service import AIPredictionService
 from core.services.prediction_tracking_service import PredictionTrackingService
 from .base_dialog import BaseDialog
+from core.utils.user_error import show_user_error
 
 
 class EnhancedEvaluationWorker(QThread):
@@ -509,7 +510,7 @@ class IntelligentModelSelectionDialog(BaseDialog):
             logger.info("智能选择器初始化成功")
         except Exception as e:
             logger.error(f"智能选择器初始化失败: {e}")
-            QMessageBox.warning(self, "警告", f"智能选择器初始化失败: {str(e)}")
+            show_user_error(self, "警告", e, context='智能选择器初始化失败:', level='warning')
     
     def _prepare_evaluation_data(self, stock_code: str, period: str, count: int, task_type: str):
         """
@@ -767,7 +768,7 @@ class IntelligentModelSelectionDialog(BaseDialog):
             
         except Exception as e:
             logger.error(f"启动评估失败: {e}")
-            QMessageBox.critical(self, "错误", f"启动评估失败: {str(e)}")
+            show_user_error(self, "错误", e, context='启动评估失败:', level='critical')
     
     def _on_eval_progress(self, message: str, value: int):
         """评估进度更新"""
@@ -828,7 +829,7 @@ class IntelligentModelSelectionDialog(BaseDialog):
             
         except Exception as e:
             logger.error(f"显示评估结果失败: {e}")
-            QMessageBox.critical(self, "错误", f"显示评估结果失败: {str(e)}")
+            show_user_error(self, "错误", e, context='显示评估结果失败:', level='critical')
     
     def _on_eval_error(self, error_message: str):
         """评估错误"""
@@ -961,7 +962,7 @@ class IntelligentModelSelectionDialog(BaseDialog):
             
         except Exception as e:
             logger.error(f"启动可视化失败: {e}")
-            QMessageBox.critical(self, "错误", f"启动可视化失败: {str(e)}")
+            show_user_error(self, "错误", e, context='启动可视化失败:', level='critical')
     
     def _on_viz_progress(self, message: str, value: int):
         """可视化进度更新"""
@@ -998,7 +999,7 @@ class IntelligentModelSelectionDialog(BaseDialog):
             
         except Exception as e:
             logger.error(f"显示可视化结果失败: {e}")
-            QMessageBox.critical(self, "错误", f"显示可视化结果失败: {str(e)}")
+            show_user_error(self, "错误", e, context='显示可视化结果失败:', level='critical')
     
     def _on_viz_error(self, error_message: str):
         """可视化错误"""

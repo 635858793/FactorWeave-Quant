@@ -61,7 +61,7 @@ async def root():
 
 
 @app.get("/api/v1/health", response_model=NodeHealth)
-async def health_check(executor: TaskExecutor = Depends(get_task_executor), api_key: str = Depends(verify_api_key)):
+async def health_check(api_key: str = Depends(verify_api_key), executor: TaskExecutor = Depends(get_task_executor)):
     """健康检查"""
     config = get_node_config()
 
@@ -150,7 +150,7 @@ async def execute_task(
 
 
 @app.get("/api/v1/statistics")
-async def get_statistics(executor: TaskExecutor = Depends(get_task_executor), api_key: str = Depends(verify_api_key)):
+async def get_statistics(api_key: str = Depends(verify_api_key), executor: TaskExecutor = Depends(get_task_executor)):
     """获取节点统计信息"""
     try:
         stats = executor.get_statistics()
@@ -169,7 +169,7 @@ async def get_statistics(executor: TaskExecutor = Depends(get_task_executor), ap
 
 
 @app.get("/api/v1/task/{task_id}/status", response_model=TaskResult)
-async def get_task_status(task_id: str, executor: TaskExecutor = Depends(get_task_executor), api_key: str = Depends(verify_api_key)):
+async def get_task_status(task_id: str, api_key: str = Depends(verify_api_key), executor: TaskExecutor = Depends(get_task_executor)):
     """查询任务状态"""
     result = executor.get_task_status(task_id)
 
@@ -180,7 +180,7 @@ async def get_task_status(task_id: str, executor: TaskExecutor = Depends(get_tas
 
 
 @app.get("/api/v1/node/stats")
-async def get_node_stats(executor: TaskExecutor = Depends(get_task_executor), api_key: str = Depends(verify_api_key)):
+async def get_node_stats(api_key: str = Depends(verify_api_key), executor: TaskExecutor = Depends(get_task_executor)):
     """获取节点统计信息"""
     config = get_node_config()
     stats = executor.get_statistics()

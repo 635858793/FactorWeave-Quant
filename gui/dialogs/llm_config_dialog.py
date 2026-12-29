@@ -17,6 +17,7 @@ from loguru import logger
 from typing import Optional, Dict, Any
 
 from .base_dialog import BaseDialog
+from core.utils.user_error import show_user_error
 
 try:
     from core.services.llm_config_service import (
@@ -391,7 +392,7 @@ class LLMConfigDialog(BaseDialog):
 
         except Exception as e:
             logger.error(f"保存LLM配置失败: {e}")
-            QMessageBox.critical(self, "错误", f"保存配置失败: {str(e)}")
+            show_user_error(self, "错误", e, context='保存配置失败:', level='critical')
 
     def apply_config(self):
         """应用配置"""
@@ -453,7 +454,7 @@ class LLMConfigDialog(BaseDialog):
 
         except Exception as e:
             logger.error(f"测试连接失败: {e}")
-            QMessageBox.critical(self, "错误", f"测试连接失败: {str(e)}")
+            show_user_error(self, "错误", e, context='测试连接失败:', level='critical')
 
     def test_all_providers(self):
         """测试所有已配置的提供商"""

@@ -35,6 +35,7 @@ from .base_dialog import BaseDialog
 from core.services.strategy_service import StrategyService
 from core.services.trading_service import TradingService
 from core.services.unified_data_manager import UnifiedDataManager
+from core.utils.user_error import show_user_error
 
 logger = logger
 
@@ -797,7 +798,7 @@ class EnhancedConfigManagementDialog(BaseDialog):
 
         except Exception as e:
             logger.error(f"加载配置失败: {e}")
-            QMessageBox.warning(self, "警告", f"加载配置失败: {e}")
+            show_user_error(self, "警告", e, context='加载配置失败:', level='warning')
 
     def _save_all_configs(self):
         """保存所有配置"""
@@ -818,7 +819,7 @@ class EnhancedConfigManagementDialog(BaseDialog):
 
         except Exception as e:
             logger.error(f"保存配置失败: {e}")
-            QMessageBox.critical(self, "错误", f"保存配置失败: {e}")
+            show_user_error(self, "错误", e, context='保存配置失败:', level='critical')
             return False
 
     def _apply_config(self):
@@ -847,7 +848,7 @@ class EnhancedConfigManagementDialog(BaseDialog):
 
         except Exception as e:
             logger.error(f"应用配置失败: {e}")
-            QMessageBox.critical(self, "错误", f"应用配置失败: {e}")
+            show_user_error(self, "错误", e, context='应用配置失败:', level='critical')
 
     def _apply_to_services(self, risk_config, trading_config, monitoring_config, system_config):
         """应用配置到服务"""
@@ -910,7 +911,7 @@ class EnhancedConfigManagementDialog(BaseDialog):
 
             except Exception as e:
                 logger.error(f"导入配置失败: {e}")
-                QMessageBox.critical(self, "错误", f"导入配置失败: {e}")
+                show_user_error(self, "错误", e, context='导入配置失败:', level='critical')
 
     def _export_config(self):
         """导出配置"""
@@ -938,7 +939,7 @@ class EnhancedConfigManagementDialog(BaseDialog):
 
             except Exception as e:
                 logger.error(f"导出配置失败: {e}")
-                QMessageBox.critical(self, "错误", f"导出配置失败: {e}")
+                show_user_error(self, "错误", e, context='导出配置失败:', level='critical')
 
     def _reset_to_default(self):
         """重置为默认配置"""
@@ -967,7 +968,7 @@ class EnhancedConfigManagementDialog(BaseDialog):
 
             except Exception as e:
                 logger.error(f"重置配置失败: {e}")
-                QMessageBox.critical(self, "错误", f"重置配置失败: {e}")
+                show_user_error(self, "错误", e, context='重置配置失败:', level='critical')
 
     def get_risk_config(self) -> RiskControlConfig:
         """获取风险控制配置"""

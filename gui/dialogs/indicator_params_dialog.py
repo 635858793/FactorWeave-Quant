@@ -18,6 +18,7 @@ from PyQt5.QtCore import Qt, pyqtSignal, QTimer
 from PyQt5.QtGui import QFont, QIcon, QPalette, QColor
 
 from .base_dialog import BaseDialog
+from core.utils.user_error import show_user_error
 
 logger = logger.bind(module=__name__)
 
@@ -342,7 +343,7 @@ class IndicatorParamsDialog(BaseDialog):
                 QMessageBox.information(self, "成功", "所有参数已重置为默认值")
             except Exception as e:
                 logger.error(f"重置参数失败: {e}")
-                QMessageBox.warning(self, "警告", f"部分参数重置失败: {e}")
+                show_user_error(self, "警告", e, context='部分参数重置失败:', level='warning')
 
     def _load_preset(self):
         """加载预设参数"""
@@ -377,7 +378,7 @@ class IndicatorParamsDialog(BaseDialog):
                 self, "成功", f"预设 '{preset_data.get('name', '未命名')}' 已加载")
 
         except Exception as e:
-            QMessageBox.critical(self, "错误", f"加载预设失败: {str(e)}")
+            show_user_error(self, "错误", e, context='加载预设失败:', level='critical')
 
     def _save_preset(self):
         """保存当前参数为预设"""
@@ -412,7 +413,7 @@ class IndicatorParamsDialog(BaseDialog):
             QMessageBox.information(self, "成功", f"预设 '{name}' 已保存")
 
         except Exception as e:
-            QMessageBox.critical(self, "错误", f"保存预设失败: {str(e)}")
+            show_user_error(self, "错误", e, context='保存预设失败:', level='critical')
 
     def _accept(self):
         """确认并关闭对话框"""
@@ -427,7 +428,7 @@ class IndicatorParamsDialog(BaseDialog):
             self.accept()
         except Exception as e:
             logger.error(f"确认参数设置失败: {e}")
-            QMessageBox.warning(self, "警告", f"确认参数设置失败: {e}")
+            show_user_error(self, "警告", e, context='确认参数设置失败:', level='warning')
 
     def get_params(self) -> Dict[str, Dict[str, Any]]:
         """获取所有参数"""

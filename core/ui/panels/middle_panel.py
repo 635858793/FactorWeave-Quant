@@ -26,6 +26,7 @@ from gui.widgets.chart_widget import ChartWidget  # R3: 真类在此, unified_ch
 from core.indicators.indicators_algorithm import BUILTIN_INDICATORS
 from optimization.progressive_loading_manager import get_progressive_loader, LoadingStage
 from optimization.update_throttler import get_update_throttler
+from core.utils.user_error import show_user_error
 
 
 # 导入性能监控
@@ -1259,7 +1260,7 @@ class MiddlePanel(BasePanel):
 
         except Exception as e:
             logger.error(f"Failed to toggle multi screen: {e}")
-            QMessageBox.critical(self._root_frame, "错误", f"多屏切换失败: {e}")
+            show_user_error(self._root_frame, "错误", e, context='多屏切换失败:', level='critical')
 
     def _switch_to_multi_screen(self) -> None:
         """切换到多屏模式"""
@@ -2193,7 +2194,7 @@ class MiddlePanel(BasePanel):
 
         except Exception as e:
             logger.error(f"Failed to show stat dialog: {e}")
-            QMessageBox.critical(self._root_frame, "区间统计错误", str(e))
+            show_user_error(self._root_frame, "区间统计错误", e, context='', level='critical')
 
     def resizeEvent(self, event):
         """窗口大小改变事件处理"""
