@@ -430,9 +430,9 @@ class EnhancedBatchAnalysisMixin:
                                     
                                     backtest_engine = self._get_backtest_engine()
                                     
-                                    # 如果引擎支持 mode_context，则设置
-                                    if isinstance(backtest_engine, UnifiedBacktestEngine):
-                                        backtest_engine.mode_context = mode_context
+                                    # 引擎统一接收 mode_context 属性 (鸭子类型,
+                                    # 不以 isinstance 排除替身/子类引擎)
+                                    backtest_engine.mode_context = mode_context
 
                                     signal_col = 'signal'
                                     if signal_col not in kline_data.columns:

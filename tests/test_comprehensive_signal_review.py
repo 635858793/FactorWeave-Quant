@@ -54,7 +54,7 @@ class TestSignalDefinitions(QObject):
 def test_all_signal_types():
     """测试所有信号类型"""
     from PyQt5.QtWidgets import QApplication
-    app = QApplication(sys.argv)
+    app = (QApplication.instance() or QApplication(sys.argv))
     
     print("=" * 80)
     print("PyQt5 信号类型全面审核测试")

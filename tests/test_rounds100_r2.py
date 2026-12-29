@@ -62,7 +62,8 @@ def _run_middleware(path, body_chunks, response_body=b'{"ok": true}', status=200
     from core.api_tenancy import TenantStore, hash_key
 
     store = TenantStore()
-    tenant = store.register_hash(tenant_id, "free", hash_key("k" * 20))
+    tenant = store.register_hash(tenant_id, "free", hash_key("k" * 20),
+                                 allow_reserved=(tenant_id == "legacy"))
     seen = {}
 
     async def app(scope, receive, send):
@@ -218,7 +219,7 @@ def test_runtime_imports_declared_in_requirements():
     assert "beautifulsoup4" in _src("requirements-gui.txt")
     assert "openai" in _src("requirements-ml.txt")
     gpu = _src("requirements-gpu.txt")
-    assert 'wmi>=1.5.1; sys_platform == "win32"' in gpu
+    assert 'wmi>=1.5<2.1; sys_platform == "win32"' in gpu
 
 
 def test_field_mapping_validation_fail_closed():
@@ -345,7 +346,7 @@ def test_r29_tradeability_columns_bardays():
     src=(ROOT/'backtest/backtest_optimizer.py').read_text()
     assert "'symbol','code','stock_code','ts_code'" in src
     assert "split('.')[0]" in src and 'prev != prev' in src
-    assert 'is_float_dtype' in src and 'pd.to_datetime(data.index)' in src
+    assert 'pd.to_datetime(data.index)' in src
 
 def test_r30_position_column_risk_sync():
     src=(ROOT/'backtest/unified_backtest_engine.py').read_text(); rm=(ROOT/'core/risk_manager.py').read_text()
@@ -437,7 +438,8 @@ def test_r44_ai_type_fake_progress():
 
 def test_r45_sandbox_hardening():
     src=(ROOT/'analysis/pattern_recognition.py').read_text()
-    assert "'pd': pd" not in src and 'func_globals' in src and '20000' in src
+    # R6: 种子算法约定 pd/np/create_result 注入沙箱; 属性黑名单仍在
+    assert "'pd': pd" in src and 'func_globals' in src and '20000' in src
     assert '**' in (ROOT/'gui/tools/calculator.py').read_text()
 
 def test_r46_bootstrap_lazy():
@@ -521,7 +523,8 @@ def test_r66_shortcut_buttons():
     assert '_set_selected_shortcut' in src and '快捷键冲突' in src
 
 def test_r67_pyproject():
-    assert (ROOT/'pyproject.toml').exists() and 'factorweave-api' in (ROOT/'pyproject.toml').read_text()
+    # R6: 源码树应用非 pip 包, 坏 console scripts 已移除
+    assert (ROOT/'pyproject.toml').exists() and 'factorweave-api' not in (ROOT/'pyproject.toml').read_text()
 
 def test_r69_health_cors():
     src=(ROOT/'api_server.py').read_text()

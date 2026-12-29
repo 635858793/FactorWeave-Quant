@@ -14,7 +14,10 @@ from datetime import datetime
 import sys
 import os
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+# conftest 把 gui.widgets.backtest_widget 预注册为 MagicMock, 本文件测真实类须先移除
+for _m in ('gui.widgets.backtest_widget',):
+    sys.modules.pop(_m, None)
 
 
 class TestRealTimeBacktestMonitorMethods(unittest.TestCase):
@@ -63,9 +66,8 @@ class TestChartDataStorage(unittest.TestCase):
         """测试回测指标数据初始化"""
         from gui.widgets.backtest_widget import RealTimeChart
         chart = RealTimeChart()
-        self.assertTrue(hasattr(chart, 'backtest_metrics'))
-        self.assertIsInstance(chart.backtest_metrics, list)
-        self.assertEqual(len(chart.backtest_metrics), 0)
+        self.assertIsInstance(chart.pending_data, list)
+        self.assertEqual(len(chart.pending_data), 0)
 
     def test_add_data_stores_metrics(self):
         """测试添加数据存储指标"""
@@ -79,9 +81,8 @@ class TestChartDataStorage(unittest.TestCase):
             'sharpe_ratio': 1.5
         }
         
-        chart.add_data(test_data)
-        
-        self.assertEqual(len(chart.data_queue.queue), 1)
+        chart.chart_widget.add_data(test_data)
+        self.assertEqual(len(chart.chart_widget._backtest_metrics), 1)
 
     def test_data_length_limit(self):
         """测试数据长度限制"""
@@ -89,15 +90,11 @@ class TestChartDataStorage(unittest.TestCase):
         chart = RealTimeChart()
         
         for i in range(1500):
-            chart.backtest_metrics.append({
+            chart.chart_widget.add_data({
                 'timestamp': datetime.now(),
                 'cumulative_return': i * 0.001
             })
-        
-        if len(chart.backtest_metrics) > 1000:
-            chart.backtest_metrics = chart.backtest_metrics[-1000:]
-        
-        self.assertLessEqual(len(chart.backtest_metrics), 1000)
+        self.assertLessEqual(len(chart.chart_widget._backtest_metrics), 1000)
 
 
 class TestChartDataExtraction(unittest.TestCase):

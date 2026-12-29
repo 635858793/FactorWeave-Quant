@@ -484,7 +484,9 @@ class TestUnifiedSQLiteAccessErrorHandling:
         
         db = UnifiedSQLiteAccess.get_instance(temp_db_path)
         info = db.get_database_info()
-        assert info == {}
+        # 非SQLite文件在初始化时被隔离备份并新建空库, info 应为新库信息
+        assert info.get('page_count', 0) >= 1
+        assert os.path.exists(temp_db_path + '.non-sqlite.bak')
 
     def test_connection_close_exception(self, db_instance):
         """测试连接关闭异常处理"""

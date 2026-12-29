@@ -1,4 +1,5 @@
 # FactorWeave-Quant API image (deployment path).
+# Build from repo root: docker build -f deployment/docker/Dockerfile .
 # Kept in sync with Dockerfile.backend: base deps only, uvicorn api_server,
 # health on /api/health:8000. The previous version referenced files that do
 # not exist in this repo (requirements-prod.txt, requirements-test.txt,
@@ -23,5 +24,9 @@ FROM base AS testing
 USER root
 COPY requirements-dev.txt .
 RUN pip install --no-cache-dir -r requirements-dev.txt
+# .dockerignore excludes tests/ from the base context; the testing
+# stage must copy them explicitly or pytest collects nothing.
+COPY tests/ ./tests/
+RUN chown -R appuser /app/tests
 USER appuser
 CMD ["python", "-m", "pytest", "tests/test_causal_no_lookahead.py", "tests/test_quant_rules_all.py", "tests/test_cost_model.py", "-q"]

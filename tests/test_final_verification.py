@@ -169,7 +169,7 @@ def verify_no_qtwidgets_animation_import(file_path: str) -> bool:
         return False
 
 
-def test_coordinators(result: TestResult):
+def verify_coordinators(result: TestResult):
     """测试1: 验证所有 Coordinator 导入"""
     print("\n" + "="*80)
     print("测试 1: 验证 Coordinator 文件与类定义")
@@ -213,7 +213,7 @@ def test_coordinators(result: TestResult):
             result.add_fail("coordinators.__init__", str(e))
 
 
-def test_dialogs(result: TestResult):
+def verify_dialogs(result: TestResult):
     """测试2: 验证新的对话框导入"""
     print("\n" + "="*80)
     print("测试 2: 验证对话框文件与类定义")
@@ -256,7 +256,7 @@ def test_dialogs(result: TestResult):
             result.add_fail("dialogs.__init__", str(e))
 
 
-def test_unified_sqlite_access(result: TestResult):
+def verify_unified_sqlite_access(result: TestResult):
     """测试3: 验证 UnifiedSQLiteAccess 导入"""
     print("\n" + "="*80)
     print("测试 3: 验证 UnifiedSQLiteAccess 文件与定义")
@@ -276,7 +276,7 @@ def test_unified_sqlite_access(result: TestResult):
             result.add_fail("UnifiedSQLiteAccess", "部分定义缺失")
 
 
-def test_order_executor(result: TestResult):
+def verify_order_executor(result: TestResult):
     """测试4: 验证 order_executor 导入"""
     print("\n" + "="*80)
     print("测试 4: 验证 order_executor 文件与定义")
@@ -308,7 +308,7 @@ def test_order_executor(result: TestResult):
             result.add_fail("order_models", "部分模型定义缺失")
 
 
-def test_db_utils(result: TestResult):
+def verify_db_utils(result: TestResult):
     """测试5: 验证 db_utils 导入"""
     print("\n" + "="*80)
     print("测试 5: 验证 db_utils 文件与定义")
@@ -349,11 +349,11 @@ def main():
     
     result = TestResult()
     
-    test_coordinators(result)
-    test_dialogs(result)
-    test_unified_sqlite_access(result)
-    test_order_executor(result)
-    test_db_utils(result)
+    verify_coordinators(result)
+    verify_dialogs(result)
+    verify_unified_sqlite_access(result)
+    verify_order_executor(result)
+    verify_db_utils(result)
     
     success = result.print_report()
     

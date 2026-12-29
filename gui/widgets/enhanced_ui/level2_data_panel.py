@@ -731,53 +731,74 @@ class Level2DataPanel(QWidget):
             QMessageBox.warning(self, "提示", "请先选择股票代码")
             return
 
+        # R6: status changes only after the async operation completes.
         if self.is_subscribed(self.current_symbol):
             self._unsubscribe_symbol(self.current_symbol)
-            self.subscribe_btn.setText("订阅Level-2")
-            self.connection_status.setText("● 未连接")
-            self.connection_status.setStyleSheet("color: red; font-weight: bold;")
         else:
             self._subscribe_symbol(self.current_symbol)
-            self.subscribe_btn.setText("取消订阅")
-            self.connection_status.setText("● 已连接")
-            self.connection_status.setStyleSheet("color: green; font-weight: bold;")
 
-    @staticmethod
-    def _schedule(coro):
+    def _schedule(self, coro, on_done=None):
+        # R6: completion/exception marshalled back to the UI thread.
+        def _finish(result, error):
+            if on_done is not None:
+                QTimer.singleShot(0, self, lambda: on_done(result, error))
         try:
-            asyncio.get_running_loop().create_task(coro)
+            task = asyncio.get_running_loop().create_task(coro)
+            def _cb(t):
+                try:
+                    _finish(t.result(), None)
+                except Exception as exc:
+                    _finish(None, exc)
+            task.add_done_callback(_cb)
         except RuntimeError:
             import threading
-            threading.Thread(target=lambda: asyncio.run(coro), daemon=True).start()
+            def _run():
+                try:
+                    _finish(asyncio.run(coro), None)
+                except Exception as exc:
+                    _finish(None, exc)
+            threading.Thread(target=_run, daemon=True).start()
 
     def _subscribe_symbol(self, symbol: str):
-        """订阅股票Level-2数据"""
-        try:
-            if self.realtime_manager:
-                self._schedule(self.realtime_manager.subscribe_realtime_data(
-                    [symbol], [DataType.LEVEL2_DATA, DataType.TICK_DATA, DataType.ORDER_BOOK],
-                    AssetType.STOCK_A
-                ))
-
+        """订阅股票Level-2数据 (成功后才标记已订阅)"""
+        if not self.realtime_manager:
+            self.error_occurred.emit("实时数据管理器未接入，未订阅")
+            return
+        self.connection_status.setText("● 订阅中…")
+        def _done(_result, error):
+            if error is not None:
+                self.subscribed_symbols.discard(symbol)
+                self.connection_status.setText("● 订阅失败")
+                self.connection_status.setStyleSheet("color: red; font-weight: bold;")
+                self.error_occurred.emit(f"订阅失败: {error}")
+                return
             self.subscribed_symbols.add(symbol)
+            if symbol == self.current_symbol:
+                self.subscribe_btn.setText("取消订阅")
+                self.connection_status.setText("● 已连接")
+                self.connection_status.setStyleSheet("color: green; font-weight: bold;")
             logger.info(f"已订阅 {symbol} 的Level-2数据")
-        except Exception as e:
-            logger.error(f"订阅失败: {e}")
-            self.error_occurred.emit(f"订阅失败: {e}")
+        self._schedule(self.realtime_manager.subscribe_realtime_data(
+            [symbol], [DataType.LEVEL2_DATA, DataType.TICK_DATA, DataType.ORDER_BOOK],
+            AssetType.STOCK_A), _done)
 
     def _unsubscribe_symbol(self, symbol: str):
-        """取消订阅股票Level-2数据"""
-        try:
-            if self.realtime_manager:
-                self._schedule(self.realtime_manager.unsubscribe_realtime_data(
-                    [symbol], [DataType.LEVEL2_DATA, DataType.TICK_DATA, DataType.ORDER_BOOK]
-                ))
-
+        """取消订阅股票Level-2数据 (成功后才移除标记)"""
+        if not self.realtime_manager:
             self.subscribed_symbols.discard(symbol)
+            return
+        def _done(_result, error):
+            if error is not None:
+                self.error_occurred.emit(f"取消订阅失败: {error}")
+                return
+            self.subscribed_symbols.discard(symbol)
+            if symbol == self.current_symbol:
+                self.subscribe_btn.setText("订阅Level-2")
+                self.connection_status.setText("● 未连接")
+                self.connection_status.setStyleSheet("color: red; font-weight: bold;")
             logger.info(f"已取消订阅 {symbol} 的Level-2数据")
-        except Exception as e:
-            logger.error(f"取消订阅失败: {e}")
-            self.error_occurred.emit(f"取消订阅失败: {e}")
+        self._schedule(self.realtime_manager.unsubscribe_realtime_data(
+            [symbol], [DataType.LEVEL2_DATA, DataType.TICK_DATA, DataType.ORDER_BOOK]), _done)
 
     def is_subscribed(self, symbol: str) -> bool:
         """检查是否已订阅"""

@@ -111,7 +111,7 @@ class TestR251DBWritePath(unittest.TestCase):
         self.assertEqual(call_kwargs['table_name'], 'historical_kline_data')
         self.assertEqual(call_kwargs['database_path'], '/tmp/test_asset.duckdb')
         self.assertTrue(call_kwargs['upsert'])
-        self.assertEqual(call_kwargs['conflict_columns'], ['symbol', 'data_source', 'timestamp', 'frequency'])
+        self.assertEqual(call_kwargs['conflict_columns'], ['symbol', 'data_source', 'timestamp', 'frequency', 'adj_type'])
 
         store_df = call_kwargs['data']
         for col in ('symbol', 'timestamp', 'frequency', 'data_source',

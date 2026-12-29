@@ -273,7 +273,7 @@ class TestStoreKlineDataToDuckDB:
         call_kwargs = mock_downloader.duckdb_operations.insert_dataframe.call_args[1]
         assert call_kwargs["upsert"] is True
         assert call_kwargs["conflict_columns"] == [
-            'symbol', 'data_source', 'timestamp', 'frequency']
+            'symbol', 'data_source', 'timestamp', 'frequency', 'adj_type']  # R6: 与主键一致
 
     def test_store_failure_does_not_raise(self, mock_downloader, sample_kline_df):
         """存储失败不抛异常"""

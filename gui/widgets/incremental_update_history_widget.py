@@ -520,32 +520,19 @@ class UpdateHistoryWidget(QWidget):
         self.update_log_panel(record)
 
     def update_log_panel(self, record: Dict[str, Any]):
-        """更新日志面板"""
+        """更新日志面板 (R6: 无逐只日志源时只显示汇总,不编造逐只成败)"""
         self.log_text.clear()
-
-        # 模拟日志输出（实际应该从数据库获取）
-        logs = [
-            f"[INFO] 任务开始执行: {record['task_name']}",
-            f"[INFO] 开始下载 {len(record['symbols'])} 个股票的数据",
-            f"[INFO] 数据类型: {record['data_type']}",
-            f"[INFO] 预计执行时间: {record.get('estimated_time', 0)} 秒",
-        ]
-
-        # 添加成功和失败信息
-        for i in range(record['success_count']):
-            logs.append(f"[INFO] 成功下载股票: {record['symbols'][i] if i < len(record['symbols']) else f'Stock_{i}'}")
-
-        for i in range(record['failed_count']):
-            success_count = record['success_count']
-            symbol_idx = success_count + i
-            symbol = record['symbols'][symbol_idx] if symbol_idx < len(record['symbols']) else f'Stock_{symbol_idx}'
-            logs.append(f"[ERROR] 下载失败: {symbol}")
-
-        # 添加进度信息
-        logs.append(f"[INFO] 任务完成，成功率: {record['success_count']/len(record['symbols'])*100:.1f}%")
-
-        for log in logs:
-            self.log_text.append(log)
+        logs = record.get('logs') or record.get('log_lines')
+        if logs:
+            for log in logs:
+                self.log_text.append(str(log))
+            return
+        total = len(record.get('symbols') or [])
+        self.log_text.append(f"任务: {record.get('task_name', '')}")
+        self.log_text.append(
+            f"汇总: 成功 {record.get('success_count', 0)} / "
+            f"失败 {record.get('failed_count', 0)} / 共 {total}")
+        self.log_text.append("逐只执行日志未接入，无逐只成败明细。")
 
     def refresh_records(self):
         """刷新记录"""
@@ -617,11 +604,12 @@ class UpdateHistoryWidget(QWidget):
 
         if reply == QMessageBox.Yes:
             try:
-                if CORE_AVAILABLE:
-                    recorder = get_incremental_update_recorder()
-                    cutoff_date = datetime.now() - timedelta(days=30)
-                    recorder.cleanup_old_records(cutoff_date)
-
+                if not CORE_AVAILABLE:
+                    QMessageBox.warning(self, "未执行", "核心记录服务未接入，未清除任何记录")
+                    return
+                recorder = get_incremental_update_recorder()
+                cutoff_date = datetime.now() - timedelta(days=30)
+                recorder.cleanup_old_records(cutoff_date)
                 self.refresh_records()
                 QMessageBox.information(self, "成功", "过期记录已清除")
 

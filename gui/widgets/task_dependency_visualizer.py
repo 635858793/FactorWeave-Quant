@@ -705,36 +705,8 @@ class TaskDependencyVisualizer(QWidget):
             self.task_list.itemSelectionChanged.connect(self.on_task_list_selection_changed)
 
     def load_sample_data(self):
-        """加载示例数据"""
-        # 创建示例任务节点
-        sample_tasks = [
-            TaskNode("task1", "数据获取", NodeType.TASK, NodeStatus.COMPLETED, QPointF(-200, 0)),
-            TaskNode("task2", "数据清洗", NodeType.TASK, NodeStatus.RUNNING, QPointF(0, 0)),
-            TaskNode("task3", "数据分析", NodeType.TASK, NodeStatus.PENDING, QPointF(200, 0)),
-            TaskNode("task4", "报告生成", NodeType.TASK, NodeStatus.PENDING, QPointF(400, 0)),
-            TaskNode("milestone1", "阶段一完成", NodeType.MILESTONE, NodeStatus.PENDING, QPointF(100, -150))
-        ]
-
-        # 添加节点到场景
-        for task in sample_tasks:
-            self.graphics_scene.add_node(task)
-
-            # 添加到任务列表
-            item = QListWidgetItem(f"{task.name} ({task.status.value})")
-            item.setData(Qt.UserRole, task.id)
-            self.task_list.addItem(item)
-
-        # 创建示例依赖关系
-        sample_edges = [
-            DependencyEdge("task1", "task2", EdgeType.DEPENDENCY),
-            DependencyEdge("task2", "task3", EdgeType.DEPENDENCY),
-            DependencyEdge("task3", "task4", EdgeType.DEPENDENCY),
-            DependencyEdge("task2", "milestone1", EdgeType.DEPENDENCY)
-        ]
-
-        # 添加边到场景
-        for edge in sample_edges:
-            self.graphics_scene.add_edge(edge)
+        """R6: 示例任务不再注入, 无真实任务源时保持空。"""
+        logger.warning("任务数据源未接入, 不加载示例任务")
 
     def add_new_task(self):
         """添加新任务"""

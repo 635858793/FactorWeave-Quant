@@ -238,6 +238,10 @@ class UnifiedSQLiteAccess:
         info = {}
         try:
             with self.get_connection() as conn:
+                _chk = conn.execute("PRAGMA integrity_check").fetchone()
+                if not _chk or str(_chk[0]).lower() != 'ok':
+                    logger.error(f"数据库完整性检查失败: {self.db_path}")
+                    return {}
                 info['journal_mode'] = conn.execute("PRAGMA journal_mode").fetchone()[0]
                 info['synchronous'] = conn.execute("PRAGMA synchronous").fetchone()[0]
                 info['foreign_keys'] = conn.execute("PRAGMA foreign_keys").fetchone()[0]

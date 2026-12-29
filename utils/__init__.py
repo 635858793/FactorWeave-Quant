@@ -1,29 +1,20 @@
-"""
-Utils Package
+"""Utils Package (R6: 懒加载, 无头/API 部署不被 PyQt 主题/配置拖垮)."""
+import importlib as _importlib
 
-This package contains utility functions and classes for the trading system.
-"""
+_LAZY = {
+    'ThemeManager': '.theme', 'get_theme_manager': '.theme',
+    'Theme': '.theme', 'ThemeConfig': '.theme',
+    'ConfigManager': '.config_manager',
+    'TradingConfig': '.config_types', 'DataConfig': '.config_types',
+    'LoggingConfig': '.config_types',
+    'LoguruExceptionHandler': '.exception_handler',
+    'setup_exception_handler': '.exception_handler',
+    'suppress_warnings': '.warning_suppressor',
+}
+__all__ = list(_LAZY)
 
-from .theme import ThemeManager, get_theme_manager, Theme, ThemeConfig
-from .config_manager import ConfigManager
-from .config_types import (
-    TradingConfig,
-    DataConfig,
-    LoggingConfig
-)
-from .exception_handler import LoguruExceptionHandler, setup_exception_handler
-from .warning_suppressor import suppress_warnings
 
-__all__ = [
-    'Theme',
-    'ThemeConfig',
-    'ThemeManager',
-    'get_theme_manager',
-    'ConfigManager',
-    'TradingConfig',
-    'DataConfig',
-    'LoggingConfig',
-    'LoguruExceptionHandler',
-    'setup_exception_handler',
-    'suppress_warnings'
-]
+def __getattr__(name):
+    if name in _LAZY:
+        return getattr(_importlib.import_module(_LAZY[name], __package__), name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

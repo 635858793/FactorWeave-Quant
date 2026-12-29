@@ -94,7 +94,7 @@ def perf_db():
             SELECT
                 lpad(CAST(600000 + t.i AS VARCHAR), 6, '0') AS symbol,
                 s.data_source,
-                date '2023-01-01' + CAST(d.i AS INTEGER) AS check_date,
+                CURRENT_DATE - CAST({N_MONITOR_DAYS} - d.i AS INTEGER) AS check_date,
                 t.i AS symbol_hash
             FROM range({N_MONITOR_SYMBOLS}) t(i)
             CROSS JOIN (VALUES ('tongdaxin'), ('akshare')) s(data_source)

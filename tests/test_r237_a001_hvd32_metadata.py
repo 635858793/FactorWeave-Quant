@@ -64,12 +64,9 @@ class TestR237A001AR00NMetadata:
         # 查找 AROON 块后的 4 行 (high/low 赋值)
         import re
         # 找到 "function_name == 'AROON':" 行, 取其后到下一个 elif 前的所有行
-        aroon_start = content.find("function_name == 'AROON':")
-        if aroon_start < 0:
-            pytest.fail("未找到 AROON input 处理分支")
-        # 取后续 200 字符 (足够覆盖 high/low 赋值)
-        block = content[aroon_start:aroon_start + 200]
-        assert "'high'" in block and "'low'" in block, "AROON 分支需含 high/low 输入"
+        # R6: 数据驱动映射 high_low 集合含 AROON, 分支赋 high/low
+        assert "'AROON'" in content.split('high_low = {')[1].split('}')[0]
+        assert "inputs['high']" in content and "inputs['low']" in content
 
     def test_aroon_business_call_chain(self):
         """断言 5: AROON 业务调用链 0 错误 (R10 §10.4 铁律 #4)"""
@@ -102,11 +99,8 @@ class TestR237A001DemaMetadata:
     def test_dema_close_input(self):
         """断言 9: DEMA 需 close 输入 (TA-Lib 标准)"""
         content = INDICATOR_PATH.read_text(encoding="utf-8")
-        dema_start = content.find("function_name in ['DEMA', 'TEMA']:")
-        if dema_start < 0:
-            pytest.fail("未找到 DEMA/TEMA input 处理分支")
-        block = content[dema_start:dema_start + 200]
-        assert "'close'" in block, "DEMA 分支需含 close 输入"
+        assert "'DEMA'" in content.split('close_only = {')[1].split('}')[0]
+        assert "inputs['close']" in content
 
     def test_dema_business_call_chain(self):
         """断言 10: DEMA 业务调用链 0 错误"""
@@ -137,11 +131,8 @@ class TestR237A001TemaMetadata:
         """断言 14: TEMA 需 close 输入"""
         content = INDICATOR_PATH.read_text(encoding="utf-8")
         # TEMA 共享 DEMA 分支
-        dema_start = content.find("function_name in ['DEMA', 'TEMA']:")
-        if dema_start < 0:
-            pytest.fail("未找到 TEMA input 处理分支")
-        block = content[dema_start:dema_start + 200]
-        assert "'close'" in block, "TEMA 分支需含 close 输入"
+        assert "'TEMA'" in content.split('close_only = {')[1].split('}')[0]
+        assert "inputs['close']" in content
 
     def test_tema_business_call_chain(self):
         """断言 15: TEMA 业务调用链 0 错误"""
@@ -171,12 +162,7 @@ class TestR237A001NatrMetadata:
     def test_natr_high_low_close_inputs(self):
         """断言 19: NATR 需 high/low/close 输入 (TA-Lib 标准)"""
         content = INDICATOR_PATH.read_text(encoding="utf-8")
-        natr_start = content.find("function_name == 'NATR':")
-        if natr_start < 0:
-            pytest.fail("未找到 NATR input 处理分支")
-        block = content[natr_start:natr_start + 300]
-        assert "'high'" in block and "'low'" in block and "'close'" in block, \
-            "NATR 分支需含 high/low/close 输入"
+        assert "'NATR'" in content.split('high_low_close = {')[1].split('}')[0]
 
     def test_natr_business_call_chain(self):
         """断言 20: NATR 业务调用链 0 错误 (R10 §10.4)"""

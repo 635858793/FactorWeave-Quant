@@ -2442,8 +2442,10 @@ class ProfessionalBacktestWidget(QWidget):
                 # 更新进度
                 self.control_panel.update_progress(40, "生成策略信号", f"已生成信号")
             except Exception as e:
-                logger.warning(f"生成策略信号失败，使用默认信号: {e}")
-                stock_data['signal'] = 0.0
+                # R6: zero-signal fallback fabricated a flat "result".
+                logger.error(f"生成策略信号失败，中止回测: {e}")
+                self.control_panel.update_progress(0, "信号生成失败", "回测已中止")
+                raise RuntimeError(f"策略信号生成失败，回测中止: {e}") from e
 
             from backtest.unified_backtest_engine import BacktestLevel
 
@@ -2746,7 +2748,7 @@ class ProfessionalBacktestWidget(QWidget):
             cache_key = f"{stock_code}_{period}"
             if cache_key in self.stock_data_cache:
                 logger.info(f"使用缓存的股票数据: {cache_key}")
-                return self.stock_data_cache[cache_key]
+                return self.stock_data_cache[cache_key].copy()  # R6: no shared mutation
 
             stock_service = self._get_stock_service()
 
@@ -2809,10 +2811,10 @@ class ProfessionalBacktestWidget(QWidget):
                     # 清理最旧的缓存
                     oldest_key = next(iter(self.stock_data_cache))
                     del self.stock_data_cache[oldest_key]
-                self.stock_data_cache[cache_key] = kdata
+                self.stock_data_cache[cache_key] = kdata.copy()
 
             logger.info(f"成功获取股票数据: {stock_code}, {len(kdata)}条记录")
-            return kdata
+            return kdata.copy()
 
         except Exception as e:
             logger.error(f"获取股票数据失败: {e}")
@@ -2869,10 +2871,21 @@ class ProfessionalBacktestWidget(QWidget):
             # 获取策略默认阈值参数（用于缓存键）
             backtest_threshold = 0.45  # 默认回测阈值
             live_threshold = 0.6  # 默认实盘阈值
-            cache_key = f"{strategy_name}_v{strategy_version}_bt{backtest_threshold}_live{live_threshold}_{len(kdata)}"
+            # R6: fingerprint the actual data (code/dates/closes); the old
+            # strategy+length key reused another stock's signals.
+            _code = ''
+            for _c in ('code', 'symbol', 'stock_code', 'ts_code'):
+                if _c in kdata.columns and len(kdata):
+                    _code = str(kdata[_c].iloc[0]); break
+            _close_col = 'close' if 'close' in kdata.columns else kdata.columns[0]
+            import hashlib as _hl
+            _fp = _hl.sha256(pd.util.hash_pandas_object(
+                kdata[_close_col], index=True).values.tobytes()).hexdigest()[:16]
+            cache_key = (f"{strategy_name}_v{strategy_version}_bt{backtest_threshold}"
+                         f"_live{live_threshold}_{_code}_{len(kdata)}_{_fp}")
             if cache_key in self.signal_cache:
                 logger.info(f"使用缓存的策略信号: {cache_key}")
-                return self.signal_cache[cache_key]
+                return self.signal_cache[cache_key].copy()
 
             from core.strategy.base_strategy import SignalType
             from core.strategy.strategy_engine import get_strategy_engine
@@ -2915,7 +2928,7 @@ class ProfessionalBacktestWidget(QWidget):
                     # 清理最旧的缓存
                     oldest_key = next(iter(self.signal_cache))
                     del self.signal_cache[oldest_key]
-                self.signal_cache[cache_key] = signals
+                self.signal_cache[cache_key] = signals.copy()
 
             logger.info(f"生成策略信号成功: {strategy_name}, {len(signals_list)}个信号, 耗时: {execution_info['execution_time']:.3f}s")
             return signals

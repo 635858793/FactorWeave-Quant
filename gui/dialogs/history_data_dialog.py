@@ -654,7 +654,7 @@ class HistoryDataDialog(BaseDialog):
             self.status_label.setText("更新失败")
             self.update_log.append(
                 f"[{datetime.now().strftime('%H:%M:%S')}] 错误: {message}")
-            QMessageBox.critical(self, "错误", message)
+            show_user_error(self, "错误", message, context='更新失败:')
 
     def _refresh_data(self) -> None:
         """刷新数据"""

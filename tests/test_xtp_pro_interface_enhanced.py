@@ -147,12 +147,8 @@ class TestXTPProTradingInterface:
         xtp_interface._logged_in = True
         
         fund_info = xtp_interface.query_fund_info("test_account")
-        
-        assert fund_info is not None
-        assert fund_info.account_id == "test_account"
-        assert fund_info.total_balance == 1000000.0
-        assert fund_info.available_balance == 500000.0
-        assert fund_info.market_value == 500000.0
+        # 模拟模式不得编造资金 (假数据零容忍): 无真实账户返回 None
+        assert fund_info is None
         logger.info("✓ 查询资金信息测试（模拟模式）通过")
     
     def test_query_positions_simulation_mode(self, xtp_interface):
@@ -160,12 +156,8 @@ class TestXTPProTradingInterface:
         xtp_interface._logged_in = True
         
         positions = xtp_interface.query_positions("test_account")
-        
-        assert positions is not None
-        assert len(positions) > 0
-        assert positions[0].stock_code == "000001"
-        assert positions[0].stock_name == "平安银行"
-        assert positions[0].quantity == 1000
+        # 模拟模式不得编造持仓: 无真实账户返回空列表
+        assert positions == []
         logger.info("✓ 查询持仓信息测试（模拟模式）通过")
     
     def test_disconnect(self, xtp_interface):

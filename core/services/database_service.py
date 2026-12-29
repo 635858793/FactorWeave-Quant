@@ -1749,18 +1749,39 @@ class DatabaseService(BaseService):
         """创建策略配置表"""
         sql = """
         CREATE TABLE IF NOT EXISTS strategy_configs (
-            strategy_id VARCHAR(36) PRIMARY KEY,
+            owner_id VARCHAR(128) NOT NULL DEFAULT '',
+            strategy_id VARCHAR(36) NOT NULL,
             plugin_type VARCHAR(50) NOT NULL,
             parameters JSON NOT NULL,
             enabled BOOLEAN DEFAULT TRUE,
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
             updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-            metadata JSON DEFAULT '{}'
+            metadata JSON DEFAULT '{}',
+            PRIMARY KEY (owner_id, strategy_id)
         )
         """
         
         with self.get_connection("strategy_sqlite") as conn:
             conn.execute(sql)
+            # R6 存量迁移: 旧表单列主键 -> (owner_id,strategy_id) 复合主键, owner 取 metadata
+            try:
+                cols = [r[1] for r in conn.execute("PRAGMA table_info(strategy_configs)")]
+                if 'owner_id' not in cols:
+                    conn.execute("ALTER TABLE strategy_configs RENAME TO strategy_configs_old_r6")
+                    conn.execute(sql.replace('IF NOT EXISTS ', ''))
+                    rows = conn.execute("SELECT strategy_id,plugin_type,parameters,enabled,created_at,updated_at,metadata FROM strategy_configs_old_r6")
+                    import json as _json
+                    for r in rows:
+                        try:
+                            _own = (_json.loads(r[6]) or {}).get('owner_id') or ''
+                        except Exception:
+                            _own = ''
+                        conn.execute("INSERT OR IGNORE INTO strategy_configs(owner_id,strategy_id,plugin_type,parameters,enabled,created_at,updated_at,metadata) VALUES (?,?,?,?,?,?,?,?)",
+                                     (_own, r[0], r[1], r[2], r[3], r[4], r[5], r[6]))
+                    conn.execute("DROP TABLE strategy_configs_old_r6")
+                    conn.commit()
+            except Exception as _e:
+                logger.warning(f"strategy_configs 复合主键迁移跳过: {_e}")
             
         # 创建索引
         indices = [
@@ -3744,6 +3765,7 @@ class DatabaseService(BaseService):
             filled_price REAL DEFAULT 0.0,
             commission REAL DEFAULT 0.0,
             error_message TEXT,
+            error_code TEXT,
             stop_price REAL,
             user_id TEXT DEFAULT 'system',
             account_id TEXT DEFAULT 'default',
@@ -3759,6 +3781,11 @@ class DatabaseService(BaseService):
 
         with self.get_connection(pool_name) as conn:
             conn.execute(sql)
+            # 旧表迁移: insert 列含 error_code, 旧 schema 缺失会整单 Binder Error
+            try:
+                conn.execute("ALTER TABLE orders ADD COLUMN IF NOT EXISTS error_code TEXT")
+            except Exception:
+                pass
 
         indices = [
             "CREATE INDEX IF NOT EXISTS idx_orders_strategy_id ON orders(strategy_id)",

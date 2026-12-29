@@ -3,7 +3,7 @@
 """
 import ast
 
-def test_file_syntax(filepath):
+def test_file_syntax(filepath='gui/widgets/analysis_tabs/pattern_tab_pro.py'):
     """测试文件语法"""
     with open(filepath, 'r', encoding='utf-8') as f:
         ast.parse(f.read())

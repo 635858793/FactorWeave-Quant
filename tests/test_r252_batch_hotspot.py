@@ -345,9 +345,9 @@ class TestH2DateRangeConfig(unittest.TestCase):
 
         self.assertIsNotNone(result)
         self.assertEqual(
-            obj._backtest_engine.mode_context.config['start_date'], '2024-01-01')
+            obj._batch_engine_local.engine.mode_context.config['start_date'], '2024-01-01')
         self.assertEqual(
-            obj._backtest_engine.mode_context.config['end_date'], '2024-12-31')
+            obj._batch_engine_local.engine.mode_context.config['end_date'], '2024-12-31')
         self.assertEqual(result['return_rate'], 0.1234)
 
     def test_unavailable_data_log_uses_empty_result_wording(self):

@@ -133,7 +133,7 @@ class VectorizedBacktestEngine:
                     allow_short=DEFAULT_COST_MODEL.allow_short,
                     lot_size=float(DEFAULT_COST_MODEL.lot_size),
                     lot_step=float(DEFAULT_COST_MODEL.lot_size),
-                    prev_equity=0.0, init_pending=0.0):
+                    prev_equity=0.0, init_pending=0.0, limit_up=None, limit_down=None):
         """Stateful causal core: limit/suspension/T+1 gated, chunk-carryable.
         Costs mirror core.cost_model.CostModel (min commission, sell-only
         stamp, transfer fee, adverse slippage); A-share short opening is
@@ -150,39 +150,54 @@ class VectorizedBacktestEngine:
                 signal = pending
             elif signal != 0.0:
                 pending = 0.0
+            unaffordable = False
             if signal == 1 and pos == 0 and can_buy[i]:
                 exec_price = price * (1.0 + slippage_pct)
+                if limit_up is not None and limit_up[i] == limit_up[i] and exec_price > limit_up[i]:
+                    exec_price = limit_up[i]
                 budget = cash * position_size
                 shares = budget / (exec_price * (1.0 + commission_pct + transfer_fee_pct))
                 if shares * exec_price * commission_pct < min_commission:
                     shares = (budget - min_commission) / (exec_price * (1.0 + transfer_fee_pct)) if budget > min_commission else 0.0
                 shares = (lot_size + np.floor((shares - lot_size) / lot_step) * lot_step) if (lot_size > 1 and shares >= lot_size) else (0.0 if lot_size > 1 else shares)
+                if shares <= 0:
+                    unaffordable = True
                 value = shares * exec_price
                 fee = (max(value * commission_pct, min_commission) + value * transfer_fee_pct) if shares > 0 else 0.0
                 pos = shares; cash -= value + fee; buy_day = bar_day[i]
             elif signal == -1 and pos > 0 and can_sell[i] and bar_day[i] > buy_day:
                 exec_price = price * (1.0 - slippage_pct)
+                if limit_down is not None and limit_down[i] == limit_down[i] and exec_price < limit_down[i]:
+                    exec_price = limit_down[i]
                 value = pos * exec_price
                 fee = max(value * commission_pct, min_commission) + value * (stamp_tax_pct + transfer_fee_pct)
                 cash += value - fee; pos = 0.0
             elif signal == -1 and pos == 0 and can_sell[i] and allow_short:
                 exec_price = price * (1.0 - slippage_pct)
+                if limit_down is not None and limit_down[i] == limit_down[i] and exec_price < limit_down[i]:
+                    exec_price = limit_down[i]
                 budget = cash * position_size
                 shares = budget / (exec_price * (1.0 + commission_pct + stamp_tax_pct + transfer_fee_pct))
                 if shares * exec_price * commission_pct < min_commission:
                     shares = (budget - min_commission) / (exec_price * (1.0 + stamp_tax_pct + transfer_fee_pct)) if budget > min_commission else 0.0
                 shares = (lot_size + np.floor((shares - lot_size) / lot_step) * lot_step) if (lot_size > 1 and shares >= lot_size) else (0.0 if lot_size > 1 else shares)
+                if shares <= 0:
+                    unaffordable = True
                 value = shares * exec_price
                 fee = (max(value * commission_pct, min_commission) + value * (stamp_tax_pct + transfer_fee_pct)) if shares > 0 else 0.0
                 pos = -shares; cash += value - fee; buy_day = bar_day[i]
             elif signal == 1 and pos < 0 and can_buy[i] and bar_day[i] > buy_day:  # R3 cover T+1
                 exec_price = price * (1.0 + slippage_pct)
+                if limit_up is not None and limit_up[i] == limit_up[i] and exec_price > limit_up[i]:
+                    exec_price = limit_up[i]
                 value = abs(pos) * exec_price
                 fee = max(value * commission_pct, min_commission) + value * transfer_fee_pct
                 cash -= value + fee; pos = 0.0
             if signal != 0.0 and ((pos > 0 and signal == -1) or (pos < 0 and signal == 1) or (pos == 0 and signal != 0.0)):
                 # desired transition did not happen (limit/suspension/T+1)
-                if not (pos == 0 and signal == -1 and not allow_short):
+                # R6: capital/lot insufficiency is not a market block;
+                # do not ambush-buy later when price falls.
+                if not unaffordable and not (pos == 0 and signal == -1 and not allow_short):
                     pending = signal
             positions[i] = pos
             capital[i] = cash + pos * price
@@ -195,10 +210,11 @@ class VectorizedBacktestEngine:
         return positions, capital, returns, cash, pos, buy_day, pending
 
     @staticmethod
-    def _tradeability_arrays(data, prices, code=None):
-        from core.quant_rules import tradeability
+    def _tradeability_arrays(data, prices, code=None, prev_price=None):
+        from core.quant_rules import limit_prices, parse_is_st, tradeability
         n = len(prices)
         can_buy = np.ones(n, dtype=np.bool_); can_sell = np.ones(n, dtype=np.bool_)
+        limit_up = np.full(n, np.nan); limit_down = np.full(n, np.nan)
         vols = data['volume'].values if 'volume' in data.columns else [None]*n
         if 'volume' in data.columns and not data['volume'].notna().any():
             vols = [None] * n  # Q2: missing volume column = unknown
@@ -217,18 +233,25 @@ class VectorizedBacktestEngine:
                 if prev != prev or prev in (float('inf'), float('-inf')) or prev <= 0:
                     prev = None
             else:
-                prev = prices[i-1] if i > 0 else None
+                # R6: chunk boundary carries previous chunk's last price,
+                # otherwise chunk-head prev=None blocks one extra bar.
+                prev = prices[i-1] if i > 0 else prev_price
             _code = codes[i]
             if isinstance(_code, float) and _code == _code:
                 _code = str(int(_code)).zfill(6)
-            _st = sts[i]
-            _is_st = (_st.strip().lower() in ('1','true','yes','y','st')
-                      if isinstance(_st, str)
-                      else bool(_st) if _st is not None and _st == _st else False)
-            t = tradeability(str(_code).split('.')[0], float(prices[i]), prev,
+            if _code is None or str(_code).strip() in ('', 'nan', 'None'):
+                _code = code or '600000'
+            _is_st = parse_is_st(sts[i])
+            _code6 = str(_code).split('.')[0]
+            t = tradeability(_code6, float(prices[i]), prev,
                              None if vols[i] is None else float(vols[i]), stats[i], _is_st)
             can_buy[i], can_sell[i] = t.can_buy, t.can_sell
-        return can_buy, can_sell
+            _up, _down = limit_prices(prev, _code6, _is_st) if prev is not None else (None, None)
+            if _up is not None:
+                limit_up[i] = _up
+            if _down is not None:
+                limit_down[i] = _down
+        return can_buy, can_sell, limit_up, limit_down
 
     @staticmethod
     def _bar_days(data):
@@ -237,10 +260,14 @@ class VectorizedBacktestEngine:
                 s = data[col]
                 # int YYYYMMDD: pd.to_datetime(int) parses as ns epoch,
                 # collapsing all bars to one day and locking T+1 forever.
-                if pd.api.types.is_integer_dtype(s) or (pd.api.types.is_float_dtype(s) and s.dropna().between(19000101,21001231).all()):
-                    s = s.astype('Int64').astype(str)
-                    return pd.to_datetime(s, format='%Y%m%d').dt.date.map(
-                        lambda d: d.toordinal()).values.astype(np.int64)
+                if pd.api.types.is_numeric_dtype(s):
+                    if len(s.dropna()) and s.dropna().between(19000101,21001231).all():
+                        s = s.astype('Int64').astype(str)
+                        return pd.to_datetime(s, format='%Y%m%d').dt.date.map(
+                            lambda d: d.toordinal()).values.astype(np.int64)
+                    # R6: plain numeric bar ids are not epoch ns; each bar
+                    # is its own day for T+1 purposes.
+                    return np.arange(len(data), dtype=np.int64)
                 return pd.to_datetime(s).dt.date.map(lambda d: d.toordinal()).values.astype(np.int64)
         if isinstance(data.index, pd.DatetimeIndex):
             return data.index.date.map(lambda d: d.toordinal()).values.astype(np.int64) \
@@ -255,8 +282,11 @@ class VectorizedBacktestEngine:
                     [d.toordinal() for d in pd.to_datetime([str(x) for x in _iv], format='%Y%m%d').date], dtype=np.int64)
         except Exception:
             pass
-        # string/datetime-like index: parse it, never arange (intraday bars
-        # would become distinct days and bypass T+1)
+        # R6: RangeIndex/plain numeric index must not parse as epoch ns
+        # (all bars same day -> T+1 locks forever). No date information
+        # exists, so each bar is treated as a distinct day.
+        if pd.api.types.is_numeric_dtype(data.index):
+            return np.arange(len(data), dtype=np.int64)
         try:
             idx = pd.to_datetime(data.index)
             return np.array([d.toordinal() for d in idx.date], dtype=np.int64)
@@ -278,7 +308,8 @@ class VectorizedBacktestEngine:
         lot_size: float = float(DEFAULT_COST_MODEL.lot_size),
         lot_step: float = float(DEFAULT_COST_MODEL.lot_size),
         can_buy: np.ndarray = None, can_sell: np.ndarray = None,
-        bar_day: np.ndarray = None
+        bar_day: np.ndarray = None, limit_up: np.ndarray = None,
+        limit_down: np.ndarray = None
     ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         """Risk-exit njit core. Costs mirror core.cost_model.CostModel;
         A-share short opening rejected unless allow_short.
@@ -308,6 +339,7 @@ class VectorizedBacktestEngine:
             elif signal != 0.0:
                 pending = 0.0
             exit_reason = 0
+            unaffordable = False
             if current_position != 0:
                 holding_days += 1
                 holding_periods[i] = holding_days
@@ -322,6 +354,8 @@ class VectorizedBacktestEngine:
                 if (can_sell is None or can_sell[i]) and (bar_day is None or bar_day[i] > buy_day):
                     exit_reason = 1 if (use_stop_loss and price <= entry_price * (1 - stop_loss_pct)) else (2 if (use_take_profit and price >= entry_price * (1 + take_profit_pct)) else 3)
                     exec_price = price * (1.0 - slippage_pct)
+                    if limit_down is not None and limit_down[i] == limit_down[i] and exec_price < limit_down[i]:
+                        exec_price = limit_down[i]
                     value = current_position * exec_price
                     fee = max(value * commission_pct, min_commission) + value * (stamp_tax_pct + transfer_fee_pct)
                     current_capital += value - fee
@@ -335,6 +369,8 @@ class VectorizedBacktestEngine:
                 if (can_buy is None or can_buy[i]) and (bar_day is None or bar_day[i] > buy_day):
                     exit_reason = 1 if (use_stop_loss and price >= entry_price * (1 + stop_loss_pct)) else (2 if (use_take_profit and price <= entry_price * (1 - take_profit_pct)) else 3)
                     exec_price = price * (1.0 + slippage_pct)
+                    if limit_up is not None and limit_up[i] == limit_up[i] and exec_price > limit_up[i]:
+                        exec_price = limit_up[i]
                     value = abs(current_position) * exec_price
                     fee = max(value * commission_pct, min_commission) + value * transfer_fee_pct
                     current_capital -= value + fee
@@ -346,6 +382,8 @@ class VectorizedBacktestEngine:
             # only risk exits did). No same-bar reversal after a signal exit.
             if current_position > 0 and signal == -1 and (can_sell is None or can_sell[i]) and (bar_day is None or bar_day[i] > buy_day):
                 exec_price = price * (1.0 - slippage_pct)
+                if limit_down is not None and limit_down[i] == limit_down[i] and exec_price < limit_down[i]:
+                    exec_price = limit_down[i]
                 value = current_position * exec_price
                 fee = max(value * commission_pct, min_commission) + value * (stamp_tax_pct + transfer_fee_pct)
                 current_capital += value - fee
@@ -353,6 +391,8 @@ class VectorizedBacktestEngine:
                 exit_reason = 4
             elif current_position < 0 and signal == 1 and (can_buy is None or can_buy[i]) and (bar_day is None or bar_day[i] > buy_day):
                 exec_price = price * (1.0 + slippage_pct)
+                if limit_up is not None and limit_up[i] == limit_up[i] and exec_price > limit_up[i]:
+                    exec_price = limit_up[i]
                 value = abs(current_position) * exec_price
                 fee = max(value * commission_pct, min_commission) + value * transfer_fee_pct
                 current_capital -= value + fee
@@ -361,11 +401,15 @@ class VectorizedBacktestEngine:
             elif current_position == 0 and exit_reason == 0:  # one txn/bar: no same-bar re-entry after any exit
                 if signal == 1 and (can_buy is None or can_buy[i]):
                     exec_price = price * (1.0 + slippage_pct)
+                    if limit_up is not None and limit_up[i] == limit_up[i] and exec_price > limit_up[i]:
+                        exec_price = limit_up[i]
                     budget = current_capital * position_size
                     shares = budget / (exec_price * (1.0 + commission_pct + transfer_fee_pct))
                     if shares * exec_price * commission_pct < min_commission:
                         shares = (budget - min_commission) / (exec_price * (1.0 + transfer_fee_pct)) if budget > min_commission else 0.0
                     shares = (lot_size + np.floor((shares - lot_size) / lot_step) * lot_step) if (lot_size > 1 and shares >= lot_size) else (0.0 if lot_size > 1 else shares)
+                    if shares <= 0:
+                        unaffordable = True
                     value = shares * exec_price
                     fee = (max(value * commission_pct, min_commission) + value * transfer_fee_pct) if shares > 0 else 0.0
                     current_position = shares
@@ -375,11 +419,15 @@ class VectorizedBacktestEngine:
                     holding_days = 0
                 elif signal == -1 and allow_short and (can_sell is None or can_sell[i]):
                     exec_price = price * (1.0 - slippage_pct)
+                    if limit_down is not None and limit_down[i] == limit_down[i] and exec_price < limit_down[i]:
+                        exec_price = limit_down[i]
                     budget = current_capital * position_size
                     shares = budget / (exec_price * (1.0 + commission_pct + stamp_tax_pct + transfer_fee_pct))
                     if shares * exec_price * commission_pct < min_commission:
                         shares = (budget - min_commission) / (exec_price * (1.0 + stamp_tax_pct + transfer_fee_pct)) if budget > min_commission else 0.0
                     shares = (lot_size + np.floor((shares - lot_size) / lot_step) * lot_step) if (lot_size > 1 and shares >= lot_size) else (0.0 if lot_size > 1 else shares)
+                    if shares <= 0:
+                        unaffordable = True
                     value = shares * exec_price
                     fee = (max(value * commission_pct, min_commission) + value * (stamp_tax_pct + transfer_fee_pct)) if shares > 0 else 0.0
                     current_position = -shares
@@ -388,8 +436,8 @@ class VectorizedBacktestEngine:
                     buy_day = bar_day[i] if bar_day is not None else i
                     holding_days = 0
             if signal != 0.0 and exit_reason == 0 and ((current_position > 0 and signal == -1) or (current_position < 0 and signal == 1) or (current_position == 0 and signal != 0.0)):
-                if not (current_position == 0 and signal == -1 and not allow_short):
-                    pending = signal  # R5: blocked transition carried
+                if not unaffordable and not (current_position == 0 and signal == -1 and not allow_short):
+                    pending = signal  # R5/R6: market-blocked only
             positions[i] = current_position
             capital[i] = current_capital + current_position * price
             exit_reasons[i] = exit_reason
@@ -451,13 +499,13 @@ class VectorizedBacktestEngine:
                 slippage_pct=slippage_pct, min_commission=min_commission,
                 stamp_tax_pct=stamp_tax_pct, transfer_fee_pct=transfer_fee_pct,
                 allow_short=allow_short, lot_size=lot_size)
-            _cb, _cs = self._tradeability_arrays(data, prices)
+            _cb, _cs, _lu, _ld = self._tradeability_arrays(data, prices)
             positions, capital, returns, exit_reasons, holding_periods = self._vectorized_backtest_with_risk(
                 prices, signals, initial_capital, position_size,
                 cm.commission_pct, cm.slippage_pct, sl_pct, tp_pct, max_hp,
                 cm.min_commission, cm.stamp_tax_pct, cm.transfer_fee_pct,
                 cm.allow_short, float(cm.lot_size), cm.effective_lot_step, _cb, _cs,
-                self._bar_days(data)
+                self._bar_days(data), _lu, _ld
             )
 
             result = data.copy()
@@ -485,7 +533,7 @@ class VectorizedBacktestEngine:
                                 transfer_fee_pct: float = None, allow_short: bool = None,
                                 lot_size: int = None, lot_step: int = None,
                                 prev_equity: float = None, cost_model=None,
-                                init_pending: float = 0.0):
+                                init_pending: float = 0.0, prev_price: float = None):
         """
         运行向量化回测
 
@@ -520,7 +568,7 @@ class VectorizedBacktestEngine:
             if not set(np.unique(signals)).issubset({-1.0, 0.0, 1.0}):
                 raise ValueError("信号只能为 -1/0/1")
 
-            can_buy, can_sell = self._tradeability_arrays(data, prices, code)
+            can_buy, can_sell, limit_up, limit_down = self._tradeability_arrays(data, prices, code, prev_price=prev_price)
             cm = resolve_cost_model(cost_model, commission_pct=commission_pct,
                 slippage_pct=slippage_pct, min_commission=min_commission,
                 stamp_tax_pct=stamp_tax_pct, transfer_fee_pct=transfer_fee_pct,
@@ -532,7 +580,7 @@ class VectorizedBacktestEngine:
                 position_size, cm.commission_pct, cm.slippage_pct,
                 float(prev_signal), cm.min_commission, cm.stamp_tax_pct,
                 cm.transfer_fee_pct, cm.allow_short, float(cm.lot_size),
-                cm.effective_lot_step, float(prev_equity or 0.0), float(init_pending))
+                cm.effective_lot_step, float(prev_equity or 0.0), float(init_pending), limit_up, limit_down)
             self._last_state = (end_cash, end_pos, end_buy_day, end_pending)
             # 构建结果DataFrame
             result = data.copy()
@@ -811,6 +859,7 @@ class MemoryOptimizedBacktestEngine:
                 carry_pos, carry_buy_day, prev_signal = 0.0, -1, 0.0
                 carry_pending = 0.0  # R5: chunk-tail blocked signal
                 prev_equity = None  # Q27 chunk-boundary equity
+                carry_prev_price = None  # R6 chunk-head prev_close
                 warmup = int(kwargs.pop('warmup', 250))
 
                 # 分块处理
@@ -842,7 +891,7 @@ class MemoryOptimizedBacktestEngine:
                             chunk_with_signals, init_cash=carry_cash,
                             init_position=carry_pos, init_buy_day=int(carry_buy_day),
                             prev_signal=prev_signal, prev_equity=prev_equity,
-                            init_pending=carry_pending,
+                            init_pending=carry_pending, prev_price=carry_prev_price,
                             return_state=True, **{
                                 k: v for k, v in kwargs.items()
                                 if k in ('signal_col','price_col','position_size',
@@ -851,6 +900,9 @@ class MemoryOptimizedBacktestEngine:
                                          'allow_short','cost_model','lot_size','lot_step')})
                     if len(chunk_result) and 'capital' in chunk_result.columns:
                         prev_equity = float(chunk_result['capital'].iloc[-1])
+                    _pc = kwargs.get('price_col', 'close')
+                    if _pc in chunk_with_signals.columns and len(chunk_with_signals):
+                        carry_prev_price = float(chunk_with_signals[_pc].iloc[-1])
                     _sc = kwargs.get('signal_col', 'signal')
                     if _sc in chunk_with_signals.columns and len(chunk_with_signals):
                         prev_signal = float(chunk_with_signals[_sc].iloc[-1])

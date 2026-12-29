@@ -28,6 +28,8 @@ def infer_market(code: str) -> Optional[str]:
     unknown defaulting to SH/SZ). Unknown/invalid returns None (fail-closed),
     callers must not default to a market.
     """
+    if isinstance(code, float) and code == code and float(code).is_integer():
+        code = int(code)  # 688001.0 from numeric columns, not BSE 6880010
     raw = str(code or "").strip().upper()
     if not raw:
         return None
@@ -44,13 +46,33 @@ def infer_market(code: str) -> Optional[str]:
     if len(digits) != 6 or digits != raw:
         return None
     c = digits
-    if c.startswith(("920", "43", "83", "87", "88")) or c[0] in "48":
-        return "BJ"
     if c.startswith(("600", "601", "603", "605", "688", "689", "900")):
         return "SH"
+    if c.startswith(("920", "43", "83", "87", "88")) or c[0] in "48":
+        return "BJ"
     if c.startswith(("000", "001", "002", "003", "300", "301", "200")):
         return "SZ"
+    # R6: exchange-traded funds/LOF/REITs were unknown -> tradeability
+    # fail-closed made every ETF backtest silently zero-trade.
+    if c.startswith(("50", "51", "52", "56", "58")):
+        return "SH"
+    if c.startswith(("15", "16", "18")):
+        return "SZ"
     return None
+
+
+def parse_is_st(value) -> bool:
+    """Parse ST flags from heterogeneous sources ('*ST', 'ST股', 1, True)."""
+    if value is None:
+        return False
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return value == value and float(value) != 0.0
+    text = str(value).strip().lower()
+    if text in ("", "0", "0.0", "false", "no", "n", "nan", "none", "否"):
+        return False
+    return text in ("1", "true", "yes", "y", "是") or "st" in text
 
 
 
@@ -97,8 +119,10 @@ def price_limit_pct(code: str, is_st: bool = False) -> Optional[float]:
     # main-board 10%, silently gating unknown symbols with wrong limit).
     if infer_market(code) is None:
         return None
+    if isinstance(code, float) and float(code).is_integer():
+        code = int(code)
     c = "".join(ch for ch in str(code) if ch.isdigit())[-6:]
-    if c.startswith(("688", "689", "300", "301")):  # STAR / ChiNext
+    if c.startswith(("688", "689", "300", "301", "588")):  # STAR / ChiNext / STAR ETF
         return 0.20
     if c.startswith(("4", "8", "920")):  # Beijing
         return 0.30

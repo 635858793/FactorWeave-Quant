@@ -554,6 +554,8 @@ class PerformanceEvaluationDialog(BaseDialog):
             QMessageBox.warning(self, "引擎不可用", "性能评估引擎当前不可用，无法执行真实评估。\n请配置性能评估引擎。")
             self.status_label.setText("引擎不可用")
             self.progress_bar.setVisible(False)
+            self.start_evaluation_btn.setEnabled(True)
+            self.stop_evaluation_btn.setEnabled(False)
 
         except Exception as e:
             self.logger.error(f"开始评估失败: {e}")
@@ -615,9 +617,7 @@ class PerformanceEvaluationDialog(BaseDialog):
             self.start_evaluation_btn.setEnabled(True)
             self.stop_evaluation_btn.setEnabled(False)
 
-            self.evaluation_completed.emit({})
-
-            QMessageBox.information(self, "成功", "性能评估完成！")
+            QMessageBox.warning(self, "未完成", "性能评估引擎不可用，未生成评估结果。")
 
         except Exception as e:
             self.logger.error(f"完成评估失败: {e}")

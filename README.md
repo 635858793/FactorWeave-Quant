@@ -1,6 +1,6 @@
 # FactorWeave-Quant
 
-> **状态 (2026-12-28 R2 审计后)**: V10.6.0 本地开发线（未推送）。PyQt 桌面端为主界面，FastAPI 为托管/API 骨架。
+> **状态 (2026-12-29 R6 审计后)**: V10.11.0 已合并 main，R6 本地开发线待推 V10.12.0。PyQt 桌面端为主界面，FastAPI 为托管/API 骨架。
 > 回测已加因果执行（信号次 bar 成交）、涨跌停/停牌/T+1 门控、复权因子修正、AI 选股 point-in-time；
 > 历史回测结果仍**不可直接用于资金决策**，需用真实数据全量复验。工具用途，不构成投资建议、不荐股。
 > 下文历史性能数字（如 API 1.5ms、准确率提升）为早期自测口径，未经独立复现，请勿引用为承诺。
@@ -1298,8 +1298,8 @@ python scripts/merge_configs.py --old-config old_config/ --new-config config/
 git clone -b develop https://github.com/yourusername/FactorWeave-Quant.git
 cd FactorWeave-Quant
 
-# 安装开发依赖
-pip install -r requirements-dev.txt
+# 安装开发依赖 (dev 含 PyQt5; 桌面完整依赖用 requirements-gui.txt)
+pip install -r requirements-dev.txt -r requirements-gui.txt
 
 # 运行开发模式
 python main.py

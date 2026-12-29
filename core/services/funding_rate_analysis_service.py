@@ -71,7 +71,8 @@ class FundingRateAnalysisService(BaseService):
             self.increment_operation_count()
 
             cache_key = f"{symbol}_{interval}_{count}"
-            cached_data = self._unified_cache.get(cache_key, namespace=self._cache_namespace)
+            cached_data = (self._unified_cache.get(cache_key, namespace=self._cache_namespace)
+                           if self._unified_cache is not None else None)
             if cached_data is not None:
                 logger.debug(f"从缓存获取资金费率数据: {cache_key}")
                 return cached_data

@@ -25,7 +25,6 @@
 
 import pandas as pd
 import asyncio
-import aiohttp
 from typing import Dict, Any, Optional, List
 from datetime import datetime
 from loguru import logger

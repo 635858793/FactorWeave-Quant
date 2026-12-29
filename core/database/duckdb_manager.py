@@ -445,7 +445,7 @@ class DuckDBConnectionPool:
     def _is_connection_valid(self, conn: duckdb.DuckDBPyConnection) -> bool:
         """检查连接是否有效"""
         try:
-            conn.execute("SELECT 1").fetchone()
+            conn.execute("SELECT 1").fetchall()
             return True
         except Exception:
             return False

@@ -8,16 +8,16 @@ def test_tenancy_usage_survives_register_and_create():
     with tempfile.TemporaryDirectory() as d:
         db = os.path.join(d, 't.sqlite')
         s = TenantStore(db_path=db)
-        t, raw = s.create('legacy', 'free')
+        t, raw = s.create('alice', 'free')
         for _ in range(5):
             s.meter(t)
         # restart: reload + register_hash (api_server startup path)
         s2 = TenantStore(db_path=db)
-        t2 = s2.register_hash('legacy', 'free', hash_key(raw))
+        t2 = s2.register_hash('alice', 'free', hash_key(raw))
         ok, info = s2.check_quota(t2)
         assert info['used'] == 5, info
         # key rotation via create also preserves usage
-        t3, _ = s2.create('legacy', 'free')
+        t3, _ = s2.create('alice', 'free')
         assert s2.check_quota(t3)[1]['used'] == 5
 
 

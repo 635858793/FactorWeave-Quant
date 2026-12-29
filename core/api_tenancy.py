@@ -170,10 +170,13 @@ class TenantStore:
             self._by_hash[t.key_hash] = t
         return t, raw
 
-    def register_hash(self, tenant_id: str, plan: str, key_hash: str) -> Tenant:
+    def register_hash(self, tenant_id: str, plan: str, key_hash: str,
+                      allow_reserved: bool = False) -> Tenant:
         if plan not in PLANS:
             raise ValueError(f"unknown plan {plan}")
         tenant_id = self._validate_tenant_id(tenant_id)
+        if not allow_reserved and tenant_id.lower() in ('legacy', 'admin', 'system', 'root'):
+            raise ValueError('reserved tenant_id')  # R6: 与 create 一致, 内部 legacy 显式放行
         key_hash = self._validate_key_hash(key_hash)
         t = Tenant(tenant_id, plan, key_hash)
         with self._lock:
@@ -272,6 +275,9 @@ class TenantStore:
                         raise
                 tenant.usage[month] = used + 1
                 return True, self._usage_info(tenant, month, used + 1)
+            # R6: 内存模式也验身份, 撤销后/伪造 Tenant 不放行
+            if self._by_hash.get(tenant.key_hash) is not tenant:
+                return False, self._usage_info(tenant, month, 0)
             used = tenant.usage.get(month, 0)
             if used >= quota:
                 return False, self._usage_info(tenant, month, used)
@@ -286,6 +292,10 @@ class TenantStore:
                 with self._conn() as c:
                     c.execute("BEGIN IMMEDIATE")
                     try:
+                        # R6: 退款验 key_hash, 撤销重建后旧对象迟到退款不扣新用量
+                        if c.execute("SELECT 1 FROM tenants WHERE tenant_id=? AND key_hash=?",
+                                     (tenant.tenant_id, tenant.key_hash)).fetchone() is None:
+                            c.execute("COMMIT"); return
                         row = c.execute(
                             "SELECT used FROM usage WHERE tenant_id=? AND month=?",
                             (tenant.tenant_id, month)).fetchone()
@@ -303,6 +313,8 @@ class TenantStore:
                         raise
                 tenant.usage[month] = new_used
                 return
+            if self._by_hash.get(tenant.key_hash) is not tenant:
+                return  # R6: 身份不符不退款
             used = tenant.usage.get(month, 0)
             if used > 0:
                 tenant.usage[month] = used - 1

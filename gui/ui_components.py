@@ -280,16 +280,16 @@ class AnalysisToolsPanel(BaseAnalysisPanel, EnhancedBatchAnalysisMixin):
                         self.strategy_combo.addItem(f"{strategy.name} - {strategy.description}", strategy.strategy_id)
                     logger.info(f"从策略管理系统加载了 {len(strategies)} 个策略")
                 else:
-                    # 如果没有策略，添加默认选项
-                    default_strategies = ["MA策略", "MACD策略", "RSI策略", "KDJ策略", "布林带策略"]
-                    self.strategy_combo.addItems(default_strategies)
-                    logger.info("使用默认策略列表")
+                    # R6: empty registry stays empty; fake names would be
+                    # fed into batch analysis as if selectable.
+                    self.strategy_combo.addItem("暂无可用策略")
+                    self.strategy_combo.setEnabled(False)
+                    logger.warning("策略注册表为空")
 
             except Exception as e:
-                # 回退到默认策略列表
-                default_strategies = ["MA策略", "MACD策略", "RSI策略", "KDJ策略", "布林带策略"]
-                self.strategy_combo.addItems(default_strategies)
-                logger.warning(f"策略管理系统加载失败，使用默认策略: {e}")
+                self.strategy_combo.addItem("策略加载失败")
+                self.strategy_combo.setEnabled(False)
+                logger.warning(f"策略管理系统加载失败: {e}")
 
             strategy_layout.addWidget(self.strategy_combo)
             strategy_group.setLayout(strategy_layout)

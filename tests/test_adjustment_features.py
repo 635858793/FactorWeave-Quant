@@ -110,7 +110,8 @@ class TestAdjustmentAccuracy:
         assert 'adj_close' in result.columns, "缺少adj_close列"
         assert 'adj_factor' in result.columns, "缺少adj_factor列"
         assert 'adj_type' in result.columns, "缺少adj_type列"
-        assert result['adj_type'].iloc[0] == 'qfq', "复权类型错误"
+        assert result['adj_type'].iloc[0] == 'none', "无分红事件应如实标none"  # R6 语义
+        assert (result['adj_close'] == result['close']).all()
         print("✅ 前复权计算测试通过")
 
     def test_backward_adjustment_calculation(self):
@@ -131,7 +132,8 @@ class TestAdjustmentAccuracy:
             result = calculator.calculate_adjustment(kdata, '000001', 'hfq')
 
         assert 'adj_close' in result.columns, "缺少adj_close列"
-        assert result['adj_type'].iloc[0] == 'hfq', "复权类型错误"
+        assert result['adj_type'].iloc[0] == 'none', "无分红事件应如实标none"  # R6 语义
+        assert (result['adj_close'] == result['close']).all()
         print("✅ 后复权计算测试通过")
 
     def test_no_adjustment(self):

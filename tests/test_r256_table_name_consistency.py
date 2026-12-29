@@ -152,7 +152,7 @@ class TestFundamentalStoreTableNameConsistency(unittest.TestCase):
         dl = self._make_downloader()
         dl.table_manager.ensure_table_exists = MagicMock(return_value=EXPECTED_ENHANCED_FINANCIAL)
 
-        asyncio.run(dl._store_fundamental_data_to_duckdb({"total_assets": 1.0}, "000001", "financial_statement"))
+        asyncio.run(dl._store_fundamental_data_to_duckdb({"total_assets": 1.0, "report_date": "2024-01-01"}, "000001", "financial_statement"))
 
         from core.database.table_manager import TableType
         ensure_args, _ = dl.table_manager.ensure_table_exists.call_args
@@ -168,7 +168,7 @@ class TestFundamentalStoreTableNameConsistency(unittest.TestCase):
         dl = self._make_downloader()
         dl.table_manager.ensure_table_exists = MagicMock(return_value=EXPECTED_ENHANCED_ANNOUNCEMENT)
 
-        asyncio.run(dl._store_fundamental_data_to_duckdb({"title": "公告"}, "000001", "announcement"))
+        asyncio.run(dl._store_fundamental_data_to_duckdb({"title": "公告", "announcement_date": "2024-01-02"}, "000001", "announcement"))
 
         from core.database.table_manager import TableType
         ensure_args, _ = dl.table_manager.ensure_table_exists.call_args
@@ -182,7 +182,7 @@ class TestFundamentalStoreTableNameConsistency(unittest.TestCase):
         """analyst_rating 无 TableType 映射：不 ensure（无 schema），沿用旧硬编码表名"""
         dl = self._make_downloader()
 
-        asyncio.run(dl._store_fundamental_data_to_duckdb({"rating": "买入"}, "000001", "analyst_rating"))
+        asyncio.run(dl._store_fundamental_data_to_duckdb({"rating": "买入", "rating_date": "2024-01-02"}, "000001", "analyst_rating"))
 
         dl.table_manager.ensure_table_exists.assert_not_called()
         _, insert_kwargs = dl.duckdb_operations.insert_dataframe.call_args

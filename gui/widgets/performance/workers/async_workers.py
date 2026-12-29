@@ -41,39 +41,17 @@ class AsyncDataWorker(QRunnable):
                 # 策略数据获取比较特殊，需要特别处理
                 data = {"type": "strategy"}
             elif self.data_type == "algorithm":
-                stats = self.monitor.get_statistics()
-                system_metrics = self.monitor.system_monitor.collect_metrics()
-                cpu_usage = system_metrics.get('cpu_usage', 50)
-                memory_usage = system_metrics.get('memory_usage', 50)
-
-                data = {
-                    "执行时间": max(10, 200 - cpu_usage * 2),
-                    "计算准确率": min(100, 70 + (100 - cpu_usage) * 0.3),
-                    "内存效率": 100 - memory_usage,
-                    "缓存命中率": min(100, 60 + (100 - memory_usage) * 0.4),
-                    "并发处理": max(1, int(10 - cpu_usage / 10)),
-                    "算法复杂度": "O(n log n)",
-                    "优化建议": "系统运行良好" if cpu_usage < 70 else "建议优化CPU使用"
-                }
+                # R6: 无真实算法指标源, 不用 CPU/内存公式编造准确率/命中率
+                data = {"执行时间": None, "计算准确率": None, "内存效率": None,
+                        "缓存命中率": None, "并发处理": None,
+                        "算法复杂度": None, "优化建议": "算法指标未接入"}
             elif self.data_type == "tuning":
-                #  修复：添加对tuning数据类型的处理
                 try:
-                    # 获取自动调优统计数据
                     if hasattr(self.monitor, 'get_auto_tuning_stats'):
                         tuning_data = self.monitor.get_auto_tuning_stats()
                     else:
-                        # 如果没有真实的调优数据，返回基于系统状态的模拟数据
-                        system_metrics = self.monitor.system_monitor.collect_metrics()
-                        cpu_usage = system_metrics.get('cpu_usage', 50)
-                        memory_usage = system_metrics.get('memory_usage', 50)
-
-                        tuning_data = {
-                            "优化建议数": max(0, int((cpu_usage + memory_usage) / 20)),
-                            "自动调优状态": "运行中" if cpu_usage > 30 else "待机",
-                            "性能提升": f"{max(0, 100 - cpu_usage - memory_usage):.1f}%",
-                            "调优历史": max(0, int(cpu_usage / 10)),
-                            "下次调优": "2小时后" if cpu_usage < 70 else "30分钟后"
-                        }
+                        tuning_data = {"自动调优状态": "未接入", "性能提升": None,
+                                       "优化建议数": None, "调优历史": None, "下次调优": None}
                     data = {"tuning_stats": tuning_data}
                 except Exception as e:
                     logger.warning(f"获取调优数据失败: {e}")

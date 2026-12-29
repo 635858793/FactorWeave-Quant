@@ -13,7 +13,21 @@ from enum import Enum, auto
 from collections import defaultdict, deque
 from loguru import logger
 
-from PyQt5.QtCore import QObject, pyqtSignal
+try:
+    from PyQt5.QtCore import QObject, pyqtSignal
+except ImportError:  # R6: 无头/API 部署无 PyQt 时信号降级为 no-op
+    class QObject:  # type: ignore
+        def __init__(self, *a, **k):
+            pass
+    class _NoopSignal:
+        def emit(self, *a, **k):
+            pass
+        def connect(self, *a, **k):
+            pass
+        def disconnect(self, *a, **k):
+            pass
+    def pyqtSignal(*a, **k):  # type: ignore
+        return _NoopSignal()
 
 from core.events.types import BaseEvent
 

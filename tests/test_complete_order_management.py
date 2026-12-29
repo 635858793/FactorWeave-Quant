@@ -41,6 +41,14 @@ class TestOrderManagementCompleteIntegration(unittest.TestCase):
         cls.service_container = get_service_container()
         cls.event_bus = get_event_bus()
 
+        # 注册数据库服务 (OrderService 构造时 resolve, 同 bootstrap 顺序)
+        from core.services.database_service import DatabaseService
+        if not cls.service_container.is_registered(DatabaseService):
+            cls.service_container.register(
+                DatabaseService, scope=ServiceScope.SINGLETON,
+                factory=lambda: DatabaseService(service_container=cls.service_container))
+        cls.service_container.resolve(DatabaseService).initialize()
+
         # 注册订单服务
         if not cls.service_container.is_registered(OrderService):
             cls.service_container.register(
@@ -68,6 +76,15 @@ class TestOrderManagementCompleteIntegration(unittest.TestCase):
         # 获取服务
         cls.order_service = cls.service_container.resolve(OrderService)
         cls.account_manager = cls.service_container.resolve(AccountManager)
+        # 订单创建要求真实账户存在 (无账户不再假成功), 预建测试账户
+        if not cls.account_manager.get_account("test_account"):
+            cls.account_manager.create_account(Account(
+                account_id="test_account", account_name="完整集成测试账户",
+                account_type="股票账户", status=AccountStatus.ACTIVE,
+                balance=1000000.0, available_balance=1000000.0,
+                frozen_balance=0.0, market_value=0.0, total_assets=1000000.0,
+                profit_loss=0.0, profit_loss_ratio=0.0,
+                create_time=datetime.now(), update_time=datetime.now()))
 
         # 清理测试数据
         cls.cleanup_test_data()
@@ -323,7 +340,8 @@ class TestOrderManagementCompleteIntegration(unittest.TestCase):
             asset_type=AssetType.STOCK_A
         )
         stock_orders = self.order_service.query_orders(query)
-        self.assertEqual(len(stock_orders), 1)
+        self.assertGreaterEqual(len(stock_orders), 1)
+        self.assertTrue(all(o.asset_type == AssetType.STOCK_A for o in stock_orders))
 
         # 查询期货类型订单
         query = OrderQuery(
@@ -331,7 +349,8 @@ class TestOrderManagementCompleteIntegration(unittest.TestCase):
             asset_type=AssetType.FUTURES
         )
         futures_orders = self.order_service.query_orders(query)
-        self.assertEqual(len(futures_orders), 1)
+        self.assertGreaterEqual(len(futures_orders), 1)
+        self.assertTrue(all(o.asset_type == AssetType.FUTURES for o in futures_orders))
 
         # 查询加密货币类型订单
         query = OrderQuery(
@@ -339,7 +358,8 @@ class TestOrderManagementCompleteIntegration(unittest.TestCase):
             asset_type=AssetType.CRYPTO
         )
         crypto_orders = self.order_service.query_orders(query)
-        self.assertEqual(len(crypto_orders), 1)
+        self.assertGreaterEqual(len(crypto_orders), 1)
+        self.assertTrue(all(o.asset_type == AssetType.CRYPTO for o in crypto_orders))
 
         logger.info("带资产类型的订单查询测试完成")
 

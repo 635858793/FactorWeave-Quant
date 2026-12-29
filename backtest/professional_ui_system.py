@@ -5,10 +5,16 @@ from loguru import logger
 对标Bloomberg Terminal、Wind、TradingView等专业平台UI标准
 """
 
-import streamlit as st
-import plotly.graph_objects as go
-import plotly.express as px
-from plotly.subplots import make_subplots
+try:  # R6: 可选 UI 依赖, 缺失时模块可导入、调用时如实报错
+    import streamlit as st
+except ImportError:
+    st = None
+try:
+    import plotly.graph_objects as go
+    import plotly.express as px
+    from plotly.subplots import make_subplots
+except ImportError:
+    go = px = make_subplots = None
 import pandas as pd
 import numpy as np
 import asyncio
@@ -22,8 +28,14 @@ import json
 from pathlib import Path
 import base64
 from io import BytesIO
-import matplotlib.pyplot as plt
-import seaborn as sns
+try:
+    import matplotlib.pyplot as plt
+except ImportError:
+    plt = None
+try:
+    import seaborn as sns
+except ImportError:
+    sns = None
 import psutil
 from backtest.real_time_backtest_monitor import RealTimeBacktestMonitor, MonitoringLevel
 from backtest.ultra_performance_optimizer import UltraPerformanceOptimizer, PerformanceLevel

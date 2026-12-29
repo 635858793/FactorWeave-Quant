@@ -20,6 +20,12 @@ MagicMock/
 *.db-shm
 *.db-journal
 config/*.json
+!config/app_config.json
+!config/config.json
+!config/production.json
+**/.env
+config/*.env
+.pytest_cache/
 charts/
 dist/
 .venv*/

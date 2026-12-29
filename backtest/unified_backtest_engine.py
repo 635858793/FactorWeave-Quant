@@ -14,7 +14,6 @@ from dataclasses import dataclass, field
 from typing import Optional, Dict, List, Any, Tuple, Union, Callable
 import warnings
 from datetime import datetime, timedelta
-import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 from loguru import logger
@@ -403,12 +402,24 @@ class UnifiedBacktestEngine:
         self.cost_model = cm
         # R3: adjusted prices distort lot/min-commission/notional; label it.
         self._adj_warning = None
+        self._backtest_warnings = [
+            "成交时点: 信号于t日收盘形成、t+1日收盘成交; 止损/止盈仅按收盘价判定"]
         try:
-            if 'adj_type' in data.columns:
-                _adjs = {str(x).lower() for x in data['adj_type'].dropna().unique()}
-                if _adjs - {'none', ''}:
-                    self._adj_warning = f"复权价回测({_adjs}): 整手/最低佣金/名义金额为近似"
-                    self.logger.warning(self._adj_warning)
+            _adjs = ({str(x).lower() for x in data['adj_type'].dropna().unique()}
+                     if 'adj_type' in data.columns else set())
+            if _adjs - {'none', ''}:
+                self._adj_warning = f"复权价回测({_adjs}): 整手/最低佣金/名义金额为近似"
+            else:
+                self._adj_warning = ("原始价回测: 除权除息公司行为未入账"
+                                     "(送转/现金分红), 跨除权日权益不准确")
+            self._backtest_warnings.append(self._adj_warning)
+            _has_code = any(
+                _c in data.columns and len(data) and
+                str(data[_c].iloc[0]).strip() not in ('', 'nan', 'None')
+                for _c in ('symbol', 'code', 'stock_code', 'ts_code'))
+            if not _has_code:
+                self._backtest_warnings.append(
+                    "数据无股票代码: 按主板10%涨跌停/100股整手假设")
         except Exception:
             pass
         try:
@@ -520,6 +531,9 @@ class UnifiedBacktestEngine:
                 'max_drawdown': self.metrics.max_drawdown if self.metrics is not None else 0,
                 'profit_factor': self.metrics.profit_factor if self.metrics is not None else 0,
                 'cost_model': cm.to_dict(),
+                'warnings': list(getattr(self, '_backtest_warnings', [])),
+                'adjustment_warning': getattr(self, '_adj_warning', None),
+                'execution_timing': 'signal_t_close_execute_t_plus_1_close',
             }
             
             # 添加风险指标到结果中
@@ -1300,7 +1314,7 @@ class UnifiedBacktestEngine:
         a present NaN/0 volume is a no-trade bar. Code defaults to a
         main-board code only when the frame carries none -- same
         convention as the vectorized core."""
-        from core.quant_rules import tradeability
+        from core.quant_rules import parse_is_st, tradeability
         row = results.iloc[i]
         prev_close = None
         _has_prev_col = any(_c in results.columns for _c in ('prev_close', 'pre_close'))
@@ -1323,11 +1337,11 @@ class UnifiedBacktestEngine:
             volume = float(row['volume'])
         else:
             volume = float('nan')  # present column, missing print
-        _st = row.get('is_st', False)
-        is_st = (_st.strip().lower() in ('1', 'true', 'yes', 'y', 'st')
-                 if isinstance(_st, str)
-                 else bool(_st) if pd.notna(_st) else False)
-        return tradeability(code or '', float(price), prev_close,  # R3 unknown code fail-closed
+        is_st = parse_is_st(row.get('is_st', False))
+        # R6: absent/empty code = labelled main-board assumption (see
+        # result warnings), consistent with vector core; a present but
+        # unknown code still fail-closes inside tradeability.
+        return tradeability(code or '600000', float(price), prev_close,
                             volume, row.get('tradestatus'), is_st)
 
     def _process_trading_signals(self, results: pd.DataFrame, i: int,
@@ -1355,6 +1369,10 @@ class UnifiedBacktestEngine:
         _pending = trade_state.get('pending_signal', 0.0) or 0.0
         if signal == 0 and _pending != 0 and not exit_triggered:
             signal = _pending
+        elif signal != 0:
+            # R6: a fresh nonzero signal supersedes any blocked pending
+            # intent (previously the stale buy executed bars later).
+            trade_state['pending_signal'] = 0.0
         _tb = self._tradeability_at(results, i, price)
         exited_this_bar = False
         _entry = trade_state.get('entry_date')

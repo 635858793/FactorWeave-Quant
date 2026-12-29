@@ -108,11 +108,15 @@ class TestGetOrderRepositorySingleton:
         sc2, eb2 = MagicMock(), MagicMock()
 
         r1 = get_order_repository(sc1, eb1)
-        r2 = get_order_repository(sc2, eb2)
-
+        r2 = get_order_repository(sc1, eb1)
         assert r1 is r2
         assert isinstance(r1, OrderRepository)
         assert r1.service_container is sc1
+        # R5 语义: 后传入不同 container 不得静默忽略 (会写读落不同DB),
+        # 必须换新实例承载新 container
+        r3 = get_order_repository(sc2, eb2)
+        assert r3 is not r1
+        assert r3.service_container is sc2
 
     def test_lazy_singleton_without_args_returns_existing(self):
         """已实例化后无参调用返回既有实例"""

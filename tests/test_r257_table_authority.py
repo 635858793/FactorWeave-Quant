@@ -91,7 +91,7 @@ class TestEnhancedWriteUsesUnifiedPlugin(unittest.TestCase):
         dl.table_manager.ensure_table_exists = MagicMock(return_value=UNIFIED_FINANCIAL_TABLE)
 
         asyncio.run(dl._store_fundamental_data_to_duckdb(
-            {"total_assets": 1.0}, "000001", "financial_statement"))
+            {"total_assets": 1.0, "report_date": "2024-01-01"}, "000001", "financial_statement"))
 
         ensure_args, _ = dl.table_manager.ensure_table_exists.call_args
         self.assertEqual(ensure_args[1], TableType.FINANCIAL_STATEMENT)
@@ -147,7 +147,7 @@ class TestCrossComponentSameTableName(unittest.TestCase):
         dl.duckdb_operations = MagicMock()
         dl.duckdb_operations.insert_dataframe = MagicMock(return_value=MagicMock(success=True))
         asyncio.run(dl._store_fundamental_data_to_duckdb(
-            {"symbol": "000001"}, "000001", "financial_statement"))
+            {"symbol": "000001", "report_date": "2024-01-01"}, "000001", "financial_statement"))
         dl_insert = dl.duckdb_operations.insert_dataframe.call_args.kwargs["table_name"]
 
         self.assertEqual(udm_insert, dl_insert)

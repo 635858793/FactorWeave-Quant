@@ -1212,15 +1212,15 @@ class ParameterEditorWidget(QWidget):
         self.comparison_progress.setVisible(False)
         QMessageBox.critical(self, "对比失败", f"参数对比失败：{error_msg}")
     
-    # ========== 第四阶段：智能推荐功能 ==========
+    # ========== 第四阶段：范围中点（非优化） ==========
     
     def _generate_recommendation(self):
-        """生成智能推荐"""
+        """生成参数范围中点（非回测寻优）"""
         if not self.strategy:
             QMessageBox.warning(self, "警告", "请先加载策略")
             return
         
-        # 模拟推荐结果（实际应该使用 ML 模型）
+        # R6: 范围中点, 不是优化推荐
         recommendations = []
         
         for name, param in self.strategy.parameters.items():
@@ -1242,13 +1242,13 @@ class ParameterEditorWidget(QWidget):
                     'param_name': name,
                     'current_value': current_val,
                     'recommended_value': recommended_val,
-                    'reason': f"基于参数范围 [{min_val}, {max_val}] 的优化建议"
+                    'reason': f"参数范围 [{min_val}, {max_val}] 的中点（未做回测寻优）"
                 })
         
         # 显示推荐结果
-        rec_text = "<h3>智能参数推荐结果</h3>"
+        rec_text = "<h3>参数范围中点（非优化推荐）</h3>"
         rec_text += "<table border='1' style='border-collapse: collapse; width: 100%;'>"
-        rec_text += "<tr><th>参数名</th><th>当前值</th><th>推荐值</th><th>推荐理由</th></tr>"
+        rec_text += "<tr><th>参数名</th><th>当前值</th><th>范围中点</th><th>说明</th></tr>"
         
         for rec in recommendations:
             rec_text += f"<tr>"
@@ -1263,8 +1263,7 @@ class ParameterEditorWidget(QWidget):
         
         self.recommendation_text.setHtml(rec_text)
         
-        QMessageBox.information(self, "推荐完成", 
-                              f"已生成 {len(recommendations)} 个参数的推荐值")
+        QMessageBox.information(self, "完成", f"已生成 {len(recommendations)} 个参数的范围中点（非优化）")
     
     def set_strategy(self, strategy):
         """设置策略"""

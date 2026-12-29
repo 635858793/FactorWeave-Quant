@@ -73,8 +73,17 @@ def get_talib_real_indicator_list():
                 # MAVP 需要周期数组参数，UI 无法配置
                 'MAVP',
             }
-            return [f for f in talib.get_functions()
-                    if not f.startswith('CDL') and f not in excluded]
+            funcs = [f for f in talib.get_functions()
+                     if not f.startswith('CDL') and f not in excluded]
+            # R6: 扩展版 TA-Lib (250 函数含 SWAK_*/AC/AO 等) 会让列表
+            # 出现计算端无输出映射的指标 (能选不能算)。列表只展示
+            # TALIB_OUTPUT_MAP 已覆盖的指标, 保证能选必能算。
+            try:
+                from core.unified_indicator_service import TALIB_OUTPUT_MAP
+                funcs = [f for f in funcs if f in TALIB_OUTPUT_MAP]
+            except Exception:
+                pass
+            return funcs
         except Exception as e:
             logger.error(f"获取Ta-lib指标列表失败: {e}")
 
@@ -184,15 +193,18 @@ def calc_rsi(close: pd.Series, n: int = 14) -> pd.Series:
             losses = np.where(deltas < 0, -deltas, np.where(np.isnan(deltas), np.nan, 0.0))
             # Wilder seeding: SMA of first n deltas, then recursion.
             # (ewm-from-bar-1 gave a value at bar 1 from a single delta.)
-            avg_gain = float(np.mean(gains[:n]))
-            avg_loss = float(np.mean(losses[:n]))
-            if np.isnan(values[:n+1]).any():
-                # warmup contaminated: restart seeding after last NaN
-                pass
-            for i in range(n, len(values)):
+            # R6: seed after the last NaN in the warmup window; a single
+            # NaN previously poisoned ~30 bars via NaN averages.
+            _nan_idx = np.where(np.isnan(values[:n+1]))[0]
+            _start = int(_nan_idx[-1]) if len(_nan_idx) else 0
+            if len(values) <= _start + n:
+                return pd.Series(out, index=close.index, name=f"RSI{n}")
+            avg_gain = float(np.nanmean(gains[_start:_start+n]))
+            avg_loss = float(np.nanmean(losses[_start:_start+n]))
+            for i in range(_start + n, len(values)):
                 if np.isnan(values[i]) or np.isnan(values[i-1]):
                     continue  # NaN bar: output NaN, Wilder state untouched
-                if i > n and not np.isnan(gains[i-1]):
+                if i > _start + n and not np.isnan(gains[i-1]):
                     avg_gain = (avg_gain * (n - 1) + gains[i - 1]) / n
                     avg_loss = (avg_loss * (n - 1) + losses[i - 1]) / n
                 if avg_loss == 0.0:

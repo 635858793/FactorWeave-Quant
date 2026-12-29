@@ -836,7 +836,7 @@ class IntelligentModelSelectionDialog(BaseDialog):
         self.eval_result_text.setText(f"评估失败: {error_message}")
         self.eval_progress.setVisible(False)
         self.evaluate_btn.setEnabled(True)
-        QMessageBox.critical(self, "错误", f"评估失败: {error_message}")
+        show_user_error(self, "错误", error_message, context='评估失败:')
     
     def _get_feature_importance(self, model_type: str, task_type: str):
         """从已训练的模型中获取真实特征重要性"""
@@ -1006,4 +1006,4 @@ class IntelligentModelSelectionDialog(BaseDialog):
         self.viz_result_text.setText(f"可视化失败: {error_message}")
         self.viz_progress.setVisible(False)
         self.visualize_btn.setEnabled(True)
-        QMessageBox.critical(self, "错误", f"可视化失败: {error_message}")
+        show_user_error(self, "错误", error_message, context='可视化失败:')

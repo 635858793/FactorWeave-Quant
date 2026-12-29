@@ -1231,7 +1231,9 @@ class UnifiedDataManager:
                     continue
                 _df=_df.copy(); _df['data_source']=_pid or _df.get('data_source','tet_plugin')
                 _parts.append((_df,_pid))
-            if not _parts: return None
+            if not _parts:
+                self._kdata_incremental_checked[check_key] = now
+                return None
             new_parts=_parts
             merged = pd.concat([db_df] + [part[0] for part in new_parts], ignore_index=True)
             merged['datetime'] = pd.to_datetime(merged['datetime'])
@@ -1265,6 +1267,7 @@ class UnifiedDataManager:
                 all_new = merged[~merged['datetime'].isin(db_keys)]
             if all_new.empty:
                 # 无新增：若场景B曾拉取仍未扩展历史，标记历史尽头，避免重复全量拉取
+                self._kdata_incremental_checked[check_key] = now
                 if len(db_df) < count:
                     self._kdata_history_exhausted[check_key] = now
                     logger.info(f"[增量更新] {stock_code} {period} 历史已到尽头，短期内不再拉取")
@@ -1297,6 +1300,12 @@ class UnifiedDataManager:
 
         except Exception as e:
             logger.error(f"[增量更新] 失败: {stock_code} {period} - {e}")
+            # R6: 失败也要记 TTL, 否则每次调用都重试联网 (防无谓联网失效)
+            try:
+                if 'check_key' in locals():
+                    self._kdata_incremental_checked[check_key] = datetime.now()
+            except Exception:
+                pass
             return None
 
     def _fetch_kdata_from_tet(self, stock_code: str, period: str, count: int,

@@ -41,6 +41,8 @@ class SignalGenerator:
                             signal_val = 0
                         kdata.loc[s.timestamp, 'signal'] = signal_val
         except Exception as e:
-            logger.warning(f"信号生成失败 [{strategy}]: {e}")
+            # R6: zero-signal fallback fabricated a flat backtest.
+            logger.error(f"信号生成失败 [{strategy}]: {e}")
+            raise RuntimeError(f"策略信号生成失败: {strategy}: {e}") from e
 
         return kdata

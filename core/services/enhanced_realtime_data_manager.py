@@ -63,7 +63,8 @@ class PluginCallbackAdapter:
     def __call__(self, *args, **kwargs):
         """统一调用入口，适配不同插件的 callback 签名"""
         try:
-            if self._is_level2_plugin:
+            # 按实际参数个数判签名, 不按 plugin_id 猜 (改名即静默丢数据)
+            if len(args) >= 3 or 'symbol' in kwargs:
                 data_type = args[0] if len(args) > 0 else kwargs.get('data_type', '')
                 symbol = args[1] if len(args) > 1 else kwargs.get('symbol', '')
                 data = args[2] if len(args) > 2 else kwargs.get('data', {})
@@ -623,7 +624,7 @@ class EnhancedRealtimeDataManager:
 
                     # 发布事件
                     event = RealtimeDataEvent(realtime_data=standard_data)
-                    await self.event_bus.publish(event)
+                    self.event_bus.publish(event)
 
                     # 发布成功后清理缓冲区，避免deque+DuckDB双重存储
                     if symbol:
@@ -661,7 +662,7 @@ class EnhancedRealtimeDataManager:
 
                     # 发布事件
                     event = TickDataEvent(tick_data=standard_tick)
-                    await self.event_bus.publish(event)
+                    self.event_bus.publish(event)
 
                     # 发布成功后清理缓冲区，避免deque+DuckDB双重存储
                     self._flush_buffered_data(symbol)
@@ -703,7 +704,7 @@ class EnhancedRealtimeDataManager:
                     symbol=symbol,
                     data_type='level2_data'
                 )
-                await self.event_bus.publish(event)
+                self.event_bus.publish(event)
 
                 # 发布成功后清理缓冲区，避免deque+DuckDB双重存储
                 self._flush_buffered_data(symbol)
@@ -742,7 +743,7 @@ class EnhancedRealtimeDataManager:
 
                 # 发布事件
                 event = OrderBookEvent(order_book_data=standard_order_book)
-                await self.event_bus.publish(event)
+                self.event_bus.publish(event)
 
                 # 发布成功后清理缓冲区，避免deque+DuckDB双重存储
                 self._flush_buffered_data(symbol)
@@ -1214,7 +1215,7 @@ class EnhancedRealtimeDataManager:
                         logger.error(f"连续错误次数超限（{max_consecutive_errors}），停止轮询：{symbol}")
                         # 发送告警事件
                         from core.events.types import ErrorEvent
-                        await self.event_bus.publish(ErrorEvent(
+                        self.event_bus.publish(ErrorEvent(
                             error_type='level2_polling_max_errors',
                             message=f'股票 {symbol} 连续轮询失败 {consecutive_errors} 次，已停止轮询',
                             symbol=symbol

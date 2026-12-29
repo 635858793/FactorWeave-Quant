@@ -55,28 +55,29 @@ class MAStrategy(BaseStrategy):
         # 信号变化点
         data['signal_change'] = data['signal'].diff()
 
-        buy_mask = data['signal_change'] == 2
-        sell_mask = data['signal_change'] == -2
+        # R6: include warmup 0->1 first entry (change==1) / 0->-1.
+        buy_mask = data['signal_change'].isin([1, 2])
+        sell_mask = data['signal_change'].isin([-1, -2])
         signal_indices = data.index[buy_mask | sell_mask]
         if len(signal_indices) == 0:
             return signals
 
         for idx in signal_indices:
             i = data.index.get_loc(idx)
-            if i < long_period:
+            if i < long_period - 1:  # first valid long-MA bar
                 continue
             row = data.iloc[i]
             sc = row['signal_change']
             confidence = self.calculate_confidence(data, i)
             if confidence < min_confidence:
                 continue
-            if sc == 2:
+            if sc > 0:
                 signals.append(StrategySignal(
                     timestamp=idx, signal_type=SignalType.BUY, price=row['close'],
                     confidence=confidence, strategy_name=self.name,
                     reason=f"短期MA({short_period})上穿长期MA({long_period})",
                     stop_loss=row['close'] * 0.95, take_profit=row['close'] * 1.1))
-            elif sc == -2:
+            elif sc < 0:
                 signals.append(StrategySignal(
                     timestamp=idx, signal_type=SignalType.SELL, price=row['close'],
                     confidence=confidence, strategy_name=self.name,
@@ -143,10 +144,10 @@ class MACDStrategy(BaseStrategy):
 
         # 计算MACD
         data = data.copy()
-        exp1 = data['close'].ewm(span=fast_period).mean()
-        exp2 = data['close'].ewm(span=slow_period).mean()
+        exp1 = data['close'].ewm(span=fast_period, adjust=False).mean()
+        exp2 = data['close'].ewm(span=slow_period, adjust=False).mean()
         data['macd'] = exp1 - exp2
-        data['signal_line'] = data['macd'].ewm(span=signal_period).mean()
+        data['signal_line'] = data['macd'].ewm(span=signal_period, adjust=False).mean()
         data['histogram'] = data['macd'] - data['signal_line']
 
         # 计算信号
@@ -157,8 +158,8 @@ class MACDStrategy(BaseStrategy):
         # 信号变化点
         data['signal_change'] = data['macd_signal'].diff()
 
-        buy_mask = data['signal_change'] == 2
-        sell_mask = data['signal_change'] == -2
+        buy_mask = data['signal_change'].isin([1, 2])
+        sell_mask = data['signal_change'].isin([-1, -2])
         signal_indices = data.index[buy_mask | sell_mask]
         if len(signal_indices) == 0:
             return signals
@@ -173,13 +174,13 @@ class MACDStrategy(BaseStrategy):
             confidence = self.calculate_confidence(data, i)
             if confidence < min_confidence:
                 continue
-            if sc == 2:
+            if sc > 0:
                 signals.append(StrategySignal(
                     timestamp=idx, signal_type=SignalType.BUY, price=row['close'],
                     confidence=confidence, strategy_name=self.name,
                     reason="MACD金叉", stop_loss=row['close'] * 0.95,
                     take_profit=row['close'] * 1.1))
-            elif sc == -2:
+            elif sc < 0:
                 signals.append(StrategySignal(
                     timestamp=idx, signal_type=SignalType.SELL, price=row['close'],
                     confidence=confidence, strategy_name=self.name,
@@ -525,16 +526,23 @@ class PatternAnalysisStrategy(BaseStrategy):
             # 假设一个默认代码或跳过
             return signals
 
-        pattern_results = self.recognizer.recognize_all(data)
-
+        # R6: recognizer has recognize()/recognize_patterns(), not
+        # recognize_all(); the AttributeError was swallowed upstream
+        # and produced all-zero signals.
+        pattern_results = self.recognizer.recognize(data)
         for result in pattern_results:
-            end_date = result['end_date']
+            end_date = getattr(result, 'end_date', None) or getattr(result, 'timestamp', None)
+            if end_date is None or end_date not in data.index:
+                continue
+            raw = str(getattr(result, 'signal_type', getattr(result, 'signal', ''))).lower()
+            sig_type = (SignalType.BUY if 'buy' in raw or 'bull' in raw else
+                        SignalType.SELL if 'sell' in raw or 'bear' in raw else SignalType.HOLD)
+            if sig_type == SignalType.HOLD:
+                continue
             signals.append(StrategySignal(
-                timestamp=end_date,
-                signal_type=SignalType.BUY if result['signal'] == 'buy' else SignalType.SELL if result['signal'] == 'sell' else SignalType.HOLD,
+                timestamp=end_date, signal_type=sig_type,
                 price=data.loc[end_date, 'close'],
-                confidence=result.get('confidence', 0.5),
+                confidence=float(getattr(result, 'confidence', 0.5) or 0.5),
                 strategy_name=self.name,
-                reason=result.get('pattern_name', '未知形态')))
-
+                reason=str(getattr(result, 'pattern_name', '未知形态'))))
         return signals
