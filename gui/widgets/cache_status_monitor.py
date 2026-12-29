@@ -1175,7 +1175,10 @@ class CacheStatusMonitor(QWidget):
                     for ns in namespaces:
                         self.cache_service.clear_namespace(ns)
 
-                QMessageBox.information(self, "清除完成", "缓存已成功清除")
+                if self.cache_service:
+                    QMessageBox.information(self, "清除完成", "缓存已成功清除")
+                else:
+                    QMessageBox.warning(self, "未接入", "缓存服务未接入，未清除")
                 logger.info("用户手动清除了缓存")
 
             except Exception as e:
@@ -1189,7 +1192,7 @@ class CacheStatusMonitor(QWidget):
                 # 调用实际的缓存优化逻辑
                 pass
 
-            QMessageBox.information(self, "优化完成", "缓存优化已完成，预计性能将得到提升")
+            QMessageBox.warning(self, "未接入", "缓存优化未实现，未执行")  # R5
             logger.info("用户手动触发了缓存优化")
 
         except Exception as e:

@@ -43,6 +43,7 @@ KLINE_TABLE_COLUMNS = {
     'open', 'high', 'low', 'close', 'volume', 'amount',
     'turnover', 'adj_close', 'adj_factor', 'adj_type', 'adj_source',
     'turnover_rate', 'vwap',
+    'prev_close', 'is_st', 'tradestatus',  # R5: 真值落库,不再丢弃
 }
 # 上游字段 -> 表字段 列名映射
 KLINE_COLUMN_MAPPING = {
@@ -281,7 +282,7 @@ class DuckDBOperations:
                 table_name=KLINE_TABLE_NAME,
                 data=prepared,
                 upsert=True,
-                conflict_columns=['symbol', 'data_source', 'timestamp', 'frequency']
+                conflict_columns=['symbol', 'data_source', 'timestamp', 'frequency', 'adj_type']  # R5: 须与PK一致,否则DuckDB Binder Error整批回滚
             )
 
         except Exception as e:
@@ -374,6 +375,9 @@ class DuckDBOperations:
 
             if 'data_source' not in prepared.columns:
                 prepared['data_source'] = 'unified_data_manager'
+
+            if 'adj_type' not in prepared.columns:
+                prepared['adj_type'] = 'none'  # R5: PK/冲突列必需,缺省不复权口径
 
             # 3. 仅保留表结构存在的列
             keep_columns = [col for col in prepared.columns if col in KLINE_TABLE_COLUMNS]

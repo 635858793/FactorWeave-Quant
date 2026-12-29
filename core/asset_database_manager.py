@@ -231,6 +231,9 @@ class AssetSeparatedDatabaseManager:
                     adj_close DECIMAL(10,4),           -- 复权价格：4位小数
                     adj_factor DECIMAL(10,6) DEFAULT 1.0,  -- 复权因子：6位小数
                     turnover_rate DECIMAL(8,2),        -- 换手率：2位小数（百分比）
+                    prev_close DOUBLE,               -- R5: 昨收(涨跌停基准,除权日≠昨close)
+                    is_st BOOLEAN,                   -- R5: 当日ST状态(5%涨跌停)
+                    tradestatus SMALLINT,            -- R5: 1交易/0停牌
                     vwap DECIMAL(10,2),                -- VWAP：2位小数
                     
                     -- 涨跌数据
@@ -1865,7 +1868,13 @@ class AssetSeparatedDatabaseManager:
             # 需要添加的复权字段
             migration_columns = {
                 'adj_type': "VARCHAR DEFAULT 'none'",
-                'adj_source': 'VARCHAR(20)'
+                'adj_source': 'VARCHAR(20)',
+                # R5: 存量表补列,旧行保持NULL走fail-closed,不回填冒充
+                'adj_close': 'DOUBLE',
+                'adj_factor': 'DOUBLE',
+                'prev_close': 'DOUBLE',
+                'is_st': 'BOOLEAN',
+                'tradestatus': 'SMALLINT',
             }
 
             # 检查并添加缺失的字段
@@ -1911,6 +1920,9 @@ class AssetSeparatedDatabaseManager:
                     adj_source VARCHAR(20),  -- 复权数据来源 (plugin/calculated)
                     turnover_rate DOUBLE,
                     vwap DOUBLE,
+                    prev_close DOUBLE,
+                    is_st BOOLEAN,
+                    tradestatus SMALLINT,
                     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                     PRIMARY KEY (symbol, data_source, timestamp, frequency, adj_type)

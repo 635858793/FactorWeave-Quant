@@ -121,6 +121,14 @@ class SecurityMiddleware:
             return
 
         status_holder = {"status": 500}
+        refunded = {"done": False}
+
+        def _refund_once():
+            # R5: error-payload refund in send_wrapper + exception/status
+            # refund below could double-refund one metered request.
+            if not is_usage and not refunded["done"]:
+                refunded["done"] = True
+                self._tenants.refund(tenant, month=usage.get("month"))
         response_parts = []
         response_size = 0
         buffered_start = None
@@ -159,7 +167,7 @@ class SecurityMiddleware:
                 body = b"".join(response_parts)
                 if (not is_usage and status_holder["status"] < 400
                         and self._is_error_payload(body)):
-                    self._tenants.refund(tenant, month=usage.get("month"))
+                    _refund_once()
                 if buffered_start is not None:
                     await send(buffered_start)
                 await send({"type": "http.response.body", "body": body,
@@ -170,9 +178,8 @@ class SecurityMiddleware:
         try:
             await self.app(scope, replay_receive, send_wrapper)
         except Exception:
-            if not is_usage:
-                self._tenants.refund(tenant, month=usage.get("month"))
+            _refund_once()
             raise
-        if not is_usage and status_holder["status"] >= 400:
-            self._tenants.refund(tenant, month=usage.get("month"))
+        if status_holder["status"] >= 400:
+            _refund_once()
 

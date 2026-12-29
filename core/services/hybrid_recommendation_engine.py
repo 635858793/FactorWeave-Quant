@@ -865,6 +865,8 @@ class HybridRecommendationEngine(BaseService):
         request_id = secrets.token_urlsafe(24)
         _now=time.time(); self.pending_requests={k:v for k,v in self.pending_requests.items() if _now-v.get('created',0)<3600}
         if len(self.pending_requests)>=1000: raise RuntimeError('too many pending recommendations')
+        if owner_id is not None and sum(1 for v in self.pending_requests.values() if v.get('owner_id')==owner_id)>=50:
+            raise RuntimeError('too many pending recommendations for tenant')  # R5 per-tenant cap
         self.pending_requests[request_id]={'owner_id':owner_id,'user_id':user_id,'created':time.time()}
         
         # 创建推荐请求事件
@@ -892,8 +894,11 @@ class HybridRecommendationEngine(BaseService):
         """
         stored=self._results.get(request_id)
         if stored and stored['expires']>time.time():
-            if owner_id is not None and stored.get('owner_id') not in (None,owner_id): return None
+            if owner_id is not None and stored.get('owner_id') != owner_id: return None  # R5 legacy结果仅legacy可读
             return stored['result']
+        _pend=self.pending_requests.get(request_id)
+        if owner_id is not None and _pend is not None and _pend.get('owner_id') != owner_id:
+            return None  # R5 等待路径同样查owner
         if request_id not in self.pending_requests and timeout<=10:
             return None  # unknown/finished-and-expired: caller maps to 404, not 504
         result_event = await self._wait_for_recommendation_completion(request_id, timeout)

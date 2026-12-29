@@ -371,7 +371,7 @@ class ModernAlgorithmOptimizationTab(QWidget):
         try:
             # 使用 QTimer.singleShot 确保在主线程中更新UI
             from PyQt5.QtCore import QTimer
-            QTimer.singleShot(0, lambda: self._update_performance_ui_in_main_thread(performance_metrics))
+            QTimer.singleShot(0, self, lambda: self._update_performance_ui_in_main_thread(performance_metrics))
 
         except Exception as e:
             logger.error(f"更新算法性能数据失败: {e}")
@@ -405,7 +405,7 @@ class ModernAlgorithmOptimizationTab(QWidget):
         try:
             # 使用 QTimer.singleShot 确保在主线程中更新UI
             from PyQt5.QtCore import QTimer
-            QTimer.singleShot(0, lambda: self._update_tuning_ui_in_main_thread(tuning_metrics))
+            QTimer.singleShot(0, self, lambda: self._update_tuning_ui_in_main_thread(tuning_metrics))
 
         except Exception as e:
             logger.error(f"更新自动调优数据失败: {e}")
@@ -445,7 +445,7 @@ class ModernAlgorithmOptimizationTab(QWidget):
         try:
             # 使用 QTimer.singleShot 确保在主线程中更新UI
             from PyQt5.QtCore import QTimer
-            QTimer.singleShot(0, lambda: self._update_benchmark_ui_in_main_thread(benchmark_metrics))
+            QTimer.singleShot(0, self, lambda: self._update_benchmark_ui_in_main_thread(benchmark_metrics))
 
         except Exception as e:
             logger.error(f"更新性能基准数据失败: {e}")

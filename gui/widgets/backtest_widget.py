@@ -3960,7 +3960,7 @@ class ProfessionalBacktestWidget(QWidget):
             if getattr(self, '_is_closing', False):
                 return
             if threading.current_thread() != threading.main_thread():
-                QTimer.singleShot(0, lambda: self._add_alert_main_thread(alert_data))
+                QTimer.singleShot(0, self, lambda: self._add_alert_main_thread(alert_data))
             else:
                 self._add_alert_main_thread(alert_data)
         except Exception as e:

@@ -530,7 +530,7 @@ def ai_select_stocks(params: Dict[str, Any]):
 
 
 @app.post("/api/ai/recommend_strategy")
-def ai_recommend_strategy(params: Dict[str, Any]):
+def ai_recommend_strategy(params: Dict[str, Any], request: Request):
     """
     AI策略推荐API - 基于历史性能和市场条件的智能推荐
     
@@ -580,7 +580,9 @@ def ai_recommend_strategy(params: Dict[str, Any]):
             try:
                 # 从策略服务获取所有策略ID
                 if hasattr(strategy_service, '_strategy_configs'):
-                    all_strategies = list(strategy_service._strategy_configs.keys())
+                    _oid = _owner_id(request)
+                    all_strategies = [k for k, v in strategy_service._strategy_configs.items()
+                                      if strategy_service._config_visible(_oid, v)]
                 logger.info(f"获取到 {len(all_strategies)} 个可用策略")
             except HTTPException:
                 raise
@@ -597,7 +599,7 @@ def ai_recommend_strategy(params: Dict[str, Any]):
         
         for strategy_id in candidate_strategies:
             try:
-                evaluation = strategy_service.evaluate_strategy_performance(strategy_id)
+                evaluation = strategy_service.evaluate_strategy_performance(strategy_id, owner_id=_owner_id(request))  # R5 owner隔离
                 if evaluation:
                     strategy_evaluations[strategy_id] = evaluation
                     
@@ -632,52 +634,48 @@ def ai_recommend_strategy(params: Dict[str, Any]):
                     
                     logger.info(f"策略 {strategy_id} 评分: {score:.4f}")
                 else:
-                    # 如果没有历史数据，给一个基础评分
+                    # R5: 无历史不给假分,不参与排名
                     strategy_scores[strategy_id] = {
-                        'score': 0.5,
-                        'avg_return': 0,
-                        'sharpe_ratio': 0,
-                        'max_drawdown': 0,
-                        'consistency': 0.5,
-                        'risk_adjusted_return': 0,
-                        'note': '无历史数据'
-                    }
+                        'score': None, 'data_quality': 'no_history',
+                        'note': '无历史数据'}
             except HTTPException:
                 raise
             except Exception as e:
                 logger.error(f"评估策略 {strategy_id} 失败: {e}")
                 strategy_scores[strategy_id] = {
-                    'score': 0.3,
-                    'error': _safe_err(e)
-                }
+                    'score': None, 'data_quality': 'error',
+                    'error': _safe_err(e)}
         
         # 根据风险偏好调整评分
         risk_preference = params.get('risk_preference', 'moderate')
         if risk_preference == 'conservative':
             # 保守型：更看重稳定性和低回撤
             for strategy_id, scores in strategy_scores.items():
-                if 'max_drawdown' in scores and scores['max_drawdown'] < 0.15:
+                if scores.get('score') is not None and 'max_drawdown' in scores and scores['max_drawdown'] < 0.15:
                     scores['score'] *= 1.2
-                elif 'max_drawdown' in scores and scores['max_drawdown'] > 0.25:
+                elif scores.get('score') is not None and 'max_drawdown' in scores and scores['max_drawdown'] > 0.25:
                     scores['score'] *= 0.7
         elif risk_preference == 'aggressive':
             # 激进型：更看重收益
             for strategy_id, scores in strategy_scores.items():
-                if 'avg_return' in scores and scores['avg_return'] > 0.2:
+                if scores.get('score') is not None and 'avg_return' in scores and scores['avg_return'] > 0.2:
                     scores['score'] *= 1.2
-                elif 'avg_return' in scores and scores['avg_return'] < 0.1:
+                elif scores.get('score') is not None and 'avg_return' in scores and scores['avg_return'] < 0.1:
                     scores['score'] *= 0.8
         
-        # 选择得分最高的策略
-        if not strategy_scores:
-            logger.warning("所有策略评估失败，返回默认策略")
-            recommended = candidate_strategies[0] if candidate_strategies else 'MA'
-            confidence = 0.3
-            reason = "所有策略评估失败，返回默认策略"
-        else:
+        # R5: 只在真实评估过的策略中排名;全无历史/失败不推荐
+        _scored = {k: v for k, v in strategy_scores.items()
+                   if v.get('score') is not None}
+        if not _scored:
+            return {"recommended": None, "confidence": None, "degraded": True,
+                    "reason": "无任一候选策略有真实历史评估，未推荐",
+                    "market_analysis": {}, "strategy_scores": strategy_scores,
+                    "risk_metrics": {},
+                    "recommendation_time": datetime.now().isoformat()}
+        if True:
             # 按评分排序
             sorted_strategies = sorted(
-                strategy_scores.items(),
+                _scored.items(),
                 key=lambda x: x[1].get('score', 0),
                 reverse=True
             )
@@ -686,8 +684,8 @@ def ai_recommend_strategy(params: Dict[str, Any]):
             recommended_score = sorted_strategies[0][1].get('score', 0)
             
             # 计算置信度
-            max_score = max(s.get('score', 0) for s in strategy_scores.values())
-            min_score = min(s.get('score', 0) for s in strategy_scores.values())
+            max_score = max(s.get('score', 0) for s in _scored.values())
+            min_score = min(s.get('score', 0) for s in _scored.values())
             score_range = max_score - min_score
             
             if score_range > 0:
@@ -753,18 +751,10 @@ def ai_recommend_strategy(params: Dict[str, Any]):
         raise
     except Exception as e:
         logger.error(f"AI策略推荐失败: {e}")
-        # 返回默认推荐
-        strategies = params.get('candidate_strategies', ['MA', 'MACD', 'RSI'])
-        recommended = strategies[0] if strategies else 'MA'
-        return {
-            "recommended": recommended,
-            "confidence": 0.3,
-            "reason": "推荐过程出错，返回默认策略",
-            "market_analysis": {},
-            "strategy_scores": {},
-            "risk_metrics": {},
-            "error": _safe_err(e)
-        }
+        return {"result": "error", "recommended": None, "confidence": None,
+                "degraded": True, "reason": "推荐过程出错，未推荐",
+                "market_analysis": {}, "strategy_scores": {},
+                "risk_metrics": {}, "error": _safe_err(e)}
 
 
 @app.post("/api/ai/optimize_params")
@@ -1494,8 +1484,7 @@ def apply_strategy_template(template_id: str, params: Dict[str, Any], request: R
             # 保存策略配置
             success = strategy_service.create_strategy_config(
                 config.strategy_id, config.plugin_type, config.parameters, config.metadata)
-            if not success and config.strategy_id in getattr(strategy_service, "_strategy_configs", {}):
-                success = True  # apply_template already registered it
+            # R5: apply只构造不注册;撞已有ID不得假成功(他人配置冒充)
             
             if success:
                 return {

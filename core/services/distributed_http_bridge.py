@@ -10,6 +10,7 @@
 """
 
 import asyncio
+import os
 from typing import Dict, Any, Optional, List
 from datetime import datetime
 from loguru import logger
@@ -41,8 +42,11 @@ from distributed_node.api.models import TaskType, TaskRequest, TaskResult, NodeH
 class DistributedHTTPBridge:
     """分布式HTTP桥接器"""
 
-    def __init__(self):
-        """初始化HTTP桥接器"""
+    def __init__(self, api_key: Optional[str] = None):
+        """初始化HTTP桥接器。R5: 节点端强制X-API-Key,桥接必须带key
+        (每节点api_key优先,其次构造参数/环境NODE_API_KEY),无key远程
+        请求fail-closed,不静默无鉴权调用。"""
+        self._api_key = api_key or os.environ.get('NODE_API_KEY')
         self.http_client: Optional[httpx.AsyncClient] = None
         self.available_nodes: Dict[str, Dict[str, Any]] = {}
         self.node_health_cache: Dict[str, NodeHealth] = {}
@@ -52,6 +56,12 @@ class DistributedHTTPBridge:
             logger.info("HTTP桥接器初始化成功")
         else:
             logger.warning("HTTP桥接器以本地模式运行")
+
+    def _headers(self, node: Dict[str, Any]) -> Dict[str, str]:
+        key = node.get('api_key') or self._api_key
+        if not key:
+            raise RuntimeError('node api key not configured (NODE_API_KEY)')
+        return {'X-API-Key': key}
 
     async def execute_task(self,
                            task_id: str,
@@ -264,9 +274,11 @@ class DistributedHTTPBridge:
         url = f"http://{node['host']}:{node['port']}/api/v1/task/execute"
 
         try:
+            _assert_node_url_safe(url)
             response = await self.http_client.post(
                 url,
                 json=task_request.dict(),
+                headers=self._headers(node),
                 timeout=timeout
             )
             response.raise_for_status()
@@ -311,9 +323,11 @@ class DistributedHTTPBridge:
         url = f"http://{node['host']}:{node['port']}/api/v1/task/execute"
 
         try:
+            _assert_node_url_safe(url)
             response = await self.http_client.post(
                 url,
                 json=task_request.dict(),
+                headers=self._headers(node),
                 timeout=timeout
             )
             response.raise_for_status()
@@ -342,7 +356,8 @@ class DistributedHTTPBridge:
 
         while (datetime.now() - start_time).total_seconds() < timeout:
             try:
-                response = await self.http_client.get(url, timeout=10.0)
+                _assert_node_url_safe(url)
+                response = await self.http_client.get(url, headers=self._headers(node), timeout=10.0)
                 response.raise_for_status()
 
                 result_data = response.json()
@@ -381,6 +396,9 @@ class DistributedHTTPBridge:
                 timeout
             )
 
+            if isinstance(result.result, dict):
+                result.result['distributed'] = False  # R5: 本地降级标注
+                result.result['degraded'] = True
             # 本地执行时也需要保存数据到主系统数据库
             if task_type == "data_import" and result.result:
                 kdata = result.result.get("kdata", [])
@@ -433,7 +451,7 @@ class DistributedHTTPBridge:
             # 获取节点健康状态
             health = await self._get_node_health(node)
 
-            if not health or health.status != "healthy":
+            if not health or health.status not in ("healthy", "active", "busy"):  # R5: 节点返回active/busy/overloaded
                 continue
 
             # 计算评分（负载越低越好）
@@ -462,7 +480,7 @@ class DistributedHTTPBridge:
         _assert_node_url_safe(url)
 
         try:
-            response = await self.http_client.get(url, timeout=5.0)
+            response = await self.http_client.get(url, headers=self._headers(node), timeout=5.0)
             response.raise_for_status()
 
             health_data = response.json()

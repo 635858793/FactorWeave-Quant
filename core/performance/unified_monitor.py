@@ -327,14 +327,13 @@ class SystemMonitor:
             metrics['network_bytes_sent'] = net_io.bytes_sent
             metrics['network_bytes_recv'] = net_io.bytes_recv
 
-            # 计算网络吞吐 (简化为总字节数的百分比)
-            total_network = (net_io.bytes_sent + net_io.bytes_recv) / (1024**2)  # MB
-            metrics['网络吞吐'] = min(total_network / 100, 100)  # 标准化为百分比
+            # R5: 累计字节不是吞吐速率;无差分采样不编造
+            metrics['网络吞吐'] = None
 
             # 进程和线程信息
             try:
                 process_count = len(psutil.pids())
-                metrics['进程数量'] = min(process_count / 10, 100)  # 标准化显示
+                metrics['进程数量'] = process_count  # R5: 真实计数
 
                 # 获取当前进程的线程数
                 current_process = psutil.Process()
@@ -344,7 +343,7 @@ class SystemMonitor:
                 # 句柄数量（Windows特有）
                 if hasattr(current_process, 'num_handles'):
                     handle_count = current_process.num_handles()
-                    metrics['句柄数量'] = min(handle_count / 10, 100)
+                    metrics['句柄数量'] = handle_count
                 else:
                     metrics['句柄数量'] = 0
 
@@ -353,12 +352,7 @@ class SystemMonitor:
                 metrics['线程数量'] = 0
                 metrics['句柄数量'] = 0
 
-            base_response = 30.0
-            if cpu_percent > 70:
-                base_response += (cpu_percent - 70) * 2
-            if memory.percent > 70:
-                base_response += (memory.percent - 70) * 1.5
-            metrics['响应时间'] = max(10, min(200, base_response))  # 限制在10-200ms
+            metrics['响应时间'] = None  # R5: 无测量源不编造
 
             # 重命名字段以匹配UI显示
             metrics['CPU使用率'] = metrics['cpu_usage']
@@ -372,15 +366,15 @@ class SystemMonitor:
             self.history['timestamps'].append(timestamp)
 
             # 强制确保关键指标存在
-            required_metrics = {
-                'CPU使用率': metrics.get('cpu_usage', 25.0),
-                '内存使用率': metrics.get('memory_usage', 50.0),
-                '磁盘使用率': metrics.get('disk_usage', 0),
-                '网络吞吐': metrics.get('网络吞吐', 50.0),
-                '进程数量': metrics.get('进程数量', 30.0),
-                '线程数量': metrics.get('线程数量', 10),
-                '句柄数量': metrics.get('句柄数量', 40.0),
-                '响应时间': metrics.get('响应时间', 75.0)
+            required_metrics = {  # R5: 缺失为None,不填假默认
+                'CPU使用率': metrics.get('cpu_usage'),
+                '内存使用率': metrics.get('memory_usage'),
+                '磁盘使用率': metrics.get('disk_usage'),
+                '网络吞吐': metrics.get('网络吞吐'),
+                '进程数量': metrics.get('进程数量'),
+                '线程数量': metrics.get('线程数量'),
+                '句柄数量': metrics.get('句柄数量'),
+                '响应时间': metrics.get('响应时间')
             }
 
             # 更新metrics字典
@@ -390,20 +384,11 @@ class SystemMonitor:
             metrics['CPU使用率'] = metrics.get('cpu_usage', 0)
             metrics['内存使用率'] = metrics.get('memory_usage', 0)
             metrics['磁盘使用率'] = metrics.get('disk_usage', 0)
-            if '响应时间' not in metrics and 'cpu_usage' in metrics:
-                metrics['响应时间'] = 45 + (metrics['cpu_usage'] * 0.5)
-
-            # 添加UI优化指标
-            metrics['渲染帧率'] = max(30, 60 - metrics.get('cpu_usage', 0) * 0.3)
-            metrics['响应延迟'] = metrics.get('响应时间', 50)
-            metrics['缓存命中率'] = max(70, 95 - metrics.get('memory_usage', 0) * 0.2)
-            metrics['内存占用'] = metrics.get('memory_usage', 0)
-            metrics['加载时间'] = max(100, 200 + metrics.get('cpu_usage', 0) * 2)
-
-            # 添加算法性能指标
-            metrics['计算速度'] = max(50, 100 - metrics.get('cpu_usage', 0) * 0.5)
-            metrics['准确率'] = max(85, 98 - metrics.get('cpu_usage', 0) * 0.1)
-            metrics['吞吐量'] = max(1000, 2000 - metrics.get('memory_usage', 0) * 10)
+            # R5: 无测量源的派生指标一律None(UI显示暂无数据),不公式编造
+            for _k in ('渲染帧率', '响应延迟', '缓存命中率', '加载时间',
+                       '计算速度', '准确率', '吞吐量'):
+                metrics.setdefault(_k, None)
+            metrics['内存占用'] = metrics.get('memory_usage')
 
             return metrics
 
@@ -473,35 +458,13 @@ class UIOptimizer:
         return self._stats.copy()
 
     def get_optimization_stats(self) -> Dict[str, float]:
-        """获取UI优化性能统计 - 与现代化UI兼容的方法"""
+        """UI优化性能统计。R5: 只报实测内存占用,其余无源指标不编造
+        (原帧率/命中率/满意度等全为CPU/内存线性公式)。"""
         import psutil
-        import time
-
         try:
-            # 基于系统状态计算UI性能指标
-            cpu_usage = psutil.cpu_percent(interval=None)
-            memory_info = psutil.virtual_memory()
-
-            # 计算UI相关性能指标
-            stats = {
-                "渲染帧率": min(120, max(30, 90 - cpu_usage * 0.5)),  # 基于CPU计算帧率
-                "响应延迟": max(10, cpu_usage * 2),  # CPU使用率影响响应延迟
-                "缓存命中率": max(50, 95 - memory_info.percent * 0.3),  # 基于内存使用率
-                "内存占用": memory_info.percent,  # 直接使用内存使用率
-                "加载时间": max(50, 200 - (100 - cpu_usage) * 1.5),  # 基于CPU空闲度
-                "更新频率": min(60, max(10, 40 + (100 - cpu_usage) * 0.2)),  # 更新频率
-                "错误率": max(0, min(10, memory_info.percent * 0.1)),  # 基于内存压力
-                "用户满意度": max(60, min(100, 100 - cpu_usage * 0.3 - memory_info.percent * 0.2))  # 综合满意度
-            }
-
-            return stats
-
-        except Exception as e:
-            # 出错时返回默认值
-            return {
-                "渲染帧率": 60.0, "响应延迟": 50.0, "缓存命中率": 85.0, "内存占用": 50.0,
-                "加载时间": 100.0, "更新频率": 30.0, "错误率": 2.0, "用户满意度": 80.0
-            }
+            return {"内存占用": psutil.virtual_memory().percent}
+        except Exception:
+            return {}
 
 
 class LazyLoader:
@@ -1152,11 +1115,11 @@ class UnifiedPerformanceMonitor:
                     alpha = annual_return - (0.02 + beta * (benchmark_annual - 0.02))
                     metrics['alpha'] = alpha
             else:
-                # 没有基准时使用默认值
-                metrics['information_ratio'] = sharpe_results['sharpe_ratio'] * 0.8
-                metrics['tracking_error'] = volatility * 0.6
-                metrics['beta'] = 1.0
-                metrics['alpha'] = annual_return * 0.2
+                # R5: 无基准无定义,不编造
+                metrics['information_ratio'] = None
+                metrics['tracking_error'] = None
+                metrics['beta'] = None
+                metrics['alpha'] = None
 
             # 9. 专业VaR计算（多时间周期）
             var_results = risk_calculator.calculate_var_comprehensive(
@@ -1281,12 +1244,7 @@ class UnifiedPerformanceMonitor:
                 if len(self.history['response_time']) > 100:
                     self.history['response_time'] = self.history['response_time'][-100:]
 
-            # 计算真实的渲染帧率（基于响应时间历史）
-            if 'response_time' in self.history and self.history['response_time']:
-                avg_response = np.mean(self.history['response_time'])
-                metrics['渲染帧率'] = min(60, max(30, 1000 / max(avg_response, 1)))
-            else:
-                metrics['渲染帧率'] = 60
+            metrics['渲染帧率'] = None  # R5: 无帧计数器不编造
 
             # 计算真实的缓存命中率
             cache_hits = metrics.get('cache_hits', 0)
@@ -1315,27 +1273,12 @@ class UnifiedPerformanceMonitor:
             load_time = (time.perf_counter() - load_start) * 1000
             metrics['加载时间'] = round(load_time, 2)
 
-            # 计算真实的计算速度（基于响应时间）
-            if 'response_time' in self.history and self.history['response_time']:
-                avg_rt = np.mean(self.history['response_time'])
-                metrics['计算速度'] = min(100, max(0, 100 - avg_rt))
-            else:
-                metrics['计算速度'] = 100
+            metrics['计算速度'] = None  # R5
 
             # 准确率无法直接测量，使用N/A表示
             metrics['准确率'] = 'N/A'
 
-            # 计算真实的吞吐量（基于CPU和内存）
-            cpu_usage = metrics.get('cpu_usage', 0)
-            memory_usage = metrics.get('memory_usage', 0)
-            if cpu_usage < 50 and memory_usage < 70:
-                metrics['吞吐量'] = 2000
-            elif cpu_usage < 70 and memory_usage < 85:
-                metrics['吞吐量'] = 1500
-            elif cpu_usage < 85 and memory_usage < 90:
-                metrics['吞吐量'] = 1000
-            else:
-                metrics['吞吐量'] = 500
+            metrics['吞吐量'] = None  # R5: 无计数器不分档编造
 
             return metrics
 
@@ -1395,11 +1338,11 @@ class UnifiedPerformanceMonitor:
         var_95 = np.percentile(returns, 5) if len(returns) > 0 else 0
         metrics['var_95'] = abs(var_95)
 
-        # 基准相关指标的默认值
-        metrics['information_ratio'] = metrics.get('sharpe_ratio', 0) * 0.8
-        metrics['tracking_error'] = volatility * 0.6
-        metrics['beta'] = 1.0
-        metrics['alpha'] = annual_return * 0.2
+        # R5: 无基准无定义
+        metrics['information_ratio'] = None
+        metrics['tracking_error'] = None
+        metrics['beta'] = None
+        metrics['alpha'] = None
 
         return metrics
 

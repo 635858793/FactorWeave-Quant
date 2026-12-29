@@ -231,7 +231,7 @@ class ZoomMixin:
             return
         kdata = data['kdata']
         if len(kdata) <= 100 or n_segments <= 1:
-            QTimer.singleShot(0, lambda: self.update_chart({'kdata': kdata}))
+            QTimer.singleShot(0, self, lambda: self.update_chart({'kdata': kdata}))
             return
 
         # 分段
@@ -243,7 +243,7 @@ class ZoomMixin:
             # 这里可以做降采样、指标等预处理
             res = self._downsample_kdata(segment, max_points=1200)
             # 实时更新进度
-            QTimer.singleShot(0, lambda: self.update_loading_progress(
+            QTimer.singleShot(0, self, lambda: self.update_loading_progress(
                 min((idx+1)*progress_step, 100), f"正在处理第{idx+1}/{n_segments}段..."))
             return res
 
@@ -260,7 +260,7 @@ class ZoomMixin:
         # 新增：补充 title 和 stock_code 字段，优先从 data 拷贝
         title = data.get('title', '')
         stock_code = data.get('stock_code', '')
-        QTimer.singleShot(0, lambda: self.update_chart(
+        QTimer.singleShot(0, self, lambda: self.update_chart(
             {'kdata': merged_df, 'title': title, 'stock_code': stock_code}))
 
     def _limit_xlim(self):

@@ -2129,10 +2129,13 @@ class StrategyService(BaseService):
             return False
 
     # 策略评估服务
-    def evaluate_strategy_performance(self, strategy_id: str) -> Optional[Dict[str, Any]]:
-        """评估策略性能"""
+    def evaluate_strategy_performance(self, strategy_id: str, owner_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
+        """评估策略性能。R5: owner_id 非空时只评估本租户策略,
+        防 ai_recommend 跨租户泄漏他人回测绩效。"""
         try:
             if strategy_id not in self._strategy_configs:
+                return None
+            if not self._config_visible(owner_id, self._strategy_configs[strategy_id]):
                 return None
 
             # 获取该策略的所有回测结果
@@ -2196,13 +2199,13 @@ class StrategyService(BaseService):
             logger.error(f"评估策略性能失败: {e}")
             return None
 
-    def compare_strategies(self, strategy_ids: List[str]) -> Optional[Dict[str, Any]]:
+    def compare_strategies(self, strategy_ids: List[str], owner_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
         """比较多个策略"""
         try:
             evaluations = {}
 
             for strategy_id in strategy_ids:
-                evaluation = self.evaluate_strategy_performance(strategy_id)
+                evaluation = self.evaluate_strategy_performance(strategy_id, owner_id=owner_id)
                 if evaluation:
                     evaluations[strategy_id] = evaluation
 
@@ -2515,19 +2518,23 @@ class StrategyService(BaseService):
             task_score = self._calculate_task_score(metrics)
             plugin_score = self._calculate_plugin_score(metrics)
             
-            overall_score = (system_score + task_score + plugin_score) / 3
+            # R5: 任一组件无数据(None)则总分未知,不拼假A级
+            _parts = [x for x in (system_score, task_score, plugin_score) if x is not None]
+            overall_score = (sum(_parts) / len(_parts)) if len(_parts) == 3 else None
             
             # 生成建议
             recommendations = self._generate_performance_recommendations(metrics)
             
             return {
-                'overall_score': round(overall_score, 2),
+                'overall_score': (round(overall_score, 2) if overall_score is not None else None),
+                'degraded': overall_score is None,
                 'component_scores': {
-                    'system': round(system_score, 2),
-                    'tasks': round(task_score, 2),
-                    'plugins': round(plugin_score, 2)
+                    'system': (round(system_score, 2) if system_score is not None else None),
+                    'tasks': (round(task_score, 2) if task_score is not None else None),
+                    'plugins': (round(plugin_score, 2) if plugin_score is not None else None)
                 },
-                'performance_grade': self._get_performance_grade(overall_score),
+                'performance_grade': (self._get_performance_grade(overall_score)
+                                      if overall_score is not None else 'unknown'),
                 'metrics': metrics,
                 'recommendations': recommendations,
                 'report_time': datetime.now().isoformat()
@@ -2543,9 +2550,11 @@ class StrategyService(BaseService):
         """计算系统资源评分"""
         try:
             system_metrics = metrics.get('system_metrics', {})
-            cpu_usage = system_metrics.get('cpu_usage', 50)
-            mem_usage = system_metrics.get('memory_usage', 50)
-            available_mem = system_metrics.get('available_memory_gb', 8)
+            cpu_usage = system_metrics.get('cpu_usage')
+            mem_usage = system_metrics.get('memory_usage')
+            available_mem = system_metrics.get('available_memory_gb')
+            if cpu_usage is None or mem_usage is None or available_mem is None:
+                return None  # R5: 缺失不默认50/8GB
             
             # CPU评分（使用率越低越好）
             cpu_score = max(0, 100 - cpu_usage)
@@ -2559,7 +2568,7 @@ class StrategyService(BaseService):
             return (cpu_score + mem_score + mem_available_score) / 3
         except Exception as e:
             logger.error(f"计算系统评分失败: {e}")
-            return 50.0
+            return None
 
     def _calculate_task_score(self, metrics: Dict[str, Any]) -> float:
         """计算任务执行评分"""
@@ -2568,9 +2577,10 @@ class StrategyService(BaseService):
             backtest_stats = task_metrics.get('backtest', {})
             optimization_stats = task_metrics.get('optimization', {})
             
-            # 成功率评分
-            backtest_success_rate = backtest_stats.get('success_rate', 0.9)
-            optimization_success_rate = optimization_stats.get('success_rate', 0.9)
+            backtest_success_rate = backtest_stats.get('success_rate')
+            optimization_success_rate = optimization_stats.get('success_rate')
+            if backtest_success_rate is None or optimization_success_rate is None:
+                return None  # R5: 无任务统计不默认0.9
             success_score = (backtest_success_rate + optimization_success_rate) / 2 * 100
             
             # 待处理任务评分（越少越好）
@@ -2581,14 +2591,16 @@ class StrategyService(BaseService):
             return max(0, success_score - pending_penalty)
         except Exception as e:
             logger.error(f"计算任务评分失败: {e}")
-            return 50.0
+            return None
 
     def _calculate_plugin_score(self, metrics: Dict[str, Any]) -> float:
         """计算插件健康度评分"""
         try:
             plugin_metrics = metrics.get('plugin_metrics', {})
-            total_errors = plugin_metrics.get('total_error_count', 0)
-            total_usage = plugin_metrics.get('total_usage_count', 1)
+            total_errors = plugin_metrics.get('total_error_count')
+            total_usage = plugin_metrics.get('total_usage_count')
+            if total_errors is None or not total_usage:
+                return None  # R5: 零用量不得满分
             
             # 错误率评分（错误率越低越好）
             error_rate = total_errors / total_usage if total_usage > 0 else 0
@@ -2597,7 +2609,7 @@ class StrategyService(BaseService):
             return error_score
         except Exception as e:
             logger.error(f"计算插件评分失败: {e}")
-            return 50.0
+            return None
 
     def _get_performance_grade(self, score: float) -> str:
         """获取性能等级"""
@@ -2780,22 +2792,35 @@ class StrategyService(BaseService):
         except Exception as e:
             logger.error(f"加载内置策略模板失败: {e}")
     
-    def _persist_custom_templates_groups(self) -> None:
+    def _persist_custom_templates_groups(self) -> bool:
+        """R5: 持锁+唯一临时文件+返回成败(原吞异常报成功/并发同tmp截断)。"""
         path = getattr(self, '_template_store_path', None)
-        if path is None: return
-        try:
-            data={'templates':[asdict(t) for t in self._strategy_templates.values() if not t.is_builtin],
-                  'groups':[asdict(g) for g in self._strategy_groups.values() if not g.is_builtin]}
-            for rows in data.values():
-                for r in rows:
-                    for k,v in list(r.items()):
-                        if isinstance(v,datetime): r[k]=v.isoformat()
-            path.parent.mkdir(parents=True,exist_ok=True)
-            tmp=path.with_suffix(path.suffix+'.tmp')
-            tmp.write_text(json.dumps(data,ensure_ascii=False,indent=2),encoding='utf-8')
-            os.chmod(tmp,0o600); os.replace(tmp,path)
-        except Exception as e:
-            logger.error(f"持久化模板/分组失败: {e}")
+        if path is None:
+            return True
+        with getattr(self, '_template_lock', threading.RLock()):
+            try:
+                data = {'templates': [asdict(t) for t in self._strategy_templates.values() if not t.is_builtin],
+                        'groups': [asdict(g) for g in self._strategy_groups.values() if not g.is_builtin]}
+                for rows in data.values():
+                    for r in rows:
+                        for k, v in list(r.items()):
+                            if isinstance(v, datetime):
+                                r[k] = v.isoformat()
+                path.parent.mkdir(parents=True, exist_ok=True)
+                import tempfile
+                fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), suffix='.tmp')
+                try:
+                    with os.fdopen(fd, 'w', encoding='utf-8') as f:
+                        f.write(json.dumps(data, ensure_ascii=False, indent=2))
+                    os.chmod(tmp_name, 0o600)
+                    os.replace(tmp_name, path)
+                finally:
+                    if os.path.exists(tmp_name):
+                        os.unlink(tmp_name)
+                return True
+            except Exception as e:
+                logger.error(f"持久化模板/分组失败: {e}")
+                return False
 
     def _load_custom_templates_groups(self) -> None:
         path=getattr(self,'_template_store_path',None)
@@ -2845,11 +2870,19 @@ class StrategyService(BaseService):
             if template.template_id in self._strategy_templates:
                 logger.warning(f"模板 {template.template_id} 已存在")
                 return False
+            # R5 租户存储上限: 每租户模板≤200(本地/legacy不限)
+            if owner_id is not None and sum(
+                    1 for t in self._strategy_templates.values()
+                    if getattr(t, 'owner_id', None) == owner_id) >= 200:
+                logger.warning(f"租户 {owner_id} 模板数已达上限200")
+                return False
             if owner_id is not None:
                 template.owner_id = owner_id
                 template.is_builtin = False
             self._strategy_templates[template.template_id] = template
-            self._persist_custom_templates_groups()
+            if not self._persist_custom_templates_groups():
+                del self._strategy_templates[template.template_id]
+                return False  # R5: 落盘失败回滚,不假成功
             logger.info(f"创建策略模板: {template.name}")
             return True
             
@@ -3082,11 +3115,18 @@ class StrategyService(BaseService):
             if group.group_id in self._strategy_groups:
                 logger.warning(f"分组 {group.group_id} 已存在")
                 return False
+            if owner_id is not None and sum(
+                    1 for g in self._strategy_groups.values()
+                    if getattr(g, 'owner_id', None) == owner_id) >= 100:
+                logger.warning(f"租户 {owner_id} 分组数已达上限100")
+                return False
             if owner_id is not None:
                 group.owner_id = owner_id
                 group.is_builtin = False
             self._strategy_groups[group.group_id] = group
-            self._persist_custom_templates_groups()
+            if not self._persist_custom_templates_groups():
+                del self._strategy_groups[group.group_id]
+                return False
             logger.info(f"创建策略分组: {group.name}")
             return True
             

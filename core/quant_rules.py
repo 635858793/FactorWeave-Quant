@@ -76,6 +76,16 @@ def pit_fundamental_ok(as_of, announcement_date) -> bool:
     except Exception:
         return False
 
+def pit_filter_records(records, as_of):
+    """R5: keep only fundamentals announced by as_of (fail-closed).
+
+    Production PIT gate: previously pit_fundamental_ok had zero callers,
+    so historical merges could use not-yet-announced reports."""
+    return [r for r in records
+            if pit_fundamental_ok(as_of, r.get('announcement_date')
+                                  if isinstance(r, dict) else
+                                  getattr(r, 'announcement_date', None))]
+
 
 # ---------- price limit / suspension / T+1 ----------
 def price_limit_pct(code: str, is_st: bool = False) -> Optional[float]:

@@ -1350,6 +1350,11 @@ class UnifiedBacktestEngine:
         # single-source core.quant_rules.tradeability. A blocked close
         # is deferred to a later bar (market cannot fill it), which is
         # distinct from a risk rule blocking an exit.
+        # R5: pending 携带(与向量核一致):被涨跌停/停牌/T+1挡住的一次性
+        # 信号不消失,下一根无新信号时重试;新非零信号覆盖;成交清除。
+        _pending = trade_state.get('pending_signal', 0.0) or 0.0
+        if signal == 0 and _pending != 0 and not exit_triggered:
+            signal = _pending
         _tb = self._tradeability_at(results, i, price)
         exited_this_bar = False
         _entry = trade_state.get('entry_date')
@@ -1364,15 +1369,26 @@ class UnifiedBacktestEngine:
                     results, i, trade_state, price, exit_reason or 'Signal',
                     cost_model=cm)
                 exited_this_bar = True
+                trade_state['pending_signal'] = 0.0
             else:
+                trade_state['pending_signal'] = -trade_state['position']
                 self.logger.debug(
                     f"平仓被市场规则顺延({_tb.reason}): bar={i}")
         _can_open = _tb.can_buy if signal > 0 else _tb.can_sell
         if (not exited_this_bar and trade_state['position'] == 0
-                and signal != 0 and cm.can_open(signal, 0) and _can_open):
-            self._execute_open_position(
-                results, i, trade_state, signal, price, enable_compound,
-                position_size=position_size, cost_model=cm)
+                and signal != 0 and cm.can_open(signal, 0)):
+            if _can_open:
+                self._execute_open_position(
+                    results, i, trade_state, signal, price, enable_compound,
+                    position_size=position_size, cost_model=cm)
+                if trade_state['position'] != 0:
+                    trade_state['pending_signal'] = 0.0
+            else:
+                trade_state['pending_signal'] = signal  # R5: 涨停买/跌停卖顺延
+        # T+1: 当日买入当日卖出信号顺延到下一交易日
+        if (trade_state['position'] != 0 and _same_day
+                and signal == -trade_state['position']):
+            trade_state['pending_signal'] = signal
 
     def _execute_open_position(self, results: pd.DataFrame, i: int,
                                trade_state: Dict[str, Any], signal: float,

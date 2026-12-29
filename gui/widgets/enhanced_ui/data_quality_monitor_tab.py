@@ -982,7 +982,7 @@ class DataQualityMonitorTab(QWidget):
             # 更新质量趋势图表（确保在主线程中执行）
             if hasattr(self, 'quality_chart') and self.quality_chart:
                 from PyQt5.QtCore import QTimer
-                QTimer.singleShot(0, lambda: self.quality_chart.update_quality_trends(quality_metrics))
+                QTimer.singleShot(0, self, lambda: self.quality_chart.update_quality_trends(quality_metrics))
 
             # 检查是否需要告警
             self._check_quality_alerts(quality_metrics)

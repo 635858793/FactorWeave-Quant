@@ -1423,8 +1423,7 @@ class DataQualityControlCenter(QWidget):
     def export_issues(self):
         """导出质量问题"""
         try:
-            # 这里可以实现实际的导出逻辑
-            QMessageBox.information(self, "导出完成", "质量问题已导出到 quality_issues.xlsx")
+            QMessageBox.warning(self, "未接入", "导出未接入，未生成文件")  # R5 假成功清除
             logger.info("用户导出了质量问题报告")
 
         except Exception as e:
@@ -1438,12 +1437,8 @@ class DataQualityControlCenter(QWidget):
             period = self.report_period_combo.currentText()
             format_type = self.report_format_combo.currentText()
 
-            # 这里可以实现实际的报告生成逻辑
-
-            QMessageBox.information(
-                self, "报告生成",
-                f"{report_type} ({period}) 已生成为 {format_type} 格式"
-            )
+            QMessageBox.warning(self, "未接入",
+                f"{report_type} ({period}) 报告生成未接入，未生成 {format_type} 文件")
             logger.info(f"用户生成了质量报告: {report_type}")
 
         except Exception as e:

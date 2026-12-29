@@ -34,10 +34,16 @@ def get_order_repository(service_container: Optional[ServiceContainer] = None,
     保证缓存 (OrderCache) 一致性。
     """
     global _order_repository_instance
-    if _order_repository_instance is None:
-        with _order_repository_lock:
-            if _order_repository_instance is None:
-                _order_repository_instance = OrderRepository(service_container, event_bus)
+    with _order_repository_lock:
+        # R5: 后传入的不同container/event_bus不得静默忽略(写读落不同DB)
+        if _order_repository_instance is not None and (
+                (service_container is not None and
+                 _order_repository_instance.service_container is not service_container) or
+                (event_bus is not None and
+                 _order_repository_instance.event_bus is not event_bus)):
+            _order_repository_instance = OrderRepository(service_container, event_bus)
+        elif _order_repository_instance is None:
+            _order_repository_instance = OrderRepository(service_container, event_bus)
     return _order_repository_instance
 
 
