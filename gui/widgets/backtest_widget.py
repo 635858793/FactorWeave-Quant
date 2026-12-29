@@ -133,7 +133,7 @@ class RealTimeChart(QWidget):
         self.service_container = service_container
         self.pending_data = []  # 待显示的完整数据集（用于渐进式加载）
         self.displayed_count = 0  # 已显示的数据点数量
-        self.animation_timer = QTimer()  # 动画定时器
+        self.animation_timer = QTimer(self)  # 动画定时器
         self.animation_timer.timeout.connect(self._incremental_update)
 
         # 模式选择器（R257 完善实现：可见 + 接入 trading_service.set_mode + 实盘强确认）
@@ -2809,7 +2809,7 @@ class ProfessionalBacktestWidget(QWidget):
 
             price_data = kdata[close_col]
             if hasattr(price_data, 'fillna'):
-                price_data = price_data.fillna(method='ffill')
+                price_data = price_data.ffill()
 
             kdata = kdata.copy()
             kdata['close'] = price_data

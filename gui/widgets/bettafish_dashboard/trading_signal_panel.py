@@ -219,7 +219,7 @@ class TradingSignalPanel(QWidget):
 
     def _init_timer(self):
         """初始化定时器"""
-        self._update_timer = QTimer()
+        self._update_timer = QTimer(self)
         self._update_timer.timeout.connect(self._update_signals)
         self._update_timer.start(10000)  # 每10秒更新一次
 

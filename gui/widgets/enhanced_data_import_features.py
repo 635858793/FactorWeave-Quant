@@ -382,7 +382,7 @@ class PerformanceMonitorWidget(QWidget):
         self.init_ui()
 
         # 定时器更新性能数据
-        self.update_timer = QTimer()
+        self.update_timer = QTimer(self)
         self.update_timer.timeout.connect(self.update_metrics)
         self.update_timer.start(1000)  # 每秒更新
 

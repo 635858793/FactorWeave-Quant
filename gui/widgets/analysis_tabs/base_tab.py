@@ -217,7 +217,7 @@ class BaseAnalysisTab(QWidget):
 
             # 创建单次定时器，延迟执行刷新
             from PyQt5.QtCore import QTimer
-            self._refresh_timer = QTimer()
+            self._refresh_timer = QTimer(self)
             self._refresh_timer.setSingleShot(True)
             self._refresh_timer.timeout.connect(self._async_refresh_data)
 

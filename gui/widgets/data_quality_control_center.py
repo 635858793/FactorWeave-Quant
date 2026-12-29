@@ -827,7 +827,7 @@ class DataQualityControlCenter(QWidget):
     def setup_timers(self):
         """设置定时器"""
         # 质量指标更新定时器
-        self.quality_timer = QTimer()
+        self.quality_timer = QTimer(self)
         self.quality_timer.timeout.connect(self.update_quality_metrics)
         self.quality_timer.start(10000)  # 每10秒更新一次
 
@@ -850,13 +850,13 @@ class DataQualityControlCenter(QWidget):
                 logger.warning("核心服务不可用，使用示例数据")
                 self.generate_sample_metrics()
                 self.generate_sample_rules()
-                self.generate_sample_issues()
+                self.issues=[]  # service unavailable: empty, never fabricate issues
         except Exception as e:
             logger.error(f"加载真实数据失败: {e}")
             # 降级到示例数据
             self.generate_sample_metrics()
             self.generate_sample_rules()
-            self.generate_sample_issues()
+            self.issues=[]  # service unavailable: empty, never fabricate issues
 
     def generate_sample_metrics(self):
         metric_types = [

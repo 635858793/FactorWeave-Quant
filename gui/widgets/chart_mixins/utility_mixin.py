@@ -374,10 +374,10 @@ class UtilityMixin:
             # 确保错误情况下也显示错误提示
             self.show_no_data(f"刷新失败: {str(e)}")
 
-    def update(self) -> None:
-        """
-        兼容旧接口，重定向到refresh。
-        """
+
+    def update(self, *args, **kwargs) -> None:
+        if args or kwargs:
+            return super().update(*args, **kwargs)
         self.refresh()
 
     def reload(self) -> None:

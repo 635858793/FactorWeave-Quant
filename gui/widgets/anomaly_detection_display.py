@@ -995,7 +995,7 @@ class AnomalyDetectionDisplay(QWidget):
     def setup_timers(self):
         """设置定时器"""
         # 异常检测更新定时器
-        self.detection_timer = QTimer()
+        self.detection_timer = QTimer(self)
         self.detection_timer.timeout.connect(self.update_anomaly_detection)
         self.detection_timer.start(15000)  # 每15秒更新一次
 

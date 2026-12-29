@@ -65,7 +65,7 @@ class MultiAgentStatusPanel(QWidget):
         self._agents_data = {}
         
         # 定时器用于刷新Agent数据
-        self._update_timer = QTimer()
+        self._update_timer = QTimer(self)
         self._update_timer.timeout.connect(self._update_agents_data)
         
         # 初始化UI

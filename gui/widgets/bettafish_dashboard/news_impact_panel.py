@@ -71,7 +71,7 @@ class NewsImpactPanel(QWidget):
         }
         
         # 定时器用于刷新新闻数据
-        self._update_timer = QTimer()
+        self._update_timer = QTimer(self)
         self._update_timer.timeout.connect(self._update_news_data)
         
         # 初始化UI

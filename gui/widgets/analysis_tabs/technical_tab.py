@@ -1144,7 +1144,7 @@ class TechnicalAnalysisTab(BaseAnalysisTab):
                 if hasattr(self, '_param_change_timer'):
                     self._param_change_timer.stop()
                 else:
-                    self._param_change_timer = QTimer()
+                    self._param_change_timer = QTimer(self)
                     self._param_change_timer.setSingleShot(True)
                     self._param_change_timer.timeout.connect(
                         self.calculate_indicators)

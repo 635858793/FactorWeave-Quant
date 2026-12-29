@@ -32,7 +32,7 @@ class CurrencyConverter(QDialog):
         self.setWindowTitle("汇率转换器")
         self.setFixedSize(600, 500)
 
-        # 汇率数据（模拟数据，实际应用中应从API获取）
+        # 静态示例汇率（非实时、未接入API，禁止当实时行情使用）
         self.exchange_rates = {
             "USD": 1.0,      # 美元（基准）
             "CNY": 7.2,      # 人民币
@@ -48,7 +48,7 @@ class CurrencyConverter(QDialog):
             "TWD": 28.0,     # 新台币
         }
 
-        self.last_update_time = datetime.now()
+        self.last_update_time = None  # 静态表无更新时间
 
         # 设置样式
         self._setup_styles()
@@ -148,8 +148,9 @@ class CurrencyConverter(QDialog):
         # 创建状态栏
         status_layout = QHBoxLayout()
         self.status_label = QLabel(
-            f"汇率更新时间: {self.last_update_time.strftime('%H:%M:%S')}")
-        self.refresh_btn = QPushButton("刷新汇率")
+            "静态示例汇率（非实时，未接入API）")
+        self.refresh_btn = QPushButton("刷新汇率（未接入）")
+        self.refresh_btn.setEnabled(False)
 
         status_layout.addWidget(self.status_label)
         status_layout.addStretch()
@@ -251,7 +252,7 @@ class CurrencyConverter(QDialog):
         rates_layout.addLayout(base_layout)
 
         # 汇率列表
-        rates_group = QGroupBox("实时汇率")
+        rates_group = QGroupBox("静态示例汇率（非实时）")
         rates_group_layout = QVBoxLayout(rates_group)
 
         self.rates_text = QTextEdit()
@@ -314,8 +315,12 @@ class CurrencyConverter(QDialog):
                 return
 
             # 获取汇率
-            from_rate = self.exchange_rates.get(from_code, 1.0)
-            to_rate = self.exchange_rates.get(to_code, 1.0)
+            if from_code not in self.exchange_rates or to_code not in self.exchange_rates:
+                self.to_amount.setText("—")
+                self.rate_info.setText("静态表中无此货币汇率")
+                return
+            from_rate = self.exchange_rates[from_code]
+            to_rate = self.exchange_rates[to_code]
 
             # 计算转换结果
             if from_code == to_code:
@@ -329,7 +334,7 @@ class CurrencyConverter(QDialog):
 
             # 显示结果
             self.to_amount.setText(f"{result:.2f}")
-            self.rate_info.setText(f"1 {from_code} = {rate:.6f} {to_code}")
+            self.rate_info.setText(f"1 {from_code} = {rate:.6f} {to_code}（静态示例，非实时）")
 
             # 添加到历史记录
             self._add_to_history(from_code, to_code, amount, result, rate)
@@ -387,7 +392,7 @@ class CurrencyConverter(QDialog):
 
             # 构建汇率列表
             rates_text = f"基准货币: {base_code}\n"
-            rates_text += f"更新时间: {self.last_update_time.strftime('%Y-%m-%d %H:%M:%S')}\n"
+            rates_text += "来源: 内置静态示例表，非实时行情\n"
             rates_text += "=" * 50 + "\n"
 
             # 按货币代码排序
@@ -406,15 +411,9 @@ class CurrencyConverter(QDialog):
         except Exception as e:
             logger.error(f"更新汇率显示失败: {e}")
 
+
     def _refresh_rates(self) -> None:
-        """刷新汇率"""
-        # 这里可以添加实际的汇率获取逻辑
-        # 目前只是更新时间戳
-        self.last_update_time = datetime.now()
-        self.status_label.setText(
-            f"汇率更新时间: {self.last_update_time.strftime('%H:%M:%S')}")
-        self._update_rates_display()
-        QMessageBox.information(self, "汇率刷新", "汇率已更新到最新数据")
+        QMessageBox.warning(self, "不可用", "汇率API未接入，当前为静态示例汇率，未刷新。")
 
     @staticmethod
     def show_converter(parent: Optional[QWidget] = None) -> None:

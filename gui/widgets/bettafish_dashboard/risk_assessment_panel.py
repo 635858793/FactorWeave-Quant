@@ -352,7 +352,7 @@ class RiskAssessmentPanel(QWidget):
 
     def _init_timer(self):
         """初始化定时器"""
-        self._update_timer = QTimer()
+        self._update_timer = QTimer(self)
         self._update_timer.timeout.connect(self._update_risk_data)
         self._update_timer.start(30000)  # 每30秒更新一次
 

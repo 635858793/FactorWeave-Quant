@@ -74,7 +74,7 @@ class SentimentMonitorPanel(QWidget):
         }
         
         # 定时器用于刷新舆情数据
-        self._update_timer = QTimer()
+        self._update_timer = QTimer(self)
         self._update_timer.timeout.connect(self._update_sentiment_data)
         
         # 初始化UI

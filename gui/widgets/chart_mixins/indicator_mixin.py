@@ -400,31 +400,45 @@ class IndicatorMixin:
             logger.error(traceback.format_exc())
             self.error_occurred.emit(error_msg)
 
+
     def _add_indicator_impl(self, indicator_data, indicator_colors: list = None):
         try:
             self.current_indicator = indicator_data
-            if hasattr(self, 'price_ax'):
-                color_map = indicator_colors or [
-                    '#fbc02d', '#ab47bc', '#1976d2', '#43a047', '#e53935', '#00bcd4', '#ff9800']
-                for i, (name, series) in enumerate(indicator_data.items()):
-                    self.price_ax.plot(
-                        series.index, series.values,
-                        color=color_map[i % len(color_map)],
-                        linewidth=0.7, alpha=0.85, label=name, solid_capstyle='round'
-                    )
-                # 添加指标后更新图例
-                lines = self.price_ax.get_lines()
-                labels = [l.get_label() for l in lines]
-                if lines and labels and any(l.get_visible() for l in lines):
-                    self.price_ax.legend(
-                        loc='upper left', fontsize=9, frameon=False)
-                QTimer.singleShot(0, self.canvas.draw)
-            logger.info(f"添加指标 {indicator_data.name} 完成")
+            if not hasattr(self, 'price_ax') or self.price_ax is None:
+                logger.warning("price_ax 不可用，指标未绘制")
+                return
+            color_map = indicator_colors or [
+                '#fbc02d', '#ab47bc', '#1976d2', '#43a047', '#e53935', '#00bcd4', '#ff9800']
+            if hasattr(indicator_data, 'items'):
+                items = list(indicator_data.items())
+            elif hasattr(indicator_data, 'columns'):  # DataFrame
+                items = [(c, indicator_data[c]) for c in indicator_data.columns]
+            elif hasattr(indicator_data, 'values'):  # Series/array-like
+                items = [(getattr(indicator_data, 'name', None) or 'indicator', indicator_data)]
+            else:
+                logger.warning(f"不支持的指标数据类型: {type(indicator_data).__name__}")
+                return
+            for i, (name, series) in enumerate(items):
+                x = getattr(series, 'index', None)
+                y = getattr(series, 'values', series)
+                if x is not None:
+                    self.price_ax.plot(x, y, color=color_map[i % len(color_map)],
+                                       linewidth=0.7, alpha=0.85, label=str(name), solid_capstyle='round')
+                else:
+                    self.price_ax.plot(y, color=color_map[i % len(color_map)],
+                                       linewidth=0.7, alpha=0.85, label=str(name), solid_capstyle='round')
+            lines = self.price_ax.get_lines()
+            if lines and any(l.get_visible() for l in lines):
+                self.price_ax.legend(loc='upper left', fontsize=9, frameon=False)
+            canvas = getattr(self, 'canvas', None)
+            if canvas is not None:
+                QTimer.singleShot(0, canvas.draw_idle)
+            logger.info(f"添加指标 {[str(n) for n, _ in items]} 完成")
         except Exception as e:
-            error_msg = f"添加指标实现失败: {str(e)}"
-            logger.error(error_msg)
+            logger.error(f"添加指标实现失败: {e}")
             logger.error(traceback.format_exc())
-            self.error_occurred.emit(error_msg)
+            if hasattr(self, 'error_occurred'):
+                self.error_occurred.emit(f"添加指标实现失败: {e}")
 
     def clear_indicators(self):
         """清除所有指标"""

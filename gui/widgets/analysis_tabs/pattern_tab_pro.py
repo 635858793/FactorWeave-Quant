@@ -3667,7 +3667,7 @@ class PatternAnalysisTabPro(BaseAnalysisTab):
             
             if not hasattr(self, '_realtime_throttle_timer'):
                 from PyQt5.QtCore import QTimer
-                self._realtime_throttle_timer = QTimer()
+                self._realtime_throttle_timer = QTimer(self)
                 self._realtime_throttle_timer.setSingleShot(True)
                 self._realtime_throttle_timer.timeout.connect(self._execute_pending_realtime_analysis)
             
@@ -3766,7 +3766,7 @@ class PatternAnalysisTabPro(BaseAnalysisTab):
             self.patterns_table.setRowCount(len(patterns))
 
             # 创建定时器进行批量更新
-            self.batch_timer = QTimer()
+            self.batch_timer = QTimer(self)
             self.batch_timer.timeout.connect(self._process_next_batch)
             self.batch_timer.start(10)  # 每10ms处理一批
 
@@ -5019,7 +5019,7 @@ class PatternAnalysisTabPro(BaseAnalysisTab):
                 if hasattr(self, 'isVisible') and self.isVisible():
                     # 延迟执行形态识别，避免阻塞UI
                     if not hasattr(self, '_pattern_analysis_timer'):
-                        self._pattern_analysis_timer = QTimer()
+                        self._pattern_analysis_timer = QTimer(self)
                         self._pattern_analysis_timer.setSingleShot(True)
                         self._pattern_analysis_timer.timeout.connect(self._delayed_pattern_analysis)
 

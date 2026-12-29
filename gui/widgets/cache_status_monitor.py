@@ -1073,7 +1073,7 @@ class CacheStatusMonitor(QWidget):
     def setup_timers(self):
         """设置定时器"""
         # 缓存指标更新定时器
-        self.metrics_timer = QTimer()
+        self.metrics_timer = QTimer(self)
         self.metrics_timer.timeout.connect(self.update_cache_metrics)
         self.metrics_timer.start(3000)  # 每3秒更新一次
 
