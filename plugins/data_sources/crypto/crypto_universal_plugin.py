@@ -2,7 +2,7 @@
 加密货币通用数据源插件（生产级）
 
 提供多交易所统一接口的数字货币数据获取功能，支持：
-- 多交易所数据聚合（Binance, OKX, Huobi, Coinbase等）
+- 多交易所数据聚合（Binance, OKX, Coinbase等）
 - 智能交易所选择和故障转移
 - 主流数字货币实时价格
 - 历史K线数据（多周期）
@@ -91,13 +91,6 @@ class CryptoUniversalPlugin(HTTPAPIPluginTemplate):
                     'base_url': 'https://www.okx.com',
                     'rate_limit': 600,
                 },
-                'huobi': {
-                    'enabled': True,
-                    'priority': 3,
-                    'weight': 0.2,
-                    'base_url': 'https://api.huobi.pro',
-                    'rate_limit': 600,
-                },
                 'coinbase': {
                     'enabled': True,
                     'priority': 4,
@@ -151,8 +144,6 @@ class CryptoUniversalPlugin(HTTPAPIPluginTemplate):
                 'binance_ticker': '/api/v3/ticker/price',
                 'okx_candles': '/api/v5/market/candles',
                 'okx_ticker': '/api/v5/market/ticker',
-                'huobi_kline': '/market/history/kline',
-                'huobi_ticker': '/market/detail/merged',
                 'coinbase_candles': '/products/{product_id}/candles',
                 'coinbase_ticker': '/products/{product_id}/ticker',
             },
@@ -540,15 +531,6 @@ class CryptoUniversalPlugin(HTTPAPIPluginTemplate):
                 'M': '1M', '1M': '1M', 'monthly': '1M',
                 '1': '1m', '5': '5m', '15': '15m', '30': '30m', '60': '1H',
             },
-            'huobi': {
-                '1m': '1min', '5m': '5min', '15m': '15min', '30m': '30min', '60m': '60min',
-                '1h': '60min', '1H': '60min', '2H': '2hour', '4H': '4hour',
-                '6H': '6hour', '8H': '8hour', '12H': '12hour',
-                'D': '1day', '1d': '1day', 'daily': '1day',
-                'W': '1week', '1w': '1week', 'weekly': '1week',
-                'M': '1mon', '1M': '1mon', 'monthly': '1mon',
-                '1': '1min', '5': '5min', '15': '15min', '30': '30min', '60': '60min',
-            },
             'coinbase': {
                 '1m': 60, '5m': 300, '15m': 900, '30m': 1800, '60m': 3600,
                 '1h': 3600, '1H': 3600, '2H': 7200, '4H': 14400,
@@ -584,11 +566,6 @@ class CryptoUniversalPlugin(HTTPAPIPluginTemplate):
             if '-' not in sym:
                 sym = f"{sym}-USDT"
             return sym
-        if exchange == 'huobi':
-            low = symbol.lower()
-            if not (len(low) > 4 and (low.endswith('usdt') or low.endswith('usdc'))):
-                low = f"{low}usdt"
-            return low
         if exchange == 'coinbase':
             if '-' not in sym:
                 sym = f"{sym}-USD"
@@ -670,24 +647,6 @@ class CryptoUniversalPlugin(HTTPAPIPluginTemplate):
                 df = df.set_index('datetime')
                 return df[['open', 'high', 'low', 'close', 'volume']]
 
-            elif exchange == 'huobi':
-                params = {'symbol': sym, 'period': iv, 'size': min(int(limit or 500), 2000)}
-                body = self._session_get_json(f"{base_url}{endpoints['huobi_kline']}", params)
-                if not body or body.get('status') != 'ok':
-                    self.logger.warning(f"Huobi 返回异常: {body}")
-                    return pd.DataFrame()
-                rows = body.get('data', [])
-                if not rows:
-                    return pd.DataFrame()
-                df = pd.DataFrame(rows)
-                df['datetime'] = pd.to_datetime(df['id'].astype(int), unit='s')
-                for col in ['open', 'high', 'low', 'close', 'amount']:
-                    if col in df.columns:
-                        df[col] = pd.to_numeric(df[col], errors='coerce')
-                df = df.rename(columns={'amount': 'volume'})
-                df = df.set_index('datetime')
-                return df[['open', 'high', 'low', 'close', 'volume']]
-
             elif exchange == 'coinbase':
                 params = {'granularity': int(iv)}
                 if start_date:
@@ -733,13 +692,6 @@ class CryptoUniversalPlugin(HTTPAPIPluginTemplate):
                     f"{base_url}{endpoints['okx_ticker']}", {'instId': sym})
                 if body and body.get('code') == '0' and body.get('data'):
                     return float(body['data'][0]['last'])
-                return None
-
-            elif exchange == 'huobi':
-                body = self._session_get_json(
-                    f"{base_url}{endpoints['huobi_ticker']}", {'symbol': sym})
-                if body and body.get('status') == 'ok' and body.get('tick'):
-                    return float(body['tick']['close'])
                 return None
 
             elif exchange == 'coinbase':
@@ -862,7 +814,7 @@ PLUGIN_METADATA = {
     "plugin_type": "data_source_crypto",
     "asset_types": ["crypto"],
     "data_types": ["historical_kline", "real_time_quote", "market_depth", "trade_tick"],
-    "exchanges": ["binance", "okx", "huobi", "coinbase", "multi"],
+    "exchanges": ["binance", "okx", "coinbase", "multi"],
     "production_ready": True,
     "features": [
         "async_initialization",

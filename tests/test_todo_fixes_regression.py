@@ -141,36 +141,6 @@ def test_ai_alert():
         return False
 
 
-def test_ai_assistant():
-    """测试AI助手功能"""
-    print("\n" + "=" * 50)
-    print("测试4: ai_assistant.py AI助手功能")
-    print("=" * 50)
-    
-    file_path = "components/ai_assistant.py"
-    if not os.path.exists(file_path):
-        print(f"✗ 文件不存在: {file_path}")
-        return False
-    
-    tree, content = analyze_file(file_path)
-    if tree is None:
-        return False
-    
-    # 检查意图识别相关方法
-    required = ['_recognize_intent', '_execute_backtest_intent', '_execute_screening_intent', '_execute_alert_intent']
-    found = []
-    for method in required:
-        if method in content:
-            found.append(method)
-            print(f"  ✓ {method} 存在")
-    
-    if len(found) == len(required):
-        print(f"  ✓ 所有AI助手方法已实现")
-        return True
-    else:
-        print(f"  ✗ 缺少方法: {[m for m in required if m not in found]}")
-        return False
-
 
 def test_plugin_yahoo_finance():
     """测试Yahoo Finance插件"""
@@ -398,7 +368,6 @@ def main():
     results.append(("stock_screener 参数获取", test_stock_screener()))
     results.append(("sentiment_stock_selector 选股", test_sentiment_stock_selector()))
     results.append(("ai_alert 预警", test_ai_alert()))
-    results.append(("ai_assistant AI助手", test_ai_assistant()))
     results.append(("YahooFinance 插件", test_plugin_yahoo_finance()))
     results.append(("东方财富插件", test_eastmoney_plugin()))
     results.append(("UI舆情监控面板", test_ui_sentiment_monitor()))

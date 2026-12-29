@@ -2186,6 +2186,23 @@ class MiddlePanel(BasePanel):
                 '收盘新低次数': close_new_low
             }
 
+            # 区间统计设置阈值判定（此前设置无人读）
+            try:
+                from gui.dialogs.interval_stat_settings_dialog import load_settings
+                _cfg = load_settings()
+                if ret >= _cfg.get('strong_bull', 15):
+                    stat['趋势判定'] = f"强多头（涨幅≥{_cfg.get('strong_bull', 15)}%）"
+                elif ret <= _cfg.get('strong_bear', -15):
+                    stat['趋势判定'] = f"强空头（跌幅≤{_cfg.get('strong_bear', -15)}%）"
+                else:
+                    stat['趋势判定'] = "震荡区间"
+                if std_ret >= _cfg.get('extreme_volatility', 9):  # 日收益标准差(%)达阈值
+                    stat['波动判定'] = "极端波动"
+                if -max_drawdown <= _cfg.get('max_drawdown', -15):
+                    stat['回撤判定'] = f"回撤超阈值（{_cfg.get('max_drawdown', -15)}%）"
+            except Exception as _e:
+                logger.debug(f"区间统计设置读取失败: {_e}")
+
             # 显示统计对话框
             from gui.dialogs.interval_stat_dialog import IntervalStatDialog
             dlg = IntervalStatDialog(sub, stat, self._root_frame)

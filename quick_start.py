@@ -1113,13 +1113,12 @@ class FactorWeaveQuantLauncher:
         """导入优化数据"""
         print("启动数据导入界面...")
         try:
-            from gui.dialogs.data_export_dialog import DataExportDialog
+            from gui.dialogs.data_management_dialog_unified import UnifiedDataManagementDialog
 
             if not QApplication.instance():
                 app = QApplication([])
 
-            dialog = DataExportDialog(None)
-            dialog.switch_to_import_mode()
+            dialog = UnifiedDataManagementDialog(None)
             dialog.exec_()
 
         except Exception as e:

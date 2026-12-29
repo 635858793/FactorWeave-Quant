@@ -8,7 +8,6 @@
 4. gui/dialogs/technical_analysis_dialog.py
 5. core/services/chart_service.py
 6. gui/widgets/analysis_tabs/technical_tab.py
-7. core/trading_system.py
 8. gui/widgets/analysis_widget.py
 """
 

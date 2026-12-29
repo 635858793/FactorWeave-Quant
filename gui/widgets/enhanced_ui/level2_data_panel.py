@@ -535,7 +535,7 @@ class Level2DataPanel(QWidget):
 
     def _create_level2_panel(self) -> QWidget:
         """创建Level-2行情面板"""
-        group = QGroupBox("Level-2 行情")
+        group = QGroupBox("Level-2 行情（未接入真实数据源，暂无数据）")
         layout = QVBoxLayout(group)
 
         # 基本行情信息

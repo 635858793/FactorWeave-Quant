@@ -23,7 +23,7 @@ __all__ = [
     'IndicatorParamsDialog', 'IndicatorCombinationDialog',
     # R282: 补齐既有未接线对话框导出（模块文件均已存在，仅缺包级导出）
     'AlertRuleDialog', 'DuckDBConfigDialog', 'LLMConfigDialog', 'PortfolioDialog',
-    'QualityReportDialog', 'RiskRuleConfigDialog', 'VersionManagerDialog',
+    'RiskRuleConfigDialog', 'VersionManagerDialog',
     'WebGPUStatusDialog', 'ScheduledTaskDialog', 'CloudApiDialog',
     'IndicatorSelectionDialog', 'IndicatorMarketDialog', 'CompactAdvancedFilterDialog', 'PluginManagerDialog',
     'EnhancedPluginMarketDialog', 'ModelTrainingDialog', 'IntelligentModelSelectionDialog',
@@ -31,7 +31,7 @@ __all__ = [
     'ExternalAlertChannelConfigDialog', 'DistributedServiceMonitorDialog',
     'DistributedNodeMonitorDialog', 'ConnectionPoolManagerDialog',
     'DataSourcePluginConfigDialog', 'EnhancedConfigManagementDialog',
-    'OrderManagementDialog', 'AccountManagementDialog', 'AdaptivePoolConfigDialog',
+    'OrderManagementDialog', 'AccountManagementDialog',
 ]
 
 _LAZY_IMPORTS = {
@@ -68,7 +68,6 @@ _LAZY_IMPORTS = {
     'DuckDBConfigDialog': ('.duckdb_config_dialog', ['DuckDBConfigDialog']),
     'LLMConfigDialog': ('.llm_config_dialog', ['LLMConfigDialog']),
     'PortfolioDialog': ('.portfolio_dialog', ['PortfolioDialog']),
-    'QualityReportDialog': ('.quality_report_dialog', ['QualityReportDialog']),
     'RiskRuleConfigDialog': ('.risk_rule_config_dialog', ['RiskRuleConfigDialog']),
     'VersionManagerDialog': ('.version_manager_dialog', ['VersionManagerDialog']),
     'WebGPUStatusDialog': ('.webgpu_status_dialog', ['WebGPUStatusDialog']),
@@ -92,7 +91,6 @@ _LAZY_IMPORTS = {
     'EnhancedConfigManagementDialog': ('.enhanced_config_management_dialog', ['EnhancedConfigManagementDialog']),
     'OrderManagementDialog': ('.order_management_dialog', ['OrderManagementDialog']),
     'AccountManagementDialog': ('.account_management_dialog', ['AccountManagementDialog']),
-    'AdaptivePoolConfigDialog': ('.adaptive_pool_config_dialog', ['AdaptivePoolConfigDialog']),
 }
 
 

@@ -34,7 +34,6 @@ SCAN_TARGETS = ['core', 'gui', 'plugins', 'components', 'backtest', 'utils', 'op
 LEGITIMATE_RANDOM_FILES = {
     'core/services/auto_ml_optimizer.py',         # ML hyperparameter sampling
     'core/optimization/bayesian_optimizer.py',    # 贝叶斯优化显式随机种子（GP 采样）
-    'core/ml_scoring_engine.py',                    # epsilon-greedy MAB strategy
     'core/tet_router_engine.py',                    # weighted random routing
     'core/services/strategy_service.py',            # random search optimization
     'core/strategy/parameter_manager.py',           # Bayesian/PSO/genetic sampling
@@ -378,25 +377,19 @@ def test_indicator_selection_dialog_clean():
 # ================== 9. 废弃代码清理验证 ==================
 
 def test_deprecated_files_moved():
-    """验证废弃文件已移至 _deprecated"""
+    """废弃对话框已删除，仅 database_admin 保留观察"""
     deprecated_dir = PROJECT_ROOT / 'gui/dialogs/_deprecated'
-    assert deprecated_dir.exists(), '_deprecated 目录不存在'
-    expected_files = [
+    assert (deprecated_dir / 'database_admin_dialog.py').exists()
+    removed_files = [
         'data_management_dialog.py', 'data_import_wizard_dialog.py',
         'ai_strategy_management_dialog.py', 'enhanced_strategy_manager_dialog.py',
         'enhanced_strategy_manager_dialog_v3.py', 'plugin_manager_dialog.py',
-        'enhanced_plugin_manager_dialog.py', 'database_admin_dialog.py',
+        'enhanced_plugin_manager_dialog.py',
         'data_export_dialog.py', 'advanced_data_export_dialog.py', 'import_history_dialog.py',
     ]
-    for fname in expected_files:
-        path = deprecated_dir / fname
-        assert path.exists(), f'废弃文件未找到: {fname}'
-
-    # 验证生产目录中已删除
-    dialogs_dir = PROJECT_ROOT / 'gui/dialogs'
-    for fname in expected_files:
-        path = dialogs_dir / fname
-        assert not path.exists(), f'废弃文件仍在生产目录: {fname}'
+    for fname in removed_files:
+        assert not (deprecated_dir / fname).exists(), f'废弃文件未删除: {fname}'
+        assert not (PROJECT_ROOT / 'gui/dialogs' / fname).exists(), f'废弃文件仍在生产目录: {fname}'
 
 
 # ================== 10. 异常处理验证 ==================

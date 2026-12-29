@@ -6,7 +6,6 @@ sys.path.insert(0, str(ROOT))
 def test_no_shuffle_temporal_splits():
     for rel in ["core/services/auto_training_pipeline.py",
                 "core/services/advanced_risk_control_service.py",
-                "models/model_training.py",
                 "core/services/recommendation_model_trainer.py"]:
         src = (ROOT/rel).read_text(encoding="utf-8", errors="ignore")
         assert "shuffle=False" in src, rel

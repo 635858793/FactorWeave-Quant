@@ -126,6 +126,16 @@ class FeatureEngineer:
         period_cci = self.config.get('cci_period', 20)
         tp = (high + low + close) / 3
         sma_tp = tp.rolling(window=period_cci).mean()
+        if len(tp) < period_cci:
+            df['cci'] = np.nan
+            df['williams_r'] = -100 * (high.rolling(window=14).max() - close) / (high.rolling(window=14).max() - low.rolling(window=14).min() + 1e-10)
+            period_mfi = self.config.get('mfi_period', 14)
+            typical_price = (high + low + close) / 3
+            money_flow = typical_price * df['volume']
+            positive_flow = money_flow.where(typical_price > typical_price.shift(1), 0)
+            negative_flow = money_flow.where(typical_price < typical_price.shift(1), 0)
+            df['mfi'] = 100 - (100 / (1 + positive_flow.rolling(window=period_mfi).sum() / (negative_flow.rolling(window=period_mfi).sum() + 1e-10)))
+            return df
         tp_sw = sliding_window_view(tp.values, period_cci)
         tp_window_means = tp_sw.mean(axis=1)
         mad_values = np.abs(tp_sw - tp_window_means[:, None]).mean(axis=1)
@@ -174,7 +184,7 @@ class FeatureEngineer:
         tr1 = high - low
         tr2 = abs(high - close.shift(1))
         tr3 = abs(low - close.shift(1))
-        tr = tr1.combine_max(tr2).combine_max(tr3)
+        tr = pd.concat([tr1, tr2, tr3], axis=1).max(axis=1)
         
         atr = tr.rolling(window=period_adx).mean()
         
@@ -187,6 +197,11 @@ class FeatureEngineer:
         df['minus_di'] = minus_di
         
         period_aroon = 25
+        if len(high) < period_aroon + 1:
+            df['aroon_up'] = np.nan
+            df['aroon_down'] = np.nan
+            df['aroon_osc'] = np.nan
+            return df
         aroon_sw_high = sliding_window_view(high.values, period_aroon + 1)
         df['aroon_up'] = pd.Series(np.pad(np.argmax(aroon_sw_high, axis=1).astype(float) / period_aroon * 100, (period_aroon, 0), constant_values=np.nan), index=high.index)
         aroon_sw_low = sliding_window_view(low.values, period_aroon + 1)
@@ -205,7 +220,7 @@ class FeatureEngineer:
         tr1 = high - low
         tr2 = abs(high - close.shift(1))
         tr3 = abs(low - close.shift(1))
-        tr = tr1.combine_max(tr2).combine_max(tr3)
+        tr = pd.concat([tr1, tr2, tr3], axis=1).max(axis=1)
         df['atr'] = tr.rolling(window=period_atr).mean()
         
         period_bb = 20
@@ -249,6 +264,16 @@ class FeatureEngineer:
         negative_flow = -mf_diff.where(mf_diff < 0, 0)
         df['ad'] = (positive_flow.rolling(window=1).sum() - negative_flow.rolling(window=1).sum()).cumsum()
         
+        # mfi_volume: 与动量组 mfi 同口径（此前只在特征清单里、从未生成）
+        if 'mfi' in df.columns:
+            df['mfi_volume'] = df['mfi']
+        else:
+            period_mfi = self.config.get('mfi_period', 14)
+            mf = typical_price * volume
+            pos = mf.where(typical_price > typical_price.shift(1), 0)
+            neg = mf.where(typical_price < typical_price.shift(1), 0)
+            df['mfi_volume'] = 100 - (100 / (1 + pos.rolling(window=period_mfi).sum() / (neg.rolling(window=period_mfi).sum() + 1e-10)))
+
         period_cmf = 20
         df['cmf'] = (positive_flow.rolling(window=period_cmf).sum() / volume.rolling(window=period_cmf).sum() -
                     negative_flow.rolling(window=period_cmf).sum() / volume.rolling(window=period_cmf).sum())
@@ -266,6 +291,89 @@ class FeatureEngineer:
         df = df.ffill().fillna(0)
         return df
     
+
+    def extract_training_features(self, df: pd.DataFrame, horizon: int = 0) -> pd.DataFrame:
+        """训练用通用特征（统一入口，替代 model_training_service 内嵌实现）。
+
+        全部为因果特征：t 行只依赖 <=t 的数据（截断验证见
+        tests/test_deadcode_revival.py）。列名/口径与原内嵌实现一致，
+        horizon>0 时截去尾部 horizon 行以对齐未来收益标签。
+        """
+        close = df['close'].astype(float)
+        volume = df['volume'].astype(float).replace(0, np.nan)
+        high = df['high'].astype(float)
+        low = df['low'].astype(float)
+        open_price = df['open'].astype(float)
+
+        feature_frame = pd.DataFrame(index=df.index)
+        feature_frame['return_1'] = close.pct_change().fillna(0)
+        feature_frame['return_5'] = close.pct_change(5).fillna(0)
+        feature_frame['momentum_10'] = close.pct_change(10).fillna(0)
+        feature_frame['price_change'] = close.diff().fillna(0)
+        feature_frame['high_low_spread'] = ((high - low) / close.replace(0, np.nan)).fillna(0)
+        feature_frame['close_open_ratio'] = ((close - open_price) / open_price.replace(0, np.nan)).fillna(0)
+        feature_frame['volatility_5'] = close.pct_change().rolling(5).std().fillna(0)
+        feature_frame['volatility_20'] = close.pct_change().rolling(20).std().fillna(0)
+        feature_frame['sma_ratio_5_20'] = (close.rolling(5).mean() / (close.rolling(20).mean() + 1e-9)).fillna(1.0)
+        feature_frame['ema_ratio_12_26'] = (close.ewm(span=12).mean() / (close.ewm(span=26).mean() + 1e-9)).fillna(1.0)
+        feature_frame['volume_zscore'] = ((volume - volume.rolling(20).mean()) /
+                                          (volume.rolling(20).std() + 1e-9)).fillna(0)
+        feature_frame['volume_acceleration'] = volume.pct_change().fillna(0)
+        feature_frame['bollinger_width'] = ((close.rolling(20).std() * 2) / close.replace(0, np.nan)).fillna(0)
+        true_ranges = pd.concat([
+            (high - low).abs(),
+            (high - close.shift(1)).abs(),
+            (low - close.shift(1)).abs()
+        ], axis=1)
+        feature_frame['avg_true_range'] = true_ranges.max(axis=1).fillna(0)
+
+        if horizon > 0:
+            feature_frame = feature_frame.iloc[:-horizon]
+
+        return feature_frame.replace([np.inf, -np.inf], 0).fillna(0)
+
+    def latest_feature_dict(self, price_data: pd.DataFrame) -> Dict[str, float]:
+        """最新一根 K 线的特征字典（统一入口，替代 training_data_collector 内嵌实现）。
+
+        只用传入数据本身（调用方负责截断到信号时点，禁止传入未来数据）。
+        键名/口径与原内嵌实现一致。
+        """
+        features: Dict[str, float] = {}
+        if price_data is None or len(price_data) == 0 or 'close' not in price_data.columns:
+            return features
+        close = price_data['close'].astype(float)
+        current_price = float(close.iloc[-1])
+        for window in (5, 10, 20, 60):
+            sma = close.rolling(window=window).mean()
+            last = float(sma.iloc[-1]) if len(sma) else float('nan')
+            features[f'price_sma{window}_ratio'] = current_price / last if last == last and last != 0 else 1.0
+        rsi = self._calculate_rsi(close, 14)
+        if len(rsi) and rsi.iloc[-1] == rsi.iloc[-1]:
+            features['rsi_14'] = float(rsi.iloc[-1])
+        if len(close) >= 26:
+            macd_line = close.ewm(span=12).mean() - close.ewm(span=26).mean()
+            signal_line = macd_line.ewm(span=9).mean()
+            features['macd_signal'] = 1.0 if macd_line.iloc[-1] > signal_line.iloc[-1] else 0.0
+        else:
+            features['macd_signal'] = 0.0
+        for window in (5, 10, 20):
+            mom = close.pct_change(window)
+            features[f'momentum_{window}d'] = float(mom.iloc[-1]) if len(mom) and mom.iloc[-1] == mom.iloc[-1] else 0.0
+        returns = close.pct_change().dropna()
+        for window in (20, 60):
+            vol = returns.tail(window).std() * np.sqrt(252)
+            features[f'volatility_{window}d'] = float(vol) if vol == vol else 0.0
+        if 'volume' in price_data.columns:
+            volume_sma_20 = price_data['volume'].astype(float).rolling(window=20).mean()
+            last = float(volume_sma_20.iloc[-1]) if len(volume_sma_20) else float('nan')
+            current_volume = float(price_data['volume'].iloc[-1])
+            features['volume_ratio'] = current_volume / last if last == last and last != 0 else 1.0
+        if len(price_data) >= 20:
+            recent_high = float(close.tail(20).max())
+            recent_low = float(close.tail(20).min())
+            features['price_position'] = (current_price - recent_low) / (recent_high - recent_low) if recent_high > recent_low else 0.5
+        return features
+
     def select_features(
         self,
         X: pd.DataFrame,
@@ -274,7 +382,7 @@ class FeatureEngineer:
         n_features: int = 50
     ) -> List[str]:
         """
-        特征选择
+        特征选择（注意：只能在训练集上调用，在全样本上选特征会泄漏未来信息）
         
         Args:
             X: 特征数据

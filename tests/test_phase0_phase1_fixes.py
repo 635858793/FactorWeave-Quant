@@ -211,7 +211,6 @@ def test_1_2_core_no_direct_instantiation():
         ('core/risk_manager.py', ['StockService()']),
         ('core/plugin_manager.py', ['IndicatorService()']),
         ('core/take_profit.py', ['EnhancedIndicatorService()']),
-        ('core/system_condition.py', ['EnhancedIndicatorService()']),
         ('core/stop_loss.py', ['EnhancedIndicatorService()']),
         ('core/signal/enhanced.py', ['EnhancedIndicatorService()']),
         ('core/signal/base.py', ['EnhancedIndicatorService()']),

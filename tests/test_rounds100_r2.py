@@ -244,7 +244,7 @@ def test_no_fabricated_performance_or_integration():
 
 
 def test_health_and_indicator_no_simulated_success():
-    assert '"data_source": "simulation"' not in _src("core/services/fallback_service.py")
+    assert not (ROOT/"core/services/fallback_service.py").exists()
     assert "mock_values" not in _src("core/services/indicator_dependency_manager.py")
     assert "psutil.cpu_percent" in _src("core/services/fault_tolerance_manager.py")
     assert "fallback 空管理器不算已连接" in _src("core/data/repository.py")
@@ -412,7 +412,7 @@ def test_r40_download_advanced_delete():
     assert 'ai_optimization: bool' in cfg and "task_config_dict.get('ai_optimization'" in ui
     assert 'if self.config_manager.remove_import_task(task_id):' in ui
     assert 'if self.ui_adapter.pause_import_task(task_id):' in ui
-    assert '_load_demo_recommendations()' not in (ROOT/'gui/widgets/config_recommendation_panel.py').read_text()
+    assert not (ROOT/'gui/widgets/config_recommendation_panel.py').exists()
 
 def test_r41_palette_trading_buttons():
     pal=(ROOT/'gui/widgets/command_palette.py').read_text(); tw=(ROOT/'gui/widgets/trading_widget.py').read_text(); co=(ROOT/'core/coordinators/main_window_coordinator.py').read_text()
@@ -519,8 +519,8 @@ def test_r65_task_center():
     assert 'register_handler' in (ROOT/'gui/widgets/task_center_panel.py').read_text()
 
 def test_r66_shortcut_buttons():
-    src=(ROOT/'gui/personalization/user_preferences_manager.py').read_text()
-    assert '_set_selected_shortcut' in src and '快捷键冲突' in src
+    # 第二套偏好体系已删除，不再保留快捷键冲突逻辑
+    assert not (ROOT/'gui/personalization/user_preferences_manager.py').exists()
 
 def test_r67_pyproject():
     # R6: 源码树应用非 pip 包, 坏 console scripts 已移除

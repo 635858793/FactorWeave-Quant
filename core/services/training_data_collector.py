@@ -256,102 +256,19 @@ class TrainingDataCollector:
             return None
     
     async def _calculate_features(self, price_data: pd.DataFrame) -> Dict[str, float]:
-        """计算技术指标特征
-        
-        Args:
-            price_data: 价格数据
-            
-        Returns:
-            特征字典
-        """
-        features = {}
-        
+        """计算技术指标特征（统一特征库入口，勿再内嵌实现）"""
         try:
-            # 移动平均线
-            sma_5 = price_data['close'].rolling(window=5).mean()
-            sma_10 = price_data['close'].rolling(window=10).mean()
-            sma_20 = price_data['close'].rolling(window=20).mean()
-            sma_60 = price_data['close'].rolling(window=60).mean()
-            
-            current_price = float(price_data['close'].iloc[-1])
-            
-            features['price_sma5_ratio'] = current_price / float(sma_5.iloc[-1]) if not sma_5.empty else 1.0
-            features['price_sma10_ratio'] = current_price / float(sma_10.iloc[-1]) if not sma_10.empty else 1.0
-            features['price_sma20_ratio'] = current_price / float(sma_20.iloc[-1]) if not sma_20.empty else 1.0
-            features['price_sma60_ratio'] = current_price / float(sma_60.iloc[-1]) if not sma_60.empty else 1.0
-            
-            # RSI
-            rsi = self._calculate_rsi(price_data['close'], 14)
-            if not rsi.empty:
-                features['rsi_14'] = float(rsi.iloc[-1])
-            
-            # MACD
-            macd_signal = self._calculate_macd_signal(price_data['close'])
-            features['macd_signal'] = 1.0 if macd_signal == 'buy' else 0.0
-            
-            # 动量指标
-            returns_5d = price_data['close'].pct_change(5)
-            returns_10d = price_data['close'].pct_change(10)
-            returns_20d = price_data['close'].pct_change(20)
-            
-            features['momentum_5d'] = float(returns_5d.iloc[-1]) if not returns_5d.empty else 0.0
-            features['momentum_10d'] = float(returns_10d.iloc[-1]) if not returns_10d.empty else 0.0
-            features['momentum_20d'] = float(returns_20d.iloc[-1]) if not returns_20d.empty else 0.0
-            
-            # 波动性
-            returns = price_data['close'].pct_change().dropna()
-            volatility_20d = returns.tail(20).std() * np.sqrt(252)
-            volatility_60d = returns.tail(60).std() * np.sqrt(252)
-            
-            features['volatility_20d'] = float(volatility_20d)
-            features['volatility_60d'] = float(volatility_60d)
-            
-            # 成交量指标
-            if 'volume' in price_data.columns:
-                volume_sma_20 = price_data['volume'].rolling(window=20).mean()
-                current_volume = float(price_data['volume'].iloc[-1])
-                features['volume_ratio'] = current_volume / float(volume_sma_20.iloc[-1]) if not volume_sma_20.empty else 1.0
-            
-            # 价格位置
-            if len(price_data) >= 20:
-                recent_high = price_data['close'].tail(20).max()
-                recent_low = price_data['close'].tail(20).min()
-                features['price_position'] = (current_price - recent_low) / (recent_high - recent_low) if recent_high > recent_low else 0.5
-            
+            from core.services.feature_engineering import FeatureEngineer
+            return FeatureEngineer().latest_feature_dict(price_data)
         except Exception as e:
             logger.warning(f"计算特征失败: {e}")
-        
-        return features
-    
+            return {}
+
     def _calculate_rsi(self, prices: pd.Series, period: int = 14) -> pd.Series:
         """RSI via single Wilder source (warmup NaN, flat 50)."""
         from core.indicators.indicators_algorithm import calc_rsi
         return calc_rsi(prices.astype('float64'), n=period)
-    
-    def _calculate_macd_signal(self, prices: pd.Series) -> str:
-        """计算MACD信号"""
-        try:
-            if len(prices) < 26:
-                return "hold"
-            
-            ema_12 = prices.ewm(span=12).mean()
-            ema_26 = prices.ewm(span=26).mean()
-            macd_line = ema_12 - ema_26
-            
-            if len(macd_line) < 9:
-                return "hold"
-            
-            signal_line = macd_line.ewm(span=9).mean()
-            macd_current = macd_line.iloc[-1]
-            signal_current = signal_line.iloc[-1]
-            
-            if macd_current > signal_current:
-                return "buy"
-            else:
-                return "sell"
-        except Exception:
-            return "hold"
-    
+
     async def _get_stock_name(self, stock_code: str) -> str:
         """获取股票名称"""
         try:

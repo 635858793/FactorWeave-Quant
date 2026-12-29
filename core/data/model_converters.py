@@ -145,7 +145,10 @@ class FinancialStatementConverter:
                 except json.JSONDecodeError:
                     data['plugin_specific_data'] = {}
 
-            return FinancialStatement(**data)
+            # 只保留模型字段，未知键（如管理器 period）丢弃而非整条失败
+            from dataclasses import fields as _dc_fields
+            _allowed = {f.name for f in _dc_fields(FinancialStatement)}
+            return FinancialStatement(**{k: v for k, v in data.items() if k in _allowed})
 
         except Exception as e:
             raise DataValidationError(f"财务报表数据转换失败: {e}")
@@ -393,6 +396,9 @@ class MacroEconomicDataConverter:
                     raise DataValidationError(f"缺少必需字段: {field}")
 
             # 处理日期字段
+            for _f in ('data_date', 'release_date', 'next_release_date'):
+                if isinstance(data.get(_f), datetime):
+                    data[_f] = data[_f].date()
             date_fields = ['data_date', 'release_date', 'next_release_date']
             for field in date_fields:
                 if field in data and isinstance(data[field], str):
@@ -442,7 +448,9 @@ class MacroEconomicDataConverter:
                 if field in data and isinstance(data[field], str):
                     data[field] = data[field].lower() in ['true', '1', 'yes', 'y']
 
-            return MacroEconomicData(**data)
+            from dataclasses import fields as _dc_fields
+            _allowed = {f.name for f in _dc_fields(MacroEconomicData)}
+            return MacroEconomicData(**{k: v for k, v in data.items() if k in _allowed})
 
         except Exception as e:
             raise DataValidationError(f"宏观经济数据转换失败: {e}")

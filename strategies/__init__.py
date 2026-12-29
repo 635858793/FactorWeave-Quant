@@ -4,14 +4,9 @@
 | 文件                         | 版本     | 说明                        |
 |------------------------------|----------|-----------------------------|
 | adj_vwap_strategies.py       | ✅ 完整版 | 推荐使用，含完整交易逻辑     |
-| strategy_adapters.py         | ⚠️ 简化版 | 适配器/模拟数据，用于兼容    |
 =============================================================
 
-AdjMomentumPlugin、VWAPReversionPlugin 在两个文件中均有定义：
-  - adj_vwap_strategies.py  → 完整版（✅ 推荐）
-  - strategy_adapters.py    → 简化版（⚠️ 含模拟数据）
-
-默认导出完整版（adj_vwap_strategies.py），如需简化版请直接导入 strategy_adapters。
+AdjMomentumPlugin、VWAPReversionPlugin 定义于 adj_vwap_strategies.py（完整版）。
 """
 
 import sys

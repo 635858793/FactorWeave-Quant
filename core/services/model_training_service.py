@@ -1401,45 +1401,12 @@ class ModelTrainingService(BaseService):
         }
 
     def _extract_features(self, df: 'pd.DataFrame', model_type: str, horizon: int) -> 'pd.DataFrame':
-        """基于K线数据提取通用技术指标特征"""
+        """基于K线数据提取通用技术指标特征（统一特征库入口，勿再内嵌实现）"""
         try:
             if pd is None or np is None:
                 raise ImportError("缺少Pandas或NumPy，无法提取特征")
-
-            close = df['close'].astype(float)
-            volume = df['volume'].astype(float).replace(0, np.nan)
-            high = df['high'].astype(float)
-            low = df['low'].astype(float)
-            open_price = df['open'].astype(float)
-
-            feature_frame = pd.DataFrame(index=df.index)
-            feature_frame['return_1'] = close.pct_change().fillna(0)
-            feature_frame['return_5'] = close.pct_change(5).fillna(0)
-            feature_frame['momentum_10'] = close.pct_change(10).fillna(0)
-            feature_frame['price_change'] = close.diff().fillna(0)
-            feature_frame['high_low_spread'] = ((high - low) / close.replace(0, np.nan)).fillna(0)
-            feature_frame['close_open_ratio'] = ((close - open_price) / open_price.replace(0, np.nan)).fillna(0)
-            feature_frame['volatility_5'] = close.pct_change().rolling(5).std().fillna(0)
-            feature_frame['volatility_20'] = close.pct_change().rolling(20).std().fillna(0)
-            feature_frame['sma_ratio_5_20'] = (close.rolling(5).mean() / (close.rolling(20).mean() + 1e-9)).fillna(1.0)
-            feature_frame['ema_ratio_12_26'] = (close.ewm(span=12).mean() / (close.ewm(span=26).mean() + 1e-9)).fillna(1.0)
-            feature_frame['volume_zscore'] = ((volume - volume.rolling(20).mean()) /
-                                              (volume.rolling(20).std() + 1e-9)).fillna(0)
-            feature_frame['volume_acceleration'] = volume.pct_change().fillna(0)
-            feature_frame['bollinger_width'] = ((close.rolling(20).std() * 2) / close.replace(0, np.nan)).fillna(0)
-            true_ranges = pd.concat([
-                (high - low).abs(),
-                (high - close.shift(1)).abs(),
-                (low - close.shift(1)).abs()
-            ], axis=1)
-            feature_frame['avg_true_range'] = true_ranges.max(axis=1).fillna(0)
-
-            if horizon > 0:
-                feature_frame = feature_frame.iloc[:-horizon]
-
-            feature_frame = feature_frame.replace([np.inf, -np.inf], 0).fillna(0)
-            return feature_frame
-
+            from core.services.feature_engineering import FeatureEngineer
+            return FeatureEngineer().extract_training_features(df, horizon=horizon)
         except Exception as e:
             logger.error(f"提取特征失败: {e}")
             return pd.DataFrame() if pd is not None else []

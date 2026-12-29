@@ -33,6 +33,10 @@ class SimpleDuckDBManager:
 
     def __init__(self, db_path: str = ":memory:"):
         self.db_path = db_path
+        if db_path != ":memory:":
+            import os
+            parent = os.path.dirname(os.path.abspath(db_path))
+            os.makedirs(parent, exist_ok=True)
         self.conn = duckdb.connect(db_path)
 
     def execute(self, query: str, params=None):
@@ -42,6 +46,11 @@ class SimpleDuckDBManager:
     def query(self, query: str, params=None) -> pd.DataFrame:
         """执行查询并返回DataFrame"""
         return self.conn.execute(query, params or []).df()
+
+    def execute_many(self, query: str, rows) -> None:
+        """批量执行（此前缺失，落库必失败）"""
+        if rows:
+            self.conn.executemany(query, rows)
 
     def copy_from_dataframe(self, df: pd.DataFrame, table_name: str):
         """从DataFrame复制数据到表"""
@@ -92,6 +101,7 @@ class EconomicIndicator:
     unit: str = ""                       # 单位
     source: str = ""                     # 数据源
     release_date: Optional[datetime] = None  # 发布日期
+    release_date_estimated: bool = False  # 发布日期是否为保守估计（非官方）
     revision: int = 0                    # 修订次数
 
     # 质量信息
@@ -137,7 +147,7 @@ class MacroEconomicDataManager:
     - 历史数据查询
     """
 
-    def __init__(self, data_standardizer: DataStandardizationEngine, data_validator: DataValidator, db_path: str = "data/macro_economic.db"):
+    def __init__(self, data_standardizer=None, data_validator=None, db_path: str = "data/macro_economic.db"):
         self.duckdb_manager = SimpleDuckDBManager(db_path)
         self.data_standardizer = data_standardizer
         self.data_validator = data_validator
@@ -173,6 +183,7 @@ class MacroEconomicDataManager:
                 unit VARCHAR(50),
                 source VARCHAR(100),
                 release_date TIMESTAMP,
+                release_date_estimated BOOLEAN DEFAULT FALSE,
                 revision INTEGER DEFAULT 0,
                 is_preliminary BOOLEAN DEFAULT FALSE,
                 is_revised BOOLEAN DEFAULT FALSE,
@@ -217,6 +228,10 @@ class MacroEconomicDataManager:
 
             # 执行SQL
             self.duckdb_manager.execute(create_indicators_table)
+            # 旧表迁移：补 release_date_estimated 列
+            self.duckdb_manager.execute(
+                "ALTER TABLE economic_indicators ADD COLUMN IF NOT EXISTS "
+                "release_date_estimated BOOLEAN DEFAULT FALSE")
             self.duckdb_manager.execute(create_correlations_table)
             self.duckdb_manager.execute(create_indicators_index)
             self.duckdb_manager.execute(create_correlations_index)
@@ -236,51 +251,42 @@ class MacroEconomicDataManager:
 
     async def get_economic_indicator(self, indicator_type: EconomicIndicatorType, country: str,
                                      start_date: datetime, end_date: datetime,
-                                     frequency: IndicatorFrequency = None) -> List[EconomicIndicator]:
+                                     frequency: IndicatorFrequency = None,
+                                     as_of: datetime = None) -> List[EconomicIndicator]:
         """
-        获取经济指标数据
+        获取经济指标数据。
 
-        Args:
-            indicator_type: 指标类型
-            country: 国家代码
-            start_date: 开始日期
-            end_date: 结束日期
-            frequency: 数据频率（可选）
-
-        Returns:
-            List[EconomicIndicator]: 经济指标数据列表
+        as_of（PIT 点时过滤）：只返回 release_date <= as_of 的记录，
+        release_date 缺失的记录在 as_of 模式下 fail-closed 排除；
+        同一 period 多个 revision 时只保留 as_of 时点已发布的最高 revision，
+        防止用后来修订值回测过去（未来函数）。
         """
         try:
-            logger.info(f"获取经济指标: {indicator_type.value} - {country} ({start_date} 到 {end_date})")
-
-            # 首先尝试从缓存获取
-            cache_key = f"{indicator_type.value}_{country}_{start_date.date()}_{end_date.date()}"
+            cache_key = (f"{indicator_type.value}_{country}_{start_date.date()}_{end_date.date()}"
+                         f"_{as_of.date() if as_of else 'latest'}")
             if cache_key in self._indicator_cache:
-                logger.debug(f"从缓存获取经济指标: {cache_key}")
                 return self._indicator_cache[cache_key]
 
-            # 从数据库查询
-            indicators = await self._query_indicators_from_db(indicator_type, country, start_date, end_date, frequency)
+            indicators = await self._query_indicators_from_db(
+                indicator_type, country, start_date, end_date, frequency)
 
-            # 如果数据库中没有足够的数据，尝试从数据源获取
             if not indicators or self._need_data_update(indicators, end_date):
-                logger.info(f"从数据源获取最新经济指标: {indicator_type.value} - {country}")
-                new_indicators = await self._fetch_indicators_from_sources(indicator_type, country, start_date, end_date, frequency)
-
+                new_indicators = await self._fetch_indicators_from_sources(
+                    indicator_type, country, start_date, end_date, frequency)
                 if new_indicators:
-                    # 保存到数据库
                     await self._save_indicators_to_db(new_indicators)
-                    indicators.extend(new_indicators)
+                    # 落库后重查，拿到 revision/vintage 处理后的真实记录
+                    indicators = await self._query_indicators_from_db(
+                        indicator_type, country, start_date, end_date, frequency)
 
-            # 去重和排序
+            if as_of is not None:
+                indicators = [i for i in indicators
+                              if i.release_date is not None and i.release_date <= as_of]
             indicators = self._deduplicate_and_sort_indicators(indicators)
-
-            # 更新缓存
             self._indicator_cache[cache_key] = indicators
-
-            logger.info(f"经济指标获取完成: {len(indicators)} 条数据")
+            logger.info(f"经济指标获取完成: {indicator_type.value}-{country} {len(indicators)} 条"
+                        + (f"（as_of={as_of.date()} PIT 过滤）" if as_of else ""))
             return indicators
-
         except Exception as e:
             logger.error(f"获取经济指标失败: {indicator_type.value} - {country}, {e}")
             return []
@@ -288,154 +294,185 @@ class MacroEconomicDataManager:
     async def _query_indicators_from_db(self, indicator_type: EconomicIndicatorType, country: str,
                                         start_date: datetime, end_date: datetime,
                                         frequency: IndicatorFrequency = None) -> List[EconomicIndicator]:
-        """从数据库查询指标数据"""
+        """从数据库查询指标数据（按参考期结束日过滤，含全部 revision 供 PIT 选择）"""
         try:
             query = """
             SELECT indicator_type, country, value, period, frequency, unit, source,
-                   release_date, revision, is_preliminary, is_revised, confidence_level,
-                   created_at, updated_at
+                   release_date, COALESCE(release_date_estimated, FALSE), revision,
+                   is_preliminary, is_revised, confidence_level, created_at, updated_at
             FROM economic_indicators
             WHERE indicator_type = ? AND country = ?
-            AND period >= ? AND period <= ?
             """
-
-            params = [indicator_type.value, country, start_date.strftime('%Y-%m-%d'), end_date.strftime('%Y-%m-%d')]
-
+            params = [indicator_type.value, country]
             if frequency:
                 query += " AND frequency = ?"
                 params.append(frequency.value)
-
-            query += " ORDER BY period ASC"
-
+            query += " ORDER BY period ASC, revision ASC"
             result = self.duckdb_manager.query(query, params)
 
             indicators = []
-            for row in result:
-                indicator = EconomicIndicator(
+            for row in result.itertuples(index=False):
+                period_end = self._period_end(row[3])
+                if period_end is not None and not (start_date.date() <= period_end <= end_date.date()):
+                    continue
+                indicators.append(EconomicIndicator(
                     indicator_type=EconomicIndicatorType(row[0]),
-                    country=row[1],
-                    value=float(row[2]),
-                    period=row[3],
+                    country=row[1], value=float(row[2]), period=row[3],
                     frequency=IndicatorFrequency(row[4]),
-                    unit=row[5] or "",
-                    source=row[6] or "",
-                    release_date=row[7],
-                    revision=int(row[8]) if row[8] else 0,
-                    is_preliminary=bool(row[9]) if row[9] is not None else False,
-                    is_revised=bool(row[10]) if row[10] is not None else False,
-                    confidence_level=float(row[11]) if row[11] else 1.0,
-                    created_at=row[12] if row[12] else datetime.now(),
-                    updated_at=row[13] if row[13] else datetime.now()
-                )
-                indicators.append(indicator)
-
+                    unit=row[5] or "", source=row[6] or "",
+                    release_date=row[7] if not pd.isna(row[7]) else None,
+                    release_date_estimated=bool(row[8]),
+                    revision=int(row[9]) if row[9] is not None and not pd.isna(row[9]) else 0,
+                    is_preliminary=bool(row[10]) if row[10] is not None and not pd.isna(row[10]) else False,
+                    is_revised=bool(row[11]) if row[11] is not None and not pd.isna(row[11]) else False,
+                    confidence_level=float(row[12]) if row[12] is not None and not pd.isna(row[12]) else 1.0,
+                    created_at=row[13] if row[13] is not None and not pd.isna(row[13]) else datetime.now(),
+                    updated_at=row[14] if row[14] is not None and not pd.isna(row[14]) else datetime.now(),
+                ))
             return indicators
-
         except Exception as e:
             logger.error(f"从数据库查询经济指标失败: {e}")
             return []
 
+    @staticmethod
+    def _period_end(period: str):
+        """'2026-11' -> 2026-11-30；'2026-Q3' -> 2026-09-30；无法解析返回 None"""
+        import calendar as _cal
+        from datetime import date as _date
+        try:
+            if "-Q" in period:
+                year, quarter = period.split("-Q")
+                month = int(quarter) * 3
+                return _date(int(year), month, _cal.monthrange(int(year), month)[1])
+            year, month = period.split("-")[:2]
+            return _date(int(year), int(month), _cal.monthrange(int(year), int(month))[1])
+        except (ValueError, IndexError):
+            return None
+
     async def _fetch_indicators_from_sources(self, indicator_type: EconomicIndicatorType, country: str,
                                              start_date: datetime, end_date: datetime,
                                              frequency: IndicatorFrequency = None) -> List[EconomicIndicator]:
-        """从数据源获取指标数据"""
+        """从数据源获取指标数据；每条记录经 model_converters 校验后才入管线"""
+        indicators = []
+        for plugin_id, plugin in self.macro_plugins.items():
+            try:
+                raw_data = await plugin.get_economic_indicator(
+                    indicator_type.value, country, start_date, end_date,
+                    frequency.value if frequency else None)
+            except Exception as e:
+                logger.error(f"从插件获取宏观数据失败: {plugin_id}, {e}")
+                continue
+            if not raw_data:
+                logger.warning(f"宏观数据源 {plugin_id} 返回空: {indicator_type.value}-{country}")
+                continue
+            if self.data_standardizer is not None and hasattr(self.data_standardizer, "standardize_macro_data"):
+                raw_data = self.data_standardizer.standardize_macro_data(raw_data, plugin_id)
+            if self.data_validator is not None and hasattr(self.data_validator, "validate_macro_data"):
+                if not self.data_validator.validate_macro_data(raw_data):
+                    logger.warning(f"宏观数据验证失败，插件: {plugin_id}")
+                    continue
+            validated = []
+            for item in raw_data:
+                if self._validate_via_model_converters(item):
+                    validated.append(item)
+            indicators.extend(self._convert_to_indicators(validated, indicator_type, country))
+        return indicators
+
+    @staticmethod
+    def _validate_via_model_converters(item: Dict) -> bool:
+        """用 MacroEconomicDataConverter 做字段/类型校验（缺校验字段的旧格式记录放行但标注）"""
+        required = ("indicator_code", "indicator_name", "data_date", "frequency",
+                    "value", "unit", "category")
+        if not all(k in item for k in required):
+            return True  # 旧插件格式：无转换器字段，靠 _convert_to_indicators 兜底
         try:
-            indicators = []
-
-            for plugin_id, plugin in self.macro_plugins.items():
-                try:
-                    # 这里需要根据实际插件接口调用
-                    # 假设插件有get_economic_indicator方法
-                    raw_data = await plugin.get_economic_indicator(
-                        indicator_type.value, country, start_date, end_date, frequency.value if frequency else None
-                    )
-
-                    if raw_data:
-                        # 标准化数据
-                        standardized_data = self.data_standardizer.standardize_macro_data(raw_data, plugin_id)
-
-                        # 验证数据
-                        if self.data_validator.validate_macro_data(standardized_data):
-                            # 转换为EconomicIndicator对象
-                            plugin_indicators = self._convert_to_indicators(standardized_data, indicator_type, country)
-                            indicators.extend(plugin_indicators)
-                        else:
-                            logger.warning(f"宏观数据验证失败，插件: {plugin_id}")
-
-                except Exception as e:
-                    logger.error(f"从插件获取宏观数据失败: {plugin_id}, {e}")
-
-            return indicators
-
+            from core.data.model_converters import MacroEconomicDataConverter
+            MacroEconomicDataConverter.from_dict(dict(item))
+            return True
         except Exception as e:
-            logger.error(f"从数据源获取经济指标失败: {e}")
-            return []
+            logger.warning(f"宏观记录校验失败已丢弃 period={item.get('period')}: {e}")
+            return False
 
     def _convert_to_indicators(self, data: List[Dict], indicator_type: EconomicIndicatorType, country: str) -> List[EconomicIndicator]:
-        """将原始数据转换为EconomicIndicator对象"""
-        try:
-            indicators = []
-
-            for item in data:
-                indicator = EconomicIndicator(
-                    indicator_type=indicator_type,
-                    country=country,
-                    value=float(item.get('value', 0)),
-                    period=item.get('period', ''),
+        """将原始数据转换为EconomicIndicator对象（坏行逐条跳过，不整批丢弃）"""
+        indicators = []
+        for item in data:
+            try:
+                release_date = item.get('release_date')
+                if isinstance(release_date, str):
+                    release_date = datetime.fromisoformat(release_date)
+                indicators.append(EconomicIndicator(
+                    indicator_type=indicator_type, country=country,
+                    value=float(item['value']), period=item['period'],
                     frequency=IndicatorFrequency(item.get('frequency', 'monthly')),
-                    unit=item.get('unit', ''),
-                    source=item.get('source', ''),
-                    release_date=item.get('release_date'),
+                    unit=item.get('unit', ''), source=item.get('source', ''),
+                    release_date=release_date,
+                    release_date_estimated=bool(item.get('release_date_estimated', False)),
                     revision=int(item.get('revision', 0)),
                     is_preliminary=bool(item.get('is_preliminary', False)),
                     is_revised=bool(item.get('is_revised', False)),
-                    confidence_level=float(item.get('confidence_level', 1.0))
-                )
-                indicators.append(indicator)
-
-            return indicators
-
-        except Exception as e:
-            logger.error(f"转换经济指标数据失败: {e}")
-            return []
+                    confidence_level=float(item.get('confidence_level', 1.0)),
+                ))
+            except Exception as e:
+                logger.warning(f"跳过无法转换的宏观记录 {item.get('period')}: {e}")
+        return indicators
 
     async def _save_indicators_to_db(self, indicators: List[EconomicIndicator]):
-        """保存指标数据到数据库"""
+        """保存指标数据（vintage 语义）。
+
+        同 period 值未变 -> 只刷新 updated_at；
+        值变化（源修订）-> 新增 revision+1 行，release_date 记为本次观测日，
+        旧 revision 保留，PIT 查询按 as_of 选当时可见版本，防修订值泄漏回过去。
+        初次回填为最新修订值 + 保守估计发布日，历史 PIT 精度以此为限（已标注）。
+        """
+        if not indicators:
+            return
+        now = datetime.now()
+        inserted = revised = unchanged = 0
         try:
-            if not indicators:
-                return
-
-            # 批量插入
-            insert_query = """
-            INSERT OR REPLACE INTO economic_indicators 
-            (indicator_type, country, value, period, frequency, unit, source, 
-             release_date, revision, is_preliminary, is_revised, confidence_level, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """
-
-            data_to_insert = []
-            for indicator in indicators:
-                data_to_insert.append([
-                    indicator.indicator_type.value,
-                    indicator.country,
-                    indicator.value,
-                    indicator.period,
-                    indicator.frequency.value,
-                    indicator.unit,
-                    indicator.source,
-                    indicator.release_date,
-                    indicator.revision,
-                    indicator.is_preliminary,
-                    indicator.is_revised,
-                    indicator.confidence_level,
-                    datetime.now()
-                ])
-
-            self.duckdb_manager.execute_many(insert_query, data_to_insert)
-            logger.info(f"保存 {len(indicators)} 条经济指标到数据库")
-
+            for ind in indicators:
+                existing = self.duckdb_manager.query(
+                    "SELECT revision, value FROM economic_indicators "
+                    "WHERE indicator_type=? AND country=? AND period=? "
+                    "ORDER BY revision DESC LIMIT 1",
+                    [ind.indicator_type.value, ind.country, ind.period])
+                if len(existing) and float(existing.iloc[0]['value']) == ind.value:
+                    self.duckdb_manager.execute(
+                        "UPDATE economic_indicators SET updated_at=? "
+                        "WHERE indicator_type=? AND country=? AND period=? AND revision=?",
+                        [now, ind.indicator_type.value, ind.country, ind.period,
+                         int(existing.iloc[0]['revision'])])
+                    unchanged += 1
+                    continue
+                if len(existing):
+                    revision = int(existing.iloc[0]['revision']) + 1
+                    release_date = now  # 修订值自观测日起可见
+                    estimated = False
+                    is_revised = True
+                    revised += 1
+                else:
+                    revision = ind.revision
+                    release_date = ind.release_date
+                    estimated = ind.release_date_estimated
+                    is_revised = ind.is_revised
+                    inserted += 1
+                next_id = self.duckdb_manager.query(
+                    "SELECT COALESCE(MAX(id), 0) + 1 AS nid FROM economic_indicators"
+                ).iloc[0]['nid']
+                self.duckdb_manager.execute(
+                    "INSERT INTO economic_indicators (id, indicator_type, country, value, "
+                    "period, frequency, unit, source, release_date, release_date_estimated, "
+                    "revision, is_preliminary, is_revised, confidence_level, created_at, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    [int(next_id), ind.indicator_type.value, ind.country, ind.value,
+                     ind.period, ind.frequency.value, ind.unit, ind.source,
+                     release_date, estimated, revision, ind.is_preliminary, is_revised,
+                     ind.confidence_level, now, now])
+            self._indicator_cache.clear()
+            logger.info(f"宏观指标落库: 新增 {inserted} / 修订 {revised} / 未变 {unchanged}")
         except Exception as e:
             logger.error(f"保存经济指标到数据库失败: {e}")
+            raise
 
     def _need_data_update(self, indicators: List[EconomicIndicator], end_date: datetime) -> bool:
         """检查是否需要更新数据"""
@@ -529,7 +566,7 @@ class MacroEconomicDataManager:
 
             # 应用滞后
             if lag_periods > 0:
-                merged_df['value_2'] = merged_df['value_2'].shift(-lag_periods)
+                merged_df['value_2'] = merged_df['value_2'].shift(lag_periods)  # ind2 滞后 lag 期：用过去值，禁止 shift(-lag) 未来函数
                 merged_df = merged_df.dropna()
 
             if len(merged_df) < 3:
@@ -705,7 +742,7 @@ class MacroEconomicDataManager:
                 'date_range': {'earliest': None, 'latest': None}
             }
 
-            for row in result:
+            for row in result.itertuples(index=False):
                 indicator_type, country_code, count, earliest, latest, avg_val, min_val, max_val = row
 
                 summary['indicators_by_type'][indicator_type].append({
@@ -751,3 +788,22 @@ class MacroEconomicDataManager:
             logger.info("宏观经济数据管理器资源清理完成")
         except Exception as e:
             logger.error(f"资源清理失败: {e}")
+
+
+def create_default_macro_manager(db_path: str = "data/macro_economic.db") -> MacroEconomicDataManager:
+    """创建接好 AkShare 宏观源的管理器（统一入口）"""
+    from core.services.macro_akshare_source import AkShareMacroSource
+    manager = MacroEconomicDataManager(db_path=db_path)
+    manager.macro_plugins[AkShareMacroSource.plugin_id] = AkShareMacroSource()
+    return manager
+
+
+def refresh_macro_indicator_sync(manager: MacroEconomicDataManager,
+                                 indicator_type: EconomicIndicatorType,
+                                 country: str = "CN",
+                                 as_of: datetime = None) -> List[EconomicIndicator]:
+    """同步抓取+落库+查询（供 GUI/统一数据管理器等同步调用方）"""
+    start = datetime(2000, 1, 1)
+    end = datetime.now()
+    return asyncio.run(manager.get_economic_indicator(
+        indicator_type, country, start, end, as_of=as_of))

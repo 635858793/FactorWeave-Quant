@@ -3839,11 +3839,50 @@ class UnifiedDataManager:
                 except Exception as e:
                     logger.warning(f"TET管道获取宏观数据失败: {e}")
 
-            # 4. 返回空DataFrame
+            # 4. AkShare 宏观源兜底（CPI/PPI/PMI/GDP/M2，含 release_date PIT 字段）
+            df = self._get_macro_from_akshare(indicator, count)
+            if not df.empty:
+                self._cache_data(cache_key, df)
+                return df
+
+            # 5. 返回空DataFrame（源不可用明示为空，不编数据）
             return pd.DataFrame()
 
         except Exception as e:
             logger.error(f"获取宏观经济数据失败: {indicator} - {e}")
+            return pd.DataFrame()
+
+    def _get_macro_from_akshare(self, indicator: str, count: int) -> pd.DataFrame:
+        """AkShare 宏观层兜底：抓取落库后按参考期返回最近 count 条"""
+        mapping = {
+            'CPI': 'cpi', 'PPI': 'ppi', 'PMI': 'pmi', 'GDP': 'gdp',
+            'M2': 'money_supply', 'MONEY_SUPPLY': 'money_supply',
+        }
+        key = mapping.get(str(indicator).upper())
+        if key is None:
+            return pd.DataFrame()
+        try:
+            from core.services.macro_economic_data_manager import (
+                EconomicIndicatorType, create_default_macro_manager,
+                refresh_macro_indicator_sync)
+            manager = getattr(self, '_macro_manager', None)
+            if manager is None:
+                manager = create_default_macro_manager()
+                self._macro_manager = manager
+            rows = refresh_macro_indicator_sync(
+                manager, EconomicIndicatorType(key), country='CN')
+            if not rows:
+                return pd.DataFrame()
+            df = pd.DataFrame([{
+                'indicator': indicator, 'period': r.period, 'value': r.value,
+                'unit': r.unit, 'frequency': r.frequency.value,
+                'release_date': r.release_date,
+                'release_date_estimated': r.release_date_estimated,
+                'revision': r.revision, 'source': r.source,
+            } for r in rows])
+            return df.tail(count).reset_index(drop=True)
+        except Exception as e:
+            logger.warning(f"AkShare 宏观兜底失败 {indicator}: {e}")
             return pd.DataFrame()
 
     def _get_macro_from_duckdb(self, indicator: str, period: str, count: int, asset_type: AssetType = None) -> pd.DataFrame:

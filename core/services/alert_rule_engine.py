@@ -194,25 +194,47 @@ class RuleAction:
         return True
 
     async def _execute_email(self, alert_context: Dict[str, Any]) -> bool:
-        """执行邮件动作"""
-        # 这里应该集成邮件发送服务
-        message = self._format_message(alert_context)
-        logger.info(f"发送邮件到 {self.target}: {message}")
-        return True
+        """邮件动作：SMTP 渠道未配置接入，诚实返回失败（此前假成功）"""
+        logger.warning(f"邮件告警渠道未接入（需配置 SMTP 后经通知服务发送），"
+                       f"未发送到 {self.target}")
+        return False
 
     async def _execute_webhook(self, alert_context: Dict[str, Any]) -> bool:
-        """执行Webhook动作"""
-        # 这里应该发送HTTP请求
-        message = self._format_message(alert_context)
-        logger.info(f"调用Webhook {self.target}: {message}")
-        return True
+        """Webhook 动作：真实 HTTP POST（仅 http/https，5s 超时）"""
+        import asyncio as _asyncio
+        import json as _json
+        import urllib.request
+        from urllib.parse import urlparse
+        if urlparse(self.target).scheme not in ("http", "https"):
+            logger.warning(f"Webhook URL 非 http/https，拒绝发送: {self.target}")
+            return False
+        payload = _json.dumps(
+            {"message": self._format_message(alert_context),
+             "rule_id": alert_context.get("rule_id"),
+             "rule_name": alert_context.get("rule_name"),
+             "category": alert_context.get("category")},
+            ensure_ascii=False).encode("utf-8")
+
+        def _post() -> bool:
+            req = urllib.request.Request(
+                self.target, data=payload,
+                headers={"Content-Type": "application/json"}, method="POST")
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                return resp.status < 400
+
+        try:
+            ok = await _asyncio.to_thread(_post)
+            if not ok:
+                logger.warning(f"Webhook 告警返回非成功状态: {self.target}")
+            return ok
+        except Exception as e:
+            logger.error(f"Webhook 告警发送失败 {self.target}: {e}")
+            return False
 
     def _execute_callback(self, alert_context: Dict[str, Any]) -> bool:
-        """执行回调动作"""
-        # 这里应该调用注册的回调函数
-        callback_name = self.target
-        logger.info(f"执行回调 {callback_name}")
-        return True
+        """回调动作：无回调注册表，诚实返回失败（此前假成功）"""
+        logger.warning(f"回调告警渠道未接入（无注册表），未执行 {self.target}")
+        return False
 
     def _format_message(self, alert_context: Dict[str, Any]) -> str:
         """格式化消息"""
@@ -308,6 +330,7 @@ class AlertRule:
             return False
 
         # 执行所有动作
+        _first = self.conditions[0] if self.conditions else None
         alert_context = {
             "rule_id": self.rule_id,
             "rule_name": self.name,
@@ -315,6 +338,11 @@ class AlertRule:
             "category": self.category,
             "description": self.description,
             "metrics": metrics,
+            "metric_name": _first.metric_name if _first else "",
+            "metric_type": _first.metric_name if _first else "",
+            "operator": _first.operator if _first else "",
+            "threshold_value": _first.threshold_value if _first else "",
+            "current_value": metrics.get(_first.metric_name, "") if _first else "",
             "timestamp": datetime.now().isoformat(),
             "tags": self.tags
         }
