@@ -871,7 +871,7 @@ class DistributedTaskScheduler:
 
                 price_data = kdata[close_col].copy()
                 if hasattr(price_data, 'fillna'):
-                    price_data = price_data.fillna(method='ffill')
+                    price_data = price_data.ffill()
 
                 kdata = kdata.copy()
                 kdata['close'] = price_data

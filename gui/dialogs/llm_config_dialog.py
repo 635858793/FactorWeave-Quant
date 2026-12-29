@@ -120,7 +120,7 @@ class LLMConfigDialog(BaseDialog):
         provider_layout = QFormLayout(provider_group)
 
         self.provider_combo = QComboBox()
-        if LLMConfigService:
+        if self.llm_config_service:
             providers = self.llm_config_service.get_all_providers()
             for provider_info in providers:
                 self.provider_combo.addItem(
@@ -218,7 +218,7 @@ class LLMConfigDialog(BaseDialog):
         self.provider_table.setSelectionBehavior(QTableWidget.SelectRows)
         self.provider_table.setSelectionMode(QTableWidget.SingleSelection)
 
-        if LLMConfigService:
+        if self.llm_config_service:
             providers = self.llm_config_service.get_all_providers()
             self.provider_table.setRowCount(len(providers))
 
@@ -272,74 +272,82 @@ class LLMConfigDialog(BaseDialog):
 
         return widget
 
+
+    def _clear_secret_fields(self):
+        self.api_key_edit.clear()
+        self.api_secret_edit.clear()
+        self.proxy_edit.clear()
+        self.extra_params_edit.clear()
+        self.current_config = None
+
+    def _apply_config_to_form(self, config):
+        self.current_config = config
+        self.api_key_edit.setText(getattr(config, 'api_key', '') or "")
+        self.api_secret_edit.setText(getattr(config, 'api_secret', '') or "")
+        self.base_url_edit.setText(getattr(config, 'base_url', '') or "")
+        self.proxy_edit.setText(getattr(config, 'proxy', '') or "")
+        self.temperature_spin.setValue(getattr(config, 'temperature', 0.7))
+        self.max_tokens_spin.setValue(getattr(config, 'max_tokens', 2000))
+        self.timeout_spin.setValue(getattr(config, 'timeout', 30))
+        self.enabled_check.setChecked(getattr(config, 'enabled', True))
+        model = getattr(config, 'model', '') or ""
+        if model:
+            if self.model_combo.findText(model) < 0:
+                self.model_combo.addItem(model)
+            self.model_combo.setCurrentText(model)
+        extra = getattr(config, 'extra_params', None)
+        if extra:
+            import json
+            self.extra_params_edit.setText(json.dumps(extra, indent=2, ensure_ascii=False))
+        else:
+            self.extra_params_edit.clear()
+
     def load_current_config(self):
-        """加载当前配置"""
         if not self.llm_config_service:
             return
-
-        # 加载当前提供商
         current_provider = self.llm_config_service.get_current_provider()
         if current_provider:
-            self.provider_combo.setCurrentIndex(
-                self.provider_combo.findData(current_provider)
-            )
+            idx = self.provider_combo.findData(current_provider)
+            if idx >= 0:
+                self.provider_combo.setCurrentIndex(idx)
+            # on_provider_changed 已按该提供商加载/清空（含 model 回填）
+            self.on_provider_changed(self.provider_combo.currentIndex())
+        elif self.provider_combo.count():
             self.on_provider_changed(self.provider_combo.currentIndex())
 
-            # 加载配置
-            config = self.llm_config_service.get_config(current_provider)
-            if config:
-                self.current_config = config
-                self.api_key_edit.setText(config.api_key)
-                self.api_secret_edit.setText(config.api_secret or "")
-                self.base_url_edit.setText(config.base_url or "")
-                self.proxy_edit.setText(config.proxy or "")
-                self.temperature_spin.setValue(config.temperature)
-                self.max_tokens_spin.setValue(config.max_tokens)
-                self.timeout_spin.setValue(config.timeout)
-                self.enabled_check.setChecked(config.enabled)
-
-                # 加载额外参数
-                if config.extra_params:
-                    import json
-                    self.extra_params_edit.setText(
-                        json.dumps(config.extra_params, indent=2, ensure_ascii=False)
-                    )
 
     def on_provider_changed(self, index):
-        """提供商改变时更新UI"""
-        if not LLMConfigService:
+        """切换提供商：先清上一家密钥，再加载本家已存配置，防串户。"""
+        if not self.llm_config_service:
+            self._clear_secret_fields()
             return
-
         provider = self.provider_combo.itemData(index)
         if not provider:
+            self.current_provider = None
+            self._clear_secret_fields()
             return
-
         self.current_provider = provider
-
-        # 更新提供商信息
+        self._clear_secret_fields()
+        self.base_url_edit.clear()
         provider_info = self.llm_config_service.get_provider_info(provider)
         if provider_info:
             self.current_provider_label.setText(provider_info.name)
-
-            # 更新模型列表
             self.model_combo.clear()
-            self.model_combo.addItems(provider_info.models)
-
-            # 设置默认模型
+            self.model_combo.addItems(provider_info.models or [])
             if provider_info.default_model:
                 self.model_combo.setCurrentText(provider_info.default_model)
-
-            # 更新API地址
             if provider_info.base_url:
                 self.base_url_edit.setText(provider_info.base_url)
-
-            # 更新API密钥提示
-            if provider_info.requires_api_secret:
-                self.api_secret_edit.setEnabled(True)
-                self.api_secret_edit.setPlaceholderText("此提供商需要API密钥")
-            else:
-                self.api_secret_edit.setEnabled(False)
-                self.api_secret_edit.clear()
+            self.api_secret_edit.setEnabled(bool(getattr(provider_info, 'requires_api_secret', False)))
+        config = self.llm_config_service.get_config(provider)
+        if config:
+            self._apply_config_to_form(config)
+        else:
+            # 无已存配置：恢复默认非密钥项，密钥保持空
+            self.temperature_spin.setValue(0.7)
+            self.max_tokens_spin.setValue(2000)
+            self.timeout_spin.setValue(30)
+            self.enabled_check.setChecked(True)
 
     def save_config(self):
         """保存配置"""
@@ -415,11 +423,21 @@ class LLMConfigDialog(BaseDialog):
                 proxy=self.proxy_edit.text().strip() or None
             )
 
-            # 临时保存配置
-            self.llm_config_service.set_config(config)
-
-            # 测试连接
-            result = self.llm_config_service.test_connection(self.current_provider)
+            # 测试不落盘：仅内存注入待测配置，测后恢复原配置
+            _configs = getattr(self.llm_config_service, '_configs', None)
+            _had_old = isinstance(_configs, dict) and self.current_provider in _configs
+            _old = _configs.get(self.current_provider) if isinstance(_configs, dict) else None
+            if not isinstance(_configs, dict):
+                QMessageBox.warning(self, "不可用", "服务不支持免落盘测试，请先保存配置再测试已存配置。")
+                return
+            _configs[self.current_provider] = config
+            try:
+                result = self.llm_config_service.test_connection(self.current_provider)
+            finally:
+                if _had_old:
+                    _configs[self.current_provider] = _old
+                else:
+                    _configs.pop(self.current_provider, None)
 
             # 显示结果
             self.test_result_edit.clear()
@@ -468,7 +486,7 @@ class LLMConfigDialog(BaseDialog):
     def on_provider_info_clicked(self, item):
         """提供商信息被点击"""
         row = item.row()
-        if not LLMConfigService:
+        if not self.llm_config_service:
             return
 
         providers = self.llm_config_service.get_all_providers()

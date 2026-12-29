@@ -165,6 +165,8 @@ class BaseDialog(QDialog):
         self._theme_manager = theme_manager
         self._theme_event_connected = False
         self._loading_indicator = None
+        self._centered_once = False
+        self._geometry_restored = False
 
         # 设置窗口标题
         if title:
@@ -198,6 +200,16 @@ class BaseDialog(QDialog):
     def _connect_theme_support(self, enable_events: bool):
         """连接主题切换支持"""
         # 方式1: 通过主题管理器信号
+        # stop all child timers + subclass hook (Esc/accept bypass closeEvent)
+        try:
+            from PyQt5.QtCore import QTimer as _QT
+            for _t in self.findChildren(_QT): _t.stop()
+        except Exception: pass
+        hook=getattr(self,'_on_exit_cleanup',None)
+        if callable(hook) and not getattr(self,'_exit_hook_done',False):
+            self._exit_hook_done=True
+            try: hook()
+            except Exception as e: logger.warning(f"exit cleanup hook failed: {e}")
         if self._theme_manager and hasattr(self._theme_manager, 'theme_changed'):
             try:
                 self._theme_manager.theme_changed.connect(self._on_theme_changed_wrapper)
@@ -255,10 +267,17 @@ class BaseDialog(QDialog):
 
         logger.debug(f"对话框已居中: {self.windowTitle()}")
 
+
     def showEvent(self, event):
-        """对话框显示事件"""
+        try:
+            from gui.accessibility import apply_accessible_names
+            apply_accessible_names(self)
+        except Exception: pass
         super().showEvent(event)
-        self.center_on_parent()
+        # 仅首次且无恢复几何时居中；后续 show 不覆盖用户移动/恢复位置
+        if not self._centered_once and not self._geometry_restored:
+            self.center_on_parent()
+        self._centered_once = True
 
     def save_geometry(self):
         """
@@ -300,7 +319,7 @@ class BaseDialog(QDialog):
 
             geometry = settings.value("geometry")
             if geometry:
-                self.restoreGeometry(geometry)
+                self._geometry_restored = bool(self.restoreGeometry(geometry))
                 logger.debug(f"窗口几何信息已恢复: {self._settings_key}")
 
             state = settings.value("windowState")
@@ -311,13 +330,11 @@ class BaseDialog(QDialog):
         except Exception as e:
             logger.warning(f"恢复窗口几何信息失败: {e}")
 
-    def closeEvent(self, event):
-        """对话框关闭事件"""
-        # 保存窗口几何信息
+    def _cleanup_on_exit(self):
+        """accept()/reject() hide the dialog WITHOUT closeEvent, so the
+        event-bus subscription leaked on every OK/Cancel. Idempotent."""
         self.save_geometry()
-
-        # 取消订阅主题事件
-        if self._theme_event_connected and EVENT_BUS_AVAILABLE:
+        if getattr(self, '_theme_event_connected', False) and EVENT_BUS_AVAILABLE:
             try:
                 event_bus = get_event_bus()
                 if event_bus and ThemeChangedEvent:
@@ -325,20 +342,41 @@ class BaseDialog(QDialog):
                     self._theme_event_connected = False
             except Exception as e:
                 logger.warning(f"取消订阅主题事件失败: {e}")
+        # stop all child timers + subclass hook (Esc/accept bypass closeEvent)
+        try:
+            from PyQt5.QtCore import QTimer as _QT
+            for _t in self.findChildren(_QT): _t.stop()
+        except Exception: pass
+        hook=getattr(self,'_on_exit_cleanup',None)
+        if callable(hook) and not getattr(self,'_exit_hook_done',False):
+            self._exit_hook_done=True
+            try: hook()
+            except Exception as e: logger.warning(f"exit cleanup hook failed: {e}")
+        if self._theme_manager and hasattr(self._theme_manager, 'theme_changed'):
+            try:
+                self._theme_manager.theme_changed.disconnect(
+                    self._on_theme_changed_wrapper)
+            except Exception:
+                pass
 
+    def closeEvent(self, event):
+        """对话框关闭事件"""
+        self._cleanup_on_exit()
         logger.debug(f"对话框已关闭: {self.windowTitle()}")
         super().closeEvent(event)
         event.accept()
 
     def reject(self):
-        """重写 reject 方法，确保保存几何信息"""
-        self.save_geometry()
+        self._cleanup_on_exit()
         super().reject()
 
     def accept(self):
-        """重写 accept 方法，确保保存几何信息"""
-        self.save_geometry()
+        self._cleanup_on_exit()
         super().accept()
+
+    def done(self, result):
+        self._cleanup_on_exit()
+        super().done(result)
 
     def add_shadow_effect(self, blur_radius: int = 32, x_offset: int = 0, y_offset: int = 12, alpha: int = 80):
         """

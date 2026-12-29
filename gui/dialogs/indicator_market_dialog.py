@@ -160,7 +160,7 @@ class IndicatorCard(QFrame):
             lambda: self.details_clicked.emit(self.indicator_data))
         button_layout.addWidget(details_btn)
 
-        install_btn = QPushButton("安装")
+        install_btn = QPushButton("安装（未接入）")
         install_btn.clicked.connect(
             lambda: self.install_clicked.emit(self.indicator_data))
         install_btn.setStyleSheet("""
@@ -207,13 +207,16 @@ class IndicatorMarketDialog(BaseDialog):
         layout = QVBoxLayout(self)
 
         # 标题
-        title_label = QLabel("指标市场")
+        title_label = QLabel("指标市场（演示：未接入市场后端）")
         title_font = QFont()
         title_font.setPointSize(18)
         title_font.setBold(True)
         title_label.setFont(title_font)
         title_label.setAlignment(Qt.AlignCenter)
         layout.addWidget(title_label)
+        _banner = QLabel("⚠ 演示数据：下方指标为内置示例，安装/上传/刷新均未接入后端，已禁用，不会产生真实安装。")
+        _banner.setWordWrap(True)
+        layout.addWidget(_banner)
 
         # 创建选项卡
         tab_widget = QTabWidget()
@@ -612,34 +615,9 @@ class IndicatorMarketDialog(BaseDialog):
 
         self.display_indicators()
 
+
     def install_indicator(self, indicator_data):
-        """安装指标"""
-        try:
-            indicator_name = indicator_data['name']
-
-            # 确认安装
-            reply = QMessageBox.question(
-                self, "确认安装",
-                f"确定要安装指标 '{indicator_name}' 吗？",
-                QMessageBox.Yes | QMessageBox.No
-            )
-
-            if reply == QMessageBox.Yes:
-                # 模拟安装过程
-                progress = QProgressBar()
-                progress.setRange(0, 100)
-
-                # 这里应该实现真实的安装逻辑
-                for i in range(101):
-                    progress.setValue(i)
-                    time.sleep(0.01)
-
-                QMessageBox.information(
-                    self, "安装成功", f"指标 '{indicator_name}' 安装成功！")
-                self.indicator_installed.emit(indicator_data)
-
-        except Exception as e:
-            QMessageBox.critical(self, "安装失败", f"安装指标失败: {str(e)}")
+        QMessageBox.warning(self, "不可用", "指标市场未接入后端（演示页），未安装任何指标。")
 
     def show_indicator_details(self, indicator_data):
         """显示指标详情"""
@@ -672,7 +650,8 @@ class IndicatorMarketDialog(BaseDialog):
         # 按钮
         button_layout = QHBoxLayout()
         install_btn = QPushButton("安装")
-        favorite_btn = QPushButton("收藏")
+        favorite_btn = QPushButton("收藏（未接入）")
+        favorite_btn.setEnabled(False)
         close_btn = QPushButton("关闭")
 
         install_btn.clicked.connect(
@@ -704,46 +683,10 @@ class IndicatorMarketDialog(BaseDialog):
         if file_path:
             self.doc_file_edit.setText(file_path)
 
+
     def upload_indicator(self):
-        """上传指标"""
-        try:
-            name = self.upload_name_edit.text().strip()
-            description = self.upload_description_edit.toPlainText().strip()
-            indicator_file = self.indicator_file_edit.text().strip()
+        QMessageBox.warning(self, "不可用", "指标市场未接入后端（演示页），未上传任何指标。")
 
-            if not name or not description or not indicator_file:
-                QMessageBox.warning(self, "警告", "请填写完整的指标信息并选择指标文件")
-                return
-
-            # 模拟上传过程
-            progress_dialog = QProgressBar()
-            progress_dialog.setRange(0, 100)
-
-            for i in range(101):
-                progress_dialog.setValue(i)
-                time.sleep(0.02)
-
-            QMessageBox.information(self, "上传成功", f"指标 '{name}' 上传成功！")
-
-            # 清空表单
-            self.upload_name_edit.clear()
-            self.upload_description_edit.clear()
-            self.indicator_file_edit.clear()
-            self.doc_file_edit.clear()
-
-            self.indicator_uploaded.emit({
-                'name': name,
-                'description': description,
-                'category': self.upload_category_combo.currentText(),
-                'version': self.upload_version_edit.text(),
-                'price': self.price_spin.value()
-            })
-
-        except Exception as e:
-            QMessageBox.critical(self, "上传失败", f"上传指标失败: {str(e)}")
 
     def refresh_market(self):
-        """刷新市场"""
-        # 模拟刷新过程
-        self.load_sample_data()
-        QMessageBox.information(self, "刷新完成", "市场数据已刷新")
+        QMessageBox.warning(self, "不可用", "指标市场未接入后端（演示页），示例数据未刷新。")

@@ -76,7 +76,7 @@ class RiskEvaluator:
     def evaluate_market_risk(self,
                              returns: pd.Series,
                              benchmark_returns: Optional[pd.Series] = None,
-                             confidence_levels: List[float] = [0.95, 0.99]) -> Dict[str, RiskMetric]:
+                             confidence_levels: Optional[List[float]] = None) -> Dict[str, RiskMetric]:
         """
         评估市场风险
 
@@ -91,6 +91,7 @@ class RiskEvaluator:
         metrics = {}
 
         # VaR计算
+        confidence_levels = confidence_levels or [0.95, 0.99]
         for confidence in confidence_levels:
             var_value = np.percentile(returns, (1 - confidence) * 100)
             var_key = f'var_{int(confidence * 100)}'

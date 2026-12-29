@@ -237,8 +237,9 @@ class MetricsRepository:
                     cursor = conn.cursor()
 
                     query = '''
-                        SELECT id, timestamp, metric_name, value, metadata
-                        FROM metrics 
+                        SELECT MIN(id), MAX(timestamp), metric_name,
+                               AVG(value), MAX(value), COUNT(*)
+                        FROM metrics
                         WHERE timestamp BETWEEN ? AND ?
                         AND category = 'application'
                     '''
@@ -248,6 +249,7 @@ class MetricsRepository:
                         query += " AND metric_name LIKE ?"
                         params.append(f"%{operation_name}%")
 
+                    query += " GROUP BY metric_name"
                     cursor.execute(query, params)
                     rows = cursor.fetchall()
 
@@ -258,9 +260,9 @@ class MetricsRepository:
                             't_stamp': datetime.datetime.fromtimestamp(row[1]).isoformat(),
                             'operation': row[2],
                             'avg_duration': row[3],
-                            'max_duration': row[3] * 1.5,  # 模拟最大耗时
-                            'call_count': 1,
-                            'error_count': 0
+                            'max_duration': row[4],
+                            'call_count': row[5],
+                            'error_count': None  # metrics 表无错误标记，不编造 0
                         })
 
                     return result

@@ -65,7 +65,7 @@ class RiskAnalysis:
             logger.error(f"绘制风险指标分析图失败: {str(e)}")
             raise
 
-    def plot_value_at_risk(self, returns, confidence_levels=[0.95, 0.99],
+    def plot_value_at_risk(self, returns, confidence_levels=None,
                            figsize=(10, 6)):
         """
         绘制VaR分析图
@@ -78,7 +78,7 @@ class RiskAnalysis:
         try:
             # 计算VaR
             var_values = {}
-            for conf in confidence_levels:
+            for conf in (confidence_levels or [0.95, 0.99]):
                 var = np.percentile(returns, (1 - conf) * 100)
                 var_values[conf] = var
 

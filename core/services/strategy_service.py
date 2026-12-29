@@ -34,7 +34,7 @@ import asyncio
 from pathlib import Path
 from typing import Dict, Any, List, Optional, Union, Tuple, Callable
 from datetime import datetime, timedelta
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, asdict
 from enum import Enum
 import uuid
 import numpy as np
@@ -110,6 +110,7 @@ class StrategyGroup:
     icon: Optional[str] = None
     created_at: datetime = field(default_factory=datetime.now)
     is_builtin: bool = False
+    owner_id: Optional[str] = None  # None=builtin/local; tenant id=private
 
 
 @dataclass
@@ -127,6 +128,7 @@ class StrategyTemplate:
     updated_at: datetime = field(default_factory=datetime.now)
     is_builtin: bool = False
     icon: Optional[str] = None
+    owner_id: Optional[str] = None  # None=builtin/local; tenant id=private
 
 
 @dataclass
@@ -242,6 +244,9 @@ class StrategyService(BaseService):
         # 中间无 _strategy_configs 读取, 删除安全。
         self._load_builtin_templates()
         self._load_builtin_groups()
+        self._template_store_path = Path(self._config.get('template_store_path', 'data/strategy_templates_groups.json'))
+        self._template_lock = threading.RLock()
+        self._load_custom_templates_groups()
         
     def _update_concurrent_limits(self):
         """根据系统资源动态调整并发限制"""
@@ -1048,8 +1053,8 @@ class StrategyService(BaseService):
             new_config = StrategyConfig(
                 strategy_id=new_strategy_id,
                 plugin_type=source_config.plugin_type,
-                parameters=source_config.parameters.copy(),
-                metadata=source_config.metadata.copy()
+                parameters=__import__('copy').deepcopy(source_config.parameters),
+                metadata=__import__('copy').deepcopy(source_config.metadata)
             )
 
             self._strategy_configs[new_strategy_id] = new_config
@@ -2775,31 +2780,76 @@ class StrategyService(BaseService):
         except Exception as e:
             logger.error(f"加载内置策略模板失败: {e}")
     
-    def get_all_templates(self) -> List[StrategyTemplate]:
-        """获取所有策略模板"""
-        return list(self._strategy_templates.values())
-    
-    def get_template(self, template_id: str) -> Optional[StrategyTemplate]:
-        """获取指定模板"""
-        return self._strategy_templates.get(template_id)
-    
-    def get_templates_by_category(self, category: str) -> List[StrategyTemplate]:
-        """按分类获取模板"""
-        return [t for t in self._strategy_templates.values() if t.category == category]
-    
-    def get_templates_by_tags(self, tags: List[str]) -> List[StrategyTemplate]:
-        """按标签获取模板"""
-        return [t for t in self._strategy_templates.values() 
+    def _persist_custom_templates_groups(self) -> None:
+        path = getattr(self, '_template_store_path', None)
+        if path is None: return
+        try:
+            data={'templates':[asdict(t) for t in self._strategy_templates.values() if not t.is_builtin],
+                  'groups':[asdict(g) for g in self._strategy_groups.values() if not g.is_builtin]}
+            for rows in data.values():
+                for r in rows:
+                    for k,v in list(r.items()):
+                        if isinstance(v,datetime): r[k]=v.isoformat()
+            path.parent.mkdir(parents=True,exist_ok=True)
+            tmp=path.with_suffix(path.suffix+'.tmp')
+            tmp.write_text(json.dumps(data,ensure_ascii=False,indent=2),encoding='utf-8')
+            os.chmod(tmp,0o600); os.replace(tmp,path)
+        except Exception as e:
+            logger.error(f"持久化模板/分组失败: {e}")
+
+    def _load_custom_templates_groups(self) -> None:
+        path=getattr(self,'_template_store_path',None)
+        if path is None or not path.exists(): return
+        try:
+            data=json.loads(path.read_text(encoding='utf-8'))
+            for r in data.get('templates',[]):
+                r={k:v for k,v in r.items() if k in StrategyTemplate.__dataclass_fields__}
+                for k in ('created_at','updated_at'):
+                    if isinstance(r.get(k),str): r[k]=datetime.fromisoformat(r[k])
+                r['is_builtin']=False; t=StrategyTemplate(**r)
+                if t.template_id not in self._strategy_templates: self._strategy_templates[t.template_id]=t
+            for r in data.get('groups',[]):
+                r={k:v for k,v in r.items() if k in StrategyGroup.__dataclass_fields__}
+                if isinstance(r.get('created_at'),str): r['created_at']=datetime.fromisoformat(r['created_at'])
+                r['is_builtin']=False; g=StrategyGroup(**r)
+                if g.group_id not in self._strategy_groups: self._strategy_groups[g.group_id]=g
+        except Exception as e:
+            logger.error(f"加载自定义模板/分组失败(保留内置): {e}")
+
+    @staticmethod
+    def _visible(owner_id: Optional[str], item) -> bool:
+        # owner_id=None is the local/admin caller (GUI, legacy API key).
+        return owner_id is None or getattr(item, 'is_builtin', False) or getattr(item, 'owner_id', None) == owner_id
+
+    @staticmethod
+    def _config_visible(owner_id: Optional[str], config) -> bool:
+        return owner_id is None or config.metadata.get('owner_id') == owner_id
+
+    def get_all_templates(self, owner_id: Optional[str] = None) -> List[StrategyTemplate]:
+        return [t for t in self._strategy_templates.values() if self._visible(owner_id, t)]
+
+    def get_template(self, template_id: str, owner_id: Optional[str] = None) -> Optional[StrategyTemplate]:
+        t = self._strategy_templates.get(template_id)
+        return t if t is not None and self._visible(owner_id, t) else None
+
+    def get_templates_by_category(self, category: str, owner_id: Optional[str] = None) -> List[StrategyTemplate]:
+        return [t for t in self.get_all_templates(owner_id) if t.category == category]
+
+    def get_templates_by_tags(self, tags: List[str], owner_id: Optional[str] = None) -> List[StrategyTemplate]:
+        return [t for t in self.get_all_templates(owner_id)
                 if any(tag in t.tags for tag in tags)]
     
-    def create_template(self, template: StrategyTemplate) -> bool:
+    def create_template(self, template: StrategyTemplate, owner_id: Optional[str] = None) -> bool:
         """创建新模板"""
         try:
             if template.template_id in self._strategy_templates:
                 logger.warning(f"模板 {template.template_id} 已存在")
                 return False
-            
+            if owner_id is not None:
+                template.owner_id = owner_id
+                template.is_builtin = False
             self._strategy_templates[template.template_id] = template
+            self._persist_custom_templates_groups()
             logger.info(f"创建策略模板: {template.name}")
             return True
             
@@ -2807,16 +2857,22 @@ class StrategyService(BaseService):
             logger.error(f"创建策略模板失败: {e}")
             return False
     
-    def update_template(self, template_id: str, template: StrategyTemplate) -> bool:
+    def update_template(self, template_id: str, template: StrategyTemplate, owner_id: Optional[str] = None) -> bool:
         """更新模板"""
         try:
             if template_id not in self._strategy_templates:
                 logger.warning(f"模板 {template_id} 不存在")
                 return False
-            
+            existing = self._strategy_templates[template_id]
+            if existing.is_builtin or not self._visible(owner_id, existing) or (owner_id is not None and existing.owner_id != owner_id):
+                logger.warning(f"不能更新内置/他人模板: {template_id}")
+                return False
+            template.owner_id = existing.owner_id
+            template.is_builtin = False
             # 更新时间戳
             template.updated_at = datetime.now()
             self._strategy_templates[template_id] = template
+            self._persist_custom_templates_groups()
             logger.info(f"更新策略模板: {template.name}")
             return True
             
@@ -2824,7 +2880,7 @@ class StrategyService(BaseService):
             logger.error(f"更新策略模板失败: {e}")
             return False
     
-    def delete_template(self, template_id: str) -> bool:
+    def delete_template(self, template_id: str, owner_id: Optional[str] = None) -> bool:
         """删除模板"""
         try:
             if template_id not in self._strategy_templates:
@@ -2832,11 +2888,12 @@ class StrategyService(BaseService):
                 return False
             
             template = self._strategy_templates[template_id]
-            if template.is_builtin:
-                logger.warning(f"不能删除内置模板: {template_id}")
+            if template.is_builtin or (owner_id is not None and template.owner_id != owner_id):
+                logger.warning(f"不能删除内置/他人模板: {template_id}")
                 return False
             
             del self._strategy_templates[template_id]
+            self._persist_custom_templates_groups()
             logger.info(f"删除策略模板: {template_id}")
             return True
             
@@ -2844,23 +2901,22 @@ class StrategyService(BaseService):
             logger.error(f"删除策略模板失败: {e}")
             return False
     
-    def apply_template(self, template_id: str, strategy_id: str = None) -> Optional[StrategyConfig]:
+    def apply_template(self, template_id: str, strategy_id: str = None, owner_id: Optional[str] = None) -> Optional[StrategyConfig]:
         """应用模板创建策略配置"""
         try:
-            template = self.get_template(template_id)
+            template = self.get_template(template_id, owner_id=owner_id)
             if not template:
                 logger.warning(f"模板 {template_id} 不存在")
                 return None
-            
             # 生成策略ID
             if not strategy_id:
-                strategy_id = f"{template.template_id}_{int(datetime.now().timestamp())}"
+                strategy_id = f"{template.template_id}_{int(datetime.now().timestamp()*1000)}_{__import__('secrets').token_hex(4)}"
             
             # 创建策略配置
             config = StrategyConfig(
                 strategy_id=strategy_id,
                 plugin_type=template.plugin_type,
-                parameters=template.default_parameters.copy(),
+                parameters=__import__('copy').deepcopy(template.default_parameters),
                 enabled=True,
                 created_at=datetime.now(),
                 updated_at=datetime.now(),
@@ -2869,7 +2925,8 @@ class StrategyService(BaseService):
                     "template_name": template.name,
                     "description": template.description,
                     "category": template.category,
-                    "tags": template.tags
+                    "tags": list(template.tags),
+                    "owner_id": owner_id
                 }
             )
             
@@ -3012,22 +3069,24 @@ class StrategyService(BaseService):
         except Exception as e:
             logger.error(f"加载内置策略分组失败: {e}")
     
-    def get_all_groups(self) -> List[StrategyGroup]:
-        """获取所有策略分组"""
-        return list(self._strategy_groups.values())
-    
-    def get_group(self, group_id: str) -> Optional[StrategyGroup]:
-        """获取指定分组"""
-        return self._strategy_groups.get(group_id)
-    
-    def create_group(self, group: StrategyGroup) -> bool:
+    def get_all_groups(self, owner_id: Optional[str] = None) -> List[StrategyGroup]:
+        return [g for g in self._strategy_groups.values() if self._visible(owner_id, g)]
+
+    def get_group(self, group_id: str, owner_id: Optional[str] = None) -> Optional[StrategyGroup]:
+        g = self._strategy_groups.get(group_id)
+        return g if g is not None and self._visible(owner_id, g) else None
+
+    def create_group(self, group: StrategyGroup, owner_id: Optional[str] = None) -> bool:
         """创建新分组"""
         try:
             if group.group_id in self._strategy_groups:
                 logger.warning(f"分组 {group.group_id} 已存在")
                 return False
-            
+            if owner_id is not None:
+                group.owner_id = owner_id
+                group.is_builtin = False
             self._strategy_groups[group.group_id] = group
+            self._persist_custom_templates_groups()
             logger.info(f"创建策略分组: {group.name}")
             return True
             
@@ -3035,7 +3094,7 @@ class StrategyService(BaseService):
             logger.error(f"创建策略分组失败: {e}")
             return False
     
-    def update_group(self, group_id: str, group: StrategyGroup) -> bool:
+    def update_group(self, group_id: str, group: StrategyGroup, owner_id: Optional[str] = None) -> bool:
         """更新分组"""
         try:
             if group_id not in self._strategy_groups:
@@ -3043,11 +3102,14 @@ class StrategyService(BaseService):
                 return False
             
             existing_group = self._strategy_groups[group_id]
-            if existing_group.is_builtin:
-                logger.warning(f"不能修改内置分组: {group_id}")
+            if existing_group.is_builtin or (owner_id is not None and existing_group.owner_id != owner_id):
+                logger.warning(f"不能修改内置/他人分组: {group_id}")
                 return False
+            group.owner_id = existing_group.owner_id
+            group.is_builtin = False
             
             self._strategy_groups[group_id] = group
+            self._persist_custom_templates_groups()
             logger.info(f"更新策略分组: {group.name}")
             return True
             
@@ -3055,7 +3117,7 @@ class StrategyService(BaseService):
             logger.error(f"更新策略分组失败: {e}")
             return False
     
-    def delete_group(self, group_id: str) -> bool:
+    def delete_group(self, group_id: str, owner_id: Optional[str] = None) -> bool:
         """删除分组"""
         try:
             if group_id not in self._strategy_groups:
@@ -3063,16 +3125,17 @@ class StrategyService(BaseService):
                 return False
             
             group = self._strategy_groups[group_id]
-            if group.is_builtin:
-                logger.warning(f"不能删除内置分组: {group_id}")
+            if group.is_builtin or (owner_id is not None and group.owner_id != owner_id):
+                logger.warning(f"不能删除内置/他人分组: {group_id}")
                 return False
             
             # 将该分组下的策略移到默认分组
             for strategy_id, config in self._strategy_configs.items():
-                if config.group == group_id:
+                if config.group == group_id and self._config_visible(owner_id, config):
                     config.metadata['group'] = 'default'
             
             del self._strategy_groups[group_id]
+            self._persist_custom_templates_groups()
             logger.info(f"删除策略分组: {group_id}")
             return True
             
@@ -3080,17 +3143,18 @@ class StrategyService(BaseService):
             logger.error(f"删除策略分组失败: {e}")
             return False
     
-    def assign_strategy_to_group(self, strategy_id: str, group_id: str) -> bool:
+    def assign_strategy_to_group(self, strategy_id: str, group_id: str, owner_id: Optional[str] = None) -> bool:
         """将策略分配到分组"""
         try:
             if strategy_id not in self._strategy_configs:
                 logger.warning(f"策略 {strategy_id} 不存在")
                 return False
             
-            if group_id not in self._strategy_groups:
+            if group_id not in self._strategy_groups or not self._visible(owner_id, self._strategy_groups[group_id]):
                 logger.warning(f"分组 {group_id} 不存在")
                 return False
-            
+            if not self._config_visible(owner_id, self._strategy_configs[strategy_id]):
+                return False
             self._strategy_configs[strategy_id].metadata['group'] = group_id
             logger.info(f"将策略 {strategy_id} 分配到分组 {group_id}")
             return True
@@ -3099,18 +3163,17 @@ class StrategyService(BaseService):
             logger.error(f"分配策略到分组失败: {e}")
             return False
     
-    def get_strategies_by_group(self, group_id: str) -> List[StrategyConfig]:
+    def get_strategies_by_group(self, group_id: str, owner_id: Optional[str] = None) -> List[StrategyConfig]:
         """获取指定分组下的所有策略"""
-        return [config for config in self._strategy_configs.values() 
-                if config.group == group_id]
+        return [config for config in self._strategy_configs.values()
+                if config.group == group_id and self._config_visible(owner_id, config)]
     
-    def add_strategy_tags(self, strategy_id: str, tags: List[str]) -> bool:
+    def add_strategy_tags(self, strategy_id: str, tags: List[str], owner_id: Optional[str] = None) -> bool:
         """为策略添加标签"""
         try:
-            if strategy_id not in self._strategy_configs:
+            if strategy_id not in self._strategy_configs or not self._config_visible(owner_id, self._strategy_configs[strategy_id]):
                 logger.warning(f"策略 {strategy_id} 不存在")
                 return False
-            
             current_tags = self._strategy_configs[strategy_id].tags
             # 合并标签，去重
             new_tags = list(set(current_tags + tags))
@@ -3123,13 +3186,12 @@ class StrategyService(BaseService):
             logger.error(f"添加策略标签失败: {e}")
             return False
     
-    def remove_strategy_tags(self, strategy_id: str, tags: List[str]) -> bool:
+    def remove_strategy_tags(self, strategy_id: str, tags: List[str], owner_id: Optional[str] = None) -> bool:
         """从策略移除标签"""
         try:
-            if strategy_id not in self._strategy_configs:
+            if strategy_id not in self._strategy_configs or not self._config_visible(owner_id, self._strategy_configs[strategy_id]):
                 logger.warning(f"策略 {strategy_id} 不存在")
                 return False
-            
             current_tags = self._strategy_configs[strategy_id].tags
             # 移除指定标签
             new_tags = [tag for tag in current_tags if tag not in tags]
@@ -3142,7 +3204,7 @@ class StrategyService(BaseService):
             logger.error(f"移除策略标签失败: {e}")
             return False
     
-    def get_strategies_by_tags(self, tags: List[str], match_all: bool = False) -> List[StrategyConfig]:
+    def get_strategies_by_tags(self, tags: List[str], match_all: bool = False, owner_id: Optional[str] = None) -> List[StrategyConfig]:
         """按标签获取策略
         
         Args:
@@ -3152,39 +3214,42 @@ class StrategyService(BaseService):
         if match_all:
             # 匹配所有标签
             return [config for config in self._strategy_configs.values()
-                    if all(tag in config.tags for tag in tags)]
+                    if self._config_visible(owner_id, config) and all(tag in config.tags for tag in tags)]
         else:
             # 匹配任一标签
             return [config for config in self._strategy_configs.values()
-                    if any(tag in config.tags for tag in tags)]
+                    if self._config_visible(owner_id, config) and any(tag in config.tags for tag in tags)]
     
-    def get_all_tags(self) -> List[str]:
+    def get_all_tags(self, owner_id: Optional[str] = None) -> List[str]:
         """获取所有使用过的标签"""
         all_tags = set()
         for config in self._strategy_configs.values():
-            all_tags.update(config.tags)
+            if self._config_visible(owner_id, config):
+                all_tags.update(config.tags)
         return sorted(list(all_tags))
     
-    def get_tag_statistics(self) -> Dict[str, int]:
+    def get_tag_statistics(self, owner_id: Optional[str] = None) -> Dict[str, int]:
         """获取标签使用统计"""
         tag_stats = {}
         for config in self._strategy_configs.values():
+            if not self._config_visible(owner_id, config):
+                continue
             for tag in config.tags:
                 if tag not in tag_stats:
                     tag_stats[tag] = 0
                 tag_stats[tag] += 1
         return tag_stats
     
-    def batch_update_strategy_group(self, strategy_ids: List[str], group_id: str) -> int:
+    def batch_update_strategy_group(self, strategy_ids: List[str], group_id: str, owner_id: Optional[str] = None) -> int:
         """批量更新策略分组"""
         try:
-            if group_id not in self._strategy_groups:
+            if group_id not in self._strategy_groups or not self._visible(owner_id, self._strategy_groups[group_id]):
                 logger.warning(f"分组 {group_id} 不存在")
                 return 0
             
             updated_count = 0
             for strategy_id in strategy_ids:
-                if strategy_id in self._strategy_configs:
+                if strategy_id in self._strategy_configs and self._config_visible(owner_id, self._strategy_configs[strategy_id]):
                     self._strategy_configs[strategy_id].metadata['group'] = group_id
                     updated_count += 1
             
@@ -3195,12 +3260,12 @@ class StrategyService(BaseService):
             logger.error(f"批量更新策略分组失败: {e}")
             return 0
     
-    def batch_add_strategy_tags(self, strategy_ids: List[str], tags: List[str]) -> int:
+    def batch_add_strategy_tags(self, strategy_ids: List[str], tags: List[str], owner_id: Optional[str] = None) -> int:
         """批量为策略添加标签"""
         try:
             updated_count = 0
             for strategy_id in strategy_ids:
-                if strategy_id in self._strategy_configs:
+                if strategy_id in self._strategy_configs and self._config_visible(owner_id, self._strategy_configs[strategy_id]):
                     current_tags = self._strategy_configs[strategy_id].tags
                     new_tags = list(set(current_tags + tags))
                     self._strategy_configs[strategy_id].metadata['tags'] = new_tags

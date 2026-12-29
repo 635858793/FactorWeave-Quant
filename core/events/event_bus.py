@@ -25,9 +25,20 @@ class SimpleEventHandler:
     """简单的事件处理器包装"""
 
     def __init__(self, handler: Callable, name: str, priority: int = 0):
-        self.handler = handler
+        # Bound methods via WeakMethod: a strong ref keeps dead GUI
+        # subscribers alive forever and orphan cleanup can never fire.
+        self._weak = weakref.WeakMethod(handler) if inspect.ismethod(handler) else None
+        self._handler = None if self._weak is not None else handler
         self.name = name
         self.priority = priority
+
+    @property
+    def handler(self):
+        return self._weak() if self._weak is not None else self._handler
+
+    @property
+    def alive(self) -> bool:
+        return self.handler is not None
 
 class EventBus:
     """
@@ -159,6 +170,12 @@ class EventBus:
             fingerprint = getattr(event, 'dedup_fingerprint', None)
             if fingerprint:
                 key_parts.append(f"fp:{fingerprint}")
+            # Business ids distinguish genuinely different work; event_id is
+            # unique per instance and must NOT be in the key, or the dedup
+            # window can never trigger (r2-verify regression fix).
+            for attr in ('request_id','user_id','task_id','order_id'):
+                v=getattr(event,attr,None)
+                if v: key_parts.append(f"{attr}:{v}")
 
             return ":".join(key_parts)
 
@@ -192,9 +209,9 @@ class EventBus:
 
         with self._history_lock:
             self._event_history.append({
-                'event': event,
+                'event_type': event.__class__.__name__,
                 'timestamp': datetime.now(),
-                'event_type': event.__class__.__name__
+                'request_id': getattr(event,'request_id',None),
             })
 
     def _filter_event(self, event: BaseEvent, event_filter: Optional[EventFilter] = None) -> bool:
@@ -273,14 +290,9 @@ class EventBus:
             for event_name in list(self._handlers.keys()):
                 kept = []
                 for h in self._handlers[event_name]:
-                    try:
-                        if hasattr(h.handler, '__self__') and h.handler.__self__ is not None:
-                            wr = weakref.ref(h.handler.__self__)
-                            if wr() is None:
-                                removed += 1
-                                continue
-                    except Exception:
-                        pass
+                    if not h.alive:
+                        removed += 1
+                        continue
                     kept.append(h)
                 if kept:
                     self._handlers[event_name] = kept
@@ -289,14 +301,9 @@ class EventBus:
 
             global_kept = []
             for h in self._global_handlers:
-                try:
-                    if hasattr(h.handler, '__self__') and h.handler.__self__ is not None:
-                        wr = weakref.ref(h.handler.__self__)
-                        if wr() is None:
-                            removed += 1
-                            continue
-                except Exception:
-                    pass
+                if not h.alive:
+                    removed += 1
+                    continue
                 global_kept.append(h)
             self._global_handlers = global_kept
 
@@ -540,6 +547,8 @@ class EventBus:
             logger.debug(f"Event {event_name} published but has no registered handlers (orphan event)")
 
         for handler_wrapper in handlers_to_execute:
+            if not handler_wrapper.alive:
+                continue
             if event_filter and not self._filter_event(event_obj, event_filter):
                 continue
 
@@ -552,7 +561,12 @@ class EventBus:
                         with self._futures_lock:
                             self._active_futures.add(task)
                     except RuntimeError:
-                        _ = handler_wrapper.handler(event_obj)
+                        if self._executor:
+                            _h=handler_wrapper.handler
+                            fut=self._executor.submit(lambda: asyncio.run(_h(event_obj)))
+                            fut.add_done_callback(self._handle_threadpool_exception)
+                        else:
+                            asyncio.run(handler_wrapper.handler(event_obj))
                 elif self._async_execution and self._executor:
                     future = self._executor.submit(self._execute_handler, handler_wrapper.handler, event_obj)
                     future.add_done_callback(self._handle_threadpool_exception)
@@ -562,8 +576,11 @@ class EventBus:
                     # 同步路径: 签名适配 (R238-P0-1)
                     # 兼容 **kwargs 签名 handler (如 AccountManager 持仓同步 handler),
                     # 修复前直接 handler(event_obj) 位置调用 → TypeError → 业务静默失效
-                    sig = inspect.signature(handler_wrapper.handler)
-                    params = list(sig.parameters.values())
+                    _sc=getattr(self,'_sig_cache',None)
+                    if _sc is None: _sc=self._sig_cache={}
+                    params=_sc.get(id(handler_wrapper.handler))
+                    if params is None:
+                        params=list(inspect.signature(handler_wrapper.handler).parameters.values()); _sc[id(handler_wrapper.handler)]=params
                     if not params:
                         handler_wrapper.handler()
                     elif any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params):

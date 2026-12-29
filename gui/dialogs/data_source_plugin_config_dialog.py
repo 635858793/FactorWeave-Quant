@@ -109,7 +109,7 @@ class DataSourcePluginConfigDialog(BaseDialog):
         self.load_config()
 
         # 启动定时器进行周期性健康检查
-        self.health_timer = QTimer()
+        self.health_timer = QTimer(self)
         self.health_timer.timeout.connect(self.check_health)
         self.health_timer.start(5000)  # 5秒间隔
 

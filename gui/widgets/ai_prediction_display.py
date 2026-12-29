@@ -584,7 +584,7 @@ class RealTimePredictionWidget(QWidget):
 
     def setup_timer(self):
         """设置定时器"""
-        self.prediction_timer = QTimer()
+        self.prediction_timer = QTimer(self)
         self.prediction_timer.timeout.connect(self._on_prediction_tick)
         self.prediction_timer.start(5000)  # 每5秒触发一次预测
 

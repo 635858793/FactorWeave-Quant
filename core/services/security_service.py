@@ -402,6 +402,9 @@ class SecurityService(BaseService):
             secret_file = config_dir / "jwt_secret.key"
 
             if secret_file.exists():
+                try:
+                    if os.name!="nt": os.chmod(secret_file,0o600)
+                except Exception: pass
                 with open(secret_file, "r", encoding="utf-8") as f:
                     secret = f.read().strip()
                     if secret:
@@ -412,12 +415,13 @@ class SecurityService(BaseService):
             new_secret = secrets.token_urlsafe(32)
             try:
                 config_dir.mkdir(parents=True, exist_ok=True)
-                with open(secret_file, "w", encoding="utf-8") as f:
-                    f.write(new_secret)
-                # 设置文件权限（仅当前用户可读写）
-                if os.name != "nt":  # Windows 不支持 chmod
-                    os.chmod(secret_file, 0o600)
+                _fd=os.open(secret_file, os.O_WRONLY|os.O_CREAT|os.O_EXCL, 0o600)
+                with os.fdopen(_fd,"w",encoding="utf-8") as f: f.write(new_secret)
                 logger.warning("已创建新的JWT密钥并保存到 config/jwt_secret.key")
+            except FileExistsError:
+                # concurrent creator won: reload theirs
+                try: return secret_file.read_text(encoding="utf-8").strip() or new_secret
+                except Exception: return new_secret
             except Exception as e:
                 logger.error(f"保存JWT密钥文件失败: {e}")
                 logger.warning("JWT密钥将仅在当前会话有效，重启后token将失效")
@@ -827,7 +831,7 @@ class SecurityService(BaseService):
 
     def _verify_password(self, password: str, password_hash: str, salt: str) -> bool:
         """验证密码"""
-        return self._hash_password(password, salt) == password_hash
+        return secrets.compare_digest(self._hash_password(password, salt), str(password_hash))
 
     def _generate_token(self, user_id: str, permissions: Set[str]) -> AuthToken:
         """生成认证令牌"""

@@ -298,11 +298,11 @@ class AutoTrainingPipeline:
         
         if config.model_type == 'ml':
             # 机器学习模型评估
-            from sklearn.model_selection import cross_val_score
+            from sklearn.model_selection import cross_val_score, TimeSeriesSplit
             from sklearn.metrics import accuracy_score, precision_score, recall_score, f1_score
             
             # 交叉验证
-            cv_scores = cross_val_score(selector.model, X, y, cv=5, scoring='accuracy')
+            cv_scores = cross_val_score(selector.model, X, y, cv=TimeSeriesSplit(n_splits=5), scoring='accuracy')
             metrics['cv_accuracy'] = float(cv_scores.mean())
             metrics['cv_accuracy_std'] = float(cv_scores.std())
             

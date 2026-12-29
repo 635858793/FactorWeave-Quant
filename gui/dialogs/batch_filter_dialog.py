@@ -48,7 +48,7 @@ class CompactAdvancedFilterDialog(BaseDialog):
         self.preview_count = 0
 
         # 预览定时器
-        self.preview_timer = QTimer()
+        self.preview_timer = QTimer(self)
         self.preview_timer.setSingleShot(True)
         self.preview_timer.timeout.connect(self._update_preview)
 

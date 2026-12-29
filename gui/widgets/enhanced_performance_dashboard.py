@@ -1000,12 +1000,12 @@ class EnhancedPerformanceDashboard(QWidget):
     def setup_timers(self):
         """设置定时器"""
         # 实时数据更新定时器
-        self.update_timer = QTimer()
+        self.update_timer = QTimer(self)
         self.update_timer.timeout.connect(self.update_realtime_data)
         self.update_timer.start(2000)  # 每2秒更新一次
 
         # 告警检查定时器
-        self.alert_timer = QTimer()
+        self.alert_timer = QTimer(self)
         self.alert_timer.timeout.connect(self.check_alerts)
         self.alert_timer.start(5000)  # 每5秒检查一次告警
 

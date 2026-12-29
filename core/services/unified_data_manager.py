@@ -772,7 +772,8 @@ class UnifiedDataManager:
                 'score': score,
                 'timestamp': datetime.now()
             }
-            logger.debug(f"[质量评分缓存] 存入缓存: {cache_key}, score: {score:.3f}")
+            if len(cache)>5000: cache.pop(next(iter(cache)))
+            logger.debug(f"[质量评分缓存] 存入缓存: {cache_key}, score: {score}")
 
     def _create_uni_plugin_manager_if_needed(self):
         """初始化UniPluginDataManager"""
@@ -1219,7 +1220,18 @@ class UnifiedDataManager:
             if not new_parts:
                 return None
 
-            # 合并（以 datetime 为键，升序排列）
+            # adj 口径一致性: 新拉 adj_type 与 DB 主口径不同则拒绝拼接
+            _db_adj = str(db_df['adj_type'].dropna().mode().iloc[0]) if 'adj_type' in db_df.columns and db_df['adj_type'].notna().any() else 'none'
+            _parts=[]
+            for _df,_pid in new_parts:
+                _adj = str(_df['adj_type'].dropna().mode().iloc[0]) if 'adj_type' in _df.columns and _df['adj_type'].notna().any() else 'none'
+                if _adj != _db_adj:
+                    logger.warning(f"[增量更新] adj口径不一致 DB={_db_adj} new={_adj}({_pid})，拒绝拼接")
+                    continue
+                _df=_df.copy(); _df['data_source']=_pid or _df.get('data_source','tet_plugin')
+                _parts.append((_df,_pid))
+            if not _parts: return None
+            new_parts=_parts
             merged = pd.concat([db_df] + [part[0] for part in new_parts], ignore_index=True)
             merged['datetime'] = pd.to_datetime(merged['datetime'])
 
@@ -1271,8 +1283,10 @@ class UnifiedDataManager:
             # 既有 (symbol, 'tongdaxin', ...) 主键不匹配 → 主键错配插入重复行。
             # 现改为：只插新增行 all_new + 透传 TET failover 真实成功源 plugin_id。
             try:
+                # persist new dates AND corrected existing dates (upsert by PK)
+                _new_rows = merged.iloc[len(db_df):] if len(merged)>len(db_df) else all_new
                 self._persist_kdata_to_duckdb(
-                    all_new, stock_code, period, asset_type, data_source=persist_source)
+                    _new_rows, stock_code, period, asset_type, data_source=persist_source)
             except Exception as e:
                 logger.warning(f"[增量更新] 落库失败: {stock_code} {period} - {e}")
 
@@ -1911,7 +1925,7 @@ class UnifiedDataManager:
                 if not data:
                     return None
                 val = data[0].get('quality_score') if isinstance(data[0], dict) else data[0][0]
-            score = float(val) if pd.notna(val) else None
+            score = max(0.0,min(100.0,float(val))) if pd.notna(val) and float(val)==float(val) else None
             if score is not None:
                 self._set_quality_score_to_cache(symbol, frequency, '', '', score)
             return score
@@ -1990,12 +2004,10 @@ class UnifiedDataManager:
                     -- 大量同日期不同时刻（09:31~15:00）的分钟行 → 展示"数据多但日期集中"。
                     -- 日线/周/月线的合法 timestamp 恒为 00:00:00，此处仅对 '1d' 做时刻过滤。
                     WHERE hkd.symbol = ? AND hkd.frequency = ?
+                      AND COALESCE(hkd.adj_type,'none') = (SELECT COALESCE(adj_type,'none') FROM historical_kline_data WHERE symbol=? AND frequency=? GROUP BY 1 ORDER BY COUNT(*) DESC LIMIT 1)
                       AND (hkd.frequency <> '1d' OR CAST(hkd.timestamp AS TIME) = TIME '00:00:00')
                 )
-                SELECT 
-                    symbol as code, 
-                    timestamp as datetime, 
-                    open, high, low, close, volume, amount
+                SELECT symbol as code, timestamp as datetime, open, high, low, close, volume, amount, data_source, adj_type
                 FROM ranked_data 
                 WHERE quality_rank = 1
                 ORDER BY timestamp DESC 
@@ -2010,7 +2022,7 @@ class UnifiedDataManager:
                 result = self.duckdb_operations.execute_query(
                     database_path=database_path,
                     query=view_query,
-                    params=[stock_code, frequency, count]
+                    params=[stock_code, frequency, stock_code, frequency, count]
                 )
                 _vq_elapsed = (time.perf_counter() - _vq_start) * 1000
                 logger.debug(f"[视图查询-DB] {stock_code}/{frequency} 耗时 {_vq_elapsed:.1f}ms")
@@ -2063,11 +2075,10 @@ class UnifiedDataManager:
                     SELECT 
                         symbol as code, 
                         timestamp as datetime, 
-                        open, high, low, close, volume, amount,
-                        data_source
+                        open, high, low, close, volume, amount, data_source, adj_type
                     FROM historical_kline_data
-                    WHERE symbol = ? 
-                      AND frequency = ?
+                    WHERE symbol = ? AND frequency = ?
+                      AND COALESCE(adj_type,'none') = (SELECT COALESCE(adj_type,'none') FROM historical_kline_data WHERE symbol=? AND frequency=? GROUP BY 1 ORDER BY COUNT(*) DESC LIMIT 1)
                       -- R292 修复：与视图查询一致，日线隔离分钟垃圾行
                       AND (frequency <> '1d' OR CAST(timestamp AS TIME) = TIME '00:00:00')
                     ORDER BY timestamp DESC 
@@ -2079,7 +2090,7 @@ class UnifiedDataManager:
                 result = self.duckdb_operations.execute_query(
                     database_path=database_path,
                     query=base_query,
-                    params=[stock_code, frequency, count]
+                    params=[stock_code, frequency, stock_code, frequency, count]
                 )
 
                 if result.success and result.data is not None:
@@ -2177,28 +2188,6 @@ class UnifiedDataManager:
             logger.warning(f"⚠️ 资产列表存储到DuckDB失败: {e}")
 
     # K线数据获取统一使用DuckDB优先架构
-
-    def get_historical_data(self, symbol: str, asset_type=None, period: str = "D", count: int = 365, **kwargs) -> Optional[pd.DataFrame]:
-        """
-        获取历史数据（兼容AssetService接口）
-
-        Args:
-            symbol: 资产代码
-            asset_type: 资产类型（兼容性参数，可选）
-            period: 周期
-            count: 数据条数
-            **kwargs: 其他参数
-
-        Returns:
-            Optional[pd.DataFrame]: 历史数据
-        """
-        try:
-            from core.plugin_types import AssetType
-            final_asset_type = asset_type if asset_type else AssetType.STOCK_A
-            return self.get_kdata(symbol, period, count, asset_type=final_asset_type)
-        except Exception as e:
-            logger.error(f"获取历史数据失败 {symbol}: {e}")
-            return None
 
     # 数据获取统一使用DuckDB优先架构
 

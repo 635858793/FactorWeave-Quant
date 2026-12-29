@@ -35,7 +35,7 @@ class CloudApiDialog(BaseDialog):
 
         # API配置
         self.api_configs = {}
-        self.sync_timer = QTimer()
+        self.sync_timer = QTimer(self)
         self.sync_timer.timeout.connect(self.sync_data)
 
         self.setup_ui()
@@ -47,16 +47,20 @@ class CloudApiDialog(BaseDialog):
         layout = QVBoxLayout(self)
 
         # 标题
-        title_label = QLabel("云端API管理器")
+        title_label = QLabel("云端API管理器（未接入：整页禁用）")
         title_font = QFont()
         title_font.setPointSize(16)
         title_font.setBold(True)
         title_label.setFont(title_font)
         title_label.setAlignment(Qt.AlignCenter)
         layout.addWidget(title_label)
+        _banner = QLabel("⚠ 云端API后端未接入：连接测试/节点注册/同步/心跳/监控均为桩实现，相关操作已禁用，不会假报成功。")
+        _banner.setWordWrap(True); layout.addWidget(_banner)
 
         # 创建选项卡
         tab_widget = QTabWidget()
+        self._cloud_tab_widget = tab_widget
+        tab_widget.setEnabled(False)
 
         # API配置选项卡
         config_tab = self.create_config_tab()
@@ -79,8 +83,10 @@ class CloudApiDialog(BaseDialog):
         # 按钮
         button_layout = QHBoxLayout()
 
-        self.test_connection_btn = QPushButton("测试连接")
-        self.start_sync_btn = QPushButton("开始同步")
+        self.test_connection_btn = QPushButton("测试连接（未接入）")
+        self.test_connection_btn.setEnabled(False)
+        self.start_sync_btn = QPushButton("开始同步（未接入）")
+        self.start_sync_btn.setEnabled(False)
         self.stop_sync_btn = QPushButton("停止同步")
         self.stop_sync_btn.setEnabled(False)
         close_btn = QPushButton("关闭")
@@ -109,7 +115,7 @@ class CloudApiDialog(BaseDialog):
         server_layout = QFormLayout(server_group)
 
         self.api_url_edit = QLineEdit()
-        self.api_url_edit.setPlaceholderText("https://api.factorweave.com")
+        self.api_url_edit.setPlaceholderText("未接入后端，无API地址")
         server_layout.addRow("API地址:", self.api_url_edit)
 
         self.api_key_edit = QLineEdit()
@@ -403,76 +409,26 @@ class CloudApiDialog(BaseDialog):
         self.api_disconnected.connect(self.on_api_disconnected)
         self.task_completed.connect(self.on_task_completed)
 
-    def load_default_configs(self):
-        """加载默认配置"""
-        self.api_configs = {
-            'default': {
-                'url': 'https://api.factorweave.com',
-                'key': '',
-                'version': 'v2',
-                'timeout': 30
-            }
-        }
 
-        # 生成默认节点ID
-        import uuid
-        self.node_id_edit.setText(str(uuid.uuid4())[:8])
+    def load_default_configs(self):
+        self.api_configs = {}
+        if hasattr(self, 'node_id_edit'):
+            self.node_id_edit.clear()
+            self.node_id_edit.setPlaceholderText("未接入后端，无节点ID")
+
 
     def test_connection(self):
-        """测试API连接"""
-        url = self.api_url_edit.text().strip()
-        if not url:
-            QMessageBox.warning(self, "警告", "请输入API地址")
-            return
+        QMessageBox.warning(self, "不可用", "云端API后端未接入，未执行连接测试。")
 
-        self.test_connection_btn.setEnabled(False)
-        self.test_connection_btn.setText("测试中...")
-
-        class _ConnectionTestWorker(QThread):
-            test_finished = pyqtSignal(bool, str)
-
-            def __init__(self, test_url):
-                super().__init__()
-                self._test_url = test_url
-
-            def run(self):
-                try:
-                    import time
-                    time.sleep(1)
-                    self.test_finished.emit(True, self._test_url)
-                except Exception as e:
-                    self.test_finished.emit(False, str(e))
-
-        self._conn_worker = _ConnectionTestWorker(url)
-        self._conn_worker.test_finished.connect(self._on_connection_test_finished)
-        self._conn_worker.start()
 
     def _on_connection_test_finished(self, success, message):
-        """连接测试完成回调"""
-        self.test_connection_btn.setEnabled(True)
-        self.test_connection_btn.setText("测试连接")
-        if success:
-            QMessageBox.information(self, "成功", "API连接测试成功！")
-            self.api_connected.emit(message)
-        else:
-            QMessageBox.critical(self, "错误", f"连接测试失败: {message}")
+        self.test_connection_btn.setEnabled(False)
+        self.test_connection_btn.setText("测试连接（未接入）")
+        QMessageBox.warning(self, "不可用", "云端API后端未接入，未执行连接测试。")
+
 
     def start_sync(self):
-        """开始同步"""
-        try:
-            interval = self.sync_interval_spin.value() * 1000  # 转换为毫秒
-            self.sync_timer.start(interval)
-
-            self.start_sync_btn.setEnabled(False)
-            self.stop_sync_btn.setEnabled(True)
-
-            # 立即执行一次同步
-            self.sync_data()
-
-            self.add_monitor_log("开始自动同步")
-
-        except Exception as e:
-            QMessageBox.critical(self, "错误", f"启动同步失败: {str(e)}")
+        QMessageBox.warning(self, "不可用", "云端API后端未接入，未启动同步。")
 
     def stop_sync(self):
         """停止同步"""
@@ -483,23 +439,11 @@ class CloudApiDialog(BaseDialog):
 
         self.add_monitor_log("停止自动同步")
 
+
     def sync_data(self):
-        try:
-            selected_types = []
-            for i in range(self.sync_data_types.count()):
-                item = self.sync_data_types.item(i)
-                if item.checkState() == Qt.Checked:
-                    selected_types.append(item.text())
-
-            if not selected_types:
-                return
-
-            logger.warning(f"云端同步引擎不可用，无法同步数据类型: {selected_types}。请配置云端API以启用同步功能。")
-            QMessageBox.warning(self, "引擎不可用",
-                f"云端同步引擎当前不可用，无法同步以下数据类型：\n{', '.join(selected_types)}\n\n请配置云端API连接。")
-
-        except Exception as e:
-            self.add_monitor_log(f"同步失败: {str(e)}")
+        self.sync_timer.stop()
+        if hasattr(self, 'add_monitor_log'):
+            self.add_monitor_log("云端同步未接入，未同步任何数据")
 
     def add_sync_task(self, task_id, data_type, status, progress):
         """添加同步任务"""
@@ -513,70 +457,34 @@ class CloudApiDialog(BaseDialog):
         self.sync_tasks_table.setItem(
             row, 4, QTableWidgetItem(time.strftime("%H:%M:%S")))
 
+
     def register_node(self):
-        """注册节点"""
-        try:
-            node_id = self.node_id_edit.text().strip()
-            node_name = self.node_name_edit.text().strip()
+        QMessageBox.warning(self, "不可用", "云端API后端未接入，未注册节点。")
 
-            if not node_id or not node_name:
-                QMessageBox.warning(self, "警告", "请填写节点ID和名称")
-                return
-
-            # 模拟注册过程
-            self.registration_status_label.setText("已注册")
-            self.registration_status_label.setStyleSheet(
-                "color: green; font-weight: bold;")
-
-            # 发送心跳
-            self.send_heartbeat()
-
-            QMessageBox.information(self, "成功", "节点注册成功！")
-            self.add_monitor_log(f"节点注册成功: {node_name} ({node_id})")
-
-        except Exception as e:
-            QMessageBox.critical(self, "错误", f"节点注册失败: {str(e)}")
 
     def unregister_node(self):
-        """注销节点"""
-        try:
-            self.registration_status_label.setText("未注册")
-            self.registration_status_label.setStyleSheet(
-                "color: red; font-weight: bold;")
+        QMessageBox.warning(self, "不可用", "云端API后端未接入，未注销节点。")
 
-            QMessageBox.information(self, "成功", "节点注销成功！")
-            self.add_monitor_log("节点注销成功")
-
-        except Exception as e:
-            QMessageBox.critical(self, "错误", f"节点注销失败: {str(e)}")
 
     def send_heartbeat(self):
-        """发送心跳"""
-        try:
-            current_time = time.strftime("%Y-%m-%d %H:%M:%S")
-            self.last_heartbeat_label.setText(current_time)
-            self.add_monitor_log("发送心跳信号")
+        QMessageBox.warning(self, "不可用", "云端API后端未接入，未发送心跳。")
 
-        except Exception as e:
-            self.add_monitor_log(f"发送心跳失败: {str(e)}")
 
     def manual_sync(self):
-        """手动同步"""
-        self.sync_data()
+        QMessageBox.warning(self, "不可用", "云端API后端未接入，未执行同步。")
 
     def clear_tasks(self):
         """清空任务"""
         self.sync_tasks_table.setRowCount(0)
         self.add_monitor_log("清空同步任务")
 
+
     def retry_failed_tasks(self):
-        """重试失败任务"""
-        # 模拟重试逻辑
-        self.add_monitor_log("重试失败任务")
+        QMessageBox.warning(self, "不可用", "云端API后端未接入，未重试任务。")
+
 
     def start_monitoring(self):
-        """开始监控"""
-        self.add_monitor_log("开始API监控")
+        QMessageBox.warning(self, "不可用", "云端API后端未接入，未开始监控。")
 
     def stop_monitoring(self):
         """停止监控"""
@@ -598,7 +506,7 @@ class CloudApiDialog(BaseDialog):
 
     def on_api_connected(self, url):
         """处理API连接"""
-        self.add_monitor_log(f"API连接成功: {url}")
+        self.add_monitor_log(f"API连接事件（未接入后端，不代表已连接）: {url}")
 
     def on_api_disconnected(self, url):
         """处理API断开"""

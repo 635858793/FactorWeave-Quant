@@ -63,17 +63,17 @@ class StockRepository(BaseRepository):
             return True
         except Exception as e:
             self.logger.error(f"Failed to connect stock repository: {e}")
-            # 如果DataManager创建失败，创建一个简单的模拟数据管理器
             self._create_fallback_data_manager()
-            return True
+            return False  # fallback returns empty data; not a real connection
 
     def disconnect(self) -> None:
         """断开连接"""
         self._stock_cache.clear()
 
     def is_connected(self) -> bool:
-        """检查连接状态"""
-        return self.data_manager is not None
+        """检查连接状态（fallback 空管理器不算已连接）"""
+        return self.data_manager is not None and not isinstance(
+            self.data_manager, (FallbackDataManager, MinimalDataManager))
 
     def _create_fallback_data_manager(self) -> None:
         """创建备用数据管理器"""
@@ -926,17 +926,17 @@ class MarketRepository(BaseRepository):
             return True
         except Exception as e:
             self.logger.error(f"Failed to connect market repository: {e}")
-            # 如果DataManager创建失败，创建一个简单的模拟数据管理器
             self._create_fallback_data_manager()
-            return True
+            return False  # fallback returns empty data; not a real connection
 
     def disconnect(self) -> None:
         """断开连接"""
         self._market_cache.clear()
 
     def is_connected(self) -> bool:
-        """检查连接状态"""
-        return self.data_manager is not None
+        """检查连接状态（fallback 空管理器不算已连接）"""
+        return self.data_manager is not None and not isinstance(
+            self.data_manager, (FallbackDataManager, MinimalDataManager))
 
     def _create_fallback_data_manager(self) -> None:
         """创建备用数据管理器"""

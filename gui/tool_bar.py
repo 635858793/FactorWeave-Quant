@@ -98,19 +98,19 @@ class MainToolBar(QToolBar):
         # 文件操作
         self.new_action = QAction(QIcon("icons/new.png"), "新建", self)
         self.new_action.setStatusTip("创建新的策略")
-        self.new_action.setShortcut("Ctrl+N")
+        # shortcut owned by menu_bar (Ctrl+N); duplicate = Qt ambiguity, neither fires
         self.new_action.triggered.connect(self.new_file)
         self.addAction(self.new_action)
 
         self.open_action = QAction(QIcon("icons/open.png"), "打开", self)
         self.open_action.setStatusTip("打开策略文件")
-        self.open_action.setShortcut("Ctrl+O")
+        # shortcut owned by menu_bar (Ctrl+O); duplicate = Qt ambiguity, neither fires
         self.open_action.triggered.connect(self.open_file)
         self.addAction(self.open_action)
 
         self.save_action = QAction(QIcon("icons/save.png"), "保存", self)
         self.save_action.setStatusTip("保存当前策略")
-        self.save_action.setShortcut("Ctrl+S")
+        # shortcut owned by menu_bar (Ctrl+S); duplicate = Qt ambiguity, neither fires
         self.save_action.triggered.connect(self.save_file)
         self.addAction(self.save_action)
 
@@ -146,20 +146,20 @@ class MainToolBar(QToolBar):
 
         self.zoom_out_action = QAction(QIcon("icons/zoom_out.png"), "缩小", self)
         self.zoom_out_action.setStatusTip("缩小图表")
-        self.zoom_out_action.setShortcut(QKeySequence("Ctrl+-"))
+        # shortcut owned by menu_bar (Ctrl+-); duplicate = Qt ambiguity, neither fires
         self.zoom_out_action.triggered.connect(self.zoom_out)
         self.addAction(self.zoom_out_action)
 
         self.reset_zoom_action = QAction(
             QIcon("icons/reset_zoom.png"), "重置缩放", self)
         self.reset_zoom_action.setStatusTip("重置图表缩放")
-        self.reset_zoom_action.setShortcut(QKeySequence("Ctrl+0"))
+        # shortcut owned by menu_bar (Ctrl+0); duplicate = Qt ambiguity, neither fires
         self.reset_zoom_action.triggered.connect(self.reset_zoom)
         self.addAction(self.reset_zoom_action)
 
         self.undo_zoom_action = QAction(QIcon("icons/undo.png"), "撤销缩放", self)
         self.undo_zoom_action.setStatusTip("撤销上一次缩放操作")
-        self.undo_zoom_action.setShortcut(QKeySequence("Ctrl+Z"))
+        # shortcut owned by menu_bar (Ctrl+Z); duplicate = Qt ambiguity, neither fires
         self.undo_zoom_action.triggered.connect(self.undo_zoom)
         self.addAction(self.undo_zoom_action)
 
@@ -182,7 +182,7 @@ class MainToolBar(QToolBar):
 
         self.settings_action = QAction(QIcon("icons/settings.png"), "设置", self)
         self.settings_action.setStatusTip("打开设置对话框")
-        self.settings_action.setShortcut("Ctrl+,")
+        # shortcut owned by menu_bar (Ctrl+,); duplicate = Qt ambiguity, neither fires
         self.settings_action.triggered.connect(self.show_settings)
         self.addAction(self.settings_action)
 
@@ -190,7 +190,7 @@ class MainToolBar(QToolBar):
         self.parameter_optimizer_action = QAction(
             QIcon("icons/optimize.png"), "⚡ 参数优化", self)
         self.parameter_optimizer_action.setStatusTip("打开策略参数优化器（支持参数扫描、预设管理和智能推荐）")
-        self.parameter_optimizer_action.setShortcut("Ctrl+Shift+O")
+        # shortcut owned by menu_bar (Ctrl+Shift+O); duplicate = Qt ambiguity, neither fires
         self.parameter_optimizer_action.triggered.connect(self.show_parameter_optimizer)
         self.addAction(self.parameter_optimizer_action)
 

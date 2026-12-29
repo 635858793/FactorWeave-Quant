@@ -836,21 +836,6 @@ class DatabaseMaintenanceEngine:
 
         return [task.to_dict() for task in tasks]
 
-    def list_active_tasks(self) -> List[Dict[str, Any]]:
-        """列出所有活跃任务"""
-        active_tasks = []
-        with self._tasks_lock:
-            for task_id, task in self._tasks.items():
-                if task.status in [MaintenanceStatus.PENDING, MaintenanceStatus.RUNNING]:
-                    active_tasks.append({
-                        'task_id': task_id,
-                        'task_type': task.task_type.value,
-                        'status': task.status.value,
-                        'created_at': task.created_at.isoformat(),
-                        'asset_type': task.asset_type.value if task.asset_type else None
-                    })
-        return active_tasks
-
     def cancel_task(self, task_id: str) -> bool:
         """取消任务"""
         with self._engine_lock:

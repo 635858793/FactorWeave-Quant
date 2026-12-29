@@ -151,6 +151,11 @@ class ImportTaskConfig:
     download_mode: str = "full"
     completion_strategy: str = "全部补全"
     gap_threshold: int = 30
+    ai_optimization: bool = False
+    auto_tuning: bool = False
+    distributed: bool = False
+    caching: bool = True
+    quality_monitoring: bool = True
     created_at: str = field(default_factory=lambda: datetime.now().isoformat())
     updated_at: str = field(default_factory=lambda: datetime.now().isoformat())
 

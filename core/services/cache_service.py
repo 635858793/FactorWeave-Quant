@@ -233,7 +233,7 @@ class MemoryCache:
 
             # 检查是否过期
             if entry.is_expired():
-                del self._cache[key]
+                del self._cache[key]; self._stats.total_size-=entry.size
                 self._stats.misses += 1
                 self._stats.evictions += 1
                 return None
@@ -246,18 +246,19 @@ class MemoryCache:
                 self._cache.move_to_end(key)
 
             self._stats.hits += 1
-            return entry.value
+            v=entry.value
+            try:
+                import copy as _c; return _c.deepcopy(v) if isinstance(v,(list,dict,set)) else (v.copy(deep=True) if hasattr(v,'copy') and type(v).__name__=='DataFrame' else v)
+            except Exception: return v
 
     def set(self, key: str, value: Any, ttl: Optional[timedelta] = None) -> None:
         """设置缓存值"""
         with self._lock:
             try:
-                try:
-                    size = len(value)
-                except TypeError:
-                    size = sys.getsizeof(value)
-                if size > 1048576:
-                    size = len(pickle.dumps(value))
+                if isinstance(value,(str,bytes,bytearray)):
+                    size=len(value)
+                else:
+                    size=len(pickle.dumps(value,protocol=4))
             except Exception:
                 size = len(str(value))
 
@@ -269,7 +270,8 @@ class MemoryCache:
                 size=size
             )
 
-            # 检查是否需要驱逐
+            if size > self.config.max_memory_mb*1024*1024:
+                return  # single entry exceeds budget: not cached
             self._evict_if_needed(size)
 
             # 添加到缓存
@@ -394,8 +396,9 @@ class DiskCache:
         """保存索引"""
         index_path = self.cache_dir / "index.json"
         try:
-            with open(index_path, 'w') as f:
-                json.dump(self._index, f)
+            _tmp=index_path.with_suffix('.tmp')
+            with open(_tmp,'w') as f: json.dump(self._index,f)
+            _tmp.replace(index_path)
         except Exception as e:
             logger.error(f"Failed to save disk cache index: {e}")
 
@@ -449,8 +452,9 @@ class DiskCache:
 
             try:
                 # 写入文件
-                with open(cache_path, 'wb') as f:
-                    pickle.dump(value, f)
+                _tmp=cache_path.with_suffix('.tmp')
+                with open(_tmp,'wb') as f: pickle.dump(value,f)
+                _tmp.replace(cache_path)
 
                 # 获取文件大小
                 size = cache_path.stat().st_size
@@ -465,8 +469,14 @@ class DiskCache:
                 }
 
                 self._stats.sets += 1
-                self._stats.total_size += size
+                self._stats.total_size = sum(int(v.get('size',0)) for v in self._index.values())
                 self._stats.entry_count = len(self._index)
+                # disk budget eviction (LRU by last_accessed)
+                _budget=self.config.max_memory_mb*1024*1024
+                while self._stats.total_size>_budget and len(self._index)>1:
+                    _old=min((k for k in self._index if k!=key),key=lambda k:self._index[k].get('last_accessed',''),default=None)
+                    if _old is None: break
+                    self.delete(_old)
 
                 # 保存索引
                 self._save_index()

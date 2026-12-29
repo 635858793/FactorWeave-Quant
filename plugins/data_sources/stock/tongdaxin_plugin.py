@@ -1844,18 +1844,24 @@ class TongdaxinStockPlugin(IDataSourcePlugin):
             if '.' in normalized_symbol:
                 code, exchange = normalized_symbol.split('.')
                 if exchange.upper() == 'SH':
-                    return (1, code)  # 上海市场
+                    return (1, code)
                 elif exchange.upper() == 'SZ':
-                    return (0, code)  # 深圳市场
+                    return (0, code)
+                elif exchange.upper() in ('BJ','BSE'):
+                    raise ValueError(f"北交所代码通达信插件不支持: {symbol}")
+                raise ValueError(f"未知交易所后缀: {symbol}")
             else:
                 # 根据代码前缀判断市场
+                if normalized_symbol.startswith(('920','43','83','87','88')):
+                    raise ValueError(f"北交所代码通达信插件不支持: {symbol}")
                 if normalized_symbol.startswith(('60', '68', '11', '12', '13', '18')):
-                    return (1, normalized_symbol)  # 上海
-                else:
-                    return (0, normalized_symbol)  # 深圳
+                    return (1, normalized_symbol)
+                return (0, normalized_symbol)
 
+        except ValueError:
+            raise
         except Exception:
-            return (0, normalized_symbol if 'normalized_symbol' in locals() else symbol)  # 默认深圳
+            return (0, normalized_symbol if 'normalized_symbol' in locals() else symbol)
 
     def get_stock_list(self) -> pd.DataFrame:
         """获取股票列表 - 只返回A股股票"""
@@ -2105,7 +2111,8 @@ class TongdaxinStockPlugin(IDataSourcePlugin):
                     'monthly': 6  # 月线
                 }
 
-                frequency = period_mapping.get(period, 9)  # 默认日线
+                if period not in period_mapping: raise ValueError(f"未知周期: {period}")
+                frequency = period_mapping[period]
 
                 # 关键修复：pytdx不支持日期范围查询，只支持count
                 # 当提供了日期范围时，不在API层面传递，而是在返回后过滤
@@ -2156,7 +2163,9 @@ class TongdaxinStockPlugin(IDataSourcePlugin):
                             else:
                                 est = days
                             max_batch_count = self.config.get('max_batch_count', 10000)
-                            effective_count = max(count, min(est, max_batch_count))
+                            from datetime import datetime as _dt
+                            _offset = max(0, (_dt.now().date() - ed.date()).days)
+                            effective_count = max(count, min(est + _offset, max_batch_count))
                             logger.debug(f"估算条数: {est} → 决策用有效count={effective_count}")
                 except Exception as est_err:
                     logger.debug(f"估算条数失败，使用原始count: {est_err}")
@@ -2250,8 +2259,11 @@ class TongdaxinStockPlugin(IDataSourcePlugin):
                             df = self._smart_filter_by_date_range(df, start_date, end_date, symbol)
 
                         # 添加复权类型标识
-                        df['adj_type'] = adjustment
-                        df['adj_source'] = 'plugin' if adjustment != 'none' else 'none'
+                        # pytdx returns UNadjusted prices; never label
+                        # them qfq/hfq or downstream backtests use wrong prices.
+                        df['adj_type'] = 'none'
+                        df['adj_source'] = 'none'
+                        df['adj_requested'] = adjustment
                         
                         self.request_count += 1
                         logger.info(f"获取 {symbol} K线数据成功，周期: {period}, 共 {len(df)} 条记录，复权类型: {adjustment}")
@@ -2427,9 +2439,10 @@ class TongdaxinStockPlugin(IDataSourcePlugin):
                 if batch_data and actual_count > 0:
                     all_data.extend(batch_data)
                     total_fetched += actual_count
-                elif batch_num > 0:  # 批次编号>0表示是有效批次
-                    # 某批次返回空数据，可能已达历史边界
-                    logger.info(f"[并发分批] {symbol} 第{batch_num}批返回空数据，可能已达历史数据边界")
+                elif batch_num > 0:
+                    if any(bd for _,bd,_ in batch_results[batch_num:]):
+                        logger.error(f"[并发分批] {symbol} 第{batch_num}批失败但后续有数据，整单失败避免静默缺段")
+                        return pd.DataFrame()
                     break
 
             logger.info(f"[并发分批] {symbol} 并发获取完成，共{total_fetched}条记录（{len(batch_results)}批）")
@@ -2445,6 +2458,7 @@ class TongdaxinStockPlugin(IDataSourcePlugin):
                     if start_date or end_date:
                         df = self._smart_filter_by_date_range(df, start_date, end_date, symbol)
 
+                    df['adj_type']='none'; df['adj_source']='none'
                     self.request_count += len(batch_results)
                     logger.info(f"[并发分批] {symbol} 处理后共{len(df)}条有效记录")
                     return df
@@ -2556,6 +2570,7 @@ class TongdaxinStockPlugin(IDataSourcePlugin):
                     if start_date or end_date:
                         df = self._smart_filter_by_date_range(df, start_date, end_date, symbol)
 
+                    df['adj_type']='none'; df['adj_source']='none'
                     self.request_count += batch_num
                     logger.info(f"[分批获取] {symbol} 处理后共{len(df)}条有效记录")
                     return df
@@ -2769,8 +2784,9 @@ class TongdaxinStockPlugin(IDataSourcePlugin):
                     # 转换为数值类型
                     df[col] = pd.to_numeric(df[col], errors='coerce')
 
-                    # 填充NaN值
-                    df[col] = df[col].fillna(default_val)
+                    # NaN volume = unknown, not suspension(0); NaN OHLC dropped later
+                    if col == 'amount':
+                        df[col] = df[col].fillna(default_val)
 
                     # 处理负值（除了amount可能为负）
                     if col != 'amount':
@@ -2814,8 +2830,7 @@ class TongdaxinStockPlugin(IDataSourcePlugin):
             if invalid_ohlc_count > 0:
                 logger.warning(f"发现 {invalid_ohlc_count} 条OHLC逻辑错误数据: {symbol}")
                 # 修复而不是删除
-                df.loc[~valid_ohlc, 'high'] = df.loc[~valid_ohlc, ['open', 'close']].max(axis=1)
-                df.loc[~valid_ohlc, 'low'] = df.loc[~valid_ohlc, ['open', 'close']].min(axis=1)
+                df = df[valid_ohlc]  # drop invalid OHLC, never fabricate high/low
 
             # 2. 删除所有价格为0的行（可能是无效数据）
             price_columns = ['open', 'high', 'low', 'close']
@@ -2921,7 +2936,7 @@ class TongdaxinStockPlugin(IDataSourcePlugin):
                 logger.debug(f"应用start_date过滤: {start_date}, 保留 {len(df)}/{original_len} 条记录")
 
             if end_dt is not None:
-                df = df[df['datetime'] <= end_dt]
+                df = df[df['datetime'] < end_dt + pd.Timedelta(days=1)]
                 filter_applied = True
                 logger.debug(f"应用end_date过滤: {end_date}, 保留 {len(df)}/{original_len} 条记录")
 
@@ -3642,11 +3657,11 @@ class TongdaxinStockPlugin(IDataSourcePlugin):
             price_columns = ['open', 'high', 'low', 'close']
             for col in price_columns:
                 if col in df.columns:
-                    df[col] = df[col].astype('float32')
+                    df[col] = df[col].astype('float64')  # float32 loses tick precision
 
             # 成交量使用int64
             if 'volume' in df.columns:
-                df['volume'] = df['volume'].astype('int64')
+                df['volume'] = df['volume'].astype('Int64')
 
             # 成交额使用float64（需要高精度）
             if 'amount' in df.columns:

@@ -561,7 +561,7 @@ class CrossAssetQueryEngine:
         logger.debug(f"并行执行查询，涉及 {len(execution_plan.asset_queries)} 个资产类型")
 
         futures = {}
-        results = []
+        results = []; _failed=[]
         affected_assets = []
 
         # 提交并行任务
@@ -581,12 +581,11 @@ class CrossAssetQueryEngine:
                     affected_assets.append(asset_type)
             except Exception as e:
                 logger.error(f"资产 {asset_type.value} 查询失败: {e}")
-
-        # 合并结果
+                _failed.append(asset_type.value)
         if results:
             combined_data = pd.concat(results, ignore_index=True)
             return QueryResult(
-                success=True,
+                success=not _failed,
                 data=combined_data,
                 total_records=len(combined_data),
                 affected_assets=affected_assets
@@ -603,7 +602,7 @@ class CrossAssetQueryEngine:
         """顺序执行查询"""
         logger.debug(f"顺序执行查询，涉及 {len(execution_plan.asset_queries)} 个资产类型")
 
-        results = []
+        results = []; _failed=[]
         affected_assets = []
 
         for asset_type in execution_plan.execution_order:
@@ -617,12 +616,11 @@ class CrossAssetQueryEngine:
                     affected_assets.append(asset_type)
             except Exception as e:
                 logger.error(f"资产 {asset_type.value} 查询失败: {e}")
-
-        # 合并结果
+                _failed.append(asset_type.value)
         if results:
             combined_data = pd.concat(results, ignore_index=True)
             return QueryResult(
-                success=True,
+                success=not _failed,
                 data=combined_data,
                 total_records=len(combined_data),
                 affected_assets=affected_assets

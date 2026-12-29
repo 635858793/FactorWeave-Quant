@@ -4,7 +4,16 @@
 """
 
 from loguru import logger
-from PyQt5.QtCore import QObject, pyqtSignal
+try:
+    from PyQt5.QtCore import QObject, pyqtSignal
+except Exception:  # headless
+    class QObject:
+        def __init__(self,*a,**k): pass
+    def pyqtSignal(*a,**k):
+        class _S:
+            def emit(self,*a,**k): pass
+            def connect(self,*a,**k): pass
+        return _S()
 from enum import Enum
 
 class LogLevel(Enum):

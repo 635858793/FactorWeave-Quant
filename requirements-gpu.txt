@@ -21,8 +21,8 @@ scipy>=1.15.0
 # 系统监控
 
 # Windows特定优化
-pywin32>=306
-wmi>=1.5.1
+pywin32>=306; sys_platform == "win32"
+wmi>=1.5.1; sys_platform == "win32"
 py-cpuinfo>=9.0.0
 
 # 性能优化
@@ -44,7 +44,7 @@ jedi>=0.19.0
 # 量化交易相关
 akshare>=1.16.31
 pytdx>=1.72
-ta-lib>=0.4.28
+TA-Lib>=0.6.8
 mplfinance>=0.12.10b0
 ctpbee>=0.1.0
 # 数据库

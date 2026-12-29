@@ -397,6 +397,8 @@ class TradingWidget(QWidget):
             # 连接策略选择信号
             self.strategy_combo.currentTextChanged.connect(
                 self.on_strategy_changed)
+            self.signal_btn.clicked.connect(self.calculate_signals)
+            self.backtest_btn.clicked.connect(self.run_backtest)
 
             logger.info("信号连接完成")
 
@@ -1192,7 +1194,7 @@ class TradingWidget(QWidget):
                     logger.error(f"分析异常: {str(e)}")
                 return None
             finally:
-                QTimer.singleShot(0, lambda: on_done(None))
+                pass  # completion polled on main thread below (worker has no Qt loop)
 
         def on_done(future):
             button.setText(original_text)
@@ -1208,6 +1210,10 @@ class TradingWidget(QWidget):
         if not hasattr(self, '_thread_pool'):
             self._thread_pool = ThreadPoolExecutor(os.cpu_count() * 2)
         future = self._thread_pool.submit(task)
+        _poll = QTimer(self); _poll.setInterval(100)
+        def _check():
+            if future.done(): _poll.stop(); on_done(future)
+        _poll.timeout.connect(_check); _poll.start()
         # 支持进度回调
         if progress_callback:
             progress_callback(0, 1)  # 单任务时直接回调100%

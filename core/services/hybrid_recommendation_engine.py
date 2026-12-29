@@ -11,6 +11,7 @@
 
 import asyncio
 import json
+import secrets
 import time
 from datetime import datetime, timedelta
 from typing import Dict, List, Optional, Any, Tuple, Union
@@ -504,6 +505,7 @@ class HybridRecommendationEngine(BaseService):
         
         # 状态跟踪
         self.pending_requests: Dict[str, Dict] = {}
+        self._results: Dict[str, Dict] = {}  # request_id -> {owner,result,expires}
         self.request_lock = asyncio.Lock()
         
         # 缓存配置
@@ -728,6 +730,10 @@ class HybridRecommendationEngine(BaseService):
             completion_event = HybridRecommendationCompletedEvent(
                 user_id, hybrid_recommendations, request_id, processing_time
             )
+            owner=(self.pending_requests.pop(request_id,{}) or {}).get('owner_id')
+            self._results[request_id]={'owner_id':owner,'expires':time.time()+600,'result':{'user_id':user_id,'recommendations':hybrid_recommendations,'processing_time':processing_time,'timestamp':completion_event.timestamp}}
+            # prune expired
+            now=time.time(); self._results={k:v for k,v in self._results.items() if v['expires']>now}
             self.event_bus.publish(completion_event)
             
             # 更新性能监控 (HVD-240-P0-005: record_metric 是同步方法 performance_monitor.py:283, await 会 TypeError)
@@ -746,7 +752,7 @@ class HybridRecommendationEngine(BaseService):
             # 更新错误指标
             await self._update_cache_metrics("main", "get", False, error=str(e))
             
-            # 发布错误事件
+            self.pending_requests.pop(event.request_id,None)
             error_event = HybridRecommendationErrorEvent(
                 event.request_id, e, {'user_id': event.user_id}
             )
@@ -844,9 +850,7 @@ class HybridRecommendationEngine(BaseService):
             }
         }
         
-    async def request_hybrid_recommendation(self, user_id: str, 
-                                         context: Dict, 
-                                         stock_codes: List[str] = None) -> str:
+    async def request_hybrid_recommendation(self, user_id: str, context: Dict, stock_codes: List[str] = None, owner_id: Optional[str] = None) -> str:
         """
         请求混合推荐
         
@@ -858,8 +862,10 @@ class HybridRecommendationEngine(BaseService):
         Returns:
             请求ID
         """
-        # 生成请求ID
-        request_id = f"{user_id}_{int(time.time())}"
+        request_id = secrets.token_urlsafe(24)
+        _now=time.time(); self.pending_requests={k:v for k,v in self.pending_requests.items() if _now-v.get('created',0)<3600}
+        if len(self.pending_requests)>=1000: raise RuntimeError('too many pending recommendations')
+        self.pending_requests[request_id]={'owner_id':owner_id,'user_id':user_id,'created':time.time()}
         
         # 创建推荐请求事件
         request_event = HybridRecommendationRequestedEvent(
@@ -873,7 +879,7 @@ class HybridRecommendationEngine(BaseService):
         
         return request_id
         
-    async def get_recommendation_by_request_id(self, request_id: str, timeout: int = 30) -> Optional[Dict]:
+    async def get_recommendation_by_request_id(self, request_id: str, timeout: int = 30, owner_id: Optional[str] = None) -> Optional[Dict]:
         """
         根据请求ID获取推荐结果
         
@@ -884,7 +890,12 @@ class HybridRecommendationEngine(BaseService):
         Returns:
             推荐结果字典，如果超时则返回None
         """
-        # 等待推荐完成事件
+        stored=self._results.get(request_id)
+        if stored and stored['expires']>time.time():
+            if owner_id is not None and stored.get('owner_id') not in (None,owner_id): return None
+            return stored['result']
+        if request_id not in self.pending_requests and timeout<=10:
+            return None  # unknown/finished-and-expired: caller maps to 404, not 504
         result_event = await self._wait_for_recommendation_completion(request_id, timeout)
         
         if result_event:

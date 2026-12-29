@@ -449,7 +449,7 @@ class ProfessionalRiskMetrics:
             annualized_volatility = returns.std() * np.sqrt(frequency)
 
             # Sharpe比率
-            if annualized_volatility > 0:
+            if annualized_volatility > 1e-12:
                 sharpe_ratio = annualized_excess_return / annualized_volatility
             else:
                 sharpe_ratio = 0.0
@@ -457,8 +457,14 @@ class ProfessionalRiskMetrics:
             # 计算置信区间 (基于统计推断)
             n = len(returns)
             if n > 3:
-                # Sharpe比率的标准误
-                sharpe_se = np.sqrt((1 + 0.5 * sharpe_ratio**2) / n)
+                # Q21: sharpe_ratio here is ANNUALISED (x sqrt(frequency)).
+                # Var(SR_daily) ~= (1 + SR_daily^2/2)/n, so
+                # Var(SR_ann) = frequency*Var(SR_daily)
+                #             = (frequency + SR_ann^2/2)/n.
+                # The old sqrt((1+SR_ann^2/2)/n) understated the SE
+                # (and CI) by roughly sqrt(frequency).
+                sharpe_se = np.sqrt(
+                    (frequency + 0.5 * sharpe_ratio**2) / n)
                 # 95%置信区间
                 confidence_95 = stats.norm.ppf(0.975) * sharpe_se
             else:

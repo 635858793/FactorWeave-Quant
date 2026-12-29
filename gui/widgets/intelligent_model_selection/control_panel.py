@@ -333,7 +333,7 @@ class IntelligentModelControlPanel(QWidget):
     
     def start_monitoring(self):
         """启动状态监控"""
-        self.monitor_timer = QTimer()
+        self.monitor_timer = QTimer(self)
         self.monitor_timer.timeout.connect(self._update_status_display)
         self.monitor_timer.start(2000)  # 每2秒更新一次状态
     
@@ -443,13 +443,7 @@ class IntelligentModelControlPanel(QWidget):
             if self.intelligent_selector and hasattr(self.intelligent_selector, 'get_status'):
                 status_data = self.intelligent_selector.get_status()
             else:
-                # 模拟数据用于演示
-                status_data = {
-                    'is_running': True,
-                    'active_models': 4,
-                    'predictions_today': 156,
-                    'current_strategy': '智能自适应'
-                }
+                status_data = {'is_running': False, 'active_models': 0, 'predictions_today': 0, 'current_strategy': '未接入'}
             
             self.status_data = status_data
             self.update_status(status_data)

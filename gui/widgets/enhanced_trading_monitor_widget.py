@@ -934,12 +934,12 @@ class EnhancedTradingMonitorWidget(QWidget):
     def _setup_timers(self):
         """设置定时器"""
         # 数据更新定时器
-        self.update_timer = QTimer()
+        self.update_timer = QTimer(self)
         self.update_timer.timeout.connect(self._update_all_data)
         self.update_timer.start(2000)  # 每2秒更新一次
 
         # 图表更新定时器
-        self.chart_timer = QTimer()
+        self.chart_timer = QTimer(self)
         self.chart_timer.timeout.connect(self._update_charts)
         self.chart_timer.start(5000)  # 每5秒更新一次图表
 

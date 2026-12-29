@@ -549,7 +549,7 @@ class DisplayOptimizationManager(QObject):
         self.managed_widgets: List[QWidget] = []
 
         # 监控定时器
-        self.monitor_timer = QTimer()
+        self.monitor_timer = QTimer(self)
         self.monitor_timer.timeout.connect(self._monitor_display_changes)
         self.monitor_timer.start(5000)  # 每5秒检查一次
 
@@ -866,12 +866,13 @@ class VirtualizationManager:
         """检查组件是否启用虚拟化"""
         return self.virtualized_widgets.get(id(widget), False)
 
-class MemoryManager:
+class MemoryManager(QObject):
     """内存管理器"""
 
     def __init__(self):
+        super().__init__()
         self.memory_usage = {}
-        self.cleanup_timer = QTimer()
+        self.cleanup_timer = QTimer(self)
         self.cleanup_timer.timeout.connect(self._cleanup_memory)
         self.cleanup_timer.start(30000)  # 30秒清理一次
         logger.info("内存管理器已初始化")

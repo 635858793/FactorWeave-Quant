@@ -414,9 +414,9 @@ class MainWindowCoordinator(BaseCoordinator):
                 for act in menu.actions():
                     if act.menu() is not None:
                         _walk(act.menu(), prefix + act.text().replace("&", "") + " / ")
-                    elif act.text():
+                    elif act.text() and act.isEnabled():
                         name = prefix + act.text().replace("&", "")
-                        self._palette.register(name, act.trigger)
+                        self._palette.register(name, (lambda a=act: a.trigger() if a.isEnabled() else None))
             mb = self._main_window.menuBar()
             if mb is not None:
                 for act in mb.actions():
@@ -1560,16 +1560,9 @@ FactorWeave-Quant  2.0 (重构版本)
                 def run(self):
                     try:
                         auto_tuner = AlgorithmAutoTuner(debug_mode=True)
-
-                        # 模拟优化过程
-                        for i in range(101):
-                            if self.isInterruptionRequested():
-                                return
-                            self.progress_updated.emit(i)
-                            self.msleep(50)
-
-                        # 执行实际优化
+                        self.progress_updated.emit(0)
                         result = auto_tuner.one_click_optimize()
+                        self.progress_updated.emit(100)
                         self.optimization_completed.emit(result)
 
                     except Exception as e:
@@ -1653,13 +1646,7 @@ FactorWeave-Quant  2.0 (重构版本)
                 @measure_performance("SmartOptimizationThread.run")
                 def run(self):
                     try:
-                        # 模拟智能优化过程
-                        for i in range(101):
-                            if self.isInterruptionRequested():
-                                return
-                            self.progress_updated.emit(i)
-                            self.msleep(80)
-
+                        self.progress_updated.emit(0)
                         # 执行实际智能优化
                         # R244 修复: 原 PerformanceAutoTuner(unified_monitor.py L588)
                         # 无 debug_mode 参数且无 smart_optimize 方法，改用
@@ -1670,6 +1657,7 @@ FactorWeave-Quant  2.0 (重构版本)
                             performance_threshold=self.performance_threshold,
                             improvement_target=self.improvement_target
                         )
+                        self.progress_updated.emit(100)
                         self.optimization_completed.emit(result)
 
                     except Exception as e:

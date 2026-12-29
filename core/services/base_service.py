@@ -489,6 +489,10 @@ class CacheableService(BaseService):
 
         self._unified_cache.set(key, value, ttl=ttl_delta, namespace=self._namespace)
 
+    def set_to_cache(self, key: str, value: Any, ttl: Optional[Any] = None) -> None:
+        """Backward-compatible alias used by bond/fund/index services."""
+        self.put_to_cache(key, value, ttl=ttl)
+
     def clear_cache(self) -> None:
         if self._unified_cache is None:
             return

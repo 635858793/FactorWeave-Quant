@@ -2262,31 +2262,11 @@ class SectorFlowTabPro(BaseAnalysisTab):
                             """是否已请求取消下载"""
                             return self.isInterruptionRequested()
 
-                        self.progress.emit(5, "初始化下载参数...")
-                        time.sleep(0.5)
-                        if _is_cancelled():
-                            return
 
-                        self.progress.emit(15, "连接数据源...")
-                        time.sleep(1)
-                        if _is_cancelled():
-                            return
 
-                        self.progress.emit(30, "验证数据源可用性...")
-                        time.sleep(0.8)
-                        if _is_cancelled():
-                            return
 
-                        self.progress.emit(45, "获取板块列表...")
-                        time.sleep(1.2)
-                        if _is_cancelled():
-                            return
 
-                        self.progress.emit(60, "开始下载历史数据...")
-                        time.sleep(0.5)
-                        if _is_cancelled():
-                            return
-
+                        self.progress.emit(10, "下载中...")
                         # 执行实际下载（长阻塞操作，无法中途中断，只能等待返回）
                         result = self.parent_service.import_sector_historical_data(
                             source=self.source,
@@ -2296,15 +2276,6 @@ class SectorFlowTabPro(BaseAnalysisTab):
                         if _is_cancelled():
                             return
 
-                        self.progress.emit(85, "处理数据...")
-                        time.sleep(0.8)
-                        if _is_cancelled():
-                            return
-
-                        self.progress.emit(95, "保存到数据库...")
-                        time.sleep(0.5)
-                        if _is_cancelled():
-                            return
 
                         self.progress.emit(100, "下载完成")
                         self.finished.emit(result)

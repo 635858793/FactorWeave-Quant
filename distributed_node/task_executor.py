@@ -35,7 +35,9 @@ class TaskExecutor:
         self.completed_tasks: Dict[str, TaskResult] = {}
         
         # 优先级队列 (priority, task_id, task_future)
-        self._task_queue: asyncio.PriorityQueue = asyncio.PriorityQueue()
+        self._task_queue: asyncio.PriorityQueue = asyncio.PriorityQueue(maxsize=1000)
+        self._seq=__import__('itertools').count()
+        self._seen_ids=set()
         self._semaphore: asyncio.Semaphore = asyncio.Semaphore(
             config.max_workers if config and hasattr(config, 'max_workers') else 4
         )
@@ -76,18 +78,26 @@ class TaskExecutor:
         Returns:
             任务结果
         """
+        if not task_id or task_id in self._seen_ids or task_id in self.running_tasks:
+            raise ValueError(f"duplicate/empty task_id: {task_id!r}")
+        if isinstance(priority,bool) or not (1<=int(priority)<=10): raise ValueError("priority 1-10")
+        if isinstance(timeout,bool) or not (1<=float(timeout)<=3600): raise ValueError("timeout 1-3600")
+        self._seen_ids.add(task_id)
+        if len(self._seen_ids)>10000: self._seen_ids=set(list(self._seen_ids)[-5000:])
         future: asyncio.Future = asyncio.Future()
-        await self._task_queue.put((priority, task_id, task_type, task_data, timeout, future))
+        try:
+            self._task_queue.put_nowait((int(priority), next(self._seq), task_id, task_type, task_data, timeout, future))
+        except asyncio.QueueFull:
+            self._seen_ids.discard(task_id); raise RuntimeError("task queue full")
         return await future
 
     async def _priority_scheduler(self):
         """优先级调度器主循环"""
         while True:
             try:
-                priority, task_id, task_type, task_data, timeout, future = \
-                    await self._task_queue.get()
+                priority, _seq, task_id, task_type, task_data, timeout, future = await self._task_queue.get()
                 
-                async def _execute_with_semaphore():
+                async def _execute_with_semaphore(task_id=task_id,task_type=task_type,task_data=task_data,timeout=timeout,future=future):
                     async with self._semaphore:
                         result = await self._execute_task_internal(
                             task_id, task_type, task_data, timeout
@@ -174,7 +184,8 @@ class TaskExecutor:
             completed_at = datetime.now()
             execution_time = (completed_at - started_at).total_seconds()
             
-            error_msg = f"{str(e)}\n{traceback.format_exc()}"
+            logger.exception("task failed")
+            error_msg = type(e).__name__
             logger.error(f"任务执行失败: {task_id}, 错误: {error_msg}")
             
             task_result = TaskResult(

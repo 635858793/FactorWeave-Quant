@@ -151,7 +151,7 @@ def reduce_noise_with_filtering(df, columns=None, window=5, method='ewm'):
             df_filtered[col] = savgol_filter(df[col].ffill().values, window_length=min(win_len, len(df) - 1), polyorder=2)
 
     # 对滤波后产生的缺失值进行处理
-    df_filtered = df_filtered.fillna(method='ffill')
+    df_filtered = df_filtered.ffill()
 
     return df_filtered
 
@@ -282,10 +282,26 @@ def preprocess_data(df):
             except Exception:
                 warnings.warn("无法将索引转换为日期类型")
 
-    # 排序索引；重复日期保留最后一条（双数据源重复落盘曾造成 52 行=26 根）
-    result = result.sort_index()
-    if result.index.has_duplicates:
-        result = result[~result.index.duplicated(keep='last')]
+    # Q1: panel dedup key is (symbol, date); date-only dedup deleted
+    # every other stock on the same date. Single-name keeps date-only
+    # (双数据源重复落盘曾造成 52 行=26 根).
+    _sym_col = next((c for c in ('symbol', 'code', 'stock_code', 'ts_code')
+                     if c in result.columns
+                     and result[c].nunique(dropna=True) > 1), None)
+    if _sym_col is not None and isinstance(result.index, pd.DatetimeIndex):
+        result = result.reset_index().rename(
+            columns={'index': 'datetime'})
+        if 'datetime' not in result.columns:  # named index case
+            result = result.rename(columns={result.columns[0]: 'datetime'})
+        result = result.sort_values(
+            [_sym_col, 'datetime'], kind='mergesort')
+        result = result.drop_duplicates(
+            subset=[_sym_col, 'datetime'], keep='last')
+        result = result.set_index('datetime')
+    else:
+        result = result.sort_index()
+        if result.index.has_duplicates:
+            result = result[~result.index.duplicated(keep='last')]
 
     # 确保数据类型 - 先清理重复字符串
     for col in ['open', 'high', 'low', 'close']:
@@ -323,12 +339,16 @@ def preprocess_data(df):
         result['range'] = result['high'] - result['low']
 
     if 'close' in result.columns:
-        # 计算每日收益率
-        result['returns'] = result['close'].pct_change()
-
-        # 计算对数收益率
-        result['log_returns'] = np.log(
-            result['close'] / result['close'].shift(1))
+        if _sym_col is not None:
+            _g = result.groupby(_sym_col, sort=False)['close']
+            result['returns'] = _g.pct_change()
+            result['log_returns'] = np.log(result['close'] / _g.shift(1))
+        else:
+            # 计算每日收益率
+            result['returns'] = result['close'].pct_change()
+            # 计算对数收益率
+            result['log_returns'] = np.log(
+                result['close'] / result['close'].shift(1))
 
     if 'volume' in result.columns and 'close' in result.columns:
         # 计算成交额

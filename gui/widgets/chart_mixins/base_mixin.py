@@ -44,32 +44,33 @@ class BaseMixin:
         # 这里只做一些基础的设置
         pass
 
+
     def _process_update_queue(self):
-        """处理更新队列中的任务"""
+        if getattr(self, '_processing_update_queue', False):
+            return
+        self._processing_update_queue = True
         try:
-            if not self._update_queue:
-                return
+            while True:
+                with QMutexLocker(self._update_lock):
+                    if not self._update_queue:
+                        break
+                    update_func, args = self._update_queue.popleft() if hasattr(self._update_queue, 'popleft') else self._update_queue.pop(0)
+                try:
+                    update_func(*args)
+                except Exception as e:
+                    logger.error(f"更新任务执行失败: {e}")
+        finally:
+            self._processing_update_queue = False
 
-            with QMutexLocker(self._update_lock):
-                while self._update_queue:
-                    update_func, args = self._update_queue.pop(0)
-                    try:
-                        update_func(*args)
-                    except Exception as e:
-                        logger.error(f"更新任务执行失败: {str(e)}")
-
-        except Exception as e:
-            logger.error(f"处理更新队列失败: {str(e)}")
 
     def queue_update(self, update_func, *args):
-        """将更新任务加入队列
-
-        Args:
-            update_func: 更新函数
-            *args: 函数参数
-        """
         with QMutexLocker(self._update_lock):
             self._update_queue.append((update_func, args))
+        # 此前只入队无人消费（add_indicator 永不执行）：调度主线程处理
+        try:
+            QTimer.singleShot(0, self._process_update_queue)
+        except Exception:
+            self._process_update_queue()
 
     def update_loading_progress(self, value: int, message: str = None):
         """更新加载进度，保证数值安全"""

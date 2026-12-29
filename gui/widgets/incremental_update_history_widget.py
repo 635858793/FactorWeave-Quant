@@ -323,7 +323,7 @@ class UpdateHistoryWidget(QWidget):
         self.auto_refresh_cb.toggled.connect(self.toggle_auto_refresh)
 
         # 设置自动刷新定时器
-        self.refresh_timer = QTimer()
+        self.refresh_timer = QTimer(self)
         self.refresh_timer.timeout.connect(self.refresh_records)
         self.refresh_timer.start(5000)  # 5秒自动刷新
 

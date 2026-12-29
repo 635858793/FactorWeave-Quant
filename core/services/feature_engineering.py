@@ -263,7 +263,7 @@ class FeatureEngineer:
     def _clean_infinite_na(self, df: pd.DataFrame) -> pd.DataFrame:
         """清理无穷值和NA"""
         df = df.replace([np.inf, -np.inf], np.nan)
-        df = df.fillna(method='ffill').fillna(0)
+        df = df.ffill().fillna(0)
         return df
     
     def select_features(

@@ -861,14 +861,14 @@ class ConfigRecommendationPanel(QWidget):
                 logger.info(f"成功生成 {len(self.recommendations)} 个真实推荐")
             else:
                 logger.warning("未生成任何推荐，使用演示数据")
-                self._load_demo_recommendations()
+                self.recommendations=[]  # no demo fallback
                 
             self.update_recommendations_display()
             self.update_statistics()
             
         except Exception as e:
             logger.error(f"加载真实推荐失败: {e}")
-            self._load_demo_recommendations()
+            self.recommendations=[]  # no demo fallback
     
     def _format_recommendation(self, recommendation, strategy, objective):
         """格式化推荐为 ConfigRecommendation 对象"""

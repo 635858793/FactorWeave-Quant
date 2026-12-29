@@ -138,7 +138,7 @@ class AnalysisWidget(QWidget):
             logger.debug("更新节流器不可用，将使用默认更新策略")
 
         # 图表更新防抖
-        self.chart_update_timer = QTimer()
+        self.chart_update_timer = QTimer(self)
         self.chart_update_timer.timeout.connect(self._execute_chart_update)
         self.chart_update_timer.setSingleShot(True)
         self._pending_chart_update = None

@@ -47,13 +47,14 @@ class CostModel:
     slippage_pct: float = 0.001        # 0.1% adverse
     transfer_fee_pct: float = 0.00001  # 万0.1, both sides
     allow_short: bool = False          # A-share cash equity: no short opening
-    lot_size: int = 100                # A-share buy lot (科创板200/美股1 via override; 0/1=fractional-off)
+    lot_size: int = 100                # min opening qty (主板100/科创200/北交100; 0/1=off)
+    lot_step: int = None               # increment above min (主板100/科创1/北交1); None=lot_size
 
     def __post_init__(self) -> None:
         for name in ("commission_pct", "stamp_tax_pct", "slippage_pct",
                      "transfer_fee_pct"):
             v = getattr(self, name)
-            if not (0.0 <= float(v) < 1.0):
+            if isinstance(v, bool) or not (0.0 <= float(v) < 1.0):
                 raise ValueError(f"{name} must be in [0, 1): {v!r}")
         # NaN comparisons are False, so check finiteness explicitly:
         # CostModel(min_commission=nan) used to be accepted.
@@ -61,18 +62,27 @@ class CostModel:
         if not math.isfinite(float(self.min_commission)) \
                 or float(self.min_commission) < 0:
             raise ValueError(f"min_commission must be finite >= 0: {self.min_commission!r}")
-        if int(self.lot_size) != self.lot_size or int(self.lot_size) < 0:
+        if isinstance(self.lot_size, bool) or int(self.lot_size) != self.lot_size or int(self.lot_size) < 0:
             raise ValueError(f"lot_size must be a non-negative int: {self.lot_size!r}")
+        if self.lot_step is not None and (isinstance(self.lot_step, bool) or int(self.lot_step) != self.lot_step
+                                          or int(self.lot_step) < 1):
+            raise ValueError(f"lot_step must be a positive int: {self.lot_step!r}")
 
     # ---- prices / fees -------------------------------------------------
     def execution_price(self, price: float, is_buy: bool) -> float:
         """Slippage is always adverse: buys fill up, sells fill down."""
+        import math
+        if not math.isfinite(float(price)) or float(price) <= 0:
+            raise ValueError(f"price must be finite > 0: {price!r}")
         return price * (1.0 + self.slippage_pct) if is_buy \
             else price * (1.0 - self.slippage_pct)
 
     def fees(self, trade_value: float, is_sell: bool) -> FeeBreakdown:
         """Fees on an executed trade value. Stamp tax is sell-only; a
         zero-value (non-)trade pays nothing, not even min commission."""
+        import math
+        if not math.isfinite(float(trade_value)):
+            raise ValueError(f"trade_value must be finite: {trade_value!r}")
         value = abs(float(trade_value))
         if value <= 0:
             return FeeBreakdown()
@@ -107,6 +117,9 @@ class CostModel:
 
         Exact under the min-commission kink: buy_cost(result) == budget
         (when budget exceeds the minimum commission)."""
+        import math
+        if not (math.isfinite(float(budget)) and math.isfinite(float(price))):
+            return 0.0
         if budget <= 0 or price <= 0:
             return 0.0
         exec_price = self.execution_price(price, True)
@@ -122,10 +135,16 @@ class CostModel:
     def round_down_lot(self, shares: float) -> float:
         """Floor an opening quantity to whole lots (odd-lot sells stay legal:
         closing is never rounded). lot_size<=1 disables rounding."""
-        if self.lot_size <= 1 or shares <= 0:
-            return float(shares)
         import math
-        return float(math.floor(shares / self.lot_size) * self.lot_size)
+        if not math.isfinite(float(shares)) or shares <= 0:
+            return 0.0
+        if self.lot_size <= 1:
+            return float(shares)
+        if shares < self.lot_size:
+            return 0.0
+        step = self.lot_step if self.lot_step is not None else self.lot_size
+        return float(self.lot_size
+                     + math.floor((shares - self.lot_size) / step) * step)
 
     def affordable_lot_shares(self, budget: float, price: float) -> float:
         return self.round_down_lot(self.affordable_shares(budget, price))
@@ -134,6 +153,9 @@ class CostModel:
     def can_open(self, signal: float, position: float) -> bool:
         """Whether `signal` may open a position from flat. Closing an
         existing position is never gated here."""
+        import math
+        if not (math.isfinite(float(signal)) and math.isfinite(float(position))):
+            return False
         if position != 0 or signal == 0:
             return False
         return signal > 0 or self.allow_short
@@ -149,13 +171,21 @@ class CostModel:
         clean = {k: v for k, v in overrides.items() if v is not None}
         return replace(self, **clean) if clean else self
 
-    def as_njit_args(self) -> Tuple[float, float, float, float, float, bool, float]:
+    @property
+    def effective_lot_step(self) -> float:
+        """Increment above the minimum lot (lot_step or lot_size)."""
+        return float(self.lot_step if self.lot_step is not None
+                     else self.lot_size)
+
+    def as_njit_args(self) -> Tuple[float, float, float, float, float, bool, float, float]:
         """Scalar tuple for njit cores, in signature order:
         (commission_pct, slippage_pct, min_commission, stamp_tax_pct,
-         transfer_fee_pct, allow_short, lot_size)."""
+         transfer_fee_pct, allow_short, lot_size, lot_step).
+        Q29: lot_step was missing, so njit cores rounded STAR
+        (200 min / 1-share step) orders down to 200-share multiples."""
         return (self.commission_pct, self.slippage_pct, self.min_commission,
                 self.stamp_tax_pct, self.transfer_fee_pct, self.allow_short,
-                float(self.lot_size))
+                float(self.lot_size), self.effective_lot_step)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -166,6 +196,7 @@ class CostModel:
             "transfer_fee_pct": self.transfer_fee_pct,
             "allow_short": self.allow_short,
             "lot_size": self.lot_size,
+            "lot_step": self.lot_step,
         }
 
 

@@ -426,10 +426,11 @@ class AccountRepository:
                     sql += " AND status = :status"
                     params['status'] = query.status.value
 
-            sql += f" ORDER BY {query.sort_by if query else 'update_time'} {query.sort_order if query else 'DESC'}"
-            
+            _sb=(query.sort_by if query and query.sort_by in {'update_time','create_time','account_id','balance','total_assets'} else 'update_time')
+            _so=('DESC' if not query or str(query.sort_order).upper()=='DESC' else 'ASC')
+            sql += f" ORDER BY {_sb} {_so}"
             if query:
-                sql += f" LIMIT {query.limit} OFFSET {query.offset}"
+                sql += f" LIMIT {max(1,min(int(query.limit),1000))} OFFSET {max(0,int(query.offset))}"
 
             results = db_service.fetch_all(sql, params, pool_name="tradeaccount_sqlite")
             logger.debug(f"get_accounts: fetched {len(results)} rows from database")
@@ -521,10 +522,11 @@ class AccountRepository:
                     sql += " AND side = :side"
                     params['side'] = query.side.value
 
-            sql += f" ORDER BY {query.sort_by if query else 'update_time'} {query.sort_order if query else 'DESC'}"
-            
+            _sb=(query.sort_by if query and query.sort_by in {'update_time','create_time','account_id','balance','total_assets'} else 'update_time')
+            _so=('DESC' if not query or str(query.sort_order).upper()=='DESC' else 'ASC')
+            sql += f" ORDER BY {_sb} {_so}"
             if query:
-                sql += f" LIMIT {query.limit} OFFSET {query.offset}"
+                sql += f" LIMIT {max(1,min(int(query.limit),1000))} OFFSET {max(0,int(query.offset))}"
 
             results = db_service.fetch_all(sql, params, pool_name="tradeaccount_sqlite")
             return [Position.from_dict(r) for r in results]

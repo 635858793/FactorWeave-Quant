@@ -560,12 +560,12 @@ class DataSourceStatusWidget(QWidget):
     def init_timers(self):
         """初始化定时器"""
         # 状态刷新定时器
-        self.refresh_timer = QTimer()
+        self.refresh_timer = QTimer(self)
         self.refresh_timer.timeout.connect(self.refresh_status)
         self.refresh_timer.start(5000)  # 5秒间隔
 
         # 健康检查定时器
-        self.health_check_timer = QTimer()
+        self.health_check_timer = QTimer(self)
         self.health_check_timer.timeout.connect(self.check_all_health)
         self.health_check_timer.start(30000)  # 30秒间隔
 

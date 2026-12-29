@@ -1372,8 +1372,7 @@ class UserBehaviorLearner:
     def get_system_statistics(self) -> Dict[str, Any]:
         """获取系统统计信息"""
         try:
-            # 这里应该从数据库获取统计信息
-            # 由于当前存储类没有实现统计方法，我们返回模拟数据
+            # 无统计数据源的字段返回 None/空，不模拟
             return {
                 'total_users': len(self.profile_cache),
                 'total_actions_today': self._calculate_total_actions_today(),
@@ -1402,8 +1401,7 @@ class UserBehaviorLearner:
             if hasattr(self.storage, 'get_actions_by_date'):
                 return len(self.storage.get_actions_by_date(today))
             else:
-                # 从内存缓存估算
-                return len(self.profile_cache) * 10  # 估算每用户10次操作
+                return None  # 无统计数据源，不估算冒充真实操作数
         except Exception:
             return 0
 
@@ -1414,8 +1412,7 @@ class UserBehaviorLearner:
             if hasattr(self.storage, 'get_active_users_by_date'):
                 return len(self.storage.get_active_users_by_date(today))
             else:
-                # 从内存缓存估算
-                return max(1, len(self.profile_cache) // 2)  # 估算一半用户活跃
+                return None  # 无统计数据源，不估算冒充活跃用户
         except Exception:
             return 0
 
@@ -1425,14 +1422,7 @@ class UserBehaviorLearner:
             if hasattr(self.storage, 'get_action_statistics'):
                 return self.storage.get_action_statistics()
             else:
-                # 返回模拟数据
-                return {
-                    'data_import': 45,
-                    'chart_view': 32,
-                    'analysis_run': 28,
-                    'config_change': 15,
-                    'export_data': 12
-                }
+                return {}  # 无统计数据源，不返回模拟热门操作
         except Exception:
             return {}
 
@@ -1447,7 +1437,7 @@ class UserBehaviorLearner:
                                if feedback.get('is_accepted', False))
                 return accepted / total
             else:
-                return 0.75  # 默认75%接受率
+                return None  # 无反馈数据，接受率未知
         except Exception:
             return 0.0
 

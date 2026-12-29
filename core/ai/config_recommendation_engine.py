@@ -376,8 +376,11 @@ class ConfigRecommendationEngine:
                             
                             # 交叉验证评估
                             if len(y_valid) >= 10:
+                                from sklearn.pipeline import Pipeline as _Pipe
+                                from sklearn.preprocessing import StandardScaler as _SS
+                                from sklearn.base import clone as _clone
                                 cv_scores = cross_val_score(
-                                    self.models[target], X_scaled, y_valid, 
+                                    _Pipe([('scaler',_SS()),('model',_clone(self.models[target]))]), X_valid, y_valid,
                                     cv=min(5, len(y_valid)//2), scoring='r2'
                                 )
                                 logger.info(f"模型 {target} 交叉验证 R² 分数: {cv_scores.mean():.3f} ± {cv_scores.std():.3f}")

@@ -1059,9 +1059,8 @@ class UnifiedPerformanceMonitor:
 
     def evaluate_strategy_performance(self, returns: pd.Series, benchmark: Optional[pd.Series] = None) -> Dict[str, float]:
         """评估策略性能 - 使用专业CFA/FRM标准算法"""
-        # 如果没有真实数据，使用系统状态生成合理的模拟数据
-        if returns.empty or len(returns) == 0:
-            return self._generate_realistic_strategy_metrics()
+        if returns is None or len(returns) == 0:
+            return {}  # 无收益数据就没有策略指标，不以系统状态编造
 
         # 导入专业风险指标计算器
         try:
@@ -1100,7 +1099,7 @@ class UnifiedPerformanceMonitor:
                 sortino_ratio = (annual_return - 0.02) / downside_deviation
                 metrics['sortino_ratio'] = sortino_ratio
             else:
-                metrics['sortino_ratio'] = sharpe_results['sharpe_ratio'] * 1.2
+                metrics['sortino_ratio'] = None  # 无下行收益，Sortino 无定义
 
             # 4. 专业回撤分析
             drawdown_results = risk_calculator.calculate_maximum_drawdown_precise(returns)
@@ -1344,64 +1343,6 @@ class UnifiedPerformanceMonitor:
             logger.error(f"收集指标失败: {e}")
             return {}
 
-    def _generate_realistic_strategy_metrics(self) -> Dict[str, float]:
-        """生成基于系统实际状态的策略性能指标（当无真实数据时使用）"""
-        metrics = {}
-        
-        try:
-            cpu_usage = psutil.cpu_percent(interval=0.1)
-            memory = psutil.virtual_memory()
-            
-            cpu_factor = cpu_usage / 100.0
-            memory_factor = memory.percent / 100.0
-            
-            if cpu_factor < 0.3 and memory_factor < 0.5:
-                base_return = 0.15
-                base_sharpe = 1.5
-            elif cpu_factor < 0.5 and memory_factor < 0.7:
-                base_return = 0.10
-                base_sharpe = 1.2
-            elif cpu_factor < 0.7 and memory_factor < 0.85:
-                base_return = 0.05
-                base_sharpe = 0.8
-            else:
-                base_return = 0.0
-                base_sharpe = 0.3
-            
-            logger.warning("回测指标数据不可用，返回空值。请配置回测引擎以获取真实数据。")
-
-            metrics['total_return'] = None
-            metrics['annual_return'] = None
-            metrics['volatility'] = None
-            metrics['sharpe_ratio'] = None
-            metrics['sortino_ratio'] = None
-            metrics['max_drawdown'] = None
-            metrics['calmar_ratio'] = None
-            metrics['win_rate'] = None
-            metrics['profit_loss_ratio'] = None
-            metrics['total_trades'] = 0
-            metrics['winning_trades'] = 0
-            metrics['losing_trades'] = 0
-            
-            return metrics
-            
-        except Exception as e:
-            logger.warning(f"生成策略指标失败，使用默认值: {e}")
-            return {
-                'total_return': 0.0,
-                'annual_return': 0.0,
-                'volatility': 0.15,
-                'sharpe_ratio': 0.0,
-                'sortino_ratio': 0.0,
-                'max_drawdown': 0.1,
-                'calmar_ratio': 0.0,
-                'win_rate': 0.5,
-                'profit_loss_ratio': 1.0,
-                'total_trades': 0,
-                'winning_trades': 0,
-                'losing_trades': 0
-            }
-
     def _evaluate_strategy_performance_legacy(self, returns: pd.Series, benchmark: Optional[pd.Series] = None) -> Dict[str, float]:
         """传统策略性能评估方法 - 作为专业算法的回退"""
         metrics = {}
@@ -1432,7 +1373,7 @@ class UnifiedPerformanceMonitor:
                 sortino_ratio = (annual_return - risk_free_rate) / downside_deviation
                 metrics['sortino_ratio'] = sortino_ratio
             else:
-                metrics['sortino_ratio'] = sharpe_ratio * 1.2
+                metrics['sortino_ratio'] = None  # 无下行收益，Sortino 无定义
 
         # 回撤分析
         cumulative = (1 + returns).cumprod()

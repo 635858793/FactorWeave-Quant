@@ -106,7 +106,7 @@ class IntelligentConfigWidget(QWidget):
         self.load_initial_data()
 
         # 定时刷新
-        self.refresh_timer = QTimer()
+        self.refresh_timer = QTimer(self)
         self.refresh_timer.timeout.connect(self.refresh_statistics)
         self.refresh_timer.start(10000)  # 10秒刷新一次
 

@@ -266,8 +266,9 @@ class PluginMarketAPI:
         Returns:
             是否成功
         """
+        if isinstance(rating,bool) or not (1<=int(rating)<=5): raise ValueError('rating 1-5')
         data = {
-            'rating': rating,
+            'rating': int(rating),
             'review': review
         }
 
@@ -335,13 +336,13 @@ class PluginDownloader(QThread):
             os.makedirs(self.download_dir, exist_ok=True)
 
             # 下载文件
-            filename = f"{self.plugin_info.metadata.name}-{self.plugin_info.metadata.version}.zip"
+            filename = f"{os.path.basename(str(self.plugin_info.metadata.name))}-{os.path.basename(str(self.plugin_info.metadata.version))}.zip"
             file_path = os.path.join(self.download_dir, filename)
 
             # R240-P0: SSRF 校验 download_url (远端可控, strict 全黑名单)
             _assert_download_url_safe(self.plugin_info.download_url)
 
-            response = requests.get(self.plugin_info.download_url, stream=True)
+            response = requests.get(self.plugin_info.download_url, stream=True, timeout=30)
             response.raise_for_status()
 
             total_size = int(response.headers.get('content-length', 0))
@@ -350,11 +351,12 @@ class PluginDownloader(QThread):
             with open(file_path, 'wb') as f:
                 for chunk in response.iter_content(chunk_size=8192):
                     if self.cancelled:
-                        return
+                        f.close(); os.path.exists(file_path) and os.remove(file_path); return
 
                     if chunk:
                         f.write(chunk)
                         downloaded += len(chunk)
+                        if downloaded > 200*1024*1024: raise Exception('plugin download too large')
 
                         if total_size > 0:
                             progress = int((downloaded / total_size) * 100)

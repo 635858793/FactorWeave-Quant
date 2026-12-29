@@ -583,7 +583,7 @@ class PerformanceEvaluationDialog(BaseDialog):
         """模拟评估过程"""
         try:
             # 创建定时器模拟评估进度
-            self.evaluation_timer = QTimer()
+            self.evaluation_timer = QTimer(self)
             self.evaluation_timer.timeout.connect(
                 self.update_evaluation_progress)
             self.evaluation_progress = 0

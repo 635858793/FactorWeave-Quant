@@ -343,8 +343,13 @@ class TradingEngine:
             是否执行成功
         """
         try:
-            # 风险检查
-            if not self._risk_check(signal):
+            if not self._validate_signal(signal):
+                logger.warning(f"信号校验未通过: {signal}")
+                return False
+            # 风险检查 (closing signals are never risk-blocked)
+            _closing = signal.signal_type in (SignalType.CLOSE_LONG,
+                                              SignalType.CLOSE_SHORT)
+            if not _closing and not self._risk_check(signal):
                 logger.warning(f"风险检查未通过: {signal}")
                 return False
 
@@ -409,8 +414,23 @@ class TradingEngine:
                                      (price * volume)) / new_quantity
                     position.quantity = new_quantity
                     position.avg_price = new_avg_price
-                else:
-                    # 平空开多
+                elif position.position_type == PositionType.SHORT:
+                    # Cover first (realize short PnL), residual opens long;
+                    # old code flipped the whole position regardless of qty.
+                    cover = min(volume, position.quantity)
+                    position.realized_pnl += (
+                        (position.avg_price - price) * cover - cost)
+                    residual = volume - cover
+                    if residual > 0:
+                        position.position_type = PositionType.LONG
+                        position.quantity = residual
+                        position.avg_price = price
+                    elif cover >= position.quantity:
+                        position.position_type = PositionType.EMPTY
+                        position.quantity = 0
+                    else:
+                        position.quantity -= cover
+                else:  # EMPTY
                     position.position_type = PositionType.LONG
                     position.quantity = volume
                     position.avg_price = price
@@ -456,7 +476,10 @@ class TradingEngine:
             cost = self._calculate_cost(price, volume, is_buy=False, asset_type=asset_type)
 
             # 计算已实现盈亏
-            realized_pnl = (price - position.avg_price) * volume - cost
+            if position.position_type == PositionType.SHORT:
+                realized_pnl = (position.avg_price - price) * volume - cost
+            else:
+                realized_pnl = (price - position.avg_price) * volume - cost
             position.realized_pnl += realized_pnl
 
             # 更新仓位
@@ -500,11 +523,12 @@ class TradingEngine:
 
     def _validate_signal(self, signal: TradingSignal) -> bool:
         """验证交易信号（支持资产类型）"""
+        import math
         if not signal.symbol:
             return False
-        if signal.price <= 0:
+        if not math.isfinite(float(signal.price)) or signal.price <= 0:
             return False
-        if signal.volume < 0:
+        if not math.isfinite(float(signal.volume)) or signal.volume <= 0:
             return False
 
         # 验证最小交易单位

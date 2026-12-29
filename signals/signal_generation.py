@@ -72,17 +72,18 @@ def generate_enhanced_trading_signals(df):
 
         # 生成信号
         result_df['signal'] = 0  # 默认为持有
-        result_df.loc[result_df['buy_prob'] >
-                      buy_threshold, 'signal'] = 1  # 买入信号
-        result_df.loc[result_df['sell_prob'] >
-                      sell_threshold, 'signal'] = -1  # 卖出信号
+        _buy = result_df['buy_prob'] > buy_threshold
+        _sell = result_df['sell_prob'] > sell_threshold
+        result_df.loc[_buy & ~_sell, 'signal'] = 1
+        result_df.loc[_sell & ~_buy, 'signal'] = -1
+        _both = _buy & _sell  # conflict: stronger probability wins
+        result_df.loc[_both & (result_df['buy_prob'] >= result_df['sell_prob']), 'signal'] = 1
+        result_df.loc[_both & (result_df['buy_prob'] < result_df['sell_prob']), 'signal'] = -1
     else:
         # 直接使用分类模型的预测
         result_df['signal'] = result_df[pred_col]
 
     # 应用信号平滑 - 避免频繁交易
-    # 计算信号变化
-    result_df['signal_change'] = result_df['signal'].diff().fillna(0)
 
     # 因果最小持有过滤（确认延迟），不再用未来 run 长度取消信号
     result_df['signal'] = _causal_min_hold(result_df['signal'], 2)
@@ -97,6 +98,7 @@ def generate_enhanced_trading_signals(df):
         bull_market = result_df['market_state'] == 1
         result_df.loc[bull_market & (result_df['signal'] == -1), 'signal'] = 0
 
+    result_df['signal_change'] = result_df['signal'].diff().fillna(0)
     signals = result_df['signal'].values
     changed = np.concatenate([[True], signals[1:] != signals[:-1]])
     result_df['trade_signal'] = np.where(changed, signals, 0)
@@ -183,18 +185,19 @@ def optimize_signal_generation(df):
 
     opt_sig_col = result_df.columns.get_loc('optimized_signal')
 
-    sig_mask = result_df.iloc[:, opt_sig_col] != 0
-    sig_idxs = np.where(sig_mask)[0]
-    if len(sig_idxs) > 0:
-        last_trade_idx = -min_trade_interval - 1
-        zero_idxs = []
-        for idx in sig_idxs:
-            if idx - last_trade_idx <= min_trade_interval:
-                zero_idxs.append(idx)
-            else:
-                last_trade_idx = idx
-        if zero_idxs:
-            result_df.iloc[zero_idxs, opt_sig_col] = 0
+    # Min interval constrains signal CHANGES only; zeroing a persistent
+    # state manufactured periodic fake exits/re-entries downstream.
+    _sig = result_df.iloc[:, opt_sig_col].values.copy()
+    _chg = np.where(np.concatenate([[True], _sig[1:] != _sig[:-1]]))[0]
+    last_trade_idx = -min_trade_interval - 1
+    for idx in _chg:
+        if _sig[idx] == 0:
+            continue
+        if idx - last_trade_idx < min_trade_interval:
+            _sig[idx] = _sig[idx-1] if idx > 0 else 0  # hold prior state
+        else:
+            last_trade_idx = idx
+    result_df.iloc[:, opt_sig_col] = _sig
 
     # 6. 应用止损策略
     if 'position' in result_df.columns and 'close' in result_df.columns:

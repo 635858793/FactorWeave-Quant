@@ -740,7 +740,10 @@ class StockService(CacheableService, ConfigurableService):
                 return True
             elif market_filter == "科创板" and stock_code.startswith('sh68'):
                 return True
-            elif market_filter == "北交所" and stock_code.startswith('bj8'):
+            elif market_filter == "北交所" and stock_code.lower().startswith(
+                    ('bj4', 'bj8', 'bj920')):
+                # Q34: Beijing codes are 43/83/87/88xxxx and the newer
+                # 920xxx; 'bj8' alone missed bj43xxxx and bj920xxx.
                 return True
             elif market_filter == "港股通" and stock_code.startswith('hk'):
                 return True

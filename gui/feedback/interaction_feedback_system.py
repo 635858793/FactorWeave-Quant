@@ -210,7 +210,7 @@ class ToastNotification(QFrame):
     def setup_timer(self):
         """设置定时器"""
         if self.config.auto_hide and self.config.duration > 0:
-            self.hide_timer = QTimer()
+            self.hide_timer = QTimer(self)
             self.hide_timer.setSingleShot(True)
             self.hide_timer.timeout.connect(self.close_notification)
             self.hide_timer.start(self.config.duration)
@@ -505,7 +505,7 @@ class LoadingSpinner(QLabel):
         self.setAlignment(Qt.AlignCenter)
 
         # 创建旋转动画
-        self.timer = QTimer()
+        self.timer = QTimer(self)
         self.timer.timeout.connect(self._rotate)
 
     def start_spinning(self):

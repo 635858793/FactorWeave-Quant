@@ -1243,7 +1243,7 @@ class ModernRiskControlCenterTab(QWidget):
             logger.info("增强风险监控已启动")
 
             # 启动定时更新
-            self.enhanced_update_timer = QTimer()
+            self.enhanced_update_timer = QTimer(self)
             self.enhanced_update_timer.timeout.connect(self.update_enhanced_risk_data)
             self.enhanced_update_timer.start(30000)  # 30秒更新一次
 
@@ -1535,14 +1535,7 @@ class ModernRiskControlCenterTab(QWidget):
         """更新AI预测"""
         try:
             # 这里可以调用AI服务获取预测结果
-            prediction_text = "AI风险预测结果:\n"
-            prediction_text += "• 市场风险预测: 未来24小时内风险水平可能上升15%\n"
-            prediction_text += "• 流动性风险预测: 保持稳定，无显著变化\n"
-            prediction_text += "• 集中度风险预测: 建议关注科技股集中度\n"
-            prediction_text += f"• 预测置信度: 85%\n"
-            prediction_text += f"• 最后更新: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}"
-
-            self.ai_prediction_text.setPlainText(prediction_text)
+            self.ai_prediction_text.setPlainText("AI风险预测未接入：无真实预测数据")
 
         except Exception as e:
             logger.error(f"更新AI预测失败: {e}")
@@ -1552,14 +1545,7 @@ class ModernRiskControlCenterTab(QWidget):
         try:
             # 获取异常检测结果
             # 这里使用模拟数据，实际应该从enhanced_risk_monitor获取
-            anomalies = [
-                {
-                    'timestamp': datetime.now().strftime('%H:%M:%S'),
-                    'type': '波动率异常',
-                    'severity': '中等',
-                    'description': '市场波动率超出正常范围'
-                }
-            ]
+            anomalies = []  # no real anomaly source wired
 
             self.anomaly_table.setRowCount(len(anomalies))
             for row, anomaly in enumerate(anomalies):
@@ -1574,14 +1560,7 @@ class ModernRiskControlCenterTab(QWidget):
     def _update_ai_suggestions(self):
         """更新AI建议"""
         try:
-            suggestions_text = "智能风险控制建议:\n"
-            suggestions_text += "1. 建议降低高风险资产的仓位权重\n"
-            suggestions_text += "2. 增加对冲策略以降低市场风险敞口\n"
-            suggestions_text += "3. 关注流动性较差的小盘股持仓\n"
-            suggestions_text += "4. 考虑增加现金储备以应对潜在风险\n"
-            suggestions_text += f"建议更新时间: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}"
-
-            self.ai_suggestions_text.setPlainText(suggestions_text)
+            self.ai_suggestions_text.setPlainText("智能建议未接入：无真实建议数据")
 
         except Exception as e:
             logger.error(f"更新AI建议失败: {e}")
@@ -1592,14 +1571,7 @@ class ModernRiskControlCenterTab(QWidget):
             # 获取风险情景
             scenarios = self.enhanced_risk_monitor.get_risk_scenarios(5) if self.enhanced_risk_monitor else []
 
-            if not scenarios:
-                # 使用模拟数据
-                scenarios = [
-                    {'name': '市场大幅下跌', 'probability': 0.15, 'impact': 0.8, 'risk_score': 0.6},
-                    {'name': '流动性危机', 'probability': 0.05, 'impact': 0.9, 'risk_score': 0.45},
-                    {'name': '行业轮动', 'probability': 0.3, 'impact': 0.4, 'risk_score': 0.35}
-                ]
-
+            
             self.scenarios_table.setRowCount(len(scenarios))
             for row, scenario in enumerate(scenarios):
                 self.scenarios_table.setItem(row, 0, QTableWidgetItem(scenario.get('name', '')))
@@ -1622,7 +1594,7 @@ class ModernRiskControlCenterTab(QWidget):
         """导出AI报告"""
         try:
             # 这里可以实现AI报告导出功能
-            QMessageBox.information(self, "导出成功", "AI风险分析报告已导出到本地文件")
+            QMessageBox.warning(self, "未导出", "AI报告导出未接入，未生成任何文件")
         except Exception as e:
             logger.error(f"导出AI报告失败: {e}")
             QMessageBox.warning(self, "导出失败", f"导出AI报告失败: {e}")
@@ -2533,7 +2505,7 @@ class ModernRiskControlCenterTab(QWidget):
         
         # 使用防抖机制，避免频繁计算
         if not hasattr(self, '_resize_timer'):
-            self._resize_timer = QTimer()
+            self._resize_timer = QTimer(self)
             self._resize_timer.setSingleShot(True)
             self._resize_timer.timeout.connect(self._update_responsive_layout)
         

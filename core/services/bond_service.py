@@ -71,25 +71,11 @@ class BondService(CacheableService, ConfigurableService):
             return self._get_default_bond_list(bond_type)
     
     def _get_default_bond_list(self, bond_type: Optional[str] = None) -> List[Dict[str, Any]]:
-        default_bonds = [
-            {'code': '019203', 'name': '21国债10', 'type': '国债', 'price': 100.45, 'yield': 2.89, 'maturity': 10.5},
-            {'code': '019215', 'name': '21国债15', 'type': '国债', 'price': 101.23, 'yield': 3.12, 'maturity': 15.2},
-            {'code': '019225', 'name': '22国债5', 'type': '国债', 'price': 99.87, 'yield': 2.56, 'maturity': 5.3},
-            {'code': '113009', 'name': '广汽转债', 'type': '可转债', 'price': 128.45, 'yield': 0.85, 'maturity': 5.8},
-            {'code': '128095', 'name': '恩捷转债', 'type': '可转债', 'price': 115.67, 'yield': 1.23, 'maturity': 5.2},
-            {'code': '127012', 'name': '招路转债', 'type': '可转债', 'price': 108.34, 'yield': 1.89, 'maturity': 6.1},
-            {'code': '136028', 'name': '华新水泥公司债', 'type': '企业债', 'price': 103.56, 'yield': 3.45, 'maturity': 7.5},
-            {'code': '136076', 'name': '国药控股公司债', 'type': '企业债', 'price': 102.34, 'yield': 3.12, 'maturity': 5.8},
-            {'code': '147592', 'name': '21深圳债', 'type': '地方政府债', 'price': 100.89, 'yield': 2.78, 'maturity': 10.0},
-            {'code': '155688', 'name': '22湖北债', 'type': '地方政府债', 'price': 101.12, 'yield': 2.95, 'maturity': 15.0},
-            {'code': '511010', 'name': '上证5年期国债ETF', 'type': '国债ETF', 'price': 1.234, 'yield': 2.45, 'maturity': 5.0},
-            {'code': '511880', 'name': '上证10年期国债ETF', 'type': '国债ETF', 'price': 2.345, 'yield': 2.89, 'maturity': 10.0},
-        ]
-        
-        if bond_type:
-            return [b for b in default_bonds if b.get('type') == bond_type]
-        return default_bonds
-    
+        # No hard-coded prices/yields: without a real data source the honest
+        # answer is an empty list, not stale invented quotes.
+        logger.warning("债券数据源不可用，返回空列表（不使用硬编码价格/收益率）")
+        return []
+
     def get_kline_data(self, bond_code: str, period: str = 'D',
                        count: int = 365) -> pd.DataFrame:
         self._ensure_initialized()
@@ -209,58 +195,18 @@ class BondService(CacheableService, ConfigurableService):
     def calculate_bond_duration(self, bond_code: str,
                                yield_to_maturity: Optional[float] = None) -> Optional[Dict[str, Any]]:
         self._ensure_initialized()
-        
-        try:
-            bond_info = self.get_bond_info(bond_code)
-            if not bond_info:
-                return None
-            
-            maturity = bond_info.get('maturity', 0)
-            coupon = bond_info.get('yield', 0) * 0.01
-            ytm = yield_to_maturity or bond_info.get('yield', 0)
-            
-            if maturity <= 0:
-                return None
-            
-            duration = maturity * (1 + coupon / ytm) / (1 + ytm)
-            
-            return {
-                'bond_code': bond_code,
-                'bond_name': bond_info.get('name', bond_code),
-                'maturity': maturity,
-                'coupon': coupon * 100,
-                'yield_to_maturity': ytm,
-                'duration': round(duration, 2),
-                'modified_duration': round(duration / (1 + ytm), 2),
-            }
-        except Exception as e:
-            logger.error(f"计算债券久期失败: {bond_code}, {e}")
-            return None
-    
+        # Duration needs coupon schedule/cash-flow dates; bond_info only has
+        # maturity/yield snapshots, so any number here would be fabricated.
+        logger.warning(f"债券 {bond_code} 缺少票息现金流日程，无法真实计算久期")
+        return None
+
     def get_bond_conversion_price(self, convertible_code: str) -> Optional[Dict[str, Any]]:
         self._ensure_initialized()
-        
-        conversion_map = {
-            '113009': {'stock_code': '601238', 'conversion_ratio': 18.52, 'conversion_price': 5.40},
-            '128095': {'stock_code': '002812', 'conversion_ratio': 15.21, 'conversion_price': 6.58},
-            '127012': {'stock_code': '601965', 'conversion_ratio': 20.15, 'conversion_price': 4.96},
-        }
-        
-        conversion_info = conversion_map.get(convertible_code)
-        if conversion_info:
-            bond_info = self.get_bond_info(convertible_code)
-            return {
-                'bond_code': convertible_code,
-                'bond_name': bond_info.get('name', convertible_code) if bond_info else convertible_code,
-                'stock_code': conversion_info['stock_code'],
-                'conversion_ratio': conversion_info['conversion_ratio'],
-                'conversion_price': conversion_info['conversion_price'],
-                'current_price': bond_info.get('price', 0) if bond_info else 0,
-                'conversion_value': conversion_info['conversion_ratio'] * 100 / conversion_info['conversion_price'] if conversion_info.get('conversion_price') else 0,
-            }
-        
+        # Conversion terms change with corporate actions; no live source is
+        # wired here, so do not serve a stale hard-coded map.
+        logger.warning(f"可转债 {convertible_code} 转股条款无真实数据源，返回 None")
         return None
-    
+
     def get_realtime_quote(self, bond_code: str) -> Optional[Dict[str, Any]]:
         self._ensure_initialized()
         

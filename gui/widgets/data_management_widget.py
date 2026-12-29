@@ -386,7 +386,7 @@ class DownloadTaskWidget(QWidget):
 
     def setup_timer(self):
         """设置定时器"""
-        self.update_timer = QTimer()
+        self.update_timer = QTimer(self)
         self.update_timer.timeout.connect(self.update_task_progress)
         self.update_timer.start(1000)  # 每秒更新一次
 

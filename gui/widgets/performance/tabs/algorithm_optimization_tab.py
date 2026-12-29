@@ -96,7 +96,7 @@ class ModernAlgorithmOptimizationTab(QWidget):
         # 异步数据收集和模块缓存
         self.executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="AlgorithmMonitor")
         self._module_cache = {}  # 缓存导入的模块
-        self.jit_monitoring_timer = QTimer()
+        self.jit_monitoring_timer = QTimer(self)
         self.jit_monitoring_timer.timeout.connect(self._collect_jit_data_async)
 
         # 延迟导入并初始化主题管理器

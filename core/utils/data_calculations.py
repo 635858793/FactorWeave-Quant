@@ -132,7 +132,7 @@ def calculate_vwap(high: pd.Series, low: pd.Series, close: pd.Series,
 
         # VWAP
         vwap = cumulative_volume_price / cumulative_volume
-        return vwap.fillna(method='ffill')
+        return vwap.ffill()
     except Exception as e:
         logger.error(f"计算VWAP失败: {e}")
         return pd.Series([0.0] * len(close), index=close.index)

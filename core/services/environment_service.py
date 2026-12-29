@@ -554,61 +554,31 @@ class EnvironmentService(BaseService):
             logger.error(f"Failed to initialize system integration: {e}")
 
     def _integrate_module(self, module_name: str) -> bool:
-        """集成单个模块"""
-        # 这里模拟模块集成过程
-        # 在实际实现中，会根据模块名加载和配置相应的模块
-
+        """Probe the real module; status reflects import success only."""
+        targets = {
+            "data_pipeline": "core.services.unified_data_manager",
+            "database_manager": "core.database.duckdb_manager",
+            "field_mapping": "core.data.field_mapping_engine",
+            "performance_monitor": "core.performance.unified_monitor",
+            "cache_system": "core.services.cache_service",
+        }
+        target = targets.get(module_name)
+        if target is None:
+            return False
         try:
-            if module_name == "data_pipeline":
-                # 模拟数据管道集成
-                self._integrated_modules[module_name] = {
-                    "status": "active",
-                    "version": "1.0.0",
-                    "initialized_at": datetime.now()
-                }
-                return True
-
-            elif module_name == "database_manager":
-                # 模拟数据库管理器集成
-                self._integrated_modules[module_name] = {
-                    "status": "active",
-                    "connections": ["sqlite", "duckdb"],
-                    "initialized_at": datetime.now()
-                }
-                return True
-
-            elif module_name == "field_mapping":
-                # 模拟字段映射引擎集成
-                self._integrated_modules[module_name] = {
-                    "status": "active",
-                    "mappings_loaded": 150,
-                    "initialized_at": datetime.now()
-                }
-                return True
-
-            elif module_name == "performance_monitor":
-                # 模拟性能监控集成
-                self._integrated_modules[module_name] = {
-                    "status": "active",
-                    "metrics_count": 25,
-                    "initialized_at": datetime.now()
-                }
-                return True
-
-            elif module_name == "cache_system":
-                # 模拟缓存系统集成
-                self._integrated_modules[module_name] = {
-                    "status": "active",
-                    "cache_size_mb": 512,
-                    "initialized_at": datetime.now()
-                }
-                return True
-
-            return False
-
+            __import__(target)
         except Exception as e:
-            logger.error(f"Failed to integrate module {module_name}: {e}")
+            logger.warning(f"Module {module_name} ({target}) unavailable: {e}")
+            self._integrated_modules[module_name] = {
+                "status": "unavailable", "module": target,
+                "error": str(e), "checked_at": datetime.now(),
+            }
             return False
+        self._integrated_modules[module_name] = {
+            "status": "importable", "module": target,
+            "checked_at": datetime.now(),
+        }
+        return True
 
     def _start_monitoring(self) -> None:
         """启动环境监控"""

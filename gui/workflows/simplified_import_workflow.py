@@ -22,12 +22,12 @@ import threading
 
 class WorkflowStep(Enum):
     """工作流步骤枚举"""
-    WELCOME = "welcome"
-    DATA_SOURCE = "data_source"
-    QUICK_CONFIG = "quick_config"
-    PREVIEW = "preview"
-    EXECUTION = "execution"
-    COMPLETION = "completion"
+    WELCOME = 0
+    DATA_SOURCE = 1
+    QUICK_CONFIG = 2
+    PREVIEW = 3
+    EXECUTION = 4
+    COMPLETION = 5
 
 
 class ImportMode(Enum):
@@ -166,7 +166,7 @@ class TemplateManager:
         """保存模板"""
         try:
             self.templates[template.template_id] = template
-            logger.info(f"模板已保存: {template.name}")
+            logger.info(f"模板已存入内存（未持久化）: {template.name}")
             return True
         except Exception as e:
             logger.error(f"保存模板失败: {e}")
@@ -213,9 +213,9 @@ class WelcomePage(QWizardPage):
         template_desc = QLabel("使用预设模板，快速导入常见数据类型")
         template_desc.setStyleSheet("color: #666; margin-left: 20px;")
 
-        self.mode_group.addButton(self.quick_mode, ImportMode.QUICK.value)
-        self.mode_group.addButton(self.guided_mode, ImportMode.GUIDED.value)
-        self.mode_group.addButton(self.template_mode, ImportMode.TEMPLATE.value)
+        self.mode_group.addButton(self.quick_mode, 0)
+        self.mode_group.addButton(self.guided_mode, 1)
+        self.mode_group.addButton(self.template_mode, 2)
 
         mode_layout.addWidget(self.quick_mode)
         mode_layout.addWidget(quick_desc)
@@ -262,9 +262,9 @@ class WelcomePage(QWizardPage):
     def get_selected_mode(self) -> ImportMode:
         """获取选择的模式"""
         button_id = self.mode_group.checkedId()
-        if button_id == ImportMode.QUICK.value:
+        if button_id == 0:
             return ImportMode.QUICK
-        elif button_id == ImportMode.GUIDED.value:
+        elif button_id == 1:
             return ImportMode.GUIDED
         else:
             return ImportMode.TEMPLATE
@@ -315,10 +315,10 @@ class DataSourcePage(QWizardPage):
         self.api_radio = QRadioButton("API接口")
         self.api_radio.setIcon(QIcon(""))
 
-        self.source_group.addButton(self.csv_radio, DataSourceType.CSV_FILE.value)
-        self.source_group.addButton(self.excel_radio, DataSourceType.EXCEL_FILE.value)
-        self.source_group.addButton(self.db_radio, DataSourceType.DATABASE.value)
-        self.source_group.addButton(self.api_radio, DataSourceType.API.value)
+        self.source_group.addButton(self.csv_radio, 0)
+        self.source_group.addButton(self.excel_radio, 1)
+        self.source_group.addButton(self.db_radio, 2)
+        self.source_group.addButton(self.api_radio, 3)
 
         source_layout.addWidget(self.csv_radio, 0, 0)
         source_layout.addWidget(self.excel_radio, 0, 1)
@@ -409,13 +409,12 @@ class DataSourcePage(QWizardPage):
         except Exception as e:
             self.preview_text.setPlainText(f"预览失败: {str(e)}")
 
+
     def get_selected_source_type(self) -> DataSourceType:
-        """获取选择的数据源类型"""
-        button_id = self.source_group.checkedId()
-        for source_type in DataSourceType:
-            if source_type.value == button_id:
-                return source_type
-        return DataSourceType.CSV_FILE
+        mapping = [DataSourceType.CSV_FILE, DataSourceType.EXCEL_FILE,
+                   DataSourceType.DATABASE, DataSourceType.API]
+        idx = self.source_group.checkedId()
+        return mapping[idx] if 0 <= idx < len(mapping) else DataSourceType.CSV_FILE
 
     def get_file_path(self) -> str:
         """获取文件路径"""
@@ -522,10 +521,9 @@ class QuickConfigPage(QWizardPage):
             self.encoding_combo.setCurrentText("自动检测")
             self.skip_errors.setChecked(True)
 
+
     def _save_preset(self):
-        """保存预设"""
-        # 这里可以实现保存用户自定义预设的逻辑
-        QMessageBox.information(self, "提示", "预设配置已保存")
+        QMessageBox.warning(self, "不可用", "预设持久化未接入，未保存预设。")
 
     def get_config(self) -> Dict[str, Any]:
         """获取配置"""
@@ -656,14 +654,24 @@ class ExecutionPage(QWizardPage):
         # 控制按钮
         control_layout = QHBoxLayout()
 
-        self.pause_btn = QPushButton("暂停")
+        self.pause_btn = QPushButton("暂停（未接入）")
+        self.pause_btn.setEnabled(False)
         self.cancel_btn = QPushButton("取消")
+        self.cancel_btn.setEnabled(False)
 
         control_layout.addStretch()
         control_layout.addWidget(self.pause_btn)
         control_layout.addWidget(self.cancel_btn)
 
         layout.addLayout(control_layout)
+
+    import_succeeded = False
+
+    def isComplete(self) -> bool:
+        return bool(getattr(self, 'import_succeeded', False))
+
+    def nextId(self) -> int:
+        return -1  # 桩实现不允许进入完成页
 
     def start_import(self, config: Dict[str, Any]):
         logger.warning("导入引擎不可用，简化导入工作流为桩实现。请配置数据导入引擎以启用真实导入功能。")
@@ -679,32 +687,10 @@ class ExecutionPage(QWizardPage):
         timestamp = datetime.now().strftime("%H:%M:%S")
         self.log_text.append(f"[{timestamp}] 导入引擎不可用，导入操作已中止\n")
 
+
     def _update_progress(self):
-        """更新进度"""
-        self.progress += 2
-        self.overall_progress.setValue(self.progress)
-
-        if self.progress <= 20:
-            self.current_task.setText("正在验证数据格式...")
-        elif self.progress <= 40:
-            self.current_task.setText("正在解析数据...")
-        elif self.progress <= 60:
-            self.current_task.setText("正在执行质量检查...")
-        elif self.progress <= 80:
-            self.current_task.setText("正在写入数据库...")
-        elif self.progress <= 100:
-            self.current_task.setText("正在创建索引...")
-
-        # 添加日志
-        if self.progress % 10 == 0:
-            timestamp = datetime.now().strftime("%H:%M:%S")
-            log_msg = f"[{timestamp}] 已处理 {self.progress}% 的数据\n"
-            self.log_text.append(log_msg)
-
-        if self.progress >= 100:
-            self.timer.stop()
-            self.current_task.setText("导入完成！")
-            self.wizard().next()
+        # 已删除定时器假进度：无导入引擎时不推进、不跳完成页
+        self._update_progress_abort()
 
 
 class CompletionPage(QWizardPage):
@@ -712,8 +698,8 @@ class CompletionPage(QWizardPage):
 
     def __init__(self):
         super().__init__()
-        self.setTitle("导入完成")
-        self.setSubTitle("数据导入已成功完成")
+        self.setTitle("未导入")
+        self.setSubTitle("导入引擎未接入，未执行导入")
 
         self.setup_ui()
 
@@ -724,11 +710,11 @@ class CompletionPage(QWizardPage):
         # 成功图标和消息
         success_layout = QHBoxLayout()
 
-        success_icon = QLabel("[SUCCESS]")
+        success_icon = QLabel("[未导入]")
         success_icon.setFont(QFont("Arial", 48))
         success_icon.setAlignment(Qt.AlignCenter)
 
-        success_msg = QLabel("数据导入成功完成！")
+        success_msg = QLabel("未执行导入（引擎未接入）")
         success_msg.setFont(QFont("Microsoft YaHei UI", 16, QFont.Bold))
         success_msg.setAlignment(Qt.AlignCenter)
 
@@ -741,10 +727,10 @@ class CompletionPage(QWizardPage):
         result_group = QGroupBox("导入结果")
         result_layout = QFormLayout(result_group)
 
-        self.imported_records = QLabel("1,234 条")
-        self.failed_records = QLabel("0 条")
-        self.import_time = QLabel("2 分 35 秒")
-        self.data_quality = QLabel("优秀 (98.5%)")
+        self.imported_records = QLabel("—")
+        self.failed_records = QLabel("—")
+        self.import_time = QLabel("—")
+        self.data_quality = QLabel("—")
 
         result_layout.addRow("成功导入:", self.imported_records)
         result_layout.addRow("失败记录:", self.failed_records)
@@ -757,9 +743,11 @@ class CompletionPage(QWizardPage):
         action_group = QGroupBox("后续操作")
         action_layout = QVBoxLayout(action_group)
 
-        self.view_data_btn = QPushButton("查看导入的数据")
-        self.quality_report_btn = QPushButton("查看质量报告")
-        self.save_template_btn = QPushButton("保存为模板")
+        self.view_data_btn = QPushButton("查看导入的数据（未接入）")
+        self.quality_report_btn = QPushButton("查看质量报告（未接入）")
+        self.save_template_btn = QPushButton("保存为模板（未接入）")
+        for _b in (self.view_data_btn, self.quality_report_btn, self.save_template_btn):
+            _b.setEnabled(False)
 
         action_layout.addWidget(self.view_data_btn)
         action_layout.addWidget(self.quality_report_btn)
@@ -855,11 +843,10 @@ class SimplifiedImportWizard(QWizard):
 
         return config
 
+
     def _on_wizard_finished(self, result: int):
-        """向导完成处理"""
-        if result == QWizard.Accepted:
-            config = self._collect_config()
-            self.import_completed.emit(config)
+        if result == QWizard.Accepted and getattr(self.execution_page, 'import_succeeded', False):
+            self.import_completed.emit(self._collect_config())
         else:
             self.import_cancelled.emit()
 

@@ -221,6 +221,12 @@ _SEED_INDICATOR_PARAMS = [
 
 ALLOWED_AST_NODES = frozenset({
     ast.Module,
+    # Custom indicator code defines a function (_compile_custom_function
+    # execs it and looks the name up); without these every custom
+    # indicator was rejected. File-IO attributes stay denied below.
+    ast.FunctionDef,
+    ast.arguments,
+    ast.arg,
     ast.Expr,
     ast.Assign,
     ast.AugAssign,
@@ -293,6 +299,12 @@ ALLOWED_BUILTIN_NAMES = frozenset({
 })
 
 
+_DENIED_ATTRS = frozenset({
+    'eval', 'exec', 'compile', 'open', 'system', 'popen', 'remove',
+    'unlink', 'rename', 'mkdir', 'rmdir', 'connect', 'request', 'urlopen',
+})
+
+
 def _validate_ast(code: str) -> None:
     try:
         tree = ast.parse(code, mode='exec')
@@ -306,6 +318,11 @@ def _validate_ast(code: str) -> None:
         if isinstance(node, ast.Attribute):
             if isinstance(node.attr, str) and node.attr.startswith('__'):
                 raise ValueError(f"算法代码不允许访问双下划线属性: {node.attr}")
+            # pd.read_csv/df.to_csv/np.save etc. are plain Attribute calls:
+            # without this, DB-stored indicator code = arbitrary file IO.
+            if node.attr.startswith('_') or node.attr in _DENIED_ATTRS or node.attr.startswith(
+                    ('read_', 'to_', 'save', 'load', 'dump')):
+                raise ValueError(f"算法代码不允许文件/序列化属性: {node.attr}")
 
         if type(node) not in ALLOWED_AST_NODES:
             raise ValueError(f"算法代码包含不支持的语法结构: {type(node).__name__}")
@@ -548,7 +565,8 @@ class UnifiedIndicatorService:
             # 确保数据库目录存在
             os.makedirs(os.path.dirname(self.db_path), exist_ok=True)
             
-            self.conn = sqlite3.connect(self.db_path)
+            self.conn = sqlite3.connect(self.db_path, check_same_thread=False)
+            self._db_lock=__import__('threading').RLock()
             self.conn.row_factory = sqlite3.Row  # 使用字典式访问
             logger.info(f" 连接到统一数据库: {self.db_path}")
             
@@ -915,16 +933,10 @@ class UnifiedIndicatorService:
         import hashlib
 
         # 使用数据的形状和部分内容生成哈希
-        shape_str = str(data.shape)
-        if not data.empty:
-            # 使用首尾几行数据生成哈希
-            sample_data = pd.concat([data.head(3), data.tail(3)])
-            content_str = str(sample_data.values.tobytes())
-        else:
-            content_str = "empty"
-
-        hash_string = f"{shape_str}|{content_str}"
-        return hashlib.md5(hash_string.encode()).hexdigest()[:16]
+        if data.empty: return hashlib.sha256(b'empty').hexdigest()[:32]
+        h=hashlib.sha256(); h.update(str(list(data.columns)).encode())
+        h.update(pd.util.hash_pandas_object(data,index=True).values.tobytes())
+        return h.hexdigest()[:32]
 
     # ==================== 基础查询方法 ====================
 
@@ -1262,13 +1274,16 @@ class UnifiedIndicatorService:
 
     def _compile_custom_function(self, code: str, function_name: str) -> Optional[Callable]:
         """编译自定义函数"""
-        cache_key = f"{function_name}_{hash(code)}"
+        cache_key = f"{function_name}_{__import__('hashlib').sha256(code.encode()).hexdigest()}"
 
         if cache_key in self._custom_functions:
             return self._custom_functions[cache_key]
 
         try:
-            namespace = {'np': np, 'pd': pd, '__builtins__': {}}
+            import builtins as _b
+            namespace = {'np': np, 'pd': pd, '__builtins__': {
+                n: getattr(_b, n) for n in ALLOWED_BUILTIN_NAMES
+                if hasattr(_b, n)}}
             _validate_ast(code)
             exec(code, namespace)
 
@@ -1277,6 +1292,7 @@ class UnifiedIndicatorService:
                 return None
 
             func = namespace[function_name]
+            if len(self._custom_functions)>=256: self._custom_functions.pop(next(iter(self._custom_functions)))
             self._custom_functions[cache_key] = func
             return func
 

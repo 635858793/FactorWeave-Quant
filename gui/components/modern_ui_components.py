@@ -709,7 +709,7 @@ class RealtimeIndicator(QWidget):
         self._setup_ui()
         self._apply_style()
         
-        self.blink_timer = QTimer()
+        self.blink_timer = QTimer(self)
         self.blink_timer.timeout.connect(self._blink)
         self.blink_visible = True
         

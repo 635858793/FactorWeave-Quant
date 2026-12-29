@@ -217,12 +217,12 @@ class AssetSeparatedDatabaseManager:
                     data_source VARCHAR NOT NULL,
                     timestamp TIMESTAMP NOT NULL,
                     frequency VARCHAR NOT NULL DEFAULT '1d',
-                    
-                    -- 基础OHLCV字段（A股标准：2位小数）
-                    open DECIMAL(10,2) NOT NULL,
-                    high DECIMAL(10,2) NOT NULL,
-                    low DECIMAL(10,2) NOT NULL,
-                    close DECIMAL(10,2) NOT NULL,
+                    adj_type VARCHAR NOT NULL DEFAULT 'none',
+                    adj_source VARCHAR,
+                    open DOUBLE NOT NULL,
+                    high DOUBLE NOT NULL,
+                    low DOUBLE NOT NULL,
+                    close DOUBLE NOT NULL,
                     volume BIGINT DEFAULT 0,
                     amount DECIMAL(18,2) DEFAULT 0,
                     
@@ -246,7 +246,7 @@ class AssetSeparatedDatabaseManager:
                     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                     
-                    PRIMARY KEY (symbol, data_source, timestamp, frequency)
+                    PRIMARY KEY (symbol, data_source, timestamp, frequency, adj_type)
                 )
             """,
 
@@ -1864,7 +1864,7 @@ class AssetSeparatedDatabaseManager:
 
             # 需要添加的复权字段
             migration_columns = {
-                'adj_type': 'VARCHAR(10)',
+                'adj_type': "VARCHAR DEFAULT 'none'",
                 'adj_source': 'VARCHAR(20)'
             }
 
@@ -1876,6 +1876,10 @@ class AssetSeparatedDatabaseManager:
                     conn.execute(alter_sql)
                     logger.info(f"[表结构迁移] {table_name} 添加字段: {column_name} {column_type}")
 
+            try:
+                conn.execute(f"UPDATE {table_name} SET adj_type='none' WHERE adj_type IS NULL")
+            except Exception:
+                pass
         except Exception as e:
             logger.warning(f"表结构迁移失败 {table_name}: {e}")
 
@@ -1903,13 +1907,13 @@ class AssetSeparatedDatabaseManager:
                     turnover DOUBLE,
                     adj_close DOUBLE,
                     adj_factor DOUBLE DEFAULT 1.0,
-                    adj_type VARCHAR(10),    -- 复权类型 (qfq/hfq/none)
+                    adj_type VARCHAR NOT NULL DEFAULT 'none',
                     adj_source VARCHAR(20),  -- 复权数据来源 (plugin/calculated)
                     turnover_rate DOUBLE,
                     vwap DOUBLE,
                     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                    PRIMARY KEY (symbol, data_source, timestamp, frequency)
+                    PRIMARY KEY (symbol, data_source, timestamp, frequency, adj_type)
                 )
             """
         elif data_type == DataType.REAL_TIME_QUOTE:
@@ -2340,11 +2344,16 @@ class AssetSeparatedDatabaseManager:
                         # 获取需要插入的字段（排除updated_at，使用数据库默认值）
                         insert_fields = [col for col in insert_columns if col not in ['updated_at', 'created_at']]
                         
+                        _pk=['symbol','data_source','timestamp','frequency','adj_type']
+                        _upd=[c for c in insert_fields if c not in _pk]
+                        _conf=', '.join(f'"{c}"' for c in _pk if c in insert_fields)
+                        _set=', '.join(f'"{c}"=excluded."{c}"' for c in _upd)
                         sql = f"""
-                            INSERT OR REPLACE INTO {table_name} ({', '.join(f'"{col}"' for col in insert_fields)})
+                            INSERT INTO {table_name} ({', '.join(f'"{col}"' for col in insert_fields)})
                             SELECT {', '.join(f'"{col}"' for col in insert_fields)} FROM {temp_table}
-                        """
-                        logger.debug(f"[K线数据批量插入] 使用 INSERT OR REPLACE，插入列数: {len(insert_fields)}")
+                            ON CONFLICT ({_conf}) DO UPDATE SET {_set}
+                        """ if _set else f'INSERT INTO {table_name} ({", ".join(insert_fields)}) SELECT {", ".join(insert_fields)} FROM {temp_table} ON CONFLICT DO NOTHING'
+                        logger.debug(f"[K线数据批量插入] ON CONFLICT DO UPDATE(保留未提供列)，列数: {len(insert_fields)}")
 
                     elif data_type == DataType.REAL_TIME_QUOTE:
                         # 实时行情使用symbol和timestamp作为唯一键

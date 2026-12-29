@@ -1,5 +1,4 @@
-from loguru import logger
-#!/usr/bin/env python
+#!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
 合适的买卖点交易系统 - 依赖安装脚本
@@ -9,10 +8,14 @@ from loguru import logger
 - 可视化依赖 (seaborn, PyQt5, PyQtWebEngine)
 """
 
+import logging
 import sys
 import subprocess
 import os
 from pathlib import Path
+
+logging.basicConfig(level=logging.INFO, format="%(message)s")
+logger = logging.getLogger(__name__)
 
 def install_package(package_name):
     """安装指定的包"""
@@ -55,21 +58,21 @@ def main():
     logger.info("3. PyQt5 (用于GUI界面)")
     logger.info("4. PyQtWebEngine (用于GUI中的Web内容)")
 
-    choice = input("是否继续安装？(y/n): ")
-    if choice.lower() != 'y':
-        logger.info("安装已取消")
-        return
+    if "--yes" not in sys.argv[1:]:
+        choice = input("是否继续安装？(y/n): ")
+        if choice.lower() != 'y':
+            logger.info("安装已取消")
+            return 0
 
-    # 安装基础依赖
-    install_from_requirements(requirements_file)
-
-    # 安装额外依赖
+    ok = install_from_requirements(requirements_file)
     extra_packages = ["seaborn", "PyQt5", "PyQtWebEngine"]
     for package in extra_packages:
-        install_package(package)
-
+        ok = install_package(package) and ok
+    if not ok:
+        logger.error("部分依赖安装失败，请查看上方日志后手动安装。")
+        return 1
     logger.info("\n所有依赖安装完成！")
-    logger.info("现在您可以运行 run_trading_gui.py 启动系统了。")
+    logger.info("现在您可以运行 python main.py 启动系统了。")
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main() or 0)

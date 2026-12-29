@@ -21,7 +21,17 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
 import pandas as pd
-from PyQt5.QtCore import QObject, pyqtSignal, QTimer
+try:
+    from PyQt5.QtCore import QObject, pyqtSignal, QTimer
+except Exception:  # headless/API: no Qt
+    class QObject:
+        def __init__(self,*a,**k): pass
+    def pyqtSignal(*a,**k):
+        class _S:
+            def emit(self,*a,**k): pass
+            def connect(self,*a,**k): pass
+        return _S()
+    QTimer=None
 
 from .unified_data_manager import UnifiedDataManager
 
@@ -649,8 +659,8 @@ class SectorFundFlowService(QObject):
                 self._current_source = self._optimal_sources[0]
                 logger.info(f"自动选择最优数据源: {self._current_source}")
             else:
-                logger.warning("未发现支持板块资金流的数据源，将使用模拟数据")
-                self._current_source = "mock"
+                logger.warning("未发现支持板块资金流的数据源，当前无可用数据源")
+                self._current_source = None
 
         except Exception as e:
             logger.error(f"[ERROR] 输出检测结果失败: {e}")
@@ -661,7 +671,7 @@ class SectorFundFlowService(QObject):
             logger.warning("设置降级数据源方案...")
 
             # 尝试默认的降级顺序
-            fallback_order = ['akshare', 'eastmoney', 'mock']
+            fallback_order = ['akshare', 'eastmoney']
 
             for source_id in fallback_order:
                 # 由于没有data_manager，直接设置到特定数据源
@@ -670,20 +680,20 @@ class SectorFundFlowService(QObject):
                     logger.info(f"降级使用数据源: {source_id}")
                     return
 
-            # 最终降级到模拟模式
-            self._current_source = "mock"
-            logger.info("ℹ️ 降级到模拟数据模式")
+            self._current_source = None
+            logger.warning("无可用板块资金流数据源（不使用模拟数据）")
 
         except Exception as e:
             logger.error(f"[ERROR] 设置降级方案失败: {e}")
-            self._current_source = "mock"
+            self._current_source = None
 
     def _get_data_with_smart_routing(self, indicator: str = "今日") -> pd.DataFrame:
         """使用智能路由获取板块资金流数据"""
         try:
             # 优先使用TET框架进行智能路由
-            if self._try_tet_data_acquisition(indicator) is not None:
-                return self._try_tet_data_acquisition(indicator)
+            tet_df = self._try_tet_data_acquisition(indicator)
+            if tet_df is not None:
+                return tet_df
 
             # 降级到最优传统数据源
             return self._try_optimal_legacy_sources(indicator)

@@ -61,7 +61,7 @@ class BettaFishDashboard(QWidget):
         self._monitoring_service = None
         
         # 定时器用于刷新仪表板
-        self._update_timer = QTimer()
+        self._update_timer = QTimer(self)
         self._update_timer.timeout.connect(self._update_dashboard)
         
         # 存储各个面板

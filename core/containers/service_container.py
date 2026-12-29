@@ -5,6 +5,7 @@
 """
 
 import threading
+import contextvars
 from typing import Any, Callable, Dict, List, Optional, Type, TypeVar, Union
 from .service_registry import ServiceRegistry, ServiceInfo, ServiceScope
 from loguru import logger
@@ -30,7 +31,8 @@ class ServiceContainer:
         self._instances: Dict[Type, Any] = {}
         self._scoped_instances: Dict[str, Dict[Type, Any]] = {}
         self._lock = threading.RLock()
-        self._current_scope: Optional[str] = None
+        self._scope_var=contextvars.ContextVar('svc_scope',default=None)
+        self._scope_stack=[]
         self._resolving: set = set()  # 用于检测循环依赖
 
     @property
@@ -397,12 +399,10 @@ class ServiceContainer:
 
     def _get_scoped(self, service_info: ServiceInfo) -> Any:
         """获取作用域实例"""
-        if self._current_scope is None:
-            # 如果没有当前作用域，当作单例处理
+        _scope=self._scope_var.get()
+        if _scope is None:
             return self._get_singleton(service_info)
-
-        scope_instances = self._scoped_instances.setdefault(
-            self._current_scope, {})
+        scope_instances = self._scoped_instances.setdefault(_scope, {})
 
         if service_info.service_type in scope_instances:
             return scope_instances[service_info.service_type]
@@ -489,8 +489,8 @@ class ServiceContainer:
                     logger.error(f"Error calling {method_name} on instance: {e}")
 
     def _enter_scope(self, scope_name: str) -> None:
-        """进入作用域"""
-        self._current_scope = scope_name
+        self._scope_stack.append(self._scope_var.get())
+        self._scope_var.set(scope_name)
         if scope_name not in self._scoped_instances:
             self._scoped_instances[scope_name] = {}
 
@@ -502,7 +502,7 @@ class ServiceContainer:
                 self._dispose_instance(instance)
             del self._scoped_instances[scope_name]
 
-        self._current_scope = None
+        self._scope_var.set(self._scope_stack.pop() if self._scope_stack else None)
 
     def __enter__(self):
         return self

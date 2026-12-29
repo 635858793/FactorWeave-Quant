@@ -36,7 +36,7 @@ from PyQt5.QtWidgets import (
 from PyQt5.QtCore import (
     Qt, pyqtSignal, QTimer, QThread, QMutex, QMutexLocker,
     QPropertyAnimation, QEasingCurve, QParallelAnimationGroup,
-    QDateTime, QTime, QDate, QSize
+    QDateTime, QTime, QDate, QSize, QSettings
 )
 from PyQt5.QtGui import (
     QFont, QColor, QPalette, QPixmap, QIcon, QPainter, QBrush, QPen,
@@ -130,10 +130,10 @@ class AIModelInfo:
     name: str
     version: str
     status: AIServiceStatus = AIServiceStatus.INACTIVE
-    accuracy: float = 0.0
+    accuracy: Optional[float] = None  # None=未知，显示—，禁止默认编造
     last_trained: Optional[datetime] = None
-    prediction_count: int = 0
-    error_rate: float = 0.0
+    prediction_count: Optional[int] = None
+    error_rate: Optional[float] = None
     confidence_threshold: float = 0.8
     metadata: Dict[str, Any] = field(default_factory=dict)
 
@@ -175,7 +175,7 @@ class AIStatusWidget(QWidget):
         overview_layout = QGridLayout(overview_group)
 
         # AI服务状态指示器
-        self.ai_status_label = QLabel("🟢 AI服务运行中")
+        self.ai_status_label = QLabel("⚪ AI服务状态未知")
         self.ai_status_label.setStyleSheet("""
             QLabel {
                 font-size: 14px;
@@ -250,9 +250,9 @@ class AIStatusWidget(QWidget):
         controls_layout.addWidget(refresh_btn)
 
         # 重新训练按钮
-        retrain_btn = QPushButton("🎓 重新训练")
-        retrain_btn.clicked.connect(self.retrain_models)
-        controls_layout.addWidget(retrain_btn)
+        self.retrain_btn = QPushButton("🎓 重新训练")
+        self.retrain_btn.clicked.connect(self.retrain_models)
+        controls_layout.addWidget(self.retrain_btn)
 
         # 导出报告按钮
         export_btn = QPushButton("导出报告")
@@ -268,169 +268,59 @@ class AIStatusWidget(QWidget):
 
     def setup_timer(self):
         """设置定时器"""
-        self.update_timer = QTimer()
+        self.update_timer = QTimer(self)
         self.update_timer.timeout.connect(self.update_status_display)
         self.update_timer.start(5000)  # 每5秒更新一次
 
+
     def load_real_models(self):
-        """修复：加载真实模型数据（使用get_enhanced_model_info获取真实数据）"""
-        try:
-            if self.ai_prediction_service:
-                models = []
-
-                # 修复：使用get_enhanced_model_info获取真实模型信息
+        """只展示服务真实返回；缺失指标为 None（显示—），服务级计数不按模型重复累加。"""
+        self._service_total_predictions = None
+        self._service_accuracy = None
+        models = {}
+        if self.ai_prediction_service:
+            try:
+                info = self.ai_prediction_service.get_enhanced_model_info() or {}
+            except Exception as e:
+                logger.warning(f"获取增强模型信息失败: {e}") if logger else None
+                info = {}
+            metrics = info.get('performance_metrics') or {}
+            def _num(key):
+                v = metrics.get(key)
                 try:
-                    model_info = self.ai_prediction_service.get_enhanced_model_info()
-                    performance_metrics = model_info.get('performance_metrics', {})
-
-                    # 获取可用模型列表
-                    available_models = model_info.get('available_models', [])
-
-                    # 修复：从性能指标中获取真实数据（安全的类型转换）
-                    accuracy = performance_metrics.get('prediction_accuracy', 0.75)
-                    if not isinstance(accuracy, (int, float)):
-                        try:
-                            accuracy = float(accuracy) if accuracy else 0.75
-                        except (ValueError, TypeError):
-                            accuracy = 0.75
-                    accuracy = max(0.0, min(1.0, float(accuracy)))  # 限制在0-1之间
-
-                    total_predictions = performance_metrics.get('total_predictions', 0) or 0
-                    if not isinstance(total_predictions, int):
-                        try:
-                            total_predictions = int(total_predictions) if total_predictions else 0
-                        except (ValueError, TypeError):
-                            total_predictions = 0
-                    total_predictions = max(0, total_predictions)
-
-                    successful_predictions = performance_metrics.get('successful_predictions', 0) or 0
-                    if not isinstance(successful_predictions, int):
-                        try:
-                            successful_predictions = int(successful_predictions) if successful_predictions else 0
-                        except (ValueError, TypeError):
-                            successful_predictions = 0
-                    successful_predictions = max(0, successful_predictions)
-
-                    failed_predictions = performance_metrics.get('failed_predictions', 0) or 0
-                    if not isinstance(failed_predictions, int):
-                        try:
-                            failed_predictions = int(failed_predictions) if failed_predictions else 0
-                        except (ValueError, TypeError):
-                            failed_predictions = 0
-                    failed_predictions = max(0, failed_predictions)
-
-                    # 修复：安全的除法操作
-                    error_rate = (failed_predictions / total_predictions) if total_predictions > 0 else 0.0
-                    error_rate = max(0.0, min(1.0, error_rate))  # 限制在0-1之间
-
-                    # 创建模型信息
-                    if available_models:
-                        for model_name in available_models:
-                            models.append(AIModelInfo(
-                                name=model_name,
-                                version="v1.0.0",
-                                status=AIServiceStatus.ACTIVE,
-                                accuracy=accuracy,
-                                prediction_count=total_predictions,
-                                error_rate=error_rate,
-                                last_trained=datetime.now() - timedelta(days=1)
-                            ))
-
-                    # 如果没有可用模型，但从性能指标看服务可用，创建通用模型
-                    if not models and performance_metrics:
-                        # 修复：基于真实性能指标创建模型信息
-                        model_status = AIServiceStatus.ACTIVE if total_predictions > 0 or accuracy > 0 else AIServiceStatus.INACTIVE
-                        models.append(AIModelInfo(
-                            "AI预测模型", "v1.0.0", model_status,
-                            accuracy=accuracy,  # 基于真实数据
-                            prediction_count=total_predictions,  # 真实预测数量
-                            error_rate=error_rate,  # 基于真实数据计算
-                            last_trained=datetime.now() - timedelta(days=1) if total_predictions > 0 else None
-                        ))
-
-                except Exception as e:
-                    logger.warning(f"获取增强模型信息失败: {e}，使用基础模型信息")
-                    # 降级：使用基础模型信息
-                    try:
-                        model_info = self.ai_prediction_service.get_model_info()
-                        available_models = model_info.get('available_models', [])
-
-                        # 修复：使用真实模型信息，如果没有性能数据则标记为INACTIVE
-                        for model_name in available_models:
-                            models.append(AIModelInfo(
-                                name=model_name,
-                                version="v1.0.0",
-                                status=AIServiceStatus.INACTIVE,  # 没有性能数据时标记为INACTIVE
-                                accuracy=0.0,  # 无数据时使用0.0而不是虚假的0.75
-                                prediction_count=0,  # 真实数据
-                                error_rate=0.0,  # 无数据时使用0.0
-                                last_trained=None  # 无训练数据时不设置
-                            ))
-                    except Exception as e2:
-                        logger.warning(f"获取基础模型信息也失败: {e2}")
-
-                # 如果仍然没有模型，创建默认模型列表
-                if not models:
-                    models = [
-                        AIModelInfo(
-                            "执行时间预测器", "v2.1.0", AIServiceStatus.INACTIVE,
-                            accuracy=0.0, prediction_count=0, error_rate=0.0,
-                            last_trained=None
-                        ),
-                        AIModelInfo(
-                            "参数优化器", "v1.8.3", AIServiceStatus.INACTIVE,
-                            accuracy=0.0, prediction_count=0, error_rate=0.0,
-                            last_trained=None
-                        ),
-                    ]
-
-                for model in models:
-                    self.ai_models[model.name] = model
-            else:
-                # 服务不可用，显示离线状态
-                logger.warning("AI预测服务不可用，显示离线状态")
-                self.ai_models = {
-                    "AI服务": AIModelInfo(
-                        "AI服务", "N/A", AIServiceStatus.INACTIVE,
-                        accuracy=0.0, prediction_count=0, error_rate=0.0,
-                        last_trained=None
-                    )
-                }
-
-            self.update_models_table()
-            self.update_overview_stats()
-
-        except Exception as e:
-            logger.error(f"加载真实模型数据失败: {e}")
-            import traceback
-            logger.error(traceback.format_exc())
-            # 降级到示例数据
-            self.load_sample_models()
-
-    def load_sample_models(self):
-        """加载示例模型数据（降级方案 - 仅在服务完全不可用时使用）"""
-        # 修复：降级时显示真实的状态（INACTIVE，无数据）
-        sample_models = [
-            AIModelInfo(
-                "执行时间预测器", "v2.1.0", AIServiceStatus.INACTIVE,
-                accuracy=0.0, prediction_count=0, error_rate=0.0,  # 使用真实的无数据状态
-                last_trained=None  # 无训练数据
-            ),
-            AIModelInfo(
-                "参数优化器", "v1.8.3", AIServiceStatus.INACTIVE,
-                accuracy=0.0, prediction_count=0, error_rate=0.0,  # 使用真实的无数据状态
-                last_trained=None  # 无训练数据
-            ),
-        ]
-
-        for model in sample_models:
-            self.ai_models[model.name] = model
-
+                    return float(v) if v is not None else None
+                except (TypeError, ValueError):
+                    return None
+            acc = _num('prediction_accuracy')
+            self._service_accuracy = max(0.0, min(1.0, acc)) if acc is not None else None
+            total = _num('total_predictions')
+            self._service_total_predictions = int(total) if total is not None else None
+            failed = _num('failed_predictions')
+            err = (failed / total) if (failed is not None and total) else None
+            for name in info.get('available_models') or []:
+                # 服务只给聚合指标：不把同一总数/准确率复制到每个模型冒充单模型数据
+                models[str(name)] = AIModelInfo(
+                    name=str(name), version="—", status=AIServiceStatus.ACTIVE,
+                    accuracy=None, prediction_count=None, error_rate=None, last_trained=None)
+            if not models and metrics:
+                models["AI预测服务（聚合）"] = AIModelInfo(
+                    "AI预测服务（聚合）", "—",
+                    AIServiceStatus.ACTIVE if (total or 0) > 0 else AIServiceStatus.INACTIVE,
+                    accuracy=self._service_accuracy,
+                    prediction_count=self._service_total_predictions,
+                    error_rate=err, last_trained=None)
+        self.ai_models = models
         self.update_models_table()
         self.update_overview_stats()
 
-        # 添加警告日志
-        logger.warning("AI服务不可用，使用降级模式显示模型状态（所有指标为0，状态为INACTIVE）")
+
+    def load_sample_models(self):
+        """无示例模型：空状态。"""
+        self.ai_models = {}
+        self._service_total_predictions = None
+        self._service_accuracy = None
+        self.update_models_table()
+        self.update_overview_stats()
 
     def update_models_table(self):
         """更新模型表格"""
@@ -458,67 +348,51 @@ class AIStatusWidget(QWidget):
             self.models_table.setItem(row, 2, status_item)
 
             # 准确率
-            accuracy_item = QTableWidgetItem(f"{model.accuracy:.1%}")
+            accuracy_item = QTableWidgetItem("—" if model.accuracy is None else f"{model.accuracy:.1%}")
             self.models_table.setItem(row, 3, accuracy_item)
 
             # 预测次数
-            count_item = QTableWidgetItem(str(model.prediction_count))
+            count_item = QTableWidgetItem("—" if model.prediction_count is None else str(model.prediction_count))
             self.models_table.setItem(row, 4, count_item)
 
             # 错误率
-            error_item = QTableWidgetItem(f"{model.error_rate:.1%}")
+            error_item = QTableWidgetItem("—" if model.error_rate is None else f"{model.error_rate:.1%}")
             self.models_table.setItem(row, 5, error_item)
 
             # 最后训练时间
             if model.last_trained:
                 trained_text = model.last_trained.strftime("%Y-%m-%d %H:%M")
             else:
-                trained_text = "未训练"
+                trained_text = "—"
             trained_item = QTableWidgetItem(trained_text)
             self.models_table.setItem(row, 6, trained_item)
 
+
     def update_overview_stats(self):
-        """更新总览统计"""
-        active_count = sum(1 for model in self.ai_models.values()
-                           if model.status == AIServiceStatus.ACTIVE)
-
-        total_predictions = sum(model.prediction_count for model in self.ai_models.values())
-
-        if self.ai_models:
-            avg_accuracy = sum(model.accuracy for model in self.ai_models.values()) / len(self.ai_models)
-        else:
-            avg_accuracy = 0.0
-
-        # 更新显示
+        active_count = sum(1 for m in self.ai_models.values() if m.status == AIServiceStatus.ACTIVE)
+        total = getattr(self, '_service_total_predictions', None)
+        if total is None:
+            known = [m.prediction_count for m in self.ai_models.values() if m.prediction_count is not None]
+            total = known[0] if len(known) == 1 else None  # 多模型不求和，防聚合数重复
+        acc = getattr(self, '_service_accuracy', None)
+        if acc is None:
+            known_acc = [m.accuracy for m in self.ai_models.values() if m.accuracy is not None]
+            acc = sum(known_acc) / len(known_acc) if known_acc else None
         self.active_models_lcd.display(active_count)
-        self.predictions_today_lcd.display(total_predictions)
-        self.accuracy_progress.setValue(int(avg_accuracy * 100))
-
-        # 更新状态标签
-        if active_count > 0:
+        self.predictions_today_lcd.display(total if total is not None else 0)
+        self.predictions_today_lcd.setToolTip("服务未返回预测计数" if total is None else "")
+        if acc is None:
+            self.accuracy_progress.setValue(0)
+            self.accuracy_progress.setFormat("准确率未知")
+        else:
+            self.accuracy_progress.setValue(int(acc * 100))
+            self.accuracy_progress.setFormat("%p%")
+        if not self.ai_models:
+            self.ai_status_label.setText("🔴 AI服务离线/无模型数据")
+        elif active_count > 0:
             self.ai_status_label.setText("🟢 AI服务运行中")
-            self.ai_status_label.setStyleSheet("""
-                QLabel {
-                    font-size: 14px;
-                    font-weight: bold;
-                    padding: 5px;
-                    border-radius: 3px;
-                    background-color: #d4edda;
-                    color: #155724;
-                }
-            """)
         else:
             self.ai_status_label.setText("🔴 AI服务离线")
-            self.ai_status_label.setStyleSheet("""
-                QLabel {
-                    font-size: 14px;
-                    font-weight: bold;
-                    padding: 5px;
-                    border-radius: 3px;
-                    background-color: #f8d7da;
-                    color: #721c24;
-                }
-            """)
 
     def update_status_display(self):
         """修复：更新状态显示（不再随机修改数据）"""
@@ -535,104 +409,88 @@ class AIStatusWidget(QWidget):
             self.load_real_models()
             # 更新显示
             self.update_status_display()
-            QMessageBox.information(self, "刷新完成", "AI服务状态已更新")
+            QMessageBox.information(self, "刷新完成", "AI服务状态已更新" if self.ai_prediction_service else "AI服务不可用，已显示离线状态")
         except Exception as e:
             logger.error(f"刷新AI状态失败: {e}")
             QMessageBox.warning(self, "刷新失败", f"无法刷新AI服务状态: {str(e)}")
 
+
     def retrain_models(self):
-        """修复：重新训练模型（实际功能）"""
+        """状态机 idle→starting→running→idle；防重入，启动确认后才标 TRAINING。"""
+        if getattr(self, '_retrain_state', 'idle') != 'idle':
+            QMessageBox.information(self, "训练中", "重训练已在进行中，请勿重复触发。")
+            return
         reply = QMessageBox.question(
             self, "确认重训练", "确定要重新训练所有AI模型吗？这可能需要较长时间。",
-            QMessageBox.Yes | QMessageBox.No
-        )
+            QMessageBox.Yes | QMessageBox.No)
+        if reply != QMessageBox.Yes:
+            return
+        if not self.ai_prediction_service:
+            QMessageBox.warning(self, "服务不可用", "AI预测服务不可用，无法进行模型训练")
+            return
+        if not (self.ui_adapter and hasattr(self.ui_adapter, 'retrain_ai_models')):
+            QMessageBox.warning(self, "训练不可用", "AI模型重训练功能当前不可用：UI适配器未初始化。")
+            return
+        self._retrain_state = 'starting'
+        self.retrain_btn.setEnabled(False)
+        try:
+            started = self.ui_adapter.retrain_ai_models()
+        except Exception as e:
+            self._finish_retrain()
+            QMessageBox.warning(self, "训练失败", f"无法启动模型训练：{e}")
+            return
+        if not started:
+            self._finish_retrain()
+            QMessageBox.warning(self, "训练不可用",
+                "AI预测服务未提供模型重训练接口，本次未启动任何训练。")
+            return
+        self._retrain_state = 'running'
+        self._retrain_polls = 0
+        for model in self.ai_models.values():
+            if model.status == AIServiceStatus.ACTIVE:
+                model.status = AIServiceStatus.TRAINING
+        self.update_models_table()
+        QMessageBox.information(self, "训练开始", "AI模型重训练已开始，请稍候...")
+        QTimer.singleShot(2000, self._check_training_status)
 
-        if reply == QMessageBox.Yes:
-            try:
-                # 修复：实际训练模型
-                if self.ai_prediction_service:
-                    # 标记模型为训练中
-                    for model in self.ai_models.values():
-                        if model.status == AIServiceStatus.ACTIVE:
-                            model.status = AIServiceStatus.TRAINING
+    def _finish_retrain(self):
+        self._retrain_state = 'idle'
+        if hasattr(self, 'retrain_btn'):
+            self.retrain_btn.setEnabled(True)
+        self.load_real_models()
 
-                    self.update_models_table()
-                    self.update_overview_stats()
-
-                    # 修复：通过UI适配器触发模型重训练
-                    if self.ui_adapter and hasattr(self.ui_adapter, 'retrain_ai_models'):
-                        try:
-                            started = self.ui_adapter.retrain_ai_models()
-                            if not started:
-                                # 服务无重训练方法时适配器返回 False，
-                                # 此前忽略返回值假报"训练开始"（2026-12-27）
-                                self._restore_models_after_training()
-                                QMessageBox.warning(
-                                    self, "训练不可用",
-                                    "AI预测服务未提供模型重训练接口"
-                                    "（trigger_ai_model_retrain/retrain_models 均不存在），"
-                                    "本次未启动任何训练。"
-                                )
-                                return
-                            logger.info("AI模型重训练已通过UI适配器触发")
-                            QMessageBox.information(self, "训练开始", "AI模型重训练已开始，请稍候...")
-
-                            # 启动定时器检查训练状态（每2秒检查一次）
-                            # 注意：这里需要实现训练状态检查逻辑
-                            # 暂时等待3秒后恢复状态（实际应该从服务获取训练状态）
-                            QTimer.singleShot(3000, self._check_training_status)
-
-                        except Exception as e:
-                            logger.warning(f"通过UI适配器触发训练失败: {e}")
-                            # 降级：服务不支持训练或训练失败
-                            QTimer.singleShot(2000, self._restore_models_after_training)
-                            QMessageBox.warning(
-                                self, "训练失败",
-                                f"无法启动模型训练：{str(e)}\n\n"
-                                "提示：当前AI服务可能不支持模型重训练功能，或服务暂时不可用。"
-                            )
-                    else:
-                        # 如果没有UI适配器，无法进行训练
-                        logger.warning("UI适配器不可用，无法进行模型训练")
-                        # 恢复模型状态
-                        self._restore_models_after_training()
-                        QMessageBox.warning(
-                            self, "训练不可用",
-                            "AI模型重训练功能当前不可用：UI适配器未初始化。\n\n"
-                            "请检查系统配置或稍后重试。"
-                        )
-                else:
-                    QMessageBox.warning(self, "服务不可用", "AI预测服务不可用，无法进行模型训练")
-            except Exception as e:
-                logger.error(f"模型训练失败: {e}")
-                import traceback
-                logger.error(traceback.format_exc())
-                # 恢复模型状态
-                self._restore_models_after_training()
-                QMessageBox.critical(self, "训练失败", f"模型训练失败: {str(e)}")
 
     def _check_training_status(self):
-        """检查训练状态"""
-        try:
-            # 重新加载模型信息以检查训练状态
-            self.load_real_models()
-            # 如果模型状态仍然是TRAINING，继续等待
-            if any(m.status == AIServiceStatus.TRAINING for m in self.ai_models.values()):
+        if getattr(self, '_retrain_state', 'idle') != 'running':
+            return
+        self._retrain_polls = getattr(self, '_retrain_polls', 0) + 1
+        # 优先查服务真实训练状态；无此接口则有界等待后如实恢复，不无限假 TRAINING
+        checker = None
+        for name in ('is_training', 'get_training_status', 'training_in_progress'):
+            checker = getattr(self.ai_prediction_service, name, None) if self.ai_prediction_service else None
+            if callable(checker):
+                break
+            checker = None
+        if checker is not None:
+            try:
+                st = checker()
+                running = st if isinstance(st, bool) else str(st).lower() in ('training', 'running', 'in_progress')
+            except Exception:
+                running = False
+            if running and self._retrain_polls < 150:  # 最多约5分钟
                 QTimer.singleShot(2000, self._check_training_status)
-            else:
-                self._restore_models_after_training()
-        except Exception as e:
-            logger.error(f"检查训练状态失败: {e}")
-            self._restore_models_after_training()
+                return
+            self._finish_retrain()
+            return
+        if self._retrain_polls < 3:
+            QTimer.singleShot(2000, self._check_training_status)
+            return
+        logger.warning("服务无训练状态接口，重训练状态不可查询，已恢复显示") if logger else None
+        self._finish_retrain()
+
 
     def _restore_models_after_training(self):
-        """训练完成后恢复模型状态"""
-        try:
-            # 重新加载模型信息
-            self.load_real_models()
-            logger.info("模型训练状态已更新")
-        except Exception as e:
-            logger.error(f"恢复模型状态失败: {e}")
+        self._finish_retrain()
 
     def export_report(self):
         """修复：导出AI状态报告（实际功能）"""
@@ -773,7 +631,7 @@ class PredictionDisplayWidget(QWidget):
 
     def setup_timer(self):
         """设置定时器"""
-        self.update_timer = QTimer()
+        self.update_timer = QTimer(self)
         self.update_timer.timeout.connect(self.update_statistics)
         self.update_timer.start(10000)  # 每10秒更新统计
 
@@ -797,8 +655,6 @@ class PredictionDisplayWidget(QWidget):
                 "执行时间预测": PredictionType.EXECUTION_TIME,
                 "参数优化建议": PredictionType.PARAMETER_OPTIMIZATION,
                 "异常检测": PredictionType.ANOMALY,
-                "性能预测": PredictionType.EXECUTION_TIME,  # 使用执行时间预测作为性能预测
-                "资源需求预测": PredictionType.EXECUTION_TIME  # 使用执行时间预测作为资源预测
             }
 
             prediction_type = prediction_type_map.get(prediction_type_text)
@@ -891,10 +747,8 @@ class PredictionDisplayWidget(QWidget):
                     input_data=prediction_data
                 )
 
-                self.add_prediction_result(prediction)
-
-                # 显示结果
                 if confidence >= confidence_threshold:
+                    self.add_prediction_result(prediction)
                     QMessageBox.information(
                         self, "预测完成",
                         f"预测类型: {prediction_type_text}\n"
@@ -1412,6 +1266,8 @@ class AIFeaturesControlPanel(QWidget):
 
         self.setup_ui()
         self.setup_connections()
+        if not self.ai_master_switch.isChecked():
+            self.on_ai_master_switch_toggled(False)
 
     def _init_ai_prediction_service(self):
         """初始化AI预测服务（容器未注册时懒注册）"""
@@ -1439,7 +1295,8 @@ class AIFeaturesControlPanel(QWidget):
 
         # AI总开关
         self.ai_master_switch = QCheckBox("启用AI功能")
-        self.ai_master_switch.setChecked(True)
+        self.ai_master_switch.setChecked(
+            QSettings("FactorWeave", "AI").value("master_enabled", True, type=bool))
         self.ai_master_switch.setStyleSheet("""
             QCheckBox {
                 font-size: 14px;
@@ -2217,33 +2074,26 @@ class AIFeaturesControlPanel(QWidget):
         """设置信号连接"""
         self.ai_master_switch.toggled.connect(self.on_ai_master_switch_toggled)
 
+
     def on_ai_master_switch_toggled(self, enabled: bool):
-        """修复：处理AI总开关切换（真正控制AI服务）"""
+        QSettings("FactorWeave", "AI").setValue("master_enabled", bool(enabled))
+        self.tab_widget.setEnabled(enabled)
+        # 总开关真正停/启子组件定时器（此前关了仍每5/10秒刷新）
+        for timer in self.findChildren(QTimer):
+            if enabled:
+                if not timer.isActive():
+                    timer.start()
+            else:
+                timer.stop()
         if enabled:
-            logger.info("AI功能已启用")
-            self.tab_widget.setEnabled(True)
-
-            # 修复：初始化所有AI服务
-            if hasattr(self, 'status_widget'):
-                self.status_widget.initialize_services()
-            if hasattr(self, 'prediction_widget'):
-                self.prediction_widget.initialize_services()
-            if hasattr(self, 'behavior_widget'):
-                self.behavior_widget.initialize_services()
-
-            # 重新加载数据
+            for name in ('status_widget', 'prediction_widget', 'behavior_widget'):
+                w = getattr(self, name, None)
+                if w is not None and hasattr(w, 'initialize_services'):
+                    w.initialize_services()
             if hasattr(self, 'status_widget'):
                 self.status_widget.load_real_models()
-            if hasattr(self, 'behavior_widget'):
+            if hasattr(self, 'behavior_widget') and hasattr(self.behavior_widget, 'load_real_data'):
                 self.behavior_widget.load_real_data()
-        else:
-            logger.info("AI功能已禁用")
-            self.tab_widget.setEnabled(False)
-
-            # 修复：停止AI服务（可选，根据需求决定是否真正停止）
-            # 这里只是禁用UI，不停止服务本身，以便快速恢复
-
-        # 修复：通过适配器控制AI服务
         if self.ui_adapter:
             try:
                 if hasattr(self.ui_adapter, 'set_ai_enabled'):
@@ -2251,7 +2101,7 @@ class AIFeaturesControlPanel(QWidget):
                 elif hasattr(self.ui_adapter, 'enable_ai_features'):
                     self.ui_adapter.enable_ai_features(enabled)
             except Exception as e:
-                logger.warning(f"通过适配器控制AI服务失败: {e}")
+                logger.warning(f"通过适配器控制AI服务失败: {e}") if logger else None
 
 
 if __name__ == "__main__":

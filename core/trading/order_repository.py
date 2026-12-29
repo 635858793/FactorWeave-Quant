@@ -575,10 +575,13 @@ class OrderRepository:
 
             where_clause = " AND ".join(conditions) if conditions else "1=1"
 
+            _sort=query.sort_by if query.sort_by in {'create_time','update_time','price','quantity','symbol','status'} else 'create_time'
+            _dir='DESC' if str(query.sort_order).upper()=='DESC' else 'ASC'
+            query.limit=max(1,min(int(query.limit),1000)); query.offset=max(0,int(query.offset))
             sql = f"""
             SELECT * FROM orders
             WHERE {where_clause}
-            ORDER BY {query.sort_by} {query.sort_order.upper()}
+            ORDER BY {_sort} {_dir}
             """
 
             if query.asset_type:
@@ -598,7 +601,7 @@ class OrderRepository:
                     all_orders.extend(orders)
 
                 orders = all_orders
-                orders.sort(key=lambda o: getattr(o, query.sort_by), 
+                orders.sort(key=lambda o: getattr(o, _sort, None) or 0, 
                           reverse=(query.sort_order.upper() == 'DESC'))
                 orders = orders[query.offset:query.offset + query.limit]
 

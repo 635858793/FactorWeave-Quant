@@ -11,9 +11,9 @@ from __future__ import annotations
 def apply_accessible_names(root) -> int:
     from PyQt5.QtWidgets import (QAbstractButton, QComboBox, QLineEdit,
                                  QSpinBox, QDoubleSpinBox, QTableWidget,
-                                 QTreeWidget, QListWidget, QTabWidget)
+                                 QTreeWidget, QListWidget, QTabWidget, QSlider, QDateEdit, QTextEdit, QPlainTextEdit)
     kinds = (QAbstractButton, QComboBox, QLineEdit, QSpinBox,
-             QDoubleSpinBox, QTableWidget, QTreeWidget, QListWidget, QTabWidget)
+             QDoubleSpinBox, QTableWidget, QTreeWidget, QListWidget, QTabWidget, QSlider, QDateEdit, QTextEdit, QPlainTextEdit)
     n = 0
     for w in root.findChildren(object):
         if not isinstance(w, kinds) or w.accessibleName():

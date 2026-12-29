@@ -1362,7 +1362,7 @@ class FundFlowWidget(BaseAnalysisTab):
                     logger.error(f"分析异常: {str(e)}")
                 return None
             finally:
-                QTimer.singleShot(0, lambda: on_done(None))
+                pass  # completion polled on main thread below (worker has no Qt loop)
 
         def on_done(future):
             button.setText(original_text)
@@ -1377,19 +1377,19 @@ class FundFlowWidget(BaseAnalysisTab):
         if not hasattr(self, '_thread_pool'):
             self._thread_pool = ThreadPoolExecutor(os.cpu_count() * 2)
         future = self._thread_pool.submit(task)
+        _poll = QTimer(self); _poll.setInterval(100)
+        def _check():
+            if future.done(): _poll.stop(); on_done(future)
+        _poll.timeout.connect(_check); _poll.start()
 
     def analyze_fund_flow(self):
-        self._run_analysis_async(
-            self.fund_flow_btn, self._analyze_fund_flow_impl)
+        self.refresh_data_async() if hasattr(self,'refresh_data_async') else None
 
     def export_data(self):
-        self._run_analysis_async(self.export_btn, self._export_data_impl)
-
-    def refresh_data(self):
-        self._run_analysis_async(self.refresh_btn, self._refresh_data_impl)
+        if hasattr(self,'export_data_async'): self.export_data_async()
 
     def run_backtest(self):
-        self._run_analysis_async(self.backtest_btn, self._run_backtest_impl)
+        logger.warning('资金流回测未接入')
 
     def _update_overview_cards(self, data):
         """更新概览卡片数据

@@ -549,18 +549,24 @@ class FieldMappingEngine:
             if column_name in ['open', 'high', 'low', 'close', 'volume', 'value',
                                'main_net_inflow', 'change_percent', 'market_value']:
                 try:
-                    numeric_data = pd.to_numeric(non_null_data.head(10), errors='coerce')
-                    # 检查转换后是否有有效的数值（确保结果是标量）
-                    valid_count = int(numeric_data.notna().sum())
-                    return valid_count > 0
+                    numeric_data = pd.to_numeric(non_null_data, errors='coerce')
+                    valid = numeric_data.notna()
+                    if float(valid.mean()) < 0.8:
+                        return False
+                    vals = numeric_data[valid]
+                    if column_name in ('open', 'high', 'low', 'close') and bool((vals <= 0).any()):
+                        return False
+                    if column_name == 'volume' and bool((vals < 0).any()):
+                        return False
+                    return True
                 except Exception:
                     return False
 
             return True
 
         except Exception as e:
-            self.logger.debug(f"列数据验证异常: {column_name}, {e}")
-            return True  # 验证异常时认为数据有效，避免过于严格
+            self.logger.warning(f"列数据验证异常: {column_name}, {e}")
+            return False  # fail-closed: 验证不了的数据不放行进回测/落盘
 
     def _update_stats(self, mapping_results: List[MappingResult]):
         """更新统计信息"""

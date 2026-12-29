@@ -75,6 +75,8 @@ class AdjustmentCalculator:
             result = kdata.copy()
             result['adj_close'] = result['close']
             result['adj_factor'] = 1.0
+            if 'volume' in result.columns:
+                result['volume_adj_note']='unadjusted_volume'
             result['adj_type'] = adj_type
             result['adj_source'] = 'none'
             return result
@@ -88,8 +90,10 @@ class AdjustmentCalculator:
                 logger.debug(f"{symbol} 无分红数据，使用不复权价格")
                 result['adj_close'] = result['close']
                 result['adj_factor'] = 1.0
-                result['adj_type'] = adj_type
-                result['adj_source'] = 'calculated'
+                if 'volume' in result.columns:
+                    result['volume_adj_note']='unadjusted_volume'
+                result['adj_type'] = 'none'
+                result['adj_source'] = 'no_events'
                 return result
             
             result = self._apply_adjustment(result, events, adj_type)
@@ -98,7 +102,7 @@ class AdjustmentCalculator:
             logger.error(f"复权计算失败 {symbol}: {e}")
             result['adj_close'] = result['close']
             result['adj_factor'] = 1.0
-            result['adj_type'] = adj_type
+            result['adj_type'] = 'none'
             result['adj_source'] = 'error'
         
         return result
@@ -119,10 +123,12 @@ class AdjustmentCalculator:
         else:
             dates = [parse_date(d) for d in result.index]
         closes = [float(c) for c in result['close']]
-        actions, approx = [], False
+        actions, approx, seen = [], False, set()
         for e in events:
-            ex = parse_date(getattr(e, 'dividend_date', None)
-                            or e.announcement_date)
+          try:
+            if not getattr(e,'dividend_date',None):
+                approx=True; continue  # no ex-date: never substitute announcement
+            ex = parse_date(e.dividend_date)
             # Ref close = last bar strictly before ex-date, by date (not
             # by row order, which broke on unsorted input).
             prior = [(d, c) for d, c in zip(dates, closes) if d < ex]
@@ -136,13 +142,20 @@ class AdjustmentCalculator:
                 approx = True
             # Single field mapping (no double-counted 转增, no invented
             # rights issue): core.quant_rules.corp_action_from_dividend_event
-            actions.append(corp_action_from_dividend_event(e, ref_close=ref))
+            _a=corp_action_from_dividend_event(e, ref_close=ref)
+            _k=(_a.ex_date,_a.cash_per_share,_a.bonus_ratio,_a.rights_ratio)
+            if _k not in seen:
+                seen.add(_k); actions.append(_a)
+          except Exception as _e:
+            approx=True; logger.warning(f'跳过坏分红事件: {_e}')
         factors = adjustment_factors(dates, actions, adj_type)
         result['adj_factor'] = factors
         result['adj_close'] = [c * f for c, f in zip(closes, factors)]
         for col in ('open', 'high', 'low'):
             if col in result.columns:
                 result[f'adj_{col}'] = [float(v) * f for v, f in zip(result[col], factors)]
+        if 'volume' in result.columns:
+            result['volume_adj_note']='unadjusted_volume'
         result['adj_type'] = adj_type
         result['adj_source'] = 'calculated_approx_no_ref' if approx else 'calculated'
         return result
@@ -212,7 +225,7 @@ class AdjustmentCalculator:
             expected_direction = 'increase'
         
         return {
-            'valid': True,
+            'valid': bool(is_increasing),
             'adj_type': adj_type,
             'expected_direction': expected_direction,
             'price_diff_stats': {

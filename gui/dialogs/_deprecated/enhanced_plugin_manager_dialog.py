@@ -554,7 +554,7 @@ class EnhancedPluginManagerDialog(BaseDialog):
         self.load_plugins()
 
         # 定时器用于状态刷新
-        self.refresh_timer = QTimer()
+        self.refresh_timer = QTimer(self)
         self.refresh_timer.timeout.connect(self.refresh_status)
         self.refresh_timer.start(30000)  # 30秒刷新一次
 
@@ -923,34 +923,6 @@ class EnhancedPluginManagerDialog(BaseDialog):
             logger.error(f" 从服务容器获取插件管理器失败: {e}")
 
         return False
-
-    def _show_no_plugins_message(self):
-        """显示没有插件的消息"""
-        from PyQt5.QtWidgets import QLabel, QVBoxLayout, QFrame
-
-        message_widget = QFrame()
-        message_widget.setFrameStyle(QFrame.StyledPanel)
-        message_widget.setStyleSheet("""
-            QFrame {
-                background-color: #f8f9fa;
-                border: 2px dashed #dee2e6;
-                border-radius: 8px;
-                padding: 20px;
-            }
-        """)
-
-        layout = QVBoxLayout(message_widget)
-
-        title = QLabel("暂无插件")
-        title.setStyleSheet("font-size: 16px; font-weight: bold; color: #6c757d;")
-        layout.addWidget(title)
-
-        desc = QLabel("插件管理器已连接，但没有找到任何插件。\n请检查plugins目录或加载插件。")
-        desc.setStyleSheet("color: #868e96; margin-top: 10px;")
-        desc.setWordWrap(True)
-        layout.addWidget(desc)
-
-        self.general_plugins_layout.addWidget(message_widget)
 
     def _show_plugin_error_message(self, error_msg):
         """显示插件加载错误消息"""
@@ -3526,63 +3498,6 @@ class EnhancedPluginManagerDialog(BaseDialog):
 
         except Exception as e:
             logger.error(f"处理插件配置变更失败: {str(e)}")
-
-    def test_data_source_plugin(self, source_id):
-        """测试数据源插件"""
-        try:
-            logger.info(f" 开始测试数据源插件: {source_id}")
-
-            from core.services.unified_data_manager import get_unified_data_manager
-
-            unified_manager = get_unified_data_manager()
-            if not unified_manager:
-                logger.error("统一数据管理器不可用")
-                QMessageBox.warning(self, "测试失败", "统一数据管理器不可用")
-                return
-
-            if not hasattr(unified_manager, 'data_source_router'):
-                logger.error("数据源路由器未启用")
-                QMessageBox.warning(self, "测试失败", "数据源路由器未启用")
-                return
-
-            router = unified_manager.data_source_router
-            if not router:
-                logger.error("数据源路由器为空")
-                QMessageBox.warning(self, "测试失败", "数据源路由器为空")
-                return
-
-            if source_id not in router.data_sources:
-                logger.info(f" 插件 {source_id} 不存在于路由器中")
-                available_sources = list(router.data_sources.keys())
-                logger.info(f"可用的数据源: {available_sources}")
-                QMessageBox.warning(self, "测试失败", f"插件 {source_id} 不存在\n可用插件: {', '.join(available_sources)}")
-                return
-
-            # 执行健康检查
-            logger.info(f" 执行健康检查...")
-            adapter = router.data_sources[source_id]
-            logger.info(f"适配器类型: {type(adapter).__name__}")
-
-            health_result = adapter.health_check()
-            logger.info(f"健康检查结果: is_healthy={health_result.is_healthy}, response_time={health_result.response_time_ms}ms")
-
-            if health_result.is_healthy:
-                message = f"插件 {source_id} 测试通过\n响应时间: {health_result.response_time_ms:.1f}ms"
-                if health_result.error_message:
-                    message += f"\n备注: {health_result.error_message}"
-                logger.info(f" 测试成功: {message}")
-                QMessageBox.information(self, "测试成功", message)
-            else:
-                error_msg = health_result.error_message or '未知错误'
-                message = f"插件 {source_id} 测试失败\n错误: {error_msg}"
-                logger.info(f" 测试失败: {message}")
-                QMessageBox.warning(self, "测试失败", message)
-
-        except Exception as e:
-            logger.error(f" 测试插件时发生异常: {e}")
-            import traceback
-            traceback.print_exc()
-            QMessageBox.critical(self, "测试错误", f"测试插件时发生错误:\n{str(e)}")
 
     def create_status_monitor_tab(self):
         """创建数据源状态监控标签页（Task 3.3）"""

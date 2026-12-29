@@ -495,7 +495,7 @@ class ModernUICoordinator(QObject):
         self.active_components: Dict[str, ComponentInfo] = {}
         
         # 定时器用于状态更新
-        self.update_timer = QTimer()
+        self.update_timer = QTimer(self)
         self.update_timer.timeout.connect(self._update_component_states)
         self.update_timer.start(5000)  # 5秒更新一次
         

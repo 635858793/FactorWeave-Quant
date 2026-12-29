@@ -581,7 +581,7 @@ class PluginManagerDialogUnified(BaseDialog):
                 logger.error(f"\u7edf\u4e00\u6570\u636e\u7ba1\u7406\u5668\u521d\u59cb\u5316\u5931\u8d25: {e}")
 
         # 定时器
-        self.timer = QTimer()
+        self.timer = QTimer(self)
         self.timer.timeout.connect(self.refresh_plugins)
 
         # UI 初始化

@@ -1235,20 +1235,6 @@ class IntelligentModelSelector:
         key_str = str(key_data)
         return hashlib.md5(key_str.encode()).hexdigest()
     
-    def _cache_result(self, cache_key: str, result: SelectionResult):
-        """缓存选择结果"""
-        try:
-            self.selection_cache[cache_key] = result
-            
-            # 限制缓存大小
-            if len(self.selection_cache) > self.config.max_cache_size:
-                # 删除最旧的缓存项
-                oldest_key = min(self.selection_cache.keys())
-                del self.selection_cache[oldest_key]
-                
-        except Exception as e:
-            logger.warning(f"缓存结果失败: {e}")
-    
     def _update_statistics(self, start_time: datetime, success: bool):
         """更新统计信息"""
         processing_time = (datetime.now() - start_time).total_seconds()

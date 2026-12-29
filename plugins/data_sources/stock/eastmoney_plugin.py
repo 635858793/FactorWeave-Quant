@@ -149,58 +149,9 @@ class EastMoneyStockPlugin(IDataSourcePlugin):
             error_message=getattr(self, 'last_error', None)
         )
 
-    def health_check(self):
-        """健康检查"""
-        from core.data_source_extensions import HealthCheckResult
-        import time
-
-        start_time = time.time()
-        try:
-            if not self.session:
-                return HealthCheckResult(
-                    is_healthy=False,
-                    message="未连接到东方财富数据源",
-                    response_time=(time.time() - start_time) * 1000
-                )
-
-            # 测试API调用
-            test_url = f"{self.config['base_url']}/api/qt/clist/get"
-            response = self.session.get(test_url, timeout=5, params={'pn': 1, 'pz': 1, 'po': 1, 'fid': 'f3'})
-            response_time = (time.time() - start_time) * 1000
-
-            if response.status_code == 200:
-                return HealthCheckResult(
-                    is_healthy=True,
-                    message="东方财富数据源健康",
-                    response_time=response_time
-                )
-            else:
-                return HealthCheckResult(
-                    is_healthy=False,
-                    message=f"东方财富API返回错误状态码: {response.status_code}",
-                    response_time=response_time
-                )
-
-        except Exception as e:
-            return HealthCheckResult(
-                is_healthy=False,
-                message=f"东方财富健康检查失败: {e}",
-                response_time=(time.time() - start_time) * 1000
-            )
-
     def get_supported_asset_types(self) -> List[AssetType]:
         """获取支持的资产类型"""
         return [AssetType.STOCK_A]
-
-    def get_supported_data_types(self) -> List[DataType]:
-        """获取支持的数据类型"""
-        return [
-            DataType.HISTORICAL_KLINE,
-            DataType.REAL_TIME_QUOTE,
-            DataType.FUNDAMENTAL,
-            DataType.TRADE_TICK,
-            DataType.ASSET_LIST  # 添加资产列表支持
-        ]
 
     def initialize(self, config: Dict[str, Any]) -> bool:
         """
@@ -282,18 +233,6 @@ class EastMoneyStockPlugin(IDataSourcePlugin):
             self.last_error = str(e)
             self.plugin_state = PluginLifecycle.FAILED
             logger.error(f"❌ 东方财富插件连接失败: {e}")
-            return False
-
-    def shutdown(self) -> bool:
-        """关闭插件"""
-        try:
-            if self.session:
-                self.session.close()
-            self.initialized = False
-            logger.info("东方财富股票数据源插件关闭成功")
-            return True
-        except Exception as e:
-            logger.error(f"东方财富股票数据源插件关闭失败: {e}")
             return False
 
     def health_check(self) -> HealthCheckResult:
@@ -697,107 +636,6 @@ class EastMoneyStockPlugin(IDataSourcePlugin):
             self.last_error = str(e)
             logger.error(f"获取K线数据失败 {symbol}: {e}")
             return pd.DataFrame()
-
-    def get_real_time_data(self, symbols: List[str]) -> pd.DataFrame:
-        """获取实时行情数据"""
-        try:
-            self.request_count += 1
-
-            # 构建股票代码列表
-            codes = []
-            for symbol in symbols:
-                if '.' in symbol:
-                    code = symbol.split('.')[0]
-                else:
-                    code = symbol
-
-                # 添加市场前缀
-                if code.startswith('6'):
-                    codes.append(f"1.{code}")
-                elif code.startswith(('0', '3')):
-                    codes.append(f"0.{code}")
-                elif code.startswith(('4', '8', '9')):
-                    codes.append(f"2.{code}")
-                else:
-                    codes.append(f"1.{code}")
-
-            base_url = self.config.get('base_url', DEFAULT_CONFIG['base_url'])
-            api = self.config.get('api_urls', DEFAULT_CONFIG['api_urls'])
-            url = f"{base_url}{api['realtime']}"
-            params = {
-                'fltt': '2',
-                'invt': '2',
-                'secids': ','.join(codes),
-                'fields': 'f12,f14,f2,f3,f4,f5,f6,f7,f8,f9,f10,f11,f15,f16,f17,f18,f23'
-            }
-
-            response = self.session.get(url, params=params, timeout=self.timeout)
-
-            if response.status_code == 200:
-                data = response.json()
-                if data and 'data' in data and data['data']:
-                    stock_data = data['data']['diff']
-
-                    df = pd.DataFrame(stock_data)
-
-                    # 重命名列
-                    column_mapping = {
-                        'f12': 'code',
-                        'f14': 'name',
-                        'f2': 'price',
-                        'f3': 'pct_change',
-                        'f4': 'change',
-                        'f5': 'volume',
-                        'f6': 'amount',
-                        'f15': 'high',
-                        'f16': 'low',
-                        'f17': 'open',
-                        'f18': 'pre_close',
-                        'f23': 'pb_ratio'
-                    }
-
-                    df = df.rename(columns=column_mapping)
-
-                    # 数据类型转换
-                    numeric_cols = ['price', 'pct_change', 'change', 'volume', 'amount',
-                                    'high', 'low', 'open', 'pre_close', 'pb_ratio']
-
-                    for col in numeric_cols:
-                        if col in df.columns:
-                            df[col] = pd.to_numeric(df[col], errors='coerce')
-
-                    logger.info(f"获取实时数据成功，共 {len(df)} 只股票")
-                    return df
-
-            raise Exception("无法获取实时数据")
-
-        except Exception as e:
-            self.last_error = str(e)
-            logger.error(f"获取实时数据失败: {e}")
-            return pd.DataFrame()
-
-    def fetch_data(self, symbol: str, data_type: str, **kwargs) -> Any:
-        """通用数据获取接口"""
-        try:
-            if data_type == 'kline':
-                return self.get_kline_data(
-                    symbol=symbol,
-                    period=kwargs.get('period', 'daily'),
-                    start_date=kwargs.get('start_date'),
-                    end_date=kwargs.get('end_date')
-                )
-            elif data_type == 'realtime':
-                symbols = kwargs.get('symbols', [symbol])
-                return self.get_real_time_data(symbols)
-            elif data_type == 'stock_list':
-                return self.get_stock_list()
-            else:
-                raise ValueError(f"不支持的数据类型: {data_type}")
-
-        except Exception as e:
-            self.last_error = str(e)
-            logger.error(f"获取数据失败 {symbol} ({data_type}): {e}")
-            return None
 
     def get_statistics(self) -> Dict[str, Any]:
         """获取统计信息"""

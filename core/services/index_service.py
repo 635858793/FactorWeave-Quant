@@ -168,34 +168,23 @@ class IndexService(CacheableService, ConfigurableService):
     
     def get_index_components(self, index_code: str) -> List[Dict[str, Any]]:
         self._ensure_initialized()
-        
         cache_key = f"index_components_{index_code}"
         cached_result = self.get_from_cache(cache_key)
         if cached_result is not None:
             return cached_result
-        
-        component_map = {
-            '000001': [
-                {'code': '600519', 'name': '贵州茅台'},
-                {'code': '601318', 'name': '中国平安'},
-                {'code': '600036', 'name': '招商银行'},
-            ],
-            '399300': [
-                {'code': '600519', 'name': '贵州茅台'},
-                {'code': '000858', 'name': '五粮液'},
-                {'code': '601318', 'name': '中国平安'},
-            ],
-            'HSI': [
-                {'code': '00700', 'name': '腾讯控股'},
-                {'code': '00939', 'name': '建设银行'},
-                {'code': '01398', 'name': '工商银行'},
-            ],
-        }
-        
-        components = component_map.get(index_code, [])
-        self.set_to_cache(cache_key, components)
-        return components
-    
+        # Constituents/weights change at rebalances. A 3-stock hard-coded
+        # sample must not be served as the full component list.
+        if self._unified_data_manager and hasattr(self._unified_data_manager, 'get_index_components'):
+            try:
+                components = self._unified_data_manager.get_index_components(index_code)
+                if components:
+                    self.set_to_cache(cache_key, components)
+                    return components
+            except Exception as e:
+                logger.error(f"获取指数成分股失败: {index_code}, {e}")
+        logger.warning(f"指数 {index_code} 成分股无真实数据源，返回空列表")
+        return []
+
     def get_realtime_quote(self, index_code: str) -> Optional[Dict[str, Any]]:
         self._ensure_initialized()
         

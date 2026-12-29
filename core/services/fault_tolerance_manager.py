@@ -141,10 +141,18 @@ class HealthMonitor:
             self.stop_event.wait(self.check_interval)
     
     def _collect_health_metrics(self):
-        """收集健康指标（模拟实现）"""
-        # 这里应该实现实际的指标收集逻辑
-        # 例如从系统API、监控代理或节点状态接口获取数据
-        pass
+        """Collect real local-node metrics via psutil (unknowns stay 0)."""
+        try:
+            import psutil
+            metrics = HealthMetrics(
+                cpu_usage=float(psutil.cpu_percent(interval=None)),
+                memory_usage=float(psutil.virtual_memory().percent),
+                disk_usage=float(psutil.disk_usage("/").percent),
+                active_connections=len(psutil.net_connections(kind="inet")),
+            )
+            self.update_health_metrics("local", metrics)
+        except Exception as e:
+            logger.warning(f"本地健康指标收集失败: {e}")
     
     def update_health_metrics(self, node_id: str, metrics: HealthMetrics):
         """更新节点健康指标"""

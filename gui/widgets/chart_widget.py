@@ -227,31 +227,36 @@ class ChartWidget(QWidget, BaseMixin, UIMixin, RenderingMixin, IndicatorMixin,
         except Exception as e:
             logger.debug(f"事件订阅失败（独立模式下正常）: {e}")
 
+
     def _handle_pattern_signals_display(self, event: PatternSignalsDisplayEvent):
-        """处理形态信号显示事件 - 确保在主线程执行，支持去重和防抖"""
         try:
-            # 生成请求标识用于去重
-            request_key = f"{event.pattern_name}_{event.analysis_type}_{event.highlighted_signal_index}"
-            
-            # 检查是否是相同的请求（去重）
-            if hasattr(self, '_last_pattern_request_key'):
-                if getattr(self, '_last_pattern_request_key', None) == request_key:
-                    logger.debug(f"跳过重复的形态渲染请求: {request_key}")
-                    return
-            
-            # 记录当前请求
+            indices = tuple(getattr(event, 'all_signal_indices', ()) or ())
+            data = getattr(event, 'pattern_data', None)
+            version = getattr(data, 'version', None) if data is not None else None
+            if version is None and isinstance(data, dict):
+                version = data.get('version') or data.get('timestamp')
+            request_key = (event.pattern_name, event.analysis_type,
+                           event.highlighted_signal_index, indices, str(version))
+            if getattr(self, '_last_pattern_request_key', None) == request_key and                     getattr(self, '_pattern_render_timer', None) is not None and                     self._pattern_render_timer.isActive():
+                return  # 仅防抖窗口内去重，绘制后可再次请求
             self._last_pattern_request_key = request_key
-            
-            # 如果有正在等待的定时器，先取消（防抖）
-            if hasattr(self, '_pattern_render_timer') and self._pattern_render_timer:
-                self._pattern_render_timer.stop()
-            
-            # 使用 QTimer.singleShot 确保在 Qt 主线程中执行
-            # 50ms 延迟用于防抖，合并快速连续的请求
-            self._pattern_render_timer = QTimer.singleShot(50, lambda: self._do_draw_pattern_signals(event))
-            
+            self._pending_pattern_event = event
+            timer = getattr(self, '_pattern_render_timer', None)
+            if timer is None:
+                timer = QTimer(self)
+                timer.setSingleShot(True)
+                timer.timeout.connect(self._flush_pattern_signals)
+                self._pattern_render_timer = timer
+            timer.start(50)  # 重启即防抖（singleShot 静态方法无返回值、不可取消）
         except Exception as e:
             logger.error(f"调度形态信号绘制失败: {e}")
+
+    def _flush_pattern_signals(self):
+        event = getattr(self, '_pending_pattern_event', None)
+        self._pending_pattern_event = None
+        self._last_pattern_request_key = None
+        if event is not None:
+            self._do_draw_pattern_signals(event)
 
     def _do_draw_pattern_signals(self, event: PatternSignalsDisplayEvent):
         """实际执行形态信号绘制（在主线程中）"""
@@ -291,34 +296,33 @@ class ChartWidget(QWidget, BaseMixin, UIMixin, RenderingMixin, IndicatorMixin,
         if event.mimeData().hasUrls():
             event.acceptProposedAction()
 
+
     def _process_update_queue(self):
-        """处理更新队列中的任务"""
+        if getattr(self, '_processing_update_queue', False):
+            return
+        self._processing_update_queue = True
         try:
-            if not self._update_queue:
-                return
+            while True:
+                with QMutexLocker(self._update_lock):
+                    if not self._update_queue:
+                        break
+                    update_func, args = self._update_queue.popleft() if hasattr(self._update_queue, 'popleft') else self._update_queue.pop(0)
+                try:
+                    update_func(*args)
+                except Exception as e:
+                    logger.error(f"更新任务执行失败: {e}")
+        finally:
+            self._processing_update_queue = False
 
-            with QMutexLocker(self._update_lock):
-                while self._update_queue:
-                    update_func, args = self._update_queue.pop(0)
-                    try:
-                        update_func(*args)
-                    except Exception as e:
-                        if True:  # 使用Loguru日志
-                            logger.error(f"更新任务执行失败: {str(e)}")
-
-        except Exception as e:
-            if True:  # 使用Loguru日志
-                logger.error(f"处理更新队列失败: {str(e)}")
 
     def queue_update(self, update_func, *args):
-        """将更新任务加入队列
-
-        Args:
-            update_func: 更新函数
-            *args: 函数参数
-        """
         with QMutexLocker(self._update_lock):
             self._update_queue.append((update_func, args))
+        # 此前只入队无人消费（add_indicator 永不执行）：调度主线程处理
+        try:
+            QTimer.singleShot(0, self._process_update_queue)
+        except Exception:
+            self._process_update_queue()
 
     def update_loading_progress(self, value: int, message: str = None):
         """更新加载进度，保证数值安全"""
@@ -379,8 +383,10 @@ class ChartWidget(QWidget, BaseMixin, UIMixin, RenderingMixin, IndicatorMixin,
             self.error_occurred.emit(f"更新图表失败: {e}")
 
     @measure("chart.update")
-    def update(self) -> None:
-        """更新图表"""
+    def update(self, *args, **kwargs) -> None:
+        """更新图表；带区域参数时走 QWidget.update 原生签名。"""
+        if args or kwargs:
+            return super().update(*args, **kwargs)
         try:
             if self.canvas:
                 self.canvas.draw_idle()
@@ -1208,11 +1214,23 @@ class ChartWidget(QWidget, BaseMixin, UIMixin, RenderingMixin, IndicatorMixin,
         except Exception as e:
             logger.error(f"取消事件订阅失败: {e}")
         if hasattr(self, 'renderer') and self.renderer:
-            try:
-                self.renderer.blockSignals(True)
-                self.renderer.disconnect()
-            except Exception as e:
-                logger.debug(f"断开渲染器信号失败: {e}")
+            # 渲染器为全局单例：只断本实例槽，禁止 blockSignals/disconnect() 毒死其他图表
+            for _sig, _slot in (
+                ('webgpu_status_changed', '_on_webgpu_status_changed'),
+                ('backend_switched', '_on_backend_switched'),
+                ('render_progress', '_on_render_progress'),
+                ('render_complete', '_on_render_complete'),
+                ('render_error', '_on_render_error'),
+            ):
+                try:
+                    sig = getattr(self.renderer, _sig, None)
+                    slot = getattr(self, _slot, None)
+                    if sig is not None and slot is not None:
+                        sig.disconnect(slot)
+                except Exception as e:
+                    logger.debug(f"断开渲染器信号 {_sig} 失败: {e}")
+            if getattr(self, '_pattern_render_timer', None) is not None:
+                self._pattern_render_timer.stop()
             self.renderer = None
         if hasattr(self, 'canvas') and self.canvas:
             try:

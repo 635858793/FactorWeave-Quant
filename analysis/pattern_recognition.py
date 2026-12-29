@@ -164,8 +164,15 @@ def _validate_ast(code: str) -> None:
             raise ValueError("算法代码不允许使用import语句")
 
         if isinstance(node, ast.Attribute):
-            if isinstance(node.attr, str) and node.attr.startswith('__'):
-                raise ValueError(f"算法代码不允许访问双下划线属性: {node.attr}")
+            if node.attr.startswith('_') or node.attr in {
+                'func_globals','globals','to_pickle','to_csv','to_excel','to_sql',
+                'read_pickle','read_csv','eval','query','apply','map','pipe',
+                'mro','subclasses','bases','base','dict','class'}:
+                raise ValueError(f"算法代码不允许访问属性: {node.attr}")
+        if isinstance(node, ast.Name) and node.id in {'pd','np','scipy_signal','eval','exec','open','__import__','getattr','setattr','globals','locals','vars','dir','type','object','compile','input','breakpoint'}:
+            raise ValueError(f"算法代码不允许名称: {node.id}")
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Pow):
+            raise ValueError("算法代码不允许幂运算(防DoS)")
 
         if type(node) not in ALLOWED_AST_NODES:
             raise ValueError(f"算法代码包含不支持的语法结构: {type(node).__name__}")
@@ -326,16 +333,10 @@ class PatternRecognizer(BasePatternRecognizer):
             local_vars = {
                 'kdata': kdata,
                 'results': results,
-                'pd': pd,
-                'np': np,
-                'scipy_signal': scipy_signal if has_scipy else None,
                 'PatternResult': PatternResult,
                 'SignalType': SignalType,
-                'create_result': self.create_result,
                 'get_datetime_val': get_datetime_val,
                 'trend': trend,
-                'analyze_trend': self.analyze_trend,
-                'is_trend_compatible': self.is_trend_compatible,
             }
 
             # R245 修复: 白名单加入中文全角标点 (：，。（）、；·—…“”‘’)
@@ -345,6 +346,8 @@ class PatternRecognizer(BasePatternRecognizer):
                 logger.warning("算法代码包含非法字符，跳过执行")
                 return []
 
+            if len(algorithm_code) > 20000:
+                logger.warning("算法代码过长，跳过执行"); return []
             _validate_ast(algorithm_code)
 
             code_hash = hashlib.sha256(algorithm_code.encode('utf-8')).hexdigest()

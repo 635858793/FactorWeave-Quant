@@ -254,7 +254,7 @@ class ResponsiveLayoutManager(QObject):
         self.is_animating = False
 
         # 布局更新定时器（防抖）
-        self.update_timer = QTimer()
+        self.update_timer = QTimer(self)
         self.update_timer.setSingleShot(True)
         self.update_timer.timeout.connect(self._perform_layout_update)
         self.update_delay = 100  # 100ms延迟

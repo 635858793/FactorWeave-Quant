@@ -425,7 +425,7 @@ class RealtimeWriteMonitoringWidget(QWidget):
     def __init__(self):
         super().__init__()
         self.init_ui()
-        self.update_timer = QTimer()
+        self.update_timer = QTimer(self)
         self.update_timer.timeout.connect(self.update_display)
         self.write_data = {
             'progress': 0,

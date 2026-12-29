@@ -205,6 +205,15 @@ class DataLoadWorker(QThread):
         super().__init__()
         self.asset_type = asset_type
         self.parent_dialog = parent_dialog
+        self._cancelled = False
+
+    def request_cancel(self):
+        self._cancelled = True
+        self.requestInterruption()
+
+    @property
+    def cancelled(self):
+        return self._cancelled or self.isInterruptionRequested()
 
     def run(self):
         """在后台线程执行数据加载"""
@@ -230,10 +239,15 @@ class DataLoadWorker(QThread):
             else:
                 data = []
 
+            if self.cancelled:
+                return
             self.progress.emit(90, "正在处理数据...")
-            self.finished.emit(data if data else [])
+            if not self.cancelled:
+                self.finished.emit(data if data else [])
 
         except Exception as e:
+            if self.cancelled:
+                return
             logger.error(f"数据加载失败: {e}") if logger else None
             import traceback
             logger.error(traceback.format_exc()) if logger else None
@@ -425,12 +439,52 @@ class BatchSelectionDialog(QDialog):
             f"加载{self.asset_type}数据失败:\n{error_msg}\n\n请检查数据源连接或稍后重试。"
         )
 
+
     def on_loading_canceled(self):
-        """用户取消加载"""
+        """协作取消：置标志丢弃结果，禁止 terminate 强杀线程。"""
         if self.loading_worker and self.loading_worker.isRunning():
-            self.loading_worker.terminate()
-            self.loading_worker.wait()
-        logger.info("用户取消了数据加载") if logger else None
+            self.loading_worker.request_cancel()
+            self.stats_label.setText("正在取消加载，等待数据源返回后丢弃结果…")
+        if self.progress_dialog:
+            self.progress_dialog.close()
+
+    def closeEvent(self, event):
+        worker = getattr(self, 'loading_worker', None)
+        if worker is not None and worker.isRunning():
+            worker.request_cancel()
+            for _sig, _slot in ((worker.progress, self.on_loading_progress),
+                                (worker.finished, self.on_loading_finished),
+                                (worker.error, self.on_loading_error)):
+                try:
+                    _sig.disconnect(_slot)
+                except Exception:
+                    pass
+            try:
+                worker.finished.disconnect(self.close)
+            except Exception:
+                pass
+            # QThread.finished 与自定义 finished(list) 同名重载：用 isRunning 轮询关闭
+            if not hasattr(self, '_close_wait_timer'):
+                self._close_wait_timer = QTimer(self)
+                self._close_wait_timer.timeout.connect(self._retry_close_after_worker)
+            self._close_wait_timer.start(200)
+            self.stats_label.setText("正在取消加载，线程结束后自动关闭…")
+            event.ignore()
+            return
+        super().closeEvent(event)
+
+    def _retry_close_after_worker(self):
+        worker = getattr(self, 'loading_worker', None)
+        if worker is None or not worker.isRunning():
+            self._close_wait_timer.stop()
+            self.close()
+
+    def reject(self):
+        worker = getattr(self, 'loading_worker', None)
+        if worker is not None and worker.isRunning():
+            self.close()  # 走 closeEvent 协作取消
+            return
+        super().reject()
 
     def get_stock_data(self):
         """获取股票数据 - 根据用户选择的数据源"""
@@ -1155,25 +1209,6 @@ class EnhancedDataImportWidget(QWidget):
             logger.error(f"加载数据源失败: {e}") if logger else None
             self._data_source_loading = False
 
-    def apply_performance_optimization(self):
-        """应用性能优化"""
-        try:
-            if self.display_optimizer:
-                # 启用显示优化
-                self.display_optimizer.optimize_widget(self)
-                logger.debug("显示优化应用成功") if logger else None
-
-            if self.virtualization_manager:
-                # 启用虚拟化管理
-                self.virtualization_manager.enable_for_widget(self)
-                logger.debug("虚拟化管理启用成功") if logger else None
-
-            if self.memory_manager:
-                # 启用内存管理
-                self.memory_manager.register_widget(self)
-                logger.debug("内存管理注册成功") if logger else None
-        except Exception as e:
-            logger.warning(f"应用性能优化失败: {e}") if logger else None
 
     def _ensure_critical_components(self):
         """确保关键UI组件已初始化"""
@@ -2770,7 +2805,7 @@ class EnhancedDataImportWidget(QWidget):
         try:
             # 资产类型映射到表名
             table_mappings = {
-                "股票": "daily_kline_data",
+                "股票": "historical_kline_data",
                 "指数": "index_kline_data",
                 "期货": "futures_kline_data",
                 "基金": "fund_kline_data",
@@ -2779,7 +2814,7 @@ class EnhancedDataImportWidget(QWidget):
                 "外汇": "forex_kline_data"
             }
 
-            table_name = table_mappings.get(asset_type, "daily_kline_data")
+            table_name = table_mappings.get(asset_type, "historical_kline_data")
 
             # 直接SQL查询获取最新日期
             from core.database.duckdb_manager import get_connection_manager
@@ -2788,9 +2823,11 @@ class EnhancedDataImportWidget(QWidget):
             if conn_manager:
                 conn = conn_manager.get_connection()
                 try:
+                    # table name cannot be a bound parameter in DuckDB;
+                    # table_name comes from the fixed mapping above.
                     result = conn.execute(
-                        "SELECT MAX(datetime) as latest_date FROM ? WHERE symbol = ?",
-                        (table_name, symbol)
+                        f"SELECT MAX(timestamp) as latest_date FROM {table_name} WHERE symbol = ?",
+                        (symbol,)
                     ).fetchall()
 
                     if result and result[0][0]:
@@ -2826,7 +2863,7 @@ class EnhancedDataImportWidget(QWidget):
         """
         try:
             table_mappings = {
-                "股票": "daily_kline_data",
+                "股票": "historical_kline_data",
                 "指数": "index_kline_data",
                 "期货": "futures_kline_data",
                 "基金": "fund_kline_data",
@@ -2835,7 +2872,7 @@ class EnhancedDataImportWidget(QWidget):
                 "外汇": "forex_kline_data"
             }
 
-            table_name = table_mappings.get(asset_type, "daily_kline_data")
+            table_name = table_mappings.get(asset_type, "historical_kline_data")
 
             from core.database.duckdb_manager import get_connection_manager
             conn_manager = get_connection_manager()
@@ -2846,7 +2883,7 @@ class EnhancedDataImportWidget(QWidget):
                     # 计算指定日期范围内的数据记录数
                     result = conn.execute(
                         f"SELECT COUNT(*) as count FROM {table_name} "
-                        "WHERE symbol = ? AND datetime >= ? AND datetime <= ?",
+                        "WHERE symbol = ? AND timestamp >= ? AND timestamp <= ?",
                         [symbol, start_date.strftime('%Y-%m-%d'), end_date.strftime('%Y-%m-%d')]
                     ).fetchall()
 
@@ -2969,7 +3006,7 @@ class EnhancedDataImportWidget(QWidget):
 
                     # 尝试从各类型数据表查询（备用方案）
                     table_mappings = {
-                        "stock": "daily_kline_data",
+                        "stock_a": "historical_kline_data",
                         "index": "index_kline_data",
                         "futures": "futures_kline_data",
                         "fund": "fund_kline_data",
@@ -2978,12 +3015,11 @@ class EnhancedDataImportWidget(QWidget):
                         "forex": "forex_kline_data"
                     }
 
-                    table_name = table_mappings.get(asset_type_value, "daily_kline_data")
+                    table_name = table_mappings.get(asset_type_value, "historical_kline_data")
 
                     try:
                         result = conn.execute(
-                            "SELECT DISTINCT symbol FROM ? ORDER BY symbol LIMIT 10000",
-                            (table_name,)
+                            f"SELECT DISTINCT symbol FROM {table_name} ORDER BY symbol LIMIT 10000"
                         ).fetchall()
 
                         if result:
@@ -3708,19 +3744,23 @@ class EnhancedDataImportWidget(QWidget):
             logger.error(f"水平排列按钮失败: {e}")
 
     def setup_timers(self):
-        """设置定时器"""
+        """设置定时器（重复调用先停旧，避免多份定时器）"""
+        for _n in ('status_timer', 'task_refresh_timer', 'queue_monitor_timer'):
+            _t = getattr(self, _n, None)
+            if _t is not None:
+                _t.stop()
         # 状态更新定时器
-        self.status_timer = QTimer()
+        self.status_timer = QTimer(self)
         self.status_timer.timeout.connect(self.update_status)
         self.status_timer.start(2000)  # 2秒更新一次
 
         # 任务列表刷新定时器
-        self.task_refresh_timer = QTimer()
+        self.task_refresh_timer = QTimer(self)
         self.task_refresh_timer.timeout.connect(self.refresh_task_list)
         self.task_refresh_timer.start(5000)  # 5秒刷新一次任务列表
 
         # 数据库写入队列监控定时器（新增）
-        self.queue_monitor_timer = QTimer()
+        self.queue_monitor_timer = QTimer(self)
         self.queue_monitor_timer.timeout.connect(self.update_queue_stats)
         # 延迟启动，避免UI刚打开时立即执行耗时操作
         self._queue_monitor_initialized = False
@@ -3953,200 +3993,89 @@ class EnhancedDataImportWidget(QWidget):
         except Exception as e:
             logger.debug(f"IP监控: 线程清理失败: {e}")
 
+
+    def _set_start_buttons_enabled(self, enabled):
+        for btn in self.findChildren(QPushButton):
+            if any(k in btn.text() for k in ("开始导入", "开始下载")):
+                btn.setEnabled(enabled)
+
     def start_import(self):
-        """开始导入"""
+        """开始导入：统一走 _get_current_ui_config 配置路径，不再四分支丢参数。"""
+        if getattr(self, '_import_starting', False):
+            return
         if not CORE_AVAILABLE or not self.import_engine:
             QMessageBox.warning(self, "错误", "核心组件不可用")
             return
-
+        self._import_starting = True
+        self._set_start_buttons_enabled(False)
         try:
-            # 获取配置
-            task_name = self.task_name_edit.text() or f"导入任务_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
-            task_desc = self.task_desc_edit.toPlainText().strip() if hasattr(self, 'task_desc_edit') else None
-            symbols_text = self.symbols_edit.toPlainText().strip()
-
-            if not symbols_text:
-                QMessageBox.warning(self, "警告", "请输入股票代码")
+            cfg = self._get_current_ui_config()
+            if not cfg.get('symbols'):
+                QMessageBox.warning(self, "警告", "请输入股票代码（支持换行/空格/逗号/分号分隔）")
                 return
-
-            symbols = [s.strip() for s in symbols_text.split('\n') if s.strip()]
-
-            # 获取当前选择的下载模式
-            download_mode = getattr(self, 'current_download_mode', 'full')
-
-            # 创建基础配置（使用统一的 Period 枚举类）
-            from core.plugin_types import Period
-            from core.importdata.import_config_manager import DataFrequency
-            freq_map = {
-                Period.DAY.value: DataFrequency.DAILY,
-                Period.WEEK.value: DataFrequency.WEEKLY,
-                Period.MONTH.value: DataFrequency.MONTHLY,
-                Period.MIN1.value: DataFrequency.MINUTE_1,
-                Period.MIN5.value: DataFrequency.MINUTE_5,
-                Period.MIN15.value: DataFrequency.MINUTE_15,
-                Period.MIN30.value: DataFrequency.MINUTE_30,
-                Period.MIN60.value: DataFrequency.HOUR_1
-            }
-            period_value = Period.normalize(self.frequency_combo.currentText())
-            frequency = freq_map.get(period_value, DataFrequency.DAILY)
-
-            # 获取复选框状态
-            check_completeness = self.check_completeness_cb.isChecked() if hasattr(self, 'check_completeness_cb') else True
-            skip_latest_data = self.skip_latest_data_cb.isChecked() if hasattr(self, 'skip_latest_data_cb') else True
-
-            # 获取数据用途
-            data_usage = self._get_data_usage_value() if hasattr(self, '_get_data_usage_value') else "general"
-
-            # 根据下载模式创建不同的任务配置
-            if download_mode == "gap_fill":
-                # 间隙填充模式配置
-                gap_threshold = self.gap_threshold_spin.value() if hasattr(self, 'gap_threshold_spin') else 30
-
-                task_config = ImportTaskConfig(
-                    task_id=f"task_{int(datetime.now().timestamp())}",
-                    name=task_name,
-                    description=task_desc,
-                    symbols=symbols,
-                    data_source=self.data_source_combo.currentText(),
-                    asset_type=self._get_asset_type_value(),
-                    data_type=self.data_type_combo.currentText() if hasattr(self, 'data_type_combo') else "K线数据",
-                    data_usage=data_usage,
-                    frequency=frequency,
-                    mode=ImportMode.MANUAL,  # 使用MANUAL模式，通过config区分功能
-                    batch_size=self.batch_size_spin.value(),
-                    max_workers=self.workers_spin.value(),
-                    start_date=self.start_date.date().toString("yyyy-MM-dd"),
-                    end_date=self.end_date.date().toString("yyyy-MM-dd"),
-                    retry_count=self.retry_count_spin.value() if hasattr(self, 'retry_count_spin') else 3,
-                    error_strategy=self.error_strategy_combo.currentText() if hasattr(self, 'error_strategy_combo') else "跳过",
-                    memory_limit=self.memory_limit_spin.value() if hasattr(self, 'memory_limit_spin') else 2048,
-                    timeout=self.timeout_spin.value() if hasattr(self, 'timeout_spin') else 60,
-                    progress_interval=self.progress_interval_spin.value() if hasattr(self, 'progress_interval_spin') else 5,
-                    validate_data=self.validate_data_cb.isChecked() if hasattr(self, 'validate_data_cb') else True,
-                    # 复选框配置
-                    check_completeness=check_completeness,
-                    skip_latest_data=skip_latest_data
-                )
-
-            elif download_mode == "smart_fill":
-                # 智能补全模式配置
-                strategy = self.completion_strategy_combo.currentText() if hasattr(self, 'completion_strategy_combo') else "全部补全"
-
-                task_config = ImportTaskConfig(
-                    task_id=f"task_{int(datetime.now().timestamp())}",
-                    name=task_name,
-                    description=task_desc,
-                    symbols=symbols,
-                    data_source=self.data_source_combo.currentText(),
-                    asset_type=self._get_asset_type_value(),
-                    data_type=self.data_type_combo.currentText() if hasattr(self, 'data_type_combo') else "K线数据",
-                    data_usage=data_usage,
-                    frequency=frequency,
-                    mode=ImportMode.MANUAL,  # 使用MANUAL模式，通过config区分功能
-                    batch_size=self.batch_size_spin.value(),
-                    max_workers=self.workers_spin.value(),
-                    start_date=self.start_date.date().toString("yyyy-MM-dd"),
-                    end_date=self.end_date.date().toString("yyyy-MM-dd"),
-                    retry_count=self.retry_count_spin.value() if hasattr(self, 'retry_count_spin') else 3,
-                    error_strategy=self.error_strategy_combo.currentText() if hasattr(self, 'error_strategy_combo') else "跳过",
-                    memory_limit=self.memory_limit_spin.value() if hasattr(self, 'memory_limit_spin') else 2048,
-                    timeout=self.timeout_spin.value() if hasattr(self, 'timeout_spin') else 60,
-                    progress_interval=self.progress_interval_spin.value() if hasattr(self, 'progress_interval_spin') else 5,
-                    validate_data=self.validate_data_cb.isChecked() if hasattr(self, 'validate_data_cb') else True,
-                    # 复选框配置
-                    check_completeness=check_completeness,
-                    skip_latest_data=skip_latest_data
-                )
-
-            elif download_mode == "incremental":
-                # 增量下载模式配置
-                incremental_days = self.incremental_days_spin.value() if hasattr(self, 'incremental_days_spin') else 7
-
-                task_config = ImportTaskConfig(
-                    task_id=f"task_{int(datetime.now().timestamp())}",
-                    name=task_name,
-                    description=task_desc,
-                    symbols=symbols,
-                    data_source=self.data_source_combo.currentText(),
-                    asset_type=self._get_asset_type_value(),
-                    data_type=self.data_type_combo.currentText() if hasattr(self, 'data_type_combo') else "K线数据",
-                    data_usage=data_usage,
-                    frequency=frequency,
-                    mode=ImportMode.MANUAL,  # ImportMode 无 INCREMENTAL，模式由 download_mode 区分
-                    batch_size=self.batch_size_spin.value(),
-                    max_workers=self.workers_spin.value(),
-                    start_date=self.start_date.date().toString("yyyy-MM-dd"),
-                    end_date=self.end_date.date().toString("yyyy-MM-dd"),
-                    retry_count=self.retry_count_spin.value() if hasattr(self, 'retry_count_spin') else 3,
-                    error_strategy=self.error_strategy_combo.currentText() if hasattr(self, 'error_strategy_combo') else "跳过",
-                    memory_limit=self.memory_limit_spin.value() if hasattr(self, 'memory_limit_spin') else 2048,
-                    timeout=self.timeout_spin.value() if hasattr(self, 'timeout_spin') else 60,
-                    progress_interval=self.progress_interval_spin.value() if hasattr(self, 'progress_interval_spin') else 5,
-                    validate_data=self.validate_data_cb.isChecked() if hasattr(self, 'validate_data_cb') else True,
-                    # 增量下载专用配置
-                    incremental_days=incremental_days,
-                    # 复选框配置
-                    check_completeness=check_completeness,
-                    skip_latest_data=skip_latest_data
-                )
-
-            else:
-                # 全量下载模式配置
-                task_config = ImportTaskConfig(
-                    task_id=f"task_{int(datetime.now().timestamp())}",
-                    name=task_name,
-                    description=task_desc,
-                    symbols=symbols,
-                    data_source=self.data_source_combo.currentText(),
-                    asset_type=self._get_asset_type_value(),
-                    data_type=self.data_type_combo.currentText() if hasattr(self, 'data_type_combo') else "K线数据",
-                    data_usage=data_usage,
-                    frequency=frequency,
-                    mode=ImportMode.MANUAL,  # 全量下载使用MANUAL模式
-                    batch_size=self.batch_size_spin.value(),
-                    max_workers=self.workers_spin.value(),
-                    start_date=self.start_date.date().toString("yyyy-MM-dd"),
-                    end_date=self.end_date.date().toString("yyyy-MM-dd"),
-                    retry_count=self.retry_count_spin.value() if hasattr(self, 'retry_count_spin') else 3,
-                    error_strategy=self.error_strategy_combo.currentText() if hasattr(self, 'error_strategy_combo') else "跳过",
-                    memory_limit=self.memory_limit_spin.value() if hasattr(self, 'memory_limit_spin') else 2048,
-                    timeout=self.timeout_spin.value() if hasattr(self, 'timeout_spin') else 60,
-                    progress_interval=self.progress_interval_spin.value() if hasattr(self, 'progress_interval_spin') else 5,
-                    validate_data=self.validate_data_cb.isChecked() if hasattr(self, 'validate_data_cb') else True
-                )
-
-            # 更新引擎配置
-            self.import_engine.enable_ai_optimization = self.ai_optimization_cb.isChecked()
-            self.import_engine.enable_auto_tuning = self.auto_tuning_cb.isChecked()
-            self.import_engine.enable_distributed_execution = self.distributed_cb.isChecked()
-            self.import_engine.enable_intelligent_caching = self.caching_cb.isChecked()
-            self.import_engine.enable_data_quality_monitoring = self.quality_monitoring_cb.isChecked()
-
-            # 保存配置并启动任务
+            if cfg.get('start_date') and cfg.get('end_date') and cfg['start_date'] > cfg['end_date']:
+                QMessageBox.warning(self, "警告", "开始日期不能晚于结束日期")
+                return
+            # 基本面开关与 K 线约束（与 create_new_task_from_config 一致）
+            cfg['enable_fundamental_download'] = bool(
+                cfg.get('enable_fundamental_download')
+                and str(cfg.get('data_type', '')).replace(' ', '') == 'K线数据')
+            from core.importdata.import_config_manager import DUCKDB_FREQUENCY_TO_DATA_FREQUENCY
+            frequency = DUCKDB_FREQUENCY_TO_DATA_FREQUENCY.get(cfg.get('frequency', '1d'), DataFrequency.DAILY)
+            task_config = ImportTaskConfig(
+                task_id=cfg.get('task_id'),
+                name=cfg.get('name'), description=cfg.get('description'),
+                symbols=cfg.get('symbols', []), data_source=cfg.get('data_source', ''),
+                asset_type=cfg.get('asset_type', ''), data_type=cfg.get('data_type', 'K线数据'),
+                data_usage=cfg.get('data_usage', 'general'), frequency=frequency,
+                mode=ImportMode.MANUAL, batch_size=cfg.get('batch_size', 100),
+                max_workers=cfg.get('max_workers', 4), start_date=cfg.get('start_date'),
+                end_date=cfg.get('end_date'), retry_count=cfg.get('retry_count', 3),
+                error_strategy=cfg.get('error_strategy', '跳过'),
+                memory_limit=cfg.get('memory_limit', 2048), timeout=cfg.get('timeout', 60),
+                progress_interval=cfg.get('progress_interval', 5),
+                validate_data=cfg.get('validate_data', True),
+                enable_fundamental_download=cfg.get('enable_fundamental_download', False),
+                download_mode=cfg.get('download_mode', 'full'),
+                incremental_days=cfg.get('incremental_days', 7),
+                completion_strategy=cfg.get('completion_strategy', '全部补全'),
+                gap_threshold=cfg.get('gap_threshold', 30),
+                check_completeness=cfg.get('check_completeness', True),
+                skip_latest_data=cfg.get('skip_latest_data', True),
+                force_full_update=(cfg.get('download_mode', 'full') == 'full'),
+                enable_incremental=(cfg.get('download_mode', 'full') != 'full'),
+            )
+            for attr, key in (('enable_ai_optimization', 'ai_optimization'),
+                              ('enable_auto_tuning', 'auto_tuning'),
+                              ('enable_distributed_execution', 'distributed'),
+                              ('enable_intelligent_caching', 'caching'),
+                              ('enable_data_quality_monitoring', 'quality_monitoring')):
+                if key in cfg:
+                    setattr(self.import_engine, attr, cfg[key])
+            if not self.config_manager:
+                QMessageBox.warning(self, "错误", "配置管理器未初始化，未启动任务")
+                return
             self.config_manager.add_import_task(task_config)
-
             if self.import_engine.start_task(task_config.task_id):
-                self.log_message(f"任务启动成功: {task_name}")
-
-                # 保存当前任务ID
+                self.log_message(f"任务启动成功: {task_config.name}")
                 self.current_task_id = task_config.task_id
-
-                # 通知监控面板任务已启动
-                if hasattr(self, 'download_monitoring'):
-                    # 设置当前任务配置（用于重新下载功能）
+                if hasattr(self, 'download_monitoring') and self.download_monitoring:
                     self.download_monitoring.set_current_task_config(task_config)
                     self.download_monitoring.update_progress({
-                        'progress': 0.0,
-                        'message': '任务已启动',
-                        'task_id': task_config.task_id,
-                        'task_name': task_config.name
-                    })
+                        'progress': 0.0, 'message': '任务已启动',
+                        'task_id': task_config.task_id, 'task_name': task_config.name})
+                # 按钮保持禁用至 on_task_completed/failed
+                self._import_running_task_id = task_config.task_id
             else:
-                self.log_message(f"任务启动失败: {task_name}")
-
+                self.log_message(f"任务启动失败: {task_config.name}")
+                QMessageBox.warning(self, "错误", "任务启动失败（引擎返回 False）")
         except Exception as e:
-            QMessageBox.critical(self, "错误", f"启动任务失败: {str(e)}")
-            self.log_message(f"启动任务失败: {str(e)}")
+            QMessageBox.critical(self, "错误", f"启动任务失败: {e}")
+            self.log_message(f"启动任务失败: {e}")
+        finally:
+            self._import_starting = False
+            if not getattr(self, '_import_running_task_id', None):
+                self._set_start_buttons_enabled(True)
 
     def stop_import(self):
         """停止导入"""
@@ -4266,6 +4195,8 @@ class EnhancedDataImportWidget(QWidget):
 
     def on_task_completed(self, task_id: str, result):
         """任务完成回调"""
+        self._import_running_task_id = None
+        self._set_start_buttons_enabled(True)
         if hasattr(self, 'progress_bar'):
             self.progress_bar.setValue(100)
         if hasattr(self, 'progress_label'):
@@ -4290,6 +4221,8 @@ class EnhancedDataImportWidget(QWidget):
 
     def on_task_failed(self, task_id: str, error_message: str):
         """任务失败回调"""
+        self._import_running_task_id = None
+        self._set_start_buttons_enabled(True)
         if hasattr(self, 'progress_label'):
             self.progress_label.setText("任务失败!")
         self.log_message(f"❌ 任务失败: {task_id} - {error_message}")
@@ -4390,13 +4323,19 @@ class EnhancedDataImportWidget(QWidget):
             status = "可用" if node.get('available', False) else "不可用"
             self.nodes_table.setItem(row, 3, QTableWidgetItem(status))
 
-    def log_message(self, message: str):
-        """添加日志消息"""
-        timestamp = datetime.now().strftime("H:M:S")
-        formatted_message = f"[{timestamp}] {message}"
-        self.log_text.append(formatted_message)
 
-        # 自动滚动到底部
+    def log_message(self, message: str):
+        timestamp = datetime.now().strftime("%H:%M:%S")
+        self.log_text.append(f"[{timestamp}] {message}")
+        # 限行：保留最近 1000 行，避免长跑内存膨胀
+        doc = self.log_text.document()
+        if doc.blockCount() > 1000:
+            cursor = self.log_text.textCursor()
+            cursor.movePosition(cursor.Start)
+            for _ in range(doc.blockCount() - 1000):
+                cursor.select(cursor.BlockUnderCursor)
+                cursor.removeSelectedText()
+                cursor.deleteChar()
         cursor = self.log_text.textCursor()
         cursor.movePosition(cursor.End)
         self.log_text.setTextCursor(cursor)
@@ -4702,7 +4641,7 @@ class EnhancedDataImportWidget(QWidget):
 
             # 构建配置字典，包含合并后的高级配置
             config = {
-                'task_id': f"task_{int(datetime.now().timestamp())}",
+                'task_id': f"task_{__import__('uuid').uuid4().hex}",
                 'name': final_task_name,  # 使用带标记的任务名
                 'description': self.task_desc_edit.toPlainText().strip() if hasattr(self, 'task_desc_edit') else None,  # 添加任务描述字段
                 'data_usage': self._get_data_usage_value() if hasattr(self, '_get_data_usage_value') else "general",  # 🆕 添加数据用途字段
@@ -4778,7 +4717,7 @@ class EnhancedDataImportWidget(QWidget):
 
             # 转换为ImportTaskConfig对象
             task_config = ImportTaskConfig(
-                task_id=task_config_dict.get('task_id', f"task_{int(datetime.now().timestamp())}"),
+                task_id=task_config_dict.get('task_id') or f"task_{__import__('uuid').uuid4().hex}",
                 name=task_config_dict.get('name', f"导入任务_{datetime.now().strftime('%Y%m%d_%H%M%S')}"),
                 description=task_config_dict.get('description', None),  # 添加任务描述字段
                 symbols=task_config_dict.get('symbols', []),
@@ -4805,6 +4744,11 @@ class EnhancedDataImportWidget(QWidget):
                 gap_threshold=task_config_dict.get('gap_threshold', 30),
                 check_completeness=task_config_dict.get('check_completeness', True),
                 skip_latest_data=task_config_dict.get('skip_latest_data', True),
+                ai_optimization=task_config_dict.get('ai_optimization', False),
+                auto_tuning=task_config_dict.get('auto_tuning', False),
+                distributed=task_config_dict.get('distributed', False),
+                caching=task_config_dict.get('caching', True),
+                quality_monitoring=task_config_dict.get('quality_monitoring', True),
                 force_full_update=(task_config_dict.get('download_mode', 'full') == 'full'),
                 enable_incremental=(task_config_dict.get('download_mode', 'full') != 'full'),
             )
@@ -5405,8 +5349,12 @@ class EnhancedDataImportWidget(QWidget):
 
             if reply == QMessageBox.Yes:
                 if self.config_manager:
-                    self.config_manager.remove_import_task(task_id)
-                    QMessageBox.information(self, "成功", "任务删除成功")
+                    if self.import_engine and hasattr(self.import_engine,'stop_task'):
+                        self.import_engine.stop_task(task_id)
+                    if self.config_manager.remove_import_task(task_id):
+                        QMessageBox.information(self, "成功", "任务删除成功")
+                    else:
+                        QMessageBox.warning(self, "失败", "任务删除失败（不存在或仍在运行）")
                     self.refresh_task_list()
                 else:
                     QMessageBox.warning(self, "错误", "配置管理器未初始化")
@@ -5479,8 +5427,8 @@ class EnhancedDataImportWidget(QWidget):
             for task_id in selected_task_ids:
                 if self.ui_adapter:
                     try:
-                        self.ui_adapter.pause_import_task(task_id)
-                        success_count += 1
+                        if self.ui_adapter.pause_import_task(task_id):
+                            success_count += 1
                     except Exception as e:
                         logger.warning(f"暂停任务 {task_id} 失败: {e}") if logger else None
 
@@ -5513,8 +5461,8 @@ class EnhancedDataImportWidget(QWidget):
                 for task_id in selected_task_ids:
                     if self.ui_adapter:
                         try:
-                            self.ui_adapter.cancel_import_task(task_id)
-                            success_count += 1
+                            if self.ui_adapter.cancel_import_task(task_id):
+                                success_count += 1
                         except Exception as e:
                             logger.warning(f"取消任务 {task_id} 失败: {e}") if logger else None
 
@@ -5708,7 +5656,13 @@ class EnhancedDataImportWidget(QWidget):
                 logger.info("性能优化模块不可用，跳过优化") if logger else None
                 return
 
-            # 应用显示优化
+            # 合并旧版三项注册（此前被后定义覆盖、从未执行）
+            if self.display_optimizer and hasattr(self.display_optimizer, 'optimize_widget'):
+                self.display_optimizer.optimize_widget(self)
+            if self.virtualization_manager and hasattr(self.virtualization_manager, 'enable_for_widget'):
+                self.virtualization_manager.enable_for_widget(self)
+            if self.memory_manager and hasattr(self.memory_manager, 'register_widget'):
+                self.memory_manager.register_widget(self)
             self._apply_display_optimization()
 
             # 应用虚拟化渲化
@@ -5894,7 +5848,7 @@ class EnhancedDataImportWidget(QWidget):
             # 断开信号连接
             if self.theme_manager and hasattr(self.theme_manager, 'theme_changed'):
                 try:
-                    self.theme_manager.theme_changed.disconnect()
+                    self.theme_manager.theme_changed.disconnect(self._on_theme_changed)
                 except Exception as e:
                     logger.debug(f"断开主题信号失败: {e}")
 
@@ -5987,33 +5941,48 @@ class EnhancedDataImportWidget(QWidget):
             logger.error(f"批量停止任务失败: {e}") if logger else None
             QMessageBox.critical(self, "错误", f"批量停止任务失败: {e}")
 
+
     def batch_delete_tasks(self):
-        """批量删除任务"""
         try:
             selected_task_ids = self.get_selected_task_ids()
             if not selected_task_ids:
                 QMessageBox.warning(self, "警告", "请选择要删除的任务")
                 return
-
             reply = QMessageBox.question(
                 self, "确认批量删除",
-                f"确定要删除选中化{len(selected_task_ids)} 个任务吗？\n删除后无法恢复化",
-                QMessageBox.Yes | QMessageBox.No,
-                QMessageBox.No
-            )
-            if reply == QMessageBox.Yes:
-                success_count = 0
-                for task_id in selected_task_ids:
-                    if self.config_manager:
-                        self.config_manager.remove_import_task(task_id)
-                        success_count += 1
-
-                QMessageBox.information(
-                    self, "批量删除结果",
-                    f"成功删除 {success_count}/{len(selected_task_ids)} 个任化"
-                )
-                self.refresh_task_list()
-
+                f"确定要删除选中的 {len(selected_task_ids)} 个任务吗？\n删除后无法恢复",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+            if reply != QMessageBox.Yes:
+                return
+            success_count = 0
+            failed = []
+            for task_id in selected_task_ids:
+                # 先停后删：停不掉不删，避免删配置后引擎仍在跑
+                if self.import_engine is not None:
+                    try:
+                        stopped = self.import_engine.stop_task(task_id)
+                    except Exception as e:
+                        stopped = False
+                        logger.warning(f"停止任务 {task_id} 失败: {e}") if logger else None
+                    # stop_task 对未运行任务可能返回 False；以状态复核为准
+                    status = None
+                    try:
+                        st = self.import_engine.get_task_status(task_id)
+                        status = getattr(getattr(st, 'status', None), 'value', getattr(st, 'status', None))
+                    except Exception:
+                        status = None
+                    if not stopped and str(status).lower() in ('running', 'pending', 'paused'):
+                        failed.append(task_id)
+                        continue
+                if self.config_manager and self.config_manager.remove_import_task(task_id):
+                    success_count += 1
+                else:
+                    failed.append(task_id)
+            msg = f"成功删除 {success_count}/{len(selected_task_ids)} 个任务"
+            if failed:
+                msg += f"\n未删除（停止失败或删除返回失败）: {', '.join(failed)}"
+            QMessageBox.information(self, "批量删除结果", msg)
+            self.refresh_task_list()
         except Exception as e:
             logger.error(f"批量删除任务失败: {e}") if logger else None
             QMessageBox.critical(self, "错误", f"批量删除任务失败: {e}")
@@ -7330,7 +7299,7 @@ class EnhancedDataImportWidget(QWidget):
             fundamental_config['data_type'] = '基本面数据'
             
             # 生成新的任务 ID 和名称
-            fundamental_config['task_id'] = f"task_{int(datetime.now().timestamp())}_fundamental"
+            fundamental_config['task_id'] = f"task_{__import__('uuid').uuid4().hex}_fundamental"
             base_name = base_config_dict.get('name', f"导入任务_{datetime.now().strftime('%Y%m%d_%H%M%S')}")
             # 移除可能存在的标记
             import re

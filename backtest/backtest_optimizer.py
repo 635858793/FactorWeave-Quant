@@ -62,7 +62,8 @@ class VectorizedBacktestEngine:
                                   stamp_tax_pct: float = DEFAULT_COST_MODEL.stamp_tax_pct,
                                   transfer_fee_pct: float = DEFAULT_COST_MODEL.transfer_fee_pct,
                                   allow_short: bool = DEFAULT_COST_MODEL.allow_short,
-                                  lot_size: float = float(DEFAULT_COST_MODEL.lot_size)) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+                                  lot_size: float = float(DEFAULT_COST_MODEL.lot_size),
+                                  lot_step: float = float(DEFAULT_COST_MODEL.lot_size)) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Legacy njit core. Costs mirror core.cost_model.CostModel exactly:
         adverse slippage, min commission, sell-only stamp tax, transfer fee,
         A-share no short opening unless allow_short."""
@@ -71,6 +72,7 @@ class VectorizedBacktestEngine:
         capital = np.zeros(n)
         returns = np.zeros(n)
         capital[0] = initial_capital
+        buy_day = -1
         current_position = 0.0
         current_capital = initial_capital
         for i in range(1, n):
@@ -82,7 +84,7 @@ class VectorizedBacktestEngine:
                 shares = budget / (exec_price * (1.0 + commission_pct + transfer_fee_pct))
                 if shares * exec_price * commission_pct < min_commission:
                     shares = (budget - min_commission) / (exec_price * (1.0 + transfer_fee_pct)) if budget > min_commission else 0.0
-                shares = np.floor(shares / lot_size) * lot_size if lot_size > 1 else shares
+                shares = (lot_size + np.floor((shares - lot_size) / lot_step) * lot_step) if (lot_size > 1 and shares >= lot_size) else (0.0 if lot_size > 1 else shares)
                 value = shares * exec_price
                 fee = (max(value * commission_pct, min_commission) + value * transfer_fee_pct) if shares > 0 else 0.0
                 current_position = shares
@@ -96,7 +98,7 @@ class VectorizedBacktestEngine:
             elif signal == -1 and current_position == 0 and allow_short:  # short open (sell side: stamp)
                 exec_price = price * (1.0 - slippage_pct)
                 shares = (current_capital * position_size) / exec_price
-                shares = np.floor(shares / lot_size) * lot_size if lot_size > 1 else shares
+                shares = (lot_size + np.floor((shares - lot_size) / lot_step) * lot_step) if (lot_size > 1 and shares >= lot_size) else (0.0 if lot_size > 1 else shares)
                 value = shares * exec_price
                 fee = (max(value * commission_pct, min_commission) + value * (stamp_tax_pct + transfer_fee_pct)) if shares > 0 else 0.0
                 current_position = -shares
@@ -126,7 +128,9 @@ class VectorizedBacktestEngine:
                     stamp_tax_pct=DEFAULT_COST_MODEL.stamp_tax_pct,
                     transfer_fee_pct=DEFAULT_COST_MODEL.transfer_fee_pct,
                     allow_short=DEFAULT_COST_MODEL.allow_short,
-                    lot_size=float(DEFAULT_COST_MODEL.lot_size)):
+                    lot_size=float(DEFAULT_COST_MODEL.lot_size),
+                    lot_step=float(DEFAULT_COST_MODEL.lot_size),
+                    prev_equity=0.0):
         """Stateful causal core: limit/suspension/T+1 gated, chunk-carryable.
         Costs mirror core.cost_model.CostModel (min commission, sell-only
         stamp, transfer fee, adverse slippage); A-share short opening is
@@ -144,7 +148,7 @@ class VectorizedBacktestEngine:
                 shares = budget / (exec_price * (1.0 + commission_pct + transfer_fee_pct))
                 if shares * exec_price * commission_pct < min_commission:
                     shares = (budget - min_commission) / (exec_price * (1.0 + transfer_fee_pct)) if budget > min_commission else 0.0
-                shares = np.floor(shares / lot_size) * lot_size if lot_size > 1 else shares
+                shares = (lot_size + np.floor((shares - lot_size) / lot_step) * lot_step) if (lot_size > 1 and shares >= lot_size) else (0.0 if lot_size > 1 else shares)
                 value = shares * exec_price
                 fee = (max(value * commission_pct, min_commission) + value * transfer_fee_pct) if shares > 0 else 0.0
                 pos = shares; cash -= value + fee; buy_day = bar_day[i]
@@ -156,7 +160,7 @@ class VectorizedBacktestEngine:
             elif signal == -1 and pos == 0 and can_sell[i] and allow_short:
                 exec_price = price * (1.0 - slippage_pct)
                 shares = (cash * position_size) / exec_price
-                shares = np.floor(shares / lot_size) * lot_size if lot_size > 1 else shares
+                shares = (lot_size + np.floor((shares - lot_size) / lot_step) * lot_step) if (lot_size > 1 and shares >= lot_size) else (0.0 if lot_size > 1 else shares)
                 value = shares * exec_price
                 fee = (max(value * commission_pct, min_commission) + value * (stamp_tax_pct + transfer_fee_pct)) if shares > 0 else 0.0
                 pos = -shares; cash += value - fee; buy_day = bar_day[i]
@@ -169,6 +173,10 @@ class VectorizedBacktestEngine:
             capital[i] = cash + pos * price
             if i > 0 and capital[i-1] != 0:
                 returns[i] = (capital[i] - capital[i-1]) / capital[i-1]
+            elif i == 0 and prev_equity > 0:
+                # Q27: first bar of a chunk earns vs the previous
+                # chunk's closing equity, not a fabricated 0.
+                returns[i] = (capital[i] - prev_equity) / prev_equity
         return positions, capital, returns, cash, pos, buy_day
 
     @staticmethod
@@ -177,13 +185,27 @@ class VectorizedBacktestEngine:
         n = len(prices)
         can_buy = np.ones(n, dtype=np.bool_); can_sell = np.ones(n, dtype=np.bool_)
         vols = data['volume'].values if 'volume' in data.columns else [None]*n
+        if 'volume' in data.columns and not data['volume'].notna().any():
+            vols = [None] * n  # Q2: missing volume column = unknown
         stats = data['tradestatus'].values if 'tradestatus' in data.columns else [None]*n
-        codes = data['symbol'].values if 'symbol' in data.columns else [code or '600000']*n
+        _code_col = next((c for c in ('symbol','code','stock_code','ts_code') if c in data.columns), None)
+        codes = data[_code_col].values if _code_col else [code or '600000']*n
         sts = data['is_st'].values if 'is_st' in data.columns else [False]*n
+        prevs = (data['prev_close'].values if 'prev_close' in data.columns
+                 else data['pre_close'].values if 'pre_close' in data.columns else None)
         for i in range(n):
-            prev = prices[i-1] if i > 0 else None
-            t = tradeability(str(codes[i]), float(prices[i]), prev,
-                             None if vols[i] is None else float(vols[i]), stats[i], bool(sts[i]))
+            prev = float(prevs[i]) if prevs is not None else (prices[i-1] if i > 0 else None)
+            if prev is not None and (prev != prev or prev in (float('inf'),float('-inf')) or prev <= 0):
+                prev = prices[i-1] if i > 0 else None
+            _code = codes[i]
+            if isinstance(_code, float) and _code == _code:
+                _code = str(int(_code)).zfill(6)
+            _st = sts[i]
+            _is_st = (_st.strip().lower() in ('1','true','yes','y','st')
+                      if isinstance(_st, str)
+                      else bool(_st) if _st is not None and _st == _st else False)
+            t = tradeability(str(_code).split('.')[0], float(prices[i]), prev,
+                             None if vols[i] is None else float(vols[i]), stats[i], _is_st)
             can_buy[i], can_sell[i] = t.can_buy, t.can_sell
         return can_buy, can_sell
 
@@ -191,8 +213,25 @@ class VectorizedBacktestEngine:
     def _bar_days(data):
         for col in ('date', 'trade_date', 'datetime'):
             if col in data.columns:
-                return pd.to_datetime(data[col]).dt.date.map(lambda d: d.toordinal()).values.astype(np.int64)
-        return np.arange(len(data), dtype=np.int64)  # daily bars assumed
+                s = data[col]
+                # int YYYYMMDD: pd.to_datetime(int) parses as ns epoch,
+                # collapsing all bars to one day and locking T+1 forever.
+                if pd.api.types.is_integer_dtype(s) or (pd.api.types.is_float_dtype(s) and s.dropna().between(19000101,21001231).all()):
+                    s = s.astype('Int64').astype(str)
+                    return pd.to_datetime(s, format='%Y%m%d').dt.date.map(
+                        lambda d: d.toordinal()).values.astype(np.int64)
+                return pd.to_datetime(s).dt.date.map(lambda d: d.toordinal()).values.astype(np.int64)
+        if isinstance(data.index, pd.DatetimeIndex):
+            return data.index.date.map(lambda d: d.toordinal()).values.astype(np.int64) \
+                if hasattr(data.index.date, 'map') else np.array(
+                    [d.toordinal() for d in data.index.date], dtype=np.int64)
+        # string/datetime-like index: parse it, never arange (intraday bars
+        # would become distinct days and bypass T+1)
+        try:
+            idx = pd.to_datetime(data.index)
+            return np.array([d.toordinal() for d in idx.date], dtype=np.int64)
+        except Exception:
+            return np.arange(len(data), dtype=np.int64)
 
     @staticmethod
     @njit(cache=True, fastmath=True)
@@ -206,7 +245,10 @@ class VectorizedBacktestEngine:
         stamp_tax_pct: float = DEFAULT_COST_MODEL.stamp_tax_pct,
         transfer_fee_pct: float = DEFAULT_COST_MODEL.transfer_fee_pct,
         allow_short: bool = DEFAULT_COST_MODEL.allow_short,
-        lot_size: float = float(DEFAULT_COST_MODEL.lot_size)
+        lot_size: float = float(DEFAULT_COST_MODEL.lot_size),
+        lot_step: float = float(DEFAULT_COST_MODEL.lot_size),
+        can_buy: np.ndarray = None, can_sell: np.ndarray = None,
+        bar_day: np.ndarray = None
     ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         """Risk-exit njit core. Costs mirror core.cost_model.CostModel;
         A-share short opening rejected unless allow_short.
@@ -236,7 +278,7 @@ class VectorizedBacktestEngine:
                 holding_days = 0
                 holding_periods[i] = 0
             # risk exits (sell long = stamp side; cover short = buy side)
-            if current_position > 0:
+            if current_position > 0 and (can_sell is None or can_sell[i]) and (bar_day is None or bar_day[i] > buy_day):
                 if (use_stop_loss and price <= entry_price * (1 - stop_loss_pct)) or \
                    (use_take_profit and price >= entry_price * (1 + take_profit_pct)) or \
                    (use_max_holding and holding_days >= max_holding_periods):
@@ -246,7 +288,7 @@ class VectorizedBacktestEngine:
                     fee = max(value * commission_pct, min_commission) + value * (stamp_tax_pct + transfer_fee_pct)
                     current_capital += value - fee
                     current_position = 0.0
-            elif current_position < 0:
+            elif current_position < 0 and (can_buy is None or can_buy[i]):
                 if (use_stop_loss and price >= entry_price * (1 + stop_loss_pct)) or \
                    (use_take_profit and price <= entry_price * (1 - take_profit_pct)) or \
                    (use_max_holding and holding_days >= max_holding_periods):
@@ -258,14 +300,14 @@ class VectorizedBacktestEngine:
                     current_position = 0.0
             # signal exits (previously a -1 signal never closed a long here;
             # only risk exits did). No same-bar reversal after a signal exit.
-            if current_position > 0 and signal == -1:
+            if current_position > 0 and signal == -1 and (can_sell is None or can_sell[i]) and (bar_day is None or bar_day[i] > buy_day):
                 exec_price = price * (1.0 - slippage_pct)
                 value = current_position * exec_price
                 fee = max(value * commission_pct, min_commission) + value * (stamp_tax_pct + transfer_fee_pct)
                 current_capital += value - fee
                 current_position = 0.0
                 exit_reason = 4
-            elif current_position < 0 and signal == 1:
+            elif current_position < 0 and signal == 1 and (can_buy is None or can_buy[i]):
                 exec_price = price * (1.0 + slippage_pct)
                 value = abs(current_position) * exec_price
                 fee = max(value * commission_pct, min_commission) + value * transfer_fee_pct
@@ -273,28 +315,30 @@ class VectorizedBacktestEngine:
                 current_position = 0.0
                 exit_reason = 4
             elif current_position == 0 and exit_reason == 0:  # one txn/bar: no same-bar re-entry after any exit
-                if signal == 1:
+                if signal == 1 and (can_buy is None or can_buy[i]):
                     exec_price = price * (1.0 + slippage_pct)
                     budget = current_capital * position_size
                     shares = budget / (exec_price * (1.0 + commission_pct + transfer_fee_pct))
                     if shares * exec_price * commission_pct < min_commission:
                         shares = (budget - min_commission) / (exec_price * (1.0 + transfer_fee_pct)) if budget > min_commission else 0.0
-                    shares = np.floor(shares / lot_size) * lot_size if lot_size > 1 else shares
+                    shares = (lot_size + np.floor((shares - lot_size) / lot_step) * lot_step) if (lot_size > 1 and shares >= lot_size) else (0.0 if lot_size > 1 else shares)
                     value = shares * exec_price
                     fee = (max(value * commission_pct, min_commission) + value * transfer_fee_pct) if shares > 0 else 0.0
                     current_position = shares
                     current_capital -= value + fee
                     entry_price = exec_price
+                    buy_day = bar_day[i] if bar_day is not None else i
                     holding_days = 0
-                elif signal == -1 and allow_short:
+                elif signal == -1 and allow_short and (can_sell is None or can_sell[i]):
                     exec_price = price * (1.0 - slippage_pct)
                     shares = (current_capital * position_size) / exec_price
-                    shares = np.floor(shares / lot_size) * lot_size if lot_size > 1 else shares
+                    shares = (lot_size + np.floor((shares - lot_size) / lot_step) * lot_step) if (lot_size > 1 and shares >= lot_size) else (0.0 if lot_size > 1 else shares)
                     value = shares * exec_price
                     fee = (max(value * commission_pct, min_commission) + value * (stamp_tax_pct + transfer_fee_pct)) if shares > 0 else 0.0
                     current_position = -shares
                     current_capital += value - fee
                     entry_price = exec_price
+                    buy_day = bar_day[i] if bar_day is not None else i
                     holding_days = 0
             positions[i] = current_position
             capital[i] = current_capital + current_position * price
@@ -349,11 +393,13 @@ class VectorizedBacktestEngine:
                 slippage_pct=slippage_pct, min_commission=min_commission,
                 stamp_tax_pct=stamp_tax_pct, transfer_fee_pct=transfer_fee_pct,
                 allow_short=allow_short, lot_size=lot_size)
+            _cb, _cs = self._tradeability_arrays(data, prices)
             positions, capital, returns, exit_reasons, holding_periods = self._vectorized_backtest_with_risk(
                 prices, signals, initial_capital, position_size,
                 cm.commission_pct, cm.slippage_pct, sl_pct, tp_pct, max_hp,
                 cm.min_commission, cm.stamp_tax_pct, cm.transfer_fee_pct,
-                cm.allow_short, float(cm.lot_size)
+                cm.allow_short, float(cm.lot_size), cm.effective_lot_step, _cb, _cs,
+                self._bar_days(data)
             )
 
             result = data.copy()
@@ -362,7 +408,7 @@ class VectorizedBacktestEngine:
             result['returns'] = returns
             result['exit_reason'] = exit_reasons
             result['holding_periods'] = holding_periods
-            result['cumulative_returns'] = (1 + pd.Series(returns)).cumprod() - 1
+            result['cumulative_returns'] = np.cumprod(1.0 + returns) - 1.0
 
             return result
 
@@ -379,7 +425,8 @@ class VectorizedBacktestEngine:
                                 return_state: bool = False,
                                 min_commission: float = None, stamp_tax_pct: float = None,
                                 transfer_fee_pct: float = None, allow_short: bool = None,
-                                lot_size: int = None, cost_model=None):
+                                lot_size: int = None, lot_step: int = None,
+                                prev_equity: float = None, cost_model=None):
         """
         运行向量化回测
 
@@ -410,22 +457,22 @@ class VectorizedBacktestEngine:
             cm = resolve_cost_model(cost_model, commission_pct=commission_pct,
                 slippage_pct=slippage_pct, min_commission=min_commission,
                 stamp_tax_pct=stamp_tax_pct, transfer_fee_pct=transfer_fee_pct,
-                allow_short=allow_short, lot_size=lot_size)
+                allow_short=allow_short, lot_size=lot_size, lot_step=lot_step)
             positions, capital, returns, end_cash, end_pos, end_buy_day = self._core_state(
                 prices, signals, can_buy, can_sell, self._bar_days(data),
                 float(initial_capital if init_cash is None else init_cash),
                 float(init_position), int(init_buy_day),
                 position_size, cm.commission_pct, cm.slippage_pct,
                 float(prev_signal), cm.min_commission, cm.stamp_tax_pct,
-                cm.transfer_fee_pct, cm.allow_short, float(cm.lot_size))
+                cm.transfer_fee_pct, cm.allow_short, float(cm.lot_size),
+                cm.effective_lot_step, float(prev_equity or 0.0))
             self._last_state = (end_cash, end_pos, end_buy_day)
             # 构建结果DataFrame
             result = data.copy()
             result['position'] = positions
             result['capital'] = capital
             result['returns'] = returns
-            result['cumulative_returns'] = (
-                1 + pd.Series(returns)).cumprod() - 1
+            result['cumulative_returns'] = np.cumprod(1.0 + returns) - 1.0
             if return_state:
                 return result, self._last_state
             return result
@@ -491,7 +538,7 @@ class ParallelBacktestEngine:
 
                     try:
                         result = future.result()
-                        key = f"{stock_code}_{hash(str(params))}"
+                        import json as _json, hashlib as _hl; key = f"{stock_code}_{_hl.sha256(_json.dumps(params,sort_keys=True,default=str).encode()).hexdigest()[:16]}"
                         results[key] = {
                             'stock_code': stock_code,
                             'params': params,
@@ -513,7 +560,7 @@ class ParallelBacktestEngine:
 
         try:
             # 应用策略生成信号
-            data_with_signals = strategy_func(data, **params)
+            data_with_signals = strategy_func(data.copy(), **params)
 
             # 运行向量化回测
             result = self.vectorized_engine.run_vectorized_backtest(
@@ -542,10 +589,10 @@ class ParallelBacktestEngine:
         Returns:
             Dict: 优化结果
         """
+        if optimization_metric not in ('sharpe_ratio','total_return','max_drawdown','calmar_ratio','win_rate'):
+            raise ValueError(f"unknown optimization_metric: {optimization_metric!r}")
         try:
             from itertools import product
-
-            # 生成参数组合
             param_names = list(param_grid.keys())
             param_values = list(param_grid.values())
             param_combinations = [
@@ -569,7 +616,8 @@ class ParallelBacktestEngine:
             optimization_results = []
 
             for params in param_combinations:
-                fold_scores = []
+                fold_scores = []      # train scores: SELECTION basis
+                test_scores = []      # OOS scores: report only, never select
 
                 for fold in range(1, cv_folds + 1):
                     train_end = fold * fold_size
@@ -583,13 +631,17 @@ class ParallelBacktestEngine:
                     test_data = data.iloc[test_start:test_end]
 
                     try:
-                        data_with_signals = strategy_func(test_data, **params)
-                        result = self.vectorized_engine.run_vectorized_backtest(
-                            data_with_signals)
-
-                        score = self._calculate_optimization_metric(
-                            result, optimization_metric)
-                        fold_scores.append(score)
+                        # Select params on TRAIN folds; scoring selection on
+                        # test folds is test-selection leakage (best_score
+                        # was the picked OOS score, optimistically biased).
+                        tr = self.vectorized_engine.run_vectorized_backtest(
+                            strategy_func(train_data, **params))
+                        fold_scores.append(self._calculate_optimization_metric(
+                            tr, optimization_metric))
+                        te = self.vectorized_engine.run_vectorized_backtest(
+                            strategy_func(test_data, **params))
+                        test_scores.append(self._calculate_optimization_metric(
+                            te, optimization_metric))
 
                     except Exception as e:
                         self.logger.warning(
@@ -604,7 +656,9 @@ class ParallelBacktestEngine:
                         'params': params,
                         'score': avg_score,
                         'score_std': std_score,
-                        'fold_scores': fold_scores
+                        'fold_scores': fold_scores,
+                        'test_score': float(np.mean(test_scores)) if test_scores else None,
+                        'test_fold_scores': test_scores,
                     })
 
             # 排序并返回最佳参数
@@ -615,6 +669,7 @@ class ParallelBacktestEngine:
             return {
                 'best_params': best_result['params'] if best_result else None,
                 'best_score': best_result['score'] if best_result else None,
+                'best_test_score': best_result.get('test_score') if best_result else None,
                 'all_results': optimization_results,
                 'optimization_metric': optimization_metric
             }
@@ -687,6 +742,7 @@ class MemoryOptimizedBacktestEngine:
                 result_chunks = []
                 carry_cash = float(kwargs.pop('initial_capital', 100000))
                 carry_pos, carry_buy_day, prev_signal = 0.0, -1, 0.0
+                prev_equity = None  # Q27 chunk-boundary equity
                 warmup = int(kwargs.pop('warmup', 250))
 
                 # 分块处理
@@ -698,7 +754,10 @@ class MemoryOptimizedBacktestEngine:
                     warm_data = global_data_manager.get_data_copy(
                         data.iloc[warm_start:chunk_end], copy_strategy='smart')
                     warm_signals = strategy_func(warm_data, **kwargs)
-                    chunk_with_signals = warm_signals.iloc[i - warm_start:].copy()
+                    # align by index, not position: strategy may drop warmup rows
+                    chunk_with_signals = warm_signals.loc[warm_signals.index.intersection(data.iloc[i:chunk_end].index)].copy()
+                    if len(chunk_with_signals) < chunk_end-i:
+                        raise ValueError('strategy_func dropped chunk rows; cannot align chunked backtest')
 
                     # 运行回测
                     vectorized_engine = VectorizedBacktestEngine(
@@ -714,14 +773,18 @@ class MemoryOptimizedBacktestEngine:
                         vectorized_engine.run_vectorized_backtest(
                             chunk_with_signals, init_cash=carry_cash,
                             init_position=carry_pos, init_buy_day=int(carry_buy_day),
-                            prev_signal=prev_signal, return_state=True, **{
+                            prev_signal=prev_signal, prev_equity=prev_equity,
+                            return_state=True, **{
                                 k: v for k, v in kwargs.items()
                                 if k in ('signal_col','price_col','position_size',
                                          'commission_pct','slippage_pct','code','min_commission',
                                          'stamp_tax_pct','transfer_fee_pct',
-                                         'allow_short','cost_model')})
-                    if 'signal' in chunk_with_signals.columns and len(chunk_with_signals):
-                        prev_signal = float(chunk_with_signals['signal'].iloc[-1])
+                                         'allow_short','cost_model','lot_size','lot_step')})
+                    if len(chunk_result) and 'capital' in chunk_result.columns:
+                        prev_equity = float(chunk_result['capital'].iloc[-1])
+                    _sc = kwargs.get('signal_col', 'signal')
+                    if _sc in chunk_with_signals.columns and len(chunk_with_signals):
+                        prev_signal = float(chunk_with_signals[_sc].iloc[-1])
 
                     result_chunks.append(chunk_result)
 
@@ -738,7 +801,7 @@ class MemoryOptimizedBacktestEngine:
                             gc.collect()
 
                 # 合并结果
-                final_result = pd.concat(result_chunks, ignore_index=True)
+                final_result = pd.concat(result_chunks)  # keep date index
 
                 # 重新计算累积指标
                 final_result = self._recalculate_cumulative_metrics(final_result)
@@ -753,17 +816,17 @@ class MemoryOptimizedBacktestEngine:
     def _recalculate_cumulative_metrics(self, result: pd.DataFrame) -> pd.DataFrame:
         """重新计算累积指标（向量化版本）"""
         try:
+            if 'capital' in result.columns:
+                # Causal fill only: forward-fill past capital; never
+                # backfill a future (last good) value into earlier bars.
+                result['capital'] = result['capital'].ffill()  # 0 equity is real ruin, never refill
+                # Q27: recompute returns from the equity curve itself;
+                # per-chunk returns each restart at 0 on their first
+                # bar, so cumprod(1+chunk_returns) dropped every
+                # chunk-boundary move.
+                result['returns'] = result['capital'].pct_change().fillna(0.0)
             if 'returns' in result.columns:
                 result['cumulative_returns'] = (1 + result['returns']).cumprod() - 1
-
-            if 'capital' in result.columns:
-                capital = result['capital']
-                mask = capital.isna() | (capital == 0)
-                if mask.any():
-                    good_mask = ~mask
-                    if good_mask.any():
-                        capital[mask] = capital[good_mask].iloc[-1]
-                    result['capital'] = capital.fillna(method='ffill')
 
             return result
 
@@ -821,8 +884,10 @@ class ProfessionalBacktestOptimizer:
 
             # 执行回测
             if isinstance(engine, VectorizedBacktestEngine):
-                data_with_signals = strategy_func(data, **kwargs)
-                result = engine.run_vectorized_backtest(data_with_signals)
+                _bt={k:v for k,v in kwargs.items() if k in ('signal_col','price_col','initial_capital','position_size','commission_pct','slippage_pct','code','min_commission','stamp_tax_pct','transfer_fee_pct','allow_short','cost_model','lot_size','lot_step')}
+                _strat={k:v for k,v in kwargs.items() if k not in _bt}
+                data_with_signals = strategy_func(data, **_strat)
+                result = engine.run_vectorized_backtest(data_with_signals, **_bt)
             elif isinstance(engine, MemoryOptimizedBacktestEngine):
                 result = engine.run_chunked_backtest(
                     data, strategy_func, **kwargs)

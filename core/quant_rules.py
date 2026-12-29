@@ -27,7 +27,10 @@ def price_limit_pct(code: str, is_st: bool = False) -> Optional[float]:
     5%: ChiNext/STAR ST shares still move 20% and Beijing ST 30% (the old
     code returned 5% for every ST share). New-listing no-limit windows are
     the caller's decision."""
-    c = "".join(ch for ch in str(code) if ch.isdigit())[-6:]
+    _raw = str(code).strip()
+    if _raw.replace(".", "", 1).isdigit() and "." in _raw:
+        _raw = str(int(float(_raw))).zfill(6)
+    c = "".join(ch for ch in _raw if ch.isdigit())[-6:].zfill(6)
     if c.startswith(("688", "689", "300", "301")):  # STAR / ChiNext
         return 0.20
     if c.startswith(("4", "8", "920")):  # Beijing
@@ -39,7 +42,8 @@ def price_limit_pct(code: str, is_st: bool = False) -> Optional[float]:
 
 def limit_prices(prev_close: float, code: str, is_st: bool = False) -> Tuple[Optional[float], Optional[float]]:
     pct = price_limit_pct(code, is_st)
-    if pct is None or prev_close <= 0:
+    import math
+    if pct is None or prev_close is None or not math.isfinite(float(prev_close)) or prev_close <= 0:
         return None, None
     # A-share tick rounding to 0.01, half-up (exchange rule); Python
     # round() is banker's rounding and misprices exact .005 cases.
@@ -51,12 +55,17 @@ def limit_prices(prev_close: float, code: str, is_st: bool = False) -> Tuple[Opt
 
 
 def is_suspended(volume: Optional[float] = None, tradestatus: Any = None) -> bool:
-    if tradestatus is not None and str(tradestatus) in ("0", "False", "false", "停牌"):
-        return True
+    if tradestatus is not None:
+        if isinstance(tradestatus, (int, float)) and tradestatus == tradestatus:
+            if float(tradestatus) == 0:
+                return True
+        elif str(tradestatus).strip() in ("0", "0.0", "False", "false", "停牌"):
+            return True
     if volume is None:
         return False
     v = float(volume)
-    return v != v or v <= 0  # NaN volume = no trade data, treat suspended
+    import math
+    return not math.isfinite(v) or v <= 0  # NaN/inf volume = no trustworthy trade data
 
 
 @dataclass(frozen=True)
@@ -79,7 +88,9 @@ def tradeability(code: str, price: float, prev_close: Optional[float] = None,
         return Tradeability(False, False, "suspended")
     can_buy = can_sell = True
     reason = ""
-    if prev_close:
+    if prev_close is not None:
+        if not math.isfinite(float(prev_close)) or float(prev_close) <= 0:
+            return Tradeability(False, False, "invalid_prev_close")
         up, down = limit_prices(prev_close, code, is_st)
         if up is not None and price >= up - 1e-9:
             can_buy, reason = False, "limit_up"
@@ -93,7 +104,14 @@ def tradeability(code: str, price: float, prev_close: Optional[float] = None,
 
 def sellable_quantity(lots: Iterable[Tuple[date, float]], today: date) -> float:
     """T+1: only lots bought strictly before today are sellable (A-share cash equity)."""
-    return sum(q for d, q in lots if d < today)
+    total = 0.0
+    for d, q in lots:
+        import math
+        if not math.isfinite(float(q)) or float(q) < 0:
+            raise ValueError(f"invalid lot quantity: {q!r}")
+        if parse_date(d) < parse_date(today):
+            total += float(q)
+    return total
 
 
 # ---------- adjustment (复权) ----------
@@ -114,6 +132,10 @@ def action_multiplier(a: CorpAction) -> float:
     Multiplier = ref / ex_price. Without ref_close, cash/rights cannot be
     factored exactly -> only share-count part is applied (caller must flag).
     """
+    import math
+    for _v in (a.cash_per_share, a.bonus_ratio, a.rights_ratio, a.rights_price):
+        if not math.isfinite(float(_v)):
+            raise ValueError(f"non-finite corporate-action term: {a!r}")
     if a.cash_per_share < 0 or a.bonus_ratio < 0 or a.rights_ratio < 0 \
             or a.rights_price < 0:
         raise ValueError(f"negative corporate-action term: {a!r}")
@@ -159,7 +181,10 @@ def point_in_time_score(score: Optional[float], score_as_of: Optional[date],
                         bar_date: date) -> Optional[float]:
     """A score known at score_as_of may only affect bars on/after that date.
     Unknown as-of (live 'current' score) must never backfill history."""
+    import math
     if score is None or score_as_of is None or bar_date < score_as_of:
+        return None
+    if not math.isfinite(float(score)):
         return None
     return score
 
@@ -261,8 +286,11 @@ def corp_action_from_dividend_event(event: Any,
     counting 转增 twice and inventing a rights issue. Rights issues are
     not in this feed, so rights_ratio stays 0.
     """
-    ex_raw = getattr(event, "dividend_date", None) or getattr(
-        event, "announcement_date", None)
+    ex_raw = getattr(event, "dividend_date", None)
+    if not ex_raw:
+        # Never substitute announcement date for ex-date: factor would
+        # jump weeks early. Caller must skip/flag this event.
+        raise ValueError("dividend event missing ex-date (dividend_date)")
     bonus = (float(getattr(event, "stock_dividend", 0) or 0)
              + float(getattr(event, "stock_split", 0) or 0))
     if bonus == 0.0:

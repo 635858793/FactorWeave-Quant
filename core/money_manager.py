@@ -84,13 +84,29 @@ class EnhancedMoneyManager(MoneyManagerStrategy):
                                position_info: Optional[Dict[str, Any]] = None) -> int:
         """计算头寸大小"""
         try:
+            # Q31: guards + cash cap. A tight stop made risk-based size
+            # arbitrarily large (risk_per_share -> 0) with no relation
+            # to available cash / max_position.
+            if current_price is None or not (current_price > 0):
+                return 0
+            if available_cash is None or not (available_cash > 0):
+                return 0
+            if stop_loss_price is None or not (0 < stop_loss_price < current_price):
+                return 0  # long stop must be below entry
+            risk_per_share = current_price - stop_loss_price
+            if not (risk_per_share > 0):
+                return 0
             # 1. 计算基础风险金额
             risk_amount = available_cash * self.get_param("risk_per_trade")
-            risk_per_share = abs(current_price - stop_loss_price)
 
             # 2. 计算基础头寸大小（保留精度到最后一步再取整）
             position_scale = self._calculate_position_scale()
             float_size = (risk_amount / risk_per_share) * position_scale
+            # 现金上限: 不超过 available_cash * max_position 的市值
+            _max_pos = self.get_param("max_position", 1.0)
+            _max_pos = 1.0 if _max_pos is None else min(max(float(_max_pos), 0.0), 1.0)
+            float_size = min(float_size,
+                             available_cash * _max_pos / current_price)
 
             # 3. 获取最小交易单位（支持不同市场：A股100、科创板200、美股1等）
             min_trade_unit = self.get_param("min_trade_unit", 100)
@@ -120,14 +136,15 @@ class EnhancedMoneyManager(MoneyManagerStrategy):
 
             # 4. 根据风险预算调整
             remaining_budget = self.get_param("risk_budget") - self.risk_budget_used
+            if remaining_budget <= 0:
+                return 0.0  # budget exhausted: no new position
             if remaining_budget < self.get_param("risk_per_trade"):
                 scale *= remaining_budget / self.get_param("risk_per_trade")
 
             # 5. 根据持仓数量调整
             if self.position_count >= self.get_param("max_positions"):
-                scale *= 0.5
-
-            return max(self.get_param("min_position"), min(scale, 1.0))
+                return 0.0
+            return max(0.0, min(scale, 1.0))
 
         except Exception as e:
             logger.error(f"仓位缩放因子计算错误: {str(e)}")

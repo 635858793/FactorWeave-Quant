@@ -544,7 +544,7 @@ class ScheduleQueueWidget(QWidget):
 
     def setup_timer(self):
         """设置定时器"""
-        self.update_timer = QTimer()
+        self.update_timer = QTimer(self)
         self.update_timer.timeout.connect(self.update_waiting_times)
         self.update_timer.start(1000)  # 每秒更新一次
 
@@ -710,7 +710,7 @@ class TaskSchedulerControl(QWidget):
 
         self.setup_ui()
         self.setup_connections()
-        self.load_sample_data()
+        # empty state: no sample tasks
 
     def setup_ui(self):
         """设置UI"""
@@ -791,7 +791,7 @@ class TaskSchedulerControl(QWidget):
         scheduler_group = QGroupBox("调度器状态")
         scheduler_layout = QFormLayout(scheduler_group)
 
-        self.scheduler_status_label = QLabel("运行中")
+        self.scheduler_status_label = QLabel("未接入调度服务")
         scheduler_layout.addRow("状态:", self.scheduler_status_label)
 
         self.current_strategy_label = QLabel("优先级优先")
@@ -869,9 +869,11 @@ class TaskSchedulerControl(QWidget):
         """处理配置变更"""
         logger.info(f"调度配置变更: {config}")
         # 更新调度器配置
-        if self.orchestration_service:
-            # self.orchestration_service.update_config(config)
-            pass
+        if self.orchestration_service and hasattr(self.orchestration_service,'update_config'):
+            self.orchestration_service.update_config(config)
+        else:
+            logger.warning('调度配置未生效: orchestration_service 未接入')
+            self.scheduler_status_label.setText('未接入调度服务（配置未生效）')
 
         # 更新监控显示
         self.current_strategy_label.setText(config.get('strategy', '未知'))

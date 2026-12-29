@@ -4,16 +4,20 @@ services:
       context: .
       dockerfile: Dockerfile.backend
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
     environment:
       - DEBUG=False
-      - HIKYUU_API_KEY=${HIKYUU_API_KEY:?set HIKYUU_API_KEY}
+      - HIKYUU_API_KEY=${HIKYUU_API_KEY:?set HIKYUU_API_KEY in .env}
       - HOST=0.0.0.0
       - PORT=8000
     volumes:
       - ./data:/app/data
       - ./logs:/app/logs
     restart: unless-stopped
+    mem_limit: 4g
+    pids_limit: 512
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
     networks:
       - hikyuu-network
 
@@ -22,10 +26,14 @@ services:
       context: .
       dockerfile: Dockerfile.frontend
     ports:
-      - "80:80"
+      - "127.0.0.1:8080:80"
     depends_on:
       - backend
     restart: unless-stopped
+    mem_limit: 512m
+    pids_limit: 256
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
     networks:
       - hikyuu-network
 

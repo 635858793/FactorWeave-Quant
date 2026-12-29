@@ -35,12 +35,12 @@ def filter_signals_by_strength(df, signal_col='signal', threshold=0.6, strength_
 
             # 买入信号必须有足够强的买入概率
             buy_condition = (result[signal_col] == 1) & (
-                result['buy_prob'] < threshold)
+                ~(result['buy_prob'] >= threshold))
             result.loc[buy_condition, 'filtered_signal'] = 0  # 低于阈值，取消买入信号
 
             # 卖出信号必须有足够强的卖出概率
             sell_condition = (result[signal_col] == -
-                              1) & (result['sell_prob'] < threshold)
+                              1) & (~(result['sell_prob'] >= threshold))
             result.loc[sell_condition, 'filtered_signal'] = 0  # 低于阈值，取消卖出信号
         else:
             logger.warning("未找到概率列 (buy_prob, sell_prob), 无法按强度过滤信号")
@@ -53,7 +53,7 @@ def filter_signals_by_strength(df, signal_col='signal', threshold=0.6, strength_
             for col in strength_cols:
                 # 买入和卖出信号都必须有足够强的强度
                 condition = (result[signal_col] != 0) & (
-                    result[col] < threshold)
+                    ~(result[col] >= threshold))
                 result.loc[condition, 'filtered_signal'] = 0  # 低于阈值，取消信号
 
     # 计算过滤掉的信号数量
@@ -201,7 +201,7 @@ def combine_signal_filters(df, original_signal_col='signal', filter_cols=None):
 
     for filter_col in filter_cols:
         filter_vals = result[filter_col].values.astype(np.float64)
-        combined[filter_vals == 0] = 0
+        combined[(filter_vals == 0) | ~np.isfinite(filter_vals)] = 0
 
     result['combined_signal'] = combined
 
@@ -250,7 +250,7 @@ def apply_confirmed_reversal_filter(df, signal_col='signal', trend_reversal_col=
         point_idx = result_df.index.get_loc(point)
 
         # 确定窗口范围
-        start_idx = max(0, point_idx - window_size)
+        start_idx = point_idx  # causal: no pre-reversal lookahead window
         end_idx = min(len(result_df) - 1, point_idx + window_size)
 
         # 查找窗口范围内的买入信号
@@ -266,7 +266,7 @@ def apply_confirmed_reversal_filter(df, signal_col='signal', trend_reversal_col=
         point_idx = result_df.index.get_loc(point)
 
         # 确定窗口范围
-        start_idx = max(0, point_idx - window_size)
+        start_idx = point_idx  # causal: no pre-reversal lookahead window
         end_idx = min(len(result_df) - 1, point_idx + window_size)
 
         # 查找窗口范围内的卖出信号

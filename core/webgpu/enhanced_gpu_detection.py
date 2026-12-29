@@ -656,40 +656,6 @@ class GPULoadBalancer:
                 self.performance_benchmarks[i] = benchmark
                 logger.info(f"GPU {i} ({adapter.name}) 基准测试: {benchmark}")
     
-    def _run_gpu_benchmark(self, adapter: GPUAdapter) -> Dict[str, float]:
-        """运行GPU性能基准测试"""
-        import time
-
-        logger.warning("GPU基准测试未集成实际计算任务，使用硬件规格评分")
-        start_time = time.time()
-        end_time = time.time()
-        
-        # 基于实际性能调整分数
-        performance_score = 100.0
-        if adapter.memory_mb > 8192:
-            performance_score += 10
-        if adapter.memory_mb > 16384:
-            performance_score += 10
-        if adapter.is_discrete:
-            performance_score += 15
-            
-        # WebGPU支持加成
-        if adapter.supports_webgpu:
-            performance_score += 20
-            
-        # 根据显存调整
-        if adapter.memory_mb > 0:
-            memory_score = min(adapter.memory_mb // 256, 20)
-            performance_score += memory_score
-        
-        return {
-            'compute_time': end_time - start_time,
-            'performance_score': min(performance_score, 150.0),
-            'memory_score': min(adapter.memory_mb // 128, 30) if adapter.memory_mb > 0 else 0,
-            'webgpu_support': adapter.supports_webgpu,
-            'vendor_bonus': self._get_vendor_bonus(adapter.vendor)
-        }
-    
     def _get_vendor_bonus(self, vendor: str) -> float:
         """获取厂商性能加成"""
         bonus_map = {

@@ -579,7 +579,7 @@ class TaskDependencyVisualizer(QWidget):
 
         self.setup_ui()
         self.setup_connections()
-        self.load_sample_data()  # 加载示例数据
+        pass  # empty state: no sample tasks (fake data removed)
 
     def setup_ui(self):
         """设置UI"""

@@ -210,19 +210,9 @@ class DuckDBConnectionPool:
                     except PermissionError as pe:
                         # 文件被其他进程锁定，尝试直接删除
                         logger.warning(f"⚠️ 无法重命名文件（可能被锁定），尝试直接删除: {pe}")
-                        try:
-                            db_file.unlink(missing_ok=True)
-                            logger.info("已删除损坏的数据库文件")
+                        # Never auto-delete a database file: quarantine only.
+                        raise RuntimeError(f"database file locked/corrupt, manual recovery required: {db_path}")
 
-                            # 尝试创建新的数据库
-                            conn = _duckdb_connect(db_path, read_only=False)
-                            logger.info("成功创建新数据库文件")
-
-                        except Exception as delete_error:
-                            logger.error(f"❌ 删除损坏文件失败: {delete_error}")
-                            logger.error(f"💡 解决方案: 请手动停止所有Python进程，然后删除文件: {db_path}")
-                            # 不抛出异常，而是返回None，让上层处理
-                            return None
 
                     except Exception as backup_error:
                         logger.error(f"❌ 处理损坏文件失败: {backup_error}")
@@ -257,13 +247,11 @@ class DuckDBConnectionPool:
 
                     try:
                         # 删除WAL文件
-                        if wal_file.exists():
-                            logger.info(f"删除WAL文件: {wal_file}")
-                            wal_file.unlink()
-
-                        if wal_shm_file.exists():
-                            logger.info(f"删除WAL共享内存文件: {wal_shm_file}")
-                            wal_shm_file.unlink()
+                        for _wf in (wal_file, wal_shm_file):
+                            if _wf.exists():
+                                _bak = _wf.with_name(_wf.name + f".bak_{int(time.time())}")
+                                logger.warning(f"隔离WAL文件(不删除): {_wf} -> {_bak}")
+                                _wf.rename(_bak)
 
                         logger.info("WAL文件清理完成，重新尝试连接...")
 
@@ -318,11 +306,15 @@ class DuckDBConnectionPool:
         """应用配置到连接"""
         try:
             config_dict = self.config.to_dict()
-
+            import re as _re
+            for _k in ('memory_limit', 'max_memory', 'checkpoint_threshold'):
+                if not _re.fullmatch(r"[0-9]+(\.[0-9]+)?\s*(KB|MB|GB|TB|B)?",
+                                     str(config_dict.get(_k, '')), _re.I):
+                    raise ValueError(f"invalid duckdb {_k}: {config_dict.get(_k)!r}")
             conn.execute(f"SET memory_limit='{config_dict['memory_limit']}'")
 
             if config_dict['threads'] != 'auto':
-                conn.execute(f"SET threads={config_dict['threads']}")
+                conn.execute(f"SET threads={int(config_dict['threads'])}")
 
             conn.execute(f"SET max_memory='{config_dict['max_memory']}'")
 

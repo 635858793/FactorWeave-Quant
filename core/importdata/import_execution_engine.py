@@ -1399,91 +1399,10 @@ class DataImportExecutionEngine(QObject):
 
     def _execute_auto_tuning(self, tuning_task: TuningTask, parameter_space: Dict[str, Any],
                              base_config: ImportTaskConfig) -> Optional[Dict[str, Any]]:
-        """执行自动调优"""
-        try:
-            # 定义目标函数
-            def objective_function(params: Dict[str, Any]) -> float:
-                """调优目标函数：最小化执行时间"""
-                try:
-                    # 创建测试配置
-                    test_config = ImportTaskConfig(
-                        task_id=f"tuning_test_{int(time.time())}",
-                        name="调优测试任务",
-                        symbols=base_config.symbols[:min(10, len(base_config.symbols))],  # 使用少量股票测试
-                        data_source=base_config.data_source,
-                        asset_type=base_config.asset_type,
-                        data_type=base_config.data_type,  # 添加必需的data_type参数
-                        frequency=base_config.frequency,
-                        mode=base_config.mode,
-                        batch_size=params.get('batch_size', base_config.batch_size),
-                        max_workers=params.get('max_workers', base_config.max_workers)
-                    )
-
-                    # 模拟执行并测量性能
-                    start_time = time.time()
-
-                    # 这里应该执行实际的数据导入测试
-                    # 为了演示，我们使用简化的性能估算
-                    estimated_time = self._estimate_execution_time(test_config)
-
-                    execution_time = time.time() - start_time + estimated_time
-
-                    logger.debug(f"调优测试 - batch_size: {params['batch_size']}, "
-                                 f"max_workers: {params['max_workers']}, "
-                                 f"执行时间: {execution_time:.2f}秒")
-
-                    return execution_time
-
-                except Exception as e:
-                    logger.error(f"调优目标函数执行失败: {e}")
-                    return float('inf')
-
-            # 使用AutoTuner执行优化
-            best_params = None
-            best_score = float('inf')
-
-            # 网格搜索优化（简化版）
-            batch_sizes = [500, 1000, 2000, 3000, 5000]
-            worker_counts = [2, 3, 4, 6, 8]
-
-            for batch_size in batch_sizes:
-                if batch_size < parameter_space['batch_size']['min'] or batch_size > parameter_space['batch_size']['max']:
-                    continue
-
-                for workers in worker_counts:
-                    if workers < parameter_space['max_workers']['min'] or workers > parameter_space['max_workers']['max']:
-                        continue
-
-                    params = {'batch_size': batch_size, 'max_workers': workers}
-                    score = objective_function(params)
-
-                    if score < best_score:
-                        best_score = score
-                        best_params = params
-
-            if best_params:
-                # 计算改进百分比
-                current_params = {
-                    'batch_size': parameter_space['batch_size']['current'],
-                    'max_workers': parameter_space['max_workers']['current']
-                }
-                current_score = objective_function(current_params)
-
-                improvement = max(0, (current_score - best_score) / current_score * 100)
-
-                return {
-                    'success': True,
-                    'optimized_parameters': best_params,
-                    'improvement_percentage': improvement,
-                    'best_score': best_score,
-                    'current_score': current_score
-                }
-            else:
-                return {'success': False, 'reason': '未找到更优参数'}
-
-        except Exception as e:
-            logger.error(f"执行自动调优失败: {e}")
-            return None
+        """Auto-tuning needs a real import benchmark; an analytic estimate
+        always favours max batch/workers and fabricates improvement %."""
+        logger.warning("导入自动调优未接真实基准测试，保持原配置（不以估算冒充实测）")
+        return None
 
     def _estimate_execution_time(self, config: ImportTaskConfig) -> float:
         """估算执行时间（用于调优）"""
@@ -3258,67 +3177,6 @@ class DataImportExecutionEngine(QObject):
                 thread.start()
         except Exception as e:
             logger.debug(f"启动异步元数据保存失败: {symbol}, {e}")
-
-    def _normalize_date_format(self, date_value) -> str:
-        """
-        统一日期格式转换（根本修复：支持多种格式）
-
-        Args:
-            date_value: 日期值，可能是INTEGER (19990727), 字符串 ('1999-07-27', '19990727'), 或datetime对象
-
-        Returns:
-            str: YYYY-MM-DD格式的日期字符串，失败返回None
-        """
-        if date_value is None:
-            return None
-
-        try:
-            import pandas as pd
-
-            # 如果是整数（YYYYMMDD格式）
-            if isinstance(date_value, (int, float)):
-                date_str = str(int(date_value))
-                if len(date_str) == 8:  # YYYYMMDD
-                    year = date_str[:4]
-                    month = date_str[4:6]
-                    day = date_str[6:8]
-                    return f"{year}-{month}-{day}"
-                else:
-                    logger.warning(f"日期整数格式不正确: {date_value}")
-                    return None
-
-            # 如果是字符串
-            elif isinstance(date_value, str):
-                date_str = date_value.strip()
-                # 如果已经是YYYY-MM-DD格式
-                if len(date_str) == 10 and date_str[4] == '-' and date_str[7] == '-':
-                    return date_str
-                # 如果是YYYYMMDD格式字符串
-                elif len(date_str) == 8 and date_str.isdigit():
-                    year = date_str[:4]
-                    month = date_str[4:6]
-                    day = date_str[6:8]
-                    return f"{year}-{month}-{day}"
-                # 尝试用pandas解析
-                else:
-                    parsed_date = pd.to_datetime(date_str)
-                    return parsed_date.strftime('%Y-%m-%d')
-
-            # 如果是日期对象
-            elif isinstance(date_value, date):
-                return date_value.strftime('%Y-%m-%d')
-
-            # 如果是datetime对象
-            elif isinstance(date_value, (datetime, pd.Timestamp)):
-                return pd.to_datetime(date_value).strftime('%Y-%m-%d')
-
-            else:
-                logger.warning(f"不支持的日期类型: {type(date_value)}, 值={date_value}")
-                return None
-
-        except Exception as e:
-            logger.error(f"日期格式转换失败: {date_value}, 错误={e}")
-            return None
 
     def _infer_market_from_symbol(self, symbol: str) -> str:
         """从股票代码推断市场"""

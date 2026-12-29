@@ -32,7 +32,7 @@ try:
     VERSION_MANAGER_AVAILABLE = True
 except ImportError:
     VERSION_MANAGER_AVAILABLE = False
-    logger.warning("版本管理后端系统不可用，将使用模拟数据")
+    logger.warning("版本管理后端系统不可用，写操作已禁用")
 
 class VersionManagerDialog(BaseDialog):
     """版本管理对话框"""
@@ -95,7 +95,9 @@ class VersionManagerDialog(BaseDialog):
             main_layout = QVBoxLayout(self)
             main_layout.setContentsMargins(10, 10, 10, 10)
 
-            # 创建工具栏
+            if not self.version_manager:
+                _b = QLabel("⚠ 版本管理后端不可用：列表为空，创建/导入/导出/激活/回滚/删除/对比已禁用。")
+                _b.setWordWrap(True); main_layout.addWidget(_b)
             self.create_toolbar()
             main_layout.addWidget(self.toolbar_frame)
 
@@ -466,39 +468,7 @@ class VersionManagerDialog(BaseDialog):
                     key=lambda x: x['create_time'], reverse=True)
 
             else:
-                # 使用模拟数据
-                self.versions = [
-                    {
-                        'version_id': 'v2.1.0',
-                        'version_name': '主版本 2.1.0',
-                        'create_time': '2023-12-01 10:00:00',
-                        'creator': 'admin',
-                        'status': 'active',
-                        'pattern_count': 67,
-                        'description': '包含所有67种形态的稳定版本，性能优化',
-                        'patterns': [
-                            {'name': '头肩顶', 'algorithm_version': 'v2.1',
-                                'accuracy': 0.85, 'status': 'active'},
-                            {'name': '双底', 'algorithm_version': 'v2.1',
-                                'accuracy': 0.82, 'status': 'active'},
-                        ]
-                    },
-                    {
-                        'version_id': 'v2.0.5',
-                        'version_name': '修复版本 2.0.5',
-                        'create_time': '2023-11-15 14:30:00',
-                        'creator': 'developer',
-                        'status': 'stable',
-                        'pattern_count': 65,
-                        'description': '修复了多个形态识别bug，提升准确率',
-                        'patterns': [
-                            {'name': '头肩顶', 'algorithm_version': 'v2.0',
-                                'accuracy': 0.83, 'status': 'stable'},
-                            {'name': '双底', 'algorithm_version': 'v2.0',
-                                'accuracy': 0.80, 'status': 'stable'},
-                        ]
-                    }
-                ]
+                self.versions = []  # 无后端：空状态，不编造版本
 
             # 设置当前版本
             if self.versions:
@@ -707,47 +677,15 @@ class VersionManagerDialog(BaseDialog):
         except Exception as e:
             self.logger.error(f"筛选版本失败: {e}")
 
+
     def create_version(self):
-        """创建新版本"""
-        try:
-            # 选择形态
-            pattern_name, ok = QInputDialog.getItem(
-                self, "选择形态", "请选择要创建版本的形态:",
-                self.pattern_names, 0, False
-            )
-            if not ok:
-                return
-
-            name, ok = QInputDialog.getText(self, "创建版本", "请输入版本描述:")
-            if ok and name:
-                if self.version_manager:
-                    try:
-                        # 使用真实的版本管理系统
-                        version_id = self.version_manager.save_version(
-                            pattern_id=0,  # 需要从数据库获取正确的pattern_id
-                            pattern_name=pattern_name,
-                            algorithm_code="# 新版本算法代码\npass",  # 默认代码
-                            parameters={},  # 默认参数
-                            description=name,
-                            optimization_method="manual",
-                            created_by="user"
-                        )
-                        QMessageBox.information(
-                            self, "成功", f"版本创建成功！版本ID: {version_id}")
-                        self.load_versions()
-                    except Exception as e:
-                        QMessageBox.critical(self, "错误", f"创建版本失败: {e}")
-                else:
-                    # 模拟创建
-                    QMessageBox.information(self, "成功", f"版本 '{name}' 创建成功！")
-                    self.load_versions()
-
-        except Exception as e:
-            self.logger.error(f"创建版本失败: {e}")
-            QMessageBox.critical(self, "错误", f"创建版本失败: {e}")
+        QMessageBox.warning(self, "不可用", "缺少形态ID映射与真实算法代码，未创建版本。")
 
     def import_version(self):
         """导入版本"""
+        if not self.version_manager:
+            QMessageBox.warning(self, "不可用", "版本管理后端不可用，未执行任何操作。")
+            return
         try:
             from PyQt5.QtWidgets import QFileDialog
 
@@ -777,8 +715,7 @@ class VersionManagerDialog(BaseDialog):
                     except Exception as e:
                         QMessageBox.critical(self, "错误", f"导入版本失败: {e}")
                 else:
-                    QMessageBox.information(self, "成功", "版本导入成功！")
-                    self.load_versions()
+                    QMessageBox.warning(self, "不可用", "版本管理后端不可用，未导入。")
 
         except Exception as e:
             self.logger.error(f"导入版本失败: {e}")
@@ -786,6 +723,9 @@ class VersionManagerDialog(BaseDialog):
 
     def export_version(self):
         """导出版本"""
+        if not self.version_manager:
+            QMessageBox.warning(self, "不可用", "版本管理后端不可用，未执行任何操作。")
+            return
         try:
             if not self.selected_version:
                 QMessageBox.warning(self, "警告", "请先选择要导出的版本！")
@@ -809,7 +749,7 @@ class VersionManagerDialog(BaseDialog):
                     except Exception as e:
                         QMessageBox.critical(self, "错误", f"导出版本失败: {e}")
                 else:
-                    QMessageBox.information(self, "成功", "版本导出成功！")
+                    QMessageBox.warning(self, "不可用", "无后端版本对象，未导出任何文件。")
 
         except Exception as e:
             self.logger.error(f"导出版本失败: {e}")
@@ -817,6 +757,9 @@ class VersionManagerDialog(BaseDialog):
 
     def activate_version(self):
         """激活版本"""
+        if not self.version_manager:
+            QMessageBox.warning(self, "不可用", "版本管理后端不可用，未执行任何操作。")
+            return
         try:
             if not self.selected_version:
                 QMessageBox.warning(self, "警告", "请先选择要激活的版本！")
@@ -842,10 +785,7 @@ class VersionManagerDialog(BaseDialog):
                     except Exception as e:
                         QMessageBox.critical(self, "错误", f"激活版本失败: {e}")
                 else:
-                    QMessageBox.information(self, "成功", "版本激活成功！")
-                    self.version_changed.emit(
-                        self.selected_version['version_id'], 'activate')
-                    self.load_versions()
+                    QMessageBox.warning(self, "不可用", "无后端版本对象，未激活。")
 
         except Exception as e:
             self.logger.error(f"激活版本失败: {e}")
@@ -853,6 +793,9 @@ class VersionManagerDialog(BaseDialog):
 
     def rollback_version(self):
         """回滚版本"""
+        if not self.version_manager:
+            QMessageBox.warning(self, "不可用", "版本管理后端不可用，未执行任何操作。")
+            return
         try:
             if not self.selected_version:
                 QMessageBox.warning(self, "警告", "请先选择要回滚的版本！")
@@ -880,10 +823,7 @@ class VersionManagerDialog(BaseDialog):
                     except Exception as e:
                         QMessageBox.critical(self, "错误", f"回滚版本失败: {e}")
                 else:
-                    QMessageBox.information(self, "成功", "版本回滚成功！")
-                    self.version_changed.emit(
-                        self.selected_version['version_id'], 'rollback')
-                    self.load_versions()
+                    QMessageBox.warning(self, "不可用", "无后端版本对象，未回滚。")
 
         except Exception as e:
             self.logger.error(f"回滚版本失败: {e}")
@@ -891,6 +831,9 @@ class VersionManagerDialog(BaseDialog):
 
     def delete_version(self):
         """删除版本"""
+        if not self.version_manager:
+            QMessageBox.warning(self, "不可用", "版本管理后端不可用，未执行任何操作。")
+            return
         try:
             if not self.selected_version:
                 QMessageBox.warning(self, "警告", "请先选择要删除的版本！")
@@ -916,10 +859,7 @@ class VersionManagerDialog(BaseDialog):
                     except Exception as e:
                         QMessageBox.critical(self, "错误", f"删除版本失败: {e}")
                 else:
-                    QMessageBox.information(self, "成功", "版本删除成功！")
-                    self.version_changed.emit(
-                        self.selected_version['version_id'], 'delete')
-                    self.load_versions()
+                    QMessageBox.warning(self, "不可用", "无后端版本对象，未删除。")
 
         except Exception as e:
             self.logger.error(f"删除版本失败: {e}")
@@ -927,6 +867,9 @@ class VersionManagerDialog(BaseDialog):
 
     def compare_performance(self):
         """性能对比"""
+        if not self.version_manager:
+            QMessageBox.warning(self, "不可用", "版本管理后端不可用，未执行任何操作。")
+            return
         try:
             if not self.selected_version:
                 QMessageBox.warning(self, "警告", "请先选择基准版本！")
@@ -1016,29 +959,11 @@ class VersionManagerDialog(BaseDialog):
 
                 except Exception as e:
                     self.logger.error(f"获取真实性能数据失败: {e}")
-                    # 使用模拟数据作为后备
-                    performance_data = [
-                        {'metric': '整体准确率', 'current': '85.2%',
-                            'compare': '83.1%', 'diff': '+2.1%'},
-                        {'metric': '识别速度', 'current': '125ms',
-                            'compare': '138ms', 'diff': '-13ms'},
-                        {'metric': '内存使用', 'current': '256MB',
-                            'compare': '289MB', 'diff': '-33MB'},
-                        {'metric': '形态覆盖', 'current': '67',
-                            'compare': '65', 'diff': '+2'},
-                    ]
+                    QMessageBox.warning(self, "不可用", f"获取真实性能数据失败：{e}")
+                    return
             else:
-                # 使用模拟数据
-                performance_data = [
-                    {'metric': '整体准确率', 'current': '85.2%',
-                        'compare': '83.1%', 'diff': '+2.1%'},
-                    {'metric': '识别速度', 'current': '125ms',
-                        'compare': '138ms', 'diff': '-13ms'},
-                    {'metric': '内存使用', 'current': '256MB',
-                        'compare': '289MB', 'diff': '-33MB'},
-                    {'metric': '形态覆盖', 'current': '67',
-                        'compare': '65', 'diff': '+2'},
-                ]
+                QMessageBox.warning(self, "不可用", "无后端版本对象，不能对比性能。")
+                return
 
             # 更新性能对比表格
             self.performance_table.setRowCount(len(performance_data))
