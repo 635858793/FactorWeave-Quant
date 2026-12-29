@@ -153,12 +153,23 @@ class DividendDataService(BaseService):
             if df is None or df.empty:
                 return events
             
+            seen = set()
             for row_dict in df.to_dict('records'):
                 try:
+                    # R3: str(None/NaT) -> 'None'/'NaT' truthy, later parse
+                    # crash; normalize missing dates to '' and dedup.
+                    def _d(v):
+                        t = str(v).strip() if v is not None else ''
+                        return '' if t.lower() in ('none', 'nat', 'nan', '<na>') else t[:10]
+                    _ann, _div = _d(row_dict.get('公告日期')), _d(row_dict.get('分红送转日期'))
+                    _key = (_ann, _div, row_dict.get('每股现金分红'), row_dict.get('送转股比例'))
+                    if _key in seen:
+                        continue
+                    seen.add(_key)
                     event = DividendEvent(
                         symbol=symbol,
-                        announcement_date=str(row_dict.get('公告日期', '')),
-                        dividend_date=str(row_dict.get('分红送转日期', '')),
+                        announcement_date=_ann,
+                        dividend_date=_div,
                         cash_dividend=float(row_dict.get('每股现金分红', 0) or 0),
                         stock_dividend=float(row_dict.get('每股送股比例', 0) or 0),
                         stock_split=float(row_dict.get('每股转增比例', 0) or 0),

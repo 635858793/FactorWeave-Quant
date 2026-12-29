@@ -1104,7 +1104,10 @@ class ProfessionalUISystem:
                     position_size=position_size,
                     commission_pct=commission_pct
                 )
-                backtest_df = opt_result if opt_result is not None else backtest_df
+                # R3: Ultra core has no market-rule gating; overwriting the
+                # unified-engine result made chart and metrics use different
+                # rules. Keep unified result; Ultra is perf benchmark only.
+                _ = opt_result
                 if 'signal' in backtest_df.columns and 'trades' not in backtest_df.columns:
                     backtest_df['trades'] = backtest_df['signal']
                 performance_metrics = {

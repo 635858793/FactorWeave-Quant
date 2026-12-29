@@ -1,6 +1,6 @@
 from loguru import logger
 """
-超高性能回测优化器
+超高性能回测优化器（R3警告：本核无涨跌停/停牌/T+1市场规则门控，仅作性能基准，正式回测走统一引擎）
 使用GPU加速、分布式计算、内存映射等最新优化技术
 对标顶级量化平台的性能标准
 """
@@ -67,7 +67,13 @@ try:
 except ImportError:
     logger.debug("Ray未安装，分布式框架不可用")
     RAY_AVAILABLE = False
-    ray = None
+    # R3: ray=None 时类体 @ray.remote 在导入期 AttributeError, base 环境整模块崩。
+    # 给 dummy remote 装饰器保持可导入; 真正分布式路径仍由 RAY_AVAILABLE 门控。
+    class _RayStub:
+        @staticmethod
+        def remote(fn=None, **_kw):
+            return fn if fn is not None else (lambda f: f)
+    ray = _RayStub()
 
 try:
     import h5py
@@ -319,7 +325,10 @@ class UltraPerformanceOptimizer:
                 current_position = 0.0
             elif signal == -1 and current_position == 0 and allow_short:  # short open (stamp)
                 exec_price = price * (1.0 - slippage_pct)
-                shares = (current_cash * position_size) / exec_price
+                budget = current_cash * position_size
+                shares = budget / (exec_price * (1.0 + commission_pct + stamp_tax_pct + transfer_fee_pct))
+                if shares * exec_price * commission_pct < min_commission:
+                    shares = (budget - min_commission) / (exec_price * (1.0 + stamp_tax_pct + transfer_fee_pct)) if budget > min_commission else 0.0
                 shares = (lot_size + np.floor((shares - lot_size) / lot_step) * lot_step) if (lot_size > 1 and shares >= lot_size) else (0.0 if lot_size > 1 else shares)
                 value = shares * exec_price
                 fee = (max(value * commission_pct, min_commission) + value * (stamp_tax_pct + transfer_fee_pct)) if shares > 0 else 0.0
@@ -383,7 +392,10 @@ class UltraPerformanceOptimizer:
                         current_position = 0.0
                     elif signal == -1 and current_position == 0 and allow_short:
                         exec_price = price * (1.0 - slippage_pct)
-                        shares = (current_cash * position_size) / exec_price
+                        budget = current_cash * position_size
+                        shares = budget / (exec_price * (1.0 + commission_pct + stamp_tax_pct + transfer_fee_pct))
+                        if shares * exec_price * commission_pct < min_commission:
+                            shares = (budget - min_commission) / (exec_price * (1.0 + stamp_tax_pct + transfer_fee_pct)) if budget > min_commission else 0.0
                         shares = (lot_size + cp.floor((shares - lot_size) / lot_step) * lot_step) if (lot_size > 1 and shares >= lot_size) else (0.0 if lot_size > 1 else shares)
                         value = shares * exec_price
                         fee = (max(value * commission_pct, min_commission) + value * (stamp_tax_pct + transfer_fee_pct)) if shares > 0 else 0.0
@@ -594,6 +606,9 @@ class UltraPerformanceOptimizer:
         Returns:
             Tuple: (回测结果, 性能指标)
         """
+        from core.quant_rules import validate_backtest_params
+        validate_backtest_params(kwargs.get('initial_capital', 100000.0),
+                                 kwargs.get('position_size', 1.0), len(data))
         # 确保计算环境已初始化（延迟加载）
         self._ensure_compute_environment()
 
@@ -718,6 +733,10 @@ class UltraPerformanceOptimizer:
 
             return processed
 
+        except ValueError:
+            # R3: 校验类错误 (多票panel/NaN close/非法信号) 必须向上抛,
+            # 吞回原数据等于 R2 门控修复无效、坏数据直达无门控核。
+            raise
         except Exception as e:
             logger.error(f"数据预处理失败: {e}")
             return data

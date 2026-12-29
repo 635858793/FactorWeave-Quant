@@ -216,7 +216,7 @@ class GPUDetector:
                 result = subprocess.run([
                     'wmic', 'path', 'win32_VideoController', 
                     'get', 'name,AdapterRAM,DeviceID'
-                ], capture_output=True, text=True, encoding='utf-8', errors='ignore')
+                ], capture_output=True, text=True, encoding='utf-8', errors='ignore', timeout=15)
                 
                 if result.returncode == 0:
                     lines = result.stdout.strip().split('\n')[1:]  # 跳过标题行

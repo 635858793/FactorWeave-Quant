@@ -1852,7 +1852,7 @@ class TongdaxinStockPlugin(IDataSourcePlugin):
                 raise ValueError(f"未知交易所后缀: {symbol}")
             else:
                 # 根据代码前缀判断市场
-                if normalized_symbol.startswith(('920','43','83','87','88')):
+                if normalized_symbol.lower().startswith('bj') or normalized_symbol.startswith(('920','43','83','87','88')):
                     raise ValueError(f"北交所代码通达信插件不支持: {symbol}")
                 if normalized_symbol.startswith(('60', '68', '11', '12', '13', '18')):
                     return (1, normalized_symbol)
@@ -2164,7 +2164,10 @@ class TongdaxinStockPlugin(IDataSourcePlugin):
                                 est = days
                             max_batch_count = self.config.get('max_batch_count', 10000)
                             from datetime import datetime as _dt
-                            _offset = max(0, (_dt.now().date() - ed.date()).days)
+                            # R3: offset calendar days -> bars by period
+                            _offset_days = max(0, (_dt.now().date() - ed.date()).days)
+                            _per_day = {'daily':1,'weekly':0.2,'monthly':0.05,'60min':4,'30min':8,'15min':16,'5min':48,'1min':240}.get(period,1)
+                            _offset = int(_offset_days * _per_day)
                             effective_count = max(count, min(est + _offset, max_batch_count))
                             logger.debug(f"估算条数: {est} → 决策用有效count={effective_count}")
                 except Exception as est_err:

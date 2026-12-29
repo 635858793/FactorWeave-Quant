@@ -2098,7 +2098,7 @@ class DataQualityMonitorTab(QWidget):
         """异步收集缓存数据"""
         try:
             future = self.executor.submit(self._collect_cache_data_background)
-            future.add_done_callback(self._on_cache_data_collected)
+            future.add_done_callback(lambda f, _cb=self._on_cache_data_collected: __import__('PyQt5.QtCore', fromlist=['QTimer']).QTimer.singleShot(0, self, lambda: _cb(f)))  # R3 worker->UI thread
         except Exception as e:
             _get_logger().error(f"异步收集缓存数据失败: {e}")
 

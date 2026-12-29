@@ -84,8 +84,8 @@ class ProfessionalDataValidator:
                 "required_fields": ["code", "name", "industry"],
                 "code_patterns": {
                     "SH": r"^(600|601|603|605|688)\d{3}$",
-                    "SZ": r"^(000|001|002|003|300)\d{3}$",
-                    "BJ": r"^[48]\d{5}$"
+                    "SZ": r"^(000|001|002|003|300|301)\d{3}$",
+                    "BJ": r"^(920\d{3}|[48]\d{5})$"
                 }
             }
         }

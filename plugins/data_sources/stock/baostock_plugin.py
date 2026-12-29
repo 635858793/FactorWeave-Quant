@@ -731,7 +731,7 @@ class BaostockPlugin(IDataSourcePlugin):
 
         # 根据代码规则推断市场（Baostock仅支持沪深A股）
         if market is None:
-            if code.startswith(('60', '68', '9')):
+            if code.startswith(('60', '68', '900')):  # R3: 920北交所不支持, 不冒充sh
                 market = 'SH'
             elif code.startswith(('00', '30', '20')):
                 market = 'SZ'
@@ -776,14 +776,22 @@ class BaostockPlugin(IDataSourcePlugin):
         else:
             df['datetime'] = pd.NaT
 
+        # R3: preclose/isST/tradestatus 是引擎涨跌停/ST/停牌门控的唯一真实
+        # 昨收与ST来源, 原标准化直接丢弃。rename 为引擎口径并保留。
+        df = df.rename(columns={'preclose': 'prev_close', 'isST': 'is_st'})
         # 数值列转换
-        numeric_cols = ['open', 'high', 'low', 'close', 'volume', 'amount']
+        numeric_cols = ['open', 'high', 'low', 'close', 'volume', 'amount', 'prev_close']
         for col in numeric_cols:
             if col in df.columns:
                 df[col] = pd.to_numeric(df[col], errors='coerce')
+        if 'is_st' in df.columns:
+            df['is_st'] = pd.to_numeric(df['is_st'], errors='coerce').fillna(0).astype(int)
+        if 'tradestatus' in df.columns:
+            df['tradestatus'] = pd.to_numeric(df['tradestatus'], errors='coerce')
 
         # 保留标准列
-        keep_cols = ['datetime'] + [c for c in numeric_cols if c in df.columns]
+        keep_cols = ['datetime'] + [c for c in numeric_cols if c in df.columns] + \
+            [c for c in ('is_st', 'tradestatus') if c in df.columns]
         df = df[keep_cols].copy()
 
         # 过滤无效行

@@ -792,7 +792,7 @@ class AIPredictionDisplay(QWidget):
         results_text.setMaximumHeight(150)
         results_text.setReadOnly(True)
         results_text.setText("""
- 趋势分析报告：
+ 趋势分析报告（演示数据，非真实模型指标）：
 
 • 置信度趋势：过去24小时内平均置信度为 84.2%，呈上升趋势
 • 预测准确率：当前准确率为 87.5%，较昨日提升 3.2%
@@ -816,7 +816,7 @@ class AIPredictionDisplay(QWidget):
         layout = QVBoxLayout(widget)
 
         # 性能指标区域
-        metrics_group = QGroupBox("性能指标")
+        metrics_group = QGroupBox("性能指标（演示数据）")
         metrics_layout = QGridLayout(metrics_group)
 
         # 响应时间
@@ -854,7 +854,7 @@ class AIPredictionDisplay(QWidget):
         layout.addWidget(metrics_group)
 
         # 模型比较区域
-        comparison_group = QGroupBox("模型比较")
+        comparison_group = QGroupBox("模型比较（演示数据）")
         comparison_layout = QVBoxLayout(comparison_group)
 
         comparison_table = QTableWidget()

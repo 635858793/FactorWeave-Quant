@@ -665,9 +665,9 @@ class DataSourceStatusWidget(QWidget):
                             name = getattr(plugin_info, 'name', source_id)
 
                             # 尝试获取健康状态
-                            is_healthy = True
+                            is_healthy = False  # R3 unknown != healthy
                             response_time = 0.0
-                            health_score = 0.8
+                            health_score = 0.0
 
                             if plugin_instance and hasattr(plugin_instance, 'health_check'):
                                 try:
@@ -747,32 +747,7 @@ class DataSourceStatusWidget(QWidget):
                 except Exception as e:
                     logger.info(f" 获取数据管理器插件数据源失败: {e}")
 
-            # 如果没有找到任何数据源，创建示例数据
-            if not mock_status_data:
-                logger.info("创建示例数据源信息...")
-                example_sources = [
-                    ("akshare_stock", "AkShare股票数据源", True),
-                    ("yahoo_finance", "Yahoo Finance数据源", False),
-                    ("eastmoney_stock", "东方财富数据源", True)
-                ]
-
-                for source_id, name, is_healthy in example_sources:
-                    mock_status_data[source_id] = {
-                        'name': name,
-                        'status': 'healthy' if is_healthy else 'offline',
-                        'last_update': datetime.now(),
-                        'response_time': 50.0 if is_healthy else 0.0,
-                        'health_score': 0.9 if is_healthy else 0.0
-                    }
-
-                    mock_metrics_data[source_id] = {
-                        'total_requests': 10 if is_healthy else 0,
-                        'successful_requests': 10 if is_healthy else 0,
-                        'failed_requests': 0,
-                        'avg_response_time': 50.0 if is_healthy else 0.0,
-                        'success_rate': 1.0 if is_healthy else 0.0
-                    }
-
+            # R3: no sources -> empty, do not fabricate healthy examples
             # 创建路由数据
             mock_routing_data = {
                 'total_requests': sum(m['total_requests'] for m in mock_metrics_data.values()),

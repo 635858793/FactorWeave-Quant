@@ -1468,16 +1468,18 @@ class NotificationService(BaseService):
                 except ImportError:
                     pass
             elif system == "Darwin":
+                # R3: argv-passed, no AppleScript string interpolation injection
                 subprocess.run([
                     'osascript', '-e',
-                    f'display notification "{content}" with title "{title}"'
-                ], check=False)
+                    'on run argv\ndisplay notification (item 1 of argv) with title (item 2 of argv)\nend run',
+                    content, title
+                ], check=False, timeout=10)
                 logger.info(f"macOS notification sent: {message.title}")
                 return True
             elif system == "Linux":
                 subprocess.run([
                     'notify-send', title, content
-                ], check=False)
+                ], check=False, timeout=10)
                 logger.info(f"Linux notification sent: {message.title}")
                 return True
             
@@ -1562,18 +1564,18 @@ class NotificationService(BaseService):
                     elif system == "Darwin":
                         import subprocess
                         if custom_sound_path and sound_type == "自定义声音文件":
-                            subprocess.run(['afplay', custom_sound_path], check=False)
+                            subprocess.run(['afplay', custom_sound_path], check=False, timeout=15)
                         else:
-                            subprocess.run(['afplay', '/System/Library/Sounds/Glass.aiff'], check=False)
+                            subprocess.run(['afplay', '/System/Library/Sounds/Glass.aiff'], check=False, timeout=15)
                         logger.info(f"macOS sound notification played: {message.title}")
                         return True
                     
                     elif system == "Linux":
                         import subprocess
                         if custom_sound_path and sound_type == "自定义声音文件":
-                            subprocess.run(['aplay', '-q', custom_sound_path], check=False)
+                            subprocess.run(['aplay', '-q', custom_sound_path], check=False, timeout=15)
                         else:
-                            subprocess.run(['aplay', '-q', '/usr/share/sounds/alsa/Front_Center.wav'], check=False)
+                            subprocess.run(['aplay', '-q', '/usr/share/sounds/alsa/Front_Center.wav'], check=False, timeout=15)
                         logger.info(f"Linux sound notification played: {message.title}")
                         return True
                     

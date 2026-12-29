@@ -899,7 +899,7 @@ class EnhancedPerformanceDashboard(QWidget):
         layout.addWidget(bottleneck_group)
 
         # 优化建议列表
-        suggestions_group = QGroupBox("[INFO] 具体优化建议")
+        suggestions_group = QGroupBox("[INFO] 具体优化建议（演示数据）")
         suggestions_layout = QVBoxLayout(suggestions_group)
 
         self.suggestions_table = QTableWidget()
