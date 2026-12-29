@@ -95,7 +95,7 @@ def test_jit_metrics_mirror_risk_metrics():
                       "calculate_max_drawdown_jit")
     r = np.array([0.01, -0.02, 0.03, -0.005, 0.0] * 8)
     assert approx(sharpe_jit(r, 0.02), rm.sharpe_ratio(r), 1e-9)
-    assert approx(-dd_jit(np.array([-0.5, 0.0])), 0.5)
+    assert approx(dd_jit(np.array([-0.5, 0.0])), 0.5)  # positive, mirrors core
 
 
 def test_jit_core_zero_share_buy_free_and_short_sized():

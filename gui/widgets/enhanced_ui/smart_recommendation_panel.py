@@ -1474,72 +1474,6 @@ class SmartRecommendationPanel(QWidget):
             # 记录用户行为
             self._record_user_interaction("view_detail", recommendation_data)
     
-    def _show_recommendation_detail(self, recommendation_data):
-        """显示推荐详情"""
-        try:
-            # 创建详情对话框
-            dialog = QDialog(self)
-            dialog.setWindowTitle("推荐详情")
-            dialog.setMinimumWidth(500)
-            dialog.setMinimumHeight(400)
-            
-            layout = QVBoxLayout(dialog)
-            
-            # 标题
-            title = recommendation_data.get('title', '未知推荐')
-            title_label = QLabel(f"<h2>{title}</h2>")
-            title_label.setWordWrap(True)
-            layout.addWidget(title_label)
-            
-            # 描述
-            description = recommendation_data.get('description', '暂无描述')
-            desc_label = QLabel(description)
-            desc_label.setWordWrap(True)
-            layout.addWidget(desc_label)
-            
-            # 分隔线
-            separator = QLabel()
-            separator.setFixedHeight(1)
-            separator.setStyleSheet("background-color: #E0E0E0;")
-            layout.addWidget(separator)
-            
-            # 评分
-            score = recommendation_data.get('score', 0)
-            score_label = QLabel(f"推荐评分: {score:.1f}")
-            score_label.setStyleSheet("font-size: 14px; font-weight: bold; color: #3498DB;")
-            layout.addWidget(score_label)
-            
-            # 类型
-            rec_type = recommendation_data.get('type', 'unknown')
-            type_label = QLabel(f"推荐类型: {rec_type}")
-            layout.addWidget(type_label)
-            
-            # 时间戳
-            timestamp = recommendation_data.get('timestamp')
-            if timestamp:
-                time_label = QLabel(f"推荐时间: {timestamp}")
-                layout.addWidget(time_label)
-            
-            # 标签
-            tags = recommendation_data.get('tags', [])
-            if tags:
-                tags_text = "标签: " + ", ".join(tags)
-                tags_label = QLabel(tags_text)
-                tags_label.setStyleSheet("color: #7F8C8D;")
-                layout.addWidget(tags_label)
-            
-            layout.addStretch()
-            
-            # 关闭按钮
-            close_btn = QPushButton("关闭")
-            close_btn.clicked.connect(dialog.accept)
-            layout.addWidget(close_btn)
-            
-            dialog.exec_()
-            
-        except Exception as e:
-            logger.error(f"显示推荐详情失败: {e}")
-            QMessageBox.warning(self, "错误", f"显示推荐详情失败: {str(e)}")
         
     def _record_user_interaction(self, action, recommendation_data):
         """
@@ -2182,7 +2116,7 @@ class SmartRecommendationPanel(QWidget):
     def _create_update_timer(self):
         """创建更新定时器（确保在主Qt线程中创建）"""
         if self.update_timer is None:
-            self.update_timer = QTimer()
+            self.update_timer = QTimer(self)
             self.update_timer.timeout.connect(self._update_recommendations)
             self.update_timer.start(self.update_interval * 60 * 1000)
             logger.debug("定时器创建成功，避免QObject::startTimer警告")
@@ -2755,11 +2689,6 @@ class SmartRecommendationPanel(QWidget):
         except Exception as e:
             logger.error(f"创建用户画像失败: {e}")
 
-    def _get_current_user_id(self) -> str:
-        """获取当前用户ID"""
-        # 简化实现 - 使用系统默认用户
-        # 后续可以集成真实的用户系统
-        return "default_user"
 
     def _format_engine_recommendations(self, recommendations: List) -> List[Dict[str, Any]]:
         """将引擎推荐转换为显示格式"""

@@ -50,7 +50,7 @@ class PredictionResultsPanel(QWidget):
         self.current_result = None
         self.historical_results = deque(maxlen=100)
         self.result_id_counter = 0
-        self.update_timer = QTimer()
+        self.update_timer = QTimer(self)
         self.current_time = datetime.now()
         
         # 准确率跟踪

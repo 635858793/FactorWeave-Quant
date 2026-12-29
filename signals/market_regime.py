@@ -98,8 +98,10 @@ def detect_market_volatility(df, price_col='close', window=20, high_vol_percenti
     result_df[vol_col] = result_df['volatility']
 
     # 计算波动率的历史分位数（使用较长的回溯期）
-    lookback = min(len(result_df), 252)  # 使用约一年的数据
-    result_df['vol_percentile'] = result_df['volatility'].rolling(window=lookback).apply(
+    # Expanding percentile (min 20 obs): rolling(window=len) on short
+    # samples left every bar but the last NaN->0.5, hiding high vol.
+    result_df['vol_percentile'] = result_df['volatility'].expanding(
+        min_periods=20).apply(
         lambda x: pd.Series(x).rank(pct=True).iloc[-1]
     ).fillna(0.5)
 
@@ -142,9 +144,10 @@ def identify_trend_reversal(df, price_col='close', short_window=20, long_window=
     avg_loss = loss.ewm(alpha=1.0/14, adjust=False).mean()
 
     # 避免除零错误
-    avg_loss_nonzero = avg_loss.replace(0, 1e-10)
-    rs = avg_gain / avg_loss_nonzero
+    rs = avg_gain / avg_loss.replace(0, np.nan)
     result_df['rsi'] = 100 - (100 / (1 + rs))
+    result_df.loc[(avg_gain == 0) & (avg_loss == 0), 'rsi'] = 50.0  # flat
+    result_df.loc[(avg_gain > 0) & (avg_loss == 0), 'rsi'] = 100.0
 
     # 初始化趋势反转信号
     result_df['trend_reversal'] = 0  # 0: 无信号, 1: 看涨反转, -1: 看跌反转

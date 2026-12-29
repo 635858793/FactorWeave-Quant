@@ -31,6 +31,26 @@ if [ ! -f "$TEST_FILE" ]; then
     exit 1
 fi
 
+show_help() {
+    echo ""
+    echo "用法: bash scripts/run_validation.sh [选项]"
+    echo ""
+    echo "选项:"
+    echo "  all          - 运行所有测试（默认）"
+    echo "  imports      - 仅运行导入验证测试"
+    echo "  database     - 仅运行数据库连接测试"
+    echo "  coordinator  - 仅运行协调器初始化测试"
+    echo "  dialog       - 仅运行对话框创建测试"
+    echo "  order        - 仅运行订单执行器测试"
+    echo "  report       - 生成测试报告"
+    echo "  help         - 显示帮助信息"
+    echo ""
+    echo "示例:"
+    echo "  bash scripts/run_validation.sh          # 运行所有测试"
+    echo "  bash scripts/run_validation.sh imports  # 仅运行导入测试"
+    echo "  bash scripts/run_validation.sh database # 仅运行数据库测试"
+}
+
 # 解析命令行参数
 TEST_MARK=""
 case "${1:-all}" in
@@ -50,7 +70,7 @@ case "${1:-all}" in
         TEST_MARK="-m dialog"
         ;;
     order)
-        TEST_MARK="-m order"
+        TEST_MARK="-m order_executor"
         ;;
     report)
         TEST_MARK="-m report"
@@ -126,22 +146,3 @@ echo "============================================"
 
 exit $EXIT_CODE
 
-show_help() {
-    echo ""
-    echo "用法: bash scripts/run_validation.sh [选项]"
-    echo ""
-    echo "选项:"
-    echo "  all          - 运行所有测试（默认）"
-    echo "  imports      - 仅运行导入验证测试"
-    echo "  database     - 仅运行数据库连接测试"
-    echo "  coordinator  - 仅运行协调器初始化测试"
-    echo "  dialog       - 仅运行对话框创建测试"
-    echo "  order        - 仅运行订单执行器测试"
-    echo "  report       - 生成测试报告"
-    echo "  help         - 显示帮助信息"
-    echo ""
-    echo "示例:"
-    echo "  bash scripts/run_validation.sh          # 运行所有测试"
-    echo "  bash scripts/run_validation.sh imports  # 仅运行导入测试"
-    echo "  bash scripts/run_validation.sh database # 仅运行数据库测试"
-}

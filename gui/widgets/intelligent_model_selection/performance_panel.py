@@ -49,7 +49,7 @@ class ModelPerformancePanel(QWidget):
         self.models_data = {}
         self.selected_model = None
         self.performance_history = {}
-        self.update_timer = QTimer()
+        self.update_timer = QTimer(self)
         self.current_time = datetime.now()
         
         # 性能阈值设置

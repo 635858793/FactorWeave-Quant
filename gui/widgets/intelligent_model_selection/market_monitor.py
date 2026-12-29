@@ -43,7 +43,7 @@ class MarketStateMonitor(QWidget):
         super().__init__(parent)
         self.current_market_data = {}
         self.historical_data = []
-        self.monitoring_timer = QTimer()
+        self.monitoring_timer = QTimer(self)
         self.last_update_time = None
         self.alert_thresholds = {
             'volatility_high': 0.25,

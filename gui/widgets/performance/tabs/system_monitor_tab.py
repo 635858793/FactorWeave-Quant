@@ -86,7 +86,7 @@ class ModernSystemMonitorTab(QWidget):
 
         # 异步数据收集
         self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="SystemMonitor")
-        self.monitoring_timer = QTimer()
+        self.monitoring_timer = QTimer(self)
         self.monitoring_timer.timeout.connect(self._collect_data_async)
 
         # 新增：性能监控相关属性
@@ -812,25 +812,6 @@ class ModernSystemMonitorTab(QWidget):
         except Exception as e:
             logger.error(f"更新系统监控标签页主题失败: {e}")
 
-    def cleanup(self):
-        """清理资源 - 优化性能，避免卡顿"""
-        try:
-            if hasattr(self, 'monitoring_timer') and self.monitoring_timer:
-                try:
-                    self.monitoring_timer.stop()
-                except Exception as e:
-                    logger.debug(f"停止监控定时器失败: {e}")
-
-            # 关闭线程池 - 使用非阻塞关闭
-            if hasattr(self, 'executor') and self.executor:
-                try:
-                    self.executor.shutdown(wait=False)
-                    logger.debug("系统监控线程池已关闭")
-                except Exception as e:
-                    logger.debug(f"关闭线程池失败: {e}")
-
-        except Exception as e:
-            logger.debug(f"清理系统监控资源失败: {e}")
 
     def _update_risk_monitoring_stats(self, data):
         """更新风险监控统计数据"""

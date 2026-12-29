@@ -898,6 +898,10 @@ class ThemeManager(QObject):
         
         # 尝试应用QSS，捕获可能的解析错误
         try:
+            try:
+                from gui.styles.dense_tokens import build_qss as _dense
+                full_qss = full_qss + '\n' + _dense()
+            except Exception: pass
             app.setStyleSheet(full_qss)
         except Exception as e:
             logger.error(f"应用QSS样式表时发生错误: {e}")
@@ -913,8 +917,12 @@ class ThemeManager(QObject):
         app = QApplication.instance()
         if app:
             # 直接清除全局样式表，这是一个轻量级操作，不需要异步
-            app.setStyleSheet('')
-            logger.debug("已清除全局QSS样式表")
+            try:
+                from gui.styles.dense_tokens import build_qss as _dense
+                app.setStyleSheet(_dense())
+            except Exception:
+                app.setStyleSheet('')
+            logger.debug("已清除全局QSS样式表(保留dense层)")
 
     def _clear_widget_stylesheets(self):
         """清除所有已跟踪组件的样式表"""

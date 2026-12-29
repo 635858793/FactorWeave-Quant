@@ -281,7 +281,7 @@ class HistoricalReplayDialog(QDialog):
         layout.addWidget(self.data_table)
 
         # 回放定时器
-        self.replay_timer = QTimer()
+        self.replay_timer = QTimer(self)
         self.replay_timer.timeout.connect(self._on_replay_tick)
 
     def _toggle_playback(self):
@@ -396,7 +396,7 @@ class Level2DataPanel(QWidget):
         self.subscribed_symbols = set()
 
         # 防抖定时器
-        self._debounce_timer = QTimer()
+        self._debounce_timer = QTimer(self)
         self._debounce_timer.setSingleShot(True)
         self._debounce_timer.timeout.connect(self._on_debounced_symbol_change)
         self._pending_symbol = None
@@ -417,7 +417,7 @@ class Level2DataPanel(QWidget):
         self.comparison_symbols = []
 
         # 更新控制
-        self.update_timer = QTimer()
+        self.update_timer = QTimer(self)
         self.update_timer.timeout.connect(self._update_display)
         self.update_timer.start(100)
 
@@ -1025,6 +1025,10 @@ class Level2DataPanel(QWidget):
                         self.custom_indicator_table.setItem(row, 0, QTableWidgetItem(name))
                         self.custom_indicator_table.setItem(row, 1, QTableWidgetItem("公式无效"))
                         continue
+                    import ast as _ast
+                    _tree=_ast.parse(formula,mode='eval')
+                    if any(isinstance(n,_ast.Attribute) or (isinstance(n,_ast.Name) and n.id not in calc_data) for n in _ast.walk(_tree)):
+                        raise ValueError('公式含非法名称/属性')
                     result = eval(formula, {"__builtins__": None}, calc_data)
                     self.custom_indicator_table.setItem(row, 0, QTableWidgetItem(name))
                     self.custom_indicator_table.setItem(row, 1, QTableWidgetItem(f"{result:.2f}"))

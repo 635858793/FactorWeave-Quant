@@ -76,6 +76,11 @@ class FinancialReportChart(FigureCanvas):
         """更新财务数据图表"""
         try:
             if not financial_data:
+                for ax in [self.ax1, self.ax2, self.ax3, self.ax4]:
+                    ax.clear()
+                self.setup_charts()
+                self.ax1.text(0.5, 0.5, '暂无真实财务数据', ha='center', va='center', transform=self.ax1.transAxes)
+                self.draw_idle()
                 return
 
             # 清空之前的图表
@@ -763,67 +768,85 @@ class FundamentalAnalysisTab(QWidget):
         except Exception as e:
             logger.error(f"获取评级数据失败: {e}")
 
+
+    @staticmethod
+    def _records_from(data):
+        """Normalize real backend payloads to list[dict]; unknown -> []."""
+        if data is None:
+            return []
+        if hasattr(data, "to_dict"):
+            try:
+                return data.to_dict("records")
+            except Exception:
+                return []
+        if isinstance(data, dict):
+            for key in ("records", "data", "items", "statements", "ratings"):
+                if isinstance(data.get(key), list):
+                    return [r for r in data[key] if isinstance(r, dict)]
+            # column-oriented dict of equal-length lists
+            if data and all(isinstance(v, list) for v in data.values()):
+                keys = list(data)
+                return [dict(zip(keys, row)) for row in zip(*[data[k] for k in keys])]
+            return [data] if data else []
+        if isinstance(data, (list, tuple)):
+            return [r if isinstance(r, dict) else getattr(r, "__dict__", {}) for r in data]
+        return []
+
+    @staticmethod
+    def _pick(record, aliases):
+        for a in aliases:
+            if a in record and record[a] not in (None, ""):
+                return record[a]
+        return None
+
     def _update_financial_table(self):
-        """更新财务报表表格"""
-        report_type = self.report_type_combo.currentText()
-
-        if 'income_statement' not in self.financial_data_cache:
-            return
-
-        # 模拟财务数据表格更新
-        data = self.financial_data_cache['income_statement']
-
-        # 设置表格结构（根据报表类型）
-        if report_type == "利润表":
-            columns = ["报告期", "营业收入", "营业成本", "毛利润", "净利润", "每股收益"]
-        elif report_type == "资产负债表":
-            columns = ["报告期", "总资产", "总负债", "净资产", "资产负债率", "流动比率"]
-        elif report_type == "现金流量表":
-            columns = ["报告期", "经营现金流", "投资现金流", "筹资现金流", "现金净增加", "期末现金"]
-        else:  # 财务指标
-            columns = ["报告期", "ROE", "ROA", "毛利率", "净利率", "PE", "PB"]
-
+        """只渲染后端真实财务记录；无可识别字段时空状态，绝不模拟填充。"""
+        columns = ["报告期", "营业收入", "营业成本", "毛利润", "净利润", "每股收益"]
         self.financial_table.setColumnCount(len(columns))
         self.financial_table.setHorizontalHeaderLabels(columns)
-
-        # 模拟数据填充
-        self.financial_table.setRowCount(8)  # 8个报告期
-
-        for row in range(8):
-            for col, column in enumerate(columns):
-                if col == 0:  # 报告期
-                    item = QTableWidgetItem(f"2024Q{4-row//2}")
-                else:
-                    # 模拟数据
-                    value = f"{(100 + row * 10) * (col + 1):,.2f}"
-                    item = QTableWidgetItem(value)
-
-                    # 设置数字右对齐
+        records = self._records_from(self.financial_data_cache.get('income_statement'))
+        aliases = [
+            ("report_period", "period", "date", "报告期", "日期"),
+            ("revenue", "operating_revenue", "营业收入", "营收"),
+            ("operating_cost", "cost", "营业成本"),
+            ("gross_profit", "毛利润", "毛利"),
+            ("net_profit", "净利润"),
+            ("eps", "每股收益"),
+        ]
+        rows = []
+        for r in records:
+            vals = [self._pick(r, a) for a in aliases]
+            if any(v is not None for v in vals[1:]):
+                rows.append(vals)
+        self.financial_table.setRowCount(len(rows))
+        for row, vals in enumerate(rows):
+            for col, v in enumerate(vals):
+                item = QTableWidgetItem("—" if v is None else (f"{v:,.2f}" if isinstance(v, (int, float)) and col else str(v)))
+                if col:
                     item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
-
                 self.financial_table.setItem(row, col, item)
-
-        # 调整列宽
+        if not rows:
+            self.financial_table.setRowCount(1)
+            self.financial_table.setItem(0, 0, QTableWidgetItem("暂无真实财务数据（数据源未返回可识别字段）"))
         self.financial_table.resizeColumnsToContents()
 
+
     def _update_financial_chart(self):
-        """更新财务图表"""
-        if 'income_statement' not in self.financial_data_cache:
-            return
-
-        # 模拟财务数据
-        financial_data = []
-        for i in range(8):
-            financial_data.append({
-                'period': f"2024Q{4-i//2}",
-                'revenue': 1000000 + i * 50000,
-                'net_profit': 100000 + i * 8000,
-                'total_assets': 5000000 + i * 200000,
-                'total_liabilities': 2000000 + i * 80000,
-                'operating_cash_flow': 80000 + i * 6000
-            })
-
-        self.financial_chart.update_financial_data(financial_data)
+        records = self._records_from(self.financial_data_cache.get('income_statement'))
+        chart = []
+        for r in records:
+            row = {
+                'period': self._pick(r, ("report_period", "period", "date", "报告期", "日期")) or "—",
+                'revenue': self._pick(r, ("revenue", "operating_revenue", "营业收入")),
+                'net_profit': self._pick(r, ("net_profit", "净利润")),
+                'total_assets': self._pick(r, ("total_assets", "总资产")),
+                'total_liabilities': self._pick(r, ("total_liabilities", "总负债")),
+                'operating_cash_flow': self._pick(r, ("operating_cash_flow", "经营现金流")),
+            }
+            if any(isinstance(row[k], (int, float)) for k in row if k != 'period'):
+                chart.append({k: (v if isinstance(v, (int, float)) else 0) for k, v in row.items()})
+        # 空列表让图表保持空状态，不喂模拟序列
+        self.financial_chart.update_financial_data(chart)
 
     def _update_announcement_table(self):
         """更新公告表格"""
@@ -862,8 +885,7 @@ class FundamentalAnalysisTab(QWidget):
 
             self.announcement_table.setItem(row, 3, importance_item)
 
-            # 影响（模拟）
-            impact = "正面" if importance >= 7 else "中性" if importance >= 5 else "负面"
+            impact = announcement.get('impact') or "待分析"
             self.announcement_table.setItem(row, 4, QTableWidgetItem(impact))
 
         # 调整列宽
@@ -904,56 +926,44 @@ class FundamentalAnalysisTab(QWidget):
         logger.info("执行公告智能分析")
         # 实现智能分析逻辑
 
+
     def _update_rating_table(self):
-        """更新评级表格"""
-        if self.current_symbol not in self.rating_cache:
-            return
-
-        # 模拟评级数据
-        ratings_data = [
-            {"date": "2024-01-15", "institution": "中信证券", "analyst": "张三", "rating": "买入", "target_price": 25.50, "reason": "业绩超预期"},
-            {"date": "2024-01-10", "institution": "国泰君安", "analyst": "李四", "rating": "持有", "target_price": 23.00, "reason": "估值合理"},
-            {"date": "2024-01-05", "institution": "华泰证券", "analyst": "王五", "rating": "买入", "target_price": 26.00, "reason": "行业景气度提升"}
-        ]
-
-        self.rating_table.setRowCount(len(ratings_data))
-
-        for row, rating in enumerate(ratings_data):
-            self.rating_table.setItem(row, 0, QTableWidgetItem(rating['date']))
-            self.rating_table.setItem(row, 1, QTableWidgetItem(rating['institution']))
-            self.rating_table.setItem(row, 2, QTableWidgetItem(rating['analyst']))
-
-            # 评级（带颜色）
-            rating_item = QTableWidgetItem(rating['rating'])
-            if rating['rating'] == "买入":
-                rating_item.setForeground(QColor("#E74C3C"))
-            elif rating['rating'] == "持有":
-                rating_item.setForeground(QColor("#F39C12"))
-            else:
-                rating_item.setForeground(QColor("#27AE60"))
-
-            self.rating_table.setItem(row, 3, rating_item)
-
-            # 目标价
-            target_price_item = QTableWidgetItem(f"{rating['target_price']:.2f}")
-            target_price_item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
-            self.rating_table.setItem(row, 4, target_price_item)
-
-            # 理由
-            self.rating_table.setItem(row, 5, QTableWidgetItem(rating['reason']))
-
-        # 调整列宽
+        """只渲染缓存中的真实评级；无数据空表。"""
+        records = self._records_from(self.rating_cache.get(self.current_symbol))
+        self.rating_table.setRowCount(len(records))
+        for row, r in enumerate(records):
+            vals = [
+                self._pick(r, ("date", "rating_date", "日期")),
+                self._pick(r, ("institution", "broker", "机构")),
+                self._pick(r, ("analyst", "分析师")),
+                self._pick(r, ("rating", "评级")),
+                self._pick(r, ("target_price", "目标价")),
+                self._pick(r, ("reason", "summary", "理由")),
+            ]
+            for col, v in enumerate(vals):
+                text = "—" if v is None else (f"{v:.2f}" if col == 4 and isinstance(v, (int, float)) else str(v))
+                item = QTableWidgetItem(text)
+                if col == 4:
+                    item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+                self.rating_table.setItem(row, col, item)
         self.rating_table.resizeColumnsToContents()
 
+
     def _update_rating_stats(self):
-        """更新评级统计"""
-        # 模拟评级统计
-        self.rating_stats_labels['buy_count'].setText("5")
-        self.rating_stats_labels['hold_count'].setText("3")
-        self.rating_stats_labels['sell_count'].setText("1")
-        self.rating_stats_labels['avg_target_price'].setText("24.50")
-        self.rating_stats_labels['max_target_price'].setText("26.00")
-        self.rating_stats_labels['min_target_price'].setText("22.00")
+        records = self._records_from(self.rating_cache.get(self.current_symbol))
+        if not records:
+            for label in self.rating_stats_labels.values():
+                label.setText("—")
+            return
+        ratings = [str(self._pick(r, ("rating", "评级")) or "") for r in records]
+        targets = [v for v in (self._pick(r, ("target_price", "目标价")) for r in records)
+                   if isinstance(v, (int, float))]
+        self.rating_stats_labels['buy_count'].setText(str(sum("买入" in x or "增持" in x for x in ratings)))
+        self.rating_stats_labels['hold_count'].setText(str(sum("持有" in x or "中性" in x for x in ratings)))
+        self.rating_stats_labels['sell_count'].setText(str(sum("卖出" in x or "减持" in x for x in ratings)))
+        self.rating_stats_labels['avg_target_price'].setText(f"{sum(targets)/len(targets):.2f}" if targets else "—")
+        self.rating_stats_labels['max_target_price'].setText(f"{max(targets):.2f}" if targets else "—")
+        self.rating_stats_labels['min_target_price'].setText(f"{min(targets):.2f}" if targets else "—")
 
     def _perform_comprehensive_analysis(self):
         """执行综合分析"""
@@ -965,10 +975,10 @@ class FundamentalAnalysisTab(QWidget):
             # 执行综合分析
             analysis_result = self._calculate_comprehensive_analysis()
 
-            # 更新分析结果显示
             self._update_analysis_results(analysis_result)
-
-            # 发射分析完成信号
+            if not analysis_result.get('available'):
+                self.error_occurred.emit("综合基本面分析未接入真实引擎，未生成评分或投资建议")
+                return
             self.analysis_completed.emit(analysis_result)
 
             logger.info(f"完成 {self.current_symbol} 的综合基本面分析")
@@ -977,61 +987,33 @@ class FundamentalAnalysisTab(QWidget):
             self.error_occurred.emit(f"综合分析失败: {str(e)}")
             logger.error(f"综合分析失败: {e}")
 
+
     def _calculate_comprehensive_analysis(self) -> Dict[str, Any]:
-        """计算综合分析结果"""
-        # 模拟综合分析计算
-        analysis_result = {
+        """无真实综合分析引擎接入：明示不可用，不编造评分/买入建议。"""
+        return {
             'symbol': self.current_symbol,
             'timestamp': datetime.now(),
-            'overall_score': 75,  # 综合评分
-            'investment_advice': '买入',
-            'financial_health': {
-                'score': 80,
-                'debt_ratio': 45.2,
-                'current_ratio': 1.8,
-                'quick_ratio': 1.2,
-                'roe': 15.6,
-                'roa': 8.9,
-                'gross_margin': 32.5,
-                'net_margin': 12.8,
-                'cash_ratio': 0.8
-            },
-            'growth_analysis': {
-                'score': 85,
-                'revenue_growth': 18.5,
-                'profit_growth': 22.3,
-                'asset_growth': 12.1,
-                'equity_growth': 16.8,
-                'eps_growth': 20.5,
-                'bps_growth': 15.2
-            },
-            'valuation_analysis': {
-                'level': '合理偏低',
-                'pe_ratio': 18.5,
-                'pb_ratio': 2.1,
-                'ps_ratio': 3.2,
-                'ev_ebitda': 12.8,
-                'peg_ratio': 0.9,
-                'dividend_yield': 2.8
-            },
-            'risk_analysis': {
-                'level': '中等',
-                'financial_risk': '低',
-                'operational_risk': '中',
-                'market_risk': '中',
-                'liquidity_risk': '低',
-                'credit_risk': '低',
-                'policy_risk': '中'
-            }
+            'available': False,
+            'overall_score': None,
+            'investment_advice': '数据不足，未生成建议',
+            'financial_health': {}, 'growth_analysis': {},
+            'valuation_analysis': {}, 'risk_analysis': {},
         }
-
-        return analysis_result
 
     def _update_analysis_results(self, analysis_result: Dict[str, Any]):
         """更新分析结果显示"""
         # 更新综合评分
-        overall_score = analysis_result.get('overall_score', 0)
-        self.overall_score_label.setText(f"{overall_score}")
+        overall_score = analysis_result.get('overall_score')
+        self.overall_score_label.setText("—" if overall_score is None else f"{overall_score}")
+        if overall_score is None:
+            self.investment_advice_label.setText(analysis_result.get('investment_advice', '数据不足，未生成建议'))
+            for labels in (self.health_indicators, self.growth_indicators,
+                           self.valuation_indicators, self.risk_indicators):
+                for label in labels.values():
+                    label.setText("—")
+            self.health_score_progress.setValue(0)
+            self.growth_score_progress.setValue(0)
+            return
 
         # 根据评分设置颜色
         if overall_score >= 80:

@@ -88,12 +88,12 @@ def kdata_preprocess(df: Union[pd.DataFrame, Any], context: str = "分析") -> O
                 pass
 
         if not has_datetime:
-            # 完全没有datetime信息，创建默认时间序列
-            logger.warning(f"[{context}] 缺少datetime字段，自动补全")
-            df['datetime'] = pd.date_range(
-                start='2023-01-01', periods=len(df), freq='D')
-            datetime_col_name = 'datetime'
-            has_datetime = True
+            # Q24: never fabricate a 2023-01-01 calendar -- fake dates
+            # silently corrupt every downstream return/alignment. The
+            # caller must supply real dates.
+            raise ValueError(
+                f"[{context}] 缺少datetime/date列且索引非日期, "
+                "拒绝编造默认日期序列")
 
     # 标准化datetime处理
     if datetime_col_name and not datetime_in_index:
@@ -121,7 +121,12 @@ def kdata_preprocess(df: Union[pd.DataFrame, Any], context: str = "分析") -> O
 
         for col in missing_cols:
             if col == 'volume':
-                df[col] = 0.0
+                # Q2: missing volume is UNKNOWN (NaN), not 0. Filling 0
+                # fabricated a suspension / zero-trade bar. Downstream
+                # must not judge suspension from a missing column.
+                logger.warning(
+                    f"[{context}] 缺少volume列, 置NaN(未知)而非0(假停牌)")
+                df[col] = np.nan
             elif col in ['open', 'high', 'low']:
                 # 用收盘价填充其他价格字段
                 if 'close' in df.columns:
@@ -147,16 +152,19 @@ def kdata_preprocess(df: Union[pd.DataFrame, Any], context: str = "分析") -> O
             # 检查异常值
             before_count = len(df)
 
-            # 移除负值和NaN
+            # 移除负值和NaN. Volume NaN = unknown (missing column /
+            # missing print): keep the row, only negative volume is
+            # corrupt. Price NaN/<=0 rows are dropped, but loudly (Q24).
             if col == 'volume':
-                df = df[df[col].notna() & (df[col] >= 0)]
+                df = df[~(df[col] < 0)]
             else:  # 价格字段
                 df = df[df[col].notna() & (df[col] > 0)]
 
             after_count = len(df)
             if after_count < before_count:
-                logger.info(
-                    f"[{context}] 已过滤{before_count-after_count}行{col}异常数据")
+                logger.warning(
+                    f"[{context}] 已删除{before_count-after_count}行"
+                    f"{col}异常/缺失数据(非静默删行, 请核对数据源)")
 
     # 检查价格逻辑关系
     if all(col in df.columns for col in ['open', 'high', 'low', 'close']):
@@ -177,15 +185,33 @@ def kdata_preprocess(df: Union[pd.DataFrame, Any], context: str = "分析") -> O
     if 'amount' not in df.columns and 'close' in df.columns and 'volume' in df.columns:
         df['amount'] = df['close'] * df['volume']
 
-    # 按时间排序
-    if datetime_in_index:
+    # Q1: panel data must dedup/sort by (symbol, date). Deduping on
+    # date alone deleted every other stock sharing that date.
+    _sym_col = next((c for c in ('symbol', 'code', 'stock_code', 'ts_code')
+                     if c in df.columns and df[c].astype(str).str.strip()
+                     .replace({'': None, 'nan': None, 'None': None})
+                     .notna().any()), None)
+    _is_panel = (_sym_col is not None
+                 and df[_sym_col].nunique(dropna=True) > 1)
+    if _is_panel and datetime_in_index:
+        df = df.reset_index().sort_values(
+            [_sym_col, 'datetime'], kind='mergesort').set_index('datetime')
+    elif _is_panel and 'datetime' in df.columns:
+        df = df.sort_values([_sym_col, 'datetime'], kind='mergesort')
+    elif datetime_in_index:
         df = df.sort_index()
     elif 'datetime' in df.columns:
         df = df.sort_values('datetime')
 
-    # 移除重复行
+    # 移除重复行: (symbol, date) for panels, date only for single name
     initial_len = len(df)
-    if datetime_in_index:
+    if _is_panel and datetime_in_index:
+        _dup = df.assign(_dt=df.index).duplicated(
+            subset=[_sym_col, '_dt'], keep='last')
+        df = df[~_dup.values]
+    elif _is_panel and 'datetime' in df.columns:
+        df = df.drop_duplicates(subset=[_sym_col, 'datetime'], keep='last')
+    elif datetime_in_index:
         df = df[~df.index.duplicated(keep='last')]
     elif 'datetime' in df.columns:
         df = df.drop_duplicates(subset=['datetime'], keep='last')

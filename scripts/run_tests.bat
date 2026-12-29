@@ -33,7 +33,7 @@ echo [2/3] 检查测试依赖...
 python -m pytest --version >nul 2>&1
 if errorlevel 1 (
     echo [提示] pytest 未安装，正在安装...
-    pip install pytest pytest-cpytest-mock
+    pip install pytest pytest-cov pytest-mock
     if errorlevel 1 (
         echo [错误] 无法安装 pytest
         exit /b 1

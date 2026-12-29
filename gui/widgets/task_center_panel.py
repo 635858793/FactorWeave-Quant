@@ -35,14 +35,27 @@ class TaskCenterPanel(QWidget):
         self.tree.setRootIsDecorated(True)  # expandable detail rows
         lay.addWidget(self.tree)
         self._items = {}
+        self._handlers = {}
+        self.empty_label = QLabel("暂无任务（长任务启动后在此显示）")
+        self.empty_label.setAccessibleName("任务中心空状态")
+        lay.addWidget(self.empty_label)
 
+    def register_handler(self, tid, pause=None, cancel=None):
+        self._handlers[str(tid)]=(pause,cancel)
     def _emit_selected(self, signal):
         it = self.tree.currentItem()
         while it is not None and it.parent() is not None:
             it = it.parent()
         if it is not None:
             tid = it.data(0, Qt.UserRole)
-            if tid is not None: signal.emit(str(tid))
+            if tid is not None:
+                signal.emit(str(tid))
+                h=self._handlers.get(str(tid))
+                if h:
+                    fn=h[0] if signal is self.pause_requested else h[1]
+                    if callable(fn):
+                        try: fn()
+                        except Exception: pass
 
     def clear_finished(self):
         for tid, it in list(self._items.items()):
@@ -78,3 +91,4 @@ class TaskCenterPanel(QWidget):
         run = sum(1 for i in self._items.values() if i.text(1) == "运行")
         done = sum(1 for i in self._items.values() if i.text(1) == "完成")
         self.summary.setText(f"{run} 运行 · {done} 完成")
+        if hasattr(self,'empty_label'): self.empty_label.setVisible(not self._items)

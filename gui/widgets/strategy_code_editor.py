@@ -718,11 +718,11 @@ class CodeEditor(QPlainTextEdit):
         self._update_line_number_area_width()
         self._init_theme()
 
-        self.completion_timer = QTimer()
+        self.completion_timer = QTimer(self)
         self.completion_timer.setSingleShot(True)
         self.completion_timer.timeout.connect(self._trigger_completion)
 
-        self.error_timer = QTimer()
+        self.error_timer = QTimer(self)
         self.error_timer.setSingleShot(True)
         self.error_timer.timeout.connect(self._check_errors)
 
@@ -1967,7 +1967,7 @@ class StrategyCodeEditor(QWidget):
 
     def _update_outline_debounced(self):
         if not hasattr(self, '_outline_timer'):
-            self._outline_timer = QTimer()
+            self._outline_timer = QTimer(self)
             self._outline_timer.setSingleShot(True)
             self._outline_timer.timeout.connect(self._update_outline)
         self._outline_timer.start(500)

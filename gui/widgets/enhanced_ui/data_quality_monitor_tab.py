@@ -333,11 +333,11 @@ class DataQualityMonitorTab(QWidget):
         # 异步数据收集和模块缓存（新增）
         self.executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="DataQualityMonitor")
         self._module_cache = {}  # 缓存导入的模块
-        self.cache_monitoring_timer = QTimer()
+        self.cache_monitoring_timer = QTimer(self)
         self.cache_monitoring_timer.timeout.connect(self._collect_cache_data_async)
 
         # 数据刷新动画相关属性（新增）
-        self.refresh_animation_timer = QTimer()
+        self.refresh_animation_timer = QTimer(self)
         self.refresh_animation_timer.timeout.connect(self._update_refresh_animation)
         self.animation_step = 0
         self.animation_active = False
@@ -346,7 +346,7 @@ class DataQualityMonitorTab(QWidget):
         # 自动化质量检查调度相关属性（新增）
         self.auto_check_enabled = False
         self.auto_check_interval = 3600  # 默认1小时
-        self.auto_check_timer = QTimer()
+        self.auto_check_timer = QTimer(self)
         self.auto_check_timer.timeout.connect(self._run_scheduled_quality_check)
         self.last_check_time = None
         self.scheduled_checks_history = []  # 存储调度检查历史

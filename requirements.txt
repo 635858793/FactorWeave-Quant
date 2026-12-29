@@ -1,3 +1,17 @@
+# 审计补声明：代码顶层 import 的运行时依赖
+numba>=0.59.0
+PyJWT>=2.8.0
+filelock>=3.13.0
+jinja2>=3.1.0
+websocket-client>=1.7.0
+h5py>=3.10.0
+beautifulsoup4>=4.12.0
+Pillow>=10.0.0
+openai>=1.0.0
+langchain>=0.2.0
+langchain-openai>=0.1.0
+langchain-experimental>=0.0.60
+
 # ============================================================================
 # 一、Web框架和API服务（必需）
 # ============================================================================
@@ -147,7 +161,7 @@ jedi>=0.19.0
 # - 建议使用conda环境管理依赖
 # - 某些包可能需要系统级依赖（如TA-Lib）
 # - GPU加速需要安装CUDA和cuDNN（用于TensorFlow和PyTorch）
-# - python-jose用于JWT认证，不要与PyJWT混淆
+# - security_service 使用 PyJWT（import jwt）；python-jose 为历史声明
 # - tqdm已作为akshare的依赖自动安装，无需单独列出
 # - xlrd已作为akshare的依赖自动安装，无需单独列出
 # - 以下库已确认未使用，已删除：

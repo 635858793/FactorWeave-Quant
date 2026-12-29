@@ -128,7 +128,6 @@ class ServerTestWorker(QThread):
                     if not self.running:
                         break
                     self.test_progress.emit(i, f"测试进度: {i}%")
-                    self.msleep(20)  # 模拟进度
 
                 server_list = self.plugin.get_server_status()
                 self.test_complete.emit(server_list)
@@ -313,7 +312,7 @@ class TdxServerManagerWidget(QWidget):
 
     def setup_timer(self):
         """设置定时器"""
-        self.refresh_timer = QTimer()
+        self.refresh_timer = QTimer(self)
         self.refresh_timer.timeout.connect(self.refresh_server_list)
         self.refresh_timer.start(30000)  # 30秒刷新一次
 
