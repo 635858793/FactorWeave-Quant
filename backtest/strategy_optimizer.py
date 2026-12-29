@@ -185,12 +185,11 @@ class StrategyParameterOptimizer:
             run.progress = 1.0
             
             if results:
-                if config.objective in (
-                    OptimizationObjective.MINIMIZE_DRAWDOWN,
-                ):
-                    run.best_result = min(results, key=lambda x: x.score)
-                else:
-                    run.best_result = max(results, key=lambda x: x.score)
+                # Q8: every objective's score is oriented higher=better
+                # (MINIMIZE_DRAWDOWN scores -max_drawdown in
+                # create_objective_function). Taking min() here was a
+                # second negation that selected the LARGEST drawdown.
+                run.best_result = max(results, key=lambda x: x.score)
             
             self.logger.info(f"优化完成: {len(results)} 个组合, 最佳得分: {run.best_result.score if run.best_result else 'N/A'}")
 
@@ -326,10 +325,15 @@ class StrategyParameterOptimizer:
             if not expanded:
                 continue
             all_numeric = all(isinstance(v, (int, float)) for v in expanded)
-            if all_numeric:
+            if all_numeric and all(isinstance(v, int) for v in expanded):
                 specs.append(ParameterSpec(
                     name, OptParameterType.DISCRETE,
                     bounds=(int(min(expanded)), int(max(expanded)))
+                ))
+            elif all_numeric:  # float grid: int() bounds collapsed to (0,0)
+                specs.append(ParameterSpec(
+                    name, OptParameterType.CONTINUOUS,
+                    bounds=(float(min(expanded)), float(max(expanded)))
                 ))
             else:
                 specs.append(ParameterSpec(
@@ -353,7 +357,7 @@ class StrategyParameterOptimizer:
             self.logger.warning("贝叶斯优化: 参数网格为空")
             return []
 
-        minimize = config.objective == OptimizationObjective.MINIMIZE_DRAWDOWN
+        # scores are higher=better for every objective (drawdown=-abs(dd))
 
         metrics_map = {}
 
@@ -373,7 +377,7 @@ class StrategyParameterOptimizer:
         result = optimizer.optimize(
             wrapped_objective,
             n_calls=config.max_iterations,
-            maximize=not minimize,
+            maximize=True,
             early_stopping_rounds=config.early_stopping_rounds,
         )
 
@@ -397,11 +401,7 @@ class StrategyParameterOptimizer:
         if not self._current_run or not self._current_run.results:
             return []
         
-        sorted_results = sorted(
-            self._current_run.results,
-            key=lambda x: x.score,
-            reverse=True
-        )
+        sorted_results = sorted(self._current_run.results, key=lambda x: x.score, reverse=True)
         
         return [r.parameters for r in sorted_results[:n_top]]
     
@@ -447,7 +447,8 @@ class StrategyParameterOptimizer:
         test_size: int = 63,
         step_size: int = 63,
         anchored: bool = True,
-        purge_bars: int = 0,
+        purge_bars: int = 5,
+        warmup_bars: int = 60,
         config: Optional[OptimizationConfig] = None
     ) -> Dict[str, Any]:
         if config is None:
@@ -478,6 +479,10 @@ class StrategyParameterOptimizer:
             else:
                 train_data = data.iloc[start_idx:train_end]
 
+            # Warmup prefix so indicators/positions are not cold-started
+            # at the test boundary; factory scores the tail window.
+            # OOS scoring must see ONLY the test segment; warmup bars are
+            # in-sample and contaminate Sharpe/return if scored.
             test_data = data.iloc[start_idx + train_size:start_idx + train_size + test_size]
 
             train_objective = objective_function_factory(train_data)
@@ -509,7 +514,7 @@ class StrategyParameterOptimizer:
                 window_index=window_index,
                 train_start=train_data_index[0],
                 train_end=train_data_index[-1],
-                test_start=test_data_index[0],
+                test_start=data.index[start_idx + train_size],
                 test_end=test_data_index[-1],
                 best_params=best_params.copy(),
                 train_metrics=train_run.best_result.metrics,
@@ -621,14 +626,30 @@ class StrategyParameterOptimizer:
             is_overfit = True
 
         if walk_forward_result:
-            oos_sharpe = walk_forward_result.get('aggregate_metrics', {}).get('avg_sharpe', 0)
-            if train_sharpe > 0 and oos_sharpe > 0:
+            _agg = walk_forward_result.get('aggregate_metrics', {}) or {}
+            oos_sharpe = _agg.get('avg_sharpe')
+            # Q15: OOS <= 0 (or missing) is the loudest overfit alarm;
+            # the old `oos_sharpe > 0` guard silenced exactly that case.
+            if oos_sharpe is None:
+                warnings.append('样本外Sharpe缺失，无法验证过拟合')
+                is_overfit = True
+            elif oos_sharpe <= 0:
+                warnings.append(
+                    f'样本外Sharpe={oos_sharpe:.2f}<=0，样本内收益样本外不成立，严重过拟合')
+                is_overfit = True
+            elif train_sharpe > 0:
                 degradation = (train_sharpe - oos_sharpe) / train_sharpe
                 if degradation > 0.5:
                     warnings.append(f'样本外Sharpe退化{degradation:.0%}，严重过拟合')
                     is_overfit = True
                 elif degradation > 0.3:
                     warnings.append(f'样本外Sharpe退化{degradation:.0%}，可能存在过拟合')
+            oos_return = _agg.get('compounded_oos_return',
+                                  _agg.get('avg_total_return'))
+            if oos_return is not None and oos_return < 0:
+                warnings.append(
+                    f'样本外复合收益={oos_return:.2%}<0，策略样本外亏损')
+                is_overfit = True
 
         return {'is_overfit': is_overfit, 'warnings': warnings}
 
@@ -659,7 +680,10 @@ def create_objective_function(
                 elif objective == OptimizationObjective.MAXIMIZE_RETURN:
                     score = metrics.total_return
                 elif objective == OptimizationObjective.MINIMIZE_DRAWDOWN:
-                    score = -metrics.max_drawdown
+                    # higher=better; abs() so sign convention of
+                    # max_drawdown (positive fraction vs negative)
+                    # cannot flip the ranking
+                    score = -abs(metrics.max_drawdown)
                 elif objective == OptimizationObjective.MAXIMIZE_WIN_RATE:
                     score = metrics.win_rate
                 else:

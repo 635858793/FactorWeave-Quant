@@ -378,47 +378,6 @@ class MarketSentimentWidget(BaseAnalysisTab):
             'callback': callback
         }
 
-    def export_data(self):
-        """增强导出功能，支持导出表格和图表，操作写日志 - 使用基类统一方法"""
-        try:
-            # 使用基类的统一文件保存对话框
-            file_path = self.show_save_file_dialog(
-                title="导出分析结果",
-                default_name="market_sentiment_analysis",
-                file_filter="Excel Files (*.xlsx);;CSV Files (*.csv);;PNG Files (*.png)"
-            )
-
-            if file_path:
-                if file_path.endswith('.xlsx') or file_path.endswith('.csv'):
-                    # 导出表格数据
-                    export_data = []
-                    for row in range(self.sentiment_table.rowCount()):
-                        row_data = []
-                        for col in range(self.sentiment_table.columnCount()):
-                            item = self.sentiment_table.item(row, col)
-                            row_data.append(item.text() if item else "")
-                        export_data.append(row_data)
-
-                    # 使用基类的统一导出方法
-                    if self.export_data_to_file(export_data, file_path):
-                        self.show_info_message("导出成功", f"表格已导出到: {file_path}")
-                    else:
-                        self.show_error_message("导出失败", "导出表格数据时发生错误")
-
-                elif file_path.endswith('.png'):
-                    # 导出图表
-                    if hasattr(self, 'sentiment_chart_view'):
-                        pixmap = self.sentiment_chart_view.grab()
-                        pixmap.save(file_path)
-                        logger.info(f"图表已导出到: {file_path}")
-                        self.show_info_message("导出成功", f"图表已导出到: {file_path}")
-                    else:
-                        logger.warning("未找到图表控件，无法导出图表")
-                        self.show_warning_message("导出失败", "未找到图表控件，无法导出图表")
-        except Exception as e:
-            logger.error(f"导出失败: {str(e)}")
-            self.show_error_message("导出错误", f"导出失败: {str(e)}")
-
     def show_alert_dialog(self):
         """显示预警设置对话框 - 使用基类统一方法"""
         # 使用基类的统一信息消息框
@@ -960,7 +919,7 @@ class MarketSentimentWidget(BaseAnalysisTab):
                 logger.error(f"分析异常: {str(e)}")
                 return None
             finally:
-                QTimer.singleShot(0, lambda: on_done(None))
+                pass  # completion polled on main thread below (worker has no Qt loop)
 
         def on_done(future):
             button.setText(original_text)
@@ -977,17 +936,21 @@ class MarketSentimentWidget(BaseAnalysisTab):
         if not hasattr(self, '_thread_pool'):
             self._thread_pool = ThreadPoolExecutor(os.cpu_count() * 2)
         future = self._thread_pool.submit(task)
+        _poll = QTimer(self); _poll.setInterval(100)
+        def _check():
+            if future.done(): _poll.stop(); on_done(future)
+        _poll.timeout.connect(_check); _poll.start()
         # 只需在finally中恢复，无需重复回调
 
     def analyze_sentiment(self):
-        self._run_analysis_async(
-            self.analyze_button, self._analyze_sentiment_impl)
+        self.show_warning_message("未接入", "情绪分析后端未接入")
 
     def export_data(self):
-        self._run_analysis_async(self.export_button, self._export_data_impl)
+        self.show_warning_message("未导出", "情绪导出未接入，未生成任何文件")
 
     def refresh_data(self):
-        self._run_analysis_async(self.refresh_button, self._refresh_data_impl)
+        if hasattr(self,'update_data_async'): self.update_data_async()
+
     # ... 其余耗时分析按钮同理 ...
 
     def update_sentiment_table(self, data: dict):

@@ -393,7 +393,7 @@ class IndustryManager(QObject):
             concept_params["fs"] = "m:90+t:3"  # 概念板块
 
             response = requests.get(
-                base_url, headers=headers, params=concept_params)
+                base_url, headers=headers, params=concept_params, timeout=10)
             if response.status_code == 200:
                 data = response.json()
                 if data['rc'] == 0 and 'data' in data and 'diff' in data['data']:
@@ -413,7 +413,7 @@ class IndustryManager(QObject):
             region_params["fs"] = "m:90+t:1"  # 地域板块
 
             response = requests.get(
-                base_url, headers=headers, params=region_params)
+                base_url, headers=headers, params=region_params, timeout=10)
             if response.status_code == 200:
                 data = response.json()
                 if data['rc'] == 0 and 'data' in data and 'diff' in data['data']:
@@ -433,7 +433,7 @@ class IndustryManager(QObject):
             theme_params["fs"] = "m:90+t:2"  # 主题板块
 
             response = requests.get(
-                base_url, headers=headers, params=theme_params)
+                base_url, headers=headers, params=theme_params, timeout=10)
             if response.status_code == 200:
                 data = response.json()
                 if data['rc'] == 0 and 'data' in data and 'diff' in data['data']:
@@ -453,7 +453,7 @@ class IndustryManager(QObject):
             index_params["fs"] = "m:1+s:2,m:0+s:6"  # 指数板块
 
             response = requests.get(
-                base_url, headers=headers, params=index_params)
+                base_url, headers=headers, params=index_params, timeout=10)
             if response.status_code == 200:
                 data = response.json()
                 if data['rc'] == 0 and 'data' in data and 'diff' in data['data']:

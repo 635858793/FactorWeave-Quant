@@ -1111,7 +1111,7 @@ class DataAnomalyDetector:
 
                 still_nan = interpolated.isna().sum()
                 if still_nan > 0:
-                    interpolated = interpolated.fillna(method='ffill').fillna(method='bfill')
+                    interpolated = interpolated.ffill().bfill()
                     side_effects.append(f"边界处仍有 {still_nan} 个缺失值，使用前后向填充补齐")
 
                 filled_count = int(series.isna().sum() - interpolated.isna().sum()) if series.isna().any() else 0
@@ -1140,11 +1140,7 @@ class DataAnomalyDetector:
                     'estimated_fill_count': missing_count
                 }
                 side_effects.append("插值标记已记录，实际插值将在下次数据加载时执行")
-                logger.info(
-                    f"插值修复标记成功（延迟执行），异常ID: {anomaly.anomaly_id}, "
-                    f"字段: {column}, 方法: {method}"
-                )
-                return True, after_data, side_effects
+                return False, after_data, side_effects+["未执行插值：无序列数据"]
 
             after_data = {
                 'method': method,
@@ -1155,7 +1151,7 @@ class DataAnomalyDetector:
                 f"插值修复未能找到可用序列数据，仅生成标记。"
                 f"异常ID: {anomaly.anomaly_id}"
             )
-            return True, after_data, side_effects
+            return False, after_data, side_effects+["未执行插值：无可用序列"]
 
         except Exception as e:
             logger.error(f"执行插值修复失败: {e}")

@@ -719,7 +719,7 @@ class DataAdapter:
                 cleaned_data = cleaned_data.dropna()
             elif strategy == 'fill_forward':
                 # 前向填充
-                cleaned_data = cleaned_data.fillna(method='ffill')
+                cleaned_data = cleaned_data.ffill()
             elif strategy == 'fill_mean':
                 # 均值填充（数值列）
                 numeric_cols = cleaned_data.select_dtypes(include=[np.number]).columns

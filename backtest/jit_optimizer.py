@@ -591,7 +591,8 @@ def optimized_backtest_core(prices: np.ndarray, signals: np.ndarray,
                             stamp_tax_pct: float = DEFAULT_COST_MODEL.stamp_tax_pct,
                             transfer_fee_pct: float = DEFAULT_COST_MODEL.transfer_fee_pct,
                             allow_short: bool = DEFAULT_COST_MODEL.allow_short,
-                                  lot_size: float = float(DEFAULT_COST_MODEL.lot_size)) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+                                  lot_size: float = float(DEFAULT_COST_MODEL.lot_size),
+                                  lot_step: float = float(DEFAULT_COST_MODEL.lot_size)) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     """JIT backtest core. Costs mirror core.cost_model.CostModel exactly:
     adverse slippage, min commission, sell-only stamp tax, transfer fee;
     A-share short opening rejected unless allow_short."""
@@ -611,7 +612,7 @@ def optimized_backtest_core(prices: np.ndarray, signals: np.ndarray,
             shares = budget / (exec_price * (1.0 + commission_pct + transfer_fee_pct))
             if shares * exec_price * commission_pct < min_commission:
                 shares = (budget - min_commission) / (exec_price * (1.0 + transfer_fee_pct)) if budget > min_commission else 0.0
-            shares = np.floor(shares / lot_size) * lot_size if lot_size > 1 else shares
+            shares = (lot_size + np.floor((shares - lot_size) / lot_step) * lot_step) if (lot_size > 1 and shares >= lot_size) else (0.0 if lot_size > 1 else shares)
             value = shares * exec_price
             # Zero-share (budget <= min commission) is a non-trade: no fee.
             fee = (max(value * commission_pct, min_commission)
@@ -634,7 +635,7 @@ def optimized_backtest_core(prices: np.ndarray, signals: np.ndarray,
                 shares = (budget - min_commission) / (
                     exec_price * (1.0 + stamp_tax_pct + transfer_fee_pct)
                 ) if budget > min_commission else 0.0
-            shares = np.floor(shares / lot_size) * lot_size if lot_size > 1 else shares
+            shares = (lot_size + np.floor((shares - lot_size) / lot_step) * lot_step) if (lot_size > 1 and shares >= lot_size) else (0.0 if lot_size > 1 else shares)
             value = shares * exec_price
             fee = (max(value * commission_pct, min_commission)
                    + value * (stamp_tax_pct + transfer_fee_pct)) if shares > 0 else 0.0
@@ -666,7 +667,7 @@ def calculate_sharpe_ratio_jit(returns: np.ndarray, risk_free_rate: float = 0.02
     # Sample std (ddof=1), matching core.risk_metrics.sharpe_ratio.
     var = np.sum((returns - mean_return) ** 2) / (n - 1)
     std_return = np.sqrt(var)
-    if std_return == 0:
+    if std_return < 1e-12:
         return 0.0
     excess_mean = mean_return - risk_free_rate / 252.0
     return excess_mean / std_return * np.sqrt(252.0)
@@ -688,7 +689,7 @@ def calculate_max_drawdown_jit(returns: np.ndarray) -> float:
 
     drawdown = (cumulative - running_max) / running_max
 
-    return np.min(drawdown)
+    return -np.min(drawdown)  # positive fraction, mirrors core.risk_metrics
 
 @njit(cache=True, fastmath=True)
 def calculate_volatility_jit(returns: np.ndarray) -> float:

@@ -269,7 +269,8 @@ class UltraPerformanceOptimizer:
             min_commission=kwargs.get('min_commission'),
             stamp_tax_pct=kwargs.get('stamp_tax_pct'),
             transfer_fee_pct=kwargs.get('transfer_fee_pct'),
-            allow_short=kwargs.get('allow_short'), lot_size=kwargs.get('lot_size'))
+            allow_short=kwargs.get('allow_short'), lot_size=kwargs.get('lot_size'),
+            lot_step=kwargs.get('lot_step'))
 
     @staticmethod
     @njit(cache=True, fastmath=True)
@@ -283,7 +284,8 @@ class UltraPerformanceOptimizer:
                                   stamp_tax_pct: float = DEFAULT_COST_MODEL.stamp_tax_pct,
                                   transfer_fee_pct: float = DEFAULT_COST_MODEL.transfer_fee_pct,
                                   allow_short: bool = DEFAULT_COST_MODEL.allow_short,
-                                  lot_size: float = float(DEFAULT_COST_MODEL.lot_size)) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+                                  lot_size: float = float(DEFAULT_COST_MODEL.lot_size),
+                                  lot_step: float = float(DEFAULT_COST_MODEL.lot_size)) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Ultra njit core. Costs mirror core.cost_model.CostModel exactly
         (previously commission-only, and full-size buys never filled because
         shares were sized before adding commission). A-share short opening
@@ -304,7 +306,7 @@ class UltraPerformanceOptimizer:
                 shares = budget / (exec_price * (1.0 + commission_pct + transfer_fee_pct))
                 if shares * exec_price * commission_pct < min_commission:
                     shares = (budget - min_commission) / (exec_price * (1.0 + transfer_fee_pct)) if budget > min_commission else 0.0
-                shares = np.floor(shares / lot_size) * lot_size if lot_size > 1 else shares
+                shares = (lot_size + np.floor((shares - lot_size) / lot_step) * lot_step) if (lot_size > 1 and shares >= lot_size) else (0.0 if lot_size > 1 else shares)
                 value = shares * exec_price
                 fee = (max(value * commission_pct, min_commission) + value * transfer_fee_pct) if shares > 0 else 0.0
                 current_position = shares
@@ -318,7 +320,7 @@ class UltraPerformanceOptimizer:
             elif signal == -1 and current_position == 0 and allow_short:  # short open (stamp)
                 exec_price = price * (1.0 - slippage_pct)
                 shares = (current_cash * position_size) / exec_price
-                shares = np.floor(shares / lot_size) * lot_size if lot_size > 1 else shares
+                shares = (lot_size + np.floor((shares - lot_size) / lot_step) * lot_step) if (lot_size > 1 and shares >= lot_size) else (0.0 if lot_size > 1 else shares)
                 value = shares * exec_price
                 fee = (max(value * commission_pct, min_commission) + value * (stamp_tax_pct + transfer_fee_pct)) if shares > 0 else 0.0
                 current_position = -shares
@@ -351,7 +353,7 @@ class UltraPerformanceOptimizer:
             @cp.fuse()
             def gpu_backtest_kernel(prices, signals, initial_capital, position_size,
                                     commission_pct, slippage_pct, min_commission,
-                                    stamp_tax_pct, transfer_fee_pct, allow_short, lot_size):
+                                    stamp_tax_pct, transfer_fee_pct, allow_short, lot_size, lot_step):
                 n = len(prices)
                 positions = cp.zeros(n, dtype=cp.float64)
                 capital = cp.zeros(n, dtype=cp.float64)
@@ -368,7 +370,7 @@ class UltraPerformanceOptimizer:
                         shares = budget / (exec_price * (1.0 + commission_pct + transfer_fee_pct))
                         if shares * exec_price * commission_pct < min_commission:
                             shares = (budget - min_commission) / (exec_price * (1.0 + transfer_fee_pct)) if budget > min_commission else 0.0
-                        shares = cp.floor(shares / lot_size) * lot_size if lot_size > 1 else shares
+                        shares = (lot_size + cp.floor((shares - lot_size) / lot_step) * lot_step) if (lot_size > 1 and shares >= lot_size) else (0.0 if lot_size > 1 else shares)
                         value = shares * exec_price
                         fee = (max(value * commission_pct, min_commission) + value * transfer_fee_pct) if shares > 0 else 0.0
                         current_position = shares
@@ -382,7 +384,7 @@ class UltraPerformanceOptimizer:
                     elif signal == -1 and current_position == 0 and allow_short:
                         exec_price = price * (1.0 - slippage_pct)
                         shares = (current_cash * position_size) / exec_price
-                        shares = cp.floor(shares / lot_size) * lot_size if lot_size > 1 else shares
+                        shares = (lot_size + cp.floor((shares - lot_size) / lot_step) * lot_step) if (lot_size > 1 and shares >= lot_size) else (0.0 if lot_size > 1 else shares)
                         value = shares * exec_price
                         fee = (max(value * commission_pct, min_commission) + value * (stamp_tax_pct + transfer_fee_pct)) if shares > 0 else 0.0
                         current_position = -shares
@@ -443,8 +445,7 @@ class UltraPerformanceOptimizer:
             result['position'] = positions
             result['capital'] = capital
             result['returns'] = returns
-            result['cumulative_returns'] = (
-                1 + pd.Series(returns)).cumprod() - 1
+            result['cumulative_returns'] = np.cumprod(1.0 + returns) - 1.0
 
             return result
 
@@ -453,7 +454,11 @@ class UltraPerformanceOptimizer:
             raise
 
     def _distributed_backtest(self, data: pd.DataFrame, **kwargs) -> pd.DataFrame:
-        """分布式回测"""
+        """分布式回测: time-series partitions would each reset cash/position
+        (no state carry), so run serially; parallelism belongs to
+        parameter sweeps, not bar slicing."""
+        logger.warning("分布式分片回测会重置资金/持仓，已改串行CPU回测")
+        return self._cpu_optimized_backtest(data, **kwargs)
         try:
             if self.dask_client is None:
                 raise RuntimeError("Dask客户端未初始化")
@@ -488,13 +493,15 @@ class UltraPerformanceOptimizer:
         return self._cpu_optimized_backtest(data_chunk, **kwargs)
 
     def _ray_distributed_backtest(self, data: pd.DataFrame, **kwargs) -> pd.DataFrame:
-        """Ray分布式回测"""
+        """Ray分布式回测: same state-reset issue as dask partitions."""
+        logger.warning("Ray分片回测会重置资金/持仓，已改串行CPU回测")
+        return self._cpu_optimized_backtest(data, **kwargs)
         try:
             if not self.ray_initialized:
                 raise RuntimeError("Ray未初始化")
 
             # 分割数据
-            chunk_size = len(data) // self.config["max_workers"]
+            chunk_size = max(1, len(data) // max(1,self.config["max_workers"]))
             chunks = [data.iloc[i:i+chunk_size]
                       for i in range(0, len(data), chunk_size)]
 
@@ -506,7 +513,7 @@ class UltraPerformanceOptimizer:
             results = ray.get(futures)
 
             # 合并结果
-            final_result = pd.concat(results, ignore_index=True)
+            final_result = pd.concat([r for r in results if r is not None and len(r)], ignore_index=True) if any(r is not None and len(r) for r in results) else pd.DataFrame()
 
             return final_result
 
@@ -524,8 +531,9 @@ class UltraPerformanceOptimizer:
 
         with managed_backtest_resources() as resource_manager:
             try:
-                data_hash = hashlib.md5(str(data.values.tobytes()).encode()).hexdigest()
-                cache_key = f"backtest_data_{data_hash}"
+                data_hash = self._data_cache_key(data)
+                _kw = repr(sorted((k, repr(v)) for k, v in kwargs.items()))
+                cache_key = f"backtest_data_{data_hash}_{hashlib.md5(_kw.encode()).hexdigest()}"
 
                 cached_result = smart_cache.get(cache_key)
                 if cached_result is not None:
@@ -564,8 +572,7 @@ class UltraPerformanceOptimizer:
                 result['position'] = positions
                 result['capital'] = capital
                 result['returns'] = returns
-                result['cumulative_returns'] = (
-                    1 + pd.Series(returns)).cumprod() - 1
+                result['cumulative_returns'] = np.cumprod(1.0 + returns) - 1.0
 
                 # 缓存结果
                 smart_cache.put(cache_key, result, ttl=3600)  # 缓存1小时
@@ -653,11 +660,25 @@ class UltraPerformanceOptimizer:
             logger.error(f"超高性能回测失败: {e}")
             raise
 
+    @staticmethod
+    def _data_cache_key(data: pd.DataFrame) -> str:
+        """Q28: cache identity = columns + dtypes + index + values.
+        hash(values.tobytes()) alone collided across different
+        columns/indexes (and hash() is process-randomised)."""
+        h = hashlib.sha256()
+        h.update(repr(list(data.columns)).encode())
+        h.update(repr([str(d) for d in data.dtypes]).encode())
+        h.update(pd.util.hash_pandas_object(
+            data.index, index=False).values.tobytes())
+        h.update(pd.util.hash_pandas_object(
+            data, index=False).values.tobytes())
+        return h.hexdigest()
+
     def _preprocess_data(self, data: pd.DataFrame) -> pd.DataFrame:
         """数据预处理"""
         try:
             # 检查缓存
-            data_hash = hash(str(data.values.tobytes()))
+            data_hash = self._data_cache_key(data)
             with self._cache_lock:
                 if data_hash in self.cache:
                     self.cache_stats["hits"] += 1
@@ -673,8 +694,22 @@ class UltraPerformanceOptimizer:
                     processed[col] = pd.to_numeric(
                         processed[col], errors='coerce', downcast='float')
 
-            # 移除缺失值
-            processed = processed.dropna()
+            # Q28: drop only bars missing the columns the engine
+            # actually reads; dropna() over all columns deleted bars
+            # for an unrelated NaN indicator column.
+            # Ultra core has NO limit/suspension/T+1 gating: results are
+            # NOT comparable with unified engine. Reject panels/NaN instead
+            # of dropna time-compression.
+            for _c in ('symbol','code','stock_code','ts_code'):
+                if _c in processed.columns and processed[_c].nunique(dropna=True)>1:
+                    raise ValueError('ultra backtest: multi-symbol panel not supported')
+            if 'signal' in processed.columns:
+                _sig=set(processed['signal'].dropna().unique())
+                if not _sig.issubset({-1,0,1,-1.0,0.0,1.0}):
+                    raise ValueError(f'ultra backtest: signal outside {{-1,0,1}}: {_sig}')
+                processed['signal']=processed['signal'].fillna(0)
+            if 'close' in processed.columns and processed['close'].isna().any():
+                raise ValueError('ultra backtest: NaN close bars (would compress time); clean upstream')
 
             # 缓存结果
             with self._cache_lock:
@@ -817,7 +852,7 @@ def run_ultra_fast_backtest(
     performance_level: PerformanceLevel = PerformanceLevel.ULTRA,
     **kwargs
 ) -> Tuple[pd.DataFrame, PerformanceMetrics]:
-    """运行超高速回测"""
+    """运行超高速回测（无涨跌停/停牌/T+1门控，与统一引擎不可比；回测不可直接用于资金决策）"""
     optimizer = create_ultra_optimizer(performance_level)
     try:
         return optimizer.optimize_backtest(data, **kwargs)

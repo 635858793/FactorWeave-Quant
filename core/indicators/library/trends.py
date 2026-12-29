@@ -147,7 +147,9 @@ def calculate_adx(df: pd.DataFrame, timeperiod: int = 14) -> pd.DataFrame:
             dx = 100 * abs(plus_di - minus_di) / denom_safe
             dx = dx.fillna(0)
 
-            result['ADX'] = dx.ewm(alpha=1.0/timeperiod, adjust=False).mean()
+            _adx = dx.ewm(alpha=1.0/timeperiod, adjust=False).mean()
+            _adx.iloc[:2*timeperiod-1] = float('nan')  # warmup parity with TA-Lib
+            result['ADX'] = _adx
 
     except Exception as e:
         # 返回全NaN

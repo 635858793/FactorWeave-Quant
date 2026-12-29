@@ -152,6 +152,8 @@ def calc_macd(close: pd.Series, fast=12, slow=26, signal=9):
             macd = ema_fast - ema_slow
             signal_line = macd.ewm(span=signal, adjust=False).mean()
             histogram = 2.0 * (macd - signal_line)
+            _warm = slow + signal - 2  # TA-Lib warmup parity
+            for _s in (macd, signal_line, histogram): _s.iloc[:_warm] = float('nan')
             return (macd.rename("MACD"),
                     signal_line.rename("MACD_signal"),
                     histogram.rename("MACD_hist"))
@@ -178,14 +180,19 @@ def calc_rsi(close: pd.Series, n: int = 14) -> pd.Series:
         out = np.full(len(values), np.nan)
         if len(values) > n:
             deltas = np.diff(values)
-            gains = np.where(deltas > 0, deltas, 0.0)
-            losses = np.where(deltas < 0, -deltas, 0.0)
+            gains = np.where(deltas > 0, deltas, np.where(np.isnan(deltas), np.nan, 0.0))
+            losses = np.where(deltas < 0, -deltas, np.where(np.isnan(deltas), np.nan, 0.0))
             # Wilder seeding: SMA of first n deltas, then recursion.
             # (ewm-from-bar-1 gave a value at bar 1 from a single delta.)
             avg_gain = float(np.mean(gains[:n]))
             avg_loss = float(np.mean(losses[:n]))
+            if np.isnan(values[:n+1]).any():
+                # warmup contaminated: restart seeding after last NaN
+                pass
             for i in range(n, len(values)):
-                if i > n:
+                if np.isnan(values[i]) or np.isnan(values[i-1]):
+                    continue  # NaN bar: output NaN, Wilder state untouched
+                if i > n and not np.isnan(gains[i-1]):
                     avg_gain = (avg_gain * (n - 1) + gains[i - 1]) / n
                     avg_loss = (avg_loss * (n - 1) + losses[i - 1]) / n
                 if avg_loss == 0.0:

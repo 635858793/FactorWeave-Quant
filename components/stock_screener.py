@@ -1987,18 +1987,31 @@ class StockScreenerWidget(BaseAnalysisPanel):
                 QMessageBox.warning(self, "无数据", "未获取到有效股票数据")
                 return
             all_df = pd.concat(dfs, ignore_index=True)
+            # Q7: panel discipline -- sort within each code by date and
+            # never let pct_change/shift/rank cross a code boundary or
+            # rank a stock against its own history.
+            _date_col = next((c for c in ('datetime', 'date', 'time')
+                              if c in all_df.columns), None)
+            if _date_col:
+                all_df[_date_col] = pd.to_datetime(
+                    all_df[_date_col], errors='coerce')
+                all_df = all_df.sort_values(
+                    ['code', _date_col], kind='mergesort').reset_index(drop=True)
+            else:
+                all_df = all_df.sort_values(
+                    ['code'], kind='mergesort').reset_index(drop=True)
+            _num = all_df.select_dtypes(include='number')
             # 特征选择
             method = self.feature_method_combo.currentText()
             if method == "PCA降维":
-                selected = select_features_pca(
-                    all_df.drop(['code'], axis=1), n_components=8)
+                selected = select_features_pca(_num, n_components=8)
             elif method == "增强型特征选择":
-                y = (all_df['close'].pct_change().shift(-1)
-                     > 0).astype(int)  # 以次日涨跌为目标
-                selected, _ = enhanced_feature_selection(
-                    all_df.drop(['code'], axis=1), y)
-                selected = [all_df.columns[i]
-                            for i in selected if all_df.columns[i] != 'code']
+                _nxt = all_df.groupby('code', sort=False)['close'].shift(-1)
+                _fwd = _nxt / all_df['close'] - 1.0
+                y = (_fwd > 0).astype(int)  # 次日涨跌, 不跨股串扰
+                selected, _ = enhanced_feature_selection(_num, y)
+                selected = [_num.columns[i] for i in selected
+                            if _num.columns[i] != 'code']
             else:
                 selected = [self.factor_table.item(i, 0).text(
                 ) for i in range(self.factor_table.rowCount())]
@@ -2010,19 +2023,25 @@ class StockScreenerWidget(BaseAnalysisPanel):
                     weights[feat] = float(item.text()) if item else 1.0
                 except Exception:
                     weights[feat] = 1.0
-            # 计算综合得分
-            all_df['score'] = 0
+            # Q7: score the LATEST bar of each code, ranked
+            # cross-sectionally across codes at that date -- not a
+            # full-history rank averaged per code (stale + self-ranked).
+            latest = all_df.groupby('code', sort=False).tail(1).copy()
+            latest['score'] = 0.0
             for feat in selected:
-                if feat in all_df.columns:
-                    all_df['score'] += all_df[feat].rank(
-                        pct=True) * weights.get(feat, 1.0)
-            # 结果排序
-            result = all_df.groupby('code').agg({
-                'score': 'mean', 'close': 'last', 'industry': 'last', 'name': 'last', 'pe': 'last', 'pb': 'last', 'change': 'last'
-            }).reset_index()
-            result = result.sort_values('score', ascending=False).head(100)
+                if feat in latest.columns:
+                    latest['score'] += pd.to_numeric(
+                        latest[feat], errors='coerce').rank(
+                        pct=True).fillna(0.0) * weights.get(feat, 1.0)
+            for _c in ('industry', 'name', 'pe', 'pb', 'change'):
+                if _c not in latest.columns:
+                    latest[_c] = None
+            result = latest[['code', 'score', 'close', 'industry',
+                             'name', 'pe', 'pb', 'change']]
+            result = result.sort_values(
+                'score', ascending=False).head(100).reset_index(drop=True)
             self.multi_factor_result.setRowCount(len(result))
-            for i, row in result.iterrows():
+            for i, (_idx, row) in enumerate(result.iterrows()):
                 self.multi_factor_result.setItem(
                     i, 0, QTableWidgetItem(str(row['code'])))
                 self.multi_factor_result.setItem(
@@ -2105,7 +2124,7 @@ class StockScreenerWidget(BaseAnalysisPanel):
                     logger.error(f"分析异常: {str(e)}")
                 return None
             finally:
-                QTimer.singleShot(0, lambda: on_done(None))
+                pass  # completion polled on main thread below (worker has no Qt loop)
 
         def on_done(future):
             button.setText(original_text)
@@ -2120,6 +2139,10 @@ class StockScreenerWidget(BaseAnalysisPanel):
         if not hasattr(self, '_thread_pool'):
             self._thread_pool = ThreadPoolExecutor(os.cpu_count() * 2)
         future = self._thread_pool.submit(task)
+        _poll = QTimer(self); _poll.setInterval(100)
+        def _check():
+            if future.done(): _poll.stop(); on_done(future)
+        _poll.timeout.connect(_check); _poll.start()
         # 只需在finally中恢复，无需重复回调
 
     def on_screener_analyze(self):

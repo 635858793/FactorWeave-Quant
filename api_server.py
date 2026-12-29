@@ -19,14 +19,15 @@ RESTful API主服务
     # 混合推荐
     curl -X POST http://localhost:8000/api/hybrid/recommendation -H "Content-Type: application/json" -d '{"user_id": "user_1", "context": {"risk_level": "medium"}, "stock_codes": ["000001", "000002"]}'
 """
+import json
 import os
 import secrets
+import threading
 from collections import defaultdict
 
 from fastapi import FastAPI, Query, HTTPException, BackgroundTasks, Request
 from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
-from starlette.middleware.base import BaseHTTPMiddleware
 from typing import List, Dict, Any, Optional
 import uvicorn
 import asyncio
@@ -74,8 +75,20 @@ data_manager = _LazyDataManager()
 # Why: register 默认名 = class.__name__ = 'HybridRecommendationEngine' (service_registry.py:98),
 #      原查询 'hybrid_recommendation_engine' (snake_case) → get_service_info_by_name 字典直查
 #      永不命中 → HTTP API 永久 503 (R241-D 子智能体 + 主智能体验证)
+_bootstrapped=False
+def _ensure_bootstrapped():
+    global _bootstrapped
+    if _bootstrapped: return
+    _bootstrapped=True
+    try:
+        from core.services.service_bootstrap import bootstrap_services
+        bootstrap_services()
+    except Exception as e:
+        logger.warning(f"service bootstrap failed (degraded): {type(e).__name__}")
+
 async def get_hybrid_engine():
     """获取混合推荐引擎实例"""
+    _ensure_bootstrapped()
     try:
         container = get_service_container()
         if container:
@@ -83,13 +96,22 @@ async def get_hybrid_engine():
             if engine and hasattr(engine, 'is_initialized') and engine.is_initialized:
                 return engine
         return None
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"获取混合推荐引擎失败: {e}")
         return None
 
 # 获取策略服务实例 (HVD-241-P2-C: 同上, 查询名 'strategy_service' → 注册名 'StrategyService')
+def _owner_id(request: Request):
+    tenant = getattr(request.state, "tenant", None)
+    tid = getattr(tenant, "tenant_id", None)
+    return None if tid in (None, "legacy") else tid
+
+
 def get_strategy_service():
     """获取策略服务实例"""
+    _ensure_bootstrapped()
     try:
         container = get_service_container()
         if container:
@@ -97,25 +119,29 @@ def get_strategy_service():
             if service:
                 return service
         return None
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"获取策略服务失败: {e}")
         return None
 
 
 _rate_limit_store = defaultdict(list)
+_rate_limit_lock = threading.Lock()
 
 
 def rate_limit_check(client_ip: str, max_requests: int = 60, window: int = 60) -> bool:
     now = time.time()
-    if len(_rate_limit_store) > 10000:  # bound memory under IP churn
-        for ip in [k for k, v in _rate_limit_store.items()
-                   if not v or now - v[-1] >= window]:
-            del _rate_limit_store[ip]
-    _rate_limit_store[client_ip] = [t for t in _rate_limit_store[client_ip] if now - t < window]
-    if len(_rate_limit_store[client_ip]) >= max_requests:
-        return False
-    _rate_limit_store[client_ip].append(now)
-    return True
+    with _rate_limit_lock:
+        if len(_rate_limit_store) > 10000:  # bound memory under IP churn
+            for ip in [k for k, v in _rate_limit_store.items()
+                       if not v or now - v[-1] >= window]:
+                del _rate_limit_store[ip]
+        _rate_limit_store[client_ip] = [t for t in _rate_limit_store[client_ip] if now - t < window]
+        if len(_rate_limit_store[client_ip]) >= max_requests:
+            return False
+        _rate_limit_store[client_ip].append(now)
+        return True
 
 
 def _generate_backtest_risk_report(returns, portfolio_weights=None, trading_volumes=None):
@@ -142,6 +168,8 @@ def _generate_backtest_risk_report(returns, portfolio_weights=None, trading_volu
             portfolio_weights=portfolio_weights,
             trading_volumes=trading_volumes
         )
+    except HTTPException:
+        raise
     except Exception as e:
         logger.warning(f"生成回测风险报告失败(降级, 不影响回测结果): {e}")
         return None
@@ -149,49 +177,34 @@ def _generate_backtest_risk_report(returns, portfolio_weights=None, trading_volu
 
 _default_key_warning = False
 _env_key = os.environ.get("HIKYUU_API_KEY")
-if _env_key:
+if _env_key and len(_env_key) >= 16 and _env_key.lower() not in ("password","123456","admin","test","letmein","qwerty") and not any(s in _env_key.lower() for s in ("your-","your_","change-me","changeme","example","placeholder")):
     API_KEY = _env_key
 else:
-    API_KEY = secrets.token_urlsafe(32)
+    API_KEY = secrets.token_urlsafe(32)  # ephemeral; set HIKYUU_API_KEY for stable auth
     _default_key_warning = True
 
 
 from core.api_tenancy import TenantStore, hash_key as _hash_key
 _tenants = TenantStore(db_path=os.environ.get("FACTOR_TENANT_DB", "data/tenants.sqlite"))
-_tenants.register_hash("legacy", os.environ.get("HIKYUU_PLAN", "free"), _hash_key(API_KEY))
+_plan = os.environ.get("HIKYUU_PLAN", "free")
+try:
+    _tenants.register_hash("legacy", _plan, _hash_key(API_KEY))
+except Exception:
+    logger.error(f"invalid HIKYUU_PLAN={_plan!r}, falling back to free")
+    _tenants.register_hash("legacy", "free", _hash_key(API_KEY))
 
-class SecurityMiddleware(BaseHTTPMiddleware):
-    async def dispatch(self, request: Request, call_next):
-        if request.url.path.startswith("/api/") and request.url.path != "/api/health":
-            _tenant = _tenants.authenticate(request.headers.get("X-API-Key"))
-            if _tenant is None:
-                return JSONResponse(status_code=401, content={"detail": "Invalid or missing API key"})
-            _allowed, _usage = _tenants.check_quota(_tenant)
-            request.state.usage = _usage
-            if not _allowed:
-                return JSONResponse(status_code=429, content={"detail": "Monthly quota exceeded", "usage": _usage})
-            client_ip = request.client.host if request.client else "unknown"
-            if not rate_limit_check(client_ip):
-                return JSONResponse(status_code=429, content={"detail": "Rate limit exceeded. Max 60 requests per minute."})
-            response = await call_next(request)
-            # Meter only successful non-usage requests (429/500/usage free).
-            if response.status_code < 400 and request.url.path != "/api/usage":
-                _ok, _usage = _tenants.meter(_tenant)
-                request.state.usage = _usage
-            return response
-        response = await call_next(request)
-        return response
+from core.api_security import SecurityMiddleware
 
 
-app = FastAPI(title="FactorWeave-Quant量化交易API", version="1.0.0")
+app = FastAPI(title="FactorWeave-Quant量化交易API", version="1.0.0", docs_url=None, redoc_url=None, openapi_url=None)
 
-app.add_middleware(SecurityMiddleware)
+app.add_middleware(SecurityMiddleware, tenants=_tenants, rate_limit_check=rate_limit_check)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["http://localhost:5173", "http://127.0.0.1:8000"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_credentials=False,  # API-key header auth, no cookies
+    allow_methods=["GET","POST","PUT","DELETE"],
+    allow_headers=["Content-Type","X-API-Key"],
 )
 
 
@@ -211,22 +224,22 @@ def health_check():
     degraded = []
     if UnifiedBacktestEngine is None:
         degraded.append("backtest_engine_unavailable")
-    if _default_key_warning:
-        degraded.append("api_key_not_configured")
+    # do not leak key-config state to unauthenticated health probes
     return {"status": "degraded" if degraded else "healthy",
             "service": "FactorWeave-Quant UI API", "degraded": degraded}
 
 
 @app.get("/api/stock/list", response_model=List[Dict[str, Any]])
-def get_stock_list():
+def get_stock_list(limit: int = 500, offset: int = 0):
     """
     获取股票列表
     返回：
         List[Dict]，每个dict包含code、name、market等字段
     """
+    limit=max(1,min(int(limit),5000)); offset=max(0,int(offset))
     df = data_manager.get_stock_list()
     if df is not None and not df.empty:
-        return df.to_dict(orient="records")
+        return df.iloc[offset:offset+limit].to_dict(orient="records")
     return []
 
 
@@ -269,6 +282,8 @@ def run_backtest(params: Dict[str, Any]):
         if not stock_data:
             return {"result": "error", "error": "数据不能为空", "metrics": {}}
 
+        if len(stock_data)>200000:
+            return {"result": "error", "error": "data rows > 200000", "metrics": {}}
         df = pd.DataFrame(stock_data)
 
         required_cols = ['close']
@@ -323,6 +338,8 @@ def run_backtest(params: Dict[str, Any]):
         logger.info(f"回测完成，结果: {list(result.keys()) if isinstance(result, dict) else '非dict'}")
         return {"result": "success", "metrics": result}
 
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"回测执行失败: {e}")
         return {"result": "error", "error": str(e), "metrics": {}}
@@ -415,6 +432,8 @@ def _run_portfolio_backtest(params: Dict[str, Any]) -> Dict[str, Any]:
 
         return {"result": "success", "metrics": metrics}
 
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"组合回测执行失败: {e}")
         return {"result": "error", "error": str(e), "metrics": {}}
@@ -450,7 +469,7 @@ def run_analysis(params: Dict[str, Any]):
         async def run_analysis_async():
             container = get_service_container()
             if container:
-                analysis_service = container.get_service('analysis_service')
+                analysis_service = container.get_service('AnalysisService')
                 if analysis_service:
                     return await analysis_service.analyze_stock(
                         stock_code=stock_code,
@@ -466,6 +485,8 @@ def run_analysis(params: Dict[str, Any]):
 
         return {"result": "success", "analysis": result}
 
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"分析执行失败: {e}")
         return {"result": "error", "error": str(e), "analysis": {}}
@@ -532,9 +553,10 @@ def ai_recommend_strategy(params: Dict[str, Any]):
             strategies = params.get('candidate_strategies', ['MA', 'MACD', 'RSI'])
             recommended = strategies[0] if strategies else 'MA'
             return {
-                "recommended": recommended,
-                "confidence": 0.5,
-                "reason": "策略服务不可用，返回默认策略",
+                "recommended": None,
+                "confidence": None,
+                "degraded": True,
+                "reason": "策略服务不可用，未推荐",
                 "market_analysis": "无法分析",
                 "strategy_scores": {},
                 "risk_metrics": {}
@@ -542,6 +564,8 @@ def ai_recommend_strategy(params: Dict[str, Any]):
         
         # 获取候选策略列表
         candidate_strategies = params.get('candidate_strategies')
+        if candidate_strategies:
+            candidate_strategies = list(dict.fromkeys(candidate_strategies))[:50]
         if not candidate_strategies:
             # 如果没有指定候选策略，获取所有可用策略
             all_strategies = []
@@ -550,6 +574,8 @@ def ai_recommend_strategy(params: Dict[str, Any]):
                 if hasattr(strategy_service, '_strategy_configs'):
                     all_strategies = list(strategy_service._strategy_configs.keys())
                 logger.info(f"获取到 {len(all_strategies)} 个可用策略")
+            except HTTPException:
+                raise
             except Exception as e:
                 logger.error(f"获取策略列表失败: {e}")
             
@@ -608,6 +634,8 @@ def ai_recommend_strategy(params: Dict[str, Any]):
                         'risk_adjusted_return': 0,
                         'note': '无历史数据'
                     }
+            except HTTPException:
+                raise
             except Exception as e:
                 logger.error(f"评估策略 {strategy_id} 失败: {e}")
                 strategy_scores[strategy_id] = {
@@ -713,6 +741,8 @@ def ai_recommend_strategy(params: Dict[str, Any]):
             "recommendation_time": datetime.now().isoformat()
         }
         
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"AI策略推荐失败: {e}")
         # 返回默认推荐
@@ -772,6 +802,8 @@ def ai_optimize_params(params: Dict[str, Any]):
                 "history": []
             }
 
+        if len(stock_data)>200000:
+            return {"result": "error", "error": "data rows > 200000", "metrics": {}}
         df = pd.DataFrame(stock_data)
         required_cols = ['close']
         missing_cols = [c for c in required_cols if c not in df.columns]
@@ -863,6 +895,8 @@ def ai_optimize_params(params: Dict[str, Any]):
             "history": optimization_history[:10]
         }
 
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"参数优化失败: {e}")
         return {
@@ -1008,6 +1042,8 @@ def ai_diagnosis(params: Dict[str, Any]):
         logger.info(f"AI诊断完成: 诊断={diagnosis[:50]}...")
         return {"diagnosis": diagnosis, "suggestion": suggestion}
 
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"AI诊断失败: {e}")
         return {
@@ -1047,6 +1083,8 @@ def get_strategy_performance_metrics():
         }
     except HTTPException:
         raise
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"获取性能指标失败: {e}")
         raise HTTPException(status_code=500, detail=f"获取性能指标失败: {str(e)}")
@@ -1077,6 +1115,8 @@ def get_strategy_performance_report():
             'status': 'success',
             'data': report
         }
+    except HTTPException:
+        raise
     except HTTPException:
         raise
     except Exception as e:
@@ -1112,6 +1152,8 @@ def get_strategy_health_status():
         }
     except HTTPException:
         raise
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"获取健康状态失败: {e}")
         raise HTTPException(status_code=500, detail=f"获取健康状态失败: {str(e)}")
@@ -1122,6 +1164,7 @@ def get_strategy_health_status():
 
 @app.get("/api/strategy/templates")
 def get_strategy_templates(
+    request: Request,
     category: Optional[str] = Query(default=None, description="模板分类"),
     tags: Optional[str] = Query(default=None, description="标签，多个标签用逗号分隔")
 ):
@@ -1147,12 +1190,12 @@ def get_strategy_templates(
         
         # 获取模板
         if category:
-            templates = strategy_service.get_templates_by_category(category)
+            templates = strategy_service.get_templates_by_category(category, owner_id=_owner_id(request))
         elif tags:
             tag_list = [tag.strip() for tag in tags.split(',')]
-            templates = strategy_service.get_templates_by_tags(tag_list)
+            templates = strategy_service.get_templates_by_tags(tag_list, owner_id=_owner_id(request))
         else:
-            templates = strategy_service.get_all_templates()
+            templates = strategy_service.get_all_templates(owner_id=_owner_id(request))
         
         # 转换为字典格式
         result = []
@@ -1178,13 +1221,15 @@ def get_strategy_templates(
         }
     except HTTPException:
         raise
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"获取策略模板失败: {e}")
         raise HTTPException(status_code=500, detail=f"获取策略模板失败: {str(e)}")
 
 
 @app.get("/api/strategy/templates/{template_id}")
-def get_strategy_template(template_id: str):
+def get_strategy_template(template_id: str, request: Request):
     """
     获取指定策略模板
     
@@ -1202,7 +1247,7 @@ def get_strategy_template(template_id: str):
         if not strategy_service:
             raise HTTPException(status_code=503, detail="策略服务不可用")
         
-        template = strategy_service.get_template(template_id)
+        template = strategy_service.get_template(template_id, owner_id=_owner_id(request))
         if not template:
             raise HTTPException(status_code=404, detail=f"模板 {template_id} 不存在")
         
@@ -1224,13 +1269,15 @@ def get_strategy_template(template_id: str):
         }
     except HTTPException:
         raise
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"获取策略模板失败: {e}")
         raise HTTPException(status_code=500, detail=f"获取策略模板失败: {str(e)}")
 
 
 @app.post("/api/strategy/templates")
-def create_strategy_template(params: Dict[str, Any]):
+def create_strategy_template(params: Dict[str, Any], request: Request):
     """
     创建策略模板
     
@@ -1280,7 +1327,7 @@ def create_strategy_template(params: Dict[str, Any]):
             is_builtin=False
         )
         
-        success = strategy_service.create_template(template)
+        success = strategy_service.create_template(template, owner_id=_owner_id(request))
         
         if success:
             return {
@@ -1293,13 +1340,15 @@ def create_strategy_template(params: Dict[str, Any]):
                 'status': 'error',
                 'message': '模板创建失败，可能已存在'
             }
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"创建策略模板失败: {e}")
         raise HTTPException(status_code=500, detail=f"创建策略模板失败: {str(e)}")
 
 
 @app.put("/api/strategy/templates/{template_id}")
-def update_strategy_template(template_id: str, params: Dict[str, Any]):
+def update_strategy_template(template_id: str, params: Dict[str, Any], request: Request):
     """
     更新策略模板
     
@@ -1323,7 +1372,7 @@ def update_strategy_template(template_id: str, params: Dict[str, Any]):
             raise HTTPException(status_code=503, detail="策略服务不可用")
         
         # 获取现有模板
-        existing_template = strategy_service.get_template(template_id)
+        existing_template = strategy_service.get_template(template_id, owner_id=_owner_id(request))
         if not existing_template:
             raise HTTPException(status_code=404, detail=f"模板 {template_id} 不存在")
         
@@ -1344,7 +1393,7 @@ def update_strategy_template(template_id: str, params: Dict[str, Any]):
             updated_at=datetime.now()
         )
         
-        success = strategy_service.update_template(template_id, updated_template)
+        success = strategy_service.update_template(template_id, updated_template, owner_id=_owner_id(request))
         
         if success:
             return {
@@ -1358,13 +1407,15 @@ def update_strategy_template(template_id: str, params: Dict[str, Any]):
             }
     except HTTPException:
         raise
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"更新策略模板失败: {e}")
         raise HTTPException(status_code=500, detail=f"更新策略模板失败: {str(e)}")
 
 
 @app.delete("/api/strategy/templates/{template_id}")
-def delete_strategy_template(template_id: str):
+def delete_strategy_template(template_id: str, request: Request):
     """
     删除策略模板
     
@@ -1382,7 +1433,7 @@ def delete_strategy_template(template_id: str):
         if not strategy_service:
             raise HTTPException(status_code=503, detail="策略服务不可用")
         
-        success = strategy_service.delete_template(template_id)
+        success = strategy_service.delete_template(template_id, owner_id=_owner_id(request))
         
         if success:
             return {
@@ -1394,13 +1445,15 @@ def delete_strategy_template(template_id: str):
                 'status': 'error',
                 'message': '模板删除失败，可能不存在或是内置模板'
             }
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"删除策略模板失败: {e}")
         raise HTTPException(status_code=500, detail=f"删除策略模板失败: {str(e)}")
 
 
 @app.post("/api/strategy/templates/{template_id}/apply")
-def apply_strategy_template(template_id: str, params: Dict[str, Any]):
+def apply_strategy_template(template_id: str, params: Dict[str, Any], request: Request):
     """
     应用模板创建策略配置
     
@@ -1425,11 +1478,14 @@ def apply_strategy_template(template_id: str, params: Dict[str, Any]):
             raise HTTPException(status_code=503, detail="策略服务不可用")
         
         strategy_id = params.get('strategy_id')
-        config = strategy_service.apply_template(template_id, strategy_id)
+        config = strategy_service.apply_template(template_id, strategy_id, owner_id=_owner_id(request))
         
         if config:
             # 保存策略配置
-            success = strategy_service.create_strategy_config(config)
+            success = strategy_service.create_strategy_config(
+                config.strategy_id, config.plugin_type, config.parameters, config.metadata)
+            if not success and config.strategy_id in getattr(strategy_service, "_strategy_configs", {}):
+                success = True  # apply_template already registered it
             
             if success:
                 return {
@@ -1453,6 +1509,8 @@ def apply_strategy_template(template_id: str, params: Dict[str, Any]):
                 'status': 'error',
                 'message': f'模板 {template_id} 不存在或应用失败'
             }
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"应用策略模板失败: {e}")
         raise HTTPException(status_code=500, detail=f"应用策略模板失败: {str(e)}")
@@ -1463,7 +1521,7 @@ def apply_strategy_template(template_id: str, params: Dict[str, Any]):
 # ===========================================
 
 @app.get("/api/strategy/groups")
-def get_strategy_groups():
+def get_strategy_groups(request: Request):
     """
     获取所有策略分组
     
@@ -1478,7 +1536,7 @@ def get_strategy_groups():
         if not strategy_service:
             raise HTTPException(status_code=503, detail="策略服务不可用")
         
-        groups = strategy_service.get_all_groups()
+        groups = strategy_service.get_all_groups(owner_id=_owner_id(request))
         
         result = []
         for group in groups:
@@ -1499,13 +1557,15 @@ def get_strategy_groups():
         }
     except HTTPException:
         raise
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"获取策略分组失败: {e}")
         raise HTTPException(status_code=500, detail=f"获取策略分组失败: {str(e)}")
 
 
 @app.get("/api/strategy/groups/{group_id}")
-def get_strategy_group(group_id: str):
+def get_strategy_group(group_id: str, request: Request):
     """
     获取指定策略分组
     
@@ -1523,7 +1583,7 @@ def get_strategy_group(group_id: str):
         if not strategy_service:
             raise HTTPException(status_code=503, detail="策略服务不可用")
         
-        group = strategy_service.get_group(group_id)
+        group = strategy_service.get_group(group_id, owner_id=_owner_id(request))
         if not group:
             raise HTTPException(status_code=404, detail=f"分组 {group_id} 不存在")
         
@@ -1541,13 +1601,15 @@ def get_strategy_group(group_id: str):
         }
     except HTTPException:
         raise
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"获取策略分组失败: {e}")
         raise HTTPException(status_code=500, detail=f"获取策略分组失败: {str(e)}")
 
 
 @app.get("/api/strategy/groups/{group_id}/strategies")
-def get_strategies_by_group(group_id: str):
+def get_strategies_by_group(group_id: str, request: Request):
     """
     获取指定分组下的所有策略
     
@@ -1565,7 +1627,7 @@ def get_strategies_by_group(group_id: str):
         if not strategy_service:
             raise HTTPException(status_code=503, detail="策略服务不可用")
         
-        strategies = strategy_service.get_strategies_by_group(group_id)
+        strategies = strategy_service.get_strategies_by_group(group_id, owner_id=_owner_id(request))
         
         result = []
         for strategy in strategies:
@@ -1585,13 +1647,15 @@ def get_strategies_by_group(group_id: str):
             'data': result,
             'count': len(result)
         }
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"获取分组策略失败: {e}")
         raise HTTPException(status_code=500, detail=f"获取分组策略失败: {str(e)}")
 
 
 @app.post("/api/strategy/groups")
-def create_strategy_group(params: Dict[str, Any]):
+def create_strategy_group(params: Dict[str, Any], request: Request):
     """
     创建策略分组
     
@@ -1632,7 +1696,7 @@ def create_strategy_group(params: Dict[str, Any]):
             is_builtin=False
         )
         
-        success = strategy_service.create_group(group)
+        success = strategy_service.create_group(group, owner_id=_owner_id(request))
         
         if success:
             return {
@@ -1645,13 +1709,15 @@ def create_strategy_group(params: Dict[str, Any]):
                 'status': 'error',
                 'message': '分组创建失败，可能已存在'
             }
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"创建策略分组失败: {e}")
         raise HTTPException(status_code=500, detail=f"创建策略分组失败: {str(e)}")
 
 
 @app.put("/api/strategy/groups/{group_id}")
-def update_strategy_group(group_id: str, params: Dict[str, Any]):
+def update_strategy_group(group_id: str, params: Dict[str, Any], request: Request):
     """
     更新策略分组
     
@@ -1675,7 +1741,7 @@ def update_strategy_group(group_id: str, params: Dict[str, Any]):
             raise HTTPException(status_code=503, detail="策略服务不可用")
         
         # 获取现有分组
-        existing_group = strategy_service.get_group(group_id)
+        existing_group = strategy_service.get_group(group_id, owner_id=_owner_id(request))
         if not existing_group:
             raise HTTPException(status_code=404, detail=f"分组 {group_id} 不存在")
         
@@ -1692,7 +1758,7 @@ def update_strategy_group(group_id: str, params: Dict[str, Any]):
             created_at=existing_group.created_at
         )
         
-        success = strategy_service.update_group(group_id, updated_group)
+        success = strategy_service.update_group(group_id, updated_group, owner_id=_owner_id(request))
         
         if success:
             return {
@@ -1706,13 +1772,15 @@ def update_strategy_group(group_id: str, params: Dict[str, Any]):
             }
     except HTTPException:
         raise
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"更新策略分组失败: {e}")
         raise HTTPException(status_code=500, detail=f"更新策略分组失败: {str(e)}")
 
 
 @app.delete("/api/strategy/groups/{group_id}")
-def delete_strategy_group(group_id: str):
+def delete_strategy_group(group_id: str, request: Request):
     """
     删除策略分组
     
@@ -1730,7 +1798,7 @@ def delete_strategy_group(group_id: str):
         if not strategy_service:
             raise HTTPException(status_code=503, detail="策略服务不可用")
         
-        success = strategy_service.delete_group(group_id)
+        success = strategy_service.delete_group(group_id, owner_id=_owner_id(request))
         
         if success:
             return {
@@ -1742,13 +1810,15 @@ def delete_strategy_group(group_id: str):
                 'status': 'error',
                 'message': '分组删除失败，可能不存在或是内置分组'
             }
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"删除策略分组失败: {e}")
         raise HTTPException(status_code=500, detail=f"删除策略分组失败: {str(e)}")
 
 
-@app.post("/api/strategy/{strategy_id}/group")
-def assign_strategy_to_group(strategy_id: str, params: Dict[str, Any]):
+@app.post("/api/strategy/{strategy_id:(?!batch$)[^/]+}/group")
+def assign_strategy_to_group(strategy_id: str, params: Dict[str, Any], request: Request):
     """
     将策略分配到分组
     
@@ -1773,7 +1843,7 @@ def assign_strategy_to_group(strategy_id: str, params: Dict[str, Any]):
             raise HTTPException(status_code=503, detail="策略服务不可用")
         
         group_id = params.get('group_id')
-        success = strategy_service.assign_strategy_to_group(strategy_id, group_id)
+        success = strategy_service.assign_strategy_to_group(strategy_id, group_id, owner_id=_owner_id(request))
         
         if success:
             return {
@@ -1785,13 +1855,15 @@ def assign_strategy_to_group(strategy_id: str, params: Dict[str, Any]):
                 'status': 'error',
                 'message': '策略分配失败，策略或分组不存在'
             }
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"分配策略到分组失败: {e}")
         raise HTTPException(status_code=500, detail=f"分配策略到分组失败: {str(e)}")
 
 
 @app.get("/api/strategy/tags")
-def get_all_strategy_tags():
+def get_all_strategy_tags(request: Request):
     """
     获取所有使用过的标签
     
@@ -1806,20 +1878,22 @@ def get_all_strategy_tags():
         if not strategy_service:
             raise HTTPException(status_code=503, detail="策略服务不可用")
         
-        tags = strategy_service.get_all_tags()
+        tags = strategy_service.get_all_tags(owner_id=_owner_id(request))
         
         return {
             'status': 'success',
             'data': tags,
             'count': len(tags)
         }
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"获取策略标签失败: {e}")
         raise HTTPException(status_code=500, detail=f"获取策略标签失败: {str(e)}")
 
 
 @app.get("/api/strategy/tags/statistics")
-def get_tag_statistics():
+def get_tag_statistics(request: Request):
     """
     获取标签使用统计
     
@@ -1834,13 +1908,15 @@ def get_tag_statistics():
         if not strategy_service:
             raise HTTPException(status_code=503, detail="策略服务不可用")
         
-        stats = strategy_service.get_tag_statistics()
+        stats = strategy_service.get_tag_statistics(owner_id=_owner_id(request))
         
         return {
             'status': 'success',
             'data': stats,
             'count': len(stats)
         }
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"获取标签统计失败: {e}")
         raise HTTPException(status_code=500, detail=f"获取标签统计失败: {str(e)}")
@@ -1848,6 +1924,7 @@ def get_tag_statistics():
 
 @app.get("/api/strategy/by-tags")
 def get_strategies_by_tags(
+    request: Request,
     tags: str = Query(description="标签，多个标签用逗号分隔"),
     match_all: bool = Query(default=False, description="是否匹配所有标签")
 ):
@@ -1871,7 +1948,7 @@ def get_strategies_by_tags(
             raise HTTPException(status_code=503, detail="策略服务不可用")
         
         tag_list = [tag.strip() for tag in tags.split(',')]
-        strategies = strategy_service.get_strategies_by_tags(tag_list, match_all)
+        strategies = strategy_service.get_strategies_by_tags(tag_list, match_all, owner_id=_owner_id(request))
         
         result = []
         for strategy in strategies:
@@ -1891,13 +1968,15 @@ def get_strategies_by_tags(
             'data': result,
             'count': len(result)
         }
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"按标签获取策略失败: {e}")
         raise HTTPException(status_code=500, detail=f"按标签获取策略失败: {str(e)}")
 
 
-@app.post("/api/strategy/{strategy_id}/tags")
-def add_strategy_tags(strategy_id: str, params: Dict[str, Any]):
+@app.post("/api/strategy/{strategy_id:(?!batch$)[^/]+}/tags")
+def add_strategy_tags(strategy_id: str, params: Dict[str, Any], request: Request):
     """
     为策略添加标签
     
@@ -1922,7 +2001,7 @@ def add_strategy_tags(strategy_id: str, params: Dict[str, Any]):
             raise HTTPException(status_code=503, detail="策略服务不可用")
         
         tags = params.get('tags', [])
-        success = strategy_service.add_strategy_tags(strategy_id, tags)
+        success = strategy_service.add_strategy_tags(strategy_id, tags, owner_id=_owner_id(request))
         
         if success:
             return {
@@ -1935,13 +2014,15 @@ def add_strategy_tags(strategy_id: str, params: Dict[str, Any]):
                 'status': 'error',
                 'message': '添加标签失败，策略不存在'
             }
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"添加策略标签失败: {e}")
         raise HTTPException(status_code=500, detail=f"添加策略标签失败: {str(e)}")
 
 
-@app.delete("/api/strategy/{strategy_id}/tags")
-def remove_strategy_tags(strategy_id: str, params: Dict[str, Any]):
+@app.delete("/api/strategy/{strategy_id:(?!batch$)[^/]+}/tags")
+def remove_strategy_tags(strategy_id: str, params: Dict[str, Any], request: Request):
     """
     从策略移除标签
     
@@ -1966,7 +2047,7 @@ def remove_strategy_tags(strategy_id: str, params: Dict[str, Any]):
             raise HTTPException(status_code=503, detail="策略服务不可用")
         
         tags = params.get('tags', [])
-        success = strategy_service.remove_strategy_tags(strategy_id, tags)
+        success = strategy_service.remove_strategy_tags(strategy_id, tags, owner_id=_owner_id(request))
         
         if success:
             return {
@@ -1979,13 +2060,15 @@ def remove_strategy_tags(strategy_id: str, params: Dict[str, Any]):
                 'status': 'error',
                 'message': '移除标签失败，策略不存在'
             }
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"移除策略标签失败: {e}")
         raise HTTPException(status_code=500, detail=f"移除策略标签失败: {str(e)}")
 
 
 @app.post("/api/strategy/batch/group")
-def batch_update_strategy_group(params: Dict[str, Any]):
+def batch_update_strategy_group(params: Dict[str, Any], request: Request):
     """
     批量更新策略分组
     
@@ -2013,20 +2096,22 @@ def batch_update_strategy_group(params: Dict[str, Any]):
         strategy_ids = params.get('strategy_ids', [])
         group_id = params.get('group_id')
         
-        updated_count = strategy_service.batch_update_strategy_group(strategy_ids, group_id)
+        updated_count = strategy_service.batch_update_strategy_group(strategy_ids, group_id, owner_id=_owner_id(request))
         
         return {
             'status': 'success',
             'message': f'已更新 {updated_count} 个策略的分组',
             'updated_count': updated_count
         }
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"批量更新策略分组失败: {e}")
         raise HTTPException(status_code=500, detail=f"批量更新策略分组失败: {str(e)}")
 
 
 @app.post("/api/strategy/batch/tags")
-def batch_add_strategy_tags(params: Dict[str, Any]):
+def batch_add_strategy_tags(params: Dict[str, Any], request: Request):
     """
     批量为策略添加标签
     
@@ -2054,7 +2139,7 @@ def batch_add_strategy_tags(params: Dict[str, Any]):
         strategy_ids = params.get('strategy_ids', [])
         tags = params.get('tags', [])
         
-        updated_count = strategy_service.batch_add_strategy_tags(strategy_ids, tags)
+        updated_count = strategy_service.batch_add_strategy_tags(strategy_ids, tags, owner_id=_owner_id(request))
         
         return {
             'status': 'success',
@@ -2062,6 +2147,8 @@ def batch_add_strategy_tags(params: Dict[str, Any]):
             'updated_count': updated_count,
             'tags': tags
         }
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"批量添加策略标签失败: {e}")
         raise HTTPException(status_code=500, detail=f"批量添加策略标签失败: {str(e)}")
@@ -2116,6 +2203,8 @@ def get_sector_fund_flow_ranking(
                 "message": "暂无数据"
             }
 
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"获取板块资金流排行榜失败: {e}")
         raise HTTPException(status_code=500, detail=f"获取板块资金流排行榜失败: {str(e)}")
@@ -2165,6 +2254,8 @@ def get_sector_historical_trend(
                 "message": f"板块 {sector_id} 暂无 {period} 天历史数据"
             }
 
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"获取板块历史趋势失败: {e}")
         raise HTTPException(status_code=500, detail=f"获取板块历史趋势失败: {str(e)}")
@@ -2224,6 +2315,8 @@ def get_sector_intraday_flow(
                 "message": f"板块 {sector_id} 在 {date} 暂无分时数据"
             }
 
+    except HTTPException:
+        raise
     except HTTPException:
         raise
     except Exception as e:
@@ -2299,6 +2392,8 @@ def import_sector_historical_data(params: Dict[str, Any]):
 
     except HTTPException:
         raise
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"导入板块历史数据失败: {e}")
         raise HTTPException(status_code=500, detail=f"导入板块历史数据失败: {str(e)}")
@@ -2339,6 +2434,8 @@ def get_sector_service_status():
 
         return status_info
 
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"获取板块服务状态失败: {e}")
         return {
@@ -2352,7 +2449,7 @@ def get_sector_service_status():
 # ===========================================
 
 @app.post("/api/hybrid/recommendation")
-async def get_hybrid_recommendation(params: Dict[str, Any]):
+async def get_hybrid_recommendation(params: Dict[str, Any], request: Request):
     """
     获取混合推荐结果
     
@@ -2380,10 +2477,10 @@ async def get_hybrid_recommendation(params: Dict[str, Any]):
         raise HTTPException(status_code=400, detail="缺少必要参数: user_id")
         
     # 请求推荐
-    request_id = await engine.request_hybrid_recommendation(user_id, context, stock_codes)
+    request_id = await engine.request_hybrid_recommendation(user_id, context, stock_codes, owner_id=_owner_id(request))
     
     # 获取结果
-    result = await engine.get_recommendation_by_request_id(request_id, timeout=30)
+    result = await engine.get_recommendation_by_request_id(request_id, timeout=30, owner_id=_owner_id(request))
     
     if result:
         return {
@@ -2396,7 +2493,7 @@ async def get_hybrid_recommendation(params: Dict[str, Any]):
         raise HTTPException(status_code=504, detail="获取推荐结果超时")
 
 @app.get("/api/hybrid/recommendation/{request_id}")
-async def get_hybrid_recommendation_by_id(request_id: str):
+async def get_hybrid_recommendation_by_id(request_id: str, request: Request):
     """
     通过请求ID获取混合推荐结果
     
@@ -2412,7 +2509,7 @@ async def get_hybrid_recommendation_by_id(request_id: str):
         raise HTTPException(status_code=503, detail="混合推荐引擎不可用")
         
     # 获取结果
-    result = await engine.get_recommendation_by_request_id(request_id, timeout=10)
+    result = await engine.get_recommendation_by_request_id(request_id, timeout=10, owner_id=_owner_id(request))
     
     if result:
         return {
@@ -2422,7 +2519,7 @@ async def get_hybrid_recommendation_by_id(request_id: str):
             'timestamp': datetime.now().isoformat()
         }
     else:
-        raise HTTPException(status_code=504, detail="获取推荐结果超时")
+        raise HTTPException(status_code=404, detail="推荐结果不存在或已过期")
 
 @app.get("/api/hybrid/status")
 async def get_hybrid_engine_status():
@@ -2510,6 +2607,8 @@ async def warm_hybrid_cache(params: Dict[str, Any]):
             'message': '缓存预热成功',
             'timestamp': datetime.now().isoformat()
         }
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"缓存预热失败: {e}")
         raise HTTPException(status_code=500, detail=f"缓存预热失败: {str(e)}")
@@ -2535,6 +2634,8 @@ async def clear_hybrid_cache():
             'message': '缓存清空成功',
             'timestamp': datetime.now().isoformat()
         }
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"缓存清空失败: {e}")
         raise HTTPException(status_code=500, detail=f"缓存清空失败: {str(e)}")
@@ -2542,9 +2643,12 @@ async def clear_hybrid_cache():
 # 后续可扩展：用户认证、插件注册、WebHook等
 
 
-if __name__ == "__main__":
+def main():
     if _default_key_warning:
         import sys
         print("WARNING: HIKYUU_API_KEY not set; auto-generated key not printed. Set env for production.", file=sys.stderr)
         print("Set HIKYUU_API_KEY environment variable for production use.", file=sys.stderr)
     uvicorn.run(app, host="0.0.0.0", port=8000)
+
+if __name__ == "__main__":
+    main()

@@ -116,8 +116,8 @@ class PerformancePatternAnalysis:
 class TrendPredictor:
     """趋势预测器"""
     
-    def __init__(self, forecast_horizons: List[int] = [60, 300, 900]):
-        self.forecast_horizons = forecast_horizons  # 预测时间范围（秒）
+    def __init__(self, forecast_horizons: List[int] = None):
+        self.forecast_horizons = list(forecast_horizons) if forecast_horizons else [60, 300, 900]  # 预测时间范围（秒）
         self.models_cache: Dict[str, Dict] = {}
         
         logger.info(f"趋势预测器初始化完成，预测范围: {forecast_horizons}")
