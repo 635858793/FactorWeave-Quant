@@ -600,7 +600,7 @@ class ModernSystemMonitorTab(QWidget):
 
             # 使用 QTimer.singleShot 确保在主线程中更新UI
             from PyQt5.QtCore import QTimer
-            QTimer.singleShot(0, lambda: self._update_ui_in_main_thread(system_metrics))
+            QTimer.singleShot(0, self, lambda: self._update_ui_in_main_thread(system_metrics))
 
         except Exception as e:
             logger.error(f"更新系统监控数据失败: {e}")

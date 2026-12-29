@@ -6,6 +6,8 @@ import pytest
 import asyncio
 from fastapi.testclient import TestClient
 import sys
+import pytest
+pytest.importorskip('web.backend')  # R5: web/仅index.html,收集不中断
 import os
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))

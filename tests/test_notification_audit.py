@@ -3,6 +3,8 @@
 """
 
 import sys
+import pytest
+pytest.importorskip('web.backend')  # R5: web/仅index.html,收集不中断
 import os
 from datetime import datetime, timedelta
 

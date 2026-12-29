@@ -1372,6 +1372,13 @@ def get_theme_manager(config_manager: Optional[ConfigManager] = None) -> ThemeMa
         主题管理器实例
     """
     global _theme_manager_instance
+    if _theme_manager_instance is not None:
+        try:
+            from PyQt5 import sip
+            if sip.isdeleted(_theme_manager_instance):
+                _theme_manager_instance = None  # R5: app销毁后重建
+        except Exception:
+            pass
     if _theme_manager_instance is None:
         _theme_manager_instance = ThemeManager(config_manager)
     return _theme_manager_instance

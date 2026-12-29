@@ -446,3 +446,18 @@ def test_module():
 
     module = TestModule()
     yield module
+
+
+# R5: session级 QApplication(offscreen),widget测试单独跑不再abort/顺序依赖
+import pytest as _pytest
+
+@_pytest.fixture(scope='session', autouse=True)
+def _qapp_session():
+    os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+    try:
+        from PyQt5.QtWidgets import QApplication
+    except Exception:
+        yield None
+        return
+    app = QApplication.instance() or QApplication([])
+    yield app
