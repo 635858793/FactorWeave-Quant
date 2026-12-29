@@ -3786,7 +3786,7 @@ class UnifiedDataManager:
         except Exception as e:
             logger.warning(f"DuckDB财务数据存储失败: {e}")
 
-    def get_macro_economic_data(self, indicator: str, period: str = 'M', count: int = 100) -> pd.DataFrame:
+    def get_macro_economic_data(self, indicator: str, period: str = 'M', count: int = 100, as_of=None) -> pd.DataFrame:
         """
         获取宏观经济数据（新增方法：集成DuckDB存储）
 
@@ -3799,6 +3799,10 @@ class UnifiedDataManager:
             宏观经济数据DataFrame
         """
         try:
+            if as_of is not None:
+                # R7 PIT: cache/DuckDB/TET paths have no vintage
+                # dimension; only the macro manager path honours as_of.
+                return self._get_macro_from_akshare(indicator, count, as_of=as_of)
             cache_key = f"macro_{indicator}_{period}_{count}"
 
             # 1. 多级缓存检查
@@ -3852,7 +3856,7 @@ class UnifiedDataManager:
             logger.error(f"获取宏观经济数据失败: {indicator} - {e}")
             return pd.DataFrame()
 
-    def _get_macro_from_akshare(self, indicator: str, count: int) -> pd.DataFrame:
+    def _get_macro_from_akshare(self, indicator: str, count: int, as_of=None) -> pd.DataFrame:
         """AkShare 宏观层兜底：抓取落库后按参考期返回最近 count 条"""
         mapping = {
             'CPI': 'cpi', 'PPI': 'ppi', 'PMI': 'pmi', 'GDP': 'gdp',
@@ -3870,7 +3874,7 @@ class UnifiedDataManager:
                 manager = create_default_macro_manager()
                 self._macro_manager = manager
             rows = refresh_macro_indicator_sync(
-                manager, EconomicIndicatorType(key), country='CN')
+                manager, EconomicIndicatorType(key), country='CN', as_of=as_of)
             if not rows:
                 return pd.DataFrame()
             df = pd.DataFrame([{

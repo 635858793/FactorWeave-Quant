@@ -1,0 +1,83 @@
+{
+  "calibre": "EMA12/26 cross, signal close t, execute open t+1, full position, per-instrument account, full gates (limit/suspension/T+1/lot) + full costs",
+  "data": "SEEDED SYNTHETIC panel (local real store empty: 0 symbols; eastmoney rate-limited, tdx network approval timed out). Throughput only, not strategy performance.",
+  "bars_per_symbol": 2420,
+  "machine": {
+    "platform": "Linux-7.0.0-58-generic-x86_64-with-glibc2.39",
+    "python": "3.12.3",
+    "cpu_count": 4
+  },
+  "tiers": {
+    "10": {
+      "symbols": 10,
+      "bars_total": 24200,
+      "repeats": 5,
+      "load_prepare_median_s": 0.018,
+      "curve_median_s": 0.0791,
+      "curve_times_s": [
+        0.026,
+        0.0919,
+        0.0822,
+        0.0268,
+        0.0791
+      ],
+      "performance_median_s": 0.0179,
+      "with_loading_total_median_s": 0.097,
+      "total_trades": 849,
+      "median_final_equity": 72395.28252880805
+    },
+    "100": {
+      "symbols": 100,
+      "bars_total": 242000,
+      "repeats": 5,
+      "load_prepare_median_s": 0.0894,
+      "curve_median_s": 0.0977,
+      "curve_times_s": [
+        0.0977,
+        0.1773,
+        0.1013,
+        0.0965,
+        0.095
+      ],
+      "performance_median_s": 0.0118,
+      "with_loading_total_median_s": 0.1872,
+      "total_trades": 8400,
+      "median_final_equity": 122537.56882815203
+    },
+    "1000": {
+      "symbols": 1000,
+      "bars_total": 2420000,
+      "repeats": 5,
+      "load_prepare_median_s": 0.2142,
+      "curve_median_s": 0.6704,
+      "curve_times_s": [
+        0.6906,
+        1.026,
+        0.6704,
+        0.521,
+        0.5076
+      ],
+      "performance_median_s": 0.0177,
+      "with_loading_total_median_s": 0.8846,
+      "total_trades": 84446,
+      "median_final_equity": 115521.91143069083
+    },
+    "5325": {
+      "symbols": 5325,
+      "bars_total": 12886500,
+      "repeats": 3,
+      "load_prepare_median_s": 4.9059,
+      "curve_median_s": 4.903,
+      "curve_times_s": [
+        5.5057,
+        3.5751,
+        4.903
+      ],
+      "performance_median_s": 0.2112,
+      "with_loading_total_median_s": 9.8089,
+      "total_trades": 452360,
+      "median_final_equity": 107172.58340327838
+    }
+  },
+  "numba_cold_compile_s": 40.105
+}

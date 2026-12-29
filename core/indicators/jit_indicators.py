@@ -226,7 +226,16 @@ def calculate_bollinger_bands_jit(prices: 'np.ndarray', period: int = 20, num_st
     for i in prange(period - 1, n):
         window = prices[i - period + 1:i + 1]
         middle[i] = np.mean(window)
-        std = np.std(window, ddof=1) if period > 1 else 0.0  # match pandas
+        # numba np.std has no ddof kwarg; sample std (ddof=1, pandas) by hand.
+        # The ddof version never compiled, so JIT precompile always failed.
+        if period > 1:
+            var = 0.0
+            for k in range(period):
+                d = window[k] - middle[i]
+                var += d * d
+            std = np.sqrt(var / (period - 1))
+        else:
+            std = 0.0
         upper[i] = middle[i] + num_std * std
         lower[i] = middle[i] - num_std * std
     

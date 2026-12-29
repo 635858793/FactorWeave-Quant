@@ -75,6 +75,11 @@ class XTPProTradingInterface(TradingInterface):
 
         self._connected = False
         self._logged_in = False
+        # R7: until a real SDK session exists this interface simulates;
+        # the mark is machine-readable so UI/gates never claim real fills.
+        self._simulation_mode = True
+        self._is_mock_interface = True
+        self.is_simulated = True
         self._orders: Dict[str, Order] = {}
         self._exchange_order_map: Dict[str, str] = {}  # exchange_order_id -> order_id
         self._xtp_api = None
@@ -126,6 +131,9 @@ class XTPProTradingInterface(TradingInterface):
                     logger.warning(f"连接XTP Pro行情服务器失败: {result}")
 
             self._connected = True
+            self._simulation_mode = False
+            self._is_mock_interface = False
+            self.is_simulated = False
             logger.info("XTP Pro服务器连接成功")
             return True
 

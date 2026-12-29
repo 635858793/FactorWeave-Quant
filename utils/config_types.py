@@ -7,7 +7,18 @@ This module defines configuration-related data classes and types.
 from dataclasses import dataclass, field
 from typing import Dict, Any, List, Optional
 from .theme_types import Theme
-from PyQt5.QtCore import QObject, pyqtSignal
+try:
+    from PyQt5.QtCore import QObject, pyqtSignal
+except Exception:  # R7 headless/API deployment has no Qt
+    QObject = object
+
+    def pyqtSignal(*_a, **_k):  # inert stand-in; emit() callers are GUI-only
+        class _Sig:
+            def emit(self, *_a, **_k):
+                pass
+            def connect(self, *_a, **_k):
+                pass
+        return _Sig()
 
 
 @dataclass

@@ -8,13 +8,18 @@ import os
 import json
 from datetime import datetime
 from utils import (
-    Theme,
     ConfigManager,
-    ThemeConfig,
     TradingConfig,
     DataConfig,
     LoggingConfig
 )
+try:
+    # R7: Theme pulls PyQt5; headless/API (Docker base) has no Qt and
+    # the whole unified backtest engine import died on this line.
+    from utils import Theme, ThemeConfig
+except Exception:  # noqa: BLE001 - headless deployment
+    Theme = None
+    ThemeConfig = None
 
 __all__ = [
     'ConfigManager',

@@ -204,7 +204,7 @@ class SentimentMonitorPanel(QWidget):
         gauge_layout.addWidget(progress_bar)
         
         # 数值标签
-        value_label = QLabel("0.5")
+        value_label = QLabel("--")  # R7: no data yet, not 0.5
         value_label.setAlignment(Qt.AlignCenter)
         value_label.setStyleSheet("font-size: 12px; font-weight: bold;")
         
@@ -432,7 +432,9 @@ class SentimentMonitorPanel(QWidget):
         threshold = self.alert_threshold_slider.value() / 100.0
         
         # 检查整体舆情
-        overall_sentiment = self._sentiment_data.get('overall_sentiment', 0.5)
+        overall_sentiment = self._sentiment_data.get('overall_sentiment')
+        if overall_sentiment is None:
+            return  # R7: no sentiment data wired; 0.5 default fired fake alerts
         
         if overall_sentiment < threshold:
             # 负面舆情告警
@@ -454,12 +456,12 @@ class SentimentMonitorPanel(QWidget):
             event_time = event_data.get('timestamp', datetime.now())
             event_title = event_data.get('title', '未知事件')
             event_description = event_data.get('description', '无描述')
-            event_sentiment = event_data.get('sentiment_score', 0.5)
+            event_sentiment = event_data.get('sentiment_score')
             
             # 更新详情标签
             detail_text = f"时间: {event_time.strftime('%Y-%m-%d %H:%M:%S')}\n"
             detail_text += f"事件: {event_title}\n"
-            detail_text += f"情绪值: {event_sentiment:.2f}\n"
+            detail_text += f"情绪值: {event_sentiment:.2f}\n" if event_sentiment is not None else "情绪值: 未接入\n"
             detail_text += f"描述: {event_description}"
             
             self.event_detail_label.setText(detail_text)

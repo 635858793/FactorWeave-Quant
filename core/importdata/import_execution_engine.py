@@ -1482,14 +1482,16 @@ class DataImportExecutionEngine(QObject):
 
         if not self.enable_data_quality_monitoring or not self.data_quality_monitor:
             logger.debug(f"[数据质量验证] 质量监控未启用，跳过验证")
+            # R7: monitoring disabled = NOT assessed. Fabricating
+            # score 0.8/GOOD here poisoned downstream quality gates.
             return ValidationResult(
                 is_valid=True,
-                quality_score=0.8,
-                quality_level=DataQuality.GOOD,
+                quality_score=float('nan'),
+                quality_level=DataQuality.UNKNOWN,
                 errors=[],
-                warnings=[],
+                warnings=["数据质量监控未启用，未评估"],
                 suggestions=[],
-                metrics={},
+                metrics={"assessed": False},
                 validation_time=datetime.now()
             )
 

@@ -60,7 +60,7 @@ class WenhuaPlugin(HTTPAPIPluginTemplate):
         self.plugin_id = "data_sources.futures.wenhua_plugin"
         self.name = "文华财经期货数据源"
         self.version = "2.0.0"
-        self.description = "提供文华财经期货实时和历史数据，生产级实现"
+        self.description = "文华财经期货数据源（端点未验证，未接入真实源，勿当生产可用）"
         self.author = "FactorWeave-Quant 开发团队"
 
         # 插件类型标识

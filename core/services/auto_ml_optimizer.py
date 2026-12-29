@@ -148,20 +148,25 @@ class AutoMLOptimizer:
     def _cross_validate(self, params: Dict[str, Any], X: np.ndarray, y: np.ndarray, 
                        model_factory: Callable) -> float:
         """交叉验证评估"""
-        from sklearn.model_selection import cross_val_score
-        
+        from sklearn.model_selection import TimeSeriesSplit, cross_val_score
+
         try:
             model = model_factory(params)
+            # R7: int cv meant plain KFold — training folds included
+            # future bars (time-series leakage). Always time-ordered.
+            cv = TimeSeriesSplit(n_splits=self.cv) if isinstance(self.cv, int) else self.cv
             scores = cross_val_score(
-                model, X, y, 
-                cv=self.cv, 
+                model, X, y,
+                cv=cv,
                 scoring=self.scoring,
                 n_jobs=self.n_jobs
             )
             return float(np.mean(scores))
         except Exception as e:
+            # R7: returning best_score masked CV failure as success and
+            # poisoned the search. Fail closed with -inf.
             logger.warning(f"交叉验证失败: {e}")
-            return self.best_score
+            return float('-inf')
     
     def _build_search_space(self):
         """构建 skopt 搜索空间"""

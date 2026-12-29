@@ -619,32 +619,12 @@ class SmartDataIntegration(QObject if PYQT5_AVAILABLE else object):
             if not data_source:
                 return
             
-            # 模拟数据加载（实际实现中应该调用真实的数据获取接口）
-            cache_key = f"{symbol}_{data_type}_daily"
-            
-            # 检查是否已存在
-            if cache_key in self.intelligent_cache:
-                return
-            
-            # 这里应该实现真实的数据获取逻辑
-            # 为了演示，我们创建一个占位符
-            placeholder_data = {
-                'symbol': symbol,
-                'data_type': data_type,
-                'preloaded': True,
-                'timestamp': datetime.now().isoformat()
-            }
-            
-            # 存储到缓存
-            self._put_to_intelligent_cache(
-                cache_key, 
-                placeholder_data, 
-                data_source.name, 
-                DataQuality.GOOD
-            )
-            
+            # R7: no real preload fetch is wired. Caching a placeholder
+            # stamped DataQuality.GOOD made downstream reads believe
+            # real data was present. Do nothing, honestly.
             if logger:
-                logger.debug(f"预加载数据完成: {symbol}({data_type})")
+                logger.debug(f"预加载未接入真实获取，跳过: {symbol}({data_type})")
+            return
                 
         except Exception as e:
             if logger:

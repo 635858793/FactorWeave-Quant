@@ -329,11 +329,18 @@ class TencentStockPlugin(IDataSourcePlugin):
         )
 
     def health_check(self) -> HealthCheckResult:
-        """健康检查"""
-        return HealthCheckResult(
-            is_healthy=True,
-            message="HTTP 无状态数据源，健康检查通过",
-        )
+        """健康检查：真实探测（R7，此前无条件 True）"""
+        try:
+            resp = requests.get(_TENCENT_MINUTE_URL,
+                                params={"code": "sh600519"},
+                                timeout=_REQUEST_TIMEOUT)
+            ok = resp.status_code == 200
+            return HealthCheckResult(
+                is_healthy=ok,
+                message="腾讯行情接口可达" if ok else f"腾讯行情接口 HTTP {resp.status_code}",
+            )
+        except Exception as e:
+            return HealthCheckResult(is_healthy=False, message=f"腾讯行情接口不可达: {e}")
 
     def get_asset_list(self, asset_type: AssetType, market: str = None) -> list:
         """不声明 ASSET_LIST 能力, 仅防接口调用兜底"""

@@ -47,8 +47,14 @@ class JITOptimizer:
             'batch_metrics': '批量指标计算'
         }
 
-        # 预编译关键函数
-        self._precompile_functions()
+        # R7: precompiling + benchmarking at import time made every
+        # import of backtest_optimizer pay tens of seconds (measured
+        # >180s under load) even when no JIT path is used. Opt-in via
+        # FACTOR_JIT_PRECOMPILE=1; njit functions still compile lazily
+        # on first real call (and cache to disk).
+        import os as _os
+        if _os.environ.get("FACTOR_JIT_PRECOMPILE") == "1":
+            self._precompile_functions()
 
     def _precompile_functions(self):
         """预编译关键函数"""
