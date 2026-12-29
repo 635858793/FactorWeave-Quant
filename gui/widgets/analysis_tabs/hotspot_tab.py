@@ -848,29 +848,17 @@ class HotspotAnalysisTab(BaseAnalysisTab):
                     change_pct = float(change_pct.replace('%', ''))
 
                 # 估算逻辑 (非真实数据): 按涨跌幅估算资金流
-                estimated_flow = change_pct * 10000000  # 按涨跌幅估算资金流
-                main_inflow = estimated_flow * 0.7  # 主力占70%
-                retail_inflow = estimated_flow * 0.3  # 散户占30%
-
-                # 计算强度和偏好
-                abs_total = abs(estimated_flow)
-                if abs_total > 50000000:
-                    intensity = "强"
-                elif abs_total > 20000000:
-                    intensity = "中等"
-                else:
-                    intensity = "弱"
-
-                preference = "机构偏好" if main_inflow > retail_inflow else "散户偏好"
-
+                estimated_flow = change_pct * 10000000  # 按涨跌幅估算总量
+                # R6: fixed 70/30 split made 资金偏好 a pure function of
+                # sign(change); no split/preference/intensity inference.
                 self.capital_flow.append({
                     '板块名称': sector_name,
-                    '主力净流入': f"{main_inflow/10000:.0f}万",
-                    '散户净流入': f"{retail_inflow/10000:.0f}万",
+                    '主力净流入': '暂无数据',
+                    '散户净流入': '暂无数据',
                     '总净流入': f"{estimated_flow/10000:.0f}万",
-                    '流入强度': intensity,
-                    '资金偏好': preference,
-                    '数据来源': '估算'  # R254-P2: 显式标注估算数据, 与反假数据原则一致
+                    '流入强度': '暂无数据',
+                    '资金偏好': '暂无数据',
+                    '数据来源': '估算'
                 })
 
             logger.info(f"使用排行数据估算资金流向完成，共 {len(self.capital_flow)} 个板块")

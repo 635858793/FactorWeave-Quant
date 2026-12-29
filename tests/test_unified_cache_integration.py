@@ -207,30 +207,13 @@ class TestCacheFallback:
         assert service.get_from_cache("fallback_key") == "fallback_value"
 
     def test_data_service_fallback(self):
-        """测试 DataService 强制使用统一缓存"""
+        """统一缓存未注册时降级为空操作, 不崩溃不假装已连接"""
         from core.services.data_service import DataService
-        from core.services.cache_service import CacheService
-        from core.containers import get_service_container
-        
-        container = get_service_container()
-        original_registered = container.is_registered(CacheService) if container else False
-        
-        if original_registered:
-            cache_service = CacheService()
-            cache_service._do_initialize()
-            container.register(CacheService, lambda: cache_service)
-        
+        mock_container = Mock()
+        mock_container.is_registered.return_value = False
         with patch.object(DataService, '_do_initialize'):
-            with patch('core.services.data_service.get_service_container') as mock_container:
-                mock_container_instance = Mock()
-                mock_container_instance.is_registered.return_value = False
-                mock_container.return_value = mock_container_instance
-                
-                with pytest.raises(RuntimeError) as exc_info:
-                    service = DataService()
-                
-                assert "统一缓存服务未注册" in str(exc_info.value)
-
+            service = DataService(service_container=mock_container)
+        assert service._unified_cache is None
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v", "--tb=short"])

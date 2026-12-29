@@ -2580,17 +2580,8 @@ class DataQualityMonitorTab(QWidget):
             _get_logger().error(f"清理缓存失败: {e}")
 
     def _optimize_cache(self):
-        """优化缓存"""
-        try:
-            # 模拟缓存优化效果
-            self.cache_hits = int(self.cache_hits * 1.1)
-
-            # 注意：AsyncIOManager没有optimize_cache方法，这里只更新本地统计
-            # 如果需要实际的缓存优化，可以在AsyncIOManager中添加相应的方法
-
-            _get_logger().info("缓存已优化")
-        except Exception as e:
-            _get_logger().error(f"优化缓存失败: {e}")
+        """优化缓存 (R6: 无真实优化接口时不刷命中数)"""
+        _get_logger().warning("缓存优化接口未接入，未执行优化，统计未改动")
 
     def _show_cache_stats(self):
         """显示缓存统计 - 支持所有16个指标"""
@@ -2742,13 +2733,12 @@ class DataQualityMonitorTab(QWidget):
                 throughput_item = QTableWidgetItem(throughput)
                 self.datasource_table.setItem(row, 5, throughput_item)
 
-                # 错误率（基于评分）
-                error_rate = (1 - score) * 100 if connected else 100
-                error_item = QTableWidgetItem(f"{error_rate:.1f}")
+                # 错误率: 无实测来源, 不由评分反推
+                error_item = QTableWidgetItem("暂无数据")
                 self.datasource_table.setItem(row, 6, error_item)
 
-                # 最后更新
-                last_update = datetime.now().strftime("%H:%M:%S")
+                # 最后更新: 无实测时间戳
+                last_update = "暂无数据"
                 update_item = QTableWidgetItem(last_update)
                 self.datasource_table.setItem(row, 7, update_item)
 

@@ -139,7 +139,7 @@ class TestR293MinutePerf(unittest.TestCase):
             cls.asset.store_standardized_data(
                 _warm, AssetType.STOCK_A, DataType.HISTORICAL_KLINE)
             with get_connection_manager().get_connection(cls.db_path) as _conn:
-                _conn.execute("DELETE FROM historical_kline_data")
+                _conn.execute("DELETE FROM historical_kline_data").fetchall()
         except Exception:
             pass  # 预热失败不影响测试 —— 仅 1min 批次会重新含加载成本, 阈值仍宽裕
 

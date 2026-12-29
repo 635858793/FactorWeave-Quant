@@ -1185,19 +1185,20 @@ class TradingWidget(QWidget):
         button.clicked.connect(on_cancel)
 
         def task():
-            try:
-                if not getattr(button, '_interrupted', False):
-                    result = analysis_func(
-                        *args, progress_callback=progress_callback, **kwargs)
-                    return result
-            except Exception as e:
-                if True:  # 使用Loguru日志
-                    logger.error(f"分析异常: {str(e)}")
-                return None
-            finally:
-                pass  # completion polled on main thread below (worker has no Qt loop)
+            if getattr(button, '_interrupted', False):
+                return {'error': '已取消'}
+            return analysis_func(*args, progress_callback=progress_callback, **kwargs)
 
         def on_done(future):
+            # R6: surface worker failure instead of fake completion.
+            try:
+                result = future.result()
+                if isinstance(result, dict) and result.get('error'):
+                    QMessageBox.warning(self, "分析未完成", str(result['error']))
+            except Exception as e:
+                logger.error(f"分析异常: {e}")
+                from core.utils.user_error import show_user_error
+                show_user_error(self, "分析失败", e, context='分析失败:', level='warning')
             button.setText(original_text)
             button.setEnabled(True)
             try:

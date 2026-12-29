@@ -125,7 +125,8 @@ def test_q4_monte_carlo_minus_one_sells_not_buys():
     fn = extract("core/services/ai_selection_backtest_service.py",
                  "_run_simplified_backtest")
     cfg = SimpleNamespace(initial_capital=100000.0, position_size=0.5,
-                          commission_pct=0.0)
+                          commission_pct=0.0, slippage_pct=0.0,
+                          min_commission=0.0)
     sig = pd.DataFrame({
         "date": pd.to_datetime(["2026-01-05", "2026-01-06", "2026-01-07"]),
         "symbol": ["600000"] * 3, "close": [10.0, 10.0, 10.0],
@@ -134,16 +135,20 @@ def test_q4_monte_carlo_minus_one_sells_not_buys():
     # buy 5000 sh day1, sell day2, day3 -1 with no holding = no-op.
     # Old code bought again on -1 (trades>=2 buys, capital drained).
     assert r["total_trades"] == 2, r
-    assert approx(r["final_capital"], 100000.0)
+    # 印花税/过户费仍扣: 50000*0.0005 + 双边过户费 ≈ 25.48
+    assert approx(r["final_capital"], 99974.52, 1.0)
 
 
 def test_q5_accuracy_is_realised_next_bar():
     fn = extract("core/services/ai_selection_backtest_service.py",
                  "_calculate_selection_accuracy")
+    # t 信号 -> t+1 可交易入场 -> t+2 收益判定 (R6), 需 3 个交易日
     sig = pd.DataFrame({
-        "date": pd.to_datetime(["2026-01-05"] * 2 + ["2026-01-06"] * 2),
-        "symbol": ["A", "B", "A", "B"], "close": [10.0, 10.0, 11.0, 9.0],
-        "ai_signal": [1, 1, 0, 0], "confidence": [0.99, 0.99, 0.99, 0.99]})
+        "date": pd.to_datetime(["2026-01-05"] * 2 + ["2026-01-06"] * 2
+                               + ["2026-01-07"] * 2),
+        "symbol": ["A", "B"] * 3,
+        "close": [10.0, 10.0, 10.0, 10.0, 11.0, 9.0],
+        "ai_signal": [1, 1, 0, 0, 0, 0], "confidence": [0.99] * 6})
     r = fn(SimpleNamespace(), sig)
     assert r["available"] and approx(r["signal_accuracy"], 0.5), r
     assert approx(r["precision"], 0.5)

@@ -821,44 +821,8 @@ class TaskSchedulerControl(QWidget):
             self.queue_widget.task_selected.connect(self.on_task_selected)
 
     def load_sample_data(self):
-        """加载示例数据"""
-        # 创建示例任务
-        sample_tasks = [
-            TaskScheduleInfo(
-                "task1", "数据获取任务", TaskPriority.HIGH,
-                estimated_duration=30,
-                deadline=datetime.now() + timedelta(hours=2),
-                resource_requirements={
-                    ResourceType.CPU: 0.6,
-                    ResourceType.MEMORY: 0.4,
-                    ResourceType.NETWORK: 0.8
-                }
-            ),
-            TaskScheduleInfo(
-                "task2", "数据处理任务", TaskPriority.NORMAL,
-                estimated_duration=60,
-                resource_requirements={
-                    ResourceType.CPU: 0.8,
-                    ResourceType.MEMORY: 0.6
-                }
-            ),
-            TaskScheduleInfo(
-                "task3", "报告生成任务", TaskPriority.LOW,
-                estimated_duration=15,
-                deadline=datetime.now() + timedelta(days=1),
-                resource_requirements={
-                    ResourceType.CPU: 0.3,
-                    ResourceType.MEMORY: 0.2
-                }
-            )
-        ]
-
-        # 添加到队列
-        for task in sample_tasks:
-            self.queue_widget.add_task(task)
-
-        # 更新监控数据
-        self.update_monitor_data()
+        """R6: 示例任务不再注入, 无真实任务源时保持空。"""
+        logger.warning("任务数据源未接入, 不加载示例任务")
 
     def on_priority_changed(self, task_id: str, priority: int):
         """处理优先级变更"""

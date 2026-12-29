@@ -13,7 +13,7 @@ def test_wave_analysis():
 
     try:
         from PyQt5.QtWidgets import QApplication
-        app = QApplication([])
+        app = (QApplication.instance() or QApplication([]))
         print("[OK] PyQt5 导入成功")
     except Exception as e:
         print(f"[SKIP] 无法创建QApplication: {e}")

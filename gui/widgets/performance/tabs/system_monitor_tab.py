@@ -547,15 +547,12 @@ class ModernSystemMonitorTab(QWidget):
                 QMessageBox.information(self, "提示", "没有可应用的建议")
                 return
 
-            applied_count = 0
-            for rec in self.recommendations:
-                if rec.get('action'):
-                    logger.info(f"应用建议: {rec.get('title', '未知')}")
-                    applied_count += 1
-
+            # R6: recommendations carry no executable action wiring;
+            # counting log lines as "applied" was fake success.
             from PyQt5.QtWidgets import QMessageBox
-            QMessageBox.information(self, "完成", f"已应用{applied_count}条建议")
-            self.refresh_recommendations()
+            QMessageBox.warning(
+                self, "未应用",
+                f"共 {len(self.recommendations)} 条建议，但自动应用未接入，未应用任何建议。")
         except Exception as e:
             logger.error(f"应用建议失败: {e}")
 

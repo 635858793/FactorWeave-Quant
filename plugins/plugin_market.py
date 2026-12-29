@@ -400,7 +400,7 @@ class PluginInstaller:
         Raises:
             Exception: 名称为空 / '.' / '..' / 含残留路径分隔符时
         """
-        name = os.path.basename(raw_name or '').strip()
+        name = os.path.basename((raw_name or '').replace('\\', '/')).strip()  # R6: Windows 反斜杠在 Linux 也剥离
         if not name or name in ('.', '..') or '/' in name or '\\' in name:
             raise Exception(f"非法插件名称: {raw_name!r} (CWE-22 路径逃逸拦截)")
         return name

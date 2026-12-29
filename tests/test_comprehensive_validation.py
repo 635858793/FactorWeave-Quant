@@ -105,7 +105,7 @@ class ValidationReport:
         return score
 
 
-    if __name__ == '__main__':
+def main():
         report = ValidationReport()
 
         # ============================================================================
@@ -700,20 +700,10 @@ class ValidationReport:
             print(f"\n✓ 通过率: {(1-fail_rate)*100:.1f}%，修复验证基本完成。")
 
         return 0 if len(report.failed) == 0 else 1
-    if __name__ == "__main__":
-        sys.exit(main())
 
-    if __name__ == "__main__":
-        sys.exit(main())
 
-    if __name__ == "__main__":
-        sys.exit(main())
 
-    if __name__ == "__main__":
-        sys.exit(main())
 
-    if __name__ == "__main__":
-        sys.exit(main())
 
 if __name__ == "__main__":
     sys.exit(main())

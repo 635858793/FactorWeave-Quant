@@ -381,7 +381,7 @@ class ModernAlgorithmOptimizationTab(QWidget):
         try:
             for name, value in performance_metrics.items():
                 if name in self.performance_cards:
-                    if value == 0:
+                    if value is None or value == 0:
                         self.performance_cards[name].update_value("暂无数据", "neutral")
                     else:
                         # 根据指标类型判断趋势
@@ -394,7 +394,7 @@ class ModernAlgorithmOptimizationTab(QWidget):
 
             # 更新图表
             for name, value in performance_metrics.items():
-                if name in ["执行时间", "计算准确率", "吞吐量"] and value > 0:
+                if name in ["执行时间", "计算准确率", "吞吐量"] and value is not None and value > 0:
                     self.performance_chart.add_data_point(name, value)
 
         except Exception as e:
@@ -455,7 +455,7 @@ class ModernAlgorithmOptimizationTab(QWidget):
         try:
             for name, value in benchmark_metrics.items():
                 if name in self.benchmark_cards:
-                    if value == 0:
+                    if value is None or value == 0:
                         self.benchmark_cards[name].update_value("暂无数据", "neutral")
                     else:
                         # 根据指标类型判断趋势
@@ -468,28 +468,23 @@ class ModernAlgorithmOptimizationTab(QWidget):
 
             # 更新基准对比图表
             chart_data = {
-                "当前性能": benchmark_metrics.get("当前性能", 0),
-                "基准性能": benchmark_metrics.get("基准性能", 0),
-                "目标性能": benchmark_metrics.get("当前性能", 0) * 1.2  # 目标提升20%
+                "当前性能": benchmark_metrics.get("当前性能"),
+                "基准性能": benchmark_metrics.get("基准性能"),
             }
-
             for name, value in chart_data.items():
-                if value > 0:
+                if value is not None and value > 0:
                     self.benchmark_chart.add_data_point(name, value)
 
         except Exception as e:
             logger.error(f"在主线程中更新基准UI失败: {e}")
 
     def start_optimization(self):
-        """开始自动调优"""
+        """开始自动调优 (R6: 未接入真实调优服务时如实提示,不假运行)"""
         try:
-            self.start_tuning_btn.setEnabled(False)
-            self.stop_tuning_btn.setEnabled(True)
-            logger.info("开始算法自动调优")
-
-            # 这里应该调用实际的调优服务
-            # 暂时模拟调优过程
-
+            from PyQt5.QtWidgets import QMessageBox
+            QMessageBox.warning(self, "未接入", "算法自动调优服务未接入，未启动任何调优任务。")
+            self.start_tuning_btn.setEnabled(True)
+            self.stop_tuning_btn.setEnabled(False)
         except Exception as e:
             logger.error(f"启动自动调优失败: {e}")
 

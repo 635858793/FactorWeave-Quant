@@ -128,19 +128,19 @@ def kdata_preprocess(df: Union[pd.DataFrame, Any], context: str = "分析") -> O
                     f"[{context}] 缺少volume列, 置NaN(未知)而非0(假停牌)")
                 df[col] = np.nan
             elif col in ['open', 'high', 'low']:
-                # 用收盘价填充其他价格字段
+                # Only close-only bars can be represented honestly as
+                # open=high=low=close; never fabricate a 1.0 price.
                 if 'close' in df.columns:
                     df[col] = df['close']
                 else:
-                    df[col] = 1.0  # 默认价格
+                    raise ValueError(f"[{context}] 缺少全部价格字段，无法预处理")
             elif col == 'close':
-                # 如果连收盘价都没有，尝试用其他价格字段
                 for price_col in ['open', 'high', 'low']:
                     if price_col in df.columns:
                         df[col] = df[price_col]
                         break
                 else:
-                    df[col] = 1.0  # 默认价格
+                    raise ValueError(f"[{context}] 缺少全部价格字段，无法预处理")
 
     # 数据类型转换和清洗
     numeric_cols = ['open', 'high', 'low', 'close', 'volume']
@@ -177,9 +177,15 @@ def kdata_preprocess(df: Union[pd.DataFrame, Any], context: str = "分析") -> O
         logger.warning(f"[{context}] 数据预处理后为空")
         return df
 
-    # 添加code字段（如果不存在）
+    # R6: do not add code='' -- an empty code defeats the engines'
+    # main-board default and silently zero-trades. Copy a real symbol
+    # column when present; otherwise leave code absent (assumption is
+    # labelled in the backtest result).
     if 'code' not in df.columns:
-        df['code'] = ''
+        for _alias in ('symbol', 'stock_code', 'ts_code'):
+            if _alias in df.columns:
+                df['code'] = df[_alias]
+                break
 
     # 添加amount字段（如果不存在）
     if 'amount' not in df.columns and 'close' in df.columns and 'volume' in df.columns:
@@ -316,25 +322,21 @@ def calculate_basic_indicators(df: pd.DataFrame) -> pd.DataFrame:
         for period in [5, 10, 20, 60]:
             df[f'ma{period}'] = df['close'].rolling(window=period).mean()
 
-        # RSI
-        delta = df['close'].diff()
-        gain = delta.where(delta > 0, 0)
-        loss = -delta.where(delta < 0, 0)
+        # RSI: single-source Wilder implementation (flat -> 50, warmup NaN)
+        from core.indicators.indicators_algorithm import calc_rsi
+        df['rsi'] = calc_rsi(df['close'], 14)
 
-        avg_gain = gain.rolling(window=14).mean()
-        avg_loss = loss.rolling(window=14).mean()
-
-        # 避免除零
-        avg_loss = avg_loss.replace(0, 0.00001)
-        rs = avg_gain / avg_loss
-        df['rsi'] = 100 - (100 / (1 + rs))
-
-        # MACD
-        ema12 = df['close'].ewm(span=12).mean()
-        ema26 = df['close'].ewm(span=26).mean()
+        # MACD: adjust=False single-source convention + warmup mask
+        ema12 = df['close'].ewm(span=12, adjust=False).mean()
+        ema26 = df['close'].ewm(span=26, adjust=False).mean()
         df['macd'] = ema12 - ema26
-        df['macd_signal'] = df['macd'].ewm(span=9).mean()
+        df['macd_signal'] = df['macd'].ewm(span=9, adjust=False).mean()
         df['macd_hist'] = df['macd'] - df['macd_signal']
+        if len(df) > 33:
+            df.iloc[:33, df.columns.get_indexer(
+                ['macd', 'macd_signal', 'macd_hist'])] = np.nan
+        else:
+            df[['macd', 'macd_signal', 'macd_hist']] = np.nan
 
         # 布林带
         ma20 = df['close'].rolling(window=20).mean()

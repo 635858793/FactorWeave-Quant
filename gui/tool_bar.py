@@ -259,8 +259,10 @@ class MainToolBar(QToolBar):
             if file_path:
                 with open(file_path, 'r', encoding='utf-8') as f:
                     content = f.read()
-                # TODO: Process file content
-                msg_box = QMessageBox.information(self, "成功", "文件打开成功")
+                # R6: content is not loaded into any editor yet; say so.
+                msg_box = QMessageBox.information(
+                    self, "提示",
+                    f"已校验文件可读（{len(content)} 字符），内容打开/编辑功能未接入。")
 
         except Exception as e:
             show_user_error(self, "错误", e, context='打开文件失败：', level='critical')

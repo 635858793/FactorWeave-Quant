@@ -767,7 +767,7 @@ class ModernUnifiedPerformanceWidget(QWidget):
                     else:
                         algo_stats = {
                             '计算速度': 0.0,
-                            '准确率': 0.5,
+                            '准确率': None,  # R6: no monitor != 50% accuracy
                             '吞吐量': 0,
                             '内存使用': 0,
                             '缓存命中率': 0,
@@ -788,15 +788,17 @@ class ModernUnifiedPerformanceWidget(QWidget):
                             '稳定性': 0,
                             '调优效率': 0
                         },
+                        # R6: no benchmark distribution exists; do not
+                        # fabricate 基准=100 / 百分位=75.
                         'benchmark_metrics': {
-                            '当前性能': algo_stats.get('计算速度', 0),
-                            '基准性能': 100.0,
-                            '性能比率': algo_stats.get('计算速度', 0) / 100.0 * 100,
-                            '排名百分位': 75.0,
-                            '改进空间': max(0, 100 - algo_stats.get('计算速度', 0)),
-                            '稳定性评分': algo_stats.get('缓存命中率', 0),
-                            '效率评级': algo_stats.get('准确率', 0),
-                            '综合评分': (algo_stats.get('准确率', 0) + algo_stats.get('缓存命中率', 0)) / 2
+                            '当前性能': algo_stats.get('计算速度'),
+                            '基准性能': None,
+                            '性能比率': None,
+                            '排名百分位': None,
+                            '改进空间': None,
+                            '稳定性评分': algo_stats.get('缓存命中率'),
+                            '效率评级': algo_stats.get('准确率'),
+                            '综合评分': None
                         }
                     }
 

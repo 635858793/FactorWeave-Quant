@@ -247,12 +247,10 @@ class TestUIIntegration(unittest.TestCase):
         # 使用 result 属性来检查测试结果
         if hasattr(self, '_outcome') and hasattr(self._outcome, 'result'):
             result = self._outcome.result
-            if result.failures:
+            _failures = getattr(result, 'failures', None) or getattr(result, 'errors', None) or []
+            if _failures:
                 status = "failed"
-                error_message = str(result.failures[0][1])
-            elif result.errors:
-                status = "failed"
-                error_message = str(result.errors[0][1])
+                error_message = str(_failures[0][1])
 
         result = TestResult(
             test_name=test_name,
@@ -456,7 +454,8 @@ class TestUIIntegration(unittest.TestCase):
             # 测试无效形态名称（这个测试只是验证方法能被调用）
             # 实际的错误处理在优化过程中进行
             # 这里我们只验证方法不会崩溃
-            ui_integration.quick_optimize("hammer")
+            ui_integration.quick_optimize("__invalid_pattern__")
+            ui_integration.optimization_worker.wait(30000)
 
             logger.info("[PASS] 无效形态名称错误处理测试通过")
 
@@ -472,15 +471,9 @@ class TestUIIntegration(unittest.TestCase):
 
             ui_integration = UIIntegration(debug_mode=True)
 
-            # 第一次优化
-            ui_integration.quick_optimize("hammer")
-
-            # 等待一小段时间
-            time.sleep(0.5)
-
-            # 第二次优化（根据代码逻辑，如果已经在优化中，会直接返回）
-            # 我们只验证方法不会崩溃
-            ui_integration.quick_optimize("hammer")
+            ui_integration.quick_optimize("__invalid_pattern__")
+            ui_integration.quick_optimize("__invalid_pattern__")
+            ui_integration.optimization_worker.wait(30000)
 
             logger.info("[PASS] 重复优化错误处理测试通过")
 

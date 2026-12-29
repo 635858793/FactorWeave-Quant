@@ -33,8 +33,9 @@ class _FakeConn:
         self.executed_sql = None
         self.executed_records = None
 
-    def execute(self, sql):
+    def execute(self, sql, params=None):
         self.executed_sql = sql
+        self.executed_params = params
         return self
 
     def executemany(self, sql, records):

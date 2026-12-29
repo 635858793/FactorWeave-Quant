@@ -60,6 +60,14 @@ def test_pattern_manager():
     return pm
 
 
+import pytest as _pytest
+
+@_pytest.fixture
+def pm():
+    from analysis.pattern_manager import PatternManager
+    return PatternManager()
+
+
 def test_pattern_recognition(pm):
     """测试形态识别器"""
     print("\n=== 测试形态识别器 ===")

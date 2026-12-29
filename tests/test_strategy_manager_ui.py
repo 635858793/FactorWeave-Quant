@@ -27,7 +27,7 @@ app = None
 def get_app():
     global app
     if app is None:
-        app = QApplication(sys.argv)
+        app = (QApplication.instance() or QApplication(sys.argv))
     return app
 
 

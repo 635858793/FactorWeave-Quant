@@ -860,85 +860,18 @@ class DataQualityControlCenter(QWidget):
             self.issues=[]  # service unavailable: empty, never fabricate issues
 
     def generate_sample_metrics(self):
-        metric_types = [
-            QualityMetricType.COMPLETENESS,
-            QualityMetricType.ACCURACY,
-            QualityMetricType.CONSISTENCY,
-            QualityMetricType.VALIDITY,
-            QualityMetricType.UNIQUENESS
-        ]
-
-        for metric_type in metric_types:
-            metric = QualityMetric(
-                metric_type=metric_type,
-                value=0.0,
-                threshold=0.8
-            )
-            self.quality_metrics[metric_type] = metric
-
+        """R6: 无真实源时清空, 不生成示例。"""
+        self.quality_metrics = {}
         self.update_quality_gauges()
 
     def generate_sample_rules(self):
-        """生成示例质量规则"""
-        sample_rules = [
-            QualityRule(
-                "rule_001", "股票代码非空检查", QualityRuleType.NOT_NULL,
-                "symbol", {}, True, QualitySeverity.CRITICAL,
-                "确保所有记录都有股票代码"
-            ),
-            QualityRule(
-                "rule_002", "价格范围检查", QualityRuleType.RANGE_CHECK,
-                "price", {"min_value": 0, "max_value": 1000}, True, QualitySeverity.HIGH,
-                "价格必须在合理范围内"
-            ),
-            QualityRule(
-                "rule_003", "日期格式检查", QualityRuleType.FORMAT_CHECK,
-                "date", {"pattern": "^\\d{4}-\\d{2}-\\d{2}$"}, True, QualitySeverity.MEDIUM,
-                "日期必须符合YYYY-MM-DD格式"
-            ),
-            QualityRule(
-                "rule_004", "交易量范围检查", QualityRuleType.RANGE_CHECK,
-                "volume", {"min_value": 0, "max_value": 1000000000}, True, QualitySeverity.MEDIUM,
-                "交易量必须为正数且在合理范围内"
-            ),
-            QualityRule(
-                "rule_005", "股票代码重复检查", QualityRuleType.DUPLICATE_CHECK,
-                "symbol", {}, True, QualitySeverity.LOW,
-                "检查同一交易日的股票代码重复"
-            )
-        ]
-
-        self.quality_rules = sample_rules
+        """R6: 无真实源时清空, 不生成示例。"""
+        self.quality_rules = []  # R6: 服务不可用不冒充真实规则
         self.filter_rules()
 
     def generate_sample_issues(self):
-        sample_issues = [
-            QualityIssue(
-                "issue_001", "rule_002", "价格范围检查",
-                QualitySeverity.HIGH, "发现3条记录价格超出合理范围",
-                3, "price", ["1500.00", "2000.00", "0.00"]
-            ),
-            QualityIssue(
-                "issue_002", "rule_003", "日期格式检查",
-                QualitySeverity.MEDIUM, "发现12条记录日期格式不正确",
-                12, "date", ["2024/01/15", "01-15-2024", "20240115"]
-            ),
-            QualityIssue(
-                "issue_003", "rule_001", "股票代码非空检查",
-                QualitySeverity.CRITICAL, "发现1条记录股票代码为空",
-                1, "symbol", ["NULL"]
-            ),
-            QualityIssue(
-                "issue_004", "rule_005", "股票代码重复检查",
-                QualitySeverity.LOW, "发现56条重复记录",
-                56, "symbol", ["000001", "600000", "300001"]
-            )
-        ]
-
-        for issue in sample_issues:
-            issue.detected_at = datetime.now()
-
-        self.quality_issues = sample_issues
+        """R6: 无真实源时清空, 不生成示例。"""
+        self.quality_issues = []  # R6: 不编造质量问题
         self.filter_issues()
 
     def update_quality_metrics(self):
@@ -1284,14 +1217,13 @@ class DataQualityControlCenter(QWidget):
                     QMessageBox.information(self, "扫描完成",
                                             f"数据质量扫描已完成，发现 {issues_count} 个质量问题")
                 else:
-                    QMessageBox.information(self, "扫描完成", "数据质量扫描已完成，未发现质量问题")
+                    QMessageBox.warning(self, "扫描未完成",
+                                        "质量扫描未返回结果（失败或无数据），不能判定为无质量问题")
 
                 logger.info("用户启动了真实的数据质量扫描")
             else:
-                # 降级到模拟模式
-                self.last_scan_label.setText(f"最后扫描: {datetime.now().strftime('%H:%M:%S')}")
-                QMessageBox.information(self, "扫描完成", "数据质量扫描已完成（模拟模式）")
-                logger.warning("质量监控器不可用，使用模拟模式")
+                QMessageBox.warning(self, "未执行", "质量监控器未接入，未执行扫描")
+                logger.warning("质量监控器不可用，未执行扫描")
 
         except Exception as e:
             show_user_error(self, "扫描失败", e, context='数据质量扫描失败:', level='critical')
@@ -1325,13 +1257,13 @@ class DataQualityControlCenter(QWidget):
                             f"修复失败: {failed_count} 个问题"
                         QMessageBox.information(self, "清洗完成", message)
                     else:
-                        QMessageBox.information(self, "清洗完成", "没有需要清洗的质量问题")
+                        QMessageBox.warning(self, "清洗未完成",
+                                            "数据清洗未返回结果（失败或无数据），不能判定为无需清洗")
 
                     logger.info("用户启动了真实的数据清洗")
                 else:
-                    # 降级到模拟模式
-                    QMessageBox.information(self, "清洗完成", "数据清洗已完成（模拟模式）")
-                    logger.warning("异常检测器不可用，使用模拟模式")
+                    QMessageBox.warning(self, "未执行", "异常检测器未接入，未执行清洗")
+                    logger.warning("异常检测器不可用，未执行清洗")
 
             except Exception as e:
                 show_user_error(self, "清洗失败", e, context='数据清洗失败:', level='critical')
@@ -1750,9 +1682,10 @@ class DataQualityControlCenter(QWidget):
 
     def load_real_rules(self):
         """加载真实质量规则"""
-        # 使用系统配置的规则（暂时保持示例规则）
-        self.generate_sample_rules()
-        logger.info("质量规则加载完成")
+        # R6: 无真实规则源, 如实为空(原示例规则冒充真实)
+        self.quality_rules = []
+        self.filter_rules()
+        logger.warning("质量规则源未接入, 规则列表为空")
 
     def load_real_issues(self):
         """加载真实质量问题"""

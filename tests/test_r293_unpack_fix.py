@@ -36,9 +36,12 @@ from core.advanced_optimization.performance.virtualization import (
 
 
 def _make_renderer():
-    """构造 ChunkRenderer（config=VirtualizationConfig()、aggregator=DataAggregator(config)）"""
+    """构造 ChunkRenderer; 内存占用钉低, 否则高内存环境自适应降质
+    会抽样聚合, quality=1 路径断言随机器内存漂移"""
     config = VirtualizationConfig()
-    return ChunkRenderer(config, DataAggregator(config))
+    renderer = ChunkRenderer(config, DataAggregator(config))
+    renderer._get_memory_usage = lambda: 0.1
+    return renderer
 
 
 class TestCreateRenderChunk:

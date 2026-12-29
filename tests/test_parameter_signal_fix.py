@@ -35,7 +35,7 @@ class TestWidget(QWidget):
 
 def test_parameter_types():
     """测试各种参数类型"""
-    app = QApplication(sys.argv)
+    app = (QApplication.instance() or QApplication(sys.argv))
     widget = TestWidget()
     
     print("=" * 60)

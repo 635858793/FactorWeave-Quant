@@ -54,7 +54,7 @@ def test_vwap_calculation():
     print(f"期望VWAP: {expected_vwap:.4f}")
     
     # 创建OrderBookWidget实例
-    app = QApplication(sys.argv)
+    app = (QApplication.instance() or QApplication(sys.argv))
     event_bus = EventBus()
     widget = OrderBookWidget(event_bus=event_bus)
     
@@ -103,7 +103,7 @@ def test_twap_calculation():
     ]
     
     # 创建OrderBookWidget实例
-    app = QApplication(sys.argv)
+    app = (QApplication.instance() or QApplication(sys.argv))
     event_bus = EventBus()
     widget = OrderBookWidget(event_bus=event_bus)
     
@@ -153,7 +153,7 @@ def test_buy_sell_pressure_calculation():
     print("="*60)
     
     # 创建OrderBookWidget实例
-    app = QApplication(sys.argv)
+    app = (QApplication.instance() or QApplication(sys.argv))
     event_bus = EventBus()
     widget = OrderBookWidget(event_bus=event_bus)
     
@@ -221,7 +221,7 @@ def test_order_flow_imbalance_calculation():
     print("="*60)
     
     # 创建OrderBookWidget实例
-    app = QApplication(sys.argv)
+    app = (QApplication.instance() or QApplication(sys.argv))
     event_bus = EventBus()
     widget = OrderBookWidget(event_bus=event_bus)
     
@@ -289,7 +289,7 @@ def test_edge_cases():
     print("="*60)
     
     # 创建OrderBookWidget实例
-    app = QApplication(sys.argv)
+    app = (QApplication.instance() or QApplication(sys.argv))
     event_bus = EventBus()
     widget = OrderBookWidget(event_bus=event_bus)
     

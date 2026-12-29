@@ -5,6 +5,8 @@
 
 import sys
 import os
+import pytest
+pytestmark=[pytest.mark.slow,pytest.mark.performance]
 import time
 import numpy as np
 import pandas as pd

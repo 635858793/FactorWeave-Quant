@@ -738,28 +738,11 @@ class AnalysisThread(QThread):
                     historical_data['pattern_frequency'][pattern_name] = 0
                 historical_data['pattern_frequency'][pattern_name] += 1
 
-            # 分析成功率趋势（模拟历史数据）
-            for pattern in patterns:
-                pattern_name = pattern.get('name', 'Unknown')
-                success_rate = pattern.get('success_rate', 0.5)
-                confidence = pattern.get('confidence', 0.5)
-
-                historical_data['success_trends'][pattern_name] = {
-                    'current_success_rate': success_rate,
-                    'historical_avg': success_rate * 0.95,  # 模拟历史平均值
-                    'trend': '上升' if success_rate > 0.6 else '下降' if success_rate < 0.4 else '平稳',
-                    'confidence_trend': confidence
-                }
-
-            # 按时间周期分析表现
-            periods = ['近1个月', '近3个月', '近6个月', '近1年']
-            for period in periods:
-                historical_data['performance_by_period'][period] = {
-                    'total_patterns': len(patterns),
-                    'avg_success_rate': np.mean([p.get('success_rate', 0.5) for p in patterns]),
-                    'avg_confidence': np.mean([p.get('confidence', 0.5) for p in patterns]),
-                    'best_pattern': max(patterns, key=lambda x: x.get('success_rate', 0)).get('name', 'N/A') if patterns else 'N/A'
-                }
+            # R6: no historical source; do not fabricate historical
+            # averages or copy current data into four period buckets.
+            historical_data['success_trends'] = {}
+            historical_data['performance_by_period'] = {}
+            historical_data['summary'] = '历史形态数据未接入，仅显示当前识别结果。'
 
             # 相关性分析
             if len(patterns) > 1:
@@ -2038,9 +2021,7 @@ class PatternAnalysisTabPro(BaseAnalysisTab):
             if hasattr(self, 'status_label'):
                 self.status_label.setText("回测失败")
 
-            error_msg = f"回测执行失败: {str(e)}"
-            logger.error(error_msg)
-            QMessageBox.critical(self, "回测错误", error_msg)
+            show_user_error(self, "回测错误", e, context='回测执行失败:')
 
     def _generate_pattern_signals(self, patterns, period_days):
         """基于形态识别结果生成交易信号"""

@@ -186,7 +186,9 @@ class TencentIntradayProvider:
         from core.quant_rules import infer_market
         raw = str(symbol or "").strip()
         digits = "".join(ch for ch in raw if ch.isdigit())[-6:]
-        mkt = infer_market(raw)
+        # 代码段本身可判定市场时以代码为准 (600000.SZ 后缀写错仍是沪市);
+        # 代码段不可判定时才信后缀/前缀
+        mkt = infer_market(digits) or infer_market(raw)
         if mkt is None:
             return None, digits
         return mkt.lower(), digits

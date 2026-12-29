@@ -142,7 +142,7 @@ def test_account_models():
         return None
 
 
-def test_account_manager(accounts):
+def verify_account_manager(accounts):
     """测试账号管理器"""
     logger.info("\n" + "=" * 60)
     logger.info("测试 2: 账号管理器")
@@ -190,7 +190,7 @@ def test_account_manager(accounts):
         return None
 
 
-def test_order_executor(account_manager):
+def verify_order_executor(account_manager):
     """测试订单执行器的多账号功能"""
     logger.info("\n" + "=" * 60)
     logger.info("测试 3: 订单执行器的多账号功能")
@@ -285,7 +285,7 @@ def test_order_executor(account_manager):
         return None
 
 
-def test_order_service(account_manager, order_executor):
+def verify_order_service(account_manager, order_executor):
     """测试订单服务的多账号功能"""
     logger.info("\n" + "=" * 60)
     logger.info("测试 4: 订单服务的多账号功能")
@@ -378,19 +378,19 @@ def main():
         return
     
     # 测试2：账号管理器
-    account_manager = test_account_manager(accounts)
+    account_manager = verify_account_manager(accounts)
     if not account_manager:
         logger.error("\n❌ 测试失败：账号管理器测试未通过")
         return
     
     # 测试3：订单执行器的多账号功能
-    order_executor = test_order_executor(account_manager)
+    order_executor = verify_order_executor(account_manager)
     if not order_executor:
         logger.error("\n❌ 测试失败：订单执行器的多账号功能测试未通过")
         return
     
     # 测试4：订单服务的多账号功能
-    test_order_service(account_manager, order_executor)
+    verify_order_service(account_manager, order_executor)
     
     logger.info("\n" + "=" * 60)
     logger.info("所有测试完成")

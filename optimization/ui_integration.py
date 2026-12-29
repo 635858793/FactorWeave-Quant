@@ -370,6 +370,14 @@ class VersionManagerDialog(QDialog if GUI_AVAILABLE else object):
         else:
             QMessageBox.critical(self, "错误", "版本导出失败")
 
+def _can_show_modal() -> bool:
+    """模态框仅在真实 GUI 会话弹出; offscreen/无头会挂死等待点击"""
+    if not GUI_AVAILABLE:
+        return False
+    app = QApplication.instance()
+    return app is not None and app.platformName() != 'offscreen'
+
+
 class UIIntegration:
     """UI集成主类"""
 
@@ -463,8 +471,11 @@ class UIIntegration:
     def start_optimization(self, pattern_name: str, config: OptimizationConfig):
         """开始优化"""
         if pattern_name in self.current_optimizations:
-            if GUI_AVAILABLE:
+            # 无 QApplication 时不弹模态框 (offscreen/无头会挂死)
+            if _can_show_modal():
                 QMessageBox.warning(None, "警告", f"{pattern_name} 正在优化中，请等待完成")
+            else:
+                logger.warning(f"{pattern_name} 正在优化中，请等待完成")
             return
 
         logger.info(f" 开始优化: {pattern_name}")
@@ -476,10 +487,7 @@ class UIIntegration:
             "progress": 0.0
         }
 
-        # 启动优化工作线程
-        self.optimization_worker.run_optimization(pattern_name, config)
-
-        # 连接信号
+        # 先连接信号再启动线程, 否则快速失败/完成信号丢失
         if GUI_AVAILABLE:
             self.optimization_worker.progress_updated.connect(
                 self.on_progress_updated)
@@ -487,6 +495,7 @@ class UIIntegration:
                 self.on_task_completed)
             self.optimization_worker.error_occurred.connect(
                 self.on_error_occurred)
+        self.optimization_worker.run_optimization(pattern_name, config)
 
     def show_version_manager(self, pattern_name: str):
         """显示版本管理对话框"""
@@ -531,7 +540,7 @@ class UIIntegration:
 鲁棒性: {metrics.robustness_score:.3f}
             """.strip()
 
-            if GUI_AVAILABLE:
+            if _can_show_modal():
                 QMessageBox.information(
                     None, f"性能评估 - {pattern_name}", result_text)
             else:
@@ -539,7 +548,7 @@ class UIIntegration:
 
         except Exception as e:
             error_msg = f"性能评估失败: {e}"
-            if GUI_AVAILABLE:
+            if _can_show_modal():
                 QMessageBox.critical(None, "错误", error_msg)
             else:
                 logger.info(f" {error_msg}")
@@ -551,7 +560,7 @@ class UIIntegration:
             best_version = self.version_manager.get_best_version(pattern_name)
 
             if not best_version:
-                if GUI_AVAILABLE:
+                if _can_show_modal():
                     QMessageBox.warning(None, "警告", f"未找到 {pattern_name} 的版本")
                 return
 
@@ -561,7 +570,7 @@ class UIIntegration:
 
             # 导出
             if self.version_manager.export_version(best_version.id, export_path):
-                if GUI_AVAILABLE:
+                if _can_show_modal():
                     QMessageBox.information(
                         None, "成功", f"算法已导出到: {export_path}")
                 else:
@@ -571,7 +580,7 @@ class UIIntegration:
 
         except Exception as e:
             error_msg = f"导出算法失败: {e}"
-            if GUI_AVAILABLE:
+            if _can_show_modal():
                 QMessageBox.critical(None, "错误", error_msg)
             else:
                 logger.info(f" {error_msg}")
@@ -600,7 +609,7 @@ class UIIntegration:
 迭代次数: {result.get('iterations', 0)}
         """.strip()
 
-        if GUI_AVAILABLE:
+        if _can_show_modal():
             QMessageBox.information(None, "优化完成", message)
         else:
             logger.info(f" {message}")
@@ -612,7 +621,7 @@ class UIIntegration:
 
         error_msg = f"优化失败: {pattern_name}\n错误: {error_message}"
 
-        if GUI_AVAILABLE:
+        if _can_show_modal():
             QMessageBox.critical(None, "优化失败", error_msg)
         else:
             logger.info(f" {error_msg}")
@@ -633,7 +642,7 @@ class UIIntegration:
 
     def batch_optimize_all(self):
         """批量优化所有形态"""
-        if GUI_AVAILABLE:
+        if _can_show_modal():
             reply = QMessageBox.question(
                 None, "确认批量优化",
                 "确定要优化所有形态吗？这可能需要较长时间。",
@@ -657,7 +666,7 @@ class UIIntegration:
 最佳改进: {summary.get('best_improvement', 0):.3f}%
         """.strip()
 
-        if GUI_AVAILABLE:
+        if _can_show_modal():
             QMessageBox.information(None, "批量优化完成", message)
         else:
             logger.info(f" {message}")
@@ -679,7 +688,7 @@ def quick_optimize_pattern(pattern_name: str):
 
 if __name__ == "__main__":
     # 测试UI集成
-    if GUI_AVAILABLE:
+    if _can_show_modal():
         app = QApplication(sys.argv)
 
         # 创建UI集成实例

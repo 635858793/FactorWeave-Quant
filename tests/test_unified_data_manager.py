@@ -657,15 +657,12 @@ class TestUnifiedDataManager:
             assert result is not None
 
     def test_get_unified_data_manager_not_available(self):
-        """测试 get_unified_data_manager 在服务不可用时返回 None"""
+        """容器不可用时自建单例兜底 (2026-12-26 实测决定, 不再返回 None)"""
         with patch('core.services.unified_data_manager.get_service_container') as mock_get_container:
             mock_get_container.side_effect = Exception("Service not available")
-
             from core.services.unified_data_manager import get_unified_data_manager
-
             result = get_unified_data_manager()
-
-            assert result is None
+            assert result is not None
 
     def test_request_management(self, data_manager):
         """测试请求管理功能"""
