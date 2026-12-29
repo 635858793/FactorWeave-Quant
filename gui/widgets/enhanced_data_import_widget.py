@@ -1636,7 +1636,7 @@ class EnhancedDataImportWidget(QWidget):
         self.memory_limit_spin.setRange(512, 16384)
         self.memory_limit_spin.setValue(2048)
         self.memory_limit_spin.setSuffix("MB")
-        self.memory_limit_spin.setToolTip("内存使用限制")
+        self.memory_limit_spin.setToolTip("内存使用限制（未接线：引擎暂不读取）")
         resource_layout.addRow("内存限制:", self.memory_limit_spin)
 
         self.timeout_spin = QSpinBox()
@@ -1663,7 +1663,7 @@ class EnhancedDataImportWidget(QWidget):
         self.error_strategy_combo = QComboBox()
         self.error_strategy_combo.addItems(["停止", "跳过", "重试"])
         self.error_strategy_combo.setCurrentText("跳过")
-        self.error_strategy_combo.setToolTip("遇到错误时的处理策略")
+        self.error_strategy_combo.setToolTip("遇到错误时的处理策略（未接线：引擎暂不读取）")
         error_layout.addRow("错误处理:", self.error_strategy_combo)
 
         self.progress_interval_spin = QSpinBox()
@@ -1888,7 +1888,7 @@ class EnhancedDataImportWidget(QWidget):
         self.memory_limit_spin.setRange(512, 16384)
         self.memory_limit_spin.setValue(2048)
         self.memory_limit_spin.setSuffix("MB")
-        self.memory_limit_spin.setToolTip("内存使用限制")
+        self.memory_limit_spin.setToolTip("内存使用限制（未接线：引擎暂不读取）")
         resource_layout.addRow("内存限制:", self.memory_limit_spin)
 
         # 超时设置
@@ -1916,7 +1916,7 @@ class EnhancedDataImportWidget(QWidget):
         self.error_strategy_combo = QComboBox()
         self.error_strategy_combo.addItems(["停止", "跳过", "重试"])
         self.error_strategy_combo.setCurrentText("跳过")
-        self.error_strategy_combo.setToolTip("遇到错误时的处理策略")
+        self.error_strategy_combo.setToolTip("遇到错误时的处理策略（未接线：引擎暂不读取）")
         error_layout.addRow("错误处理:", self.error_strategy_combo)
 
         execution_layout.addWidget(error_config)
@@ -3349,7 +3349,7 @@ class EnhancedDataImportWidget(QWidget):
         try:
             if hasattr(self, 'current_task_id'):
                 # 实现暂停/恢复逻辑
-                self.progress_log.append("暂停/恢复功能待实现")
+                self.progress_log.append("暂停/恢复未接线：请用取消后断点续传")
             else:
                 self.progress_log.append("没有运行中的任务")
         except Exception as e:
@@ -3357,11 +3357,11 @@ class EnhancedDataImportWidget(QWidget):
             self.progress_log.append(f"操作失败: {str(e)}")
 
     def cancel_task(self):
-        """取消当前任务"""
+        """取消当前任务（R3 接线 stop_task）"""
         try:
-            if hasattr(self, 'current_task_id'):
-                # 实现取消逻辑
-                self.progress_log.append("取消功能待实现")
+            if hasattr(self, 'current_task_id') and getattr(self, 'import_engine', None):
+                ok = self.import_engine.stop_task(self.current_task_id)
+                self.progress_log.append("已请求取消（任务将在下次检查时退出）" if ok else "取消失败：任务未运行")
             else:
                 self.progress_log.append("没有运行中的任务")
         except Exception as e:
@@ -6477,7 +6477,7 @@ class EnhancedDataImportWidget(QWidget):
         self.memory_limit_spin.setRange(512, 16384)
         self.memory_limit_spin.setValue(2048)
         self.memory_limit_spin.setSuffix("MB")
-        self.memory_limit_spin.setToolTip("内存使用限制")
+        self.memory_limit_spin.setToolTip("内存使用限制（未接线：引擎暂不读取）")
         layout.addRow("内存限制:", self.memory_limit_spin)
 
         # 超时设置
@@ -6506,7 +6506,7 @@ class EnhancedDataImportWidget(QWidget):
         self.error_strategy_combo = QComboBox()
         self.error_strategy_combo.addItems(["停止", "跳过", "重试"])
         self.error_strategy_combo.setCurrentText("跳过")
-        self.error_strategy_combo.setToolTip("遇到错误时的处理策略")
+        self.error_strategy_combo.setToolTip("遇到错误时的处理策略（未接线：引擎暂不读取）")
         layout.addRow("错误处理:", self.error_strategy_combo)
 
         # 进度报告间隔（仅在高级配置中创建独立副本）

@@ -18,6 +18,7 @@ R237 documents/ 深度交叉验证 TDD Baseline
 import os
 from pathlib import Path
 import pytest
+pytestmark = pytest.mark.skipif(not (__import__('pathlib').Path(__file__).parent.parent/'.trae').exists(), reason='.trae not in repo')
 
 # 文档目录
 DOCS_DIR = Path(__file__).parent.parent / ".trae" / "documents"

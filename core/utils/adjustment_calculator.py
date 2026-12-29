@@ -214,15 +214,17 @@ class AdjustmentCalculator:
             }
         
         price_diff = (adjusted['adj_close'].values - original['close'].values)
-        diff_steps = np.diff(price_diff)
-        nonzero_mask = diff_steps != 0
-        
-        if adj_type == 'qfq':
-            is_increasing = not np.any(diff_steps[nonzero_mask] > 0) if np.any(nonzero_mask) else True
-            expected_direction = 'decrease'
+        # R3: verify factor monotonicity (HFQ non-decreasing, QFQ
+        # non-decreasing too since normalised HFQ); price_diff sign flips
+        # with price level and gave false invalid/valid.
+        if 'adj_factor' in adjusted.columns:
+            f = np.asarray(adjusted['adj_factor'].values, dtype=float)
+            is_increasing = bool(np.all(np.diff(f) >= -1e-12)) and bool(np.all(f > 0))
+            expected_direction = 'factor_non_decreasing'
         else:
-            is_increasing = not np.any(diff_steps[nonzero_mask] < 0) if np.any(nonzero_mask) else True
-            expected_direction = 'increase'
+            ratio = adjusted['adj_close'].values / original['close'].values
+            is_increasing = bool(np.all(np.diff(ratio) >= -1e-9))
+            expected_direction = 'factor_non_decreasing'
         
         return {
             'valid': bool(is_increasing),

@@ -411,13 +411,13 @@ class RealDataProvider:
             真实K线数据DataFrame
         """
         try:
-            cache_key = f"kdata_{code}_{freq}_{start_date}_{end_date}_{count}"
+            cache_key = f"kdata_{code}_{freq}_{start_date}_{end_date}_{count}_{data_source}_{asset_type}_{adjustment}"  # R3 口径全入键
 
             # 检查缓存
             cached_data = self._get_from_cache(cache_key)
             if cached_data is not None:
                 self.logger.debug(f"从缓存获取K线数据: {code}")
-                return cached_data
+                return cached_data.copy()  # R3 caller mutation must not poison cache
 
             self.logger.info(f"[数据获取] 获取真实K线数据: {code}, 频率: {freq}, 数据源: {data_source or '默认'}, count: {count}, 日期范围: {start_date} ~ {end_date}")
 
@@ -486,7 +486,7 @@ class RealDataProvider:
             kdata = self._validate_and_clean_kdata(kdata, code)
 
             # 缓存数据
-            self._set_to_cache(cache_key, kdata)
+            self._set_to_cache(cache_key, kdata.copy())
 
             self.logger.info(f"[数据获取] 成功获取真实K线数据: {code}, 数据量: {len(kdata)}, 日期范围: {kdata['datetime'].min() if not kdata.empty and 'datetime' in kdata.columns else 'N/A'} ~ {kdata['datetime'].max() if not kdata.empty and 'datetime' in kdata.columns else 'N/A'}")
             return kdata

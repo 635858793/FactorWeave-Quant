@@ -7,6 +7,8 @@ CTP（综合交易平台）是中国期货市场的主要交易接口，支持�
 使用ctpbee框架实现真正的CTP通信
 """
 
+from __future__ import annotations
+
 from typing import Dict, Optional, List, Any
 from datetime import datetime
 from loguru import logger

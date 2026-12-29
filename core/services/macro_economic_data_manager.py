@@ -521,7 +521,7 @@ class MacroEconomicDataManager:
             df2 = pd.DataFrame([{'period': ind.period, 'value': ind.value} for ind in data2])
 
             # 合并数据
-            merged_df = pd.merge(df1, df2, on='period', suffixes=('_1', '_2'))
+            merged_df = pd.merge(df1, df2, on='period', suffixes=('_1', '_2')).sort_values('period').reset_index(drop=True)  # R3 lag needs chronological order
 
             if len(merged_df) < 3:
                 logger.warning(f"有效数据点不足，无法计算相关性")

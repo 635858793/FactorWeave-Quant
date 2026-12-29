@@ -222,7 +222,7 @@ class TensorFlowGPUManager:
                     return version_file.read_text().strip()
             
             # 尝试从nvcc获取
-            result = subprocess.run(['nvcc', '--version'], capture_output=True, text=True)
+            result = subprocess.run(['nvcc', '--version'], capture_output=True, text=True, timeout=15)
             if result.returncode == 0:
                 output = result.stdout
                 # 提取版本信息

@@ -724,12 +724,21 @@ class AISelectionBacktestService:
                     # Q4: direction matters. -1 was treated as a BUY
                     # (signal != 0); now +1 buys, -1 closes any holding
                     # (no short opening in this A-share simulation).
+                    # R3: full CostModel (slippage/min/stamp/transfer) + board lot;
+                    # was commission-only, fixed 100 lot. Still simplified:
+                    # no limit/suspension gating (labelled in result).
+                    from core.cost_model import CostModel as _CM, lot_for_code as _lot
+                    _cm = _CM(commission_pct=config.commission_pct,
+                              min_commission=getattr(config, 'min_commission', 5.0),
+                              slippage_pct=getattr(config, 'slippage_pct', 0.001))
                     if signal > 0 and capital > 0 and price > 0 and row_dict['symbol'] not in positions:
                         position_value = capital * config.position_size
-                        shares = int(position_value / price // 100 * 100)
-
+                        _ls, _lst = _lot(row_dict['symbol'])
+                        _exec = price * (1 + _cm.slippage_pct)
+                        shares = int(_CM(lot_size=_ls, lot_step=_lst).round_down_lot(
+                            _cm.affordable_shares(position_value, _exec)))
                         if shares > 0:
-                            cost = shares * price * (1 + config.commission_pct)
+                            cost = shares * _exec + _cm.fees(shares * _exec, is_sell=False).total
                             if capital >= cost:
                                 capital -= cost
                                 positions[row_dict['symbol']] = positions.get(row_dict['symbol'], 0) + shares
@@ -737,7 +746,8 @@ class AISelectionBacktestService:
                     elif signal < 0 and price > 0:
                         held = positions.pop(row_dict['symbol'], 0)
                         if held > 0:
-                            capital += held * price * (1 - config.commission_pct)
+                            _exec = price * (1 - _cm.slippage_pct)
+                            capital += held * _exec - _cm.fees(held * _exec, is_sell=True).total
                             trades += 1
 
                 day_total_value = capital
@@ -781,7 +791,8 @@ class AISelectionBacktestService:
                 'max_drawdown': max_drawdown,
                 'sharpe_ratio': sharpe_ratio,
                 'total_trades': trades,
-                'final_capital': final_value
+                'final_capital': final_value,
+                '_approx': 'simplified MC: no limit/suspension gating'
             }
 
         except Exception as e:

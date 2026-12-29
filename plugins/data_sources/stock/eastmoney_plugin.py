@@ -377,7 +377,9 @@ class EastMoneyStockPlugin(IDataSourcePlugin):
             api = self.config.get('api_urls', DEFAULT_CONFIG['api_urls'])
             url = f"{base_url}{api['realtime']}"
 
-            secids = ','.join([f"1.{s}" if not s.startswith(('0', '3', '6')) else f"0.{s}" if s.startswith('0') else f"1.{s}" for s in symbols])
+            from core.quant_rules import infer_market as _im
+            _mkt_id = {'SH': '1', 'SZ': '0', 'BJ': '2'}
+            secids = ','.join([f"{_mkt_id[_im(s)]}.{s}" for s in symbols if _im(s)])
 
             params = {
                 'fltt': '2',
@@ -544,15 +546,12 @@ class EastMoneyStockPlugin(IDataSourcePlugin):
             else:
                 code = normalized_code
 
-            # 确定市场代码
-            if code.startswith('6'):
-                market_code = f"1.{code}"  # 上海
-            elif code.startswith(('0', '3')):
-                market_code = f"0.{code}"  # 深圳
-            elif code.startswith(('4', '8', '9')):
-                market_code = f"2.{code}"  # 北京
-            else:
-                market_code = f"1.{code}"  # 默认上海
+            # 确定市场代码 (R3 单源 infer_market; 900沪市B股非北交所)
+            from core.quant_rules import infer_market as _im3
+            _m = _im3(code)
+            if _m is None:
+                return pd.DataFrame()  # 未知市场 fail-closed
+            market_code = f"{ {'SH':'1','SZ':'0','BJ':'2'}[_m] }.{code}"
 
             # 周期映射
             period_mapping = {

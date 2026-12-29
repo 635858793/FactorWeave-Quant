@@ -370,10 +370,8 @@ class IndustryManager(QObject):
                         theme_sector = item.get('f106', '')  # 主题板块
 
                         # 确定市场类型
-                        market = 'SH' if code.startswith(('600', '601', '603', '605', '688')) else \
-                            'SZ' if code.startswith(('000', '001', '002', '003', '300')) else \
-                            'BJ' if code.startswith(
-                            ('4', '8')) else 'OTHER'
+                        from core.quant_rules import infer_market as _im2
+                        market = _im2(code) or 'OTHER'
 
                         result[code] = {
                             'code': code,

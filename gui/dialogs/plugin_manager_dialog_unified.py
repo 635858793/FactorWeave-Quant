@@ -1500,8 +1500,14 @@ class PluginManagerDialogUnified(BaseDialog):
         try:
             file_path, _ = QFileDialog.getOpenFileName(self, "\u5bfc\u5165\u914d\u7f6e", "", "JSON Files (*.json)")
             if file_path:
-                self.add_log(f" \u4ece {file_path} \u5bfc\u5165\u6307\u6807/\u7b56\u7565\u914d\u7f6e")
-                QMessageBox.information(self, "\u6210\u529f", "\u914d\u7f6e\u5df2\u5bfc\u5165")
+                import json as _json
+                with open(file_path, encoding="utf-8") as _f:
+                    _cfg = _json.load(_f)
+                if not isinstance(_cfg, dict):
+                    raise ValueError("配置须为 JSON 对象")
+                self._imported_config = _cfg
+                self.add_log(f"从 {file_path} 导入配置 {len(_cfg)} 项")
+                QMessageBox.information(self, "成功", f"配置已导入（{len(_cfg)} 项，待应用）")
         except Exception as e:
             logger.error(f"\u5bfc\u5165\u914d\u7f6e\u5931\u8d25: {e}")
 
@@ -1510,7 +1516,7 @@ class PluginManagerDialogUnified(BaseDialog):
     # ========================================================================
 
     def load_market_plugins(self):
-        """加载插件市场示例数据"""
+        """加载插件市场示例数据（演示数据，非真实市场）"""
         market_plugins = [
             {
                 "name": "\u540c\u82b1\u987a\u6570\u636e\u6e90",
@@ -1568,7 +1574,7 @@ class PluginManagerDialogUnified(BaseDialog):
 
         info_layout = QVBoxLayout()
 
-        name_label = QLabel(plugin_info['name'])
+        name_label = QLabel(plugin_info['name'] + "（演示）")
         name_label.setFont(QFont("Arial", 14, QFont.Bold))
         info_layout.addWidget(name_label)
 

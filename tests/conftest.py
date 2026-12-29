@@ -48,13 +48,13 @@ _GUI_MOCK_MODULES = [
     'gui.dialogs.quality_report_dialog',
     'gui.dialogs.model_training_dialog',
     'gui.dialogs.llm_config_dialog',
-    'gui.widgets',
+    # R3: 移除 gui.widgets 整包 mock —— MagicMock 无 __path__ 阻断真实子模块
+    # 导入 ('gui.widgets' is not a package), 致 strategy_components/ui_improvements
+    # 等约98条旧测试假失败。offscreen 下真实模块可导入; 确有硬崩溃的子模块
+    # 应单点 mock 并注明, 不再整包 mock。
     'gui.widgets.backtest_widget',
     'gui.widgets.trading_panel',
-    'gui.widgets.enhanced_ui',
     'gui.widgets.enhanced_ui.order_book_widget',
-    'gui.widgets.enhanced_ui.level2_data_panel',
-    'gui.widgets.performance',
     'gui.widgets.performance.tabs',
     'core.ui',
     'core.ui.panels',

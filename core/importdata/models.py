@@ -22,6 +22,7 @@ class TaskExecutionStatus(Enum):
     RUNNING = "running"
     PAUSED = "paused"
     COMPLETED = "completed"
+    PARTIAL = "partial"  # R3: some symbols failed
     FAILED = "failed"
     CANCELLED = "cancelled"
 

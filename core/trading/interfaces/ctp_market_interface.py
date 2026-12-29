@@ -7,6 +7,8 @@ CTP（综合交易平台）行情接口，支持期货和期权行情订阅
 使用ctpbee框架实现真正的CTP通信
 """
 
+from __future__ import annotations
+
 from typing import Dict, Optional, List, Set, Callable, Any
 from datetime import datetime
 from decimal import Decimal

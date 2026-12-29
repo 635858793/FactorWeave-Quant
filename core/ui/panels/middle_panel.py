@@ -21,7 +21,8 @@ from PyQt5.QtCore import Qt, pyqtSignal, QTimer, QThread, pyqtSlot, QDateTime, Q
 from PyQt5.QtGui import QFont, QIcon
 from .base_panel import BasePanel
 from core.events import StockSelectedEvent, ChartUpdateEvent, IndicatorChangedEvent, UIDataReadyEvent, MultiScreenToggleEvent, ThemeChangedEvent
-from core.services.unified_chart_service import get_unified_chart_service, create_chart_widget, ChartDataLoader, ChartWidget
+from core.services.unified_chart_service import get_unified_chart_service, create_chart_widget, ChartDataLoader
+from gui.widgets.chart_widget import ChartWidget  # R3: 真类在此, unified_chart_service 无此名
 from core.indicators.indicators_algorithm import BUILTIN_INDICATORS
 from optimization.progressive_loading_manager import get_progressive_loader, LoadingStage
 from optimization.update_throttler import get_update_throttler

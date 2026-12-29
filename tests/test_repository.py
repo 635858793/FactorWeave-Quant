@@ -670,7 +670,7 @@ class TestMetricsRepository:
 
     def test_store_metric_database_error(self, metrics_repo):
         """测试存储指标数据库错误"""
-        with patch('core.metrics.repository.sqlite3.connect') as mock_connect:
+        with patch('core.metrics.repository.UnifiedSQLiteAccess.get_instance', side_effect=Exception('db error')) as mock_connect:
             mock_connect.side_effect = Exception("Database error")
 
             metrics_repo.store_metric('sharpe_ratio', 1.5, 'risk')
@@ -888,7 +888,7 @@ class TestOrderRepository:
         """测试查询订单"""
         from core.trading.order_models import OrderStatus
         mock_db_service = order_repo.service_container.resolve.return_value
-        mock_db_service.execute_query = MagicMock(return_value=[sample_order_data.to_dict()])
+        mock_db_service.fetch_all = MagicMock(return_value=[sample_order_data.to_dict()])
 
         result = order_repo.query_orders(OrderQuery(order_status=OrderStatus.PENDING, asset_type=sample_order_data.asset_type))
 
@@ -905,7 +905,7 @@ class TestOrderRepository:
                 return [sample_order_data.to_dict()]
             return []
         
-        mock_db_service.execute_query = MagicMock(side_effect=mock_execute_query_side_effect)
+        mock_db_service.fetch_all = MagicMock(side_effect=mock_execute_query_side_effect)
 
         result = order_repo.get_active_orders(account_id=sample_order_data.account_id)
 
@@ -921,7 +921,7 @@ class TestOrderRepository:
                 return [sample_order_data.to_dict()]
             return []
         
-        mock_db_service.execute_query = MagicMock(side_effect=mock_execute_query_side_effect)
+        mock_db_service.fetch_all = MagicMock(side_effect=mock_execute_query_side_effect)
 
         result = order_repo.get_orders_by_strategy('STRAT_001', limit=1)
 
@@ -938,7 +938,7 @@ class TestOrderRepository:
                 return [sample_order_data.to_dict()]
             return []
         
-        mock_db_service.execute_query = MagicMock(side_effect=mock_execute_query_side_effect)
+        mock_db_service.fetch_all = MagicMock(side_effect=mock_execute_query_side_effect)
 
         result = order_repo.get_orders_by_stock('600000', limit=1)
 
@@ -993,7 +993,7 @@ class TestOrderRepository:
         from datetime import datetime
         mock_db_service = order_repo.service_container.resolve.return_value
         fill_time = datetime.now()
-        mock_db_service.execute_query = MagicMock(
+        mock_db_service.fetch_all = MagicMock(
             return_value=[{
                 'fill_id': 'FILL_001',
                 'order_id': sample_order_data.order_id,
@@ -1023,7 +1023,7 @@ class TestOrderRepository:
         """测试获取订单统计"""
         from core.trading.order_models import OrderStatus
         mock_db_service = order_repo.service_container.resolve.return_value
-        mock_db_service.execute_query = MagicMock(
+        mock_db_service.fetch_all = MagicMock(
             return_value=[{
                 'total_orders': 10,
                 'filled_orders': 5,

@@ -21,16 +21,73 @@ from core.cost_model import (  # noqa: F401  (single cost source, re-exported)
 )
 
 
+def infer_market(code: str) -> Optional[str]:
+    """Single-source A-share market inference: 'SH'/'SZ'/'BJ' or None.
+
+    R3: plugins each guessed differently (300/920 -> SH, 900 B-shares -> BJ,
+    unknown defaulting to SH/SZ). Unknown/invalid returns None (fail-closed),
+    callers must not default to a market.
+    """
+    raw = str(code or "").strip().upper()
+    if not raw:
+        return None
+    for suf, mkt in ((".SH", "SH"), (".SZ", "SZ"), (".BJ", "BJ")):
+        if raw.endswith(suf):
+            raw = raw[: -len(suf)]
+            digits = "".join(ch for ch in raw if ch.isdigit())
+            return mkt if len(digits) == 6 else None
+    for pre, mkt in (("SH", "SH"), ("SZ", "SZ"), ("BJ", "BJ")):
+        if raw.startswith(pre):
+            digits = "".join(ch for ch in raw[2:] if ch.isdigit())
+            return mkt if len(digits) == 6 else None
+    digits = "".join(ch for ch in raw if ch.isdigit())
+    if len(digits) != 6 or digits != raw:
+        return None
+    c = digits
+    if c.startswith(("920", "43", "83", "87", "88")) or c[0] in "48":
+        return "BJ"
+    if c.startswith(("600", "601", "603", "605", "688", "689", "900")):
+        return "SH"
+    if c.startswith(("000", "001", "002", "003", "300", "301", "200")):
+        return "SZ"
+    return None
+
+
+
+def validate_backtest_params(initial_capital, position_size, n_bars=None):
+    """Direct-engine entry guard: position_size is a fraction, not leverage."""
+    import math
+    if isinstance(position_size, bool) or not math.isfinite(float(position_size)) \
+            or not (0.0 < float(position_size) <= 1.0):
+        raise ValueError(f"position_size must be in (0, 1]: {position_size!r}")
+    if isinstance(initial_capital, bool) or not math.isfinite(float(initial_capital)) \
+            or float(initial_capital) <= 0:
+        raise ValueError(f"initial_capital must be finite > 0: {initial_capital!r}")
+    if n_bars is not None and int(n_bars) <= 0:
+        raise ValueError("empty backtest data")
+
+def pit_fundamental_ok(as_of, announcement_date) -> bool:
+    """Historical backtest may only use fundamentals announced by as_of.
+    Missing announcement_date -> False (fail-closed, no PIT = no use)."""
+    if announcement_date is None or str(announcement_date).strip() in ("", "None", "NaT", "nan"):
+        return False
+    try:
+        return parse_date(announcement_date) <= parse_date(as_of)
+    except Exception:
+        return False
+
+
 # ---------- price limit / suspension / T+1 ----------
 def price_limit_pct(code: str, is_st: bool = False) -> Optional[float]:
     """Daily limit fraction by board. ST only narrows the MAIN board to
     5%: ChiNext/STAR ST shares still move 20% and Beijing ST 30% (the old
     code returned 5% for every ST share). New-listing no-limit windows are
     the caller's decision."""
-    _raw = str(code).strip()
-    if _raw.replace(".", "", 1).isdigit() and "." in _raw:
-        _raw = str(int(float(_raw))).zfill(6)
-    c = "".join(ch for ch in _raw if ch.isdigit())[-6:].zfill(6)
+    # R3 fail-closed: invalid/unknown code -> None (was zfill to 000000
+    # main-board 10%, silently gating unknown symbols with wrong limit).
+    if infer_market(code) is None:
+        return None
+    c = "".join(ch for ch in str(code) if ch.isdigit())[-6:]
     if c.startswith(("688", "689", "300", "301")):  # STAR / ChiNext
         return 0.20
     if c.startswith(("4", "8", "920")):  # Beijing

@@ -204,7 +204,7 @@ class TestEventBusSubscription:
         assert stats['global_handlers'] == 1
 
     def test_subscribe_global_no_regular_handlers(self):
-        """测试全局订阅无普通处理器时不触发"""
+        """全局订阅无普通处理器时仍触发（R3语义修正）"""
         bus = EventBus()
         events_received = []
 
@@ -214,7 +214,7 @@ class TestEventBusSubscription:
         bus.subscribe_global(global_handler)
         bus.publish(TestEvent(message="test1"))
 
-        assert len(events_received) == 0
+        assert len(events_received) == 1
 
     def test_unsubscribe(self):
         """测试取消订阅"""

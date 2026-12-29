@@ -280,6 +280,7 @@ class TableSchemaRegistry:
                 'asset_growth': 'DECIMAL(10,4)',
                 # 元数据
                 'plugin_specific_data': 'JSON',
+                'announcement_date': 'DATE',  # R3 PIT: 公告日, 历史回测只能用公告后数据
                 'data_source': 'VARCHAR NOT NULL',
                 'created_at': 'TIMESTAMP DEFAULT CURRENT_TIMESTAMP',
                 'updated_at': 'TIMESTAMP DEFAULT CURRENT_TIMESTAMP',
