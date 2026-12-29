@@ -194,12 +194,10 @@ class Calculator(QDialog):
         # 只允许基本的数学运算
         if len(expression) > 100 or '**' in expression:
             raise ValueError('表达式过长或含幂运算')
+        expression = expression.replace('×', '*').replace('÷', '/')
         allowed_chars = set('0123456789+-*/.() ')
         if not all(c in allowed_chars for c in expression):
             raise ValueError("包含非法字符")
-
-        # 替换运算符为Python语法
-        expression = expression.replace('×', '*').replace('÷', '/')
 
         # 使用eval进行计算（在受控环境中）
         try:

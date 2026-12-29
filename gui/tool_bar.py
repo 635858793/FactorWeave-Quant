@@ -16,6 +16,7 @@ from PyQt5.QtGui import QIcon, QKeySequence
 import os
 import traceback
 from gui.widgets.log_widget import LogWidget
+from core.utils.user_error import show_user_error
 
 # 延迟导入主题管理器，避免在模块级别导入时崩溃
 THEME_MANAGER_AVAILABLE = False
@@ -243,7 +244,7 @@ class MainToolBar(QToolBar):
                 msg_box = QMessageBox.information(self, "成功", "文件创建成功")
 
         except Exception as e:
-            QMessageBox.critical(self, "错误", f"创建文件失败：{str(e)}")
+            show_user_error(self, "错误", e, context='创建文件失败：', level='critical')
 
     def open_file(self):
         """Open a file"""
@@ -262,7 +263,7 @@ class MainToolBar(QToolBar):
                 msg_box = QMessageBox.information(self, "成功", "文件打开成功")
 
         except Exception as e:
-            QMessageBox.critical(self, "错误", f"打开文件失败：{str(e)}")
+            show_user_error(self, "错误", e, context='打开文件失败：', level='critical')
 
     def save_file(self):
         """Save current chart/strategy data to file"""
@@ -303,7 +304,7 @@ class MainToolBar(QToolBar):
                 logger.error(f"文件写入失败: {write_error}")
 
         except Exception as e:
-            QMessageBox.critical(self, "错误", f"保存文件失败：{str(e)}")
+            show_user_error(self, "错误", e, context='保存文件失败：', level='critical')
             logger.error(f"保存文件操作失败: {e}")
 
     def _get_current_content(self):
@@ -409,7 +410,7 @@ class MainToolBar(QToolBar):
             SettingsDialog(parent=parent or self).exec_()
         except Exception as e:
             logger.error(f"显示设置对话框失败：{str(e)}")
-            QMessageBox.critical(self, "错误", f"打开设置失败：{e}")
+            show_user_error(self, "错误", e, context='打开设置失败：', level='critical')
 
     def analyze_stock(self):
         """分析当前股票（委托父窗口处理）"""
@@ -477,7 +478,7 @@ class MainToolBar(QToolBar):
             CalculatorDialog(parent=self.parentWidget() or self).exec_()
         except Exception as e:
             logger.error(f"显示计算器失败：{str(e)}")
-            QMessageBox.critical(self, "错误", f"打开计算器失败：{e}")
+            show_user_error(self, "错误", e, context='打开计算器失败：', level='critical')
 
     def show_converter(self):
         """打开单位转换器 (委托真对话框; 此前内联版按钮未接任何信号, 点了没反应)"""
@@ -486,7 +487,7 @@ class MainToolBar(QToolBar):
             ConverterDialog(parent=self.parentWidget() or self).exec_()
         except Exception as e:
             logger.error(f"显示单位转换器失败：{str(e)}")
-            QMessageBox.critical(self, "错误", f"打开单位转换器失败：{e}")
+            show_user_error(self, "错误", e, context='打开单位转换器失败：', level='critical')
 
     def resizeEvent(self, event):
         """窗口大小改变事件处理"""
@@ -695,7 +696,7 @@ class MainToolBar(QToolBar):
 
         except ImportError as e:
             logger.error(f"参数优化组件不可用：{e}")
-            QMessageBox.warning(self, "错误", f"参数优化功能不可用：{e}")
+            show_user_error(self, "错误", e, context='参数优化功能不可用：', level='warning')
         except Exception as e:
             logger.error(f"策略优化失败：{e}")
-            QMessageBox.warning(self, "错误", f"无法打开参数优化：{e}")
+            show_user_error(self, "错误", e, context='无法打开参数优化：', level='warning')

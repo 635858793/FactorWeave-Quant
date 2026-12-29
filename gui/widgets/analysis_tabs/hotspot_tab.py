@@ -15,6 +15,7 @@ import os
 
 from .base_tab import BaseAnalysisTab
 from utils.config_manager import ConfigManager
+from core.utils.user_error import show_user_error
 
 
 def _safe_num(value, default: float = 0.0) -> float:
@@ -465,7 +466,7 @@ class HotspotAnalysisTab(BaseAnalysisTab):
 
         except Exception as e:
             logger.error(f"热点分析失败: {str(e)}")
-            QMessageBox.critical(self, "错误", f"热点分析失败: {str(e)}")
+            show_user_error(self, "错误", e, context='热点分析失败:', level='critical')
         finally:
             self.hide_loading()
 
@@ -906,7 +907,7 @@ class HotspotAnalysisTab(BaseAnalysisTab):
 
         except Exception as e:
             logger.error(f"启动监控失败: {str(e)}")
-            QMessageBox.critical(self, "错误", f"启动监控失败: {str(e)}")
+            show_user_error(self, "错误", e, context='启动监控失败:', level='critical')
 
     def update_hotspot_display(self):
         """更新热点分析显示"""
@@ -1159,7 +1160,7 @@ class HotspotAnalysisTab(BaseAnalysisTab):
             QMessageBox.information(self, "成功", f"热点分析数据已导出到: {filename}")
 
         except Exception as e:
-            QMessageBox.critical(self, "错误", f"导出失败: {str(e)}")
+            show_user_error(self, "错误", e, context='导出失败:', level='critical')
 
     def refresh_data(self):
         """刷新数据"""

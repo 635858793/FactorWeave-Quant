@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
+from core.utils.user_error import show_user_error
 
 """
 异常检测可视化展示组件
@@ -1276,7 +1277,7 @@ class AnomalyDetectionDisplay(QWidget):
             QMessageBox.warning(self, "引擎不可用", "异常检测引擎当前不可用。\n请配置异常检测引擎。")
 
         except Exception as e:
-            QMessageBox.critical(self, "检测失败", f"异常检测失败: {e}")
+            show_user_error(self, "检测失败", e, context='异常检测失败:', level='critical')
             logger.error(f"异常检测失败: {e}")
 
     def auto_fix_anomalies(self):
@@ -1396,7 +1397,7 @@ class AnomalyDetectionDisplay(QWidget):
             QMessageBox.information(self, "配置成功", "异常检测配置已成功应用")
 
         except Exception as e:
-            QMessageBox.critical(self, "配置失败", f"异常检测配置应用失败: {e}")
+            show_user_error(self, "配置失败", e, context='异常检测配置应用失败:', level='critical')
             logger.error(f"异常检测配置应用失败: {e}")
 
     def reset_detection_config(self):
@@ -1431,7 +1432,7 @@ class AnomalyDetectionDisplay(QWidget):
             )
 
         except Exception as e:
-            QMessageBox.critical(self, "测试失败", f"配置测试失败: {e}")
+            show_user_error(self, "测试失败", e, context='配置测试失败:', level='critical')
 
     def should_notify_anomaly(self, anomaly: AnomalyResult) -> bool:
         """判断是否应该通知异常"""

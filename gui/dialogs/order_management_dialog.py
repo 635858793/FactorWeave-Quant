@@ -33,6 +33,7 @@ from core.services.unified_data_manager import UnifiedDataManager
 from core.services.asset_service import AssetService
 
 from .base_dialog import BaseDialog
+from core.utils.user_error import show_user_error
 
 
 class OrderManagementDialog(BaseDialog):
@@ -906,7 +907,7 @@ class OrderManagementDialog(BaseDialog):
 
         except Exception as e:
             logger.error(f"分析订单执行路径失败: {e}")
-            QMessageBox.critical(self, '错误', f'分析失败: {str(e)}')
+            show_user_error(self, '错误', e, context='分析失败:', level='critical')
             self.status_label.setText(f"分析失败: {str(e)}")
 
     def analyze_order_cost(self):
@@ -936,7 +937,7 @@ class OrderManagementDialog(BaseDialog):
 
         except Exception as e:
             logger.error(f"分析订单成本失败: {e}")
-            QMessageBox.critical(self, '错误', f'分析失败: {str(e)}')
+            show_user_error(self, '错误', e, context='分析失败:', level='critical')
             self.status_label.setText(f"分析失败: {str(e)}")
 
     def analyze_order_timing(self):
@@ -968,7 +969,7 @@ class OrderManagementDialog(BaseDialog):
 
         except Exception as e:
             logger.error(f"分析订单时间特征失败: {e}")
-            QMessageBox.critical(self, '错误', f'分析失败: {str(e)}')
+            show_user_error(self, '错误', e, context='分析失败:', level='critical')
             self.status_label.setText(f"分析失败: {str(e)}")
 
     def analyze_order_risk(self):
@@ -999,7 +1000,7 @@ class OrderManagementDialog(BaseDialog):
 
         except Exception as e:
             logger.error(f"分析订单风险失败: {e}")
-            QMessageBox.critical(self, '错误', f'分析失败: {str(e)}')
+            show_user_error(self, '错误', e, context='分析失败:', level='critical')
             self.status_label.setText(f"分析失败: {str(e)}")
 
     def predict_fill_probability(self):
@@ -1034,7 +1035,7 @@ class OrderManagementDialog(BaseDialog):
 
         except Exception as e:
             logger.error(f"预测订单成交概率失败: {e}")
-            QMessageBox.critical(self, '错误', f'预测失败: {str(e)}')
+            show_user_error(self, '错误', e, context='预测失败:', level='critical')
             self.status_label.setText(f"预测失败: {str(e)}")
 
     @pyqtSlot()
@@ -1281,7 +1282,7 @@ class OrderManagementDialog(BaseDialog):
 
         except Exception as e:
             logger.error(f"{order_id}:取消订单失败: {e}")
-            QMessageBox.critical(self, '错误', f'取消订单失败: {str(e)}')
+            show_user_error(self, '错误', e, context='取消订单失败:', level='critical')
 
     def modify_order(self, order_id: str):
         """修改订单"""
@@ -1298,7 +1299,7 @@ class OrderManagementDialog(BaseDialog):
 
         except Exception as e:
             logger.error(f"修改订单失败: {e}")
-            QMessageBox.critical(self, '错误', f'修改订单失败: {str(e)}')
+            show_user_error(self, '错误', e, context='修改订单失败:', level='critical')
 
     def submit_order(self, order_id: str):
         """提交订单"""
@@ -1312,7 +1313,7 @@ class OrderManagementDialog(BaseDialog):
 
         except Exception as e:
             logger.error(f"提交订单失败: {e}")
-            QMessageBox.critical(self, '错误', f'提交订单失败: {str(e)}')
+            show_user_error(self, '错误', e, context='提交订单失败:', level='critical')
 
     def apply_filter(self):
         """应用筛选"""
@@ -1435,7 +1436,7 @@ class OrderManagementDialog(BaseDialog):
 
         except Exception as e:
             logger.error(f"显示验证设置失败: {e}")
-            QMessageBox.critical(self, "错误", f"显示验证设置失败: {str(e)}")
+            show_user_error(self, "错误", e, context='显示验证设置失败:', level='critical')
 
     def update_order_table_with_orders(self, orders: List[Order]):
         """使用指定订单列表更新表格"""
@@ -1621,7 +1622,7 @@ class ValidationSettingsDialog(QDialog):
 
         except Exception as e:
             logger.error(f"保存验证设置失败: {e}")
-            QMessageBox.critical(self, "错误", f"保存验证设置失败: {str(e)}")
+            show_user_error(self, "错误", e, context='保存验证设置失败:', level='critical')
 
 
 class CreateOrderDialog(QDialog):
@@ -2381,7 +2382,7 @@ class CreateOrderDialog(QDialog):
 
         except Exception as e:
             logger.error(f"创建订单失败: {e}")
-            QMessageBox.critical(self, '错误', f'创建订单失败: {str(e)}')
+            show_user_error(self, '错误', e, context='创建订单失败:', level='critical')
 
 
 class ModifyOrderDialog(QDialog):
@@ -2478,7 +2479,7 @@ class ModifyOrderDialog(QDialog):
 
         except Exception as e:
             logger.error(f"修改订单失败: {e}")
-            QMessageBox.critical(self, '错误', f'修改订单失败: {str(e)}')
+            show_user_error(self, '错误', e, context='修改订单失败:', level='critical')
 
 
 class OrderDetailDialog(QDialog):

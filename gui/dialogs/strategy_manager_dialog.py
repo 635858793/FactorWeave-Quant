@@ -75,6 +75,7 @@ from gui.components.modern_ui_components import (
     FINANCIAL_COLORS, STATUS_COLORS
 )
 from .base_dialog import BaseDialog
+from core.utils.user_error import show_user_error
 
 
 try:
@@ -366,7 +367,7 @@ class StrategyEditorWidget(QWidget):
             else:
                 QMessageBox.information(self, "配置验证成功", "策略配置验证通过！")
         except json.JSONDecodeError as e:
-            QMessageBox.critical(self, "JSON解析错误", f"JSON格式错误: {e}")
+            show_user_error(self, "JSON解析错误", e, context='JSON格式错误:', level='critical')
 
     def _apply_changes(self):
         try:
@@ -383,7 +384,7 @@ class StrategyEditorWidget(QWidget):
             self.strategy_data = strategy_data
             self.strategy_changed.emit(strategy_data)
         except json.JSONDecodeError as e:
-            QMessageBox.critical(self, "JSON解析错误", f"JSON格式错误: {e}")
+            show_user_error(self, "JSON解析错误", e, context='JSON格式错误:', level='critical')
 
 
 class _StrategyConfigDialog(QDialog):
@@ -1345,7 +1346,7 @@ class StrategyManagerDialog(BaseDialog):
             finally: os.unlink(temp_file)
         except Exception as e:
             logger.error(f"策略代码执行失败: {e}")
-            QMessageBox.critical(self, "执行失败", f"策略代码执行失败:\n{str(e)}")
+            show_user_error(self, "执行失败", e, context='策略代码执行失败:', level='critical')
 
     # ===================== Workflow View =====================
 
@@ -1623,7 +1624,7 @@ class StrategyManagerDialog(BaseDialog):
             if not template: QMessageBox.warning(self, "警告", "模板不存在"); return
             strategy_id = self.database_service.create_ai_strategy(template)
             QMessageBox.information(self, "成功", f"策略已创建: {strategy_id}"); dialog.accept(); self._load_ai_strategies()
-        except Exception as e: QMessageBox.critical(self, "错误", f"创建策略失败: {e}"); logger.error(f"创建AI策略失败: {e}")
+        except Exception as e: show_user_error(self, "错误", e, context='创建策略失败:', level='critical'); logger.error(f"创建AI策略失败: {e}")
 
     def _create_ai_blank(self, dialog: QDialog):
         if not self.database_service: return
@@ -1633,7 +1634,7 @@ class StrategyManagerDialog(BaseDialog):
                              'risk_config': {'max_position_size': 0.1, 'max_drawdown': 0.15, 'volatility_limit': 0.2}}
             strategy_id = self.database_service.create_ai_strategy(strategy_data)
             QMessageBox.information(self, "成功", f"策略已创建: {strategy_id}"); dialog.accept(); self._load_ai_strategies()
-        except Exception as e: QMessageBox.critical(self, "错误", f"创建策略失败: {e}")
+        except Exception as e: show_user_error(self, "错误", e, context='创建策略失败:', level='critical')
 
     def _edit_ai_strategy(self):
         if not self.current_strategy_id: QMessageBox.warning(self, "警告", "请先选择一个策略"); return
@@ -1651,7 +1652,7 @@ class StrategyManagerDialog(BaseDialog):
             cancel_btn = QPushButton("取消"); cancel_btn.clicked.connect(dialog.reject)
             button_box.addWidget(save_btn); button_box.addWidget(cancel_btn); layout.addLayout(button_box)
             dialog.exec_()
-        except Exception as e: QMessageBox.critical(self, "错误", f"编辑策略失败: {e}")
+        except Exception as e: show_user_error(self, "错误", e, context='编辑策略失败:', level='critical')
 
     def _save_ai_edited_strategy(self, dialog: QDialog, editor: StrategyEditorWidget):
         try:
@@ -1666,8 +1667,8 @@ class StrategyManagerDialog(BaseDialog):
                                              'volatility_limit': editor.volatility_spin.value()}}
             self.database_service.update_ai_strategy(self.current_strategy_id, strategy_data)
             QMessageBox.information(self, "成功", "策略已更新"); dialog.accept(); self._load_ai_strategies()
-        except json.JSONDecodeError as e: QMessageBox.critical(self, "JSON解析错误", f"JSON格式错误: {e}")
-        except Exception as e: QMessageBox.critical(self, "错误", f"保存策略失败: {e}")
+        except json.JSONDecodeError as e: show_user_error(self, "JSON解析错误", e, context='JSON格式错误:', level='critical')
+        except Exception as e: show_user_error(self, "错误", e, context='保存策略失败:', level='critical')
 
     def _duplicate_ai_strategy(self):
         if not self.current_strategy_id: QMessageBox.warning(self, "警告", "请先选择一个策略"); return
@@ -1678,7 +1679,7 @@ class StrategyManagerDialog(BaseDialog):
             new_strategy = strategy.copy(); new_strategy['id'] = str(uuid.uuid4()); new_strategy['name'] = f"{strategy['name']} (副本)"; new_strategy['created_by'] = 'user'
             new_id = self.database_service.create_ai_strategy(new_strategy)
             QMessageBox.information(self, "成功", f"策略已复制: {new_id}"); self._load_ai_strategies()
-        except Exception as e: QMessageBox.critical(self, "错误", f"复制策略失败: {e}")
+        except Exception as e: show_user_error(self, "错误", e, context='复制策略失败:', level='critical')
 
     def _delete_ai_strategy(self):
         if not self.current_strategy_id: QMessageBox.warning(self, "警告", "请先选择一个策略"); return
@@ -1688,7 +1689,7 @@ class StrategyManagerDialog(BaseDialog):
             try:
                 self.database_service.delete_ai_strategy(self.current_strategy_id)
                 QMessageBox.information(self, "成功", "策略已删除"); self.current_strategy_id = None; self._load_ai_strategies()
-            except Exception as e: QMessageBox.critical(self, "错误", f"删除策略失败: {e}")
+            except Exception as e: show_user_error(self, "错误", e, context='删除策略失败:', level='critical')
 
     # ===================== Filter & Search =====================
 
@@ -1793,7 +1794,7 @@ class StrategyManagerDialog(BaseDialog):
                                                                       parameters=config_data.get('parameters', {}), metadata=config_data.get('metadata', {}))
                 if success: QMessageBox.information(self, "成功", f"策略创建成功！\n策略ID: {strategy_id}"); self._load_strategies()
                 else: QMessageBox.warning(self, "警告", "策略创建失败")
-        except Exception as e: logger.error(f"创建策略失败: {e}"); QMessageBox.critical(self, "错误", f"创建策略失败: {str(e)}")
+        except Exception as e: logger.error(f"创建策略失败: {e}"); show_user_error(self, "错误", e, context='创建策略失败:', level='critical')
 
     def _import_strategy(self):
         try:
@@ -1820,8 +1821,8 @@ class StrategyManagerDialog(BaseDialog):
                                                                   parameters=parameters, metadata=metadata)
             if success: QMessageBox.information(self, "成功", f"策略导入成功！\n策略ID: {strategy_id}"); self._load_strategies()
             else: QMessageBox.warning(self, "警告", "策略导入失败")
-        except json.JSONDecodeError as e: QMessageBox.critical(self, "错误", f"JSON解析失败: {e}")
-        except Exception as e: logger.error(f"导入策略失败: {e}"); QMessageBox.critical(self, "错误", f"导入策略失败: {str(e)}")
+        except json.JSONDecodeError as e: show_user_error(self, "错误", e, context='JSON解析失败:', level='critical')
+        except Exception as e: logger.error(f"导入策略失败: {e}"); show_user_error(self, "错误", e, context='导入策略失败:', level='critical')
 
     def _export_strategy(self):
         try:
@@ -1840,7 +1841,7 @@ class StrategyManagerDialog(BaseDialog):
                     with open(file_path, 'w', encoding='utf-8') as f: json.dump(strategy_data, f, indent=2, ensure_ascii=False, default=str)
                     QMessageBox.information(self, "成功", f"策略导出成功！\n保存路径: {file_path}")
             else: QMessageBox.warning(self, "警告", "无法获取策略配置")
-        except Exception as e: logger.error(f"导出策略失败: {e}"); QMessageBox.critical(self, "错误", f"导出策略失败: {str(e)}")
+        except Exception as e: logger.error(f"导出策略失败: {e}"); show_user_error(self, "错误", e, context='导出策略失败:', level='critical')
 
     def _edit_strategy(self, strategy_id: str):
         try:
@@ -1853,7 +1854,7 @@ class StrategyManagerDialog(BaseDialog):
                                                                       parameters=config_data['parameters'], metadata=config_data.get('metadata', {}))
                 if success: QMessageBox.information(self, "成功", "策略更新成功"); self._load_strategies()
                 else: QMessageBox.warning(self, "警告", "策略更新失败")
-        except Exception as e: logger.error(f"编辑策略失败: {e}"); QMessageBox.critical(self, "错误", f"编辑策略失败: {str(e)}")
+        except Exception as e: logger.error(f"编辑策略失败: {e}"); show_user_error(self, "错误", e, context='编辑策略失败:', level='critical')
 
     def _delete_strategy(self, strategy_id: str):
         reply = QMessageBox.question(self, "确认删除", f"确定要删除策略 '{strategy_id}' 吗？", QMessageBox.Yes | QMessageBox.No)
@@ -1898,7 +1899,7 @@ class StrategyManagerDialog(BaseDialog):
                 self._load_strategies()
                 if failed_count == 0: QMessageBox.information(self, "成功", f"成功更新 {success_count} 个策略的默认账号")
                 else: QMessageBox.warning(self, "部分成功", f"成功更新 {success_count} 个策略，失败 {failed_count} 个策略")
-        except Exception as e: logger.error(f"批量修改默认账号失败: {e}"); QMessageBox.critical(self, "错误", f"批量修改默认账号失败: {e}")
+        except Exception as e: logger.error(f"批量修改默认账号失败: {e}"); show_user_error(self, "错误", e, context='批量修改默认账号失败:', level='critical')
 
     # ===================== Backtest Operations =====================
 

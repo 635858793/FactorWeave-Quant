@@ -11,6 +11,7 @@ from PyQt5.QtWidgets import *
 from PyQt5.QtCore import *
 from PyQt5.QtGui import QColor, QKeySequence
 from .pattern_tab_pro import PatternAnalysisTabPro
+from core.utils.user_error import show_user_error
 
 
 class PatternAnalysisTab(PatternAnalysisTabPro):
@@ -316,7 +317,7 @@ class PatternAnalysisTab(PatternAnalysisTabPro):
                 QMessageBox.information(self, "成功", f"形态分析结果已导出到: {filename}")
 
             except Exception as e:
-                QMessageBox.critical(self, "错误", f"导出失败: {str(e)}")
+                show_user_error(self, "错误", e, context='导出失败:', level='critical')
 
     def start_prediction(self):
         """开始预测 - 兼容接口"""

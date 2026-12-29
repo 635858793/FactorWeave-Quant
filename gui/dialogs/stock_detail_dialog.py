@@ -24,6 +24,7 @@ from PyQt5.QtCore import Qt, pyqtSignal, QThread, QDate, QTimer
 from PyQt5.QtGui import QFont, QPixmap, QPalette
 
 from gui.dialogs.base_dialog import BaseDialog
+from core.utils.user_error import show_user_error
 
 class StockDataWorker(QThread):
     """股票数据获取工作线程"""
@@ -995,7 +996,7 @@ class StockDetailDialog(BaseDialog):
 
         except Exception as e:
             self.logger.error(f"导出数据失败: {e}")
-            QMessageBox.warning(self, "错误", f"导出数据失败: {e}")
+            show_user_error(self, "错误", e, context='导出数据失败:', level='warning')
 
 if __name__ == "__main__":
     from PyQt5.QtWidgets import QApplication

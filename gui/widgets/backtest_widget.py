@@ -31,6 +31,7 @@ from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg as FigureCanvas
 from matplotlib.figure import Figure
 import matplotlib.dates as mdates
 from matplotlib.animation import FuncAnimation
+from core.utils.user_error import show_user_error
 
 
 # 配置中文字体
@@ -1356,11 +1357,7 @@ class ControlPanel(QWidget):
             )
         except Exception as e:
             logger.error(f"策略预览失败：{e}")
-            QMessageBox.warning(
-                self,
-                "预览失败",
-                f"策略预览失败：{str(e)}"
-            )
+            show_user_error(self, "预览失败", e, context='策略预览失败：', level='warning')
 
     def on_start_backtest(self):
         """开始回测"""
@@ -1579,11 +1576,7 @@ class ControlPanel(QWidget):
 
         except Exception as e:
             logger.error(f"导出失败: {e}")
-            QMessageBox.critical(
-                self,
-                "导出失败",
-                f"导出回测结果失败: {str(e)}"
-            )
+            show_user_error(self, "导出失败", e, context='导出回测结果失败:', level='critical')
 
     def _open_risk_management(self):
         """打开风险管理功能"""
@@ -1608,7 +1601,7 @@ class ControlPanel(QWidget):
                 
         except Exception as e:
             logger.error(f"打开风险管理功能失败: {e}")
-            QMessageBox.warning(self, "错误", f"无法打开风险管理功能: {e}")
+            show_user_error(self, "错误", e, context='无法打开风险管理功能:', level='warning')
 
     def _open_parameter_optimization(self):
         """打开参数优化功能"""
@@ -1628,7 +1621,7 @@ class ControlPanel(QWidget):
             
         except Exception as e:
             logger.error(f"打开参数优化功能失败: {e}")
-            QMessageBox.warning(self, "错误", f"无法打开参数优化功能: {e}")
+            show_user_error(self, "错误", e, context='无法打开参数优化功能:', level='warning')
 
     def _open_strategy_comparison(self):
         """打开策略对比功能"""
@@ -1648,7 +1641,7 @@ class ControlPanel(QWidget):
             
         except Exception as e:
             logger.error(f"打开策略对比功能失败: {e}")
-            QMessageBox.warning(self, "错误", f"无法打开策略对比功能: {e}")
+            show_user_error(self, "错误", e, context='无法打开策略对比功能:', level='warning')
 
 
 class AlertsPanel(QWidget):
@@ -2584,11 +2577,7 @@ class ProfessionalBacktestWidget(QWidget):
         except Exception as e:
             logger.error(f"打开高级参数编辑器失败：{e}")
             from PyQt5.QtWidgets import QMessageBox
-            QMessageBox.warning(
-                self,
-                "错误",
-                f"无法打开高级参数编辑器：{e}"
-            )
+            show_user_error(self, "错误", e, context='无法打开高级参数编辑器：', level='warning')
 
     def _on_advanced_parameter_changed(self, name, value, strategy):
         """高级参数变化回调"""

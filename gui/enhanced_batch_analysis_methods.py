@@ -13,6 +13,7 @@ from core.trading.trading_mode import ModeContext
 from backtest.unified_backtest_engine import UnifiedBacktestEngine
 from core.services.stock_service import StockService
 from core.services.strategy_service import StrategyService
+from core.utils.user_error import show_user_error
 
 class EnhancedBatchAnalysisMixin:
     """增强版批量分析功能混入类"""
@@ -260,7 +261,7 @@ class EnhancedBatchAnalysisMixin:
             self._add_batch_log("开始批量分析...")
 
         except Exception as e:
-            QMessageBox.critical(self, "错误", f"启动分析失败: {str(e)}")
+            show_user_error(self, "错误", e, context='启动分析失败:', level='critical')
             self._reset_batch_ui_state()
 
     def _run_enhanced_batch_analysis(self):
@@ -767,7 +768,7 @@ class EnhancedBatchAnalysisMixin:
                 QMessageBox.information(self, "成功", f"结果已导出到: {file_path}")
                 self._add_batch_log(f"结果已导出到: {file_path}")
             except Exception as e:
-                QMessageBox.critical(self, "错误", f"导出失败: {str(e)}")
+                show_user_error(self, "错误", e, context='导出失败:', level='critical')
 
     def _add_batch_log(self, message):
         """添加批量分析日志"""
@@ -794,4 +795,4 @@ class EnhancedBatchAnalysisMixin:
                     f.write(self.batch_log_text.toPlainText())
                 QMessageBox.information(self, "成功", f"日志已保存到: {file_path}")
             except Exception as e:
-                QMessageBox.critical(self, "错误", f"保存日志失败: {str(e)}")
+                show_user_error(self, "错误", e, context='保存日志失败:', level='critical')

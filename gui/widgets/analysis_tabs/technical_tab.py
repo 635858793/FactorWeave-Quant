@@ -21,6 +21,7 @@ from core.indicator_adapter import (
 from datetime import datetime
 import json
 from core.indicator_service import IndicatorService
+from core.utils.user_error import show_user_error
 
 class BatchCalculateWorker(QThread):
     """后台批量计算工作线程"""
@@ -1367,7 +1368,7 @@ class TechnicalAnalysisTab(BaseAnalysisTab):
 
         except Exception as e:
             logger.error(f"填充指标表格失败: {str(e)}")
-            QMessageBox.critical(self, "错误", f"填充指标表格失败: {str(e)}")
+            show_user_error(self, "错误", e, context='填充指标表格失败:', level='critical')
 
             # 如果统一服务失败，回退到TA-Lib指标
             try:
@@ -1550,7 +1551,7 @@ class TechnicalAnalysisTab(BaseAnalysisTab):
 
         except Exception as e:
             logger.error(f"应用批量选择失败: {str(e)}")
-            QMessageBox.critical(dialog, "错误", f"应用选择失败: {str(e)}")
+            show_user_error(dialog, "错误", e, context='应用选择失败:', level='critical')
 
     def select_all_indicators(self, select: bool):
         """全选/清除所有指标 - 保持向后兼容"""
@@ -2987,7 +2988,7 @@ class TechnicalAnalysisTab(BaseAnalysisTab):
                 QMessageBox.critical(self, "错误", "导出失败，请检查文件路径和权限")
 
         except Exception as e:
-            QMessageBox.critical(self, "错误", f"导出失败: {str(e)}")
+            show_user_error(self, "错误", e, context='导出失败:', level='critical')
 
     def _export_to_excel_enhanced(self, filename: str) -> bool:
         """增强版Excel导出"""
@@ -3194,7 +3195,7 @@ class TechnicalAnalysisTab(BaseAnalysisTab):
                     self.clear_table_filters()
         except Exception as e:
             logger.error(f"显示紧凑型筛选对话框失败: {e}")
-            QMessageBox.warning(self, "错误", f"无法打开高级筛选对话框:\n{str(e)}")
+            show_user_error(self, "错误", e, context='无法打开高级筛选对话框:', level='warning')
 
     def _get_table_columns_config(self):
         """获取当前表格的列配置"""

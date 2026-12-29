@@ -26,6 +26,7 @@ from matplotlib.figure import Figure
 import matplotlib.dates as mdates
 
 from .base_dialog import BaseDialog
+from core.utils.user_error import show_user_error
 
 
 class PredictionAccuracyDialog(BaseDialog):
@@ -83,7 +84,7 @@ class PredictionAccuracyDialog(BaseDialog):
             self.logger.info("预测跟踪服务初始化成功")
         except Exception as e:
             self.logger.error(f"初始化预测跟踪服务失败: {e}")
-            QMessageBox.critical(self, "错误", f"无法初始化预测跟踪服务: {e}")
+            show_user_error(self, "错误", e, context='无法初始化预测跟踪服务:', level='critical')
 
     def setup_ui(self):
         """设置用户界面"""
@@ -410,7 +411,7 @@ class PredictionAccuracyDialog(BaseDialog):
 
         except Exception as e:
             self.logger.error(f"更新趋势图表失败: {e}")
-            QMessageBox.critical(self, "错误", f"更新趋势图表失败: {e}")
+            show_user_error(self, "错误", e, context='更新趋势图表失败:', level='critical')
 
     def view_record_details(self):
         """查看记录详情"""

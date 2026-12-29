@@ -17,6 +17,7 @@ from PyQt5.QtCore import Qt, pyqtSignal
 from PyQt5.QtGui import QFont
 
 from .base_dialog import BaseDialog
+from core.utils.user_error import show_user_error
 
 logger = logger
 
@@ -334,7 +335,7 @@ class SettingsDialog(BaseDialog):
             self._update_duckdb_status()
         except Exception as e:
             logger.error(f"打开DuckDB高级配置失败: {e}")
-            QMessageBox.warning(self, "错误", f"无法打开DuckDB高级配置: {str(e)}")
+            show_user_error(self, "错误", e, context='无法打开DuckDB高级配置:', level='warning')
 
     def _create_gpu_config_tab(self) -> None:
         """创建GPU配置选项卡"""
@@ -487,7 +488,7 @@ class SettingsDialog(BaseDialog):
 
         except Exception as e:
             logger.error(f"打开AI预测配置失败: {e}")
-            QMessageBox.critical(self, "错误", f"无法打开AI预测配置: {e}")
+            show_user_error(self, "错误", e, context='无法打开AI预测配置:', level='critical')
 
     def _on_ai_config_changed_from_settings(self, config_key: str, config_value: dict):
         """从设置对话框处理AI配置变更"""
@@ -527,7 +528,7 @@ class SettingsDialog(BaseDialog):
 
         except Exception as e:
             logger.error(f"清理AI预测缓存失败: {e}")
-            QMessageBox.critical(self, "错误", f"清理缓存失败: {e}")
+            show_user_error(self, "错误", e, context='清理缓存失败:', level='critical')
 
     def _reload_ai_prediction_config(self) -> None:
         """重新加载AI预测配置"""
@@ -658,7 +659,7 @@ class SettingsDialog(BaseDialog):
 
         except Exception as e:
             logger.error(f"应用GPU配置失败: {e}")
-            QMessageBox.critical(self, "错误", f"应用GPU配置失败: {str(e)}")
+            show_user_error(self, "错误", e, context='应用GPU配置失败:', level='critical')
 
     def _reset_gpu_config(self) -> None:
         """重置GPU配置为默认值"""
@@ -674,7 +675,7 @@ class SettingsDialog(BaseDialog):
 
         except Exception as e:
             logger.error(f"重置GPU配置失败: {e}")
-            QMessageBox.critical(self, "错误", f"重置GPU配置失败: {str(e)}")
+            show_user_error(self, "错误", e, context='重置GPU配置失败:', level='critical')
 
     def _apply_duckdb_config_to_manager(self, memory_gb: int, threads: int) -> bool:
         """R288：将 GUI 配置注入全局 DuckDBConnectionManager（真正生效）
@@ -730,7 +731,7 @@ class SettingsDialog(BaseDialog):
 
         except Exception as e:
             logger.error(f"应用DuckDB快速配置失败: {e}")
-            QMessageBox.warning(self, "错误", f"应用配置失败: {str(e)}")
+            show_user_error(self, "错误", e, context='应用配置失败:', level='warning')
 
     def _reset_duckdb_config(self) -> None:
         """重置DuckDB配置为默认值"""
@@ -768,7 +769,7 @@ class SettingsDialog(BaseDialog):
 
         except Exception as e:
             logger.error(f"重置DuckDB配置失败: {e}")
-            QMessageBox.warning(self, "错误", f"重置配置失败: {str(e)}")
+            show_user_error(self, "错误", e, context='重置配置失败:', level='warning')
 
     def _update_duckdb_status(self) -> None:
         """更新DuckDB状态显示"""
@@ -1017,7 +1018,7 @@ class SettingsDialog(BaseDialog):
                 self.theme_combo.setCurrentText(theme_name)
 
             except Exception as e:
-                QMessageBox.critical(self, "错误", f"预览主题失败: {e}")
+                show_user_error(self, "错误", e, context='预览主题失败:', level='critical')
 
     def _on_import_theme(self) -> None:
         """导入主题"""
@@ -1046,7 +1047,7 @@ class SettingsDialog(BaseDialog):
                 QMessageBox.warning(self, "错误", "主题服务不可用")
 
         except Exception as e:
-            QMessageBox.critical(self, "错误", f"导入主题失败: {e}")
+            show_user_error(self, "错误", e, context='导入主题失败:', level='critical')
 
     def _on_export_theme(self) -> None:
         """导出主题"""
@@ -1077,7 +1078,7 @@ class SettingsDialog(BaseDialog):
                 QMessageBox.warning(self, "错误", "主题服务不可用")
 
         except Exception as e:
-            QMessageBox.critical(self, "错误", f"导出主题失败: {e}")
+            show_user_error(self, "错误", e, context='导出主题失败:', level='critical')
 
     def _on_delete_theme(self) -> None:
         """删除主题"""
@@ -1107,7 +1108,7 @@ class SettingsDialog(BaseDialog):
                     QMessageBox.warning(self, "错误", "主题服务不可用")
 
             except Exception as e:
-                QMessageBox.critical(self, "错误", f"删除主题失败: {e}")
+                show_user_error(self, "错误", e, context='删除主题失败:', level='critical')
 
     def _on_rename_theme(self) -> None:
         """重命名主题"""
@@ -1138,7 +1139,7 @@ class SettingsDialog(BaseDialog):
                     QMessageBox.warning(self, "错误", "主题服务不可用")
 
             except Exception as e:
-                QMessageBox.critical(self, "错误", f"重命名主题失败: {e}")
+                show_user_error(self, "错误", e, context='重命名主题失败:', level='critical')
 
     def _reload_theme_list(self):
         """刷新主题列表"""
@@ -1198,7 +1199,7 @@ class SettingsDialog(BaseDialog):
             self._apply_settings()
             QMessageBox.information(self, "设置", "设置已应用")
         except Exception as e:
-            QMessageBox.critical(self, "错误", f"应用设置失败: {e}")
+            show_user_error(self, "错误", e, context='应用设置失败:', level='critical')
 
     def _on_ok_clicked(self) -> None:
         """确定按钮点击"""
@@ -1206,7 +1207,7 @@ class SettingsDialog(BaseDialog):
             self._apply_settings()
             self.accept()
         except Exception as e:
-            QMessageBox.critical(self, "错误", f"保存设置失败: {e}")
+            show_user_error(self, "错误", e, context='保存设置失败:', level='critical')
 
     def _apply_settings(self) -> None:
         """应用设置"""

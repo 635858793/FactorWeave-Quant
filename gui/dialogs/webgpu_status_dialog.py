@@ -22,6 +22,7 @@ from PyQt5.QtCore import Qt, pyqtSignal, QTimer
 from PyQt5.QtGui import QFont, QIcon, QPalette, QColor
 
 from .base_dialog import BaseDialog
+from core.utils.user_error import show_user_error
 
 
 class WebGPUStatusDialog(BaseDialog):
@@ -166,7 +167,7 @@ class WebGPUStatusDialog(BaseDialog):
 
         except Exception as e:
             logger.error(f"加载WebGPU状态失败: {e}")
-            QMessageBox.critical(self, "错误", f"加载WebGPU状态失败: {e}")
+            show_user_error(self, "错误", e, context='加载WebGPU状态失败:', level='critical')
 
     def _test_rendering(self):
         """测试WebGPU渲染"""
@@ -187,7 +188,7 @@ class WebGPUStatusDialog(BaseDialog):
 
         except Exception as e:
             logger.error(f"测试渲染失败: {e}")
-            QMessageBox.critical(self, "错误", f"测试渲染失败: {e}")
+            show_user_error(self, "错误", e, context='测试渲染失败:', level='critical')
 
     def _test_webgpu_render(self) -> bool:
         """执行WebGPU渲染测试"""

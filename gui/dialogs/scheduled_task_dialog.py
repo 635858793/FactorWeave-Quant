@@ -28,6 +28,7 @@ from typing import Optional, List, Dict, Any
 from datetime import datetime
 
 from .base_dialog import BaseDialog
+from core.utils.user_error import show_user_error
 
 try:
     from croniter import croniter
@@ -677,7 +678,7 @@ class ScheduledTaskDialog(BaseDialog):
 
         except Exception as e:
             logger.error(f"保存定时任务配置失败: {e}")
-            QMessageBox.critical(self, "错误", f"保存失败: {e}")
+            show_user_error(self, "错误", e, context='保存失败:', level='critical')
 
     def _load_scheduled_tasks(self):
         """加载已配置的定时任务"""
@@ -742,7 +743,7 @@ class ScheduledTaskDialog(BaseDialog):
 
         except Exception as e:
             logger.error(f"编辑定时任务失败: {e}")
-            QMessageBox.critical(self, "错误", f"编辑失败: {e}")
+            show_user_error(self, "错误", e, context='编辑失败:', level='critical')
 
     def _parse_cron_and_update_ui(self, cron: str):
         """解析Cron表达式并更新UI"""
@@ -841,7 +842,7 @@ class ScheduledTaskDialog(BaseDialog):
 
             except Exception as e:
                 logger.error(f"删除定时配置失败: {e}")
-                QMessageBox.critical(self, "错误", f"删除失败: {e}")
+                show_user_error(self, "错误", e, context='删除失败:', level='critical')
 
     def _trigger_selected_now(self):
         """立即执行选中的任务"""
@@ -879,7 +880,7 @@ class ScheduledTaskDialog(BaseDialog):
                     logger.info("导入引擎自动创建成功")
                 except Exception as e:
                     logger.error(f"创建导入引擎失败: {e}")
-                    QMessageBox.warning(self, "错误", f"导入引擎创建失败: {e}")
+                    show_user_error(self, "错误", e, context='导入引擎创建失败:', level='warning')
                     return
 
             start_task = getattr(engine, 'start_task', None)
@@ -895,4 +896,4 @@ class ScheduledTaskDialog(BaseDialog):
 
         except Exception as e:
             logger.error(f"立即执行任务失败: {e}")
-            QMessageBox.critical(self, "错误", f"执行失败: {e}")
+            show_user_error(self, "错误", e, context='执行失败:', level='critical')

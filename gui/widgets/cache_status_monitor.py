@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
+from core.utils.user_error import show_user_error
 
 """
 缓存状态监控组件
@@ -1178,7 +1179,7 @@ class CacheStatusMonitor(QWidget):
                 logger.info("用户手动清除了缓存")
 
             except Exception as e:
-                QMessageBox.critical(self, "清除失败", f"缓存清除失败: {e}")
+                show_user_error(self, "清除失败", e, context='缓存清除失败:', level='critical')
                 logger.error(f"缓存清除失败: {e}")
 
     def optimize_cache(self):
@@ -1192,7 +1193,7 @@ class CacheStatusMonitor(QWidget):
             logger.info("用户手动触发了缓存优化")
 
         except Exception as e:
-            QMessageBox.critical(self, "优化失败", f"缓存优化失败: {e}")
+            show_user_error(self, "优化失败", e, context='缓存优化失败:', level='critical')
             logger.error(f"缓存优化失败: {e}")
 
     def apply_strategy_config(self):
@@ -1225,7 +1226,7 @@ class CacheStatusMonitor(QWidget):
                 QMessageBox.warning(self, "配置失败", "缓存配置更新失败")
 
         except Exception as e:
-            QMessageBox.critical(self, "配置失败", f"策略配置应用失败: {e}")
+            show_user_error(self, "配置失败", e, context='策略配置应用失败:', level='critical')
             logger.error(f"策略配置应用失败: {e}")
 
     def reset_strategy_config(self):

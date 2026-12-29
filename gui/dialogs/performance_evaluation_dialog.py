@@ -24,6 +24,7 @@ from PyQt5.QtCore import Qt, pyqtSignal, QThread, QDate, QTimer
 from PyQt5.QtGui import QFont, QPixmap, QPalette, QIcon
 
 from .base_dialog import BaseDialog
+from core.utils.user_error import show_user_error
 
 
 class PerformanceEvaluationDialog(BaseDialog):
@@ -556,7 +557,7 @@ class PerformanceEvaluationDialog(BaseDialog):
 
         except Exception as e:
             self.logger.error(f"开始评估失败: {e}")
-            QMessageBox.critical(self, "错误", f"开始评估失败: {e}")
+            show_user_error(self, "错误", e, context='开始评估失败:', level='critical')
 
     def get_evaluation_settings(self):
         """获取评估设置"""
@@ -822,7 +823,7 @@ class PerformanceEvaluationDialog(BaseDialog):
 
         except Exception as e:
             self.logger.error(f"保存报告失败: {e}")
-            QMessageBox.critical(self, "错误", f"保存报告失败: {e}")
+            show_user_error(self, "错误", e, context='保存报告失败:', level='critical')
 
     def export_data(self):
         """导出数据"""
@@ -838,7 +839,7 @@ class PerformanceEvaluationDialog(BaseDialog):
 
         except Exception as e:
             self.logger.error(f"导出数据失败: {e}")
-            QMessageBox.critical(self, "错误", f"导出数据失败: {e}")
+            show_user_error(self, "错误", e, context='导出数据失败:', level='critical')
 
     def set_evaluator(self, evaluator):
         """设置性能评估器"""
