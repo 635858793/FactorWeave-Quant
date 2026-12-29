@@ -26,6 +26,7 @@ from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg as FigureCanvas
 from matplotlib.figure import Figure
 
 from .base_dialog import BaseDialog
+from core.utils.user_error import show_user_error
 
 
 class ModelTrainingDialog(BaseDialog):
@@ -78,7 +79,7 @@ class ModelTrainingDialog(BaseDialog):
             self.logger.info("训练服务初始化成功")
         except Exception as e:
             self.logger.error(f"初始化训练服务失败: {e}")
-            QMessageBox.critical(self, "错误", f"无法初始化训练服务: {e}")
+            show_user_error(self, "错误", e, context='无法初始化训练服务:', level='critical')
 
     def setup_ui(self):
         """设置用户界面"""
@@ -257,7 +258,7 @@ class ModelTrainingDialog(BaseDialog):
                 QMessageBox.information(self, "成功", f"训练任务创建成功: {task_id}")
                 self.load_tasks()
             except Exception as e:
-                QMessageBox.critical(self, "错误", f"创建训练任务失败: {e}")
+                show_user_error(self, "错误", e, context='创建训练任务失败:', level='critical')
                 self.logger.error(f"创建训练任务失败: {e}")
 
     def load_tasks(self):
@@ -476,7 +477,7 @@ class ModelTrainingDialog(BaseDialog):
             else:
                 QMessageBox.warning(self, "警告", "启动训练任务失败")
         except Exception as e:
-            QMessageBox.critical(self, "错误", f"启动训练任务失败: {e}")
+            show_user_error(self, "错误", e, context='启动训练任务失败:', level='critical')
             self.logger.error(f"启动训练任务失败: {e}")
 
     def cancel_training(self, task_id: str):
@@ -491,7 +492,7 @@ class ModelTrainingDialog(BaseDialog):
                 else:
                     QMessageBox.warning(self, "警告", "取消训练任务失败")
         except Exception as e:
-            QMessageBox.critical(self, "错误", f"取消训练任务失败: {e}")
+            show_user_error(self, "错误", e, context='取消训练任务失败:', level='critical')
             self.logger.error(f"取消训练任务失败: {e}")
 
     def delete_training_task(self, task_id: str):
@@ -506,7 +507,7 @@ class ModelTrainingDialog(BaseDialog):
                 else:
                     QMessageBox.warning(self, "警告", "删除训练任务失败")
         except Exception as e:
-            QMessageBox.critical(self, "错误", f"删除训练任务失败: {e}")
+            show_user_error(self, "错误", e, context='删除训练任务失败:', level='critical')
             self.logger.error(f"删除训练任务失败: {e}")
 
     def view_task_details(self, task_id: str = None):
@@ -576,7 +577,7 @@ class ModelTrainingDialog(BaseDialog):
                 self.load_versions()
                 self.load_governance_data()
         except Exception as e:
-            QMessageBox.critical(self, "错误", f"设置当前版本失败: {e}")
+            show_user_error(self, "错误", e, context='设置当前版本失败:', level='critical')
             self.logger.error(f"设置当前版本失败: {e}")
 
     def compare_versions(self):
@@ -604,7 +605,7 @@ class ModelTrainingDialog(BaseDialog):
             dialog = VersionComparisonDialog(comparison, self)
             dialog.exec_()
         except Exception as e:
-            QMessageBox.critical(self, "错误", f"对比版本失败: {e}")
+            show_user_error(self, "错误", e, context='对比版本失败:', level='critical')
             self.logger.error(f"对比版本失败: {e}")
 
     def load_logs(self):
@@ -1023,7 +1024,7 @@ class CreateTrainingTaskDialog(QDialog):
                     json.dump(template_data, f, ensure_ascii=False, indent=2)
                 QMessageBox.information(self, "成功", f"模板已保存到: {filename}")
             except Exception as e:
-                QMessageBox.critical(self, "错误", f"保存模板失败: {e}")
+                show_user_error(self, "错误", e, context='保存模板失败:', level='critical')
 
     def load_template(self):
         """加载模板"""
@@ -1039,7 +1040,7 @@ class CreateTrainingTaskDialog(QDialog):
                 self._apply_template(template_data)
                 QMessageBox.information(self, "成功", "模板已加载")
             except Exception as e:
-                QMessageBox.critical(self, "错误", f"加载模板失败: {e}")
+                show_user_error(self, "错误", e, context='加载模板失败:', level='critical')
 
     def _apply_template(self, data: Dict[str, Any]):
         """应用模板数据"""

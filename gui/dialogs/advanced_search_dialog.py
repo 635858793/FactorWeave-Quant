@@ -19,6 +19,7 @@ from PyQt5.QtCore import Qt, pyqtSignal, QThread
 from PyQt5.QtGui import QFont
 
 from .base_dialog import BaseDialog
+from core.utils.user_error import show_user_error
 
 logger = logger
 
@@ -461,7 +462,7 @@ class AdvancedSearchDialog(BaseDialog):
 
         except Exception as e:
             logger.error(f"Failed to start search: {e}")
-            QMessageBox.critical(self, "搜索错误", f"启动搜索失败: {str(e)}")
+            show_user_error(self, "搜索错误", e, context='启动搜索失败:', level='critical')
 
     def _perform_real_search(self, search_params: Dict[str, Any]):
         """执行真实搜索"""
@@ -544,7 +545,7 @@ class AdvancedSearchDialog(BaseDialog):
 
         except Exception as e:
             logger.error(f"Failed to process search results: {e}")
-            QMessageBox.critical(self, "结果处理错误", f"处理搜索结果失败: {str(e)}")
+            show_user_error(self, "结果处理错误", e, context='处理搜索结果失败:', level='critical')
 
     def _on_search_error(self, error_msg: str):
         """搜索错误处理"""

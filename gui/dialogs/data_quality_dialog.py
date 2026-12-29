@@ -12,6 +12,7 @@ from datetime import datetime
 
 from .base_dialog import BaseDialog
 from core.real_data_provider import get_real_data_provider
+from core.utils.user_error import show_user_error
 
 logger = logger
 
@@ -188,7 +189,7 @@ class DataQualityDialog(BaseDialog):
 
         except Exception as e:
             logger.error(f"质量检查失败: {str(e)}")
-            QMessageBox.critical(self, "错误", f"质量检查失败: {str(e)}")
+            show_user_error(self, "错误", e, context='质量检查失败:', level='critical')
 
     def check_single_stock(self, stock_code: str):
         try:
@@ -554,5 +555,5 @@ class DataQualityDialog(BaseDialog):
 
         except Exception as e:
             logger.error(f"导出报告失败: {str(e)}")
-            QMessageBox.critical(self, "错误", f"导出报告失败: {str(e)}")
+            show_user_error(self, "错误", e, context='导出报告失败:', level='critical')
 

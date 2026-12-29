@@ -12,6 +12,7 @@ from PyQt5.QtWidgets import (
 from PyQt5.QtCore import Qt
 from PyQt5.QtGui import QKeySequence, QIcon
 import traceback
+from core.utils.user_error import show_user_error
 # (曾顶层导入 IntelligentConfigManager 但从未使用: 拖入 duckdb 等重链, 菜单栏导入即崩, 已移除)
 
 # 延迟导入主题管理器，避免在模块级别导入时崩溃
@@ -749,7 +750,7 @@ class MainMenuBar(QMenuBar):
                 QMessageBox.information(self, "提示", "文件打开功能开发中，敬请期待。")
 
         except Exception as e:
-            QMessageBox.critical(self, "错误", f"打开文件失败: {str(e)}")
+            show_user_error(self, "错误", e, context='打开文件失败:', level='critical')
 
     def save_file(self):
         """Save current file"""
@@ -769,7 +770,7 @@ class MainMenuBar(QMenuBar):
                 QMessageBox.information(self, "提示", "文件另存为功能开发中，敬请期待。")
 
         except Exception as e:
-            QMessageBox.critical(self, "错误", f"保存文件失败: {str(e)}")
+            show_user_error(self, "错误", e, context='保存文件失败:', level='critical')
 
     def undo(self):
         """Undo last action"""
@@ -812,7 +813,7 @@ class MainMenuBar(QMenuBar):
             else:
                 QMessageBox.information(self, "分析", "分析功能已启动")
         except Exception as e:
-            QMessageBox.critical(self, "错误", f"启动分析失败: {str(e)}")
+            show_user_error(self, "错误", e, context='启动分析失败:', level='critical')
 
     def backtest(self):
         """Run backtest"""
@@ -832,7 +833,7 @@ class MainMenuBar(QMenuBar):
             
             QMessageBox.information(self, "回测", "请使用菜单栏的'专业回测'功能")
         except Exception as e:
-            QMessageBox.critical(self, "错误", f"启动回测失败: {str(e)}")
+            show_user_error(self, "错误", e, context='启动回测失败:', level='critical')
 
     def optimize(self):
         """Optimize parameters"""

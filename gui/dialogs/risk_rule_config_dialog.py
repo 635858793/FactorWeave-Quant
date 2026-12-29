@@ -16,6 +16,7 @@ from PyQt5.QtGui import QFont
 from loguru import logger
 
 from .base_dialog import BaseDialog
+from core.utils.user_error import show_user_error
 
 
 class RiskRuleConfigDialog(BaseDialog):
@@ -484,7 +485,7 @@ class RiskRuleConfigDialog(BaseDialog):
 
         except Exception as e:
             logger.error(f"保存规则失败: {e}")
-            QMessageBox.critical(self, "保存失败", f"保存规则时发生错误：{str(e)}")
+            show_user_error(self, "保存失败", e, context='保存规则时发生错误：', level='critical')
 
     def get_rule_data(self) -> Dict:
         """获取规则数据"""

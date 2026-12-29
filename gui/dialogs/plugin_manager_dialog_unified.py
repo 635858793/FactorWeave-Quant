@@ -43,6 +43,7 @@ from .base_dialog import BaseDialog
 # 导入核心服务
 from core.plugin_manager import PluginManager, PluginInfo, PluginStatus, PluginType, PluginCategory
 from core.plugin_types import PluginType, PluginCategory
+from core.utils.user_error import show_user_error
 
 try:
     from core.services.plugin_database_service import get_plugin_database_service
@@ -353,7 +354,7 @@ class PluginConfigDialog(QDialog):
 
         except Exception as e:
             logger.error(f"\u52a0\u8f7d\u63d2\u4ef6\u914d\u7f6e\u5931\u8d25: {e}")
-            QMessageBox.warning(self, "\u8b66\u544a", f"\u52a0\u8f7d\u914d\u7f6e\u5931\u8d25: {e}")
+            show_user_error(self, "\u8b66\u544a", e, context='加载配置失败:', level='warning')
 
     def _get_plugin_instance(self):
         """尝试获取插件实例"""
@@ -514,7 +515,7 @@ class PluginConfigDialog(QDialog):
 
         except Exception as e:
             logger.error(f"\u4fdd\u5b58\u914d\u7f6e\u5931\u8d25: {e}")
-            QMessageBox.critical(self, "\u9519\u8bef", f"\u4fdd\u5b58\u914d\u7f6e\u5931\u8d25: {e}")
+            show_user_error(self, "\u9519\u8bef", e, context='保存配置失败:', level='critical')
 
     def reset_config(self):
         """重置配置"""
@@ -995,7 +996,7 @@ class PluginManagerDialogUnified(BaseDialog):
 
         except Exception as e:
             logger.error(f"\u52a0\u8f7d\u63d2\u4ef6\u5217\u8868\u5931\u8d25: {e}")
-            QMessageBox.critical(self, "\u9519\u8bef", f"\u52a0\u8f7d\u63d2\u4ef6\u5217\u8868\u5931\u8d25: {e}")
+            show_user_error(self, "\u9519\u8bef", e, context='加载插件列表失败:', level='critical')
 
     def _get_actual_plugin_status(self, plugin_name: str, metadata: dict) -> PluginStatus:
         """获取插件的实际状态"""
@@ -1116,7 +1117,7 @@ class PluginManagerDialogUnified(BaseDialog):
         except Exception as e:
             logger.error(f"\u542f\u7528\u63d2\u4ef6\u5931\u8d25: {e}")
             self.add_log(f" \u542f\u7528\u63d2\u4ef6 '{plugin_name}' \u65f6\u53d1\u751f\u9519\u8bef: {str(e)}")
-            QMessageBox.critical(self, "\u9519\u8bef", f"\u542f\u7528\u63d2\u4ef6\u5931\u8d25: {e}")
+            show_user_error(self, "\u9519\u8bef", e, context='启用插件失败:', level='critical')
 
     def disable_plugin(self, plugin_name: str):
         """禁用插件"""
@@ -1148,7 +1149,7 @@ class PluginManagerDialogUnified(BaseDialog):
         except Exception as e:
             logger.error(f"\u7981\u7528\u63d2\u4ef6\u5931\u8d25: {e}")
             self.add_log(f" \u7981\u7528\u63d2\u4ef6 '{plugin_name}' \u65f6\u53d1\u751f\u9519\u8bef: {str(e)}")
-            QMessageBox.critical(self, "\u9519\u8bef", f"\u7981\u7528\u63d2\u4ef6\u5931\u8d25: {e}")
+            show_user_error(self, "\u9519\u8bef", e, context='禁用插件失败:', level='critical')
 
     def configure_plugin(self, plugin_name: str):
         """配置插件"""
@@ -1164,7 +1165,7 @@ class PluginManagerDialogUnified(BaseDialog):
 
         except Exception as e:
             logger.error(f"\u914d\u7f6e\u63d2\u4ef6\u5931\u8d25: {e}")
-            QMessageBox.critical(self, "\u9519\u8bef", f"\u914d\u7f6e\u63d2\u4ef6\u5931\u8d25: {e}")
+            show_user_error(self, "\u9519\u8bef", e, context='配置插件失败:', level='critical')
 
     def enable_all_plugins(self):
         """启用所有插件"""
@@ -1328,7 +1329,7 @@ class PluginManagerDialogUnified(BaseDialog):
 
         except Exception as e:
             logger.error(f"\u5237\u65b0\u6570\u636e\u6e90\u72b6\u6001\u5931\u8d25: {e}")
-            QMessageBox.critical(self, "\u9519\u8bef", f"\u5237\u65b0\u6570\u636e\u6e90\u72b6\u6001\u5931\u8d25: {e}")
+            show_user_error(self, "\u9519\u8bef", e, context='刷新数据源状态失败:', level='critical')
 
     def _populate_data_source_row(self, row: int, source_id: str, adapter):
         """填充数据源表格行"""
@@ -1411,7 +1412,7 @@ class PluginManagerDialogUnified(BaseDialog):
 
         except Exception as e:
             logger.error(f"\u6d4b\u8bd5\u6570\u636e\u6e90\u63d2\u4ef6\u5931\u8d25: {e}")
-            QMessageBox.critical(self, "\u9519\u8bef", f"\u6d4b\u8bd5\u6570\u636e\u6e90\u5931\u8d25: {e}")
+            show_user_error(self, "\u9519\u8bef", e, context='测试数据源失败:', level='critical')
 
     def test_all_data_sources(self):
         """测试所有数据源连接"""
@@ -1773,7 +1774,7 @@ class PluginManagerDialogUnified(BaseDialog):
 
         except Exception as e:
             logger.error(f"\u5bfc\u51fa\u914d\u7f6e\u5931\u8d25: {e}")
-            QMessageBox.critical(self, "\u9519\u8bef", f"\u5bfc\u51fa\u914d\u7f6e\u5931\u8d25: {e}")
+            show_user_error(self, "\u9519\u8bef", e, context='导出配置失败:', level='critical')
 
     def import_all_configs(self):
         """导入插件配置"""
@@ -1794,7 +1795,7 @@ class PluginManagerDialogUnified(BaseDialog):
 
         except Exception as e:
             logger.error(f"\u5bfc\u5165\u914d\u7f6e\u5931\u8d25: {e}")
-            QMessageBox.critical(self, "\u9519\u8bef", f"\u5bfc\u5165\u914d\u7f6e\u5931\u8d25: {e}")
+            show_user_error(self, "\u9519\u8bef", e, context='导入配置失败:', level='critical')
 
     # ========================================================================
     # 日志功能

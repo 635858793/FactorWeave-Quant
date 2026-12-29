@@ -24,6 +24,7 @@ from PyQt5.QtCore import Qt, QThread, pyqtSignal
 from PyQt5.QtGui import QFont
 
 from .base_dialog import BaseDialog
+from core.utils.user_error import show_user_error
 
 # 尝试导入可视化库
 try:
@@ -477,7 +478,7 @@ class QualityReportDialog(BaseDialog):
                 QMessageBox.information(self, "导出成功", f"报告已导出到: {file_path}")
 
         except Exception as e:
-            QMessageBox.critical(self, "导出失败", f"导出失败: {str(e)}")
+            show_user_error(self, "导出失败", e, context='导出失败:', level='critical')
 
 def show_quality_report_dialog(reports: List[Dict[str, Any]], parent=None):
     """显示数据质量报告对话框"""

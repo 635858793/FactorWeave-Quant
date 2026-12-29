@@ -20,6 +20,7 @@ from PyQt5.QtWidgets import (
 )
 from PyQt5.QtCore import Qt, pyqtSignal, QTimer
 from PyQt5.QtGui import QFont, QIcon
+from core.utils.user_error import show_user_error
 
 logger = logger
 
@@ -616,7 +617,7 @@ class AIPredictionConfigDialog(BaseDialog):
         except Exception as e:
             logger.error(f"应用配置失败: {e}")
             self.status_label.setText(f" 应用配置失败: {e}")
-            QMessageBox.critical(self, "错误", f"保存配置失败: {e}")
+            show_user_error(self, "错误", e, context='保存配置失败:', level='critical')
 
     def reset_to_defaults(self):
         """重置为默认配置"""
@@ -640,7 +641,7 @@ class AIPredictionConfigDialog(BaseDialog):
             except Exception as e:
                 logger.error(f"重置配置失败: {e}")
                 self.status_label.setText(f" 重置失败: {e}")
-                QMessageBox.critical(self, "错误", f"重置配置失败: {e}")
+                show_user_error(self, "错误", e, context='重置配置失败:', level='critical')
 
     def export_config(self):
         """导出配置"""
@@ -662,7 +663,7 @@ class AIPredictionConfigDialog(BaseDialog):
             except Exception as e:
                 logger.error(f"导出配置失败: {e}")
                 self.status_label.setText(f" 导出失败: {e}")
-                QMessageBox.critical(self, "错误", f"导出配置失败: {e}")
+                show_user_error(self, "错误", e, context='导出配置失败:', level='critical')
 
     def import_config(self):
         """导入配置"""
@@ -692,7 +693,7 @@ class AIPredictionConfigDialog(BaseDialog):
                 except Exception as e:
                     logger.error(f"导入配置失败: {e}")
                     self.status_label.setText(f" 导入失败: {e}")
-                    QMessageBox.critical(self, "错误", f"导入配置失败: {e}")
+                    show_user_error(self, "错误", e, context='导入配置失败:', level='critical')
 
     def load_history(self):
         """加载配置历史"""

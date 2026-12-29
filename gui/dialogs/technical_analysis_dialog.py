@@ -21,6 +21,7 @@ from PyQt5.QtGui import QFont
 from core.indicator_service import calculate_indicator
 
 from .base_dialog import BaseDialog
+from core.utils.user_error import show_user_error
 
 logger = logger
 
@@ -211,7 +212,7 @@ class TechnicalAnalysisDialog(BaseDialog):
 
         except Exception as e:
             logger.error(f"计算技术指标失败: {e}")
-            QMessageBox.critical(self, "错误", f"计算技术指标失败: {e}")
+            show_user_error(self, "错误", e, context='计算技术指标失败:', level='critical')
 
     def _calculate_rsi(self, prices: pd.Series, period: int = 14) -> pd.Series:
         """计算RSI指标"""
@@ -328,4 +329,4 @@ class TechnicalAnalysisDialog(BaseDialog):
 
         except Exception as e:
             logger.error(f"导出分析结果失败: {e}")
-            QMessageBox.critical(self, "错误", f"导出分析结果失败: {e}")
+            show_user_error(self, "错误", e, context='导出分析结果失败:', level='critical')

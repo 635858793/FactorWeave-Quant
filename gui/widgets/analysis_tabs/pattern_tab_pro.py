@@ -22,6 +22,7 @@ from core.events.types import PatternSignalsDisplayEvent
 from analysis.pattern_manager import PatternManager
 from gui.widgets.chart_mixins.signal_mixin import PatternStyleManager
 from core.services.backtest_result_manager import BacktestResultManager, BacktestResult
+from core.utils.user_error import show_user_error
 
 logger = logger
 
@@ -2506,7 +2507,7 @@ class PatternAnalysisTabPro(BaseAnalysisTab):
 
         except Exception as e:
             self.progress_bar.setVisible(False)
-            QMessageBox.critical(self, "错误", f"启动分析失败: {str(e)}")
+            show_user_error(self, "错误", e, context='启动分析失败:', level='critical')
             logger.error(f"[PatternAnalysisTabPro] 一键分析失败: {e}")
 
     def update_progress(self, value, message):
@@ -2572,7 +2573,7 @@ class PatternAnalysisTabPro(BaseAnalysisTab):
             logger.error(f" 处理分析结果失败: {e}")
             logger.error(traceback.format_exc())
 
-            QMessageBox.critical(self, "错误", f"处理分析结果失败: {e}")
+            show_user_error(self, "错误", e, context='处理分析结果失败:', level='critical')
 
     def on_analysis_error(self, error_message):
         """分析错误处理"""
@@ -3399,7 +3400,7 @@ class PatternAnalysisTabPro(BaseAnalysisTab):
             if hasattr(self, 'progress_bar'):
                 self.progress_bar.setVisible(False)
 
-            QMessageBox.critical(self, "错误", f"专业扫描启动失败: {e}")
+            show_user_error(self, "错误", e, context='专业扫描启动失败:', level='critical')
 
     def show_pattern_statistics(self):
         """显示形态统计分析对话框"""
@@ -3595,7 +3596,7 @@ class PatternAnalysisTabPro(BaseAnalysisTab):
             QMessageBox.information(dialog, "成功", "数据已刷新，请重新打开形态统计分析")
             dialog.accept()
         except Exception as e:
-            QMessageBox.warning(dialog, "错误", f"刷新失败: {str(e)}")
+            show_user_error(dialog, "错误", e, context='刷新失败:', level='warning')
 
     def _professional_scan_async(self):
         """异步专业扫描 - 修复版"""
@@ -4797,7 +4798,7 @@ class PatternAnalysisTabPro(BaseAnalysisTab):
 
         except Exception as e:
             logger.error(f"打开AI配置对话框失败: {e}")
-            QMessageBox.critical(self, "错误", f"无法打开AI配置对话框: {e}")
+            show_user_error(self, "错误", e, context='无法打开AI配置对话框:', level='critical')
 
     def _on_ai_config_changed(self, config_key: str, config_value: dict):
         """AI配置变更处理"""

@@ -51,8 +51,13 @@ class TaskExecutor:
         logger.info("任务执行器初始化完成")
     
     def start_scheduler(self):
-        """启动优先级调度器"""
+        """启动优先级调度器; 无运行 loop 时延迟到 submit_task (同步依赖在线程池执行)"""
         if self._scheduler_task is None or self._scheduler_task.done():
+            try:
+                asyncio.get_running_loop()
+            except RuntimeError:
+                self._scheduler_task = None
+                return
             self._scheduler_task = asyncio.create_task(self._priority_scheduler())
             logger.info("优先级任务调度器已启动")
     
@@ -82,6 +87,7 @@ class TaskExecutor:
             raise ValueError(f"duplicate/empty task_id: {task_id!r}")
         if isinstance(priority,bool) or not (1<=int(priority)<=10): raise ValueError("priority 1-10")
         if isinstance(timeout,bool) or not (1<=float(timeout)<=3600): raise ValueError("timeout 1-3600")
+        self.start_scheduler()
         self._seen_ids.add(task_id)
         if len(self._seen_ids)>10000: self._seen_ids=set(list(self._seen_ids)[-5000:])
         future: asyncio.Future = asyncio.Future()

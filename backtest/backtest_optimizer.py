@@ -246,6 +246,15 @@ class VectorizedBacktestEngine:
             return data.index.date.map(lambda d: d.toordinal()).values.astype(np.int64) \
                 if hasattr(data.index.date, 'map') else np.array(
                     [d.toordinal() for d in data.index.date], dtype=np.int64)
+        # int YYYYMMDD index: to_datetime would parse as ns epoch
+        try:
+            _iv = [int(x) for x in data.index]
+            if _iv and all(19000101 <= x <= 21001231 for x in _iv):
+                return pd.to_datetime([str(x) for x in _iv], format='%Y%m%d').date.map(
+                    lambda d: d.toordinal()).values.astype(np.int64) if hasattr(pd.to_datetime([str(_iv[0])], format='%Y%m%d'), 'date') else np.array(
+                    [d.toordinal() for d in pd.to_datetime([str(x) for x in _iv], format='%Y%m%d').date], dtype=np.int64)
+        except Exception:
+            pass
         # string/datetime-like index: parse it, never arange (intraday bars
         # would become distinct days and bypass T+1)
         try:
@@ -285,6 +294,7 @@ class VectorizedBacktestEngine:
         current_capital = initial_capital
         entry_price = 0.0
         holding_days = 0
+        buy_day = -1
         use_stop_loss = stop_loss_pct >= 0
         use_take_profit = take_profit_pct >= 0
         use_max_holding = max_holding_periods >= 0
@@ -309,7 +319,7 @@ class VectorizedBacktestEngine:
                     fee = max(value * commission_pct, min_commission) + value * (stamp_tax_pct + transfer_fee_pct)
                     current_capital += value - fee
                     current_position = 0.0
-            elif current_position < 0 and (can_buy is None or can_buy[i]):
+            elif current_position < 0 and (can_buy is None or can_buy[i]) and (bar_day is None or bar_day[i] > buy_day):
                 if (use_stop_loss and price >= entry_price * (1 + stop_loss_pct)) or \
                    (use_take_profit and price <= entry_price * (1 - take_profit_pct)) or \
                    (use_max_holding and holding_days >= max_holding_periods):
@@ -328,7 +338,7 @@ class VectorizedBacktestEngine:
                 current_capital += value - fee
                 current_position = 0.0
                 exit_reason = 4
-            elif current_position < 0 and signal == 1 and (can_buy is None or can_buy[i]):
+            elif current_position < 0 and signal == 1 and (can_buy is None or can_buy[i]) and (bar_day is None or bar_day[i] > buy_day):
                 exec_price = price * (1.0 + slippage_pct)
                 value = abs(current_position) * exec_price
                 fee = max(value * commission_pct, min_commission) + value * transfer_fee_pct
@@ -408,6 +418,14 @@ class VectorizedBacktestEngine:
                 raise ValueError("价格数据包含NaN或无穷大值")
             if np.any(np.isnan(signals)) or np.any(np.isinf(signals)):
                 raise ValueError("信号数据包含NaN或无穷大值")
+            if np.any(prices <= 0):
+                raise ValueError("价格必须为正")
+            if not (0 < float(position_size) <= 1):
+                raise ValueError("position_size 必须在 (0,1]")
+            if float(initial_capital) <= 0:
+                raise ValueError("initial_capital 必须为正")
+            if not set(np.unique(signals)).issubset({-1.0, 0.0, 1.0}):
+                raise ValueError("信号只能为 -1/0/1")
 
             sl_pct = -1.0 if stop_loss_pct is None else float(stop_loss_pct)
             tp_pct = -1.0 if take_profit_pct is None else float(take_profit_pct)
@@ -476,6 +494,14 @@ class VectorizedBacktestEngine:
                 raise ValueError("价格数据包含NaN或无穷大值")
             if np.any(np.isnan(signals)) or np.any(np.isinf(signals)):
                 raise ValueError("信号数据包含NaN或无穷大值")
+            if np.any(prices <= 0):
+                raise ValueError("价格必须为正")
+            if not (0 < float(position_size) <= 1):
+                raise ValueError("position_size 必须在 (0,1]")
+            if float(initial_capital) <= 0:
+                raise ValueError("initial_capital 必须为正")
+            if not set(np.unique(signals)).issubset({-1.0, 0.0, 1.0}):
+                raise ValueError("信号只能为 -1/0/1")
 
             can_buy, can_sell = self._tradeability_arrays(data, prices, code)
             cm = resolve_cost_model(cost_model, commission_pct=commission_pct,

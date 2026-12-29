@@ -10,6 +10,7 @@ from PyQt5.QtGui import QColor
 from loguru import logger
 from datetime import datetime
 from typing import List, Dict, Any
+from core.utils.user_error import show_user_error
 
 
 class NodeStatsWorker(QThread):
@@ -282,7 +283,7 @@ class DistributedNodeMonitorDialog(BaseDialog):
 
         except Exception as e:
             logger.error(f"刷新节点列表失败: {e}")
-            QMessageBox.warning(self, "错误", f"刷新节点列表失败: {e}")
+            show_user_error(self, "错误", e, context='刷新节点列表失败:', level='warning')
 
     def _format_uptime(self, seconds: int) -> str:
         """格式化运行时间"""
@@ -326,7 +327,7 @@ class DistributedNodeMonitorDialog(BaseDialog):
 
             except Exception as e:
                 logger.error(f"添加节点失败: {e}")
-                QMessageBox.critical(self, "错误", f"添加节点失败: {e}")
+                show_user_error(self, "错误", e, context='添加节点失败:', level='critical')
 
     def remove_node(self):
         """移除节点"""
@@ -353,7 +354,7 @@ class DistributedNodeMonitorDialog(BaseDialog):
                     QMessageBox.warning(self, "失败", "移除节点失败")
             except Exception as e:
                 logger.error(f"移除节点失败: {e}")
-                QMessageBox.critical(self, "错误", f"移除节点失败: {e}")
+                show_user_error(self, "错误", e, context='移除节点失败:', level='critical')
 
     def test_node(self):
         """测试节点连接"""
@@ -390,7 +391,7 @@ class DistributedNodeMonitorDialog(BaseDialog):
 
         except Exception as e:
             logger.error(f"测试节点失败: {e}")
-            QMessageBox.critical(self, "错误", f"测试节点失败: {e}")
+            show_user_error(self, "错误", e, context='测试节点失败:', level='critical')
 
     def toggle_auto_refresh(self):
         """切换自动刷新"""

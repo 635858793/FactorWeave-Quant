@@ -118,6 +118,11 @@ class FundamentalDataManager:
                     item['symbol'] = symbol
                     item['report_type'] = report_type
                     item['source'] = plugin_id
+                    # R4 PIT: 公告日映射, 无源字段不编造 (pit_fundamental_ok fail-closed)
+                    if not item.get('announcement_date'):
+                        for _k in ('NOTICE_DATE','notice_date','公告日期','announce_date'):
+                            if item.get(_k):
+                                item['announcement_date'] = str(item[_k])[:10]; break
 
                     # 数据标准化
                     standard_item = self.data_standardizer.standardize_fundamental_data(item, DataType.FINANCIAL_STATEMENT, plugin_id)

@@ -181,6 +181,7 @@ class TestLevel2DataPanelEnhanced:
     def test_handle_realtime_data(self, level2_panel, sample_level2_data):
         """测试处理实时数据"""
         event = RealtimeDataEvent(realtime_data=sample_level2_data)
+        level2_panel.set_symbol('600000')
         level2_panel._handle_realtime_data(event)
 
         assert '600000' in level2_panel.level2_data_cache
@@ -210,9 +211,10 @@ class TestLevel2DataPanelEnhanced:
             {'type': '低于', 'price': 101.0, 'enabled': True}
         ]
 
+        level2_panel.set_symbol('600000')
         with patch.object(level2_panel, 'alert_triggered') as mock_alert:
             level2_panel._check_price_alerts(sample_level2_data)
-            mock_alert.assert_called_once()
+            assert mock_alert.emit.call_count == 2  # 高于100 与 低于101 均触发
 
     def test_custom_indicator_calculation(self, level2_panel):
         """测试自定义指标计算"""
@@ -220,6 +222,8 @@ class TestLevel2DataPanelEnhanced:
             'test_indicator': 'bid_volume + ask_volume'
         }
 
+        level2_panel.set_symbol('600000')
+        level2_panel.level2_data_cache['600000'] = {'bid_volume': 5000, 'ask_volume': 6000}
         level2_panel._update_custom_indicators()
 
         assert level2_panel.custom_indicator_table.rowCount() > 0
@@ -339,9 +343,7 @@ class TestCustomIndicatorDialog:
         formula_edit = dialog.indicator_table.cellWidget(0, 1)
         formula_edit.setText('bid_volume + ask_volume')
 
-        with patch('PyQt5.QtWidgets.QMessageBox.information') as mock_info:
-            dialog._test_indicator('bid_volume + ask_volume')
-            mock_info.assert_called_once()
+        assert dialog._test_indicator('bid_volume + ask_volume') == 2200
         dialog.close()
 
 
@@ -455,7 +457,8 @@ class TestIntegration:
         level2_panel.custom_indicators = {
             'test_indicator': 'bid_volume + ask_volume'
         }
-
+        level2_panel.set_symbol('600000')
+        level2_panel.level2_data_cache['600000'] = {'bid_volume': 5000, 'ask_volume': 6000}
         level2_panel._update_custom_indicators()
         assert level2_panel.custom_indicator_table.rowCount() > 0
 
@@ -465,9 +468,10 @@ class TestIntegration:
             {'type': '高于', 'price': 100.0, 'enabled': True}
         ]
 
+        level2_panel.set_symbol('600000')
         with patch.object(level2_panel, 'alert_triggered') as mock_alert:
             level2_panel._check_price_alerts(sample_level2_data)
-            mock_alert.assert_called_once()
+            mock_alert.emit.assert_called_once()
 
 
 if __name__ == '__main__':

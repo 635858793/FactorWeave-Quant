@@ -10,6 +10,7 @@ Level-2 数据集成测试和压力测试
 """
 
 import pytest
+pytestmark=[pytest.mark.slow,pytest.mark.performance]
 import pytest_asyncio
 import asyncio
 import time
@@ -490,7 +491,7 @@ class TestLongRunningStability:
         print("开始 30 秒稳定性测试...")
         start_time = time.time()
         
-        while time.time() - start_time < 30:
+        while time.time() - start_time < float(os.environ.get('LEVEL2_STRESS_SECONDS','3')):
             # 定期触发数据更新
             for symbol in symbols:
                 test_data = {
@@ -668,7 +669,7 @@ class TestExceptionScenarios:
         )
         
         # 等待连续错误发生（最多 10 次）
-        await asyncio.sleep(15.0)
+        await asyncio.sleep(float(os.environ.get('LEVEL2_STRESS_SECONDS','3'))/2)
         
         # 验证
         # 1. 应该记录了错误

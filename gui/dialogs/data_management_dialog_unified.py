@@ -51,6 +51,7 @@ from PyQt5.QtGui import QFont, QPalette, QColor, QIcon
 from loguru import logger
 
 from .base_dialog import BaseDialog
+from core.utils.user_error import show_user_error
 
 logger = logger.bind(module=__name__)
 
@@ -1092,7 +1093,7 @@ class UnifiedDataManagementDialog(BaseDialog):
                 QMessageBox.warning(self, "连接测试", f"连接 {provider_name} 测试失败，请检查密钥和网络")
         except Exception as e:
             logger.warning(f"连接测试异常: {e}")
-            QMessageBox.warning(self, "连接测试", f"连接测试失败: {e}")
+            show_user_error(self, "连接测试", e, context='连接测试失败:', level='warning')
     
     def _start_import(self):
         """开始数据导入"""
@@ -1136,7 +1137,7 @@ class UnifiedDataManagementDialog(BaseDialog):
         """导入失败"""
         self.import_progress_bar.setVisible(False)
         self.import_progress_label.setText("导入失败")
-        QMessageBox.critical(self, "导入失败", f"导入失败: {error}")
+        show_user_error(self, "导入失败", error, context='导入失败:', level='critical')
     
     def load_import_history(self):
         self.history_table.setRowCount(0)
@@ -1290,7 +1291,7 @@ class UnifiedDataManagementDialog(BaseDialog):
             QMessageBox.information(self, "导出", f"开始导出到: {file_path}")
         except Exception as e:
             logger.warning(f"基础导出失败: {e}")
-            QMessageBox.warning(self, "导出失败", f"导出失败: {e}")
+            show_user_error(self, "导出失败", e, context='导出失败:', level='warning')
     
     def _start_advanced_export(self):
         file_path = self.advanced_file_path_edit.text().strip()
@@ -1332,7 +1333,7 @@ class UnifiedDataManagementDialog(BaseDialog):
             QMessageBox.information(self, "导出", f"开始高级导出到: {file_path}")
         except Exception as e:
             logger.warning(f"高级导出失败: {e}")
-            QMessageBox.warning(self, "导出失败", f"导出失败: {e}")
+            show_user_error(self, "导出失败", e, context='导出失败:', level='warning')
     
     def _scan_databases(self):
         self.db_progress_bar.setVisible(True)
@@ -1392,7 +1393,7 @@ class UnifiedDataManagementDialog(BaseDialog):
             QMessageBox.information(self, "备份数据库", "数据库备份完成")
         except Exception as e:
             logger.error(f"备份数据库失败: {e}")
-            QMessageBox.warning(self, "备份数据库", f"备份数据库失败: {e}")
+            show_user_error(self, "备份数据库", e, context='备份数据库失败:', level='warning')
 
     def _optimize_database(self):
         """优化数据库"""
@@ -1410,7 +1411,7 @@ class UnifiedDataManagementDialog(BaseDialog):
             QMessageBox.information(self, "优化数据库", "数据库优化完成")
         except Exception as e:
             logger.error(f"优化数据库失败: {e}")
-            QMessageBox.warning(self, "优化数据库", f"优化数据库失败: {e}")
+            show_user_error(self, "优化数据库", e, context='优化数据库失败:', level='warning')
 
     def _cleanup_database(self):
         """清理数据库"""
@@ -1421,7 +1422,7 @@ class UnifiedDataManagementDialog(BaseDialog):
             QMessageBox.information(self, "清理数据库", f"清理完成，共清理 {removed_count} 个历史任务")
         except Exception as e:
             logger.error(f"清理数据库失败: {e}")
-            QMessageBox.warning(self, "清理数据库", f"清理数据库失败: {e}")
+            show_user_error(self, "清理数据库", e, context='清理数据库失败:', level='warning')
 
     def _load_data_sources(self):
         self.sources_table.setRowCount(0)
@@ -1461,7 +1462,7 @@ class UnifiedDataManagementDialog(BaseDialog):
                 QMessageBox.warning(self, "添加数据源", "添加数据源失败")
         except Exception as e:
             logger.error(f"添加数据源失败: {e}")
-            QMessageBox.warning(self, "添加数据源", f"添加数据源失败: {e}")
+            show_user_error(self, "添加数据源", e, context='添加数据源失败:', level='warning')
     
     def _edit_data_source(self):
         """编辑数据源（切换启用状态）"""
@@ -1490,7 +1491,7 @@ class UnifiedDataManagementDialog(BaseDialog):
                 QMessageBox.warning(self, "编辑数据源", "编辑数据源失败")
         except Exception as e:
             logger.error(f"编辑数据源失败: {e}")
-            QMessageBox.warning(self, "编辑数据源", f"编辑数据源失败: {e}")
+            show_user_error(self, "编辑数据源", e, context='编辑数据源失败:', level='warning')
     
     def _delete_data_source(self):
         """删除数据源"""
@@ -1519,7 +1520,7 @@ class UnifiedDataManagementDialog(BaseDialog):
                 QMessageBox.warning(self, "删除数据源", "删除数据源失败")
         except Exception as e:
             logger.error(f"删除数据源失败: {e}")
-            QMessageBox.warning(self, "删除数据源", f"删除数据源失败: {e}")
+            show_user_error(self, "删除数据源", e, context='删除数据源失败:', level='warning')
     
     def _test_data_source(self):
         """测试数据源连接"""
@@ -1533,7 +1534,7 @@ class UnifiedDataManagementDialog(BaseDialog):
                 QMessageBox.warning(self, "测试数据源连接", "数据源连接失败，请检查数据源配置")
         except Exception as e:
             logger.error(f"测试数据源连接失败: {e}")
-            QMessageBox.warning(self, "测试数据源连接", f"测试数据源连接失败: {e}")
+            show_user_error(self, "测试数据源连接", e, context='测试数据源连接失败:', level='warning')
     
     def _check_data_quality(self):
         try:
@@ -1585,7 +1586,7 @@ class UnifiedDataManagementDialog(BaseDialog):
         except Exception as e:
             logger.warning(f"数据质量检查失败: {e}")
             self.quality_progress.setValue(0)
-            QMessageBox.warning(self, "质量检查", f"数据质量检查失败: {e}")
+            show_user_error(self, "质量检查", e, context='数据质量检查失败:', level='warning')
 
     def _get_quality_sample_data(self):
         """R278：从数据库读取数据量最大的 symbol 的最近 K 线样本用于真实质量评估"""
@@ -1646,7 +1647,7 @@ class UnifiedDataManagementDialog(BaseDialog):
             QMessageBox.information(self, "数据问题诊断", "\n".join(lines))
         except Exception as e:
             logger.error(f"数据问题诊断失败: {e}")
-            QMessageBox.warning(self, "数据问题诊断", f"数据问题诊断失败: {e}")
+            show_user_error(self, "数据问题诊断", e, context='数据问题诊断失败:', level='warning')
     
     def load_statistics(self):
         try:

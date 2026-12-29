@@ -65,6 +65,7 @@ from core.coordinators.panel_coordinator import PanelCoordinator
 from core.coordinators.event_coordinator import EventCoordinator
 from core.coordinators.dialog_coordinator import DialogCoordinator
 from core.coordinators.theme_coordinator import ThemeCoordinator
+from core.utils.user_error import show_user_error
 
 
 
@@ -832,8 +833,7 @@ class MainWindowCoordinator(BaseCoordinator):
 
         except Exception as e:
             logger.error(f"系统设置失败: {e}")
-            QMessageBox.critical(self._main_window, "错误",
-                                 f"打开系统设置对话框失败: {str(e)}")
+            show_user_error(self._main_window, "错误", e, context='打开系统设置对话框失败:', level='critical')
 
     def _on_feature_control(self) -> None:
         """功能控制面板"""
@@ -854,8 +854,7 @@ class MainWindowCoordinator(BaseCoordinator):
 
         except Exception as e:
             logger.error(f"打开功能控制失败: {e}")
-            QMessageBox.critical(self._main_window, "错误",
-                                 f"打开功能控制失败: {str(e)}")
+            show_user_error(self._main_window, "错误", e, context='打开功能控制失败:', level='critical')
 
     def _on_settings_applied(self, settings: dict) -> None:
         """处理设置应用事件"""
@@ -877,7 +876,7 @@ class MainWindowCoordinator(BaseCoordinator):
 
         except Exception as e:
             logger.error(f"应用设置失败: {e}")
-            QMessageBox.critical(self._main_window, "错误", f"应用设置失败: {str(e)}")
+            show_user_error(self._main_window, "错误", e, context='应用设置失败:', level='critical')
 
     # 帮助菜单方法
     def _on_help(self) -> None:
@@ -896,7 +895,7 @@ class MainWindowCoordinator(BaseCoordinator):
             logger.info("打开帮助文档")
         except Exception as e:
             logger.error(f"帮助文档失败: {e}")
-            QMessageBox.warning(self._main_window, "错误", f"无法打开帮助文档: {e}")
+            show_user_error(self._main_window, "错误", e, context='无法打开帮助文档:', level='warning')
 
     def _on_shortcuts(self) -> None:
         """快捷键说明"""
@@ -986,8 +985,7 @@ FactorWeave-Quant  2.0 (重构版本)
             logger.error(f"节点管理失败: {e}")
             import traceback
             logger.error(traceback.format_exc())
-            QMessageBox.critical(self._main_window, "错误",
-                                 f"打开分布式节点监控失败: {str(e)}")
+            show_user_error(self._main_window, "错误", e, context='打开分布式节点监控失败:', level='critical')
 
     def _on_cloud_api(self) -> None:
         """云端API管理"""
@@ -1000,8 +998,7 @@ FactorWeave-Quant  2.0 (重构版本)
 
         except Exception as e:
             logger.error(f"云端API管理失败: {e}")
-            QMessageBox.critical(self._main_window, "错误",
-                                 f"打开云端API管理对话框失败: {str(e)}")
+            show_user_error(self._main_window, "错误", e, context='打开云端API管理对话框失败:', level='critical')
 
     def _on_plugin_manager(self, tab_name: str = None) -> None:
         """增强版插件管理器 - 统一的插件管理界面
@@ -1170,8 +1167,7 @@ FactorWeave-Quant  2.0 (重构版本)
 
         except Exception as e:
             logger.error(f"指标市场失败: {e}")
-            QMessageBox.critical(self._main_window, "错误",
-                                 f"打开指标市场对话框失败: {str(e)}")
+            show_user_error(self._main_window, "错误", e, context='打开指标市场对话框失败:', level='critical')
 
     def _on_batch_analysis(self) -> None:
         """批量分析"""
@@ -1207,8 +1203,7 @@ FactorWeave-Quant  2.0 (重构版本)
 
         except Exception as e:
             logger.error(f"批量分析失败: {e}")
-            QMessageBox.critical(self._main_window, "错误",
-                                 f"打开批量分析功能失败: {str(e)}")
+            show_user_error(self._main_window, "错误", e, context='打开批量分析功能失败:', level='critical')
 
     def _on_intelligent_model_selection(self) -> None:
         """智能模型选择"""
@@ -1247,8 +1242,7 @@ FactorWeave-Quant  2.0 (重构版本)
         except Exception as e:
             logger.error(f"智能模型选择失败: {e}")
             logger.error(traceback.format_exc())
-            QMessageBox.critical(self._main_window, "错误",
-                                 f"打开智能模型选择失败: {str(e)}")
+            show_user_error(self._main_window, "错误", e, context='打开智能模型选择失败:', level='critical')
 
     def _show_intelligent_model_selection_panel(self) -> None:
         """显示智能模型选择面板"""
@@ -1294,8 +1288,7 @@ FactorWeave-Quant  2.0 (重构版本)
 
         except Exception as e:
             logger.error(f"显示智能模型选择面板失败: {e}")
-            QMessageBox.critical(self._main_window, "错误",
-                                 f"打开智能模型选择面板失败: {str(e)}")
+            show_user_error(self._main_window, "错误", e, context='打开智能模型选择面板失败:', level='critical')
 
     def _on_intelligent_model_selection_dialog_closed(self):
         """智能模型选择对话框关闭时的回调"""
@@ -1326,14 +1319,12 @@ FactorWeave-Quant  2.0 (重构版本)
 
         except ImportError as e:
             logger.error(f"StrategyManagerDialog不可用: {e}")
-            QMessageBox.critical(self._main_window, "错误",
-                                 f"策略管理功能不可用: {str(e)}")
+            show_user_error(self._main_window, "错误", e, context='策略管理功能不可用:', level='critical')
             if hasattr(self, '_strategy_manager_dialog'):
                 self._strategy_manager_dialog = None
         except Exception as e:
             logger.error(f"策略管理失败: {e}")
-            QMessageBox.critical(self._main_window, "错误",
-                                 f"打开策略管理对话框失败: {str(e)}")
+            show_user_error(self._main_window, "错误", e, context='打开策略管理对话框失败:', level='critical')
             if hasattr(self, '_strategy_manager_dialog'):
                 self._strategy_manager_dialog = None
 
@@ -1401,8 +1392,7 @@ FactorWeave-Quant  2.0 (重构版本)
 
         except Exception as e:
             logger.error(f"打开交易监控窗口失败: {e}")
-            QMessageBox.critical(self._main_window, "错误",
-                                 f"打开交易监控窗口失败: {str(e)}")
+            show_user_error(self._main_window, "错误", e, context='打开交易监控窗口失败:', level='critical')
 
     def _on_order_management(self) -> None:
         """订单管理"""
@@ -1441,8 +1431,7 @@ FactorWeave-Quant  2.0 (重构版本)
 
         except Exception as e:
             logger.error(f"打开订单管理窗口失败: {e}")
-            QMessageBox.critical(self._main_window, "错误",
-                                 f"打开订单管理窗口失败: {str(e)}")
+            show_user_error(self._main_window, "错误", e, context='打开订单管理窗口失败:', level='critical')
 
     def _on_account_management(self) -> None:
         """账户管理"""
@@ -1482,8 +1471,7 @@ FactorWeave-Quant  2.0 (重构版本)
 
         except Exception as e:
             logger.error(f"打开账户管理窗口失败: {e}")
-            QMessageBox.critical(self._main_window, "错误",
-                                 f"打开账户管理窗口失败: {str(e)}")
+            show_user_error(self._main_window, "错误", e, context='打开账户管理窗口失败:', level='critical')
 
     def _on_portfolio_management(self) -> None:
         """投资组合管理"""
@@ -1520,8 +1508,7 @@ FactorWeave-Quant  2.0 (重构版本)
 
         except Exception as e:
             logger.error(f"打开投资组合管理对话框失败: {e}")
-            QMessageBox.critical(self._main_window, "错误",
-                                 f"打开投资组合管理对话框失败: {str(e)}")
+            show_user_error(self._main_window, "错误", e, context='打开投资组合管理对话框失败:', level='critical')
 
     def _on_optimization_dashboard(self) -> None:
         """显示优化仪表板"""
@@ -1582,8 +1569,7 @@ FactorWeave-Quant  2.0 (重构版本)
 
             def on_error_occurred(error):
                 progress.close()
-                QMessageBox.critical(
-                    self._main_window, "错误", f"一键优化失败: {error}")
+                show_user_error(self._main_window, "错误", error, context='一键优化失败:', level='critical')
                 logger.error(f"一键优化失败: {error}")
 
             def on_canceled():
@@ -1604,8 +1590,7 @@ FactorWeave-Quant  2.0 (重构版本)
 
         except Exception as e:
             logger.error(f"启动一键优化失败: {e}")
-            QMessageBox.critical(self._main_window, "错误",
-                                 f"启动一键优化失败: {str(e)}")
+            show_user_error(self._main_window, "错误", e, context='启动一键优化失败:', level='critical')
 
     def _on_intelligent_optimization(self) -> None:
         """智能优化"""
@@ -1679,8 +1664,7 @@ FactorWeave-Quant  2.0 (重构版本)
 
             def on_error_occurred(error):
                 progress.close()
-                QMessageBox.critical(
-                    self._main_window, "错误", f"智能优化失败: {error}")
+                show_user_error(self._main_window, "错误", error, context='智能优化失败:', level='critical')
                 logger.error(f"智能优化失败: {error}")
 
             def on_canceled():
@@ -1702,8 +1686,7 @@ FactorWeave-Quant  2.0 (重构版本)
 
         except Exception as e:
             logger.error(f"启动智能优化失败: {e}")
-            QMessageBox.critical(self._main_window, "错误",
-                                 f"启动智能优化失败: {str(e)}")
+            show_user_error(self._main_window, "错误", e, context='启动智能优化失败:', level='critical')
 
     def _on_performance_evaluation(self):
         """性能评估"""
@@ -1739,11 +1722,7 @@ FactorWeave-Quant  2.0 (重构版本)
                 )
         except Exception as e:
             self.logger.error(f"启动性能评估失败: {e}")
-            QMessageBox.warning(
-                self._main_window,
-                "性能评估",
-                f"启动性能评估失败：{e}"
-            )
+            show_user_error(self._main_window, "性能评估", e, context='启动性能评估失败：', level='warning')
 
     def _on_version_management(self) -> None:
         """版本管理"""
@@ -1756,8 +1735,7 @@ FactorWeave-Quant  2.0 (重构版本)
 
         except Exception as e:
             logger.error(f"版本管理失败: {e}")
-            QMessageBox.critical(self._main_window, "错误",
-                                 f"打开版本管理对话框失败: {str(e)}")
+            show_user_error(self._main_window, "错误", e, context='打开版本管理对话框失败:', level='critical')
 
     def _on_single_stock_quality_check(self) -> None:
         """单股质量检查"""
@@ -1771,8 +1749,7 @@ FactorWeave-Quant  2.0 (重构版本)
 
         except Exception as e:
             logger.error(f"单股质量检查失败: {e}")
-            QMessageBox.critical(self._main_window, "错误",
-                                 f"打开单股质量检查对话框失败: {str(e)}")
+            show_user_error(self._main_window, "错误", e, context='打开单股质量检查对话框失败:', level='critical')
 
     def _on_batch_quality_check(self) -> None:
         """批量质量检查"""
@@ -1786,8 +1763,7 @@ FactorWeave-Quant  2.0 (重构版本)
 
         except Exception as e:
             logger.error(f"批量质量检查失败: {e}")
-            QMessageBox.critical(self._main_window, "错误",
-                                 f"打开批量质量检查对话框失败: {str(e)}")
+            show_user_error(self._main_window, "错误", e, context='打开批量质量检查对话框失败:', level='critical')
 
     # 缓存管理方法
     def _do_clear_data_cache(self) -> None:
@@ -1858,7 +1834,7 @@ FactorWeave-Quant  2.0 (重构版本)
             self._do_clear_data_cache()
             QMessageBox.information(self._main_window, "成功", "数据缓存已清理")
         except Exception as e:
-            QMessageBox.critical(self._main_window, "错误", f"清理数据缓存失败: {e}")
+            show_user_error(self._main_window, "错误", e, context='清理数据缓存失败:', level='critical')
 
     def _on_clear_negative_cache(self) -> None:
         """清理负缓存"""
@@ -1872,7 +1848,7 @@ FactorWeave-Quant  2.0 (重构版本)
             self._do_clear_negative_cache()
             QMessageBox.information(self._main_window, "成功", "负缓存已清理")
         except Exception as e:
-            QMessageBox.critical(self._main_window, "错误", f"清理负缓存失败: {e}")
+            show_user_error(self._main_window, "错误", e, context='清理负缓存失败:', level='critical')
 
     def _on_clear_all_cache(self) -> None:
         """清理所有缓存"""
@@ -1889,7 +1865,7 @@ FactorWeave-Quant  2.0 (重构版本)
             logger.info("All cache cleared")
         except Exception as e:
             logger.error(f"Failed to clear all cache: {e}")
-            QMessageBox.critical(self._main_window, "错误", f"清理所有缓存失败: {e}")
+            show_user_error(self._main_window, "错误", e, context='清理所有缓存失败:', level='critical')
 
     def _on_startup_guides(self) -> None:
         """显示启动向导"""
@@ -1917,7 +1893,7 @@ FactorWeave-Quant  2.0 (重构版本)
             )
         except Exception as e:
             logger.error(f"显示启动向导失败: {e}")
-            QMessageBox.critical(self._main_window, "错误", f"显示启动向导失败: {e}")
+            show_user_error(self._main_window, "错误", e, context='显示启动向导失败:', level='critical')
 
     def _on_database_admin(self) -> None:
         """数据库管理"""
@@ -1945,7 +1921,7 @@ FactorWeave-Quant  2.0 (重构版本)
             )
         except Exception as e:
             logger.error(f"打开数据库管理失败: {e}")
-            QMessageBox.critical(self._main_window, "错误", f"打开数据库管理失败: {e}")
+            show_user_error(self._main_window, "错误", e, context='打开数据库管理失败:', level='critical')
 
     def _on_calculator(self) -> None:
         """打开计算器"""
@@ -1958,7 +1934,7 @@ FactorWeave-Quant  2.0 (重构版本)
 
         except Exception as e:
             logger.error(f"打开计算器失败: {e}")
-            QMessageBox.critical(self._main_window, "错误", f"打开计算器失败: {e}")
+            show_user_error(self._main_window, "错误", e, context='打开计算器失败:', level='critical')
 
     def _on_converter(self) -> None:
         """智能转换器选择 - 提供多种转换器选项"""
@@ -2021,7 +1997,7 @@ FactorWeave-Quant  2.0 (重构版本)
             logger.info("打开通用单位转换器")
         except Exception as e:
             logger.error(f"打开通用单位转换器失败: {e}")
-            QMessageBox.critical(self._main_window, "错误", f"打开通用单位转换器失败: {e}")
+            show_user_error(self._main_window, "错误", e, context='打开通用单位转换器失败:', level='critical')
 
     def _open_currency_converter(self, parent_dialog):
         """打开汇率转换器"""
@@ -2034,7 +2010,7 @@ FactorWeave-Quant  2.0 (重构版本)
             logger.info("打开汇率转换器")
         except Exception as e:
             logger.error(f"打开汇率转换器失败: {e}")
-            QMessageBox.critical(self._main_window, "错误", f"打开汇率转换器失败: {e}")
+            show_user_error(self._main_window, "错误", e, context='打开汇率转换器失败:', level='critical')
 
     def _on_commission_calculator(self) -> None:
         """打开费率计算器"""
@@ -2045,7 +2021,7 @@ FactorWeave-Quant  2.0 (重构版本)
 
         except Exception as e:
             logger.error(f"打开费率计算器失败: {e}")
-            QMessageBox.critical(self._main_window, "错误", f"打开费率计算器失败: {e}")
+            show_user_error(self._main_window, "错误", e, context='打开费率计算器失败:', level='critical')
 
     def _on_currency_converter(self) -> None:
         """打开汇率转换器"""
@@ -2055,7 +2031,7 @@ FactorWeave-Quant  2.0 (重构版本)
 
         except Exception as e:
             logger.error(f"打开汇率转换器失败: {e}")
-            QMessageBox.critical(self._main_window, "错误", f"打开汇率转换器失败: {e}")
+            show_user_error(self._main_window, "错误", e, context='打开汇率转换器失败:', level='critical')
 
     def _on_system_optimizer(self) -> None:
         """打开系统维护工具"""
@@ -2064,7 +2040,7 @@ FactorWeave-Quant  2.0 (重构版本)
             show_system_optimizer_dialog(self._main_window)
         except Exception as e:
             logger.error(f"打开系统维护工具失败: {e}")
-            QMessageBox.critical(self._main_window, "错误", f"打开系统维护工具失败: {e}")
+            show_user_error(self._main_window, "错误", e, context='打开系统维护工具失败:', level='critical')
 
     def _check_data_usage_terms(self) -> None:
         """检查数据使用条款"""
@@ -2103,8 +2079,7 @@ FactorWeave-Quant  2.0 (重构版本)
             DataUsageTermsDialog.show_terms(self._main_window)
         except Exception as e:
             logger.error(f"Failed to show data usage terms: {e}")
-            QMessageBox.critical(self._main_window, "错误",
-                                 f"无法显示数据使用条款: {str(e)}")
+            show_user_error(self._main_window, "错误", e, context='无法显示数据使用条款:', level='critical')
 
     # _toggle_performance_panel 方法已删除 - 根据用户要求移除性能仪表板
 
@@ -2126,7 +2101,7 @@ FactorWeave-Quant  2.0 (重构版本)
 
         except Exception as e:
             logger.error(f"打开性能监控中心失败: {e}")
-            QMessageBox.warning(self._main_window, "错误", f"无法打开性能监控中心: {e}")
+            show_user_error(self._main_window, "错误", e, context='无法打开性能监控中心:', level='warning')
 
     def _on_system_performance(self):
         """显示系统性能监控"""
@@ -2143,7 +2118,7 @@ FactorWeave-Quant  2.0 (重构版本)
             logger.info("系统性能监控已打开")
         except Exception as e:
             logger.error(f"打开系统性能监控失败: {e}")
-            QMessageBox.warning(self._main_window, "错误", f"无法打开系统性能监控: {e}")
+            show_user_error(self._main_window, "错误", e, context='无法打开系统性能监控:', level='warning')
 
     def _on_ui_performance(self):
         """显示UI性能优化"""
@@ -2156,7 +2131,7 @@ FactorWeave-Quant  2.0 (重构版本)
             logger.info("UI性能优化已打开")
         except Exception as e:
             logger.error(f"打开UI性能优化失败: {e}")
-            QMessageBox.warning(self._main_window, "错误", f"无法打开UI性能优化: {e}")
+            show_user_error(self._main_window, "错误", e, context='无法打开UI性能优化:', level='warning')
 
     def _on_strategy_performance(self):
         """显示策略性能监控"""
@@ -2168,7 +2143,7 @@ FactorWeave-Quant  2.0 (重构版本)
             logger.info("策略性能监控已打开")
         except Exception as e:
             logger.error(f"打开策略性能监控失败: {e}")
-            QMessageBox.warning(self._main_window, "错误", f"无法打开策略性能监控: {e}")
+            show_user_error(self._main_window, "错误", e, context='无法打开策略性能监控:', level='warning')
 
     def _on_algorithm_performance(self):
         """显示算法性能监控"""
@@ -2180,7 +2155,7 @@ FactorWeave-Quant  2.0 (重构版本)
             logger.info("算法性能监控已打开")
         except Exception as e:
             logger.error(f"打开算法性能监控失败: {e}")
-            QMessageBox.warning(self._main_window, "错误", f"无法打开算法性能监控: {e}")
+            show_user_error(self._main_window, "错误", e, context='无法打开算法性能监控:', level='warning')
 
     def _on_auto_tuning(self):
         """显示自动调优"""
@@ -2193,7 +2168,7 @@ FactorWeave-Quant  2.0 (重构版本)
             logger.info("自动调优已打开")
         except Exception as e:
             logger.error(f"打开自动调优失败: {e}")
-            QMessageBox.warning(self._main_window, "错误", f"无法打开自动调优: {e}")
+            show_user_error(self._main_window, "错误", e, context='无法打开自动调优:', level='warning')
 
     def _on_performance_report(self):
         """生成性能报告"""
@@ -2221,7 +2196,7 @@ FactorWeave-Quant  2.0 (重构版本)
                 logger.info(f"性能报告已导出: {filepath}")
         except Exception as e:
             logger.error(f"导出性能报告失败: {e}")
-            QMessageBox.warning(self._main_window, "错误", f"无法导出性能报告: {e}")
+            show_user_error(self._main_window, "错误", e, context='无法导出性能报告:', level='warning')
 
     def _toggle_log_panel(self):
         """切换日志面板的显示/隐藏状态 - 代理到 PanelCoordinator"""
@@ -2281,7 +2256,7 @@ FactorWeave-Quant  2.0 (重构版本)
 
         except Exception as e:
             logger.error(f"获取优化状态失败: {e}")
-            QMessageBox.warning(self._main_window, "错误", f"无法获取优化状态: {e}")
+            show_user_error(self._main_window, "错误", e, context='无法获取优化状态:', level='warning')
 
     def _on_create_strategy(self) -> None:
         """创建新策略"""
@@ -2291,7 +2266,7 @@ FactorWeave-Quant  2.0 (重构版本)
             logger.info("打开策略创建功能")
         except Exception as e:
             logger.error(f"创建策略失败: {e}")
-            QMessageBox.warning(self._main_window, "错误", f"无法创建策略: {e}")
+            show_user_error(self._main_window, "错误", e, context='无法创建策略:', level='warning')
 
     def _on_import_strategy(self) -> None:
         """导入策略"""
@@ -2345,10 +2320,10 @@ FactorWeave-Quant  2.0 (重构版本)
 
         except json.JSONDecodeError as e:
             logger.error(f"策略文件JSON解析失败: {e}")
-            QMessageBox.warning(self._main_window, "错误", f"策略文件格式错误: {e}")
+            show_user_error(self._main_window, "错误", e, context='策略文件格式错误:', level='warning')
         except Exception as e:
             logger.error(f"导入策略失败: {e}")
-            QMessageBox.warning(self._main_window, "错误", f"无法导入策略: {e}")
+            show_user_error(self._main_window, "错误", e, context='无法导入策略:', level='warning')
 
     def _on_export_strategy(self) -> None:
         """导出策略"""
@@ -2406,7 +2381,7 @@ FactorWeave-Quant  2.0 (重构版本)
 
         except Exception as e:
             logger.error(f"导出策略失败: {e}")
-            QMessageBox.warning(self._main_window, "错误", f"无法导出策略: {e}")
+            show_user_error(self._main_window, "错误", e, context='无法导出策略:', level='warning')
 
     def _on_strategy_backtest(self) -> None:
         """策略回测"""
@@ -2423,10 +2398,10 @@ FactorWeave-Quant  2.0 (重构版本)
                 logger.info("启动增强版策略回测对话框V2")
             except ImportError as e:
                 logger.error(f"增强版策略回测V2不可用: {e}")
-                QMessageBox.warning(self._main_window, "错误", f"策略回测功能不可用: {e}")
+                show_user_error(self._main_window, "错误", e, context='策略回测功能不可用:', level='warning')
         except Exception as e:
             logger.error(f"策略回测失败: {e}")
-            QMessageBox.warning(self._main_window, "错误", f"无法启动策略回测: {e}")
+            show_user_error(self._main_window, "错误", e, context='无法启动策略回测:', level='warning')
 
     def _on_strategy_optimize(self) -> None:
         """策略优化 - 打开独立参数编辑器对话框"""
@@ -2532,10 +2507,10 @@ FactorWeave-Quant  2.0 (重构版本)
 
         except ImportError as e:
             logger.error(f"参数优化组件不可用: {e}")
-            QMessageBox.warning(self._main_window, "错误", f"参数优化功能不可用: {e}")
+            show_user_error(self._main_window, "错误", e, context='参数优化功能不可用:', level='warning')
         except Exception as e:
             logger.error(f"策略优化失败: {e}")
-            QMessageBox.warning(self._main_window, "错误", f"无法打开参数优化: {e}")
+            show_user_error(self._main_window, "错误", e, context='无法打开参数优化:', level='warning')
 
     def _on_import_data(self) -> None:
         """导入数据"""
@@ -2619,11 +2594,11 @@ FactorWeave-Quant  2.0 (重构版本)
 
                 except Exception as e:
                     logger.error(f"数据导入失败: {e}")
-                    QMessageBox.warning(self._main_window, "错误", f"数据导入失败: {e}")
+                    show_user_error(self._main_window, "错误", e, context='数据导入失败:', level='warning')
 
         except Exception as e:
             logger.error(f"导入数据失败: {e}")
-            QMessageBox.warning(self._main_window, "错误", f"无法导入数据: {e}")
+            show_user_error(self._main_window, "错误", e, context='无法导入数据:', level='warning')
 
     def _on_data_quality_check(self) -> None:
         """数据质量检查"""
@@ -2633,7 +2608,7 @@ FactorWeave-Quant  2.0 (重构版本)
             logger.info("启动数据质量检查")
         except Exception as e:
             logger.error(f"数据质量检查失败: {e}")
-            QMessageBox.warning(self._main_window, "错误", f"无法启动数据质量检查: {e}")
+            show_user_error(self._main_window, "错误", e, context='无法启动数据质量检查:', level='warning')
 
     def _on_data_management_center(self) -> None:
         """打开数据管理中心"""
@@ -2669,7 +2644,7 @@ FactorWeave-Quant  2.0 (重构版本)
 
         except Exception as e:
             logger.error(f"打开数据管理中心失败: {e}")
-            QMessageBox.warning(self._main_window, "错误", f"无法打开数据管理中心: {e}")
+            show_user_error(self._main_window, "错误", e, context='无法打开数据管理中心:', level='warning')
 
     def _on_scheduled_import(self) -> None:
         """定时导入任务管理"""
@@ -2692,7 +2667,7 @@ FactorWeave-Quant  2.0 (重构版本)
             QMessageBox.information(self._main_window, "提示", "定时任务配置功能不可用")
         except Exception as e:
             logger.error(f"打开定时任务配置失败: {e}")
-            QMessageBox.warning(self._main_window, "错误", f"无法打开定时任务配置: {e}")
+            show_user_error(self._main_window, "错误", e, context='无法打开定时任务配置:', level='warning')
 
     def _on_import_history(self) -> None:
         """查看导入历史记录"""
@@ -2716,7 +2691,7 @@ FactorWeave-Quant  2.0 (重构版本)
             logger.error("导入历史功能不可用（组件加载失败）")
         except Exception as e:
             logger.error(f"查看导入历史记录失败: {e}")
-            QMessageBox.warning(self._main_window, "错误", f"无法查看导入历史记录: {e}")
+            show_user_error(self._main_window, "错误", e, context='无法查看导入历史记录:', level='warning')
 
     def _on_export_data(self) -> None:
         """导出数据"""
@@ -2743,7 +2718,7 @@ FactorWeave-Quant  2.0 (重构版本)
                 logger.info(f"导出数据到: {file_path}")
         except Exception as e:
             logger.error(f"导出数据失败: {e}")
-            QMessageBox.warning(self._main_window, "错误", f"无法导出数据: {e}")
+            show_user_error(self._main_window, "错误", e, context='无法导出数据:', level='warning')
 
     def _on_check_update(self) -> None:
         """检查更新"""
@@ -2780,7 +2755,7 @@ FactorWeave-Quant  2.0 (重构版本)
             logger.info("检查软件更新")
         except Exception as e:
             logger.error(f"检查更新失败: {e}")
-            QMessageBox.warning(self._main_window, "错误", f"无法检查更新: {e}")
+            show_user_error(self._main_window, "错误", e, context='无法检查更新:', level='warning')
 
     def _on_theme_changed(self, theme_name: str) -> None:
         """切换主题（统一入口，R244 修复: 委托 ThemeManager.set_theme）"""
@@ -2807,7 +2782,7 @@ FactorWeave-Quant  2.0 (重构版本)
             logger.info("切换到默认主题")
         except Exception as e:
             logger.error(f"切换默认主题失败: {e}")
-            QMessageBox.warning(self._main_window, "错误", f"无法切换主题: {e}")
+            show_user_error(self._main_window, "错误", e, context='无法切换主题:', level='warning')
 
     def _on_light_theme(self) -> None:
         """切换到浅色主题"""
@@ -2816,7 +2791,7 @@ FactorWeave-Quant  2.0 (重构版本)
             logger.info("切换到浅色主题")
         except Exception as e:
             logger.error(f"切换浅色主题失败: {e}")
-            QMessageBox.warning(self._main_window, "错误", f"无法切换主题: {e}")
+            show_user_error(self._main_window, "错误", e, context='无法切换主题:', level='warning')
 
     def _on_dark_theme(self) -> None:
         """切换到深色主题"""
@@ -2825,7 +2800,7 @@ FactorWeave-Quant  2.0 (重构版本)
             logger.info("切换到深色主题")
         except Exception as e:
             logger.error(f"切换深色主题失败: {e}")
-            QMessageBox.warning(self._main_window, "错误", f"无法切换主题: {e}")
+            show_user_error(self._main_window, "错误", e, context='无法切换主题:', level='warning')
 
     def _on_analyze(self) -> None:
         """启动分析功能 (R260: 真实挂载 AnalysisWidget 独立窗口, 替换降级弹窗)"""
@@ -2852,7 +2827,7 @@ FactorWeave-Quant  2.0 (重构版本)
                 logger.info("启动分析功能")
         except Exception as e:
             logger.error(f"启动分析失败: {e}", exc_info=True)
-            QMessageBox.warning(self._main_window, "错误", f"无法启动分析: {e}")
+            show_user_error(self._main_window, "错误", e, context='无法启动分析:', level='warning')
 
     def _on_backtest(self) -> None:
         """智能启动回测功能 - 根据当前活跃标签页启动相应回测"""
@@ -2927,7 +2902,7 @@ FactorWeave-Quant  2.0 (重构版本)
 
         except Exception as e:
             logger.error(f"启动回测失败: {e}")
-            QMessageBox.warning(self._main_window, "错误", f"无法启动回测: {e}")
+            show_user_error(self._main_window, "错误", e, context='无法启动回测:', level='warning')
 
     def _apply_middle_panel_backtest_range(self, params: dict) -> None:
         """R277: 将中间面板"回测区间"同步到回测面板与回测参数
@@ -2966,7 +2941,7 @@ FactorWeave-Quant  2.0 (重构版本)
 
         except Exception as e:
             logger.error(f"启动专业回测功能失败: {e}")
-            QMessageBox.warning(self._main_window, "错误", f"无法启动专业回测功能: {e}")
+            show_user_error(self._main_window, "错误", e, context='无法启动专业回测功能:', level='warning')
 
     def _create_standalone_backtest_window(self) -> None:
         """创建独立的专业回测浮动窗口（支持放大缩小和关闭）"""
@@ -3071,7 +3046,7 @@ FactorWeave-Quant  2.0 (重构版本)
 
         except Exception as e:
             logger.error(f"创建独立回测窗口失败: {e}")
-            QMessageBox.critical(self._main_window, "错误", f"无法创建专业回测窗口: {e}")
+            show_user_error(self._main_window, "错误", e, context='无法创建专业回测窗口:', level='critical')
 
     def _on_toggle_backtest_panel(self) -> None:
         """切换专业回测面板的显示/隐藏 - 代理到 PanelCoordinator"""
@@ -3080,7 +3055,7 @@ FactorWeave-Quant  2.0 (重构版本)
                 self._panel_coordinator.toggle_backtest_panel()
         except Exception as e:
             logger.error(f"切换专业回测面板失败: {e}")
-            QMessageBox.warning(self._main_window, "错误", f"无法切换专业回测面板: {e}")
+            show_user_error(self._main_window, "错误", e, context='无法切换专业回测面板:', level='warning')
 
     def _on_optimize(self) -> None:
         """启动优化功能"""
@@ -3090,7 +3065,7 @@ FactorWeave-Quant  2.0 (重构版本)
             logger.info("启动优化功能")
         except Exception as e:
             logger.error(f"启动优化失败: {e}")
-            QMessageBox.warning(self._main_window, "错误", f"无法启动优化: {e}")
+            show_user_error(self._main_window, "错误", e, context='无法启动优化:', level='warning')
 
     def analyze_current_stock(self) -> None:
         """分析当前股票（ToolBar委托）"""
@@ -3168,7 +3143,7 @@ FactorWeave-Quant  2.0 (重构版本)
             logger.info("打开GPU配置")
         except Exception as e:
             logger.error(f"打开GPU配置失败: {e}")
-            QMessageBox.warning(self._main_window, "错误", f"无法打开GPU配置: {e}")
+            show_user_error(self._main_window, "错误", e, context='无法打开GPU配置:', level='warning')
 
     def _on_save_as_file(self) -> None:
         """另存为文件"""
@@ -3181,7 +3156,7 @@ FactorWeave-Quant  2.0 (重构版本)
             logger.info("执行另存为功能")
         except Exception as e:
             logger.error(f"另存为失败: {e}")
-            QMessageBox.warning(self._main_window, "错误", f"无法另存为: {e}")
+            show_user_error(self._main_window, "错误", e, context='无法另存为:', level='warning')
 
     def _on_close_file(self) -> None:
         """关闭文件"""
@@ -3194,7 +3169,7 @@ FactorWeave-Quant  2.0 (重构版本)
             logger.info("执行关闭文件功能")
         except Exception as e:
             logger.error(f"关闭文件失败: {e}")
-            QMessageBox.warning(self._main_window, "错误", f"无法关闭文件: {e}")
+            show_user_error(self._main_window, "错误", e, context='无法关闭文件:', level='warning')
 
     def _on_cut(self) -> None:
         """剪切操作"""
@@ -3212,7 +3187,7 @@ FactorWeave-Quant  2.0 (重构版本)
                 )
         except Exception as e:
             logger.error(f"剪切操作失败: {e}")
-            QMessageBox.warning(self._main_window, "错误", f"无法执行剪切: {e}")
+            show_user_error(self._main_window, "错误", e, context='无法执行剪切:', level='warning')
 
     def _on_select_all(self) -> None:
         """全选操作"""
@@ -3230,7 +3205,7 @@ FactorWeave-Quant  2.0 (重构版本)
                 )
         except Exception as e:
             logger.error(f"全选操作失败: {e}")
-            QMessageBox.warning(self._main_window, "错误", f"无法执行全选: {e}")
+            show_user_error(self._main_window, "错误", e, context='无法执行全选:', level='warning')
 
     def _on_find(self) -> None:
         """查找功能"""
@@ -3243,7 +3218,7 @@ FactorWeave-Quant  2.0 (重构版本)
             logger.info("执行查找功能")
         except Exception as e:
             logger.error(f"查找功能失败: {e}")
-            QMessageBox.warning(self._main_window, "错误", f"无法执行查找: {e}")
+            show_user_error(self._main_window, "错误", e, context='无法执行查找:', level='warning')
 
     def _on_replace(self) -> None:
         """替换功能"""
@@ -3256,7 +3231,7 @@ FactorWeave-Quant  2.0 (重构版本)
             logger.info("执行替换功能")
         except Exception as e:
             logger.error(f"替换功能失败: {e}")
-            QMessageBox.warning(self._main_window, "错误", f"无法执行替换: {e}")
+            show_user_error(self._main_window, "错误", e, context='无法执行替换:', level='warning')
 
     def _on_zoom_in(self) -> None:
         """放大显示"""
@@ -3269,7 +3244,7 @@ FactorWeave-Quant  2.0 (重构版本)
             logger.info("执行放大显示")
         except Exception as e:
             logger.error(f"放大显示失败: {e}")
-            QMessageBox.warning(self._main_window, "错误", f"无法放大显示: {e}")
+            show_user_error(self._main_window, "错误", e, context='无法放大显示:', level='warning')
 
     def _on_zoom_out(self) -> None:
         """缩小显示"""
@@ -3282,7 +3257,7 @@ FactorWeave-Quant  2.0 (重构版本)
             logger.info("执行缩小显示")
         except Exception as e:
             logger.error(f"缩小显示失败: {e}")
-            QMessageBox.warning(self._main_window, "错误", f"无法缩小显示: {e}")
+            show_user_error(self._main_window, "错误", e, context='无法缩小显示:', level='warning')
 
     def _on_fullscreen(self) -> None:
         """全屏模式切换"""
@@ -3295,7 +3270,7 @@ FactorWeave-Quant  2.0 (重构版本)
                 logger.info("进入全屏模式")
         except Exception as e:
             logger.error(f"全屏模式切换失败: {e}")
-            QMessageBox.warning(self._main_window, "错误", f"无法切换全屏模式: {e}")
+            show_user_error(self._main_window, "错误", e, context='无法切换全屏模式:', level='warning')
 
     def _on_update_data(self) -> None:
         """更新数据"""
@@ -3308,7 +3283,7 @@ FactorWeave-Quant  2.0 (重构版本)
             logger.info("执行数据更新")
         except Exception as e:
             logger.error(f"数据更新失败: {e}")
-            QMessageBox.warning(self._main_window, "错误", f"无法更新数据: {e}")
+            show_user_error(self._main_window, "错误", e, context='无法更新数据:', level='warning')
 
     def _on_risk_calculator(self) -> None:
         """风险计算器"""
@@ -3321,7 +3296,7 @@ FactorWeave-Quant  2.0 (重构版本)
             logger.info("打开风险计算器")
         except Exception as e:
             logger.error(f"风险计算器失败: {e}")
-            QMessageBox.warning(self._main_window, "错误", f"无法打开风险计算器: {e}")
+            show_user_error(self._main_window, "错误", e, context='无法打开风险计算器:', level='warning')
 
     def _on_distributed_computing(self) -> None:
         """分布式计算"""
@@ -3334,7 +3309,7 @@ FactorWeave-Quant  2.0 (重构版本)
             logger.info("启动分布式计算")
         except Exception as e:
             logger.error(f"分布式计算失败: {e}")
-            QMessageBox.warning(self._main_window, "错误", f"无法启动分布式计算: {e}")
+            show_user_error(self._main_window, "错误", e, context='无法启动分布式计算:', level='warning')
 
     def _on_log_viewer(self) -> None:
         """日志查看器"""
@@ -3347,7 +3322,7 @@ FactorWeave-Quant  2.0 (重构版本)
             logger.info("打开日志查看器")
         except Exception as e:
             logger.error(f"日志查看器失败: {e}")
-            QMessageBox.warning(self._main_window, "错误", f"无法打开日志查看器: {e}")
+            show_user_error(self._main_window, "错误", e, context='无法打开日志查看器:', level='warning')
 
     def _on_memory_usage(self) -> None:
         """内存使用情况"""
@@ -3371,7 +3346,7 @@ FactorWeave-Quant  2.0 (重构版本)
             )
         except Exception as e:
             logger.error(f"查看内存使用失败: {e}")
-            QMessageBox.warning(self._main_window, "错误", f"无法查看内存使用: {e}")
+            show_user_error(self._main_window, "错误", e, context='无法查看内存使用:', level='warning')
 
     def _on_user_manual(self) -> None:
         """用户手册"""
@@ -3389,7 +3364,7 @@ FactorWeave-Quant  2.0 (重构版本)
             logger.info("打开用户手册")
         except Exception as e:
             logger.error(f"用户手册失败: {e}")
-            QMessageBox.warning(self._main_window, "错误", f"无法打开用户手册: {e}")
+            show_user_error(self._main_window, "错误", e, context='无法打开用户手册:', level='warning')
 
     def _on_data_usage_terms(self) -> None:
         """数据使用条款"""
@@ -3399,7 +3374,7 @@ FactorWeave-Quant  2.0 (重构版本)
             logger.info("查看数据使用条款")
         except Exception as e:
             logger.error(f"数据使用条款失败: {e}")
-            QMessageBox.warning(self._main_window, "错误", f"无法查看数据使用条款: {e}")
+            show_user_error(self._main_window, "错误", e, context='无法查看数据使用条款:', level='warning')
 
     def _on_toggle_toolbar(self, checked=None) -> None:
         """切换工具栏显示/隐藏"""

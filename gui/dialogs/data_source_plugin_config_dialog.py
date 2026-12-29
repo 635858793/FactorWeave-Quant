@@ -29,6 +29,7 @@ from PyQt5.QtCore import Qt, QTimer, pyqtSignal, QThread
 from PyQt5.QtGui import QFont, QColor, QPalette, QIcon
 
 from gui.dialogs.base_dialog import BaseDialog
+from core.utils.user_error import show_user_error
 
 
 logger = logger.bind(module=__name__)
@@ -599,7 +600,7 @@ class DataSourcePluginConfigDialog(BaseDialog):
 
         except Exception as e:
             logger.error(f"加载插件信息失败: {str(e)}")
-            QMessageBox.warning(self, "加载失败", f"加载插件信息失败:\n{str(e)}")
+            show_user_error(self, "加载失败", e, context='加载插件信息失败:', level='warning')
 
     def update_asset_table(self):
         """更新资产类型表格"""
@@ -1192,7 +1193,7 @@ class DataSourcePluginConfigDialog(BaseDialog):
                 QMessageBox.information(self, "重置成功", "性能指标已重置。")
 
         except Exception as e:
-            QMessageBox.critical(self, "重置失败", f"重置性能指标失败:\n{str(e)}")
+            show_user_error(self, "重置失败", e, context='重置性能指标失败:', level='critical')
 
     def validate_custom_config(self):
         """验证自定义配置JSON"""
@@ -1206,7 +1207,7 @@ class DataSourcePluginConfigDialog(BaseDialog):
             QMessageBox.information(self, "验证通过", "JSON格式正确。")
 
         except json.JSONDecodeError as e:
-            QMessageBox.warning(self, "JSON错误", f"JSON格式错误:\n{str(e)}")
+            show_user_error(self, "JSON错误", e, context='JSON格式错误:', level='warning')
 
     def save_config(self):
         """保存配置"""
@@ -1263,7 +1264,7 @@ class DataSourcePluginConfigDialog(BaseDialog):
             self.accept()
 
         except Exception as e:
-            QMessageBox.critical(self, "保存失败", f"保存配置失败:\n{str(e)}")
+            show_user_error(self, "保存失败", e, context='保存配置失败:', level='critical')
 
     def save_and_reconnect(self):
         """保存配置并重连适配器（不关闭对话框）"""
@@ -1346,10 +1347,10 @@ class DataSourcePluginConfigDialog(BaseDialog):
 
             except Exception as e:
                 logger.error(f"保存并重连失败: {e}")
-                QMessageBox.critical(self, "重连失败", f"发生异常：\n{str(e)}")
+                show_user_error(self, "重连失败", e, context='发生异常：', level='critical')
 
         except Exception as e:
-            QMessageBox.critical(self, "操作失败", f"保存并重连失败：\n{str(e)}")
+            show_user_error(self, "操作失败", e, context='保存并重连失败：', level='critical')
 
     def is_tdx_plugin(self) -> bool:
         """检查是否为TDX插件"""
@@ -1734,7 +1735,7 @@ class DataSourcePluginConfigDialog(BaseDialog):
 
         except Exception as e:
             from PyQt5.QtWidgets import QMessageBox
-            QMessageBox.critical(self, "错误", f"启动服务器列表获取失败: {e}")
+            show_user_error(self, "错误", e, context='启动服务器列表获取失败:', level='critical')
 
     def _on_server_list_fetched(self, servers, progress_dialog):
         """服务器列表获取完成"""
@@ -1751,7 +1752,7 @@ class DataSourcePluginConfigDialog(BaseDialog):
 
         except Exception as e:
             from PyQt5.QtWidgets import QMessageBox
-            QMessageBox.critical(self, "错误", f"处理服务器列表失败: {e}")
+            show_user_error(self, "错误", e, context='处理服务器列表失败:', level='critical')
 
     def _on_server_fetch_error(self, error_msg, progress_dialog):
         """服务器列表获取错误"""
@@ -2110,7 +2111,7 @@ class DataSourcePluginConfigDialog(BaseDialog):
 
         except Exception as e:
             from PyQt5.QtWidgets import QMessageBox
-            QMessageBox.critical(self, "错误", f"启动服务器测试失败: {e}")
+            show_user_error(self, "错误", e, context='启动服务器测试失败:', level='critical')
 
     def _update_test_progress(self, progress_dialog, progress_value, result):
         """更新测试进度"""
@@ -2472,7 +2473,7 @@ class DataSourcePluginConfigDialog(BaseDialog):
 
         except Exception as e:
             from PyQt5.QtWidgets import QMessageBox
-            QMessageBox.critical(self, "错误", f"启动TDX服务器获取失败: {e}")
+            show_user_error(self, "错误", e, context='启动TDX服务器获取失败:', level='critical')
 
     def _on_tdx_servers_fetched(self, servers, progress_dialog):
         """TDX服务器获取完成"""
@@ -2510,7 +2511,7 @@ class DataSourcePluginConfigDialog(BaseDialog):
 
         except Exception as e:
             from PyQt5.QtWidgets import QMessageBox
-            QMessageBox.critical(self, "错误", f"处理TDX服务器结果失败: {e}")
+            show_user_error(self, "错误", e, context='处理TDX服务器结果失败:', level='critical')
 
     def _on_tdx_fetch_error(self, error_msg, progress_dialog):
         """TDX服务器获取错误回调"""
@@ -2565,7 +2566,7 @@ class DataSourcePluginConfigDialog(BaseDialog):
 
         except Exception as e:
             from PyQt5.QtWidgets import QMessageBox
-            QMessageBox.critical(self, "错误", f"测试服务器连接失败: {e}")
+            show_user_error(self, "错误", e, context='测试服务器连接失败:', level='critical')
 
     def _save_server_config(self):
         """保存服务器配置"""
@@ -2583,7 +2584,7 @@ class DataSourcePluginConfigDialog(BaseDialog):
 
         except Exception as e:
             from PyQt5.QtWidgets import QMessageBox
-            QMessageBox.critical(self, "错误", f"保存服务器配置失败: {e}")
+            show_user_error(self, "错误", e, context='保存服务器配置失败:', level='critical')
 
     def create_universal_server_management_tab(self) -> QWidget:
         """创建通用服务器管理标签页"""

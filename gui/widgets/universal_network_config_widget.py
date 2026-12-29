@@ -2,6 +2,7 @@
 通用网络配置UI组件
 为所有需要网络配置的插件提供统一的配置界面
 """
+from core.utils.user_error import show_user_error
 
 from loguru import logger
 from typing import Dict, Any, List, Optional
@@ -538,7 +539,7 @@ class UniversalNetworkConfigWidget(QWidget):
                 self.proxy_list.setText(proxy_content)
                 self.status_label.setText(f"已导入代理列表: {file_path}")
             except Exception as e:
-                QMessageBox.critical(self, "错误", f"导入代理列表失败: {e}")
+                show_user_error(self, "错误", e, context='导入代理列表失败:', level='critical')
 
     def refresh_statistics(self):
         """刷新统计信息"""
@@ -590,7 +591,7 @@ class UniversalNetworkConfigWidget(QWidget):
 
         except Exception as e:
             logger.error(f"保存配置失败: {e}")
-            QMessageBox.critical(self, "错误", f"保存配置失败: {e}")
+            show_user_error(self, "错误", e, context='保存配置失败:', level='critical')
 
     def reset_config(self):
         """重置配置"""

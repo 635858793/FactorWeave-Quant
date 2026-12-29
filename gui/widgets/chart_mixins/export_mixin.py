@@ -8,6 +8,7 @@ import json
 import pandas as pd
 from PyQt5.QtWidgets import QFileDialog, QMessageBox, QApplication
 from PyQt5.QtGui import QPixmap
+from core.utils.user_error import show_user_error
 
 class ExportMixin:
     """导出功能Mixin类 - 负责图表导出、数据导出和剪贴板操作"""
@@ -126,7 +127,7 @@ class ExportMixin:
 
         except Exception as e:
             logger.error(f"导出数据失败: {str(e)}")
-            QMessageBox.critical(self, "错误", f"导出失败: {str(e)}")
+            show_user_error(self, "错误", e, context='导出失败:', level='critical')
             return False
 
     def export_signals_data(self) -> bool:
@@ -159,7 +160,7 @@ class ExportMixin:
 
         except Exception as e:
             logger.error(f"导出信号数据失败: {str(e)}")
-            QMessageBox.critical(self, "错误", f"导出信号数据失败: {str(e)}")
+            show_user_error(self, "错误", e, context='导出信号数据失败:', level='critical')
             return False
 
     def export_pattern_data(self) -> bool:
@@ -206,7 +207,7 @@ class ExportMixin:
 
         except Exception as e:
             logger.error(f"导出形态数据失败: {str(e)}")
-            QMessageBox.critical(self, "错误", f"导出形态数据失败: {str(e)}")
+            show_user_error(self, "错误", e, context='导出形态数据失败:', level='critical')
             return False
 
     def save_chart_as_template(self) -> bool:
@@ -241,7 +242,7 @@ class ExportMixin:
 
         except Exception as e:
             logger.error(f"保存图表模板失败: {str(e)}")
-            QMessageBox.critical(self, "错误", f"保存模板失败: {str(e)}")
+            show_user_error(self, "错误", e, context='保存模板失败:', level='critical')
             return False
 
     def load_chart_template(self) -> bool:
@@ -285,7 +286,7 @@ class ExportMixin:
 
         except Exception as e:
             logger.error(f"加载图表模板失败: {str(e)}")
-            QMessageBox.critical(self, "错误", f"加载模板失败: {str(e)}")
+            show_user_error(self, "错误", e, context='加载模板失败:', level='critical')
             return False
 
     def export_chart_report(self) -> bool:
@@ -318,7 +319,7 @@ class ExportMixin:
 
         except Exception as e:
             logger.error(f"导出分析报告失败: {str(e)}")
-            QMessageBox.critical(self, "错误", f"导出报告失败: {str(e)}")
+            show_user_error(self, "错误", e, context='导出报告失败:', level='critical')
             return False
 
     def _generate_chart_report_data(self) -> dict:

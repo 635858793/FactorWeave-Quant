@@ -72,6 +72,7 @@ from core.services.enhanced_data_quality_monitor import EnhancedDataQualityMonit
 from core.services.quality_report_generator import QualityReportGenerator
 from core.plugin_types import DataType
 from gui.widgets.enhanced_ui.data_quality_monitor_tab_real_data import get_real_data_provider
+from core.utils.user_error import show_user_error
 
 # 导入ModernMetricCard和ModernPerformanceChart
 try:
@@ -2867,7 +2868,7 @@ class DataQualityMonitorTab(QWidget):
 
         except Exception as e:
             logger.error(f"测试连接失败: {e}")
-            QMessageBox.warning(self, "错误", f"测试连接失败: {e}")
+            show_user_error(self, "错误", e, context='测试连接失败:', level='warning')
 
     def _test_single_connection(self, name: str):
         """测试单个数据源连接"""
@@ -2878,7 +2879,7 @@ class DataQualityMonitorTab(QWidget):
 
         except Exception as e:
             logger.error(f"测试数据源连接失败: {e}")
-            QMessageBox.warning(self, "错误", f"测试连接失败: {e}")
+            show_user_error(self, "错误", e, context='测试连接失败:', level='warning')
 
     def _create_rule_management_tab(self) -> QWidget:
         """创建质量规则管理标签页"""
@@ -3084,7 +3085,7 @@ class DataQualityMonitorTab(QWidget):
                 QMessageBox.information(self, "添加成功", f"质量规则 '{new_rule['name']}' 已添加")
         except Exception as e:
             logger.error(f"添加质量规则失败: {e}")
-            QMessageBox.warning(self, "错误", f"添加质量规则失败: {e}")
+            show_user_error(self, "错误", e, context='添加质量规则失败:', level='warning')
 
     def _edit_quality_rule(self):
         """编辑质量规则"""
@@ -3103,7 +3104,7 @@ class DataQualityMonitorTab(QWidget):
                 QMessageBox.warning(self, "未选择规则", "请选择要编辑的规则")
         except Exception as e:
             logger.error(f"编辑质量规则失败: {e}")
-            QMessageBox.warning(self, "错误", f"编辑质量规则失败: {e}")
+            show_user_error(self, "错误", e, context='编辑质量规则失败:', level='warning')
 
     def _delete_quality_rule(self):
         """删除质量规则"""
@@ -3124,7 +3125,7 @@ class DataQualityMonitorTab(QWidget):
                 QMessageBox.warning(self, "未选择规则", "请选择要删除的规则")
         except Exception as e:
             logger.error(f"删除质量规则失败: {e}")
-            QMessageBox.warning(self, "错误", f"删除质量规则失败: {e}")
+            show_user_error(self, "错误", e, context='删除质量规则失败:', level='warning')
 
     def _resolve_selected_issues(self):
         """解决选中的问题"""
@@ -3149,7 +3150,7 @@ class DataQualityMonitorTab(QWidget):
                 QMessageBox.information(self, "操作完成", f"{len(selected_rows)} 个问题已标记为已解决")
         except Exception as e:
             logger.error(f"解决问题失败: {e}")
-            QMessageBox.warning(self, "错误", f"解决问题失败: {e}")
+            show_user_error(self, "错误", e, context='解决问题失败:', level='warning')
 
     def _export_issues(self):
         """导出质量问题"""
@@ -3158,7 +3159,7 @@ class DataQualityMonitorTab(QWidget):
             logger.info("用户导出了质量问题报告")
         except Exception as e:
             logger.error(f"导出质量问题失败: {e}")
-            QMessageBox.critical(self, "导出失败", f"质量问题导出失败: {e}")
+            show_user_error(self, "导出失败", e, context='质量问题导出失败:', level='critical')
 
     def _start_refresh_animation(self, component_name: str):
         """开始刷新动画"""
@@ -3456,7 +3457,7 @@ class DataQualityMonitorTab(QWidget):
             logger.info("数据质量检查请求已发出（引擎不可用）")
         except Exception as e:
             logger.error(f"运行数据质量检查失败: {e}")
-            QMessageBox.warning(self, "错误", f"运行数据质量检查失败: {e}")
+            show_user_error(self, "错误", e, context='运行数据质量检查失败:', level='warning')
 
     def _export_quality_report(self):
         """导出质量检查报告"""
@@ -3475,7 +3476,7 @@ class DataQualityMonitorTab(QWidget):
                 QMessageBox.information(self, "成功", f"质量报告已导出到: {file_path}")
                 logger.info(f"质量报告已导出到: {file_path}")
         except Exception as e:
-            QMessageBox.critical(self, "错误", f"导出失败: {str(e)}")
+            show_user_error(self, "错误", e, context='导出失败:', level='critical')
             logger.error(f"导出质量报告失败: {e}")
 
     def _generate_quality_check_report(self) -> str:

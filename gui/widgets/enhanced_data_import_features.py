@@ -29,6 +29,7 @@ from PyQt5.QtWidgets import (
 )
 from PyQt5.QtCore import Qt, QTimer, QThread, pyqtSignal, QSize
 from PyQt5.QtGui import QFont, QPalette, QColor, QIcon, QPixmap
+from core.utils.user_error import show_user_error
 
 logger = logger
 
@@ -132,7 +133,7 @@ class DataPreviewWidget(QWidget):
             self.export_btn.setEnabled(True)
 
         except Exception as e:
-            QMessageBox.warning(self, "预览失败", f"无法预览文件: {str(e)}")
+            show_user_error(self, "预览失败", e, context='无法预览文件:', level='warning')
             logger.error(f"数据预览失败: {e}")
 
     def _update_table_display(self):
@@ -231,7 +232,7 @@ class DataPreviewWidget(QWidget):
 
                 QMessageBox.information(self, "成功", f"预览数据已导出到: {file_path}")
             except Exception as e:
-                QMessageBox.critical(self, "错误", f"导出失败: {str(e)}")
+                show_user_error(self, "错误", e, context='导出失败:', level='critical')
 
 
 class SmartConfigWidget(QWidget):
@@ -583,7 +584,7 @@ class DataQualityWidget(QWidget):
 
                 QMessageBox.information(self, "成功", f"质量报告已导出到: {file_path}")
             except Exception as e:
-                QMessageBox.critical(self, "错误", f"导出失败: {str(e)}")
+                show_user_error(self, "错误", e, context='导出失败:', level='critical')
                 logger.error(f"Export quality report error: {str(e)}")
 
     def _generate_quality_report(self) -> str:

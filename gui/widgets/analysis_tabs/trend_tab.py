@@ -15,6 +15,7 @@ import time
 import json
 
 from .base_tab import BaseAnalysisTab
+from core.utils.user_error import show_user_error
 
 logger = logger
 
@@ -1494,7 +1495,7 @@ class TrendAnalysisTab(BaseAnalysisTab):
 
                 QMessageBox.information(self, "成功", f"趋势分析结果已导出到: {filename}")
             except Exception as e:
-                QMessageBox.critical(self, "错误", f"导出失败: {str(e)}")
+                show_user_error(self, "错误", e, context='导出失败:', level='critical')
 
     def _export_to_excel(self, filename):
         """导出到Excel"""

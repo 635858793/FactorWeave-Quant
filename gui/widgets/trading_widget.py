@@ -37,6 +37,7 @@ def _import_theme_manager():
             logger.warning(f"导入主题管理器失败: {e}")
 # log_structured已替换为直接的logger调用
 from core.containers import get_service_container
+from core.utils.user_error import show_user_error
 
 def _trade_fee(amount, is_sell):
     """本地交易记录费用: CostModel 全口径 (佣金万2.5最低5元+印花0.05%仅卖+过户万0.1)。
@@ -492,7 +493,7 @@ class TradingWidget(QWidget):
                             return
                     except Exception as e:
                         logger.error(f"订单验证异常: {e}")
-                        QMessageBox.warning(self, "买入失败", f"订单验证异常: {str(e)}")
+                        show_user_error(self, "买入失败", e, context='订单验证异常:', level='warning')
                         return
 
                 if self._trading_service:
@@ -518,10 +519,10 @@ class TradingWidget(QWidget):
                             return
                     except Exception as e:
                         logger.error(f"交易服务调用异常: {e}")
-                        QMessageBox.warning(self, "买入失败", f"交易服务异常: {str(e)}")
+                        show_user_error(self, "买入失败", e, context='交易服务异常:', level='warning')
                         return
                 else:
-                    logger.warning("TradingService 不可用，仅记录本地交易")
+                    logger.warning("TradingService 不可用，仅记录本地交易"); _local_only=True
 
                 trade_record = {
                     'time': datetime.now(),
@@ -530,15 +531,15 @@ class TradingWidget(QWidget):
                     'price': current_price,
                     'quantity': quantity,
                     'amount': amount,
-                    'fee': _trade_fee(amount, is_sell=False)
+                    'fee': _trade_fee(amount, is_sell=False), 'local_only': locals().get('_local_only', False)
                 }
 
                 self._update_position(trade_record)
                 self._record_trade(trade_record)
                 self.trade_executed.emit(trade_record)
 
-                QMessageBox.information(self, "买入成功",
-                                        f"成功买入 {self.current_stock} {quantity}股")
+                QMessageBox.information(self, "本地记录（未下单）" if trade_record.get("local_only") else "买入成功",
+                                        f"{'交易服务不可用，仅本地记录，未真实下单：' if trade_record.get('local_only') else '成功买入'}{self.current_stock} {quantity}股")
                 buy_dialog.accept()
 
             confirm_btn.clicked.connect(on_confirm)
@@ -671,7 +672,7 @@ class TradingWidget(QWidget):
                             return
                     except Exception as e:
                         logger.error(f"订单验证异常: {e}")
-                        QMessageBox.warning(self, "卖出失败", f"订单验证异常: {str(e)}")
+                        show_user_error(self, "卖出失败", e, context='订单验证异常:', level='warning')
                         return
 
                 if self._trading_service:
@@ -697,10 +698,10 @@ class TradingWidget(QWidget):
                             return
                     except Exception as e:
                         logger.error(f"交易服务调用异常: {e}")
-                        QMessageBox.warning(self, "卖出失败", f"交易服务异常: {str(e)}")
+                        show_user_error(self, "卖出失败", e, context='交易服务异常:', level='warning')
                         return
                 else:
-                    logger.warning("TradingService 不可用，仅记录本地交易")
+                    logger.warning("TradingService 不可用，仅记录本地交易"); _local_only=True
 
                 trade_record = {
                     'time': datetime.now(),
@@ -709,7 +710,7 @@ class TradingWidget(QWidget):
                     'price': current_price,
                     'quantity': quantity,
                     'amount': amount,
-                    'fee': _trade_fee(amount, is_sell=True)
+                    'fee': _trade_fee(amount, is_sell=True), 'local_only': locals().get('_local_only', False)
                 }
 
                 self._update_position(trade_record)
@@ -718,8 +719,8 @@ class TradingWidget(QWidget):
                 # 发送信号
                 self.trade_executed.emit(trade_record)
 
-                QMessageBox.information(self, "卖出成功",
-                                        f"成功卖出 {self.current_stock} {quantity}股")
+                QMessageBox.information(self, "本地记录（未下单）" if trade_record.get("local_only") else "卖出成功",
+                                        f"{'交易服务不可用，仅本地记录，未真实下单：' if trade_record.get('local_only') else '成功卖出'}{self.current_stock} {quantity}股")
                 sell_dialog.accept()
 
             confirm_btn.clicked.connect(on_confirm)
@@ -1145,7 +1146,7 @@ class TradingWidget(QWidget):
                     writer, sheet_name="持仓明细", index=False)
             QMessageBox.information(self, "导出成功", "回测结果已导出")
         except Exception as e:
-            QMessageBox.critical(self, "导出失败", f"导出回测结果失败: {str(e)}")
+            show_user_error(self, "导出失败", e, context='导出回测结果失败:', level='critical')
 
     def clear_data(self):
         """清除数据"""

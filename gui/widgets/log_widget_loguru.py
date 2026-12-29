@@ -11,6 +11,7 @@ from loguru import logger
 import traceback
 import json
 import os
+from core.utils.user_error import show_user_error
 
 class LoguruLogWidget(QWidget):
     """纯Loguru日志控件类"""
@@ -305,7 +306,7 @@ class LoguruLogWidget(QWidget):
                 logger.info(f"日志已导出到: {file_path}")
                 
         except Exception as e:
-            QMessageBox.critical(self, "错误", f"导出失败: {e}")
+            show_user_error(self, "错误", e, context='导出失败:', level='critical')
             logger.error(f"导出日志失败: {e}")
 
     def export_as_text(self, file_path):

@@ -20,6 +20,7 @@ from PyQt5.QtGui import QFont, QIcon, QPalette, QColor
 
 from core.indicator_combination_manager import get_combination_manager, IndicatorCombination
 from .base_dialog import BaseDialog
+from core.utils.user_error import show_user_error
 
 logger = logger.bind(module=__name__)
 
@@ -310,7 +311,7 @@ class IndicatorCombinationDialog(BaseDialog):
 
         except Exception as e:
             logger.error(f"Failed to load combinations: {e}")
-            QMessageBox.critical(self, "错误", f"加载组合失败:\n{str(e)}")
+            show_user_error(self, "错误", e, context='加载组合失败:', level='critical')
 
     def _on_combinations_loaded(self, combinations: Dict[str, IndicatorCombination]):
         """处理组合加载完成"""
@@ -325,7 +326,7 @@ class IndicatorCombinationDialog(BaseDialog):
     def _on_load_error(self, error: str):
         """处理加载错误"""
         logger.error(f"Load error: {error}")
-        QMessageBox.critical(self, "错误", f"加载组合失败:\n{error}")
+        show_user_error(self, "错误", error, context='加载组合失败:', level='critical')
         self.combination_list.clear()
 
     def _update_combination_list(self):
@@ -469,7 +470,7 @@ class IndicatorCombinationDialog(BaseDialog):
 
         except Exception as e:
             logger.error(f"Failed to load combination: {e}")
-            QMessageBox.critical(self, "错误", f"加载组合失败:\n{str(e)}")
+            show_user_error(self, "错误", e, context='加载组合失败:', level='critical')
 
     def _on_delete_combination(self):
         """删除选中的组合"""
@@ -497,7 +498,7 @@ class IndicatorCombinationDialog(BaseDialog):
 
         except Exception as e:
             logger.error(f"Failed to delete combination: {e}")
-            QMessageBox.critical(self, "错误", f"删除组合失败:\n{str(e)}")
+            show_user_error(self, "错误", e, context='删除组合失败:', level='critical')
 
     def _on_import_combinations(self):
         """导入组合"""
@@ -530,7 +531,7 @@ class IndicatorCombinationDialog(BaseDialog):
 
         except Exception as e:
             logger.error(f"Failed to import combinations: {e}")
-            QMessageBox.critical(self, "错误", f"导入组合失败:\n{str(e)}")
+            show_user_error(self, "错误", e, context='导入组合失败:', level='critical')
 
     def _on_export_combinations(self):
         """导出组合"""
@@ -553,7 +554,7 @@ class IndicatorCombinationDialog(BaseDialog):
 
         except Exception as e:
             logger.error(f"Failed to export combinations: {e}")
-            QMessageBox.critical(self, "错误", f"导出组合失败:\n{str(e)}")
+            show_user_error(self, "错误", e, context='导出组合失败:', level='critical')
 
     def _accept(self):
         """确认并关闭对话框"""

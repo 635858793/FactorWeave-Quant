@@ -33,6 +33,7 @@ from PyQt5.QtCore import (
 from PyQt5.QtGui import QFont, QColor, QIcon
 
 from loguru import logger
+from core.utils.user_error import show_user_error
 
 try:
     from core.services.incremental_update_scheduler import (
@@ -484,7 +485,7 @@ class IncrementalSchedulerConfigWidget(QWidget):
                 QMessageBox.information(self, "成功", "增量更新调度器已启动")
             except Exception as e:
                 logger.error(f"启动调度器失败: {e}")
-                QMessageBox.critical(self, "错误", f"启动调度器失败: {e}")
+                show_user_error(self, "错误", e, context='启动调度器失败:', level='critical')
     
     def _on_stop_scheduler(self):
         """停止调度器"""
@@ -495,7 +496,7 @@ class IncrementalSchedulerConfigWidget(QWidget):
                 QMessageBox.information(self, "成功", "增量更新调度器已停止")
             except Exception as e:
                 logger.error(f"停止调度器失败: {e}")
-                QMessageBox.critical(self, "错误", f"停止调度器失败: {e}")
+                show_user_error(self, "错误", e, context='停止调度器失败:', level='critical')
     
     def _on_add_task(self):
         """添加新任务"""
@@ -563,7 +564,7 @@ class IncrementalSchedulerConfigWidget(QWidget):
                         QMessageBox.information(self, "成功", "任务已删除")
                     except Exception as e:
                         logger.error(f"删除任务失败: {e}")
-                        QMessageBox.critical(self, "错误", f"删除任务失败: {e}")
+                        show_user_error(self, "错误", e, context='删除任务失败:', level='critical')
     
     def _on_selection_changed(self):
         """选择变化时更新按钮状态"""
@@ -606,7 +607,7 @@ class IncrementalSchedulerConfigWidget(QWidget):
                 
             except Exception as e:
                 logger.error(f"切换任务状态失败: {e}")
-                QMessageBox.critical(self, "错误", f"切换任务状态失败: {e}")
+                show_user_error(self, "错误", e, context='切换任务状态失败:', level='critical')
 
 
 class IncrementalTaskDialog(QDialog):
@@ -786,4 +787,4 @@ class IncrementalTaskDialog(QDialog):
             
         except Exception as e:
             logger.error(f"保存任务失败: {e}")
-            QMessageBox.critical(self, "错误", f"保存任务失败: {e}")
+            show_user_error(self, "错误", e, context='保存任务失败:', level='critical')

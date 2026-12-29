@@ -19,6 +19,7 @@ from PyQt5.QtCore import Qt
 from core.coordinators.base_coordinator import BaseCoordinator
 from core.containers import ServiceContainer
 from core.events import EventBus
+from core.utils.user_error import show_user_error
 
 if TYPE_CHECKING:
     from core.coordinators.main_window_coordinator import MainWindowCoordinator
@@ -368,7 +369,7 @@ class PanelCoordinator(BaseCoordinator):
 
         except Exception as e:
             logger.error(f"切换专业回测面板失败: {e}")
-            QMessageBox.warning(self._main_window, "错误", f"无法切换专业回测面板: {e}")
+            show_user_error(self._main_window, "错误", e, context='无法切换专业回测面板:', level='warning')
 
     def _on_backtest_error(self, error_msg: str):
         """处理回测错误信号"""

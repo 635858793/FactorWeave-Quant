@@ -19,6 +19,7 @@ from PyQt5.QtWidgets import (
 from PyQt5.QtCore import Qt
 from loguru import logger
 from typing import Dict, Any
+from core.utils.user_error import show_user_error
 
 
 class AdaptivePoolConfigWidget(QWidget):
@@ -401,7 +402,7 @@ class AdaptivePoolConfigWidget(QWidget):
 
         except Exception as e:
             logger.error(f"保存自适应配置失败: {e}")
-            QMessageBox.critical(self, "错误", f"保存配置失败:\n{str(e)}")
+            show_user_error(self, "错误", e, context='保存配置失败:', level='critical')
 
     def _reset_config(self):
         """重置为默认配置"""

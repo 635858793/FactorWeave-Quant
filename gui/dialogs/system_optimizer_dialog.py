@@ -24,6 +24,7 @@ from core.services.system_optimizer import (
     OptimizationResult
 )
 from .base_dialog import BaseDialog
+from core.utils.user_error import show_user_error
 
 logger = logger
 
@@ -388,7 +389,7 @@ class SystemOptimizerDialog(BaseDialog):
             logger.info("系统维护服务初始化成功")
         except Exception as e:
             logger.error(f"系统维护服务初始化失败: {e}")
-            QMessageBox.critical(self, "错误", f"初始化失败: {e}")
+            show_user_error(self, "错误", e, context='初始化失败:', level='critical')
 
     def _init_service_in_thread(self):
         """在新线程中初始化服务"""
@@ -484,7 +485,7 @@ class SystemOptimizerDialog(BaseDialog):
 
         except Exception as e:
             logger.error(f"启动维护失败: {e}")
-            QMessageBox.critical(self, "错误", f"启动维护失败: {e}")
+            show_user_error(self, "错误", e, context='启动维护失败:', level='critical')
 
     def _stop_optimization(self):
         """停止维护"""
@@ -532,7 +533,7 @@ class SystemOptimizerDialog(BaseDialog):
     def _on_optimization_failed(self, error: str):
         """维护失败"""
         self._reset_ui_state()
-        QMessageBox.critical(self, "维护失败", f"维护过程中发生错误: {error}")
+        show_user_error(self, "维护失败", error, context='维护过程中发生错误:', level='critical')
 
     def _reset_ui_state(self):
         """重置UI状态"""

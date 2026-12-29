@@ -17,6 +17,7 @@ from PyQt5.QtWidgets import (
 )
 from PyQt5.QtCore import Qt, pyqtSignal, QTimer, QPropertyAnimation, QEasingCurve, QSize
 from PyQt5.QtGui import QFont, QColor, QPainter, QPen, QBrush, QLinearGradient
+from core.utils.user_error import show_user_error
 
 try:
     from utils.theme import get_theme_manager, Theme
@@ -1041,7 +1042,7 @@ class StrategyDevelopmentWorkflow(QWidget):
             
         except Exception as e:
             logger.error(f"打开代码编辑器失败: {e}")
-            QMessageBox.warning(self, "错误", f"无法打开代码编辑器: {e}")
+            show_user_error(self, "错误", e, context='无法打开代码编辑器:', level='warning')
 
     def _check_syntax(self):
         code = self.code_preview.toPlainText()
@@ -1049,7 +1050,7 @@ class StrategyDevelopmentWorkflow(QWidget):
             compile(code, '<string>', 'exec')
             QMessageBox.information(self, "语法检查", "语法检查通过！")
         except SyntaxError as e:
-            QMessageBox.warning(self, "语法错误", f"语法错误: {e}")
+            show_user_error(self, "语法错误", e, context='语法错误:', level='warning')
 
     def _open_debugger(self):
         try:
@@ -1069,7 +1070,7 @@ class StrategyDevelopmentWorkflow(QWidget):
             
         except Exception as e:
             logger.error(f"打开调试器失败: {e}")
-            QMessageBox.warning(self, "错误", f"无法打开调试器: {e}")
+            show_user_error(self, "错误", e, context='无法打开调试器:', level='warning')
 
     def _open_backtest(self):
         try:
@@ -1088,7 +1089,7 @@ class StrategyDevelopmentWorkflow(QWidget):
             
         except Exception as e:
             logger.error(f"打开回测系统失败: {e}")
-            QMessageBox.warning(self, "错误", f"无法打开回测系统: {e}")
+            show_user_error(self, "错误", e, context='无法打开回测系统:', level='warning')
 
     def _open_optimization(self):
         try:
@@ -1100,7 +1101,7 @@ class StrategyDevelopmentWorkflow(QWidget):
             
         except Exception as e:
             logger.error(f"打开参数优化失败: {e}")
-            QMessageBox.warning(self, "错误", f"无法打开参数优化: {e}")
+            show_user_error(self, "错误", e, context='无法打开参数优化:', level='warning')
 
     def _browse_save_path(self):
         file_path, _ = QFileDialog.getSaveFileName(
@@ -1151,4 +1152,4 @@ class StrategyDevelopmentWorkflow(QWidget):
             
         except Exception as e:
             logger.error(f"保存策略失败: {e}")
-            QMessageBox.critical(self, "错误", f"保存策略失败: {e}")
+            show_user_error(self, "错误", e, context='保存策略失败:', level='critical')

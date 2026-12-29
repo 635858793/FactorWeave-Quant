@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
+from core.utils.user_error import show_user_error
 
 """
 AI功能控制面板
@@ -412,7 +413,7 @@ class AIStatusWidget(QWidget):
             QMessageBox.information(self, "刷新完成", "AI服务状态已更新" if self.ai_prediction_service else "AI服务不可用，已显示离线状态")
         except Exception as e:
             logger.error(f"刷新AI状态失败: {e}")
-            QMessageBox.warning(self, "刷新失败", f"无法刷新AI服务状态: {str(e)}")
+            show_user_error(self, "刷新失败", e, context='无法刷新AI服务状态:', level='warning')
 
 
     def retrain_models(self):
@@ -437,7 +438,7 @@ class AIStatusWidget(QWidget):
             started = self.ui_adapter.retrain_ai_models()
         except Exception as e:
             self._finish_retrain()
-            QMessageBox.warning(self, "训练失败", f"无法启动模型训练：{e}")
+            show_user_error(self, "训练失败", e, context='无法启动模型训练：', level='warning')
             return
         if not started:
             self._finish_retrain()
@@ -527,7 +528,7 @@ class AIStatusWidget(QWidget):
 
         except Exception as e:
             logger.error(f"导出报告失败: {e}")
-            QMessageBox.critical(self, "导出失败", f"导出报告失败: {str(e)}")
+            show_user_error(self, "导出失败", e, context='导出报告失败:', level='critical')
 
 
 class PredictionDisplayWidget(QWidget):
@@ -768,7 +769,7 @@ class PredictionDisplayWidget(QWidget):
             logger.error(f"执行预测失败: {e}")
             import traceback
             logger.error(traceback.format_exc())
-            QMessageBox.critical(self, "预测错误", f"执行预测时发生错误:\n{str(e)}")
+            show_user_error(self, "预测错误", e, context='执行预测时发生错误:', level='critical')
 
     def add_prediction_result(self, prediction: PredictionResult):
         """添加预测结果"""
@@ -1581,7 +1582,7 @@ class AIFeaturesControlPanel(QWidget):
             self.refresh_ai_cache_stats()
 
         except Exception as e:
-            QMessageBox.critical(self, "错误", f"应用配置失败: {e}")
+            show_user_error(self, "错误", e, context='应用配置失败:', level='critical')
             logger.error(f"应用AI缓存配置失败: {e}")
 
     def clear_ai_cache(self):
@@ -1596,7 +1597,7 @@ class AIFeaturesControlPanel(QWidget):
                 QMessageBox.warning(self, "警告", "AI预测服务未初始化")
 
         except Exception as e:
-            QMessageBox.critical(self, "错误", f"清理缓存失败: {e}")
+            show_user_error(self, "错误", e, context='清理缓存失败:', level='critical')
             logger.error(f"清理AI缓存失败: {e}")
 
     def refresh_ai_cache_stats(self):
@@ -1720,7 +1721,7 @@ class AIFeaturesControlPanel(QWidget):
             dialog.exec_()
 
         except Exception as e:
-            QMessageBox.critical(self, "错误", f"打开策略管理对话框失败: {e}")
+            show_user_error(self, "错误", e, context='打开策略管理对话框失败:', level='critical')
             if logger:
                 logger.error(f"打开策略管理对话框失败: {e}")
 
@@ -1924,7 +1925,7 @@ class AIFeaturesControlPanel(QWidget):
             logger.error(f"获取推荐失败: {e}")
             import traceback
             logger.error(traceback.format_exc())
-            QMessageBox.critical(self, "获取推荐失败", f"获取配置推荐时发生错误:\n{str(e)}")
+            show_user_error(self, "获取推荐失败", e, context='获取配置推荐时发生错误:', level='critical')
 
     def apply_recommendations(self, apply_all: bool = True):
         """修复：应用推荐配置"""
@@ -2062,7 +2063,7 @@ class AIFeaturesControlPanel(QWidget):
             logger.error(f"应用推荐失败: {e}")
             import traceback
             logger.error(traceback.format_exc())
-            QMessageBox.critical(self, "应用失败", f"应用推荐配置时发生错误:\n{str(e)}")
+            show_user_error(self, "应用失败", e, context='应用推荐配置时发生错误:', level='critical')
 
     def ignore_recommendations(self):
         """修复：忽略推荐"""

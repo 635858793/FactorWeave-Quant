@@ -31,6 +31,7 @@ from datetime import datetime
 from collections import deque
 
 from .base_dialog import BaseDialog
+from core.utils.user_error import show_user_error
 
 
 class ConnectionPoolListWidget(QWidget):
@@ -490,7 +491,7 @@ class ConnectionPoolConfigWidget(QWidget):
         except Exception as e:
             logger.error(f"应用配置失败: {e}")
             self.status_label.setText(f"错误: {str(e)}")
-            QMessageBox.critical(self, "错误", f"应用配置失败:\n{str(e)}")
+            show_user_error(self, "错误", e, context='应用配置失败:', level='critical')
     
     def reset_config(self):
         """重置为默认配置"""
@@ -515,7 +516,7 @@ class ConnectionPoolConfigWidget(QWidget):
                     QMessageBox.information(self, "重置成功", "已重置为默认配置并立即生效")
             except Exception as e:
                 logger.error(f"重置配置失败: {e}")
-                QMessageBox.critical(self, "错误", f"重置失败:\n{str(e)}")
+                show_user_error(self, "错误", e, context='重置失败:', level='critical')
 
 
 class ConnectionPoolHistoryWidget(QWidget):
@@ -638,7 +639,7 @@ class ConnectionPoolHistoryWidget(QWidget):
             
         except Exception as e:
             logger.error(f"导出CSV失败: {e}")
-            QMessageBox.critical(self, "导出失败", f"导出CSV失败: {str(e)}")
+            show_user_error(self, "导出失败", e, context='导出CSV失败:', level='critical')
     
     def _export_json(self):
         """导出JSON"""
@@ -654,7 +655,7 @@ class ConnectionPoolHistoryWidget(QWidget):
             
         except Exception as e:
             logger.error(f"导出JSON失败: {e}")
-            QMessageBox.critical(self, "导出失败", f"导出JSON失败: {str(e)}")
+            show_user_error(self, "导出失败", e, context='导出JSON失败:', level='critical')
 
 
 class ConnectionPoolManagerDialog(BaseDialog):

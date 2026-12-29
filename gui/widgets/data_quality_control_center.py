@@ -56,6 +56,7 @@ except ImportError:
     CORE_AVAILABLE = False
 
 from loguru import logger
+from core.utils.user_error import show_user_error
 
 
 class QualityMetricType(Enum):
@@ -1293,7 +1294,7 @@ class DataQualityControlCenter(QWidget):
                 logger.warning("质量监控器不可用，使用模拟模式")
 
         except Exception as e:
-            QMessageBox.critical(self, "扫描失败", f"数据质量扫描失败: {e}")
+            show_user_error(self, "扫描失败", e, context='数据质量扫描失败:', level='critical')
             logger.error(f"数据质量扫描失败: {e}")
 
     def start_data_cleaning(self):
@@ -1333,7 +1334,7 @@ class DataQualityControlCenter(QWidget):
                     logger.warning("异常检测器不可用，使用模拟模式")
 
             except Exception as e:
-                QMessageBox.critical(self, "清洗失败", f"数据清洗失败: {e}")
+                show_user_error(self, "清洗失败", e, context='数据清洗失败:', level='critical')
                 logger.error(f"数据清洗失败: {e}")
 
     def add_quality_rule(self):
@@ -1427,7 +1428,7 @@ class DataQualityControlCenter(QWidget):
             logger.info("用户导出了质量问题报告")
 
         except Exception as e:
-            QMessageBox.critical(self, "导出失败", f"质量问题导出失败: {e}")
+            show_user_error(self, "导出失败", e, context='质量问题导出失败:', level='critical')
             logger.error(f"质量问题导出失败: {e}")
 
     def generate_quality_report(self):
@@ -1446,7 +1447,7 @@ class DataQualityControlCenter(QWidget):
             logger.info(f"用户生成了质量报告: {report_type}")
 
         except Exception as e:
-            QMessageBox.critical(self, "生成失败", f"质量报告生成失败: {e}")
+            show_user_error(self, "生成失败", e, context='质量报告生成失败:', level='critical')
             logger.error(f"质量报告生成失败: {e}")
 
     def _perform_real_quality_scan(self) -> Optional[Dict[str, Any]]:

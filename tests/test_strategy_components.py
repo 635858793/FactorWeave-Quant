@@ -423,7 +423,7 @@ class TestDebugController(unittest.TestCase):
         self.assertIsNotNone(self.controller.restart_btn)
 
     def test_debugging_state(self):
-        self.controller.set_debugging_state(True)
+        self.controller.set_debugging_state(True, is_paused=True)
         self.assertTrue(self.controller.continue_btn.isEnabled())
         self.assertTrue(self.controller.step_over_btn.isEnabled())
         

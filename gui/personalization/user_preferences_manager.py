@@ -25,6 +25,7 @@ from PyQt5.QtCore import (
 )
 from PyQt5.QtGui import QFont, QColor, QIcon, QPixmap, QPalette, QKeySequence
 import threading
+from core.utils.user_error import show_user_error
 
 
 class PreferenceCategory(Enum):
@@ -1112,7 +1113,7 @@ class PreferenceDialog(QDialog):
 
         except Exception as e:
             logger.error(f"导入偏好设置失败: {e}")
-            QMessageBox.critical(self, "错误", f"导入失败: {e}")
+            show_user_error(self, "错误", e, context='导入失败:', level='critical')
 
     def export_preferences(self):
         """导出偏好设置"""
@@ -1132,7 +1133,7 @@ class PreferenceDialog(QDialog):
 
         except Exception as e:
             logger.error(f"导出偏好设置失败: {e}")
-            QMessageBox.critical(self, "错误", f"导出失败: {e}")
+            show_user_error(self, "错误", e, context='导出失败:', level='critical')
 
     def reset_to_defaults(self):
         """重置为默认设置"""
@@ -1164,7 +1165,7 @@ class PreferenceDialog(QDialog):
 
         except Exception as e:
             logger.error(f"应用更改失败: {e}")
-            QMessageBox.critical(self, "错误", f"应用失败: {e}")
+            show_user_error(self, "错误", e, context='应用失败:', level='critical')
 
     def accept_changes(self):
         """接受更改并关闭"""

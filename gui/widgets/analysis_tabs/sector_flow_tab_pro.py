@@ -12,6 +12,7 @@ from PyQt5.QtCore import *
 from PyQt5.QtGui import *
 from .base_tab import BaseAnalysisTab
 from utils.manager_factory import get_manager_factory, get_data_manager
+from core.utils.user_error import show_user_error
 
 
 class SectorFlowAnalysisThread(QThread):
@@ -1038,7 +1039,7 @@ class SectorFlowTabPro(BaseAnalysisTab):
             logger.error(f"启动资金流向预测失败: {e}")
             if hasattr(self, 'status_label'):
                 self.status_label.setText("启动失败")
-            QMessageBox.warning(self, "错误", f"启动资金流向预测失败: {str(e)}")
+            show_user_error(self, "错误", e, context='启动资金流向预测失败:', level='warning')
 
     def _flow_prediction_async(self):
         """异步资金流向预测"""
@@ -1569,7 +1570,7 @@ class SectorFlowTabPro(BaseAnalysisTab):
             logger.error(f"启动综合资金流分析失败: {e}")
             if hasattr(self, 'status_label'):
                 self.status_label.setText("启动失败")
-            QMessageBox.warning(self, "错误", f"启动综合资金流分析失败: {str(e)}")
+            show_user_error(self, "错误", e, context='启动综合资金流分析失败:', level='warning')
 
     def _comprehensive_analysis_async(self):
         """异步综合分析"""
@@ -2218,7 +2219,7 @@ class SectorFlowTabPro(BaseAnalysisTab):
 
         except Exception as e:
             logger.error(f"显示板块详情对话框失败: {e}")
-            QMessageBox.warning(self, "错误", f"无法显示板块详情: {str(e)}")
+            show_user_error(self, "错误", e, context='无法显示板块详情:', level='warning')
 
     def _refresh_sector_detail(self, dialog, sector_id):
         """刷新板块详情对话框数据"""
@@ -2569,4 +2570,4 @@ class SectorFlowTabPro(BaseAnalysisTab):
 
         except Exception as e:
             logger.error(f"显示下载对话框失败: {e}")
-            QMessageBox.warning(self, "错误", f"无法显示下载对话框: {str(e)}")
+            show_user_error(self, "错误", e, context='无法显示下载对话框:', level='warning')

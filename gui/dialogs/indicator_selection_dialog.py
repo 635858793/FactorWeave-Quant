@@ -27,6 +27,7 @@ from PyQt5.QtCore import Qt, QThread, pyqtSignal, QTimer
 
 from gui.dialogs.base_dialog import BaseDialog
 from PyQt5.QtGui import QFont, QIcon, QPalette
+from core.utils.user_error import show_user_error
 
 # 添加项目根目录到路径
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..')))
@@ -407,7 +408,7 @@ class IndicatorSelectionDialog(BaseDialog):
                 self.indicator_tree.resizeColumnToContents(i)
 
         except Exception as e:
-            QMessageBox.warning(self, "错误", f"加载指标失败: {e}")
+            show_user_error(self, "错误", e, context='加载指标失败:', level='warning')
 
     def filter_indicators(self):
         """筛选指标"""

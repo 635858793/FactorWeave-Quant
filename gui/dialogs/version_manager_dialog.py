@@ -25,6 +25,7 @@ from PyQt5.QtCore import Qt, pyqtSignal, QThread, QDate, QTimer
 from PyQt5.QtGui import QFont, QPixmap, QPalette, QIcon
 
 from .base_dialog import BaseDialog
+from core.utils.user_error import show_user_error
 
 # 导入后端版本管理系统
 try:
@@ -485,7 +486,7 @@ class VersionManagerDialog(BaseDialog):
 
         except Exception as e:
             self.logger.error(f"加载版本列表失败: {e}")
-            QMessageBox.critical(self, "错误", f"加载版本列表失败: {e}")
+            show_user_error(self, "错误", e, context='加载版本列表失败:', level='critical')
 
     def set_default_selection(self):
         """设置默认选择"""
@@ -713,13 +714,13 @@ class VersionManagerDialog(BaseDialog):
                         else:
                             QMessageBox.critical(self, "错误", "版本导入失败！")
                     except Exception as e:
-                        QMessageBox.critical(self, "错误", f"导入版本失败: {e}")
+                        show_user_error(self, "错误", e, context='导入版本失败:', level='critical')
                 else:
                     QMessageBox.warning(self, "不可用", "版本管理后端不可用，未导入。")
 
         except Exception as e:
             self.logger.error(f"导入版本失败: {e}")
-            QMessageBox.critical(self, "错误", f"导入版本失败: {e}")
+            show_user_error(self, "错误", e, context='导入版本失败:', level='critical')
 
     def export_version(self):
         """导出版本"""
@@ -747,13 +748,13 @@ class VersionManagerDialog(BaseDialog):
                         else:
                             QMessageBox.critical(self, "错误", "版本导出失败！")
                     except Exception as e:
-                        QMessageBox.critical(self, "错误", f"导出版本失败: {e}")
+                        show_user_error(self, "错误", e, context='导出版本失败:', level='critical')
                 else:
                     QMessageBox.warning(self, "不可用", "无后端版本对象，未导出任何文件。")
 
         except Exception as e:
             self.logger.error(f"导出版本失败: {e}")
-            QMessageBox.critical(self, "错误", f"导出版本失败: {e}")
+            show_user_error(self, "错误", e, context='导出版本失败:', level='critical')
 
     def activate_version(self):
         """激活版本"""
@@ -783,13 +784,13 @@ class VersionManagerDialog(BaseDialog):
                         else:
                             QMessageBox.critical(self, "错误", "版本激活失败！")
                     except Exception as e:
-                        QMessageBox.critical(self, "错误", f"激活版本失败: {e}")
+                        show_user_error(self, "错误", e, context='激活版本失败:', level='critical')
                 else:
                     QMessageBox.warning(self, "不可用", "无后端版本对象，未激活。")
 
         except Exception as e:
             self.logger.error(f"激活版本失败: {e}")
-            QMessageBox.critical(self, "错误", f"激活版本失败: {e}")
+            show_user_error(self, "错误", e, context='激活版本失败:', level='critical')
 
     def rollback_version(self):
         """回滚版本"""
@@ -821,13 +822,13 @@ class VersionManagerDialog(BaseDialog):
                         else:
                             QMessageBox.critical(self, "错误", "版本回滚失败！")
                     except Exception as e:
-                        QMessageBox.critical(self, "错误", f"回滚版本失败: {e}")
+                        show_user_error(self, "错误", e, context='回滚版本失败:', level='critical')
                 else:
                     QMessageBox.warning(self, "不可用", "无后端版本对象，未回滚。")
 
         except Exception as e:
             self.logger.error(f"回滚版本失败: {e}")
-            QMessageBox.critical(self, "错误", f"回滚版本失败: {e}")
+            show_user_error(self, "错误", e, context='回滚版本失败:', level='critical')
 
     def delete_version(self):
         """删除版本"""
@@ -857,13 +858,13 @@ class VersionManagerDialog(BaseDialog):
                         else:
                             QMessageBox.critical(self, "错误", "版本删除失败！")
                     except Exception as e:
-                        QMessageBox.critical(self, "错误", f"删除版本失败: {e}")
+                        show_user_error(self, "错误", e, context='删除版本失败:', level='critical')
                 else:
                     QMessageBox.warning(self, "不可用", "无后端版本对象，未删除。")
 
         except Exception as e:
             self.logger.error(f"删除版本失败: {e}")
-            QMessageBox.critical(self, "错误", f"删除版本失败: {e}")
+            show_user_error(self, "错误", e, context='删除版本失败:', level='critical')
 
     def compare_performance(self):
         """性能对比"""
@@ -959,7 +960,7 @@ class VersionManagerDialog(BaseDialog):
 
                 except Exception as e:
                     self.logger.error(f"获取真实性能数据失败: {e}")
-                    QMessageBox.warning(self, "不可用", f"获取真实性能数据失败：{e}")
+                    show_user_error(self, "不可用", e, context='获取真实性能数据失败：', level='warning')
                     return
             else:
                 QMessageBox.warning(self, "不可用", "无后端版本对象，不能对比性能。")
@@ -990,4 +991,4 @@ class VersionManagerDialog(BaseDialog):
 
         except Exception as e:
             self.logger.error(f"性能对比失败: {e}")
-            QMessageBox.critical(self, "错误", f"性能对比失败: {e}")
+            show_user_error(self, "错误", e, context='性能对比失败:', level='critical')

@@ -19,6 +19,7 @@ from PyQt5.QtCore import Qt, pyqtSignal
 from PyQt5.QtGui import QFont, QColor
 
 from .base_dialog import BaseDialog
+from core.utils.user_error import show_user_error
 
 # Matplotlib 延迟导入标志
 MATPLOTLIB_AVAILABLE = False
@@ -389,4 +390,4 @@ class IntervalStatDialog(BaseDialog):
         except Exception as e:
             logger.error(f"Failed to export report: {e}")
             from PyQt5.QtWidgets import QMessageBox
-            QMessageBox.warning(self, "导出失败", f"导出失败: {str(e)}")
+            show_user_error(self, "导出失败", e, context='导出失败:', level='warning')

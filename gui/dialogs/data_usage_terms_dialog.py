@@ -414,8 +414,8 @@ class DataUsageTermsDialog(BaseDialog):
                 return False
         except RuntimeError as e:
             logger.error(f"请求条款同意时发生事件循环冲突: {e}")
-            # 降级处理：假设用户已同意（在实际部署时应该更严格）
-            return True
+            # R4: 不伪造同意, 冲突时返回 False 待下次重试
+            return False
 
 
 class DataUsageManager:

@@ -18,6 +18,7 @@ from PyQt5.QtCore import Qt, pyqtSignal
 from PyQt5.QtGui import QFont
 
 from .base_dialog import BaseDialog
+from core.utils.user_error import show_user_error
 
 logger = logger
 
@@ -562,7 +563,7 @@ class SoundChannelConfigWidget(QWidget):
             QMessageBox.information(self, "测试声音", "正在播放测试声音...")
             
         except Exception as e:
-            QMessageBox.warning(self, "测试失败", f"播放测试声音失败: {e}")
+            show_user_error(self, "测试失败", e, context='播放测试声音失败:', level='warning')
 
     def load_config(self):
         """加载配置"""
@@ -1130,11 +1131,7 @@ class ExternalAlertChannelManagerDialog(BaseDialog):
 
         except Exception as e:
             logger.error(f"导出配置失败: {e}")
-            QMessageBox.warning(
-                self,
-                "导出失败",
-                f"导出配置时发生错误:\n{e}"
-            )
+            show_user_error(self, "导出失败", e, context='导出配置时发生错误:', level='warning')
 
     def import_config(self):
         """导入配置"""
@@ -1174,11 +1171,7 @@ class ExternalAlertChannelManagerDialog(BaseDialog):
 
         except Exception as e:
             logger.error(f"导入配置失败: {e}")
-            QMessageBox.warning(
-                self,
-                "导入失败",
-                f"导入配置时发生错误:\n{e}"
-            )
+            show_user_error(self, "导入失败", e, context='导入配置时发生错误:', level='warning')
 
     def get_channel_configs(self) -> Dict:
         """获取所有渠道配置"""

@@ -31,6 +31,7 @@ except ImportError:
 
 from core.services.trading_service import OrderSide, OrderStatus, OrderType, TradingService, Portfolio, Position, TradeRecord
 from core.events import EventBus, StockSelectedEvent, TradeExecutedEvent, PositionUpdatedEvent
+from core.utils.user_error import show_user_error
 # 纯Loguru架构，移除旧的日志导入
 logger = logger
 
@@ -726,7 +727,7 @@ class TradingPanel(QWidget):
 
         except Exception as e:
             logger.error(f"建议数量计算失败: {e}")
-            QMessageBox.warning(self, "建议数量", f"计算失败: {e}")
+            show_user_error(self, "建议数量", e, context='计算失败:', level='warning')
 
     def _compute_exposure(self) -> Dict[str, float]:
         """R272: 计算多空敞口市值 (long/short/net), 供展示文本与预警比例共用。
@@ -1165,7 +1166,7 @@ class TradingPanel(QWidget):
                 
         except Exception as e:
             logger.error(f"CTP连接失败: {e}")
-            QMessageBox.critical(self, "错误", f"CTP连接失败: {e}")
+            show_user_error(self, "错误", e, context='CTP连接失败:', level='critical')
             self.ctp_connect_btn.setEnabled(True)
             self.ctp_connect_btn.setText("连接")
 
@@ -1199,7 +1200,7 @@ class TradingPanel(QWidget):
                     
         except Exception as e:
             logger.error(f"CTP断开连接失败: {e}")
-            QMessageBox.critical(self, "错误", f"CTP断开连接失败: {e}")
+            show_user_error(self, "错误", e, context='CTP断开连接失败:', level='critical')
 
     def _update_ctp_connection_status(self) -> None:
         """更新CTP连接状态"""
@@ -1913,7 +1914,7 @@ class TradingPanel(QWidget):
                         self._refresh_orders()
                     except Exception as e:
                         logger.error(f"OrderService 撤销订单失败: {e}")
-                        QMessageBox.critical(self, "错误", f"撤销订单失败: {e}")
+                        show_user_error(self, "错误", e, context='撤销订单失败:', level='critical')
                 else:
                     success, message = self.trading_service.cancel_order(order_id)
 
@@ -1925,7 +1926,7 @@ class TradingPanel(QWidget):
 
         except Exception as e:
             logger.error(f"Failed to cancel order: {e}")
-            QMessageBox.critical(self, "错误", f"撤销订单失败: {e}")
+            show_user_error(self, "错误", e, context='撤销订单失败:', level='critical')
 
     @pyqtSlot()
     def _on_clear_positions(self) -> None:
@@ -1965,7 +1966,7 @@ class TradingPanel(QWidget):
 
         except Exception as e:
             logger.error(f"清空持仓失败: {e}")
-            QMessageBox.critical(self, "错误", f"清空持仓失败: {e}")
+            show_user_error(self, "错误", e, context='清空持仓失败:', level='critical')
 
     @pyqtSlot()
     def _on_export_history(self) -> None:

@@ -12,6 +12,7 @@ from typing import Dict, List, Optional, Tuple, Any
 from loguru import logger
 from concurrent.futures import ThreadPoolExecutor
 import time
+from core.utils.user_error import show_user_error
 
 from PyQt5.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QPlainTextEdit, QLabel,
@@ -2058,7 +2059,7 @@ class StrategyCodeEditor(QWidget):
                 self.tab_widget.setTabText(0, filename)
                 self._status_label.setText(f'已打开: {filename}')
             except Exception as e:
-                QMessageBox.critical(self, '错误', f'无法打开文件: {e}')
+                show_user_error(self, '错误', e, context='无法打开文件:', level='critical')
 
     def _save_file(self):
         if not self.current_file:
@@ -2079,7 +2080,7 @@ class StrategyCodeEditor(QWidget):
             self._status_label.setText(f'已保存: {filename}')
             self.code_saved.emit(self.current_file)
         except Exception as e:
-            QMessageBox.critical(self, '错误', f'无法保存文件: {e}')
+            show_user_error(self, '错误', e, context='无法保存文件:', level='critical')
 
     def _run_code(self):
         code = self.code_editor.toPlainText()
@@ -2089,7 +2090,7 @@ class StrategyCodeEditor(QWidget):
         if self._safe_mode:
             result, error = self._safe_execute_code(code)
             if error:
-                QMessageBox.critical(self, "执行失败", f"代码执行失败:\n{error}")
+                show_user_error(self, "执行失败", error, context='代码执行失败:', level='critical')
                 self._status_label.setText(f'执行失败: {error[:50]}')
             else:
                 self._status_label.setText('代码已在安全沙箱中执行完成')
@@ -2182,7 +2183,7 @@ class StrategyCodeEditor(QWidget):
                 '请安装black库来格式化代码\n\n安装命令: pip install black'
             )
         except Exception as e:
-            QMessageBox.warning(self, '格式化失败', f'代码格式化失败: {e}')
+            show_user_error(self, '格式化失败', e, context='代码格式化失败:', level='warning')
 
     def _check_code(self):
         code = self.code_editor.toPlainText()

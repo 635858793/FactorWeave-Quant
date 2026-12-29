@@ -158,7 +158,7 @@ def kdata_preprocess(df: Union[pd.DataFrame, Any], context: str = "分析") -> O
             if col == 'volume':
                 df = df[~(df[col] < 0)]
             else:  # 价格字段
-                df = df[df[col].notna() & (df[col] > 0)]
+                df = df[df[col].notna() & (df[col] > 0) & np.isfinite(df[col])]
 
             after_count = len(df)
             if after_count < before_count:
@@ -183,7 +183,7 @@ def kdata_preprocess(df: Union[pd.DataFrame, Any], context: str = "分析") -> O
 
     # 添加amount字段（如果不存在）
     if 'amount' not in df.columns and 'close' in df.columns and 'volume' in df.columns:
-        df['amount'] = df['close'] * df['volume']
+        df['amount'] = np.nan  # R4: 不编造 amount (volume 单位未知, 手/股差100倍)
 
     # Q1: panel data must dedup/sort by (symbol, date). Deduping on
     # date alone deleted every other stock sharing that date.

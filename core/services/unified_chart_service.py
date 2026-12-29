@@ -16,6 +16,11 @@ from core.metrics.app_metrics_service import measure
 # Cache将在需要时动态导入
 from core.containers import get_service_container
 
+def _chart_widget_cls():
+    from gui.widgets.chart_widget import ChartWidget
+    return ChartWidget
+
+
 class ChartDataLoader(QThread):
     """异步图表数据加载器"""
 
@@ -350,8 +355,7 @@ class UnifiedChartService(QObject):
 
         # 始终创建并返回一个全新的实例
         logger.info(f"创建新的ChartWidget实例: {chart_id}")
-        from gui.widgets.chart_widget import ChartWidget
-        widget = ChartWidget(
+        widget = _chart_widget_cls()(
             parent=parent,
             config_manager=self.config_manager,
             theme_manager=self.theme_manager,
@@ -653,8 +657,7 @@ def create_chart_widget(parent=None, chart_id=None, coordinator=None, **kwargs):
         data_manager = container.resolve(UnifiedDataManager)
 
         # 创建ChartWidget实例
-        from gui.widgets.chart_widget import ChartWidget
-        chart = ChartWidget(
+        chart = _chart_widget_cls()(
             parent=parent,
             config_manager=config_manager,
             theme_manager=theme_manager,

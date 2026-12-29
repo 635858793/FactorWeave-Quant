@@ -25,6 +25,7 @@ from types import SimpleNamespace
 import duckdb
 import pandas as pd
 import pytest
+pytestmark=[pytest.mark.slow,pytest.mark.performance]
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
