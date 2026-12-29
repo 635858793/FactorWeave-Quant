@@ -73,7 +73,7 @@ lightgbm==4.7.0
 llvmlite==0.50.0
 loguru==0.8.0
 lxml==5.2.1
-lz4==4.0.2+dfsg
+lz4==4.0.2  # R4: was Debian +dfsg local version, not on PyPI
 MarkupSafe==3.0.4
 matplotlib==3.11.2
 mccabe==0.7.0

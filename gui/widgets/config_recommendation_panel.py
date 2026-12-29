@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
+from core.utils.user_error import show_user_error
 
 """
 智能配置推荐界面
@@ -940,7 +941,7 @@ class ConfigRecommendationPanel(QWidget):
 
         except Exception as e:
             logger.error(f"获取推荐失败: {e}")
-            QMessageBox.warning(self, "获取失败", f"获取推荐时出错: {e}")
+            show_user_error(self, "获取失败", e, context='获取推荐时出错:', level='warning')
 
     def filter_recommendations(self):
         """过滤推荐"""
@@ -1072,7 +1073,7 @@ class ConfigRecommendationPanel(QWidget):
 
             except Exception as e:
                 logger.error(f"应用推荐失败: {e}")
-                QMessageBox.critical(self, "应用错误", f"应用推荐时发生错误: {e}")
+                show_user_error(self, "应用错误", e, context='应用推荐时发生错误:', level='critical')
 
     def apply_config_changes(self, recommendation: ConfigRecommendation) -> bool:
         """应用配置变更"""

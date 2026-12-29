@@ -9,11 +9,9 @@ os.environ.setdefault('ENCRYPTION_KEY', 'gPvOPsE3pSmGEU9mC7r2AHrVToBWYgCbqFsxSUJ
 
 os.environ.setdefault('MPLBACKEND', 'Agg')
 
-_QT_MOCK_MODULES = [
-    'matplotlib.backends.backend_qt',
-    'matplotlib.backends.backend_qtagg',
-    'matplotlib.backends.backend_qt5agg',
-]
+# R4: matplotlib Qt backend offscreen 真实可导入; mock 致 FigureCanvas=MagicMock,
+# level2/order_book 面板 addWidget 假 error。移除 mock。
+_QT_MOCK_MODULES = []
 
 _GUI_MOCK_MODULES = [
     # R258-P0: 移除 'gui' / 'gui.utils' / 'gui.utils.responsive_helper' 三行 ——
@@ -54,7 +52,7 @@ _GUI_MOCK_MODULES = [
     # 应单点 mock 并注明, 不再整包 mock。
     'gui.widgets.backtest_widget',
     'gui.widgets.trading_panel',
-    'gui.widgets.enhanced_ui.order_book_widget',
+    # R4: order_book_widget offscreen 真实可导入, 移除 mock (mock 致 level2 面板 addWidget MagicMock 假 error)
     'gui.widgets.performance.tabs',
     'core.ui',
     'core.ui.panels',

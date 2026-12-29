@@ -9,6 +9,7 @@ Level-2 数据面板（增强版）
 import asyncio
 import csv
 import json
+import re
 import pandas as pd
 from datetime import datetime, timedelta
 from typing import Dict, Any, List, Optional, Callable
@@ -28,6 +29,7 @@ from core.plugin_types import DataType, AssetType
 from core.events.event_bus import EventBus, RealtimeDataEvent, TickDataEvent, OrderBookEvent
 from core.events.types import StockSelectedEvent
 from gui.widgets.enhanced_ui.order_book_widget import OrderBookWidget
+from core.utils.user_error import show_user_error
 
 
 class CustomIndicatorDialog(QDialog):
@@ -91,7 +93,7 @@ class CustomIndicatorDialog(QDialog):
     def _test_indicator(self, formula: str):
         """测试指标公式"""
         try:
-            if len(formula) > 200 or not re.match(r'^[a-zA-Z0-9_+\-*/.()<>=!&\|\s,:\'\"]*$', formula):
+            if len(formula) > 200 or '**' in formula or not re.match(r'^[a-zA-Z0-9_+\-*/.()<>=!&\|\s,:\'\"]*$', formula):
                 QMessageBox.warning(self, "无效公式", "公式包含非法字符")
                 return
             test_data = {
@@ -102,9 +104,13 @@ class CustomIndicatorDialog(QDialog):
                 'total_volume': 2200
             }
             result = eval(formula, {"__builtins__": None}, test_data)
-            QMessageBox.information(self, "测试成功", f"计算结果: {result}")
+            if self.isVisible():
+                QMessageBox.information(self, "测试成功", f"计算结果: {result}")
+            return result
         except Exception as e:
-            QMessageBox.warning(self, "测试失败", f"公式错误: {str(e)}")
+            if self.isVisible():
+                show_user_error(self, "测试失败", e, context='公式错误:', level='warning')
+            return None
 
     def get_indicators(self) -> Dict[str, str]:
         """获取所有指标"""
@@ -736,11 +742,19 @@ class Level2DataPanel(QWidget):
             self.connection_status.setText("● 已连接")
             self.connection_status.setStyleSheet("color: green; font-weight: bold;")
 
+    @staticmethod
+    def _schedule(coro):
+        try:
+            asyncio.get_running_loop().create_task(coro)
+        except RuntimeError:
+            import threading
+            threading.Thread(target=lambda: asyncio.run(coro), daemon=True).start()
+
     def _subscribe_symbol(self, symbol: str):
         """订阅股票Level-2数据"""
         try:
             if self.realtime_manager:
-                asyncio.create_task(self.realtime_manager.subscribe_realtime_data(
+                self._schedule(self.realtime_manager.subscribe_realtime_data(
                     [symbol], [DataType.LEVEL2_DATA, DataType.TICK_DATA, DataType.ORDER_BOOK],
                     AssetType.STOCK_A
                 ))
@@ -755,7 +769,7 @@ class Level2DataPanel(QWidget):
         """取消订阅股票Level-2数据"""
         try:
             if self.realtime_manager:
-                asyncio.create_task(self.realtime_manager.unsubscribe_realtime_data(
+                self._schedule(self.realtime_manager.unsubscribe_realtime_data(
                     [symbol], [DataType.LEVEL2_DATA, DataType.TICK_DATA, DataType.ORDER_BOOK]
                 ))
 
@@ -990,10 +1004,10 @@ class Level2DataPanel(QWidget):
 
                 if alert_type == '高于' and price > alert_price:
                     self.alert_triggered.emit(self.current_symbol, price, f"价格高于 {alert_price:.2f}")
-                    QMessageBox.information(self, "价格预警", f"{self.current_symbol} 价格 {price:.2f} 高于 {alert_price:.2f}")
+                    if self.isVisible(): QMessageBox.information(self, "价格预警", f"{self.current_symbol} 价格 {price:.2f} 高于 {alert_price:.2f}")
                 elif alert_type == '低于' and price < alert_price:
                     self.alert_triggered.emit(self.current_symbol, price, f"价格低于 {alert_price:.2f}")
-                    QMessageBox.information(self, "价格预警", f"{self.current_symbol} 价格 {price:.2f} 低于 {alert_price:.2f}")
+                    if self.isVisible(): QMessageBox.information(self, "价格预警", f"{self.current_symbol} 价格 {price:.2f} 低于 {alert_price:.2f}")
 
         except Exception as e:
             logger.error(f"检查价格预警失败: {e}")
@@ -1021,7 +1035,7 @@ class Level2DataPanel(QWidget):
 
             for row, (name, formula) in enumerate(self.custom_indicators.items()):
                 try:
-                    if len(formula) > 200 or not re.match(r'^[a-zA-Z0-9_+\-*/.()<>=!&\|\s,:\'\"]*$', formula):
+                    if len(formula) > 200 or '**' in formula or not re.match(r'^[a-zA-Z0-9_+\-*/.()<>=!&\|\s,:\'\"]*$', formula):
                         self.custom_indicator_table.setItem(row, 0, QTableWidgetItem(name))
                         self.custom_indicator_table.setItem(row, 1, QTableWidgetItem("公式无效"))
                         continue
@@ -1041,6 +1055,8 @@ class Level2DataPanel(QWidget):
 
     def _on_depth_changed(self, depth: int):
         """档位变更处理"""
+        if self.depth_spin.value() != depth:
+            self.depth_spin.blockSignals(True); self.depth_spin.setValue(depth); self.depth_spin.blockSignals(False)
         logger.info(f"显示档位变更: {depth}")
 
     def _on_refresh_rate_changed(self, rate: str):
@@ -1051,6 +1067,8 @@ class Level2DataPanel(QWidget):
             "500ms": 500,
             "1000ms": 1000
         }
+        if self.refresh_combo.currentText() != rate and rate in rate_map:
+            self.refresh_combo.blockSignals(True); self.refresh_combo.setCurrentText(rate); self.refresh_combo.blockSignals(False)
         self.update_timer.setInterval(rate_map.get(rate, 100))
         logger.info(f"刷新频率变更: {rate}")
 
@@ -1080,7 +1098,7 @@ class Level2DataPanel(QWidget):
 
         except Exception as e:
             logger.error(f"导出数据失败: {e}")
-            QMessageBox.critical(self, "错误", f"导出数据失败: {e}")
+            show_user_error(self, "错误", e, context='导出数据失败:', level='critical')
 
     def _export_to_csv(self, file_path: str):
         """导出为CSV"""
@@ -1102,7 +1120,7 @@ class Level2DataPanel(QWidget):
                         data.get('type', '')
                     ])
 
-            QMessageBox.information(self, "成功", f"数据已导出到 {file_path}")
+            if self.isVisible(): QMessageBox.information(self, "成功", f"数据已导出到 {file_path}")
             logger.info(f"数据已导出到 {file_path}")
 
         except Exception as e:
@@ -1117,7 +1135,7 @@ class Level2DataPanel(QWidget):
             df = pd.DataFrame(tick_data)
             df.to_excel(file_path, index=False)
 
-            QMessageBox.information(self, "成功", f"数据已导出到 {file_path}")
+            if self.isVisible(): QMessageBox.information(self, "成功", f"数据已导出到 {file_path}")
             logger.info(f"数据已导出到 {file_path}")
 
         except Exception as e:
@@ -1139,7 +1157,7 @@ class Level2DataPanel(QWidget):
             with open(file_path, 'w', encoding='utf-8') as f:
                 json.dump(export_data, f, ensure_ascii=False, indent=2)
 
-            QMessageBox.information(self, "成功", f"数据已导出到 {file_path}")
+            if self.isVisible(): QMessageBox.information(self, "成功", f"数据已导出到 {file_path}")
             logger.info(f"数据已导出到 {file_path}")
 
         except Exception as e:
@@ -1158,7 +1176,7 @@ class Level2DataPanel(QWidget):
 
         except Exception as e:
             logger.error(f"显示历史回放失败: {e}")
-            QMessageBox.critical(self, "错误", f"显示历史回放失败: {e}")
+            show_user_error(self, "错误", e, context='显示历史回放失败:', level='critical')
 
     def _show_custom_indicator_dialog(self):
         """显示自定义指标对话框"""
@@ -1192,7 +1210,7 @@ class Level2DataPanel(QWidget):
 
         except Exception as e:
             logger.error(f"显示自定义指标对话框失败: {e}")
-            QMessageBox.critical(self, "错误", f"显示自定义指标对话框失败: {e}")
+            show_user_error(self, "错误", e, context='显示自定义指标对话框失败:', level='critical')
 
     def _show_price_alert_dialog(self):
         """显示价格预警对话框"""
@@ -1227,7 +1245,7 @@ class Level2DataPanel(QWidget):
 
         except Exception as e:
             logger.error(f"显示价格预警对话框失败: {e}")
-            QMessageBox.critical(self, "错误", f"显示价格预警对话框失败: {e}")
+            show_user_error(self, "错误", e, context='显示价格预警对话框失败:', level='critical')
 
     def _show_comparison_dialog(self):
         """显示多股票对比对话框"""

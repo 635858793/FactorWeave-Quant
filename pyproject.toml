@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "factorweave-quant"
-version = "10.6.0"
+version = "10.9.0"
 description = "FactorWeave-Quant A-share quantitative research platform (backtests are not for capital decisions)"
 requires-python = ">=3.10"
 dependencies = []

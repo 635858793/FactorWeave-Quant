@@ -16,6 +16,7 @@ from PyQt5.QtCore import Qt, QTimer
 from PyQt5.QtGui import QColor
 from gui.widgets.performance.components.metric_card import ModernMetricCard
 from gui.widgets.performance.components.performance_chart import ModernPerformanceChart
+from core.utils.user_error import show_user_error
 
 # 延迟导入主题管理器，避免在模块级别导入时崩溃
 THEME_MANAGER_AVAILABLE = False
@@ -348,7 +349,7 @@ class ModernStrategyPerformanceTab(QWidget):
 
         except Exception as e:
             logger.error(f"打开股票池设置失败: {e}")
-            QMessageBox.warning(self, "设置失败", f"无法打开设置对话框: {e}")
+            show_user_error(self, "设置失败", e, context='无法打开设置对话框:', level='warning')
 
     def _refresh_strategy_data(self):
         """刷新策略数据"""

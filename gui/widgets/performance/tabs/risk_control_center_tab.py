@@ -23,6 +23,7 @@ from gui.widgets.performance.components.performance_chart import ModernPerforman
 from gui.widgets.performance.workers.async_workers import AlertHistoryWorker
 from gui.utils.responsive_helper import calculate_spacing, calculate_margins, calculate_percentage_height
 from loguru import logger
+from core.utils.user_error import show_user_error
 
 # 导入增强风险监控后端
 try:
@@ -557,7 +558,7 @@ class ModernRiskControlCenterTab(QWidget):
 
         except Exception as e:
             logger.error(f"添加风险规则失败: {e}")
-            QMessageBox.critical(self, "错误", f"添加风险规则时发生错误：{str(e)}")
+            show_user_error(self, "错误", e, context='添加风险规则时发生错误：', level='critical')
 
     def edit_risk_rule(self):
         """编辑风险规则"""
@@ -635,7 +636,7 @@ class ModernRiskControlCenterTab(QWidget):
 
         except Exception as e:
             logger.error(f"编辑风险规则失败: {e}")
-            QMessageBox.critical(self, "错误", f"编辑风险规则时发生错误：{str(e)}")
+            show_user_error(self, "错误", e, context='编辑风险规则时发生错误：', level='critical')
 
     def delete_risk_rule(self):
         """删除风险规则"""
@@ -679,7 +680,7 @@ class ModernRiskControlCenterTab(QWidget):
 
         except Exception as e:
             logger.error(f"删除风险规则失败: {e}")
-            QMessageBox.critical(self, "错误", f"删除风险规则时发生错误：{str(e)}")
+            show_user_error(self, "错误", e, context='删除风险规则时发生错误：', level='critical')
 
     def _add_rule_to_tree(self, rule):
         """添加规则到树形控件"""
@@ -754,7 +755,7 @@ class ModernRiskControlCenterTab(QWidget):
         
         except Exception as e:
             logger.error(f"打开通知服务配置失败: {e}")
-            QMessageBox.critical(self, "错误", f"打开通知服务配置失败：{str(e)}")
+            show_user_error(self, "错误", e, context='打开通知服务配置失败：', level='critical')
 
     def _reload_notification_config(self):
         """重新加载通知服务配置"""
@@ -806,7 +807,7 @@ class ModernRiskControlCenterTab(QWidget):
         except Exception as e:
             logger.error(f"切换通知服务状态失败: {e}")
             self.stop_notification_btn.setChecked(False)
-            QMessageBox.critical(self, "错误", f"操作失败：{str(e)}")
+            show_user_error(self, "错误", e, context='操作失败：', level='critical')
 
     def _configure_notification_service(self):
         """配置通知服务"""
@@ -833,7 +834,7 @@ class ModernRiskControlCenterTab(QWidget):
         
         except Exception as e:
             logger.error(f"配置通知服务失败: {e}")
-            QMessageBox.critical(self, "错误", f"配置通知服务时发生错误：{str(e)}")
+            show_user_error(self, "错误", e, context='配置通知服务时发生错误：', level='critical')
 
     def _check_risk_rules(self, risk_metrics: Dict[str, float]):
         """检查风险规则并处理告警"""
@@ -1597,7 +1598,7 @@ class ModernRiskControlCenterTab(QWidget):
             QMessageBox.warning(self, "未导出", "AI报告导出未接入，未生成任何文件")
         except Exception as e:
             logger.error(f"导出AI报告失败: {e}")
-            QMessageBox.warning(self, "导出失败", f"导出AI报告失败: {e}")
+            show_user_error(self, "导出失败", e, context='导出AI报告失败:', level='warning')
 
     def _create_dynamic_adjustment_tab(self):
         """创建动态调整标签页"""

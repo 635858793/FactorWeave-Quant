@@ -36,6 +36,7 @@ try:
 except ImportError:
     BettaFishDashboard = None
 from core.services.config_service import ConfigService
+from core.utils.user_error import show_user_error
 
 
 class SimpleConfigManager:
@@ -684,7 +685,7 @@ class SmartRecommendationPanel(QWidget):
                 
         except Exception as e:
             logger.error(f"保存API配置失败: {e}")
-            QMessageBox.critical(self, "保存失败", f"保存配置时发生错误:\n{str(e)}")
+            show_user_error(self, "保存失败", e, context='保存配置时发生错误:', level='critical')
 
     def _test_api_connection(self):
         """测试API连接"""
@@ -1226,7 +1227,7 @@ class SmartRecommendationPanel(QWidget):
             
         except Exception as e:
             logger.error(f"初始化BettaFish系统失败: {e}")
-            QMessageBox.critical(self, "错误", f"初始化失败: {str(e)}")
+            show_user_error(self, "错误", e, context='初始化失败:', level='critical')
 
 
     def _load_hybrid_recommendations(self):

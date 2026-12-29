@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
+from core.utils.user_error import show_user_error
 
 """
 增强版数据导入UI组件
@@ -396,7 +397,7 @@ class BatchSelectionDialog(QDialog):
             logger.error(f"启动异步加载失败: {e}") if logger else None
             import traceback
             logger.error(traceback.format_exc()) if logger else None
-            QMessageBox.warning(self, "加载失败", f"启动数据加载失败: {str(e)}")
+            show_user_error(self, "加载失败", e, context='启动数据加载失败:', level='warning')
 
     def on_loading_progress(self, value: int, message: str):
         """更新加载进度"""
@@ -4070,7 +4071,7 @@ class EnhancedDataImportWidget(QWidget):
                 self.log_message(f"任务启动失败: {task_config.name}")
                 QMessageBox.warning(self, "错误", "任务启动失败（引擎返回 False）")
         except Exception as e:
-            QMessageBox.critical(self, "错误", f"启动任务失败: {e}")
+            show_user_error(self, "错误", e, context='启动任务失败:', level='critical')
             self.log_message(f"启动任务失败: {e}")
         finally:
             self._import_starting = False
@@ -4608,7 +4609,7 @@ class EnhancedDataImportWidget(QWidget):
 
         except Exception as e:
             logger.error(f"从配置创建任务失败: {e}") if logger else None
-            QMessageBox.critical(self, "错误", f"创建任务失败: {e}")
+            show_user_error(self, "错误", e, context='创建任务失败:', level='critical')
 
     def _get_current_ui_config(self) -> dict:
         """获取当前UI中的配置"""
@@ -4697,7 +4698,7 @@ class EnhancedDataImportWidget(QWidget):
 
         except Exception as e:
             logger.error(f"创建任务失败: {e}") if logger else None
-            QMessageBox.critical(self, "错误", f"创建任务失败: {e}")
+            show_user_error(self, "错误", e, context='创建任务失败:', level='critical')
 
     def _create_task_legacy(self, task_config_dict, show_success_message=True):
         """传统方式创建任务（回退方案）
@@ -4764,7 +4765,7 @@ class EnhancedDataImportWidget(QWidget):
 
         except Exception as e:
             logger.error(f"传统方式创建任务失败：{e}")
-            QMessageBox.critical(self, "错误", f"创建任务失败：{e}") if show_success_message else None
+            show_user_error(self, "错误", e, context='创建任务失败：', level='critical') if show_success_message else None
 
     def refresh_task_list(self):
         """刷新任务列表（优化版：增量更新，减少闪烁）"""
@@ -5284,7 +5285,7 @@ class EnhancedDataImportWidget(QWidget):
                     QMessageBox.warning(self, "失败", "任务启动失败")
         except Exception as e:
             logger.error(f"启动任务失败: {e}") if logger else None
-            QMessageBox.critical(self, "错误", f"启动任务失败: {e}")
+            show_user_error(self, "错误", e, context='启动任务失败:', level='critical')
 
     def stop_single_task(self, task_id: str):
         """停止单个任务（异步执行避免UI卡顿）"""
@@ -5335,7 +5336,7 @@ class EnhancedDataImportWidget(QWidget):
 
         except Exception as e:
             logger.error(f"停止任务失败: {e}") if logger else None
-            QMessageBox.critical(self, "错误", f"停止任务失败: {e}")
+            show_user_error(self, "错误", e, context='停止任务失败:', level='critical')
 
     def delete_single_task(self, task_id: str):
         """删除单个任务"""
@@ -5360,7 +5361,7 @@ class EnhancedDataImportWidget(QWidget):
                     QMessageBox.warning(self, "错误", "配置管理器未初始化")
         except Exception as e:
             logger.error(f"删除任务失败: {e}") if logger else None
-            QMessageBox.critical(self, "错误", f"删除任务失败: {e}")
+            show_user_error(self, "错误", e, context='删除任务失败:', level='critical')
 
     def batch_start_tasks(self):
         """批量启动任务"""
@@ -5383,7 +5384,7 @@ class EnhancedDataImportWidget(QWidget):
 
         except Exception as e:
             logger.error(f"批量启动任务失败: {e}") if logger else None
-            QMessageBox.critical(self, "错误", f"批量启动任务失败: {e}")
+            show_user_error(self, "错误", e, context='批量启动任务失败:', level='critical')
 
     def open_scheduled_task_dialog(self):
         """打开定时任务配置对话框"""
@@ -5413,7 +5414,7 @@ class EnhancedDataImportWidget(QWidget):
             QMessageBox.warning(self, "提示", "定时任务功能正在开发中")
         except Exception as e:
             logger.error(f"打开定时任务对话框失败: {e}") if logger else None
-            QMessageBox.critical(self, "错误", f"打开定时任务对话框失败: {e}")
+            show_user_error(self, "错误", e, context='打开定时任务对话框失败:', level='critical')
 
     def batch_pause_tasks(self):
         """批量暂停任务"""
@@ -5440,7 +5441,7 @@ class EnhancedDataImportWidget(QWidget):
 
         except Exception as e:
             logger.error(f"批量暂停任务失败: {e}") if logger else None
-            QMessageBox.critical(self, "错误", f"批量暂停任务失败: {e}")
+            show_user_error(self, "错误", e, context='批量暂停任务失败:', level='critical')
 
     def batch_cancel_tasks(self):
         """批量取消任务"""
@@ -5474,7 +5475,7 @@ class EnhancedDataImportWidget(QWidget):
 
         except Exception as e:
             logger.error(f"批量取消任务失败: {e}") if logger else None
-            QMessageBox.critical(self, "错误", f"批量取消任务失败: {e}")
+            show_user_error(self, "错误", e, context='批量取消任务失败:', level='critical')
 
     def show_task_creation_wizard(self):
         """显示任务创建向导（现在使用集成的左侧面板功能）"""
@@ -5519,7 +5520,7 @@ class EnhancedDataImportWidget(QWidget):
                     self.refresh_task_list()
 
                 except Exception as e:
-                    QMessageBox.critical(self, "创建失败", f"任务创建失败: {e}")
+                    show_user_error(self, "创建失败", e, context='任务创建失败:', level='critical')
             else:
                 QMessageBox.warning(self, "警告", "UI适配器未初始化")
 
@@ -5939,7 +5940,7 @@ class EnhancedDataImportWidget(QWidget):
 
         except Exception as e:
             logger.error(f"批量停止任务失败: {e}") if logger else None
-            QMessageBox.critical(self, "错误", f"批量停止任务失败: {e}")
+            show_user_error(self, "错误", e, context='批量停止任务失败:', level='critical')
 
 
     def batch_delete_tasks(self):
@@ -5985,7 +5986,7 @@ class EnhancedDataImportWidget(QWidget):
             self.refresh_task_list()
         except Exception as e:
             logger.error(f"批量删除任务失败: {e}") if logger else None
-            QMessageBox.critical(self, "错误", f"批量删除任务失败: {e}")
+            show_user_error(self, "错误", e, context='批量删除任务失败:', level='critical')
 
     def get_selected_task_ids(self) -> List[str]:
         """获取选中的任务ID列表"""
@@ -6028,7 +6029,7 @@ class EnhancedDataImportWidget(QWidget):
                 QMessageBox.warning(self, "警告", "导入引擎未初始化，无法获取任务详情")
         except Exception as e:
             logger.error(f"查看任务详情失败: {e}") if logger else None
-            QMessageBox.critical(self, "错误", f"查看任务详情失败: {e}")
+            show_user_error(self, "错误", e, context='查看任务详情失败:', level='critical')
 
     def edit_task(self, task_id: str):
         """编辑任务"""
@@ -6301,7 +6302,7 @@ class EnhancedDataImportWidget(QWidget):
 
                 except Exception as e:
                     logger.error(f"保存任务更改失败: {e}") if logger else None
-                    QMessageBox.critical(dialog, "错误", f"保存失败: {e}")
+                    show_user_error(dialog, "错误", e, context='保存失败:', level='critical')
 
             save_btn.clicked.connect(save_changes)
             cancel_btn.clicked.connect(dialog.reject)
@@ -6319,7 +6320,7 @@ class EnhancedDataImportWidget(QWidget):
             logger.error(f"编辑任务失败: {e}") if logger else None
             import traceback
             logger.error(traceback.format_exc()) if logger else None
-            QMessageBox.critical(self, "错误", f"编辑任务失败: {e}")
+            show_user_error(self, "错误", e, context='编辑任务失败:', level='critical')
 
     def format_duration(self, seconds: float) -> str:
         """格式化持续时间"""
@@ -6592,7 +6593,7 @@ class EnhancedDataImportWidget(QWidget):
             QMessageBox.information(self, "配置验证", result_text)
 
         except Exception as e:
-            QMessageBox.critical(self, "验证失败", f"配置验证过程中发生错误: {str(e)}")
+            show_user_error(self, "验证失败", e, context='配置验证过程中发生错误:', level='critical')
 
     def reset_configuration(self):
         """重置配置"""
@@ -6667,7 +6668,7 @@ class EnhancedDataImportWidget(QWidget):
                 QMessageBox.information(self, "重置成功", "配置已重置到默认值")
 
         except Exception as e:
-            QMessageBox.critical(self, "重置失败", f"重置配置时发生错误: {str(e)}")
+            show_user_error(self, "重置失败", e, context='重置配置时发生错误:', level='critical')
 
     def on_asset_type_changed(self, asset_type: str):
         """资产类型变化处理"""
@@ -7101,7 +7102,7 @@ class EnhancedDataImportWidget(QWidget):
                     QMessageBox.critical(self, "错误", error_msg)
         except Exception as e:
             logger.error(f"停止下载失败: {e}") if logger else None
-            QMessageBox.critical(self, "错误", f"停止失败: {str(e)}")
+            show_user_error(self, "错误", e, context='停止失败:', level='critical')
 
     def _on_mode_button_clicked(self, button):
         """处理下载模式单选按钮点击"""

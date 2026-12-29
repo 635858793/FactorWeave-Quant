@@ -26,6 +26,7 @@ from PyQt5.QtWidgets import (
 )
 from PyQt5.QtCore import Qt, QTimer, pyqtSignal, QThread, QSize
 from PyQt5.QtGui import QFont, QColor, QPalette, QIcon, QPixmap
+from core.utils.user_error import show_user_error
 
 logger = logger.bind(module=__name__)
 
@@ -476,7 +477,7 @@ class TdxServerManagerWidget(QWidget):
                 else:
                     QMessageBox.warning(self, "警告", "服务器已存在或添加失败")
             except Exception as e:
-                QMessageBox.critical(self, "错误", f"添加服务器失败: {e}")
+                show_user_error(self, "错误", e, context='添加服务器失败:', level='critical')
 
     def remove_server(self, host, port):
         """删除服务器"""
@@ -494,7 +495,7 @@ class TdxServerManagerWidget(QWidget):
                 else:
                     QMessageBox.warning(self, "警告", "删除服务器失败")
             except Exception as e:
-                QMessageBox.critical(self, "错误", f"删除服务器失败: {e}")
+                show_user_error(self, "错误", e, context='删除服务器失败:', level='critical')
 
     def set_current_server(self, host, port):
         """设置当前服务器"""
@@ -506,7 +507,7 @@ class TdxServerManagerWidget(QWidget):
             else:
                 QMessageBox.warning(self, "警告", "切换服务器失败")
         except Exception as e:
-            QMessageBox.critical(self, "错误", f"切换服务器失败: {e}")
+            show_user_error(self, "错误", e, context='切换服务器失败:', level='critical')
 
     def test_single_server(self, host, port):
         """测试单个服务器"""

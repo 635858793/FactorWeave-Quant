@@ -11,6 +11,8 @@ import time
 import threading
 from datetime import datetime
 from unittest.mock import MagicMock
+import pytest
+pytestmark=[pytest.mark.slow,pytest.mark.performance]
 import pandas as pd
 import numpy as np
 

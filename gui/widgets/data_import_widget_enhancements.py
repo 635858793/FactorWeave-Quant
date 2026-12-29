@@ -25,6 +25,7 @@ from PyQt5.QtWidgets import (
 )
 from PyQt5.QtCore import Qt, QTimer, QThread, pyqtSignal, QDate
 from PyQt5.QtGui import QFont, QPalette, QColor, QIcon, QPixmap
+from core.utils.user_error import show_user_error
 
 logger = logger
 
@@ -173,7 +174,7 @@ class DataPreviewWidget(QWidget):
             self.preview_table.resizeColumnsToContents()
 
         except Exception as e:
-            QMessageBox.critical(self, "错误", f"预览数据失败: {str(e)}")
+            show_user_error(self, "错误", e, context='预览数据失败:', level='critical')
 
 
 class ImportHistoryWidget(QWidget):

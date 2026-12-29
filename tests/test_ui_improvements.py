@@ -156,9 +156,9 @@ class TestBreakpointListWidget(unittest.TestCase):
         for i in range(self.bp_widget.bp_list.count()):
             item = self.bp_widget.bp_list.item(i)
             text = item.text()
-            if text.startswith('🟢'):
+            if text.startswith('●'):
                 enabled_count += 1
-            elif text.startswith('⚪'):
+            elif text.startswith('○'):
                 disabled_count += 1
         
         self.assertEqual(enabled_count, 1)

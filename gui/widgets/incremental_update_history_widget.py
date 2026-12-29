@@ -18,6 +18,7 @@ from typing import Dict, List, Optional, Any, Tuple
 from datetime import datetime, timedelta
 import pandas as pd
 from loguru import logger
+from core.utils.user_error import show_user_error
 
 try:
     CORE_AVAILABLE = True
@@ -339,7 +340,7 @@ class UpdateHistoryWidget(QWidget):
 
         except Exception as e:
             logger.error(f"加载更新记录失败: {e}")
-            QMessageBox.critical(self, "错误", f"加载更新记录失败: {e}")
+            show_user_error(self, "错误", e, context='加载更新记录失败:', level='critical')
 
     def apply_filters(self):
         """应用过滤器"""
@@ -604,7 +605,7 @@ class UpdateHistoryWidget(QWidget):
 
         except Exception as e:
             logger.error(f"导出记录失败: {e}")
-            QMessageBox.critical(self, "错误", f"导出失败: {e}")
+            show_user_error(self, "错误", e, context='导出失败:', level='critical')
 
     def clear_expired_records(self):
         """清除过期记录"""
@@ -626,7 +627,7 @@ class UpdateHistoryWidget(QWidget):
 
             except Exception as e:
                 logger.error(f"清除过期记录失败: {e}")
-                QMessageBox.critical(self, "错误", f"清除失败: {e}")
+                show_user_error(self, "错误", e, context='清除失败:', level='critical')
 
     def show_record_details(self, record: Dict[str, Any]):
         """显示记录详情"""
@@ -695,7 +696,7 @@ class UpdateHistoryWidget(QWidget):
 
         except Exception as e:
             logger.error(f"恢复任务失败: {e}")
-            QMessageBox.critical(self, "错误", f"恢复失败: {e}")
+            show_user_error(self, "错误", e, context='恢复失败:', level='critical')
 
     def pause_selected_task(self):
         """暂停选中的任务"""
@@ -717,7 +718,7 @@ class UpdateHistoryWidget(QWidget):
 
         except Exception as e:
             logger.error(f"暂停任务失败: {e}")
-            QMessageBox.critical(self, "错误", f"暂停失败: {e}")
+            show_user_error(self, "错误", e, context='暂停失败:', level='critical')
 
     def stop_selected_task(self):
         """停止选中的任务"""
@@ -746,7 +747,7 @@ class UpdateHistoryWidget(QWidget):
 
             except Exception as e:
                 logger.error(f"停止任务失败: {e}")
-                QMessageBox.critical(self, "错误", f"停止失败: {e}")
+                show_user_error(self, "错误", e, context='停止失败:', level='critical')
 
     def delete_selected_record(self):
         """删除选中的记录"""
@@ -775,7 +776,7 @@ class UpdateHistoryWidget(QWidget):
 
             except Exception as e:
                 logger.error(f"删除记录失败: {e}")
-                QMessageBox.critical(self, "错误", f"删除失败: {e}")
+                show_user_error(self, "错误", e, context='删除失败:', level='critical')
 
     def toggle_auto_refresh(self, enabled: bool):
         """切换自动刷新"""

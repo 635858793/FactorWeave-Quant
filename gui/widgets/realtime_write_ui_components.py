@@ -26,6 +26,7 @@ from loguru import logger
 from typing import Dict, Any, Optional
 from datetime import datetime
 import threading
+from core.utils.user_error import show_user_error
 
 
 class RealtimeWriteConfigPanel(QGroupBox):
@@ -846,7 +847,7 @@ class RealtimeWriteMonitoringWidget(QWidget):
                         )
                     except Exception as e:
                         logger.error(f"从UI配置创建任务配置失败: {e}")
-                        QMessageBox.critical(self, "错误", f"创建任务配置失败: {e}")
+                        show_user_error(self, "错误", e, context='创建任务配置失败:', level='critical')
                         return
                 else:
                     QMessageBox.warning(self, "错误", "无法获取任务配置，请先创建一个导入任务")
@@ -902,7 +903,7 @@ class RealtimeWriteMonitoringWidget(QWidget):
         except Exception as e:
             logger.error(f"全量重新下载失败: {e}", exc_info=True)
             from PyQt5.QtWidgets import QMessageBox
-            QMessageBox.critical(self, "错误", f"重新下载失败: {str(e)}")
+            show_user_error(self, "错误", e, context='重新下载失败:', level='critical')
 
     def update_instance_pool_stats(self, stats: Dict[str, Any]):
         """更新数据源实例池状态"""
@@ -1024,7 +1025,7 @@ class RealtimeWriteMonitoringWidget(QWidget):
             from loguru import logger
             logger.error(f"应用数据库连接池配置失败: {e}")
             from PyQt5.QtWidgets import QMessageBox
-            QMessageBox.warning(None, "配置失败", f"应用数据库连接池配置失败: {str(e)}")
+            show_user_error(None, "配置失败", e, context='应用数据库连接池配置失败:', level='warning')
 
     def update_progress(self, progress_data: Dict[str, Any]):
         """
