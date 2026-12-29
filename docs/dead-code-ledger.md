@@ -201,3 +201,7 @@ cache_status_monitor、intelligent_config_widget），1 项部分处理（enhanc
 - [保留] tools.quick_table_check (tools/quick_table_check.py)
 - [保留] tools.service_dispose_audit (tools/service_dispose_audit.py)
 - [保留] utils.fix_png_iccp (utils/fix_png_iccp.py)
+
+## R7 处理记录（2026-12-29）
+- 登记未接 9 项：逐项复核，生产消费者仍为 0，保持登记未接（ai_multimodal 付费 key、akshare 代理池、db 监控、信号聚合唯一入口、性能基线、进度持久化、utils 三件套解耦）；不为接线而接线。
+- 重写 16 项：market_sentiment 假回退 0.65 修为 unavailable/None；ai_market_news 加 SSRF 防护；auto_ml_optimizer KFold 时序泄漏改 TimeSeriesSplit；wenhua 端点未验证明示（mock 合约本已返回空）；level2 保持标注未接入。其余（ai_alert/ai_kg/ai_rebalance/auto_training/indicator_dependency/master_init/start_production/3 dialog/universal_network/generate_ai_models）保持登记待重写，生产消费者 0。

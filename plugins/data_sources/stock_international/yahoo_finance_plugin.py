@@ -122,19 +122,12 @@ class YahooFinanceDataSourcePlugin(IDataSourcePlugin):
             response = requests.get(url, timeout=self.config.get('api_timeout', 30))
             if response.status_code == 200:
                 return HealthCheckResult(is_healthy=True, message="API访问正常", response_time=0.0)
-            elif response.status_code in [403, 429, 451]:
-                # 403: 禁止访问, 429: 请求过多, 451: 地区限制
-                # 插件本身是可用的，只是API访问受限
-                return HealthCheckResult(is_healthy=True, message=f"插件可用但API受限: {response.status_code}", response_time=0.0)
             else:
-                # 其他HTTP错误，插件基本可用但API有问题
-                return HealthCheckResult(is_healthy=True, message=f"插件可用但API异常: {response.status_code}", response_time=0.0)
+                # R7: any non-200 means data will not flow; reporting
+                # healthy here hid rate-limit/region blocks from routing.
+                return HealthCheckResult(is_healthy=False, message=f"API不可用: HTTP {response.status_code}", response_time=0.0)
         except Exception as e:
-            # 网络异常等，如果插件已初始化则认为基本可用
-            if getattr(self, 'initialized', False):
-                return HealthCheckResult(is_healthy=True, message=f"插件可用但网络异常: {str(e)}", response_time=0.0)
-            else:
-                return HealthCheckResult(is_healthy=False, message=str(e), response_time=0.0)
+            return HealthCheckResult(is_healthy=False, message=f"网络异常: {e}", response_time=0.0)
 
     def get_supported_asset_types(self) -> List[AssetType]:
         return [AssetType.STOCK_A]

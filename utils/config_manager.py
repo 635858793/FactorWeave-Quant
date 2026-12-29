@@ -12,7 +12,11 @@ import time
 import threading
 from utils.theme_utils import load_theme_json_with_comments
 from typing import Any, Dict, Optional, Union
-from PyQt5.QtCore import QObject, pyqtSignal, QMutex, QMutexLocker
+try:
+    from PyQt5.QtCore import QObject, pyqtSignal, QMutex, QMutexLocker
+except Exception:  # R7 headless/API: QObject is only a base class here
+    QObject = object
+    pyqtSignal = QMutex = QMutexLocker = None
 from datetime import datetime
 from .theme_types import Theme
 from .config_types import (

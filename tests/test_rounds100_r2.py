@@ -219,7 +219,7 @@ def test_runtime_imports_declared_in_requirements():
     assert "beautifulsoup4" in _src("requirements-gui.txt")
     assert "openai" in _src("requirements-ml.txt")
     gpu = _src("requirements-gpu.txt")
-    assert 'wmi>=1.5<2.1; sys_platform == "win32"' in gpu
+    assert 'wmi>=1.5,<2.1; sys_platform == "win32"' in gpu
 
 
 def test_field_mapping_validation_fail_closed():

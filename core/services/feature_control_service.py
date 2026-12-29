@@ -213,10 +213,16 @@ class FeatureControlService:
                 self.logger.info(f"Feature {name} marked as unavailable due to missing dependencies")
     
     def _check_dependencies(self, dependencies: List[str]) -> bool:
-        """检查依赖是否满足"""
-        # 这里应该检查实际的依赖服务是否可用
-        # 暂时简化处理，返回True
-        return True
+        """检查依赖是否满足（R7：此前恒 True，可用性判定失效）。
+
+        Dependency names are logical services; they count as satisfied
+        only if registered in self.available_dependencies (set by the
+        bootstrap when a service really exists). No registry = nothing
+        is proven available = fail-closed."""
+        available = getattr(self, 'available_dependencies', None)
+        if available is None:
+            return not dependencies
+        return all(d in available for d in dependencies)
     
     def is_feature_enabled(self, feature_name: str) -> bool:
         """检查功能是否启用"""

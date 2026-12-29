@@ -174,13 +174,14 @@ class MarketSentimentWidget(BaseAnalysisTab):
             if hasattr(self.data_manager, 'get_market_sentiment'):
                 return self.data_manager.get_market_sentiment()
 
-            # 最后回退到模拟数据（明确标识）
+            # R7: no simulated sentiment values, even labelled — they
+            # rendered as real gauges downstream.
             return {
-                'sentiment_index': 0.65,
-                'market_heat': 75,
+                'sentiment_index': None,
+                'market_heat': None,
                 'timestamp': datetime.now(),
-                'source': 'simulated',
-                'note': '使用模拟数据 - 请配置真实数据源'
+                'source': 'unavailable',
+                'note': '情绪数据源未接入'
             }
 
         except Exception as e:
@@ -188,8 +189,8 @@ class MarketSentimentWidget(BaseAnalysisTab):
 
             # 错误时返回安全的回退数据
             return {
-                'sentiment_index': 0.5,
-                'market_heat': 50,
+                'sentiment_index': None,
+                'market_heat': None,
                 'timestamp': datetime.now(),
                 'source': 'error_fallback',
                 'error': str(e)
@@ -542,8 +543,11 @@ class MarketSentimentWidget(BaseAnalysisTab):
             data: 市场情绪数据字典
         """
         try:
-            sentiment_index = data.get('sentiment_index', 0)
+            sentiment_index = data.get('sentiment_index')
             if hasattr(self, 'sentiment_score_label'):
+                if sentiment_index is None:
+                    self.sentiment_score_label.setText("未接入")
+                    return
                 self.sentiment_score_label.setText(f"{sentiment_index:.3f}")
                 # 设置颜色
                 if sentiment_index >= 70:

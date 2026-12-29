@@ -120,7 +120,7 @@ class VectorizedBacktestEngine:
 
 
     @staticmethod
-    @njit(cache=True, fastmath=True)
+    @njit(cache=True)  # no fastmath: NaN limit checks
     def _core_state(prices, signals, can_buy, can_sell, bar_day,
                     init_cash, init_position, init_buy_day,
                     position_size,
@@ -294,7 +294,7 @@ class VectorizedBacktestEngine:
             return np.arange(len(data), dtype=np.int64)
 
     @staticmethod
-    @njit(cache=True, fastmath=True)
+    @njit(cache=True)  # no fastmath: NaN limit checks
     def _vectorized_backtest_with_risk(
         prices: np.ndarray, signals: np.ndarray,
         initial_capital: float, position_size: float,

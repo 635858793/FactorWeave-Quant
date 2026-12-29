@@ -538,8 +538,8 @@ class TradingWidget(QWidget):
                 self._record_trade(trade_record)
                 self.trade_executed.emit(trade_record)
 
-                QMessageBox.information(self, "本地记录（未下单）" if trade_record.get("local_only") else "买入成功",
-                                        f"{'交易服务不可用，仅本地记录，未真实下单：' if trade_record.get('local_only') else '成功买入'}{self.current_stock} {quantity}股")
+                QMessageBox.information(self, "本地记账（未真实下单）",
+                                        f"{'交易服务不可用，仅本地记录，未真实下单：' if trade_record.get('local_only') else '本地组合记账完成，未接入真实券商，未真实下单：'}{self.current_stock} {quantity}股")
                 buy_dialog.accept()
 
             confirm_btn.clicked.connect(on_confirm)
@@ -719,8 +719,8 @@ class TradingWidget(QWidget):
                 # 发送信号
                 self.trade_executed.emit(trade_record)
 
-                QMessageBox.information(self, "本地记录（未下单）" if trade_record.get("local_only") else "卖出成功",
-                                        f"{'交易服务不可用，仅本地记录，未真实下单：' if trade_record.get('local_only') else '成功卖出'}{self.current_stock} {quantity}股")
+                QMessageBox.information(self, "本地记账（未真实下单）",
+                                        f"{'交易服务不可用，仅本地记录，未真实下单：' if trade_record.get('local_only') else '本地组合记账完成，未接入真实券商，未真实下单：'}{self.current_stock} {quantity}股")
                 sell_dialog.accept()
 
             confirm_btn.clicked.connect(on_confirm)

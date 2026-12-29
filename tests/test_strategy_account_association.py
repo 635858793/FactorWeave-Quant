@@ -88,7 +88,7 @@ def test_strategy_account_association():
             logger.info(f"成功创建账号: {account1.account_id}, {account2.account_id}")
         else:
             logger.error("❌ 创建账号失败")
-            return False
+            assert False, 'strategy-account association step failed'
         
         # 创建策略服务
         logger.info("\n步骤 2: 创建策略并设置默认账号")
@@ -97,7 +97,7 @@ def test_strategy_account_association():
         
         if not strategy_service:
             logger.error("❌ 无法获取 StrategyService")
-            return False
+            assert False, 'strategy-account association step failed'
         
         # 创建策略配置（设置默认账号）
         strategy_config = StrategyConfig(
@@ -124,7 +124,7 @@ def test_strategy_account_association():
             logger.info(f"   默认账号: {strategy_config.metadata['default_account_id']}")
         else:
             logger.error("❌ 创建策略配置失败")
-            return False
+            assert False, 'strategy-account association step failed'
         
         # 创建订单执行器
         logger.info("\n步骤 3: 测试订单执行器的账号解析")
@@ -152,7 +152,7 @@ def test_strategy_account_association():
             logger.info(f"正确使用策略的默认账号: {account.account_id}")
         else:
             logger.error(f"❌ 账号解析失败，期望: STOCK_TEST_001, 实际: {account.account_id if account else 'None'}")
-            return False
+            assert False, 'strategy-account association step failed'
         
         # 测试2：使用订单指定的账号（优先级1）
         logger.info("\n测试 5: 使用订单指定的账号（优先级1）")
@@ -176,7 +176,7 @@ def test_strategy_account_association():
             logger.info(f"正确使用订单指定的账号: {account.account_id}")
         else:
             logger.error(f"❌ 账号解析失败，期望: STOCK_TEST_002, 实际: {account.account_id if account else 'None'}")
-            return False
+            assert False, 'strategy-account association step failed'
         
         # 测试3：使用系统默认账号（优先级3）
         logger.info("\n测试 6: 使用系统默认账号（优先级3）")
@@ -200,19 +200,19 @@ def test_strategy_account_association():
             logger.info(f"正确使用系统默认账号: {account.account_id}")
         else:
             logger.error("❌ 账号解析失败")
-            return False
+            assert False, 'strategy-account association step failed'
         
         logger.info("\n" + "=" * 60)
         logger.info("所有测试通过")
         logger.info("=" * 60)
         
-        return True
+        return
         
     except Exception as e:
         logger.error(f"❌ 测试失败: {e}")
         import traceback
         traceback.print_exc()
-        return False
+        raise
 
 
 if __name__ == "__main__":

@@ -194,10 +194,49 @@ class RuleAction:
         return True
 
     async def _execute_email(self, alert_context: Dict[str, Any]) -> bool:
-        """邮件动作：SMTP 渠道未配置接入，诚实返回失败（此前假成功）"""
-        logger.warning(f"邮件告警渠道未接入（需配置 SMTP 后经通知服务发送），"
-                       f"未发送到 {self.target}")
-        return False
+        """邮件动作：真实 SMTP 发送（R7 接线）。
+
+        Config from action parameters or env FACTOR_SMTP_HOST/PORT/
+        USER/PASSWORD/FROM. Missing config = honest failure, never
+        fake success. parameters['smtp_factory'] is a test seam."""
+        import asyncio as _asyncio
+        import os as _os
+        params = self.parameters or {}
+        host = params.get("smtp_host") or _os.environ.get("FACTOR_SMTP_HOST", "")
+        port = int(params.get("smtp_port") or _os.environ.get("FACTOR_SMTP_PORT", "587"))
+        user = params.get("smtp_user") or _os.environ.get("FACTOR_SMTP_USER", "")
+        password = params.get("smtp_password") or _os.environ.get("FACTOR_SMTP_PASSWORD", "")
+        sender = params.get("smtp_from") or _os.environ.get("FACTOR_SMTP_FROM", "") or user
+        recipients = [r.strip() for r in str(self.target).split(",") if r.strip()]
+        if not host or not sender or not recipients or recipients == ["default"]:
+            logger.warning(f"邮件告警 SMTP 未配置（host/from/收件人缺失），"
+                           f"未发送到 {self.target}")
+            return False
+        from email.mime.text import MIMEText
+        msg = MIMEText(self._format_message(alert_context), "plain", "utf-8")
+        msg["From"] = sender
+        msg["To"] = ", ".join(recipients)
+        msg["Subject"] = f"[Factor告警] {alert_context.get('rule_name', self.target)}"
+        factory = params.get("smtp_factory")
+
+        def _send() -> bool:
+            import smtplib
+            make = factory or (lambda: smtplib.SMTP(host, port, timeout=10))
+            with make() as server:
+                if user:
+                    try:
+                        server.starttls()
+                    except Exception:
+                        pass  # plain relay without STARTTLS; login still tried
+                    server.login(user, password)
+                server.send_message(msg)
+            return True
+
+        try:
+            return await _asyncio.to_thread(_send)
+        except Exception as e:
+            logger.error(f"邮件告警发送失败 {self.target}: {e}")
+            return False
 
     async def _execute_webhook(self, alert_context: Dict[str, Any]) -> bool:
         """Webhook 动作：真实 HTTP POST（仅 http/https，5s 超时）"""

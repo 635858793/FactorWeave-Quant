@@ -5,7 +5,10 @@ __pycache__
 *.pyc
 .env
 .env.*
-tests/
+tests/*
+!tests/test_causal_no_lookahead.py
+!tests/test_quant_rules_all.py
+!tests/test_cost_model.py
 data/
 *.duckdb
 *.sqlite

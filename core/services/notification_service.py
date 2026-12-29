@@ -1195,8 +1195,10 @@ class NotificationService(BaseService):
                 logger.info(f"Email notification sent: {message.title} to {len(to_emails)} recipients")
                 return True
             else:
-                logger.warning("Email configuration incomplete, skipping actual send")
-                return True  # 返回True以避免重试
+                # R7: incomplete config = NOT sent. Returning True here
+                # was fake success (stats counted it as delivered).
+                logger.warning("Email configuration incomplete, not sent")
+                return False
                 
         except Exception as e:
             logger.error(f"Failed to send email notification: {e}")
@@ -1205,10 +1207,11 @@ class NotificationService(BaseService):
     def _send_sms_notification(self, message: AlertMessage, channel: NotificationChannel) -> bool:
         """发送短信通知"""
         try:
-            # 简化的短信发送实现
-            # 在真实环境中会使用短信服务API
-            logger.info(f"SMS notification sent: {message.title} to {channel.name}")
-            return True
+            # R7: no SMS provider is wired; claiming "sent" was fake
+            # success. Honest failure until a provider is configured.
+            logger.warning(f"SMS channel not wired to any provider, "
+                           f"not sent: {message.title} to {channel.name}")
+            return False
 
         except Exception as e:
             logger.error(f"Failed to send SMS notification: {e}")

@@ -8,6 +8,24 @@ class AIMarketNewsAnalyzer:
         self.client = OpenAI(api_key=api_key)
 
     def fetch_url_content(self, url: str) -> str:
+        # R7 SSRF guard: this fetches arbitrary user URLs server-side.
+        from urllib.parse import urlparse
+        import ipaddress, socket
+        parsed = urlparse(url)
+        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+            logger.warning(f"拒绝非 http/https URL: {url}")
+            return ""
+        try:
+            infos = socket.getaddrinfo(parsed.hostname, None)
+            for info in infos:
+                ip = ipaddress.ip_address(info[4][0])
+                if ip.is_private or ip.is_loopback or ip.is_link_local \
+                        or ip.is_reserved or ip.is_multicast:
+                    logger.warning(f"拒绝内网/保留地址 URL: {url}")
+                    return ""
+        except Exception as e:
+            logger.warning(f"URL 主机解析失败，拒绝抓取: {url} ({e})")
+            return ""
         try:
             resp = requests.get(url, timeout=10)
             resp.encoding = resp.apparent_encoding

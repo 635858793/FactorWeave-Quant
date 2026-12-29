@@ -234,31 +234,12 @@ class IndustryManager(QObject):
     def _load_default_industry_data(self) -> None:
         """加载默认行业数据"""
         try:
-            # 提供一些基本的行业分类数据，确保系统能正常运行
-            self.industry_data = {
-                "BK0001": {"code": "BK0001", "name": "银行", "type": "theme", "market": "THEME"},
-                "BK0002": {"code": "BK0002", "name": "保险", "type": "theme", "market": "THEME"},
-                "BK0003": {"code": "BK0003", "name": "证券", "type": "theme", "market": "THEME"},
-                "BK0004": {"code": "BK0004", "name": "房地产", "type": "theme", "market": "THEME"},
-                "BK0005": {"code": "BK0005", "name": "互联网", "type": "theme", "market": "THEME"},
-                "BK0006": {"code": "BK0006", "name": "软件开发", "type": "theme", "market": "THEME"},
-                "BK0007": {"code": "BK0007", "name": "电子信息", "type": "theme", "market": "THEME"},
-                "BK0008": {"code": "BK0008", "name": "生物医药", "type": "theme", "market": "THEME"},
-                "BK0009": {"code": "BK0009", "name": "新能源", "type": "theme", "market": "THEME"},
-                "BK0010": {"code": "BK0010", "name": "汽车制造", "type": "theme", "market": "THEME"},
-                "BK0011": {"code": "BK0011", "name": "钢铁", "type": "theme", "market": "THEME"},
-                "BK0012": {"code": "BK0012", "name": "有色金属", "type": "theme", "market": "THEME"},
-                "BK0013": {"code": "BK0013", "name": "煤炭", "type": "theme", "market": "THEME"},
-                "BK0014": {"code": "BK0014", "name": "石油化工", "type": "theme", "market": "THEME"},
-                "BK0015": {"code": "BK0015", "name": "电力", "type": "theme", "market": "THEME"},
-                "BK0016": {"code": "BK0016", "name": "建筑建材", "type": "theme", "market": "THEME"},
-                "BK0017": {"code": "BK0017", "name": "机械设备", "type": "theme", "market": "THEME"},
-                "BK0018": {"code": "BK0018", "name": "食品饮料", "type": "theme", "market": "THEME"},
-                "BK0019": {"code": "BK0019", "name": "纺织服装", "type": "theme", "market": "THEME"},
-                "BK0020": {"code": "BK0020", "name": "医疗器械", "type": "theme", "market": "THEME"},
-            }
-            logger.info(
-                f"加载默认行业数据成功 - 数据数量: {len(self.industry_data)}")
+            # R7: BK0001-BK0020 were invented board codes (real
+            # Eastmoney BK codes differ); seeding them made every
+            # industry query return fabricated taxonomy. Start empty
+            # until a real source loads.
+            self.industry_data = {}
+            logger.info("无真实行业数据缓存，行业数据为空（待真实源加载）")
         except Exception as e:
             logger.error(f"加载默认行业数据失败: {e}")
             self.industry_data = {}
@@ -711,30 +692,7 @@ class IndustryManager(QObject):
                         })
                         processed_codes.add(code)
 
-            # 如果没有数据，返回默认行业列表
-            if not industries:
-                industries = [
-                    {"code": "BK0001", "name": "银行", "type": "theme",
-                        "market": "THEME", "source": source},
-                    {"code": "BK0002", "name": "保险", "type": "theme",
-                        "market": "THEME", "source": source},
-                    {"code": "BK0003", "name": "证券", "type": "theme",
-                        "market": "THEME", "source": source},
-                    {"code": "BK0004", "name": "房地产", "type": "theme",
-                        "market": "THEME", "source": source},
-                    {"code": "BK0005", "name": "互联网", "type": "theme",
-                        "market": "THEME", "source": source},
-                    {"code": "BK0006", "name": "软件开发", "type": "theme",
-                        "market": "THEME", "source": source},
-                    {"code": "BK0007", "name": "电子信息", "type": "theme",
-                        "market": "THEME", "source": source},
-                    {"code": "BK0008", "name": "生物医药", "type": "theme",
-                        "market": "THEME", "source": source},
-                    {"code": "BK0009", "name": "新能源", "type": "theme",
-                        "market": "THEME", "source": source},
-                    {"code": "BK0010", "name": "汽车制造", "type": "theme",
-                        "market": "THEME", "source": source},
-                ]
+            # R7: no fabricated default industry list (BK0001-BK0010)
 
             return industries
 
@@ -771,16 +729,8 @@ class IndustryManager(QObject):
                         'source': source
                     })
 
-            # 如果没有找到股票，返回一些示例数据
-            if not stocks:
-                stocks = [
-                    {"code": "000001", "name": "平安银行", "industry": industry_code,
-                        "market": "SZ", "source": source},
-                    {"code": "600036", "name": "招商银行", "industry": industry_code,
-                        "market": "SH", "source": source},
-                    {"code": "000002", "name": "万科A", "industry": industry_code,
-                        "market": "SZ", "source": source},
-                ]
+            # R7: no fabricated example stocks. An unknown industry
+            # returning 平安银行/招商银行/万科A poisoned every consumer.
 
             return stocks
 
