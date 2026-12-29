@@ -1,7 +1,9 @@
 """
-Level-2实时数据源插件
+Level-2实时数据源插件（未接入）
 
-提供Level-2实时行情数据接入，支持新浪、东方财富、腾讯等多个数据源。
+新浪/东方财富/腾讯的 wss 端点为臆造、从未验证连通，无可信免费 Level-2 真源，
+故三源默认禁用、connect 明示未接入，不冒充可用。待接入券商/miniQMT 等
+真实 Level-2 源并实测后，再启用对应配置。
 基于FactorWeave-Quant标准插件模板实现，集成WebSocket实时数据推送。
 
 作者: FactorWeave-Quant增强团队
@@ -41,21 +43,21 @@ class Level2Config(PluginConfig):
         self.data_sources = {
             'sina': {
                 'ws_url': 'wss://hq.sinajs.cn/wskt',
-                'enabled': True,
+                'enabled': False,  # 端点未经验证，默认禁用（未接入）
                 'priority': 1,
                 'timeout': 30,
                 'reconnect_interval': 5
             },
             'eastmoney': {
                 'ws_url': 'wss://push2.eastmoney.com/api/qt/clist/get',
-                'enabled': True,
+                'enabled': False,  # 端点未经验证，默认禁用（未接入）
                 'priority': 2,
                 'timeout': 30,
                 'reconnect_interval': 5
             },
             'tencent': {
                 'ws_url': 'wss://ws.gtimg.cn/x/kline',
-                'enabled': True,
+                'enabled': False,  # 端点未经验证，默认禁用（未接入）
                 'priority': 3,
                 'timeout': 30,
                 'reconnect_interval': 5
@@ -99,7 +101,7 @@ class Level2RealtimePlugin(StandardDataSourcePlugin):
             name="Level-2实时数据源",
             version="1.0.0",
             author="FactorWeave-Quant增强团队",
-            description="提供Level-2实时行情数据，支持tick数据和订单簿数据",
+            description="Level-2实时行情（未接入：端点未经验证，无可信真源，默认禁用）",
             supported_data_types=self.config.supported_data_types,
             supported_asset_types=self.config.supported_asset_types,
             capabilities={
@@ -138,7 +140,7 @@ class Level2RealtimePlugin(StandardDataSourcePlugin):
 
     def get_description(self) -> str:
         """获取插件描述"""
-        return "提供Level-2实时行情数据，支持tick数据和订单簿数据"
+        return "Level-2实时行情（未接入：端点未经验证，无可信真源，默认禁用）"
 
     def get_author(self) -> str:
         """获取插件作者"""
@@ -229,7 +231,8 @@ class Level2RealtimePlugin(StandardDataSourcePlugin):
             return HealthCheckResult(
                 is_healthy=is_healthy,
                 score=health_score,
-                message=f"连接状态: {connected_sources}/{total_sources}",
+                message=(f"连接状态: {connected_sources}/{total_sources}"
+                         + ("（未接入：端点未经验证，默认禁用）" if connected_sources == 0 else "")),
                 details=details,
                 timestamp=datetime.now()
             )
@@ -255,6 +258,10 @@ class Level2RealtimePlugin(StandardDataSourcePlugin):
                     if self._connect_websocket(source_id, config):
                         success_count += 1
 
+            if not any(c['enabled'] for c in self.config.data_sources.values()):
+                logger.warning("Level-2 未接入：无已启用的真实数据源（端点未经验证），不连接")
+                self._is_connected = False
+                return False
             # 至少有一个数据源连接成功即可
             connected = success_count > 0
             # R248: 同步基类 _is_connected 状态位，否则继承自

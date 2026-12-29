@@ -386,7 +386,6 @@ FactorWeave-Quant/                     # 项目根目录
 │   │   ├── table_manager.py                 # 表管理器
 │   │   └── [其他数据库文件...]
 │   ├── performance/                 # 性能监控系统
-│   │   ├── enhanced_cache_system.py         # 增强缓存系统
 │   │   ├── unified_performance_coordinator.py
 │   │   ├── real_time_metrics_collector.py   # 实时指标收集
 │   │   └── [其他性能监控文件...]
@@ -434,7 +433,6 @@ FactorWeave-Quant/                     # 项目根目录
 │   └── professional_ui_system.py     # 专业UI系统
 │
 ├── 🔍 分析模块 (analysis/)
-│   ├── enhanced_stock_analyzer.py    # 增强股票分析器
 │   ├── pattern_recognition.py        # 模式识别
 │   ├── technical_analysis.py         # 技术分析
 │   ├── wave_analysis.py              # 波浪分析
@@ -442,7 +440,6 @@ FactorWeave-Quant/                     # 项目根目录
 │
 ├── 🤖 AI组件 (components/)
 │   ├── ai_stock_selection.py         # AI选股组件
-│   ├── ai_strategy_generator.py      # AI策略生成器
 │   ├── market_sentiment.py           # 市场情绪分析
 │   └── [其他AI组件...]
 │
@@ -644,7 +641,7 @@ class MyStrategyPlugin(IStrategyPlugin):
 - **🌊 波浪分析**: 艾略特波浪理论分析
 - **💰 资金流向**: 板块资金流向分析
 - **增强股票分析**: 多维度股票分析引擎
-- **核心文件**: `analysis/enhanced_stock_analyzer.py`
+- **核心文件**: `analysis/technical_analysis.py`
 
 ### 9. ⚡ 性能监控系统 (Performance Monitoring)
 - **实时指标收集**: 查询时间、数据量、内存使用等
@@ -652,7 +649,7 @@ class MyStrategyPlugin(IStrategyPlugin):
 - **🚨 智能告警**: 异常自动告警和通知
 - **📈 历史追踪**: 性能趋势分析和预测
 - **💾 缓存优化**: 智能缓存策略和命中率优化
-- **核心文件**: `core/performance/enhanced_cache_system.py`
+- **核心文件**: `core/performance/unified_performance_coordinator.py`
 
 ### 10. 🤖 AI组件系统 (AI Components)
 - **🧠 AI选股**: 智能股票筛选和推荐

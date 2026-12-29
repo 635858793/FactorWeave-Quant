@@ -243,95 +243,97 @@ class HealthBasedRoutingStrategy(IRoutingStrategy):
 
 
 class CircuitBreaker:
-    """熔断器实现"""
+    """熔断器（分类熔断版）：委托 core.risk.enhanced_circuit_breaker。
+
+    保留原公开 API（state/failure_count/last_failure_time/half_open_calls/
+    request_history/can_execute/record_success/record_failure/force_open），
+    内部状态机、故障分类、降级与指标由 EnhancedCircuitBreaker 承担。
+    慢调用熔断关闭（数据源下载天然慢，防误熔断）；自适应阈值关闭（行为可预测）；
+    失败率按最近 sliding_window_size 次调用计算（与原计数窗口口径一致）。
+    """
 
     def __init__(self, source_id: str, config: CircuitBreakerConfig):
+        from core.risk.enhanced_circuit_breaker import (
+            EnhancedCircuitBreaker, CircuitBreakerConfig as EnhancedConfig)
         self.source_id = source_id
         self.config = config
-        self.state = CircuitBreakerState.CLOSED
-        self.failure_count = 0
-        self.last_failure_time = None
-        self.half_open_calls = 0
         self.request_history = deque(maxlen=config.sliding_window_size)
         self._lock = threading.RLock()
+        self._enhanced = EnhancedCircuitBreaker(source_id, EnhancedConfig(
+            failure_threshold=config.failure_threshold,
+            success_threshold=config.half_open_max_calls,
+            timeout_seconds=config.recovery_timeout_ms / 1000.0,
+            failure_rate_threshold=config.failure_rate_threshold,
+            minimum_calls=config.sliding_window_size,
+            window_max_calls=config.sliding_window_size,
+            half_open_max_calls=config.half_open_max_calls,
+            enable_adaptive_threshold=False,
+            enable_slow_call_trip=False,
+            rate_limit_cooldown_seconds=config.recovery_timeout_ms / 1000.0,
+        ))
+
+    @property
+    def state(self) -> CircuitBreakerState:
+        return CircuitBreakerState(self._enhanced.state.value)
+
+    @state.setter
+    def state(self, value: CircuitBreakerState) -> None:
+        from core.risk.enhanced_circuit_breaker import CircuitState
+        self._enhanced.state = CircuitState(value.value)
+
+    @property
+    def failure_count(self) -> int:
+        return sum(1 for ok in self.request_history if not ok)
+
+    @failure_count.setter
+    def failure_count(self, value: int) -> None:
+        # 兼容旧代码赋值：仅清零语义有意义（恢复时），其余忽略
+        if value == 0:
+            self.request_history = deque(
+                (True for _ in self.request_history), maxlen=self.config.sliding_window_size)
+
+    @property
+    def last_failure_time(self):
+        return self._enhanced.last_failure_time
+
+    @last_failure_time.setter
+    def last_failure_time(self, value) -> None:
+        self._enhanced.last_failure_time = value
+
+    @property
+    def half_open_calls(self) -> int:
+        return self._enhanced.half_open_calls
+
+    @half_open_calls.setter
+    def half_open_calls(self, value: int) -> None:
+        self._enhanced.half_open_calls = value
 
     def can_execute(self) -> bool:
         """检查是否可以执行请求"""
-        with self._lock:
-            if self.state == CircuitBreakerState.CLOSED:
-                return True
-            elif self.state == CircuitBreakerState.OPEN:
-                # 检查是否应该进入半开状态
-                if (self.last_failure_time and
-                        (datetime.now() - self.last_failure_time).total_seconds() * 1000 > self.config.recovery_timeout_ms):
-                    self.state = CircuitBreakerState.HALF_OPEN
-                    self.half_open_calls = 0
-                    logger.info(f"熔断器 {self.source_id} 进入半开状态")
-                    return True
-                return False
-            else:  # HALF_OPEN
-                return self.half_open_calls < self.config.half_open_max_calls
+        return self._enhanced.can_execute()
 
-    def record_success(self):
+    def record_success(self, response_time_ms: float = 0):
         """记录成功请求"""
         with self._lock:
             self.request_history.append(True)
+            self._enhanced.record_success(response_time_ms / 1000.0)
 
-            if self.state == CircuitBreakerState.HALF_OPEN:
-                self.half_open_calls += 1
-                if self.half_open_calls >= self.config.half_open_max_calls:
-                    self.state = CircuitBreakerState.CLOSED
-                    self.failure_count = 0
-                    logger.info(f"熔断器 {self.source_id} 恢复到关闭状态")
-
-            self._update_failure_count()
-
-    def record_failure(self):
-        """记录失败请求"""
+    def record_failure(self, error=None, response_time_ms: float = 0):
+        """记录失败请求，返回故障分类（FailureType）"""
         with self._lock:
             self.request_history.append(False)
-            self.last_failure_time = datetime.now()
+            return self._enhanced.record_failure(error, response_time_ms / 1000.0)
 
-            if self.state == CircuitBreakerState.HALF_OPEN:
-                self.state = CircuitBreakerState.OPEN
-                logger.warning(f"熔断器 {self.source_id} 重新开启")
-
-            self._update_failure_count()
-
-            # 检查是否应该开启熔断器
-            if (self.state == CircuitBreakerState.CLOSED and
-                    self._should_trip()):
-                self.state = CircuitBreakerState.OPEN
-                logger.warning(f"熔断器 {self.source_id} 开启，失败次数: {self.failure_count}")
-
-    def _update_failure_count(self):
-        """更新失败计数"""
-        recent_failures = sum(1 for success in self.request_history if not success)
-        self.failure_count = recent_failures
-
-    def _should_trip(self) -> bool:
-        """判断是否应该开启熔断器"""
-        if len(self.request_history) < self.config.sliding_window_size:
-            return False
-
-        failure_rate = self.failure_count / len(self.request_history)
-        return (self.failure_count >= self.config.failure_threshold or
-                failure_rate >= self.config.failure_rate_threshold)
-
-    def force_open(self) -> None:
-        """R277: 立即开启熔断（确定性故障如连接失败，不等滑动窗口统计）
-
-        正常熔断需要 sliding_window_size 次请求后才评估失败率，单次连接失败
-        永远不会触发（failure_count 最高=窗口大小 < threshold）。对"连接失败"
-        这类确定性故障，直接置 OPEN 并填满失败历史，恢复期后进入 HALF_OPEN
-        由实际请求验证是否恢复。
-        """
+    def force_open(self, reason: str = "确定性故障即时熔断", cooldown_seconds: float = None) -> None:
+        """立即开启熔断（确定性故障如连接失败/超时，不等滑动窗口统计）"""
         with self._lock:
-            self.state = CircuitBreakerState.OPEN
-            self.last_failure_time = datetime.now()
             for _ in range(self.config.sliding_window_size):
                 self.request_history.append(False)
-            logger.warning(f"熔断器 {self.source_id} 因确定性故障立即开启")
+            self._enhanced.force_open(reason, cooldown_seconds=cooldown_seconds)
+
+    def get_health_report(self) -> Dict[str, Any]:
+        """分类熔断健康报告（含故障类型分布与降级级别）"""
+        return self._enhanced.get_health_report()
 
 
 class DataSourceRouter:
@@ -673,23 +675,31 @@ class DataSourceRouter:
                     #    30s 探测周期 + 60s 恢复期 ≈ 90s 内"治愈"已熔断源，导致切换股票
                     #    时已发现不可用的源再次全量扫描。熔断恢复只能由真实业务请求成功触发。
                     if not from_health_check:
-                        circuit_breaker.record_success()
+                        circuit_breaker.record_success(response_time_ms)
                         self._consecutive_failures[source_id] = 0
                 else:
                     metrics.failed_requests += 1
-                    circuit_breaker.record_failure()
-                    # R279 快速失败熔断：连续失败达到阈值即视为确定性故障即时熔断。
-                    # 统计型熔断需 sliding_window_size(10) 次请求后才评估失败率，
-                    # 单次/数次失败（空数据、超时、连接后拉取失败被吞成空）永不触发，
-                    # 导致"切换股票后仍遍历不可用数据源"。连续失败特征是确定性故障，
-                    # 达到阈值直接 force_open，恢复期后由实际请求验证是否恢复。
-                    consecutive = self._consecutive_failures.get(source_id, 0) + 1
-                    self._consecutive_failures[source_id] = consecutive
-                    if consecutive >= self._fast_fail_threshold:
-                        logger.warning(
-                            f"数据源 {source_id} 连续失败 {consecutive} 次，触发快速熔断")
-                        circuit_breaker.force_open()
+                    failure_type = circuit_breaker.record_failure(error, response_time_ms)
+                    # 分类熔断：业务性失败（无此标的/参数错误等 DATA_QUALITY）不计入
+                    # 快速熔断连续计数，防单个坏标的误熔断整个数据源；只进统计窗口。
+                    # 限流（RATE_LIMIT）立即熔断冷却，避免继续打爆配额。
+                    # 其余源级/未知故障沿用 R279：连续失败达阈值即时熔断。
+                    from core.risk.enhanced_circuit_breaker import FailureType
+                    if failure_type == FailureType.RATE_LIMIT:
+                        logger.warning(f"数据源 {source_id} 被限流，立即熔断冷却")
+                        circuit_breaker.force_open("数据源限流")
                         self._consecutive_failures[source_id] = 0
+                    elif failure_type == FailureType.DATA_QUALITY:
+                        logger.debug(f"数据源 {source_id} 业务性失败（{error}），不计快速熔断")
+                    else:
+                        consecutive = self._consecutive_failures.get(source_id, 0) + 1
+                        self._consecutive_failures[source_id] = consecutive
+                        if consecutive >= self._fast_fail_threshold:
+                            logger.warning(
+                                f"数据源 {source_id} 连续失败 {consecutive} 次"
+                                f"（{failure_type.value}），触发快速熔断")
+                            circuit_breaker.force_open(f"连续失败: {failure_type.value}")
+                            self._consecutive_failures[source_id] = 0
 
                 # 更新平均响应时间
                 if response_time_ms > 0:

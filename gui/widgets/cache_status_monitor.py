@@ -124,7 +124,7 @@ class CacheGauge(QWidget):
         self.title = title
         self.max_value = max_value
         self.unit = unit
-        self.current_value = 0.0
+        self._current_value = 0.0
         self.target_value = 0.0
 
         self.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
@@ -142,10 +142,10 @@ class CacheGauge(QWidget):
         self.animation.start()
 
     def get_current_value(self) -> float:
-        return self.current_value
+        return self._current_value
 
     def set_current_value(self, value: float):
-        self.current_value = value
+        self._current_value = value
         self.update()
 
     current_value = property(get_current_value, set_current_value)
@@ -1079,12 +1079,9 @@ class CacheStatusMonitor(QWidget):
         self.metrics_timer.start(3000)  # 每3秒更新一次
 
     def load_sample_data(self):
-        """加载示例数据"""
-        # 生成示例缓存指标
+        """初始刷新真实指标（原示例数据已清除）"""
         self.generate_sample_metrics()
-
-        # 生成示例热点数据
-        self.hotspot_widget.generate_sample_hotspots()
+        self.update_cache_metrics()
 
     def generate_sample_metrics(self):
         logger.warning("缓存指标真实数据不可用")
@@ -1095,12 +1092,33 @@ class CacheStatusMonitor(QWidget):
         self.eviction_rate_gauge.set_value(0)
 
     def update_cache_metrics(self):
-        logger.warning("缓存实时指标数据不可用")
-        self.last_update_label.setText(f"最后更新: {datetime.now().strftime('%H:%M:%S')} (无数据)")
-        self.total_items_label.setText("N/A")
-        self.cache_size_label.setText("N/A")
-        self.daily_hits_label.setText("N/A")
-        self.daily_evictions_label.setText("N/A")
+        """真实指标：读 CacheService.get_stats()；服务未接入时明示 N/A，不造数"""
+        stats = {}
+        if self.cache_service is not None:
+            try:
+                stats = self.cache_service.get_stats() or {}
+            except Exception as e:
+                logger.warning(f"读取缓存统计失败: {e}")
+        levels = [stats.get(k) for k in ("l1_memory", "l2_disk") if stats.get(k)]
+        if not levels:
+            self.last_update_label.setText(
+                f"最后更新: {datetime.now().strftime('%H:%M:%S')} (缓存服务未接入/无数据)")
+            for label in (self.total_items_label, self.cache_size_label,
+                          self.daily_hits_label, self.daily_evictions_label):
+                label.setText("N/A")
+            return
+        hits = sum(l.get("hits", 0) for l in levels)
+        misses = sum(l.get("misses", 0) for l in levels)
+        entries = sum(l.get("entry_count", 0) for l in levels)
+        size = sum(l.get("total_size", 0) for l in levels)
+        evictions = sum(l.get("evictions", 0) for l in levels)
+        hit_rate = hits / (hits + misses) * 100 if (hits + misses) else 0.0
+        self.hit_rate_gauge.set_value(hit_rate)
+        self.last_update_label.setText(f"最后更新: {datetime.now().strftime('%H:%M:%S')}")
+        self.total_items_label.setText(f"{entries:,}")
+        self.cache_size_label.setText(self._format_bytes(size))
+        self.daily_hits_label.setText(f"{hits:,}")
+        self.daily_evictions_label.setText(f"{evictions:,}")
 
     def update_metrics_table(self, metrics: Dict[CacheLevel, CacheMetrics]):
         """更新指标表格"""

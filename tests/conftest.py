@@ -29,7 +29,7 @@ _GUI_MOCK_MODULES = [
     #  - ai_prediction_config_dialog / account_management_dialog / distributed_node_monitor_dialog /
     #    distributed_service_monitor_dialog: 模块级 import 缺陷 (NameError: BaseDialog/QDialog 未定义)
     #  - data_management_dialog_unified / webgpu_status_dialog / indicator_selection_dialog /
-    #    system_optimizer_dialog / quality_report_dialog / model_training_dialog:
+    #    system_optimizer_dialog / model_training_dialog:
     #    导入/实例化触发 Qt 硬崩溃 (0xC0000005/0xC0000409)
     #  - llm_config_dialog: 默认构造抛 AttributeError (llm_config_service 为 None)
     'gui.dialogs.strategy_manager_dialog',
@@ -43,7 +43,6 @@ _GUI_MOCK_MODULES = [
     'gui.dialogs.webgpu_status_dialog',
     'gui.dialogs.indicator_selection_dialog',
     'gui.dialogs.system_optimizer_dialog',
-    'gui.dialogs.quality_report_dialog',
     'gui.dialogs.model_training_dialog',
     'gui.dialogs.llm_config_dialog',
     # R3: 移除 gui.widgets 整包 mock —— MagicMock 无 __path__ 阻断真实子模块

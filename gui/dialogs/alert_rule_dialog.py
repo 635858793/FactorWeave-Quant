@@ -379,6 +379,10 @@ class AlertRuleDialog(BaseDialog):
                 self.dingtalk_notify.setChecked(self.rule_data.get('dingtalk_notification', False))
                 self.desktop_notify.setChecked(self.rule_data.get('desktop_notification', True))
                 self.sound_notify.setChecked(self.rule_data.get('sound_notification', False))
+                self.email_recipients.setText(self.rule_data.get('email_recipients', ''))
+                self.sms_recipients.setText(self.rule_data.get('sms_recipients', ''))
+                self.webhook_url.setText(self.rule_data.get('webhook_url', ''))
+                self.dingtalk_webhook_url.setText(self.rule_data.get('dingtalk_webhook_url', ''))
                 self.message_template.setText(self.rule_data.get('message_template', ''))
 
         except Exception as e:
@@ -410,6 +414,10 @@ class AlertRuleDialog(BaseDialog):
             'desktop_notification': self.desktop_notify.isChecked(),
             'sound_notification': self.sound_notify.isChecked(),
             'message_template': self.message_template.toPlainText(),
+            'email_recipients': self.email_recipients.text(),
+            'sms_recipients': self.sms_recipients.text(),
+            'webhook_url': self.webhook_url.text(),
+            'dingtalk_webhook_url': self.dingtalk_webhook_url.text(),
             'conditions': {
                 'metric_type': self.metric_type.currentText(),
                 'metric_name': self.metric_type.currentText(),
@@ -520,119 +528,106 @@ class AlertRuleDialog(BaseDialog):
 
 
 class AlertRuleListWidget(QWidget):
-    """告警规则列表组件"""
+    """告警规则列表组件（接 DB 持久化 + 引擎热加载）"""
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, db_path=None):
         super().__init__(parent)
+        self.db_path = db_path
         self.rules = []
         self.init_ui()
+        self.load_rules()
 
     def init_ui(self):
-        """初始化UI"""
         layout = QVBoxLayout(self)
-
-        # 工具栏
         toolbar_layout = QHBoxLayout()
-
         self.add_rule_btn = QPushButton("新增规则")
         self.add_rule_btn.clicked.connect(self.add_rule)
         toolbar_layout.addWidget(self.add_rule_btn)
-
         self.edit_rule_btn = QPushButton("编辑规则")
         self.edit_rule_btn.clicked.connect(self.edit_rule)
         toolbar_layout.addWidget(self.edit_rule_btn)
-
         self.delete_rule_btn = QPushButton("删除规则")
         self.delete_rule_btn.clicked.connect(self.delete_rule)
         toolbar_layout.addWidget(self.delete_rule_btn)
-
         self.copy_rule_btn = QPushButton("复制规则")
         self.copy_rule_btn.clicked.connect(self.copy_rule)
         toolbar_layout.addWidget(self.copy_rule_btn)
-
         toolbar_layout.addStretch()
         layout.addLayout(toolbar_layout)
-
-        # 规则列表（这里可以使用QTreeWidget或QTableWidget）
-        from PyQt5.QtWidgets import QTreeWidget, QTreeWidgetItem
+        from PyQt5.QtWidgets import QTreeWidget
         self.rules_tree = QTreeWidget()
         self.rules_tree.setHeaderLabels(["规则名称", "类型", "状态", "优先级", "阈值", "最后修改"])
         self.rules_tree.itemDoubleClicked.connect(self.edit_rule)
         layout.addWidget(self.rules_tree)
 
+    def load_rules(self):
+        """从 DB 回读规则填充列表"""
+        from PyQt5.QtWidgets import QTreeWidgetItem
+        from core.services.alert_rule_adapter import list_rule_dicts
+        self.rules = list_rule_dicts(self.db_path)
+        self.rules_tree.clear()
+        for rule in self.rules:
+            item = QTreeWidgetItem([
+                rule.get('name', ''), rule.get('rule_type', ''),
+                "启用" if rule.get('enabled') else "禁用",
+                str(rule.get('priority', '')),
+                f"{rule.get('threshold_value', '')}{rule.get('threshold_unit', '')}",
+                str(rule.get('updated_at', ''))[:19],
+            ])
+            item.setData(0, Qt.UserRole, rule.get('id'))
+            self.rules_tree.addTopLevelItem(item)
+
+    def _selected_rule(self):
+        item = self.rules_tree.currentItem()
+        if not item:
+            return None
+        rule_id = item.data(0, Qt.UserRole)
+        return next((r for r in self.rules if r.get('id') == rule_id), None)
+
     def add_rule(self):
-        """添加规则"""
         dialog = AlertRuleDialog(self)
         dialog.rule_saved.connect(self.on_rule_saved)
         dialog.exec_()
 
     def edit_rule(self):
-        """编辑规则"""
-        current_item = self.rules_tree.currentItem()
-        if not current_item:
+        rule = self._selected_rule()
+        if not rule:
             QMessageBox.information(self, "提示", "请选择要编辑的规则")
             return
-
-        # 获取规则数据（这里需要根据实际数据结构调整）
-        rule_data = {}  # 从current_item获取规则数据
-
-        dialog = AlertRuleDialog(self, rule_data)
-        dialog.rule_saved.connect(self.on_rule_updated)
-        dialog.exec_()
-
-    def delete_rule(self):
-        """删除规则"""
-        current_item = self.rules_tree.currentItem()
-        if not current_item:
-            QMessageBox.information(self, "提示", "请选择要删除的规则")
-            return
-
-        reply = QMessageBox.question(
-            self, "确认删除",
-            f"确定要删除规则 '{current_item.text(0)}' 吗？",
-            QMessageBox.Yes | QMessageBox.No
-        )
-
-        if reply == QMessageBox.Yes:
-            self.rules_tree.takeTopLevelItem(
-                self.rules_tree.indexOfTopLevelItem(current_item)
-            )
-
-    def copy_rule(self):
-        """复制规则"""
-        current_item = self.rules_tree.currentItem()
-        if not current_item:
-            QMessageBox.information(self, "提示", "请选择要复制的规则")
-            return
-
-        # 获取规则数据并创建副本
-        rule_data = {}  # 从current_item获取规则数据
-        rule_data['name'] = f"{rule_data.get('name', '未命名规则')} - 副本"
-
-        dialog = AlertRuleDialog(self, rule_data)
+        dialog = AlertRuleDialog(self, dict(rule))
         dialog.rule_saved.connect(self.on_rule_saved)
         dialog.exec_()
 
-    def on_rule_saved(self, rule_data: Dict):
-        """规则保存处理"""
-        # 添加到树形控件
-        item = QTreeWidgetItem([
-            rule_data['name'],
-            rule_data['type'],
-            "启用" if rule_data['enabled'] else "禁用",
-            rule_data['priority'],
-            f"{rule_data['conditions']['threshold_value']}{rule_data['conditions']['threshold_unit']}",
-            "刚刚"
-        ])
-        self.rules_tree.addTopLevelItem(item)
+    def delete_rule(self):
+        rule = self._selected_rule()
+        if not rule:
+            QMessageBox.information(self, "提示", "请选择要删除的规则")
+            return
+        reply = QMessageBox.question(
+            self, "确认删除", f"确定要删除规则 '{rule.get('name')}' 吗？",
+            QMessageBox.Yes | QMessageBox.No)
+        if reply == QMessageBox.Yes:
+            from core.services.alert_rule_adapter import delete_rule as _delete
+            if _delete(rule['id'], db_path=self.db_path):
+                self.load_rules()
+            else:
+                QMessageBox.warning(self, "删除失败", "规则删除失败，请查看日志")
 
-    def on_rule_updated(self, rule_data: Dict):
-        """规则更新处理"""
-        current_item = self.rules_tree.currentItem()
-        if current_item:
-            current_item.setText(0, rule_data['name'])
-            current_item.setText(1, rule_data['type'])
-            current_item.setText(2, "启用" if rule_data['enabled'] else "禁用")
-            current_item.setText(3, rule_data['priority'])
-            current_item.setText(4, f"{rule_data['conditions']['threshold_value']}{rule_data['conditions']['threshold_unit']}")
-            current_item.setText(5, "刚刚")
+    def copy_rule(self):
+        rule = self._selected_rule()
+        if not rule:
+            QMessageBox.information(self, "提示", "请选择要复制的规则")
+            return
+        copied = dict(rule)
+        copied['id'] = None
+        copied['name'] = f"{rule.get('name', '未命名规则')} - 副本"
+        self.on_rule_saved(copied)
+
+    def on_rule_saved(self, rule_data: Dict):
+        """保存处理：落库 + 引擎热加载 + 列表回读"""
+        from core.services.alert_rule_adapter import save_rule_dict
+        rule_id = save_rule_dict(rule_data, db_path=self.db_path)
+        if rule_id is None:
+            QMessageBox.warning(self, "保存失败", "告警规则保存失败，请查看日志")
+            return
+        self.load_rules()

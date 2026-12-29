@@ -117,8 +117,8 @@ def test_u28_base_dialog_center_once():
 
 
 def test_u31_preferences_whitelist_atomic():
-    rel = "gui/personalization/user_preferences_manager.py"
-    assert_present(rel, "白名单过滤", "os.replace", ".tmp")
+    # 第二套偏好体系已删除
+    assert not (ROOT / "gui/personalization/user_preferences_manager.py").exists()
 
 
 def test_u32_no_duplicate_methods():

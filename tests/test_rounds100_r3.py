@@ -171,7 +171,7 @@ def test_r3_38_44_fake_config_cancel_tdx_cache_adj():
 
 def test_r3_45_58_fake_ui_worker_error_injection():
     assert "演示" in _src("gui/dialogs/plugin_manager_dialog_unified.py")
-    assert "演示数据" in _src("gui/widgets/ai_prediction_display.py")
+    assert not (ROOT / "gui/widgets/ai_prediction_display.py").exists()
     assert "fabricate healthy" in _src("gui/widgets/data_source_status_widget.py")
     assert "worker->UI" in _src("gui/widgets/performance/tabs/system_monitor_tab.py")
     from gui.utils.user_error import sanitize

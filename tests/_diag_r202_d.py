@@ -24,7 +24,6 @@ non_plugin_patterns = [
     'sentiment_data_source_interface.py',
     'base_sentiment_plugin.py',
     'config_base.py',
-    'config_base_loguru.py',
     'templates/',
     'examples/',
     'data_injectors/',

@@ -5597,7 +5597,6 @@ class EnhancedDataImportWidget(QWidget):
                 'task_scheduler_control',
                 'ai_features_control_panel',
                 'data_quality_control_center',
-                'enhanced_performance_dashboard',
                 'cache_status_monitor',
                 'distributed_status_monitor'
             ]

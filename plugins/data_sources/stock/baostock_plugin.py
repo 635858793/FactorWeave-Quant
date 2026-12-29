@@ -300,10 +300,20 @@ class BaostockPlugin(IDataSourcePlugin):
                     message="baostock SDK 未安装",
                     details={"sdk_available": False, "timestamp": datetime.now()}
                 )
+            if not self._is_connected_flag:
+                return HealthCheckResult(
+                    is_healthy=False,
+                    message=("baostock SDK 已安装但未连接"
+                             + (f"（{self._login_error}）" if self._login_error else "")),
+                    details={"sdk_available": True, "connected": False,
+                             "login_error": self._login_error,
+                             "timestamp": datetime.now()}
+                )
             return HealthCheckResult(
                 is_healthy=True,
-                message="Baostock数据源正常",
-                details={"sdk_available": True, "timestamp": datetime.now()}
+                message="Baostock数据源已连接",
+                details={"sdk_available": True, "connected": True,
+                         "timestamp": datetime.now()}
             )
         except Exception as e:
             return HealthCheckResult(

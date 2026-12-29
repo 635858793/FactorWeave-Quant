@@ -60,21 +60,12 @@ class TestR237DocumentsAuditBaseline:
                 missing.append(f"{path} (缺关键字: {keyword})")
         assert not missing, f"19 已实现功能 4 源验证失败: {missing}"
 
-    def test_03_6_partially_implemented(self):
-        """测试 3: 6 个部分实现功能 4 源部分命中 (R237 §3)"""
-        # UnifiedDataAccessor: 设计 14 方法, 实现 5 + 3 扩展
+    def test_03_unified_data_accessor_removed(self):
+        """薄门面 UnifiedDataAccessor 已删除，统一数据管理器为现行实现"""
         accessor_path = Path(__file__).parent.parent / "core" / "services" / "unified_data_accessor.py"
-        assert accessor_path.exists(), "UnifiedDataAccessor 文件不存在"
-        content = accessor_path.read_text(encoding="utf-8")
-        # 5 个已实现 + 3 个扩展 = 8 个核心方法
-        implemented = ['__init__', 'get_stock_data', 'get_stock_info',
-                       'get_stock_list', 'is_stock_valid', 'get_data_source_status']
-        found = [m for m in implemented if f"def {m}" in content]
-        assert len(found) >= 5, f"期望 >= 5 个核心方法, 实际 {len(found)}: {found}"
-        # 缺失的高级方法
-        missing = ['execute_sql', 'transaction', 'get_kline_data', 'get_market_data']
-        not_found = [m for m in missing if f"def {m}" not in content]
-        assert len(not_found) >= 3, f"期望 >= 3 个缺失方法, 实际 {len(not_found)}: {not_found}"
+        assert not accessor_path.exists(), "UnifiedDataAccessor 应已删除"
+        manager_path = Path(__file__).parent.parent / "core" / "services" / "unified_data_manager.py"
+        assert manager_path.exists(), "现行 unified_data_manager 不存在"
 
     def test_04_1_unimplemented_hvd32_now_implemented(self):
         """测试 4: HVD-32 9 指标元数据 100% 完整 (R237-A-001 实施后状态)"""
@@ -146,23 +137,10 @@ class TestR237DocumentsAuditBaseline:
                         cmd_results.append(str(py_file))
             assert not cmd_results, f"{doc} 仍有 {len(cmd_results)} 处业务引用: {cmd_results}"
 
-    def test_10_unified_data_accessor_6_14_percent(self):
-        """测试 10: UnifiedDataAccessor 实现率 6/14 = 42.9% (R237 §3.1 修正: 实际 6 个公共方法不是 5+3)"""
+    def test_10_unified_data_accessor_removed(self):
+        """UnifiedDataAccessor 已删除，不再统计其实现率"""
         accessor_path = Path(__file__).parent.parent / "core" / "services" / "unified_data_accessor.py"
-        content = accessor_path.read_text(encoding="utf-8")
-        # 实际 6 个公共方法 (基于 L19-L207 实际定义)
-        # __init__ + get_stock_data + get_stock_list + get_stock_info + is_stock_valid + get_data_source_status
-        actual_methods = ['__init__', 'get_stock_data', 'get_stock_list',
-                         'get_stock_info', 'is_stock_valid', 'get_data_source_status']
-        found = [m for m in actual_methods if f"def {m}" in content]
-        assert len(found) == 6, f"期望 6 个公共方法, 实际 {len(found)}: {found}"
-        # 缺失的设计方法
-        missing_designed = ['execute_sql', 'transaction', 'get_asset_data',
-                            'get_real_time_data', 'search_stocks', 'get_kline_data']
-        not_found = [m for m in missing_designed if f"def {m}" not in content]
-        # 实现率校验
-        impl_rate = len(found) / 14
-        assert 0.40 <= impl_rate <= 0.50, f"实现率异常 {impl_rate:.1%}, 期望 42.9% ±5%"
+        assert not accessor_path.exists()
 
 
 class TestR237A001HVD32PostImplementation:

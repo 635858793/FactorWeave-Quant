@@ -131,7 +131,6 @@ class TestImportValidation:
         modules_to_test = [
             'optimization.algorithm_optimizer',
             'optimization.auto_tuner',
-            'optimization.async_data_processor',
             'optimization.main_controller',
             'optimization.progressive_loading_manager',
             'optimization.update_throttler',
@@ -381,7 +380,6 @@ class TestImportValidation:
             ('gui.dialogs', 'IntervalStatSettingsDialog'),
             ('gui.dialogs', 'LLMConfigDialog'),
             ('gui.dialogs', 'PortfolioDialog'),
-            ('gui.dialogs', 'QualityReportDialog'),
             ('gui.dialogs', 'RiskRuleConfigDialog'),
             ('gui.dialogs', 'SettingsDialog'),
             ('gui.dialogs', 'StartupGuidesDialog'),
@@ -493,10 +491,11 @@ class TestImportValidation:
         assert OrderManagementDialog is not None
         assert AccountManagementDialog is not None
 
-    def test_import_adaptive_pool_config_dialog(self):
-        """验证自适应池配置对话框导入"""
-        from gui.dialogs import AdaptivePoolConfigDialog
-        assert AdaptivePoolConfigDialog is not None
+    def test_adaptive_pool_config_dialog_removed(self):
+        """废弃自适应池对话框已删除（统一版 widget 覆盖）"""
+        import gui.dialogs
+        assert 'AdaptivePoolConfigDialog' not in gui.dialogs.__all__
+        assert 'AdaptivePoolConfigDialog' not in gui.dialogs._LAZY_IMPORTS
 
     def test_import_indicator_market_dialog(self):
         """验证指标市场对话框导入"""
@@ -1350,15 +1349,11 @@ class TestBaseDialog:
         
         assert dialog is not None
 
-    def test_dialog_quality_report_dialog_instantiation(self):
-        """验证 QualityReportDialog 实例化"""
-        from PyQt5.QtWidgets import QApplication
-        from gui.dialogs import QualityReportDialog
-        
-        app = QApplication.instance() or QApplication([])
-        dialog = QualityReportDialog()
-        
-        assert dialog is not None
+    def test_quality_report_dialog_removed(self):
+        """废弃质量报告对话框已删除（data_quality_dialog 覆盖）"""
+        import gui.dialogs
+        assert 'QualityReportDialog' not in gui.dialogs.__all__
+        assert 'QualityReportDialog' not in gui.dialogs._LAZY_IMPORTS
 
     def test_dialog_risk_rule_config_dialog_instantiation(self):
         """验证 RiskRuleConfigDialog 实例化"""

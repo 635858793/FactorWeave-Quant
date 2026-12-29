@@ -133,8 +133,7 @@ def test_commission_calculator_defaults_match_cost_model():
 
 def test_adaptive_pool_threshold_percent_roundtrip():
     _app()
-    for rel in ("gui/widgets/adaptive_pool_config_widget.py",
-                "gui/widgets/adaptive_pool_config_widget_v2.py"):
+    for rel in ("gui/widgets/adaptive_pool_config_widget_v2.py",):
         mod = _load("adaptive_audit_" + pathlib.Path(rel).stem, rel)
         w = mod.AdaptivePoolConfigWidget()
         assert w.scale_up_threshold_spin.value() == 80, rel

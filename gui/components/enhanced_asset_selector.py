@@ -290,131 +290,14 @@ class AssetSearchWorker(QObject):
                 except Exception as e:
                     logger.warning(f"UnifiedDataManager获取资产列表失败: {e}")
             
-            # 最后降级到默认数据（确保有数据可用）
-            logger.info("使用默认资产列表")
-            return self._get_default_assets(asset_type)
+            # 无真实资产列表时返回空并明示，不再用硬编码资产冒充搜索结果
+            logger.warning("资产搜索无真实数据返回空列表（硬编码回退已删除）")
+            return []
             
         except Exception as e:
             logger.error(f"执行资产搜索失败: {e}")
-            # 即使出错也返回默认数据，确保UI有内容显示
-            return self._get_default_assets(asset_type)
+            return []
     
-    
-    def _get_default_assets(self, asset_type: AssetType) -> List[Dict[str, Any]]:
-        """获取默认资产列表（扩展支持所有资产类型）"""
-        defaults = {
-            # 股票类
-            AssetType.STOCK_A: [
-                {'code': '000001', 'name': '平安银行', 'market': 'sz'},
-                {'code': '000002', 'name': '万科A', 'market': 'sz'},
-                {'code': '600000', 'name': '浦发银行', 'market': 'sh'},
-                {'code': '600036', 'name': '招商银行', 'market': 'sh'},
-                {'code': '600519', 'name': '贵州茅台', 'market': 'sh'},
-                {'code': '000858', 'name': '五粮液', 'market': 'sz'}
-            ],
-            AssetType.STOCK_US: [
-                {'code': 'AAPL', 'name': '苹果公司', 'market': 'us'},
-                {'code': 'MSFT', 'name': '微软', 'market': 'us'},
-                {'code': 'GOOGL', 'name': '谷歌', 'market': 'us'},
-                {'code': 'AMZN', 'name': '亚马逊', 'market': 'us'},
-                {'code': 'TSLA', 'name': '特斯拉', 'market': 'us'}
-            ],
-            AssetType.STOCK_HK: [
-                {'code': '0700', 'name': '腾讯控股', 'market': 'hk'},
-                {'code': '9988', 'name': '阿里巴巴', 'market': 'hk'},
-                {'code': '3690', 'name': '美团', 'market': 'hk'},
-                {'code': '0939', 'name': '建设银行', 'market': 'hk'},
-                {'code': '939', 'name': '建设银行', 'market': 'hk'}
-            ],
-            AssetType.STOCK_B: [
-                {'code': '900901', 'name': '大秦铁路B', 'market': 'sh'},
-                {'code': '900902', 'name': '国药股份B', 'market': 'sh'}
-            ],
-            AssetType.STOCK_H: [
-                {'code': '000001', 'name': '中国平安', 'market': 'hk'},
-                {'code': '600036', 'name': '招商银行', 'market': 'hk'}
-            ],
-            # 衍生品
-            AssetType.FUTURES: [
-                {'code': 'IF2401', 'name': '沪深300期货2401', 'market': 'cffex'},
-                {'code': 'IC2401', 'name': '中证500期货2401', 'market': 'cffex'},
-                {'code': 'IH2401', 'name': '上证50期货2401', 'market': 'cffex'},
-                {'code': 'CU2401', 'name': '沪铜2401', 'market': 'shfe'},
-                {'code': 'AL2401', 'name': '沪铝2401', 'market': 'shfe'}
-            ],
-            AssetType.OPTION: [
-                {'code': 'IO2401C5500', 'name': '中证500看涨期权', 'market': 'cffex'},
-                {'code': 'IO2401P4500', 'name': '中证500看跌期权', 'market': 'cffex'}
-            ],
-            AssetType.WARRANT: [
-                {'code': '580030', 'name': '华宝油气认购', 'market': 'sh'},
-                {'code': '500011', 'name': '深证成指认购', 'market': 'sz'}
-            ],
-            # 基金债券
-            AssetType.FUND: [
-                {'code': '161039', 'name': '富国中证500ETF联接', 'market': 'sz'},
-                {'code': '161032', 'name': '富国中证煤炭指数', 'market': 'sz'},
-                {'code': '000001', 'name': '华夏上证50ETF', 'market': 'sh'}
-            ],
-            AssetType.BOND: [
-                {'code': '204001', 'name': '国债逆回购1天', 'market': 'sh'},
-                {'code': '019002', 'name': '国债1902', 'market': 'sh'},
-                {'code': '113011', 'name': '石化转债', 'market': 'sh'}
-            ],
-            # 指数
-            AssetType.INDEX: [
-                {'code': '000001', 'name': '上证指数', 'market': 'sh'},
-                {'code': '000300', 'name': '沪深300', 'market': 'sh'},
-                {'code': '000016', 'name': '上证50', 'market': 'sh'},
-                {'code': '399001', 'name': '深证成指', 'market': 'sz'},
-                {'code': '399006', 'name': '创业板指', 'market': 'sz'}
-            ],
-            # 板块
-            AssetType.INDUSTRY_SECTOR: [
-                {'code': 'BK0451', 'name': '证券板块', 'market': 'concept'},
-                {'code': 'BK0437', 'name': '银行板块', 'market': 'concept'}
-            ],
-            AssetType.CONCEPT_SECTOR: [
-                {'code': 'BK0501', 'name': '新能源概念', 'market': 'concept'},
-                {'code': 'BK0801', 'name': '人工智能概念', 'market': 'concept'}
-            ],
-            # 其他
-            AssetType.CRYPTO: [
-                {'code': 'BTCUSDT', 'name': '比特币/泰达币', 'market': 'binance'},
-                {'code': 'ETHUSDT', 'name': '以太坊/泰达币', 'market': 'binance'},
-                {'code': 'BNBUSDT', 'name': '币安币/泰达币', 'market': 'binance'},
-                {'code': 'XRPUSDT', 'name': '瑞波币/泰达币', 'market': 'binance'},
-                {'code': 'SOLUSDT', 'name': '索拉纳/泰达币', 'market': 'binance'}
-            ],
-            AssetType.FOREX: [
-                {'code': 'USDCNY', 'name': '美元/人民币', 'market': 'oanda'},
-                {'code': 'EURUSD', 'name': '欧元/美元', 'market': 'oanda'},
-                {'code': 'GBPUSD', 'name': '英镑/美元', 'market': 'oanda'}
-            ],
-            AssetType.COMMODITY: [
-                {'code': 'C2401', 'name': '玉米2401', 'market': 'cbot'},
-                {'code': 'CL2401', 'name': '原油2401', 'market': 'nymex'},
-                {'code': 'GC2402', 'name': '黄金2402', 'market': 'comex'}
-            ],
-            AssetType.MACRO: [
-                {'code': 'GDP_CN', 'name': '中国GDP', 'market': 'macro'},
-                {'code': 'CPI_CN', 'name': '中国CPI', 'market': 'macro'},
-                {'code': 'M2_CN', 'name': '中国M2', 'market': 'macro'}
-            ]
-        }
-
-        default_list = defaults.get(asset_type, [])
-        for asset in default_list:
-            asset['display'] = f"{asset['code']} {asset['name']}"
-
-        return default_list
-
-
-class EnhancedAssetSelector(QWidget):
-    """增强型资产选择器（只支持股票A股）"""
-    
-    # 信号定义
-    asset_selected = pyqtSignal(dict)  # 资产选择信号
     
     def __init__(self, 
                  data_manager: Optional[UnifiedDataManager] = None,

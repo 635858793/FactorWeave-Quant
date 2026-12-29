@@ -35,6 +35,7 @@ class FailureType(Enum):
     DATA_QUALITY = "data_quality"    # 数据质量问题
     RATE_LIMIT = "rate_limit"        # 频率限制
     SERVER_ERROR = "server_error"    # 服务器错误
+    AUTH_ERROR = "auth_error"        # 鉴权/权限错误（确定性故障）
     UNKNOWN = "unknown"              # 未知错误
 
 
@@ -76,6 +77,13 @@ class CircuitBreakerConfig:
     window_size_seconds: int = 60        # 统计窗口大小
     half_open_max_calls: int = 5         # 半开状态最大调用数
     
+    # 慢调用熔断开关（数据源下载类调用天然慢时应关闭，防误熔断）
+    enable_slow_call_trip: bool = True
+    # 计数窗口：>0 时失败率按最近 N 次调用计算（替代时间窗口，与路由层滑动窗口对齐）
+    window_max_calls: int = 0
+    # 限流故障冷却秒数（None=用 timeout_seconds）
+    rate_limit_cooldown_seconds: Optional[float] = None
+
     # 自适应配置
     enable_adaptive_threshold: bool = True
     adaptive_factor: float = 0.1         # 自适应因子
@@ -137,6 +145,12 @@ class EnhancedCircuitBreaker:
         self.failure_history: deque = deque(maxlen=1000)
         self.call_history: deque = deque(maxlen=1000)
         
+        # 冷却覆盖（force_open/限流时设置，恢复后清除）
+        self._cooldown_override: Optional[float] = None
+        # 计数窗口结果 (success, slow)，window_max_calls>0 时启用
+        self._recent_results: deque = deque(
+            maxlen=self.config.window_max_calls if self.config.window_max_calls > 0 else None)
+
         # 时间窗口统计
         self.window_calls: deque = deque()
         self.window_failures: deque = deque()
@@ -161,94 +175,49 @@ class EnhancedCircuitBreaker:
         self.logger.info(f"增强熔断器初始化: {name}")
     
     def call(self, func: Callable, *args, **kwargs):
-        """
-        执行受保护的调用
-        
-        Args:
-            func: 要执行的函数
-            *args: 函数参数
-            **kwargs: 函数关键字参数
-            
-        Returns:
-            函数执行结果
-            
-        Raises:
-            CircuitBreakerOpenException: 熔断器打开时
-            原函数的异常: 函数执行失败时
-        """
+        """执行受保护的调用（执行期间不持有锁，避免慢调用阻塞状态查询/其他调用）"""
         with self._lock:
-            # 检查熔断器状态
             if not self._can_proceed():
                 self._handle_circuit_open()
                 raise CircuitBreakerOpenException(
                     f"熔断器 {self.name} 处于打开状态，降级级别: {self.current_degradation_level.name}"
                 )
-            
-            # 记录调用开始
-            start_time = time.time()
-            call_record = {
-                "timestamp": datetime.now(),
-                "start_time": start_time
-            }
-            
-            try:
-                # 执行函数
-                result = func(*args, **kwargs)
-                
-                # 记录成功
-                end_time = time.time()
-                response_time = end_time - start_time
-                self._record_success(response_time, call_record)
-                
-                return result
-                
-            except Exception as e:
-                # 记录失败
-                end_time = time.time()
-                response_time = end_time - start_time
-                self._record_failure(e, response_time, call_record)
-                raise
-    
+            if self.state == CircuitState.HALF_OPEN:
+                self.half_open_calls += 1
+        start_time = time.time()
+        call_record = {"timestamp": datetime.now(), "start_time": start_time}
+        try:
+            result = func(*args, **kwargs)
+        except Exception as e:
+            with self._lock:
+                self._record_failure(e, time.time() - start_time, call_record)
+            raise
+        with self._lock:
+            self._record_success(time.time() - start_time, call_record, _reserved=True)
+        return result
+
     def async_call(self, async_func: Callable, *args, **kwargs):
-        """
-        异步调用支持
-        
-        Args:
-            async_func: 异步函数
-            *args: 函数参数
-            **kwargs: 函数关键字参数
-        """
-        import asyncio
-        
+        """异步调用支持（执行期间不持有锁）"""
         async def protected_async_call():
             with self._lock:
                 if not self._can_proceed():
                     self._handle_circuit_open()
                     raise CircuitBreakerOpenException(f"熔断器 {self.name} 处于打开状态")
-                
-                start_time = time.time()
-                call_record = {
-                    "timestamp": datetime.now(),
-                    "start_time": start_time
-                }
-                
-                try:
-                    result = await async_func(*args, **kwargs)
-                    
-                    end_time = time.time()
-                    response_time = end_time - start_time
-                    self._record_success(response_time, call_record)
-                    
-                    return result
-                    
-                except Exception as e:
-                    end_time = time.time()
-                    response_time = end_time - start_time
-                    self._record_failure(e, response_time, call_record)
-                    raise
-        
+                if self.state == CircuitState.HALF_OPEN:
+                    self.half_open_calls += 1
+            start_time = time.time()
+            call_record = {"timestamp": datetime.now(), "start_time": start_time}
+            try:
+                result = await async_func(*args, **kwargs)
+            except Exception as e:
+                with self._lock:
+                    self._record_failure(e, time.time() - start_time, call_record)
+                raise
+            with self._lock:
+                self._record_success(time.time() - start_time, call_record, _reserved=True)
+            return result
         return protected_async_call()
-    
+
     def _can_proceed(self) -> bool:
         """检查是否可以继续执行"""
         current_time = datetime.now()
@@ -258,7 +227,7 @@ class EnhancedCircuitBreaker:
         elif self.state == CircuitState.OPEN:
             # 检查是否应该转换到半开状态
             if (self.last_failure_time and 
-                current_time - self.last_failure_time >= timedelta(seconds=self.adaptive_timeout)):
+                current_time - self.last_failure_time >= timedelta(seconds=self._cooldown_override or self.adaptive_timeout)):
                 self._transition_to_half_open()
                 return True
             return False
@@ -268,7 +237,7 @@ class EnhancedCircuitBreaker:
         
         return False
     
-    def _record_success(self, response_time: float, call_record: Dict) -> None:
+    def _record_success(self, response_time: float, call_record: Dict, _reserved: bool = False) -> None:
         """记录成功调用"""
         current_time = datetime.now()
         
@@ -295,9 +264,12 @@ class EnhancedCircuitBreaker:
             "end_time": time.time()
         })
         
-        # 状态转换逻辑
+        self._recent_results.append((True, response_time > self.config.slow_call_threshold))
+
+        # 状态转换逻辑（call() 路径已在预留时计数，公开 record_success 路径在此计数）
         if self.state == CircuitState.HALF_OPEN:
-            self.half_open_calls += 1
+            if not _reserved:
+                self.half_open_calls += 1
             if self.consecutive_successes >= self.config.success_threshold:
                 self._transition_to_closed()
         
@@ -353,14 +325,20 @@ class EnhancedCircuitBreaker:
             "end_time": time.time()
         })
         
+        self._recent_results.append((False, response_time > self.config.slow_call_threshold))
+
         # 清理窗口数据
         self._cleanup_window_data()
-        
+
         # 更新速率统计
         self._update_rates()
-        
-        # 检查是否需要熔断
-        self._check_circuit_breaker_conditions()
+
+        # 半开试探失败立即重新熔断
+        if self.state == CircuitState.HALF_OPEN:
+            self._transition_to_open(f"半开试探失败: {failure_type.value}")
+        else:
+            # 检查是否需要熔断
+            self._check_circuit_breaker_conditions()
         
         # 触发故障回调
         self._trigger_failure_callbacks(failure_record)
@@ -369,24 +347,51 @@ class EnhancedCircuitBreaker:
         if self.config.enable_adaptive_threshold:
             self._adapt_thresholds()
     
-    def _classify_failure(self, exception: Exception) -> FailureType:
-        """分类故障类型"""
-        exception_name = type(exception).__name__.lower()
-        exception_message = str(exception).lower()
-        
-        if "timeout" in exception_name or "timeout" in exception_message:
-            return FailureType.TIMEOUT
-        elif "connection" in exception_name or "connection" in exception_message:
-            return FailureType.CONNECTION_ERROR
-        elif "rate" in exception_message and "limit" in exception_message:
-            return FailureType.RATE_LIMIT
-        elif "server" in exception_message or "http" in exception_name:
-            return FailureType.SERVER_ERROR
-        elif hasattr(exception, 'quality_score'):
-            return FailureType.DATA_QUALITY
-        else:
+    @staticmethod
+    def classify_failure(exception) -> FailureType:
+        """分类故障（异常对象或错误字符串均可）。
+
+        DATA_QUALITY（空数据/无此标的/参数问题）是业务性失败，
+        不应按确定性故障快速熔断整个数据源；RATE_LIMIT/AUTH/
+        CONNECTION/TIMEOUT/SERVER 为源级故障。
+        """
+        if exception is None:
             return FailureType.UNKNOWN
-    
+        status = getattr(exception, "status_code", None)
+        if status is None:
+            resp = getattr(exception, "response", None)
+            status = getattr(resp, "status_code", None) if resp is not None else None
+        if status == 429:
+            return FailureType.RATE_LIMIT
+        if status in (401, 403):
+            return FailureType.AUTH_ERROR
+        if isinstance(status, int) and status >= 500:
+            return FailureType.SERVER_ERROR
+        if hasattr(exception, 'quality_score'):
+            return FailureType.DATA_QUALITY
+        name = type(exception).__name__.lower() if not isinstance(exception, str) else ""
+        msg = str(exception).lower()
+        if "timeout" in name or "timeout" in msg or "timed out" in msg or "超时" in msg:
+            return FailureType.TIMEOUT
+        if ("rate" in msg and "limit" in msg) or "429" in msg or "too many requests" in msg or "限流" in msg or "频率" in msg:
+            return FailureType.RATE_LIMIT
+        if "unauthorized" in msg or "forbidden" in msg or "401" in msg or "403" in msg or "鉴权" in msg or "权限" in msg:
+            return FailureType.AUTH_ERROR
+        # 注：泛化的 empty/空数据不算业务性失败（源被封时也返回空，R279 要求其计入快速熔断）；
+        # 只有明确指向标的/参数问题的错误才豁免。
+        if any(k in msg for k in ("not found", "invalid symbol", "invalid parameter",
+                                  "no such symbol", "标的不存在", "股票不存在", "代码不存在",
+                                  "参数错误", "数据质量", "quality")):
+            return FailureType.DATA_QUALITY
+        if "connection" in name or "connection" in msg or "connect" in msg or "连接" in msg:
+            return FailureType.CONNECTION_ERROR
+        if "server" in msg or "502" in msg or "503" in msg or "504" in msg:
+            return FailureType.SERVER_ERROR
+        return FailureType.UNKNOWN
+
+    def _classify_failure(self, exception: Exception) -> FailureType:
+        return self.classify_failure(exception)
+
     def _determine_failure_severity(self, exception: Exception, failure_type: FailureType) -> str:
         """确定故障严重程度"""
         # 根据故障类型和异常内容确定严重程度
@@ -402,29 +407,24 @@ class EnhancedCircuitBreaker:
             return "medium"
     
     def _check_circuit_breaker_conditions(self) -> None:
-        """检查熔断器条件"""
+        """检查熔断器条件：连续失败不受最小样本数门控（否则低流量源永不熔断），
+        失败率/慢调用率需达到最小样本数防小样本误熔断。"""
         if self.state == CircuitState.OPEN:
             return
-        
-        # 确保有足够的调用数据
-        if len(self.window_calls) < self.config.minimum_calls:
-            return
-        
-        # 检查失败率
-        if self.metrics.current_failure_rate >= self.config.failure_rate_threshold:
-            self._transition_to_open(f"失败率过高: {self.metrics.current_failure_rate:.2%}")
-            return
-        
-        # 检查慢调用率
-        if self.metrics.current_slow_call_rate >= self.config.slow_call_rate_threshold:
-            self._transition_to_open(f"慢调用率过高: {self.metrics.current_slow_call_rate:.2%}")
-            return
-        
-        # 检查连续失败数
         if self.consecutive_failures >= self.adaptive_failure_threshold:
             self._transition_to_open(f"连续失败数过多: {self.consecutive_failures}")
             return
-    
+        sample = len(self._recent_results) if self.config.window_max_calls > 0 else len(self.window_calls)
+        if sample < self.config.minimum_calls:
+            return
+        if self.metrics.current_failure_rate >= self.config.failure_rate_threshold:
+            self._transition_to_open(f"失败率过高: {self.metrics.current_failure_rate:.2%}")
+            return
+        if (self.config.enable_slow_call_trip
+                and self.metrics.current_slow_call_rate >= self.config.slow_call_rate_threshold):
+            self._transition_to_open(f"慢调用率过高: {self.metrics.current_slow_call_rate:.2%}")
+            return
+
     def _transition_to_open(self, reason: str) -> None:
         """转换到打开状态"""
         if self.state != CircuitState.OPEN:
@@ -463,6 +463,7 @@ class EnhancedCircuitBreaker:
             self.state = CircuitState.CLOSED
             self.half_open_calls = 0
             self.consecutive_failures = 0
+            self._cooldown_override = None
             self.metrics.state_changes += 1
             self.metrics.last_state_change = datetime.now()
             
@@ -523,6 +524,15 @@ class EnhancedCircuitBreaker:
     
     def _update_rates(self) -> None:
         """更新速率统计"""
+        if self.config.window_max_calls > 0:
+            n = len(self._recent_results)
+            if n:
+                self.metrics.current_failure_rate = sum(1 for ok, _ in self._recent_results if not ok) / n
+                self.metrics.current_slow_call_rate = sum(1 for _, slow in self._recent_results if slow) / n
+            else:
+                self.metrics.current_failure_rate = 0.0
+                self.metrics.current_slow_call_rate = 0.0
+            return
         window_call_count = len(self.window_calls)
         
         if window_call_count > 0:
@@ -573,10 +583,9 @@ class EnhancedCircuitBreaker:
                 )
             
             # 调整超时时间
-            avg_response_time = statistics.mean([
-                call.get("response_time", 0) for call in recent_calls
-                if call.get("success", False)
-            ]) if recent_calls else self.config.timeout_seconds
+            _succ_times = [call.get("response_time", 0) for call in recent_calls
+                           if call.get("success", False)]
+            avg_response_time = statistics.mean(_succ_times) if _succ_times else self.config.timeout_seconds
             
             if avg_response_time > 0:
                 self.adaptive_timeout = max(
@@ -615,10 +624,35 @@ class EnhancedCircuitBreaker:
         self.degradation_handlers[level] = handler
         self.logger.info(f"注册降级处理器: {level.name}")
     
-    def force_open(self, reason: str = "手动打开") -> None:
-        """强制打开熔断器"""
+    def force_open(self, reason: str = "手动打开", cooldown_seconds: Optional[float] = None) -> None:
+        """强制打开熔断器（确定性故障即时熔断，可指定冷却时长）"""
         with self._lock:
+            self.last_failure_time = datetime.now()
+            if cooldown_seconds is not None:
+                self._cooldown_override = float(cooldown_seconds)
             self._transition_to_open(reason)
+
+    def can_execute(self) -> bool:
+        """是否放行（OPEN 且冷却已过时转 HALF_OPEN 放行试探）"""
+        with self._lock:
+            return self._can_proceed()
+
+    def record_success(self, response_time: float = 0.0) -> None:
+        """记录一次成功（路由层等外部计数路径使用）"""
+        with self._lock:
+            self._record_success(response_time, {"timestamp": datetime.now()})
+
+    def record_failure(self, error=None, response_time: float = 0.0) -> FailureType:
+        """记录一次失败并返回故障分类（限流自动用限流冷却）"""
+        exc = error if isinstance(error, BaseException) else RuntimeError(str(error)) if error else RuntimeError("unknown failure")
+        failure_type = self.classify_failure(error if error is not None else exc)
+        with self._lock:
+            self._record_failure(exc, response_time, {"timestamp": datetime.now()})
+            if (failure_type == FailureType.RATE_LIMIT
+                    and self.config.rate_limit_cooldown_seconds is not None
+                    and self.state == CircuitState.OPEN):
+                self._cooldown_override = float(self.config.rate_limit_cooldown_seconds)
+        return failure_type
     
     def force_close(self, reason: str = "手动关闭") -> None:
         """强制关闭熔断器"""
@@ -639,7 +673,12 @@ class EnhancedCircuitBreaker:
             self.consecutive_failures = 0
             self.consecutive_successes = 0
             self.half_open_calls = 0
-            
+            self.last_failure_time = None
+            self._cooldown_override = None
+            self._recent_results.clear()
+            self.adaptive_failure_threshold = self.config.failure_threshold
+            self.adaptive_timeout = self.config.timeout_seconds
+
             self.logger.info("熔断器已重置")
     
     def get_state(self) -> CircuitState:

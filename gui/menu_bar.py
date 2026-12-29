@@ -460,8 +460,24 @@ class MainMenuBar(QMenuBar):
             self.cache_menu.addAction(self.clear_data_cache_action)
             self.cache_menu.addAction(self.clear_negative_cache_action)
             self.cache_menu.addAction(self.clear_all_cache_action)
+            self.cache_monitor_action = QAction("缓存状态监控", self)
+            self.cache_monitor_action.setStatusTip("查看缓存命中率/占用（真实统计）")
+            self.cache_menu.addAction(self.cache_monitor_action)
 
             self.tools_menu.addSeparator()
+
+            # 告警规则（后端引擎/热加载已齐，此前无菜单入口）
+            self.alert_rule_action = QAction("告警规则", self)
+            self.alert_rule_action.setStatusTip("新增/编辑告警规则（落库并热加载到告警引擎）")
+            self.tools_menu.addAction(self.alert_rule_action)
+
+            self.intelligent_config_action = QAction("智能导入配置", self)
+            self.intelligent_config_action.setStatusTip("导入智能配置推荐/冲突检测")
+            self.tools_menu.addAction(self.intelligent_config_action)
+
+            self.interval_stat_settings_action = QAction("区间统计设置", self)
+            self.interval_stat_settings_action.setStatusTip("区间统计判定阈值/权重设置")
+            self.tools_menu.addAction(self.interval_stat_settings_action)
 
             # 功能控制
             self.feature_control_action = QAction("功能控制", self)
@@ -981,6 +997,10 @@ class MainMenuBar(QMenuBar):
                 ('system_optimizer_action', '_on_system_optimizer'),
                 ('webgpu_status_action', 'show_webgpu_status'),
                 ('feature_control_action', '_on_feature_control'),
+                ('alert_rule_action', 'show_alert_rule_manager'),
+                ('cache_monitor_action', 'show_cache_status_monitor'),
+                ('intelligent_config_action', 'show_intelligent_config'),
+                ('interval_stat_settings_action', 'show_interval_stat_settings'),
                 ('settings_action', '_on_settings'),
                 ('data_export_action', '_on_export_data'),  # 工具菜单-数据导出
                 ('adaptive_pool_config_action', 'show_adaptive_pool_config'),
@@ -1098,6 +1118,50 @@ class MainMenuBar(QMenuBar):
                 f"打开插件管理器失败:\n{str(e)}"
             )
             logger.error(f"打开插件管理器失败: {str(e)}")
+
+    def show_alert_rule_manager(self):
+        """显示告警规则管理（列表+新增/编辑，落库并热加载引擎）"""
+        try:
+            from PyQt5.QtWidgets import QDialog, QVBoxLayout
+            from gui.dialogs.alert_rule_dialog import AlertRuleListWidget
+            dialog = QDialog(self.parent())
+            dialog.setWindowTitle("告警规则")
+            dialog.resize(720, 480)
+            layout = QVBoxLayout(dialog)
+            layout.addWidget(AlertRuleListWidget(dialog))
+            dialog.exec_()
+        except Exception as e:
+            show_user_error(self.parent(), "错误", e, context="打开告警规则失败:", level="critical")
+            logger.error(f"打开告警规则失败: {str(e)}")
+
+    def _show_widget_dialog(self, title, widget_factory, size=(900, 640)):
+        try:
+            from PyQt5.QtWidgets import QDialog, QVBoxLayout
+            dialog = QDialog(self.parent())
+            dialog.setWindowTitle(title)
+            dialog.resize(*size)
+            layout = QVBoxLayout(dialog)
+            layout.addWidget(widget_factory(dialog))
+            dialog.exec_()
+        except Exception as e:
+            show_user_error(self.parent(), "错误", e, context=f"打开{title}失败:", level="critical")
+            logger.error(f"打开{title}失败: {str(e)}")
+
+    def show_cache_status_monitor(self):
+        from gui.widgets.cache_status_monitor import CacheStatusMonitor
+        self._show_widget_dialog("缓存状态监控", lambda parent: CacheStatusMonitor(parent))
+
+    def show_intelligent_config(self):
+        from gui.widgets.intelligent_config_widget import IntelligentConfigWidget
+        self._show_widget_dialog("智能导入配置", lambda parent: IntelligentConfigWidget(parent=parent))
+
+    def show_interval_stat_settings(self):
+        try:
+            from gui.dialogs.interval_stat_settings_dialog import IntervalStatSettingsDialog
+            IntervalStatSettingsDialog(self.parent()).exec_()
+        except Exception as e:
+            show_user_error(self.parent(), "错误", e, context="打开区间统计设置失败:", level="critical")
+            logger.error(f"打开区间统计设置失败: {str(e)}")
 
     def show_model_training_dialog(self):
         """显示模型训练管理对话框"""
