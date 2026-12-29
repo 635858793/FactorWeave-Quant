@@ -66,9 +66,16 @@ class PortfolioDialog(BaseDialog):
         self.portfolio_analyzer = PortfolioAnalyzer()
         self.current_portfolio = None
         self.selected_holdings = []
-        self.update_timer = QTimer()
+        self.update_timer = QTimer(self)
         
         self.init_ui()
+        for _n in ("new_portfolio_btn","import_btn","export_btn","add_holding_btn",
+                   "edit_holding_btn","remove_holding_btn","update_prices_btn",
+                   "add_transaction_btn","edit_transaction_btn","remove_transaction_btn","save_btn"):
+            _b = getattr(self, _n, None)
+            if _b is not None:
+                _b.setEnabled(False)
+                _b.setToolTip("未接入后端，已禁用（演示页）")
         self._connect_signals()
         self.load_portfolios()
         self._start_auto_refresh()
@@ -88,7 +95,9 @@ class PortfolioDialog(BaseDialog):
             main_layout = QVBoxLayout(self)
             main_layout.setContentsMargins(10, 10, 10, 10)
 
-            # 创建工具栏
+            banner = QLabel("⚠ 演示/未接入后端：组合服务为桩实现，无真实持仓数据，保存与编辑已禁用。")
+            banner.setWordWrap(True)
+            main_layout.addWidget(banner)
             self.create_toolbar()
             main_layout.addWidget(self.toolbar_frame)
 
@@ -443,31 +452,12 @@ class PortfolioDialog(BaseDialog):
         except Exception as e:
             self.logger.error(f"创建底部按钮失败: {e}")
 
+
     def load_portfolios(self):
-        """加载投资组合列表"""
-        try:
-            # 模拟加载组合数据
-            self.portfolios = {
-                "默认组合": {
-                    "name": "默认组合",
-                    "total_value": 100000,
-                    "total_return": 0.15,
-                    "holdings": [
-                        {
-                            "code": "000001",
-                            "name": "平安银行",
-                            "quantity": 1000,
-                            "cost_price": 10.0,
-                            "current_price": 11.5
-                        }
-                    ]
-                }
-            }
-
-            self.update_portfolio_list()
-
-        except Exception as e:
-            self.logger.error(f"加载投资组合失败: {e}")
+        """后端未接入：空状态，不再编造默认组合/持仓。"""
+        self.portfolios = {}
+        self.current_portfolio = None
+        self.update_portfolio_list()
 
     def update_portfolio_list(self):
         """更新组合列表显示"""
@@ -521,8 +511,10 @@ class PortfolioDialog(BaseDialog):
             holdings = self.current_portfolio.get('holdings', [])
             self.holdings_table.setRowCount(len(holdings))
 
-            total_value = 0
+            # 权重分母须为全部持仓市值（此前用累计值，首行恒100%）
+            total_value = sum((h.get('quantity', 0) or 0) * (h.get('current_price', 0) or 0) for h in holdings)
             total_cost = 0
+            _acc_value = 0
 
             for i, holding in enumerate(holdings):
                 code = holding.get('code', '')
@@ -537,7 +529,7 @@ class PortfolioDialog(BaseDialog):
                 profit_rate = (profit / cost_value *
                                100) if cost_value > 0 else 0
 
-                total_value += market_value
+                _acc_value += market_value
                 total_cost += cost_value
 
                 self.holdings_table.setItem(i, 0, QTableWidgetItem(code))
@@ -575,117 +567,26 @@ class PortfolioDialog(BaseDialog):
         except Exception as e:
             self.logger.error(f"更新持仓显示失败: {e}")
 
+
     def update_performance_display(self):
-        """更新收益分析显示"""
-        try:
-            if not self.current_portfolio:
-                return
+        for label in getattr(self, 'performance_labels', {}).values():
+            label.setText("—")
 
-            # 模拟性能数据
-            performance_data = {
-                'total_return': 15.25,
-                'annual_return': 12.80,
-                'max_drawdown': -8.50,
-                'sharpe_ratio': 1.35,
-                'volatility': 18.60,
-                'win_rate': 65.20
-            }
-
-            for key, value in performance_data.items():
-                if key in self.performance_labels:
-                    if key in ['total_return', 'annual_return', 'max_drawdown', 'volatility', 'win_rate']:
-                        self.performance_labels[key].setText(f"{value:.2f}%")
-                    else:
-                        self.performance_labels[key].setText(f"{value:.2f}")
-
-        except Exception as e:
-            self.logger.error(f"更新收益分析显示失败: {e}")
 
     def update_risk_display(self):
-        """更新风险分析显示"""
-        try:
-            if not self.current_portfolio:
-                return
+        for label in getattr(self, 'risk_labels', {}).values():
+            label.setText("—")
+        if hasattr(self, 'sector_table'):
+            self.sector_table.setRowCount(0)
 
-            # 模拟风险数据
-            risk_data = {
-                'var_95': -5.20,
-                'cvar_95': -7.80,
-                'beta': 1.15,
-                'correlation': 0.85,
-                'tracking_error': 3.20,
-                'information_ratio': 0.45
-            }
-
-            for key, value in risk_data.items():
-                if key in self.risk_labels:
-                    if key in ['var_95', 'cvar_95', 'tracking_error']:
-                        self.risk_labels[key].setText(f"{value:.2f}%")
-                    else:
-                        self.risk_labels[key].setText(f"{value:.2f}")
-
-            # 更新行业分布
-            sector_data = [
-                ("银行", "25.0%", "3.2%"),
-                ("科技", "30.0%", "4.8%"),
-                ("消费", "20.0%", "2.1%"),
-                ("医药", "15.0%", "1.8%"),
-                ("其他", "10.0%", "0.8%")
-            ]
-
-            self.sector_table.setRowCount(len(sector_data))
-            for i, (sector, weight, contribution) in enumerate(sector_data):
-                self.sector_table.setItem(i, 0, QTableWidgetItem(sector))
-                self.sector_table.setItem(i, 1, QTableWidgetItem(weight))
-                self.sector_table.setItem(i, 2, QTableWidgetItem(contribution))
-
-        except Exception as e:
-            self.logger.error(f"更新风险分析显示失败: {e}")
 
     def update_transactions_display(self):
-        """更新交易记录显示"""
-        try:
-            if not self.current_portfolio:
-                return
+        if hasattr(self, 'transactions_table'):
+            self.transactions_table.setRowCount(0)
 
-            # 模拟交易记录
-            transactions = [
-                ("2023-01-15", "000001", "平安银行", "买入",
-                 "1000", "10.00", "10000.00", "建仓"),
-                ("2023-03-20", "000002", "万科A", "买入",
-                 "500", "20.00", "10000.00", ""),
-                ("2023-06-10", "000001", "平安银行", "卖出",
-                 "200", "11.50", "2300.00", "减仓")
-            ]
-
-            self.transactions_table.setRowCount(len(transactions))
-            for i, transaction in enumerate(transactions):
-                for j, value in enumerate(transaction):
-                    self.transactions_table.setItem(
-                        i, j, QTableWidgetItem(str(value)))
-
-        except Exception as e:
-            self.logger.error(f"更新交易记录显示失败: {e}")
 
     def create_new_portfolio(self):
-        """创建新组合"""
-        try:
-            name, ok = QInputDialog.getText(self, "新建组合", "请输入组合名称:")
-            if ok and name:
-                if name not in self.portfolios:
-                    self.portfolios[name] = {
-                        "name": name,
-                        "total_value": 0,
-                        "total_return": 0,
-                        "holdings": []
-                    }
-                    self.update_portfolio_list()
-                    self.logger.info(f"创建新组合: {name}")
-                else:
-                    QMessageBox.warning(self, "警告", "组合名称已存在！")
-
-        except Exception as e:
-            self.logger.error(f"创建新组合失败: {e}")
+        QMessageBox.warning(self, "不可用", "组合后端未接入（演示页），不能新建组合。")
 
     def add_holding(self):
         """添加持仓"""
@@ -806,13 +707,9 @@ class PortfolioDialog(BaseDialog):
         except Exception as e:
             self.logger.error(f"刷新数据失败: {e}")
 
-    def save_portfolio(self):
-        """保存组合"""
-        try:
-            QMessageBox.information(self, "提示", "组合已保存")
 
-        except Exception as e:
-            self.logger.error(f"保存组合失败: {e}")
+    def save_portfolio(self):
+        QMessageBox.warning(self, "不可用", "组合后端未接入，未保存任何数据。")
 
     def on_holding_double_clicked(self, item):
         """持仓双击事件"""

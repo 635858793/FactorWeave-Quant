@@ -53,7 +53,7 @@ class ModelTrainingDialog(BaseDialog):
         self.versions = []
         self.current_task_id = None
 
-        self.refresh_timer = QTimer()
+        self.refresh_timer = QTimer(self)
         self.refresh_timer.timeout.connect(self.refresh_data)
         self.refresh_timer.start(2000)
 

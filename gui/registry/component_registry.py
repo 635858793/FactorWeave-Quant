@@ -449,7 +449,7 @@ class ComponentRegistry(QObject):
         self.lock = threading.RLock()
         
         # 清理定时器
-        self.cleanup_timer = QTimer()
+        self.cleanup_timer = QTimer(self)
         self.cleanup_timer.timeout.connect(self._cleanup_destroyed_components)
         self.cleanup_timer.start(30000)  # 30秒清理一次
         

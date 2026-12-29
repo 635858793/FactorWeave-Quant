@@ -905,7 +905,7 @@ class DataImportWizardDialog(BaseDialog):
 
     def _simulate_import(self):
         """模拟导入过程"""
-        self.import_timer = QTimer()
+        self.import_timer = QTimer(self)
         self.import_progress_value = 0
 
         def update_progress():

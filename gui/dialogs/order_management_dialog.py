@@ -1859,7 +1859,7 @@ class CreateOrderDialog(QDialog):
                 return
             
             # 创建新的定时器，延迟300ms后执行搜索
-            self.search_timer = QTimer()
+            self.search_timer = QTimer(self)
             self.search_timer.setSingleShot(True)
             self.search_timer.timeout.connect(lambda: self.perform_auto_search(text.strip()))
             self.search_timer.start(300)

@@ -368,7 +368,7 @@ class QuickDataCheckDialog(QDialog):
 
     def start_check(self):
         """开始检查"""
-        self.check_timer = QTimer()
+        self.check_timer = QTimer(self)
         self.check_timer.timeout.connect(self.check_next_symbol)
         self.current_index = 0
         self.check_timer.start(100)  # 每100ms检查一个

@@ -113,7 +113,7 @@ class LoguruQtHandler(QObject):
         if self.timer is not None:
             return  # 避免重复创建
 
-        self.timer = QTimer()
+        self.timer = QTimer(self)
         self.timer.timeout.connect(self.process_message_queue)
         self.timer.start(33)  # 30fps更新频率，平衡实时性和性能
 

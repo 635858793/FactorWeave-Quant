@@ -54,11 +54,18 @@ class SettingsDialog(BaseDialog):
             theme_manager=theme_manager
         )
 
-        # 创建UI
+        self._original_theme = None
+        self._previewed_theme = None
         self._create_widgets()
+        if not self.config_service:
+            # 无配置服务：明示并禁用应用/确定，禁止假“已应用”
+            for _b in (getattr(self, 'apply_btn', None), getattr(self, 'ok_btn', None)):
+                if _b is not None:
+                    _b.setEnabled(False)
+                    _b.setToolTip("配置服务未接入，设置不可保存")
 
-        # 加载当前设置
         self._load_current_settings()
+        self._original_theme = self.theme_combo.currentText() or None
 
         # 连接信号
         self._connect_signals()
@@ -73,6 +80,12 @@ class SettingsDialog(BaseDialog):
         main_layout = QVBoxLayout(self)
         main_layout.setContentsMargins(10, 10, 10, 10)
         main_layout.setSpacing(10)
+        if not self.config_service:
+            _b = QLabel("⚠ 配置服务未接入：设置不可保存/应用（应用与确定已禁用）。")
+            _b.setWordWrap(True); main_layout.addWidget(_b)
+        else:
+            _b = QLabel("注：字体大小立即应用；语言/自动保存/自动加载/更新间隔仅保存，待对应模块读取后生效。")
+            _b.setWordWrap(True); main_layout.addWidget(_b)
 
         # 创建选项卡
         self.tab_widget = QTabWidget()
@@ -991,11 +1004,16 @@ class SettingsDialog(BaseDialog):
             return
 
         theme_name = current_item.text()
+        if not self.theme_service:
+            QMessageBox.warning(self, "不可用", "主题服务未接入，未预览主题。")
+            return
         if self.theme_service:
             try:
+                if self._original_theme is None:
+                    self._original_theme = str(getattr(self.theme_service, 'current_theme', '') or '') or None
                 self.theme_service.set_theme(theme_name)
+                self._previewed_theme = theme_name
                 self.theme_changed.emit(theme_name)
-                # 同步更新下拉框
                 self.theme_combo.setCurrentText(theme_name)
 
             except Exception as e:
@@ -1079,7 +1097,9 @@ class SettingsDialog(BaseDialog):
         if reply == QMessageBox.Yes:
             try:
                 if self.theme_service:
-                    self.theme_service.delete_theme(theme_name)
+                    if not self.theme_service.delete_theme(theme_name):
+                        QMessageBox.warning(self, "失败", f"主题 '{theme_name}' 删除失败")
+                        return
                     QMessageBox.information(self, "成功", f"主题 '{theme_name}' 已删除")
                     # 刷新主题列表
                     self._reload_theme_list()
@@ -1160,6 +1180,18 @@ class SettingsDialog(BaseDialog):
         except Exception as e:
             logger.error(f"刷新主题列表失败: {e}")
 
+    def reject(self) -> None:
+        # 取消时回滚主题预览（此前预览即永久生效）
+        if self._previewed_theme and self.theme_service and self._original_theme \
+                and self._previewed_theme != self._original_theme:
+            try:
+                self.theme_service.set_theme(self._original_theme)
+                self.theme_changed.emit(self._original_theme)
+            except Exception as e:
+                logger.warning(f"回滚主题预览失败: {e}")
+        self._previewed_theme = None
+        super().reject()
+
     def _on_apply_clicked(self) -> None:
         """应用设置"""
         try:
@@ -1179,7 +1211,7 @@ class SettingsDialog(BaseDialog):
     def _apply_settings(self) -> None:
         """应用设置"""
         if not self.config_service:
-            return
+            raise RuntimeError("配置服务未接入，设置未保存")
 
         settings = {
             'appearance': {
@@ -1213,7 +1245,7 @@ class SettingsDialog(BaseDialog):
             for key, value in config.items():
                 self.config_service.set(f'{category}.{key}', value)
 
-        if self.theme_service:
+        if self.theme_service and self.theme_combo.currentText():
             theme_name = self.theme_combo.currentText()
             self.theme_service.set_theme(theme_name)
             self.theme_changed.emit(theme_name)
@@ -1222,6 +1254,18 @@ class SettingsDialog(BaseDialog):
 
         self._apply_runtime_configs(settings)
 
+        # 字体大小真应用到应用字体（此前只存不用）
+        try:
+            from PyQt5.QtWidgets import QApplication
+            app = QApplication.instance()
+            if app is not None:
+                font = app.font()
+                font.setPointSize(int(settings['appearance']['font_size']))
+                app.setFont(font)
+        except Exception as e:
+            logger.warning(f"应用字体大小失败: {e}")
+        self._original_theme = self.theme_combo.currentText() or self._original_theme
+        self._previewed_theme = None
         self.settings_applied.emit(settings)
 
     def _apply_cache_config(self, data_config: dict) -> None:

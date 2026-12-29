@@ -55,7 +55,7 @@ class PredictionAccuracyDialog(BaseDialog):
         self.trend_data = []
         
         # 定时器用于刷新数据
-        self.refresh_timer = QTimer()
+        self.refresh_timer = QTimer(self)
         self.refresh_timer.timeout.connect(self.refresh_data)
         self.refresh_timer.start(5000)  # 每5秒刷新一次
         

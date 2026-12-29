@@ -235,10 +235,16 @@ def create_market_regime_features(df):
     minus_dm = np.where((df['low'].shift() - df['low']) > (df['high'] - df['high'].shift()),
                         np.maximum(df['low'].shift() - df['low'], 0), 0)
 
-    plus_di = 100 * pd.Series(plus_dm).rolling(window=14).mean() / true_range.rolling(window=14).mean()
-    minus_di = 100 * pd.Series(minus_dm).rolling(window=14).mean() / true_range.rolling(window=14).mean()
+    # Q22: pd.Series(ndarray) drops the DatetimeIndex; dividing by an
+    # indexed true_range then aligned on mismatched indexes -> ADX
+    # was identically NaN. Carry df.index through.
+    _tr14 = true_range.rolling(window=14).mean().replace(0, np.nan)
+    plus_di = 100 * pd.Series(plus_dm, index=df.index).rolling(
+        window=14).mean() / _tr14
+    minus_di = 100 * pd.Series(minus_dm, index=df.index).rolling(
+        window=14).mean() / _tr14
 
-    dx = 100 * np.abs(plus_di - minus_di) / (plus_di + minus_di)
+    dx = 100 * np.abs(plus_di - minus_di) / (plus_di + minus_di).replace(0, np.nan)
     df['adx'] = dx.rolling(window=14).mean()
 
     # 市场状态分类
@@ -404,7 +410,10 @@ def add_advanced_indicators(df):
     # 计算价格动量变化率
     result['roc_change'] = result['close'].pct_change(periods=10).diff()
 
-    # 填充缺失值
-    result = result.fillna(method='ffill').fillna(0)
+    # Q23: warmup NaNs stay NaN. ffill carries the last real value;
+    # the old trailing fillna(0) fabricated indicator readings (RSI=0,
+    # MA=0) for the warmup window. Consumers (feature selection)
+    # already mean-fill/dropna explicitly.
+    result = result.ffill()
 
     return result

@@ -20,7 +20,7 @@ class NodeConfig:
     node_name: str = "Distributed Node"
 
     # 网络配置
-    host: str = "0.0.0.0"
+    host: str = "127.0.0.1"  # fail-closed: explicit opt-in to expose
     port: int = 8900
     api_key: Optional[str] = None  # API认证密钥
 

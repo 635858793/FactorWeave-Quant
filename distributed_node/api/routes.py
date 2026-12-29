@@ -5,6 +5,7 @@ FastAPI路由定义
 """
 
 import psutil
+import secrets
 from datetime import datetime
 from typing import Dict, Any
 from fastapi import FastAPI, HTTPException, Header, Depends
@@ -20,11 +21,7 @@ from distributed_node.node_config import get_node_config
 
 
 # 创建FastAPI应用
-app = FastAPI(
-    title="Distributed Node API",
-    description="分布式计算节点HTTP API",
-    version="1.0.0"
-)
+app = FastAPI(title="Distributed Node API", version="1.0.0", docs_url=None, redoc_url=None, openapi_url=None)
 
 # 全局任务执行器
 _task_executor: TaskExecutor = None
@@ -41,10 +38,11 @@ def get_task_executor() -> TaskExecutor:
     return _task_executor
 
 
-async def verify_api_key(x_api_key: str = Header(None)):
-    """验证API密钥"""
+async def verify_api_key(x_api_key: str = Header(default="")):
     config = get_node_config()
-    if config.api_key and x_api_key != config.api_key:
+    if not config.api_key:
+        raise HTTPException(status_code=503, detail="node api key not configured")
+    if not secrets.compare_digest(x_api_key or "", config.api_key):
         raise HTTPException(status_code=401, detail="Invalid API key")
     return x_api_key
 
@@ -63,12 +61,12 @@ async def root():
 
 
 @app.get("/api/v1/health", response_model=NodeHealth)
-async def health_check(executor: TaskExecutor = Depends(get_task_executor)):
+async def health_check(executor: TaskExecutor = Depends(get_task_executor), api_key: str = Depends(verify_api_key)):
     """健康检查"""
     config = get_node_config()
 
     # 获取系统资源使用情况
-    cpu_percent = psutil.cpu_percent(interval=0.1)
+    cpu_percent = psutil.cpu_percent(interval=None)
     memory = psutil.virtual_memory()
     memory_percent = memory.percent
 
@@ -148,11 +146,11 @@ async def execute_task(
         raise
     except Exception as e:
         logger.error(f"执行任务失败: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail="internal error")
 
 
 @app.get("/api/v1/statistics")
-async def get_statistics(executor: TaskExecutor = Depends(get_task_executor)):
+async def get_statistics(executor: TaskExecutor = Depends(get_task_executor), api_key: str = Depends(verify_api_key)):
     """获取节点统计信息"""
     try:
         stats = executor.get_statistics()
@@ -165,16 +163,13 @@ async def get_statistics(executor: TaskExecutor = Depends(get_task_executor)):
         logger.error(f"获取统计信息失败: {e}")
         return APIResponse(
             success=False,
-            message=f"获取统计信息失败: {str(e)}",
+            message="获取统计信息失败",
             data={}
         )
 
 
 @app.get("/api/v1/task/{task_id}/status", response_model=TaskResult)
-async def get_task_status(
-    task_id: str,
-    executor: TaskExecutor = Depends(get_task_executor)
-):
+async def get_task_status(task_id: str, executor: TaskExecutor = Depends(get_task_executor), api_key: str = Depends(verify_api_key)):
     """查询任务状态"""
     result = executor.get_task_status(task_id)
 
@@ -185,7 +180,7 @@ async def get_task_status(
 
 
 @app.get("/api/v1/node/stats")
-async def get_node_stats(executor: TaskExecutor = Depends(get_task_executor)):
+async def get_node_stats(executor: TaskExecutor = Depends(get_task_executor), api_key: str = Depends(verify_api_key)):
     """获取节点统计信息"""
     config = get_node_config()
     stats = executor.get_statistics()
@@ -244,6 +239,6 @@ async def global_exception_handler(request, exc):
         content={
             "success": False,
             "message": "服务器内部错误",
-            "error": str(exc)
+            "error": "internal error"
         }
     )

@@ -701,7 +701,7 @@ class IntelligentModelSelectionDialog(BaseDialog):
                         return y_true, y_pred, y_pred_proba
                     else:
                         y_true = kdata['close'].values
-                        y_pred = kdata['close'].rolling(window=5).mean().fillna(method='ffill').values
+                        y_pred = kdata['close'].rolling(window=5).mean().ffill().values
                         y_pred_proba = None
 
                         return y_true, y_pred, y_pred_proba

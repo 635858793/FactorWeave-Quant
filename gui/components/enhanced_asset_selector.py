@@ -437,7 +437,7 @@ class EnhancedAssetSelector(QWidget):
         # 当前状态（支持多资产类型，默认股票A股）
         self.current_asset_type = default_asset_type
         self.current_search_text = ""
-        self.search_timer = QTimer()
+        self.search_timer = QTimer(self)
         self.search_timer.setSingleShot(True)
         self.search_timer.timeout.connect(self._perform_search)
         

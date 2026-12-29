@@ -3212,7 +3212,7 @@ class EnhancedStrategyManagerDialog(BaseDialog):
         try:
             # 创建定时器监控进度
             if not hasattr(self, 'backtest_timer'):
-                self.backtest_timer = QTimer()
+                self.backtest_timer = QTimer(self)
                 self.backtest_timer.timeout.connect(self._check_backtest_status)
             
             self.current_backtest_id = backtest_id
@@ -3287,7 +3287,7 @@ class EnhancedStrategyManagerDialog(BaseDialog):
         try:
             # 创建定时器监控进度
             if not hasattr(self, 'batch_backtest_timer'):
-                self.batch_backtest_timer = QTimer()
+                self.batch_backtest_timer = QTimer(self)
                 self.batch_backtest_timer.timeout.connect(self._check_batch_backtest_status)
             
             self.current_batch_backtest_ids = backtest_ids
@@ -3711,7 +3711,7 @@ class EnhancedStrategyManagerDialog(BaseDialog):
         try:
             # 创建定时器监控进度
             if not hasattr(self, 'optimization_timer'):
-                self.optimization_timer = QTimer()
+                self.optimization_timer = QTimer(self)
                 self.optimization_timer.timeout.connect(self._check_optimization_status)
             
             self.current_optimization_id = optimization_id

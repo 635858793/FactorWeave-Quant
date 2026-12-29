@@ -38,25 +38,10 @@ class DataUpdateThread(QThread):
         self.start_date = start_date
         self.end_date = end_date
 
+
     def run(self):
-        try:
-            total = len(self.stocks)
-            for i, stock in enumerate(self.stocks):
-                if self.isInterruptionRequested():
-                    break
-
-                self.status_updated.emit(f"正在更新 {stock} 的数据...")
-
-                # 模拟数据更新过程
-                self.msleep(100)  # 模拟网络请求时间
-
-                progress = int((i + 1) / total * 100)
-                self.progress_updated.emit(progress)
-
-            self.finished_signal.emit(False, "数据更新引擎不可用，无法执行真实数据更新。请配置数据源连接。")
-
-        except Exception as e:
-            self.finished_signal.emit(False, f"数据更新失败: {e}")
+        # 无更新引擎：立即如实失败，不模拟逐只进度
+        self.finished_signal.emit(False, "数据更新引擎不可用，未更新任何数据。请配置数据源连接。")
 
 class HistoryDataDialog(BaseDialog):
     """历史数据管理对话框"""
@@ -66,7 +51,7 @@ class HistoryDataDialog(BaseDialog):
     data_exported = pyqtSignal(str)
     data_updated = pyqtSignal(list)
 
-    def __init__(self, parent=None, stock_service=None):
+    def __init__(self, parent=None, stock_service=None, stock_code=None):
         """
         初始化历史数据管理对话框
 
@@ -82,17 +67,20 @@ class HistoryDataDialog(BaseDialog):
             settings_key="HistoryDataDialog"
         )
         self.stock_service = stock_service
-        self.current_stock = None
+        self.current_stock = stock_code
         self.current_data = None
         self.update_thread = None
         self._setup_ui()
         self._load_stock_list()
+        if stock_code:
+            self.stock_combo.setCurrentText(str(stock_code))
 
     def _setup_ui(self) -> None:
         """设置UI"""
         layout = QVBoxLayout(self)
-
-        # 创建选项卡
+        if not self.stock_service:
+            _b = QLabel("⚠ 未接入股票服务：查询/更新/导入不可用，不会生成示例数据。")
+            _b.setWordWrap(True); layout.addWidget(_b)
         self.tab_widget = QTabWidget()
         layout.addWidget(self.tab_widget)
 
@@ -341,7 +329,7 @@ class HistoryDataDialog(BaseDialog):
         # 更新按钮
         update_button_layout = QHBoxLayout()
 
-        self.start_update_button = QPushButton("开始更新")
+        self.start_update_button = QPushButton("开始更新（引擎未接入）")
         self.start_update_button.clicked.connect(self._start_update)
 
         self.stop_update_button = QPushButton("停止更新")
@@ -365,10 +353,10 @@ class HistoryDataDialog(BaseDialog):
         overview_group = QGroupBox("数据概览")
         overview_layout = QFormLayout(overview_group)
 
-        self.total_stocks_label = QLabel("0")
+        self.total_stocks_label = QLabel("未统计")
         overview_layout.addRow("股票总数:", self.total_stocks_label)
 
-        self.total_records_label = QLabel("0")
+        self.total_records_label = QLabel("未统计")
         overview_layout.addRow("数据记录总数:", self.total_records_label)
 
         self.latest_date_label = QLabel("无数据")
@@ -377,7 +365,7 @@ class HistoryDataDialog(BaseDialog):
         self.earliest_date_label = QLabel("无数据")
         overview_layout.addRow("最早数据日期:", self.earliest_date_label)
 
-        self.data_size_label = QLabel("0 MB")
+        self.data_size_label = QLabel("未统计")
         overview_layout.addRow("数据大小:", self.data_size_label)
 
         layout.addWidget(overview_group)
@@ -396,13 +384,13 @@ class HistoryDataDialog(BaseDialog):
         quality_group = QGroupBox("数据质量")
         quality_layout = QFormLayout(quality_group)
 
-        self.missing_data_label = QLabel("0")
+        self.missing_data_label = QLabel("未统计")
         quality_layout.addRow("缺失数据:", self.missing_data_label)
 
-        self.duplicate_data_label = QLabel("0")
+        self.duplicate_data_label = QLabel("未统计")
         quality_layout.addRow("重复数据:", self.duplicate_data_label)
 
-        self.invalid_data_label = QLabel("0")
+        self.invalid_data_label = QLabel("未统计")
         quality_layout.addRow("无效数据:", self.invalid_data_label)
 
         layout.addWidget(quality_group)
@@ -414,27 +402,18 @@ class HistoryDataDialog(BaseDialog):
 
         self.tab_widget.addTab(tab, "数据统计")
 
+
     def _load_stock_list(self) -> None:
-        """加载股票列表"""
+        self.stock_combo.clear()
+        if not self.stock_service or not hasattr(self.stock_service, 'get_all_stocks'):
+            return
         try:
-            if self.stock_service:
-                # 从股票服务获取股票列表
-                stocks = self.stock_service.get_all_stocks()
-                self.stock_combo.clear()
-
-                for stock in stocks[:100]:  # 限制显示数量
-                    self.stock_combo.addItem(
-                        f"{stock['code']} - {stock['name']}")
-
-                logger.info(f"已加载 {len(stocks)} 只股票到下拉列表")
-            else:
-                # 使用示例数据
-                sample_stocks = [
-                    "000001 - 平安银行", "000002 - 万科A", "000858 - 五粮液",
-                    "600000 - 浦发银行", "600036 - 招商银行", "600519 - 贵州茅台"
-                ]
-                self.stock_combo.addItems(sample_stocks)
-
+            stocks = self.stock_service.get_all_stocks() or []
+            for stock in stocks[:100]:
+                if isinstance(stock, dict):
+                    self.stock_combo.addItem(f"{stock.get('code','')} - {stock.get('name','')}")
+                else:
+                    self.stock_combo.addItem(str(stock))
         except Exception as e:
             logger.error(f"加载股票列表失败: {e}")
 
@@ -455,30 +434,58 @@ class HistoryDataDialog(BaseDialog):
         """周期选择变化处理"""
         logger.info(f"选择周期: {period}")
 
+
     def _query_data(self) -> None:
-        """查询数据"""
+        if not self.current_stock:
+            QMessageBox.warning(self, "警告", "请选择股票")
+            return
+        start_date = self.start_date_edit.date().toString("yyyy-MM-dd")
+        end_date = self.end_date_edit.date().toString("yyyy-MM-dd")
+        if start_date > end_date:
+            QMessageBox.warning(self, "警告", "开始日期不能晚于结束日期")
+            return
+        svc = self.stock_service
+        getter = getattr(svc, 'get_kline_data', None) if svc else None
+        if getter is None:
+            self.current_data = None
+            self.data_table.setRowCount(0)
+            self.stats_label.setText("数据统计: 查询未执行（未接入股票服务）")
+            QMessageBox.warning(self, "不可用", "未接入股票服务，未查询任何数据。")
+            return
         try:
-            if not self.current_stock:
-                QMessageBox.warning(self, "警告", "请选择股票")
-                return
-
-            start_date = self.start_date_edit.date().toString("yyyy-MM-dd")
-            end_date = self.end_date_edit.date().toString("yyyy-MM-dd")
-            period = self.period_combo.currentText()
-
-            # 生成示例数据
-            data = self._generate_sample_data(
-                self.current_stock, start_date, end_date)
-
-            # 显示数据
+            try:
+                from core.plugin_types import Period
+                _period = Period.normalize(self.period_combo.currentText())
+            except Exception:
+                _period = 'D'
+            try:
+                raw = getter(self.current_stock, period=_period, count=10000)
+            except TypeError:
+                raw = getter(self.current_stock)
+            if hasattr(raw, 'to_dict'):
+                records = raw.to_dict('records')
+            elif isinstance(raw, list):
+                records = [r for r in raw if isinstance(r, dict)]
+            else:
+                records = []
+            data = []
+            for r in records:
+                d = str(r.get('date') or r.get('trade_date') or r.get('datetime') or '')[:10]
+                if d and not (start_date <= d <= end_date):
+                    continue
+                data.append({
+                    'date': d or '—',
+                    'open': r.get('open', '—'), 'high': r.get('high', '—'),
+                    'low': r.get('low', '—'), 'close': r.get('close', '—'),
+                    'volume': r.get('volume', 0) or 0, 'amount': r.get('amount', 0) or 0,
+                })
             self._display_data(data)
-
-            # 更新统计信息
-            self.stats_label.setText(
-                f"数据统计: 共 {len(data)} 条记录，时间范围: {start_date} 至 {end_date}")
-
-            logger.info(f"查询数据完成: {self.current_stock}, {len(data)} 条记录")
-
+            if data:
+                self.stats_label.setText(
+                    f"数据统计: 共 {len(data)} 条记录，实际日期 {data[0]['date']} 至 {data[-1]['date']}")
+            else:
+                self.current_data = None
+                self.stats_label.setText("数据统计: 服务返回空数据")
         except Exception as e:
             logger.error(f"查询数据失败: {e}")
             QMessageBox.critical(self, "错误", f"查询数据失败: {e}")
@@ -513,10 +520,9 @@ class HistoryDataDialog(BaseDialog):
                     row, 3, QTableWidgetItem(str(record['low'])))
                 self.data_table.setItem(
                     row, 4, QTableWidgetItem(str(record['close'])))
-                self.data_table.setItem(
-                    row, 5, QTableWidgetItem(f"{record['volume']:,}"))
-                self.data_table.setItem(
-                    row, 6, QTableWidgetItem(f"{record['amount']:,.2f}"))
+                _v, _a = record.get('volume'), record.get('amount')
+                self.data_table.setItem(row, 5, QTableWidgetItem(f"{_v:,}" if isinstance(_v,(int,float)) else str(_v)))
+                self.data_table.setItem(row, 6, QTableWidgetItem(f"{_a:,.2f}" if isinstance(_a,(int,float)) else str(_a)))
 
             # 调整列宽
             self.data_table.horizontalHeader().setStretchLastSection(True)
@@ -581,86 +587,17 @@ class HistoryDataDialog(BaseDialog):
             logger.error(f"预览数据失败: {e}")
             QMessageBox.critical(self, "错误", f"预览数据失败: {e}")
 
+
     def _import_data(self) -> None:
-        """导入数据"""
-        try:
-            file_path = self.file_path_edit.text().strip()
-            if not file_path or not os.path.exists(file_path):
-                QMessageBox.warning(self, "警告", "请选择有效的导入文件")
-                return
+        file_path = self.file_path_edit.text().strip()
+        if not file_path or not os.path.exists(file_path):
+            QMessageBox.warning(self, "警告", "请选择有效的导入文件")
+            return
+        QMessageBox.warning(self, "引擎不可用", f"数据导入引擎未接入，未导入:\n{file_path}")
 
-            # 显示进度对话框
-            progress = QProgressDialog("正在导入数据...", "取消", 0, 100, self)
-            progress.setWindowModality(Qt.WindowModal)
-            progress.show()
-
-            # 模拟导入过程
-            for i in range(101):
-                if progress.wasCanceled():
-                    break
-                progress.setValue(i)
-                self.msleep(10)
-
-            progress.close()
-
-            logger.warning("数据导入引擎不可用，无法执行真实导入。请配置数据导入引擎。")
-            QMessageBox.warning(self, "引擎不可用", f"数据导入引擎当前不可用，无法导入:\n{file_path}")
-
-        except Exception as e:
-            logger.error(f"导入数据失败: {e}")
-            QMessageBox.critical(self, "错误", f"导入数据失败: {e}")
 
     def _start_update(self) -> None:
-        """开始更新数据"""
-        try:
-            # 获取更新参数
-            scope = self.update_scope_combo.currentText()
-            period = self.update_period_combo.currentText()
-            mode = self.update_mode_combo.currentText()
-            provider = self.data_provider_combo.currentText()
-
-            # 确定要更新的股票列表
-            if scope == "指定股票":
-                stocks_text = self.specified_stocks_edit.text().strip()
-                if not stocks_text:
-                    QMessageBox.warning(self, "警告", "请输入要更新的股票代码")
-                    return
-                stocks = [s.strip() for s in stocks_text.split(',')]
-            else:
-                # 使用示例股票列表
-                stocks = ["000001", "000002", "600000", "600036", "600519"]
-
-            # 创建更新线程
-            self.update_thread = DataUpdateThread(stocks, None, None)
-            self.update_thread.progress_updated.connect(
-                self._on_update_progress)
-            self.update_thread.status_updated.connect(self._on_update_status)
-            self.update_thread.finished_signal.connect(
-                self._on_update_finished)
-
-            # 显示进度对话框
-            self.progress_bar.setLabelText("正在更新数据...")
-            self.progress_bar.setRange(0, 100)
-            self.progress_bar.setValue(0)
-            self.progress_bar.show()
-
-            # 更新按钮状态
-            self.start_update_button.setEnabled(False)
-            self.stop_update_button.setEnabled(True)
-
-            # 启动更新
-            self.update_thread.start()
-
-            # 添加日志
-            self.update_log.append(
-                f"[{datetime.now().strftime('%H:%M:%S')}] 开始更新数据")
-            self.update_log.append(f"更新范围: {scope}")
-            self.update_log.append(f"更新周期: {period}")
-            self.update_log.append(f"更新模式: {mode}")
-
-        except Exception as e:
-            logger.error(f"启动数据更新失败: {e}")
-            QMessageBox.critical(self, "错误", f"启动数据更新失败: {e}")
+        QMessageBox.warning(self, "引擎不可用", "数据更新引擎未接入，未更新任何股票（范围选择不生效）。")
 
     def _stop_update(self) -> None:
         """停止更新数据"""
@@ -764,22 +701,16 @@ class HistoryDataDialog(BaseDialog):
         """刷新统计信息"""
         try:
             # 更新概览统计
-            self.total_stocks_label.setText("7,603")
-            self.total_records_label.setText("15,206,000")
-            self.latest_date_label.setText(datetime.now().strftime("%Y-%m-%d"))
-            self.earliest_date_label.setText("2010-01-01")
-            self.data_size_label.setText("2.3 GB")
+            self.total_stocks_label.setText("未统计")
+            self.total_records_label.setText("未统计")
+            self.latest_date_label.setText("未统计")
+            self.earliest_date_label.setText("未统计")
+            self.data_size_label.setText("未统计")
 
             # 更新市场分布
             self.market_tree.clear()
 
-            markets = [
-                ("沪市主板", 1200, 2400000, "2024-01-15"),
-                ("深市主板", 800, 1600000, "2024-01-15"),
-                ("创业板", 1000, 2000000, "2024-01-15"),
-                ("科创板", 500, 1000000, "2024-01-15"),
-                ("北交所", 200, 400000, "2024-01-15")
-            ]
+            markets = []  # was hardcoded fake counts; no real stats source wired
 
             for market, stock_count, record_count, last_update in markets:
                 item = QTreeWidgetItem(
@@ -789,9 +720,9 @@ class HistoryDataDialog(BaseDialog):
             self.market_tree.expandAll()
 
             # 更新数据质量
-            self.missing_data_label.setText("156 条")
-            self.duplicate_data_label.setText("23 条")
-            self.invalid_data_label.setText("8 条")
+            self.missing_data_label.setText("未统计")
+            self.duplicate_data_label.setText("未统计")
+            self.invalid_data_label.setText("未统计")
 
             logger.info("统计信息刷新完成")
 

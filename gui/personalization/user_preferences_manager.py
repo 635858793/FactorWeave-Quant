@@ -260,26 +260,35 @@ class PreferenceStorage:
         storage_dir = Path(self.storage_path).parent
         storage_dir.mkdir(parents=True, exist_ok=True)
 
-    def save_preferences(self, preferences: UserPreferences) -> bool:
-        """保存偏好设置"""
-        try:
-            # 更新修改时间
-            preferences.modified_at = datetime.now().isoformat()
 
-            # 创建备份
+    def save_preferences(self, preferences: UserPreferences) -> bool:
+        """原子保存：写临时文件+fsync+os.replace，枚举转值。"""
+        try:
+            preferences.modified_at = datetime.now().isoformat()
+            data = asdict(preferences)
+            # dataclass asdict 不转 Enum，json 会失败
+            if isinstance(data.get('appearance', {}).get('theme'), Enum):
+                data['appearance']['theme'] = data['appearance']['theme'].value
+            if isinstance(data.get('layout', {}).get('layout_type'), Enum):
+                data['layout']['layout_type'] = data['layout']['layout_type'].value
             if os.path.exists(self.storage_path):
                 import shutil
                 shutil.copy2(self.storage_path, self.backup_path)
-
-            # 保存到文件
-            with open(self.storage_path, 'w', encoding='utf-8') as f:
-                json.dump(asdict(preferences), f, indent=2, ensure_ascii=False)
-
+            tmp_path = f"{self.storage_path}.tmp"
+            with open(tmp_path, 'w', encoding='utf-8') as f:
+                json.dump(data, f, indent=2, ensure_ascii=False)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_path, self.storage_path)
             logger.info(f"偏好设置已保存到: {self.storage_path}")
             return True
-
         except Exception as e:
             logger.error(f"保存偏好设置失败: {e}")
+            try:
+                if os.path.exists(f"{self.storage_path}.tmp"):
+                    os.remove(f"{self.storage_path}.tmp")
+            except Exception:
+                pass
             return False
 
     def load_preferences(self) -> Optional[UserPreferences]:
@@ -315,50 +324,67 @@ class PreferenceStorage:
             # 返回默认设置
             return UserPreferences()
 
+
     def _dict_to_preferences(self, data: Dict[str, Any]) -> UserPreferences:
-        """将字典转换为偏好设置对象"""
-        try:
-            # 处理嵌套的数据类
-            appearance_data = data.get('appearance', {})
-            layout_data = data.get('layout', {})
-            behavior_data = data.get('behavior', {})
-            shortcuts_data = data.get('shortcuts', {})
-            performance_data = data.get('performance', {})
-            accessibility_data = data.get('accessibility', {})
-
-            # 转换枚举值
-            if 'theme' in appearance_data:
-                appearance_data['theme'] = ThemeType(appearance_data['theme'])
-
-            if 'layout_type' in layout_data:
-                layout_data['layout_type'] = LayoutType(layout_data['layout_type'])
-
-            return UserPreferences(
-                appearance=AppearancePreferences(**appearance_data),
-                layout=LayoutPreferences(**layout_data),
-                behavior=BehaviorPreferences(**behavior_data),
-                shortcuts=ShortcutPreferences(**shortcuts_data),
-                performance=PerformancePreferences(**performance_data),
-                accessibility=AccessibilityPreferences(**accessibility_data),
-                version=data.get('version', '1.0'),
-                created_at=data.get('created_at', datetime.now().isoformat()),
-                modified_at=data.get('modified_at', datetime.now().isoformat()),
-                user_id=data.get('user_id', '')
-            )
-
-        except Exception as e:
-            logger.error(f"转换偏好设置数据失败: {e}")
+        """白名单过滤未知字段；单字段/单节损坏只回退该项，不整表重置。"""
+        if not isinstance(data, dict):
             return UserPreferences()
+        from dataclasses import fields as _fields
+        def _section(cls, raw):
+            if not isinstance(raw, dict):
+                return cls()
+            allowed = {f.name for f in _fields(cls)}
+            kwargs = {k: v for k, v in raw.items() if k in allowed}
+            try:
+                return cls(**kwargs)
+            except Exception as e:
+                logger.warning(f"偏好节 {cls.__name__} 部分字段无效，逐项回退: {e}")
+                obj = cls()
+                for k, v in kwargs.items():
+                    try:
+                        setattr(obj, k, v)
+                    except Exception:
+                        pass
+                return obj
+        appearance_raw = dict(data.get('appearance') or {}) if isinstance(data.get('appearance'), dict) else {}
+        if 'theme' in appearance_raw:
+            try:
+                appearance_raw['theme'] = ThemeType(appearance_raw['theme'])
+            except Exception:
+                appearance_raw.pop('theme', None)
+        layout_raw = dict(data.get('layout') or {}) if isinstance(data.get('layout'), dict) else {}
+        if 'layout_type' in layout_raw:
+            try:
+                layout_raw['layout_type'] = LayoutType(layout_raw['layout_type'])
+            except Exception:
+                layout_raw.pop('layout_type', None)
+        return UserPreferences(
+            appearance=_section(AppearancePreferences, appearance_raw),
+            layout=_section(LayoutPreferences, layout_raw),
+            behavior=_section(BehaviorPreferences, data.get('behavior')),
+            shortcuts=_section(ShortcutPreferences, data.get('shortcuts')),
+            performance=_section(PerformancePreferences, data.get('performance')),
+            accessibility=_section(AccessibilityPreferences, data.get('accessibility')),
+            version=str(data.get('version', '1.0')),
+            created_at=str(data.get('created_at', datetime.now().isoformat())),
+            modified_at=str(data.get('modified_at', datetime.now().isoformat())),
+            user_id=str(data.get('user_id', '')),
+        )
+
 
     def export_preferences(self, export_path: str, preferences: UserPreferences) -> bool:
-        """导出偏好设置"""
         try:
-            with open(export_path, 'w', encoding='utf-8') as f:
-                json.dump(asdict(preferences), f, indent=2, ensure_ascii=False)
-
-            logger.info(f"偏好设置已导出到: {export_path}")
+            data = asdict(preferences)
+            if isinstance(data.get('appearance', {}).get('theme'), Enum):
+                data['appearance']['theme'] = data['appearance']['theme'].value
+            if isinstance(data.get('layout', {}).get('layout_type'), Enum):
+                data['layout']['layout_type'] = data['layout']['layout_type'].value
+            tmp_path = f"{export_path}.tmp"
+            with open(tmp_path, 'w', encoding='utf-8') as f:
+                json.dump(data, f, indent=2, ensure_ascii=False)
+                f.flush(); os.fsync(f.fileno())
+            os.replace(tmp_path, export_path)
             return True
-
         except Exception as e:
             logger.error(f"导出偏好设置失败: {e}")
             return False
@@ -698,6 +724,10 @@ class PreferenceDialog(QDialog):
         edit_layout.addWidget(self.set_shortcut_button)
         edit_layout.addWidget(self.clear_shortcut_button)
         edit_layout.addWidget(self.reset_shortcuts_button)
+        self.set_shortcut_button.clicked.connect(self._set_selected_shortcut)
+        self.clear_shortcut_button.clicked.connect(self._clear_selected_shortcut)
+        self.reset_shortcuts_button.clicked.connect(self._reset_shortcuts)
+        self.shortcuts_tree.currentItemChanged.connect(lambda cur,_: self.shortcut_edit.setKeySequence(cur.text(1)) if cur and cur.parent() else None)
 
         layout.addLayout(edit_layout)
 
@@ -813,6 +843,25 @@ class PreferenceDialog(QDialog):
         widget.setWidget(content)
         return widget
 
+    def _selected_shortcut_item(self):
+        it=self.shortcuts_tree.currentItem()
+        return it if it is not None and it.parent() is not None else None
+    def _set_selected_shortcut(self):
+        it=self._selected_shortcut_item(); seq=self.shortcut_edit.keySequence().toString()
+        if it and seq:
+            # conflict check
+            for i in range(self.shortcuts_tree.topLevelItemCount()):
+                top=self.shortcuts_tree.topLevelItem(i)
+                for j in range(top.childCount()):
+                    c=top.child(j)
+                    if c is not it and c.text(1)==seq:
+                        QMessageBox.warning(self,"快捷键冲突",f"{seq} 已被 {c.text(0)} 使用"); return
+            it.setText(1,seq)
+    def _clear_selected_shortcut(self):
+        it=self._selected_shortcut_item()
+        if it: it.setText(1,"")
+    def _reset_shortcuts(self):
+        self.shortcuts_tree.clear(); self.populate_shortcuts_tree()
     def populate_shortcuts_tree(self):
         """填充快捷键树"""
         # 文件操作
@@ -977,7 +1026,13 @@ class PreferenceDialog(QDialog):
 
             # 快捷键设置
             self.preferences.shortcuts.enable_global_shortcuts = self.global_shortcuts_check.isChecked()
-
+            _sc={}
+            for i in range(self.shortcuts_tree.topLevelItemCount()):
+                top=self.shortcuts_tree.topLevelItem(i)
+                for j in range(top.childCount()):
+                    c=top.child(j); _sc[c.text(0)]=c.text(1)
+            try: self.preferences.shortcuts.shortcuts=_sc
+            except Exception: pass
         except Exception as e:
             logger.error(f"保存UI到偏好设置失败: {e}")
 
@@ -1134,7 +1189,7 @@ class UserPreferencesManager(QObject):
 
         self.storage = PreferenceStorage(storage_path)
         self.current_preferences: Optional[UserPreferences] = None
-        self.auto_save_timer = QTimer()
+        self.auto_save_timer = QTimer(self)
         self.auto_save_enabled = True
 
         # 设置自动保存

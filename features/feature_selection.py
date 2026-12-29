@@ -3,7 +3,7 @@ import pandas as pd
 from sklearn.feature_selection import SelectKBest, f_classif, mutual_info_classif, RFE
 from sklearn.decomposition import PCA
 from sklearn.ensemble import RandomForestClassifier
-from sklearn.model_selection import cross_val_score, StratifiedKFold
+from sklearn.model_selection import cross_val_score, TimeSeriesSplit
 from loguru import logger
 
 def optimize_features_with_pca(X, variance_threshold=0.95):
@@ -145,12 +145,12 @@ def enhanced_feature_selection(X, y):
         stability_scores = np.zeros(X_values.shape[1])
 
         # 使用交叉验证进行稳定性分析
-        cv = StratifiedKFold(n_splits=5, shuffle=True, random_state=42)
+        cv = TimeSeriesSplit(n_splits=5)  # time-ordered, no shuffle leakage
 
         # 定义每次迭代计算特征稳定性的函数
         def compute_stability_iteration(i):
             fold_scores = []
-            for train_idx, test_idx in cv.split(X_values, y):
+            for train_idx, test_idx in cv.split(X_values):
                 X_train, y_train = X_values[train_idx], y[train_idx]
                 fold_importance = compute_feature_scores(
                     'random_forest', None, X_train, y_train)

@@ -192,6 +192,8 @@ class Calculator(QDialog):
     def _safe_eval(self, expression: str) -> float:
         """安全的表达式求值"""
         # 只允许基本的数学运算
+        if len(expression) > 100 or '**' in expression:
+            raise ValueError('表达式过长或含幂运算')
         allowed_chars = set('0123456789+-*/.() ')
         if not all(c in allowed_chars for c in expression):
             raise ValueError("包含非法字符")

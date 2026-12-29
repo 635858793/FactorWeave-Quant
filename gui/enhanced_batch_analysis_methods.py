@@ -17,6 +17,31 @@ from core.services.strategy_service import StrategyService
 class EnhancedBatchAnalysisMixin:
     """增强版批量分析功能混入类"""
 
+    def _post_to_ui(self, fn):
+        """Queue fn for the GUI thread. QTimer.singleShot from a plain
+        threading.Thread never fires (no Qt event loop there), which
+        lost progress/finished callbacks and left the UI 'running'."""
+        q = getattr(self, '_batch_ui_queue', None)
+        if q is None:
+            q = self._batch_ui_queue = []
+            self._batch_ui_lock = threading.Lock()
+        with self._batch_ui_lock:
+            q.append(fn)
+
+    def _drain_batch_ui_queue(self):
+        q = getattr(self, '_batch_ui_queue', [])
+        with self._batch_ui_lock:
+            items, q[:] = list(q), []
+        for fn in items:
+            try:
+                fn()
+            except Exception:
+                logger.exception("批量分析UI回调失败")
+        if not getattr(self, '_batch_analysis_running', False) and not q:
+            t = getattr(self, '_batch_ui_timer', None)
+            if t is not None:
+                t.stop()
+
     def _load_default_batch_stocks(self):
         """从数据库加载真实股票列表到表格（多列网格形式）"""
         try:
@@ -278,29 +303,40 @@ class EnhancedBatchAnalysisMixin:
 
                             if self._should_update_ui():
                                 progress = int(completed_tasks / total_tasks * 100)
-                                QTimer.singleShot(0, lambda p=progress: self._update_batch_progress(p))
+                                self._post_to_ui(lambda p=progress: self._update_batch_progress(p))
 
                         except Exception as e:
-                            QTimer.singleShot(0, lambda es=e, sc=stock, st=strategy: self._add_batch_log(
+                            self._post_to_ui(lambda es=e, sc=stock, st=strategy: self._add_batch_log(
                                 f"分析失败: {sc['code']} - {st}: {str(es)}"))
 
-                QTimer.singleShot(0, self._on_enhanced_batch_analysis_finished)
+                self._post_to_ui(self._on_enhanced_batch_analysis_finished)
 
             except Exception as e:
-                QTimer.singleShot(0, lambda: self._add_batch_log(f"批量分析错误: {str(e)}"))
-                QTimer.singleShot(0, self._reset_batch_ui_state)
+                self._post_to_ui(lambda: self._add_batch_log(f"批量分析错误: {str(e)}"))
+                self._post_to_ui(self._reset_batch_ui_state)
 
         self._batch_analysis_running = True
+        self._batch_ui_queue = []
+        self._batch_ui_lock = threading.Lock()
+        try:
+            self._batch_ui_timer = QTimer(self)
+            self._batch_ui_timer.timeout.connect(self._drain_batch_ui_queue)
+            self._batch_ui_timer.start(100)
+        except Exception:
+            self._batch_ui_timer = None
         self.enhanced_batch_worker = threading.Thread(target=batch_analysis_worker, daemon=True)
         self.enhanced_batch_worker.start()
 
     def _get_backtest_engine(self):
-        """获取或创建回测引擎实例（复用模式）"""
-        if not hasattr(self, '_backtest_engine') or self._backtest_engine is None:
+        """Per-thread engine: a shared engine's self.trades/state was
+        overwritten by parallel batch workers."""
+        local = getattr(self, '_batch_engine_local', None)
+        if local is None:
+            local = self._batch_engine_local = threading.local()
+        if getattr(local, 'engine', None) is None:
             from backtest.unified_backtest_engine import UnifiedBacktestEngine
-            self._backtest_engine = UnifiedBacktestEngine()
-            logger.info("创建新的UnifiedBacktestEngine实例")
-        return self._backtest_engine
+            local.engine = UnifiedBacktestEngine()
+        return local.engine
 
     def _run_real_backtest_analysis_safe(self, stock, strategy):
         """线程安全的回测分析执行（带异常处理）"""
@@ -323,8 +359,8 @@ class EnhancedBatchAnalysisMixin:
     def _schedule_ui_update(self, result, completed, total, stock, strategy):
         """调度UI更新（带节流）"""
         if self._should_update_ui():
-            QTimer.singleShot(0, lambda r=result: self._update_batch_task_result(r))
-            QTimer.singleShot(0, lambda: self._add_batch_log(
+            self._post_to_ui(lambda r=result: self._update_batch_task_result(r))
+            self._post_to_ui(lambda: self._add_batch_log(
                 f"完成分析: {stock['code']} - {strategy}"))
 
     def _get_cached_kline_data(self, stock_code, period='D', count=250):
@@ -428,9 +464,9 @@ class EnhancedBatchAnalysisMixin:
                                                 'stock_name': stock['name'],
                                                 'strategy': strategy,
                                                 'return_rate': total_return,
-                                                'sharpe_ratio': 0.0,  # 需要单独计算
+                                                'sharpe_ratio': None,
                                                 'max_drawdown': max_dd / initial_capital if initial_capital > 0 else 0,
-                                                'win_rate': 0.0,  # 需要从交易记录计算
+                                                'win_rate': None,
                                                 'total_trades': total_trades,
                                                 'final_capital': final_capital,
                                                 'initial_capital': initial_capital,
@@ -454,15 +490,15 @@ class EnhancedBatchAnalysisMixin:
                                             self._publish_batch_analysis_event(analysis_result)
                                             return analysis_result
                                 else:
-                                    self._add_batch_log(f"无法获取数据: {stock['code']}，返回空结果")
+                                    self._post_to_ui(lambda sc=stock: self._add_batch_log(f"无法获取数据: {sc['code']}，返回空结果"))
                             except Exception as data_error:
-                                self._add_batch_log(f"获取数据失败: {stock['code']} - {str(data_error)}，返回空结果")
+                                self._post_to_ui(lambda _m=f"获取数据失败: {stock['code']} - {str(data_error)}，返回空结果": self._add_batch_log(_m))
                         else:
-                            self._add_batch_log(f"股票服务不可用，返回空结果: {stock['code']}")
+                            self._post_to_ui(lambda _m=f"股票服务不可用，返回空结果: {stock['code']}": self._add_batch_log(_m))
                     else:
-                        self._add_batch_log(f"服务容器不可用，返回空结果: {stock['code']}")
+                        self._post_to_ui(lambda _m=f"服务容器不可用，返回空结果: {stock['code']}": self._add_batch_log(_m))
                 except Exception as e:
-                    self._add_batch_log(f"调用真实回测失败: {str(e)}，返回空结果")
+                    self._post_to_ui(lambda _m=f"调用真实回测失败: {str(e)}，返回空结果": self._add_batch_log(_m))
 
             mock_result = self._generate_improved_mock_result(stock, strategy)
             self._publish_batch_analysis_event(mock_result)
@@ -502,6 +538,12 @@ class EnhancedBatchAnalysisMixin:
         """根据策略生成技术信号"""
         import pandas as pd
         data = data.copy()
+        if not isinstance(strategy, str):
+            # StrategyConfig dataclass has no __contains__: "MA" in strategy
+            # raised TypeError, swallowed upstream into empty results.
+            meta = getattr(strategy, 'metadata', {}) or {}
+            strategy = str(meta.get('name') or getattr(strategy, 'plugin_type', '')
+                           or getattr(strategy, 'strategy_id', '') or strategy)
 
         if "MA" in strategy or "均线" in strategy:
             data['signal'] = 0

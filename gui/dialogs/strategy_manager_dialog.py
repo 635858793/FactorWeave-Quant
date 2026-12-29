@@ -2003,7 +2003,7 @@ class StrategyManagerDialog(BaseDialog):
 
     def _monitor_backtest_progress(self, backtest_id: str):
         try:
-            if not hasattr(self, 'backtest_timer'): self.backtest_timer = QTimer(); self.backtest_timer.timeout.connect(self._check_backtest_status)
+            if not hasattr(self, 'backtest_timer'): self.backtest_timer = QTimer(self); self.backtest_timer.timeout.connect(self._check_backtest_status)
             self.current_backtest_id = backtest_id; self.backtest_start_time = time.time(); self.backtest_timer.start(1000)
         except Exception as e: logger.error(f"监控回测进度失败: {e}")
 
@@ -2028,7 +2028,7 @@ class StrategyManagerDialog(BaseDialog):
 
     def _monitor_batch_backtest_progress(self, backtest_ids: List[str]):
         try:
-            if not hasattr(self, 'batch_backtest_timer'): self.batch_backtest_timer = QTimer(); self.batch_backtest_timer.timeout.connect(self._check_batch_backtest_status)
+            if not hasattr(self, 'batch_backtest_timer'): self.batch_backtest_timer = QTimer(self); self.batch_backtest_timer.timeout.connect(self._check_batch_backtest_status)
             self.current_batch_backtest_ids = backtest_ids; self.batch_backtest_timer.start(1000)
         except Exception as e: logger.error(f"监控批量回测进度失败: {e}")
 
@@ -2201,7 +2201,7 @@ class StrategyManagerDialog(BaseDialog):
 
     def _monitor_optimization_progress(self, optimization_id: str):
         try:
-            if not hasattr(self, 'optimization_timer'): self.optimization_timer = QTimer(); self.optimization_timer.timeout.connect(self._check_optimization_status)
+            if not hasattr(self, 'optimization_timer'): self.optimization_timer = QTimer(self); self.optimization_timer.timeout.connect(self._check_optimization_status)
             self.current_optimization_id = optimization_id; self.optimization_start_time = time.time(); self.optimization_timer.start(1000)
         except Exception as e: logger.error(f"监控优化进度失败: {e}")
 

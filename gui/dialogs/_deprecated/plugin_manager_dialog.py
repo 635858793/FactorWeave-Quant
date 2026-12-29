@@ -879,7 +879,7 @@ class PluginManagerDialog(BaseDialog):
             self.db_service = None
 
         # 创建定时器
-        self.timer = QTimer()
+        self.timer = QTimer(self)
         self.timer.timeout.connect(self.refresh_plugins)
 
         try:

@@ -1566,112 +1566,6 @@ class DatabaseAdminDialog(BaseDialog):
         load_fields()
         dlg.exec_()
 
-    def show_batch_modify(self):
-        if not hasattr(self, 'model') or not self.current_table:
-            return
-        dlg = QDialog(self)
-        dlg.setWindowTitle("批量字段修改/查找替换")
-        vbox = QVBoxLayout(dlg)
-        # 字段选择
-        field_label = QLabel("字段:")
-        vbox.addWidget(field_label)
-        field_combo = QListWidget()
-        for col in range(self.model.columnCount()):
-            name = self.model.headerData(col, Qt.Horizontal)
-            if self.field_permissions.get(self.current_table, {}).get(name) != 'hidden':
-                field_combo.addItem(name)
-        vbox.addWidget(field_combo)
-        # 填充值
-        fill_label = QLabel("填充值:")
-        vbox.addWidget(fill_label)
-        fill_edit = QLineEdit()
-        vbox.addWidget(fill_edit)
-        # 查找替换
-        find_label = QLabel("查找:")
-        vbox.addWidget(find_label)
-        find_edit = QLineEdit()
-        replace_label = QLabel("替换为:")
-        vbox.addWidget(replace_label)
-        replace_edit = QLineEdit()
-        vbox.addWidget(find_edit)
-        vbox.addWidget(replace_edit)
-        # 条件筛选
-        cond_label = QLabel("条件(如 a=1,b=2,支持正则):")
-        vbox.addWidget(cond_label)
-        cond_edit = QLineEdit()
-        vbox.addWidget(cond_edit)
-        # 应用按钮
-        apply_btn = QPushButton("应用")
-        vbox.addWidget(apply_btn)
-
-        def do_batch():
-            import re
-            selected_fields = [item.text()
-                               for item in field_combo.selectedItems()]
-            if not selected_fields:
-                QMessageBox.warning(dlg, "请选择字段", "请至少选择一个字段")
-                return
-            fill_val = fill_edit.text()
-            find_val = find_edit.text()
-            replace_val = replace_edit.text()
-            cond = cond_edit.text().strip()
-            # 多条件解析
-            conds = []
-            if cond:
-                for part in cond.split(','):
-                    if '=' in part:
-                        k, v = part.split('=', 1)
-                        conds.append((k.strip(), v.strip()))
-            idxs = self.table_view.selectionModel().selectedRows()
-            if not idxs:
-                idxs = [self.model.index(row, 0)
-                        for row in range(self.model.rowCount())]
-            for idx in idxs:
-                row = idx.row()
-                # 多条件判断
-                match = True
-                for k, v in conds:
-                    col_idx = None
-                    for col in range(self.model.columnCount()):
-                        if self.model.headerData(col, Qt.Horizontal) == k:
-                            col_idx = col
-                            break
-                    if col_idx is not None:
-                        cell_val = str(self.model.data(
-                            self.model.index(row, col_idx)))
-                        # 支持正则
-                        try:
-                            if not re.fullmatch(v, cell_val):
-                                match = False
-                                break
-                        except Exception:
-                            if cell_val != v:
-                                match = False
-                                break
-                if not match:
-                    continue
-                for col in range(self.model.columnCount()):
-                    name = self.model.headerData(col, Qt.Horizontal)
-                    # 字段级只读限制
-                    if self.field_permissions.get(self.current_table, {}).get(name) == 'readonly':
-                        continue
-                    if name in selected_fields:
-                        if fill_val:
-                            self.model.setData(
-                                self.model.index(row, col), fill_val)
-                        if find_val:
-                            val0 = str(self.model.data(
-                                self.model.index(row, col)))
-                            if find_val in val0:
-                                self.model.setData(self.model.index(
-                                    row, col), val0.replace(find_val, replace_val))
-            self.log.append(
-                f"批量修改字段 {selected_fields} 于表 {self.current_table}")
-            QMessageBox.information(dlg, "批量修改完成", "批量操作已完成，记得保存！")
-            dlg.accept()
-        apply_btn.clicked.connect(do_batch)
-        dlg.exec_()
-
     def save_field_permissions(self):
         """保存字段权限配置到JSON文件"""
         config_path = os.path.join(os.path.dirname(
@@ -2340,26 +2234,6 @@ class DatabaseAdminDialog(BaseDialog):
 
             def columnCount(self, parent=None):
                 return len(self.headers)
-
-            def data(self, index, role=Qt.DisplayRole):
-                if not index.isValid():
-                    return QVariant()
-
-                if role == Qt.DisplayRole or role == Qt.EditRole:
-                    try:
-                        value = self._data[index.row()][index.column()]
-                        return str(value) if value is not None else ""
-                    except IndexError:
-                        return QVariant()
-
-                # 标记修改过的单元格
-                if role == Qt.BackgroundRole:
-                    if (index.row(), index.column()) in self._modified_cells:
-                        return QBrush(QColor(255, 255, 200))  # 浅黄色背景
-                    if index.row() in self._new_rows:
-                        return QBrush(QColor(200, 255, 200))  # 浅绿色背景
-
-                return QVariant()
 
             def setData(self, index, value, role=Qt.EditRole):
                 """设置数据"""

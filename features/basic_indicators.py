@@ -63,8 +63,9 @@ def add_basic_indicators(df: pd.DataFrame) -> pd.DataFrame:
         result['volume_ma10'] = result['volume'].rolling(window=10).mean()
         result['volume_ratio'] = result['volume'] / result['volume_ma5']
 
-    # 填充NaN值
-    result = result.fillna(method='ffill').fillna(0)
+    # Q23: warmup NaNs stay NaN (see advanced_indicators); fillna(0)
+    # fabricated MA/RSI=0 readings. ffill only.
+    result = result.ffill()
 
     return result
 
