@@ -525,15 +525,18 @@ def safe_resolve_path(
     if _TRAVERSAL_PATTERNS.search(s):
         raise PathTraversalError(f"CWE-22: traversal pattern detected in path: {s[:100]}")
 
-    # 2. realpath 解析 (处理 ../ 和符号链接)
+    # 2. realpath 解析 (处理 ../ 和符号链接); 相对路径以首个允许根为基准
+    _joined = p
+    if not p.is_absolute() and allowed_roots:
+        _joined = Path(list(allowed_roots)[0]) / p
     try:
-        resolved = p.resolve()
+        resolved = _joined.resolve()
     except (OSError, RuntimeError) as e:
         raise PathTraversalError(f"CWE-22: cannot resolve path: {e}")
 
-    # 3. 符号链接检查
-    if not allow_symlinks and resolved.is_symlink():
-        raise PathTraversalError(f"CWE-22: symlink not allowed: {resolved}")
+    # 3. 符号链接检查 (resolve 后 is_symlink 恒 False, 查未解析路径)
+    if not allow_symlinks and _joined.is_symlink():
+        raise PathTraversalError(f"CWE-22: symlink not allowed: {_joined}")
 
     # 4. 白名单校验
     if allowed_roots is not None:

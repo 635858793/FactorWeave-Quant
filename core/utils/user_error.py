@@ -16,9 +16,13 @@ def sanitize(text) -> str:
     t = _SECRET.sub(r"\1=***", str(text))
     t = re.sub(r'(?i)("(?:api[_-]?key|token|secret|password)"\s*:\s*")[^"]+', r'\1***', t)
     t = re.sub(r'(?i)Bearer\s+\S+', 'Bearer ***', t)
+    t = re.sub(r'(?i)(Authorization\s*:\s*)\S+(?:\s+\S+)?', r'\1***', t)
     t = re.sub(r'://[^/@\s]+:[^/@\s]+@', '://***:***@', t)
-    t = re.sub(r"/(?:home|Users)/[^\s'\"]+", "<path>", t)
+    t = re.sub(r"/(?:home|Users|opt|etc|var|root|tmp)/[^\s'\"]+", "<path>", t)
     t = re.sub(r"[A-Za-z]:\\[^\s'\"]+", "<path>", t)
+    t = re.sub(r'\b(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?\b', '<ip>', t)
+    t = re.sub(r'(?i)\b(SELECT|INSERT INTO|UPDATE|DELETE FROM|DROP TABLE)\b[^;\n]*',
+               '<sql>', t)
     return t[:300]
 
 

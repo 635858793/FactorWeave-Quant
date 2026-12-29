@@ -588,7 +588,7 @@ class RealtimeComputeEngine:
                     indicator_id=indicator_id,
                     indicator_value=indicator_value
                 )
-                await self.event_bus.publish(event)
+                self.event_bus.publish(event)
 
                 # 更新统计
                 compute_time = (datetime.now() - start_time).total_seconds()

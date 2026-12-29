@@ -50,6 +50,8 @@ def get_limit_rate(symbol='', name='') -> float:
     # (still 20%) and Beijing ST (30%); ST narrows only the main board.
     from core.quant_rules import price_limit_pct
     is_st = bool(name and 'ST' in str(name).upper())
+    if not str(symbol or '').strip():
+        return 5.0 if is_st else 10.0  # documented empty -> main board
     pct = price_limit_pct(str(symbol or ''), is_st=is_st)
     return float(pct * 100.0) if pct is not None else 0.0
 

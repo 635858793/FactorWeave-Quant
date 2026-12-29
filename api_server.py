@@ -196,10 +196,10 @@ from core.api_tenancy import TenantStore, hash_key as _hash_key
 _tenants = TenantStore(db_path=os.environ.get("FACTOR_TENANT_DB", "data/tenants.sqlite"))
 _plan = os.environ.get("HIKYUU_PLAN", "free")
 try:
-    _tenants.register_hash("legacy", _plan, _hash_key(API_KEY))
+    _tenants.register_hash("legacy", _plan, _hash_key(API_KEY), allow_reserved=True)
 except Exception:
     logger.error(f"invalid HIKYUU_PLAN={_plan!r}, falling back to free")
-    _tenants.register_hash("legacy", "free", _hash_key(API_KEY))
+    _tenants.register_hash("legacy", "free", _hash_key(API_KEY), allow_reserved=True)
 
 from core.api_security import SecurityMiddleware
 
@@ -581,7 +581,7 @@ def ai_recommend_strategy(params: Dict[str, Any], request: Request):
                 # 从策略服务获取所有策略ID
                 if hasattr(strategy_service, '_strategy_configs'):
                     _oid = _owner_id(request)
-                    all_strategies = [k for k, v in strategy_service._strategy_configs.items()
+                    all_strategies = [v.strategy_id for v in strategy_service._strategy_configs.values()
                                       if strategy_service._config_visible(_oid, v)]
                 logger.info(f"获取到 {len(all_strategies)} 个可用策略")
             except HTTPException:

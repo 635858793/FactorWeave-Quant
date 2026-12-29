@@ -7,7 +7,7 @@ services:
       - "127.0.0.1:8000:8000"
     environment:
       - DEBUG=False
-      - HIKYUU_API_KEY=${HIKYUU_API_KEY:?set HIKYUU_API_KEY in environment} HIKYUU_API_KEY in .env}
+      - HIKYUU_API_KEY=${HIKYUU_API_KEY:?set HIKYUU_API_KEY in environment}
       - HOST=0.0.0.0
       - PORT=8000
     volumes:

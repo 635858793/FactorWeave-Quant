@@ -218,7 +218,8 @@ class LLMConfigService(ConfigurableService):
     def _do_initialize(self) -> None:
         """初始化服务"""
         try:
-            self._config_manager = get_llm_config_manager()
+            if self._config_manager is None:  # R6: 不覆盖注入的管理器(测试/隔离部署)
+                self._config_manager = get_llm_config_manager()
             self._load_configs()
             logger.info(f"LLM配置服务初始化完成，已加载 {len(self._configs)} 个配置")
         except Exception as e:

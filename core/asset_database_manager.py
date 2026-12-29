@@ -1672,7 +1672,7 @@ class AssetSeparatedDatabaseManager:
                          round(score, 2), anomaly_count, missing_count,
                          round(completeness, 4),
                          f"Records: {total_records}, Quality: {score:.2f}"]
-                    )
+                    ).fetchall()
                     # R287 P0-2：同步维护 monitor_latest 物化表（每 symbol+data_source+
                     # frequency 仅保留最近一次评估，替代视图/查询内全表 GROUP BY 子查询）
                     self._ensure_monitor_latest_table(conn)
@@ -1687,7 +1687,7 @@ class AssetSeparatedDatabaseManager:
                          round(score, 2), anomaly_count, missing_count,
                          round(completeness, 4),
                          f"Records: {total_records}, Quality: {score:.2f}"]
-                    )
+                    ).fetchall()
                 _write_elapsed = (time.perf_counter() - _write_start) * 1000
                 logger.debug(f"[质量分写库] {symbol}/{freq} monitor+monitor_latest 写库耗时 {_write_elapsed:.1f}ms")
         except Exception as write_error:
@@ -1717,7 +1717,7 @@ class AssetSeparatedDatabaseManager:
                     details TEXT,
                     PRIMARY KEY (symbol, data_source, frequency)
                 )
-            """)
+            """).fetchall()
             self._monitor_latest_table_ready = True
         except Exception as e:
             logger.debug(f"确保 monitor_latest 表存在失败: {e}")
@@ -2323,6 +2323,12 @@ class AssetSeparatedDatabaseManager:
                 return 0
 
             safe_data = filtered_data[insert_columns].copy()
+            # K线 PK 含 adj_type: 输入未带时补 'none' 纳入插入列, 否则
+            # ON CONFLICT 目标缺一列与 PK 不匹配 -> Binder Error 整批回滚
+            if data_type == DataType.HISTORICAL_KLINE and 'adj_type' in table_columns \
+                    and 'adj_type' not in insert_columns:
+                safe_data['adj_type'] = 'none'
+                insert_columns = insert_columns + ['adj_type']
 
             # 构建insert_columns_str（排除updated_at和created_at，让数据库使用DEFAULT）
             # 使用双引号引用列名，确保DuckDB正确解析列名
@@ -2344,7 +2350,7 @@ class AssetSeparatedDatabaseManager:
                 
                 try:
                     # 开始事务
-                    conn.execute("BEGIN TRANSACTION")
+                    conn.execute("BEGIN TRANSACTION").fetchall()
                     started_transaction = True
 
                     # 构建批量UPSERT SQL（根据数据类型）
@@ -2357,6 +2363,10 @@ class AssetSeparatedDatabaseManager:
                         insert_fields = [col for col in insert_columns if col not in ['updated_at', 'created_at']]
                         
                         _pk=['symbol','data_source','timestamp','frequency','adj_type']
+                        # 输入未带 adj_type 时补 'none' 并纳入插入列, 否则
+                        # ON CONFLICT 目标缺一列与 PK 不匹配 -> Binder Error 整批回滚
+                        if 'adj_type' not in insert_fields:
+                            insert_fields = insert_fields + ['adj_type']
                         _upd=[c for c in insert_fields if c not in _pk]
                         _conf=', '.join(f'"{c}"' for c in _pk if c in insert_fields)
                         _set=', '.join(f'"{c}"=excluded."{c}"' for c in _upd)
@@ -2413,13 +2423,15 @@ class AssetSeparatedDatabaseManager:
 
                     # 执行批量插入
                     write_start = time.time()
-                    conn.execute(sql)
+                    # fetchall 消费结果, 否则连接留 unfinished result,
+                    # 同一连接下一批写入报 Resource In Use
+                    conn.execute(sql).fetchall()
                     write_duration = time.time() - write_start
                     write_speed = len(filtered_data) / write_duration if write_duration > 0 else 0
 
                     # 提交事务
                     if started_transaction:
-                        conn.execute("COMMIT")
+                        conn.execute("COMMIT").fetchall()
 
                     # 记录性能日志
                     if write_duration > 1.0:
@@ -2433,7 +2445,7 @@ class AssetSeparatedDatabaseManager:
                     # 回滚事务（确保数据一致性）
                     if started_transaction:
                         try:
-                            conn.execute("ROLLBACK")
+                            conn.execute("ROLLBACK").fetchall()
                             logger.error(f"[批量插入] 事务回滚: {e}")
                         except Exception as rollback_error:
                             logger.error(f"[批量插入] 回滚失败: {rollback_error}")

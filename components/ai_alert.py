@@ -68,6 +68,9 @@ class AIAlert:
                 return {'triggered': False, 'message': '条件不完整'}
 
             current_value = self._fetch_indicator_value(indicator, stock_code)
+            if current_value is None:
+                return {'triggered': False, 'message': f'{indicator} 数据不可用，未判定',
+                        'value': None}
 
             if operator == '>':
                 triggered = current_value > threshold
@@ -91,7 +94,7 @@ class AIAlert:
             logger.error(f"条件检查失败: {e}")
             return {'triggered': False, 'message': f'检查失败: {e}'}
 
-    def _fetch_indicator_value(self, indicator: str, stock_code: str = '') -> float:
+    def _fetch_indicator_value(self, indicator: str, stock_code: str = ''):
         """
         从真实数据源获取当前指标值，失败时降级到模拟数据
 
@@ -115,8 +118,10 @@ class AIAlert:
         except Exception as e:
             logger.debug(f"AI预测指标值获取失败，降级到模拟: {e}")
 
-        logger.warning(f"无法获取 {indicator} 的真实指标值，返回0.0作为降级值")
-        return 0.0
+        # R6: 0.0 fabricated a real value and could false-trigger
+        # price<threshold alerts. Unavailable is None.
+        logger.warning(f"无法获取 {indicator} 的真实指标值，本轮不判定")
+        return None
 
     def _fetch_from_data_manager(self, indicator: str, stock_code: str) -> float:
         """从统一数据管理器获取真实指标值"""

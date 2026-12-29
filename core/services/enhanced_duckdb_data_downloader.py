@@ -1215,8 +1215,14 @@ class EnhancedDuckDBDataDownloader:
             # R3: missing report_date must NOT be fabricated as today
             # (PIT poison: historical fundamentals look freshly reported).
             if 'report_date' not in df.columns or df['report_date'].isna().all():
-                logger.error(f"基本面缺 report_date, 拒绝落库 {symbol} {data_type}")
-                return
+                # 公告/评级用各自真实日期列派生 report_date, 不编造今天
+                for _dc in ('announcement_date', 'notice_date', 'date', 'rating_date'):
+                    if _dc in df.columns and df[_dc].notna().any():
+                        df['report_date'] = df[_dc]
+                        break
+                else:
+                    logger.error(f"基本面缺 report_date, 拒绝落库 {symbol} {data_type}")
+                    return
             if 'report_type' not in df.columns:
                 df['report_type'] = 'annual'
 

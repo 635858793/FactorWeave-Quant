@@ -309,9 +309,25 @@ class AISelectionBacktestService:
                 if eq is not None and len(eq): equities.append(eq.rename(sym)); last=r
             if not equities: raise ValueError("无可回测标的（逐股数据不足）")
             panel = pd.concat(equities,axis=1).sort_index().ffill()
-            combined = panel.mean(axis=1)  # equal-weight, cash implicitly in each sleeve
+            # R6: mean over sleeves present that bar (ffill only within a
+            # sleeve's own span via panel construction); metrics below are
+            # recomputed from the combined curve, not copied from the
+            # last sleeve.
+            combined = panel.mean(axis=1, skipna=True)
             backtest_result_data = dict(last); backtest_result_data['equity_curve']=combined
             backtest_result_data['per_symbol_count']=len(equities)
+            _cap = float(backtest_config.initial_capital)
+            _rets = combined.pct_change().dropna()
+            _dd = combined / combined.cummax() - 1.0
+            backtest_result_data.update({
+                'final_equity': float(combined.iloc[-1]),
+                'total_return': float(combined.iloc[-1] / _cap - 1.0),
+                'max_drawdown': float(abs(_dd.min())) if len(_dd) else 0.0,
+                'sharpe_ratio': float(_rets.mean() / _rets.std() * (252 ** 0.5))
+                    if len(_rets) > 1 and _rets.std() > 0 else 0.0,
+                'volatility': float(_rets.std() * (252 ** 0.5)) if len(_rets) > 1 else 0.0,
+                'metrics_source': 'combined_equal_weight_curve',
+            })
             
             # 6. 计算AI选股特有指标
             ai_selection_metrics = self._calculate_ai_selection_metrics(
@@ -934,7 +950,7 @@ class AISelectionBacktestService:
         +1 & fwd>0, or -1 & fwd<0. Last bar per symbol is unevaluable
         and excluded (counted in n_unevaluated)."""
         try:
-            out: Dict[str, Any] = {'method': 'next_bar_realised'}
+            out: Dict[str, Any] = {'method': 't_plus_1_to_t_plus_2_realised'}
             if ai_signals is None or ai_signals.empty or \
                     'ai_signal' not in ai_signals.columns:
                 return {**out, 'available': False, 'total_signals': 0}
@@ -946,15 +962,18 @@ class AISelectionBacktestService:
                 logger.warning("无close列, 无法计算真实后验准确率")
                 return {**out, 'available': False,
                         'reason': 'no_close_for_realised_return'}
+            # R6: engine executes at t+1 close, so the tradable return
+            # is t+1 -> t+2, not signal-day -> t+1.
             if 'symbol' in sig.columns and 'date' in sig.columns:
                 sig = sig.sort_values(['symbol', 'date'], kind='mergesort')
-                nxt = sig.groupby('symbol', sort=False)['close'].shift(-1)
+                _g = sig.groupby('symbol', sort=False)['close']
+                nxt, base = _g.shift(-2), _g.shift(-1)
             elif 'date' in sig.columns:
                 sig = sig.sort_values('date', kind='mergesort')
-                nxt = sig['close'].shift(-1)
+                nxt, base = sig['close'].shift(-2), sig['close'].shift(-1)
             else:
-                nxt = sig['close'].shift(-1)
-            fwd = nxt / sig['close'].astype(float) - 1.0
+                nxt, base = sig['close'].shift(-2), sig['close'].shift(-1)
+            fwd = nxt / base.astype(float) - 1.0
             ev = sig[(sig['ai_signal'] != 0) & fwd.notna()]
             fwd_ev = fwd.loc[ev.index]
             out['n_evaluated'] = int(len(ev))

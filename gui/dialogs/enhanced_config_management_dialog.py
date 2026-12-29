@@ -366,7 +366,7 @@ class TradingInterfaceConfigWidget(QWidget):
 
         # 简化的连接测试
         if config.interface_type == "simulation":
-            QMessageBox.information(self, "连接测试", "模拟交易接口连接正常")
+            QMessageBox.information(self, "连接测试", "模拟交易接口未做连接测试（本地模拟无需连接）")
         elif not config.api_endpoint:
             QMessageBox.warning(self, "连接测试", "请填写API端点")
         elif not config.api_key:

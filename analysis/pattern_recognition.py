@@ -169,7 +169,7 @@ def _validate_ast(code: str) -> None:
                 'read_pickle','read_csv','eval','query','apply','map','pipe',
                 'mro','subclasses','bases','base','dict','class'}:
                 raise ValueError(f"算法代码不允许访问属性: {node.attr}")
-        if isinstance(node, ast.Name) and node.id in {'pd','np','scipy_signal','eval','exec','open','__import__','getattr','setattr','globals','locals','vars','dir','type','object','compile','input','breakpoint'}:
+        if isinstance(node, ast.Name) and node.id in {'eval','exec','open','__import__','getattr','setattr','globals','locals','vars','dir','type','object','compile','input','breakpoint'}:
             raise ValueError(f"算法代码不允许名称: {node.id}")
         if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Pow):
             raise ValueError("算法代码不允许幂运算(防DoS)")
@@ -330,14 +330,21 @@ class PatternRecognizer(BasePatternRecognizer):
             except ImportError:
                 has_scipy = False
 
+            # R6: Track2 算法代码约定可用 pd/np/create_result (种子算法
+            # 14 处 create_result), 此前沙箱未注入 -> NameError 静默空结果。
             local_vars = {
                 'kdata': kdata,
                 'results': results,
+                'pd': pd,
+                'np': np,
                 'PatternResult': PatternResult,
                 'SignalType': SignalType,
+                'create_result': self.create_result,
                 'get_datetime_val': get_datetime_val,
                 'trend': trend,
             }
+            if has_scipy:
+                local_vars['scipy_signal'] = scipy_signal
 
             # R245 修复: 白名单加入中文全角标点 (：，。（）、；·—…“”‘’)
             # 原因: 多个 algorithm_code 的注释含全角标点，此前会被误判为非法字符而静默跳过执行。

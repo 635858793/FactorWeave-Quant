@@ -1077,8 +1077,9 @@ class TradingService(BaseService, ModeAwareMixin):
                 from .strategy_service import StrategyService
                 strategy_service = container.resolve(StrategyService)
                 
-                if strategy_service and strategy_id in strategy_service._strategy_configs:
-                    config = strategy_service._strategy_configs[strategy_id]
+                _cfg = strategy_service.get_strategy_config(strategy_id) if strategy_service else None
+                if _cfg is not None:
+                    config = _cfg
                     
                     # 返回策略状态信息
                     return {

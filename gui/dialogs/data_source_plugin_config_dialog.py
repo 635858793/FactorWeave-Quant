@@ -1932,11 +1932,11 @@ class DataSourcePluginConfigDialog(BaseDialog):
                                     results.append(error_result)
                                     self.test_progress.emit(i + 1, error_result)
 
-                        self.test_complete.emit(progress)
+                        self.test_complete.emit((progress, results))
 
                     except Exception as e:
                         self.logger.error(f"服务器测试过程出错: {e}")
-                        self.test_complete.emit(progress)
+                        self.test_complete.emit((progress, []))
 
                 def _test_single_server(self, server):
                     """测试单个服务器"""
@@ -2144,15 +2144,17 @@ class DataSourcePluginConfigDialog(BaseDialog):
         except Exception as e:
             self.logger.error(f"更新测试进度失败: {e}")
 
-    def _on_test_complete(self, progress_dialog):
-        """测试完成"""
+    def _on_test_complete(self, payload):
+        """测试完成 (R6: 带成功/失败计数)"""
         try:
+            progress_dialog, results = payload if isinstance(payload, tuple) else (payload, [])
             progress_dialog.close()
-
+            ok = sum(1 for r in results if r.get("status") not in ("error", "failed"))
             from PyQt5.QtWidgets import QMessageBox
-            QMessageBox.information(self, "完成", "所有服务器连接测试已完成")
-
-            self.logger.info("服务器连接测试完成")
+            QMessageBox.information(
+                self, "测试完成",
+                f"服务器连接测试完成: 成功 {ok} / 共 {len(results)}，失败 {len(results) - ok}")
+            self.logger.info(f"服务器连接测试完成: {ok}/{len(results)}")
 
         except Exception as e:
             self.logger.error(f"处理测试完成事件失败: {e}")
@@ -2475,7 +2477,7 @@ class DataSourcePluginConfigDialog(BaseDialog):
             from PyQt5.QtWidgets import QMessageBox
             show_user_error(self, "错误", e, context='启动TDX服务器获取失败:', level='critical')
 
-    def _on_tdx_servers_fetched(self, servers, progress_dialog):
+    def _on_tdx_servers_fetched(self, servers, progress_dialog, is_fallback=False):
         """TDX服务器获取完成"""
         try:
             progress_dialog.close()
@@ -2507,7 +2509,7 @@ class DataSourcePluginConfigDialog(BaseDialog):
             self.logger.info(f"成功获取并添加了 {len(servers)} 个TDX服务器")
 
             from PyQt5.QtWidgets import QMessageBox
-            QMessageBox.information(self, "成功", f"已获取到 {len(servers)} 个真实的TDX服务器地址")
+            QMessageBox.information(self, "成功", f"已加载 {len(servers)} 个{'默认' if is_fallback else '在线获取的'}TDX服务器地址")
 
         except Exception as e:
             from PyQt5.QtWidgets import QMessageBox
@@ -2532,7 +2534,7 @@ class DataSourcePluginConfigDialog(BaseDialog):
                 def close(self):
                     pass
 
-            self._on_tdx_servers_fetched(fallback_servers, DummyProgress())
+            self._on_tdx_servers_fetched(fallback_servers, DummyProgress(), is_fallback=True)
 
             from PyQt5.QtWidgets import QMessageBox
             QMessageBox.warning(self, "警告", f"在线获取TDX服务器失败: {error_msg}\n已加载默认服务器列表")
@@ -2569,19 +2571,33 @@ class DataSourcePluginConfigDialog(BaseDialog):
             show_user_error(self, "错误", e, context='测试服务器连接失败:', level='critical')
 
     def _save_server_config(self):
-        """保存服务器配置"""
+        """保存服务器配置 (R6: 真落盘并回读校验)"""
         try:
             addresses_text = self.server_addresses_edit.text().strip()
-
-            if addresses_text:
-                # 这里可以保存到插件配置或数据库
-                from PyQt5.QtWidgets import QMessageBox
-                QMessageBox.information(self, "成功", "服务器配置已保存")
-                self.logger.info(f"已保存插件 {self.source_id} 的服务器配置: {addresses_text}")
-            else:
+            if not addresses_text:
                 from PyQt5.QtWidgets import QMessageBox
                 QMessageBox.warning(self, "警告", "请先输入服务器地址")
-
+                return
+            import json
+            from pathlib import Path
+            cfg_path = Path("config") / "server_addresses.json"
+            cfg_path.parent.mkdir(parents=True, exist_ok=True)
+            data = {}
+            if cfg_path.exists():
+                try:
+                    data = json.loads(cfg_path.read_text(encoding="utf-8"))
+                except Exception:
+                    data = {}
+            data[str(self.source_id)] = [a.strip() for a in addresses_text.split(";") if a.strip()]
+            tmp = cfg_path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+            tmp.replace(cfg_path)
+            saved = json.loads(cfg_path.read_text(encoding="utf-8"))
+            if saved.get(str(self.source_id)) != data[str(self.source_id)]:
+                raise IOError("回读校验不一致")
+            from PyQt5.QtWidgets import QMessageBox
+            QMessageBox.information(self, "成功", f"服务器配置已保存到 {cfg_path}")
+            self.logger.info(f"已保存插件 {self.source_id} 的服务器配置到 {cfg_path}")
         except Exception as e:
             from PyQt5.QtWidgets import QMessageBox
             show_user_error(self, "错误", e, context='保存服务器配置失败:', level='critical')

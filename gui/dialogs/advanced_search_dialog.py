@@ -554,7 +554,7 @@ class AdvancedSearchDialog(BaseDialog):
 
         # 显示错误信息
         self.result_label.setText("搜索失败")
-        QMessageBox.critical(self, "搜索错误", f"搜索失败: {error_msg}")
+        show_user_error(self, "搜索错误", error_msg, context='搜索失败:')
 
     def _reset_conditions(self):
         """重置搜索条件"""

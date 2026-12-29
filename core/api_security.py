@@ -50,7 +50,10 @@ class SecurityMiddleware:
             return False
         if data.get("success") is False:
             return True
-        return data.get("result") == "error" or data.get("status") == "error"
+        if data.get("error"):
+            return True  # R6: {error: ...} 形状
+        return (data.get("result") == "error"
+                or data.get("status") in ("error", "degraded", "unavailable"))
 
     async def __call__(self, scope, receive, send):
         if scope.get("type") != "http":
@@ -61,22 +64,26 @@ class SecurityMiddleware:
             await self.app(scope, receive, send)
             return
 
-        client = scope.get("client") or ("unknown", 0)
-        if not self._rate_limit_check(client[0] if client else "unknown"):
-            await self._send_json(send, 429, {"detail": "Rate limit exceeded. Max 60 requests per minute."})
-            return
         _cl = self._header(scope, b"content-length")
         if _cl and _cl.isdigit() and int(_cl) > self.MAX_BODY_BYTES:
             await self._send_json(send, 413, {"detail": "Request body too large"})
             return
         tenant = self._tenants.authenticate(self._header(scope, b"x-api-key"))
+        # R6: 限流按租户(反代后全体共享 IP 桶会互相 DoS); 未鉴权按 IP 单独桶
+        client = scope.get("client") or ("unknown", 0)
+        _rl_key = (f"tenant:{tenant.tenant_id}" if tenant is not None
+                   else f"ip:{client[0] if client else 'unknown'}")
+        if not self._rate_limit_check(_rl_key):
+            await self._send_json(send, 429, {"detail": "Rate limit exceeded. Max 60 requests per minute."})
+            return
         if tenant is None:
             await self._send_json(send, 401, {"detail": "Invalid or missing API key"})
             return
-        is_admin_path = (path == "/api/sector/fund-flow/import"
-                         or path == "/api/hybrid/cache"
-                         or path.startswith("/api/hybrid/cache/")
-                         or path.startswith("/api/strategy/performance/"))
+        _norm = path.rstrip("/") or "/"  # R6: 尾斜杠归一, 防 307 绕检查/误扣
+        is_admin_path = (_norm == "/api/sector/fund-flow/import"
+                         or _norm == "/api/hybrid/cache"
+                         or _norm.startswith("/api/hybrid/cache/")
+                         or _norm.startswith("/api/strategy/performance/"))
         if is_admin_path and getattr(tenant, "tenant_id", None) != "legacy":
             await self._send_json(send, 403, {"detail": "Admin scope required"})
             return
@@ -108,7 +115,7 @@ class SecurityMiddleware:
                         "more_body": False}
             return await receive()
 
-        is_usage = path == "/api/usage"
+        is_usage = _norm == "/api/usage" or tenant.tenant_id == "legacy"  # R6: 管理员豁免计量
         if is_usage:
             _allowed, usage = self._tenants.check_quota(tenant)
         else:
@@ -180,6 +187,6 @@ class SecurityMiddleware:
         except Exception:
             _refund_once()
             raise
-        if status_holder["status"] >= 400:
+        if status_holder["status"] >= 300:  # R6: 3xx 重定向也退款, 只对 2xx 计费
             _refund_once()
 

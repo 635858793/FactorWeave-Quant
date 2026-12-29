@@ -102,15 +102,19 @@ def calculate_ema_jit(prices: 'np.ndarray', period: int) -> 'np.ndarray':
         指数移动平均数组
     """
     n = len(prices)
-    ema = np.zeros(n, dtype=np.float64)
+    ema = np.full(n, np.nan, dtype=np.float64)
     if n == 0 or period <= 0:
         return ema
     multiplier = 2.0 / (period + 1.0)
 
-    ema[0] = prices[0]
+    # R6: warmup bars are NaN (seeded internally), not tradable values.
+    state = prices[0]
     for i in range(1, n):
-        ema[i] = (prices[i] - ema[i - 1]) * multiplier + ema[i - 1]
-    
+        state = (prices[i] - state) * multiplier + state
+        if i >= period - 1:
+            ema[i] = state
+    if period == 1:
+        ema[0] = prices[0]
     return ema
 
 @njit(cache=True, fastmath=True)
@@ -185,21 +189,21 @@ def calculate_macd_jit(prices: 'np.ndarray', fast_period: int = 12, slow_period:
     Returns:
         (MACD, Signal, Histogram)
     """
-    # 计算快速EMA
     fast_ema = calculate_ema_jit(prices, fast_period)
-    
-    # 计算慢速EMA
     slow_ema = calculate_ema_jit(prices, slow_period)
-    
-    # 计算MACD线
     macd = fast_ema - slow_ema
-    
-    # 计算信号线
-    signal = calculate_ema_jit(macd, signal_period)
-    
-    # 柱状图: 2*(DIF-DEA), Chinese-software convention used app-wide
+    # signal EMA over the valid MACD segment only
+    signal = np.full(len(prices), np.nan, dtype=np.float64)
+    _start = slow_period - 1
+    if len(prices) > _start:
+        _seg = calculate_ema_jit(macd[_start:], signal_period)
+        signal[_start:] = _seg
     histogram = 2.0 * (macd - signal)
-    
+    _warm = slow_period + signal_period - 2
+    if _warm > 0:
+        macd[:_warm] = np.nan
+        signal[:_warm] = np.nan
+        histogram[:_warm] = np.nan
     return macd, signal, histogram
 
 @njit(cache=True, fastmath=True, parallel=True)
@@ -222,7 +226,7 @@ def calculate_bollinger_bands_jit(prices: 'np.ndarray', period: int = 20, num_st
     for i in prange(period - 1, n):
         window = prices[i - period + 1:i + 1]
         middle[i] = np.mean(window)
-        std = np.std(window)
+        std = np.std(window, ddof=1) if period > 1 else 0.0  # match pandas
         upper[i] = middle[i] + num_std * std
         lower[i] = middle[i] - num_std * std
     

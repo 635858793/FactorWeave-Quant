@@ -219,7 +219,7 @@ class AutoTrainingPipeline:
                 self._training_history.append(result)
             
             # 发布事件
-            await self._event_bus.publish("auto_training.completed",
+            self._event_bus.publish("auto_training.completed",
                 training_id=training_id,
                 status=result.status.value,
                 metrics=metrics,
@@ -239,7 +239,7 @@ class AutoTrainingPipeline:
             result.duration_seconds = (result.completed_at - start_time).total_seconds()
             
             # 发布事件
-            await self._event_bus.publish("auto_training.failed",
+            self._event_bus.publish("auto_training.failed",
                 training_id=training_id,
                 error=str(e)
             )
