@@ -158,13 +158,13 @@ def test_visualization_mock():
         print("可视化功能测试完成")
         print("=" * 60)
 
-        return True
+        return
 
     except Exception as e:
         print(f"\n❌ 测试失败: {e}")
         import traceback
         traceback.print_exc()
-        return False
+        assert False, 'legacy return False'
 
 
 if __name__ == "__main__":

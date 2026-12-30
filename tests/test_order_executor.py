@@ -715,6 +715,10 @@ class TestOrderExecutorEdgeCases:
 
         result = executor.submit_order(order)
 
+        # default 账户无法解析真实账户时必须拒单, 不得降级串户/假成功
+        assert result.status == ExecutionStatus.FAILED
+        assert order.order_status == OrderStatus.PENDING
+
     def test_submit_order_with_large_amount(self, executor, mock_repository, mock_service_container):
         """测试大额订单"""
         order = Order(
@@ -742,6 +746,11 @@ class TestOrderExecutorEdgeCases:
         ]
 
         result = executor.submit_order(order)
+
+        # 账户/策略均不存在的大额订单必须拒单且状态不变
+        assert result.status == ExecutionStatus.FAILED
+        assert result.error_code == 'ACCOUNT_NOT_FOUND'
+        assert order.order_status == OrderStatus.PENDING
 
     def test_concurrent_order_submission(self, executor, mock_repository, mock_event_bus):
         """测试并发订单提交"""
@@ -817,19 +826,19 @@ class TestOrderValidator:
         )
 
         error = executor._validate_order_integrity(order)
-        assert error is not None
+        assert error is not None and '价格' in error
 
     def test_validate_order_integrity_invalid_price(self, executor, sample_order):
         """测试无效价格"""
         sample_order.order_price = -10.0
         error = executor._validate_order_integrity(sample_order)
-        assert error is not None
+        assert error is not None and '价格' in error and '-10' in error
 
     def test_validate_order_integrity_invalid_quantity(self, executor, sample_order):
         """测试无效数量"""
         sample_order.order_quantity = -100
         error = executor._validate_order_integrity(sample_order)
-        assert error is not None
+        assert error is not None and '数量' in error and '-100' in error
 
 
 class TestPreTradeRiskCheck:

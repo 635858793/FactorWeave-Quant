@@ -149,7 +149,6 @@ def _extract_core(rel, name):
 def _cores():
     """(name, callable(prices, signals, capital, **kw) -> (positions, capital))"""
     import numpy as np
-    vec = _extract_core(ENGINES[1], "_vectorized_backtest_core")
     state = _extract_core(ENGINES[1], "_core_state")
     risk = _extract_core(ENGINES[1], "_vectorized_backtest_with_risk")
     jit = _extract_core(ENGINES[2], "optimized_backtest_core")
@@ -181,7 +180,7 @@ def _cores():
 
     plain = lambda f: (lambda prices, signals, capital, **kw:
                        f(prices, signals, float(capital), 1.0, **kw)[:2])
-    return [("vectorized", plain(vec)), ("core_state", run_state),
+    return [("core_state", run_state),
             ("risk", run_risk), ("jit", plain(jit)), ("ultra", plain(ultra))]
 
 

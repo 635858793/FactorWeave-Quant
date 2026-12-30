@@ -32,7 +32,7 @@ def create_test_kdata(length=100):
     return df
 
 
-def test_pattern_manager():
+def _check_pattern_manager():
     """测试PatternManager"""
     print("\n=== 测试 PatternManager ===")
     
@@ -49,7 +49,7 @@ def test_pattern_manager():
     print(f"获取到 {len(categories)} 个类别: {categories}")
     
     # 测试获取单个形态配置
-    test_patterns = ['pennant', 'expanding_triangle', 'flag']
+    test_patterns = ['doji', 'hammer', 'marubozu']
     for pattern_name in test_patterns:
         config = pm.get_pattern_config(pattern_name)
         if config:
@@ -68,7 +68,7 @@ def pm():
     return PatternManager()
 
 
-def test_pattern_recognition(pm):
+def _check_pattern_recognition(pm):
     """测试形态识别器"""
     print("\n=== 测试形态识别器 ===")
     
@@ -82,7 +82,7 @@ def test_pattern_recognition(pm):
     recognizer = EnhancedPatternRecognizer(debug_mode=True)
     
     # 测试指定形态类型
-    pattern_types = ['pennant', 'expanding_triangle', 'flag', 'rising_wedge', 'falling_wedge']
+    pattern_types = ['doji', 'hammer', 'marubozu', 'double_top', 'double_bottom']
     print(f"\n识别形态: {pattern_types}")
     
     # 执行识别
@@ -101,40 +101,25 @@ def test_pattern_recognition(pm):
 
 
 def test_pattern_algorithm():
-    """测试形态算法"""
-    print("\n=== 测试形态算法执行 ===")
-    
+    """形态配置真实存在、成功率无实测为None、识别返回列表且置信在[0,1]"""
     from analysis.pattern_manager import PatternManager
-    
+    from analysis.pattern_recognition import EnhancedPatternRecognizer
+
     pm = PatternManager()
-    
-    # 获取一个形态配置
-    config = pm.get_pattern_config('pennant')
-    if not config:
-        print("未找到 pennant 形态配置")
-        return
-    
-    print(f"形态: {config.name} ({config.english_name})")
-    print(f"  algorithm_code: {config.algorithm_code[:100] if config.algorithm_code else 'None'}...")
-    
-    # 创建测试数据
-    kdata = create_test_kdata(50)
-    
-    # 尝试执行算法
-    if config.algorithm_code:
-        try:
-            from analysis.pattern_base import PatternAlgorithmFactory
-            recognizer = PatternAlgorithmFactory.create(config)
-            
-            if recognizer:
-                results = recognizer.recognize(kdata)
-                print(f"算法执行成功，返回 {len(results)} 个结果")
-            else:
-                print("无法创建识别器")
-        except Exception as e:
-            print(f"算法执行失败: {e}")
-    else:
-        print("该形态没有算法代码")
+    config = pm.get_pattern_config('doji')
+    assert config is not None
+    assert config.english_name == 'doji'
+    # 无已结算历史样本时成功率必须为None,不得是种子编造值
+    assert config.success_rate is None
+    assert pm.get_pattern_config('pennant') is None  # 未注册形态不编造配置
+
+    recognizer = EnhancedPatternRecognizer(debug_mode=False)
+    results = recognizer.identify_patterns(
+        create_test_kdata(100), confidence_threshold=0.5,
+        pattern_types=['doji', 'hammer', 'marubozu'])
+    assert isinstance(results, list)
+    for r in results:
+        assert 0.0 <= r.confidence <= 1.0
 
 
 if __name__ == '__main__':
@@ -143,10 +128,10 @@ if __name__ == '__main__':
     print("=" * 50)
     
     # 测试1: PatternManager
-    pm = test_pattern_manager()
+    pm = _check_pattern_manager()
     
     # 测试2: 形态识别器
-    results = test_pattern_recognition(pm)
+    results = _check_pattern_recognition(pm)
     
     # 测试3: 形态算法
     test_pattern_algorithm()
@@ -154,3 +139,18 @@ if __name__ == '__main__':
     print("\n" + "=" * 50)
     print("测试完成")
     print("=" * 50)
+
+
+def test_pattern_manager():
+    result = _check_pattern_manager()
+    patterns = result.get_all_patterns(active_only=True)
+    assert len(patterns) >= 20
+    assert {p.english_name for p in patterns} >= {'doji', 'hammer', 'double_top'}
+    assert all(p.success_rate is None for p in patterns)
+
+
+def test_pattern_recognition(pm):
+    result = _check_pattern_recognition(pm)
+    assert isinstance(result, list)
+    for r in result:
+        assert 0.0 <= r.confidence <= 1.0

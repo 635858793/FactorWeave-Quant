@@ -67,13 +67,13 @@ def test_resolve_account_without_strategy_manager():
         logger.info("测试完成：订单执行器在没有 StrategyManager 的情况下正常工作")
         logger.info("=" * 60)
         
-        return True
+        return
         
     except Exception as e:
         logger.error(f"❌ 测试失败: {e}")
         import traceback
         traceback.print_exc()
-        return False
+        assert False, 'legacy return False'
 
 
 if __name__ == "__main__":

@@ -184,7 +184,7 @@ def test_sync_functionality():
     logger.info("所有测试通过！")
     logger.info("=" * 60)
 
-    return True
+    return
 
 
 if __name__ == "__main__":

@@ -88,10 +88,14 @@ def test_baostock_minute_time_and_is_st_unknown():
     assert out2['prev_close'].iloc[0] == 10.2
 
 
-def test_baostock_unknown_adjustment_rejected():
-    from plugins.data_sources.stock.baostock_plugin import BaostockPlugin
-    plugin = BaostockPlugin()
-    assert plugin.get_kdata('600519', adjustment='bogus').empty
+def test_baostock_unknown_adjustment_rejected(monkeypatch):
+    import plugins.data_sources.stock.baostock_plugin as mod
+    monkeypatch.setattr(mod, 'BAOSTOCK_AVAILABLE', True)
+    plugin = mod.BaostockPlugin()
+    before = plugin._stats['total_requests']
+    out = plugin.get_kdata('600519', adjustment='bogus')
+    assert out.empty
+    assert plugin._stats['total_requests'] == before + 1
 
 
 def test_eastmoney_pagination_volume_and_health():

@@ -23,7 +23,7 @@ def test_ctpbee_import():
         logger.info(f"  CtpbeeApi: {CtpbeeApi}")
         logger.info(f"  Direction: {Direction}")
         logger.info(f"  Offset: {Offset}")
-        return True
+        return
     except ImportError as e:
         import pytest
         pytest.skip(f"ctpbee 未安装(可选依赖): {e}")
@@ -35,10 +35,10 @@ def test_ctp_market_interface_import():
         from core.trading.interfaces.ctp_market_interface import CTPMarketInterface, CTP_AVAILABLE, MarketDataApi
         logger.info("✓ CTP行情接口导入成功")
         logger.info(f"  CTP_AVAILABLE: {CTP_AVAILABLE}")
-        return True
+        return
     except Exception as e:
         logger.error(f"✗ CTP行情接口导入失败: {e}")
-        return False
+        assert False, 'legacy return False'
 
 
 def test_ctp_trading_interface_import():
@@ -47,10 +47,10 @@ def test_ctp_trading_interface_import():
         from core.trading.interfaces.ctp_trading_interface import CTPTradingInterface, CTP_AVAILABLE, TradingApi
         logger.info("✓ CTP交易接口导入成功")
         logger.info(f"  CTP_AVAILABLE: {CTP_AVAILABLE}")
-        return True
+        return
     except Exception as e:
         logger.error(f"✗ CTP交易接口导入失败: {e}")
-        return False
+        assert False, 'legacy return False'
 
 
 def test_ctp_config():
@@ -74,12 +74,12 @@ def test_ctp_config():
         assert config.use_simulation == True
         
         logger.info("✓ CTP配置测试通过")
-        return True
+        return
     except AssertionError:
         raise
     except Exception as e:
         logger.error(f"✗ CTP配置测试失败: {e}")
-        return False
+        assert False, 'legacy return False'
 
 
 def test_ctp_market_interface_init():
@@ -103,12 +103,12 @@ def test_ctp_market_interface_init():
         assert market_interface._logged_in == False
         
         logger.info("✓ CTP行情接口初始化测试通过")
-        return True
+        return
     except AssertionError:
         raise
     except Exception as e:
         logger.error(f"✗ CTP行情接口初始化测试失败: {e}")
-        return False
+        assert False, 'legacy return False'
 
 
 def test_ctp_trading_interface_init():
@@ -132,12 +132,12 @@ def test_ctp_trading_interface_init():
         assert trading_interface._logged_in == False
         
         logger.info("✓ CTP交易接口初始化测试通过")
-        return True
+        return
     except AssertionError:
         raise
     except Exception as e:
         logger.error(f"✗ CTP交易接口初始化测试失败: {e}")
-        return False
+        assert False, 'legacy return False'
 
 
 def test_trading_service_ctp_support():
@@ -155,21 +155,21 @@ def test_trading_service_ctp_support():
         assert hasattr(trading_service, 'get_ctp_quote')
         
         logger.info("✓ TradingService CTP支持测试通过")
-        return True
+        return
     except ImportError as e:
         if "numpy" in str(e).lower() or "dtype size changed" in str(e):
             logger.warning(f"⚠ TradingService测试跳过(numpy版本兼容问题): {e}")
-            return True
+            return
         logger.error(f"✗ TradingService CTP支持测试失败: {e}")
-        return False
+        assert False, 'legacy return False'
     except AssertionError:
         raise
     except Exception as e:
         if "numpy" in str(e).lower() or "dtype size changed" in str(e):
             logger.warning(f"⚠ TradingService测试跳过(numpy版本兼容问题): {e}")
-            return True
+            return
         logger.error(f"✗ TradingService CTP支持测试失败: {e}")
-        return False
+        assert False, 'legacy return False'
 
 
 def test_simnow_config():
@@ -190,12 +190,12 @@ def test_simnow_config():
         assert account.account_id.startswith("simnow_")
         
         logger.info("✓ SimNow配置测试通过")
-        return True
+        return
     except AssertionError:
         raise
     except Exception as e:
         logger.error(f"✗ SimNow配置测试失败: {e}")
-        return False
+        assert False, 'legacy return False'
 
 
 def run_all_tests():

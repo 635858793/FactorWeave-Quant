@@ -237,10 +237,10 @@ def test_vwap_calculation():
     # 验证结果
     if abs(actual_vwap - expected_vwap) < 0.01:
         print("VWAP计算正确")
-        return True
+        return
     else:
         print(f"❌ VWAP计算错误，差异: {abs(actual_vwap - expected_vwap):.4f}")
-        return False
+        assert False, 'legacy return False'
 
 
 def test_twap_calculation():
@@ -296,10 +296,10 @@ def test_twap_calculation():
     # 验证结果应该在合理范围内
     if 100.0 <= twap <= 102.0:
         print("TWAP计算正确")
-        return True
+        return
     else:
         print(f"❌ TWAP计算错误，超出合理范围")
-        return False
+        assert False, 'legacy return False'
 
 
 def test_buy_sell_pressure_calculation():
@@ -362,7 +362,7 @@ def test_buy_sell_pressure_calculation():
         print(f"❌ 平衡状态计算错误")
         test3_passed = False
     
-    return test1_passed and test2_passed and test3_passed
+    assert (test1_passed and test2_passed and test3_passed); return
 
 
 def test_order_flow_imbalance_calculation():
@@ -425,7 +425,7 @@ def test_order_flow_imbalance_calculation():
         print(f"❌ 完全平衡计算错误")
         test3_passed = False
     
-    return test1_passed and test2_passed and test3_passed
+    assert (test1_passed and test2_passed and test3_passed); return
 
 
 def test_edge_cases():
@@ -477,7 +477,7 @@ def test_edge_cases():
         print("❌ 零成交量处理错误")
         test2_passed = False
     
-    return test1_passed and test2_passed
+    assert (test1_passed and test2_passed); return
 
 
 def main():

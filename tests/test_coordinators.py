@@ -330,14 +330,17 @@ class TestBaseCoordinatorEnsureMethods:
             event_bus=mock_event_bus
         )
         coordinator.initialize()
-        coordinator._ensure_initialized()
+        coordinator._ensure_initialized()  # 已初始化不得抛
+        assert coordinator.initialized is True
+        assert coordinator.disposed is False
 
     def test_ensure_not_disposed_when_not_disposed(self, mock_service_container, mock_event_bus):
         coordinator = TestConcreteCoordinator(
             service_container=mock_service_container,
             event_bus=mock_event_bus
         )
-        coordinator._ensure_not_disposed()
+        coordinator._ensure_not_disposed()  # 未 dispose 不得抛
+        assert coordinator.disposed is False
 
     def test_ensure_not_disposed_when_disposed(self, mock_service_container, mock_event_bus):
         coordinator = TestConcreteCoordinator(

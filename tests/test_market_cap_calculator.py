@@ -350,7 +350,11 @@ class TestMarketCapCalculatorFactory:
         
         calculator = factory.get_calculator(AssetType.STOCK_A)
         assert isinstance(calculator, StockMarketCapCalculator)
-        
+        # 行为断言:市值=价×总股本,缺股本不编造
+        assert calculator.calculate(10.0, {'total_shares': 1000}).market_cap == 10000
+        assert calculator.supports_asset_type(AssetType.STOCK_A) is True
+        assert calculator.calculate(10.0, {}).market_cap is None
+
         calculator = factory.get_calculator(AssetType.STOCK_HK)
         assert isinstance(calculator, StockMarketCapCalculator)
     

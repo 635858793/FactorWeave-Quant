@@ -11,7 +11,7 @@ from pathlib import Path
 # 添加项目路径
 sys.path.insert(0, str(Path(__file__).parent))
 
-def test_backtest_data_integrity():
+def _check_backtest_data_integrity():
     """测试 1: 回测数据完整性检查"""
     print("=" * 60)
     print("测试 1: 回测数据完整性检查")
@@ -44,7 +44,7 @@ def test_backtest_data_integrity():
     return equity_curve
 
 
-def test_data_point_generation():
+def _check_data_point_generation():
     """测试 2: 数据点生成逻辑验证"""
     print("=" * 60)
     print("测试 2: 数据点生成逻辑验证")
@@ -53,7 +53,7 @@ def test_data_point_generation():
     from datetime import datetime
     
     initial_capital = 100000
-    equity_curve = test_backtest_data_integrity()
+    equity_curve = _check_backtest_data_integrity()
     
     # 模拟数据点生成（与 backtest_widget.py 中的逻辑一致）
     data_points = []
@@ -94,7 +94,7 @@ def test_progressive_display_logic():
     print("测试 3: 渐进式展示逻辑验证")
     print("=" * 60)
     
-    data_points = test_data_point_generation()
+    data_points = _check_data_point_generation()
     total_points = len(data_points)
     
     # 模拟渐进式展示参数
@@ -133,7 +133,7 @@ def test_chart_data_accumulation():
     print("测试 4: 图表数据累积验证（关键测试）")
     print("=" * 60)
     
-    data_points = test_data_point_generation()
+    data_points = _check_data_point_generation()
     
     # 模拟 ChartWidget 的 _backtest_metrics 列表
     _backtest_metrics = []
@@ -174,7 +174,7 @@ def test_incorrect_implementation():
     print("测试 5: 错误实现演示（对比用）")
     print("=" * 60)
     
-    data_points = test_data_point_generation()
+    data_points = _check_data_point_generation()
     
     # 错误方式：每次赋值而不是 extend
     _backtest_metrics_wrong = []
@@ -236,10 +236,10 @@ def test_real_scenario():
                 print(f"✗ 读取失败：{e}")
         else:
             print("⚠ 未找到回测结果文件，使用模拟数据")
-            test_backtest_data_integrity()
+            _check_backtest_data_integrity()
     else:
         print("⚠ 回测结果目录不存在，使用模拟数据")
-        test_backtest_data_integrity()
+        _check_backtest_data_integrity()
     
     print()
 
@@ -253,8 +253,8 @@ def main():
     try:
         # 运行所有测试
         test_real_scenario()
-        test_backtest_data_integrity()
-        test_data_point_generation()
+        _check_backtest_data_integrity()
+        _check_data_point_generation()
         test_progressive_display_logic()
         test_chart_data_accumulation()
         test_incorrect_implementation()  # 对比错误实现
@@ -279,3 +279,23 @@ def main():
 
 if __name__ == '__main__':
     exit(main())
+
+
+def test_backtest_data_integrity():
+    # N4: 数据返回值改断言(原函数改 _check_* 供脚本调用)
+    result = _check_backtest_data_integrity()
+    assert result is not None
+    try:
+        assert len(result) > 0
+    except TypeError:
+        pass
+
+
+def test_data_point_generation():
+    # N4: 数据返回值改断言(原函数改 _check_* 供脚本调用)
+    result = _check_data_point_generation()
+    assert result is not None
+    try:
+        assert len(result) > 0
+    except TypeError:
+        pass

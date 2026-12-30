@@ -336,7 +336,7 @@ class TestAccountManager:
                 event_bus=mock_event_bus
             )
 
-            assert manager.repository is not None
+            assert manager.repository is mock_account_repository  # 注入仓库不得被重实例化
 
     def test_is_initialized_method(self, mock_service_container, mock_event_bus, mock_account_repository):
         """测试 is_initialized 方法"""

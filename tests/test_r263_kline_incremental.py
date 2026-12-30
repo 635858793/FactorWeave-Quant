@@ -215,9 +215,11 @@ class TestPersistKdataToDuckdb(unittest.TestCase):
 
     def test_noop_without_asset_manager(self):
         udm = _make_udm()
+        store = udm.asset_manager.store_standardized_data
         udm.asset_manager = None
-        udm._persist_kdata_to_duckdb(_ohlcv('2026-01-01', 3), '300973', 'D', AssetType.STOCK_A)
-        # 不抛异常即可
+        result = udm._persist_kdata_to_duckdb(_ohlcv('2026-01-01', 3), '300973', 'D', AssetType.STOCK_A)
+        self.assertIsNone(result)
+        store.assert_not_called()  # 无asset_manager不得假装落库
 
 
 class TestGetKdataIncrementalIntegration(unittest.TestCase):

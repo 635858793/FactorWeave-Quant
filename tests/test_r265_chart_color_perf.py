@@ -290,4 +290,8 @@ class TestMacdHistCollection:
     def test_no_crash_without_indicators(self):
         w = indicator_mod.IndicatorMixin()
         w.active_indicators = []
-        w._render_indicators(make_kdata(50), x=np.arange(50))  # 不应抛异常
+        w.indicator_ax = MagicMock()
+        assert w._render_indicators(make_kdata(50), x=np.arange(50)) is None
+        w.indicator_ax.plot.assert_not_called()
+        w.indicator_ax.add_collection.assert_not_called()
+        w.indicator_ax.bar.assert_not_called()

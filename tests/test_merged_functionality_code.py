@@ -90,13 +90,13 @@ def test_system_monitor_tab_code():
             logger.warning("⚠ create_history_tab方法未添加")
         
         logger.info("✓ ModernSystemMonitorTab代码检查完成")
-        return True
+        return
         
     except Exception as e:
         logger.error(f"✗ ModernSystemMonitorTab代码检查失败: {e}")
         import traceback
         logger.error(traceback.format_exc())
-        return False
+        assert False, 'legacy return False'
 
 
 def test_main_window_coordinator_code():
@@ -147,13 +147,13 @@ def test_main_window_coordinator_code():
         logger.info(f"✓ DynamicRiskAdjustmentWidget集成已保留: {has_dynamic_risk}")
         
         logger.info("✓ MainWindowCoordinator代码检查完成")
-        return True
+        return
         
     except Exception as e:
         logger.error(f"✗ MainWindowCoordinator代码检查失败: {e}")
         import traceback
         logger.error(traceback.format_exc())
-        return False
+        assert False, 'legacy return False'
 
 
 def test_deleted_files():
@@ -178,13 +178,15 @@ def test_deleted_files():
             logger.warning("⚠ PerformanceMonitorWidget文件仍然存在")
         
         logger.info("✓ 文件删除检查完成")
-        return not health_file_exists and not performance_file_exists
+        assert (not health_file_exists and not performance_file_exists); return
         
+    except AssertionError:
+        raise
     except Exception as e:
         logger.error(f"✗ 文件删除检查失败: {e}")
         import traceback
         logger.error(traceback.format_exc())
-        return False
+        assert False, 'legacy return False'
 
 
 def main():

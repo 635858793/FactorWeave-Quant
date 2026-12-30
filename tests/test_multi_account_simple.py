@@ -28,7 +28,7 @@ from core.events import EventBus
 from core.trading.order_executor import OrderExecutor
 
 
-def test_account_models():
+def _check_account_models():
     """测试账号模型"""
     logger.info("=" * 60)
     logger.info("测试 1: 账号模型")
@@ -138,7 +138,7 @@ def test_account_models():
         return None
 
 
-def test_order_executor():
+def _check_order_executor():
     """测试订单执行器的多账号功能"""
     logger.info("\n" + "=" * 60)
     logger.info("测试 2: 订单执行器的多账号功能")
@@ -258,13 +258,13 @@ def main():
     logger.info("=" * 60)
     
     # 测试1：账号模型
-    accounts = test_account_models()
+    accounts = _check_account_models()
     if not accounts:
         logger.error("\n❌ 测试失败：账号模型测试未通过")
         return
     
     # 测试2：订单执行器的多账号功能
-    order_executor = test_order_executor()
+    order_executor = _check_order_executor()
     if not order_executor:
         logger.error("\n❌ 测试失败：订单执行器的多账号功能测试未通过")
         return
@@ -276,3 +276,19 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+
+def test_account_models():
+    # N4: 数据返回值改断言(原函数改 _check_* 供脚本调用)
+    accounts = _check_account_models()
+    assert accounts is not None and len(accounts) == 3
+
+
+def test_order_executor():
+    # N4: 数据返回值改断言(原函数改 _check_* 供脚本调用)
+    result = _check_order_executor()
+    assert result is not None
+    try:
+        assert len(result) > 0
+    except TypeError:
+        pass

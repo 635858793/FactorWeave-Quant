@@ -37,7 +37,7 @@ def test_code_structure():
     for comp in checker.components:
         print(f'  - {comp}')
 
-    return len(checker.components) > 0
+    assert (len(checker.components) > 0); return
 
 
 def test_import_check():
@@ -53,10 +53,10 @@ def test_import_check():
 
         tree = ast.parse(code)
         print('  ✓ 代码可以正常解析')
-        return True
+        return
     except SyntaxError as e:
         print(f'  ✗ 语法错误: {e}')
-        return False
+        assert False, 'legacy return False'
 
 
 def test_batch_method_exists():
@@ -93,7 +93,7 @@ def test_batch_method_exists():
     if not exists:
         all_exist = False
 
-    return all_exist
+    assert (all_exist); return
 
 
 def test_real_backtest_integration():
@@ -120,7 +120,7 @@ def test_real_backtest_integration():
         if not exists:
             all_pass = False
 
-    return all_pass
+    assert (all_pass); return
 
 
 def test_engine_reuse_optimization():
@@ -152,7 +152,7 @@ def test_engine_reuse_optimization():
     else:
         print(f'  ✓ UnifiedBacktestEngine实例复用优化已应用')
 
-    return all_pass
+    assert (all_pass); return
 
 
 def test_event_bus_integration():
@@ -178,7 +178,7 @@ def test_event_bus_integration():
         if not exists:
             all_pass = False
 
-    return all_pass
+    assert (all_pass); return
 
 
 def test_concurrency_safety():
@@ -210,7 +210,7 @@ def test_concurrency_safety():
         if not exists:
             all_pass = False
 
-    return all_pass
+    assert (all_pass); return
 
 
 def test_parallel_execution():
@@ -237,7 +237,7 @@ def test_parallel_execution():
         if not exists:
             all_pass = False
 
-    return all_pass
+    assert (all_pass); return
 
 
 def test_ui_throttle():
@@ -269,7 +269,7 @@ def test_ui_throttle():
         if not exists:
             all_pass = False
 
-    return all_pass
+    assert (all_pass); return
 
 
 def test_kline_cache():
@@ -301,7 +301,7 @@ def test_kline_cache():
         if not exists:
             all_pass = False
 
-    return all_pass
+    assert (all_pass); return
 
 
 if __name__ == '__main__':

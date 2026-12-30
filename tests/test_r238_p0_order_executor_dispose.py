@@ -75,16 +75,23 @@ class TestOrderExecutorDispose:
     def test_T03_repeated_dispose_idempotent(self):
         """重复 dispose 必须幂等 (R78 铁律 #6, R235-D 教训)"""
         exe = self._make_executor()
+        ifaces = list(exe._trading_interfaces.values())
         exe.dispose()
         exe.dispose()
         exe.dispose()  # 多次调用不得抛错
+        # 幂等短路: 接口只断开一次
+        for iface in ifaces:
+            iface.disconnect.assert_called_once()
+        assert exe._disposed is True
 
     def test_T04_disconnects_all_interfaces(self):
         """dispose 必须 disconnect 全部交易接口连接 (连接句柄泄漏防御)"""
         exe = self._make_executor()
         default_iface = exe.trading_interface
+        ifaces = list(exe._trading_interfaces.values())
+        assert len(ifaces) == 2
         exe.dispose()
-        for iface in exe._trading_interfaces.values():
+        for iface in ifaces:
             assert iface.disconnect.called, "每个交易接口必须 disconnect"
         assert default_iface.disconnect.called, "默认交易接口必须 disconnect"
 
@@ -110,9 +117,17 @@ class TestOrderExecutorDispose:
     def test_T07_dispose_failure_no_raise(self):
         """dispose 失败仅 warning 不抛 (R117-HVD-69 P1 模板)"""
         exe = self._make_executor()
-        for iface in exe._trading_interfaces.values():
+        ifaces = list(exe._trading_interfaces.values())
+        for iface in ifaces:
             iface.disconnect.side_effect = RuntimeError("接口已断开")
+        default_iface = exe.trading_interface
         exe.dispose()  # 不应抛异常
+        # 单接口失败不得阻断其余断开与缓存清空
+        for iface in ifaces:
+            iface.disconnect.assert_called_once()
+        default_iface.disconnect.assert_called_once()
+        assert len(exe._trading_interfaces) == 0
+        assert exe._disposed is True
 
 
 class TestOrderServiceDisposeFull:

@@ -12,7 +12,8 @@ from core.trading.trading_types import ExecutionStatus
 
 def _qmt():
     iface = MiniQMTTradingInterface.__new__(MiniQMTTradingInterface)
-    iface.config = SimpleNamespace(account_id="acct1")
+    iface.config = SimpleNamespace(account_id="acct1", account_type="STOCK")
+    iface._account = "acct1"
     iface._logged_in = True
     iface._orders = {}
     iface._stats = {'total_cancels': 0, 'successful_cancels': 0,
@@ -42,20 +43,19 @@ def test_miniqmt_cancel_without_exchange_id_never_calls_trader():
 
 def test_miniqmt_query_maps_status_and_object_fields():
     iface = _qmt()
-    iface._trader.query_stock_order.return_value = SimpleNamespace(
-        order_status=56, traded_volume=100, traded_price=10.5)
+    iface._trader.query_stock_orders.return_value = [SimpleNamespace(
+        order_id=999, order_status=56, traded_volume=100, traded_price=10.5)]
     res = iface.query_order_status("ORDx", exchange_order_id=999)
     assert res.status == ExecutionStatus.SUCCESS
     assert res.details["order_status"] == "filled"
     assert res.details["filled_quantity"] == 100
-    _, kwargs = iface._trader.query_stock_order.call_args
-    assert kwargs["order_id"] == 999
+    iface._trader.query_stock_orders.assert_called_once()
 
 
 def test_miniqmt_query_unknown_status_code_fails():
     iface = _qmt()
-    iface._trader.query_stock_order.return_value = SimpleNamespace(
-        order_status=99, traded_volume=0, traded_price=0)
+    iface._trader.query_stock_orders.return_value = [SimpleNamespace(
+        order_id=999, order_status=99, traded_volume=0, traded_price=0)]
     res = iface.query_order_status("ORDx", exchange_order_id=999)
     assert res.status == ExecutionStatus.FAILED
     assert res.error_code == "UNKNOWN_ORDER_STATUS"

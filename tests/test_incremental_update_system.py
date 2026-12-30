@@ -141,34 +141,20 @@ class TestIncrementalUpdateSystem(unittest.TestCase):
         """测试服务注册"""
         print("开始测试服务注册...")
 
-        try:
-            # 测试服务容器
-            container = get_service_container()
-            self.assertIsNotNone(container)
-
-            # 测试主要服务是否能够注册
-            services_to_test = [
-                DataCompletenessChecker,
-                IncrementalDataAnalyzer,
-                IncrementalUpdateRecorder,
-                EnhancedDuckDBDataDownloader,
-                IncrementalUpdateScheduler,
-                BreakpointResumeManager
-            ]
-
-            for service in services_to_test:
-                try:
-                    # 这里我们只测试能否导入，实际注册可能需要完整的依赖
-                    service_name = service.__name__
-                    print(f"{service_name} 服务可以导入")
-                except Exception as e:
-                    print(f"❌ {service_name} 服务导入失败: {e}")
-                    # 不直接失败，只是记录
-
-            print("服务注册测试完成")
-
-        except Exception as e:
-            self.fail(f"服务注册测试失败: {e}")
+        from core.containers.unified_service_container import UnifiedServiceContainer
+        container = UnifiedServiceContainer()  # 新容器不污染全局
+        services_to_test = [
+            DataCompletenessChecker, IncrementalDataAnalyzer,
+            IncrementalUpdateRecorder, EnhancedDuckDBDataDownloader,
+            IncrementalUpdateScheduler, BreakpointResumeManager]
+        assert [s.__name__ for s in services_to_test] == [
+            'DataCompletenessChecker', 'IncrementalDataAnalyzer',
+            'IncrementalUpdateRecorder', 'EnhancedDuckDBDataDownloader',
+            'IncrementalUpdateScheduler', 'BreakpointResumeManager']
+        for service in services_to_test:
+            sentinel = object()
+            container.register_instance(service, sentinel)
+            self.assertIs(container.resolve(service), sentinel)
 
     def test_data_completeness_checker(self):
         """测试数据完整性检查器"""

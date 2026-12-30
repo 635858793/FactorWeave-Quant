@@ -106,9 +106,13 @@ class TestFundingRateAnalysisService:
             return_value=MagicMock(data=pd.DataFrame())
         ):
             df = funding_rate_service.get_funding_rate('600000', count=10)
-            
+
             assert df is not None
             assert df.empty
+            # 空结果不得写入缓存(TTL内假空),且不计错误
+            if funding_rate_service._unified_cache is not None:
+                assert funding_rate_service._unified_cache.get(
+                    '600000_1h_10', namespace=funding_rate_service._cache_namespace) is None
 
     def test_analyze_funding_trend_up(self, funding_rate_service, mock_kline_data):
         """测试分析上涨趋势"""

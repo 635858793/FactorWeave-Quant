@@ -30,7 +30,7 @@ def test_visualization_simple():
         if not report:
             print("❌ 综合分析报告生成失败（可能没有订单数据）")
             print("这是正常的，因为数据库中可能没有订单数据")
-            return True
+            return
 
         print("综合分析报告生成成功")
 
@@ -45,7 +45,7 @@ def test_visualization_simple():
         if summary.get('total_orders', 0) == 0:
             print("\n⚠️ 没有订单数据，跳过图表生成测试")
             print("这是正常的，因为数据库中可能没有订单数据")
-            return True
+            return
 
         print("\n3. 生成订单执行图表...")
         execution_chart = analyzer.generate_execution_chart(report, chart_type='bar')
@@ -79,13 +79,13 @@ def test_visualization_simple():
         print("可视化功能测试完成")
         print("=" * 60)
 
-        return True
+        return
 
     except Exception as e:
         print(f"\n❌ 测试失败: {e}")
         import traceback
         traceback.print_exc()
-        return False
+        assert False, 'legacy return False'
 
 
 if __name__ == "__main__":

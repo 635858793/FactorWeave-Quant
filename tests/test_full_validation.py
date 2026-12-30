@@ -616,13 +616,13 @@ class TestUnifiedSQLiteAccess:
             cursor.execute("SELECT COUNT(*) FROM rollback_test")
             initial_count = cursor.fetchone()[0]
         
-        try:
+        import sqlite3
+        assert initial_count == 0
+        with pytest.raises(sqlite3.OperationalError):
             with db.get_connection() as conn:
                 cursor = conn.cursor()
                 cursor.execute("INSERT INTO rollback_test (value) VALUES (1)")
                 cursor.execute("SELECT * FROM nonexistent_table")
-        except Exception:
-            pass
         
         with db.get_connection() as conn:
             cursor = conn.cursor()
@@ -785,8 +785,7 @@ class TestUnifiedSQLiteAccess:
         
         db = UnifiedSQLiteAccess.get_instance(temp_db_path + '_fk_violations_test')
         
-        violations = db.get_foreign_key_violations()
-        assert isinstance(violations, list)
+        assert db.get_foreign_key_violations() == []
 
     def test_convenience_functions(self, temp_db_path):
         """验证便捷函数 get_db, execute_query, execute_write"""
@@ -835,8 +834,15 @@ class TestUnifiedSQLiteAccess:
                 )
             """)
         
-        violations = db.get_foreign_key_violations()
-        assert isinstance(violations, list)
+        assert db.get_foreign_key_violations() == []
+        import sqlite3 as _sq
+        _raw = _sq.connect(db.db_path)
+        _raw.execute("PRAGMA foreign_keys=OFF")
+        _raw.execute("INSERT INTO child_table (id, parent_id) VALUES (1, 999)")
+        _raw.commit(); _raw.close()
+        assert db.get_foreign_key_violations() == [
+            {'table': 'child_table', 'rowid': 1,
+             'parent_table': 'parent_table', 'fk_index': 0}]
 
     def test_row_factory_configuration(self, temp_db_path):
         """验证 row_factory 配置为 sqlite3.Row"""
@@ -1976,7 +1982,11 @@ class TestIntegrationValidation:
         from core.risk.data_quality_monitor import DataQualityMonitor
         
         monitor = DataQualityMonitor()
-        assert monitor is not None
+        import pandas as pd
+        report = monitor.evaluate_data_quality(pd.DataFrame())
+        assert report.overall_score == 0.0
+        assert report.quality_level.value == 'critical'
+        assert report.issues
 
     def test_unified_indicator_service(self):
         """验证统一指标服务"""
@@ -2032,7 +2042,9 @@ class TestIntegrationValidation:
         from core.risk_manager import RiskManager
         
         manager = RiskManager()
-        assert manager is not None
+        assert manager.check_trade(1, 10, 100000, amount=100000) is False  # 超仓拦截
+        assert manager.check_trade(1, 10, 100000, amount=1) is True
+        assert manager.check_trade(1, 10, 100000, amount=100000, is_closing=True) is True  # 平仓不拦
 
     def test_money_manager(self):
         """验证资金管理器"""
@@ -2109,7 +2121,13 @@ class TestIntegrationValidation:
         from core.data_validator import ProfessionalDataValidator
         
         validator = ProfessionalDataValidator()
-        assert validator is not None
+        import pandas as pd
+        bad = pd.DataFrame({'open': [10.], 'high': [9.], 'low': [8.],
+                            'close': [10.], 'volume': [100]})
+        result = validator.validate_kline_data(bad)
+        assert result.is_valid is False
+        assert any('最高价' in e for e in result.errors)
+        assert result.quality_score <= 59.0  # 无效数据不得显示GOOD高分
 
     def test_database_maintenance_engine(self):
         """验证数据库维护引擎"""
@@ -2139,7 +2157,8 @@ class TestHelperFunctions:
             db_path = f.name
         
         try:
-            execute_query(db_path, "SELECT 1")
+            rows = execute_query(db_path, "SELECT 1")
+            assert len(rows) == 1 and rows[0][0] == 1
         finally:
             from core.database.unified_sqlite_access import UnifiedSQLiteAccess
             UnifiedSQLiteAccess.close_all_connections()
@@ -2148,13 +2167,15 @@ class TestHelperFunctions:
 
     def test_unified_sqlite_access_convenience_execute_write(self):
         """验证便捷函数 execute_write"""
-        from core.database.unified_sqlite_access import execute_write
+        from core.database.unified_sqlite_access import execute_write, execute_query
         
         with tempfile.NamedTemporaryFile(suffix='.db', delete=False) as f:
             db_path = f.name
         
         try:
-            execute_write(db_path, "SELECT 1")
+            execute_write(db_path, "CREATE TABLE t (v INTEGER)")
+            assert execute_write(db_path, "INSERT INTO t VALUES (42)") == 1
+            assert execute_query(db_path, "SELECT v FROM t")[0][0] == 42
         finally:
             from core.database.unified_sqlite_access import UnifiedSQLiteAccess
             UnifiedSQLiteAccess.close_all_connections()

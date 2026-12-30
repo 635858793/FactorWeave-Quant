@@ -12,7 +12,7 @@ import pandas as pd
 import numpy as np
 
 
-def test_p0_3_performance():
+def _check_p0_3_performance():
     """P0-3 VWAP成交模型性能测试"""
     print('=' * 60)
     print('P0-3: VWAP成交模型性能测试')
@@ -165,7 +165,7 @@ if __name__ == '__main__':
     
     analyze_bottlenecks()
     
-    p0_3_times = test_p0_3_performance()
+    p0_3_times = _check_p0_3_performance()
     
     test_backtest_performance()
     
@@ -179,3 +179,13 @@ if __name__ == '__main__':
         status = '优秀' if time_val < 0.5 else ('良好' if time_val < 1.0 else '需优化')
         print(f'  - {model.upper()}: {time_val:.4f}ms/次 [{status}]')
     print('=' * 60)
+
+
+def test_p0_3_performance():
+    # N4: 数据返回值改断言(原函数改 _check_* 供脚本调用)
+    result = _check_p0_3_performance()
+    assert result is not None
+    if isinstance(result,(int,float)):
+        assert result == result and result >= 0
+    else:
+        assert len(result) > 0

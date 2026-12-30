@@ -5,13 +5,10 @@ import pathlib
 
 def _swallow_count():
     count = 0
-    for p in pathlib.Path("tests").rglob("*.py"):
-        try:
-            tree = ast.parse(p.read_text(errors="ignore"))
-        except SyntaxError:
-            continue
+    for p in (pathlib.Path(__file__).resolve().parent).rglob("*.py"):
+        tree = ast.parse(p.read_text(errors="ignore"), filename=str(p))
         for node in ast.walk(tree):
-            if not isinstance(node, ast.Try):
+            if not isinstance(node, (ast.Try, getattr(ast, 'TryStar', ast.Try))):
                 continue
             has_assert = any(
                 isinstance(n, ast.Assert) or (
@@ -28,7 +25,11 @@ def _swallow_count():
             for h in node.handlers:
                 broad = h.type is None or (
                     isinstance(h.type, ast.Name)
-                    and h.type.id in ("Exception", "BaseException"))
+                    and h.type.id in ("Exception", "BaseException")) or (
+                    isinstance(h.type, ast.Tuple) and any(
+                        isinstance(e, ast.Name)
+                        and e.id in ("Exception", "BaseException")
+                        for e in h.type.elts))
                 if not broad:
                     continue
                 if any(isinstance(n, ast.Raise)

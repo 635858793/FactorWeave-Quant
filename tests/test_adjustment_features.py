@@ -184,7 +184,8 @@ class TestAdjustmentAccuracy:
         })
 
         result = calculator.calculate_adjustment(kdata, '000001', 'qfq')
-        assert result is not None, "缺少close列应返回原数据"
+        pd.testing.assert_frame_equal(result, kdata)  # 缺close原样返回,不偷加复权列
+        assert 'adj_close' not in result.columns
         print("✅ 缺少close列处理测试通过")
 
 
@@ -259,19 +260,13 @@ class TestDatabaseIntegration:
         from core.database.table_manager import TableSchemaRegistry, TableType
 
         registry = TableSchemaRegistry()
-        
-        try:
-            schema = registry.get_schema(TableType.KLINE_DATA.value)
-            assert schema is not None, "无法获取KLINE_DATA schema"
-            field_names = [field.name for field in schema.fields]
-            required_fields = ['adj_type', 'adj_source', 'adj_close', 'adj_factor']
-            for field in required_fields:
-                assert field in field_names, f"缺少复权字段: {field}"
-            print("✅ K线数据schema包含所有复权字段")
-        except AssertionError:
-            raise
-        except Exception as e:
-            print(f"⚠️ Schema测试跳过: {e}")
+        schema = registry.get_schema(TableType.KLINE_DATA)
+        assert schema is not None, "无法获取KLINE_DATA schema"
+        assert schema.table_type is TableType.KLINE_DATA
+        required = ['adj_type', 'adj_source', 'adj_close', 'adj_factor']
+        assert {k: schema.columns[k] for k in required} == {
+            'adj_type': 'VARCHAR(10)', 'adj_source': 'VARCHAR(20)',
+            'adj_close': 'DECIMAL(10,4)', 'adj_factor': 'DECIMAL(10,6)'}
 
 
 if __name__ == '__main__':

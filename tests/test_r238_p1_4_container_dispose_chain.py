@@ -85,15 +85,18 @@ class TestR238P14DisposeChain:
         container = self._make_container()
 
         class Failing:
+            def __init__(self):
+                self.calls = []
             def dispose(self):
+                self.calls.append('dispose')
                 raise RuntimeError("dispose failed")
-
             def cleanup(self):
+                self.calls.append('cleanup')
                 raise RuntimeError("cleanup failed")
 
         inst = Failing()
-        # 不应抛异常 (R78 幂等防御: 失败仅 warning)
-        container._dispose_instance(inst)
+        container._dispose_instance(inst)  # 不抛, 且失败隔离继续后续链
+        assert inst.calls == ['dispose', 'cleanup']
 
     def test_p14_5_exception_in_first_still_calls_next(self):
         """第一个方法抛异常后, 继续尝试后续清理方法."""
