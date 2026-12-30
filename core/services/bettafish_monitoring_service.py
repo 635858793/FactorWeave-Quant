@@ -274,7 +274,7 @@ class BettaFishMonitoringService:
                 component_name=component_name,
                 status=ComponentStatus.UNKNOWN,
                 last_check_time=datetime.now(),
-                response_time=0.0,
+                response_time=None,
                 error_count=0,
                 success_count=0,
                 metadata={"warning": "健康检查结果不可用，组件状态未知"}
@@ -285,7 +285,7 @@ class BettaFishMonitoringService:
                 component_name=component_name,
                 status=ComponentStatus.FAILED,
                 last_check_time=datetime.now(),
-                response_time=0.0,
+                response_time=None,
                 error_count=1,
                 success_count=0,
                 metadata={"error": str(e)}
@@ -446,7 +446,7 @@ class BettaFishMonitoringService:
             
             # 确定组件状态
             status = ComponentStatus.HEALTHY
-            if not health_result.get("healthy", True):
+            if not health_result.get("healthy", False):  # 缺失不假设健康
                 status = ComponentStatus.FAILED
             elif health_result.get("degraded", False):
                 status = ComponentStatus.DEGRADED
@@ -457,7 +457,7 @@ class BettaFishMonitoringService:
                 last_check_time=datetime.now(),
                 response_time=response_time,
                 error_count=health_result.get("error_count", 0),
-                success_count=health_result.get("success_count", 1),
+                success_count=health_result.get("success_count", 0),
                 metrics=health_result.get("metrics", {}),
                 metadata=health_result.get("metadata", {})
             )
@@ -486,8 +486,9 @@ class BettaFishMonitoringService:
             if hasattr(test_agent, '_initialized'):
                 return {
                     "healthy": True,
-                    "metrics": {"agent_available": 1.0, "initialization_status": 1.0},
-                    "metadata": {"agent_class": "BettaFishAgent"}
+                    "degraded": True,  # 仅导入+构造,未做功能探针,不冒充完全健康
+                    "metrics": {"agent_available": 1.0},
+                    "metadata": {"agent_class": "BettaFishAgent", "check_level": "import_construct_only", "functional_probe": "not_run"}
                 }
             else:
                 return {
@@ -513,8 +514,9 @@ class BettaFishMonitoringService:
             
             return {
                 "healthy": True,
+                "degraded": True,  # 仅导入+构造,未做功能探针
                 "metrics": {"agent_available": 1.0},
-                "metadata": {"agent_class": "SentimentAnalysisAgent"}
+                "metadata": {"agent_class": "SentimentAnalysisAgent", "check_level": "import_construct_only", "functional_probe": "not_run"}
             }
             
         except Exception as e:
@@ -534,8 +536,9 @@ class BettaFishMonitoringService:
             
             return {
                 "healthy": True,
+                "degraded": True,  # 仅导入+构造,未做功能探针
                 "metrics": {"agent_available": 1.0},
-                "metadata": {"agent_class": "NewsAnalysisAgent"}
+                "metadata": {"agent_class": "NewsAnalysisAgent", "check_level": "import_construct_only", "functional_probe": "not_run"}
             }
             
         except Exception as e:
@@ -555,8 +558,9 @@ class BettaFishMonitoringService:
             
             return {
                 "healthy": True,
+                "degraded": True,  # 仅导入+构造,未做功能探针
                 "metrics": {"agent_available": 1.0},
-                "metadata": {"agent_class": "TechnicalAnalysisAgent"}
+                "metadata": {"agent_class": "TechnicalAnalysisAgent", "check_level": "import_construct_only", "functional_probe": "not_run"}
             }
             
         except Exception as e:
@@ -576,8 +580,9 @@ class BettaFishMonitoringService:
             
             return {
                 "healthy": True,
+                "degraded": True,  # 仅导入+构造,未做功能探针
                 "metrics": {"agent_available": 1.0},
-                "metadata": {"agent_class": "RiskAssessmentAgent"}
+                "metadata": {"agent_class": "RiskAssessmentAgent", "check_level": "import_construct_only", "functional_probe": "not_run"}
             }
             
         except Exception as e:
@@ -597,8 +602,9 @@ class BettaFishMonitoringService:
             
             return {
                 "healthy": True,
+                "degraded": True,  # 仅导入+构造,未做功能探针
                 "metrics": {"engine_available": 1.0},
-                "metadata": {"engine_class": "SignalFusionEngine"}
+                "metadata": {"engine_class": "SignalFusionEngine", "check_level": "import_construct_only", "functional_probe": "not_run"}
             }
             
         except Exception as e:
@@ -1070,7 +1076,7 @@ class BettaFishMonitoringService:
                 alert_summary["by_component"][component] += 1
             
             # 性能统计
-            uptime_hours = (report_time - datetime.fromtimestamp(time.time() - self.performance_stats["total_checks"] * self.monitoring_config["check_interval"])).total_seconds() / 3600
+            uptime_hours = None  # 无真实启动时间戳,名义累计时长不冒充uptime
             
             performance_summary = {
                 "total_checks": self.performance_stats["total_checks"],

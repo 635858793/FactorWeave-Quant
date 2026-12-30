@@ -43,9 +43,9 @@ class DataSourceMetrics:
 
     # 性能指标
     avg_response_time: float = 0.0      # 平均响应时间(秒)
-    success_rate: float = 1.0           # 成功率
-    data_quality_score: float = 1.0     # 数据质量分数
-    availability: float = 1.0           # 可用性
+    success_rate: float = 0.0           # 成功率(零样本未知,不满分)
+    data_quality_score: float = 0.0     # 数据质量分数(零样本未知)
+    availability: float = 0.0           # 可用性(零样本未知)
 
     # 统计信息
     total_requests: int = 0
@@ -58,7 +58,7 @@ class DataSourceMetrics:
     last_failure_time: Optional[datetime] = None
 
     # 健康状态
-    is_healthy: bool = True
+    is_healthy: bool = False  # 未探活不假设健康
     health_check_time: Optional[datetime] = None
 
     # 负载信息
@@ -87,7 +87,7 @@ class DataSourceMetrics:
 
             # 更新数据质量分数
             if quality_score is not None:
-                if self.data_quality_score == 1.0:
+                if self.total_requests <= 1:
                     self.data_quality_score = quality_score
                 else:
                     self.data_quality_score = alpha * quality_score + (1 - alpha) * self.data_quality_score
@@ -351,6 +351,8 @@ class IntelligentDataRouter:
             if not metrics:
                 return True  # 新插件，给予机会
 
+            if metrics.total_requests == 0:
+                return True  # 零样本显式探索配额,不冒充已达标
             # 检查健康状态
             if not metrics.is_healthy:
                 return False
@@ -632,6 +634,8 @@ class IntelligentDataRouter:
                         'data_quality_score': metrics.data_quality_score,
                         'availability': metrics.availability,
                         'total_requests': metrics.total_requests,
+                        'sample_count': metrics.total_requests,
+                        'measured': metrics.total_requests > 0,
                         'current_load': metrics.current_load,
                         'is_healthy': metrics.is_healthy,
                         'last_request_time': metrics.last_request_time.isoformat() if metrics.last_request_time else None

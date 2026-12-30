@@ -269,19 +269,16 @@ class PluginNetworkRegistry:
             if not default_endpoints:
                 default_endpoints = self._get_known_endpoints_for_plugin(plugin_id, plugin_name)
             
-            # 注册到网络管理器（register_plugin方法未实现，降级处理）
-            logger.warning(f"network_manager.register_plugin功能未实现，插件 '{plugin_id}' 跳过网络注册")
-            success = True
-            
-            if success:
-                self.registered_plugins[plugin_id] = {
-                    'name': plugin_name,
-                    'instance': plugin_instance,
-                    'endpoints_count': len(default_endpoints),
-                    'config_schema': plugin_instance.get_network_config_schema()
-                }
-            
-            return success
+            # register_plugin 未实现:不得报注册成功;仅本地登记并明示未注册
+            logger.warning(f"network_manager.register_plugin功能未实现，插件 '{plugin_id}' 未注册到网络管理器")
+            self.registered_plugins[plugin_id] = {
+                'name': plugin_name,
+                'instance': plugin_instance,
+                'endpoints_count': len(default_endpoints),
+                'config_schema': plugin_instance.get_network_config_schema(),
+                'network_registered': False,
+            }
+            return False
             
         except Exception as e:
             logger.error(f"注册插件网络配置失败 {plugin_id}: {e}")
@@ -327,8 +324,9 @@ class PluginNetworkRegistry:
             except Exception as e:
                 logger.warning(f"获取插件最新端点失败 {plugin_id}: {e}")
             
-            # 如果插件不支持动态端点，返回成功
-            return True
+            # 插件不支持动态端点/无新端点:未更新不得报成功
+            logger.warning(f"插件 {plugin_id} 无动态端点更新")
+            return False
             
         except Exception as e:
             logger.error(f"更新插件端点失败 {plugin_id}: {e}")
@@ -359,6 +357,24 @@ class PluginNetworkRegistry:
         
         return results
 
+    @staticmethod
+    def _probe_endpoint(endpoint) -> bool:
+        """真实 TCP 探测端点 URL 的 host:port,不发业务请求不带凭据。"""
+        import socket
+        from urllib.parse import urlparse
+        try:
+            u = urlparse(getattr(endpoint, 'url', '') or '')
+            host = u.hostname
+            if not host:
+                return False
+            port = u.port or (443 if u.scheme == 'https' else 80)
+            timeout = min(float(getattr(endpoint, 'timeout', 5) or 5), 5.0)
+            with socket.create_connection((host, port), timeout=timeout):
+                return True
+        except Exception as e:
+            logger.warning(f"端点探测失败 {getattr(endpoint, 'url', '')}: {e}")
+            return False
+
     def _test_plugin_endpoints(self, plugin_id: str) -> Dict[str, Any]:
         """测试单个插件的端点"""
         try:
@@ -372,22 +388,19 @@ class PluginNetworkRegistry:
                 }
             
             available_count = 0
-            total_count = len(config.endpoints)
-            
+            tested_count = 0
             for endpoint in config.endpoints:
-                if endpoint.enabled:
-                    try:
-                        # 这里应该实现实际的端点测试逻辑
-                        # 暂时假设测试成功
-                        available_count += 1
-                    except Exception as e:
-                        logger.warning(f"端点测试异常: {e}")
-            
+                if not getattr(endpoint, 'enabled', True):
+                    continue
+                tested_count += 1
+                if self._probe_endpoint(endpoint):
+                    available_count += 1
             return {
-                'success': True,
-                'tested_endpoints': total_count,
+                'success': tested_count > 0 and available_count == tested_count,
+                'tested_endpoints': tested_count,
                 'available_endpoints': available_count,
-                'success_rate': available_count / total_count if total_count > 0 else 0
+                'success_rate': available_count / tested_count if tested_count else None,
+                'verified': True,
             }
             
         except Exception as e:

@@ -1258,7 +1258,7 @@ class DataImportExecutionEngine(QObject):
                     success_count = stats.get('success_count', 0) or 0
                     failure_count = stats.get('failure_count', 0) or 0
                     avg_response_time = stats.get('avg_response_time', 0.0) or 0.0
-                    status = stats.get('status', 'healthy') or 'healthy'
+                    status = stats.get('status') or 'unverified'  # 无状态不假设健康
                     success_rate = stats.get('success_rate', 0.0) or 0.0
 
                     # 修复：如果IP或端口为空，尝试从server_key解析
@@ -1485,7 +1485,7 @@ class DataImportExecutionEngine(QObject):
             # R7: monitoring disabled = NOT assessed. Fabricating
             # score 0.8/GOOD here poisoned downstream quality gates.
             return ValidationResult(
-                is_valid=True,
+                is_valid=False,  # 未评估不放行;消费方看metrics.assessed区分
                 quality_score=float('nan'),
                 quality_level=DataQuality.UNKNOWN,
                 errors=[],
@@ -2616,14 +2616,18 @@ class DataImportExecutionEngine(QObject):
                         # 恢复已处理股票列表到result中
                         result.processed_symbols_list = saved_progress.processed_symbols_list.copy()
                     else:
-                        logger.info(f"📋 [进度恢复] 所有股票已处理完成，任务标记为完成")
-                        result.status = TaskExecutionStatus.COMPLETED
-                        result.success = True
+                        logger.info(f"📋 [进度恢复] 所有股票已处理完成，按失败数判定终态")
+                        if result.failed_records and not result.processed_records:
+                            result.status = TaskExecutionStatus.FAILED; result.success = False
+                        elif result.failed_records:
+                            result.status = TaskExecutionStatus.PARTIAL; result.success = False
+                        else:
+                            result.status = TaskExecutionStatus.COMPLETED; result.success = True
                         result.end_time = datetime.now()
                         # 更新进度为完成状态
                         progress = ImportProgress(
                             task_id=task_config.task_id,
-                            status=ImportStatus.COMPLETED,
+                            status=ImportStatus.COMPLETED if result.success else ImportStatus.FAILED,
                             total_symbols=saved_progress.total_symbols,
                             processed_symbols=saved_progress.processed_symbols,
                             total_records=result.total_records,
@@ -2631,7 +2635,7 @@ class DataImportExecutionEngine(QObject):
                             error_count=result.failed_records,
                             start_time=saved_progress.start_time if hasattr(saved_progress, 'start_time') and saved_progress.start_time else datetime.now().isoformat(),
                             end_time=result.end_time.isoformat(),
-                            error_message=None,
+                            error_message=(f"恢复判定: 失败{result.failed_records}条" if result.failed_records else None),
                             processed_symbols_list=saved_progress.processed_symbols_list
                         )
                         self.config_manager.update_progress(progress)
@@ -2645,13 +2649,17 @@ class DataImportExecutionEngine(QObject):
                             task_config.symbols = task_config.symbols[saved_progress.processed_symbols:]
                             logger.info(f"📋 [进度恢复] 跳过前{saved_progress.processed_symbols}个股票，剩余{len(task_config.symbols)}个股票继续处理")
                         else:
-                            logger.info(f"📋 [进度恢复] 所有股票已处理完成")
-                            result.status = TaskExecutionStatus.COMPLETED
-                            result.success = True
+                            logger.info(f"📋 [进度恢复] 所有股票已处理完成，按失败数判定终态")
+                            if result.failed_records and not result.processed_records:
+                                result.status = TaskExecutionStatus.FAILED; result.success = False
+                            elif result.failed_records:
+                                result.status = TaskExecutionStatus.PARTIAL; result.success = False
+                            else:
+                                result.status = TaskExecutionStatus.COMPLETED; result.success = True
                             result.end_time = datetime.now()
                             progress = ImportProgress(
                                 task_id=task_config.task_id,
-                                status=ImportStatus.COMPLETED,
+                                status=ImportStatus.COMPLETED if result.success else ImportStatus.FAILED,
                                 total_symbols=saved_progress.total_symbols,
                                 processed_symbols=saved_progress.processed_symbols,
                                 total_records=result.total_records,
@@ -2659,7 +2667,7 @@ class DataImportExecutionEngine(QObject):
                                 error_count=result.failed_records,
                                 start_time=saved_progress.start_time if hasattr(saved_progress, 'start_time') and saved_progress.start_time else datetime.now().isoformat(),
                                 end_time=result.end_time.isoformat(),
-                                error_message=None,
+                                error_message=(f"恢复判定: 失败{result.failed_records}条" if result.failed_records else None),
                                 processed_symbols_list=[]
                             )
                             self.config_manager.update_progress(progress)
@@ -3821,6 +3829,17 @@ class DataImportExecutionEngine(QObject):
                 kdata['adj_factor'] = 1.0
 
             logger.info(f"[不复权数据获取成功] {symbol} | 条数:{len(kdata)}")
+
+            # 落库前质量验证:已评估不合格不落库(此前落库后验证结果被丢弃)
+            if self.enable_data_quality_monitoring or strict_validation:
+                _vr = self._validate_imported_data(
+                    task_id=task_config.task_id, data=kdata,
+                    data_source=task_config.data_source, data_type='kdata',
+                    strict_validation=strict_validation)
+                if _vr.metrics.get('assessed', True) and not _vr.is_valid:
+                    logger.warning(f"[质量门] {symbol} 验证不合格拒绝落库: {_vr.errors}")
+                    return {'symbol': symbol, 'success': False, 'record_count': 0,
+                            'error': f'数据质量验证不合格: {_vr.errors}'}
 
             # 保存不复权数据
             db_start = time.time()

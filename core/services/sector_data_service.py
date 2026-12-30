@@ -519,13 +519,13 @@ class SectorDataService:
             result = self.tet_pipeline.process(query)
 
             if result and result.success:
-                # 将数据写入数据库
                 processed_count = self._batch_insert_sector_data(result.data)
-
+                _src = len(result.data) if result.data is not None else 0
+                _failed = max(0, _src - processed_count)
                 return {
-                    "success": True,
+                    "success": processed_count > 0 or _src == 0,
                     "processed_count": processed_count,
-                    "failed_count": 0,
+                    "failed_count": _failed,
                     "source": source,
                     "date_range": f"{start_date} to {end_date}"
                 }

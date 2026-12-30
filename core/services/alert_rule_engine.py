@@ -224,10 +224,8 @@ class RuleAction:
             make = factory or (lambda: smtplib.SMTP(host, port, timeout=10))
             with make() as server:
                 if user:
-                    try:
-                        server.starttls()
-                    except Exception:
-                        pass  # plain relay without STARTTLS; login still tried
+                    # STARTTLS 失败即中止, 不明文发密码
+                    server.starttls()
                     server.login(user, password)
                 server.send_message(msg)
             return True

@@ -1263,7 +1263,7 @@ class CacheService(BaseService):
             stats = self.get_stats()
 
             return {
-                "status": "healthy" if (l1_healthy or l2_healthy) else "unhealthy",
+                "status": ("healthy" if (l1_healthy and l2_healthy) else "degraded" if (l1_healthy or l2_healthy) else "unhealthy"),
                 "l1_cache_healthy": l1_healthy,
                 "l2_cache_healthy": l2_healthy,
                 "l1_cache_size": stats.get("l1_memory", {}).get("entry_count", 0),

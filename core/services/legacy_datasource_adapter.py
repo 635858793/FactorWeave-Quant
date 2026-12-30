@@ -82,9 +82,8 @@ class LegacyDataSourceAdapter(IDataSourcePlugin):
                     logger.warning(f"传统数据源 {self.source_id} 连接失败")
                 return result
             else:
-                # 对于没有connect方法的传统数据源，假设总是连接成功
-                logger.info(f"传统数据源 {self.source_id} 假设连接成功（无connect方法）")
-                return True
+                logger.warning(f"传统数据源 {self.source_id} 无connect方法,连接未验证")
+                return False
         except Exception as e:
             logger.error(f"传统数据源 {self.source_id} 连接异常: {e}")
             return False
@@ -97,8 +96,8 @@ class LegacyDataSourceAdapter(IDataSourcePlugin):
                 logger.info(f"传统数据源 {self.source_id} 断开连接")
                 return result
             else:
-                logger.info(f"传统数据源 {self.source_id} 假设断开成功（无disconnect方法）")
-                return True
+                logger.warning(f"传统数据源 {self.source_id} 无disconnect方法,断开未验证")
+                return False
         except Exception as e:
             logger.error(f"传统数据源 {self.source_id} 断开连接异常: {e}")
             return False
@@ -111,8 +110,8 @@ class LegacyDataSourceAdapter(IDataSourcePlugin):
             elif hasattr(self.legacy_source, '_running'):
                 return self.legacy_source._running
             else:
-                # 对于没有连接状态检查的传统数据源，假设总是连接
-                return True
+                # 无连接检查方法:未知不假设连接
+                return False
         except Exception as e:
             logger.error(f"检查传统数据源 {self.source_id} 连接状态异常: {e}")
             return False
@@ -121,8 +120,8 @@ class LegacyDataSourceAdapter(IDataSourcePlugin):
         """获取连接信息"""
         return ConnectionInfo(
             is_connected=self.is_connected(),
-            connection_time=datetime.now(),
-            last_activity=datetime.now(),
+            connection_time=None,  # 无实测,不编造
+            last_activity=None,
             connection_params={
                 'source_type': str(self.legacy_source.source_type) if hasattr(self.legacy_source, 'source_type') else 'unknown',
                 'adapter_type': 'legacy'
@@ -136,14 +135,14 @@ class LegacyDataSourceAdapter(IDataSourcePlugin):
             return HealthCheckResult(
                 is_healthy=is_healthy,
                 message="传统数据源健康" if is_healthy else "传统数据源不健康",
-                response_time=0.0,
+                response_time=None,
                 timestamp=datetime.now()
             )
         except Exception as e:
             return HealthCheckResult(
                 is_healthy=False,
                 message=f"健康检查异常: {str(e)}",
-                response_time=0.0,
+                response_time=None,
                 timestamp=datetime.now()
             )
 
@@ -288,12 +287,12 @@ class LegacyDataSourceAdapter(IDataSourcePlugin):
     def get_statistics(self) -> Dict[str, Any]:
         """获取统计信息"""
         return {
-            "total_requests": 0,
-            "successful_requests": 0,
-            "failed_requests": 0,
-            "average_response_time": 0.0,
+            "total_requests": None,  # 适配器未计数,未知不编0
+            "successful_requests": None,
+            "failed_requests": None,
+            "average_response_time": None,
             "last_request_time": None,
-            "uptime": 0.0,
+            "uptime": None,
             "adapter_type": "legacy",
             "source_id": self.source_id
         }

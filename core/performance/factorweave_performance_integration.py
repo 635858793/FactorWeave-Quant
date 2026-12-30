@@ -497,7 +497,7 @@ class FactorWeavePerformanceIntegrator:
                 'benchmarks': benchmarks,
                 'current_stats': current_stats,
                 'last_updated': datetime.now().isoformat(),
-                'system_status': 'healthy'  # 简化状态判断，移除智能洞察依赖
+                'system_status': 'healthy' if current_stats else 'unknown'  # 无统计不报健康
             }
 
         except Exception as e:

@@ -242,6 +242,9 @@ class Recommendation:
     # 推荐解释
     explanation: str = ""
     confidence: float = 0.0
+    agreement_score: float = 0.0  # 相似度,非置信概率
+    confidence_source: str = 'similarity_uncalibrated'
+    confidence_calibrated: bool = False
 
     # 资产类型
     asset_type: Optional[AssetType] = None
@@ -770,7 +773,8 @@ class SmartRecommendationEngine:
                                         reason=RecommendationReason.SIMILAR_USERS,
                                         title=item.title,
                                         description=item.description,
-                                        confidence=similarity_score,
+                                        confidence=0.0,  # 相似度非置信,见agreement_score
+                                        agreement_score=similarity_score,
                                         asset_type=asset_type
                                     )
                                 )
@@ -786,7 +790,8 @@ class SmartRecommendationEngine:
                                 title=item.title,
                                 description=item.description,
                                 explanation=explanation,
-                                confidence=similarity_score,
+                                confidence=0.0,  # 相似度非置信,见agreement_score
+                                        agreement_score=similarity_score,
                                 asset_type=asset_type
                             )
 
@@ -836,7 +841,8 @@ class SmartRecommendationEngine:
                         title=item.title,
                         description=item.description,
                         explanation=f"基于您的历史偏好推荐",
-                        confidence=similarity_score,
+                        confidence=0.0,  # 相似度非置信,见agreement_score
+                                        agreement_score=similarity_score,
                         asset_type=asset_type
                     )
 
@@ -892,7 +898,7 @@ class SmartRecommendationEngine:
                     title=item.title,
                     description=item.description,
                     explanation="热门内容推荐" if heat_value > 0 else "新内容推荐",
-                    confidence=0.7,
+                    confidence=0.0,  # 热门推荐不编造置信
                     asset_type=asset_type,
                     metadata=item.metadata
                 )

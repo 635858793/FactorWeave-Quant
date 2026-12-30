@@ -540,6 +540,8 @@ class DataQualityMonitor:
         if not known:
             return 0.0
         wsum = sum(weights[k] for k in known)
+        if wsum < 0.6:
+            return 0.0  # 可查维度权重不足,综合分未知按0
         base_score = sum(known[k] * weights[k] for k in known) / wsum if wsum else 0.0
         
         # 🌟 数据源可靠性调整（±5%）
@@ -678,6 +680,8 @@ class DataQualityMonitor:
         accuracy_score = 1.0
         if data is None or data.empty:
             return 0.0
+        if not (data_type == "kline" or "kline" in str(data_type)):
+            return None  # 非kline无准确性检查规则,未知不给满分
         if data_type == "kline" or "kline" in data_type:
             # 必需列缺失直接扣分:缺OHLC的垃圾列不得近满分
             _missing = [c for c in ('open','high','low','close','volume') if c not in data.columns]

@@ -103,7 +103,7 @@ class AuditRecord:
     data_size: Optional[int] = None
     
     # 结果和性能
-    success: bool = True
+    success: bool = False
     error_message: Optional[str] = None
     response_time_ms: Optional[float] = None
     
@@ -705,7 +705,7 @@ class ComplianceAuditLogger:
     def log_data_access(self, plugin_id: str, data_type: str, user_id: str = None,
                        symbols: List[str] = None, market: str = None,
                        data_size: int = None, response_time_ms: float = None,
-                       success: bool = True, error_message: str = None,
+                       success: bool = False, error_message: str = None,
                        **context) -> str:
         """
         记录数据访问日志
@@ -745,7 +745,7 @@ class ComplianceAuditLogger:
         return self._log_record(record)
     
     def log_plugin_switch(self, from_plugin: str, to_plugin: str, reason: str,
-                          user_id: str = None, success: bool = True, 
+                          user_id: str = None, success: bool = False, 
                           **context) -> str:
         """
         记录插件切换日志
@@ -777,7 +777,7 @@ class ComplianceAuditLogger:
     
     def log_system_config(self, operation: str, resource_type: str = None,
                          resource_id: str = None, user_id: str = None,
-                         success: bool = True, **context) -> str:
+                         success: bool = False, **context) -> str:
         """
         记录系统配置变更日志
         
@@ -808,7 +808,7 @@ class ComplianceAuditLogger:
         return self._log_record(record)
     
     def log_user_login(self, user_id: str, ip_address: str = None,
-                      user_agent: str = None, success: bool = True,
+                      user_agent: str = None, success: bool = False,
                       session_id: str = None, **context) -> str:
         """
         记录用户登录日志

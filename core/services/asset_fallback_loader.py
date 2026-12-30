@@ -793,7 +793,8 @@ class AssetFallbackLoader:
         elif sector_type == 'concept':
             sectors = concept_sectors
         else:
-            sectors = industry_sectors
+            logger.warning(f"内置{sector_type}板块数据未接入,返回空表不换标签冒充")
+            return pd.DataFrame(columns=['code', 'name', 'market', 'industry', 'sector', 'list_date', 'status', 'asset_type'])
 
         df = pd.DataFrame(sectors)
         df['asset_type'] = f'{sector_type}_sector'

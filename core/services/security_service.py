@@ -1142,7 +1142,7 @@ class SecurityService(BaseService):
             uptime = (current_time - self._start_time).total_seconds()
 
             return {
-                "status": "healthy",
+                "status": "healthy" if self._credentials else "degraded",
                 "active_users": len(self._active_sessions),
                 "total_users": len(self._credentials),
                 "blocked_users": sum(1 for c in self._credentials.values() if c.is_locked),

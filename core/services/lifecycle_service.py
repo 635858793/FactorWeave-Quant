@@ -64,7 +64,7 @@ class ServiceLifecycleEvent:
     new_state: ServiceLifecycleState
     event_type: str
     details: Dict[str, Any] = field(default_factory=dict)
-    success: bool = True
+    success: bool = False
     error_message: Optional[str] = None
 
 

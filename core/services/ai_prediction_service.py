@@ -631,7 +631,7 @@ class AIPredictionService(BaseService):
                         'batch_size': optimal_batch_size,
                         'max_workers': optimal_workers
                     },
-                    'confidence': max(0.5, min(0.95, confidence)),
+                    'confidence': None, 'score': float(max(0.0, min(1.0, confidence))), 'confidence_calibrated': False,  # CV均分未校准,0.5地板编造已去
                     'reasoning': f"基于{len(historical_data)}条历史记录的ML优化",
                     'method': 'machine_learning',
                     'expected_improvement': {
@@ -685,8 +685,8 @@ class AIPredictionService(BaseService):
         optimal_workers = int(df.loc[best_idx, 'max_workers'])
 
         # 计算置信度
-        confidence = df['score'].std() / df['score'].mean() if df['score'].mean() > 0 else 0.5
-        confidence = max(0.5, min(0.9, 1 - confidence))
+        _cv = df['score'].std() / df['score'].mean() if df['score'].mean() > 0 else None
+        confidence = float(max(0.0, min(1.0, 1 - _cv))) if _cv is not None else 0.0  # 无0.5地板
 
         return {
             'success': True,
@@ -694,7 +694,7 @@ class AIPredictionService(BaseService):
                 'batch_size': optimal_batch_size,
                 'max_workers': optimal_workers
             },
-            'confidence': confidence,
+            'confidence': None, 'score': confidence, 'confidence_calibrated': False,
             'reasoning': f"基于{len(historical_data)}条历史记录的统计分析",
             'method': 'statistical',
             'expected_improvement': {
@@ -2129,7 +2129,7 @@ class AIPredictionService(BaseService):
 
             predicted_value = float(predictions[0])
             direction = "上涨" if predicted_value > 0 else ("下跌" if predicted_value < 0 else "震荡")
-            score = min(max(abs(predicted_value) * 10, 0.3), 0.9)  # 启发式强度,非校准概率
+            score = min(abs(predicted_value) * 10, 0.9)  # 启发式强度,无0.3地板
             return {
                 'direction': direction,
                 'confidence': None, 'confidence_calibrated': False, 'score': score,
@@ -2185,7 +2185,7 @@ class AIPredictionService(BaseService):
                 output = np.mean(features) + 0.5 if len(features) > 0 else 0.5
 
             # 生成预测结果
-            confidence = min(max(abs(output - 0.5) * 2, 0.3), 0.9)  # 限制置信度范围
+            confidence = min(abs(output - 0.5) * 2, 0.9)  # 未校准评分,无0.3地板
             predicted_class = 1 if abs(output - 0.5) < 0.1 else (2 if output > 0.5 else 0)
 
             return self._format_prediction_result(predicted_class, confidence, prediction_type)
@@ -2215,7 +2215,7 @@ class AIPredictionService(BaseService):
 
         return {
             'direction': direction,
-            'confidence': confidence,
+            'confidence': None, 'score': float(confidence), 'confidence_calibrated': False,
             'predicted_class': predicted_class,
             'predicted_label': predicted_label,
             'model_type': 'ai_model',
@@ -3077,7 +3077,7 @@ class AIPredictionService(BaseService):
                     predicted_time = model.predict(features_scaled)[0]
 
                     # 计算置信度（基于模型性能）
-                    confidence = model_data.get('r2_score') or 0.0  # 无实测R2不编造
+                    r2_score = model_data.get('r2_score')  # R2拟合优度非置信度,缺失None
 
                     # 特征重要性
                     feature_importance = {}
@@ -3087,7 +3087,8 @@ class AIPredictionService(BaseService):
 
                     return {
                         'predicted_time': max(predicted_time, 0.1),  # 最小0.1秒
-                        'confidence': confidence,
+                        'confidence': None, 'score': r2_score, 'r2_score': r2_score,
+                        'confidence_calibrated': False,
                         'model_type': 'machine_learning',
                         'feature_importance': feature_importance,
                         'prediction_type': PredictionType.EXECUTION_TIME
@@ -3177,7 +3178,7 @@ class AIPredictionService(BaseService):
 
             return {
                 'predicted_time': predicted_time,
-                'confidence': 0.6,  # 简单模型置信度较低
+                'confidence': None, 'score': None, 'confidence_calibrated': False,  # 常数先验未校准
                 'model_type': 'simple_formula',
                 'feature_importance': {
                     'record_count': 0.4,
@@ -3193,7 +3194,7 @@ class AIPredictionService(BaseService):
             logger.error(f"简单执行时间预测失败: {e}")
             return {
                 'predicted_time': 60.0,  # 默认1分钟
-                'confidence': 0.3,
+                'confidence': None, 'score': None, 'confidence_calibrated': False,  # 常数先验未校准,不冒充置信度
                 'model_type': 'fallback',
                 'feature_importance': {},
                 'prediction_type': PredictionType.EXECUTION_TIME
@@ -3238,7 +3239,7 @@ class AIPredictionService(BaseService):
                 'volatility_regime': vol_regime,
                 'vix_estimate': float(vix_estimate),
                 'horizon_days': horizon,
-                'confidence': 0.75,
+                'confidence': None, 'score': None, 'confidence_calibrated': False,  # 常数先验未校准,不冒充置信度
                 'model_type': 'garch_ewma',
                 'prediction_type': PredictionType.VOLATILITY,
                 'timestamp': datetime.now().isoformat()
@@ -3252,7 +3253,7 @@ class AIPredictionService(BaseService):
                 'volatility_regime': '未知',
                 'vix_estimate': 20.0,
                 'horizon_days': horizon,
-                'confidence': 0.3,
+                'confidence': None, 'score': None, 'confidence_calibrated': False,  # 常数先验未校准,不冒充置信度
                 'model_type': 'fallback'
             }
 
@@ -3305,7 +3306,7 @@ class AIPredictionService(BaseService):
                 'correlation_stability': stability,
                 'correlation_volatility': float(corr_volatility),
                 'window_size': window,
-                'confidence': 0.70,
+                'confidence': None, 'score': None, 'confidence_calibrated': False,  # 常数先验未校准,不冒充置信度
                 'model_type': 'dcc_garch',
                 'prediction_type': PredictionType.CORRELATION,
                 'timestamp': datetime.now().isoformat()
@@ -3318,7 +3319,7 @@ class AIPredictionService(BaseService):
                 'current_correlation': 0.0,
                 'correlation_strength': '未知',
                 'correlation_stability': '未知',
-                'confidence': 0.3,
+                'confidence': None, 'score': None, 'confidence_calibrated': False,  # 常数先验未校准,不冒充置信度
                 'model_type': 'fallback'
             }
 
@@ -3380,7 +3381,7 @@ class AIPredictionService(BaseService):
                 'risk_level': risk_level,
                 'threshold': threshold,
                 'latest_anomaly': bool(anomalies.iloc[-1] if len(anomalies) > 0 else False),
-                'confidence': 0.80,
+                'confidence': None, 'score': None, 'confidence_calibrated': False,  # 常数先验未校准,不冒充置信度
                 'model_type': 'statistical_anomaly',
                 'prediction_type': PredictionType.ANOMALY,
                 'timestamp': datetime.now().isoformat()
@@ -3393,7 +3394,7 @@ class AIPredictionService(BaseService):
                 'anomaly_ratio': 0.0,
                 'anomaly_types': [],
                 'risk_level': '未知',
-                'confidence': 0.3,
+                'confidence': None, 'score': None, 'confidence_calibrated': False,  # 常数先验未校准,不冒充置信度
                 'model_type': 'fallback'
             }
 
@@ -3468,7 +3469,7 @@ class AIPredictionService(BaseService):
                 'volatility_percentile': float(volatility.rank(pct=True).iloc[-1]),
                 'trend_strength': float(current_trend),
                 'regime_duration': len([r for r in regime_history if r == regime_code]),
-                'confidence': 0.75,
+                'confidence': None, 'score': None, 'confidence_calibrated': False,  # 常数先验未校准,不冒充置信度
                 'model_type': 'volatility_quantile_regime',
                 'prediction_type': PredictionType.MARKET_REGIME,
                 'timestamp': datetime.now().isoformat()
@@ -3480,7 +3481,7 @@ class AIPredictionService(BaseService):
                 'current_regime': '未知',
                 'regime_code': 1,
                 'regime_stability': '未知',
-                'confidence': 0.3,
+                'confidence': None, 'score': None, 'confidence_calibrated': False,  # 常数先验未校准,不冒充置信度
                 'model_type': 'fallback'
             }
 
@@ -3539,7 +3540,7 @@ class AIPredictionService(BaseService):
                 'amihud_ratio': float(current_amihud),
                 'bid_ask_spread': float(current_spread),
                 'price_impact': float(price_impact),
-                'confidence': 0.70,
+                'confidence': None, 'score': None, 'confidence_calibrated': False,  # 常数先验未校准,不冒充置信度
                 'model_type': 'amihud_liquidity',
                 'prediction_type': PredictionType.LIQUIDITY,
                 'timestamp': datetime.now().isoformat()
@@ -3551,7 +3552,7 @@ class AIPredictionService(BaseService):
                 'liquidity_level': '未知',
                 'liquidity_score': 3,
                 'liquidity_risk': '未知',
-                'confidence': 0.3,
+                'confidence': None, 'score': None, 'confidence_calibrated': False,  # 常数先验未校准,不冒充置信度
                 'model_type': 'fallback'
             }
 
@@ -3638,7 +3639,7 @@ class AIPredictionService(BaseService):
                 'volume_momentum': float(current_volume_momentum),
                 'momentum_signals': momentum_signals,
                 'period': period,
-                'confidence': 0.75,
+                'confidence': None, 'score': None, 'confidence_calibrated': False,  # 常数先验未校准,不冒充置信度
                 'model_type': 'technical_momentum',
                 'prediction_type': PredictionType.MOMENTUM,
                 'timestamp': datetime.now().isoformat()
@@ -3650,7 +3651,7 @@ class AIPredictionService(BaseService):
                 'momentum_direction': '未知',
                 'momentum_score': 0.0,
                 'momentum_signals': [],
-                'confidence': 0.3,
+                'confidence': None, 'score': None, 'confidence_calibrated': False,  # 常数先验未校准,不冒充置信度
                 'model_type': 'fallback'
             }
 
@@ -3753,10 +3754,10 @@ class AIPredictionService(BaseService):
             return {
                 'reversal_direction': reversal_direction,
                 'reversal_strength': reversal_strength,
-                'reversal_probability': float(reversal_probability),
+                'reversal_score_sigmoid': float(reversal_probability),  # 规则分sigmoid未校准,非概率
                 'reversal_score': float(reversal_score),
                 'reversal_signals': reversal_signals,
-                'confidence': 0.70,
+                'confidence': None, 'score': None, 'confidence_calibrated': False,  # 常数先验未校准,不冒充置信度
                 'model_type': 'technical_reversal',
                 'prediction_type': PredictionType.REVERSAL,
                 'timestamp': datetime.now().isoformat()
@@ -3767,9 +3768,9 @@ class AIPredictionService(BaseService):
             return {
                 'reversal_direction': '未知',
                 'reversal_strength': '未知',
-                'reversal_probability': 0.5,
+                'reversal_score_sigmoid': None,  # 兜底不编造0.5
                 'reversal_signals': [],
-                'confidence': 0.3,
+                'confidence': None, 'score': None, 'confidence_calibrated': False,  # 常数先验未校准,不冒充置信度
                 'model_type': 'fallback'
             }
 
@@ -3853,7 +3854,7 @@ class AIPredictionService(BaseService):
                 'round_number_levels': [float(r) for r in round_levels],
                 'moving_average_levels': {k: float(v) if v is not None else None for k, v in ma_levels.items()},
                 'current_price': float(current_price),
-                'confidence': 0.75,
+                'confidence': None, 'score': None, 'confidence_calibrated': False,  # 常数先验未校准,不冒充置信度
                 'model_type': 'technical_sr',
                 'prediction_type': PredictionType.SUPPORT_RESISTANCE,
                 'timestamp': datetime.now().isoformat()
@@ -3866,7 +3867,7 @@ class AIPredictionService(BaseService):
                 'nearest_support': None,
                 'resistance_strength': 0,
                 'support_strength': 0,
-                'confidence': 0.3,
+                'confidence': None, 'score': None, 'confidence_calibrated': False,  # 常数先验未校准,不冒充置信度
                 'model_type': 'fallback'
             }
 
@@ -3966,7 +3967,7 @@ class AIPredictionService(BaseService):
                 'volume_concentration': float(volume_concentration),
                 'current_price_position': price_position,
                 'total_volume': float(total_volume),
-                'confidence': 0.70,
+                'confidence': None, 'score': None, 'confidence_calibrated': False,  # 常数先验未校准,不冒充置信度
                 'model_type': 'volume_profile',
                 'prediction_type': PredictionType.VOLUME_PROFILE,
                 'timestamp': datetime.now().isoformat()
@@ -3980,7 +3981,7 @@ class AIPredictionService(BaseService):
                 'value_area_low': 0.0,
                 'volume_concentration': 1.0,
                 'current_price_position': '未知',
-                'confidence': 0.3,
+                'confidence': None, 'score': None, 'confidence_calibrated': False,  # 常数先验未校准,不冒充置信度
                 'model_type': 'fallback'
             }
 
@@ -4080,7 +4081,7 @@ class AIPredictionService(BaseService):
                 'current_month_outlook': float(current_month_return),
                 'current_weekday_outlook': float(current_weekday_return),
                 'current_quarter_outlook': float(current_quarter_return),
-                'confidence': 0.65,
+                'confidence': None, 'score': None, 'confidence_calibrated': False,  # 常数先验未校准,不冒充置信度
                 'model_type': 'seasonal_analysis',
                 'prediction_type': PredictionType.SEASONALITY,
                 'timestamp': datetime.now().isoformat()
@@ -4094,7 +4095,7 @@ class AIPredictionService(BaseService):
                 'seasonality_strength': 0.0,
                 'best_month': '未知',
                 'worst_month': '未知',
-                'confidence': 0.3,
+                'confidence': None, 'score': None, 'confidence_calibrated': False,  # 常数先验未校准,不冒充置信度
                 'model_type': 'fallback'
             }
 

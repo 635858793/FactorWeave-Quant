@@ -727,9 +727,9 @@ class DataService(BaseService):
                 try:
                     if hasattr(source, 'health_check'):
                         health_result = source.health_check()
-                        is_healthy = health_result.is_healthy if hasattr(health_result, 'is_healthy') else True
+                        is_healthy = health_result.is_healthy if hasattr(health_result, 'is_healthy') else False
                     else:
-                        is_healthy = True  # 假设健康
+                        is_healthy = False  # 无探针=未验证,不假设健康
 
                     self._source_health[source_name] = is_healthy
                     if is_healthy:

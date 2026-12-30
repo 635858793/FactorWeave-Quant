@@ -233,9 +233,14 @@ class BaseService(ABC):
         try:
             custom_health = self._do_health_check()
             if custom_health:
+                _base_status = health_status["status"]
                 health_status.update(custom_health)
+                if _base_status != "healthy":
+                    health_status["status"] = _base_status  # 未初始化/已dispose不许子类覆盖为healthy
         except Exception as e:
             health_status["custom_health_error"] = str(e)
+            if health_status["status"] == "healthy":
+                health_status["status"] = "degraded"  # 健康检查异常不许仍报healthy
             with self._lock:
                 self._metrics["error_count"] += 1
                 self._metrics["last_error"] = str(e)

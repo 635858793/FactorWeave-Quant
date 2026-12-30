@@ -883,14 +883,19 @@ class PluginService(BaseService):
         try:
             total_plugins = len(self._plugins)
             healthy_plugins = 0
+            unverified_plugins = 0
 
             for plugin_id in self._plugins:
-                if self._check_plugin_health(plugin_id):
+                _h = self._check_plugin_health(plugin_id)
+                if _h is True:
                     healthy_plugins += 1
+                elif _h is None:
+                    unverified_plugins += 1
 
             if total_plugins > 0:
-                health_rate = healthy_plugins / total_plugins
-                logger.info(f"✓ Plugin functionality validation: {healthy_plugins}/{total_plugins} plugins healthy ({health_rate:.1%})")
+                verified = total_plugins - unverified_plugins
+                health_rate = healthy_plugins / verified if verified else 0.0
+                logger.info(f"Plugin functionality validation: {healthy_plugins}/{verified} verified plugins healthy ({health_rate:.1%}), {unverified_plugins} unverified (no health probe)")
 
         except Exception as e:
             logger.error(f"Plugin functionality validation failed: {e}")
@@ -958,8 +963,8 @@ class PluginService(BaseService):
         except Exception as e:
             logger.error(f"Health check failed: {e}")
 
-    def _check_plugin_health(self, plugin_id: str) -> bool:
-        """检查插件健康状态"""
+    def _check_plugin_health(self, plugin_id: str):
+        """检查插件健康状态: True/False/None(未验证, 无探针不假设健康)"""
         try:
             metadata = self._plugins[plugin_id]
 
@@ -978,15 +983,16 @@ class PluginService(BaseService):
                     metadata.last_health_check = datetime.now()
 
                     if hasattr(health_result, 'is_healthy'):
-                        return health_result.is_healthy
-                    else:
-                        return True  # 如果没有健康状态，假设健康
+                        return bool(health_result.is_healthy)
+                    if isinstance(health_result, bool):
+                        return health_result
+                    return None  # 结果无健康字段: 未验证, 不假设健康
 
                 except Exception as e:
                     logger.warning(f"Health check failed for plugin {plugin_id}: {e}")
                     return False
 
-            return True  # 没有健康检查方法，假设健康
+            return None  # 没有健康检查方法: 未验证, 不假设健康
 
         except Exception as e:
             logger.error(f"Error checking health for plugin {plugin_id}: {e}")

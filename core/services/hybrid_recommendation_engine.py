@@ -216,7 +216,7 @@ class RecommendationFusionEngine:
                 'recommendation_type': signal.get('signal_type', 'HOLD'),
                 'metadata': {
                     'source': 'bettafish',
-                    'signal_strength': signal.get('strength', 0.5),
+                    'signal_strength': signal.get('strength') or 0.0,
                     'risk_level': signal.get('risk_level', 'MEDIUM'),
                     'agents_consensus': signal.get('agents_consensus', {})
                 }
@@ -230,7 +230,7 @@ class RecommendationFusionEngine:
         """根据BettaFish信号计算推荐分数"""
         try:
             # 基础分数
-            base_score = signal.get('strength', 0.5)
+            base_score = signal.get('strength') or 0.0  # 缺失不补0.5
             
             # 未校准评分调整（缺失不编造）
             confidence = signal.get('score', signal.get('confidence')) or 0.0
@@ -246,7 +246,8 @@ class RecommendationFusionEngine:
             # 共识度调整
             agents_consensus = signal.get('agents_consensus', {})
             if agents_consensus:
-                consensus_score = sum(agents_consensus.values()) / len(agents_consensus)
+                _vals=[v for v in agents_consensus.values() if isinstance(v,(int,float))]
+                consensus_score = sum(_vals) / len(_vals) if _vals else 0.0
             else:
                 consensus_score = 0.0  # 无共识数据不编造
                 
@@ -842,9 +843,13 @@ class HybridRecommendationEngine(BaseService):
         """将信号对象转换为字典"""
         return {
             'stock_code': signal.stock_code,
-            'score': signal.strength,
+            'score': getattr(signal, 'score', None),
+            'strength': signal.strength,
             'reason': signal.reasoning.get('summary', ''),
-            'confidence': signal.confidence,
+            'confidence': None,
+            'confidence_source': getattr(signal, 'confidence_source', 'agent_rule_prior_uncalibrated'),
+            'confidence_calibrated': False,
+            'agents_consensus': getattr(signal, 'agents_consensus', {}) or {},
             'recommendation_type': signal.signal_type,
             'metadata': {
                 'risk_level': signal.risk_level,

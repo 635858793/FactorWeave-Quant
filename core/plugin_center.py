@@ -34,8 +34,8 @@ class PluginMetrics:
     avg_response_time: float = 0.0
     last_success_time: Optional[datetime] = None
     last_failure_time: Optional[datetime] = None
-    quality_score: float = 1.0
-    availability_score: float = 1.0
+    quality_score: float = 0.0  # 零请求未知,不满分评级
+    availability_score: float = 0.0
     created_at: datetime = field(default_factory=datetime.now)
     updated_at: datetime = field(default_factory=datetime.now)
 
@@ -48,8 +48,8 @@ class PluginCapability:
     supported_data_types: List[DataType]
     supported_markets: List[str]
     priority: int = 50
-    quality_rating: float = 1.0
-    reliability_rating: float = 1.0
+    quality_rating: float = None  # 未评级不假设满分
+    reliability_rating: float = None
 
 
 class PluginCenter:
@@ -387,8 +387,8 @@ class PluginCenter:
             supported_data_types=supported_data_types,
             supported_markets=supported_markets,
             priority=50,
-            quality_rating=1.0,
-            reliability_rating=1.0
+            quality_rating=None,
+            reliability_rating=None
         )
 
     def _map_string_to_data_type(self, data_type_str: str) -> Optional[DataType]:
@@ -467,7 +467,7 @@ class PluginCenter:
                     self.plugin_health[plugin_id] = HealthCheckResult(
                         is_healthy=is_healthy,
                         message="" if is_healthy else "Connection test failed",
-                        response_time=0.0,
+                        response_time=None,
                         timestamp=datetime.now()
                     )
 
@@ -550,7 +550,7 @@ class PluginCenter:
         return self.data_source_plugins.get(plugin_id)
 
     def update_plugin_metrics(self, plugin_id: str, success: bool,
-                              response_time: float, quality_score: float = 1.0) -> None:
+                              response_time: float, quality_score: float = None) -> None:
         """
         更新插件指标
 
@@ -582,9 +582,9 @@ class PluginCenter:
                     total_requests = metrics.total_requests
                     metrics.avg_response_time = (current_avg * (total_requests - 1) + response_time) / total_requests
 
-                # 更新质量分数（使用指数移动平均）
-                alpha = 0.1  # 平滑因子
-                metrics.quality_score = alpha * quality_score + (1 - alpha) * metrics.quality_score
+                if quality_score is not None:
+                    alpha = 0.1
+                    metrics.quality_score = alpha * quality_score + (1 - alpha) * metrics.quality_score
 
                 # 更新可用性分数
                 if metrics.total_requests > 0:
@@ -640,7 +640,7 @@ class PluginCenter:
                     if hasattr(plugin, 'test_connection'):
                         is_healthy = plugin.test_connection()
                     else:
-                        is_healthy = True  # 假设健康
+                        is_healthy = False  # 无探针=未验证,不假设健康
 
                     response_time = (datetime.now() - start_time).total_seconds()
 
@@ -664,7 +664,7 @@ class PluginCenter:
                     result = HealthCheckResult(
                         is_healthy=False,
                         message=str(e),
-                        response_time=0.0,
+                        response_time=None,
                         timestamp=datetime.now()
                     )
 
@@ -960,8 +960,8 @@ class PluginCenter:
                     'supported_data_types': [dt.value for dt in capability.supported_data_types] if capability else [],
                     'supported_markets': capability.supported_markets if capability else [],
                     'priority': capability.priority if capability else 50,
-                    'quality_rating': capability.quality_rating if capability else 1.0,
-                    'reliability_rating': capability.reliability_rating if capability else 1.0
+                    'quality_rating': capability.quality_rating if capability else None,
+                    'reliability_rating': capability.reliability_rating if capability else None
                 }
             }
 
@@ -1187,16 +1187,16 @@ class PluginCenter:
                     # 优化质量评级
                     old_quality = capability.quality_rating
                     new_quality = min(1.0, max(0.1, success_rate * metrics.quality_score))
-                    if abs(new_quality - old_quality) > 0.1:
+                    if old_quality is None or abs(new_quality - old_quality) > 0.1:
                         capability.quality_rating = new_quality
-                        optimizations.append(f"质量评级从 {old_quality:.2f} 调整到 {new_quality:.2f}")
+                        optimizations.append(f"质量评级从 {old_quality} 调整到 {new_quality:.2f}")
 
                     # 优化可靠性评级
                     old_reliability = capability.reliability_rating
                     new_reliability = min(1.0, max(0.1, success_rate * metrics.availability_score))
-                    if abs(new_reliability - old_reliability) > 0.1:
+                    if old_reliability is None or abs(new_reliability - old_reliability) > 0.1:
                         capability.reliability_rating = new_reliability
-                        optimizations.append(f"可靠性评级从 {old_reliability:.2f} 调整到 {new_reliability:.2f}")
+                        optimizations.append(f"可靠性评级从 {old_reliability} 调整到 {new_reliability:.2f}")
 
                     if optimizations:
                         optimization_results['optimized_plugins'].append({

@@ -802,9 +802,9 @@ class EnhancedRiskMonitor:
             # 标准化偏差，计算置信度
             if mean_val != 0:
                 normalized_std = std_dev / abs(mean_val)
-                confidence = max(0.1, 1.0 - normalized_std)
+                confidence = max(0.0, 1.0 - normalized_std)
             else:
-                confidence = 0.5
+                confidence = 0.0  # 均值为0无法归一,不补0.5
 
             return min(1.0, confidence)
 

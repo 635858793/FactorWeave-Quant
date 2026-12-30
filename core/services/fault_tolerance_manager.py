@@ -226,13 +226,14 @@ class HealthMonitor:
                 'avg_memory': sum(m.memory_usage for m in recent_metrics) / len(recent_metrics),
                 'avg_response_time': sum(m.response_time for m in recent_metrics) / len(recent_metrics),
                 'avg_error_rate': sum(m.error_rate for m in recent_metrics) / len(recent_metrics),
-                'status': 'healthy'
+                'status': 'unknown'  # 真状态见current_status,下方回填
             }
             
             # 判断趋势状态
             latest_metrics = recent_metrics[-1]
             current_status = self._evaluate_health_status(latest_metrics)
             trend_data['current_status'] = current_status.value
+            trend_data['status'] = current_status.value
             
             return trend_data
             
@@ -429,7 +430,7 @@ class RecoveryEngine:
             
             logger.info(f"开始执行恢复计划: {plan_id}")
             
-            success = True
+            success = bool(recovery_plan.actions)  # 空计划未执行不得报成功
             for action in recovery_plan.actions:
                 try:
                     if action in self.recovery_callbacks:
