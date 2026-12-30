@@ -38,8 +38,9 @@ def test_legacy_guard_returns_empty_on_reentry(udm):
     _recursion_guard.in_legacy_get_asset_list = True
     try:
         result = udm._legacy_get_asset_list(AssetType.STOCK_A, 'all')
-        assert isinstance(result, pd.DataFrame)
-        assert result.empty, "递归重入时应返回空 DataFrame 而非继续递归"
+        assert list(result.columns) == EMPTY_COLS
+        assert len(result) == 0
+        assert _recursion_guard.in_legacy_get_asset_list is True  # 外层标志不被重入清掉
     finally:
         _recursion_guard.in_legacy_get_asset_list = False
 
@@ -49,8 +50,9 @@ def test_stock_guard_returns_empty_on_reentry(udm):
     _recursion_guard.in_get_stock_asset_list = True
     try:
         result = udm._get_stock_asset_list(AssetType.STOCK_A, 'all')
-        assert isinstance(result, pd.DataFrame)
-        assert result.empty, "递归重入时应返回空 DataFrame 而非继续递归"
+        assert list(result.columns) == EMPTY_COLS
+        assert len(result) == 0
+        assert _recursion_guard.in_get_stock_asset_list is True
     finally:
         _recursion_guard.in_get_stock_asset_list = False
 

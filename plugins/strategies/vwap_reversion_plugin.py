@@ -273,7 +273,7 @@ class VWAPReversionPlugin(IStrategyPlugin):
                 price=signal.price,
                 timestamp=signal.timestamp,
                 commission=signal.price * 100 * context.commission_rate,
-                status=TradeStatus.FILLED,
+                status=TradeStatus.SIMULATED,
                 metadata={
                     'signal_strength': signal.strength,
                     'signal_reason': signal.reason,
@@ -356,8 +356,8 @@ class VWAPReversionPlugin(IStrategyPlugin):
             return TradingPerformanceMetrics(
                 total_return=0.0,
                 annual_return=0.0,
-                sharpe_ratio=0.0,
-                max_drawdown=0.0,
+                sharpe_ratio=None,
+                max_drawdown=None,
                 win_rate=0.0,
                 profit_factor=0.0,
                 total_trades=len(self._trade_results),

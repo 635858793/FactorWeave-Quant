@@ -312,139 +312,52 @@ class TestAlertCreationWithNotificationConfig:
 
 
 class TestNotificationDispatch:
-    """测试通知分发逻辑"""
+    """通知分发: 直调生产 _get_channels_from_settings (迭代25 去复刻)。
+
+    此前测试内抄三遍 getattr 链自证, 且渠道名/顺序与生产已漂移。
+    """
+
+    def _channels(self, alert):
+        from core.services.notification_service import NotificationService
+        svc = NotificationService.__new__(NotificationService)
+        return svc._get_channels_from_settings(alert)
 
     def test_getattr_with_default_values(self):
-        """测试 getattr 获取带默认值的通知配置"""
-        try:
-            from core.risk_rule_manager import RiskAlert
-
-            alert_with_config = RiskAlert(
-                rule_id=1,
-                rule_name="测试规则",
-                email_notification=True,
-                desktop_notification=False
-            )
-
-            assert getattr(alert_with_config, 'email_notification', True) == True
-            assert getattr(alert_with_config, 'desktop_notification', True) == False
-            assert getattr(alert_with_config, 'sms_notification', False) == False
-            assert getattr(alert_with_config, 'sound_notification', True) == True
-
-            alert_without_config = RiskAlert(
-                rule_id=2,
-                rule_name="旧版告警"
-            )
-
-            assert getattr(alert_without_config, 'email_notification', False) == False
-            assert getattr(alert_without_config, 'desktop_notification', True) == True
-            assert getattr(alert_without_config, 'sound_notification', True) == True
-            assert getattr(alert_without_config, 'sms_notification', False) == False
-
-            logger.info("✓ 测试 getattr 默认值获取通过")
-
-        except Exception as e:
-            logger.error(f"✗ 测试 getattr 默认值获取失败: {e}")
-            raise
+        from core.risk_rule_manager import RiskAlert
+        a = RiskAlert(rule_id=1, rule_name="测试规则",
+                      email_notification=True, desktop_notification=False)
+        assert a.email_notification is True
+        assert a.desktop_notification is False
+        assert a.sms_notification is False
+        assert a.sound_notification is True
+        assert a.webhook_notification is False
+        assert a.dingtalk_notification is False
+        b = RiskAlert(rule_id=2, rule_name="旧版告警")
+        assert (b.email_notification, b.sms_notification,
+                b.desktop_notification, b.sound_notification,
+                b.webhook_notification, b.dingtalk_notification) == \
+            (False, False, True, True, False, False)
 
     def test_notification_dispatch_logic(self):
-        """测试通知分发逻辑"""
-        try:
-            from core.risk_rule_manager import RiskAlert
-
-            email_alert = RiskAlert(
-                rule_id=1,
-                rule_name="邮件规则",
-                email_notification=True,
-                sms_notification=False,
-                desktop_notification=False,
-                sound_notification=False,
-                webhook_notification=False,
-                dingtalk_notification=False,
-                email_recipients="test@example.com"
-            )
-
-            sms_alert = RiskAlert(
-                rule_id=2,
-                rule_name="短信规则",
-                email_notification=False,
-                sms_notification=True,
-                desktop_notification=False,
-                sound_notification=False,
-                webhook_notification=False,
-                dingtalk_notification=False,
-                sms_recipients="13800138000"
-            )
-
-            all_channel_alert = RiskAlert(
-                rule_id=3,
-                rule_name="全渠道规则",
-                email_notification=True,
-                sms_notification=True,
-                desktop_notification=True,
-                sound_notification=True,
-                webhook_notification=True,
-                dingtalk_notification=True,
-                email_recipients="admin@example.com",
-                sms_recipients="13900139000",
-                webhook_url="https://hooks.example.com",
-                dingtalk_webhook_url="https://oapi.dingtalk.com/robot/send?token=xxx"
-            )
-
-            email_channels = []
-            if getattr(email_alert, 'email_notification', False):
-                email_channels.append('email')
-            if getattr(email_alert, 'sms_notification', False):
-                email_channels.append('sms')
-            if getattr(email_alert, 'desktop_notification', True):
-                email_channels.append('desktop')
-            if getattr(email_alert, 'sound_notification', True):
-                email_channels.append('sound')
-            if getattr(email_alert, 'webhook_notification', False):
-                email_channels.append('webhook')
-            if getattr(email_alert, 'dingtalk_notification', False):
-                email_channels.append('dingtalk')
-
-            assert email_channels == ['email'], f"邮件告警渠道应为['email']，实际为{email_channels}"
-
-            sms_channels = []
-            if getattr(sms_alert, 'email_notification', False):
-                sms_channels.append('email')
-            if getattr(sms_alert, 'sms_notification', False):
-                sms_channels.append('sms')
-            if getattr(sms_alert, 'desktop_notification', True):
-                sms_channels.append('desktop')
-            if getattr(sms_alert, 'sound_notification', True):
-                sms_channels.append('sound')
-            if getattr(sms_alert, 'webhook_notification', False):
-                sms_channels.append('webhook')
-            if getattr(sms_alert, 'dingtalk_notification', False):
-                sms_channels.append('dingtalk')
-
-            assert sms_channels == ['sms'], f"短信告警渠道应为['sms']，实际为{sms_channels}"
-
-            all_channels = []
-            if getattr(all_channel_alert, 'email_notification', False):
-                all_channels.append('email')
-            if getattr(all_channel_alert, 'sms_notification', False):
-                all_channels.append('sms')
-            if getattr(all_channel_alert, 'desktop_notification', True):
-                all_channels.append('desktop')
-            if getattr(all_channel_alert, 'sound_notification', True):
-                all_channels.append('sound')
-            if getattr(all_channel_alert, 'webhook_notification', False):
-                all_channels.append('webhook')
-            if getattr(all_channel_alert, 'dingtalk_notification', False):
-                all_channels.append('dingtalk')
-
-            assert all_channels == ['email', 'sms', 'desktop', 'sound', 'webhook', 'dingtalk'], \
-                f"全渠道告警渠道应有6个，实际为{len(all_channels)}个"
-
-            logger.info("✓ 测试通知分发逻辑通过")
-
-        except Exception as e:
-            logger.error(f"✗ 测试通知分发逻辑失败: {e}")
-            raise
+        from core.risk_rule_manager import RiskAlert
+        off = dict(email_notification=False, sms_notification=False,
+                   desktop_notification=False, sound_notification=False,
+                   webhook_notification=False, dingtalk_notification=False)
+        email = RiskAlert(rule_id=1, rule_name="邮件规则",
+                          **{**off, "email_notification": True})
+        assert self._channels(email) == ["default_email"]
+        sms = RiskAlert(rule_id=2, rule_name="短信规则",
+                        **{**off, "sms_notification": True})
+        assert self._channels(sms) == ["sms"]
+        default = RiskAlert(rule_id=3, rule_name="默认规则")
+        assert self._channels(default) == ["desktop", "sound"]
+        all_on = RiskAlert(rule_id=4, rule_name="全渠道规则",
+                           **{k: True for k in off})
+        assert self._channels(all_on) == [
+            "desktop", "sound", "default_email", "sms",
+            "default_webhook", "default_dingtalk"]
+        none = RiskAlert(rule_id=5, rule_name="无渠道", **off)
+        assert self._channels(none) == []
 
 
 class TestSendNotificationParameters:

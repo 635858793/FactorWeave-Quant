@@ -88,11 +88,13 @@ class StandardDataSourcePlugin(IDataSourcePlugin, ABC):
 
         # 健康状态
         self._last_health_check = None
+        self._last_health_result = None
         self._health_check_interval = timedelta(minutes=5)
 
         # 数据质量监控
         self._quality_stats = {
-            "avg_quality_score": 1.0,
+            "avg_quality_score": None,  # 未实测不假设满分
+            "quality_samples": 0,
             "anomaly_count": 0,
             "validation_failures": 0
         }
@@ -273,8 +275,8 @@ class StandardDataSourcePlugin(IDataSourcePlugin, ABC):
         return verified
 
     def _test_connection(self) -> bool:
-        """连接可用性验证钩子; 默认回退标志位 (子类覆写为数据级验证)"""
-        return self._is_connected
+        """连接可用性验证钩子; 默认无探针返回False未验证(子类须覆写数据级验证)"""
+        return False
 
     def get_connection_info(self) -> ConnectionInfo:
         """获取连接信息"""
@@ -299,10 +301,9 @@ class StandardDataSourcePlugin(IDataSourcePlugin, ABC):
                 # 使用缓存的健康检查结果
                 return self._create_cached_health_result()
 
-            # 执行实际健康检查
             health_result = self._perform_health_check()
             self._last_health_check = current_time
-
+            self._last_health_result = health_result
             return health_result
 
         except Exception as e:
@@ -411,11 +412,11 @@ class StandardDataSourcePlugin(IDataSourcePlugin, ABC):
             elif isinstance(data, list):
                 return self._validate_list_quality(data)
             else:
-                return 0.8  # 默认质量分数
+                return None  # 未知类型质量未知
 
         except Exception as e:
             self.logger.warning(f"数据质量验证失败: {e}")
-            return 0.5
+            return None
 
     def _validate_dataframe_quality(self, df: pd.DataFrame) -> float:
         """验证DataFrame质量"""
@@ -427,13 +428,14 @@ class StandardDataSourcePlugin(IDataSourcePlugin, ABC):
         null_cells = df.isnull().sum().sum()
         completeness_score = 1.0 - (null_cells / total_cells) if total_cells > 0 else 0.0
 
-        # 检查数据类型一致性
-        consistency_score = 0.9  # 简化评估
-
-        # 异常值检测
+        # 类型一致性实测:每列非空值类型种数
+        _cons = []
+        for col in df.columns:
+            vals = df[col].dropna()
+            if len(vals):
+                _cons.append(1.0 / vals.map(lambda x: type(x).__name__).nunique())
+        consistency_score = sum(_cons) / len(_cons) if _cons else 0.0
         anomaly_score = 0.1 if self._detect_anomalies(df) else 0.0
-
-        # 综合质量分数
         quality_score = (completeness_score * 0.5 +
                          consistency_score * 0.3 +
                          (1 - anomaly_score) * 0.2)
@@ -449,7 +451,7 @@ class StandardDataSourcePlugin(IDataSourcePlugin, ABC):
         non_none_count = sum(1 for item in data if item is not None)
         completeness_score = non_none_count / len(data)
 
-        return completeness_score * 0.8 + 0.2
+        return completeness_score
 
     def _detect_anomalies(self, df: pd.DataFrame) -> bool:
         """简单的异常检测"""
@@ -476,13 +478,18 @@ class StandardDataSourcePlugin(IDataSourcePlugin, ABC):
             return False
 
     def _update_quality_stats(self, quality_score: float, success: bool) -> None:
-        """更新质量统计"""
+        """更新质量统计;quality_score=None为未知,不进均值"""
+        if quality_score is None:
+            self._quality_stats["validation_failures"] += 1
+            return
         if success:
-            # 使用指数移动平均更新平均质量分数
             alpha = 0.1
+            prev = self._quality_stats["avg_quality_score"]
             self._quality_stats["avg_quality_score"] = (
-                alpha * quality_score + (1 - alpha) * self._quality_stats["avg_quality_score"]
+                quality_score if prev is None
+                else alpha * quality_score + (1 - alpha) * prev
             )
+            self._quality_stats["quality_samples"] = self._quality_stats.get("quality_samples", 0) + 1
         else:
             self._quality_stats["validation_failures"] += 1
 
@@ -534,7 +541,8 @@ class StandardDataSourcePlugin(IDataSourcePlugin, ABC):
                 health_issues.append(f"响应时间过长: {self._stats['avg_response_time']:.2f}s")
 
             # 检查数据质量
-            if self._quality_stats["avg_quality_score"] < self.config.min_data_quality_score:
+            _qs = self._quality_stats["avg_quality_score"]
+            if _qs is not None and _qs < self.config.min_data_quality_score:
                 health_issues.append(f"数据质量不达标: {self._quality_stats['avg_quality_score']:.2f}")
 
             is_healthy = len(health_issues) == 0
@@ -560,10 +568,11 @@ class StandardDataSourcePlugin(IDataSourcePlugin, ABC):
             )
 
     def _create_cached_health_result(self) -> HealthCheckResult:
-        """创建缓存的健康检查结果"""
+        """创建缓存的健康检查结果:回读上次实测结论,不以连接标志冒充健康"""
+        last = getattr(self, "_last_health_result", None)
         return HealthCheckResult(
-            is_healthy=self.is_connected(),
-            message="使用缓存的健康检查结果",
+            is_healthy=bool(last.is_healthy) if last is not None else False,
+            message=(last.message + " (缓存)") if last is not None else "未实测,无缓存健康结论",
             details={
                 "cached": True,
                 "connection_status": self.is_connected(),
@@ -595,7 +604,8 @@ class StandardDataSourcePlugin(IDataSourcePlugin, ABC):
         }
 
         self._quality_stats = {
-            "avg_quality_score": 1.0,
+            "avg_quality_score": None,  # 未实测不假设满分
+            "quality_samples": 0,
             "anomaly_count": 0,
             "validation_failures": 0
         }

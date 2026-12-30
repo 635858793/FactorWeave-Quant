@@ -572,6 +572,10 @@ class TestReportGeneration(ValidationTestFixture):
             json.dump(report, f, ensure_ascii=False, indent=2)
 
         logger.info(f"✓ 测试报告已保存至: {report_file}")
+        assert report_file.exists()
+        loaded = json.loads(report_file.read_text(encoding="utf-8"))
+        assert loaded["project_root"] == str(PROJECT_ROOT)
+        assert loaded["python_version"] == sys.version
 
 
 if __name__ == '__main__':

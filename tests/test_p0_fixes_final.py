@@ -18,67 +18,50 @@ def test_p0_1_position_sync():
     print('P0-1: 持仓同步机制验证')
     print('=' * 60)
     
-    try:
-        from core.trading.account_manager import AccountManager
-        from core.containers import ServiceContainer
-        from core.events import EventBus
-        
-        service_container = ServiceContainer()
-        event_bus = EventBus(async_execution=False)
-        
-        manager = AccountManager.__new__(AccountManager)
-        manager.service_container = service_container
-        manager.event_bus = event_bus
-        manager._accounts = {}
-        manager._positions = {}
-        manager._fund_infos = {}
-        manager._account_lock = threading.RLock()
-        manager._position_lock = threading.RLock()
-        manager._fund_info_lock = threading.RLock()
-        manager._last_sync_times = {}
-        manager._sync_lock = threading.Lock()
-        manager._min_sync_interval = 5
-        manager._pending_sync_accounts = set()
-        manager._sync_timer = None
-        manager._realtime_sync_enabled = False
-        manager.repository = MagicMock()
-        
-        manager._setup_position_sync_handlers()
-        
-        assert hasattr(manager, '_setup_position_sync_handlers'), '缺少持仓同步处理器设置方法'
-        assert hasattr(manager, '_on_order_submitted'), '缺少订单提交事件处理方法'
-        assert hasattr(manager, '_on_order_cancelled'), '缺少订单取消事件处理方法'
-        assert hasattr(manager, '_schedule_position_sync'), '缺少持仓同步调度方法'
-        assert hasattr(manager, '_execute_pending_syncs'), '缺少执行同步方法'
-        
-        print('OK 持仓同步机制方法完整')
-        print('OK 事件处理器已注册')
-        print('OK 节流机制已实现')
-        print()
-        return
-    except AssertionError:
-        raise
-    except Exception as e:
-        print(f'P0-1测试异常（可能是循环导入）: {e}')
-        print('检查代码实现...')
-        
-        import inspect
-        from core.trading import account_manager
-        source = inspect.getsource(account_manager.AccountManager)
-        
-        if '_setup_position_sync_handlers' in source:
-            print('OK _setup_position_sync_handlers 方法存在')
-        if '_on_order_submitted' in source:
-            print('OK _on_order_submitted 方法存在')
-        if '_schedule_position_sync' in source:
-            print('OK _schedule_position_sync 方法存在')
-        if '_execute_pending_syncs' in source:
-            print('OK _execute_pending_syncs 方法存在')
-        
-        print('OK 持仓同步机制代码实现完整')
-        print()
-        return
-
+    from core.trading.account_manager import AccountManager
+    from core.containers import ServiceContainer
+    from core.events import EventBus
+    
+    service_container = ServiceContainer()
+    event_bus = EventBus(async_execution=False)
+    
+    manager = AccountManager.__new__(AccountManager)
+    manager.service_container = service_container
+    manager.event_bus = event_bus
+    manager._accounts = {}
+    manager._positions = {}
+    manager._fund_infos = {}
+    manager._account_lock = threading.RLock()
+    manager._position_lock = threading.RLock()
+    manager._fund_info_lock = threading.RLock()
+    manager._last_sync_times = {}
+    manager._sync_lock = threading.Lock()
+    manager._min_sync_interval = 5
+    manager._pending_sync_accounts = set()
+    manager._sync_timer = None
+    manager._realtime_sync_enabled = False
+    manager.repository = MagicMock()
+    
+    manager._setup_position_sync_handlers()
+    
+    assert hasattr(manager, '_setup_position_sync_handlers'), '缺少持仓同步处理器设置方法'
+    assert hasattr(manager, '_on_order_submitted'), '缺少订单提交事件处理方法'
+    assert hasattr(manager, '_on_order_cancelled'), '缺少订单取消事件处理方法'
+    assert hasattr(manager, '_schedule_position_sync'), '缺少持仓同步调度方法'
+    assert hasattr(manager, '_execute_pending_syncs'), '缺少执行同步方法'
+    
+    # 行为断言: 事件发布真触发调度, 节流真拦截
+    event_bus.publish('order_submitted_success', account_id='ACC1')
+    assert 'ACC1' in manager._pending_sync_accounts, '订单提交事件未触发持仓同步调度'
+    manager._pending_sync_accounts.discard('ACC1')
+    import time as _time
+    manager._last_sync_times['ACC2'] = _time.time()
+    manager._schedule_position_sync('ACC2', delay_seconds=1)
+    assert 'ACC2' not in manager._pending_sync_accounts, '节流期内不应再调度同步'
+    manager._on_order_submitted()  # 无account_id不调度不崩
+    assert manager._pending_sync_accounts == set()
+    if manager._sync_timer is not None:
+        manager._sync_timer.cancel()
 
 def test_p0_2_risk_check():
     print('=' * 60)

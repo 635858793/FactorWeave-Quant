@@ -38,7 +38,7 @@ def test_notification_service():
         )
         
         notification = notification_service.send_notification(notification_data)
-        print(f"✓ 创建通知成功: ID={notification.id}")
+        assert notification.id is not None and notification.title == "测试通知"
         
         # 获取通知列表
         notifications, total, unread_count = notification_service.get_notifications(
@@ -46,15 +46,15 @@ def test_notification_service():
             page=1,
             page_size=10
         )
-        print(f"✓ 获取通知列表: 总数={total}, 未读={unread_count}")
+        assert total >= 1 and unread_count >= 1 and any(n.id == notification.id for n in notifications)
         
         # 获取通知统计
         stats = notification_service.get_notification_stats(user_id=1)
-        print(f"✓ 获取通知统计: 总数={stats['total']}, 未读={stats['unread']}")
+        assert stats["total"] >= 1 and stats["unread"] >= 1
         
         # 标记为已读
         success = notification_service.mark_as_read(notification.id, user_id=1)
-        print(f"✓ 标记为已读: {success}")
+        assert success is True
         
         # 更新通知偏好设置
         preference_data = NotificationPreferenceCreate(
@@ -68,7 +68,7 @@ def test_notification_service():
         )
         
         preference = notification_service.update_user_preferences(user_id=1, preferences=preference_data)
-        print(f"✓ 更新通知偏好设置成功")
+        assert preference is not None
         
         # 测试订单通知
         order_success = notification_service.send_order_notification(
@@ -77,7 +77,7 @@ def test_notification_service():
             order_status="filled",
             message="订单TEST001已成交"
         )
-        print(f"✓ 发送订单通知: {order_success}")
+        assert order_success is True
         
         # 测试账户通知
         account_success = notification_service.send_account_notification(
@@ -86,7 +86,7 @@ def test_notification_service():
             message="账户ACC001余额变动",
             notification_type="warning"
         )
-        print(f"✓ 发送账户通知: {account_success}")
+        assert account_success is True
         
         # 测试安全通知
         security_success = notification_service.send_security_notification(
@@ -94,7 +94,7 @@ def test_notification_service():
             message="检测到异常登录",
             notification_type="error"
         )
-        print(f"✓ 发送安全通知: {security_success}")
+        assert security_success is True
         
         print("\n✓ 通知服务测试通过\n")
         
@@ -132,34 +132,34 @@ def test_audit_service():
             success=True,
             error_message=None
         )
-        print(f"✓ 创建审计日志成功: ID={audit_log.id}")
+        assert audit_log.id is not None and audit_log.action == "login"
         
         # 获取审计日志列表
         logs, total = audit_service.get_audit_logs(
             page=1,
             page_size=10
         )
-        print(f"✓ 获取审计日志列表: 总数={total}")
+        assert total >= 1 and any(log.id == audit_log.id for log in logs)
         
         # 获取审计摘要
         summary = audit_service.get_audit_summary(days=30)
-        print(f"✓ 获取审计摘要: 操作数={summary['total_operations']}, 成功率={summary['overall_success_rate']}%")
+        assert summary["total_operations"] >= 1 and 0 <= summary["overall_success_rate"] <= 100
         
         # 获取用户活动统计
         user_activity = audit_service.get_user_activity(user_id=1, days=30)
-        print(f"✓ 获取用户活动统计: 总操作数={user_activity['total_actions']}, 唯一IP数={user_activity['unique_ips']}")
+        assert user_activity["total_actions"] >= 1 and user_activity["unique_ips"] >= 1
         
         # 获取资源活动统计
         resource_activity = audit_service.get_resource_activity(resource_type="order", days=30)
-        print(f"✓ 获取资源活动统计: 资源类型={resource_activity['resource_type']}, 操作数={resource_activity['total_actions']}")
+        assert resource_activity["resource_type"] == "order" and resource_activity["total_actions"] >= 0
         
         # 获取安全事件
         security_events = audit_service.get_security_events(days=7)
-        print(f"✓ 获取安全事件: 失败登录={security_events['failed_logins']}, 未授权访问={security_events['unauthorized_access']}")
+        assert security_events["failed_logins"] >= 0 and security_events["unauthorized_access"] >= 0
         
         # 获取趋势数据
         trend_data = audit_service.get_trend_data(days=30)
-        print(f"✓ 获取趋势数据: 趋势点数={len(trend_data['trend'])}")
+        assert isinstance(trend_data["trend"], list)
         
         # 导出审计日志
         export_path = audit_service.export_audit_logs(format="csv")
@@ -203,7 +203,7 @@ def test_integration():
             success=True,
             error_message=None
         )
-        print(f"✓ 用户登录审计日志记录成功")
+        assert audit_log.id is not None and audit_log.success is True
         
         # 发送登录成功通知
         notification_data = NotificationCreate(
@@ -215,7 +215,7 @@ def test_integration():
         )
         
         notification = notification_service.send_notification(notification_data)
-        print(f"✓ 登录成功通知发送成功")
+        assert notification.id is not None and notification.type == "success"
         
         # 模拟订单操作并记录审计日志
         audit_log = audit_service.create_audit_log(
@@ -234,7 +234,7 @@ def test_integration():
             success=True,
             error_message=None
         )
-        print(f"✓ 订单创建审计日志记录成功")
+        assert audit_log.resource_id == "TEST002"
         
         # 使用专用方法发送订单通知
         order_success = notification_service.send_order_notification(
@@ -243,7 +243,7 @@ def test_integration():
             order_status="submitted",
             message="订单TEST002已提交"
         )
-        print(f"✓ 订单通知发送成功")
+        assert order_success is True
         
         # 模拟安全事件并记录审计日志
         audit_log = audit_service.create_audit_log(
@@ -262,7 +262,7 @@ def test_integration():
             success=False,
             error_message="Invalid password"
         )
-        print(f"✓ 安全事件审计日志记录成功")
+        assert audit_log.success is False and audit_log.response_status == 401
         
         # 使用专用方法发送安全通知
         security_success = notification_service.send_security_notification(
@@ -270,7 +270,7 @@ def test_integration():
             message="检测到来自IP 192.168.1.100的异常登录尝试",
             notification_type="warning"
         )
-        print(f"✓ 安全通知发送成功")
+        assert security_success is True
         
         # 获取综合统计
         notification_stats = notification_service.get_notification_stats(user_id=1)
@@ -280,6 +280,8 @@ def test_integration():
         print(f"通知统计: 总数={notification_stats['total']}, 未读={notification_stats['unread']}")
         print(f"审计统计: 操作数={audit_summary['total_operations']}, 成功率={audit_summary['overall_success_rate']}%")
         
+        assert notification_stats["total"] >= 1
+        assert audit_summary["total_operations"] >= 3
         print("\n✓ 集成功能测试通过\n")
         
     except Exception as e:

@@ -121,6 +121,10 @@ def test_sync_mechanism():
     print(f'批量处理比Timer快: {(timer_time/batch_time):.1f}倍')
     print()
     
+    assert dt_time > 0 and tt_time > 0
+    assert len(last_sync_times) == 10  # 10账户各同步一次,节流拦下其余
+    assert all(isinstance(v, float) for v in last_sync_times.values())
+    assert timer_time > 0 and batch_time > 0
     print('=' * 70)
     print('结论')
     print('=' * 70)

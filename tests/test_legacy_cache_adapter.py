@@ -35,8 +35,11 @@ class TestSmartDataCacheAdapter:
     def test_create_adapter(self, cache_service):
         """测试创建适配器"""
         adapter = create_smart_cache_adapter(cache_service, namespace="test_backtest")
-        assert adapter is not None
-        assert isinstance(adapter, SmartDataCacheAdapter)
+        assert adapter._namespace == "test_backtest"
+        other = create_smart_cache_adapter(cache_service, namespace="test_other_ns")
+        adapter.put("iso_key", "v1")
+        assert other.get("iso_key") is None  # namespace隔离
+        assert adapter.get("iso_key") == "v1"
 
     def test_put_and_get(self, cache_service):
         """测试put和get操作"""
@@ -90,8 +93,8 @@ class TestStrategyCacheAdapter:
     def test_create_adapter(self, cache_service):
         """测试创建适配器"""
         adapter = create_strategy_cache_adapter(cache_service, namespace="test_strategy")
-        assert adapter is not None
-        assert isinstance(adapter, StrategyCacheAdapter)
+        assert adapter._namespace == "test_strategy"
+        assert create_strategy_cache_adapter(cache_service, namespace="test_strategy") is not adapter
 
     def test_put_with_strategy(self, cache_service):
         """测试带策略名的put操作"""
@@ -133,8 +136,7 @@ class TestAsyncIOManagerAdapter:
     def test_create_adapter(self, cache_service):
         """测试创建适配器"""
         adapter = create_async_io_adapter(cache_service, namespace="test_async_io")
-        assert adapter is not None
-        assert isinstance(adapter, AsyncIOManagerAdapter)
+        assert adapter._namespace == "test_async_io"
 
     def test_cache_data(self, cache_service):
         """测试缓存数据"""

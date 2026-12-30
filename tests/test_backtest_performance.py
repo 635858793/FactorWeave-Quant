@@ -164,6 +164,9 @@ def test_sampling_accuracy():
     base_return = (base_result['capital'].iloc[-1] / base_result['capital'].iloc[0] - 1) * 100
     base_trades = np.sum(np.diff(base_result['position'].values) != 0)
     
+    assert len(base_result) == base_size
+    assert np.isfinite(base_result['capital'].values).all()
+    assert base_result['capital'].iloc[0] > 0
     print(f"基准运行时间: {base_time*1000:.2f}ms")
     print(f"基准收益率: {base_return:.2f}%")
     print(f"基准交易次数: {base_trades}")
@@ -197,6 +200,9 @@ def test_sampling_accuracy():
         print(f"    运行时间: {sample_time*1000:.2f}ms (加速: {base_time/sample_time:.1f}x)")
         print(f"    收益率: {sampled_return:.2f}% (误差: {return_diff:.2f}%)")
         print(f"    交易次数: {sampled_trades} (差异: {trade_diff})")
+        assert len(sampled_result) == sample_size
+        assert np.isfinite(sampled_result['capital'].values).all()
+        assert np.isfinite(sampled_return) and sampled_trades >= 0
 
 
 def test_unified_engine():
@@ -235,6 +241,11 @@ def test_unified_engine():
         elapsed_no_risk = time.time() - start
         
         print(f"  无高级功能: {elapsed_no_risk*1000:.2f}ms")
+        assert len(result['equity_curve']) == size
+        assert np.isfinite(result['equity_curve'].values).all()
+        assert result['final_equity'] == result['equity_curve'].iloc[-1]
+        assert result['total_trades'] == len(result['trades'])
+        assert result['execution_timing'] == 'signal_t_close_execute_t_plus_1_close'
         
         # 测试有高级功能
         engine2 = UnifiedBacktestEngine(
@@ -256,6 +267,10 @@ def test_unified_engine():
         elapsed_with_risk = time.time() - start
         
         print(f"  有高级功能: {elapsed_with_risk*1000:.2f}ms")
+        assert len(result2['equity_curve']) == size
+        assert np.isfinite(result2['equity_curve'].values).all()
+        assert result2['final_equity'] == result2['equity_curve'].iloc[-1]
+        assert result2['total_trades'] == len(result2['trades'])
 
 
 def main():
@@ -307,18 +322,12 @@ if __name__ == '__main__':
 def test_jit_performance():
     # N4: 数据返回值改断言(原函数改 _check_* 供脚本调用)
     result = _check_jit_performance()
-    assert result is not None
-    if isinstance(result,(int,float)):
-        assert result == result and result >= 0
-    else:
-        assert len(result) > 0
+    assert [r['size'] for r in result] == [1000, 10000, 50000, 100000]
+    assert all(r['rows_per_sec'] > 0 and r['second_time'] > 0 for r in result)
 
 
 def test_memory_optimized_engine():
     # N4: 数据返回值改断言(原函数改 _check_* 供脚本调用)
     result = _check_memory_optimized_engine()
-    assert result is not None
-    try:
-        assert len(result) > 0
-    except TypeError:
-        pass
+    assert [r['size'] for r in result] == [10000, 50000, 100000, 250000, 500000]
+    assert all(r['memory_mb'] > 0 and r['rows_per_sec'] > 0 for r in result)

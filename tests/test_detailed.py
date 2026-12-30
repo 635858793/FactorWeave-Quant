@@ -16,8 +16,12 @@ pytestmark = _pytest.mark.filterwarnings(
 def test_collect_all_metrics_returns_dict():
     monitor = UnifiedPerformanceMonitor()
     metrics = monitor.collect_all_metrics()
-    assert isinstance(metrics, dict)
-    assert metrics, 'collect_all_metrics returned empty'
+    # 未接入指标不编造: 精确None/N/A; 别名一致
+    assert metrics['渲染帧率'] is None
+    assert metrics['计算速度'] is None
+    assert metrics['吞吐量'] is None
+    assert metrics['准确率'] == 'N/A'
+    assert metrics['CPU使用率'] == metrics['cpu_usage']
 
 
 def test_evaluate_strategy_performance_empty_data():

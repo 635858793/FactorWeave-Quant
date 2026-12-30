@@ -17,7 +17,7 @@ R286 专项测试：数据源路由质量加权 + 告警链路接通 + 死代码
 2. _register_quality_alerts 预注册规则 + _feed_alert_engine 接通 AlertRuleEngine，
     _trigger_quality_alert/_process_alerts 均接入
 3. 删除 core/intelligent_failover_engine.py 及两处残留引用
-4. DataConfig 增加 reject_low_quality_kline 字段（默认 False）+ config.json 声明
+4. DataConfig 增加 reject_low_quality_kline 字段（默认 True fail-closed）+ config.json 声明
 
 全部离线测试：路由/管道/告警引擎均 mock 或轻量实例，不产生网络/DB IO。
 """
@@ -103,25 +103,25 @@ def _ohlcv_recent(days: int = 30) -> pd.DataFrame:
 # 修复4：配置声明
 # ---------------------------------------------------------------------------
 class TestDataConfigDeclaration(unittest.TestCase):
-    """data.reject_low_quality_kline 在 DataConfig 中声明（默认 False 兼容）"""
+    """data.reject_low_quality_kline 在 DataConfig 中声明（默认 True fail-closed 兼容）"""
 
-    def test_default_false(self):
+    def test_default_true(self):
         cfg = DataConfig()
-        self.assertFalse(cfg.reject_low_quality_kline)
+        self.assertTrue(cfg.reject_low_quality_kline)
 
     def test_to_dict_contains_key(self):
         cfg = DataConfig()
         d = cfg.to_dict()
         self.assertIn('reject_low_quality_kline', d)
-        self.assertFalse(d['reject_low_quality_kline'])
+        self.assertTrue(d['reject_low_quality_kline'])
 
     def test_from_dict_parses_true(self):
         cfg = DataConfig.from_dict({'reject_low_quality_kline': True})
         self.assertTrue(cfg.reject_low_quality_kline)
 
-    def test_from_dict_absent_defaults_false(self):
+    def test_from_dict_absent_defaults_true(self):
         cfg = DataConfig.from_dict({})
-        self.assertFalse(cfg.reject_low_quality_kline)
+        self.assertTrue(cfg.reject_low_quality_kline)
 
 
 # ---------------------------------------------------------------------------

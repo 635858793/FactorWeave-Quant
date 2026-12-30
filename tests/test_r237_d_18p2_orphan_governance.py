@@ -96,6 +96,7 @@ class TestP24SourceVerification:
         }
 
         subscribers_found = []
+        scanned = 0
         for subdir in ["core", "gui", "web", "tests"]:
             subdir_path = ROOT / subdir
             if not subdir_path.exists():
@@ -107,14 +108,16 @@ class TestP24SourceVerification:
                     continue
                 try:
                     content = py_file.read_text(encoding="utf-8", errors="ignore")
-                except Exception:
-                    continue
+                except Exception as e:
+                    pytest.fail(f"扫描文件不可读 {rel}: {e} (不可读文件可能藏引用)")
+                scanned += 1
                 # 检查是否有 subscribe 调用
                 if f"subscribe('{event_name}'" in content or f'subscribe("{event_name}"' in content:
                     subscribers_found.append(rel)
                 if f"_subscribe_event('{event_name}'" in content or f'_subscribe_event("{event_name}"' in content:
                     subscribers_found.append(rel)
 
+        assert scanned > 100, f"阳性对照: 实际扫描 {scanned} 文件, 空扫假绿"
         assert len(subscribers_found) == 0, \
             f"[{event_name}] 已有 {len(subscribers_found)} 业务订阅方: {subscribers_found} (非 ORPHAN_PUB)"
 

@@ -8,7 +8,9 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 def test_pattern_tab_syntax():
     path = os.path.join(ROOT, 'gui/widgets/analysis_tabs/pattern_tab_pro.py')
-    ast.parse(open(path, encoding='utf-8').read())
+    tree = ast.parse(open(path, encoding='utf-8').read())
+    classes = {n.name for n in tree.body if isinstance(n, ast.ClassDef)}
+    assert {'AnalysisThread', 'PatternAnalysisTabPro'} <= classes
 
 
 def test_chart_widget_pattern_dedup_real():
