@@ -390,7 +390,7 @@ class IPMonitorWidget(QWidget):
                     self.ip_stats_table.setItem(row, 6, QTableWidgetItem(success_rate_str))
 
                     # 状态
-                    status = ip_stat.get('status', 'healthy') or 'healthy'
+                    status = ip_stat.get('status') or 'unverified'  # 无状态不假设健康
                     status_item = QTableWidgetItem(status)
                     if status == 'healthy':
                         status_item.setForeground(QColor(0, 128, 0))  # 绿色

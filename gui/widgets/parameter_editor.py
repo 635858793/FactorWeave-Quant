@@ -132,8 +132,8 @@ class ParameterScanThread(QThread):
                 'total_return': result.total_return * 100,
                 'sharpe_ratio': result.sharpe_ratio,
                 'max_drawdown': result.max_drawdown * 100,
-                'win_rate': result.win_rate if hasattr(result, 'win_rate') else 0.5,
-                'profit_factor': result.profit_factor if hasattr(result, 'profit_factor') else 1.5
+                'win_rate': getattr(result, 'win_rate', None),
+                'profit_factor': getattr(result, 'profit_factor', None)
             }
                 
         except Exception as e:
@@ -226,8 +226,8 @@ class ParameterComparisonThread(QThread):
                 'total_return': result.total_return * 100,
                 'sharpe_ratio': result.sharpe_ratio,
                 'max_drawdown': result.max_drawdown * 100,
-                'win_rate': result.win_rate if hasattr(result, 'win_rate') else 0.5,
-                'profit_factor': result.profit_factor if hasattr(result, 'profit_factor') else 1.5
+                'win_rate': getattr(result, 'win_rate', None),
+                'profit_factor': getattr(result, 'profit_factor', None)
             }
                 
         except Exception as e:
@@ -999,8 +999,8 @@ class ParameterEditorWidget(QWidget):
             self.scan_result_table.setItem(i, 1, QTableWidgetItem(f"{perf['total_return']:.2f}"))
             self.scan_result_table.setItem(i, 2, QTableWidgetItem(f"{perf['sharpe_ratio']:.2f}"))
             self.scan_result_table.setItem(i, 3, QTableWidgetItem(f"{perf['max_drawdown']:.2f}"))
-            self.scan_result_table.setItem(i, 4, QTableWidgetItem(f"{perf['win_rate']*100:.1f}"))
-            self.scan_result_table.setItem(i, 5, QTableWidgetItem(f"{perf['profit_factor']:.2f}"))
+            self.scan_result_table.setItem(i, 4, QTableWidgetItem(f"{perf['win_rate']*100:.1f}" if isinstance(perf.get('win_rate'),(int,float)) else "未统计"))
+            self.scan_result_table.setItem(i, 5, QTableWidgetItem(f"{perf['profit_factor']:.2f}" if isinstance(perf.get('profit_factor'),(int,float)) else "未统计"))
         
         # 显示最优参数
         best_value = result['best_value']
@@ -1201,8 +1201,8 @@ class ParameterEditorWidget(QWidget):
             self.comparison_result_table.setItem(i, 1, QTableWidgetItem(f"{perf['total_return']:.2f}"))
             self.comparison_result_table.setItem(i, 2, QTableWidgetItem(f"{perf['sharpe_ratio']:.2f}"))
             self.comparison_result_table.setItem(i, 3, QTableWidgetItem(f"{perf['max_drawdown']:.2f}"))
-            self.comparison_result_table.setItem(i, 4, QTableWidgetItem(f"{perf['win_rate']*100:.1f}"))
-            self.comparison_result_table.setItem(i, 5, QTableWidgetItem(f"{perf['profit_factor']:.2f}"))
+            self.comparison_result_table.setItem(i, 4, QTableWidgetItem(f"{perf['win_rate']*100:.1f}" if isinstance(perf.get('win_rate'),(int,float)) else "未统计"))
+            self.comparison_result_table.setItem(i, 5, QTableWidgetItem(f"{perf['profit_factor']:.2f}" if isinstance(perf.get('profit_factor'),(int,float)) else "未统计"))
         
         # 恢复 UI 状态
         self.compare_btn.setEnabled(True)

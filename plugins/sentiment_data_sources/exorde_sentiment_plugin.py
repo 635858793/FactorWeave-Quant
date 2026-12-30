@@ -244,7 +244,7 @@ class ExordeSentimentPlugin(BaseSentimentPlugin, ConfigurablePlugin):
             return SentimentResponse(
                 success=False,
                 data=[],
-                composite_score=50.0,
+                composite_score=None,
                 error_message="Exorde插件已禁用",
                 data_quality="disabled",
                 update_time=datetime.now()
@@ -279,7 +279,7 @@ class ExordeSentimentPlugin(BaseSentimentPlugin, ConfigurablePlugin):
                 return SentimentResponse(
                     success=False,
                     data=[],
-                    composite_score=50.0,
+                    composite_score=None,
                     error_message="未获取到Exorde情绪数据",
                     data_quality="unavailable",
                     update_time=datetime.now()
@@ -290,7 +290,7 @@ class ExordeSentimentPlugin(BaseSentimentPlugin, ConfigurablePlugin):
             return SentimentResponse(
                 success=False,
                 data=[],
-                composite_score=50.0,
+                composite_score=None,
                 error_message=f"Exorde数据获取失败: {str(e)}",
                 data_quality="error",
                 update_time=datetime.now()
@@ -429,7 +429,7 @@ class ExordeSentimentPlugin(BaseSentimentPlugin, ConfigurablePlugin):
             suggestion=f"市场主导情绪为{dominant_emotion}({dominant_score:.1f}%)，建议{signal}",
             timestamp=datetime.now(),
             source=source,
-            confidence=0.75
+            score=0.75
         )
         sentiment_data.append(spectrum_data)
 
@@ -446,7 +446,7 @@ class ExordeSentimentPlugin(BaseSentimentPlugin, ConfigurablePlugin):
                 suggestion=f"市场情绪复杂度: {len(strong_emotions)}种强情绪",
                 timestamp=datetime.now(),
                 source=source,
-                confidence=0.70
+                score=0.70
             )
             sentiment_data.append(intensity_data)
 
@@ -479,7 +479,7 @@ class ExordeSentimentPlugin(BaseSentimentPlugin, ConfigurablePlugin):
     def _calculate_exorde_composite_score(self, sentiment_data: List[SentimentData]) -> float:
         """计算Exorde综合情绪指数"""
         if not sentiment_data:
-            return 50.0
+            return None  # 无数据不补中性50
 
         strategy = self.get_config("emotion_weighting_strategy", "balanced")
 
@@ -488,7 +488,7 @@ class ExordeSentimentPlugin(BaseSentimentPlugin, ConfigurablePlugin):
 
         for data in sentiment_data:
             weight = 1.0
-            confidence = (data.confidence or 0.0)
+            confidence = (data.score or 0.0)
 
             # 根据策略调整权重
             if strategy == "positive_focused" and "乐观" in data.status:
@@ -503,7 +503,7 @@ class ExordeSentimentPlugin(BaseSentimentPlugin, ConfigurablePlugin):
         if total_weight > 0:
             composite_score = total_score / total_weight
         else:
-            composite_score = 50.0
+            return None  # 权重为零无有效数据,不补中性
 
         return max(0.0, min(100.0, round(composite_score, 2)))
 

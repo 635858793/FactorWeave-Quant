@@ -11,7 +11,7 @@ from typing import Dict, List, Any, Optional
 import pandas as pd
 from datetime import datetime
 
-from ..signal_aggregator import TradingSignal, SignalType, SignalStrength
+from ..signal_aggregator import TradingSignal, SignalSourceType as SignalType, SignalStrength
 
 class ISignalDetector(ABC):
     """信号检测器接口"""
@@ -161,27 +161,44 @@ class FundamentalSignalDetector(BaseSignalDetector):
         pe_high = self.detection_params['pe_threshold_high']
         pe_low = self.detection_params['pe_threshold_low']
 
+        if pe_ratio <= 0:
+            return self._detect_negative_pe_signal(pe_ratio, timestamp)
         if pe_ratio > pe_high:
             return TradingSignal(
                 signal_id=f"pe_overvalued_{timestamp.timestamp()}",
                 signal_type=self.signal_type,
                 direction="sell",
                 strength=SignalStrength.MODERATE,
-                confidence=min(0.8, (pe_ratio - pe_high) / pe_high),
+                score=min(0.8, (pe_ratio - pe_high) / pe_high),
                 message=f"PE比率过高 ({pe_ratio:.1f})",
                 details={"pe_ratio": pe_ratio, "threshold": pe_high},
                 timestamp=timestamp,
                 source_data={"indicator": "pe_ratio", "value": pe_ratio}
             )
-        elif pe_ratio < pe_low:
+        elif 0 < pe_ratio < pe_low:
             return TradingSignal(
                 signal_id=f"pe_undervalued_{timestamp.timestamp()}",
                 signal_type=self.signal_type,
                 direction="buy",
                 strength=SignalStrength.MODERATE,
-                confidence=min(0.8, (pe_low - pe_ratio) / pe_low),
+                score=min(0.8, (pe_low - pe_ratio) / pe_low),
                 message=f"PE比率偏低 ({pe_ratio:.1f})",
                 details={"pe_ratio": pe_ratio, "threshold": pe_low},
+                timestamp=timestamp,
+                source_data={"indicator": "pe_ratio", "value": pe_ratio}
+            )
+        return None
+
+    def _detect_negative_pe_signal(self, pe_ratio: float, timestamp: datetime) -> Optional[TradingSignal]:
+        if pe_ratio <= 0:
+            return TradingSignal(
+                signal_id=f"pe_negative_{timestamp.timestamp()}",
+                signal_type=self.signal_type,
+                direction="sell",
+                strength=SignalStrength.MODERATE,
+                score=0.6,
+                message=f"PE为负 ({pe_ratio:.1f})，公司亏损",
+                details={"pe_ratio": pe_ratio},
                 timestamp=timestamp,
                 source_data={"indicator": "pe_ratio", "value": pe_ratio}
             )
@@ -198,7 +215,7 @@ class FundamentalSignalDetector(BaseSignalDetector):
                 signal_type=self.signal_type,
                 direction="sell",
                 strength=SignalStrength.WEAK,
-                confidence=0.6,
+                score=0.6,
                 message=f"PB比率过高 ({pb_ratio:.2f})",
                 details={"pb_ratio": pb_ratio, "threshold": pb_high},
                 timestamp=timestamp,
@@ -210,7 +227,7 @@ class FundamentalSignalDetector(BaseSignalDetector):
                 signal_type=self.signal_type,
                 direction="buy",
                 strength=SignalStrength.MODERATE,
-                confidence=0.7,
+                score=0.7,
                 message=f"PB比率偏低 ({pb_ratio:.2f})",
                 details={"pb_ratio": pb_ratio, "threshold": pb_low},
                 timestamp=timestamp,
@@ -228,7 +245,7 @@ class FundamentalSignalDetector(BaseSignalDetector):
                 signal_type=self.signal_type,
                 direction="buy",
                 strength=SignalStrength.MODERATE,
-                confidence=min(0.8, roe / 30),  # 30%ROE为满分
+                score=min(0.8, roe / 30),  # 30%ROE为满分
                 message=f"ROE表现强劲 ({roe:.1f}%)",
                 details={"roe": roe, "threshold": roe_threshold},
                 timestamp=timestamp,
@@ -244,7 +261,7 @@ class FundamentalSignalDetector(BaseSignalDetector):
                 signal_type=self.signal_type,
                 direction="buy",
                 strength=SignalStrength.STRONG,
-                confidence=min(0.9, growth_rate / 50),
+                score=min(0.9, growth_rate / 50),
                 message=f"盈利增长强劲 ({growth_rate:.1f}%)",
                 details={"growth_rate": growth_rate},
                 timestamp=timestamp,
@@ -256,7 +273,7 @@ class FundamentalSignalDetector(BaseSignalDetector):
                 signal_type=self.signal_type,
                 direction="sell",
                 strength=SignalStrength.MODERATE,
-                confidence=min(0.8, abs(growth_rate) / 30),
+                score=min(0.8, abs(growth_rate) / 30),
                 message=f"盈利大幅下降 ({growth_rate:.1f}%)",
                 details={"growth_rate": growth_rate},
                 timestamp=timestamp,
@@ -324,7 +341,7 @@ class VolumeSignalDetector(BaseSignalDetector):
                 signal_type=self.signal_type,
                 direction=direction,
                 strength=strength,
-                confidence=min(0.9, recent_volume / (avg_volume * 2)),
+                score=min(0.9, 0.5 + (recent_volume / avg_volume - surge_ratio) / 5),
                 message=f"成交量异常放大 ({recent_volume/avg_volume:.1f}倍)",
                 details={
                     "current_volume": recent_volume,
@@ -364,7 +381,7 @@ class VolumeSignalDetector(BaseSignalDetector):
                     signal_type=self.signal_type,
                     direction="sell",
                     strength=SignalStrength.MODERATE,
-                    confidence=0.7,
+                    score=0.7,
                     message="价涨量缩，趋势可能反转",
                     details={
                         "price_trend": price_trend,
@@ -379,7 +396,7 @@ class VolumeSignalDetector(BaseSignalDetector):
                     signal_type=self.signal_type,
                     direction="buy",
                     strength=SignalStrength.MODERATE,
-                    confidence=0.7,
+                    score=0.7,
                     message="价跌量增，可能见底反弹",
                     details={
                         "price_trend": price_trend,

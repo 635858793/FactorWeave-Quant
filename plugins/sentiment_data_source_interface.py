@@ -49,16 +49,24 @@ class SentimentData:
     suggestion: str  # 投资建议
     timestamp: datetime  # 时间戳
     source: str  # 数据源
-    confidence: float = 0.0  # 置信度 (0-1)
+    confidence: float = None  # 未校准,不冒充概率;规则权重见score
+    score: float = 0.0  # 未校准规则评分(原confidence常数迁移)
+    confidence_calibrated: bool = False
     color: str = "#808080"  # 显示颜色
     metadata: Dict[str, Any] = field(default_factory=dict)  # 额外元数据
+
+    def __post_init__(self):
+        if self.confidence is not None:
+            if not self.score:
+                self.score = float(self.confidence)
+            self.confidence = None
 
 @dataclass
 class SentimentResponse:
     """情绪数据查询响应"""
     success: bool  # 是否成功
     data: List[SentimentData] = field(default_factory=list)  # 情绪数据列表
-    composite_score: float = 0.0  # 综合情绪评分 (-1到1)
+    composite_score: float = None  # 综合情绪评分,None=无数据未实测不补中性
     error_message: str = ""  # 错误信息
     data_quality: str = "unknown"  # 数据质量评级
     update_time: datetime = field(default_factory=datetime.now)  # 更新时间
@@ -140,7 +148,7 @@ class ISentimentDataSource(ABC):
             normalized_value = self._normalize_sentiment_value(sentiment.value, indicator_name)
 
             # 考虑置信度
-            confidence_factor = max(0.1, sentiment.confidence)
+            confidence_factor = max(0.1, sentiment.score or 0.0)  # 未校准评分权重
             weighted_score = normalized_value * weight * confidence_factor
 
             total_score += weighted_score

@@ -180,9 +180,9 @@ class HTTPAPIPluginTemplate(BasePluginTemplate):
         子类应实现此方法，执行简单的API测试请求
 
         Returns:
-            bool: 测试是否成功
+            bool: 测试是否成功(基类未实现探针,默认未验证=False)
         """
-        return True
+        return False
 
     def _perform_health_check(self) -> bool:
         """执行健康检查"""

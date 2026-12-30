@@ -81,7 +81,7 @@ class TencentIntradayProvider:
         try:
             market, code = cls._normalize_symbol(symbol)
             if market is None:
-                return pd.DataFrame()  # R3 unknown market fail-closed
+                return pd.DataFrame(columns=['price','vol','amount'], index=pd.DatetimeIndex([]))  # R3 unknown market fail-closed
             url = f"{_TENCENT_MINUTE_URL}?code={market}{code}"
             resp = requests.get(url, timeout=_REQUEST_TIMEOUT)
             resp.raise_for_status()
@@ -90,7 +90,7 @@ class TencentIntradayProvider:
             rows, trade_date = cls._parse_payload(payload, market + code)
             if not rows:
                 logger.warning("腾讯分时响应无数据: %s", symbol)
-                return pd.DataFrame()
+                return pd.DataFrame(columns=['price','vol','amount'], index=pd.DatetimeIndex([]))
 
             base_date = cls._normalize_date(date) or trade_date or \
                 datetime.now().strftime('%Y%m%d')
@@ -124,7 +124,7 @@ class TencentIntradayProvider:
                                 'vol': vol, 'amount': amount})
 
             if not records:
-                return pd.DataFrame()
+                return pd.DataFrame(columns=['price','vol','amount'], index=pd.DatetimeIndex([]))
             df = pd.DataFrame(records)
             df = df.set_index('datetime').sort_index()
             # 去重: 部分响应含 0930/0931 重复时段或集合竞价重复点, 保留后值
@@ -162,7 +162,7 @@ class TencentIntradayProvider:
 
         except Exception as e:
             logger.warning("腾讯分时接口调用失败 %s: %s", symbol, e)
-            return pd.DataFrame()
+            return pd.DataFrame(columns=['price','vol','amount'], index=pd.DatetimeIndex([]))
 
     # ------------------------------------------------------------------
     # 内部工具
@@ -309,23 +309,23 @@ class TencentStockPlugin(IDataSourcePlugin):
         return self.plugin_info
 
     def connect(self, **kwargs) -> bool:
-        """连接数据源: HTTP 无状态 → 连接恒成功"""
-        return True
+        """HTTP无状态:以真实探活结果为准,不恒成功"""
+        return self.health_check().is_healthy
 
     def disconnect(self) -> bool:
-        """断开连接: HTTP 无状态 → 恒成功"""
+        self._last_health_ok = False
         return True
 
     def is_connected(self) -> bool:
-        """检查连接状态: HTTP 无状态 → 恒可用"""
-        return True
+        """未探活=False,不假设可用"""
+        return bool(getattr(self, '_last_health_ok', False))
 
     def get_connection_info(self) -> ConnectionInfo:
-        """获取连接信息"""
+        """获取连接信息(时间无实测填None)"""
         return ConnectionInfo(
-            is_connected=True,
-            connection_time=datetime.now(),
-            last_activity=datetime.now(),
+            is_connected=self.is_connected(),
+            connection_time=getattr(self, '_last_health_time', None),
+            last_activity=getattr(self, '_last_health_time', None),
             connection_params={"endpoint": "web.ifzq.gtimg.cn"},
             error_message=None,
         )
@@ -337,11 +337,13 @@ class TencentStockPlugin(IDataSourcePlugin):
                                 params={"code": "sh600519"},
                                 timeout=_REQUEST_TIMEOUT)
             ok = resp.status_code == 200
+            self._last_health_ok = ok; self._last_health_time = datetime.now()
             return HealthCheckResult(
                 is_healthy=ok,
                 message="腾讯行情接口可达" if ok else f"腾讯行情接口 HTTP {resp.status_code}",
             )
         except Exception as e:
+            self._last_health_ok = False; self._last_health_time = datetime.now()
             return HealthCheckResult(is_healthy=False, message=f"腾讯行情接口不可达: {e}")
 
     def get_asset_list(self, asset_type: AssetType, market: str = None) -> list:

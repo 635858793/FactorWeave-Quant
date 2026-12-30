@@ -101,6 +101,7 @@ class AsyncDataProcessor(QObject):
             self.calculation_progress.emit(10, "开始计算指标...")
 
             results = {}
+            _errors = []
             total_indicators = len(indicators)
 
             # 并行计算所有指标 - 优化线程池使用
@@ -129,10 +130,13 @@ class AsyncDataProcessor(QObject):
                         else:
                             results[indicator] = result
                     except Exception as e:
+                        _errors.append(f"{indicator}: {e}")
                         self.calculation_error.emit(
                             f"计算指标 {indicator} 失败: {str(e)}")
 
-            self.calculation_progress.emit(100, "计算完成")
+            results['_status'] = 'partial' if _errors else 'ok'
+            results['_errors'] = _errors
+            self.calculation_progress.emit(100, "计算完成" if not _errors else "部分指标失败")
             self.calculation_complete.emit(results)
 
         except Exception as e:
@@ -162,16 +166,21 @@ class AsyncDataProcessor(QObject):
 
             # 收集结果
             results = {}
+            _errors = []
             for future in as_completed(futures):
                 try:
                     chunk_result = future.result()
                     results.update(chunk_result)
                 except Exception as e:
+                    _errors.append(str(e))
                     self.calculation_error.emit(f"数据分块处理异常: {str(e)}")
 
             # 合并结果
             self.calculation_progress.emit(95, "合并计算结果...")
             final_results = self._merge_results(results, data.index)
+            if isinstance(final_results, dict):
+                final_results['_status'] = 'partial' if _errors else 'ok'
+                final_results['_errors'] = _errors
             self.calculation_complete.emit(final_results)
 
         except Exception as e:

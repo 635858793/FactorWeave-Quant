@@ -84,7 +84,7 @@ class WaveAnalysisTab(WaveAnalysisTabPro):
                 'end_date': str(wave.get('end', {}).get('date', '')),
                 'amplitude': f"{wave.get('amplitude', 0)*100:.2f}%",
                 'time': str(wave.get('time', '')),
-                'confidence': f"{wave.get('confidence', 0):.2f}",
+                'confidence': f"{wave.get('score', 0) or 0:.2f}",  # 未校准评分
                 'status': str(wave.get('status', ''))
             }
             processed_waves.append(processed_wave)

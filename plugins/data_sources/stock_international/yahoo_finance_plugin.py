@@ -119,15 +119,16 @@ class YahooFinanceDataSourcePlugin(IDataSourcePlugin):
         try:
             # 轻量探测：获取服务器时间或简单行情
             url = f"{self.base_url}/v1/finance/trending/US"
+            import time as _time
+            _t0 = _time.perf_counter()
             response = requests.get(url, timeout=self.config.get('api_timeout', 30))
+            _ms = (_time.perf_counter() - _t0) * 1000
             if response.status_code == 200:
-                return HealthCheckResult(is_healthy=True, message="API访问正常", response_time=0.0)
+                return HealthCheckResult(is_healthy=True, message="API访问正常", response_time=_ms, status_code=200)
             else:
-                # R7: any non-200 means data will not flow; reporting
-                # healthy here hid rate-limit/region blocks from routing.
-                return HealthCheckResult(is_healthy=False, message=f"API不可用: HTTP {response.status_code}", response_time=0.0)
+                return HealthCheckResult(is_healthy=False, message=f"API不可用: HTTP {response.status_code}", response_time=_ms, status_code=response.status_code)
         except Exception as e:
-            return HealthCheckResult(is_healthy=False, message=f"网络异常: {e}", response_time=0.0)
+            return HealthCheckResult(is_healthy=False, message=f"网络异常: {e}", response_time=None)
 
     def get_supported_asset_types(self) -> List[AssetType]:
         return [AssetType.STOCK_A]

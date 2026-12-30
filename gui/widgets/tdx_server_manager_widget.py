@@ -147,6 +147,7 @@ class ServerTestWorker(QThread):
         except Exception as e:
             logger.error(f"服务器测试失败: {e}")
             self.test_progress.emit(100, f"测试失败: {e}")
+            self.test_complete.emit([])  # 终态必达,UI清理进度条
         finally:
             self.running = False
 

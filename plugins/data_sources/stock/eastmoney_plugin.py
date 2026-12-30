@@ -252,7 +252,7 @@ class EastMoneyStockPlugin(IDataSourcePlugin):
             if not self.initialized or not self.session:
                 return HealthCheckResult(
                     is_healthy=False,
-                    response_time=0.0,
+                    response_time=None,
                     message="插件未初始化"
                 )
 

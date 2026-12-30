@@ -35,8 +35,7 @@ class PerformanceEvaluator:
         self.pattern_manager = pattern_manager or PatternManager()
 
     def create_test_datasets(self, *args, **kwargs):
-        """创建测试数据集"""
-        # 简单的测试数据集创建逻辑
+        """无真实测试数据来源:返回空,评估须明示未评估不得恒零冒充评分"""
         return []
 
     def _convert_patterns_to_signals(self, pattern_results: List['PatternResult'], data: pd.DataFrame) -> pd.DataFrame:
@@ -103,7 +102,11 @@ class PerformanceEvaluator:
         Returns:
             性能指标
         """
+        import time as _time
+        _t0 = _time.time()
         try:
+            if not test_datasets:
+                return self._create_default_metrics('no_test_datasets')
             # 获取形态配置（如果未提供）
             if pattern_config is None:
                 pattern_config = self.pattern_manager.get_pattern_by_name(pattern_name)
@@ -221,7 +224,12 @@ class PerformanceEvaluator:
                         'test_datasets_count': len(test_datasets),
                         'total_patterns': len(all_results)
                     },
-                    overall_score=overall_score
+                    overall_score=overall_score,
+                    confidence_avg=float(avg_confidence),
+                    confidence_std=float(std_confidence),
+                    patterns_found=len(all_results),
+                    signal_quality=float(avg_confidence),
+                    execution_time=_time.time() - _t0
                 )
 
                 logger.info(f"算法 {pattern_name} 评估完成（回测评估）:")
@@ -393,8 +401,8 @@ class PerformanceEvaluator:
 
         return overall_score
 
-    def _create_default_metrics(self) -> TradingPerformanceMetrics:
-        """创建默认的性能指标"""
+    def _create_default_metrics(self, reason: str = 'no_data') -> TradingPerformanceMetrics:
+        """未评估指标:全零仅占位,metadata.source=no_data与真0分区分"""
         return TradingPerformanceMetrics(
             total_return=0.0,
             annual_return=0.0,
@@ -411,7 +419,7 @@ class PerformanceEvaluator:
             end_date=datetime.now(),
             equity_curve=None,
             drawdown_curve=None,
-            metadata={},
+            metadata={'source': 'no_data', 'reason': reason},
             overall_score=0.0
         )
 

@@ -607,14 +607,15 @@ class IntelligentConfigWidget(QWidget):
             self.recommendations_table.setItem(row, 1, QTableWidgetItem(changes_text))
 
             # 预期改进
-            improvements_text = ", ".join([f"{k}: {v:.1%}" for k, v in rec.expected_improvement.items()])
+            improvements_text = ", ".join([f"{k}: 约{v:.1%}(经验估计)" for k, v in rec.expected_improvement.items()])
             self.recommendations_table.setItem(row, 2, QTableWidgetItem(improvements_text))
 
-            # 置信度
-            confidence_item = QTableWidgetItem(f"{rec.confidence_score:.1%}")
-            if rec.confidence_score >= 0.8:
+            # 未校准评分(规则推荐常为None)
+            _cs = rec.confidence_score
+            confidence_item = QTableWidgetItem(f"{_cs:.3f}" if isinstance(_cs,(int,float)) else "未校准")
+            if isinstance(_cs,(int,float)) and _cs >= 0.8:
                 confidence_item.setBackground(QColor("#d4edda"))
-            elif rec.confidence_score >= 0.6:
+            elif isinstance(_cs,(int,float)) and _cs >= 0.6:
                 confidence_item.setBackground(QColor("#fff3cd"))
             else:
                 confidence_item.setBackground(QColor("#f8d7da"))

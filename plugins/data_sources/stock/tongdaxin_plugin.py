@@ -476,7 +476,7 @@ class ConnectionPool:
             for conn in self.connections_list:
                 server_key = conn['server_key']
                 stats = self.ip_usage_stats.get(server_key, {})
-                status = stats.get('status', 'healthy')
+                status = stats.get('status', 'unverified')  # 无统计=未验证,不假设健康
 
                 # 跳过故障IP（除非已过恢复时间）
                 if status == 'failed':
@@ -485,7 +485,7 @@ class ConnectionPool:
                         continue  # 仍在故障期
                     else:
                         # 故障期已过，尝试恢复（但不重置failure_count，保留历史记录）
-                        stats['status'] = 'healthy'
+                        stats['status'] = 'unverified'  # 恢复期满未探活,不假设健康
                         # 注意：不重置failure_count，保留历史记录用于分析
                         # 如果IP再次失败，会基于新的失败计数重新标记
                         if server_key in self.failed_ips:
@@ -632,7 +632,7 @@ class ConnectionPool:
         for server in self.active_servers:
             server_key = f"{server[0]}:{server[1]}"
             stats = self.ip_usage_stats.get(server_key, {})
-            status = stats.get('status', 'healthy')
+            status = stats.get('status', 'unverified')  # 无统计=未验证,不假设健康
 
             # 跳过故障IP（除非已过恢复时间）
             if status == 'failed':
@@ -735,7 +735,7 @@ class ConnectionPool:
                     'failure_count': failure_count,
                     'last_used': stats.get('last_used'),
                     'avg_response_time': stats.get('avg_response_time', 0.0) or 0.0,
-                    'status': stats.get('status', 'healthy') or 'healthy',
+                    'status': stats.get('status') or 'unverified',
                     'success_rate': success_count / max(use_count, 1) if use_count > 0 else 0.0
                 }
             return result
@@ -1159,8 +1159,12 @@ class TongdaxinStockPlugin(IDataSourcePlugin):
                 logger.info(f"开始初始化连接池，池大小: {self.connection_pool_size}")
                 self.connection_pool = ConnectionPool(max_connections=self.connection_pool_size)
                 self.connection_pool.initialize(server_list_snapshot)
+                if not getattr(self.connection_pool, 'connections_list', None):
+                    self.pool_ready = False
+                    self.plugin_state = PluginLifecycle.FAILED
+                    logger.error("通达信连接池初始化后无可用连接,不报连接成功")
+                    return False
                 logger.info(f"连接池初始化完成，池大小: {self.connection_pool_size}")
-                # 标记连接池就绪
                 self.pool_ready = True
 
                 # 设置成功状态
@@ -1194,9 +1198,9 @@ class TongdaxinStockPlugin(IDataSourcePlugin):
                     self.plugin_state = PluginLifecycle.CONNECTED
                     return True
                 else:
-                    logger.warning("⚠️ 通达信插件连接测试失败，但仍可尝试后续操作")
-                    self.plugin_state = PluginLifecycle.CONNECTED  # 仍然认为连接成功
-                    return True
+                    logger.warning("通达信插件连接测试失败,不报连接成功")
+                    self.plugin_state = PluginLifecycle.FAILED
+                    return False
 
         except Exception as e:
             self.last_error = str(e)
@@ -1272,6 +1276,10 @@ class TongdaxinStockPlugin(IDataSourcePlugin):
             logger.info("预检：连接池为空，开始服务器健康检测与池初始化...")
             self.connection_pool = ConnectionPool(max_connections=self.connection_pool_size)
             self.connection_pool.initialize(self.server_list)
+            if not getattr(self.connection_pool, 'connections_list', None):
+                self.pool_ready = False
+                logger.warning("预检：连接池初始化后无可用连接")
+                return False
             self.pool_ready = True
             logger.info(f"预检：连接池初始化完成，池大小: {self.connection_pool_size}")
             return True
@@ -2133,7 +2141,7 @@ class TongdaxinStockPlugin(IDataSourcePlugin):
                                 logger.info("直接初始化连接池作为兜底...")
                                 self.connection_pool = ConnectionPool(max_connections=self.connection_pool_size)
                                 self.connection_pool.initialize(server_list_snapshot)
-                                self.pool_ready = True
+                                self.pool_ready = bool(getattr(self.connection_pool, 'connections_list', None))
                                 logger.info(f"兜底初始化连接池完成，池大小: {self.connection_pool_size}")
                             except Exception as pool_err2:
                                 self.pool_ready = False
@@ -3270,8 +3278,9 @@ class TongdaxinStockPlugin(IDataSourcePlugin):
         """获取统计信息"""
         return {
             'total_requests': self.request_count,
-            'success_rate': 1.0 if self.last_error is None else 0.8,
-            'avg_response_time': 0.5,
+            # 无真实成功/耗时计数: 明示未知, 不编造 1.0/0.8/0.5
+            'success_rate': None,
+            'avg_response_time': None,
             'last_update': datetime.now().isoformat(),
             'last_error': self.last_error,
             'current_server': f"{self.current_server[0]}:{self.current_server[1]}",

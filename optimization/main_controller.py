@@ -167,6 +167,9 @@ class OptimizationController:
             metrics = self.evaluator.evaluate_algorithm(
                 pattern_name, test_datasets)
 
+            if metrics.metadata.get('source') == 'no_data':
+                print("无测试数据，未评估（不展示恒零评分）")
+                return
             # 显示结果
             print(f"综合评分: {metrics.overall_score:.3f}")
             print(f"信号质量: {metrics.signal_quality:.3f}")

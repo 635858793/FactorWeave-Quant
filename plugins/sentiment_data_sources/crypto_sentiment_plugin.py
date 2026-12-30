@@ -344,7 +344,7 @@ class CryptoSentimentPlugin(BaseSentimentPlugin, ConfigurablePlugin):
             return SentimentResponse(
                 success=False,
                 data=[],
-                composite_score=50.0,
+                composite_score=None,
                 error_message="加密货币情绪插件已禁用",
                 data_quality="disabled",
                 update_time=datetime.now()
@@ -353,7 +353,7 @@ class CryptoSentimentPlugin(BaseSentimentPlugin, ConfigurablePlugin):
         return SentimentResponse(
             success=False,
             data=[],
-            composite_score=50.0,
+            composite_score=None,
             error_message="加密货币情绪数据源不可用：当前无真实API数据源，需要配置Alternative.me Fear & Greed Index API或其他加密货币数据源后启用",
             data_quality="unavailable",
             update_time=datetime.now()
@@ -442,7 +442,7 @@ class CryptoSentimentPlugin(BaseSentimentPlugin, ConfigurablePlugin):
     def _calculate_crypto_composite_score(self, sentiment_data: List[SentimentData]) -> float:
         """计算加密货币综合情绪指数"""
         if not sentiment_data:
-            return 50.0
+            return None  # 无数据不补中性50
 
         try:
             correlation_adjustment = self.get_config("correlation_adjustment", True)
@@ -453,7 +453,7 @@ class CryptoSentimentPlugin(BaseSentimentPlugin, ConfigurablePlugin):
 
             for data in sentiment_data:
                 weight = 1.0
-                confidence = (data.confidence or 0.0)
+                confidence = (data.score or 0.0)
 
                 # 根据指标类型调整权重
                 if "Fear&Greed" in data.indicator_name:
@@ -484,7 +484,7 @@ class CryptoSentimentPlugin(BaseSentimentPlugin, ConfigurablePlugin):
             if total_weight > 0:
                 composite_score = total_score / total_weight
             else:
-                composite_score = 50.0
+                return None  # 权重为零无有效数据,不补中性
 
             return max(0.0, min(100.0, round(composite_score, 2)))
 

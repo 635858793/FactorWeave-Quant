@@ -337,7 +337,7 @@ class VIXSentimentPlugin(BaseSentimentPlugin, ConfigurablePlugin):
             return SentimentResponse(
                 success=False,
                 data=[],
-                composite_score=50.0,
+                composite_score=None,
                 error_message="VIX恐慌指数插件已禁用",
                 data_quality="disabled",
                 update_time=datetime.now()
@@ -357,7 +357,7 @@ class VIXSentimentPlugin(BaseSentimentPlugin, ConfigurablePlugin):
                 return SentimentResponse(
                     success=False,
                     data=[],
-                    composite_score=50.0,
+                    composite_score=None,
                     error_message="非交易时间",
                     data_quality="skipped",
                     update_time=datetime.now()
@@ -382,7 +382,7 @@ class VIXSentimentPlugin(BaseSentimentPlugin, ConfigurablePlugin):
                     return SentimentResponse(
                         success=False,
                         data=[],
-                        composite_score=50.0,
+                        composite_score=None,
                         error_message="AlphaVantage API Key未配置",
                         data_quality="unavailable",
                         update_time=datetime.now()
@@ -403,7 +403,7 @@ class VIXSentimentPlugin(BaseSentimentPlugin, ConfigurablePlugin):
                 return SentimentResponse(
                     success=False,
                     data=[],
-                    composite_score=50.0,
+                    composite_score=None,
                     error_message="未获取到VIX数据",
                     data_quality="unavailable",
                     update_time=datetime.now()
@@ -414,7 +414,7 @@ class VIXSentimentPlugin(BaseSentimentPlugin, ConfigurablePlugin):
             return SentimentResponse(
                 success=False,
                 data=[],
-                composite_score=50.0,
+                composite_score=None,
                 error_message=f"VIX数据获取失败: {str(e)}",
                 data_quality="error",
                 update_time=datetime.now()
@@ -472,7 +472,7 @@ class VIXSentimentPlugin(BaseSentimentPlugin, ConfigurablePlugin):
                                 suggestion=f"VIX当前{vix_value:.2f}，市场情绪{vix_status}",
                                 timestamp=datetime.now(),
                                 source="VIX-Yahoo",
-                                confidence=0.95,
+                                score=0.95,
                                 metadata={
                                     'raw_vix': vix_value,
                                     'previous_close': previous_close,
@@ -564,7 +564,7 @@ class VIXSentimentPlugin(BaseSentimentPlugin, ConfigurablePlugin):
                                 suggestion=f"VIX当前{vix_value:.2f}，市场情绪{vix_status}",
                                 timestamp=datetime.now(),
                                 source="VIX-AlphaVantage",
-                                confidence=0.90,
+                                score=0.90,
                                 metadata={
                                     'raw_vix': vix_value,
                                     'data_source': 'AlphaVantage'
@@ -708,7 +708,7 @@ class VIXSentimentPlugin(BaseSentimentPlugin, ConfigurablePlugin):
 
         for data in sentiment_data:
             weight = 1.0
-            confidence = (data.confidence or 0.0)
+            confidence = (data.score or 0.0)
 
             # 根据指标类型调整权重
             if "恐慌指数" in data.indicator_name:

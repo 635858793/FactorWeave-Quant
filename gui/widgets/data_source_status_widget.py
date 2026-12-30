@@ -700,7 +700,7 @@ class DataSourceStatusWidget(QWidget):
                                 'successful_requests': 0,
                                 'failed_requests': 0,
                                 'avg_response_time': response_time,
-                                'success_rate': 1.0 if is_healthy else 0.0
+                                'success_rate': None  # 无请求计数, 健康二值不得冒充成功率
                             }
 
                             logger.info(f"   添加数据源: {source_id} ({name}) - {mock_status_data[source_id]['status']}")

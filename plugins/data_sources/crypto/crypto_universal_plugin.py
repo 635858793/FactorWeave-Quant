@@ -166,12 +166,12 @@ class CryptoUniversalPlugin(HTTPAPIPluginTemplate):
         self._exchange_health = {}
         for exchange in self.UNIVERSAL_CONFIG['exchanges'].keys():
             self._exchange_health[exchange] = {
-                'available': True,
+                'available': False,  # 未探活不假设可用
                 'last_check': 0,
                 'success_count': 0,
                 'failure_count': 0,
                 'avg_response_time': 0,
-                'health_score': 1.0
+                'health_score': 0.0  # 未探活零分
             }
 
         # 当前使用的交易所（轮询策略）
@@ -785,9 +785,8 @@ class CryptoUniversalPlugin(HTTPAPIPluginTemplate):
         return {
             'total_requests': self._stats['total_requests'],
             'failed_requests': self._stats['failed_requests'],
-            'success_rate': (
-                1.0 - (self._stats['failed_requests'] / max(self._stats['total_requests'], 1))
-            ),
+            'success_rate': (None if self._stats['total_requests'] == 0 else
+                1.0 - self._stats['failed_requests'] / self._stats['total_requests']),
             'avg_response_time': self._stats['average_response_time'],
             'last_update': self._stats.get('last_request_time'),
             'health_score': self._health_score,
