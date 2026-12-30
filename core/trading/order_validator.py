@@ -53,7 +53,9 @@ class OrderValidator:
             'max_position_ratio': None,
             'max_daily_loss_ratio': None,
             'max_order_value_ratio': None,
-            'live_mode': False
+            'live_mode': False,
+            'validate_order_value': True,  # L8 仓位限额默认开启
+            'validate_daily_loss': True
         }
 
     def validate_order_request(self, request: OrderRequest) -> ValidationResult:
@@ -71,7 +73,7 @@ class OrderValidator:
                     return result
 
             # 3. 订单价值限制验证（可选，可配置）
-            if self._config.get('validate_order_value', False):
+            if self._config.get('validate_order_value', True):
                 result = self._validate_order_value_limit(request)
                 if not result.passed:
                     return result
@@ -121,6 +123,32 @@ class OrderValidator:
 
             if not result.passed:
                 return result
+
+            # L8 提交时复检仓位+日亏损 (创建后亏损扩大/绕过create直调
+            # submit 均须熔断; 平仓豁免在各检查内处理)
+            try:
+                from core.trading.order_models import OrderRequest
+                _req = OrderRequest(
+                    strategy_id=getattr(order, 'strategy_id', '') or '',
+                    asset_type=order.asset_type, stock_code=order.stock_code,
+                    order_type=order.order_type, order_category=order.order_category,
+                    order_price=order.order_price, order_quantity=order.order_quantity,
+                    account_id=getattr(order, 'account_id', 'default'),
+                    metadata=dict(getattr(order, 'metadata', None) or {}))
+                if self._config.get('validate_order_value', True):
+                    result = self._validate_order_value_limit(_req)
+                    if not result.passed:
+                        return result
+                if self._config.get('validate_daily_loss', True):
+                    result = self._validate_daily_loss_limit(_req)
+                    if not result.passed:
+                        return result
+            except Exception as e:
+                if self._is_live(order):
+                    return ValidationResult(passed=False,
+                        message=f"实盘提交复检异常, 拒绝: {e}",
+                        error_code="SUBMIT_RECHECK_FAILED")
+                logger.warning(f"paper提交复检异常, 降级放行: {e}")
 
             logger.info(f"订单验证通过: {order.order_id} ({order.asset_type.value})")
             return ValidationResult(passed=True)
@@ -301,30 +329,30 @@ class OrderValidator:
         lim = risk_limits('live')
         if self._effective_closing(request):
             return ValidationResult(passed=True)
+        def _unavail(msg, code):
+            if self._is_live(request):
+                return ValidationResult(passed=False, message=msg, error_code=code)
+            return ValidationResult(passed=True,
+                details={'warning': f'{msg} (paper降级放行, 未核验仓位限额)'})
         try:
             account_manager = self._account_manager()
             if account_manager is None:
-                return ValidationResult(
-                    passed=False, message="账户管理器不可用, 无法核验仓位限额",
-                    error_code="ACCOUNT_MANAGER_UNAVAILABLE")
+                return _unavail("账户管理器不可用, 无法核验仓位限额",
+                    "ACCOUNT_MANAGER_UNAVAILABLE")
             account_id = getattr(request, 'account_id', None)
             if not account_id or account_id == 'default':
-                return ValidationResult(
-                    passed=False, message="订单账户未指定, 禁止猜账户核验仓位",
-                    error_code="ACCOUNT_NOT_SPECIFIED")
+                return _unavail("订单账户未指定, 禁止猜账户核验仓位",
+                    "ACCOUNT_NOT_SPECIFIED")
             account = account_manager.get_account(account_id)
             if account is None:
-                return ValidationResult(
-                    passed=False, message=f"账户不存在: {account_id}",
-                    error_code="ACCOUNT_NOT_FOUND")
+                return _unavail(f"账户不存在: {account_id}", "ACCOUNT_NOT_FOUND")
             total_assets = float(getattr(account, 'total_assets', 0) or 0)
             if total_assets <= 0:
                 total_assets = (float(getattr(account, 'balance', 0) or 0)
                                 + float(getattr(account, 'market_value', 0) or 0))
             if total_assets <= 0:
-                return ValidationResult(
-                    passed=False, message="账户总资产未知/为零, 无法核验仓位限额",
-                    error_code="TOTAL_ASSETS_UNKNOWN")
+                return _unavail("账户总资产未知/为零, 无法核验仓位限额",
+                    "TOTAL_ASSETS_UNKNOWN")
             order_value = request.order_price * request.order_quantity
             side = str(getattr(request.order_type, 'value', request.order_type)).lower()
             delta = -order_value if side == 'short' else order_value
@@ -339,8 +367,45 @@ class OrderValidator:
                                        getattr(pos, 'side', 'long'))).lower()
                 return -abs(v) if pos_side == 'short' else abs(v)
 
+            # L10 同股持仓量非零但市值/价全0: 未知不得隐形放行
+            if any(getattr(pos, 'stock_code', None) == request.stock_code
+                   and float(getattr(pos, 'quantity', 0) or 0) != 0
+                   and _signed(pos) == 0 for pos in positions):
+                return _unavail("同股持仓价格未知(价0), 无法核验仓位限额",
+                                "POSITION_PRICE_UNKNOWN")
+            # L10 在途委托未成交余量计入(卖单不抵扣)
+            _pend_single = _pend_total = 0.0
+            try:
+                from core.trading.order_repository import OrderRepository
+                _repo = (self.service_container.try_resolve(OrderRepository)
+                         if self.service_container else None)
+                if _repo is not None:
+                    for _o in _repo.get_active_orders(account_id) or []:
+                        _st = str(getattr(_o.order_status, 'value',
+                                          _o.order_status)).lower()
+                        if _st not in ('submitted', 'partially_filled'):
+                            continue
+                        _sd = str(getattr(_o.order_type, 'value',
+                                          _o.order_type)).lower()
+                        if _sd in ('sell', 'cover', 'close', 'close_long',
+                                   'close_short', 'reduce'):
+                            continue
+                        _rem = (int(_o.order_quantity or 0)
+                                - int(_o.filled_quantity or 0))
+                        if _rem <= 0 or not _o.order_price:
+                            continue
+                        _v = _rem * float(_o.order_price)
+                        if _sd == 'short':
+                            _v = -_v
+                        _pend_total += abs(_v)
+                        if _o.stock_code == request.stock_code:
+                            _pend_single += _v
+            except Exception as _e:
+                logger.warning(f"在途敞口核验失败: {_e}")
+                return _unavail("在途委托核验失败, 无法核验仓位限额",
+                                "PENDING_ORDERS_UNKNOWN")
             existing_single = sum(_signed(pos) for pos in positions
-                                  if getattr(pos, 'stock_code', None) == request.stock_code)
+                                  if getattr(pos, 'stock_code', None) == request.stock_code) + _pend_single
             post_single_ratio = abs(existing_single + delta) / total_assets
             max_single = self._config.get('max_position_ratio') or lim['max_single_position_ratio']
             if post_single_ratio > max_single:
@@ -353,7 +418,7 @@ class OrderValidator:
                              'max_single_position_ratio': max_single,
                              'total_assets': total_assets})
             post_total_ratio = (sum(abs(_signed(pos)) for pos in positions)
-                                + order_value) / total_assets
+                                + _pend_total + order_value) / total_assets
             if post_total_ratio > lim['max_total_position_ratio']:
                 return ValidationResult(
                     passed=False,
@@ -485,7 +550,8 @@ class OrderValidator:
                     if self.service_container else None
                 if not repo:
                     repo = OrderRepository(self.service_container, self.event_bus)
-                now = datetime.now()
+                from core.quant_rules import market_now
+                now = market_now().replace(tzinfo=None)
                 start_of_day = now.replace(hour=0, minute=0, second=0, microsecond=0)
                 # 全历史已成交建成本账 (成本结转), 只计今日平仓盈亏
                 orders = repo.query_orders(OrderQuery(
@@ -503,7 +569,8 @@ class OrderValidator:
             if daily_pnl >= 0:
                 return ValidationResult(passed=True, details={
                     'daily_pnl': daily_pnl, 'pnl_source': pnl_source})
-            loss_ratio = abs(daily_pnl) / total_assets
+            _denom = float(day_start) if day_start else total_assets
+            loss_ratio = abs(daily_pnl) / _denom if _denom > 0 else 1.0
             if loss_ratio > threshold:
                 logger.warning(
                     f"单日亏损熔断: 账户{request.account_id} 当日盈亏 {daily_pnl:.2f} "

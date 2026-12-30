@@ -2102,7 +2102,7 @@ class AIPredictionService(BaseService):
             # 返回后备预测结果
             return {
                 'direction': '震荡',
-                'confidence': 0.5,
+                'confidence': None, 'confidence_calibrated': False,
                 'model_type': 'dl_model_fallback',
                 'timestamp': datetime.now().isoformat()
             }
@@ -2141,7 +2141,7 @@ class AIPredictionService(BaseService):
             logger.warning(f"增量模型预测失败: {e}")
             return {
                 'direction': '震荡',
-                'confidence': 0.5,
+                'confidence': None, 'confidence_calibrated': False,
                 'model_type': 'incremental_fallback',
                 'timestamp': datetime.now().isoformat()
             }
@@ -2239,7 +2239,8 @@ class AIPredictionService(BaseService):
 
         return {
             'direction': direction,
-            'confidence': confidence,
+            'confidence': None, 'confidence_calibrated': False,
+            'score': confidence,
             'model_type': 'statistical'
         }
 
@@ -2249,7 +2250,7 @@ class AIPredictionService(BaseService):
         if kdata is None or kdata.empty:
             return {
                 'direction': '震荡',
-                'confidence': 0.5,
+                'confidence': None, 'confidence_calibrated': False,
                 'model_type': 'rule_based_fallback'
             }
 
@@ -2260,7 +2261,7 @@ class AIPredictionService(BaseService):
             if len(close_prices) < 10:
                 return {
                     'direction': '震荡',
-                    'confidence': 0.5,
+                    'confidence': None, 'confidence_calibrated': False,
                     'model_type': 'rule_based_insufficient_data'
                 }
 
@@ -2281,14 +2282,15 @@ class AIPredictionService(BaseService):
 
             return {
                 'direction': direction,
-                'confidence': confidence,
+                'confidence': None, 'confidence_calibrated': False,
+                'score': confidence,
                 'model_type': 'rule_based'
             }
         except Exception as e:
             logger.warning(f"规则预测失败: {e}")
             return {
                 'direction': '震荡',
-                'confidence': 0.5,
+                'confidence': None, 'confidence_calibrated': False,
                 'model_type': 'rule_based_error'
             }
 
@@ -2325,7 +2327,7 @@ class AIPredictionService(BaseService):
             'target_high': target_high,
             'target_range': f"{target_low:.2f} - {target_high:.2f}",
             'horizon_days': horizon,
-            'confidence': 0.6,
+            'confidence': None, 'confidence_calibrated': False,
             'model_type': 'rule_based'
         }
 
@@ -2362,8 +2364,8 @@ class AIPredictionService(BaseService):
 
         # 如果有预测结果，调整风险
         if predictions:
-            confidence = predictions.get('confidence', 0.5)
-            if confidence < 0.5:
+            confidence = predictions.get('confidence')
+            if isinstance(confidence, (int, float)) and confidence < 0.5:
                 overall *= 1.2  # 低置信度增加风险
 
         return min(overall, 1.0)
@@ -2410,11 +2412,11 @@ class AIPredictionService(BaseService):
         """后备形态预测"""
         return {
             'direction': '震荡',
-            'confidence': 0.5,
+            'confidence': None, 'confidence_calibrated': False,
             'target_price': 0.0,
             'time_horizon': '3-5个交易日',
             'pattern_count': 0,
-            'signal_strength': 0.5,
+            'signal_strength': None,
             'model_type': 'fallback',
             'timestamp': datetime.now().isoformat()
         }
@@ -2423,7 +2425,7 @@ class AIPredictionService(BaseService):
         """后备趋势预测"""
         return {
             'direction': '震荡',
-            'confidence': 0.5,
+            'confidence': None, 'confidence_calibrated': False,
             'model_type': 'fallback'
         }
 
@@ -2431,7 +2433,7 @@ class AIPredictionService(BaseService):
         """后备情绪预测"""
         return {
             'direction': '中性',
-            'confidence': 0.5,
+            'confidence': None, 'confidence_calibrated': False,
             'model_type': 'fallback'
         }
 
@@ -2444,7 +2446,7 @@ class AIPredictionService(BaseService):
             'target_high': 0.0,
             'target_range': 'N/A',
             'horizon_days': 5,
-            'confidence': 0.5,
+            'confidence': None, 'confidence_calibrated': False,
             'model_type': 'fallback'
         }
 
@@ -2515,7 +2517,7 @@ class AIPredictionService(BaseService):
                             confidences.append(confidence)
                         
                         # 判断成功/失败（基于置信度阈值0.7）
-                        if confidence >= 0.7:
+                        if isinstance(confidence,(int,float)) and confidence >= 0.7:
                             successful_count += 1
                         else:
                             failed_count += 1
@@ -2525,7 +2527,7 @@ class AIPredictionService(BaseService):
                             confidence = getattr(pred, 'confidence', 0.0)
                             if isinstance(confidence, (int, float)):
                                 confidences.append(confidence)
-                            if confidence >= 0.7:
+                            if isinstance(confidence,(int,float)) and confidence >= 0.7:
                                 successful_count += 1
                             else:
                                 failed_count += 1

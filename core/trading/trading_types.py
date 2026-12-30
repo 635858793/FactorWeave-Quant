@@ -97,11 +97,11 @@ class TradingInterface:
         """提交订单"""
         raise NotImplementedError
 
-    def cancel_order(self, order_id: str) -> ExecutionResult:
+    def cancel_order(self, order_id: str, exchange_order_id=None) -> ExecutionResult:
         """取消订单"""
         raise NotImplementedError
 
-    def query_order_status(self, order_id: str) -> ExecutionResult:
+    def query_order_status(self, order_id: str, exchange_order_id=None) -> ExecutionResult:
         """查询订单状态"""
         raise NotImplementedError
 

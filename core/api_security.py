@@ -9,6 +9,7 @@ Admin scope/免计量只认 tenant.is_admin(显式授予), legacy 默认普通�
 """
 import asyncio
 import json
+import os
 import threading
 
 
@@ -29,6 +30,10 @@ class SecurityMiddleware:
     # per-tenant 并发上限 (贵计算): 旧版只有 60/min 速率, 单租户可并行
     # 占满全部 worker。按 plan 分档, 超限 429 不扣配额。
     CONCURRENCY = {"free": 2, "starter": 4, "pro": 8}
+    # 全局贵计算上限: 多租户各占满per-tenant可占满anyio线程池(默认40);
+    # admin计全局不计per-tenant。env可调, 默认24给廉价端点留线程。
+    GLOBAL_EXPENSIVE = max(1, int(os.environ.get(
+        "FACTOR_GLOBAL_EXPENSIVE_CONCURRENCY", "24")))
     EXPENSIVE = {"/api/backtest", "/api/analyze", "/api/ai/select_stocks",
                  "/api/ai/recommend_strategy", "/api/ai/optimize_params",
                  "/api/hybrid/recommendation"}
@@ -38,36 +43,39 @@ class SecurityMiddleware:
         self._tenants = tenants
         self._rate_limit_check = rate_limit_check
         self._inflight = {}
+        self._global_inflight = 0
         self._inflight_lock = threading.Lock()
 
     def _acquire(self, tenant, path):
-        if path not in self.EXPENSIVE or getattr(tenant, 'is_admin', False):
+        if path not in self.EXPENSIVE:
             return True
+        is_admin = getattr(tenant, 'is_admin', False)
         cap = self.CONCURRENCY.get(getattr(tenant, 'plan', 'free'), 2)
         with self._inflight_lock:
+            if self._global_inflight >= self.GLOBAL_EXPENSIVE:
+                return False
             cur = self._inflight.get(tenant.tenant_id, 0)
-            if cur >= cap:
+            if not is_admin and cur >= cap:
                 return False
             self._inflight[tenant.tenant_id] = cur + 1
+            self._global_inflight += 1
             return True
 
     def _release(self, tenant, path):
-        if path not in self.EXPENSIVE or getattr(tenant, 'is_admin', False):
+        if path not in self.EXPENSIVE:
             return
-        with self._inflight_lock:
-            cur = self._inflight.get(tenant.tenant_id, 0)
-            if cur <= 1:
-                self._inflight.pop(tenant.tenant_id, None)
-            else:
-                self._inflight[tenant.tenant_id] = cur - 1
+        self._release_id(tenant.tenant_id)
 
     def _release_id(self, tenant_id):
         with self._inflight_lock:
             cur = self._inflight.get(tenant_id, 0)
+            if cur <= 0:
+                return
             if cur <= 1:
                 self._inflight.pop(tenant_id, None)
             else:
                 self._inflight[tenant_id] = cur - 1
+            self._global_inflight = max(0, self._global_inflight - 1)
 
     @staticmethod
     def _header(scope, name: bytes):
@@ -197,7 +205,8 @@ class SecurityMiddleware:
         if _cl and _cl.isdigit() and int(_cl) > self.MAX_BODY_BYTES:
             await self._send_json(send, 413, {"detail": "Request body too large"})
             return
-        tenant = self._tenants.authenticate(self._header(scope, b"x-api-key"))
+        tenant = await asyncio.to_thread(
+            self._tenants.authenticate, self._header(scope, b"x-api-key"))
         # R6: 限流按租户(反代后全体共享 IP 桶会互相 DoS); 未鉴权按 IP 单独桶
         client = scope.get("client") or ("unknown", 0)
         _rl_key = (f"tenant:{tenant.tenant_id}" if tenant is not None
@@ -225,7 +234,7 @@ class SecurityMiddleware:
             return
         # 计数身份在 acquire 时刻冻结: authenticate 原地改共享 Tenant,
         # 请求中途 is_admin 翻转会让 _release 提前返回致计数永泄漏
-        _counted = _norm in self.EXPENSIVE and not getattr(tenant, 'is_admin', False)
+        _counted = _norm in self.EXPENSIVE
         _tid = tenant.tenant_id
         if _norm not in self.EXPENSIVE:
             try:
@@ -304,10 +313,13 @@ class SecurityMiddleware:
         # 免计量: usage 查询 + 显式 admin; legacy 默认非 admin, 正常计量
         is_exempt = _norm == "/api/usage" or is_admin
         units = 1 if is_exempt else self._meter_units(_norm, b"".join(body_parts))
+        # 同步SQLite(busy_timeout可达30s)移出事件循环, 防冻住全站
         if is_exempt:
-            _allowed, usage = self._tenants.check_quota(tenant)
+            _allowed, usage = await asyncio.to_thread(
+                self._tenants.check_quota, tenant)
         else:
-            _allowed, usage = self._tenants.meter(tenant, units=units)
+            _allowed, usage = await asyncio.to_thread(
+                self._tenants.meter, tenant, units=units)
         state = scope.setdefault("state", {})
         state["tenant"] = tenant
         state["usage"] = usage
@@ -320,7 +332,7 @@ class SecurityMiddleware:
         status_holder = {"status": 500}
         refunded = {"done": False}
 
-        def _refund_once():
+        async def _refund_once():
             # R5: error-payload refund in send_wrapper + exception/status
             # refund below could double-refund one metered request.
             # 计算已启动(state.compute_started)后失败不退款: 计算资源已
@@ -330,8 +342,9 @@ class SecurityMiddleware:
                 return
             if not is_exempt and not refunded["done"]:
                 refunded["done"] = True
-                self._tenants.refund(tenant, month=usage.get("month"),
-                                     units=units)
+                await asyncio.to_thread(
+                    self._tenants.refund, tenant,
+                    month=usage.get("month"), units=units)
         response_parts = []
         response_size = 0
         buffered_start = None
@@ -370,7 +383,7 @@ class SecurityMiddleware:
                 body = b"".join(response_parts)
                 if (not is_exempt and status_holder["status"] < 400
                         and self._is_error_payload(body)):
-                    _refund_once()
+                    await _refund_once()
                 if buffered_start is not None:
                     await send(buffered_start)
                 await send({"type": "http.response.body", "body": body,
@@ -381,8 +394,8 @@ class SecurityMiddleware:
         try:
             await self.app(scope, replay_receive, send_wrapper)
         except Exception:
-            _refund_once()
+            await _refund_once()
             raise
         if status_holder["status"] >= 300:  # R6: 3xx 重定向也退款, 只对 2xx 计费
-            _refund_once()
+            await _refund_once()
 

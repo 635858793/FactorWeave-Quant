@@ -3019,7 +3019,9 @@ class StrategyService(BaseService):
         return self._strategy_configs.get(k) if k is not None else None
 
     def get_all_templates(self, owner_id: Optional[str] = None) -> List[StrategyTemplate]:
-        return [t for t in self._strategy_templates.values() if self._visible(owner_id, t)]
+        with self.__dict__.setdefault('_template_lock', threading.RLock()):
+            return [t for t in list(self._strategy_templates.values())
+                    if self._visible(owner_id, t)]
 
     def get_template(self, template_id: str, owner_id: Optional[str] = None) -> Optional[StrategyTemplate]:
         k = self._find_key(self._strategy_templates, template_id, owner_id, builtin_fallback=True)
@@ -3034,94 +3036,97 @@ class StrategyService(BaseService):
                 if any(tag in t.tags for tag in tags)]
     
     def create_template(self, template: StrategyTemplate, owner_id: Optional[str] = None) -> bool:
-        """创建新模板"""
-        try:
-            if not self._valid_id(template.template_id):
-                logger.warning(f"模板ID不合法: {template.template_id!r}")
-                return False
-            _owner = owner_id if owner_id is not None else template.owner_id
-            if self._key(_owner, template.template_id) in self._strategy_templates:
-                logger.warning(f"模板 {template.template_id} 已存在")
-                return False
-            # R5 租户存储上限: 每租户模板≤200(本地/admin不限)
-            if owner_id is not None and sum(
-                    1 for t in self._strategy_templates.values()
-                    if getattr(t, 'owner_id', None) == owner_id) >= 200:
-                logger.warning(f"租户 {owner_id} 模板数已达上限200")
-                return False
-            if owner_id is not None:
-                template.owner_id = owner_id
-                template.is_builtin = False
-            _tags = self._clean_tags(template.tags)
-            if _tags is None or not self._item_within_cap(template, self.MAX_TEMPLATE_BYTES):
-                logger.warning("模板 tags/单项字节超过上限")
-                return False
-            template.tags = _tags
-            self._strategy_templates[self._key(_owner, template.template_id)] = template
-            if not self._persist_custom_templates_groups():
-                del self._strategy_templates[self._key(_owner, template.template_id)]
-                return False  # R5: 落盘失败回滚,不假成功
-            logger.info(f"创建策略模板: {template.name}")
-            return True
+        with self.__dict__.setdefault('_template_lock', threading.RLock()):
+            """创建新模板"""
+            try:
+                if not self._valid_id(template.template_id):
+                    logger.warning(f"模板ID不合法: {template.template_id!r}")
+                    return False
+                _owner = owner_id if owner_id is not None else template.owner_id
+                if self._key(_owner, template.template_id) in self._strategy_templates:
+                    logger.warning(f"模板 {template.template_id} 已存在")
+                    return False
+                # R5 租户存储上限: 每租户模板≤200(本地/admin不限)
+                if owner_id is not None and sum(
+                        1 for t in self._strategy_templates.values()
+                        if getattr(t, 'owner_id', None) == owner_id) >= 200:
+                    logger.warning(f"租户 {owner_id} 模板数已达上限200")
+                    return False
+                if owner_id is not None:
+                    template.owner_id = owner_id
+                    template.is_builtin = False
+                _tags = self._clean_tags(template.tags)
+                if _tags is None or not self._item_within_cap(template, self.MAX_TEMPLATE_BYTES):
+                    logger.warning("模板 tags/单项字节超过上限")
+                    return False
+                template.tags = _tags
+                self._strategy_templates[self._key(_owner, template.template_id)] = template
+                if not self._persist_custom_templates_groups():
+                    del self._strategy_templates[self._key(_owner, template.template_id)]
+                    return False  # R5: 落盘失败回滚,不假成功
+                logger.info(f"创建策略模板: {template.name}")
+                return True
             
-        except Exception as e:
-            logger.error(f"创建策略模板失败: {e}")
-            return False
+            except Exception as e:
+                logger.error(f"创建策略模板失败: {e}")
+                return False
     
     def update_template(self, template_id: str, template: StrategyTemplate, owner_id: Optional[str] = None) -> bool:
-        """更新模板"""
-        try:
-            _k = self._find_key(self._strategy_templates, template_id, owner_id)
-            if _k is None:
-                logger.warning(f"模板 {template_id} 不存在")
-                return False
-            existing = self._strategy_templates[_k]
-            if existing.is_builtin or not self._visible(owner_id, existing) or (owner_id is not None and existing.owner_id != owner_id):
-                logger.warning(f"不能更新内置/他人模板: {template_id}")
-                return False
-            template.owner_id = existing.owner_id
-            template.is_builtin = False
-            _tags = self._clean_tags(template.tags)
-            if _tags is None or not self._item_within_cap(template, self.MAX_TEMPLATE_BYTES):
-                logger.warning("模板 tags/单项字节超过上限")
-                return False
-            template.tags = _tags
-            # 更新时间戳
-            template.updated_at = datetime.now()
-            self._strategy_templates[_k] = template
-            if not self._persist_custom_templates_groups():
-                self._strategy_templates[_k] = existing  # R6: 落盘失败回滚不假成功
-                return False
-            logger.info(f"更新策略模板: {template.name}")
-            return True
+        with self.__dict__.setdefault('_template_lock', threading.RLock()):
+            """更新模板"""
+            try:
+                _k = self._find_key(self._strategy_templates, template_id, owner_id)
+                if _k is None:
+                    logger.warning(f"模板 {template_id} 不存在")
+                    return False
+                existing = self._strategy_templates[_k]
+                if existing.is_builtin or not self._visible(owner_id, existing) or (owner_id is not None and existing.owner_id != owner_id):
+                    logger.warning(f"不能更新内置/他人模板: {template_id}")
+                    return False
+                template.owner_id = existing.owner_id
+                template.is_builtin = False
+                _tags = self._clean_tags(template.tags)
+                if _tags is None or not self._item_within_cap(template, self.MAX_TEMPLATE_BYTES):
+                    logger.warning("模板 tags/单项字节超过上限")
+                    return False
+                template.tags = _tags
+                # 更新时间戳
+                template.updated_at = datetime.now()
+                self._strategy_templates[_k] = template
+                if not self._persist_custom_templates_groups():
+                    self._strategy_templates[_k] = existing  # R6: 落盘失败回滚不假成功
+                    return False
+                logger.info(f"更新策略模板: {template.name}")
+                return True
             
-        except Exception as e:
-            logger.error(f"更新策略模板失败: {e}")
-            return False
+            except Exception as e:
+                logger.error(f"更新策略模板失败: {e}")
+                return False
     
     def delete_template(self, template_id: str, owner_id: Optional[str] = None) -> bool:
-        """删除模板"""
-        try:
-            _k = self._find_key(self._strategy_templates, template_id, owner_id)
-            if _k is None:
-                logger.warning(f"模板 {template_id} 不存在")
-                return False
+        with self.__dict__.setdefault('_template_lock', threading.RLock()):
+            """删除模板"""
+            try:
+                _k = self._find_key(self._strategy_templates, template_id, owner_id)
+                if _k is None:
+                    logger.warning(f"模板 {template_id} 不存在")
+                    return False
             
-            template = self._strategy_templates[_k]
-            if template.is_builtin or (owner_id is not None and template.owner_id != owner_id):
-                logger.warning(f"不能删除内置/他人模板: {template_id}")
-                return False
+                template = self._strategy_templates[_k]
+                if template.is_builtin or (owner_id is not None and template.owner_id != owner_id):
+                    logger.warning(f"不能删除内置/他人模板: {template_id}")
+                    return False
             
-            del self._strategy_templates[_k]
-            if not self._persist_custom_templates_groups():
-                self._strategy_templates[_k] = template
-                return False
-            logger.info(f"删除策略模板: {template_id}")
-            return True
+                del self._strategy_templates[_k]
+                if not self._persist_custom_templates_groups():
+                    self._strategy_templates[_k] = template
+                    return False
+                logger.info(f"删除策略模板: {template_id}")
+                return True
             
-        except Exception as e:
-            logger.error(f"删除策略模板失败: {e}")
-            return False
+            except Exception as e:
+                logger.error(f"删除策略模板失败: {e}")
+                return False
     
     def apply_template(self, template_id: str, strategy_id: str = None, owner_id: Optional[str] = None) -> Optional[StrategyConfig]:
         """应用模板创建策略配置"""
@@ -3292,7 +3297,9 @@ class StrategyService(BaseService):
             logger.error(f"加载内置策略分组失败: {e}")
     
     def get_all_groups(self, owner_id: Optional[str] = None) -> List[StrategyGroup]:
-        return [g for g in self._strategy_groups.values() if self._visible(owner_id, g)]
+        with self.__dict__.setdefault('_template_lock', threading.RLock()):
+            return [g for g in list(self._strategy_groups.values())
+                    if self._visible(owner_id, g)]
 
     def get_group(self, group_id: str, owner_id: Optional[str] = None) -> Optional[StrategyGroup]:
         k = self._find_key(self._strategy_groups, group_id, owner_id, builtin_fallback=True)
@@ -3300,99 +3307,102 @@ class StrategyService(BaseService):
         return g if g is not None and self._visible(owner_id, g) else None
 
     def create_group(self, group: StrategyGroup, owner_id: Optional[str] = None) -> bool:
-        """创建新分组"""
-        try:
-            if not self._valid_id(group.group_id):
-                logger.warning(f"分组ID不合法: {group.group_id!r}")
-                return False
-            _owner = owner_id if owner_id is not None else group.owner_id
-            if self._key(_owner, group.group_id) in self._strategy_groups:
-                logger.warning(f"分组 {group.group_id} 已存在")
-                return False
-            if owner_id is not None and sum(
-                    1 for g in self._strategy_groups.values()
-                    if getattr(g, 'owner_id', None) == owner_id) >= 100:
-                logger.warning(f"租户 {owner_id} 分组数已达上限100")
-                return False
-            if owner_id is not None:
-                group.owner_id = owner_id
-                group.is_builtin = False
-            if not self._item_within_cap(group, self.MAX_GROUP_BYTES):
-                logger.warning("分组单项字节超过上限")
-                return False
-            self._strategy_groups[self._key(_owner, group.group_id)] = group
-            if not self._persist_custom_templates_groups():
-                del self._strategy_groups[self._key(_owner, group.group_id)]
-                return False
-            logger.info(f"创建策略分组: {group.name}")
-            return True
+        with self.__dict__.setdefault('_template_lock', threading.RLock()):
+            """创建新分组"""
+            try:
+                if not self._valid_id(group.group_id):
+                    logger.warning(f"分组ID不合法: {group.group_id!r}")
+                    return False
+                _owner = owner_id if owner_id is not None else group.owner_id
+                if self._key(_owner, group.group_id) in self._strategy_groups:
+                    logger.warning(f"分组 {group.group_id} 已存在")
+                    return False
+                if owner_id is not None and sum(
+                        1 for g in self._strategy_groups.values()
+                        if getattr(g, 'owner_id', None) == owner_id) >= 100:
+                    logger.warning(f"租户 {owner_id} 分组数已达上限100")
+                    return False
+                if owner_id is not None:
+                    group.owner_id = owner_id
+                    group.is_builtin = False
+                if not self._item_within_cap(group, self.MAX_GROUP_BYTES):
+                    logger.warning("分组单项字节超过上限")
+                    return False
+                self._strategy_groups[self._key(_owner, group.group_id)] = group
+                if not self._persist_custom_templates_groups():
+                    del self._strategy_groups[self._key(_owner, group.group_id)]
+                    return False
+                logger.info(f"创建策略分组: {group.name}")
+                return True
             
-        except Exception as e:
-            logger.error(f"创建策略分组失败: {e}")
-            return False
+            except Exception as e:
+                logger.error(f"创建策略分组失败: {e}")
+                return False
     
     def update_group(self, group_id: str, group: StrategyGroup, owner_id: Optional[str] = None) -> bool:
-        """更新分组"""
-        try:
-            _k = self._find_key(self._strategy_groups, group_id, owner_id)
-            if _k is None:
-                logger.warning(f"分组 {group_id} 不存在")
-                return False
+        with self.__dict__.setdefault('_template_lock', threading.RLock()):
+            """更新分组"""
+            try:
+                _k = self._find_key(self._strategy_groups, group_id, owner_id)
+                if _k is None:
+                    logger.warning(f"分组 {group_id} 不存在")
+                    return False
             
-            existing_group = self._strategy_groups[_k]
-            if existing_group.is_builtin or (owner_id is not None and existing_group.owner_id != owner_id):
-                logger.warning(f"不能修改内置/他人分组: {group_id}")
-                return False
-            group.owner_id = existing_group.owner_id
-            group.is_builtin = False
-            if not self._item_within_cap(group, self.MAX_GROUP_BYTES):
-                logger.warning("分组单项字节超过上限")
-                return False
-            self._strategy_groups[_k] = group
-            if not self._persist_custom_templates_groups():
-                self._strategy_groups[_k] = existing_group
-                return False
-            logger.info(f"更新策略分组: {group.name}")
-            return True
+                existing_group = self._strategy_groups[_k]
+                if existing_group.is_builtin or (owner_id is not None and existing_group.owner_id != owner_id):
+                    logger.warning(f"不能修改内置/他人分组: {group_id}")
+                    return False
+                group.owner_id = existing_group.owner_id
+                group.is_builtin = False
+                if not self._item_within_cap(group, self.MAX_GROUP_BYTES):
+                    logger.warning("分组单项字节超过上限")
+                    return False
+                self._strategy_groups[_k] = group
+                if not self._persist_custom_templates_groups():
+                    self._strategy_groups[_k] = existing_group
+                    return False
+                logger.info(f"更新策略分组: {group.name}")
+                return True
             
-        except Exception as e:
-            logger.error(f"更新策略分组失败: {e}")
-            return False
+            except Exception as e:
+                logger.error(f"更新策略分组失败: {e}")
+                return False
     
     def delete_group(self, group_id: str, owner_id: Optional[str] = None) -> bool:
-        """删除分组"""
-        try:
-            _k = self._find_key(self._strategy_groups, group_id, owner_id)
-            if _k is None:
-                logger.warning(f"分组 {group_id} 不存在")
-                return False
+        with self.__dict__.setdefault('_template_lock', threading.RLock()):
+            """删除分组"""
+            try:
+                _k = self._find_key(self._strategy_groups, group_id, owner_id)
+                if _k is None:
+                    logger.warning(f"分组 {group_id} 不存在")
+                    return False
             
-            group = self._strategy_groups[_k]
-            if group.is_builtin or (owner_id is not None and group.owner_id != owner_id):
-                logger.warning(f"不能删除内置/他人分组: {group_id}")
-                return False
+                group = self._strategy_groups[_k]
+                if group.is_builtin or (owner_id is not None and group.owner_id != owner_id):
+                    logger.warning(f"不能删除内置/他人分组: {group_id}")
+                    return False
             
-            # 将该分组下的策略移到默认分组(走统一持久化, 失败不删分组)
-            _changes, _old_metas = [], []
-            for _ck, config in self._strategy_configs.items():
-                if config.group == group_id and self._config_visible(owner_id, config) and _ck[0] == _k[0]:
-                    _old_metas.append((_ck, config, dict(config.metadata)))
-                    _nm = dict(config.metadata); _nm['group'] = 'default'
-                    _changes.append((_ck, config, _nm))
-            if not self._mutate_configs(_changes):
-                return False
-            del self._strategy_groups[_k]
-            if not self._persist_custom_templates_groups():
-                self._strategy_groups[_k] = group
-                # 配置分组回滚(尽力; 失败已在 _mutate_configs 内记日志)
-                self._mutate_configs(_old_metas)
-                return False
-            logger.info(f"删除策略分组: {group_id}")
-            return True
+                # 将该分组下的策略移到默认分组(走统一持久化, 失败不删分组)
+                _changes, _old_metas = [], []
+                for _ck, config in self._strategy_configs.items():
+                    if config.group == group_id and self._config_visible(owner_id, config) and _ck[0] == _k[0]:
+                        _old_metas.append((_ck, config, dict(config.metadata)))
+                        _nm = dict(config.metadata); _nm['group'] = 'default'
+                        _changes.append((_ck, config, _nm))
+                if not self._mutate_configs(_changes):
+                    return False
+                del self._strategy_groups[_k]
+                if not self._persist_custom_templates_groups():
+                    self._strategy_groups[_k] = group
+                    # 配置分组回滚(尽力; 失败已在 _mutate_configs 内记日志)
+                    self._mutate_configs(_old_metas)
+                    return False
+                logger.info(f"删除策略分组: {group_id}")
+                return True
             
-        except Exception as e:
-            logger.error(f"删除策略分组失败: {e}")
-            return False
+            except Exception as e:
+                logger.error(f"删除策略分组失败: {e}")
+                return False
     
     def _mutate_configs(self, changes) -> bool:
         """changes: [(key, config, new_metadata)] 原子改 metadata 并统一持久化。

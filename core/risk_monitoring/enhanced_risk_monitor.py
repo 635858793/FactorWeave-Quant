@@ -1420,6 +1420,17 @@ class EnhancedRiskMonitor:
 
                 existing_value = sum(_signed_value(pos) for pos in current_positions
                                      if pos.get('stock_code', pos.get('symbol', '')) == stock_code)
+                # L10 在途余量计入(pending卖单不抵扣,同步层已过滤)
+                existing_value += sum(
+                    float(po.get('value', 0) or 0)
+                    for po in (getattr(self, '_pending_orders', None) or [])
+                    if po.get('stock_code') == stock_code)
+                # L10 同股持仓量非零但价0: 市值未知,不得隐形放行
+                _price_unknown = any(
+                    float(pos.get('quantity', 0) or 0) != 0
+                    and float(pos.get('price', 0) or 0) <= 0
+                    for pos in current_positions
+                    if pos.get('stock_code', pos.get('symbol', '')) == stock_code)
                 # 开空(short)投后权重为负, 按绝对敞口计集中度
                 delta = -order_value if _side == 'short' else order_value
                 post_value = existing_value + delta
@@ -1446,7 +1457,13 @@ class EnhancedRiskMonitor:
                     'max_concentration', _lim['max_single_position_ratio']))
                 warn_conc = float(self.config.get(
                     'concentration_warn', _lim['concentration_warn_ratio']))
-                if denom and denom > 0:
+                if _price_unknown:
+                    warnings.append({
+                        'rule': 'concentration_unknown',
+                        'message': '同股持仓价格未知(价0), 集中度未核验(不得冒充已通过)',
+                        'severity': 'MEDIUM'
+                    })
+                elif denom and denom > 0:
                     concentration_ratio = abs(post_value) / float(denom)
                     if concentration_ratio > max_conc:
                         violations.append({
@@ -1512,8 +1529,11 @@ class EnhancedRiskMonitor:
 
     def update_portfolio_positions(self, positions: list,
                                    total_assets: float = None,
-                                   cash: float = None) -> None:
+                                   cash: float = None,
+                                   pending_orders: list = None) -> None:
         self._current_positions = positions
+        # L10 在途委托未成交余量敞口 [{stock_code, value(带符号)}]
+        self._pending_orders = pending_orders or []
         self._total_assets = float(total_assets) if total_assets else None
         self._cash = float(cash) if cash is not None else None
 

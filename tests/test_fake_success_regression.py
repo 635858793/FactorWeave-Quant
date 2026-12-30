@@ -133,8 +133,10 @@ def test_gap_fill_counts_only_stored_rows():
     d._download_single_symbol_data = lambda *a, **k: _coro(raw)
     d._store_kline_data_incremental = lambda *a, **k: _coro(2)
     res = asyncio.run(d.check_and_fill_data_gaps(["000001"], datetime(2026, 1, 10)))
-    assert res["success_count"] == 1
-    assert res["total_gaps_filled"] == 2  # 不是缺失天数 5
+    # 复验仍缺5(mock checker不变): 部分填充不报成功, 已填按复验差计0
+    assert res["success_count"] == 0
+    assert res["partial_count"] == 1
+    assert res["total_gaps_filled"] == 0
     assert res["total_records"] == 2
 
 

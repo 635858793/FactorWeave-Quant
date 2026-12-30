@@ -234,6 +234,14 @@ class VectorizedBacktestEngine:
             vols = [None] * n  # Q2: missing volume column = unknown
         stats = data['tradestatus'].values if 'tradestatus' in data.columns else [None]*n
         _code_col = next((c for c in ('symbol','code','stock_code','ts_code') if c in data.columns), None)
+        if not _code_col and not code:
+            warnings.warn("回测数据无股票代码: 按主板10%涨跌停假设, "
+                          "创业板/科创板/北交所/ST标的结论不可用",
+                          UserWarning, stacklevel=2)
+        if 'is_st' not in data.columns:
+            warnings.warn("回测数据无is_st列: 按非ST涨跌停假设, "
+                          "ST标的涨跌停判定不可用",
+                          UserWarning, stacklevel=2)
         codes = data[_code_col].values if _code_col else [code or '600000']*n
         sts = data['is_st'].values if 'is_st' in data.columns else [False]*n
         prevs = (data['prev_close'].values if 'prev_close' in data.columns

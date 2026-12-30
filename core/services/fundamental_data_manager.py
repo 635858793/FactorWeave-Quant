@@ -60,6 +60,10 @@ class FundamentalDataManager:
         获取财务报表数据
         通过TET框架统一调用插件API
         """
+        # B11 PIT fail-closed: as_of=None 不再整表返回(静默未来函数);
+        # 看最新须显式 as_of='latest', 回测传日期做 PIT 过滤。
+        if as_of is None:
+            raise ValueError("as_of 必填: 日期做PIT过滤, 或显式 'latest' 看最新")
         logger.info(f"通过TET框架获取财务报表: 股票={symbol}, 类型={report_type}, 周期={periods}, 插件={source_plugin_id}")
 
         try:
@@ -84,7 +88,7 @@ class FundamentalDataManager:
                 # 处理返回的数据
                 processed_data = await self._process_financial_data(result, context.actual_plugin_id, symbol, report_type)
                 if processed_data is not None and not processed_data.empty:
-                    if as_of is not None:
+                    if as_of != 'latest':
                         # R5 PIT: 历史回测只用 as_of 前已公告的报表
                         from core.quant_rules import pit_filter_records
                         kept = pit_filter_records(
@@ -104,6 +108,32 @@ class FundamentalDataManager:
             logger.debug(f"详细错误信息: {traceback.format_exc()}")
 
         return None
+
+    @staticmethod
+    def _standardize_fundamental(item, data_type, plugin_id):
+        """N2 基本面标准化(此前调不存在的方法恒返回None):
+        dict 透传+字段归一, 保留公告日/报告期/来源, 数值字符串转 float。"""
+        if not isinstance(item, dict):
+            raise TypeError(f"基本面数据项须为dict: {type(item)}")
+        out = dict(item)
+        out.setdefault('source', plugin_id)
+        for src, dst in (('REPORT_DATE', 'report_date'), ('NOTICE_DATE', 'announcement_date'),
+                         ('notice_date', 'announcement_date'), ('公告日期', 'announcement_date')):
+            if out.get(src) and not out.get(dst):
+                out[dst] = str(out[src])[:10]
+        for k, v in list(out.items()):
+            if isinstance(v, str):
+                try:
+                    out[k] = float(v.replace(',', ''))
+                except (ValueError, AttributeError):
+                    pass
+        return out
+
+    @staticmethod
+    def _validate_fundamental(item, data_type) -> bool:
+        if not isinstance(item, dict) or not item:
+            return False
+        return bool(item.get('symbol'))
 
     async def _process_financial_data(self, raw_data: Union[Dict, List[Dict]], plugin_id: str, symbol: str, report_type: str) -> Optional[pd.DataFrame]:
         """处理财务数据"""
@@ -132,10 +162,10 @@ class FundamentalDataManager:
                                 item['announcement_date'] = str(item[_k])[:10]; break
 
                     # 数据标准化
-                    standard_item = self.data_standardizer.standardize_fundamental_data(item, DataType.FINANCIAL_STATEMENT, plugin_id)
+                    standard_item = self._standardize_fundamental(item, DataType.FINANCIAL_STATEMENT, plugin_id)
 
                     # 数据验证
-                    if self.data_validator.validate_fundamental_data(standard_item, DataType.FINANCIAL_STATEMENT):
+                    if self._validate_fundamental(standard_item, DataType.FINANCIAL_STATEMENT):
                         standard_data_list.append(standard_item)
                     else:
                         logger.warning(f"财务数据项验证失败，跳过: {item.get('period', 'unknown')}")
@@ -215,13 +245,17 @@ class FundamentalDataManager:
                 raw_anno['source'] = plugin_id
 
                 # 数据标准化
-                standard_anno = self.data_standardizer.standardize_fundamental_data(raw_anno, DataType.ANNOUNCEMENT, plugin_id)
+                standard_anno = self._standardize_fundamental(raw_anno, DataType.ANNOUNCEMENT, plugin_id)
 
                 # 数据验证
-                if self.data_validator.validate_fundamental_data(standard_anno, DataType.ANNOUNCEMENT):
+                if self._validate_fundamental(standard_anno, DataType.ANNOUNCEMENT):
                     # 使用公告解析引擎进行智能解析
-                    parsed_anno = self.announcement_parser.parse_announcement(standard_anno)
-                    processed_announcements.append(parsed_anno)
+                    from dataclasses import asdict, is_dataclass
+                    _parsed = self.announcement_parser.parse_announcement(
+                        str(standard_anno.get('title', '')),
+                        str(standard_anno.get('content', '')))
+                    _extra = asdict(_parsed) if is_dataclass(_parsed) else {}
+                    processed_announcements.append({**standard_anno, **_extra})
                 else:
                     logger.warning(f"公告数据验证失败，跳过: {raw_anno.get('title', 'unknown')}")
 
@@ -316,10 +350,10 @@ class FundamentalDataManager:
                 raw_rating['source'] = plugin_id
 
                 # 数据标准化
-                standard_rating = self.data_standardizer.standardize_fundamental_data(raw_rating, DataType.ANALYST_RATING, plugin_id)
+                standard_rating = self._standardize_fundamental(raw_rating, DataType.ANALYST_RATING, plugin_id)
 
                 # 数据验证
-                if self.data_validator.validate_fundamental_data(standard_rating, DataType.ANALYST_RATING):
+                if self._validate_fundamental(standard_rating, DataType.ANALYST_RATING):
                     processed_ratings.append(standard_rating)
                 else:
                     logger.warning(f"分析师评级数据验证失败，跳过: {raw_rating.get('institution', 'unknown')}")
@@ -330,7 +364,7 @@ class FundamentalDataManager:
 
         return processed_ratings
 
-    async def get_comprehensive_fundamental_data(self, symbol: str, asset_type: AssetType) -> Dict[str, Any]:
+    async def get_comprehensive_fundamental_data(self, symbol: str, asset_type: AssetType, as_of='latest') -> Dict[str, Any]:
         """
         获取综合基本面数据
         包括财务报表、公告和分析师评级的综合信息
@@ -351,7 +385,7 @@ class FundamentalDataManager:
             # 获取财务报表（最近4个季度）
             financial_tasks = []
             for report_type in ['income_statement', 'balance_sheet', 'cash_flow']:
-                task = self.get_financial_statements(symbol, report_type, 4, asset_type)
+                task = self.get_financial_statements(symbol, report_type, 4, asset_type, as_of=as_of)
                 financial_tasks.append((report_type, task))
 
             # 并行获取财务数据

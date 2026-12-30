@@ -811,7 +811,8 @@ class EnhancedDuckDBDataDownloader:
         self,
         symbols: List[str],
         end_date: datetime,
-        gap_threshold_days: int = 30
+        gap_threshold_days: int = 30,
+        lookback_days: int = 365
     ) -> Dict[str, Any]:
         """
         检查并填充数据间隙
@@ -828,7 +829,7 @@ class EnhancedDuckDBDataDownloader:
         task_id = self.update_recorder.create_update_task(
             task_name=f"数据间隙填充 - {len(symbols)} 只股票",
             symbols=symbols,
-            date_range=(end_date - timedelta(days=gap_threshold_days), end_date),
+            date_range=(end_date - timedelta(days=lookback_days), end_date),
             update_type=UpdateType.GAP_FILL,
             strategy="gap_fill"
         )
@@ -838,6 +839,9 @@ class EnhancedDuckDBDataDownloader:
         try:
             success_count = 0
             failed_count = 0
+            partial_count = 0
+            ok_count = 0
+            remaining_by_symbol = {}
             total_records = 0
             total_gaps_filled = 0
 
@@ -847,12 +851,16 @@ class EnhancedDuckDBDataDownloader:
                         raise RuntimeError("completeness_checker 未配置")
 
                     # 检查数据间隙
+                    # 回望窗口与间隙阈值分离: 此前拿阈值30天当窗口,
+                    # 30天前的洞永远看不见
+                    _win_start = end_date - timedelta(days=lookback_days)
                     completeness_result = await self.completeness_checker.check_completeness(
-                        symbol, end_date - timedelta(days=gap_threshold_days), end_date
+                        symbol, _win_start, end_date
                     )
 
                     if not completeness_result.missing_dates:
                         logger.info(f"未发现 {symbol} 的数据间隙")
+                        ok_count += 1
                         continue
 
                     # 填充间隙
@@ -882,11 +890,23 @@ class EnhancedDuckDBDataDownloader:
                         failed_count += 1
                         continue
                     total_records += records_count
-                    # 只按实际落库行数计已填间隙，不按缺失天数冒充全填
-                    filled = min(records_count, len(completeness_result.missing_dates))
-                    total_gaps_filled += filled
-                    success_count += 1
-                    logger.info(f"填充 {symbol} 的 {filled}/{len(completeness_result.missing_dates)} 个间隙")
+                    # 补后复验: 落库>0不等于洞已填满(行可能落在非缺失日)
+                    _recheck = await self.completeness_checker.check_completeness(
+                        symbol, _win_start, end_date)
+                    _remaining = list(getattr(_recheck, 'missing_dates', []) or [])
+                    _filled = max(0, len(completeness_result.missing_dates)
+                                  - len(_remaining))
+                    total_gaps_filled += _filled
+                    if _remaining:
+                        partial_count += 1
+                        remaining_by_symbol[symbol] = _remaining
+                        logger.warning(
+                            f"补洞 {symbol} 部分填充 {_filled}/"
+                            f"{len(completeness_result.missing_dates)}, "
+                            f"仍缺 {len(_remaining)}")
+                    else:
+                        success_count += 1
+                        logger.info(f"填充 {symbol} 的 {_filled} 个间隙并复验通过")
 
                 except Exception as e:
                     logger.error(f"填充 {symbol} 数据间隙失败: {str(e)}")
@@ -894,11 +914,22 @@ class EnhancedDuckDBDataDownloader:
 
             # 完成任务
             execution_time = (datetime.now() - start_time).total_seconds()
-            self.update_recorder.complete_task(task_id, total_records, execution_time)
+            if failed_count or partial_count:
+                # recorder无PARTIAL状态: 有失败/部分填充不报COMPLETED
+                self.update_recorder.fail_task(
+                    task_id,
+                    f"gap_fill partial: success={success_count} ok={ok_count} "
+                    f"partial={partial_count} failed={failed_count}")
+            else:
+                self.update_recorder.complete_task(
+                    task_id, total_records, execution_time)
 
             return {
                 'success_count': success_count,
                 'failed_count': failed_count,
+                'partial_count': partial_count,
+                'ok_count': ok_count,
+                'remaining_by_symbol': remaining_by_symbol,
                 'total_records': total_records,
                 'total_gaps_filled': total_gaps_filled,
                 'execution_time': execution_time

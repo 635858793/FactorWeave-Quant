@@ -98,6 +98,7 @@ class MiniQMTTradingInterface(TradingInterface):
             'successful_orders': 0,
             'failed_orders': 0,
             'total_cancels': 0,
+            'failed_cancels': 0,
             'successful_cancels': 0
         }
 
@@ -232,7 +233,8 @@ class MiniQMTTradingInterface(TradingInterface):
                 'order_category': order.order_category.value,
                 'order_quantity': order.order_quantity,
                 'order_price': order.order_price,
-                'submit_time': datetime.now()
+                'submit_time': datetime.now(),
+                'exchange_order_id': order_result,
             }
 
             self._stats['total_orders'] += 1
@@ -257,7 +259,7 @@ class MiniQMTTradingInterface(TradingInterface):
                 error_code="EXCEPTION"
             )
 
-    def cancel_order(self, order_id: str) -> ExecutionResult:
+    def cancel_order(self, order_id: str, exchange_order_id=None) -> ExecutionResult:
         """取消订单"""
         try:
             if not self._logged_in:
@@ -270,21 +272,26 @@ class MiniQMTTradingInterface(TradingInterface):
 
             self.logger.info(f"取消订单: {order_id}")
 
-            # 从缓存获取订单信息
-            if order_id not in self._orders:
+            # broker委托号: 入参(metadata落盘,跨重启)优先,其次提交缓存;
+            # 本地ID(ORD+hex)绝不能拿去试,无号直接失败不发请求
+            _ex = exchange_order_id
+            if _ex is None:
+                _ex = (self._orders.get(order_id) or {}).get('exchange_order_id')
+            if _ex is None or str(_ex).strip() == '':
                 return ExecutionResult(
-                    order_id=order_id,
-                    status=ExecutionStatus.FAILED,
-                    message="订单不存在",
-                    error_code="ORDER_NOT_FOUND"
-                )
-
-            order_info = self._orders[order_id]
-
-            # 取消订单
+                    order_id=order_id, status=ExecutionStatus.FAILED,
+                    message="无券商委托号,无法撤单",
+                    error_code="NO_EXCHANGE_ORDER_ID")
+            try:
+                _ex_int = int(_ex)
+            except (TypeError, ValueError):
+                return ExecutionResult(
+                    order_id=order_id, status=ExecutionStatus.FAILED,
+                    message="券商委托号非整数,无法撤单",
+                    error_code="NO_EXCHANGE_ORDER_ID")
             cancel_result = self._trader.cancel_order_stock(
                 account=self.config.account_id,
-                order_id=int(order_id)
+                order_id=_ex_int
             )
 
             # 检查结果
@@ -300,7 +307,7 @@ class MiniQMTTradingInterface(TradingInterface):
                 )
 
             # 从缓存移除
-            del self._orders[order_id]
+            self._orders.pop(order_id, None)
 
             self._stats['total_cancels'] += 1
             self._stats['successful_cancels'] += 1
@@ -321,7 +328,7 @@ class MiniQMTTradingInterface(TradingInterface):
                 error_code="EXCEPTION"
             )
 
-    def query_order_status(self, order_id: str) -> ExecutionResult:
+    def query_order_status(self, order_id: str, exchange_order_id=None) -> ExecutionResult:
         """查询订单状态"""
         try:
             if not self._logged_in:
@@ -332,22 +339,55 @@ class MiniQMTTradingInterface(TradingInterface):
                     error_code="NOT_LOGGED_IN"
                 )
 
-            # 查询订单
+            _ex = exchange_order_id
+            if _ex is None:
+                _ex = (self._orders.get(order_id) or {}).get('exchange_order_id')
+            if _ex is None or str(_ex).strip() == '':
+                return ExecutionResult(
+                    order_id=order_id, status=ExecutionStatus.FAILED,
+                    message="无券商委托号,无法查单",
+                    error_code="NO_EXCHANGE_ORDER_ID")
+            try:
+                _ex_int = int(_ex)
+            except (TypeError, ValueError):
+                return ExecutionResult(
+                    order_id=order_id, status=ExecutionStatus.FAILED,
+                    message="券商委托号非整数,无法查单",
+                    error_code="NO_EXCHANGE_ORDER_ID")
             order_query = self._trader.query_stock_order(
                 account=self.config.account_id,
-                order_id=int(order_id)
+                order_id=_ex_int
             )
 
             if order_query:
+                def _g(obj, *names, default=None):
+                    for n in names:
+                        v = obj.get(n) if isinstance(obj, dict) else getattr(obj, n, None)
+                        if v is not None:
+                            return v
+                    return default
+                _raw = _g(order_query, 'order_status', 'status')
+                _map = {48:'submitted',49:'submitted',50:'submitted',51:'submitted',
+                        52:'partially_filled',55:'partially_filled',
+                        53:'cancelled',54:'cancelled',56:'filled',57:'rejected'}
+                try:
+                    _mapped = _map.get(int(_raw)) if _raw is not None else None
+                except (TypeError, ValueError):
+                    _mapped = str(_raw) if _raw else None
+                if _mapped is None:
+                    return ExecutionResult(
+                        order_id=order_id, status=ExecutionStatus.FAILED,
+                        message=f"未知券商订单状态码: {_raw}",
+                        error_code="UNKNOWN_ORDER_STATUS")
                 return ExecutionResult(
                     order_id=order_id,
                     status=ExecutionStatus.SUCCESS,
                     message="查询成功",
                     details={
-                        'order_status': order_query.get('order_status'),
-                        'filled_quantity': order_query.get('filled_qty', 0),
-                        'remaining_quantity': order_query.get('remain_qty', 0),
-                        'avg_price': order_query.get('avg_price', 0)
+                        'order_status': _mapped,
+                        'filled_quantity': _g(order_query,'traded_volume','filled_qty'),
+                        'remaining_quantity': _g(order_query,'remain_qty',default=0),
+                        'avg_price': _g(order_query,'traded_price','avg_price')
                     }
                 )
             else:
