@@ -713,7 +713,11 @@ class OrderManagementDialog(BaseDialog):
             # 更新统计
             self.update_statistics()
 
-            self.status_label.setText(f"加载完成，共 {len(self.orders)} 条订单")
+            _qerr = getattr(self.order_service, 'last_query_error', None)
+            if _qerr:
+                self.status_label.setText(f"加载失败（查询异常）: {_qerr}")
+            else:
+                self.status_label.setText(f"加载完成，共 {len(self.orders)} 条订单")
             self.order_count_label.setText(f"订单数: {len(self.orders)}")
 
         except Exception as e:
@@ -983,7 +987,7 @@ class OrderManagementDialog(BaseDialog):
             self.status_label.setText("正在分析订单风险...")
             risk_analysis = self.order_service.analyze_order_risk(self.current_order.order_id)
 
-            if risk_analysis:
+            if risk_analysis and not risk_analysis.get('error'):
                 message = f"订单风险分析:\n\n"
                 message += f"风险等级: {risk_analysis.get('risk_level', '-')}\n"
                 message += f"风险评分: {risk_analysis.get('risk_score', 0):.2f}\n\n"
@@ -2470,17 +2474,25 @@ class ModifyOrderDialog(QDialog):
             new_quantity = self.order_quantity_spin.value()
             new_price = self.order_price_spin.value()
 
-            success = self.order_service.modify_order(
+            _r = self.order_service.modify_order_detailed(
                 self.order.order_id,
                 new_price=new_price,
                 new_quantity=new_quantity
-            )
-
-            if success:
-                QMessageBox.information(self, '成功', '订单修改成功')
+            ) if hasattr(self.order_service, 'modify_order_detailed') else {
+                'success': self.order_service.modify_order(
+                    self.order.order_id, new_price=new_price,
+                    new_quantity=new_quantity)}
+            if _r.get('success'):
+                QMessageBox.information(self, '成功', f"订单修改成功,新单 {_r.get('new_order_id') or ''}")
+                self.accept()
+            elif _r.get('partial'):
+                # 迭代71: 部分成功明示,防用户重试重复下单
+                QMessageBox.warning(self, '部分完成',
+                    f"{_r.get('error') or '改单部分完成'}\n旧单已撤: {_r.get('old_cancelled')}, "
+                    f"新单: {_r.get('new_order_id') or '无'} ({_r.get('new_status') or '未提交'})\n请勿重试改单,先核对订单列表")
                 self.accept()
             else:
-                QMessageBox.warning(self, '失败', '订单修改失败')
+                QMessageBox.warning(self, '失败', _r.get('error') or '订单修改失败')
 
         except Exception as e:
             logger.error(f"修改订单失败: {e}")

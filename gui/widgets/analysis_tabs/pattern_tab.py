@@ -194,10 +194,15 @@ class PatternAnalysisTab(PatternAnalysisTabPro):
         """导出形态结果"""
         self.export_patterns()
 
+    def _is_placeholder_row(self, row):
+        item = self.patterns_table.item(row, 0) if row >= 0 else None
+        data = item.data(Qt.UserRole) if item else None
+        return bool(isinstance(data, dict) and data.get('placeholder'))
+
     def _on_pattern_table_selection_changed(self):
         """形态表格选择变化"""
         current_row = self.patterns_table.currentRow()
-        if current_row >= 0:
+        if current_row >= 0 and not self._is_placeholder_row(current_row):
             self.pattern_selected.emit(current_row)
 
     def show_pattern_context_menu(self, position):
@@ -220,7 +225,7 @@ class PatternAnalysisTab(PatternAnalysisTabPro):
     def show_pattern_detail(self):
         """显示形态详情"""
         current_row = self.patterns_table.currentRow()
-        if current_row < 0:
+        if current_row < 0 or self._is_placeholder_row(current_row):
             return
 
         # 获取选中形态信息
@@ -290,7 +295,9 @@ class PatternAnalysisTab(PatternAnalysisTabPro):
 
     def export_patterns(self):
         """导出形态 - 实现基本导出功能"""
-        if self.patterns_table.rowCount() == 0:
+        _real_rows = [r for r in range(self.patterns_table.rowCount())
+                      if not self._is_placeholder_row(r)]
+        if not _real_rows:
             QMessageBox.warning(self, "警告", "没有可导出的形态数据")
             return
 
@@ -304,7 +311,7 @@ class PatternAnalysisTab(PatternAnalysisTabPro):
             try:
                 # 收集表格数据
                 patterns_data = []
-                for row in range(self.patterns_table.rowCount()):
+                for row in _real_rows:
                     pattern = {}
                     headers = ['形态名称', '类型', '置信度', '成功率', '风险等级',
                                '开始时间', '结束时间', '价格变化', '预期目标', '操作建议']

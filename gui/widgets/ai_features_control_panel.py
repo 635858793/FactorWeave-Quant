@@ -1853,6 +1853,9 @@ class AIFeaturesControlPanel(QWidget):
                 expected_perf = recommendation.expected_performance
                 rationale = recommendation.optimization_rationale
 
+                if expected_perf and (expected_perf.get('is_default')
+                                      or str(expected_perf.get('source', '')).startswith('default')):
+                    result_lines.append("⚠️ 预期指标为经验估算（默认先验，非模型预测）\n")
                 # 添加：检查推荐是否基于真实数据（基于置信度判断）
                 if confidence < 0.3:
                     result_lines.append("⚠️ 注意：此推荐基于有限的历史数据，未校准评分较低。建议在测试环境验证后再应用。\n")
@@ -1944,6 +1947,9 @@ class AIFeaturesControlPanel(QWidget):
             # 修复：应用ConfigRecommendation对象（正确处理ImportTaskConfig）
             applied_count = 0
             for rec in self.current_recommendations:
+                if getattr(rec, 'degraded', False) or getattr(rec, 'confidence_score', None) == 0:
+                    logger.warning("降级/零置信推荐不自动应用")
+                    continue
                 try:
                     # 修复：rec是ConfigRecommendation对象，recommended_config是ImportTaskConfig对象
                     rec_config = rec.recommended_config
@@ -1958,18 +1964,13 @@ class AIFeaturesControlPanel(QWidget):
                         if hasattr(self.ui_adapter, 'apply_task_config'):
                             try:
                                 # 将ImportTaskConfig转换为字典
-                                config_dict = {
-                                    'task_id': _cfg('task_id'),
-                                    'name': _cfg('name'),
-                                    'symbols': _cfg('symbols'),
-                                    'data_source': _cfg('data_source'),
-                                    'asset_type': _cfg('asset_type'),
-                                    'data_type': _cfg('data_type'),
-                                    'frequency': _cfg('frequency'),
-                                    'mode': _cfg('mode'),
-                                    'batch_size': _cfg('batch_size'),
-                                    'max_workers': _cfg('max_workers')
-                                }
+                                # 推荐只是变更集:缺失字段不得以None污染完整配置
+                                config_dict = {k: _cfg(k) for k in
+                                    ('task_id','name','symbols','data_source','asset_type',
+                                     'data_type','frequency','mode','batch_size','max_workers')
+                                    if _cfg(k) is not None}
+                                if not ({'batch_size','max_workers'} & config_dict.keys()):
+                                    raise ValueError('推荐无可应用的变更字段')
                                 success = self.ui_adapter.apply_task_config(config_dict)
                                 if success:
                                     applied_count += 1

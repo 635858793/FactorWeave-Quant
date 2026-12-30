@@ -322,8 +322,11 @@ class TechnicalAnalysisDialog(BaseDialog):
             )
 
             if file_path:
+                _text = self.analysis_report.toPlainText().strip()
+                if not _text:
+                    QMessageBox.warning(self, "无数据", "分析报告为空,不导出空文件报成功"); return
                 with open(file_path, 'w', encoding='utf-8') as f:
-                    f.write(self.analysis_report.toPlainText())
+                    f.write(_text)
 
                 QMessageBox.information(self, "成功", f"分析结果已导出到: {file_path}")
 

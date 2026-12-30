@@ -2185,7 +2185,7 @@ class DataSourcePluginConfigDialog(BaseDialog):
         try:
             progress_dialog, results = payload if isinstance(payload, tuple) else (payload, [])
             progress_dialog.close()
-            ok = sum(1 for r in results if r.get("status") not in ("error", "failed"))
+            ok = sum(1 for r in results if r.get("status") == "available")
             from PyQt5.QtWidgets import QMessageBox
             QMessageBox.information(
                 self, "测试完成",

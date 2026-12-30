@@ -190,7 +190,9 @@ class StockMetadataEnhancer:
                 # 有其他线程正在刷新，等待并返回旧缓存（即使过期）
                 logger.debug("⏳ 其他线程正在刷新股票基本信息，使用现有缓存")
                 if self._stock_info_cache is not None:
-                    return self._stock_info_cache.copy()
+                    _stale = self._stock_info_cache.copy()
+                    _stale.attrs['_stale'] = True
+                    return _stale
                 # 如果没有旧缓存，等待一下再检查
                 return None
 
@@ -225,7 +227,10 @@ class StockMetadataEnhancer:
                 self._refreshing_stock_info = False
                 if self._stock_info_cache is not None:
                     logger.warning("⚠️ 使用过期的缓存数据（API获取失败）")
-                    return self._stock_info_cache.copy()
+                    self.last_error = str(e)
+                    _stale = self._stock_info_cache.copy()
+                    _stale.attrs['_stale'] = True
+                    return _stale
             return None
 
     def _get_detailed_info_akshare_cached(self, code: str) -> Optional[Dict[str, Any]]:
@@ -256,7 +261,7 @@ class StockMetadataEnhancer:
                 # 有其他线程正在刷新，等待并返回旧缓存（即使过期）
                 logger.debug(f"⏳ 其他线程正在刷新股票详细信息: {code}，使用现有缓存")
                 if code in self._detailed_info_cache:
-                    return self._detailed_info_cache[code].copy()
+                    return {**self._detailed_info_cache[code], '_stale': True}
                 # 如果没有旧缓存，返回None
                 return None
 
@@ -290,7 +295,7 @@ class StockMetadataEnhancer:
                     # 如果有旧缓存，返回旧缓存
                     if code in self._detailed_info_cache:
                         logger.debug(f"⚠️ 使用过期的缓存数据（API调用超时）: {code}")
-                        return self._detailed_info_cache[code].copy()
+                        return {**self._detailed_info_cache[code], '_stale': True}
                 return None
 
             if detailed_info:
@@ -315,7 +320,7 @@ class StockMetadataEnhancer:
                 self._refreshing_detailed_info[code] = False
                 if code in self._detailed_info_cache:
                     logger.debug(f"⚠️ 使用过期的缓存数据（API获取失败）: {code}")
-                    return self._detailed_info_cache[code].copy()
+                    return {**self._detailed_info_cache[code], '_stale': True}
             return None
 
     def _get_detailed_info_akshare(self, code: str) -> Optional[Dict[str, Any]]:

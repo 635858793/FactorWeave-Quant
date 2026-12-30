@@ -352,7 +352,7 @@ class GPUCompatibilityChecker:
                     workaround="建议更新到最新驱动，但不影响当前使用",
                     affects_performance=False
                 ))
-                return issues, score  # 返回100分，不影响性能评分
+                return issues, 0.0  # 无法检测不给满分
 
             vendor_key = capabilities.vendor.lower()
             if "nvidia" in vendor_key:
@@ -381,8 +381,7 @@ class GPUCompatibilityChecker:
             
         except Exception as e:
             logger.warning(f"驱动版本检查失败: {e}")
-            # 驱动检查异常不影响性能评分
-            score = 100.0
+            score = 0.0  # 检查异常不给满分
 
         return issues, score
 

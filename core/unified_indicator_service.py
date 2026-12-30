@@ -819,6 +819,7 @@ class UnifiedIndicatorService:
             # 注册插件
             self._indicator_plugins[plugin_id] = plugin_adapter
             self._plugin_priorities[plugin_id] = priority
+            self._calculation_cache.clear()
 
             logger.info(f" 指标插件注册成功: {plugin_id} (优先级: {priority})")
             return True
@@ -882,6 +883,7 @@ class UnifiedIndicatorService:
         """
         if plugin_id in self._indicator_plugins:
             self._plugin_priorities[plugin_id] = priority
+            self._calculation_cache.clear()
             logger.info(f"插件优先级已更新: {plugin_id} -> {priority}")
             return True
         else:
@@ -896,10 +898,8 @@ class UnifiedIndicatorService:
         )
 
     def _clear_plugin_cache(self, plugin_id: str) -> None:
-        """清理指定插件的缓存"""
-        keys_to_remove = [key for key in self._calculation_cache.keys() if key.startswith(f"{plugin_id}:")]
-        for key in keys_to_remove:
-            del self._calculation_cache[key]
+        """注销/优先级变化清全部计算缓存(键为hash无法按插件前缀清)"""
+        self._calculation_cache.clear()
 
     def clear_all_cache(self) -> None:
         """清理所有缓存"""
@@ -969,9 +969,11 @@ class UnifiedIndicatorService:
                     'sort_order': row['sort_order']
                 })
 
+            self.last_catalog_error = None
             return categories
         except Exception as e:
             logger.error(f"获取分类失败: {str(e)}")
+            self.last_catalog_error = str(e)
             return []
 
     def get_category_by_name(self, name: str) -> Optional[Dict[str, Any]]:
@@ -1001,8 +1003,7 @@ class UnifiedIndicatorService:
 
     # ==================== 技术指标相关方法 ====================
 
-    @lru_cache(maxsize=128)
-    def get_indicator(self, name: str) -> Optional[Dict[str, Any]]:
+    def get_indicator(self, name: str) -> Optional[Dict[str, Any]]:  # 无lru_cache:None/禁用/改公式不得永久毒化
         """获取指标定义 - 支持英文名和中文显示名查找"""
         if name in self._indicators_cache:
             return self._indicators_cache[name]
@@ -1092,6 +1093,7 @@ class UnifiedIndicatorService:
 
         except Exception as e:
             logger.error(f"获取指标 {name} 失败: {str(e)}")
+            self.last_indicator_error = str(e)
             return None
 
     def get_all_indicators(self) -> List[Dict[str, Any]]:
@@ -1370,13 +1372,13 @@ class UnifiedIndicatorService:
             return None
 
         try:
-            # 检查缓存
             if self._cache_enabled:
                 data_hash = self._get_data_hash(df)
-                cache_key = self._generate_cache_key(name, params, data_hash)
+                _reg = ",".join(f"{k}:{self._plugin_priorities.get(k)}" for k, _ in self._get_sorted_plugins())
+                cache_key = self._generate_cache_key(name, params, data_hash, plugin_id=_reg)
                 if cache_key in self._calculation_cache:
                     logger.debug(f"指标缓存命中: {name}")
-                    return self._calculation_cache[cache_key]
+                    return self._calculation_cache[cache_key].copy()
 
             # 按优先级尝试插件
             for plugin_id, plugin_adapter in self._get_sorted_plugins():
@@ -1401,7 +1403,7 @@ class UnifiedIndicatorService:
                     # 计算指标
                     result = plugin_adapter.calculate_indicator(name, kline_data, params, context)
 
-                    if result and not result.data.empty:
+                    if result and not result.data.empty and not result.data.isna().all().all():
                         # 合并结果到原始DataFrame
                         result_df = df.copy()
                         for col in result.data.columns:
@@ -1409,7 +1411,7 @@ class UnifiedIndicatorService:
 
                         # 缓存结果
                         if self._cache_enabled:
-                            self._calculation_cache[cache_key] = result_df
+                            self._calculation_cache[cache_key] = result_df.copy()
 
                         logger.info(f" 插件指标计算成功: {plugin_id}.{name}")
                         return result_df
@@ -1463,10 +1465,13 @@ class UnifiedIndicatorService:
                         impl = {'engine': 'talib', 'function_name': indicator_name.upper()}
                         ind = {'output_names': TALIB_OUTPUT_MAP[indicator_name.upper()]}
                         result_df = self._calculate_talib_indicator(indicator_name, result_df, impl, params, ind)
+                    else:
+                        errors.append(f"{indicator_name}: 指标不存在/无实现")
                     continue
                 
                 impl = self._get_best_implementation(indicator)
                 if not impl:
+                    errors.append(f"{indicator_name}: 无可用实现")
                     continue
                 
                 try:
@@ -1543,6 +1548,7 @@ class UnifiedIndicatorService:
 
         except Exception as e:
             logger.error(f"插件批量计算异常: {e}")
+            self.last_batch_calc_error = str(e)
             return {}
 
     def _calculate_technical_indicator(self, name: str, df: pd.DataFrame, params: Optional[Dict[str, Any]], indicator: Dict[str, Any]) -> pd.DataFrame:
@@ -2297,7 +2303,7 @@ class UnifiedIndicatorServiceEnhanced(UnifiedIndicatorService):
                     result = plugin_adapter.calculate_indicator(name, kline_data, params, context)
                     plugin_calculation_time = (datetime.now() - plugin_start_time).total_seconds() * 1000
 
-                    if result and not result.data.empty:
+                    if result and not result.data.empty and not result.data.isna().all().all():
                         # 合并结果到原始DataFrame
                         result_df = df.copy()
                         for col in result.data.columns:
@@ -2457,7 +2463,7 @@ class UnifiedIndicatorServiceEnhanced(UnifiedIndicatorService):
 
                     result = plugin_adapter.calculate_indicator(indicator_name, kline_data, params, context)
 
-                    if result and not result.data.empty:
+                    if result and not result.data.empty and not result.data.isna().all().all():
                         comparison_results.append({
                             "plugin_id": plugin_id,
                             "backend": result.metadata.get('backend', 'Unknown'),

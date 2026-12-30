@@ -691,20 +691,67 @@ class CompactAdvancedFilterDialog(BaseDialog):
             "成长性股票 (营收增长>20% AND 净利增长>15%)"
         ]
         self.quick_filter_combo.addItems(quick_filters)
+        try:
+            from PyQt5.QtCore import QSettings
+            for _k in QSettings("FactorWeave", "FilterSchemes").allKeys():
+                if self.quick_filter_combo.findText(_k) < 0:
+                    self.quick_filter_combo.addItem(_k)
+        except Exception:
+            pass
 
+    _QUICK_PRESETS = {
+        "强势股票 (RSI>70 AND 涨跌幅>5%)": (5.0, 20.0),
+        "超跌反弹 (RSI<30 AND 涨跌幅<-3%)": (-20.0, -3.0),
+        "放量突破 (成交量>平均2倍 AND 涨跌幅>3%)": (3.0, 20.0),
+    }
     def _apply_quick_filter(self, filter_name):
-        """应用快速筛选方案"""
         if filter_name == "自定义筛选":
             return
-
-        # 这里可以根据不同的快速筛选方案设置对应的筛选条件
-        # 实际实现中可以从配置文件或数据库中加载预设方案
-        pass
+        if filter_name in self._QUICK_PRESETS:
+            lo, hi = self._QUICK_PRESETS[filter_name]
+            self.change_min_spin.setValue(lo); self.change_max_spin.setValue(hi)
+            QMessageBox.information(self, "部分应用",
+                "已应用涨跌幅条件;RSI/成交量倍数等指标条件未接入筛选引擎,未假装全部生效")
+            return
+        # 已保存方案
+        try:
+            from PyQt5.QtCore import QSettings
+            import json as _j
+            raw = QSettings("FactorWeave", "FilterSchemes").value(filter_name)
+            if raw:
+                d = _j.loads(raw)
+                self.change_min_spin.setValue(d.get('change_min', 0))
+                self.change_max_spin.setValue(d.get('change_max', 10))
+                self.volume_min_spin.setValue(d.get('volume_min', 0))
+                self.volume_max_spin.setValue(d.get('volume_max', 100000))
+                return
+        except Exception as e:
+            show_user_error(self, "错误", e, context='加载筛选方案失败:')
+            return
+        QMessageBox.warning(self, "未接入", f"方案「{filter_name}」所需指标条件未接入,未应用任何条件")
 
     def _save_filter_scheme(self):
-        """保存筛选方案"""
-        # 实现保存当前筛选条件为快速方案
-        pass
+        from PyQt5.QtWidgets import QInputDialog
+        from PyQt5.QtCore import QSettings
+        import json as _j
+        name, ok = QInputDialog.getText(self, "保存方案", "方案名称:")
+        if not ok or not name.strip():
+            return
+        try:
+            st = QSettings("FactorWeave", "FilterSchemes")
+            st.setValue(name.strip(), _j.dumps({
+                'change_min': self.change_min_spin.value(),
+                'change_max': self.change_max_spin.value(),
+                'volume_min': self.volume_min_spin.value(),
+                'volume_max': self.volume_max_spin.value()}))
+            st.sync()
+            if st.status() != QSettings.NoError:
+                raise IOError("QSettings写入失败")
+            if self.quick_filter_combo.findText(name.strip()) < 0:
+                self.quick_filter_combo.addItem(name.strip())
+            QMessageBox.information(self, "成功", f"方案「{name.strip()}」已保存")
+        except Exception as e:
+            show_user_error(self, "错误", e, context='保存筛选方案失败:')
 
     def _reset_filters(self):
         """重置所有筛选条件"""

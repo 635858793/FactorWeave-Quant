@@ -401,24 +401,29 @@ class StartupGuidesDialog(BaseDialog):
         self.finish_btn.setVisible(is_last_tab)
 
     def _finish_guide(self):
-        """完成向导"""
-        # 保存设置
-        self._save_settings()
-
-        # 发射完成信号
+        if not self._save_settings():
+            from PyQt5.QtWidgets import QMessageBox
+            QMessageBox.warning(self, "保存失败", "启动向导设置保存失败,未标记完成")
+            return
         self.guide_completed.emit("startup_guide")
-
-        # 关闭对话框
         self.accept()
 
-    def _save_settings(self):
-        """保存设置"""
+    def _save_settings(self) -> bool:
         try:
-            # 这里可以保存用户的设置选择
-            # 例如保存到配置文件或数据库
+            from PyQt5.QtCore import QSettings
+            st = QSettings("FactorWeave", "StartupGuide")
+            st.setValue("show_on_startup", self.show_on_startup_cb.isChecked())
+            st.setValue("auto_update", self.auto_update_cb.isChecked())
+            st.setValue("enable_cache", self.enable_cache_cb.isChecked())
+            st.setValue("enable_sentiment", self.enable_sentiment_cb.isChecked())
+            st.sync()
+            if st.status() != QSettings.NoError:
+                raise IOError("QSettings写入失败")
             logger.info("启动向导设置已保存")
+            return True
         except Exception as e:
             logger.error(f"保存启动向导设置失败: {e}")
+            return False
 
     def closeEvent(self, event):
         """关闭事件处理"""

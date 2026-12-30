@@ -790,29 +790,22 @@ class ScheduledTaskDialog(BaseDialog):
             self.cron_edit.setText(cron)
 
     def _parse_weekdays(self, weekday_str: str):
-        """解析星期表达式"""
+        """解析星期表达式:cron 1=周一..6=周六,0/7=周日;下标0=周一..6=周日"""
         try:
             for i in range(7):
                 self.weekday_checks[i].setChecked(False)
-
-            if "-" in weekday_str:
-                start, end = map(int, weekday_str.split("-"))
-                for i in range(start, end + 1):
-                    if i in self.weekday_checks:
-                        self.weekday_checks[i].setChecked(True)
-            elif "," in weekday_str:
-                for d in weekday_str.split(","):
-                    d = int(d)
-                    if d in self.weekday_checks:
-                        self.weekday_checks[d].setChecked(True)
-            else:
-                try:
-                    d = int(weekday_str)
-                    if d in self.weekday_checks:
-                        self.weekday_checks[d].setChecked(True)
-                except ValueError:
-                    pass
-
+            values = []
+            for part in weekday_str.split(","):
+                part = part.strip()
+                if "-" in part:
+                    start, end = map(int, part.split("-"))
+                    values.extend(range(start, end + 1))
+                elif part.isdigit():
+                    values.append(int(part))
+            for d in values:
+                idx = (d - 1) % 7
+                if idx in self.weekday_checks:
+                    self.weekday_checks[idx].setChecked(True)
         except Exception as e:
             logger.warning(f"解析星期表达式失败: {e}")
 
@@ -837,7 +830,7 @@ class ScheduledTaskDialog(BaseDialog):
                 for task in self.config_manager.get_import_tasks():
                     if task.name == task_name:
                         deleted = bool(self.config_manager.update_import_task(
-                            task.task_id, schedule_cron=None, enabled=True))
+                            task.task_id, schedule_cron=None))  # 删定时不复活enabled
                         break
                 self._load_scheduled_tasks()
                 if deleted:

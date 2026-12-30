@@ -490,7 +490,7 @@ class ModelTrainingDialog(BaseDialog):
                                          QMessageBox.Yes | QMessageBox.No)
             if reply == QMessageBox.Yes:
                 if self.training_service.cancel_training(task_id):
-                    QMessageBox.information(self, "成功", "训练任务已取消")
+                    QMessageBox.information(self, "已请求取消", "已请求取消训练任务，等待检查点停止（终态待确认）")
                     self.load_tasks()
                 else:
                     QMessageBox.warning(self, "警告", "取消训练任务失败")

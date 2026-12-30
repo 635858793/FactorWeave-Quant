@@ -308,12 +308,17 @@ class SmartDataIntegration(QObject if PYQT5_AVAILABLE else object):
                 success_rate_weight = 0.15
                 
                 # 计算各项得分（归一化到0-1）
-                reliability_score = source.reliability_score
+                # 先验随样本衰减:伪计数10,实测成功率逐步取代先验,不得永久参与
+                _n = source.total_requests
+                _pw = 10.0 / (10.0 + _n) if _n else 1.0
+                _actual = (1 - source.failure_count / _n) if _n else None
+                reliability_score = source.reliability_score if _actual is None else _pw * source.reliability_score + (1 - _pw) * _actual
                 _lat = source.avg_response_time if source.total_requests else source.latency_ms
                 latency_score = max(0, 1 - _lat / 1000)
                 cost_score = 1 - source.cost_score  # 成本越低得分越高
-                quality_score = source.quality_score
-                success_rate_score = source.success_rate
+                # quality无实测来源:先验权重随样本衰减至0并由实测成功率接替
+                quality_score = source.quality_score if _actual is None else _pw * source.quality_score + (1 - _pw) * _actual
+                success_rate_score = source.success_rate if _actual is None else _pw * source.success_rate + (1 - _pw) * _actual
                 
                 # 优先级加权
                 priority_bonus = {
@@ -399,7 +404,8 @@ class SmartDataIntegration(QObject if PYQT5_AVAILABLE else object):
                 else:
                     expires_at = datetime.now() + timedelta(seconds=self.config.cache_duration)
                 
-                # 创建缓存条目
+                if isinstance(data, dict) and data.get('available') is False:
+                    expires_at = min(expires_at, datetime.now() + timedelta(seconds=30)) if expires_at else datetime.now() + timedelta(seconds=30)
                 entry = CacheEntry(
                     key=cache_key,
                     data=data,
@@ -718,10 +724,7 @@ class SmartDataIntegration(QObject if PYQT5_AVAILABLE else object):
                         if logger:
                             logger.warning(f"数据检查失败，重试 {retry_count}/{max_retries}: {retry_error}")
                         
-                        # 更新数据源失败统计
-                        if optimal_source:
-                            optimal_source.failure_count += 1
-                            optimal_source.total_requests += 1
+                        # 实际检查不经optimal_source取数,不得把失败记到该源头上
                         
                         # 等待后重试
                         import time
@@ -736,17 +739,7 @@ class SmartDataIntegration(QObject if PYQT5_AVAILABLE else object):
             if not availability_info:
                 return False
 
-            # 更新数据源统计
-            if optimal_source:
-                optimal_source.total_requests += 1
-                optimal_source.last_used = datetime.now()
-                
-                # 计算响应时间
-                response_time = (datetime.now() - start_time).total_seconds() * 1000
-                if optimal_source.avg_response_time == 0:
-                    optimal_source.avg_response_time = response_time
-                else:
-                    optimal_source.avg_response_time = (optimal_source.avg_response_time * 0.8 + response_time * 0.2)
+            # 不更新optimal_source统计:实际检查走data_missing_manager,未用该源取数
 
             # 评估数据质量
             data_quality = self._assess_data_quality(availability_info, optimal_source)
@@ -756,7 +749,7 @@ class SmartDataIntegration(QObject if PYQT5_AVAILABLE else object):
                 'available': availability_info.status.value == 'available',
                 'status': availability_info.status.value,
                 'error_message': availability_info.error_message,
-                'source': optimal_source.name if optimal_source else 'unknown',
+                'source': 'data_missing_manager', 'suggested_source': optimal_source.name if optimal_source else None,
                 'check_time': datetime.now().isoformat(),
                 'response_time_ms': (datetime.now() - start_time).total_seconds() * 1000
             }
@@ -850,7 +843,9 @@ class SmartDataIntegration(QObject if PYQT5_AVAILABLE else object):
                 return None
             
             # 选择优先级最高的备用源
-            fallback_source = max(available_sources, key=lambda s: (s.priority.value, s.reliability_score))
+            _ord = {DataSourcePriority.PRIMARY: 3, DataSourcePriority.SECONDARY: 2,
+                    DataSourcePriority.FALLBACK: 1, DataSourcePriority.EXPERIMENTAL: 0}
+            fallback_source = max(available_sources, key=lambda s: (_ord.get(s.priority, 0), s.reliability_score))
             
             if logger:
                 logger.info(f"切换到备用数据源: {fallback_source.name}")
@@ -972,7 +967,7 @@ class SmartDataIntegration(QObject if PYQT5_AVAILABLE else object):
             expired_keys = []
 
             for key, check_time in self.last_check_times.items():
-                if (current_time - check_time).seconds > self.config.cache_duration:
+                if (current_time - check_time).total_seconds() > self.config.cache_duration:
                     expired_keys.append(key)
 
             for key in expired_keys:
@@ -1010,6 +1005,11 @@ class SmartDataIntegration(QObject if PYQT5_AVAILABLE else object):
                     task = self.data_missing_manager.get_download_task(task_id)
                     if task:
                         success = task.status == "completed"
+                        if success:
+                            with self.cache_lock:
+                                _sym = getattr(task, 'symbol', None)
+                                for _k in [k for k in self.intelligent_cache if not _sym or str(_sym) in k]:
+                                    del self.intelligent_cache[_k]
                         self.download_completed.emit(task_id, success, message)
 
         except Exception as e:
@@ -1269,7 +1269,9 @@ class SmartDataIntegration(QObject if PYQT5_AVAILABLE else object):
                 if source.total_requests > 10:
                     # 更新成功率
                     actual_success_rate = 1 - (source.failure_count / source.total_requests)
-                    source.success_rate = actual_success_rate * 0.3 + source.success_rate * 0.7
+                    # 按样本量收敛到实测,不再固定0.7先验永久保留
+                    _pw = 10.0 / (10.0 + source.total_requests)
+                    source.success_rate = actual_success_rate * (1 - _pw) + source.success_rate * _pw
                     
                     # 根据表现调整优先级
                     if actual_success_rate > 0.95 and source.priority == DataSourcePriority.SECONDARY:

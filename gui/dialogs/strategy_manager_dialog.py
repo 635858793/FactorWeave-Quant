@@ -1819,11 +1819,19 @@ class StrategyManagerDialog(BaseDialog):
             metadata = strategy_data.get('metadata', {})
             if not isinstance(metadata, dict): QMessageBox.warning(self, "警告", "元数据格式错误"); return
             existing = self.strategy_service.get_strategy_config(strategy_id)
+            enabled = strategy_data.get('enabled', True)
             if existing:
                 reply = QMessageBox.question(self, "确认", f"策略ID '{strategy_id}' 已存在，是否覆盖？", QMessageBox.Yes | QMessageBox.No)
                 if reply == QMessageBox.No: return
-            success = self.strategy_service.create_strategy_config(strategy_id=strategy_id, plugin_type=strategy_data['plugin_type'],
-                                                                  parameters=parameters, metadata=metadata)
+                if existing.plugin_type != strategy_data['plugin_type']:
+                    QMessageBox.warning(self, "警告", f"插件类型不同({existing.plugin_type} vs {strategy_data['plugin_type']})，不能覆盖导入"); return
+                # 覆盖走update(create对已存在恒False,此前确认后恒失败);enabled透传
+                success = self.strategy_service.update_strategy_config(strategy_id, parameters=parameters, enabled=bool(enabled), metadata=metadata)
+            else:
+                success = self.strategy_service.create_strategy_config(strategy_id=strategy_id, plugin_type=strategy_data['plugin_type'],
+                                                                      parameters=parameters, metadata=metadata)
+                if success and not enabled:
+                    success = self.strategy_service.update_strategy_config(strategy_id, enabled=False)
             if success: QMessageBox.information(self, "成功", f"策略导入成功！\n策略ID: {strategy_id}"); self._load_strategies()
             else: QMessageBox.warning(self, "警告", "策略导入失败")
         except json.JSONDecodeError as e: show_user_error(self, "错误", e, context='JSON解析失败:', level='critical')
@@ -1916,9 +1924,22 @@ class StrategyManagerDialog(BaseDialog):
                              TimeFrame.MINUTE_15: '15', TimeFrame.MINUTE_5: '5', TimeFrame.MINUTE_1: '1'}
             period = timeframe_map.get(timeframe, 'D')
             df = data_manager.get_kdata_from_source(stock_code=symbol, period=period, start_date=start_date, end_date=end_date, count=365)
-            if df is None or df.empty: df = data_manager.get_kdata_from_source(stock_code='000001', period=period, count=365)
-            if df is not None and not df.empty: return StandardMarketData.from_dataframe(df, symbol=symbol)
-            return None
+            # 不回退无日期范围数据冒充所选区间;空即失败明示
+            if df is None or df.empty:
+                logger.error(f"所选区间无数据: {symbol} {start_date}~{end_date}")
+                return None
+            # 校验实际日期不越界(错期数据不冒充)
+            try:
+                import pandas as _pd
+                _col = next((c for c in ('date','datetime','trade_date','time') if c in df.columns), None)
+                _idx = _pd.to_datetime(df[_col]) if _col else _pd.to_datetime(df.index)
+                if len(_idx) and (_idx.min() < _pd.Timestamp(start_date) or _idx.max() > _pd.Timestamp(end_date) + _pd.Timedelta(days=1)):
+                    logger.error(f"数据日期越界: 实际{_idx.min()}~{_idx.max()} 请求{start_date}~{end_date}")
+                    return None
+            except Exception as e:
+                logger.warning(f"数据日期校验失败拒绝使用: {e}")
+                return None
+            return StandardMarketData.from_dataframe(df, symbol=symbol)
         except Exception as e: logger.error(f"获取真实市场数据失败: {e}"); return None
 
     def _run_backtest(self):
@@ -2001,9 +2022,10 @@ class StrategyManagerDialog(BaseDialog):
             for row in selected_rows:
                 item = self.strategy_table.item(row, 1)
                 if item:
+                    bid = None
                     try: bid = await self.strategy_service.run_backtest(item.text(), market_data, context)
                     except Exception as e: logger.error(f"启动回测失败: {item.text()}")
-                    if 'bid' in dir() and bid: backtest_ids.append(bid)
+                    if bid: backtest_ids.append(bid)
             if backtest_ids: self.current_batch_backtest_ids = backtest_ids; self.backtest_status_label.setText(f"批量回测已启动 ({len(backtest_ids)} 个任务)"); self._monitor_batch_backtest_progress(backtest_ids)
         except Exception as e: logger.error(f"异步批量回测失败: {e}")
 
@@ -2030,6 +2052,10 @@ class StrategyManagerDialog(BaseDialog):
                     elif status == 'completed':
                         self.backtest_status_label.setText("回测完成"); self.backtest_progress_bar.setValue(100); self._reset_backtest_ui(); self._load_backtest_results(self.current_backtest_id); self.backtest_timer.stop()
                     elif status in ('error', 'failed'): self.backtest_status_label.setText("回测失败"); self._reset_backtest_ui(); self.backtest_timer.stop()
+                    elif status in ('cancelled', 'cancelling'): 
+                        if status == 'cancelled': self.backtest_status_label.setText("回测已取消"); self._reset_backtest_ui(); self.backtest_timer.stop()
+                        else: self.backtest_status_label.setText("取消中，等待停止…")
+                    elif status == 'partial': self.backtest_status_label.setText("回测部分完成"); self._reset_backtest_ui(); self.backtest_timer.stop()
         except Exception as e: logger.error(f"检查回测状态失败: {e}")
 
     def _monitor_batch_backtest_progress(self, backtest_ids: List[str]):
@@ -2049,8 +2075,9 @@ class StrategyManagerDialog(BaseDialog):
                     running = sum(1 for s in status_list if s.get('status') == 'running')
                     errors = sum(1 for s in status_list if s.get('status') in ('failed', 'cancelled'))
                     self.backtest_status_label.setText(f"批量回测进度: {completed}/{len(status_list)} 完成, {running} 运行中, {errors} 错误")
-                    if completed + errors == len(status_list): self._reset_backtest_ui(); self.batch_backtest_timer.stop()
-                    QMessageBox.information(self, "完成", f"批量回测完成！\n成功: {completed}, 失败: {errors}")
+                    if completed + errors == len(status_list):
+                        self._reset_backtest_ui(); self.batch_backtest_timer.stop()
+                        QMessageBox.information(self, "完成", f"批量回测完成！\n成功: {completed}, 失败: {errors}")
         except Exception as e: logger.error(f"检查批量回测状态失败: {e}")
 
     def _load_backtest_results(self, backtest_id: str):
@@ -2152,16 +2179,14 @@ class StrategyManagerDialog(BaseDialog):
             if hasattr(self, 'current_backtest_id') and self.current_backtest_id:
                 if self.strategy_service:
                     if self.strategy_service.cancel_backtest(self.current_backtest_id):
-                        self.backtest_status_label.setText("回测已取消"); self._reset_backtest_ui()
-                        if hasattr(self, 'backtest_timer'): self.backtest_timer.stop()
-                        QMessageBox.information(self, "成功", "回测已取消")
+                        self.backtest_status_label.setText("已请求取消回测，等待停止")
+                        QMessageBox.information(self, "已请求取消", "已请求取消回测，等待停止（终态待确认）")
                     else: QMessageBox.warning(self, "警告", "取消回测失败")
             elif hasattr(self, 'current_batch_backtest_ids') and self.current_batch_backtest_ids:
                 if self.strategy_service:
                     if self.strategy_service.cancel_batch_backtest(self.current_batch_backtest_ids):
-                        self.backtest_status_label.setText("批量回测已取消"); self._reset_backtest_ui()
-                        if hasattr(self, 'batch_backtest_timer'): self.batch_backtest_timer.stop()
-                        QMessageBox.information(self, "成功", "批量回测已取消")
+                        self.backtest_status_label.setText("已请求取消批量回测，等待停止")
+                        QMessageBox.information(self, "已请求取消", "已请求取消批量回测，等待停止（终态待确认）")
                     else: QMessageBox.warning(self, "警告", "取消批量回测失败")
             else: QMessageBox.warning(self, "警告", "没有正在运行的回测任务")
         except Exception as e: logger.error(f"取消回测失败: {e}")
@@ -2182,9 +2207,11 @@ class StrategyManagerDialog(BaseDialog):
             max_iterations = self.opt_max_iterations.value(); timeframe = self.opt_timeframe_combo.currentData()
             param_ranges = self._get_optimization_param_ranges()
             if not param_ranges: QMessageBox.warning(self, "警告", "请至少配置一个参数范围"); return
-            market_data = self._get_real_market_data('2023-01-01', '2024-01-01', timeframe)
-            if market_data is None: QMessageBox.warning(self, "警告", "无法获取历史数据"); return
-            context = StrategyContext(symbol='000001', timeframe=timeframe, start_date='2023-01-01', end_date='2024-01-01', initial_capital=100000, commission_rate=0.0003)
+            _sd = self.backtest_start_date.date().toString("yyyy-MM-dd") if hasattr(self, 'backtest_start_date') else '2023-01-01'
+            _ed = self.backtest_end_date.date().toString("yyyy-MM-dd") if hasattr(self, 'backtest_end_date') else '2024-01-01'
+            market_data = self._get_real_market_data(_sd, _ed, timeframe)
+            if market_data is None: QMessageBox.warning(self, "警告", f"无法获取{_sd}~{_ed}历史数据"); return
+            context = StrategyContext(symbol='000001', timeframe=timeframe, start_date=_sd, end_date=_ed, initial_capital=100000, commission_rate=0.0003)
             optimization_params = {'algorithm': algorithm, 'target_metric': target_metric, 'max_iterations': max_iterations, 'param_ranges': param_ranges}
             self.opt_progress_bar.setValue(0); self.opt_iteration_label.setText(f"当前迭代：0/{max_iterations}")
             self.opt_best_value_label.setText("最佳值：0.0000"); self.cancel_optimization_button.setEnabled(True); self.start_optimization_button.setEnabled(False)
@@ -2291,9 +2318,8 @@ class StrategyManagerDialog(BaseDialog):
             if hasattr(self, 'current_optimization_id') and self.current_optimization_id:
                 if self.strategy_service:
                     if self.strategy_service.cancel_optimization(self.current_optimization_id):
-                        self.opt_iteration_label.setText("优化已取消"); self._reset_optimization_ui()
-                        if hasattr(self, 'optimization_timer'): self.optimization_timer.stop()
-                        QMessageBox.information(self, "成功", "优化已取消")
+                        self.opt_iteration_label.setText("已请求取消优化，等待停止")
+                        QMessageBox.information(self, "已请求取消", "已请求取消优化，等待停止（终态待确认）")
                     else: QMessageBox.warning(self, "警告", "取消优化失败")
             else: QMessageBox.warning(self, "警告", "没有正在运行的优化任务")
         except Exception as e: logger.error(f"取消优化失败: {e}")

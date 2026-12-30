@@ -290,7 +290,7 @@ class DataQualityDialog(BaseDialog):
         progress.close()
 
         if batch_reports:
-            self.update_batch_display(batch_reports)
+            self.update_batch_display(batch_reports, attempted=len(stocks_to_check))
             self.export_button.setEnabled(True)
             self.current_report = {"type": "batch", "reports": batch_reports}
         else:
@@ -332,7 +332,7 @@ class DataQualityDialog(BaseDialog):
         max_score = 0
 
         missing_count = int(kdata.isnull().sum().sum())
-        completeness_score = max(0, 100 - (missing_count / max(len(kdata), 1) * 100))
+        completeness_score = max(0, 100 - (missing_count / max(len(kdata) * max(len(kdata.columns),1), 1) * 100))
         total_score += completeness_score
         max_score += 100
 
@@ -345,17 +345,18 @@ class DataQualityDialog(BaseDialog):
 
         if 'close' in kdata.columns:
             price_changes = kdata['close'].pct_change().dropna()
-            extreme_changes = abs(price_changes) > 0.2
-            price_score = max(0, 100 - (extreme_changes.sum() / max(len(price_changes), 1) * 100 * 10))
-            total_score += price_score
-            max_score += 100
-
-            report['checks'].append({
-                'name': '价格合理性',
-                'score': price_score,
-                'status': '良好' if price_score > 90 else '需要注意' if price_score > 70 else '较差',
-                'details': f'异常变动天数: {extreme_changes.sum()}'
-            })
+            if len(price_changes) < 5:
+                report['checks'].append({'name': '价格合理性', 'score': None,
+                    'status': '未评估', 'details': f'价格变动样本不足(仅{len(price_changes)}条)'})
+            else:
+                extreme_changes = abs(price_changes) > 0.2
+                price_score = max(0, 100 - (extreme_changes.sum() / len(price_changes) * 100 * 10))
+                total_score += price_score
+                max_score += 100
+                report['checks'].append({
+                    'name': '价格合理性', 'score': price_score,
+                    'status': '良好' if price_score > 90 else '需要注意' if price_score > 70 else '较差',
+                    'details': f'异常变动天数: {extreme_changes.sum()}'})
 
         if 'volume' in kdata.columns:
             volume_data = kdata['volume'].dropna()
@@ -382,18 +383,18 @@ class DataQualityDialog(BaseDialog):
                         vol_status = '良好'
                         vol_details = f'成交量变异系数合理({cv:.2f})'
                 else:
-                    volume_score = 50
+                    volume_score = 0
                     vol_status = '较差'
                     vol_details = '成交量均值为零，数据异常'
                     data_limited = True
             else:
-                volume_score = 60
-                vol_status = '需要注意'
+                volume_score = None  # 未评估不计入分母,不给0/中性分冒充
+                vol_status = '未评估'
                 vol_details = f'成交量数据不足(仅{len(volume_data)}条)'
                 data_limited = True
-
-            total_score += volume_score
-            max_score += 100
+            if volume_score is not None:
+                total_score += volume_score
+                max_score += 100
 
             report['checks'].append({
                 'name': '交易量合理性',
@@ -413,29 +414,50 @@ class DataQualityDialog(BaseDialog):
             kdata['_index_date'] = kdata.index
 
         if date_col:
-            date_gaps = pd.to_datetime(kdata[date_col]).diff().dt.days
-            large_gaps = int((date_gaps > 7).sum())
-            continuity_score = max(0, 100 - (large_gaps / max(len(kdata), 1) * 100 * 5))
-            total_score += continuity_score
-            max_score += 100
+            if len(kdata) < 5:
+                report['checks'].append({'name': '时间连续性', 'score': None,
+                    'status': '未评估', 'details': f'样本不足(仅{len(kdata)}条)'})
+            else:
+                date_gaps = pd.to_datetime(kdata[date_col]).diff().dt.days
+                large_gaps = int((date_gaps > 7).sum())
+                continuity_score = max(0, 100 - (large_gaps / len(kdata) * 100 * 5))
+                total_score += continuity_score
+                max_score += 100
+                report['checks'].append({
+                    'name': '时间连续性', 'score': continuity_score,
+                    'status': '良好' if continuity_score > 95 else '需要注意' if continuity_score > 80 else '较差',
+                    'details': f'大间隔天数: {large_gaps}'})
 
-            report['checks'].append({
-                'name': '时间连续性',
-                'score': continuity_score,
-                'status': '良好' if continuity_score > 95 else '需要注意' if continuity_score > 80 else '较差',
-                'details': f'大间隔天数: {large_gaps}'
-            })
-
-        report['quality_score'] = round(total_score / max_score * 100, 2) if max_score > 0 else 0
-
+        _required = {'close', 'volume'}
+        _missing_required = _required - set(kdata.columns)
+        _has_date = bool({'date','datetime'} & set(kdata.columns)) or isinstance(kdata.index, pd.DatetimeIndex)
+        if _missing_required or not _has_date:
+            report['checks'].append({'name': '必需列', 'score': 0, 'status': '较差',
+                'details': f"缺必需列{sorted(_missing_required)} 日期列={'有' if _has_date else '无'}"})
+            total_score = min(total_score, 59 * max_score / 100) if max_score else 0
+        _assessed = sum(1 for c in report['checks'] if c.get('score') is not None)
+        report['assessed_dims'] = _assessed
+        report['total_dims'] = len(report['checks'])
+        report['coverage'] = (_assessed / len(report['checks'])) if report['checks'] else 0
+        _score = round(total_score / max_score * 100, 2) if max_score > 0 else None
+        if _score is not None and len(kdata) < 20:
+            _score = min(_score, 59.0)  # 样本不足封顶,不给75分假良好
+            report['data_limited'] = True
+        report['quality_score'] = _score
         return report
 
     def update_quality_display(self, report: Dict[str, Any]):
         """更新质量显示"""
         # 更新质量得分
         score = report['quality_score']
-        color = "#28a745" if score > 90 else "#ffc107" if score > 70 else "#dc3545"
-        self.quality_score_label.setText(f"质量得分: {score:.1f}")
+        if score is None:
+            self.quality_score_label.setText("质量得分: 未评估")
+            color = "#6c757d"
+        else:
+            color = "#28a745" if score > 90 else "#ffc107" if score > 70 else "#dc3545"
+            _cov = report.get('coverage')
+            _suffix = f" (覆盖{_cov:.0%})" if _cov is not None and _cov < 1 else ""
+            self.quality_score_label.setText(f"质量得分: {score:.1f}{_suffix}")
         self.quality_score_label.setStyleSheet(f"""
             QLabel {{
                 font-size: 24px;
@@ -453,7 +475,7 @@ class DataQualityDialog(BaseDialog):
         for i, check in enumerate(report['checks']):
             self.overview_table.setItem(i, 0, QTableWidgetItem(check['name']))
             self.overview_table.setItem(
-                i, 1, QTableWidgetItem(f"{check['score']:.1f}"))
+                i, 1, QTableWidgetItem(f"{check['score']:.1f}" if check.get('score') is not None else "未评估"))
             self.overview_table.setItem(
                 i, 2, QTableWidgetItem(check['status']))
 
@@ -465,7 +487,7 @@ class DataQualityDialog(BaseDialog):
 股票代码: {report['stock_code']}
 检查时间: {report['check_time']}
 数据记录数: {report['data_count']}
-总体质量得分: {report['quality_score']:.2f}
+总体质量得分: {report['quality_score'] if report.get('quality_score') is not None else '未评估'}
 
 详细检查结果:
 """
@@ -473,17 +495,19 @@ class DataQualityDialog(BaseDialog):
         for check in report['checks']:
             detail_text += f"""
 {check['name']}:
-  得分: {check['score']:.2f}
+  得分: {check['score'] if check.get('score') is not None else '未评估'}
   状态: {check['status']}
   详情: {check['details']}
 """
 
         self.detail_text.setPlainText(detail_text)
 
-    def update_batch_display(self, reports: List[Dict[str, Any]]):
-        """更新批量检查显示"""
-        # 计算平均得分
-        avg_score = np.mean([r['quality_score'] for r in reports])
+    def update_batch_display(self, reports: List[Dict[str, Any]], attempted: int = None):
+        """更新批量检查显示:平均分只算成功样本须披露分母,样本不冒充全池"""
+        _scores = [r['quality_score'] for r in reports if r.get('quality_score') is not None]
+        avg_score = float(np.mean(_scores)) if _scores else 0
+        self._batch_attempted = attempted if attempted is not None else len(reports)
+        self._batch_scored = len(_scores)
 
         color = "#28a745" if avg_score > 90 else "#ffc107" if avg_score > 70 else "#dc3545"
         self.quality_score_label.setText(f"平均质量得分: {avg_score:.1f}")
@@ -507,13 +531,13 @@ class DataQualityDialog(BaseDialog):
 
         for i, report in enumerate(reports):
             score = report['quality_score']
-            status = "优秀" if score > 90 else "良好" if score > 70 else "需要改进"
+            status = "未评估" if score is None else "优秀" if score > 90 else "良好" if score > 70 else "需要改进"
             problem_count = sum(
-                1 for check in report['checks'] if check['score'] < 80)
+                1 for check in report['checks'] if check.get('score') is not None and check['score'] < 80)
 
             self.overview_table.setItem(
                 i, 0, QTableWidgetItem(report['stock_code']))
-            self.overview_table.setItem(i, 1, QTableWidgetItem(f"{score:.1f}"))
+            self.overview_table.setItem(i, 1, QTableWidgetItem(f"{score:.1f}" if score is not None else "未评估"))
             self.overview_table.setItem(i, 2, QTableWidgetItem(status))
             self.overview_table.setItem(
                 i, 3, QTableWidgetItem(str(problem_count)))
@@ -524,7 +548,9 @@ class DataQualityDialog(BaseDialog):
 ==================
 
 检查时间: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}
-检查股票数: {len(reports)}
+尝试检查数: {getattr(self, '_batch_attempted', len(reports))}（批量上限10只样本,非全池）
+成功出报告数: {len(reports)}
+计入平均分样本数: {getattr(self, '_batch_scored', len(reports))}
 平均质量得分: {avg_score:.2f}
 
 各股票详细结果:

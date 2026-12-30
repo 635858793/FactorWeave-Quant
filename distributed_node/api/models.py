@@ -48,6 +48,7 @@ class TaskStatus(str, Enum):
     COMPLETED = "completed"
     FAILED = "failed"
     CANCELLED = "cancelled"
+    TIMEOUT_UNKNOWN = "timeout_unknown"  # 超时但底层线程未结束, 非终态
 
 
 class TaskType(str, Enum):

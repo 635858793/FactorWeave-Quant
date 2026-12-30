@@ -106,10 +106,10 @@ class WebGPUManager:
                         # 如果生成失败，创建一个默认的兼容性报告
                         from .compatibility import CompatibilityReport, CompatibilityLevel, GPUSupportLevel
                         self._compatibility_report = CompatibilityReport(
-                            level=CompatibilityLevel.FAIR,
+                            level=CompatibilityLevel.POOR,
                             recommended_backend=GPUSupportLevel.WEBGPU,
-                            issues=[],
-                            performance_score=75.0,
+                            issues=["compatibility_not_assessed"],
+                            performance_score=None,
                             recommendations=["使用默认兼容性设置"]
                         )
                 else:
@@ -117,10 +117,10 @@ class WebGPUManager:
                     from .compatibility import CompatibilityReport, CompatibilityLevel, GPUSupportLevel
                     logger.warning("⚠️ 没有GPU环境信息，使用默认兼容性报告")
                     self._compatibility_report = CompatibilityReport(
-                        level=CompatibilityLevel.FAIR,
+                        level=CompatibilityLevel.POOR,
                         recommended_backend=GPUSupportLevel.WEBGPU,
-                        issues=[],
-                        performance_score=75.0,
+                        issues=["compatibility_not_assessed"],
+                        performance_score=None,
                         recommendations=["默认GPU支持配置"]
                     )
 

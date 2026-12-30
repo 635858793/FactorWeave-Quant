@@ -310,7 +310,7 @@ class CacheConfigManager:
                 return [row[0] for row in cursor.fetchall()]
         except Exception as e:
             logger.error(f"列出命名空间失败: {e}")
-            return []
+            raise
 
     def get_config_history(self, config_name: str = 'default', 
                           limit: int = 10) -> List[Dict[str, Any]]:
@@ -331,7 +331,7 @@ class CacheConfigManager:
                 
         except Exception as e:
             logger.error(f"获取配置历史失败: {e}")
-            return []
+            raise
 
     def reset_to_default(self, config_name: str = 'default') -> bool:
         """重置为默认配置"""
