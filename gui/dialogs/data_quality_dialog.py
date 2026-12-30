@@ -550,6 +550,9 @@ class DataQualityDialog(BaseDialog):
                 "文本文件 (*.txt);;Excel文件 (*.xlsx)"
             )
 
+            if file_path and file_path.lower().endswith('.xlsx'):
+                QMessageBox.warning(self, "未导出", "Excel 导出未接入，请选择 .txt 格式，未写入文件")
+                return
             if file_path:
                 with open(file_path, 'w', encoding='utf-8') as f:
                     f.write(self.detail_text.toPlainText())

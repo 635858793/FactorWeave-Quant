@@ -57,6 +57,9 @@ def _ensure_xttrader_loaded():
 class MiniQMTConfig:
     """miniQMT交易配置"""
     session_id: int = 0
+    # 官方 xtquant 形态: XtQuantTrader(userdata_mini路径, session_id),
+    # 无 ip/port/login。ip/port 为历史臆造字段, 保留兼容但不再使用。
+    userdata_path: str = ""
     ip: str = "127.0.0.1"
     port: int = 58610
     account_type: str = "STOCK"  # STOCK, FUTURE, CREDIT
@@ -86,6 +89,7 @@ class MiniQMTTradingInterface(TradingInterface):
 
         # xttrader连接
         self._trader = None
+        self._account = None  # StockAccount 对象, 官方各接口 account 参数
         self._connected = False
         self._logged_in = False
 
@@ -106,80 +110,94 @@ class MiniQMTTradingInterface(TradingInterface):
         self.logger.info("miniQMT交易接口初始化完成")
 
     def connect(self) -> bool:
-        """连接miniQMT交易服务器"""
+        """连接miniQMT: 官方形态 XtQuantTrader(userdata_path, session_id)
+        -> start() -> connect()==0。无 userdata_path 直接失败不假连。"""
         try:
-            self.logger.info(f"正在连接miniQMT交易服务器: {self.config.ip}:{self.config.port}")
-            # 延迟加载 xttrader（首次连接时导入 C 扩展）
             _ensure_xttrader_loaded()
             if not XTTRADER_AVAILABLE:
                 self.logger.warning("xttrader (miniQMT) 未安装，无法连接")
                 return False
-            # 创建交易连接
-            self._trader = xttrader.XtTrader(
-                session_id=self.config.session_id
-            )
-
-            # 连接服务器
-            connect_result = self._trader.connect(
-                path=self.config.ip,
-                port=self.config.port
-            )
-
+            path = getattr(self.config, 'userdata_path', '') or ''
+            if not str(path).strip():
+                self.logger.error(
+                    "miniQMT userdata_path 未配置(需指向客户端 userdata_mini 目录),"
+                    "无法连接; ip/port 不是官方连接参数")
+                return False
+            session_id = int(getattr(self.config, 'session_id', 0) or 0) \
+                or int(time.time())
+            self._trader = xttrader.XtQuantTrader(str(path), session_id)
+            self._trader.start()
+            connect_result = self._trader.connect()
             if connect_result != 0:
                 self.logger.error(f"miniQMT连接失败，错误代码: {connect_result}")
+                self._stop_trader()
                 return False
-
             self._connected = True
-            self.logger.info("miniQMT交易服务器连接成功")
+            self.logger.info("miniQMT交易连接成功")
             return True
-
         except Exception as e:
-            self.logger.error(f"连接miniQMT交易服务器失败: {e}")
+            self.logger.error(f"连接miniQMT失败: {e}")
+            self._stop_trader()
             return False
 
-    def login(self) -> bool:
-        """登录交易账户"""
+    def _stop_trader(self):
         try:
-            if not self._connected:
-                self.logger.error("未连接到交易服务器")
+            if self._trader is not None:
+                stop = getattr(self._trader, 'stop', None)
+                if callable(stop):
+                    stop()
+        except Exception:
+            pass
+        self._trader = None
+        self._connected = False
+        self._logged_in = False
+
+    def _stock_account(self):
+        """官方 StockAccount 对象(缓存); xttype 不可用时退回账号字符串
+        仅供离线 mock, 真机 subscribe 会以返回值校验。"""
+        if self._account is not None:
+            return self._account
+        try:
+            from xtquant.xttype import StockAccount
+            self._account = StockAccount(
+                self.config.account_id,
+                getattr(self.config, 'account_type', 'STOCK') or 'STOCK')
+        except Exception:
+            self._account = self.config.account_id
+        return self._account
+
+    def login(self) -> bool:
+        """官方无 login: StockAccount + subscribe(account)==0 即订阅成功。
+        客户端本身须已登录; subscribe 失败不冒充已登录。"""
+        try:
+            if not self._connected or self._trader is None:
+                self.logger.error("未连接到miniQMT")
                 return False
-
-            self.logger.info(f"正在登录账户: {self.config.account_id}")
-
-            # 登录
-            login_result = self._trader.login(
-                account_type=self.config.account_type,
-                account_id=self.config.account_id,
-                password=self.config.password
-            )
-
-            if login_result != 0:
-                self.logger.error(f"登录失败，错误代码: {login_result}")
+            if not str(getattr(self.config, 'account_id', '') or '').strip():
+                self.logger.error("miniQMT account_id 未配置")
                 return False
-
+            result = self._trader.subscribe(self._stock_account())
+            if result != 0:
+                self.logger.error(f"miniQMT订阅账户失败，错误代码: {result}")
+                return False
             self._logged_in = True
-            self.logger.info("账户登录成功")
+            self.logger.info("miniQMT账户订阅成功")
             return True
-
         except Exception as e:
-            self.logger.error(f"登录账户失败: {e}")
+            self.logger.error(f"miniQMT订阅账户失败: {e}")
             return False
 
     def disconnect(self):
-        """断开交易连接"""
+        """官方无 logout/disconnect: unsubscribe + stop()。"""
         try:
-            if self._trader and self._logged_in:
-                self._trader.logout()
-                self._logged_in = False
-
-            if self._trader and self._connected:
-                self._trader.disconnect()
-                self._connected = False
-
-            self.logger.info("miniQMT交易连接已断开")
-
+            if self._trader is not None and self._logged_in:
+                unsub = getattr(self._trader, 'unsubscribe', None)
+                if callable(unsub):
+                    unsub(self._stock_account())
         except Exception as e:
-            self.logger.error(f"断开连接失败: {e}")
+            self.logger.warning(f"miniQMT取消订阅异常: {e}")
+        self._stop_trader()
+        self.logger.info("miniQMT交易连接已断开")
 
     def submit_order(self, order: Order) -> ExecutionResult:
         """提交订单"""
@@ -202,7 +220,7 @@ class MiniQMTTradingInterface(TradingInterface):
 
             # 提交订单
             order_result = self._trader.order_stock(
-                account=self.config.account_id,
+                account=self._stock_account(),
                 stock_code=order.stock_code,
                 order_type=xt_order_type,
                 order_volume=order.order_quantity,
@@ -290,7 +308,7 @@ class MiniQMTTradingInterface(TradingInterface):
                     message="券商委托号非整数,无法撤单",
                     error_code="NO_EXCHANGE_ORDER_ID")
             cancel_result = self._trader.cancel_order_stock(
-                account=self.config.account_id,
+                account=self._stock_account(),
                 order_id=_ex_int
             )
 
@@ -354,10 +372,20 @@ class MiniQMTTradingInterface(TradingInterface):
                     order_id=order_id, status=ExecutionStatus.FAILED,
                     message="券商委托号非整数,无法查单",
                     error_code="NO_EXCHANGE_ORDER_ID")
-            order_query = self._trader.query_stock_order(
-                account=self.config.account_id,
-                order_id=_ex_int
-            )
+            # 官方无 query_stock_order 单查: query_stock_orders(account)
+            # 返回委托列表, 按 order_id 过滤; 查不到不编造。
+            _orders = self._trader.query_stock_orders(
+                account=self._stock_account())
+            order_query = None
+            for _o in (_orders or []):
+                _oid = _o.get('order_id') if isinstance(_o, dict) \
+                    else getattr(_o, 'order_id', None)
+                try:
+                    if int(_oid) == _ex_int:
+                        order_query = _o
+                        break
+                except (TypeError, ValueError):
+                    continue
 
             if order_query:
                 def _g(obj, *names, default=None):
@@ -417,18 +445,23 @@ class MiniQMTTradingInterface(TradingInterface):
 
             # 查询资金
             fund_info = self._trader.query_stock_asset(
-                account=account_id
+                account=self._stock_account()
             )
 
             if fund_info:
+                # 官方 XtAsset 为属性对象, 非 dict; 双形态兼容
+                def _f(name, default=0):
+                    v = fund_info.get(name) if isinstance(fund_info, dict) \
+                        else getattr(fund_info, name, None)
+                    return default if v is None else v
                 return {
                     'account_id': account_id,
-                    'total_asset': fund_info.get('total_asset', 0),
-                    'cash': fund_info.get('cash', 0),
-                    'market_value': fund_info.get('market_value', 0),
-                    'available_cash': fund_info.get('available_cash', 0),
-                    'frozen_cash': fund_info.get('frozen_cash', 0),
-                    'profit_loss': fund_info.get('profit_loss', 0)
+                    'total_asset': _f('total_asset'),
+                    'cash': _f('cash'),
+                    'market_value': _f('market_value'),
+                    'available_cash': _f('cash'),
+                    'frozen_cash': _f('frozen_cash'),
+                    'profit_loss': _f('profit_loss')
                 }
             else:
                 return {
@@ -445,24 +478,28 @@ class MiniQMTTradingInterface(TradingInterface):
         """查询账户持仓信息"""
         try:
             if not self._logged_in:
-                return []
+                return None  # None=查询失败, []=真空仓, 同步层据此区分
 
             # 查询持仓
             positions = self._trader.query_stock_positions(
-                account=account_id
+                account=self._stock_account()
             )
 
             if positions:
+                def _p(obj, name, default=None):
+                    v = obj.get(name) if isinstance(obj, dict) \
+                        else getattr(obj, name, None)
+                    return default if v is None else v
                 return [
                     {
-                        'symbol': pos.get('stock_code'),
-                        'quantity': pos.get('volume', 0),
-                        'available_quantity': pos.get('can_use_volume', 0),
-                        'avg_price': pos.get('open_price', 0),
-                        'current_price': pos.get('last_price', 0),
-                        'market_value': pos.get('market_value', 0),
-                        'profit_loss': pos.get('profit_loss', 0),
-                        'profit_loss_ratio': pos.get('profit_loss_ratio', 0)
+                        'symbol': _p(pos, 'stock_code'),
+                        'quantity': _p(pos, 'volume', 0),
+                        'available_quantity': _p(pos, 'can_use_volume', 0),
+                        'avg_price': _p(pos, 'open_price', 0),
+                        'current_price': _p(pos, 'last_price', 0),
+                        'market_value': _p(pos, 'market_value', 0),
+                        'profit_loss': _p(pos, 'profit_loss', 0),
+                        'profit_loss_ratio': _p(pos, 'profit_loss_ratio', 0)
                     }
                     for pos in positions
                 ]
@@ -471,7 +508,7 @@ class MiniQMTTradingInterface(TradingInterface):
 
         except Exception as e:
             self.logger.error(f"查询持仓信息异常: {e}")
-            return []
+            return None
 
     def _convert_order_type(self, order_category: OrderCategory) -> int:
         """订单类别 → xtquant price_type (11=限价 FIX_PRICE, 5=最新价)。"""

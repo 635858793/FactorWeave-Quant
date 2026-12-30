@@ -1361,6 +1361,8 @@ class OrderExecutor:
                 config.password = account.miniqmt_password if hasattr(account, 'miniqmt_password') else ""
                 config.ip = account.miniqmt_ip if hasattr(account, 'miniqmt_ip') else "127.0.0.1"
                 config.port = account.miniqmt_port if hasattr(account, 'miniqmt_port') else 58610
+                config.userdata_path = getattr(account, 'miniqmt_userdata_path', '') or ''
+                config.session_id = int(getattr(account, 'miniqmt_session_id', 0) or 0)
                 interface = MiniQMTTradingInterface(config)
 
             else:
@@ -1774,10 +1776,9 @@ class OrderExecutor:
                 order.order_status = OrderStatus.CANCELLED
                 order.update_time = datetime.now()
 
-                self.repository.update_order(order)
-
-                # 解冻被冻结的资金
+                # 先解冻再落盘: reserved_released 台账须随订单持久化
                 self._unfreeze_order_funds(order)
+                self.repository.update_order(order)
 
                 logger.info(f"订单取消成功: {order_id} ({order.asset_type.value})")
 
@@ -1789,6 +1790,7 @@ class OrderExecutor:
 
                 self.event_bus.publish('order_cancelled',
                     order_id=order_id,
+                    account_id=order.account_id,
                     asset_type=order.asset_type.value
                 )
 
@@ -1818,15 +1820,6 @@ class OrderExecutor:
         try:
             # R252-F6: 未配置真实交易接口时 (self.trading_interface=None) 显式返回,
             # 避免 None.query_order_status 抛 AttributeError 被误判为订单状态异常
-            if self.trading_interface is None:
-                logger.warning(f"无可用交易接口，无法查询订单状态: {order_id}")
-                return ExecutionResult(
-                    order_id=order_id,
-                    status=ExecutionStatus.FAILED,
-                    message="无可用交易接口，无法查询订单状态",
-                    error_code="QUERY_ERROR"
-                )
-
             order = self.repository.get_order(order_id)
             _iface = self.trading_interface
             if order is not None:
@@ -1835,6 +1828,16 @@ class OrderExecutor:
                              if _acct else None)
                 if _resolved is not None:
                     _iface = _resolved
+            # None 闸门在账户接口解析之后: 默认接口缺失但账户缓存
+            # 有可用接口(miniQMT)时仍可查单对账
+            if _iface is None:
+                logger.warning(f"无可用交易接口，无法查询订单状态: {order_id}")
+                return ExecutionResult(
+                    order_id=order_id,
+                    status=ExecutionStatus.FAILED,
+                    message="无可用交易接口，无法查询订单状态",
+                    error_code="QUERY_ERROR"
+                )
             _ex_id = ((order.metadata or {}).get('exchange_order_id')
                       if order is not None else None)
             try:
@@ -1904,6 +1907,13 @@ class OrderExecutor:
                             order.update_time = datetime.now()
                             self.repository.update_order(order)
                             logger.info(f"订单状态更新: {order_id} -> {new_status.value}")
+                            if new_status in (OrderStatus.CANCELLED,
+                                              OrderStatus.REJECTED,
+                                              OrderStatus.EXPIRED,
+                                              OrderStatus.FAILED):
+                                # 查单发现终态也要解冻未成交预留, 此前永不解冻
+                                self._unfreeze_order_funds(order)
+                                self.repository.update_order(order)
 
             return result
 
@@ -2019,8 +2029,13 @@ class OrderExecutor:
             if self.repository.update_order(order) is False:
                 logger.error(f"成交已落盘但订单更新失败, 待对账: {order_id} {fill.fill_id}")
                 return False
+            # L11 成交结算: 买入扣冻结预留片(差额退可用), 卖出款入可用。
+            # 此前成交只记账不结算, 冻结永久泄漏、卖出款不入账。
+            self._settle_fill_funds(order, fill_price, fill_quantity,
+                                    fill_commission, prev_qty)
             self.event_bus.publish('order.executed',
-                order_id=order_id, stock_code=order.stock_code,
+                order_id=order_id, account_id=order.account_id,
+                stock_code=order.stock_code,
                 filled_price=fill_price, filled_quantity=fill_quantity,
                 asset_type=order.asset_type.value, timestamp=datetime.now())
 
@@ -2029,11 +2044,13 @@ class OrderExecutor:
                 self.event_bus.publish('order_terminal_state',
                     order_id=order_id, status=OrderStatus.FILLED.value)
                 self.event_bus.publish('order_filled',
-                    order_id=order_id, fill_price=fill_price,
+                    order_id=order_id, account_id=order.account_id,
+                    fill_price=fill_price,
                     fill_quantity=fill_quantity, asset_type=order.asset_type.value)
             else:
                 self.event_bus.publish('order_partially_filled',
-                    order_id=order_id, fill_price=fill_price,
+                    order_id=order_id, account_id=order.account_id,
+                    fill_price=fill_price,
                     fill_quantity=fill_quantity, asset_type=order.asset_type.value)
             return True
         except Exception as e:
@@ -2160,6 +2177,43 @@ class OrderExecutor:
             logger.warning(f"paper资金冻结异常, 跳过预留: {e}")
             return None
 
+    def _settle_fill_funds(self, order, fill_price, fill_quantity,
+                           fill_commission, prev_filled) -> None:
+        try:
+            if not order.account_id or order.account_id == 'default':
+                return
+            from core.trading.account_manager import AccountManager
+            mgr = self.service_container.try_resolve(AccountManager) \
+                if hasattr(self.service_container, 'try_resolve') else None
+            if mgr is None:
+                return
+            side = str(getattr(order.order_type, 'value', order.order_type)).lower()
+            value = float(fill_price) * int(fill_quantity)
+            if side in ('buy', 'open_long', 'long'):
+                meta = dict(order.metadata or {})
+                reserved = float(meta.get('reserved_amount') or 0)
+                released = float(meta.get('reserved_released') or 0)
+                settled = float(meta.get('reserved_settled') or 0)
+                remaining = max(0.0, reserved - released - settled)
+                if remaining <= 0:
+                    return
+                if prev_filled + fill_quantity >= order.order_quantity:
+                    slice_amt = remaining
+                else:
+                    slice_amt = min(remaining, reserved * fill_quantity
+                                    / max(1, order.order_quantity))
+                if hasattr(mgr, 'settle_frozen_cash') and mgr.settle_frozen_cash(
+                        order.account_id, slice_amt, value + fill_commission):
+                    meta['reserved_settled'] = settled + slice_amt
+                    order.metadata = meta
+                    self.repository.update_order(order)
+            elif side in ('sell', 'close_long', 'short', 'open_short'):
+                if hasattr(mgr, 'update_available_balance'):
+                    mgr.update_available_balance(
+                        order.account_id, value - fill_commission)
+        except Exception as e:
+            logger.warning(f"成交资金结算失败, 待对账: {e}")
+
     def _release_reserved_funds(self, order, fraction: float = 1.0) -> None:
         """只释放本单预留的未释放部分; 无预留记录绝不解冻(防挪用他单冻结)。"""
         try:
@@ -2209,7 +2263,9 @@ class OrderExecutor:
                     if interface is not None and hasattr(interface, 'disconnect'):
                         interface.disconnect()
                 except Exception as e:
-                    logger.warning(f"{asset_type.value} 交易接口释放失败: {e}")
+                    # key 形态异常时日志格式化不得逃出内层 except 阻断其余释放
+                    label = getattr(asset_type, 'value', asset_type)
+                    logger.warning(f"{label} 交易接口释放失败: {e}")
 
             # 2. 释放默认交易接口 (MockTradingInterface, 不在 _trading_interfaces 中)
             if self.trading_interface is not None and hasattr(self.trading_interface, 'disconnect'):
@@ -2231,3 +2287,13 @@ class OrderExecutor:
             logger.info("订单执行器资源已释放")
         except Exception as e:
             logger.warning(f"订单执行器释放失败: {e}")
+        finally:
+            # 异常路径也必须清缓存/引用, 不得半释放
+            for cache in (getattr(self, '_trading_interfaces', None),
+                          getattr(self, '_account_interface_cache', None),
+                          getattr(self, '_interface_health', None),
+                          getattr(self, '_interface_failover_map', None)):
+                if isinstance(cache, dict):
+                    cache.clear()
+            self.repository = None
+            self.trading_interface = None

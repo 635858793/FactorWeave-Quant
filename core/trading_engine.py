@@ -30,7 +30,7 @@ class TradingSignal:
     timestamp: datetime
     price: float
     volume: int = 0
-    confidence: float = 1.0
+    confidence: float = 0.0  # 未校准评分,缺失不默认满格
     reason: str = ""
     asset_type: AssetType = AssetType.STOCK_A
     metadata: Dict[str, Any] = None

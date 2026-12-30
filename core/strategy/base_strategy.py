@@ -334,7 +334,7 @@ class BaseStrategy(ABC, ModeAwareMixin):
 
     def calculate_confidence(self, data: pd.DataFrame, signal_index: int) -> float:
         """计算信号置信度 - 可被子类重写"""
-        return 0.5  # 默认置信度
+        return 0.0  # 未实现评分不得编造中等置信，子类应重写
 
     def preprocess_data(self, data: pd.DataFrame) -> pd.DataFrame:
         """数据预处理 - 可被子类重写"""
@@ -470,9 +470,9 @@ class BaseStrategy(ABC, ModeAwareMixin):
         """生成缓存键"""
         # 基于数据哈希和参数生成缓存键
         data_hash = hashlib.md5(
-            str(data.values.tobytes()).encode()).hexdigest()[:8]
+            str(data.values.tobytes()).encode(), usedforsecurity=False).hexdigest()[:8]
         params_hash = hashlib.md5(
-            str(self.get_parameters_dict()).encode()).hexdigest()[:8]
+            str(self.get_parameters_dict()).encode(), usedforsecurity=False).hexdigest()[:8]
         return f"{self.name}_{data_hash}_{params_hash}"
 
     def _clear_cache(self):

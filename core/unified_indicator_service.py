@@ -675,7 +675,7 @@ class UnifiedIndicatorService:
                 updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                 algorithm_code TEXT,
                 parameters TEXT,
-                success_rate REAL DEFAULT 0.7,
+                success_rate REAL,  # 无实测NULL,不默认编造
                 risk_level TEXT DEFAULT 'medium'
             )
             ''')
@@ -933,7 +933,7 @@ class UnifiedIndicatorService:
             key_parts.insert(0, plugin_id)
 
         key_string = "|".join(key_parts)
-        return hashlib.md5(key_string.encode()).hexdigest()
+        return hashlib.md5(key_string.encode(), usedforsecurity=False).hexdigest()
 
     def _get_data_hash(self, data: pd.DataFrame) -> str:
         """获取数据哈希值"""

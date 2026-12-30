@@ -37,7 +37,6 @@ from PyQt5.QtGui import QFont, QColor, QBrush
 import os
 import csv
 import json
-import requests
 import time
 from loguru import logger
 import glob
@@ -1631,35 +1630,14 @@ class DatabaseAdminDialog(BaseDialog):
             self.field_permissions = {}
 
     def upload_permissions_to_cloud(self):
-        config_path = os.path.join(os.path.dirname(
-            __file__), 'db_field_permissions.json')
-        url = 'https://your-cloud-api/upload'  # 替换为你的云端API
-        try:
-            with open(config_path, 'rb') as f:
-                files = {'file': ('db_field_permissions.json', f)}
-                r = requests.post(url, files=files)
-            if r.status_code == 200:
-                QMessageBox.information(self, "上传成功", "权限配置已上传到云端！")
-            else:
-                QMessageBox.warning(self, "上传失败", f"云端返回: {r.text}")
-        except Exception as e:
-            QMessageBox.warning(self, "上传失败", str(e))
+        # deprecated 占位出站已中和: 原实现向占位域名 your-cloud-api 发
+        # HTTP POST(无超时/无SSRF校验)并可能假报上传成功。云端同步未接入,
+        # 不发任何请求、不报成功。整文件去留待主人决策(生产零引用, 别名已指向统一对话框)。
+        QMessageBox.warning(self, "未接入", "权限配置云端同步未接入，未上传任何数据。")
 
     def download_permissions_from_cloud(self):
-        config_path = os.path.join(os.path.dirname(
-            __file__), 'db_field_permissions.json')
-        url = 'https://your-cloud-api/download'  # 替换为你的云端API
-        try:
-            r = requests.get(url)
-            if r.status_code == 200:
-                with open(config_path, 'wb') as f:
-                    f.write(r.content)
-                self.load_field_permissions()
-                QMessageBox.information(self, "下载成功", "权限配置已从云端拉取并生效！")
-            else:
-                QMessageBox.warning(self, "下载失败", f"云端返回: {r.text}")
-        except Exception as e:
-            QMessageBox.warning(self, "下载失败", str(e))
+        # 同上: 原 HTTP GET 占位域名并写回本地配置, 已中和为不发请求。
+        QMessageBox.warning(self, "未接入", "权限配置云端同步未接入，未下载任何数据。")
 
     def show_permission_log(self):
         log_path = os.path.join(os.path.dirname(
@@ -2550,7 +2528,7 @@ class DatabaseAdminDialog(BaseDialog):
                     start_time = time.time()
                     
                     # 生成过滤条件的哈希用于缓存检查
-                    filter_hash = hashlib.md5(str(self._current_filter + str(len(self._data))).encode()).hexdigest()
+                    filter_hash = hashlib.md5(str(self._current_filter + str(len(self._data))).encode(), usedforsecurity=False).hexdigest()
                     
                     # 如果数据没有变化且过滤条件相同，使用缓存
                     if (filter_hash == self._last_filter_hash and 

@@ -832,14 +832,25 @@ class AccountManager:
                 logger.warning(f"无法获取交易接口: {account_id}")
                 return False
 
-            fund_info = trading_interface.query_fund_info(account_id)
-            if fund_info:
-                self.update_fund_info(fund_info)
-                logger.debug(f"账户资金同步成功: {account_id}")
-                return True
-            else:
+            raw_fund = trading_interface.query_fund_info(account_id)
+            fund_info = self._normalize_broker_fund(account, raw_fund)
+            if fund_info is None:
                 logger.warning(f"获取账户资金失败: {account_id}")
                 return False
+            if not self.update_fund_info(fund_info):
+                logger.warning(f"资金信息落盘失败: {account_id}")
+                return False
+            # 回写账户余额字段, 否则风控读的 available/frozen 永不更新
+            with self._account_lock:
+                account.available_balance = fund_info.available_balance
+                account.frozen_balance = fund_info.frozen_balance
+                account.balance = fund_info.total_balance
+                account.market_value = fund_info.market_value
+                account.total_assets = fund_info.total_assets
+                account.update_time = datetime.now()
+                self.repository.save_account(account)
+            logger.debug(f"账户资金同步成功: {account_id}")
+            return True
 
         except Exception as e:
             logger.error(f"同步账户资金失败: {e}")
@@ -868,37 +879,113 @@ class AccountManager:
                 logger.warning(f"账户不存在: {account_id}")
                 return False
 
-            if not account.trading_interface:
-                logger.warning(f"账户未配置交易接口: {account_id}")
-                return False
-
-            trading_interface = self.service_container.resolve(account.trading_interface)
+            # 与资金同步同一接口解析路; 此前查废弃字符串字段
+            # account.trading_interface(生产从不赋值)恒返回 False。
+            trading_interface = self._get_trading_interface_for_account(account)
             if not trading_interface:
-                logger.warning(f"交易接口未注册: {account.trading_interface}")
+                logger.warning(f"无法获取交易接口: {account_id}")
                 return False
-
-            if not trading_interface._logged_in:
-                logger.warning(f"交易接口未登录: {account.trading_interface}")
+            if not getattr(trading_interface, '_logged_in', False):
+                logger.warning(f"交易接口未登录: {account_id}")
                 return False
 
             positions = trading_interface.query_positions(account_id)
-            if positions:
-                for position in positions:
-                    existing_position = self.get_position(position.position_id)
-                    if existing_position:
-                        self.update_position(position)
-                    else:
-                        self.create_position(position)
-
-                logger.debug(f"账户持仓同步成功: {account_id}, 数量: {len(positions)}")
-                return True
-            else:
-                logger.warning(f"获取账户持仓失败: {account_id}")
+            if positions is None:
+                logger.warning(f"获取账户持仓失败(接口返回None): {account_id}")
                 return False
+            # 形态归一: miniQMT 返回 List[Dict], 其它接口可能返回 Position 对象;
+            # 此前直接 position.position_id 对 dict 必 AttributeError 被吞, 同步恒失败。
+            normalized = []
+            for raw in positions:
+                pos = self._normalize_broker_position(account, raw)
+                if pos is not None and pos.quantity > 0:
+                    normalized.append(pos)
+            seen_ids = set()
+            for position in normalized:
+                seen_ids.add(position.position_id)
+                if self.get_position(position.position_id):
+                    self.update_position(position)
+                else:
+                    self.create_position(position)
+            # 券商已无的本地持仓删除(含空仓清仓); 此前空列表报失败且旧持仓永驻。
+            for pid, local in list(self._positions.items()):
+                if local.account_id == account_id and pid not in seen_ids:
+                    self.delete_position(pid)
+            logger.debug(f"账户持仓同步成功: {account_id}, 数量: {len(normalized)}")
+            return True
 
         except Exception as e:
             logger.error(f"同步账户持仓失败: {e}")
             return False
+
+    def _normalize_broker_fund(self, account, raw) -> Optional[FundInfo]:
+        """券商资金 dict/对象 -> FundInfo; error dict/缺失返回 None 不假成功。"""
+        try:
+            if isinstance(raw, FundInfo):
+                return raw
+            if not isinstance(raw, dict) or raw.get('error'):
+                return None
+            total = float(raw.get('total_assets', raw.get('total_asset',
+                                  raw.get('total_balance', 0))) or 0)
+            avail = float(raw.get('available_balance',
+                                  raw.get('available_cash', raw.get('cash', 0))) or 0)
+            frozen = float(raw.get('frozen_balance', raw.get('frozen_cash', 0)) or 0)
+            mv = float(raw.get('market_value', 0) or 0)
+            return FundInfo(
+                account_id=account.account_id,
+                total_balance=float(raw.get('total_balance', avail + frozen) or 0),
+                available_balance=avail, frozen_balance=frozen,
+                market_value=mv, total_assets=total or (avail + frozen + mv),
+                profit_loss=float(raw.get('profit_loss', 0) or 0),
+                profit_loss_ratio=float(raw.get('profit_loss_ratio', 0) or 0),
+                margin_used=float(raw.get('margin_used', 0) or 0),
+                margin_available=float(raw.get('margin_available', avail) or 0),
+                maintenance_margin=float(raw.get('maintenance_margin', 0) or 0),
+                update_time=datetime.now())
+        except Exception as e:
+            logger.warning(f"资金归一失败: {e}")
+            return None
+
+    def _normalize_broker_position(self, account, raw) -> Optional[Position]:
+        """券商持仓 dict/对象 -> Position; 字段缺失返回 None 不编造。"""
+        try:
+            if isinstance(raw, Position):
+                return raw
+            if not isinstance(raw, dict):
+                logger.warning(f"未知持仓形态, 跳过: {type(raw)}")
+                return None
+            code = raw.get('symbol') or raw.get('stock_code') or raw.get('code')
+            if not code:
+                return None
+            from core.plugin_types import AssetType
+            qty = int(raw.get('quantity', raw.get('volume', 0)) or 0)
+            avail = int(raw.get('available_quantity',
+                                raw.get('can_use_volume', qty)) or 0)
+            open_price = float(raw.get('avg_price', raw.get('open_price', 0)) or 0)
+            cur_price = float(raw.get('current_price', raw.get('last_price', open_price)) or 0)
+            now = datetime.now()
+            return Position(
+                position_id=f"{account.account_id}:{code}",
+                account_id=account.account_id,
+                asset_type=AssetType.STOCK_A,
+                stock_code=str(code),
+                stock_name=str(raw.get('stock_name', raw.get('name', '')) or ''),
+                side=PositionSide.LONG if qty >= 0 else PositionSide.SHORT,
+                quantity=abs(qty),
+                available_quantity=avail,
+                open_price=open_price,
+                current_price=cur_price,
+                market_value=float(raw.get('market_value', abs(qty) * cur_price) or 0),
+                cost_price=open_price,
+                cost_value=abs(qty) * open_price,
+                profit_loss=float(raw.get('profit_loss', 0) or 0),
+                profit_loss_ratio=float(raw.get('profit_loss_ratio', 0) or 0),
+                open_time=now,
+                update_time=now,
+            )
+        except Exception as e:
+            logger.warning(f"持仓归一失败, 跳过: {e}")
+            return None
 
     def _get_trading_interface_for_account(self, account):
         """
@@ -1033,6 +1120,37 @@ class AccountManager:
             logger.error(f"解冻资金失败: {e}")
             return False
 
+    def settle_frozen_cash(self, account_id: str, reserved_slice: float,
+                           actual_cost: float) -> bool:
+        """成交结算冻结资金: 冻结扣预留片, 差额退可用, 总额扣实际成本。
+
+        此前成交从不结算, 买入冻结永久泄漏、balance 虚高。
+        """
+        try:
+            if reserved_slice < 0 or actual_cost < 0:
+                return False
+            with self._account_lock:
+                account = self._accounts.get(account_id)
+                if not account:
+                    logger.warning(f"账户不存在: {account_id}")
+                    return False
+                deduct = min(reserved_slice, account.frozen_balance)
+                if deduct < reserved_slice:
+                    logger.warning(
+                        f"冻结不足结算: 需{reserved_slice:.2f} 有{account.frozen_balance:.2f}")
+                account.frozen_balance -= deduct
+                account.available_balance += reserved_slice - actual_cost
+                account.balance -= actual_cost
+                account.update_time = datetime.now()
+                self.repository.save_account(account)
+            self.event_bus.publish('cash_settled', account_id=account_id,
+                                   reserved_slice=reserved_slice,
+                                   actual_cost=actual_cost)
+            return True
+        except Exception as e:
+            logger.error(f"结算冻结资金失败: {e}")
+            return False
+
     def update_available_balance(self, account_id: str, delta: float) -> bool:
         """
         更新可用余额（盈亏结算时调用）
@@ -1075,6 +1193,8 @@ class AccountManager:
         try:
             self.event_bus.subscribe('order_submitted_success', self._on_order_submitted)
             self.event_bus.subscribe('order_cancelled', self._on_order_cancelled)
+            self.event_bus.subscribe('order_filled', self._on_order_cancelled)
+            self.event_bus.subscribe('order_partially_filled', self._on_order_cancelled)
             self.event_bus.subscribe('position_updated', self._on_position_updated)
             logger.info("持仓同步事件处理器已注册")
         except Exception as e:

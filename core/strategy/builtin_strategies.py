@@ -527,7 +527,7 @@ class PatternAnalysisStrategy(BaseStrategy):
             signals.append(StrategySignal(
                 timestamp=data.index[pos], signal_type=sig_type,
                 price=float(data['close'].iloc[pos]),
-                confidence=float(getattr(result, 'confidence', 0.5) or 0.5),
+                confidence=float(getattr(result, 'confidence', 0.0) or 0.0),
                 strategy_name=self.name,
                 reason=str(getattr(result, 'pattern_name', '未知形态'))))
         return signals

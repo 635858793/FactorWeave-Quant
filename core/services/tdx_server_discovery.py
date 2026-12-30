@@ -124,7 +124,7 @@ class TdxServerDiscoveryService:
         for source_url in self.online_sources:
             try:
                 from core.security.url_validator import assert_safe_url
-                assert_safe_url(source_url, dns_resolve=False, mode="strict")
+                assert_safe_url(source_url, dns_resolve=True, mode="strict")
                 logger.debug(f"正在从在线源获取服务器列表: {source_url}")
 
                 # 使用异步HTTP请求

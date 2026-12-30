@@ -240,7 +240,7 @@ class CompleteDatabaseInitializer:
                 confidence_threshold REAL DEFAULT 0.7,
                 algorithm_code TEXT,
                 parameters TEXT,
-                success_rate REAL DEFAULT 0.7,
+                success_rate REAL,  # 无实测NULL,不默认编造
                 risk_level TEXT DEFAULT 'medium',
                 is_active INTEGER DEFAULT 1,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
@@ -451,29 +451,29 @@ class CompleteDatabaseInitializer:
             pattern_data = [
                 # 反转形态 - 顶部
                 ('双顶', 'double_top', '反转形态', 'sell',
-                 '双顶是一种看跌反转形态，当价格形成两个相近的高点后，通常会向下突破', 15, 40, 0.6, 0.75, 'medium', 1),
+                 '双顶是一种看跌反转形态，当价格形成两个相近的高点后，通常会向下突破', 15, 40, 0.6, None, 'medium', 1),
                 ('头肩顶', 'head_shoulders_top', '反转形态', 'sell',
-                 '头肩顶是最可靠的看跌反转形态，由左肩、头部、右肩三个高点组成', 20, 60, 0.7, 0.8, 'high', 1),
+                 '头肩顶是最可靠的看跌反转形态，由左肩、头部、右肩三个高点组成', 20, 60, 0.7, None, 'high', 1),
                 ('三重顶', 'triple_top', '反转形态', 'sell',
-                 '三重顶由三个相近的高点组成，是强烈的看跌信号', 25, 50, 0.65, 0.7, 'medium', 1),
+                 '三重顶由三个相近的高点组成，是强烈的看跌信号', 25, 50, 0.65, None, 'medium', 1),
 
                 # 反转形态 - 底部
                 ('双底', 'double_bottom', '反转形态', 'buy',
-                 '双底是一种看涨反转形态，当价格形成两个相近的低点后，通常会向上突破', 15, 40, 0.6, 0.75, 'medium', 1),
+                 '双底是一种看涨反转形态，当价格形成两个相近的低点后，通常会向上突破', 15, 40, 0.6, None, 'medium', 1),
                 ('头肩底', 'head_shoulders_bottom', '反转形态', 'buy',
-                 '头肩底是最可靠的看涨反转形态，由左肩、头部、右肩三个低点组成', 20, 60, 0.7, 0.8, 'high', 1),
+                 '头肩底是最可靠的看涨反转形态，由左肩、头部、右肩三个低点组成', 20, 60, 0.7, None, 'high', 1),
 
                 # 持续形态
                 ('上升三角形', 'ascending_triangle', '持续形态', 'buy',
-                 '上升三角形是看涨的持续形态，表示价格将继续上涨', 10, 30, 0.6, 0.7, 'medium', 1),
+                 '上升三角形是看涨的持续形态，表示价格将继续上涨', 10, 30, 0.6, None, 'medium', 1),
                 ('下降三角形', 'descending_triangle', '持续形态', 'sell',
-                 '下降三角形是看跌的持续形态，表示价格将继续下跌', 10, 30, 0.6, 0.7, 'medium', 1),
+                 '下降三角形是看跌的持续形态，表示价格将继续下跌', 10, 30, 0.6, None, 'medium', 1),
 
                 # 单K线形态
                 ('锤头线', 'hammer', '单K线形态', 'buy',
-                 '锤头线是看涨反转信号，具有小实体和长下影线', 1, 1, 0.5, 0.6, 'low', 1),
+                 '锤头线是看涨反转信号，具有小实体和长下影线', 1, 1, 0.5, None, 'low', 1),
                 ('上吊线', 'hanging_man', '单K线形态', 'sell',
-                 '上吊线是看跌反转信号，出现在上升趋势的顶部', 1, 1, 0.5, 0.6, 'low', 1),
+                 '上吊线是看跌反转信号，出现在上升趋势的顶部', 1, 1, 0.5, None, 'low', 1),
             ]
 
             cursor.executemany('''

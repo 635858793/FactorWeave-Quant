@@ -722,22 +722,17 @@ class ModelTrainingService(BaseService):
                 if version_id not in self._model_versions:
                     raise ValueError(f"版本不存在: {version_id}")
 
-                # 取消所有版本的当前标记
+                # 先激活模型文件，失败则不改当前标记，避免标记与文件不一致
+                if not self._activate_model_file(version_id):
+                    raise RuntimeError(f"模型文件激活失败，未切换当前版本: {version_id}")
                 for v in self._model_versions.values():
                     v['is_current'] = False
-
-                # 设置新版本为当前
                 self._model_versions[version_id]['is_current'] = True
-
-                # 更新数据库
                 self._update_version_current_flag(version_id, True)
 
-            # 发布事件
             self._event_bus.publish("model.version.current_changed",
                                     version_id=version_id)
-
             logger.info(f"设置当前版本: {version_id}")
-            self._activate_model_file(version_id)
 
         except Exception as e:
             logger.error(f"设置当前版本失败: {e}")
@@ -759,25 +754,25 @@ class ModelTrainingService(BaseService):
             logger.error(f"更新版本当前标记失败: {e}")
             raise
 
-    def _activate_model_file(self, version_id: str) -> None:
-        """将指定版本的模型文件激活到统一加载路径"""
+    def _activate_model_file(self, version_id: str) -> bool:
+        """将指定版本的模型文件激活到统一加载路径，成功返回True"""
         try:
             version = self._model_versions.get(version_id)
             if not version:
-                return
-
+                return False
             source_path = Path(version['model_file_path'])
             if not source_path.exists():
                 logger.warning(f"激活模型失败，文件不存在: {source_path}")
-                return
-
+                return False
             active_dir = self._model_storage_path / "active"
             active_dir.mkdir(parents=True, exist_ok=True)
             dest_path = active_dir / f"{version['model_type']}.pkl"
             shutil.copy2(source_path, dest_path)
             logger.info(f"已激活模型文件: {dest_path}")
+            return True
         except Exception as e:
             logger.warning(f"激活模型文件失败: {e}")
+            return False
 
     def compare_versions(self, version_id1: str, version_id2: str) -> Dict[str, Any]:
         """

@@ -982,7 +982,7 @@ class TradingService(BaseService, ModeAwareMixin):
                     portfolio._recalculate()
 
                 logger.info(f"已清空所有持仓: {', '.join(positions_info)}")
-                return True, f"已清空 {len(positions_info)} 个持仓"
+                return True, f"已清空 {len(positions_info)} 个本地持仓记录（未下卖单、未动现金，非真实平仓）"
 
         except Exception as e:
             logger.error(f"清空持仓失败: {e}")

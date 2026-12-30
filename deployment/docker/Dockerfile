@@ -10,8 +10,8 @@ ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 PIP_NO_CACHE_DIR=1
 WORKDIR /app
 RUN apt-get update && apt-get install -y --no-install-recommends gcc g++ \
     && rm -rf /var/lib/apt/lists/*
-COPY requirements-base.txt .
-RUN pip install --no-cache-dir -r requirements-base.txt
+COPY requirements-lock-base.txt .
+RUN pip install --no-cache-dir --require-hashes -r requirements-lock-base.txt
 COPY . .
 RUN mkdir -p data logs cache backups && useradd -m appuser && chown -R appuser /app
 USER appuser

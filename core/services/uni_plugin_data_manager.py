@@ -891,7 +891,7 @@ class UniPluginDataManager:
             # 重要：将 adjustment 参数加入 hash 计算，确保不同复权类型缓存独立
             sorted_params = sorted(params.items())
             param_str = str(sorted_params)
-            param_hash = hashlib.md5(param_str.encode()).hexdigest()[:8]
+            param_hash = hashlib.md5(param_str.encode(), usedforsecurity=False).hexdigest()[:8]
             key_parts.append(param_hash)
 
         return ":".join(key_parts)

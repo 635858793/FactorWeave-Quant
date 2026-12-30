@@ -210,7 +210,7 @@ class Signal:
     stop_loss: Optional[float] = None
     take_profit: Optional[float] = None
     position_size: Optional[float] = None
-    confidence: float = 1.0
+    confidence: float = 0.0  # 未校准评分,缺失不默认满格
 
 @dataclass
 class Position:

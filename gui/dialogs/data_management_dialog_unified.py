@@ -1439,8 +1439,13 @@ class UnifiedDataManagementDialog(BaseDialog):
                 return
 
             db_service = container.resolve(DatabaseService)
-            db_service.backup_now()
-            QMessageBox.information(self, "备份数据库", "数据库备份完成")
+            r = db_service.backup_now() or {}
+            if r.get("ok"):
+                QMessageBox.information(self, "备份数据库",
+                    f"备份完成: 成功{r['ok']}池, 失败{r.get('failed',0)}池, 源缺失{r.get('missing',0)}池")
+            else:
+                QMessageBox.warning(self, "备份数据库",
+                    f"未备份任何数据库: 失败{r.get('failed',0)}池, 源缺失{r.get('missing',0)}池")
         except Exception as e:
             logger.error(f"备份数据库失败: {e}")
             show_user_error(self, "备份数据库", e, context='备份数据库失败:', level='warning')
@@ -1457,8 +1462,13 @@ class UnifiedDataManagementDialog(BaseDialog):
                 return
 
             db_service = container.resolve(DatabaseService)
-            db_service.optimize_now()
-            QMessageBox.information(self, "优化数据库", "数据库优化完成")
+            r = db_service.optimize_now() or {}
+            if r.get("ok"):
+                QMessageBox.information(self, "优化数据库",
+                    f"WAL检查点完成: 成功{r['ok']}池, 失败{r.get('failed',0)}池, 非SQLite跳过{r.get('skipped',0)}池")
+            else:
+                QMessageBox.warning(self, "优化数据库",
+                    f"未执行检查点: 失败{r.get('failed',0)}池, 非SQLite跳过{r.get('skipped',0)}池")
         except Exception as e:
             logger.error(f"优化数据库失败: {e}")
             show_user_error(self, "优化数据库", e, context='优化数据库失败:', level='warning')

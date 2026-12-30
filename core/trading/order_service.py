@@ -700,29 +700,57 @@ class OrderService:
         """
         if self._disposed:
             return
+        # 每步隔离: 任一退订/子组件失败不得阻断其余释放
+        steps = [
+            ('退订order_terminal_state', lambda: self.event_bus.unsubscribe(
+                'order_terminal_state', self._on_order_terminal_state)),
+            ('退订order_validation_failed', lambda: self.event_bus.unsubscribe(
+                'order_validation_failed', self._on_order_validation_failed)),
+        ]
+        for name, step in steps:
+            try:
+                step()
+            except Exception as e:
+                logger.warning(f"OrderService.dispose {name}失败: {e}", exc_info=True)
         try:
-            self.event_bus.unsubscribe(
-                'order_terminal_state', self._on_order_terminal_state)
-            self.event_bus.unsubscribe(
-                'order_validation_failed', self._on_order_validation_failed)
             with self._lock_manager_lock:
                 self._order_locks.clear()
-            if self.monitor:
-                self.monitor.dispose()
             # R238-D-001 补全: OrderExecutor (5+ 交易接口连接) 与 OrderAnalyzer 子组件释放
-            if self.executor:
-                self.executor.dispose()
-            if self.analyzer and hasattr(self.analyzer, 'dispose'):
-                self.analyzer.dispose()
-        except Exception as e:
-            logger.warning(f"OrderService.dispose 失败: {e}", exc_info=True)
+            for name, comp in (('monitor', self.monitor),
+                               ('executor', self.executor),
+                               ('analyzer', self.analyzer)):
+                if comp and hasattr(comp, 'dispose'):
+                    try:
+                        comp.dispose()
+                    except Exception as e:
+                        logger.warning(
+                            f"OrderService.dispose {name}失败: {e}", exc_info=True)
         finally:
             self._disposed = True
         logger.info("订单服务已释放")
 
+    def query_order_status(self, order_id: str):
+        """查单对账入口; 此前 executor 对账逻辑生产零调用方。"""
+        if self.executor is None:
+            return None
+        return self.executor.query_order_status(order_id)
+
+    def reconcile_active_orders(self) -> int:
+        """对活跃订单逐个查单对账, 返回处理数。"""
+        count = 0
+        for order in self.get_active_orders() or []:
+            try:
+                self.query_order_status(order.order_id)
+                count += 1
+            except Exception as e:
+                logger.warning(f"查单对账失败 {order.order_id}: {e}")
+        return count
+
     def check_orders(self):
         """检查订单状态"""
         try:
+            # 先查单对账再告警检查, 否则状态/资金长期停旧值
+            self.reconcile_active_orders()
             if self.monitor:
                 alerts = self.monitor.check_orders()
                 logger.info(f"订单检查完成: 发现 {len(alerts)} 个告警")

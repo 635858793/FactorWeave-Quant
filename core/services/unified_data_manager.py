@@ -244,7 +244,9 @@ class DataRequest:
     def __hash__(self):
         # The hash should be based on the immutable fields that define the request's identity
         # Note: self.parameters is mutable, so we convert it to a string representation of its items
-        param_tuple = tuple(sorted((self.parameters or {}).items()))
+        # 参数值可为list/dict等不可哈希类型，用repr保证hash契约不崩
+        param_tuple = tuple(sorted(
+            ((k, repr(v)) for k, v in (self.parameters or {}).items())))
         return hash((self.symbol,
                      self.asset_type,
                      self.data_type,
@@ -2426,8 +2428,8 @@ class UnifiedDataManager:
 
             keyword_lower = keyword.lower()
             matches = stock_list[
-                (stock_list['code'].str.lower().str.contains(keyword_lower, na=False)) |
-                (stock_list['name'].str.lower().str.contains(keyword_lower, na=False))
+                (stock_list['code'].str.lower().str.contains(keyword_lower, na=False, regex=False)) |
+                (stock_list['name'].str.lower().str.contains(keyword_lower, na=False, regex=False))
             ]
 
             return matches.to_dict('records')
@@ -5199,7 +5201,7 @@ class UnifiedDataManager:
         import hashlib
         param_hash = hashlib.md5(
             str(sorted(parameters.items()) if parameters else "").encode()
-        ).hexdigest()[:16]  # hash() 每进程随机, 跨进程键不一致
+        , usedforsecurity=False).hexdigest()[:16]  # hash() 每进程随机, 跨进程键不一致
         return f"{data_type}_{stock_code}_{period}_{time_range}_{param_hash}"
 
     def _get_request_key(self, stock_code: str, data_type: str, period: str,

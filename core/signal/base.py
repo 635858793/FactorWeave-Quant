@@ -195,7 +195,7 @@ class BaseSignal:
                         signal_type='buy',
                         price=current_price,
                         strength=buy_signal.get('strength', 0.5),
-                        confidence=buy_signal.get('confidence', 0.5),
+                        confidence=buy_signal.get('confidence') or 0.0,
                         metadata=buy_signal.get('metadata', {}),
                         reason=buy_signal.get('reason', '')
                     ))
@@ -209,7 +209,7 @@ class BaseSignal:
                         signal_type='sell',
                         price=current_price,
                         strength=sell_signal.get('strength', 0.5),
-                        confidence=sell_signal.get('confidence', 0.5),
+                        confidence=sell_signal.get('confidence') or 0.0,
                         metadata=sell_signal.get('metadata', {}),
                         reason=sell_signal.get('reason', '')
                     ))

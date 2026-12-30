@@ -192,7 +192,7 @@ class ParameterValidator:
     def _generate_cache_key(self, param: StrategyParameter, value: Any) -> str:
         """生成缓存键"""
         key_data = f"{param.name}_{param.param_type.__name__}_{value}_{param.min_value}_{param.max_value}"
-        return hashlib.md5(key_data.encode()).hexdigest()[:16]
+        return hashlib.md5(key_data.encode(), usedforsecurity=False).hexdigest()[:16]
 
     def _cache_result(self, cache_key: str, result: bool, use_cache: bool):
         """缓存验证结果"""
