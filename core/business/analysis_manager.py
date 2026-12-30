@@ -119,7 +119,12 @@ class AnalysisManager:
 
             # PE估值分析
             if stock_info.pe_ratio:
-                if stock_info.pe_ratio < 15:
+                if stock_info.pe_ratio < 0:
+                    signals.append(TechnicalSignal(
+                        signal_type='sell', strength=0.6, indicator='PE_Ratio',
+                        description=f'PE为负({stock_info.pe_ratio:.2f})，公司亏损不判低估',
+                        timestamp=datetime.now()))
+                elif stock_info.pe_ratio < 15:
                     signals.append(TechnicalSignal(
                         signal_type='buy',
                         strength=0.7,
@@ -138,7 +143,12 @@ class AnalysisManager:
 
             # PB估值分析
             if stock_info.pb_ratio:
-                if stock_info.pb_ratio < 1.5:
+                if stock_info.pb_ratio < 0:
+                    signals.append(TechnicalSignal(
+                        signal_type='sell', strength=0.6, indicator='PB_Ratio',
+                        description=f'PB为负({stock_info.pb_ratio:.2f})，净资产为负不判低估',
+                        timestamp=datetime.now()))
+                elif stock_info.pb_ratio < 1.5:
                     signals.append(TechnicalSignal(
                         signal_type='buy',
                         strength=0.6,
@@ -423,7 +433,7 @@ class AnalysisManager:
     def _generate_recommendation(self, signals: List[TechnicalSignal]) -> Tuple[str, float]:
         """生成综合推荐"""
         if not signals:
-            return 'hold', 0.5
+            return 'unknown', 0.0
 
         # 计算买入和卖出信号的权重
         buy_weight = sum(s.strength for s in signals if s.signal_type == 'buy')
@@ -433,7 +443,7 @@ class AnalysisManager:
         total_signals = len(
             [s for s in signals if s.signal_type in ['buy', 'sell']])
         if total_signals == 0:
-            return 'hold', 0.5
+            return 'unknown', 0.0  # 无方向信号不编造hold置信
 
         # 计算净权重
         net_weight = buy_weight - sell_weight
@@ -542,13 +552,9 @@ class AnalysisManager:
         """获取市场概览"""
         try:
             # 这里可以分析主要指数和市场情绪
-            return {
-                'market_trend': 'neutral',
-                'volatility': 'medium',
-                'sentiment': 'cautious',
-                'recommendation': '保持谨慎，关注个股机会',
-                'last_updated': datetime.now().isoformat()
-            }
+            return {'available': False, 'market_trend': None, 'volatility': None,
+                    'sentiment': None, 'recommendation': None, 'last_updated': None,
+                    'error': 'not_implemented'}
         except Exception as e:
             self.logger.error(f"Failed to get market overview: {e}")
             return {}

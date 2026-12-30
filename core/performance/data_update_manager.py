@@ -275,12 +275,10 @@ class PerformanceDataUpdateManager(QObject):
                 self._event_bus.publish(event)
                 self._stats['events_published'] += 1
 
-            # 异步收集数据
-            self._thread_pool_manager.submit_task(
-                func=self._collect_data,
-                args=(tab_name,),
-                priority=TaskPriority.HIGH
-            )
+            if not self._configs[tab_name].enabled:
+                return False
+            _tid=self._thread_pool_manager.submit_task(func=self._collect_data,args=(tab_name,),priority=TaskPriority.HIGH)
+            if not _tid: return False
 
             logger.info(f"数据刷新已请求: {tab_name}, 类型: {refresh_type}")
             return True
@@ -320,7 +318,8 @@ class PerformanceDataUpdateManager(QObject):
 
             # 调用数据收集函数
             data = self._data_collectors[tab_name]()
-
+            if data is None or (isinstance(data,dict) and (not data or data.get('error'))):
+                raise RuntimeError(f'collector empty/error: {tab_name}')
             # 更新配置
             config.last_update_time = current_time
             config.update_count += 1

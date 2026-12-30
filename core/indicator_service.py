@@ -68,8 +68,7 @@ class IndicatorService:
         """上下文管理器退出"""
         self.close()
 
-    @lru_cache(maxsize=128)
-    def get_indicator(self, name: str) -> Optional[Dict[str, Any]]:
+    def get_indicator(self, name: str) -> Optional[Dict[str, Any]]:  # 无lru_cache:None/禁用/改公式不得永久毒化
         """
         获取指标定义
 

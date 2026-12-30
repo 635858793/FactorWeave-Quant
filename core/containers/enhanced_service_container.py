@@ -371,7 +371,24 @@ class EnhancedServiceContainer(ServiceContainer):
             service_statuses = {}
 
             for service_type, health in self._service_health.items():
-                # 无探针不刷新 last_check,不冒充刚查过
+                # 复探:旧healthy不得永久绿灯;无实例/无探针超TTL降degraded
+                _inst = getattr(self, '_instances', {}).get(service_type)
+                _probe = getattr(_inst, 'perform_health_check', None) if _inst is not None else None
+                if callable(_probe):
+                    try:
+                        _r = _probe()
+                        _st = _r.get('status') if isinstance(_r, dict) else None
+                        health.status = (ServiceStatus.HEALTHY if _st == 'healthy'
+                                         else ServiceStatus.DEGRADED if _st == 'degraded'
+                                         else ServiceStatus.FAILED)
+                        health.last_check = now
+                    except Exception as _e:
+                        health.status = ServiceStatus.FAILED
+                        health.error_message = str(_e)
+                        health.last_check = now
+                elif health.status == ServiceStatus.HEALTHY and (now - health.last_check).total_seconds() > 300:
+                    health.status = ServiceStatus.DEGRADED
+                    health.error_message = '健康状态已过期未复探'
 
                 # 统计状态
                 if health.status == ServiceStatus.HEALTHY:

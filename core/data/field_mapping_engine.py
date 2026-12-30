@@ -16,6 +16,7 @@ from loguru import logger
 import pandas as pd
 import numpy as np
 import re
+import hashlib
 from typing import Dict, List, Optional, Any, Tuple, Set
 from dataclasses import dataclass, field
 from enum import Enum
@@ -388,9 +389,18 @@ class FieldMappingEngine:
         Returns:
             映射结果
         """
-        # 检查缓存
-        # 缓存键含 data_type: 旧键跨类型串映射 (同名列不同目标)
-        cache_key = f"{data_type}_{column_name}_{len(column_data)}"
+        # 检查缓存: 键须含映射表/自定义规则/内容签名, 否则同名列在不同
+        # 数据源(base_mapping 不同)或不同内容类型下串用旧映射
+        _sig = hashlib.sha256(repr((
+            sorted((base_mapping or {}).items()),
+            [(tuple(getattr(r, 'source_patterns', []) or []),
+              getattr(r, 'target_field', None), getattr(r, 'priority', None),
+              str(getattr(r, 'field_type', ''))) for r in (custom_rules or [])],
+            str(getattr(column_data, 'dtype', '')),
+            [str(v) for v in list(column_data.head(3))],
+            [str(v) for v in list(column_data.tail(3))],
+        )).encode()).hexdigest()[:16]
+        cache_key = f"{data_type}_{column_name}_{len(column_data)}_{_sig}"
         if cache_key in self._mapping_cache:
             return self._mapping_cache[cache_key]
 
@@ -458,8 +468,7 @@ class FieldMappingEngine:
             status="unverified",
             field_type=field_type
         )
-
-        self._mapping_cache[cache_key] = result
+        # 内容推断依赖前100值, 签名头尾不足以保证同型: 不缓存防串映射
         return result
 
     def _infer_target_field(self, column_name: str, field_type: FieldType) -> str:

@@ -813,9 +813,10 @@ class DataIntegrityEvent(BaseEvent):
     当数据完整性检查完成时触发
     """
     symbol: str = ""
-    completeness: float = 0.0
+    completeness: float = None  # None=未知,不得以0%冒充
     missing_count: int = 0
     total_count: int = 0
+    status: str = "unknown"
 
     def __post_init__(self):
         super().__post_init__()
@@ -823,7 +824,8 @@ class DataIntegrityEvent(BaseEvent):
             'symbol': self.symbol,
             'completeness': self.completeness,
             'missing_count': self.missing_count,
-            'total_count': self.total_count
+            'total_count': self.total_count,
+            'status': self.status
         })
 
 

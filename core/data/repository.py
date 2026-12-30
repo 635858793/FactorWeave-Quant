@@ -145,6 +145,7 @@ class StockRepository(BaseRepository):
                 self._create_fallback_data_manager()
                 get_list_fn = getattr(self.data_manager, 'get_stock_list', None)
                 if get_list_fn is None:
+                    self.last_stock_list_error = 'get_stock_list方法缺失'
                     self.logger.error("备用数据管理器仍缺少get_stock_list方法，返回空列表")
                     return []
 
@@ -213,9 +214,13 @@ class StockRepository(BaseRepository):
                     self.logger.warning(f"跳过异常股票项: {inner_e}")
                     continue
 
+            _attrs = getattr(raw_list, 'attrs', {}) or {}
+            self.last_stock_list_error = _attrs.get('error')
+            self.last_stock_list_partial = bool(_attrs.get('partial') or _attrs.get('markets_missing'))
             return stock_list
 
         except Exception as e:
+            self.last_stock_list_error = str(e)
             self.logger.error(f"Failed to get stock list: {e}")
             return []
 
@@ -265,10 +270,12 @@ class StockRepository(BaseRepository):
 
                 stock_list.append(stock_info)
 
+            self.last_search_error = None
             return stock_list
 
         except Exception as e:
             self.logger.error(f"Failed to search stocks with keyword '{keyword}': {e}")
+            self.last_search_error = str(e)
             return []
 
     def _search_stocks_fallback(self, keyword: str) -> List[Any]:
@@ -384,19 +391,18 @@ class StockRepository(BaseRepository):
                 self.logger.error("股票代码不能为空")
                 return False
 
+            # 只改缓存不落库不得报成功:先拿落库回执
+            if not hasattr(self.data_manager, 'update_stock'):
+                self.logger.warning("数据管理器不支持update_stock,缓存更新不冒充落库")
+                return False
+            if not self.data_manager.update_stock(stock_code, data):
+                return False
             if stock_code in self._stock_cache:
                 cached = self._stock_cache[stock_code]
                 for key, value in data.items():
                     if hasattr(cached, key):
                         setattr(cached, key, value)
-                self.logger.debug(f"股票信息已更新（缓存）: {stock_code}")
-                return True
-
-            if hasattr(self.data_manager, 'update_stock'):
-                return self.data_manager.update_stock(stock_code, data)
-            else:
-                self.logger.warning("数据管理器不支持update_stock方法")
-                return False
+            return True
 
         except Exception as e:
             self.logger.error(f"更新股票信息失败: {e}")
@@ -627,9 +633,9 @@ class KlineRepository(BaseRepository):
             self._create_fallback_data_manager()
             return False
 
-    def disconnect(self) -> None:
-        """断开连接"""
-        self._cache.clear()
+    def disconnect(self) -> int:
+        """断开连接:清统一命名空间实际键+本地,返清除数,失败-1"""
+        return self.clear_cache()
 
     def is_connected(self) -> bool:
         """检查连接状态（TET模式优先）"""
@@ -644,6 +650,17 @@ class KlineRepository(BaseRepository):
         except Exception as e:
             self.logger.error(f"Failed to create fallback data manager: {e}")
             self.data_manager = MinimalDataManager()
+
+    def _kline_df_quality_ok(self, df) -> bool:
+        try:
+            from core.data_quality_risk_manager import DataQualityRiskManager
+            mgr = getattr(self, '_quality_manager', None)
+            if mgr is None:
+                mgr = DataQualityRiskManager(); self._quality_manager = mgr
+            score = mgr.assess_quality(df, 'kline', {'backfill': True}).get('quality_score')
+            return score is not None and float(score) >= 60.0
+        except Exception:
+            return False
 
     def get_kline_data(self, params: QueryParams) -> Optional[KlineData]:
         """获取K线数据（优化：支持多资产类型）"""
@@ -668,8 +685,13 @@ class KlineRepository(BaseRepository):
             else:
                 cached_data = None
             if cached_data is not None:
-                self.logger.debug(f"缓存命中: {params.stock_code} ({asset_type.value})")
-                return cached_data
+                _cdf = getattr(cached_data, 'data', None)
+                if _cdf is not None and not getattr(_cdf, 'empty', True) \
+                        and self._kline_df_quality_ok(_cdf):
+                    self.logger.debug(f"缓存命中: {params.stock_code} ({asset_type.value})")
+                    return cached_data
+                self.logger.warning(f"缓存K线质量门未过,删坏条目回源重拉: {params.stock_code}")
+                self._delete_cache_key(cache_key)
 
             if not self.is_connected():
                 self.connect()
@@ -787,7 +809,22 @@ class KlineRepository(BaseRepository):
             kline_data = self.get_kline_data(params)
 
             if kline_data and not kline_data.data.empty:
-                return float(kline_data.data.iloc[-1]['close'])
+                _df = kline_data.data
+                if _df.attrs.get('stale') or _df.attrs.get('error'):
+                    self.last_latest_price_error = _df.attrs.get('error') or 'stale'
+                    return None
+                _price = float(_df.iloc[-1]['close'])
+                if not (_price > 0):
+                    return None
+                # 无戳时按日期列做4天年龄门,旧收盘不冒充最新价
+                _col = 'datetime' if 'datetime' in _df.columns else ('date' if 'date' in _df.columns else None)
+                if _col:
+                    import pandas as _pd
+                    _age = (_pd.Timestamp.now() - _pd.to_datetime(_df[_col]).max()).total_seconds()/86400
+                    if _age > 4 or _age < -1:
+                        self.last_latest_price_error = 'stale'
+                        return None
+                return _price
 
             return None
 
@@ -803,17 +840,37 @@ class KlineRepository(BaseRepository):
                 self.logger.error("股票代码和周期不能为空")
                 return False
 
-            cache_key = f"default_{stock_code}_{period}_None_None_None"
-            existing = None
-            if getattr(self, '_unified_cache', None) is not None:
-                existing = self._unified_cache.get(cache_key, namespace=getattr(self, '_cache_namespace', 'kline_repository'))
-            if existing is None:
-                existing = getattr(self, '_cache', {}).get(cache_key)
-            if existing:
-                existing.data = data
-                if getattr(self, '_unified_cache', None) is not None:
-                    self._unified_cache.set(cache_key, existing, namespace=getattr(self, '_cache_namespace', 'kline_repository'))
-                self.logger.debug(f"K线数据已更新（缓存）: {stock_code} {period}")
+            # 真键 {asset}_{code}_{period}_{start}_{end}_{count}:扫实际键匹配,不猜default_
+            _keys = [k for k in self._actual_cache_keys()
+                     if f"_{stock_code}_{period}_" in k]
+            if _keys:
+                # 缓存注入不落库不得报更新成功
+                if not hasattr(self.data_manager, 'update_kline') or not self.data_manager.update_kline(stock_code, period, data):
+                    self.logger.warning(f"K线落库无回执,拒绝只改缓存报成功: {stock_code}")
+                    return False
+                if data is None or getattr(data, 'empty', True) \
+                        or not self._kline_df_quality_ok(data):
+                    self.logger.warning(f"K线更新质量门未过,拒绝注入缓存: {stock_code}")
+                    return False
+                for _k in _keys:
+                    _existing = None
+                    uc = getattr(self, '_unified_cache', None)
+                    if uc is not None:
+                        _existing = uc.get(_k, namespace=getattr(self, '_cache_namespace', 'kline_repository'))
+                    if _existing is None:
+                        _existing = self._cache.get(_k)
+                    if _existing is None:
+                        return False
+                    _existing.data = data
+                    if uc is not None:
+                        from datetime import timedelta as _td
+                        if not uc.set(_k, _existing, ttl=_td(minutes=5),
+                                      namespace=getattr(self, '_cache_namespace', 'kline_repository')):
+                            self.logger.error(f"K线缓存更新写入失败: {_k}")
+                            return False
+                    else:
+                        self._cache[_k] = _existing
+                self.logger.debug(f"K线数据已更新（缓存{len(_keys)}键）: {stock_code} {period}")
                 return True
 
             if hasattr(self.data_manager, 'update_kline'):
@@ -833,10 +890,13 @@ class KlineRepository(BaseRepository):
                 self.logger.error("股票代码不能为空")
                 return False
 
-            if period:
-                keys_to_delete = [k for k in self._cache.keys() if f"_{stock_code}_{period}_" in k]
+            if True:
+                _pat = f"_{stock_code}_{period}_" if period else f"_{stock_code}_"
+                keys_to_delete = [k for k in self._actual_cache_keys() if _pat in k]
                 for key in keys_to_delete:
-                    del self._cache[key]
+                    if not self._delete_cache_key(key):
+                        self.logger.error(f"K线缓存删除失败: {key}")
+                        return False
                 self.logger.debug(f"K线数据已从缓存删除: {stock_code} {period}")
 
             if hasattr(self.data_manager, 'delete_kline'):
@@ -859,7 +919,10 @@ class KlineRepository(BaseRepository):
             if hasattr(self.data_manager, 'add_kline'):
                 result = self.data_manager.add_kline(stock_code, period, data)
                 if result:
-                    self._cache.clear()
+                    # 失效统一缓存实际键,旧条目不得遮蔽新数据
+                    if self.refresh_data(stock_code=stock_code, period=period) < 0:
+                        self.logger.error("add_kline后缓存失效失败")
+                        return False
                 return result
             else:
                 self.logger.warning("数据管理器不支持add_kline方法")
@@ -887,37 +950,75 @@ class KlineRepository(BaseRepository):
         self.logger.info(f"批量更新K线完成: 成功={success}, 失败={failed}")
         return success, failed
 
-    def clear_cache(self) -> None:
-        """清除缓存"""
-        self._cache.clear()
-        self.logger.debug("K线缓存已清除")
+    def _actual_cache_keys(self) -> List[str]:
+        """实际键:统一缓存命名空间扫实际键 + 本地回退 dict,不靠登记猜测"""
+        keys = set(self._cache.keys())
+        uc = getattr(self, '_unified_cache', None)
+        if uc is not None and hasattr(uc, 'get_namespace_keys'):
+            keys |= set(uc.get_namespace_keys(getattr(self, '_cache_namespace', 'kline_repository')))
+        return list(keys)
+
+    def _delete_cache_key(self, key: str) -> bool:
+        ok = True
+        if key in self._cache:
+            del self._cache[key]
+        uc = getattr(self, '_unified_cache', None)
+        if uc is not None:
+            # delete 返 False 可能键本不存在;以回读仍存在才算失败
+            uc.delete(key, namespace=getattr(self, '_cache_namespace', 'kline_repository'))
+            if uc.get(key, namespace=getattr(self, '_cache_namespace', 'kline_repository')) is not None:
+                ok = False
+        return ok
+
+    def clear_cache(self) -> int:
+        """清除缓存(统一命名空间实际键+本地),返实际清除数,失败 -1 不假清空"""
+        try:
+            local = len(self._cache); self._cache.clear()
+            uc = getattr(self, '_unified_cache', None)
+            if uc is None:
+                return local
+            cleared = uc.clear_namespace(getattr(self, '_cache_namespace', 'kline_repository'))
+            if cleared is None or cleared < 0:
+                self.logger.error("K线统一缓存清空失败")
+                return -1
+            return local + int(cleared)
+        except Exception as e:
+            self.logger.error(f"K线缓存清空失败: {e}")
+            return -1
 
     def get_cached_symbols(self) -> List[str]:
-        """获取已缓存的股票代码"""
+        """获取已缓存的股票代码(扫实际键)"""
         symbols = set()
-        for key in self._cache.keys():
+        _periods = {'D', 'W', 'M', '1m', '5m', '15m', '30m', '60m', 'daily', 'weekly', 'monthly'}
+        for key in self._actual_cache_keys():
             parts = key.split('_')
-            if len(parts) >= 2:
-                symbols.add(parts[1])
+            # 真键 {asset_type}_{code}_{period}_... asset含下划线(stock_a),
+            # 代码是周期段前一段,原parts[1]恒取到'a'
+            for i in range(1, len(parts)):
+                if parts[i] in _periods:
+                    symbols.add(parts[i - 1]); break
         return list(symbols)
 
     def refresh_data(self, stock_code: str = None, period: str = None) -> int:
-        """刷新数据"""
-        if stock_code:
-            keys_to_delete = [k for k in self._cache.keys() if f"_{stock_code}_" in k]
-            for key in keys_to_delete:
-                del self._cache[key]
-            count = len(keys_to_delete)
-        elif period:
-            keys_to_delete = [k for k in self._cache.keys() if f"_{period}_" in k]
-            for key in keys_to_delete:
-                del self._cache[key]
-            count = len(keys_to_delete)
-        else:
-            count = len(self._cache)
-            self._cache.clear()
-        self.logger.info(f"缓存已刷新: 清除{count}条记录")
-        return count
+        """刷新数据:扫实际键删除,返实际清除数,任一失败 -1"""
+        try:
+            if stock_code:
+                keys = [k for k in self._actual_cache_keys() if f"_{stock_code}_" in k]
+            elif period:
+                keys = [k for k in self._actual_cache_keys() if f"_{period}_" in k]
+            else:
+                return self.clear_cache()
+            count = 0
+            for key in keys:
+                if not self._delete_cache_key(key):
+                    self.logger.error(f"K线缓存删除失败: {key}")
+                    return -1
+                count += 1
+            self.logger.info(f"缓存已刷新: 清除{count}条记录")
+            return count
+        except Exception as e:
+            self.logger.error(f"K线缓存刷新失败: {e}")
+            return -1
 
 
 class MarketRepository(BaseRepository):
@@ -1014,19 +1115,17 @@ class MarketRepository(BaseRepository):
                 return False
 
             cache_key = index_code
+            if not hasattr(self.data_manager, 'update_market_data'):
+                self.logger.warning("数据管理器不支持update_market_data,缓存更新不冒充落库")
+                return False
+            if not self.data_manager.update_market_data(index_code, data):
+                return False
             if cache_key in self._market_cache:
                 cached = self._market_cache[cache_key]
                 for key, value in data.items():
                     if hasattr(cached, key):
                         setattr(cached, key, value)
-                self.logger.debug(f"市场数据已更新（缓存）: {index_code}")
-                return True
-
-            if hasattr(self.data_manager, 'update_market_data'):
-                return self.data_manager.update_market_data(index_code, data)
-            else:
-                self.logger.warning("数据管理器不支持update_market_data方法")
-                return False
+            return True
 
         except Exception as e:
             self.logger.error(f"更新市场数据失败: {e}")

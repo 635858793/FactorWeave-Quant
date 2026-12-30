@@ -21,7 +21,10 @@ class StockManager:
     def __init__(self, data_access: DataAccess):
         self.data_access = data_access
         self._favorites = set()  # 自选股列表
-        self._industry_cache = {}  # 行业缓存
+        self._industry_cache = []
+        self._industry_cache_at = None
+        self.last_favorites_error = None
+        self.last_industries_error = None
         self.logger = logger.bind(module=self.__class__.__name__)
     def get_stock_info(self, stock_code: str) -> Optional[StockInfo]:
         """
@@ -58,6 +61,8 @@ class StockManager:
         """
         try:
             stock_list = self.data_access.get_stock_list(market)
+            self.last_stock_list_error = getattr(self.data_access,'last_stock_list_error',None)
+            self.last_stock_list_partial = getattr(self.data_access,'last_stock_list_partial',False)
 
             # 行业筛选
             if industry:
@@ -70,6 +75,7 @@ class StockManager:
             return stock_list
         except Exception as e:
             self.logger.error(f"Failed to get stock list: {e}")
+            self.last_stock_list_error = str(e)
             return []
 
     def search_stocks(self, keyword: str, limit: int = 50) -> List[StockInfo]:
@@ -85,6 +91,7 @@ class StockManager:
         """
         try:
             stock_list = self.data_access.search_stocks(keyword)
+            self.last_search_error = getattr(self.data_access, 'last_search_error', None)
 
             # 限制返回数量
             if limit > 0:
@@ -98,6 +105,7 @@ class StockManager:
         except Exception as e:
             self.logger.error(
                 f"Failed to search stocks with keyword '{keyword}': {e}")
+            self.last_search_error = str(e)
             return []
 
     def add_to_favorites(self, stock_code: str) -> bool:
@@ -157,14 +165,27 @@ class StockManager:
         """
         try:
             favorites_list = []
+            _missing = []
+            _errors = []
             for stock_code in self._favorites:
-                stock_info = self.data_access.get_stock_info(stock_code)
+                try:
+                    stock_info = self.data_access.get_stock_info(stock_code)
+                except Exception as e:
+                    _errors.append(stock_code); _missing.append(stock_code)
+                    self.last_favorites_error = str(e)
+                    continue
                 if stock_info:
                     stock_info.is_favorite = True
                     favorites_list.append(stock_info)
-
+                else:
+                    _missing.append(stock_code)
+            self.last_favorites_missing = _missing
+            self.last_favorites_partial = bool(_errors)
+            if not _errors:
+                self.last_favorites_error = None
             return favorites_list
         except Exception as e:
+            self.last_favorites_error = str(e)
             self.logger.error(f"Failed to get favorites: {e}")
             return []
 
@@ -188,19 +209,27 @@ class StockManager:
             行业名称列表
         """
         try:
-            if not self._industry_cache:
-                # 从股票列表中提取行业信息
+            import time as _time
+            _fresh = (self._industry_cache and self._industry_cache_at
+                      and _time.time() - self._industry_cache_at < 3600)
+            if not _fresh:
                 stock_list = self.data_access.get_stock_list()
                 industries = set()
                 for stock in stock_list:
                     if stock.industry:
                         industries.add(stock.industry)
-                self._industry_cache = sorted(list(industries))
-
-            return self._industry_cache
+                if industries:
+                    self._industry_cache = sorted(list(industries))
+                    self._industry_cache_at = _time.time()
+                else:
+                    self.last_industries_error = 'empty_stock_list'
+                    return list(self._industry_cache)
+            self.last_industries_error = None
+            return list(self._industry_cache)
         except Exception as e:
+            self.last_industries_error = str(e)
             self.logger.error(f"Failed to get industries: {e}")
-            return []
+            return list(self._industry_cache)
 
     def get_stocks_by_industry(self, industry: str) -> List[StockInfo]:
         """
@@ -241,6 +270,12 @@ class StockManager:
         """
         try:
             stock_list = self.data_access.get_stock_list()
+            _err = getattr(self.data_access,'last_stock_list_error',None)
+            if _err or (not stock_list and _err is not None):
+                return {'total_stocks': None, 'error': _err, 'degraded': True,
+                        'favorites_count': len(self._favorites),
+                        'market_distribution': {}, 'industry_distribution': {},
+                        'last_updated': None}
 
             # 按市场统计
             market_stats = {}
@@ -264,7 +299,7 @@ class StockManager:
             }
         except Exception as e:
             self.logger.error(f"Failed to get stock statistics: {e}")
-            return {}
+            return {'total_stocks': None, 'error': str(e), 'degraded': True}
 
     def clear_cache(self) -> None:
         """清除缓存"""

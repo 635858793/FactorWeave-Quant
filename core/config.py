@@ -171,10 +171,12 @@ def backup_config(config_manager: ConfigManager, backup_dir: str = "backups") ->
         backup_path = os.path.join(
             backup_dir, f"config_backup_{timestamp}.json")
 
-        # 保存当前配置
+        _all = config_manager.get_all()
+        if not _all:
+            logger.error("配置为空(读取失败?),拒绝写空备份报成功")
+            return None
         with open(backup_path, 'w', encoding='utf-8') as f:
-            json.dump(config_manager.get_all(), f,
-                      indent=2, ensure_ascii=False)
+            json.dump(_all, f, indent=2, ensure_ascii=False)
 
         logger.info(f"配置已备份到: {backup_path}")
         return backup_path
@@ -206,10 +208,23 @@ def restore_config(config_manager: ConfigManager, backup_path: str) -> bool:
         # 迁移配置到最新版本
         config = migrate_config(config, config.get('version', '1.0.0'))
 
-        # 更新配置：通过 set() 逐项持久化
+        if not isinstance(config, dict) or not config:
+            return False
+        _prev = config_manager.get_all() or {}
+        failed = []
         for key, value in config.items():
-            config_manager.set(key, value)
-
+            try:
+                r = config_manager.set(key, value)
+                if r is False:
+                    failed.append(key)
+            except Exception:
+                failed.append(key)
+        if failed:
+            logger.error(f"配置恢复部分失败: {failed},尝试回滚")
+            for k, v in _prev.items():
+                try: config_manager.set(k, v)
+                except Exception: pass
+            return False
         logger.info(f"配置已从备份恢复: {backup_path}")
         return True
 

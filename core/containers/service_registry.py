@@ -102,6 +102,11 @@ class ServiceRegistry:
                 factory=factory
             )
 
+            # 重注册同类型:旧名称映射若仍指向旧记录先清,防残留
+            _old = self._services.get(service_type)
+            if _old is not None and _old.name and _old.name != service_info.name:
+                if self._named_services.get(_old.name) is _old:
+                    del self._named_services[_old.name]
             # 注册到类型映射
             self._services[service_type] = service_info
 
@@ -251,8 +256,8 @@ class ServiceRegistry:
                 # 从类型映射中移除
                 del self._services[service_type]
 
-                # 从名称映射中移除
-                if service_info.name in self._named_services:
+                # 从名称映射中移除(仅当仍指向本记录,防误删同名他服)
+                if self._named_services.get(service_info.name) is service_info:
                     del self._named_services[service_info.name]
 
                 # 从依赖图中移除

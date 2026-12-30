@@ -116,6 +116,9 @@ class AssetSeparatedDatabaseManager:
         """获取单例实例"""
         if cls._instance is None:
             cls._instance = cls(config)
+        elif config is not None and getattr(cls._instance,'_initialized',False) and getattr(cls._instance,'config',None) is not config:
+            logger.warning("AssetSeparatedDatabaseManager单例已初始化, 新config被忽略(不静默)")
+            cls._instance._ignored_config=config
         elif not getattr(cls._instance, '_initialized', False):
             # 防御：__new__ 直建裸实例（测试或异常路径绕过 __init__）被注册为单例时，
             # 补齐初始化，否则 get_database_path 等访问 self.config 会 AttributeError，
@@ -134,6 +137,8 @@ class AssetSeparatedDatabaseManager:
             return
 
         self.config = config or AssetDatabaseConfig()
+        self.last_query_error = None  # 查询失败与真空区分
+        self.last_fundamental_error = None
         # 相对 base_path 锚定数据根（$FACTORWEAVE_DATA_DIR 或仓库根），
         # 不随启动 cwd 漂移；绝对路径原样。见 core/paths.py。
         self.config.base_path = str(resolve_data_path(self.config.base_path))
@@ -168,7 +173,7 @@ class AssetSeparatedDatabaseManager:
 
         # 关键修复：数据库级别写入锁，防止并发写入导致DuckDB ART索引冲突
         # DuckDB不支持真正的并发写入，必须串行化写入操作
-        self._write_lock = threading.Lock()
+        self._write_lock = threading.RLock()  # store内嵌_record_quality_scores同线程再入,非重入锁自死锁
 
         # HVD-C: monitor_latest 历史预填并发上限。旧库升级时最多 16 个 db 文件
         # (asset/sector 别名映射) 各 spawn 一个预填线程 (L977-982), 若同时执行
@@ -328,14 +333,15 @@ class AssetSeparatedDatabaseManager:
                         END as effective_quality_score,
                         ROW_NUMBER() OVER (
                             PARTITION BY hkd.symbol, hkd.timestamp, hkd.frequency 
-                            ORDER BY 
-                                -- 首先按有效质量分数排序（降序）
+                            ORDER BY
+                                -- 复权口径优先 none>qfq>hfq,避免逐日翻口径拼序列
+                                CASE COALESCE(hkd.adj_type,'none') WHEN 'none' THEN 0 WHEN 'qfq' THEN 1 ELSE 2 END,
                                 CASE 
                                     WHEN dqm.quality_score IS NOT NULL THEN dqm.quality_score
                                     ELSE 0.0  -- 无质量分不编造回退分,排序垫底
                                 END DESC,
-                                -- 其次按更新时间排序（降序，最新的优先）
-                                hkd.updated_at DESC
+                                hkd.updated_at DESC,
+                                hkd.data_source
                         ) as quality_rank
                     FROM historical_kline_data hkd
                     -- R285 修复：JOIN 断链——原条件 DATE(hkd.timestamp) = dqm.check_date
@@ -351,6 +357,7 @@ class AssetSeparatedDatabaseManager:
                         hkd.symbol = dqm.symbol
                         AND hkd.data_source = dqm.data_source
                         AND hkd.frequency = dqm.frequency
+                        AND dqm.check_date >= CURRENT_DATE - INTERVAL 30 DAY
                     )
                 )
                 SELECT * FROM ranked_data WHERE quality_rank = 1
@@ -778,6 +785,7 @@ class AssetSeparatedDatabaseManager:
 
     def _collect_database_info(self, asset_type: AssetType, db_path: str) -> AssetDatabaseInfo:
         """收集数据库信息"""
+        _degraded=False
         try:
             # 获取文件信息
             file_stat = Path(db_path).stat()
@@ -802,8 +810,7 @@ class AssetSeparatedDatabaseManager:
                     """).fetchone()
                     record_count = record_result[0] if record_result else 0
                 except Exception:
-                    pass  # 表可能不存在
-
+                    _degraded=True  # 表不存在不得报healthy
                 # 获取支持的数据源
                 supported_sources = []
                 try:
@@ -813,8 +820,7 @@ class AssetSeparatedDatabaseManager:
                     """).fetchall()
                     supported_sources = [row[0] for row in sources_result]
                 except Exception:
-                    pass  # 表可能不存在
-
+                    _degraded=True
             return AssetDatabaseInfo(
                 asset_type=asset_type,
                 database_path=db_path,
@@ -823,7 +829,8 @@ class AssetSeparatedDatabaseManager:
                 size_mb=size_mb,
                 table_count=table_count,
                 record_count=record_count,
-                health_status="healthy",
+                # 空表(0行)不得报healthy: 新建空库/数据被清须可见
+                health_status="degraded" if (_degraded or record_count == 0) else "healthy",
                 supported_data_sources=supported_sources
             )
 
@@ -1326,7 +1333,9 @@ class AssetSeparatedDatabaseManager:
                 )
                 logger.info(f"数据库连接池大小配置已持久化: {new_pool_size}")
             except Exception as persist_err:
-                logger.warning(f"数据库连接池配置持久化失败（忽略继续）: {persist_err}")
+                self.last_pool_update_error = f'持久化失败: {persist_err}'
+                logger.warning(f"数据库连接池配置持久化失败: {persist_err}")
+                return False
 
             # HVD-E: 运行时立即重建全部池为新容量（不再"下次建池生效"）。
             # rebuild_all_pools 必须显式传 pool_size——apply_default_config
@@ -1336,8 +1345,11 @@ class AssetSeparatedDatabaseManager:
                 self.duckdb_manager.rebuild_all_pools(new_pool_size)
                 logger.info(f"数据库连接池大小已更新为: {new_pool_size}（已立即生效）")
             except Exception as rebuild_err:
+                self.last_pool_update_error = f'连接池重建失败,未立即生效: {rebuild_err}'
                 logger.error(f"连接池重建失败（下次建池时按新配置生效）: {rebuild_err}")
+                return False
 
+            self.last_pool_update_error = None
             return True
         except Exception as e:
             logger.error(f"更新数据库连接池大小失败: {e}")
@@ -1369,6 +1381,8 @@ class AssetSeparatedDatabaseManager:
             health_checks = self.duckdb_manager.health_check_all()
 
             for db_path, health_info in health_checks.items():
+                if health_info.get('status') != 'healthy':
+                    status['pool_details'][db_path]={'status':health_info.get('status','unknown'),'error':health_info.get('error')}
                 if health_info.get('status') == 'healthy':
                     pool_size = health_info.get('pool_size', 0)
                     total_connections = health_info.get('total_connections', 0)
@@ -1418,20 +1432,25 @@ class AssetSeparatedDatabaseManager:
     def health_check_all(self) -> Dict[str, Dict[str, Any]]:
         """检查所有资产数据库的健康状态"""
         results = {}
-
+        if not self._asset_databases:
+            return {'_overall': {'status': 'degraded', 'reason': 'no_databases_registered'}}
         with self._db_lock:
             for asset_type, db_path in self._asset_databases.items():
                 try:
-                    # 基础连接测试
-                    with self.get_connection(asset_type) as conn:
+                    if not Path(db_path).exists():
+                        results[asset_type.value]={'status':'unhealthy','reason':'database_file_not_found','database_path':db_path}
+                        continue
+                    # 健康检查无写副作用: 不auto_create重建空库掩盖数据丢失
+                    with self.get_connection(asset_type, auto_create=False) as conn:
                         test_result = conn.execute("SELECT 1 as test").fetchone()
 
                         # 更新数据库信息
                         info = self._collect_database_info(asset_type, db_path)
                         self._database_info[asset_type] = info
 
+                        _st = info.health_status if info.health_status in ('healthy','degraded') else 'unhealthy'
                         results[asset_type.value] = {
-                            'status': 'healthy',
+                            'status': _st,
                             'database_info': info.to_dict(),
                             'test_query_result': test_result
                         }
@@ -1457,9 +1476,17 @@ class AssetSeparatedDatabaseManager:
         return results
 
     def get_supported_asset_types(self) -> List[AssetType]:
-        """获取支持的资产类型列表"""
+        """支持列表: 文件缺失/健康error的损坏库不冒充支持"""
         with self._db_lock:
-            return list(self._asset_databases.keys())
+            out=[]
+            for at,path in self._asset_databases.items():
+                info=self._database_info.get(at)
+                if not Path(path).exists():
+                    continue
+                if info is not None and info.health_status=='error':
+                    continue
+                out.append(at)
+            return out
 
     def get_database_statistics(self) -> Dict[str, Any]:
         """获取数据库统计信息"""
@@ -1604,20 +1631,21 @@ class AssetSeparatedDatabaseManager:
             return False
 
         try:
-            # 防御性类型检查：确保参数是正确的枚举类型
+            # 类型字符串无法识别时拒绝落库,不默认改道 STOCK_A/K线表
+            # (改道会把未知类型数据写进错误库表冒充正常落库)。
             if isinstance(asset_type, str):
                 try:
                     asset_type = AssetType(asset_type)
                 except (ValueError, KeyError):
-                    logger.error(f"无效的资产类型字符串: {asset_type}，使用默认值 STOCK_A")
-                    asset_type = AssetType.STOCK_A
+                    logger.error(f"无效的资产类型字符串: {asset_type}，拒绝落库")
+                    return False
 
             if isinstance(data_type, str):
                 try:
                     data_type = DataType(data_type)
                 except (ValueError, KeyError):
-                    logger.error(f"无效的数据类型字符串: {data_type}，使用默认值 HISTORICAL_KLINE")
-                    data_type = DataType.HISTORICAL_KLINE
+                    logger.error(f"无效的数据类型字符串: {data_type}，拒绝落库")
+                    return False
 
             # R275 兜底：所有插件（东财/baostock/akshare/tongdaxin/sina/crypto/期货等 11 文件 12 处
             # set_index('datetime')/set_index('date')）返回的 K 线 df 均以时间为索引，
@@ -1651,19 +1679,31 @@ class AssetSeparatedDatabaseManager:
                     data = data.copy()
                     data['data_source'] = data['data_source'].map(_canon)
                 try:
-                    quality_score = self._evaluate_and_record_quality(data, asset_type)
-                    if (quality_score is not None
-                            and self._reject_low_quality_kline_enabled()
+                    _q_records = self._evaluate_quality_per_symbol(data)
+                    quality_score = min((r['score'] for r in _q_records), default=0.0)
+                    if (self._reject_low_quality_kline_enabled()
                             and quality_score < self._QUALITY_REJECT_THRESHOLD):
-                        symbol = str(data['symbol'].iloc[0]) if 'symbol' in data.columns else '?'
-                        logger.warning(f"[数据质量] 低质量K线拒绝落库 symbol={symbol} "
-                                       f"score={quality_score:.1f} < {self._QUALITY_REJECT_THRESHOLD}")
+                        _worst = min(_q_records, key=lambda r: r['score']) if _q_records else {}
+                        logger.warning(f"[数据质量] 低质量K线拒绝落库 symbol={_worst.get('symbol', '?')} "
+                                       f"score={quality_score:.1f} < {self._QUALITY_REJECT_THRESHOLD}"
+                                       f"(逐股评估,被拒不写信任分)")
                         return False
+                    _pending_q_records = _q_records  # 落库成功后才写信任分
                 except Exception as quality_error:
                     if self._reject_low_quality_kline_enabled():
                         logger.warning(f"落库质量评估失败,拒绝落库(fail-closed): {quality_error}")
                         return False
                     logger.debug(f"落库质量评估/记录失败: {quality_error}")
+
+            # 非K线落库门:基本面/板块/资金流等此前直写无校验,
+            # 全空行/大面积空值/身份列全空/整行重复占多数的批次拒绝落库。
+            if data_type != DataType.HISTORICAL_KLINE:
+                _ok, _reason = self._non_kline_quality_gate(data)
+                if not _ok:
+                    logger.warning(
+                        f"[数据质量] 非K线低质数据拒绝落库 "
+                        f"type={getattr(data_type, 'value', data_type)} reason={_reason}")
+                    return False
 
             # 溯源 canonical 收敛到中央落库入口: 短名/显示名归一 plugin_id,
             # 防同股同日短名行与全 id 行双行 (data_source 在主键内)
@@ -1697,6 +1737,14 @@ class AssetSeparatedDatabaseManager:
                         logger.error(
                             f"存储 0 行到 {asset_type.value}/{table_name}, 不报成功")
                         return False
+                    # 信任分后移: upsert 失败/0行时不得刷新评估日
+                    # 给旧数据背书 (迭代47)
+                    _pending = locals().get('_pending_q_records')
+                    if _pending:
+                        try:
+                            self._record_quality_scores(_pending, asset_type)
+                        except Exception as _qe:
+                            logger.warning(f"质量分记录失败(数据已落库): {_qe}")
                     logger.info(f"成功存储 {rows_affected} 行数据到 {asset_type.value}/{table_name}")
                     return True
 
@@ -1704,93 +1752,124 @@ class AssetSeparatedDatabaseManager:
             logger.error(f"存储标准化数据失败: {e}")
             return False
 
-    def _evaluate_and_record_quality(self, data: pd.DataFrame, asset_type: AssetType) -> float:
-        """R278 数据治理：落库质量门禁实现
+    @staticmethod
+    def _non_kline_quality_gate(data: pd.DataFrame):
+        """非K线落库门。Returns (ok, reason)。
 
-        1) 对 K 线数据做多维质量评估（完整性/准确性/一致性/唯一性 + OHLC 逻辑，
-           委托 DataQualityRiskManager → DataQualityMonitor，data_type='kline'
-           触发 K 线跳变/量能专项检测）。
-        2) OHLC 必需字段缺失或严重逻辑异常 → 记录 warning（默认不阻断，兼容现状）。
-        3) 质量分写入 data_quality_monitor 表（INSERT OR REPLACE 幂等），
-           使 unified_best_quality_kline 视图用真实评分排序。
-
-        Returns:
-            float: 质量分 0-100
+        只拦确凿低质:全空行存在、非空单元格占比<50%、身份列
+        (symbol/sector_code/concept_name/code)全空、整行重复占多数。
+        稀疏但真实的基本面单行(列即所给字段)不受影响。
         """
-        from datetime import date
-        _eval_start = time.perf_counter()
-        quality_manager = self._get_quality_manager()
-        report = quality_manager.assess_quality(data, 'kline', {
-            'source': 'store_standardized_data',
-            # R285 修复6：落库评估属于历史回填/增量补库场景，K 线最新交易日早于
-            # 当天是正常状态（场景B 拉更早历史），标记 backfill 让 timeliness 给
-            # 中性分，避免"历史回填被当质量缺陷惩罚"。
-            'backfill': True,
-        })
-        score = float(report.get('quality_score', 0) or 0)
-        _eval_elapsed = (time.perf_counter() - _eval_start) * 1000
-        logger.debug(f"[质量评估] {len(data)} 条记录六维评估耗时 {_eval_elapsed:.1f}ms, score={score:.1f}")
-
-        # OHLC 必需字段/逻辑校验（严重缺陷给出明确警告）
         try:
-            ohlc_valid, ohlc_errors = self._validate_kline_data_quality(data)
-            if not ohlc_valid:
-                logger.warning(f"[数据质量] K线落库OHLC校验未通过 (score={score:.1f}): {ohlc_errors}")
+            if data is None or data.empty or len(data.columns) == 0:
+                return False, 'empty'
+            if bool(data.isnull().all(axis=1).any()):
+                return False, 'all_null_row'
+            completeness = float(data.notna().sum().sum()) / float(data.size)
+            if completeness < 0.5:
+                return False, f'completeness={completeness:.2f}<0.5'
+            for col in ('symbol', 'sector_code', 'concept_name', 'code'):
+                if col in data.columns:
+                    vals = data[col].astype(str).str.strip()
+                    if not bool(((vals != '') & (vals.str.lower() != 'nan')
+                                 & (vals.str.lower() != 'none')).any()):
+                        return False, f'identity_column_empty:{col}'
+                    break
+            if len(data) > 1:
+                dup_ratio = float(data.duplicated().sum()) / float(len(data))
+                if dup_ratio > 0.5:
+                    return False, f'duplicate_ratio={dup_ratio:.2f}>0.5'
+            return True, ''
         except Exception as e:
-            logger.debug(f"OHLC校验异常: {e}")
+            return False, f'gate_error:{e}'
 
-        # 质量分写库（供 unified_best_quality_kline 视图真实评分）
+    def _evaluate_quality_per_symbol(self, data: pd.DataFrame) -> list:
+        """逐 symbol+source+frequency 评估质量分。
+
+        多股拼批不得稀释低质股;同股混源/混频不得合并记分——
+        此前只按 symbol 分组、source 取首行,坏源行被好源稀释且
+        信任分记到首行源名下。无 symbol 列时整表一条 symbol=''。
+        Returns: [{symbol, source, freq, score, completeness, issues,
+                   missing, records}]。
+        """
+        quality_manager = self._get_quality_manager()
+        if 'symbol' in data.columns and data['symbol'].notna().any():
+            keys = ['symbol'] + [c for c in ('data_source', 'frequency', 'adj_type')
+                                 if c in data.columns]
+            groups = [(str(key[0] if isinstance(key, tuple) else key), grp)
+                      for key, grp in data.groupby(keys, dropna=False)]
+        else:
+            groups = [('', data)]
+        out = []
+        for symbol, grp in groups:
+            report = quality_manager.assess_quality(grp, 'kline', {
+                'source': 'store_standardized_data', 'backfill': True})
+            score = float(report.get('quality_score', 0) or 0)
+            try:
+                ohlc_valid, ohlc_errors = self._validate_kline_data_quality(grp)
+                if not ohlc_valid:
+                    logger.warning(f"[数据质量] K线落库OHLC校验未通过 symbol={symbol} (score={score:.1f}): {ohlc_errors}")
+            except Exception as e:
+                logger.debug(f"OHLC校验异常: {e}")
+            out.append({
+                'symbol': symbol,
+                'source': str(grp['data_source'].iloc[0]) if 'data_source' in grp.columns else 'tet_plugin',
+                'freq': str(grp['frequency'].iloc[0]) if 'frequency' in grp.columns else '1d',
+                'score': score,
+                'completeness': (float(report['completeness']) / 100.0
+                                 if report.get('completeness') is not None else None),
+                'issues': int(report.get('issues', 0) or 0),
+                'missing': int(grp.isnull().sum().sum()),
+                'records': int(len(grp)),
+            })
+        return out
+
+    def _record_quality_scores(self, records: list, asset_type: AssetType) -> None:
+        """把逐股质量分写入 monitor/monitor_latest(仅落库未被拒绝时调用,
+        被拒批次不得刷新信任分/评估日)。"""
+        from datetime import date
         try:
-            if 'symbol' not in data.columns:
-                return score
-            symbol = str(data['symbol'].iloc[0])
-            if not symbol:
-                return score
-            source = str(data['data_source'].iloc[0]) if 'data_source' in data.columns else 'tet_plugin'
-            freq = str(data['frequency'].iloc[0]) if 'frequency' in data.columns else '1d'
-            monitor_id = f"{symbol}_{source}_{date.today().isoformat()}_{freq}"
-            missing_count = int(data.isnull().sum().sum())
-            completeness = float(report.get('completeness', 0) or 0) / 100.0
-            anomaly_count = int(report.get('issues', 0) or 0)
-            total_records = int(len(data))
-
+            rows = [r for r in records if r.get('symbol')]
+            if not rows:
+                return
             with self._write_lock:
-                _write_start = time.perf_counter()
                 with self.duckdb_manager.get_connection(self._ensure_database_exists(asset_type)) as conn:
-                    conn.execute(
-                        """
-                        INSERT OR REPLACE INTO data_quality_monitor
-                        (monitor_id, symbol, data_source, check_date, frequency,
-                         quality_score, anomaly_count, missing_count,
-                         completeness_score, details)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        """,
-                        [monitor_id, symbol, source, date.today(), freq,
-                         round(score, 2), anomaly_count, missing_count,
-                         round(completeness, 4),
-                         f"Records: {total_records}, Quality: {score:.2f}"]
-                    ).fetchall()
-                    # R287 P0-2：同步维护 monitor_latest 物化表（每 symbol+data_source+
-                    # frequency 仅保留最近一次评估，替代视图/查询内全表 GROUP BY 子查询）
                     self._ensure_monitor_latest_table(conn)
-                    conn.execute(
-                        """
-                        INSERT OR REPLACE INTO monitor_latest
-                        (symbol, data_source, frequency, check_date, quality_score,
-                         anomaly_count, missing_count, completeness_score, details)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        """,
-                        [symbol, source, freq, date.today(),
-                         round(score, 2), anomaly_count, missing_count,
-                         round(completeness, 4),
-                         f"Records: {total_records}, Quality: {score:.2f}"]
-                    ).fetchall()
-                _write_elapsed = (time.perf_counter() - _write_start) * 1000
-                logger.debug(f"[质量分写库] {symbol}/{freq} monitor+monitor_latest 写库耗时 {_write_elapsed:.1f}ms")
+                    for r in rows:
+                        monitor_id = f"{r['symbol']}_{r['source']}_{date.today().isoformat()}_{r['freq']}"
+                        conn.execute(
+                            """
+                            INSERT OR REPLACE INTO data_quality_monitor
+                            (monitor_id, symbol, data_source, check_date, frequency,
+                             quality_score, anomaly_count, missing_count,
+                             completeness_score, details)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            [monitor_id, r['symbol'], r['source'], date.today(), r['freq'],
+                             round(r['score'], 2), r['issues'], r['missing'],
+                             round(r['completeness'], 4) if r.get('completeness') is not None else None,
+                             f"Records: {r['records']}, Quality: {r['score']:.2f}"]
+                        ).fetchall()
+                        conn.execute(
+                            """
+                            INSERT OR REPLACE INTO monitor_latest
+                            (symbol, data_source, frequency, check_date, quality_score,
+                             anomaly_count, missing_count, completeness_score, details)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            [r['symbol'], r['source'], r['freq'], date.today(),
+                             round(r['score'], 2), r['issues'], r['missing'],
+                             round(r['completeness'], 4) if r.get('completeness') is not None else None,
+                             f"Records: {r['records']}, Quality: {r['score']:.2f}"]
+                        ).fetchall()
         except Exception as write_error:
             logger.debug(f"质量分写库失败: {write_error}")
 
-        return score
+    def _evaluate_and_record_quality(self, data: pd.DataFrame, asset_type: AssetType) -> float:
+        """兼容入口:逐股评估+记录,返回最低股质量分(门控看最差股)。"""
+        records = self._evaluate_quality_per_symbol(data)
+        self._record_quality_scores(records, asset_type)
+        return min((r['score'] for r in records), default=0.0)
 
     def _ensure_monitor_latest_table(self, conn) -> None:
         """R287 P0-2：确保 monitor_latest 物化表存在（会话级标志缓存，仅首建时执行 DDL）
@@ -2299,6 +2378,23 @@ class AssetSeparatedDatabaseManager:
 
         return data_copy
 
+    @staticmethod
+    def _conflict_update_sql(table_name, temp_table, insert_fields, pk_fields):
+        """已知PK的upsert:只更新提供列,未提供列保留原值(防部分更新抹字段)。
+        PK列缺失时无法定位冲突,退化为普通INSERT由约束报错,不假装upsert。"""
+        cols = ', '.join(f'"{c}"' for c in insert_fields)
+        if not all(pk in insert_fields for pk in pk_fields):
+            return f'INSERT INTO {table_name} ({cols}) SELECT {cols} FROM {temp_table}'
+        upd = [c for c in insert_fields if c not in pk_fields]
+        if not upd:
+            return (f'INSERT INTO {table_name} ({cols}) SELECT {cols} FROM {temp_table} '
+                    f'ON CONFLICT ({", ".join(pk_fields)}) DO NOTHING')
+        # 提供列为NULL时保留原值:部分批次的空值不抹已有真实字段
+        set_clause = ', '.join(
+            f'"{c}"=COALESCE(excluded."{c}", {table_name}."{c}")' for c in upd)
+        return (f'INSERT INTO {table_name} ({cols}) SELECT {cols} FROM {temp_table} '
+                f'ON CONFLICT ({", ".join(pk_fields)}) DO UPDATE SET {set_clause}')
+
     def _upsert_data(self, conn, table_name: str, data: pd.DataFrame, data_type: DataType) -> int:
         """
         插入或更新数据（优化版：全部使用批量INSERT，不使用executemany）
@@ -2420,6 +2516,21 @@ class AssetSeparatedDatabaseManager:
                 return 0
 
             safe_data = filtered_data[insert_columns].copy()
+            # 批内同PK重复行:冲突更新只落一行,返回计数不得按输入行数虚报;
+            # 保留最后一行(最新),计数=实际落盘唯一行数
+            _pk_by_type = {
+                DataType.HISTORICAL_KLINE: ['symbol','data_source','timestamp','frequency','adj_type'],
+                DataType.REAL_TIME_QUOTE: ['symbol','timestamp'],
+                DataType.FUNDAMENTAL: ['symbol'],
+                DataType.ASSET_LIST: ['symbol'],
+                DataType.SECTOR_FUND_FLOW: ['sector_code','date'],
+            }
+            _pk_cols = [c for c in _pk_by_type.get(data_type, []) if c in safe_data.columns]
+            if _pk_cols and len(_pk_cols) == len(_pk_by_type.get(data_type, [])):
+                _before = len(safe_data)
+                safe_data = safe_data.drop_duplicates(subset=_pk_cols, keep='last')
+                if len(safe_data) < _before:
+                    logger.warning(f"[数据插入] 批内同主键重复 {_before}->{len(safe_data)}行,计数按唯一行")
             # K线 PK 含 adj_type: 输入未带时补 'none' 纳入插入列, 否则
             # ON CONFLICT 目标缺一列与 PK 不匹配 -> Binder Error 整批回滚
             if data_type == DataType.HISTORICAL_KLINE and 'adj_type' in table_columns \
@@ -2466,7 +2577,7 @@ class AssetSeparatedDatabaseManager:
                             insert_fields = insert_fields + ['adj_type']
                         _upd=[c for c in insert_fields if c not in _pk]
                         _conf=', '.join(f'"{c}"' for c in _pk if c in insert_fields)
-                        _set=', '.join(f'"{c}"=excluded."{c}"' for c in _upd)
+                        _set=', '.join(f'"{c}"=COALESCE(excluded."{c}", {table_name}."{c}")' for c in _upd)  # NULL不抹已有值
                         if table_has_updated_at:
                             _set = (_set + ', ' if _set else '') + '"updated_at"=CURRENT_TIMESTAMP'
                         sql = f"""
@@ -2477,26 +2588,23 @@ class AssetSeparatedDatabaseManager:
                         logger.debug(f"[K线数据批量插入] ON CONFLICT DO UPDATE(保留未提供列)，列数: {len(insert_fields)}")
 
                     elif data_type == DataType.REAL_TIME_QUOTE:
-                        # 实时行情使用symbol和timestamp作为唯一键
-                        # 使用 INSERT OR REPLACE 避免 ART 索引冲突
+                        # PK(symbol,timestamp):ON CONFLICT DO UPDATE保留未提供列,
+                        # INSERT OR REPLACE是删+插,部分更新会抹掉已有字段
                         insert_fields = [col for col in insert_columns if col not in ['updated_at', 'created_at']]
-                        
-                        sql = f"""
-                            INSERT OR REPLACE INTO {table_name} ({', '.join(f'"{col}"' for col in insert_fields)})
-                            SELECT {', '.join(f'"{col}"' for col in insert_fields)} FROM {temp_table}
-                        """
-                        logger.debug(f"[实时行情批量插入] 使用 INSERT OR REPLACE")
+                        sql = self._conflict_update_sql(table_name, temp_table,
+                            insert_fields, ['symbol', 'timestamp'])
+                        logger.debug(f"[实时行情批量插入] ON CONFLICT DO UPDATE")
 
-                    elif data_type == DataType.FUNDAMENTAL:
-                        # 基本面数据使用symbol作为主键
-                        # 使用 INSERT OR REPLACE 避免 ART 索引冲突
-                        insert_fields = [col for col in insert_columns if col not in ['updated_at', 'updated_time', 'created_at']]
-                        
-                        sql = f"""
-                            INSERT OR REPLACE INTO {table_name} ({', '.join(f'"{col}"' for col in insert_fields)})
-                            SELECT {', '.join(f'"{col}"' for col in insert_fields)} FROM {temp_table}
-                        """
-                        logger.debug(f"[基本面数据批量插入] 使用 INSERT OR REPLACE")
+                    elif data_type in (DataType.FUNDAMENTAL, DataType.ASSET_LIST):
+                        # PK(symbol):部分更新只改提供列,不抹已有字段/created_at
+                        insert_fields = [col for col in insert_columns if col not in ['updated_at', 'created_at']]
+                        sql = self._conflict_update_sql(table_name, temp_table,
+                            insert_fields, ['symbol'])
+                        logger.debug(f"[基本面/资产列表批量插入] ON CONFLICT DO UPDATE")
+                    elif data_type == DataType.SECTOR_FUND_FLOW:
+                        insert_fields = [col for col in insert_columns if col not in ['updated_at', 'created_at']]
+                        sql = self._conflict_update_sql(table_name, temp_table,
+                            insert_fields, ['sector_code', 'date'])
                     else:
                         # 其他数据类型的处理：智能检测主键
                         # 尝试检测常见的主键字段，如果有则使用 INSERT OR REPLACE
@@ -2504,14 +2612,20 @@ class AssetSeparatedDatabaseManager:
                         pk_fields_in_data = [f for f in possible_pk_fields if f in insert_columns]
 
                         if pk_fields_in_data:
-                            # 检测到主键字段，使用 INSERT OR REPLACE 避免 ART 索引冲突
+                            # 不用INSERT OR REPLACE(删+插抹未提供列):按表真实PK冲突更新保留
                             insert_fields = [col for col in insert_columns if col not in ['updated_at', 'updated_time', 'created_at']]
-                            
-                            sql = f"""
-                                INSERT OR REPLACE INTO {table_name} ({', '.join(f'"{col}"' for col in insert_fields)})
-                                SELECT {', '.join(f'"{col}"' for col in insert_fields)} FROM {temp_table}
-                            """
-                            logger.debug(f"[其他数据类型批量插入] 使用 INSERT OR REPLACE")
+                            _real_pk = []
+                            try:
+                                _rows = conn.execute(f"PRAGMA table_info('{table_name}')").fetchall()
+                                _real_pk = [r[1] for r in _rows if len(r) > 5 and r[5]]
+                            except Exception:
+                                _real_pk = []
+                            if _real_pk and all(c in insert_fields for c in _real_pk):
+                                sql = self._conflict_update_sql(table_name, temp_table, insert_fields, _real_pk)
+                            else:
+                                _cols = ', '.join(f'"{c}"' for c in insert_fields)
+                                sql = f'INSERT INTO {table_name} ({_cols}) SELECT {_cols} FROM {temp_table}'
+                            logger.debug(f"[其他数据类型批量插入] PK={_real_pk} 冲突更新/普通插入")
                         else:
                             # 没有检测到主键字段，使用简单INSERT
                             sql = f"""
@@ -2619,6 +2733,7 @@ class AssetSeparatedDatabaseManager:
                 result = conn.execute(query, params).fetchone()
 
                 if result and result[0]:
+                    self.last_query_error = None
                     latest_date = pd.to_datetime(result[0])
                     logger.debug(f"股票 {symbol} 最新数据日期: {latest_date}")
                     return latest_date
@@ -2627,6 +2742,7 @@ class AssetSeparatedDatabaseManager:
                     return None
 
         except Exception as e:
+            self.last_query_error = str(e)
             logger.error(f"获取最新数据日期失败 {symbol}: {e}")
             return None
 
@@ -2795,10 +2911,28 @@ class AssetSeparatedDatabaseManager:
                             WHERE schema_name = 'main'
                         """).fetchone()[0]
 
+                        if not table_count:
+                            return {"status": "degraded", "reason": "empty_database_no_tables",
+                                    "path": db_path, "table_count": 0,
+                                    "connection_test": "passed"}
+                        # 任意表存在不算数据就绪: K线表须存在且有行
+                        try:
+                            record_count = conn.execute(
+                                "SELECT COUNT(*) FROM historical_kline_data"
+                            ).fetchone()[0]
+                        except Exception:
+                            record_count = 0
+                        if not record_count:
+                            return {"status": "degraded",
+                                    "reason": "kline_table_empty_or_missing",
+                                    "path": db_path, "table_count": table_count,
+                                    "record_count": 0,
+                                    "connection_test": "passed"}
                         return {
                             "status": "healthy",
                             "path": db_path,
                             "table_count": table_count,
+                            "record_count": record_count,
                             "connection_test": "passed"
                         }
                     else:
@@ -2996,7 +3130,8 @@ class AssetSeparatedDatabaseManager:
                         if not table_exists:
                             logger.debug(f"asset_metadata表不存在，跳过查询")
                             return None
-                    except Exception:
+                    except Exception as e:
+                        self.last_query_error = str(e)
                         return None
 
                 result = conn.execute(
@@ -3020,6 +3155,7 @@ class AssetSeparatedDatabaseManager:
                 return None
 
         except Exception as e:
+            self.last_query_error = str(e)
             logger.error(f"获取资产元数据失败: {symbol}, {e}")
             return None
 
@@ -3043,7 +3179,8 @@ class AssetSeparatedDatabaseManager:
                         if not table_exists:
                             logger.debug(f"asset_metadata表不存在，返回空字典")
                             return {}
-                    except Exception:
+                    except Exception as e:
+                        self.last_query_error = str(e)
                         return {}
 
                 placeholders = ','.join(['?' for _ in symbols])
@@ -3070,6 +3207,7 @@ class AssetSeparatedDatabaseManager:
                 return result_dict
 
         except Exception as e:
+            self.last_query_error = str(e)
             logger.error(f"批量获取资产元数据失败: {e}")
             return {}
 
@@ -3097,7 +3235,9 @@ class AssetSeparatedDatabaseManager:
                         if not table_exists:
                             logger.debug(f"fundamentals表不存在，跳过查询")
                             return None
-                    except Exception:
+                    except Exception as e:
+                        self.last_fundamental_error = str(e)
+                        self.last_query_error = str(e)
                         return None
 
                 result = conn.execute(
@@ -3117,6 +3257,15 @@ class AssetSeparatedDatabaseManager:
                             except Exception:
                                 pass
 
+                    # 全NULL/仅symbol的毒化行不交付,回源取真实数据
+                    _vals = [v for k, v in fundamental_dict.items()
+                             if k not in ('symbol', 'data_source')
+                             and v is not None and str(v).strip() != '']
+                    if not _vals:
+                        logger.warning(f"基本面DB行为空,回源: {symbol}")
+                        return None
+                    fundamental_dict['_stale_days'] = self._fundamental_stale_days(fundamental_dict)
+                    self.last_fundamental_error = None
                     logger.debug(f"从数据库加载基本面数据成功: {symbol}")
                     return fundamental_dict
                 else:
@@ -3124,6 +3273,8 @@ class AssetSeparatedDatabaseManager:
                     return None
 
         except Exception as e:
+            self.last_fundamental_error = str(e)
+            self.last_query_error = str(e)
             logger.error(f"从数据库加载基本面数据失败: {symbol}, {e}")
             return None
 
@@ -3158,8 +3309,10 @@ class AssetSeparatedDatabaseManager:
                     if not table_exists:
                         logger.debug("historical_kline_data 表不存在，跳过查询")
                         return pd.DataFrame()
-                except Exception:
-                    return pd.DataFrame()
+                except Exception as e:
+                    self.last_query_error = str(e)
+                    _df = pd.DataFrame(); _df.attrs['error'] = str(e)
+                    return _df
 
                 conditions = ["symbol = ?"]
                 params = [symbol]
@@ -3170,18 +3323,56 @@ class AssetSeparatedDatabaseManager:
                     conditions.append("timestamp >= ?")
                     params.append(pd.Timestamp(start_date))
                 if end_date is not None:
-                    conditions.append("timestamp <= ?")
-                    params.append(pd.Timestamp(end_date))
+                    _ed = pd.Timestamp(end_date)
+                    if _ed == _ed.normalize():  # 日期粒度:含当日全部分钟线
+                        conditions.append("timestamp < ?")
+                        params.append(_ed + pd.Timedelta(days=1))
+                    else:
+                        conditions.append("timestamp <= ?")
+                        params.append(_ed)
 
                 query = f"""
-                    SELECT symbol, data_source, timestamp, frequency,
+                    SELECT symbol, data_source, timestamp, frequency, adj_type,
                            open, high, low, close, volume, amount,
-                           adj_close, adj_factor
+                           adj_close, adj_factor, updated_at
                     FROM historical_kline_data
                     WHERE {' AND '.join(conditions)}
                     ORDER BY timestamp ASC
                 """
                 result = conn.execute(query, params).fetchdf()
+                if result is not None and not result.empty:
+                    # 混源/混复权去重:主键含 data_source+adj_type,同 timestamp
+                    # 多行合法共存,此前原样重复交付且整表评估稀释坏行。
+                    # 整段单一复权口径:逐日 none 优先会在 none 缺日时拼入
+                    # qfq/hfq 行,跨日价格跳变冒充真实涨跌。按频率选一组
+                    # adj_type(最新日期优先,其次条数,none>qfq>hfq),与批量
+                    # 路径 4a09b50 同口径;同日同频再按 updated_at 去重。
+                    _adj_rank = {'none': 0, 'qfq': 1, 'hfq': 2}
+                    result['_adj_norm'] = result['adj_type'].map(
+                        lambda v: str(v).lower() if pd.notna(v) else 'none')
+                    _keep = []
+                    for _freq, _grp in result.groupby('frequency', dropna=False):
+                        _stats = (_grp.groupby('_adj_norm')
+                                  .agg(_max_ts=('timestamp', 'max'),
+                                       _cnt=('timestamp', 'size'))
+                                  .reset_index())
+                        _stats['_rank'] = _stats['_adj_norm'].map(
+                            lambda v: _adj_rank.get(v, 3))
+                        _best = _stats.sort_values(
+                            ['_max_ts', '_cnt', '_rank'],
+                            ascending=[False, False, True]).iloc[0]['_adj_norm']
+                        _keep.append(_grp[_grp['_adj_norm'] == _best])
+                    result = pd.concat(_keep) if _keep else result.iloc[0:0]
+                    result['_adj_rank'] = result['_adj_norm'].map(
+                        lambda v: _adj_rank.get(v, 3))
+                    result = result.drop(columns=['_adj_norm'])
+                    result = (result.sort_values(
+                        ['timestamp', 'frequency', '_adj_rank', 'updated_at'],
+                        ascending=[True, True, True, False])
+                        .drop_duplicates(subset=['timestamp', 'frequency'],
+                                         keep='first')
+                        .drop(columns=['_adj_rank', 'updated_at'])
+                        .sort_values('timestamp').reset_index(drop=True))
 
                 if result is None or result.empty:
                     logger.debug(f"数据库中未找到K线数据: {symbol}, frequency={frequency}")
@@ -3195,17 +3386,40 @@ class AssetSeparatedDatabaseManager:
                         _mgr = DataQualityRiskManager(); self._read_quality_manager = _mgr
                     _score = _mgr.assess_quality(result, 'kline', {'source': 'db_read_gate', 'backfill': True}).get('quality_score')
                 except Exception as _qe:
+                    self.last_query_error = str(_qe)
                     logger.warning(f"load_kline质量评估失败(fail-closed): {symbol} {_qe}")
-                    return pd.DataFrame()
+                    _df = pd.DataFrame(); _df.attrs['error'] = str(_qe)
+                    return _df
                 if _score is None or float(_score) < 60.0:
                     logger.warning(f"load_kline质量门未过(score={_score}),不交付: {symbol}")
-                    return pd.DataFrame()
+                    _df = pd.DataFrame(); _df.attrs['degraded'] = 'quality_gate_rejected'
+                    _df.attrs['quality_score'] = _score
+                    return _df
                 logger.debug(f"从数据库加载K线数据成功: {symbol}, 记录数={len(result)}")
                 return result
 
         except Exception as e:
+            self.last_query_error = str(e)
             logger.error(f"从数据库加载K线数据失败: {symbol}, {e}")
-            return pd.DataFrame()
+            _df = pd.DataFrame(); _df.attrs['error'] = str(e)
+            return _df
+
+    @staticmethod
+    def _fundamental_stale_days(row):
+        """基本面新鲜度:updated_time距今天数,无时间戳=None(未知不冒充新鲜)。"""
+        for k in ('updated_time', 'updated_at'):
+            v = row.get(k)
+            if v:
+                try:
+                    import pandas as _pd
+                    ts = _pd.to_datetime(v)
+                    if _pd.isna(ts):
+                        return None
+                    _days = (datetime.now() - ts.to_pydatetime().replace(tzinfo=None)).days
+                    return _days if _days >= 0 else None  # 未来戳=异常,不钳成最新鲜
+                except Exception:
+                    return None
+        return None
 
     def load_fundamental_data_batch(self, symbols: List[str], asset_type: AssetType) -> Dict[str, Dict[str, Any]]:
         """批量从数据库加载基本面数据
@@ -3234,7 +3448,9 @@ class AssetSeparatedDatabaseManager:
                         if not table_exists:
                             logger.debug(f"fundamentals表不存在，返回空字典")
                             return {}
-                    except Exception:
+                    except Exception as e:
+                        self.last_fundamental_error = str(e)
+                        self.last_query_error = str(e)
                         return {}
 
                 placeholders = ','.join(['?' for _ in symbols])
@@ -3256,12 +3472,21 @@ class AssetSeparatedDatabaseManager:
                             except Exception:
                                 pass
 
+                    _vals = [v for k, v in fundamental_dict.items()
+                             if k not in ('symbol', 'data_source')
+                             and v is not None and str(v).strip() != '']
+                    if not _vals:
+                        logger.warning(f"基本面批量DB行为空,计missing回源: {symbol}")
+                        continue
+                    fundamental_dict['_stale_days'] = self._fundamental_stale_days(fundamental_dict)
                     result_dict[symbol] = fundamental_dict
 
+                self.last_fundamental_error = None
                 logger.info(f"批量加载基本面数据成功: {len(result_dict)}/{len(symbols)}")
                 return result_dict
 
         except Exception as e:
+            self.last_fundamental_error = str(e)
             logger.error(f"批量加载基本面数据失败: {e}")
             return {}
 

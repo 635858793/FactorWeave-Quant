@@ -58,18 +58,18 @@ class SystemResourceService:
                                 disk_usage = psutil.disk_usage(current_drive)
                                 disk_percent = disk_usage.percent
                             except Exception:
-                                disk_percent = 0.0
+                                disk_percent = None
                                 self.logger.debug(f"磁盘使用率获取失败，使用默认值")
                     else:  # Unix/Linux系统
                         try:
                             disk_usage = psutil.disk_usage('/')
                             disk_percent = disk_usage.percent
                         except Exception:
-                            disk_percent = 0.0
+                            disk_percent = None
                             self.logger.debug("磁盘使用率获取失败，使用默认值")
                 except Exception as e:
                     # 如果所有方法都失败，使用默认值
-                    disk_percent = 0.0
+                    disk_percent = None
                     self.logger.debug(f"磁盘使用率监控暂时不可用: {str(e)}")
 
                 # 创建事件

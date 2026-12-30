@@ -182,7 +182,7 @@ class ICircuitBreaker(ABC):
         # 默认实现，子类可以重写
         pass
 
-    async def get_health_score(self) -> float:
+    async def get_health_score(self):
         """获取健康分数 (0-1)
 
         Returns:
@@ -190,7 +190,7 @@ class ICircuitBreaker(ABC):
         """
         metrics = await self.get_metrics()
         if metrics.total_calls == 0:
-            return 1.0
+            return None  # 零样本未评估, 不报满分健康
 
         # 基于成功率和响应时间计算健康分数
         success_score = metrics.success_rate

@@ -232,7 +232,7 @@ class TaskStatusManager:
     def _load_tasks_from_db(self):
         """从数据库加载任务状态"""
         if not self.enable_persistence:
-            return
+            return True
 
         try:
             db = UnifiedSQLiteAccess.get_instance(self.db_path)
@@ -289,8 +289,10 @@ class TaskStatusManager:
                         json.dumps(data['metadata'])
                     ])
 
+            return True
         except Exception as e:
             logger.error(f"保存任务状态到数据库失败 {status_info.task_id}: {e}")
+            return False
 
     def create_task(self, task_id: str, priority: TaskPriority = TaskPriority.NORMAL,
                     timeout_seconds: int = 300, max_retries: int = 3,
@@ -392,8 +394,10 @@ class TaskStatusManager:
                 # 更新统计
                 self._update_stats(old_status, new_status)
 
-            # 保存到数据库
-            self._save_task_to_db(status_info)
+            # 保存到数据库: 终态落盘失败不得报成功(重启会回退)
+            if not self._save_task_to_db(status_info):
+                logger.error(f"任务状态落盘失败: {task_id} -> {new_status.value}")
+                return False
 
             # 通知监听器
             self._notify_status_change(task_id, old_status, new_status)

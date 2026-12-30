@@ -84,7 +84,9 @@ class PluginCenter:
 
         # 健康检查配置
         self.health_check_interval = 300  # 5分钟
-        self.last_health_check = datetime.now()
+        self.last_health_check = None  # 未真探活不报新鲜时间戳
+        self._monitor_stop = threading.Event()
+        self._monitor_thread = None
 
         logger.info("插件中心初始化完成")
     # ==================== 从PluginManager获取插件列表的委托方法 ====================
@@ -110,6 +112,14 @@ class PluginCenter:
         """从PluginManager同步插件列表到PluginCenter"""
         count = 0
         all_instances = self.get_all_plugin_instances()
+        # 全量对账:PM已无的插件从Center全表删除,防卸载复活
+        for _gone in [k for k in self.data_source_plugins if k not in all_instances]:
+            for _d in (self.data_source_plugins, self.plugin_metrics, self.plugin_status,
+                       self.plugin_configs, self.plugin_capabilities, self.plugin_health):
+                _d.pop(_gone, None)
+            count += 1
+        if count:
+            self._build_capability_indexes()
         for plugin_name, plugin_instance in all_instances.items():
             # 单插件隔离：个别插件 get_plugin_info/适配器递归爆栈时
             # 不能中断其余插件注册（2026-12-26 实测：eastmoney 后
@@ -118,6 +128,25 @@ class PluginCenter:
                 if plugin_name not in self.data_source_plugins and self._is_data_source_plugin(plugin_instance):
                     if self._register_data_source_plugin(plugin_name, plugin_instance):
                         count += 1
+                elif plugin_name in self.data_source_plugins and self.data_source_plugins[plugin_name] is not plugin_instance:
+                    # 实例已换(重载):重新注册新实例,不调用旧实例
+                    if self._register_data_source_plugin(plugin_name, plugin_instance):
+                        count += 1
+                elif plugin_name in self.data_source_plugins:
+                    # 对账:已有项状态随PM期望状态更新,禁用后Center不得仍ACTIVE
+                    _enh = {}
+                    try:
+                        if self.plugin_manager is not None and hasattr(self.plugin_manager, 'get_all_enhanced_plugins'):
+                            _enh = self.plugin_manager.get_all_enhanced_plugins() or {}
+                    except Exception:
+                        _enh = {}
+                    _info = _enh.get(plugin_name)
+                    _st = str(getattr(getattr(_info, 'status', ''), 'value', getattr(_info, 'status', ''))).lower() if _info else ''
+                    if _st == 'disabled' or getattr(plugin_instance, 'enabled', True) is False:
+                        if self.plugin_status.get(plugin_name) != PluginStatus.DISABLED:
+                            self.plugin_status[plugin_name] = PluginStatus.DISABLED; count += 1
+                    elif _st in ('enabled', 'loaded', 'active') and self.plugin_status.get(plugin_name) == PluginStatus.DISABLED:
+                        self.plugin_status[plugin_name] = PluginStatus.ACTIVE; count += 1
             except Exception as e:
                 logger.error(f"同步插件失败 {plugin_name}: {e}")
         if count > 0:
@@ -220,28 +249,38 @@ class PluginCenter:
         return False
 
     def _register_data_source_plugin(self, plugin_id: str, plugin: Any) -> bool:
-        """注册数据源插件"""
+        """注册数据源插件;期望状态禁用/错误不标ACTIVE,失败清残留可重试"""
         try:
-            # 存储插件实例
+            config = self._extract_plugin_config(plugin)
+            capability = self._analyze_plugin_capability(plugin_id, plugin, config)
+            _expected = None
+            try:
+                _enh = {}
+                if self.plugin_manager is not None and hasattr(self.plugin_manager, 'get_all_enhanced_plugins'):
+                    _enh = self.plugin_manager.get_all_enhanced_plugins() or {}
+                _info = _enh.get(plugin_id)
+                if _info is not None:
+                    _st = getattr(_info, 'status', '')
+                    _expected = str(getattr(_st, 'value', _st)).lower()
+            except Exception:
+                _expected = None
+            if _expected == 'disabled' or getattr(plugin, 'enabled', True) is False:
+                _status = PluginStatus.DISABLED
+            elif _expected in ('error', 'failed'):
+                _status = PluginStatus.ERROR
+            else:
+                _status = PluginStatus.ACTIVE
             self.data_source_plugins[plugin_id] = plugin
-
-            # 初始化插件指标
-            self.plugin_metrics[plugin_id] = PluginMetrics(plugin_id=plugin_id)
-
-            # 初始化插件状态
-            self.plugin_status[plugin_id] = PluginStatus.ACTIVE
-
-            # 获取插件配置
-            self.plugin_configs[plugin_id] = self._extract_plugin_config(plugin)
-
-            # 分析插件能力
-            capability = self._analyze_plugin_capability(plugin_id, plugin)
+            self.plugin_metrics.setdefault(plugin_id, PluginMetrics(plugin_id=plugin_id))
+            self.plugin_status[plugin_id] = _status
+            self.plugin_configs[plugin_id] = config
             self.plugin_capabilities[plugin_id] = capability
-
-            logger.info(f"数据源插件注册成功: {plugin_id}")
+            logger.info(f"数据源插件注册成功: {plugin_id} status={_status}")
             return True
-
         except Exception as e:
+            for _d in (self.data_source_plugins, self.plugin_metrics, self.plugin_status,
+                       self.plugin_configs, self.plugin_capabilities):
+                _d.pop(plugin_id, None)
             logger.error(f"注册数据源插件失败 {plugin_id}: {e}")
             return False
 
@@ -336,14 +375,14 @@ class PluginCenter:
 
         return config
 
-    def _analyze_plugin_capability(self, plugin_id: str, plugin: Any) -> PluginCapability:
+    def _analyze_plugin_capability(self, plugin_id: str, plugin: Any, config=None) -> PluginCapability:
         """分析插件能力"""
         supported_asset_types = []
         supported_data_types = []
         supported_markets = []
 
         # 从插件配置中获取支持的数据类型
-        config = self.plugin_configs.get(plugin_id, {})
+        config = config if config is not None else self.plugin_configs.get(plugin_id, {})
         data_types = config.get('supported_data_types', [])
 
         # 转换为DataType枚举
@@ -359,9 +398,17 @@ class PluginCenter:
             except Exception as e:
                 logger.warning(f"转换数据类型失败 {data_type}: {e}")
 
-        # 根据插件名称推断支持的资产类型和市场
+        for _at in config.get('supported_asset_types', []) or []:
+            try:
+                supported_asset_types.append(_at if isinstance(_at, AssetType) else AssetType(str(_at).lower()))
+            except Exception:
+                pass
+        supported_markets.extend(config.get('supported_markets', []) or [])
+        # 根据插件名称推断支持的资产类型和市场(仅配置缺失时)
         plugin_name = plugin_id.lower()
-        if 'stock' in plugin_name or 'tongdaxin' in plugin_name or 'eastmoney' in plugin_name:
+        if supported_asset_types:
+            pass
+        elif 'stock' in plugin_name or 'tongdaxin' in plugin_name or 'eastmoney' in plugin_name:
             supported_asset_types.append(AssetType.STOCK_A)
             supported_markets.extend(['SH', 'SZ'])
         elif 'crypto' in plugin_name or 'binance' in plugin_name or 'okx' in plugin_name:
@@ -377,9 +424,8 @@ class PluginCenter:
             supported_asset_types.append(AssetType.FOREX)
             supported_markets.extend(['FOREX'])
         else:
-            # 默认支持股票
-            supported_asset_types.append(AssetType.STOCK_A)
-            supported_markets.extend(['SH', 'SZ'])
+            # 未知能力不编造A股:空=不可按资产选源
+            pass
 
         return PluginCapability(
             plugin_id=plugin_id,
@@ -457,12 +503,22 @@ class PluginCenter:
 
         logger.debug(f"构建能力索引完成，数据类型-资产类型索引: {len(self._capability_index)} 项，市场索引: {len(self._market_index)} 项")
 
+    @staticmethod
+    def _probe_ok(value) -> bool:
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, dict):
+            return value.get('success') is True or value.get('connected') is True
+        return False  # truthy字符串/对象不算健康
+
     def _perform_initial_health_check(self) -> None:
         """执行初始健康检查"""
         for plugin_id, plugin in self.data_source_plugins.items():
+            if self.plugin_status.get(plugin_id) == PluginStatus.DISABLED:
+                continue  # 禁用不探活连接
             try:
                 if hasattr(plugin, 'test_connection'):
-                    is_healthy = plugin.test_connection()
+                    is_healthy = self._probe_ok(plugin.test_connection())
 
                     self.plugin_health[plugin_id] = HealthCheckResult(
                         is_healthy=is_healthy,
@@ -471,15 +527,22 @@ class PluginCenter:
                         timestamp=datetime.now()
                     )
 
-                    if not is_healthy:
+                    if not is_healthy and self.plugin_status.get(plugin_id) != PluginStatus.DISABLED:
                         self.plugin_status[plugin_id] = PluginStatus.ERROR
                         logger.warning(f"插件 {plugin_id} 初始健康检查失败")
                     else:
                         logger.debug(f"插件 {plugin_id} 初始健康检查通过")
 
+                else:
+                    self.plugin_health[plugin_id] = HealthCheckResult(
+                        is_healthy=False, message="无探针未验证", response_time=None,
+                        timestamp=datetime.now())
             except Exception as e:
                 logger.error(f"插件 {plugin_id} 健康检查异常: {e}")
-                self.plugin_status[plugin_id] = PluginStatus.ERROR
+                self.plugin_health[plugin_id] = HealthCheckResult(
+                    is_healthy=False, message=str(e), response_time=None, timestamp=datetime.now())
+                if self.plugin_status.get(plugin_id) != PluginStatus.DISABLED:
+                    self.plugin_status[plugin_id] = PluginStatus.ERROR
 
     def get_available_plugins(self, data_type: DataType, asset_type: AssetType,
                               market: Optional[str] = None) -> List[str]:
@@ -521,18 +584,61 @@ class PluginCenter:
 
     def _is_plugin_available(self, plugin_id: str) -> bool:
         """检查插件是否可用"""
+        # 最后一道闸: 实例enabled/PM期望状态禁用即不可用,
+        # Center自有状态未对账时不得复活选源
+        _inst = self.data_source_plugins.get(plugin_id)
+        if _inst is not None and getattr(_inst, 'enabled', True) is False:
+            self.plugin_status[plugin_id] = PluginStatus.DISABLED
+            return False
+        try:
+            _enh = {}
+            if self.plugin_manager is not None and hasattr(
+                    self.plugin_manager, 'get_all_enhanced_plugins'):
+                _enh = self.plugin_manager.get_all_enhanced_plugins() or {}
+            _info = _enh.get(plugin_id)
+            _st = str(getattr(getattr(_info, 'status', ''), 'value',
+                              getattr(_info, 'status', ''))).lower() if _info else ''
+            if _st == 'disabled':
+                self.plugin_status[plugin_id] = PluginStatus.DISABLED
+                return False
+        except Exception:
+            pass
         # 检查插件状态
         status = self.plugin_status.get(plugin_id, PluginStatus.UNKNOWN)
-        if status in [PluginStatus.DISABLED, PluginStatus.ERROR]:
-            return False
+        if status in [PluginStatus.DISABLED, PluginStatus.ERROR,
+                      PluginStatus.UNKNOWN]:
+            return False  # 未注册/未知状态不默认可用
 
-        # 检查健康状态
         health = self.plugin_health.get(plugin_id)
+        if health and health.is_healthy:
+            if (datetime.now() - health.timestamp).total_seconds() > self.health_check_interval:
+                plugin = self.data_source_plugins.get(plugin_id)
+                if plugin is not None and hasattr(plugin, 'test_connection'):
+                    try:
+                        ok = self._probe_ok(plugin.test_connection())
+                    except Exception:
+                        ok = False
+                    health.is_healthy = ok; health.timestamp = datetime.now()
+                    if not ok and self.plugin_status.get(plugin_id) != PluginStatus.DISABLED:
+                        self.plugin_status[plugin_id] = PluginStatus.ERROR
+                    return ok
+                return False  # 陈旧healthy无探针复检不得永不过期
+            return True
         if health and not health.is_healthy:
             # 如果健康检查较久，可能需要重新检查
             time_since_check = datetime.now() - health.timestamp
             if time_since_check.total_seconds() > self.health_check_interval:
-                return True  # 给机会重新检查
+                # 过期不健康先复检,复检不过仍不可用,不直接放行
+                plugin = self.data_source_plugins.get(plugin_id)
+                if plugin is not None and hasattr(plugin, 'test_connection'):
+                    try:
+                        ok = self._probe_ok(plugin.test_connection())
+                    except Exception:
+                        ok = False
+                    health.is_healthy = ok
+                    health.timestamp = datetime.now()
+                    return ok
+                return False
             return False
 
         return True
@@ -547,6 +653,8 @@ class PluginCenter:
         Returns:
             Optional[IDataSourcePlugin]: 插件实例
         """
+        if not self._is_plugin_available(plugin_id):
+            return None
         return self.data_source_plugins.get(plugin_id)
 
     def update_plugin_metrics(self, plugin_id: str, success: bool,
@@ -563,7 +671,7 @@ class PluginCenter:
         try:
             with self._lock:
                 if plugin_id not in self.plugin_metrics:
-                    self.plugin_metrics[plugin_id] = PluginMetrics(plugin_id=plugin_id)
+                    self.plugin_metrics.setdefault(plugin_id, PluginMetrics(plugin_id=plugin_id))
 
                 metrics = self.plugin_metrics[plugin_id]
                 metrics.total_requests += 1
@@ -632,13 +740,15 @@ class PluginCenter:
         plugins_to_check = [plugin_id] if plugin_id else list(self.data_source_plugins.keys())
 
         for pid in plugins_to_check:
+            if self.plugin_status.get(pid) == PluginStatus.DISABLED:
+                continue  # 禁用不探活连接
             if pid in self.data_source_plugins:
                 try:
                     plugin = self.data_source_plugins[pid]
                     start_time = datetime.now()
 
                     if hasattr(plugin, 'test_connection'):
-                        is_healthy = plugin.test_connection()
+                        is_healthy = self._probe_ok(plugin.test_connection())
                     else:
                         is_healthy = False  # 无探针=未验证,不假设健康
 
@@ -654,11 +764,11 @@ class PluginCenter:
                     self.plugin_health[pid] = result
                     results[pid] = result
 
-                    # 更新插件状态
-                    if is_healthy:
-                        self.plugin_status[pid] = PluginStatus.ACTIVE
-                    else:
-                        self.plugin_status[pid] = PluginStatus.ERROR
+                    # 健康检查不改期望状态:DISABLED不被healthy复活,
+                    # unhealthy也不抹掉禁用意图(健康结果单独记录)
+                    if self.plugin_status.get(pid) != PluginStatus.DISABLED:
+                        self.plugin_status[pid] = (PluginStatus.ACTIVE if is_healthy
+                                                   else PluginStatus.ERROR)
 
                 except Exception as e:
                     result = HealthCheckResult(
@@ -670,11 +780,14 @@ class PluginCenter:
 
                     self.plugin_health[pid] = result
                     results[pid] = result
-                    self.plugin_status[pid] = PluginStatus.ERROR
+                    if self.plugin_status.get(pid) != PluginStatus.DISABLED:
+                        self.plugin_status[pid] = PluginStatus.ERROR
 
                     logger.error(f"插件 {pid} 健康检查异常: {e}")
 
-        self.last_health_check = datetime.now()
+        self.last_health_check = None  # 未真探活不报新鲜时间戳
+        self._monitor_stop = threading.Event()
+        self._monitor_thread = None
         return results
 
     def get_plugin_info(self, plugin_id: str) -> Dict[str, Any]:
@@ -723,10 +836,10 @@ class PluginCenter:
             'total_plugins': total_plugins,
             'active_plugins': active_plugins,
             'error_plugins': error_plugins,
-            'disabled_plugins': total_plugins - active_plugins - error_plugins,
+            'disabled_plugins': sum(1 for st in self.plugin_status.values() if st == PluginStatus.DISABLED),
             'total_requests': total_requests,
             'total_success': total_success,
-            'success_rate': total_success / total_requests if total_requests > 0 else 0.0,
+            'success_rate': total_success / total_requests if total_requests > 0 else None,
             'capability_index_size': len(self._capability_index),
             'market_index_size': len(self._market_index),
             'last_health_check': self.last_health_check
@@ -815,24 +928,27 @@ class PluginCenter:
         except Exception as e:
             logger.error(f"构建性能基准索引失败: {e}")
 
-    def _start_background_monitoring(self) -> None:
-        """启动后台监控任务"""
-        try:
-            # 这里可以启动定期的后台任务
-            # 例如：定期健康检查、性能优化、指标收集等
-            logger.info("后台监控任务启动完成")
+    def _start_background_monitoring(self) -> bool:
+        """真启动周期探活线程;已运行返回True"""
+        if self._monitor_thread is not None and self._monitor_thread.is_alive():
+            return True
+        self._monitor_stop.clear()
+        def _loop():
+            while not self._monitor_stop.wait(self.health_check_interval):
+                try:
+                    self.perform_health_check()
+                except Exception as e:
+                    logger.error(f"周期健康检查失败: {e}")
+        self._monitor_thread = threading.Thread(target=_loop, daemon=True, name='plugin-center-health')
+        self._monitor_thread.start()
+        logger.info("后台健康监控线程已启动")
+        return True
 
-            # 设置定期优化任务（这里只是标记，实际实现可能需要定时器）
-            self._schedule_periodic_optimization()
-
-        except Exception as e:
-            logger.error(f"启动后台监控任务失败: {e}")
+    def stop_background_monitoring(self) -> None:
+        self._monitor_stop.set()
 
     def _schedule_periodic_optimization(self) -> None:
-        """安排定期优化任务"""
-        # 这里可以实现定期的插件性能优化
-        # 例如：调整插件优先级、清理过期缓存、优化路由策略等
-        pass
+        pass  # 优化调度未实现,不冒充已安排
 
     def register_plugin_dynamically(self, plugin_id: str, plugin_instance) -> bool:
         """
@@ -862,9 +978,9 @@ class PluginCenter:
                     # 重建索引
                     self._build_capability_indexes()
 
-                    # 执行健康检查
-                    self.perform_health_check(plugin_id)
-
+                    _hc = self.perform_health_check(plugin_id)
+                    if _hc.get(plugin_id) is not None and not _hc[plugin_id].is_healthy:
+                        logger.warning(f"动态注册插件探活未通过,状态已标ERROR: {plugin_id}")
                     logger.info(f"动态注册插件成功: {plugin_id}")
                 else:
                     logger.error(f"动态注册插件失败: {plugin_id}")

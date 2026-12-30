@@ -24,6 +24,7 @@ class TaskExecutionStatus(Enum):
     COMPLETED = "completed"
     PARTIAL = "partial"  # R3: some symbols failed
     FAILED = "failed"
+    CANCELLING = "cancelling"  # 已请求取消, 线程未确认停止, 非终态
     CANCELLED = "cancelled"
 
 
@@ -34,7 +35,8 @@ class TaskExecutionResult:
     status: TaskExecutionStatus
     total_records: int = 0
     processed_records: int = 0
-    failed_records: int = 0
+    failed_records: int = 0  # 单位: 股票/任务项(与processed/total同单位)
+    failed_rows: int = 0  # 单位: 数据行(落盘失败行数, 不与failed_records混加)
     start_time: Optional[datetime] = None
     end_time: Optional[datetime] = None
     error_message: Optional[str] = None
@@ -51,16 +53,15 @@ class TaskExecutionResult:
     @property
     def success(self) -> bool:
         """判断任务是否成功完成"""
-        return self.status == TaskExecutionStatus.COMPLETED and self.failed_records == 0
+        return (self.status == TaskExecutionStatus.COMPLETED and self.failed_records == 0
+                and self.failed_rows == 0 and (self.total_records or 0) > 0
+                and (self.processed_records or 0) > 0)
 
     @success.setter
     def success(self, value: bool):
-        """设置任务成功状态"""
-        if value:
-            self.status = TaskExecutionStatus.COMPLETED
-            self.failed_records = 0
-        else:
-            self.status = TaskExecutionStatus.FAILED
+        """兼容旧赋值: 只读派生, 不篡改 status/failed_records
+        (旧实现把 PARTIAL 改 FAILED、清失败数冒充全成功)。"""
+        pass
 
     @property
     def progress_percentage(self) -> float:

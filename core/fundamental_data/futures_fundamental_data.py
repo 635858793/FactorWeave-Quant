@@ -36,8 +36,8 @@ class FuturesFundamentalData(FundamentalDataBase):
         logger.debug(f"初始化期货基本面指标: {self.symbol}")
 
         try:
-            open_interest = float(self.raw_data.get('open_interest', 0))
-            if open_interest > 0:
+            open_interest = float(self.raw_data.get('open_interest', 0) or 0)
+            if 'open_interest' in self.raw_data and self.raw_data.get('open_interest') is not None and open_interest >= 0:  # 缺失不入选(空数据不得满分),真零入选
                 self.add_indicator(FundamentalIndicator(
                     name="OPEN_INTEREST",
                     value=open_interest,
@@ -47,8 +47,8 @@ class FuturesFundamentalData(FundamentalDataBase):
                     description="持仓量：衡量市场参与度和资金关注度"
                 ))
 
-            volume = float(self.raw_data.get('volume', 0))
-            if volume > 0:
+            volume = float(self.raw_data.get('volume', 0) or 0)
+            if 'volume' in self.raw_data and self.raw_data.get('volume') is not None and volume >= 0:  # 缺失不入选(空数据不得满分),真零入选
                 self.add_indicator(FundamentalIndicator(
                     name="VOLUME",
                     value=volume,
@@ -58,8 +58,8 @@ class FuturesFundamentalData(FundamentalDataBase):
                     description="成交量：衡量市场活跃度"
                 ))
 
-            inventory = float(self.raw_data.get('inventory', 0))
-            if inventory >= 0:
+            inventory = float(self.raw_data.get('inventory', 0) or 0)
+            if 'inventory' in self.raw_data and self.raw_data.get('inventory') is not None and inventory >= 0:  # 缺失不入选(空数据不得满分),真零入选
                 self.add_indicator(FundamentalIndicator(
                     name="INVENTORY",
                     value=inventory,
@@ -69,8 +69,8 @@ class FuturesFundamentalData(FundamentalDataBase):
                     description="库存量：衡量供需关系，库存越高供应越充足"
                 ))
 
-            basis = float(self.raw_data.get('basis', 0))
-            if basis != 0:
+            basis = float(self.raw_data.get('basis', 0) or 0)
+            if 'basis' in self.raw_data and self.raw_data.get('basis') is not None and basis == basis:  # 缺失不入选(空数据不得满分),真零入选
                 self.add_indicator(FundamentalIndicator(
                     name="BASIS",
                     value=basis,
@@ -80,8 +80,8 @@ class FuturesFundamentalData(FundamentalDataBase):
                     description="基差：期货价格与现货价格的差值，反映市场预期"
                 ))
 
-            supply_demand_ratio = float(self.raw_data.get('supply_demand_ratio', 0))
-            if supply_demand_ratio > 0:
+            supply_demand_ratio = float(self.raw_data.get('supply_demand_ratio', 0) or 0)
+            if 'supply_demand_ratio' in self.raw_data and self.raw_data.get('supply_demand_ratio') is not None and supply_demand_ratio >= 0:  # 缺失不入选(空数据不得满分),真零入选
                 self.add_indicator(FundamentalIndicator(
                     name="SUPPLY_DEMAND_RATIO",
                     value=supply_demand_ratio,
@@ -91,8 +91,8 @@ class FuturesFundamentalData(FundamentalDataBase):
                     description="供需比：衡量供需平衡状况，1为平衡，大于1供过于求，小于1供不应求"
                 ))
 
-            production = float(self.raw_data.get('production', 0))
-            if production > 0:
+            production = float(self.raw_data.get('production', 0) or 0)
+            if 'production' in self.raw_data and self.raw_data.get('production') is not None and production >= 0:  # 缺失不入选(空数据不得满分),真零入选
                 self.add_indicator(FundamentalIndicator(
                     name="PRODUCTION",
                     value=production,
@@ -102,8 +102,8 @@ class FuturesFundamentalData(FundamentalDataBase):
                     description="产量：衡量供应能力"
                 ))
 
-            consumption = float(self.raw_data.get('consumption', 0))
-            if consumption > 0:
+            consumption = float(self.raw_data.get('consumption', 0) or 0)
+            if 'consumption' in self.raw_data and self.raw_data.get('consumption') is not None and consumption >= 0:  # 缺失不入选(空数据不得满分),真零入选
                 self.add_indicator(FundamentalIndicator(
                     name="CONSUMPTION",
                     value=consumption,
@@ -113,8 +113,8 @@ class FuturesFundamentalData(FundamentalDataBase):
                     description="消费量：衡量需求水平"
                 ))
 
-            import_export = float(self.raw_data.get('import_export', 0))
-            if import_export != 0:
+            import_export = float(self.raw_data.get('import_export', 0) or 0)
+            if 'import_export' in self.raw_data and self.raw_data.get('import_export') is not None and import_export == import_export:  # 缺失不入选(空数据不得满分),真零入选
                 self.add_indicator(FundamentalIndicator(
                     name="IMPORT_EXPORT",
                     value=import_export,
@@ -124,8 +124,8 @@ class FuturesFundamentalData(FundamentalDataBase):
                     description="进出口量：衡量对外贸易对供需的影响"
                 ))
 
-            seasonal_factor = float(self.raw_data.get('seasonal_factor', 0))
-            if seasonal_factor != 0:
+            seasonal_factor = float(self.raw_data.get('seasonal_factor', 0) or 0)
+            if 'seasonal_factor' in self.raw_data and self.raw_data.get('seasonal_factor') is not None and seasonal_factor == seasonal_factor:  # 缺失不入选(空数据不得满分),真零入选
                 self.add_indicator(FundamentalIndicator(
                     name="SEASONAL_FACTOR",
                     value=seasonal_factor,
@@ -135,8 +135,8 @@ class FuturesFundamentalData(FundamentalDataBase):
                     description="季节性因子：衡量季节性对价格的影响"
                 ))
 
-            macro_indicator = float(self.raw_data.get('macro_indicator', 0))
-            if macro_indicator != 0:
+            macro_indicator = float(self.raw_data.get('macro_indicator', 0) or 0)
+            if 'macro_indicator' in self.raw_data and self.raw_data.get('macro_indicator') is not None and macro_indicator == macro_indicator:  # 缺失不入选(空数据不得满分),真零入选
                 self.add_indicator(FundamentalIndicator(
                     name="MACRO_INDICATOR",
                     value=macro_indicator,
@@ -177,23 +177,24 @@ class FuturesFundamentalData(FundamentalDataBase):
             return self._score
 
         if not self._indicators:
-            self._score = 0.0
-            return self._score
+            return None  # 无指标未评估,不报0分极差
 
         total_weight = 0.0
         weighted_score = 0.0
 
         for indicator in self._indicators.values():
             normalized_score = indicator.get_normalized_value()
+            if normalized_score is None or not (indicator.weight and indicator.weight > 0):
+                continue  # 未评估指标不以0分参与评分
             weighted_score += normalized_score * indicator.weight
             total_weight += indicator.weight
 
         if total_weight > 0:
-            self._score = weighted_score / total_weight
+            self._score = weighted_score / total_weight * 100  # 0-100量纲与等级阈值一致
         else:
-            self._score = 0.0
+            return None  # 无有效指标未评估
 
-        logger.debug(f"期货基本面评分: {self.symbol} = {self._score:.2f}")
+        logger.debug(f"期货基本面评分: {self.symbol} = {self._score}")
         return self._score
 
     def get_score_level(self) -> FundamentalScoreLevel:
@@ -202,7 +203,8 @@ class FuturesFundamentalData(FundamentalDataBase):
             return self._score_level
 
         score = self.get_score()
-
+        if score is None:
+            return FundamentalScoreLevel.UNKNOWN
         if score >= 80:
             self._score_level = FundamentalScoreLevel.EXCELLENT
         elif score >= 60:
@@ -265,10 +267,12 @@ class FuturesFundamentalData(FundamentalDataBase):
             indicator = self.get_indicator(indicator_name)
             if indicator:
                 normalized_score = indicator.get_normalized_value()
+                if normalized_score is None or not (indicator.weight and indicator.weight > 0):
+                    continue  # 未评估指标不以0分参与评分
                 weighted_score += normalized_score * indicator.weight
                 total_weight += indicator.weight
 
-        return weighted_score / total_weight if total_weight > 0 else 0.0
+        return weighted_score / total_weight if total_weight > 0 else None  # 无有效指标未评估
 
     def get_supply_demand_score(self) -> float:
         """获取供需评分（基于库存、供需比、产量、消费量）"""
@@ -280,28 +284,30 @@ class FuturesFundamentalData(FundamentalDataBase):
             indicator = self.get_indicator(indicator_name)
             if indicator:
                 normalized_score = indicator.get_normalized_value()
+                if normalized_score is None or not (indicator.weight and indicator.weight > 0):
+                    continue  # 未评估指标不以0分参与评分
                 weighted_score += normalized_score * indicator.weight
                 total_weight += indicator.weight
 
-        return weighted_score / total_weight if total_weight > 0 else 0.0
+        return weighted_score / total_weight if total_weight > 0 else None  # 无有效指标未评估
 
     def get_market_sentiment_score(self) -> float:
         """获取市场情绪评分（基于基差）"""
         indicator = self.get_indicator("BASIS")
         if indicator:
             return indicator.get_normalized_value()
-        return 0.0
+        return None  # 指标缺失未评估
 
     def get_seasonal_score(self) -> float:
         """获取季节性评分"""
         indicator = self.get_indicator("SEASONAL_FACTOR")
         if indicator:
             return indicator.get_normalized_value()
-        return 0.0
+        return None  # 指标缺失未评估
 
     def get_macro_score(self) -> float:
         """获取宏观评分"""
         indicator = self.get_indicator("MACRO_INDICATOR")
         if indicator:
             return indicator.get_normalized_value()
-        return 0.0
+        return None  # 指标缺失未评估

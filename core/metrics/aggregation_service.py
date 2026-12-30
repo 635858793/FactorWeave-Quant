@@ -110,10 +110,11 @@ class MetricsAggregationService:
                 "timestamp": time.time()
             })
 
-            self.resource_metrics["disk"].append({
-                "value": event.disk_percent,
-                "timestamp": time.time()
-            })
+            if event.disk_percent is not None:
+                self.resource_metrics["disk"].append({
+                    "value": event.disk_percent,
+                    "timestamp": time.time()
+                })
 
             # 检查是否超过阈值
             self._check_resource_thresholds(event)
@@ -404,9 +405,12 @@ class MetricsAggregationService:
         with self._lock:
             # 获取最近的资源指标
             recent_resources = {}
+            _now = time.time()
+            _oldest = None
             for resource_type, metrics in self.resource_metrics.items():
-                if metrics:
+                if metrics and _now - metrics[-1]["timestamp"] <= 600:
                     recent_resources[resource_type] = metrics[-1]["value"]
+                    _oldest = metrics[-1]["timestamp"] if _oldest is None else min(_oldest, metrics[-1]["timestamp"])
 
             # 获取聚合的应用指标
             app_metrics = self._aggregate_app_metrics()
@@ -414,7 +418,9 @@ class MetricsAggregationService:
             return {
                 "resources": recent_resources,
                 "applications": app_metrics,
-                "timestamp": time.time()
+                # 数据自身时间戳,不盖当前时间冒充新鲜;无新鲜数据=None
+                "timestamp": _oldest,
+                "age_seconds": (_now - _oldest) if _oldest is not None else None,
             }
 
     def dispose(self) -> None:

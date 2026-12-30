@@ -156,7 +156,9 @@ class PluginInfo:
     dependencies: List[str]
     plugin_type: Optional[PluginType] = None
     category: Optional[PluginCategory] = None
-    capabilities: Dict[str, Any] = field(default_factory=dict)  # 添加capabilities参数
+    capabilities: Dict[str, Any] = field(default_factory=dict)
+    instance: Any = field(default=None, repr=False)  # 实例引用(卸载/健康检查用)
+    id: Optional[str] = None  # 注册键(plugin_name)
 
     @property
     def enabled(self) -> bool:
@@ -165,11 +167,9 @@ class PluginInfo:
 
     @enabled.setter
     def enabled(self, value: bool):
-        """设置插件启用状态"""
-        if value:
-            self.status = PluginStatus.ENABLED
-        else:
-            self.status = PluginStatus.DISABLED
+        """设置插件启用状态;ERROR等状态不被覆盖伪装成禁用"""
+        if self.status in (PluginStatus.ENABLED, PluginStatus.DISABLED, PluginStatus.LOADED):
+            self.status = PluginStatus.ENABLED if value else PluginStatus.DISABLED
 
     @property
     def type(self) -> Optional[PluginType]:
@@ -177,8 +177,7 @@ class PluginInfo:
         return self.plugin_type
 
     def to_dict(self) -> Dict[str, Any]:
-        """转换为字典"""
-        result = asdict(self)
+        result = asdict(self); result.pop('instance', None)
         result['status'] = self.status.value
         if self.plugin_type:
             result['plugin_type'] = self.plugin_type.value
@@ -634,7 +633,7 @@ class PluginManager:
     def _update_plugin_status_in_db(self, plugin_name: str, new_status: PluginStatus, reason: str = ""):
         """更新数据库中的插件状态"""
         if not self.db_service:
-            return
+            return False
 
         try:
             from db.models.plugin_models import PluginStatus as DbPluginStatus
@@ -648,11 +647,15 @@ class PluginManager:
                 PluginStatus.ERROR: DbPluginStatus.ERROR
             }
 
-            db_status = status_mapping.get(new_status, DbPluginStatus.LOADED)
-            self.db_service.update_plugin_status(plugin_name, db_status, reason)
+            if new_status not in status_mapping:
+                logger.warning(f" 未知插件状态不映射LOADED写DB: {plugin_name} {new_status}")
+                return False
+            return bool(self.db_service.update_plugin_status(
+                plugin_name, status_mapping[new_status], reason))
 
         except Exception as e:
             logger.warning(f" 更新数据库插件状态失败 {plugin_name}: {e}")
+            return False
 
     def _sync_all_plugins_with_db(self):
         """同步所有插件的状态与数据库"""
@@ -667,7 +670,6 @@ class PluginManager:
                     if db_status and db_status != PluginStatus.UNLOADED:
                         # 更新插件状态
                         plugin_info.status = db_status
-                        plugin_info.enabled = (db_status == PluginStatus.ENABLED)
                         logger.debug(f"从数据库同步插件状态: {plugin_name} -> {db_status.value}")
 
                 except Exception as e:
@@ -699,7 +701,8 @@ class PluginManager:
             # 同步插件状态到数据库（新增/更新/删除孤儿）
             try:
                 sync_result = self.sync_db_with_real_plugins()
-                logger.info(f"插件状态已同步到数据库，共 {len(sync_result)} 项")
+                _ok_n = sum(1 for v in (sync_result or {}).values() if v)
+                logger.info(f"插件状态已同步到数据库，成功 {_ok_n}/{len(sync_result or {})} 项")
             except Exception as e:
                 logger.error(f"同步插件状态到数据库失败: {e}")
 
@@ -910,6 +913,27 @@ class PluginManager:
         except Exception as e:
             logger.error(f"从数据库加载数据源配置失败: {e}")
 
+    def _rollback_data_source_load(self, name, plugin_info) -> None:
+        """加载事务回滚:逆序注销各注册面并清理本地状态。"""
+        pid = getattr(plugin_info, 'id', name)
+        try:
+            from .services.unified_data_manager import get_unified_data_manager
+            um = get_unified_data_manager()
+            if um is not None and hasattr(um, 'unregister_data_source_plugin'):
+                um.unregister_data_source_plugin(pid)
+        except Exception as e:
+            logger.warning(f"回滚注销统一数据管理器失败 {pid}: {e}")
+        try:
+            if self.data_manager:
+                self.data_manager.unregister_plugin_data_source(pid)
+        except Exception as e:
+            logger.warning(f"回滚注销数据管理器失败 {pid}: {e}")
+        self.data_source_plugins.pop(pid, None)
+        try:
+            self.unload_plugin(name)
+        except Exception as e:
+            logger.warning(f"回滚卸载插件失败 {name}: {e}")
+
     def load_data_source_plugin(self, plugin_path: str) -> bool:
         """
         加载数据源插件（Task 1.3 新增方法）
@@ -926,8 +950,11 @@ class PluginManager:
                 from .plugin_types import PluginType, is_data_source_plugin
                 from .data_source_extensions import IDataSourcePlugin, validate_plugin_interface, DataSourcePluginAdapter
 
-                # 复用现有的插件加载机制
-                plugin_info = self._load_plugin_from_path(plugin_path)
+                _pp = Path(plugin_path)
+                _name = f"data_sources.{_pp.parent.name}.{_pp.stem}" if _pp.parent.name not in ('data_sources','') else f"data_sources.{_pp.stem}"
+                if not self.load_plugin(_name, _pp):
+                    return False
+                plugin_info = self.enhanced_plugins.get(_name)
 
                 if plugin_info is None:
                     logger.error(f"无法加载插件: {plugin_path}")
@@ -936,16 +963,19 @@ class PluginManager:
                 # 检查是否为数据源插件类型
                 if not is_data_source_plugin(plugin_info.plugin_type):
                     logger.error(f"插件类型不是数据源插件: {plugin_info.plugin_type}")
+                    self._rollback_data_source_load(_name, plugin_info)
                     return False
 
                 # 验证插件是否实现了IDataSourcePlugin接口
                 if not isinstance(plugin_info.instance, IDataSourcePlugin):
                     logger.error(f"插件未实现IDataSourcePlugin接口: {plugin_info.id}")
+                    self._rollback_data_source_load(_name, plugin_info)
                     return False
 
                 # 验证插件接口
                 if not validate_plugin_interface(plugin_info.instance):
                     logger.error(f"插件接口验证失败: {plugin_info.id}")
+                    self._rollback_data_source_load(_name, plugin_info)
                     return False
 
                 # 注册到数据管理器
@@ -953,9 +983,11 @@ class PluginManager:
                     if not self.data_manager.register_plugin_data_source(
                             plugin_info.id, plugin_info.instance):
                         logger.error(f"插件注册到数据管理器失败: {plugin_info.id}")
+                        self._rollback_data_source_load(_name, plugin_info)
                         return False
 
-                # 新增：同时注册到统一数据管理器的路由器
+                # 新增：同时注册到统一数据管理器的路由器(必需注册面,失败回滚)
+                success = False
                 try:
                     from .services.unified_data_manager import get_unified_data_manager
                     from .data_source_extensions import DataSourcePluginAdapter, IDataSourcePlugin
@@ -982,19 +1014,19 @@ class PluginManager:
                                 weight=1.0
                             )
 
-                            if success:
-                                logger.info(f" 数据源插件注册到统一数据管理器成功: {plugin_info.id}")
-                            else:
-                                logger.warning(f" 数据源插件注册到统一数据管理器失败: {plugin_info.id}")
-
-                        # 可观测性：如果实现了接口但未注册成功，明确报警
-                        if isinstance(plugin_info.instance, IDataSourcePlugin) and not success:
-                            logger.error(f" 已实现IDataSourcePlugin但未注册成功: id={plugin_info.id}, class={type(plugin_info.instance).__name__}")
-                        else:
-                            logger.debug(f"统一数据管理器不可用或缺少register_data_source_plugin方法，跳过路由器注册: {plugin_info.id}")
-
+                            if not success:
+                                logger.error(f"数据源插件注册到统一数据管理器失败: {plugin_info.id}")
+                                self._rollback_data_source_load(_name, plugin_info)
+                                return False
+                            logger.info(f"数据源插件注册到统一数据管理器成功: {plugin_info.id}")
+                    else:
+                        logger.error("统一数据管理器不可用,插件未路由,不报完整成功")
+                        self._rollback_data_source_load(_name, plugin_info)
+                        return False
                 except Exception as e:
-                    logger.error(f" 注册到统一数据管理器异常 {plugin_info.id}: {e}")
+                    logger.error(f"注册到统一数据管理器异常 {plugin_info.id}: {e}")
+                    self._rollback_data_source_load(_name, plugin_info)
+                    return False
 
                 # 存储到数据源插件字典
                 self.data_source_plugins[plugin_info.id] = plugin_info
@@ -1030,51 +1062,61 @@ class PluginManager:
                     return False
 
                 plugin_info = self.data_source_plugins[plugin_id]
-
+                _failures = []
+                unified_manager = None
                 logger.info(f"开始卸载数据源插件: {plugin_id}")
 
                 # 1. 断开插件连接
                 try:
                     if hasattr(plugin_info.instance, 'disconnect'):
-                        plugin_info.instance.disconnect()
+                        if plugin_info.instance.disconnect() is False:
+                            _failures.append('disconnect')
                         logger.info(f"插件连接已断开: {plugin_id}")
                 except Exception as e:
-                    logger.warning(f"断开插件连接失败 {plugin_id}: {str(e)}")
+                    _failures.append(f"disconnect:{e}"); logger.warning(f"断开插件连接失败 {plugin_id}: {str(e)}")
 
                 # 2. 从TET框架注销
                 try:
                     from .services.unified_data_manager import get_unified_data_manager
                     unified_manager = get_unified_data_manager()
                     if unified_manager and hasattr(unified_manager, 'tet_pipeline') and unified_manager.tet_pipeline:
-                        unified_manager.tet_pipeline.unregister_plugin(plugin_id)
+                        if unified_manager.tet_pipeline.unregister_plugin(plugin_id) is False:
+                            _failures.append('tet_unregister')
                         logger.info(f"插件从TET框架注销成功: {plugin_id}")
                 except Exception as e:
-                    logger.warning(f"从TET框架注销失败 {plugin_id}: {str(e)}")
+                    _failures.append(f"tet:{e}"); logger.warning(f"从TET框架注销失败 {plugin_id}: {str(e)}")
 
                 # 3. 从统一数据管理器注销
                 try:
                     if unified_manager and hasattr(unified_manager, 'unregister_data_source_plugin'):
-                        unified_manager.unregister_data_source_plugin(plugin_id)
+                        if unified_manager.unregister_data_source_plugin(plugin_id) is False:
+                            _failures.append('udm_unregister')
                         logger.info(f"插件从统一数据管理器注销成功: {plugin_id}")
                 except Exception as e:
-                    logger.warning(f"从统一数据管理器注销失败 {plugin_id}: {str(e)}")
+                    _failures.append(f"udm:{e}"); logger.warning(f"从统一数据管理器注销失败 {plugin_id}: {str(e)}")
 
                 # 4. 从数据管理器注销
                 if self.data_manager:
                     try:
-                        self.data_manager.unregister_plugin_data_source(plugin_id)
+                        if self.data_manager.unregister_plugin_data_source(plugin_id) is False:
+                            _failures.append('data_manager_unregister')
                         logger.info(f"插件从数据管理器注销成功: {plugin_id}")
                     except Exception as e:
-                        logger.warning(f"从数据管理器注销失败 {plugin_id}: {str(e)}")
+                        _failures.append(f"data_manager:{e}"); logger.warning(f"从数据管理器注销失败 {plugin_id}: {str(e)}")
 
                 # 5. 清理插件实例
                 try:
                     if hasattr(plugin_info.instance, 'cleanup'):
-                        plugin_info.instance.cleanup()
+                        if plugin_info.instance.cleanup() is False:
+                            _failures.append('cleanup')
                         logger.info(f"插件资源清理完成: {plugin_id}")
                 except Exception as e:
-                    logger.warning(f"插件资源清理失败 {plugin_id}: {str(e)}")
+                    _failures.append(f"cleanup:{e}"); logger.warning(f"插件资源清理失败 {plugin_id}: {str(e)}")
 
+                if _failures:
+                    # 注销未确认:保留管理引用作 tombstone 可重试,不报卸载成功
+                    logger.error(f"数据源插件卸载未确认 {plugin_id}: {_failures}")
+                    return False
                 # 6. 从插件字典中移除
                 del self.data_source_plugins[plugin_id]
 
@@ -1126,22 +1168,13 @@ class PluginManager:
             plugin_info = self.data_source_plugins[plugin_id]
             plugin_path = getattr(plugin_info, 'path', None)
 
-            # 卸载现有插件
+            if not plugin_path or not os.path.exists(str(plugin_path)):
+                logger.error(f"找不到插件文件,保留旧插件不卸载: {plugin_id}")
+                return False
             if not self.unload_data_source_plugin(plugin_id):
                 logger.error(f"卸载插件失败: {plugin_id}")
                 return False
-
-            # 重新加载插件
-            if plugin_path:
-                return self.load_data_source_plugin_from_file(plugin_path)
-            else:
-                # 尝试从默认位置重新加载
-                plugin_file = f"plugins/data_sources/{plugin_id}.py"
-                if os.path.exists(plugin_file):
-                    return self.load_data_source_plugin_from_file(plugin_file)
-                else:
-                    logger.error(f"找不到插件文件: {plugin_id}")
-                    return False
+            return self.load_data_source_plugin(plugin_path)
 
         except Exception as e:
             logger.error(f"重新加载数据源插件失败 {plugin_id}: {str(e)}")
@@ -1179,17 +1212,20 @@ class PluginManager:
                 if hasattr(unified_manager, 'set_data_source_priority'):
                     # 将目标插件设为最高优先级
                     current_priorities = unified_manager.get_data_source_priorities()
-                    stock_priorities = current_priorities.get('stock', [])
+                    stock_priorities = list(current_priorities.get('stock_a', []))
 
-                    # 移除目标插件（如果存在）
                     if to_plugin_id in stock_priorities:
                         stock_priorities.remove(to_plugin_id)
 
-                    # 将目标插件设为第一优先级
                     new_priorities = [to_plugin_id] + stock_priorities
-                    unified_manager.set_data_source_priority('stock', new_priorities)
+                    if not unified_manager.set_data_source_priority('stock_a', new_priorities):
+                        logger.error("数据源优先级同步失败,切换未生效")
+                        return False
 
                     logger.info(f"数据源优先级已更新: {new_priorities}")
+                else:
+                    logger.error("统一数据管理器无 set_data_source_priority,切换未生效")
+                    return False
 
                 # 发送切换事件
                 if self.event_bus:
@@ -1344,81 +1380,18 @@ class PluginManager:
             return []
 
     def enable_data_source_plugin(self, plugin_id: str) -> bool:
-        """
-        启用数据源插件
-
-        Args:
-            plugin_id: 插件ID
-
-        Returns:
-            bool: 启用是否成功
-        """
-        try:
-            with self._data_source_lock:
-                if plugin_id not in self.data_source_plugins:
-                    logger.error(f"数据源插件不存在: {plugin_id}")
-                    return False
-
-                plugin_info = self.data_source_plugins[plugin_id]
-
-                # 更新插件状态
-                plugin_info.enabled = True
-
-                # 如果数据管理器中已注册，确保其健康状态（使用异步连接）
-                if self.data_manager and plugin_id in self.data_manager._plugin_data_sources:
-                    adapter = self.data_manager._plugin_data_sources[plugin_id]
-                    if not adapter.is_connected():
-                        # 异步连接，不阻塞主线程
-                        plugin = adapter.plugin
-                        if hasattr(plugin, 'connect_async'):
-                            plugin.connect_async()
-                            logger.info(f"数据源插件 {plugin_id} 已启动异步连接")
-
-                # 发送启用信号
-                self._emit_signal(self.plugin_enabled, plugin_id)
-
-                logger.info(f"数据源插件已启用: {plugin_id}")
-                return True
-
-        except Exception as e:
-            logger.error(f"启用数据源插件失败 {plugin_id}: {str(e)}")
+        """委托统一启停事务,禁止第二套状态"""
+        if plugin_id not in self.plugin_instances:
+            logger.error(f"数据源插件不存在: {plugin_id}")
             return False
+        return self.enable_plugin(plugin_id)
 
     def disable_data_source_plugin(self, plugin_id: str) -> bool:
-        """
-        禁用数据源插件
-
-        Args:
-            plugin_id: 插件ID
-
-        Returns:
-            bool: 禁用是否成功
-        """
-        try:
-            with self._data_source_lock:
-                if plugin_id not in self.data_source_plugins:
-                    logger.error(f"数据源插件不存在: {plugin_id}")
-                    return False
-
-                plugin_info = self.data_source_plugins[plugin_id]
-
-                # 更新插件状态
-                plugin_info.enabled = False
-
-                # 如果数据管理器中已注册，断开连接
-                if self.data_manager and plugin_id in self.data_manager._plugin_data_sources:
-                    adapter = self.data_manager._plugin_data_sources[plugin_id]
-                    adapter.disconnect()
-
-                # 发送禁用信号
-                self._emit_signal(self.plugin_disabled, plugin_id)
-
-                logger.info(f"数据源插件已禁用: {plugin_id}")
-                return True
-
-        except Exception as e:
-            logger.error(f"禁用数据源插件失败 {plugin_id}: {str(e)}")
+        """委托统一启停事务,禁止第二套状态"""
+        if plugin_id not in self.plugin_instances:
+            logger.error(f"数据源插件不存在: {plugin_id}")
             return False
+        return self.disable_plugin(plugin_id)
 
     def get_plugin_health_status(self, plugin_id: str) -> Dict[str, Any]:
         """
@@ -1618,8 +1591,10 @@ class PluginManager:
         try:
             # 检查插件是否已加载
             if plugin_name in self.loaded_plugins:
-                # R292 修复: 幂等重复加载分支为正常路径, 原 WARNING 级别误用
-                # (与 L1990 成功日志 info 约定不一致, 且启动时刷屏掩盖真实告警)
+                _old_path = (self.plugin_metadata.get(plugin_name) or {}).get('path')
+                if _old_path and str(plugin_path) != str(_old_path):
+                    logger.error(f"插件同名不同路径拒绝静默沿用旧实例: {plugin_name} {_old_path} != {plugin_path}")
+                    return False
                 logger.info(f"插件已加载: {plugin_name}")
                 return True
 
@@ -1652,7 +1627,9 @@ class PluginManager:
                                 try:
                                     parent_spec.loader.exec_module(parent_module)
                                 except Exception as e:
-                                    logger.warning(f"加载父包 {parent_name} 时出错: {e}")
+                                    sys.modules.pop(parent_name, None)
+                                    logger.error(f"加载父包 {parent_name} 失败,中止: {e}")
+                                    return False
                     current_path = current_path.parent
 
             sys.modules[plugin_name] = module  # 将模块添加到sys.modules，确保可以被导入
@@ -1662,13 +1639,17 @@ class PluginManager:
             if "." in plugin_name:
                 module.__package__ = plugin_name.rsplit(".", 1)[0]
 
-            # 执行模块
-            spec.loader.exec_module(module)
-
-            # 查找插件类
+            try:
+                spec.loader.exec_module(module)
+            except Exception:
+                if sys.modules.get(plugin_name) is module:
+                    sys.modules.pop(plugin_name, None)
+                raise
             plugin_class = self._find_plugin_class(module)
             if plugin_class is None:
                 logger.error(f"未找到插件类: {plugin_name}")
+                if sys.modules.get(plugin_name) is module:
+                    sys.modules.pop(plugin_name, None)
                 return False
 
             # 获取插件元数据
@@ -1679,6 +1660,8 @@ class PluginManager:
                 plugin_instance = plugin_class()
             except Exception as e:
                 # 如果是抽象类或接口，跳过
+                if sys.modules.get(plugin_name) is module:
+                    sys.modules.pop(plugin_name, None)
                 if "Can't instantiate abstract class" in str(e):
                     logger.debug(f"跳过抽象类或接口: {plugin_name}")
                     return False
@@ -1720,13 +1703,28 @@ class PluginManager:
                 # 兼容：旧方式提取元数据
                 metadata = self._get_plugin_metadata(plugin_class)
 
+            # DB期望状态先行:DISABLED只登记元数据,不初始化/不连接/不路由
+            _db_disabled = False
+            try:
+                if self.db_service:
+                    _st = self.db_service.get_plugin_status(plugin_name)
+                    _db_disabled = bool(_st) and str(getattr(_st, 'value', _st)).lower() == 'disabled'
+            except Exception as _e:
+                # 期望状态读失败 fail-closed: 只登记不初始化不路由, 防禁用复活
+                _db_disabled = True
+                metadata = dict(metadata or {}); metadata['desired_state_unknown'] = str(_e)
+                logger.error(f"读取插件DB期望状态失败,按禁用处理 {plugin_name}: {_e}")
+            if _db_disabled:
+                logger.info(f"插件DB已禁用,只登记不初始化不路由: {plugin_name}")
             # 保存插件信息
             self.loaded_plugins[plugin_name] = module
             self.plugin_instances[plugin_name] = plugin_instance
             self.plugin_metadata[plugin_name] = metadata
 
             # 初始化（V2：使用 DB 配置 JSON；否则保持旧逻辑）
-            if hasattr(plugin_instance, 'initialize'):
+            if _db_disabled:
+                pass
+            elif hasattr(plugin_instance, 'initialize'):
                 try:
                     if v2_info is not None:
                         # 从数据库获取配置（按 module 名称作为唯一键）
@@ -1738,15 +1736,14 @@ class PluginManager:
                         if ok is False:
                             raise RuntimeError(f"插件初始化返回失败: {plugin_name}")
                     else:
-                        # 旧逻辑：不再传入 PluginContext，使用 config=None
                         try:
-                            plugin_instance.initialize(config=None)
-                        except TypeError:
-                            # 兼容调用：某些旧插件需要 context，尝试无参调用
-                            try:
-                                plugin_instance.initialize()
-                            except TypeError:
-                                logger.warning(f"旧式插件需要上下文，已跳过初始化: {plugin_name}")
+                            _ok = plugin_instance.initialize(config=None)
+                        except TypeError as _te:
+                            if 'config' not in str(_te) and 'unexpected keyword' not in str(_te) and 'positional' not in str(_te):
+                                raise  # initialize内部TypeError不得误触发双重初始化
+                            _ok = plugin_instance.initialize()
+                        if _ok is False:
+                            raise RuntimeError(f"插件初始化返回失败: {plugin_name}")
                 except Exception as e:
                     logger.error(f"插件初始化失败 {plugin_name}: {e}")
                     self.loaded_plugins.pop(plugin_name,None); self.plugin_instances.pop(plugin_name,None)
@@ -1846,23 +1843,26 @@ class PluginManager:
                     plugin_author = getattr(plugin_instance, 'author', '未知作者')
                     plugin_version = getattr(plugin_instance, 'version', '1.0.0')
 
+                _reg_errors = []
                 plugin_info = PluginInfo(
                     name=plugin_display_name,  # 使用中文显示名称
                     version=plugin_version,
                     description=plugin_description,
                     author=plugin_author,
                     path=str(plugin_path),
-                    status=PluginStatus.LOADED,  # 插件加载完成后状态为LOADED
+                    status=PluginStatus.DISABLED if _db_disabled else PluginStatus.LOADED,
                     config=metadata or {},
                     dependencies=getattr(plugin_instance, 'dependencies', []),
                     plugin_type=plugin_type,
-                    category=category
+                    category=category,
+                    instance=plugin_instance,
+                    id=plugin_name
                 )
 
                 self.enhanced_plugins[plugin_name] = plugin_info
 
-                # 检查是否为数据源插件并添加到data_source_plugins
-                if self._is_data_source_plugin(plugin_instance, plugin_type):
+                # 检查是否为数据源插件并添加到data_source_plugins(禁用不注册不路由)
+                if not _db_disabled and self._is_data_source_plugin(plugin_instance, plugin_type):
                     with self._data_source_lock:
                         try:
                             self.data_source_plugins[plugin_name] = plugin_info
@@ -1877,11 +1877,14 @@ class PluginManager:
                                 if success:
                                     logger.info(f" 数据源插件注册到数据管理器成功: {plugin_name}")
                                 else:
-                                    logger.warning(f" 数据源插件注册到数据管理器失败: {plugin_name}")
+                                    _reg_errors.append('data_manager注册失败')
+                                    logger.error(f" 数据源插件注册到数据管理器失败: {plugin_name}")
                             except Exception as e:
+                                _reg_errors.append(f'data_manager注册异常:{e}')
                                 logger.error(f" 数据源插件注册到数据管理器异常 {plugin_name}: {e}")
 
                         # 同时注册到统一数据管理器的路由器
+                        success = None
                         try:
                             from .services.unified_data_manager import get_unified_data_manager
                             from .data_source_extensions import DataSourcePluginAdapter, IDataSourcePlugin
@@ -1915,7 +1918,8 @@ class PluginManager:
                                     if success:
                                         logger.info(f" 数据源插件注册到统一数据管理器成功: {plugin_name}")
                                     else:
-                                        logger.warning(f" 数据源插件注册到统一数据管理器失败: {plugin_name}")
+                                        _reg_errors.append('路由器注册失败')
+                                        logger.error(f" 数据源插件注册到统一数据管理器失败: {plugin_name}")
 
                                 # 可观测性：如果实现了接口但未注册成功，明确报警
                                 if isinstance(plugin_instance, IDataSourcePlugin) and not success:
@@ -1924,6 +1928,7 @@ class PluginManager:
                                     logger.debug(f"统一数据管理器不可用或缺少register_data_source_plugin方法，跳过路由器注册: {plugin_name}")
 
                         except Exception as e:
+                            _reg_errors.append(f'路由器注册异常:{e}')
                             logger.error(f" 注册到统一数据管理器路由器异常 {plugin_name}: {e}")
 
                 # 同步到数据库
@@ -1936,10 +1941,17 @@ class PluginManager:
                     if plugin_name not in self.plugins_by_type[plugin_type]:
                         self.plugins_by_type[plugin_type].append(plugin_name)
 
+                if _reg_errors:
+                    plugin_info.status = PluginStatus.ERROR
+                    plugin_info.config = dict(plugin_info.config or {})
+                    plugin_info.config['registration_errors'] = _reg_errors
+                    logger.error(f"插件部分注册失败,标ERROR不报全成功: {plugin_name} {_reg_errors}")
+                    return False
                 logger.debug(f"已创建插件信息对象: {plugin_name}, 类型: {plugin_type}")
 
             except Exception as e:
-                logger.warning(f"创建插件信息对象失败 {plugin_name}: {e}")
+                logger.error(f"创建插件信息对象失败 {plugin_name}: {e}")
+                return False
 
             logger.info(f"插件加载成功: {plugin_name}")
             return True
@@ -1967,15 +1979,23 @@ class PluginManager:
                 except Exception: pass
         with self._data_source_lock:
             self.data_source_plugins.pop(plugin_name,None)
-        # 从统一路由器注销(若支持)
         try:
             from .services.unified_data_manager import get_unified_data_manager
             um=get_unified_data_manager()
             for meth in ('unregister_data_source_plugin','unregister_plugin','remove_data_source_plugin'):
                 fn=getattr(um,meth,None) if um else None
-                if callable(fn): fn(plugin_name); break
+                if callable(fn):
+                    if fn(plugin_name) is False:
+                        errors.append('路由器注销返回失败')
+                    break
         except Exception as e:
-            logger.debug(f"路由器注销跳过 {plugin_name}: {e}")
+            errors.append(f'路由器注销异常: {e}')
+        if self.data_manager and hasattr(self.data_manager, 'unregister_plugin_data_source'):
+            try:
+                if self.data_manager.unregister_plugin_data_source(plugin_name) is False:
+                    errors.append('data_manager注销返回失败')
+            except Exception as e:
+                errors.append(f'data_manager注销异常: {e}')
         return errors
 
     def unload_plugin(self, plugin_name: str) -> bool:
@@ -1995,7 +2015,16 @@ class PluginManager:
         for names in self.plugins_by_type.values():
             if plugin_name in names: names.remove(plugin_name)
         sys.modules.pop(plugin_name,None)
-        self._update_plugin_status_in_db(plugin_name,PluginStatus.UNLOADED,"用户卸载")
+        # 期望状态保留:已禁用插件cleanup/unload不得改写UNLOADED致重启复活
+        _was_disabled = False
+        try:
+            if self.db_service:
+                _was_disabled = str(getattr(self.db_service.get_plugin_status(plugin_name), 'value', '')).lower() == 'disabled'
+        except Exception:
+            _was_disabled = True  # 读失败不覆写期望状态防复活
+        if not _was_disabled and self.db_service:
+            if not self._update_plugin_status_in_db(plugin_name,PluginStatus.UNLOADED,"用户卸载"):
+                errors.append('DB状态落盘失败')
         if errors:
             logger.error(f"插件卸载清理失败 {plugin_name}: {errors}")
             return False
@@ -2017,9 +2046,12 @@ class PluginManager:
             return None
         return self.plugin_instances.get(plugin_name)
 
-    def get_all_plugins(self) -> Dict[str, Any]:
-        """获取所有插件实例"""
-        return self.plugin_instances.copy()
+    def get_all_plugins(self, include_disabled: bool = False) -> Dict[str, Any]:
+        """默认只返可用实例(与get_plugin同口径),禁用/错误不被同步复活"""
+        if include_disabled:
+            return self.plugin_instances.copy()
+        return {n: i for n in list(self.plugin_instances)
+                if (i := self.get_plugin(n)) is not None}
 
     def get_all_enhanced_plugins(self) -> Dict[str, PluginInfo]:
         """获取所有增强插件信息"""
@@ -2068,12 +2100,14 @@ class PluginManager:
             bool: 是否重新加载成功
         """
         try:
-            # 先卸载插件
+            info=self.enhanced_plugins.get(plugin_name)
+            _meta_path=(self.plugin_metadata.get(plugin_name) or {}).get('path')
+            plugin_path = Path(info.path) if info and info.path else (Path(_meta_path) if _meta_path else self.plugin_dir / (plugin_name.replace('.', '/') + '.py'))
+            if not plugin_path.exists():
+                logger.error(f"重载路径不存在,保留旧插件: {plugin_path}")
+                return False
             if not self.unload_plugin(plugin_name):
                 return False
-
-            info=self.enhanced_plugins.get(plugin_name)
-            plugin_path = Path(info.path) if info and info.path else self.plugin_dir / (plugin_name.replace('.', '/') + '.py')
             if plugin_path.is_dir(): plugin_path = plugin_path / '__init__.py'
             return self.load_plugin(plugin_name, plugin_path)
 
@@ -2284,7 +2318,7 @@ class PluginManager:
             **kwargs: 关键字参数
         """
         try:
-            for plugin_name, plugin in self.plugin_instances.items():
+            for plugin_name, plugin in self.get_all_plugins().items():
                 try:
                     if hasattr(plugin, 'on_event'):
                         plugin.on_event(event_name, *args, **kwargs)
@@ -2314,7 +2348,7 @@ class PluginManager:
         try:
             matching_plugins = []
 
-            for plugin_name, plugin in self.plugin_instances.items():
+            for plugin_name, plugin in self.get_all_plugins().items():
                 metadata = self.plugin_metadata.get(plugin_name, {})
                 # 检查两种可能的字段名
                 plugin_meta_type = metadata.get('plugin_type') or metadata.get('type')
@@ -2339,10 +2373,31 @@ class PluginManager:
             return []
 
     def cleanup(self) -> None:
+        _failed = []
         for name in list(self.plugin_instances.keys()):
-            self.unload_plugin(name)
+            if not self.unload_plugin(name):
+                _failed.append(name)
+        for _n in list(self.loaded_plugins):
+            sys.modules.pop(_n, None)
         self.loaded_plugins.clear(); self.plugin_instances.clear(); self.plugin_metadata.clear()
+        self.enhanced_plugins.clear(); self.data_source_plugins.clear(); self.plugins_by_type.clear()
+        if _failed:
+            logger.error(f"插件管理器清理部分失败: {_failed}")
         logger.info("插件管理器清理完成")
+
+    def _resolve_udm(self):
+        """只取已存在UDM实例(fallback或容器已注册),不为启停新构造"""
+        try:
+            import core.services.unified_data_manager as _udm_mod
+            _um = getattr(_udm_mod, '_fallback_unified_manager', None)
+            if _um is None:
+                from core.containers import get_service_container
+                _c = get_service_container()
+                if _c is not None and _c.is_registered(_udm_mod.UnifiedDataManager):
+                    _um = _c.resolve(_udm_mod.UnifiedDataManager)
+            return _um
+        except Exception:
+            return None
 
     def enable_plugin(self, plugin_name: str) -> bool:
         """
@@ -2371,7 +2426,8 @@ class PluginManager:
                     raise RuntimeError('插件重新初始化返回失败')
             if hasattr(plugin_instance, 'enable'):
                 try:
-                    plugin_instance.enable()
+                    if plugin_instance.enable() is False:
+                        raise RuntimeError('插件enable()返回失败')
                 except Exception as enable_error:
                     logger.error(f"插件启用方法执行失败 {plugin_name}: {enable_error}")
                     # 设置插件状态为错误
@@ -2383,13 +2439,73 @@ class PluginManager:
                     self._emit_signal(self.plugin_error, plugin_name, str(enable_error))
                     return False
 
-            # 更新插件状态
+            if hasattr(plugin_instance, 'enabled'):
+                try: plugin_instance.enabled = True
+                except Exception: pass
+            # 启用重注册:与load同类型(PluginInfo)+恢复路由器(禁用时已注销)
+            _is_ds = False
+            try:
+                _pt = getattr(self.enhanced_plugins.get(plugin_name), 'plugin_type', None)
+                _is_ds = self._is_data_source_plugin(plugin_instance, _pt)
+                if _is_ds and plugin_name in self.enhanced_plugins:
+                    with self._data_source_lock:
+                        self.data_source_plugins[plugin_name] = self.enhanced_plugins[plugin_name]
+                    if self.data_manager and hasattr(self.data_manager, 'register_plugin_data_source'):
+                        if not self.data_manager.register_plugin_data_source(plugin_name, plugin_instance):
+                            raise RuntimeError('data_manager重注册失败')
+                    from .data_source_extensions import DataSourcePluginAdapter, IDataSourcePlugin
+                    if isinstance(plugin_instance, IDataSourcePlugin):
+                        _um = self._resolve_udm()
+                        if _um is not None and hasattr(_um, 'register_data_source_plugin') and not _um.register_data_source_plugin(
+                                plugin_name, DataSourcePluginAdapter(plugin_instance, plugin_name)):
+                            raise RuntimeError('路由器重注册失败')
+            except Exception as _re:
+                logger.error(f"插件启用重注册失败 {plugin_name}: {_re}")
+                with self._data_source_lock:
+                    self.data_source_plugins.pop(plugin_name, None)
+                if plugin_name in self.enhanced_plugins:
+                    self.enhanced_plugins[plugin_name].status = PluginStatus.ERROR
+                    self.enhanced_plugins[plugin_name].enabled = False
+                try: plugin_instance.enabled = False
+                except Exception: pass
+                self._emit_signal(self.plugin_error, plugin_name, str(_re))
+                return False
+            if plugin_name in self.plugin_metadata and isinstance(self.plugin_metadata[plugin_name], dict):
+                self.plugin_metadata[plugin_name]['enabled'] = True
+            _db_ok = True
             if plugin_name in self.enhanced_plugins:
                 self.enhanced_plugins[plugin_name].status = PluginStatus.ENABLED
                 self.enhanced_plugins[plugin_name].enabled = True
-
-                # 同步到数据库
-                self._update_plugin_status_in_db(plugin_name, PluginStatus.ENABLED, "用户启用")
+                _db_ok = self._update_plugin_status_in_db(plugin_name, PluginStatus.ENABLED, "用户启用")
+            else:
+                _db_ok = self._update_plugin_status_in_db(plugin_name, PluginStatus.ENABLED, "用户启用")
+            if self.db_service and not _db_ok:
+                logger.error(f"插件启用DB落盘失败,回滚内存状态: {plugin_name}")
+                if plugin_name in self.enhanced_plugins:
+                    self.enhanced_plugins[plugin_name].status = PluginStatus.DISABLED
+                    self.enhanced_plugins[plugin_name].enabled = False
+                if isinstance(self.plugin_metadata.get(plugin_name), dict):
+                    self.plugin_metadata[plugin_name]['enabled'] = False
+                with self._data_source_lock:
+                    self.data_source_plugins.pop(plugin_name, None)
+                # 回滚已重注册的路由/data_manager并停实例, 不留可路由半状态
+                try:
+                    _um = self._resolve_udm()
+                    if _um is not None and hasattr(_um, 'unregister_data_source_plugin'):
+                        _um.unregister_data_source_plugin(plugin_name)
+                except Exception: pass
+                if self.data_manager and hasattr(self.data_manager, 'unregister_plugin_data_source'):
+                    try: self.data_manager.unregister_plugin_data_source(plugin_name)
+                    except Exception: pass
+                for _m in ('disable','shutdown'):
+                    _fn = getattr(plugin_instance, _m, None)
+                    if callable(_fn):
+                        try: _fn()
+                        except Exception: pass
+                        break
+                try: plugin_instance.enabled = False
+                except Exception: pass
+                return False
 
             # 发送启用信号
             self._emit_signal(self.plugin_enabled, plugin_name)
@@ -2425,10 +2541,40 @@ class PluginManager:
 
             plugin_instance = self.plugin_instances[plugin_name]
 
+            # 先停实例: disable失败时路由保持完整, 不留半状态
             stopped=False
-            for meth in ('disable','shutdown'):
+            for meth in ('disable','shutdown','cleanup'):
                 fn=getattr(plugin_instance,meth,None)
-                if callable(fn): fn(); stopped=True; break
+                if callable(fn):
+                    if fn() is False:
+                        logger.error(f"插件{meth}()返回失败: {plugin_name}")
+                        if plugin_name in self.enhanced_plugins:
+                            self.enhanced_plugins[plugin_name].status = PluginStatus.ERROR
+                        return False
+                    stopped=True; break
+            if not stopped:
+                logger.warning(f"插件无disable/shutdown/cleanup,仅标志位禁用: {plugin_name}")
+            # 再注销全部注册面: 路由器 + data_manager
+            _unreg_errors = []
+            try:
+                _um = self._resolve_udm()
+                if _um is not None and hasattr(_um, 'unregister_data_source_plugin'):
+                    if not _um.unregister_data_source_plugin(plugin_name):
+                        _unreg_errors.append('路由器注销失败')
+            except Exception as _ue:
+                _unreg_errors.append(f'路由器注销异常:{_ue}')
+            if self.data_manager and hasattr(self.data_manager, 'unregister_plugin_data_source'):
+                try:
+                    if self.data_manager.unregister_plugin_data_source(plugin_name) is False:
+                        _unreg_errors.append('data_manager注销失败')
+                except Exception as _ue:
+                    _unreg_errors.append(f'data_manager注销异常:{_ue}')
+            if _unreg_errors:
+                logger.error(f"插件禁用注销失败标ERROR: {plugin_name} {_unreg_errors}")
+                if plugin_name in self.enhanced_plugins:
+                    self.enhanced_plugins[plugin_name].status = PluginStatus.ERROR
+                    self.enhanced_plugins[plugin_name].enabled = False
+                return False
             for attr in ('enabled','_initialized','initialized','is_active'):
                 if hasattr(plugin_instance,attr):
                     try: setattr(plugin_instance,attr,False)
@@ -2436,13 +2582,21 @@ class PluginManager:
             with self._data_source_lock:
                 self.data_source_plugins.pop(plugin_name,None)
 
-            # 更新插件状态
+            if plugin_name in self.plugin_metadata and isinstance(self.plugin_metadata[plugin_name], dict):
+                self.plugin_metadata[plugin_name]['enabled'] = False
+            _db_ok = True
             if plugin_name in self.enhanced_plugins:
                 self.enhanced_plugins[plugin_name].status = PluginStatus.DISABLED
                 self.enhanced_plugins[plugin_name].enabled = False
-
-                # 同步到数据库
-                self._update_plugin_status_in_db(plugin_name, PluginStatus.DISABLED, "用户禁用")
+                _db_ok = self._update_plugin_status_in_db(plugin_name, PluginStatus.DISABLED, "用户禁用")
+            else:
+                _db_ok = self._update_plugin_status_in_db(plugin_name, PluginStatus.DISABLED, "用户禁用")
+            if self.db_service and not _db_ok:
+                logger.error(f"插件禁用DB落盘失败,标ERROR防假状态: {plugin_name}")
+                if plugin_name in self.enhanced_plugins:
+                    self.enhanced_plugins[plugin_name].status = PluginStatus.ERROR
+                    self.enhanced_plugins[plugin_name].enabled = False
+                return False
 
             # 发送禁用信号
             self._emit_signal(self.plugin_disabled, plugin_name)

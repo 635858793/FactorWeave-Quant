@@ -8,7 +8,7 @@ class SystemResourceUpdated:
     event_type: ClassVar[str] = "SystemResourceUpdated"
     cpu_percent: float
     memory_percent: float
-    disk_percent: float
+    disk_percent: object  # float|None,采集失败=None不编造0
 
 @dataclass(frozen=True)
 class ApplicationMetricRecorded:

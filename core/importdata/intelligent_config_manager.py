@@ -1970,7 +1970,7 @@ class IntelligentConfigManager(ImportConfigManager):
             logger.error(f"获取智能统计失败: {e}")
             return self.get_statistics()
 
-    def _count_active_recommendations(self) -> int:
+    def _count_active_recommendations(self) -> object:
         """统计活跃推荐数量"""
         try:
             db = UnifiedSQLiteAccess.get_instance(self.db_path)
@@ -1978,10 +1978,10 @@ class IntelligentConfigManager(ImportConfigManager):
                 cursor = conn.cursor()
                 cursor.execute("SELECT COUNT(*) FROM config_recommendations WHERE applied = FALSE")
                 return cursor.fetchone()[0]
-        except Exception:
-            return 0
+        except Exception as e:
+            self._last_stats_error=str(e); return None
 
-    def _count_resolved_conflicts(self) -> int:
+    def _count_resolved_conflicts(self) -> object:
         """统计已解决冲突数量"""
         try:
             db = UnifiedSQLiteAccess.get_instance(self.db_path)
@@ -1989,8 +1989,8 @@ class IntelligentConfigManager(ImportConfigManager):
                 cursor = conn.cursor()
                 cursor.execute("SELECT COUNT(*) FROM config_conflicts WHERE resolved = TRUE")
                 return cursor.fetchone()[0]
-        except Exception:
-            return 0
+        except Exception as e:
+            self._last_stats_error=str(e); return None
 
     def _calculate_average_improvement(self) -> float:
         """计算平均优化改进"""
@@ -2010,7 +2010,7 @@ class IntelligentConfigManager(ImportConfigManager):
         except Exception:
             return 0.0
 
-    def _count_auto_optimizations(self) -> int:
+    def _count_auto_optimizations(self) -> object:
         """统计自动优化总数"""
         try:
             db = UnifiedSQLiteAccess.get_instance(self.db_path)
@@ -2018,10 +2018,10 @@ class IntelligentConfigManager(ImportConfigManager):
                 cursor = conn.cursor()
                 cursor.execute("SELECT COUNT(*) FROM auto_optimization_logs")
                 return cursor.fetchone()[0]
-        except Exception:
-            return 0
+        except Exception as e:
+            self._last_stats_error=str(e); return None
 
-    def _count_successful_auto_optimizations(self) -> int:
+    def _count_successful_auto_optimizations(self) -> object:
         """统计成功的自动优化数量"""
         try:
             db = UnifiedSQLiteAccess.get_instance(self.db_path)
@@ -2029,18 +2029,18 @@ class IntelligentConfigManager(ImportConfigManager):
                 cursor = conn.cursor()
                 cursor.execute("SELECT COUNT(*) FROM auto_optimization_logs WHERE success = TRUE")
                 return cursor.fetchone()[0]
-        except Exception:
-            return 0
+        except Exception as e:
+            self._last_stats_error=str(e); return None
 
-    def _count_failed_auto_optimizations(self) -> int:
+    def _count_failed_auto_optimizations(self) -> object:
         try:
             db = UnifiedSQLiteAccess.get_instance(self.db_path)
             with db.get_connection() as conn:
                 cursor = conn.cursor()
                 cursor.execute("SELECT COUNT(*) FROM auto_optimization_logs WHERE success = FALSE")
                 return cursor.fetchone()[0]
-        except Exception:
-            return 0
+        except Exception as e:
+            self._last_stats_error=str(e); return None
 
     def _calculate_auto_optimization_success_rate(self):
         """计算自动优化成功率"""
@@ -2048,7 +2048,9 @@ class IntelligentConfigManager(ImportConfigManager):
             total = self._count_auto_optimizations()
             successful = self._count_successful_auto_optimizations()
             # 只统计已验证(success非NULL);无已验证返回None不编造
-            verified = successful + self._count_failed_auto_optimizations()
+            failed=self._count_failed_auto_optimizations()
+            if successful is None or failed is None: return None
+            verified = successful + failed
             return successful / verified if verified > 0 else None
         except Exception:
             return None

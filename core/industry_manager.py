@@ -111,6 +111,8 @@ class IndustryManager(QObject):
             self.cache_lock = Lock()
             self.industry_data = {}
             self.last_update_time = None
+            self.last_fetch_error = None  # None=最近一次抓取完整成功; partial:/错误文本=失败或部分失败
+            self.last_fetch_partial = False
             self.update_interval = timedelta(days=1)  # 默认1天更新一次
 
             # HVD-241-P0-B: 后台线程生命周期治理 (R241-A 子智能体发现)
@@ -330,6 +332,7 @@ class IndustryManager(QObject):
             }
 
             result = {}
+            _failed_parts = []
 
             # 1. 获取A股行业数据
             industry_params = base_params.copy()
@@ -447,12 +450,25 @@ class IndustryManager(QObject):
                                 'market': 'INDEX'
                             }
 
-            logger.info(f"获取东方财富行业数据成功 - 记录数量: {len(result)}")
+            # 部分子请求失败不得冒充全量: 以市场覆盖粗判完整性
+            _markets = {v.get('market') for v in result.values()}
+            if result and not ({'SH', 'SZ'} & _markets or len(result) > 1000):
+                self.last_fetch_partial = True
+                self.last_fetch_error = 'partial:eastmoney_incomplete_coverage'
+            elif result:
+                self.last_fetch_partial = False
+                self.last_fetch_error = None
+            else:
+                self.last_fetch_partial = False
+                self.last_fetch_error = 'eastmoney_empty_or_failed'
+            logger.info(f"获取东方财富行业数据 - 记录数量: {len(result)} partial={self.last_fetch_partial}")
             return result
 
         except Exception as e:
             logger.error(f"获取东方财富行业数据失败: {e}")
             logger.error(f"异常堆栈: {traceback.format_exc()}")
+            self.last_fetch_error = f"eastmoney:{e}"
+            self.last_fetch_partial = False
             return {}
 
     def update_industry_data(self, force: bool = False) -> bool:
@@ -487,7 +503,18 @@ class IndustryManager(QObject):
                 new_data.update(sh_data)
                 new_data.update(sz_data)
                 new_data.update(bj_data)
+                _missing = [n for n, d in (('sh', sh_data), ('sz', sz_data), ('bj', bj_data)) if not d]
+                if _missing and new_data:
+                    self.last_fetch_partial = True
+                    self.last_fetch_error = 'partial:exchange_missing:' + ','.join(_missing)
+                elif new_data:
+                    self.last_fetch_partial = False
+                    self.last_fetch_error = None
 
+            if new_data and getattr(self, 'last_fetch_partial', False):
+                logger.error(f"行业数据部分失败({self.last_fetch_error}), 不覆盖缓存不报全成功")
+                self.update_error.emit(f"行业数据部分失败: {self.last_fetch_error}")
+                return False
             if new_data:
                 # with self.cache_lock:
                 self.industry_data = new_data

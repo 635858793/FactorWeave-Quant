@@ -26,6 +26,7 @@ class FundamentalScoreLevel(Enum):
     MODERATE = "moderate"
     POOR = "poor"
     VERY_POOR = "very_poor"
+    UNKNOWN = "unknown"  # 无有效指标未评估,不判极差
 
 
 class FundamentalScoreCategory(Enum):
@@ -47,12 +48,17 @@ class FundamentalIndicator:
     description: str = ""  # 描述
     is_reverse: bool = False  # 是否反向指标（值越小越好）
     normalization_type: str = "linear"  # 归一化类型：linear, logarithmic
+    normalized_override: Optional[float] = None  # 语义最差值(如负PE)显式0分,不靠钳位冒充最优
 
-    def get_normalized_value(self) -> float:
-        """获取归一化后的值（0-1）"""
+    def get_normalized_value(self) -> Optional[float]:
+        """获取归一化后的值（0-1）;值/区间无效返回None未评估(NaN不得钳成满分1.0)"""
         try:
-            if self.max_value <= self.min_value:
-                return 0.0
+            if self.normalized_override is not None:
+                return max(0.0, min(1.0, float(self.normalized_override)))
+            if (self.value is None or not np.isfinite(self.value)
+                    or not np.isfinite(self.min_value) or not np.isfinite(self.max_value)
+                    or self.max_value <= self.min_value):
+                return None
 
             normalized = (self.value - self.min_value) / (self.max_value - self.min_value)
             normalized = max(0.0, min(1.0, normalized))
@@ -67,7 +73,7 @@ class FundamentalIndicator:
             return normalized
         except Exception as e:
             logger.error(f"归一化指标失败: {self.name}, 错误: {e}")
-            return 0.0
+            return None
 
 
 class FundamentalDataBase(ABC):
@@ -115,28 +121,30 @@ class FundamentalDataBase(ABC):
             return self._score
 
         if not self._indicators:
-            self._score = 0.0
-            return self._score
+            return None  # 无指标未评估,不报0分极差
 
         total_weight = 0.0
         weighted_score = 0.0
 
         for indicator in self._indicators.values():
             normalized_value = indicator.get_normalized_value()
+            if normalized_value is None or not (indicator.weight and indicator.weight > 0):
+                continue  # 未评估指标不以0分参与评分
             weighted_score += normalized_value * indicator.weight
             total_weight += indicator.weight
 
         if total_weight > 0:
             self._score = weighted_score / total_weight * 100
         else:
-            self._score = 0.0
+            return None
 
         return self._score
 
     def get_score_level(self) -> FundamentalScoreLevel:
         """获取基本面评分等级"""
         score = self.get_score()
-
+        if score is None:
+            return FundamentalScoreLevel.UNKNOWN
         if score >= 80:
             return FundamentalScoreLevel.EXCELLENT
         elif score >= 60:
@@ -168,7 +176,7 @@ class FundamentalDataBase(ABC):
 
     def __str__(self) -> str:
         """字符串表示"""
-        return f"FundamentalData(type={self.asset_type}, code={self.asset_code}, score={self.get_score():.2f})"
+        return f"FundamentalData(type={self.asset_type}, code={self.asset_code}, score={self.get_score()})"
 
     def __repr__(self) -> str:
         """对象表示"""

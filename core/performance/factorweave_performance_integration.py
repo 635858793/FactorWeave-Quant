@@ -223,7 +223,9 @@ class FactorWeavePerformanceIntegrator:
 
             for _, row in recent_strategies.iterrows():
                 # 使用胜率(win_rate)作为信号质量和可信度的度量
-                win_rate = row.get('win_rate', 0.5)
+                win_rate = row.get('win_rate')  # 无实测胜率不补0.5五五开
+                if win_rate is not None and win_rate != win_rate:
+                    win_rate = None
                 stats.append({
                     'name': f"strategy_{row['strategy_name']}",
                     'confidence_avg': win_rate,  # 使用胜率代替confidence
@@ -249,28 +251,28 @@ class FactorWeavePerformanceIntegrator:
             return (cpu_score + memory_score + response_score) / 3
 
         except Exception:
-            return 0.5
+            return 0.0  # 评分失败不补中性0.5
 
     def _calculate_strategy_score(self, row: pd.Series) -> float:
         """计算策略综合评分"""
         try:
-            # 使用胜率作为策略质量得分
-            win_rate_score = row.get('win_rate', 0.5)
-            activity_score = min(row.get('execution_count', 0) / 10, 1.0)
-
-            # 如果有盈亏数据，也纳入评分
-            avg_profit = row.get('avg_profit_loss', 0)
-            profit_score = 0.5  # 默认值
-            if avg_profit > 0:
-                profit_score = min(0.5 + (avg_profit / 100), 1.0)  # 归一化盈利
-            elif avg_profit < 0:
-                profit_score = max(0.5 + (avg_profit / 100), 0.0)  # 归一化亏损
-
-            # 综合评分：胜率40% + 活跃度30% + 盈利30%
-            return (win_rate_score * 0.4 + activity_score * 0.3 + profit_score * 0.3)
+            # 缺失项不补中性分,可用项权重重归一;全缺失返None
+            parts = []
+            win_rate = row.get('win_rate')
+            if win_rate is not None and win_rate == win_rate:
+                parts.append((float(win_rate), 0.4))
+            parts.append((min(row.get('execution_count', 0) / 10, 1.0), 0.3))
+            avg_profit = row.get('avg_profit_loss')
+            if avg_profit is not None and avg_profit == avg_profit:
+                profit_score = min(0.5 + (avg_profit / 100), 1.0) if avg_profit > 0 else \
+                    max(0.5 + (avg_profit / 100), 0.0) if avg_profit < 0 else 0.5
+                parts.append((profit_score, 0.3))
+            if not parts:
+                return None
+            return sum(s * w for s, w in parts) / sum(w for _, w in parts)
 
         except Exception:
-            return 0.5
+            return None  # 评分失败不补中性0.5
 
     def _update_performance_benchmarks(self):
         """更新性能基准"""

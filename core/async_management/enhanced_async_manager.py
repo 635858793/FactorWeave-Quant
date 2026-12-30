@@ -43,6 +43,7 @@ class TaskStatus(Enum):
     COMPLETED = "completed"
     FAILED = "failed"
     CANCELLED = "cancelled"
+    CANCELLING = "cancelling"
     RETRYING = "retrying"
     SUSPENDED = "suspended"
 
@@ -462,6 +463,8 @@ class EnhancedAsyncManager:
 
         # 任务管理
         self.active_tasks: Dict[str, AsyncTask] = {}
+        self.all_tasks: Dict[str, AsyncTask] = {}
+        self._cancelled_ids = set()
         self.task_futures: Dict[str, Future] = {}
 
         # 监控和统计
@@ -551,7 +554,8 @@ class EnhancedAsyncManager:
                 break
 
     async def _execute_task(self, task: AsyncTask):
-        """执行任务"""
+        if task.metadata.task_id in self._cancelled_ids or task.status == TaskStatus.CANCELLED:
+            return
         try:
             task.status = TaskStatus.RUNNING
             task.metadata.started_at = datetime.now()
@@ -602,7 +606,10 @@ class EnhancedAsyncManager:
             await self._handle_task_error(task, e)
 
     async def _handle_task_completion(self, task: AsyncTask, result: Any):
-        """处理任务完成"""
+        if task.status == TaskStatus.CANCELLING or task.metadata.task_id in self._cancelled_ids:
+            task.status = TaskStatus.CANCELLED
+            self.resource_manager.release_resources(task.metadata.task_id)
+            return
         task.status = TaskStatus.COMPLETED
         task.result = result
         task.metadata.completed_at = datetime.now()
@@ -693,7 +700,12 @@ class EnhancedAsyncManager:
             )
 
     async def _handle_task_timeout(self, task: AsyncTask):
-        """处理任务超时"""
+        if not asyncio.iscoroutinefunction(task.func):
+            # 同步线程不可强杀:超时结果未知,禁止自动重试重复副作用
+            task.status = TaskStatus.FAILED
+            task.error = TimeoutError("timeout_unknown: sync task may still be running")
+            self.stats['tasks_failed'] += 1
+            return
         timeout_error = TimeoutError(f"任务超时: {task.metadata.timeout}s")
         await self._handle_task_error(task, timeout_error)
 
@@ -771,7 +783,7 @@ class EnhancedAsyncManager:
         if self.persistence:
             self.persistence.save_task(task)
 
-        # 添加到调度器
+        self.all_tasks[task.metadata.task_id] = task
         self.scheduler.add_task(task)
 
         # 更新统计
@@ -793,10 +805,27 @@ class EnhancedAsyncManager:
     def cancel_task(self, task_id: str) -> bool:
         """取消任务"""
         try:
-            # 取消正在执行的任务
+            # 已终态不可取消: 不覆盖 COMPLETED/FAILED, 不重复释放/发事件
+            _existing = self.active_tasks.get(task_id) or self.all_tasks.get(task_id)
+            if _existing is not None and _existing.status in (
+                    TaskStatus.COMPLETED, TaskStatus.FAILED, TaskStatus.CANCELLED):
+                logger.info(f"任务已终态({_existing.status.value}), 不报取消成功: {task_id}")
+                return False
+            _confirmed = True
             if task_id in self.task_futures:
                 future = self.task_futures[task_id]
-                future.cancel()
+                _confirmed = future.cancel()
+                if not _confirmed and future.done():
+                    # 已真结束: 按真实结果落终态由完成路径处理, 不冒充取消
+                    logger.info(f"任务已结束, 不报取消成功: {task_id}")
+                    return False
+                if not _confirmed and not future.done():
+                    # 运行中同步线程不可强杀: 标 cancelling, 不释放资源/
+                    # 不发终态事件, 等真结束由完成路径落终态
+                    if task_id in self.active_tasks:
+                        self.active_tasks[task_id].status = TaskStatus.CANCELLING
+                    logger.info(f"任务取消已请求(运行中未确认): {task_id}")
+                    return True
                 del self.task_futures[task_id]
 
             # 更新任务状态
@@ -824,8 +853,19 @@ class EnhancedAsyncManager:
                 logger.info(f"任务已取消: {task_id}")
                 return True
 
+            # 排队任务:写 tombstone 并从调度队列移除
+            _queued = self.all_tasks.get(task_id)
+            if _queued is not None and _queued.status in (TaskStatus.PENDING, TaskStatus.QUEUED, TaskStatus.RETRYING):
+                self._cancelled_ids.add(task_id)
+                _queued.status = TaskStatus.CANCELLED
+                for _q in self.scheduler.priority_queues.values():
+                    try:
+                        _q.remove(_queued)
+                    except ValueError:
+                        pass
+                self.stats['tasks_cancelled'] += 1
+                return True
             return False
-
         except Exception as e:
             logger.error(f"取消任务失败: {e}")
             return False
@@ -872,11 +912,13 @@ class EnhancedAsyncManager:
         # 关闭执行器
         self.executor.shutdown(wait=wait)
 
-        # 等待管理循环结束
         if self.loop_thread and self.loop_thread.is_alive():
             self.loop_thread.join(timeout=timeout)
-
+        if self.loop_thread and self.loop_thread.is_alive():
+            logger.warning("异步任务管理器未完全关闭: 管理循环仍在运行(超时未确认)")
+            return False
         logger.info("异步任务管理器已关闭")
+        return True
 
 
 # 全局实例

@@ -81,6 +81,11 @@ class InsertResult:
     batch_count: int
     error_message: Optional[str] = None
     failed_batches: List[int] = None
+    # rows_inserted 实为 upsert 影响行(新增+更新),不得冒充新增数
+    rows_affected: int = 0
+    rows_skipped: int = 0
+    skipped_batches: List[int] = None
+    partial: bool = False
 
 
 @dataclass
@@ -139,17 +144,23 @@ class DuckDBOperations:
         try:
             _validate_table_name(table_name)
 
+            if upsert and not conflict_columns:
+                # upsert无冲突列静默退化普通INSERT会重复/冲突整批回滚,明确报错
+                return InsertResult(success=False, rows_inserted=0, execution_time=0,
+                    batch_count=0, error_message='upsert requires conflict_columns')
             if data.empty:
                 return InsertResult(
-                    success=True,
+                    success=False,
                     rows_inserted=0,
                     execution_time=0,
-                    batch_count=0
+                    batch_count=0,
+                    error_message='empty data: nothing inserted'
                 )
 
             total_rows = len(data)
             batch_count = (total_rows + batch_size - 1) // batch_size
             rows_inserted = 0
+            rows_skipped = 0
             failed_batches = []
             skipped_batches = []  # R258-P0: 全列漂移跳过批次 (不记 failed, 避免连带回滚有效批次)
 
@@ -178,6 +189,7 @@ class DuckDBOperations:
                                     # (上游漂移), 跳过不记 failed → 避免 ROLLBACK 连带丢弃
                                     # 同事务中本可成功的有效批次
                                     skipped_batches.append(batch_index)
+                                    rows_skipped += len(data.iloc[i:i + batch_size])
                                     logger.warning(
                                         f"批次 {batch_index} 全列漂移跳过 (列不在表结构): {drop_cols}")
                                     continue
@@ -208,12 +220,23 @@ class DuckDBOperations:
                     # 记录性能统计
                     self._record_insert_stats(table_name, execution_time)
 
+                    _err = None
+                    if failed_batches:
+                        _err = f"failed batches {failed_batches} rolled back"
+                    elif skipped_batches:
+                        _err = f"skipped batches {skipped_batches}: columns not in table schema ({rows_skipped} rows not persisted)"
                     result = InsertResult(
-                        success=len(failed_batches) == 0,
+                        success=(len(failed_batches) == 0 and not skipped_batches
+                                 and rows_inserted > 0),
                         rows_inserted=rows_inserted,
                         execution_time=execution_time,
                         batch_count=batch_count,
-                        failed_batches=failed_batches if failed_batches else None
+                        error_message=_err,
+                        failed_batches=failed_batches if failed_batches else None,
+                        rows_affected=rows_inserted,
+                        rows_skipped=rows_skipped,
+                        skipped_batches=skipped_batches if skipped_batches else None,
+                        partial=bool(skipped_batches and rows_inserted > 0 and not failed_batches),
                     )
 
                     logger.info(f"数据插入完成: {table_name}, 插入 {rows_inserted}/{total_rows} 行, "
@@ -260,7 +283,7 @@ class DuckDBOperations:
         """
         try:
             if data is None or data.empty:
-                return InsertResult(success=True, rows_inserted=0, execution_time=0.0, batch_count=0)
+                return InsertResult(success=False, rows_inserted=0, execution_time=0.0, batch_count=0, error_message='empty data: nothing inserted')
 
             if not database_path:
                 database_path = self._get_default_asset_database_path()
@@ -320,15 +343,19 @@ class DuckDBOperations:
 
             with self.connection_manager.get_connection(database_path) as conn:
                 if frequency:
-                    conn.execute(
+                    _cur = conn.execute(
                         f"DELETE FROM {KLINE_TABLE_NAME} WHERE symbol = ? AND frequency = ?",
                         [stock_code, frequency]
                     )
                 else:
-                    conn.execute(
+                    _cur = conn.execute(
                         f"DELETE FROM {KLINE_TABLE_NAME} WHERE symbol = ?",
                         [stock_code]
                     )
+                _row = _cur.fetchone() if hasattr(_cur, 'fetchone') else None
+                if _row is not None and len(_row) == 1 and isinstance(_row[0], int) and _row[0] == 0:
+                    logger.warning(f"K线删除零行(无数据): {stock_code}, frequency={frequency}")
+                    return False
 
             logger.info(f"K线数据已从DuckDB删除: {stock_code}, frequency={frequency}")
             return True
@@ -420,8 +447,11 @@ class DuckDBOperations:
         columns_str = ', '.join(f'"{col}"' for col in columns)
 
         conn.register('temp_batch', batch_data)
-        conn.execute(f"INSERT INTO {table_name} ({columns_str}) SELECT {columns_str} FROM temp_batch")
-        conn.unregister('temp_batch')
+        try:
+            conn.execute(f"INSERT INTO {table_name} ({columns_str}) SELECT {columns_str} FROM temp_batch")
+        finally:
+            try: conn.unregister('temp_batch')
+            except Exception: pass
 
     def _upsert_batch(self, conn, table_name: str, batch_data: pd.DataFrame,
                       conflict_columns: List[str]):
@@ -435,22 +465,28 @@ class DuckDBOperations:
         update_clauses = []
         for col in columns:
             if col not in conflict_columns:
-                update_clauses.append(f'"{col}" = EXCLUDED."{col}"')
+                update_clauses.append(f'"{col}" = COALESCE(EXCLUDED."{col}", "{table_name}"."{col}")')
 
+        _missing = [c for c in conflict_columns if c not in columns]
+        if _missing:
+            raise ValueError(f"conflict columns not in batch: {_missing}")
         update_set = ', '.join(update_clauses)
-
-        conn.register('temp_batch', batch_data)
-
         columns_str = ', '.join(f'"{col}"' for col in columns)
-        upsert_sql = f"""
-        INSERT INTO {table_name} ({columns_str})
-        SELECT {columns_str} FROM temp_batch
-        ON CONFLICT ({conflict_cols}) 
-        DO UPDATE SET {update_set}
-        """
-
-        conn.execute(upsert_sql)
-        conn.unregister('temp_batch')
+        if update_set:
+            upsert_sql = (f'INSERT INTO {table_name} ({columns_str}) '
+                          f'SELECT {columns_str} FROM temp_batch '
+                          f'ON CONFLICT ({conflict_cols}) DO UPDATE SET {update_set}')
+        else:
+            # 全列即冲突列:DO NOTHING,不生成空SET语法错误
+            upsert_sql = (f'INSERT INTO {table_name} ({columns_str}) '
+                          f'SELECT {columns_str} FROM temp_batch '
+                          f'ON CONFLICT ({conflict_cols}) DO NOTHING')
+        conn.register('temp_batch', batch_data)
+        try:
+            conn.execute(upsert_sql)
+        finally:
+            try: conn.unregister('temp_batch')
+            except Exception: pass
 
     def query_data(self, database_path: str, table_name: str,
                    query_filter: Optional[QueryFilter] = None,
@@ -600,6 +636,15 @@ class DuckDBOperations:
         else:
             return str(date_value)
 
+    @staticmethod
+    def _affected_rows(result) -> int:
+        """DuckDB UPDATE/DELETE 返回 [(count,)], 此前把 list 当行数且 0 行也报成功。"""
+        try:
+            rows = result.fetchall()
+            return int(rows[0][0]) if rows else 0
+        except Exception:
+            return 0
+
     def update_data(self, database_path: str, table_name: str,
                     update_data: Dict[str, Any], where_conditions: Dict[str, Any]) -> bool:
         """
@@ -635,10 +680,9 @@ class DuckDBOperations:
 
             with self.connection_manager.get_connection(database_path) as conn:
                 result = conn.execute(update_sql, params)
-                affected_rows = result.fetchall() if hasattr(result, 'fetchall') else 0
-
+                affected_rows = self._affected_rows(result)
                 logger.info(f"数据更新完成: {table_name}, 影响 {affected_rows} 行")
-                return True
+                return affected_rows > 0
 
         except Exception as e:
             logger.error(f"数据更新失败 {table_name}: {e}")
@@ -671,10 +715,9 @@ class DuckDBOperations:
 
             with self.connection_manager.get_connection(database_path) as conn:
                 result = conn.execute(delete_sql, params)
-                affected_rows = result.fetchall() if hasattr(result, 'fetchall') else 0
-
+                affected_rows = self._affected_rows(result)
                 logger.info(f"数据删除完成: {table_name}, 影响 {affected_rows} 行")
-                return True
+                return affected_rows > 0
 
         except Exception as e:
             logger.error(f"数据删除失败 {table_name}: {e}")
@@ -778,9 +821,9 @@ class DuckDBOperations:
                     table_size_result = conn.execute(
                         f"SELECT COUNT(*) * 1000 as estimated_size FROM {table_name}"  # 粗略估算
                     ).fetchone()
-                    table_size = table_size_result[0] if table_size_result else 0
+                    table_size = table_size_result[0] if table_size_result else None
                 except Exception:
-                    table_size = 0
+                    table_size = None  # 估算失败记 None, 不编造 0 字节
 
                 # 获取列信息
                 columns_info = conn.execute(f"DESCRIBE {table_name}").fetchall()
@@ -789,13 +832,16 @@ class DuckDBOperations:
                     'table_name': table_name,
                     'row_count': row_count,
                     'table_size_bytes': table_size,
+                    'table_size_estimated': True,  # COUNT*1000 粗估, 非实测存储大小
+                    'assessed': True,
                     'column_count': len(columns_info),
                     'columns': [{'name': col[0], 'type': col[1]} for col in columns_info]
                 }
 
         except Exception as e:
             logger.error(f"获取表统计信息失败 {table_name}: {e}")
-            return {'table_name': table_name, 'error': str(e)}
+            return {'table_name': table_name, 'error': str(e), 'assessed': False,
+                    'row_count': None, 'table_size_bytes': None}
 
     def optimize_table(self, database_path: str, table_name: str) -> bool:
         """

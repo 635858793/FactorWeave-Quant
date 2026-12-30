@@ -49,9 +49,11 @@ class MultiLevelCacheManager:
             self._cache[key] = value
 
             ttl_value = ttl if ttl is not None else self.ttl
-            if not isinstance(ttl_value, (int, float)):
-                logger.warning(f"Invalid TTL type: {type(ttl_value)}, using default")
-                ttl_value = self.ttl
+            # NaN/inf/bool TTL 会永不过期冒充新鲜:拒绝存入
+            if isinstance(ttl_value, bool) or not isinstance(ttl_value, (int, float)) or ttl_value != ttl_value or ttl_value in (float('inf'), float('-inf')):
+                logger.warning(f"Invalid TTL: {ttl_value!r}, not cached")
+                self._remove(key)
+                return False
 
             self._timestamps[key] = time.time() + ttl_value
             return True

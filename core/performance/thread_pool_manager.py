@@ -44,7 +44,7 @@ class Task:
     completed: bool = False
 
     def __post_init__(self):
-        self.priority = self.submit_time
+        self.priority = self.submit_time  # FIFO only; priority param not implemented
 
 
 class UnifiedThreadPoolManager(QObject):
@@ -179,7 +179,7 @@ class UnifiedThreadPoolManager(QObject):
 
         except Exception as e:
             logger.error(f"提交任务失败: {e}")
-            return ""
+            self._last_submit_error=str(e); return None
 
     def _execute_task(self, task: Task) -> Any:
         """执行任务"""
@@ -187,7 +187,17 @@ class UnifiedThreadPoolManager(QObject):
 
         try:
             # 执行任务
-            result = task.func(*task.args, **task.kwargs)
+            if task.timeout:
+                import threading as _th; _box={}
+                def _run():
+                    try: _box['r']=task.func(*task.args,**task.kwargs)
+                    except BaseException as _e: _box['e']=_e
+                _t=_th.Thread(target=_run,daemon=True); _t.start(); _t.join(task.timeout)
+                if _t.is_alive(): raise TimeoutError(f'task {task.task_id} timeout {task.timeout}s (worker may continue)')
+                if 'e' in _box: raise _box['e']
+                result=_box.get('r')
+            else:
+                result = task.func(*task.args, **task.kwargs)
 
             # 更新任务状态
             with self._lock:

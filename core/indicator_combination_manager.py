@@ -72,20 +72,29 @@ class IndicatorCombinationManager:
                 with open(file_path, 'r', encoding='utf-8') as f:
                     data = json.load(f)
                     for name, combo_data in data.items():
-                        self._combinations[name] = IndicatorCombination.from_dict(combo_data)
+                        try:
+                            self._combinations[name] = IndicatorCombination.from_dict(combo_data)
+                        except Exception as e:
+                            logger.error(f"指标组合记录损坏已跳过 {name}: {e}")
                 logger.info(f"已加载 {len(self._combinations)} 个指标组合")
         except Exception as e:
             logger.error(f"加载指标组合失败: {e}")
     
-    def save_combinations(self) -> None:
-        """保存指标组合到文件"""
+    def save_combinations(self) -> bool:
+        """保存指标组合到文件(原子写),返回是否真落盘"""
         try:
             file_path = self._get_file_path()
             data = {name: combo.to_dict() for name, combo in self._combinations.items()}
-            with open(file_path, 'w', encoding='utf-8') as f:
+            os.makedirs(os.path.dirname(file_path) or '.', exist_ok=True)
+            tmp = file_path + '.tmp'
+            with open(tmp, 'w', encoding='utf-8') as f:
                 json.dump(data, f, ensure_ascii=False, indent=2)
+                f.flush(); os.fsync(f.fileno())
+            os.replace(tmp, file_path)
+            return True
         except Exception as e:
             logger.error(f"保存指标组合失败: {e}")
+            return False
     
     def save_combination(self, name: str, indicators: List[Dict[str, Any]], 
                          description: str = "", tags: List[str] = None) -> bool:
@@ -120,9 +129,14 @@ class IndicatorCombinationManager:
                         tags=tags or []
                     )
                 
+                prev = self._combinations.get(name)
                 self._combinations[name] = combo
-                self.save_combinations()
-                
+                if not self.save_combinations():
+                    if prev is None:
+                        del self._combinations[name]
+                    else:
+                        self._combinations[name] = prev
+                    return False
             logger.info(f"指标组合已保存: {name}")
             return True
         except Exception as e:
@@ -160,8 +174,10 @@ class IndicatorCombinationManager:
         try:
             with self._lock:
                 if name in self._combinations:
-                    del self._combinations[name]
-                    self.save_combinations()
+                    removed = self._combinations.pop(name)
+                    if not self.save_combinations():
+                        self._combinations[name] = removed
+                        return False
                     logger.info(f"指标组合已删除: {name}")
                     return True
                 return False
@@ -225,7 +241,7 @@ class IndicatorCombinationManager:
             "tags": list(all_tags)
         }
     
-    def import_combinations(self, file_path: str) -> bool:
+    def import_combinations(self, file_path: str, overwrite: bool = False) -> bool:
         """导入指标组合
         
         Args:
@@ -238,12 +254,28 @@ class IndicatorCombinationManager:
             with open(file_path, 'r', encoding='utf-8') as f:
                 data = json.load(f)
             
+            if not isinstance(data, dict) or not data:
+                logger.error("导入指标组合失败:文件为空或格式错误")
+                return False
+            parsed = {}
+            for name, combo_data in data.items():
+                parsed[name] = IndicatorCombination.from_dict(combo_data)
             with self._lock:
-                for name, combo_data in data.items():
-                    self._combinations[name] = IndicatorCombination.from_dict(combo_data)
-            
-            self.save_combinations()
-            logger.info(f"成功导入指标组合: {len(data)} 个")
+                prev = dict(self._combinations)
+                imported = skipped = 0
+                for name, combo in parsed.items():
+                    if name in self._combinations and not overwrite:
+                        skipped += 1
+                        continue
+                    self._combinations[name] = combo
+                    imported += 1
+                if imported == 0:
+                    logger.warning(f"导入指标组合:全部{skipped}个同名跳过(未覆盖)")
+                    return False
+                if not self.save_combinations():
+                    self._combinations = prev
+                    return False
+            logger.info(f"成功导入指标组合: {imported} 个,跳过同名 {skipped} 个")
             return True
         except Exception as e:
             logger.error(f"导入指标组合失败: {e}")
