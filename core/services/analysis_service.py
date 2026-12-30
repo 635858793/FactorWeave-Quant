@@ -846,7 +846,7 @@ class AnalysisService(BaseService):
             with self._service_lock:
                 self._analysis_metrics.failed_analyses += 1
             return {
-                'error': str(e),
+                'error': 'analysis failed',
                 'data_available': False
             }
 
@@ -858,6 +858,9 @@ class AnalysisService(BaseService):
             if isinstance(kline_data, pd.DataFrame):
                 df = kline_data.copy()
             elif isinstance(kline_data, list) and kline_data:
+                df = pd.DataFrame(kline_data)
+            elif isinstance(kline_data, dict) and kline_data:
+                # 列式 {col: [..]} 与API计量口径一致, 此前恒转空致degraded扣费
                 df = pd.DataFrame(kline_data)
             else:
                 return market_data_list

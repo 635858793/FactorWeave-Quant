@@ -1016,7 +1016,7 @@ class AISelectionBacktestService:
                         if held > 0:
                             _exec = row_dict['close'] * (1 - _cm.slippage_pct)
                             capital += held * _exec - _cm.fees(
-                                held * _exec, is_sell=True).total
+                                held * _exec, is_sell=True, trade_date=date).total
                             trades += 1
                 _buy_rows = [r for r in _rows
                              if r['ai_signal'] > 0 and r['close'] > 0
@@ -1050,12 +1050,15 @@ class AISelectionBacktestService:
             # (旧实现只扣 commission_pct 一项, 系统性高估期末权益)
             final_value = capital
             terminal_cost = 0.0
+            _terminal_date = (max(daily_portfolio_values)
+                              if daily_portfolio_values else None)
             for symbol, shares in positions.items():
                 last_price = last_prices.get(symbol)
                 if last_price is None or last_price <= 0:
                     continue
                 _exec = last_price * (1 - _cm.slippage_pct)
-                fees = _cm.fees(shares * _exec, is_sell=True)
+                fees = _cm.fees(shares * _exec, is_sell=True,
+                                trade_date=_terminal_date)
                 proceeds = shares * _exec - fees.total
                 terminal_cost += (shares * last_price - proceeds)
                 final_value += proceeds

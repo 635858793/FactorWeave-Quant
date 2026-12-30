@@ -1368,14 +1368,22 @@ class ModelTrainingService(BaseService):
             if 'cost_per_trade' in config:
                 _entry = _exit = float(config['cost_per_trade'])
             changes = np.diff(signals, prepend=0.0)
-            # long-only: +1 entry, -1 exit; allow_short flips add both
-            cost_steps = np.where(
-                changes > 0, changes * _entry,
-                np.where(changes < 0, -changes * _exit, 0.0))
-            # terminal liquidation of a still-open position
+            # 拆多/空腿计费: 印花只对卖出腿(平多/开空)收。翻仓
+            # +1->-1 是平多(卖,含印花)+开空(卖,含印花)两腿,
+            # -1->+1 是平空(买)+开多(买)两腿均无印花;原按净
+            # 变化符号计费把前者算2倍exit、后者2倍entry,口径错。
+            _long = np.clip(signals, 0.0, None)
+            _short = np.clip(-signals, 0.0, None)
+            _dl = np.diff(_long, prepend=0.0)
+            _ds = np.diff(_short, prepend=0.0)
+            cost_steps = (
+                np.where(_dl > 0, _dl * _entry, -_dl * _exit)
+                + np.where(_ds > 0, _ds * _exit, -_ds * _entry))
+            # terminal liquidation: 平多卖出含印花,平空买入无印花
             if len(signals) and signals[-1] != 0:
                 cost_steps = cost_steps.copy()
-                cost_steps[-1] += abs(signals[-1]) * _exit
+                cost_steps[-1] += (_long[-1] * _exit
+                                   + _short[-1] * _entry)
             cost_per_step = float(np.mean(cost_steps)) if len(cost_steps) else 0.0
             net_return = gross_returns - cost_per_step
             return {
@@ -1387,6 +1395,8 @@ class ModelTrainingService(BaseService):
                 'entry_cost_pct': _entry,
                 'exit_cost_pct': _exit,
                 'allow_short': bool(config.get('allow_short')),
+                # 单位仓位口径无名义金额,最低佣金无法计入,明示
+                'min_commission_applied': False,
                 'non_overlapping_horizon': horizon,
                 'validation_trades_sampled': int(len(signals)),
             }

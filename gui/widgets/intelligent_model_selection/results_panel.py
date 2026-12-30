@@ -1312,20 +1312,23 @@ class PredictionResultsPanel(QWidget):
                 other_label.setText(f"{new_value}%")
     
     def _auto_adjust_weights(self):
-        """自动调整权重"""
+        """重置为等权(历史性能权重未接入,不编造)"""
         try:
-            # 模拟基于性能的权重调整
-            models = ["LSTM预测模型", "ARIMA模型", "XGBoost模型", "随机森林模型"]
-            base_weights = [0.35, 0.25, 0.25, 0.15]  # 基于历史性能的基础权重
-            
-            for i, (model, weight) in enumerate(zip(models, base_weights)):
-                if model in self.weight_sliders:
-                    slider, label = self.weight_sliders[model]
-                    slider_value = int(weight * 100)
-                    slider.setValue(slider_value)
-                    label.setText(f"{slider_value}%")
-            
-            logger.info("权重自动调整完成")
+            models = [m for m in ("LSTM预测模型", "ARIMA模型",
+                                  "XGBoost模型", "随机森林模型")
+                      if m in self.weight_sliders]
+            if not models:
+                return
+            each = 100 // len(models)
+            for i, model in enumerate(models):
+                slider, label = self.weight_sliders[model]
+                # 余数给第一个,总和保持100
+                slider_value = each + (100 - each * len(models)
+                                       if i == 0 else 0)
+                slider.setValue(slider_value)
+                label.setText(f"{slider_value}%")
+
+            logger.info("权重已重置为等权(历史性能权重未接入)")
             
         except Exception as e:
             logger.error(f"自动调整权重时出错: {e}")

@@ -532,6 +532,9 @@ class UnifiedBacktestEngine:
             if not _has_code:
                 self._backtest_warnings.append(
                     "数据无股票代码: 按主板10%涨跌停/100股整手假设")
+            if 'is_st' not in data.columns:
+                self._backtest_warnings.append(
+                    "数据无is_st列: 按非ST涨跌停假设, ST标的判定不可用")
         except Exception:
             pass
         try:
@@ -905,7 +908,8 @@ class UnifiedBacktestEngine:
                         price = cm.execution_price(float(raw_price), is_buy=change > 0) if raw_price else 0
                         current_date = results.index[i] if hasattr(results.index, '__getitem__') else i
                         is_sell_txn = change < 0
-                        fees = cm.fees(abs(change) * price, is_sell=is_sell_txn)
+                        fees = cm.fees(abs(change) * price, is_sell=is_sell_txn,
+                                       trade_date=self._bar_date(results, i))
                         closing = open_trades and (
                             (open_trades[0]['direction'] > 0 and is_sell_txn) or
                             (open_trades[0]['direction'] < 0 and not is_sell_txn))
@@ -2678,7 +2682,7 @@ class PortfolioBacktestEngine:
                             qty = min(qty, holdings[s])
                         exec_px = cm.execution_price(px, is_buy=is_buy)
                         value = qty * exec_px
-                        fees = cm.fees(value, is_sell=not is_buy)
+                        fees = cm.fees(value, is_sell=not is_buy, trade_date=date)
                         if is_buy:
                             # 现金不足(含费用)按可负担股数缩减
                             if value + fees.total > cash:
@@ -2689,7 +2693,7 @@ class PortfolioBacktestEngine:
                                 if qty <= 0:
                                     continue
                                 value = qty * exec_px
-                                fees = cm.fees(value, is_sell=False)
+                                fees = cm.fees(value, is_sell=False, trade_date=date)
                             cash -= value + fees.total
                             holdings[s] += qty
                         else:

@@ -828,7 +828,7 @@ class IntelligentModelSelector:
                                         f"n_splits={n_splits}, raw_score={performance_score:.4f}, "
                                         f"adjusted={adjusted_score:.4f}")
                             real_metrics = ModelMetrics(
-                                accuracy=adjusted_score,
+                                accuracy=0.0,  # CV MSE变换非准确率, 不冒充
                                 precision=0.0,
                                 recall=0.0,
                                 f1_score=0.0,
@@ -840,7 +840,7 @@ class IntelligentModelSelector:
                                 model_type=model_type,
                                 metrics=real_metrics,
                                 composite_score=adjusted_score,
-                                reliability_score=adjusted_score,  # 无实测依据不放大
+                                reliability_score=0.0,  # 无稳定性实测, 不编造
                                 sample_size=len(X_cv),
                                 evaluation_timestamp=datetime.now()
                             )

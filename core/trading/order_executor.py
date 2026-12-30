@@ -5,6 +5,7 @@
 """
 
 import os
+import threading
 from loguru import logger
 from datetime import datetime
 from typing import Optional, Dict, Any, List
@@ -992,6 +993,12 @@ class OrderExecutor:
                         return {'passed': False, 'reason': '实盘持仓同步风控失败, 拒绝报单',
                                 'warnings': [], 'error_code': 'POSITION_SYNC_FAILED'}
                     risk_result = risk_monitor.check_order_risk(order)
+                    _warns = risk_result.get('warnings') or []
+                    result['warnings'].extend(_warns)
+                    if _is_live and any('concentration_unknown' in str(w) for w in _warns):
+                        return {'passed': False, 'reason': '实盘集中度分母未知, 拒绝开仓',
+                                'warnings': result['warnings'],
+                                'error_code': 'CONCENTRATION_UNKNOWN'}
                     if not risk_result.get('passed', True):
                         result['passed'] = False
                         result['reason'] = risk_result.get('reason', '风控检查未通过')
@@ -1125,7 +1132,11 @@ class OrderExecutor:
             max_order_value = _rl('live')['max_single_order_value']
             order_value = order.order_price * order.order_quantity
             if order_value > max_order_value:
-                result['warnings'].append(f"单笔订单金额较大: {order_value:.2f}")
+                # 单笔上限硬拒(此前只警告,paper无硬上限);平仓已在函数头豁免
+                return {'passed': False,
+                        'reason': f'单笔订单金额超上限: {order_value:.2f} > {max_order_value:.2f}',
+                        'warnings': result['warnings'],
+                        'error_code': 'MAX_SINGLE_ORDER_VALUE'}
             
             if result['warnings']:
                 logger.info(f"订单风控检查通过但有警告: {order.order_id}, 警告: {result['warnings']}")
@@ -1215,6 +1226,30 @@ class OrderExecutor:
         except Exception as e:
             logger.warning(f"填充止盈水平失败(将由 check_take_profit_trigger 兜底): {e}")
 
+    def _pending_exposures(self, account_id):
+        """L10 在途委托未成交余量敞口: 只计SUBMITTED/PARTIALLY的
+        买入/开空余量, pending卖单不抵扣(可撤可失败不保守)。"""
+        try:
+            out = []
+            for o in self.repository.get_active_orders(account_id) or []:
+                st = str(getattr(o.order_status, 'value', o.order_status)).lower()
+                if st not in ('submitted', 'partially_filled'):
+                    continue
+                side = str(getattr(o.order_type, 'value', o.order_type)).lower()
+                if side in ('sell', 'cover', 'close', 'close_long',
+                            'close_short', 'reduce'):
+                    continue
+                remain = int(o.order_quantity or 0) - int(o.filled_quantity or 0)
+                if remain <= 0 or not o.order_price:
+                    continue
+                v = remain * float(o.order_price)
+                out.append({'stock_code': o.stock_code,
+                            'value': -v if side == 'short' else v})
+            return out
+        except Exception as e:
+            logger.warning(f"在途敞口计算失败: {e}")
+            return []
+
     def _sync_positions_to_risk_monitor(self, risk_monitor, account_id: str) -> bool:
         """同步持仓+总资产+现金到风控监控器 (集中度分母含现金, 批次7)。
 
@@ -1241,12 +1276,14 @@ class OrderExecutor:
                 {
                     'stock_code': p.stock_code,
                     'quantity': p.quantity,
-                    'price': p.current_price or p.open_price,
+                    'price': (p.current_price or p.open_price
+                              or getattr(p, 'cost_price', None)),
                     'side': str(getattr(getattr(p, 'side', None), 'value',
                                         getattr(p, 'side', 'long'))).lower(),
                 }
                 for p in positions
-            ], total_assets=total_assets or None, cash=cash)
+            ], total_assets=total_assets or None, cash=cash,
+                pending_orders=self._pending_exposures(account_id))
             return True
         except Exception as e:
             logger.warning(f"同步持仓到风控监控器失败: {e}")
@@ -1523,8 +1560,16 @@ class OrderExecutor:
                     error_code=risk_check_result.get('error_code', 'RISK_CHECK_FAILED')
                 )
 
+            # L9 资金冻结预留: 买入开仓报单前原子冻结 价*量+预估费用,
+            # 防批量/并发重复通过同一可用资金。冻结失败即拒绝。
+            reserve_error = self._reserve_order_funds(order, account)
+            if reserve_error:
+                return ExecutionResult(
+                    order_id=order.order_id, status=ExecutionStatus.FAILED,
+                    message=reserve_error, error_code="FUNDS_RESERVE_FAILED")
             trading_interface = self._get_trading_interface_for_account(account)
             if not trading_interface:
+                self._release_reserved_funds(order)
                 logger.error(f"无法获取账号 {account.account_id} 的交易接口")
                 return ExecutionResult(
                     order_id=order.order_id,
@@ -1535,6 +1580,7 @@ class OrderExecutor:
 
             gate_error = self._mode_gate_error(trading_interface)
             if gate_error:
+                self._release_reserved_funds(order)
                 logger.error(f"订单 {order.order_id} 被模式闸门拦截: {gate_error}")
                 order.order_status = OrderStatus.REJECTED
                 order.error_message = gate_error
@@ -1606,6 +1652,9 @@ class OrderExecutor:
                     asset_type=order.asset_type.value,
                     account_id=account.account_id
                 )
+                if result.status in (ExecutionStatus.FAILED, ExecutionStatus.REJECTED):
+                    self._release_reserved_funds(order)
+                    self.repository.update_order(order)
             return result
 
         except Exception as e:
@@ -1704,7 +1753,17 @@ class OrderExecutor:
                     message=gate_error, error_code="MODE_BLOCKED")
 
             # 5. 提交取消请求
-            result = trading_interface.cancel_order(order_id)
+            _ex_id = (order.metadata or {}).get('exchange_order_id')
+            try:
+                import inspect as _insp
+                if 'exchange_order_id' in _insp.signature(
+                        trading_interface.cancel_order).parameters:
+                    result = trading_interface.cancel_order(
+                        order_id, exchange_order_id=_ex_id)
+                else:
+                    result = trading_interface.cancel_order(order_id)
+            except TypeError:
+                result = trading_interface.cancel_order(order_id)
             if (self._interface_identity(trading_interface) == 'simulated'
                     and result.status == ExecutionStatus.SUCCESS):
                 result.status = ExecutionStatus.SIMULATED
@@ -1768,19 +1827,83 @@ class OrderExecutor:
                     error_code="QUERY_ERROR"
                 )
 
-            result = self.trading_interface.query_order_status(order_id)
+            order = self.repository.get_order(order_id)
+            _iface = self.trading_interface
+            if order is not None:
+                _acct = self._resolve_account_for_order(order)
+                _resolved = (self._get_trading_interface_for_account(_acct)
+                             if _acct else None)
+                if _resolved is not None:
+                    _iface = _resolved
+            _ex_id = ((order.metadata or {}).get('exchange_order_id')
+                      if order is not None else None)
+            try:
+                import inspect as _insp
+                if 'exchange_order_id' in _insp.signature(
+                        _iface.query_order_status).parameters:
+                    result = _iface.query_order_status(
+                        order_id, exchange_order_id=_ex_id)
+                else:
+                    result = _iface.query_order_status(order_id)
+            except TypeError:
+                result = _iface.query_order_status(order_id)
 
             if result.status == ExecutionStatus.SUCCESS:
-                # 更新本地订单状态
-                order = self.repository.get_order(order_id)
+                if order:
+                    # L11 对账先于状态迁移: 累计成交量增量记账,
+                    # 否则先置终态后 handle_order_fill 终态闸拒绝补记。
+                    _cum = (result.details or {}).get('filled_quantity')
+                    _avg = (result.details or {}).get('avg_price')
+                    if _cum is not None:
+                        try:
+                            _cum_i = int(_cum)
+                        except (TypeError, ValueError):
+                            _cum_i = -1
+                        _delta = _cum_i - int(order.filled_quantity or 0)
+                        if _cum_i < 0 or _cum_i > order.order_quantity:
+                            logger.warning(
+                                f"查单累计成交量异常, 不记账: {order_id} cum={_cum!r}")
+                        elif _delta > 0:
+                            _prev_q = int(order.filled_quantity or 0)
+                            _prev_v = float(order.filled_price or 0) * _prev_q
+                            _inc_price = None
+                            if _avg and float(_avg) > 0:
+                                _inc_price = (float(_avg) * _cum_i
+                                              - _prev_v) / _delta
+                            if _inc_price and _inc_price > 0:
+                                self.handle_order_fill(
+                                    order_id, _inc_price, _delta,
+                                    fill_id=f"query:{_ex_id or order_id}:{_cum_i}")
+                                order = self.repository.get_order(order_id) or order
+                            else:
+                                # 量>0但均价缺失/异常: 不编价, 标记待对账
+                                order.metadata = dict(order.metadata or {})
+                                order.metadata['reconcile_pending'] = {
+                                    'cum_filled': _cum_i, 'avg_price': _avg}
+                                self.repository.update_order(order)
+                                logger.warning(
+                                    f"查单成交量{_cum_i}但均价不可用, 待对账: {order_id}")
                 if order and 'order_status' in result.details:
                     new_status = OrderStatus(result.details['order_status'])
+                    # 成交量未对平不静默终态(filled但量不足/待对账)
+                    if (new_status == OrderStatus.FILLED
+                            and int(order.filled_quantity or 0)
+                            < order.order_quantity):
+                        logger.warning(
+                            f"查单报filled但本地成交量"
+                            f"{order.filled_quantity}/{order.order_quantity}, "
+                            f"不置终态待对账: {order_id}")
+                        return result
                     if order.order_status != new_status:
-                        order.order_status = new_status
-                        order.update_time = datetime.now()
-                        self.repository.update_order(order)
-
-                        logger.info(f"订单状态更新: {order_id} -> {new_status.value}")
+                        if not order.can_transition_to(new_status):
+                            logger.warning(
+                                f"非法订单状态迁移已拦截: {order_id} "
+                                f"{order.order_status.value}->{new_status.value}")
+                        else:
+                            order.order_status = new_status
+                            order.update_time = datetime.now()
+                            self.repository.update_order(order)
+                            logger.info(f"订单状态更新: {order_id} -> {new_status.value}")
 
             return result
 
@@ -1794,6 +1917,17 @@ class OrderExecutor:
             )
 
     def handle_order_fill(self, order_id: str, fill_price: float,
+                          fill_quantity: int, fill_id: str = None) -> bool:
+        # per-order 锁: 并发查单/回报读同一本地量双计增量
+        _locks = self.__dict__.setdefault('_fill_locks', {})
+        _guard = self.__dict__.setdefault('_fill_locks_guard', threading.Lock())
+        with _guard:
+            _lock = _locks.setdefault(order_id, threading.RLock())
+        with _lock:
+            return self._handle_order_fill_locked(
+                order_id, fill_price, fill_quantity, fill_id)
+
+    def _handle_order_fill_locked(self, order_id: str, fill_price: float,
                           fill_quantity: int, fill_id: str = None) -> bool:
         """处理订单成交 (批次4 去重: fill_id 内存+落盘双查, 超量/终态拒绝)。
 
@@ -1846,7 +1980,20 @@ class OrderExecutor:
                     / (prev_qty + fill_quantity))
             else:
                 order.filled_price = fill_price
-            commission_rate = self._get_commission_rate()
+            # L7 成交费用走 CostModel 单源(最低5/印花卖出/过户双边),
+            # 部分成交按累计成交额算目标费用减已收, 防逐笔最低佣金高估。
+            side = str(getattr(order.order_type, 'value', order.order_type)).lower()
+            is_sell = side in ('sell', 'close_long', 'short', 'open_short')
+            cum_value = (order.filled_price * (prev_qty + fill_quantity)
+                         if prev_qty > 0 else fill_price * fill_quantity)
+            try:
+                from core.cost_model import CostModel
+                target = CostModel(
+                    commission_pct=self._get_commission_rate()).fees(
+                    cum_value, is_sell=is_sell).total
+            except Exception:
+                target = cum_value * self._get_commission_rate()
+            fill_commission = max(0.0, target - float(order.commission or 0))
             fill = OrderFill(
                 fill_id=fill_id or self.repository.generate_fill_id(),
                 order_id=order_id,
@@ -1854,7 +2001,7 @@ class OrderExecutor:
                 fill_price=fill_price,
                 fill_quantity=fill_quantity,
                 fill_time=datetime.now(),
-                commission=fill_price * fill_quantity * commission_rate
+                commission=fill_commission
             )
             # 先落 fill 再更新订单: 此前先记账后落盘, 落盘失败订单已
             # 记账, 重试双计/超量误拒。fill 落盘成功后重试靠 fill_id 去重。
@@ -1863,6 +2010,7 @@ class OrderExecutor:
                 logger.error(f"成交落盘失败: {fill.fill_id}")
                 return False
             seen.add(fill.fill_id)
+            order.commission = float(order.commission or 0) + fill_commission
             order.filled_quantity += fill_quantity
             order.update_time = datetime.now()
             order.order_status = (OrderStatus.FILLED
@@ -1980,21 +2128,70 @@ class OrderExecutor:
             logger.warning(f"读取佣金率配置失败，回退默认 0.0003，成本测算可能偏差: {e}")
             return 0.0003
 
+    def _reserve_order_funds(self, order, account) -> Optional[str]:
+        """买入开仓冻结预留; 返回错误信息或 None。卖出/平仓不冻结。"""
+        side = str(getattr(order.order_type, 'value', order.order_type)).lower()
+        if side not in ('buy', 'open_long', 'long'):
+            return None
+        if (order.metadata or {}).get('reserved_amount'):
+            return None  # 已预留, 防重复冻结
+        try:
+            from core.cost_model import CostModel
+            value = float(order.order_price) * int(order.order_quantity)
+            fees = CostModel(commission_pct=self._get_commission_rate()).fees(value, is_sell=False)
+            amount = value + fees.total
+            from core.trading.account_manager import AccountManager
+            mgr = self.service_container.try_resolve(AccountManager) \
+                if hasattr(self.service_container, 'try_resolve') else None
+            if mgr is None or not hasattr(mgr, 'freeze_cash'):
+                if getattr(self, '_trading_mode', 'paper') == 'live':
+                    return "实盘资金冻结不可用, 拒绝报单"
+                order.metadata = {**(order.metadata or {}), 'reserved_amount': 0.0,
+                                  'reserve_skipped': 'account_manager_unavailable_paper'}
+                return None
+            if not mgr.freeze_cash(account.account_id, amount):
+                return f"资金冻结失败: 需要{amount:.2f}(含预估费用{fees.total:.2f})"
+            order.metadata = {**(order.metadata or {}), 'reserved_amount': amount,
+                              'reserved_released': 0.0}
+            return None
+        except Exception as e:
+            if getattr(self, '_trading_mode', 'paper') == 'live':
+                return f"实盘资金冻结异常, 拒绝报单: {e}"
+            logger.warning(f"paper资金冻结异常, 跳过预留: {e}")
+            return None
+
+    def _release_reserved_funds(self, order, fraction: float = 1.0) -> None:
+        """只释放本单预留的未释放部分; 无预留记录绝不解冻(防挪用他单冻结)。"""
+        try:
+            meta = order.metadata or {}
+            reserved = float(meta.get('reserved_amount') or 0)
+            released = float(meta.get('reserved_released') or 0)
+            remaining = max(0.0, reserved - released)
+            amount = remaining * max(0.0, min(1.0, fraction))
+            if amount <= 0 or not order.account_id or order.account_id == 'default':
+                return
+            from core.trading.account_manager import AccountManager
+            mgr = self.service_container.try_resolve(AccountManager) \
+                if hasattr(self.service_container, 'try_resolve') else None
+            if mgr is None or not hasattr(mgr, 'unfreeze_cash'):
+                return
+            if mgr.unfreeze_cash(order.account_id, amount):
+                order.metadata = {**meta, 'reserved_released': released + amount}
+        except Exception as e:
+            logger.warning(f"释放预留资金失败: {e}")
+
     def _unfreeze_order_funds(self, order) -> None:
         """解冻订单对应的冻结资金"""
         try:
-            if order.order_category and order.order_category.value == 'market':
-                return
-
             account_id = getattr(order, 'account_id', None)
             if not account_id or account_id == 'default':
                 return
 
-            frozen_amount = order.order_price * order.order_quantity
-            from core.trading.account_manager import AccountManager
-            account_manager = self.service_container.resolve(AccountManager)
-            account_manager.unfreeze_cash(account_id, frozen_amount)
-            logger.info(f"订单取消，解冻资金: account={account_id}, amount={frozen_amount:.2f}")
+            # L9: 只释放本单预留的未成交部分, 无预留不解冻
+            unfilled = max(0, order.order_quantity - order.filled_quantity)
+            fraction = unfilled / order.order_quantity if order.order_quantity else 0
+            self._release_reserved_funds(order, fraction=fraction)
+            logger.info(f"订单取消，释放预留: account={account_id}, 未成交比例={fraction:.2%}")
         except Exception as e:
             logger.warning(f"解冻订单资金失败: {e}")
 

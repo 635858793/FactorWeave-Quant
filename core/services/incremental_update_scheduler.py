@@ -46,6 +46,7 @@ class ScheduledTask:
     schedule_type: ScheduleType = ScheduleType.WEEKLY
     incremental_days: int = 7
     gap_threshold: int = 30
+    download_strategy: DownloadStrategy = DownloadStrategy.LATEST_ONLY
     enabled: bool = True
     last_run: Optional[datetime] = None
     next_run: Optional[datetime] = None
@@ -114,6 +115,7 @@ class IncrementalUpdateScheduler(QObject):
                              schedule_type: ScheduleType = ScheduleType.WEEKLY,
                              incremental_days: int = 7,
                              gap_threshold: int = 30,
+                             download_strategy=None,
                              enabled: bool = True) -> str:
         """创建定时任务"""
         try:
@@ -132,6 +134,9 @@ class IncrementalUpdateScheduler(QObject):
                 schedule_type=schedule_type,
                 incremental_days=incremental_days,
                 gap_threshold=gap_threshold,
+                download_strategy=(download_strategy if isinstance(download_strategy, DownloadStrategy)
+                    else DownloadStrategy(str(download_strategy).lower())
+                    if download_strategy else DownloadStrategy.LATEST_ONLY),
                 enabled=enabled
             )
 
@@ -202,6 +207,11 @@ class IncrementalUpdateScheduler(QObject):
                 
                 self._save_tasks()
 
+                _failed = int((success_stats or {}).get('failed_count', 0) or 0)
+                if not success_stats or _failed > 0:
+                    self.task_failed.emit(task.task_id,
+                        f"增量更新失败: failed_count={_failed}")
+                    return
                 self.task_completed.emit(task.task_id, {
                     'success': True,
                     'success_count': success_stats.get('success_count', 0),
@@ -243,7 +253,7 @@ class IncrementalUpdateScheduler(QObject):
             download_plan = await self.analyzer.analyze_incremental_requirements(
                 task.symbols,
                 end_date,
-                strategy=DownloadStrategy.LATEST_ONLY,
+                strategy=task.download_strategy,
                 skip_weekends=True,
                 skip_holidays=True
             )
@@ -253,30 +263,37 @@ class IncrementalUpdateScheduler(QObject):
                 symbols=download_plan.symbols_to_download,
                 date_range=(end_date - timedelta(days=task.incremental_days), end_date),
                 update_type=self.recorder.UpdateType.SCHEDULED,
-                strategy='latest_only'
+                strategy=task.download_strategy.value
             )
 
             # 只下任务标的/频率, 不忽略 task.symbols/frequency 全库下载
             success_stats = await self.downloader.download_incremental_data(
                 symbols=download_plan.symbols_to_download or task.symbols,
                 end_date=end_date,
-                strategy=DownloadStrategy.LATEST_ONLY,
+                strategy=task.download_strategy,
                 period=period_value,
             )
 
-            execution_time = 0.0
-            if success_stats:
-                execution_time = success_stats.get('execution_time', 0.0)
+            # D6 failed 不再假 complete: 有失败/空结果走 fail_task
+            failed = int((success_stats or {}).get('failed_count', 0) or 0)
+            if not success_stats or failed > 0:
+                self.recorder.fail_task(
+                    task_id, f"增量更新失败: failed_count={failed}, stats={bool(success_stats)}")
+            else:
                 self.recorder.complete_task(
                     task_id,
                     success_stats.get('total_records', 0),
-                    execution_time
+                    success_stats.get('execution_time', 0.0)
                 )
-
             return success_stats
 
         except Exception as e:
             logger.error(f"增量更新执行失败: {e}")
+            try:
+                if 'task_id' in locals():
+                    self.recorder.fail_task(task_id, str(e))
+            except Exception:
+                pass
             raise
 
     def _calculate_next_run_time(self, task: ScheduledTask) -> Optional[datetime]:
@@ -459,7 +476,8 @@ class IncrementalUpdateScheduler(QObject):
                 'schedule_time': task.schedule_time,
                 'schedule_days': task.schedule_days,
                 'incremental_days': task.incremental_days,
-                'gap_threshold': task.gap_threshold
+                'gap_threshold': task.gap_threshold,
+                'download_strategy': task.download_strategy.value
             }
         except Exception as e:
             logger.error(f"获取任务状态失败: {e}")
@@ -522,6 +540,7 @@ class IncrementalUpdateScheduler(QObject):
                         'schedule_type': task.schedule_type.value if task.schedule_type else None,
                         'incremental_days': task.incremental_days,
                         'gap_threshold': task.gap_threshold,
+                        'download_strategy': task.download_strategy.value,
                         'enabled': task.enabled,
                         'last_run': task.last_run.isoformat() if task.last_run else None,
                         'next_run': task.next_run.isoformat() if task.next_run else None,
@@ -563,6 +582,10 @@ class IncrementalUpdateScheduler(QObject):
                         schedule_type=schedule_type,
                         incremental_days=task_dict.get('incremental_days', 7),
                         gap_threshold=task_dict.get('gap_threshold', 30),
+                        download_strategy=(DownloadStrategy(task_dict['download_strategy'])
+                            if task_dict.get('download_strategy') in
+                            [e.value for e in DownloadStrategy]
+                            else DownloadStrategy.LATEST_ONLY),
                         enabled=task_dict.get('enabled', True),
                         last_run=datetime.fromisoformat(task_dict['last_run']) if task_dict.get('last_run') else None,
                         next_run=datetime.fromisoformat(task_dict['next_run']) if task_dict.get('next_run') else None,

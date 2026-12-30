@@ -56,16 +56,15 @@ def build_deep_learning_model(X_train, y_train, X_test, y_test, model_type='lstm
 
     # 创建类别编码的y
     # 对于三分类问题：-1, 0, 1 -> 0, 1, 2
-    y_train_encoded = y_train.copy()
-    y_test_encoded = y_test.copy()
-
-    # 将-1转换为0，0转换为1，1转换为2
-    y_train_encoded[y_train_encoded == -1] = 0
-    y_train_encoded[y_train_encoded == 0] = 1
-    y_train_encoded[y_train_encoded == 1] = 2
-    y_test_encoded[y_test_encoded == -1] = 0
-    y_test_encoded[y_test_encoded == 0] = 1
-    y_test_encoded[y_test_encoded == 1] = 2
+    # -1/0/1 -> 0/1/2: 必须查表,原地顺序重映射会把三类全塌成2
+    _label_map = {-1: 0, 0: 1, 1: 2}
+    def _encode(y):
+        y = np.asarray(y)
+        if not set(np.unique(y).tolist()) <= set(_label_map):
+            raise ValueError(f"标签超出三分类范围: {np.unique(y)}")
+        return np.vectorize(_label_map.get)(y)
+    y_train_encoded = _encode(y_train)
+    y_test_encoded = _encode(y_test)
 
     # 转换为one-hot编码
     y_train_categorical = tf.keras.utils.to_categorical(
@@ -190,8 +189,8 @@ def build_deep_learning_model(X_train, y_train, X_test, y_test, model_type='lstm
 
         # 评估模型
         loss, accuracy = model.evaluate(X_test, y_test_categorical, verbose=0)
-        logger.info(f"测试损失: {loss:.4f}")
-        logger.info(f"测试准确率: {accuracy:.4f}")
+        logger.info(f"验证损失(测试集兼作验证集): {loss:.4f}")
+        logger.info(f"验证准确率(测试集兼作验证集,非独立测试): {accuracy:.4f}")
 
         # 绘制训练历史
         plt.figure(figsize=(12, 5))

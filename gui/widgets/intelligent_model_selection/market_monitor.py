@@ -847,6 +847,8 @@ class MarketStateMonitor(QWidget):
                 'volume': total_volume,
                 'regime': regime,
                 'regime_confidence': regime_confidence,
+                # 仅4只样本股,不是全市场;UI必须标注样本范围
+                'sample_scope': f"{len(quotes)}只样本股(非全市场)",
                 'alerts': []
             }
         except Exception as e:
@@ -965,7 +967,9 @@ class MarketStateMonitor(QWidget):
         
         # 更新市场阶段
         regime = market_data.get('regime', '未知')
-        self.current_regime_label.setText(f"当前阶段: {regime}")
+        _scope = market_data.get('sample_scope')
+        self.current_regime_label.setText(
+            f"当前阶段: {regime}" + (f"（{_scope}）" if _scope else ""))
         
         confidence = market_data.get('regime_confidence', 0)
         self.regime_confidence_label.setText(f"{confidence:.1%}")
