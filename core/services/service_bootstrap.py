@@ -81,7 +81,6 @@ from core.services.notification_service import NotificationService, init_notific
 ORPHAN_EVENT_TYPES: tuple = (
     # 字符串形式事件 (13, 注册字符串本身)
     'performance.periodic_report',  # bettafish_monitoring_service.py:842
-    'service_reset',  # fallback_service.py:441
     'environment.changed',  # environment_service.py:713
     'auto_training.completed',  # auto_training_pipeline.py:222
     'auto_training.failed',  # auto_training_pipeline.py:242

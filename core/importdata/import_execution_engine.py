@@ -3377,15 +3377,18 @@ class DataImportExecutionEngine(QObject):
             # 修复：单独处理data_source字段，确保使用正确的数据源标识
             # 如果传入了data_source参数（来自任务配置），始终使用它（这是最权威的数据源标识）
             actual = df.attrs.get('actual_source') if hasattr(df, 'attrs') else None
-            existing = None
+            chosen = actual or data_source
             if 'data_source' in df.columns:
-                vals = [v for v in df['data_source'].dropna().unique() if str(v) not in ('', 'unknown')]
-                existing = vals[0] if len(vals) == 1 else None
-            chosen = actual or existing or data_source
-            if chosen:
+                # 逐根来源保留: 只填空/unknown 行, 禁止整列覆盖抹平拼源
+                mask = df['data_source'].isna() | df['data_source'].isin(['', 'unknown'])
+                if chosen and mask.any():
+                    df.loc[mask, 'data_source'] = chosen
+                vals = [v for v in df['data_source'].dropna().unique()
+                        if str(v) not in ('', 'unknown')]
+                if data_source and vals and set(map(str, vals)) != {str(data_source)}:
+                    logger.warning(f"实际源 {vals} 与任务所选源 {data_source} 不一致, 按逐根实际源落库")
+            elif chosen:
                 df['data_source'] = chosen
-                if data_source and chosen != data_source:
-                    logger.warning(f"实际源 {chosen} 与任务所选源 {data_source} 不一致, 按实际源落库")
             elif 'data_source' not in df.columns:
                 # 如果没有传入data_source参数且字段不存在，使用默认值'unknown'
                 df['data_source'] = 'unknown'
@@ -3793,8 +3796,7 @@ class DataImportExecutionEngine(QObject):
                     continue
                 if 'adj_type' not in calculated_kdata.columns:
                     calculated_kdata['adj_type'] = adj_type
-                if 'adj_source' not in calculated_kdata.columns:
-                    calculated_kdata['adj_source'] = 'calculated'
+                calculated_kdata['adj_source'] = 'calculated'  # 本地计算复权, 禁止冒充插件复权
 
                 logger.info(f"[复权计算成功] {symbol} 复权类型={adj_type} | 条数:{len(calculated_kdata)}")
 

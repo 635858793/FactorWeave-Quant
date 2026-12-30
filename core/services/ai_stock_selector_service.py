@@ -211,8 +211,7 @@ class AIStockSelector:
         """
         try:
             if self.model is None or not self.is_trained:
-                logger.warning("模型未训练，返回全1（全部选中）")
-                return np.ones(len(X))
+                raise RuntimeError("模型未训练, 拒绝预测(fail-closed)")
             
             if self.model_type == 'ml':
                 # 返回预测概率
@@ -225,12 +224,11 @@ class AIStockSelector:
                 return proba.flatten()
                 
             else:
-                logger.warning(f"模型类型 {self.model_type} 不支持预测")
-                return np.ones(len(X))
+                raise RuntimeError(f"模型类型 {self.model_type} 不支持预测")
                 
         except Exception as e:
             logger.error(f"预测失败: {e}")
-            return np.ones(len(X))
+            raise
 
     def select_stocks(self, stock_data: pd.DataFrame, criteria: Dict[str, Any]) -> List[str]:
         """

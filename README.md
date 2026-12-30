@@ -399,7 +399,7 @@ FactorWeave-Quant/                     # 项目根目录
 │
 ├── 🖥️ 用户界面 (gui/)
 │   ├── dialogs/                      # 对话框组件
-│   │   ├── enhanced_plugin_manager_dialog.py # 增强插件管理对话框
+│   │   ├── plugin_manager_dialog_unified.py # 插件管理对话框
 │   │   ├── database_admin_dialog.py          # 数据库管理对话框
 │   │   ├── data_source_plugin_config_dialog.py
 │   │   └── [其他对话框文件...]

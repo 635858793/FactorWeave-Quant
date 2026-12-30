@@ -195,6 +195,16 @@ class IncrementalDataAnalyzer:
             result = await result
         return result
 
+    async def _gap_window_start(self, symbol, end_date):
+        """中间洞扫描起点: 已有数据最早日 (上市前不算洞), 上限回望10年。"""
+        floor = end_date - timedelta(days=3650)
+        checker = self.completeness_checker
+        if checker is not None and hasattr(checker, 'get_earliest_date'):
+            earliest = await checker.get_earliest_date(symbol)
+            if earliest is not None:
+                return max(floor, earliest)
+        return floor
+
     async def _analyze_single_symbol(
         self,
         symbol: str,
@@ -323,7 +333,7 @@ class IncrementalDataAnalyzer:
         elif strategy == DownloadStrategy.MISSING_ONLY:
             # Check for missing data and fill gaps
             # 查近一年窗口内的洞 (只查 latest..end 查不到历史洞)
-            window_start = min(latest_date, end_date - timedelta(days=365))
+            window_start = await self._gap_window_start(symbol, end_date)
             completeness_result = await self.completeness_checker.check_completeness(
                 symbol, window_start, end_date, skip_weekends, skip_holidays
             )
@@ -334,7 +344,7 @@ class IncrementalDataAnalyzer:
 
         elif strategy == DownloadStrategy.GAP_FILL:
             # Fill all gaps in the data
-            window_start = min(latest_date, end_date - timedelta(days=365))
+            window_start = await self._gap_window_start(symbol, end_date)
             completeness_result = await self.completeness_checker.check_completeness(
                 symbol, window_start, end_date, skip_weekends, skip_holidays
             )
@@ -382,8 +392,8 @@ class IncrementalDataAnalyzer:
         """
         # Get missing data report
         missing_report = await self.completeness_checker.get_missing_data_report(
-            [symbol], min(latest_date, end_date - timedelta(days=365)),
-            end_date, threshold=0.01
+            [symbol], await self._gap_window_start(symbol, end_date),
+            end_date, threshold=0.0  # 小洞也补, 1%阈值漏2-3天/年
         )
 
         if symbol not in missing_report:
@@ -399,7 +409,7 @@ class IncrementalDataAnalyzer:
         gap_periods = gap_info['missing_periods']
 
         # Prioritize recent gaps
-        priority = 1 if end_date - gap_periods[0]['end'] < timedelta(days=30) else 2
+        priority = 1 if end_date - max(g['end'] for g in gap_periods) < timedelta(days=30) else 2
         if len(gap_periods) > 3:
             priority = 3
 

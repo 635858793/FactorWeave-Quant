@@ -201,6 +201,7 @@ class StrategyService(BaseService):
 
         # 策略配置管理
         self._strategy_configs: Dict[tuple, StrategyConfig] = {}  # R6 (owner,id) 复合键, owner ''=本地/内置
+        self._config_lock = threading.RLock()  # 配置增删改竞态锁(API线程池并发)
 
         # 回测管理
         self._backtest_tasks: Dict[str, BacktestTask] = {}
@@ -506,6 +507,13 @@ class StrategyService(BaseService):
                             "DELETE FROM strategy_configs "
                             "WHERE owner_id = ? AND strategy_id = ?",
                             (key[0], key[1]))
+                        # 源自 strategies 表的配置删后重启复活: 同步停用
+                        try:
+                            conn.execute(
+                                "UPDATE strategies SET is_active = 0 "
+                                "WHERE id = ?", (key[1],))
+                        except Exception:
+                            pass  # 无 strategies 表时不影响删除
                     conn.commit()
                 except Exception:
                     try:
@@ -952,7 +960,24 @@ class StrategyService(BaseService):
             return None
 
     # 策略配置管理
-    def create_strategy_config(self,
+
+    def create_strategy_config(self, *a, **kw):
+        with self.__dict__.setdefault('_config_lock', threading.RLock()):
+            return self._create_strategy_config_locked(*a, **kw)
+
+    def update_strategy_config(self, *a, **kw):
+        with self.__dict__.setdefault('_config_lock', threading.RLock()):
+            return self._update_strategy_config_locked(*a, **kw)
+
+    def delete_strategy_config(self, *a, **kw):
+        with self.__dict__.setdefault('_config_lock', threading.RLock()):
+            return self._delete_strategy_config_locked(*a, **kw)
+
+    def clone_strategy_config(self, *a, **kw):
+        with self.__dict__.setdefault('_config_lock', threading.RLock()):
+            return self._clone_strategy_config_locked(*a, **kw)
+
+    def _create_strategy_config_locked(self,
                                strategy_id: str,
                                plugin_type: str,
                                parameters: Dict[str, Any],
@@ -1009,7 +1034,7 @@ class StrategyService(BaseService):
             logger.error(f"创建策略配置失败: {e}")
             return False
 
-    def update_strategy_config(self,
+    def _update_strategy_config_locked(self,
                                strategy_id: str,
                                parameters: Optional[Dict[str, Any]] = None,
                                enabled: Optional[bool] = None,
@@ -1063,7 +1088,7 @@ class StrategyService(BaseService):
             logger.error(f"更新策略配置失败: {e}")
             return False
 
-    def delete_strategy_config(self, strategy_id: str, owner_id: Optional[str] = None) -> bool:
+    def _delete_strategy_config_locked(self, strategy_id: str, owner_id: Optional[str] = None) -> bool:
         """删除策略配置; DB 删除失败保留内存并返回 False(不假成功/不复活)。"""
         try:
             _k = self._find_key(self._strategy_configs, strategy_id, owner_id)
@@ -1096,7 +1121,7 @@ class StrategyService(BaseService):
         """获取所有回测任务"""
         return self._backtest_tasks.copy()
 
-    def clone_strategy_config(self, source_strategy_id: str, new_strategy_id: str, owner_id: Optional[str] = None) -> bool:
+    def _clone_strategy_config_locked(self, source_strategy_id: str, new_strategy_id: str, owner_id: Optional[str] = None) -> bool:
         """克隆策略配置"""
         try:
             source_config = self._config_by_id(source_strategy_id, owner_id)

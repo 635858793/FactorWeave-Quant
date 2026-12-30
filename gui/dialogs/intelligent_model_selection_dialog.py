@@ -539,84 +539,10 @@ class IntelligentModelSelectionDialog(BaseDialog):
                 
                 logger.info(f"成功获取 {stock_code} 的K线数据，记录数: {len(kdata)}")
                 
-                # 使用AI预测服务生成预测结果
+                # AI预测服务只给单点预测, 广播成历史序列评估是假评估, 不用
                 if self.ai_prediction_service:
-                    try:
-                        # 根据任务类型选择预测方法
-                        if task_type == 'classification':
-                            # 使用趋势预测（分类任务）
-                            trend_result = self.ai_prediction_service.predict_trend(kdata, timeframe=5)
-                            
-                            if trend_result:
-                                # 生成真实标签和预测标签
-                                # 这里使用简单的逻辑：如果价格上涨则为1，否则为0
-                                if 'close' in kdata.columns:
-                                    price_change = kdata['close'].pct_change().dropna()
-                                    y_true = (price_change > 0).astype(int).values
-                                    
-                                    # 使用预测结果
-                                    direction = trend_result.get('direction', '震荡')
-                                    confidence = trend_result.get('confidence', 0.5)
-                                    
-                                    # 将方向转换为预测标签
-                                    if direction == '上涨':
-                                        prediction_label = 1
-                                    elif direction == '下跌':
-                                        prediction_label = 0
-                                    else:
-                                        # 震荡时使用置信度决定
-                                        prediction_label = 1 if confidence > 0.5 else 0
-                                    
-                                    y_pred = np.array([prediction_label] * len(y_true))
-                                    
-                                    # 生成预测概率（基于置信度）
-                                    y_pred_proba = np.full(len(y_true), confidence)
-                                    
-                                    # 确保长度一致
-                                    min_len = min(len(y_true), len(y_pred))
-                                    y_true = y_true[:min_len]
-                                    y_pred = y_pred[:min_len]
-                                    y_pred_proba = y_pred_proba[:min_len]
-                                    
-                                    logger.info(f"分类数据准备完成: y_true={len(y_true)}, y_pred={len(y_pred)}, direction={direction}, confidence={confidence}")
-                                    return y_true, y_pred, y_pred_proba
-                        else:
-                            # 使用价格预测（回归任务）
-                            price_result = self.ai_prediction_service.predict_price(kdata, horizon=5)
-                            
-                            if price_result:
-                                # 生成真实标签和预测标签
-                                if 'close' in kdata.columns:
-                                    y_true = kdata['close'].values
-                                    
-                                    # 使用预测结果
-                                    current_price = price_result.get('current_price', 0.0)
-                                    target_low = price_result.get('target_low', 0.0)
-                                    target_high = price_result.get('target_high', 0.0)
-                                    
-                                    # 计算预测价格（使用目标价的平均值）
-                                    if target_low > 0 and target_high > 0:
-                                        predicted_price = (target_low + target_high) / 2
-                                    elif current_price > 0:
-                                        predicted_price = current_price
-                                    else:
-                                        predicted_price = y_true[-1]  # 使用最后一个价格
-                                    
-                                    y_pred = np.full(len(y_true), predicted_price)
-                                    y_pred_proba = None
-                                    
-                                    # 确保长度一致
-                                    min_len = min(len(y_true), len(y_pred))
-                                    y_true = y_true[:min_len]
-                                    y_pred = y_pred[:min_len]
-                                    
-                                    logger.info(f"回归数据准备完成: y_true={len(y_true)}, y_pred={len(y_pred)}, predicted_price={predicted_price}")
-                                    return y_true, y_pred, y_pred_proba
-                    except Exception as e:
-                        logger.warning(f"AI预测服务生成预测失败: {e}")
-                        logger.warning(traceback.format_exc())
-                
-                # 如果AI预测服务不可用，使用简单的统计方法
+                    logger.info("AI单点预测不作历史评估, 改用样本外统计评估")
+                # 样本外统计评估: 特征t -> 标签t+1, 时间序70/30切分只评测试段
                 logger.info("使用统计方法生成预测数据")
                 
                 if 'close' in kdata.columns:
@@ -659,21 +585,22 @@ class IntelligentModelSelectionDialog(BaseDialog):
                                     features[fc] = kdata_clean[fc].pct_change()
                             features = features.dropna()
 
-                            y_train = (features['returns'] > 0).astype(int)
-                            features = features.drop(columns=['returns'])
-
+                            # 标签=t+1收益方向, 特征只用t及以前; 时间序切分样本外评估
+                            y_all = (features['returns'].shift(-1) > 0).astype(int)
+                            features = features.drop(columns=['returns']).iloc[:-1]
+                            y_all = y_all.iloc[:-1]
+                            split = int(len(features) * 0.7)
+                            if split < 20 or len(features) - split < 10:
+                                return None, None, None
                             scaler = StandardScaler()
-                            X_scaled = scaler.fit_transform(features)
-
+                            X_train = scaler.fit_transform(features.iloc[:split])
+                            X_test = scaler.transform(features.iloc[split:])
                             model = LogisticRegression(max_iter=1000, solver='lbfgs')
-                            model.fit(X_scaled, y_train.values)
-                            y_pred_proba = model.predict_proba(X_scaled)[:, 1]
+                            model.fit(X_train, y_all.values[:split])
+                            y_pred_proba = model.predict_proba(X_test)[:, 1]
                             y_pred = (y_pred_proba > 0.5).astype(int)
-
-                            min_len = min(len(y_true), len(y_pred), len(y_pred_proba))
-                            y_true = y_true[:min_len]
-                            y_pred = y_pred[:min_len]
-                            y_pred_proba = y_pred_proba[:min_len]
+                            y_true = y_all.values[split:]
+                            min_len = len(y_true)
 
                             logger.info(f"LogisticRegression预测完成: 样本数={min_len}, 正类比例={(y_pred==1).mean():.2f}")
                             return y_true, y_pred, y_pred_proba
@@ -694,15 +621,19 @@ class IntelligentModelSelectionDialog(BaseDialog):
                             logger.warning("模型选择数据不可用")
                             return None, None, None
 
-                        y_true = (price_change.loc[common_idx] > 0).astype(int).values
-                        rsi_vals = rsi_data.loc[common_idx].values
+                        _next = price_change.shift(-1).loc[common_idx]
+                        _ok = _next.notna()
+                        y_true = (_next[_ok] > 0).astype(int).values
+                        rsi_vals = rsi_data.loc[common_idx][_ok].values
                         y_pred = (rsi_vals < 70).astype(int)
                         y_pred_proba = np.clip(0.5 + (rsi_vals - 50) / 100, 0.01, 0.99)
 
                         return y_true, y_pred, y_pred_proba
                     else:
-                        y_true = kdata['close'].values
-                        y_pred = kdata['close'].rolling(window=5).mean().ffill().values
+                        _ma = kdata['close'].rolling(window=5).mean()
+                        _df = pd.DataFrame({'y': kdata['close'].shift(-1), 'p': _ma}).dropna()
+                        y_true = _df['y'].values
+                        y_pred = _df['p'].values
                         y_pred_proba = None
 
                         return y_true, y_pred, y_pred_proba

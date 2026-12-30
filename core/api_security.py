@@ -7,6 +7,7 @@ HTTP-200 error payloads -- but only before compute starts: handler 置
 state["compute_started"]=True 后失败不再退款, 防跑完贵计算再报错白嫖配额。
 Admin scope/免计量只认 tenant.is_admin(显式授予), legacy 默认普通租户。
 """
+import asyncio
 import json
 import threading
 
@@ -91,6 +92,7 @@ class SecurityMiddleware:
                 or data.get("status") in ("error", "degraded", "unavailable"))
 
     MAX_OPTIMIZE_ROWS = 200000
+    BODY_RECEIVE_TIMEOUT = 30  # 秒, 防慢速连接长期占缓冲
 
     @classmethod
     def _data_rows(cls, data) -> int:
@@ -138,7 +140,7 @@ class SecurityMiddleware:
                         v = data.get(key)
                         if isinstance(v, (list, tuple)):
                             n = max(n, len(v))
-                return max(1, -(-n // 10))
+                return max(1, -(-min(n, 50) // 10))  # handler 截断50候选, 计量同口径
             except Exception:
                 return 1
         if path != "/api/ai/optimize_params":
@@ -160,7 +162,7 @@ class SecurityMiddleware:
             rows = cls._data_rows(data.get("data"))
             if rows > cls.MAX_OPTIMIZE_ROWS:
                 return 1
-            row_factor = max(1, -(-rows // 1000))
+            row_factor = max(1, -(-rows // 5000))  # 与 backtest 行数定价同口径
             return max(1, combos * row_factor)
         except Exception:
             return 1
@@ -199,11 +201,27 @@ class SecurityMiddleware:
             await self._send_json(send, 403, {"detail": "Admin scope required"})
             return
 
+        # 并发闸必须在缓冲请求体之前: 否则慢速连接在缓冲期不受
+        # 并发上限约束, 单租户可驻留 60 x 32MB。
+        if not self._acquire(tenant, _norm):
+            await self._send_json(send, 429, {"detail": "Too many concurrent expensive requests for tenant"})
+            return
+        try:
+            await self._buffer_and_dispatch(scope, receive, send, tenant, _norm)
+        finally:
+            self._release(tenant, _norm)
+
+    async def _buffer_and_dispatch(self, scope, receive, send, tenant, _norm):
         # Buffer/count the request body (chunked-safe) and replay it.
         body_parts = []
         body_size = 0
         while True:
-            message = await receive()
+            try:
+                message = await asyncio.wait_for(
+                    receive(), timeout=self.BODY_RECEIVE_TIMEOUT)
+            except asyncio.TimeoutError:
+                await self._send_json(send, 408, {"detail": "Request body receive timeout"})
+                return
             if message["type"] == "http.disconnect":
                 return
             if message["type"] != "http.request":
@@ -226,13 +244,7 @@ class SecurityMiddleware:
                         "more_body": False}
             return await receive()
 
-        if not self._acquire(tenant, _norm):
-            await self._send_json(send, 429, {"detail": "Too many concurrent expensive requests for tenant"})
-            return
-        try:
-            await self._dispatch(scope, receive, send, tenant, _norm, body_parts, replay_receive)
-        finally:
-            self._release(tenant, _norm)
+        await self._dispatch(scope, receive, send, tenant, _norm, body_parts, replay_receive)
 
     async def _dispatch(self, scope, receive, send, tenant, _norm, body_parts, replay_receive):
         is_admin = getattr(tenant, "is_admin", False) is True
