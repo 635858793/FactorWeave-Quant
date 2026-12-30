@@ -6744,7 +6744,7 @@ class EnhancedDataImportWidget(QWidget):
             layout = QVBoxLayout(dialog)
 
             # 标题
-            title_label = QLabel("快速选择常用股票组合")
+            title_label = QLabel("快速选择常用股票组合（示例代码，非指数完整成分）")
             title_label.setStyleSheet("font-size: 14px; font-weight: bold; margin: 10px;")
             layout.addWidget(title_label)
 
@@ -6752,25 +6752,25 @@ class EnhancedDataImportWidget(QWidget):
             self.quick_selection_group = QButtonGroup(dialog)
 
             # 沪深300
-            hs300_radio = QRadioButton("沪深300成分股")
+            hs300_radio = QRadioButton("沪深300示例（15只，非完整成分）")
             hs300_radio.setObjectName("hs300")
             self.quick_selection_group.addButton(hs300_radio)
             layout.addWidget(hs300_radio)
 
             # 中证500
-            zz500_radio = QRadioButton("中证500成分股")
+            zz500_radio = QRadioButton("中证500示例（15只，非完整成分）")
             zz500_radio.setObjectName("zz500")
             self.quick_selection_group.addButton(zz500_radio)
             layout.addWidget(zz500_radio)
 
             # 创业板50
-            cyb50_radio = QRadioButton("创业板50成分股")
+            cyb50_radio = QRadioButton("创业板50示例（10只，非完整成分）")
             cyb50_radio.setObjectName("cyb50")
             self.quick_selection_group.addButton(cyb50_radio)
             layout.addWidget(cyb50_radio)
 
             # 科创50
-            kc50_radio = QRadioButton("科创50成分股")
+            kc50_radio = QRadioButton("科创50示例（10只，非完整成分）")
             kc50_radio.setObjectName("kc50")
             self.quick_selection_group.addButton(kc50_radio)
             layout.addWidget(kc50_radio)

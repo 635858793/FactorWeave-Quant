@@ -195,6 +195,10 @@ class EnhancedPluginMarketDialog(BaseDialog):
         )
 
         self.setup_ui()
+        try:
+            self.plugin_market.downloader.download_completed.connect(self._on_download_completed)
+            self.plugin_market.downloader.download_failed.connect(self._on_download_failed)
+        except Exception: pass
         self.load_initial_data()
 
     def setup_ui(self):
@@ -487,14 +491,22 @@ class EnhancedPluginMarketDialog(BaseDialog):
         self.status_label.setText("暂不支持加载更多")
 
     def install_plugin(self, plugin_name: str):
-        """安装插件"""
-        try:
-            # 这里应该实现实际的插件安装逻辑
-            QMessageBox.information(
-                self, "安装插件", f"插件 {plugin_name} 安装功能正在开发中")
-            self.status_label.setText(f"插件 {plugin_name} 安装中...")
-        except Exception as e:
-            show_user_error(self, "安装失败", e, context='安装插件时发生错误:', level='warning')
+        info=next((x for x in self.current_plugins if x.metadata.name==plugin_name),None)
+        if info is None:
+            QMessageBox.warning(self,"安装失败","未找到插件信息");return
+        if not getattr(info,'sha256',None):
+            QMessageBox.warning(self,"安装失败","市场未提供SHA-256校验值, 已拒绝安装(防篡改)");return
+        self.status_label.setText(f"正在下载 {plugin_name}...")
+        self.plugin_market.download_plugin(info)
+    def _on_download_completed(self, plugin_id, file_path):
+        info=next((x for x in self.current_plugins if x.metadata.name==plugin_id),None)
+        ok=self.plugin_market.install_plugin(file_path,expected_sha256=getattr(info,'sha256',None))
+        if ok:
+            self.status_label.setText(f"{plugin_id} 安装成功");self.refresh_installed_plugins()
+        else:
+            self.status_label.setText("安装失败");QMessageBox.warning(self,"安装失败","校验或安装失败, 详见日志")
+    def _on_download_failed(self, plugin_id, error):
+        self.status_label.setText("下载失败");QMessageBox.warning(self,"下载失败",str(error))
 
     def show_plugin_details(self, plugin_name: str):
         """显示插件详情"""
@@ -574,17 +586,16 @@ class EnhancedPluginMarketDialog(BaseDialog):
             print(f"刷新插件错误详情: {traceback.format_exc()}")
 
     def install_local_plugin(self):
-        """安装本地插件"""
-        file_path, _ = QFileDialog.getOpenFileName(
-            self, "选择插件文件", "", "插件文件 (*.zip);;所有文件 (*)"
-        )
-
-        if file_path:
-            try:
-                # 这里应该实现本地插件安装逻辑
-                QMessageBox.information(self, "安装插件", "本地插件安装功能正在开发中")
-            except Exception as e:
-                show_user_error(self, "安装失败", e, context='安装本地插件时发生错误:', level='warning')
+        file_path,_=QFileDialog.getOpenFileName(self,"选择插件文件","","插件文件 (*.zip);;所有文件 (*)")
+        if not file_path: return
+        import pathlib as _pl
+        side=_pl.Path(file_path+'.sha256')
+        parts=side.read_text(encoding='utf-8').split() if side.exists() else []
+        if not parts:
+            QMessageBox.warning(self,"安装失败","缺少同名.sha256校验文件, 已拒绝安装");return
+        ok=self.plugin_market.install_plugin(file_path,expected_sha256=parts[0])
+        if ok: self.status_label.setText("本地插件安装成功");self.refresh_installed_plugins()
+        else: QMessageBox.warning(self,"安装失败","校验或安装失败, 详见日志")
 
     def create_plugin_project(self):
         """创建插件项目"""

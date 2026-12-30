@@ -933,7 +933,7 @@ class SectorFlowTabPro(BaseAnalysisTab):
                 logger.info("[DEBUG] 使用AkShare获取板块资金流数据")
 
                 # 获取板块资金流排行
-                sector_flow_df = ak.stock_sector_fund_flow_rank(indicator="今日")
+                sector_flow_df = (getattr(ak, "stock_fund_flow_sector_rank_em", None) or ak.stock_sector_fund_flow_rank)(indicator="今日")
 
                 if not sector_flow_df.empty:
                     logger.info(f" [DEBUG] AkShare获取板块数据: {len(sector_flow_df)} 行")

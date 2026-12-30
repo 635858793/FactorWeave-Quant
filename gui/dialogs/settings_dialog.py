@@ -5,6 +5,7 @@
 """
 
 from loguru import logger
+from core.utils.user_error import sanitize
 import os
 from typing import Optional, Dict, Any
 from PyQt5.QtWidgets import (
@@ -508,7 +509,7 @@ class SettingsDialog(BaseDialog):
 
         except Exception as e:
             logger.error(f"处理AI配置变更失败: {e}")
-            self.ai_status_label.setText(f"更新失败: {e}")
+            self.ai_status_label.setText(f"更新失败: {sanitize(e)}")
 
     def _clear_ai_prediction_cache(self) -> None:
         """清理AI预测缓存"""
@@ -555,7 +556,7 @@ class SettingsDialog(BaseDialog):
 
         except Exception as e:
             logger.error(f"重新加载AI预测配置失败: {e}")
-            self.ai_status_label.setText(f"加载失败: {e}")
+            self.ai_status_label.setText(f"加载失败: {sanitize(e)}")
 
     def _detect_gpu(self) -> None:
         """检测GPU状态"""
@@ -612,11 +613,16 @@ class SettingsDialog(BaseDialog):
             mixed_precision = self.mixed_precision_checkbox.isChecked()
 
             if self.config_service:
-                self.config_service.set('gpu.mode', mode)
-                self.config_service.set('gpu.memory_fraction', memory_fraction)
-                self.config_service.set('gpu.inter_op_threads', inter_op_threads)
-                self.config_service.set('gpu.intra_op_threads', intra_op_threads)
-                self.config_service.set('gpu.mixed_precision', mixed_precision)
+                _ok = all([
+                    self.config_service.set('gpu.mode', mode),
+                    self.config_service.set('gpu.memory_fraction', memory_fraction),
+                    self.config_service.set('gpu.inter_op_threads', inter_op_threads),
+                    self.config_service.set('gpu.intra_op_threads', intra_op_threads),
+                    self.config_service.set('gpu.mixed_precision', mixed_precision),
+                ])
+                if not _ok:
+                    self.gpu_status_label.setText("状态: 配置保存失败（见日志）")
+                    return
                 logger.info("GPU配置已保存到配置服务")
 
             if ai_service and ai_service._gpu_manager:
@@ -810,7 +816,7 @@ class SettingsDialog(BaseDialog):
 
         except Exception as e:
             logger.error(f"更新DuckDB状态失败: {e}")
-            self.duckdb_status_label.setText(f"状态: 检查失败 - {str(e)}")
+            self.duckdb_status_label.setText(f"状态: 检查失败 - {sanitize(e)}")
 
     def _create_buttons(self, layout: QVBoxLayout) -> None:
         """创建对话框按钮"""
@@ -1242,9 +1248,19 @@ class SettingsDialog(BaseDialog):
             }
         }
 
+        _save_failures = []
         for category, config in settings.items():
             for key, value in config.items():
-                self.config_service.set(f'{category}.{key}', value)
+                if not self.config_service.set(f'{category}.{key}', value):
+                    _save_failures.append(f'{category}.{key}')
+        if _save_failures:
+            from core.utils.user_error import show_user_error
+            show_user_error(
+                self, "设置保存失败",
+                RuntimeError(f"{len(_save_failures)} 项配置未落盘"),
+                context="以下设置保存失败: " + ", ".join(_save_failures[:8]),
+                level="warning")
+            return
 
         if self.theme_service and self.theme_combo.currentText():
             theme_name = self.theme_combo.currentText()

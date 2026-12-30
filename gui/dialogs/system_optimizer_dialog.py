@@ -362,34 +362,29 @@ class SystemOptimizerDialog(BaseDialog):
         layout.addLayout(button_layout)
 
     def _init_optimizer_service(self):
-        """初始化维护服务"""
-        try:
-            # 创建服务实例
-            self.optimizer_service = SystemOptimizerService()
+        """初始化维护服务 (async: UI thread never blocks on
+        blocking waits)."""
+        self.optimizer_service = SystemOptimizerService()
+        self._service_ready = False
+        if hasattr(self, 'start_btn'):
+            self.start_btn.setEnabled(False)
+        from gui.async_call_worker import run_async
+        self._init_call = run_async(
+            self._init_service_in_thread,
+            on_done=lambda _r: self._on_service_ready(),
+            on_error=lambda e: self._on_service_init_failed(e),
+            timeout_ms=60_000, parent=self)
 
-            # 检查是否已有事件循环
-            try:
-                loop = asyncio.get_event_loop()
-                if loop.is_running():
-                    # 如果事件循环正在运行，使用线程池执行
-                    import concurrent.futures
-                    with concurrent.futures.ThreadPoolExecutor() as executor:
-                        future = executor.submit(self._init_service_in_thread)
-                        future.result()
-                else:
-                    loop.run_until_complete(
-                        self.optimizer_service.initialize_async())
-            except RuntimeError:
-                # 没有事件循环，创建新的
-                loop = asyncio.new_event_loop()
-                asyncio.set_event_loop(loop)
-                loop.run_until_complete(
-                    self.optimizer_service.initialize_async())
+    def _on_service_ready(self):
+        self._service_ready = True
+        if hasattr(self, 'start_btn'):
+            self.start_btn.setEnabled(True)
+        logger.info("系统维护服务初始化成功")
 
-            logger.info("系统维护服务初始化成功")
-        except Exception as e:
-            logger.error(f"系统维护服务初始化失败: {e}")
-            show_user_error(self, "错误", e, context='初始化失败:', level='critical')
+    def _on_service_init_failed(self, e):
+        logger.error(f"系统维护服务初始化失败: {e}")
+        show_user_error(self, "错误", e, context='初始化失败:',
+                        level='critical')
 
     def _init_service_in_thread(self):
         """在新线程中初始化服务"""
@@ -543,30 +538,21 @@ class SystemOptimizerDialog(BaseDialog):
         self.status_label.setText("准备就绪")
 
     def _analyze_system(self):
-        """分析系统"""
+        """分析系统 (async off UI thread with timeout)."""
         self.analysis_text.clear()
         self.analysis_text.append("正在分析系统...")
+        from gui.async_call_worker import run_async
 
-        try:
-            # 检查是否已有事件循环
+        def _work():
+            analysis = self._analyze_in_thread()
             try:
-                loop = asyncio.get_event_loop()
-                if loop.is_running():
-                    # 如果事件循环正在运行，使用线程池执行
-                    with concurrent.futures.ThreadPoolExecutor() as executor:
-                        future = executor.submit(self._analyze_in_thread)
-                        analysis = future.result()
-                else:
-                    analysis = loop.run_until_complete(
-                        self.optimizer_service.analyze_system())
-            except RuntimeError:
-                # 没有事件循环，创建新的
-                loop = asyncio.new_event_loop()
-                asyncio.set_event_loop(loop)
-                analysis = loop.run_until_complete(
-                    self.optimizer_service.analyze_system())
+                suggestions = self._get_suggestions_in_thread()
+            except Exception:
+                suggestions = []
+            return analysis, suggestions
 
-            # 显示分析结果
+        def _done(pair):
+            analysis, suggestions = pair
             text = f"""
 系统分析报告
 ============
@@ -580,48 +566,29 @@ class SystemOptimizerDialog(BaseDialog):
 - 临时文件数: {len(analysis['temp_files'])}
 
 """
-
-            if analysis['performance_issues']:
+            if analysis.get('performance_issues'):
                 text += "性能问题:\n"
                 for issue in analysis['performance_issues']:
                     text += f"- {issue['description']}\n"
                 text += "\n"
-
-            if analysis['security_issues']:
+            if analysis.get('security_issues'):
                 text += "安全问题:\n"
                 for issue in analysis['security_issues']:
                     text += f"- {issue['description']}\n"
                 text += "\n"
-
-            # 获取优化建议
-            try:
-                loop = asyncio.get_event_loop()
-                if loop.is_running():
-                    with concurrent.futures.ThreadPoolExecutor() as executor:
-                        future = executor.submit(
-                            self._get_suggestions_in_thread)
-                        suggestions = future.result()
-                else:
-                    suggestions = loop.run_until_complete(
-                        self.optimizer_service.get_optimization_suggestions()
-                    )
-            except RuntimeError:
-                loop = asyncio.new_event_loop()
-                asyncio.set_event_loop(loop)
-                suggestions = loop.run_until_complete(
-                    self.optimizer_service.get_optimization_suggestions()
-                )
-
             if suggestions:
                 text += "优化建议:\n"
                 for suggestion in suggestions:
                     text += f"- {suggestion}\n"
-
             self.analysis_text.setPlainText(text)
 
-        except Exception as e:
+        def _err(e):
             logger.error(f"系统分析失败: {e}")
-            self.analysis_text.setPlainText(f"分析失败: {e}")
+            from core.utils.user_error import sanitize
+            self.analysis_text.setPlainText(f"分析失败: {sanitize(e)}")
+
+        self._analyze_call = run_async(_work, _done, _err,
+                                       timeout_ms=120_000, parent=self)
 
     def _refresh_history(self):
         """刷新历史记录"""

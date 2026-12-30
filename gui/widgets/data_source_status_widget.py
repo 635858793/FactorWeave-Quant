@@ -1,4 +1,5 @@
 from loguru import logger
+from core.utils.user_error import sanitize
 """
 数据源状态监控小部件
 
@@ -627,7 +628,7 @@ class DataSourceStatusWidget(QWidget):
             import traceback
             traceback.print_exc()
             logger.error(f"刷新状态失败: {str(e)}")
-            self.add_notification("error", f"刷新状态失败: {str(e)}")
+            self.add_notification("error", f"刷新状态失败: {sanitize(e)}")
 
     def _refresh_from_plugin_manager(self):
         """从插件管理器刷新数据源信息（回退方案）"""
@@ -767,7 +768,7 @@ class DataSourceStatusWidget(QWidget):
         except Exception as e:
             logger.info(f" 从插件管理器刷新状态失败: {e}")
             traceback.print_exc()
-            self.add_notification("error", f"从插件管理器刷新状态失败: {str(e)}")
+            self.add_notification("error", f"从插件管理器刷新状态失败: {sanitize(e)}")
 
     def _on_status_updated(self, status_data: dict):
         """状态数据更新回调（渐进式更新）"""
@@ -1118,7 +1119,7 @@ class DataSourceStatusWidget(QWidget):
 
                 except Exception as e:
                     logger.error(f"检查数据源 {source_id} 健康状态失败: {str(e)}")
-                    self.add_notification("error", f"检查数据源 {source_id} 健康状态失败: {str(e)}", source_id)
+                    self.add_notification("error", f"检查数据源 {source_id} 健康状态失败: {sanitize(e)}", source_id)
 
         except Exception as e:
             logger.error(f"检查所有健康状态失败: {str(e)}")

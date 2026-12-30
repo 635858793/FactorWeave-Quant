@@ -13,7 +13,7 @@ from typing import Dict, Any, List, Optional
 from PyQt5.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QTabWidget, QSplitter,
     QFrame, QLabel, QPushButton, QGridLayout, QSizePolicy,
-    QScrollArea, QGroupBox
+    QScrollArea, QGroupBox, QMessageBox
 )
 from PyQt5.QtCore import Qt, QTimer, pyqtSignal, QSize, QThread, pyqtSlot
 from PyQt5.QtGui import QFont, QPalette, QColor, QPixmap, QIcon
@@ -287,7 +287,7 @@ class BettaFishDashboard(QWidget):
     def _open_settings(self):
         """打开设置对话框"""
         logger.info("打开BettaFish仪表板设置")
-        # TODO: 实现设置对话框
+        QMessageBox.information(self, "未实现", "仪表板设置对话框尚未实现")
 
     def closeEvent(self, event):
         """关闭事件处理"""

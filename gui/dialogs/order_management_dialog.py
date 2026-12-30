@@ -141,8 +141,9 @@ class OrderManagementDialog(BaseDialog):
             layout.addWidget(self.refresh_btn)
 
             # 导出按钮
-            self.export_btn = QPushButton("导出")
-            self.export_btn.clicked.connect(self.export_orders)
+            self.export_btn = QPushButton("导出（未接入）")
+            self.export_btn.setEnabled(False)
+            self.export_btn.setToolTip("订单导出功能未接入")
             layout.addWidget(self.export_btn)
 
             layout.addStretch()

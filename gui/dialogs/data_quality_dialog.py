@@ -51,7 +51,10 @@ class DataQualityDialog(BaseDialog):
         # 检查类型
         type_label = QLabel("检查类型:")
         self.check_type_combo = QComboBox()
-        self.check_type_combo.addItems(["单股票检查", "批量检查", "全市场检查"])
+        self.check_type_combo.addItems(["单股票检查", "批量检查", "全市场检查（未接入）"])
+        _item = self.check_type_combo.model().item(2)
+        if _item is not None:
+            _item.setEnabled(False)
 
         # 按钮
         self.check_button = QPushButton("开始检查")

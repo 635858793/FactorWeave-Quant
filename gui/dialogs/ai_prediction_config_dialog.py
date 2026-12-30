@@ -8,6 +8,7 @@ AI预测配置管理对话框
 import sys
 import json
 from loguru import logger
+from core.utils.user_error import sanitize
 from datetime import datetime
 from typing import Dict, Any, Optional
 
@@ -449,7 +450,7 @@ class AIPredictionConfigDialog(BaseDialog):
             logger.error(f"加载配置失败: {e}")
             self.current_configs = self._get_default_configs()
             self.populate_ui_from_configs()
-            self.status_label.setText(f" 使用默认配置: {e}")
+            self.status_label.setText(f" 使用默认配置: {sanitize(e)}")
 
     def _get_default_configs(self) -> dict:
         """获取默认配置"""
@@ -544,7 +545,7 @@ class AIPredictionConfigDialog(BaseDialog):
 
         except Exception as e:
             logger.error(f"填充UI失败: {e}")
-            self.status_label.setText(f" 填充UI失败: {e}")
+            self.status_label.setText(f" 填充UI失败: {sanitize(e)}")
 
     def collect_configs_from_ui(self) -> Dict[str, Any]:
         """从UI收集配置"""
@@ -616,7 +617,7 @@ class AIPredictionConfigDialog(BaseDialog):
 
         except Exception as e:
             logger.error(f"应用配置失败: {e}")
-            self.status_label.setText(f" 应用配置失败: {e}")
+            self.status_label.setText(f" 应用配置失败: {sanitize(e)}")
             show_user_error(self, "错误", e, context='保存配置失败:', level='critical')
 
     def reset_to_defaults(self):
@@ -640,7 +641,7 @@ class AIPredictionConfigDialog(BaseDialog):
 
             except Exception as e:
                 logger.error(f"重置配置失败: {e}")
-                self.status_label.setText(f" 重置失败: {e}")
+                self.status_label.setText(f" 重置失败: {sanitize(e)}")
                 show_user_error(self, "错误", e, context='重置配置失败:', level='critical')
 
     def export_config(self):
@@ -662,7 +663,7 @@ class AIPredictionConfigDialog(BaseDialog):
 
             except Exception as e:
                 logger.error(f"导出配置失败: {e}")
-                self.status_label.setText(f" 导出失败: {e}")
+                self.status_label.setText(f" 导出失败: {sanitize(e)}")
                 show_user_error(self, "错误", e, context='导出配置失败:', level='critical')
 
     def import_config(self):
@@ -692,7 +693,7 @@ class AIPredictionConfigDialog(BaseDialog):
 
                 except Exception as e:
                     logger.error(f"导入配置失败: {e}")
-                    self.status_label.setText(f" 导入失败: {e}")
+                    self.status_label.setText(f" 导入失败: {sanitize(e)}")
                     show_user_error(self, "错误", e, context='导入配置失败:', level='critical')
 
     def load_history(self):
@@ -738,7 +739,7 @@ class AIPredictionConfigDialog(BaseDialog):
 
         except Exception as e:
             logger.error(f"加载历史失败: {e}")
-            self.status_label.setText(f" 加载历史失败: {e}")
+            self.status_label.setText(f" 加载历史失败: {sanitize(e)}")
 
     def show_change_details(self, old_value: str, new_value: str):
         """显示配置变更详情"""

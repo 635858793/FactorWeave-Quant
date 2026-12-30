@@ -704,14 +704,16 @@ class ExternalAlertChannelConfigDialog(BaseDialog):
     channel_configured = pyqtSignal(str, dict)
 
     def __init__(self, channel_type: str = "email", config: Dict = None, parent=None):
+        # channel_type must exist before _get_channel_name() reads it
+        # (old order crashed on construction: AttributeError).
+        self.channel_type = channel_type
+        self.config = config or {}
         super().__init__(
             parent,
             title=f"配置{self._get_channel_name() if channel_type else ''}告警渠道",
             size=(600, 500),
             settings_key="ExternalAlertChannelConfigDialog",
         )
-        self.channel_type = channel_type
-        self.config = config or {}
         self.init_ui()
         self.load_config()
 
@@ -996,11 +998,20 @@ class ExternalAlertChannelManagerDialog(BaseDialog):
         dialog.exec_()
 
     def on_channel_configured(self, channel_type: str, config: dict):
-        """渠道配置完成"""
+        """渠道配置完成. Persistence failure is reported and the
+        channel is NOT marked configured (old code ignored the save
+        result / missing persistence: fake save)."""
+        if not self.config_persistence:
+            QMessageBox.warning(
+                self, "保存失败",
+                "配置持久化未初始化，渠道配置未保存")
+            return
+        if not self.config_persistence.save_channel_config(
+                channel_type, config):
+            QMessageBox.warning(
+                self, "保存失败", "渠道配置保存失败，请查看日志")
+            return
         self.channel_configs[channel_type] = config
-
-        if self.config_persistence:
-            self.config_persistence.save_channel_config(channel_type, config)
         
         if channel_type in ['desktop', 'sound']:
             self._save_to_database(channel_type, config)
@@ -1062,11 +1073,14 @@ class ExternalAlertChannelManagerDialog(BaseDialog):
         )
 
         if reply == QMessageBox.Yes:
+            if self.config_persistence and not \
+                    self.config_persistence.delete_channel_config(
+                        channel_type):
+                QMessageBox.warning(
+                    self, "删除失败", "渠道配置删除失败，请查看日志")
+                return
             if channel_type in self.channel_configs:
                 del self.channel_configs[channel_type]
-
-                if self.config_persistence:
-                    self.config_persistence.delete_channel_config(channel_type)
                 
                 if channel_type in ['desktop', 'sound']:
                     self._disable_in_database(channel_type)
