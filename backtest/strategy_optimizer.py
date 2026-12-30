@@ -4,6 +4,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
 from itertools import product
+import inspect
 import random
 import math
 
@@ -77,6 +78,14 @@ class WalkForwardWindow:
     test_metrics: Dict[str, Any]
     train_score: float = 0.0
     test_score: float = 0.0
+    # Warmup bars actually prepended to the test slice (scored tail only)
+    # and where that prefix starts; 0/None when warmup_bars=0.
+    warmup_bars: int = 0
+    warmup_start: Any = None
+    # Per-bar OOS returns for the scored test tail, when the objective
+    # exposes them (metrics.daily_returns); needed to splice overlapping
+    # windows (step_size < test_size) without double-counting days.
+    daily_returns: Optional[List[Tuple[Any, float]]] = None
 
 class ParameterGrid:
     """参数网格生成器"""
@@ -438,6 +447,78 @@ class StrategyParameterOptimizer:
         
         return report
 
+    @staticmethod
+    def _factory_warmup_mode(factory: Callable) -> Optional[str]:
+        """How ``factory`` accepts the warmup contract, or None.
+
+        Supported signatures:
+          factory(data, warmup_bars=n)  -- first n rows are warmup prefix,
+                                           score only the tail
+          factory(data, score_start=idx) -- rows before idx are warmup
+          factory(data, **kwargs)        -- receives both kwargs
+        A plain factory(data) cannot tell warmup from scored bars, so
+        feeding it a warmup prefix would silently score in-sample bars
+        as OOS; walk_forward_optimization refuses that combination.
+        """
+        try:
+            params = inspect.signature(factory).parameters
+        except (TypeError, ValueError):
+            return None
+        if "warmup_bars" in params:
+            return "warmup_bars"
+        if "score_start" in params:
+            return "score_start"
+        if any(p.kind is inspect.Parameter.VAR_KEYWORD
+               for p in params.values()):
+            return "kwargs"
+        return None
+
+    def _make_objective(self, factory, data_slice, warmup_bars: int,
+                        mode: Optional[str]):
+        if mode == "warmup_bars":
+            return factory(data_slice, warmup_bars=warmup_bars)
+        if mode == "score_start":
+            return factory(data_slice, score_start=warmup_bars)
+        if mode == "kwargs":
+            return factory(data_slice, warmup_bars=warmup_bars,
+                           score_start=warmup_bars)
+        return factory(data_slice)
+
+    @staticmethod
+    def _extract_daily_returns(metrics, test_index, test_size):
+        """Normalise metrics.daily_returns to [(date, ret), ...] for the
+        scored tail, or None when absent/misaligned (fail-closed: the
+        caller must then not compound overlapping windows)."""
+        raw = getattr(metrics, "daily_returns", None)
+        if raw is None and isinstance(metrics, dict):
+            raw = metrics.get("daily_returns")
+        if raw is None:
+            return None
+        try:
+            if hasattr(raw, "items"):  # Series or dict date -> return
+                items = list(raw.items())
+            else:  # sequence aligned to the test tail
+                values = list(raw)
+                if len(values) != test_size:
+                    return None
+                items = list(zip(test_index, values))
+            out = []
+            test_dates = set(test_index)
+            for date, ret in items:
+                if date not in test_dates:
+                    return None  # dates outside scored tail: untrusted
+                ret = float(ret)
+                if not math.isfinite(ret):
+                    return None
+                out.append((date, ret))
+            if len(out) != test_size:
+                return None
+            pos = {d: i for i, d in enumerate(test_index)}
+            out.sort(key=lambda kv: pos[kv[0]])
+            return out
+        except Exception:
+            return None
+
     def walk_forward_optimization(
         self,
         data,
@@ -451,22 +532,65 @@ class StrategyParameterOptimizer:
         warmup_bars: int = 60,
         config: Optional[OptimizationConfig] = None
     ) -> Dict[str, Any]:
+        """Walk-forward optimisation.
+
+        Warmup: each test slice is ``warmup prefix + test tail`` where
+        the prefix is the ``warmup_bars`` bars immediately before the
+        test window (fewer at the series start). The factory must
+        declare it scores only the tail -- factory(data, warmup_bars=n)
+        or factory(data, score_start=n) (see _factory_warmup_mode).
+        With warmup_bars > 0 and a plain factory(data) this raises
+        instead of silently scoring in-sample warmup bars as OOS;
+        pass warmup_bars=0 to keep the old cold-start behaviour.
+
+        Overlap: step_size < test_size makes test windows overlap.
+        Compounding per-window total_return would then count the
+        overlapped days repeatedly, so aggregate compounded_oos_return
+        is spliced per day (each OOS date counted once, first window
+        wins) from metrics.daily_returns; when any window lacks usable
+        daily returns it is None with overlapping_windows=True rather
+        than a double-counted number. Use step_size >= test_size for
+        plain per-window compounding.
+        """
         if config is None:
             config = OptimizationConfig()
         if train_size <= 0 or test_size <= 0 or step_size <= 0:
             raise ValueError("train/test/step sizes must be positive")
         if purge_bars < 0 or purge_bars >= train_size:
             raise ValueError("purge_bars must be in [0, train_size)")
+        if warmup_bars < 0:
+            raise ValueError("warmup_bars must be >= 0")
         # purge_bars: drop the last purge_bars of train so labels whose
         # horizon reaches into the test window cannot leak (set >= label
         # horizon, e.g. 5 for 5-day forward-return labels).
+
+        mode = self._factory_warmup_mode(objective_function_factory)
+        if warmup_bars > 0 and mode is None:
+            raise ValueError(
+                "warmup_bars>0 requires objective_function_factory to "
+                "accept warmup_bars= or score_start= so only the test "
+                "tail is scored; a plain factory(data) would score the "
+                "in-sample warmup prefix as OOS. Update the factory or "
+                "pass warmup_bars=0 for cold-start scoring.")
 
         results: Dict[str, Any] = {
             "windows": [],
             "oos_performance": [],
             "optimized_params": [],
-            "aggregate_metrics": {}
+            "aggregate_metrics": {},
+            "warmup_bars": warmup_bars,
+            "train_size": train_size,
+            "test_size": test_size,
+            "step_size": step_size,
+            "overlapping_windows": step_size < test_size,
+            "warnings": [],
         }
+        if step_size < test_size:
+            results["warnings"].append(
+                "step_size < test_size: test windows overlap; "
+                "compounded_oos_return is spliced per OOS day from "
+                "daily_returns (None if unavailable), never compounded "
+                "from overlapping window returns")
 
         total_bars = len(data)
         start_idx = 0
@@ -479,13 +603,19 @@ class StrategyParameterOptimizer:
             else:
                 train_data = data.iloc[start_idx:train_end]
 
-            # Warmup prefix so indicators/positions are not cold-started
-            # at the test boundary; factory scores the tail window.
-            # OOS scoring must see ONLY the test segment; warmup bars are
-            # in-sample and contaminate Sharpe/return if scored.
-            test_data = data.iloc[start_idx + train_size:start_idx + train_size + test_size]
+            test_start_idx = start_idx + train_size
+            # Warmup prefix: bars immediately before the test window so
+            # indicators/positions are not cold-started at the boundary.
+            # The factory scores only the tail (warmup_bars/score_start);
+            # warmup bars themselves are never part of OOS metrics.
+            actual_warmup = min(warmup_bars, test_start_idx)
+            test_data = data.iloc[test_start_idx - actual_warmup:
+                                  test_start_idx + test_size]
+            test_tail_index = data.index[test_start_idx:
+                                         test_start_idx + test_size]
 
-            train_objective = objective_function_factory(train_data)
+            train_objective = self._make_objective(
+                objective_function_factory, train_data, 0, mode)
             train_run = self.optimize(train_objective, param_grid, config)
 
             if train_run.best_result is None:
@@ -496,31 +626,40 @@ class StrategyParameterOptimizer:
             best_params = train_run.best_result.parameters
             train_score = train_run.best_result.score
 
-            test_objective = objective_function_factory(test_data)
+            test_objective = self._make_objective(
+                objective_function_factory, test_data, actual_warmup, mode)
             test_metrics, test_score = test_objective(best_params)
+            daily_returns = self._extract_daily_returns(
+                test_metrics, test_tail_index, test_size)
 
             oos_result = {
                 "sharpe": test_metrics.sharpe_ratio,
                 "total_return": test_metrics.total_return,
                 "max_drawdown": test_metrics.max_drawdown,
                 "win_rate": test_metrics.win_rate,
-                "score": test_score
+                "score": test_score,
+                "warmup_bars": actual_warmup,
+                "daily_returns": daily_returns,
             }
 
             train_data_index = train_data.index
-            test_data_index = test_data.index
 
             window = WalkForwardWindow(
                 window_index=window_index,
                 train_start=train_data_index[0],
                 train_end=train_data_index[-1],
-                test_start=data.index[start_idx + train_size],
-                test_end=test_data_index[-1],
+                test_start=test_tail_index[0],
+                test_end=test_tail_index[-1],
                 best_params=best_params.copy(),
                 train_metrics=train_run.best_result.metrics,
-                test_metrics=oos_result.copy(),
+                test_metrics={k: v for k, v in oos_result.items()
+                              if k != "daily_returns"},
                 train_score=train_score,
-                test_score=test_score
+                test_score=test_score,
+                warmup_bars=actual_warmup,
+                warmup_start=(test_data.index[0]
+                              if actual_warmup > 0 else None),
+                daily_returns=daily_returns,
             )
 
             results["windows"].append(window)
@@ -530,7 +669,8 @@ class StrategyParameterOptimizer:
             self.logger.info(
                 f"窗口 {window_index}: "
                 f"训练={train_data_index[0]}~{train_data_index[-1]} "
-                f"测试={test_data_index[0]}~{test_data_index[-1]} "
+                f"warmup={actual_warmup}根 "
+                f"测试={test_tail_index[0]}~{test_tail_index[-1]} "
                 f"训练得分={train_score:.4f} OOS得分={test_score:.4f}"
             )
 
@@ -578,19 +718,51 @@ class StrategyParameterOptimizer:
 
         # Compounded OOS return and worst window DD: averages alone hide
         # both (avg DD understates the worst window; avg return is not
-        # what sequential OOS windows earn). Note: if step_size <
-        # test_size the windows overlap and compounding double-counts --
-        # callers should use step_size >= test_size for this figure.
-        compounded = 1.0
-        for v in return_values:
-            compounded *= (1.0 + v)
+        # what sequential OOS windows earn).
+        overlapping = bool(results.get("overlapping_windows"))
+        spliced_daily = None
+        if overlapping:
+            # Splice per OOS day: each date counted once (first window
+            # wins, i.e. the model actually live on that day). Any
+            # window without usable daily returns -> fail-closed None,
+            # never compound overlapping window total_returns.
+            seen = {}
+            for w in windows:
+                if not w.daily_returns:
+                    seen = None
+                    break
+                for date, ret in w.daily_returns:
+                    if date not in seen:
+                        seen[date] = ret
+            if seen:
+                try:
+                    spliced_daily = sorted(seen.items(),
+                                           key=lambda kv: kv[0])
+                except TypeError:  # mixed-type index labels
+                    spliced_daily = sorted(seen.items(),
+                                           key=lambda kv: str(kv[0]))
+                compounded = 1.0
+                for _, ret in spliced_daily:
+                    compounded *= (1.0 + ret)
+                compounded_oos = compounded - 1.0
+            else:
+                compounded_oos = None
+        else:
+            compounded = 1.0
+            for v in return_values:
+                compounded *= (1.0 + v)
+            compounded_oos = compounded - 1.0
         return {
             "total_windows": total_windows,
             "profitable_windows": profitable_windows,
             "profitable_ratio": profitable_windows / total_windows if total_windows > 0 else 0,
             "avg_sharpe": avg_sharpe,
             "avg_total_return": avg_return,
-            "compounded_oos_return": compounded - 1.0,
+            "compounded_oos_return": compounded_oos,
+            "overlapping_windows": overlapping,
+            "oos_spliced_days": (len(spliced_daily)
+                                 if spliced_daily else 0),
+            "oos_daily_returns": spliced_daily,
             "avg_max_drawdown": avg_max_dd,
             "worst_max_drawdown": max(max_dd_values) if max_dd_values else 0,
             "avg_win_rate": avg_win_rate,

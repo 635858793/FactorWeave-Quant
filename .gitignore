@@ -58,3 +58,8 @@ config/*.pem
 config/*.crt
 config/*_secret.*
 config/*_password.*
+# 批次8: 生产配置落盘/密钥不进 git (current_config 由 save_config 生成, 已脱敏+0600)
+deployment/current_config.json
+config/*.key
+config/startup_config.env
+charts/*.png

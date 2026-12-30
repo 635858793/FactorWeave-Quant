@@ -48,12 +48,11 @@ class SentimentAnalysisAgent(BaseService):
         
         self._data_provider = None
         
-        self.data_sources = [
-            "news_api",
-            "social_media",
-            "financial_forums",
-            "analyst_reports"
-        ]
+        # 四路计算同源于一条 K 线, 只是价格代理的四个视图,
+        # 不是四个独立数据源 (批次7)
+        self.data_sources = ["price_proxy"]
+        self.proxy_views = ["news_view", "social_view",
+                            "forum_view", "analyst_view"]
         
         self.sentiment_keywords = {
             'positive': ['利好', '上涨', '突破', '买入', '推荐', '乐观', '前景'],
@@ -76,8 +75,10 @@ class SentimentAnalysisAgent(BaseService):
         当前版本未实现真实数据源连接，调用此方法后仅更改为标记状态。
         待后续版本集成新闻API、社交媒体API等真实数据源后生效。
         """
-        self._use_real_sources = True
-        logger.info("舆情Agent: 已标记启用真实数据源（框架预留）")
+        # 真实数据源未实现: 不得声称已启用 (批次7)
+        logger.warning("舆情Agent: 真实数据源未实现, enable_real_sources "
+                       "无效, 仍为 price_proxy 模式")
+        return False
 
     def disable_real_sources(self):
         """
@@ -199,6 +200,9 @@ class SentimentAnalysisAgent(BaseService):
                 'sentiment_type': sentiment_type,
                 'confidence': confidence,
                 'data_sources': sentiment_data.get('sources', []),
+                'proxy_views': sentiment_data.get('views', []),
+                'has_real_data': False,
+                'confidence_calibrated': False,
                 'keyword_analysis': sentiment_data.get('keywords', []),
                 'trend_analysis': trend_analysis,
                 'trending_score': sentiment_data.get('trending_score', 0.0),
@@ -242,20 +246,22 @@ class SentimentAnalysisAgent(BaseService):
         
         news_data = await self._fetch_news_sentiment(stock_code)
         sentiment_data['raw_data']['news'] = news_data
-        sentiment_data['sources'].append('news_api')
+        sentiment_data.setdefault('views', []).append('news_view')
         
         social_data = await self._fetch_social_sentiment(stock_code)
         sentiment_data['raw_data']['social'] = social_data
-        sentiment_data['sources'].append('social_media')
+        sentiment_data['views'].append('social_view')
         
         forum_data = await self._fetch_forum_sentiment(stock_code)
         sentiment_data['raw_data']['forum'] = forum_data
-        sentiment_data['sources'].append('financial_forums')
+        sentiment_data['views'].append('forum_view')
         
         analyst_data = await self._fetch_analyst_sentiment(stock_code)
         sentiment_data['raw_data']['analyst'] = analyst_data
-        sentiment_data['sources'].append('analyst_reports')
-        
+        sentiment_data['views'].append('analyst_view')
+        sentiment_data['sources'] = ['price_proxy']
+        sentiment_data['has_real_data'] = False
+
         return sentiment_data
 
     async def _fetch_news_sentiment(self, stock_code: str) -> Dict[str, Any]:
@@ -631,11 +637,8 @@ class SentimentAnalysisAgent(BaseService):
     def _calculate_confidence(self, sentiment_data: Dict[str, Any],
                             trend_analysis: Dict[str, Any]) -> float:
         """计算置信度"""
-        # 基于数据源数量和一致性计算置信度
-        sources_count = len(sentiment_data.get('sources', []))
-        max_sources = len(self.data_sources)
-        
-        source_confidence = min(1.0, sources_count / max_sources)
+        # 单一价格代理源: 四个视图同源不计独立源数, 置信度封顶
+        source_confidence = 0.25
         
         # 考虑数据一致性
         raw_data = sentiment_data.get('raw_data', {})
@@ -649,7 +652,7 @@ class SentimentAnalysisAgent(BaseService):
                      consistency_score * 0.4 + 
                      trend_strength * 0.2)
         
-        return min(1.0, max(0.0, confidence))
+        return min(0.5, max(0.0, confidence))  # price_proxy 封顶
 
     def _calculate_data_consistency(self, raw_data: Dict[str, Any]) -> float:
         """计算数据一致性"""

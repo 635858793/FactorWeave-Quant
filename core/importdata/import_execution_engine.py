@@ -2741,8 +2741,7 @@ class DataImportExecutionEngine(QObject):
                 logger.info("开始导入基本面数据")
                 self._import_fundamental_data(task_config, result)
             else:
-                logger.warning(f" 不支持的数据类型，默认使用K线数据: {data_type}")
-                self._import_kline_data(task_config, result)
+                raise ValueError(f"不支持的数据类型: {data_type}")
 
             # 修复：检查任务是否在完成前被取消
             if result.status == TaskExecutionStatus.CANCELLED:
@@ -2786,14 +2785,13 @@ class DataImportExecutionEngine(QObject):
 
             # 更新配置管理器中的进度
             # 修复：获取已处理股票列表（如果result中有）
-            processed_symbols_list = getattr(result, 'processed_symbols_list', [])
-            if not processed_symbols_list and hasattr(result, 'processed_records') and result.processed_records > 0:
-                # 如果没有processed_symbols_list，尝试从task_config中获取所有股票（因为都处理完了）
-                processed_symbols_list = task_config.symbols.copy() if hasattr(task_config, 'symbols') else []
+            processed_symbols_list = getattr(result, 'processed_symbols_list', []) or []
+            if not processed_symbols_list and result.success and not result.failed_records:
+                processed_symbols_list = list(task_config.symbols or [])
 
             progress = ImportProgress(
                 task_id=task_config.task_id,
-                status=ImportStatus.COMPLETED,
+                status=(ImportStatus.COMPLETED if result.success else ImportStatus.FAILED),
                 total_symbols=len(task_config.symbols) if hasattr(task_config, 'symbols') else 0,
                 processed_symbols=result.processed_records + result.failed_records,
                 total_records=result.total_records,
@@ -3639,34 +3637,28 @@ class DataImportExecutionEngine(QObject):
             return df
 
     def _import_realtime_data(self, task_config: ImportTaskConfig, result: TaskExecutionResult):
-        """导入实时行情数据"""
-        try:
-            symbols = task_config.symbols
-            result.total_records = len(symbols)
-
-            for i, symbol in enumerate(symbols):
-                if result.status == TaskExecutionStatus.CANCELLED:
-                    break
-
-                try:
-                    # 获取实时行情数据
-                    quote_data = self.real_data_provider.get_real_quote(symbol)
-
-                    if quote_data:
-                        logger.info(f"成功获取 {symbol} 的实时行情数据")
-                        result.processed_records += 1
-                    else:
-                        logger.warning(f"未获取到 {symbol} 的实时行情数据")
-                        result.failed_records += 1
-
-                except Exception as e:
-                    logger.error(f"导入 {symbol} 实时行情失败: {e}")
-                    result.failed_records += 1
-
-                time.sleep(0.05)  # 实时数据处理更快
-
-        except Exception as e:
-            raise Exception(f"实时行情导入失败: {e}")
+        symbols=list(task_config.symbols or []); result.total_records=len(symbols)
+        if not symbols: raise ValueError('实时行情导入无股票代码')
+        done=[]
+        for symbol in symbols:
+            if result.status == TaskExecutionStatus.CANCELLED: break
+            try:
+                quote=self.real_data_provider.get_real_quote(symbol)
+                if not quote: raise ValueError('未获取到实时行情')
+                import pandas as pd
+                from ..plugin_types import DataType
+                row=dict(quote) if isinstance(quote,dict) else {'symbol':symbol,'quote':str(quote)}
+                row.setdefault('symbol',symbol)
+                asset_str=task_config.asset_type.value if hasattr(task_config.asset_type,'value') else str(task_config.asset_type)
+                task=WriteTask(buffer_key=f"{asset_str}_{task_config.task_id}_realtime",
+                               data=pd.DataFrame([row]),asset_type=task_config.asset_type,
+                               data_type=DataType.REAL_TIME_QUOTE)
+                if not self.db_writer_thread.put_write_task(task,timeout=10.0):
+                    raise RuntimeError('实时行情入队落库失败')
+                result.processed_records+=1; done.append(symbol)
+            except Exception as e:
+                logger.error(f"导入 {symbol} 实时行情失败: {e}"); result.failed_records+=1
+        result.processed_symbols_list=done
 
     def _import_single_symbol_kline(self, symbol: str, index: int, total: int, task_config: ImportTaskConfig) -> dict:
         """
@@ -4106,15 +4098,13 @@ class DataImportExecutionEngine(QObject):
     def _import_fundamental_data(self, task_config: ImportTaskConfig, result: TaskExecutionResult):
         """导入基本面数据"""
         try:
-            symbols = task_config.symbols
+            symbols=list(task_config.symbols or [])
+            if not symbols: raise ValueError('基本面导入无股票代码')
             result.total_records = len(symbols)
-
             for i, symbol in enumerate(symbols):
                 if result.status == TaskExecutionStatus.CANCELLED:
                     break
-
                 try:
-                    # 获取基本面数据（使用 data_manager 统一接口）
                     fundamental_data = self.data_manager.get_fundamental_data(
                         symbol,
                         asset_type=task_config.asset_type,
@@ -4122,16 +4112,12 @@ class DataImportExecutionEngine(QObject):
                     )
 
                     if fundamental_data:
-                        # 将基本面数据转换为DataFrame并保存
-                        if isinstance(fundamental_data, (dict, list)):
-                            import pandas as pd
-                            if isinstance(fundamental_data, dict):
-                                fund_df = pd.DataFrame([fundamental_data])
-                            else:
-                                fund_df = pd.DataFrame(fundamental_data)
-                            self._save_fundamental_data_to_database(symbol, fund_df, "基本面数据", task_config.asset_type)
-                        logger.info(f"成功导入并保存 {symbol} 的基本面数据")
+                        import pandas as pd
+                        fund_df=pd.DataFrame([fundamental_data]) if isinstance(fundamental_data,dict) else pd.DataFrame(fundamental_data)
+                        if fund_df.empty or not self._save_fundamental_data_to_database(symbol, fund_df, task_config):
+                            raise RuntimeError('基本面数据落库失败')
                         result.processed_records += 1
+                        result.processed_symbols_list=list(getattr(result,'processed_symbols_list',[]) or [])+[symbol]
                     else:
                         logger.warning(f"未获取到 {symbol} 的基本面数据")
                         result.failed_records += 1
@@ -4254,15 +4240,10 @@ class DataImportExecutionEngine(QObject):
 
             success = self.db_writer_thread.put_write_task(write_task, timeout=10.0)
 
-            if success:
-                logger.debug(f"💾 [基本面] {symbol} | 数据已入队保存")
-            else:
-                logger.error(f"❌ [基本面] {symbol} | 数据入队失败")
-
+            return bool(success)
         except Exception as e:
             logger.error(f"❌ [基本面] {symbol} | 保存到数据库失败: {e}")
-            import traceback
-            logger.debug(traceback.format_exc())
+            return False
 
     def _get_fundamental_data_fallback(self, symbol: str, task_config: ImportTaskConfig):
         """降级获取基本面数据 - 尝试其他数据源插件

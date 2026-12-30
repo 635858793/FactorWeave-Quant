@@ -112,9 +112,26 @@ async def get_hybrid_engine():
 
 # 获取策略服务实例 (HVD-241-P2-C: 同上, 查询名 'strategy_service' → 注册名 'StrategyService')
 def _owner_id(request: Request):
-    tenant = getattr(request.state, "tenant", None)
-    tid = getattr(tenant, "tenant_id", None)
-    return None if tid in (None, "legacy") else tid
+    """租户 owner 隔离键: 只有显式 admin 才是本地/全量可见(None)。
+
+    legacy 密钥默认非 admin, 按普通租户 'legacy' 隔离; 无租户上下文
+    (中间件未注入) fail-closed 用哨兵 owner, 不放行全量。
+    """
+    tenant = getattr(getattr(request, "state", None), "tenant", None)
+    if tenant is None:
+        return "__unauthenticated__"
+    if getattr(tenant, "is_admin", False) is True:
+        return None
+    return getattr(tenant, "tenant_id", None) or "__unauthenticated__"
+
+
+def _mark_compute_started(request) -> None:
+    """标记贵计算已启动: 此后失败中间件不再退款配额(防白嫖计算)。"""
+    try:
+        if request is not None:
+            request.state.compute_started = True
+    except Exception:
+        pass
 
 
 def get_strategy_service():
@@ -185,21 +202,34 @@ def _generate_backtest_risk_report(returns, portfolio_weights=None, trading_volu
 
 _default_key_warning = False
 _env_key = os.environ.get("HIKYUU_API_KEY")
-if _env_key and len(_env_key) >= 16 and _env_key.lower() not in ("password","123456","admin","test","letmein","qwerty") and not any(s in _env_key.lower() for s in ("your-","your_","change-me","changeme","example","placeholder")):
+def _key_entropy_ok(k):
+    # 熵门槛: >=32 字符且字符多样性足够 (旧版 16 个 'a' 也能过)
+    return (bool(k) and len(k) >= 32 and len(set(k)) >= 12
+            and k.lower() not in ("password","123456","admin","test","letmein","qwerty")
+            and not any(t in k.lower() for t in ("your-","your_","change-me","changeme","example","placeholder")))
+if _key_entropy_ok(_env_key):
     API_KEY = _env_key
 else:
     API_KEY = secrets.token_urlsafe(32)  # ephemeral; set HIKYUU_API_KEY for stable auth
     _default_key_warning = True
+    import sys as _sys
+    print("WARNING: HIKYUU_API_KEY unset/weak (<32 chars or low entropy); "
+          "using ephemeral key, auth will break on restart. Set a strong key.",
+          file=_sys.stderr)
 
 
 from core.api_tenancy import TenantStore, hash_key as _hash_key
 _tenants = TenantStore(db_path=os.environ.get("FACTOR_TENANT_DB", "data/tenants.sqlite"))
 _plan = os.environ.get("HIKYUU_PLAN", "free")
+# legacy 密钥默认非管理员、正常计量; 管理员须显式 HIKYUU_LEGACY_ADMIN=1
+_legacy_admin = os.environ.get("HIKYUU_LEGACY_ADMIN", "").strip().lower() in ("1", "true", "yes")
 try:
-    _tenants.register_hash("legacy", _plan, _hash_key(API_KEY), allow_reserved=True)
+    _tenants.register_hash("legacy", _plan, _hash_key(API_KEY),
+                           allow_reserved=True, is_admin=_legacy_admin)
 except Exception:
     logger.error(f"invalid HIKYUU_PLAN={_plan!r}, falling back to free")
-    _tenants.register_hash("legacy", "free", _hash_key(API_KEY), allow_reserved=True)
+    _tenants.register_hash("legacy", "free", _hash_key(API_KEY),
+                           allow_reserved=True, is_admin=_legacy_admin)
 
 from core.api_security import SecurityMiddleware
 
@@ -237,6 +267,20 @@ def health_check():
             "service": "FactorWeave-Quant UI API", "degraded": degraded}
 
 
+@app.get("/api/readiness")
+def readiness_check():
+    """就绪探针: 依赖不可用时 503 (health 只是存活探针, 恒 200 会让
+    负载均衡把流量打到已降级的实例)。"""
+    degraded = []
+    if UnifiedBacktestEngine is None:
+        degraded.append("backtest_engine_unavailable")
+    if AnalysisService is None:
+        degraded.append("analysis_service_unavailable")
+    if degraded:
+        raise HTTPException(status_code=503, detail={"status": "not_ready", "degraded": degraded})
+    return {"status": "ready", "degraded": []}
+
+
 @app.get("/api/stock/list", response_model=List[Dict[str, Any]])
 def get_stock_list(limit: int = 500, offset: int = 0):
     """
@@ -252,7 +296,7 @@ def get_stock_list(limit: int = 500, offset: int = 0):
 
 
 @app.post("/api/backtest")
-def run_backtest(params: Dict[str, Any]):
+def run_backtest(params: Dict[str, Any], request: Request = None):
     """
     执行回测
     参数：
@@ -274,7 +318,7 @@ def run_backtest(params: Dict[str, Any]):
     """
     try:
         if UnifiedBacktestEngine is None:
-            return {"result": "error", "error": "回测引擎不可用", "metrics": {}}
+            raise HTTPException(status_code=503, detail="回测引擎不可用")
 
         # R273-B (2026-08-09): 组合回测分支 —— 多股票组合权重 + D/M/Q/BH 再平衡。
         # Why: PortfolioBacktestEngine 此前全仓库 0 消费 (R273 高价值死代码,
@@ -284,20 +328,22 @@ def run_backtest(params: Dict[str, Any]):
         #             'portfolio_weights': {code: weight}, 'rebalance_frequency': 'M',
         #             'initial_capital': 1000000, 'backtest_level': 'professional' }
         if params.get('portfolio_mode') and params.get('portfolio_data'):
-            return _run_portfolio_backtest(params)
+            return _run_portfolio_backtest(params, request)
 
         stock_data = params.get('data', [])
         if not stock_data:
-            return {"result": "error", "error": "数据不能为空", "metrics": {}}
+            raise HTTPException(status_code=400, detail="数据不能为空")
 
-        if len(stock_data)>200000:
-            return {"result": "error", "error": "data rows > 200000", "metrics": {}}
+        if _rows_exceeds(stock_data):
+            raise HTTPException(status_code=413, detail="data rows > 200000")
+        if _cols_exceeds(stock_data):
+            raise HTTPException(status_code=413, detail="data cols > 200")
+        _raw_keys = set(stock_data.keys()) if isinstance(stock_data, dict) else (
+            set(stock_data[0].keys()) if stock_data and isinstance(stock_data[0], dict) else set())
+        if 'close' not in _raw_keys:
+            raise HTTPException(status_code=400, detail="缺少必需列: ['close']")
+        _mark_compute_started(request)  # 校验通过后才标记, 校验失败可退款
         df = pd.DataFrame(stock_data)
-
-        required_cols = ['close']
-        missing_cols = [c for c in required_cols if c not in df.columns]
-        if missing_cols:
-            return {"result": "error", "error": f"缺少必需列: {missing_cols}", "metrics": {}}
 
         signal_col = params.get('signal_col', 'signal')
         if signal_col not in df.columns:
@@ -320,6 +366,7 @@ def run_backtest(params: Dict[str, Any]):
             auto_select_engine=params.get('auto_select_engine', True)
         )
 
+        _mark_compute_started(request)
         result = engine.run_backtest(
             data=df,
             signal_col=signal_col,
@@ -350,10 +397,32 @@ def run_backtest(params: Dict[str, Any]):
         raise
     except Exception as e:
         logger.error(f"回测执行失败: {e}")
-        return {"result": "error", "error": _safe_err(e), "metrics": {}}
+        raise HTTPException(status_code=500, detail=_safe_err(e))
 
 
-def _run_portfolio_backtest(params: Dict[str, Any]) -> Dict[str, Any]:
+def _rows_exceeds(data, cap=200000) -> bool:
+    """R8: 行数 cap 须防列式 dict 绕过 ({close:[...]} len=列数)。"""
+    if isinstance(data, dict):
+        return any(isinstance(v, (list, tuple)) and len(v) > cap
+                   for v in data.values())
+    try:
+        return len(data) > cap
+    except TypeError:
+        return True
+
+
+def _cols_exceeds(data, cap=200) -> bool:
+    """批次4: 列数 cap (此前无上限, 宽表建 DataFrame 内存放大)。"""
+    if isinstance(data, dict):
+        return len(data) > cap
+    if isinstance(data, (list, tuple)):
+        for row in data:
+            if isinstance(row, dict) and len(row) > cap:
+                return True
+    return False
+
+
+def _run_portfolio_backtest(params: Dict[str, Any], request: Request = None) -> Dict[str, Any]:
     """R273-B (2026-08-09): 组合回测执行 —— 真实调用链:
     create_portfolio_backtest_engine → run_portfolio_backtest → 风险报告后处理。
 
@@ -371,12 +440,32 @@ def _run_portfolio_backtest(params: Dict[str, Any]) -> Dict[str, Any]:
 
         portfolio_data_raw = params.get('portfolio_data') or {}
         if not isinstance(portfolio_data_raw, dict) or not portfolio_data_raw:
-            return {"result": "error", "error": "组合数据不能为空", "metrics": {}}
+            raise HTTPException(status_code=400, detail="组合数据不能为空")
+
+        # R8: 组合标的数/总行数 cap, 防并集对齐内存放大
+        if len(portfolio_data_raw) > 200:
+            raise HTTPException(status_code=413, detail="组合标的数 > 200")
+        _total_rows = 0
+        for _rows in portfolio_data_raw.values():
+            if isinstance(_rows, dict):
+                _rows = _rows.get('data', [])
+            if _rows_exceeds(_rows):
+                return {"result": "error", "error": "组合单标的行数 > 200000", "metrics": {}}
+            if _cols_exceeds(_rows):
+                return {"result": "error", "error": "组合单标的列数 > 200", "metrics": {}}
+            _total_rows += max((len(v) for v in _rows.values()
+                                if isinstance(v, (list, tuple))), default=len(_rows)) \
+                if isinstance(_rows, dict) else len(_rows or [])
+            if _total_rows > 1000000:
+                return {"result": "error", "error": "组合总行数 > 1000000", "metrics": {}}
 
         weights = params.get('portfolio_weights') or {}
         if not weights:
-            return {"result": "error", "error": "组合权重不能为空", "metrics": {}}
+            raise HTTPException(status_code=400, detail="组合权重不能为空")
 
+        # 批次4: 建表本身是贵计算, 标记须在建表前 (此前建完才标记,
+        # 建表期失败全额退款白嫖)
+        _mark_compute_started(request)
         # {code: List[Dict] 或 {data: List[Dict]}} → {code: DataFrame(index=DatetimeIndex)}
         portfolio_data = {}
         first_volumes = None
@@ -398,13 +487,13 @@ def _run_portfolio_backtest(params: Dict[str, Any]) -> Dict[str, Any]:
             portfolio_data[code] = df
 
         if not portfolio_data:
-            return {"result": "error", "error": "组合数据缺少 close/returns 列", "metrics": {}}
+            raise HTTPException(status_code=400, detail="组合数据缺少 close/returns 列")
 
         level = params.get('backtest_level', 'professional')
         initial_capital = float(params.get('initial_capital', 1000000))
         rebalance_frequency = params.get('rebalance_frequency', 'M')
 
-        # 真实实例化 + 真实组合回测
+        # 真实实例化 + 真实组合回测 (compute 已在建表前标记)
         engine = create_portfolio_backtest_engine(level=level)
         result = engine.run_portfolio_backtest(
             portfolio_data=portfolio_data,
@@ -444,11 +533,11 @@ def _run_portfolio_backtest(params: Dict[str, Any]) -> Dict[str, Any]:
         raise
     except Exception as e:
         logger.error(f"组合回测执行失败: {e}")
-        return {"result": "error", "error": _safe_err(e), "metrics": {}}
+        raise HTTPException(status_code=500, detail=_safe_err(e))
 
 
 @app.post("/api/analyze")
-def run_analysis(params: Dict[str, Any]):
+def run_analysis(params: Dict[str, Any], request: Request = None):
     """
     执行分析
     参数：
@@ -462,14 +551,16 @@ def run_analysis(params: Dict[str, Any]):
     """
     try:
         if AnalysisService is None:
-            return {"result": "error", "error": "分析服务不可用", "analysis": {}}
+            raise HTTPException(status_code=503, detail="分析服务不可用")
 
         stock_code = params.get('stock_code', '')
         if not stock_code:
-            return {"result": "error", "error": "股票代码不能为空", "analysis": {}}
+            raise HTTPException(status_code=400, detail="股票代码不能为空")
 
         analysis_type = params.get('analysis_type', 'comprehensive')
         kline_data = params.get('kline_data', [])
+        if kline_data and _rows_exceeds(kline_data):
+            raise HTTPException(status_code=413, detail="kline_data rows > 200000")
 
         from utils.async_utils import run_async_safe
         from core.containers import get_service_container
@@ -479,6 +570,7 @@ def run_analysis(params: Dict[str, Any]):
             if container:
                 analysis_service = container.get_service('AnalysisService')
                 if analysis_service:
+                    _mark_compute_started(request)
                     return await analysis_service.analyze_stock(
                         stock_code=stock_code,
                         analysis_type=analysis_type,
@@ -489,7 +581,7 @@ def run_analysis(params: Dict[str, Any]):
         result = run_async_safe(run_analysis_async())
 
         if result is None:
-            return {"result": "error", "error": "分析服务返回为空", "analysis": {}}
+            raise HTTPException(status_code=503, detail="分析服务返回为空")
 
         return {"result": "success", "analysis": result}
 
@@ -497,11 +589,11 @@ def run_analysis(params: Dict[str, Any]):
         raise
     except Exception as e:
         logger.error(f"分析执行失败: {e}")
-        return {"result": "error", "error": _safe_err(e), "analysis": {}}
+        raise HTTPException(status_code=500, detail=_safe_err(e))
 
 
 @app.post("/api/ai/select_stocks")
-def ai_select_stocks(params: Dict[str, Any]):
+def ai_select_stocks(params: Dict[str, Any], request: Request = None):
     """
     AI智能选股API
     参数：
@@ -517,11 +609,14 @@ def ai_select_stocks(params: Dict[str, Any]):
     criteria = params.get('criteria', {})
     model_type = params.get('model_type', 'ml')
     if not stock_data:
-        return {"selected": [], "explanations": {}}
+        raise HTTPException(status_code=400, detail="stock_data 不能为空")
+    if _rows_exceeds(stock_data, cap=20000):
+        raise HTTPException(status_code=413, detail="stock_data rows > 20000")
+    _mark_compute_started(request)  # 建表/预处理即贵计算, 标记须在此之前
     df = pd.DataFrame(stock_data)
     df = _kdata_preprocess(df, context="API选股")
     if df is None or df.empty:
-        return {"selected": [], "explanations": {}, "error": "数据全部无效或缺失关键字段"}
+        raise HTTPException(status_code=400, detail="数据全部无效或缺失关键字段")
     selector = AIStockSelector(model_type=model_type)
     selected = selector.select_stocks(df, criteria)
     explanations = {code: selector.explain_selection(
@@ -594,6 +689,7 @@ def ai_recommend_strategy(params: Dict[str, Any], request: Request):
         logger.info(f"候选策略: {candidate_strategies}")
         
         # 评估每个候选策略的性能
+        _mark_compute_started(request)
         strategy_scores = {}
         strategy_evaluations = {}
         
@@ -758,7 +854,7 @@ def ai_recommend_strategy(params: Dict[str, Any], request: Request):
 
 
 @app.post("/api/ai/optimize_params")
-def ai_optimize_params(params: Dict[str, Any]):
+def ai_optimize_params(params: Dict[str, Any], request: Request = None):
     """
     AI参数优化API
     参数：
@@ -781,43 +877,30 @@ def ai_optimize_params(params: Dict[str, Any]):
         stock_data = params.get('data', [])
 
         if not stock_data:
-            logger.warning("AI参数优化: 未提供股票数据，无法执行真实回测优化")
-            return {
-                "result": "error",
-                "error": "参数优化需要提供股票K线数据(data字段)，无法使用模拟数据",
-                "best_params": {},
-                "best_score": 0,
-                "history": []
-            }
+            raise HTTPException(status_code=400,
+                detail="参数优化需要提供股票K线数据(data字段)，无法使用模拟数据")
 
         if UnifiedBacktestEngine is None:
-            logger.warning("AI参数优化: 回测引擎不可用")
-            return {
-                "result": "error",
-                "error": "回测引擎不可用，无法执行参数优化",
-                "best_params": {},
-                "best_score": 0,
-                "history": []
-            }
+            raise HTTPException(status_code=503, detail="回测引擎不可用，无法执行参数优化")
 
-        if len(stock_data)>200000:
-            return {"result": "error", "error": "data rows > 200000", "metrics": {}}
+        if _rows_exceeds(stock_data):
+            raise HTTPException(status_code=413, detail="data rows > 200000")
+        if _cols_exceeds(stock_data):
+            raise HTTPException(status_code=413, detail="data cols > 200")
         df = pd.DataFrame(stock_data)
         required_cols = ['close']
         missing_cols = [c for c in required_cols if c not in df.columns]
         if missing_cols:
-            return {
-                "result": "error",
-                "error": f"数据缺少必需列: {missing_cols}",
-                "best_params": {},
-                "best_score": 0,
-                "history": []
-            }
+            raise HTTPException(status_code=400, detail=f"数据缺少必需列: {missing_cols}")
 
         price_col = params.get('price_col', 'close')
         initial_capital = params.get('initial_capital', 100000)
         signal_func_name = params.get('signal_func', strategy)
 
+        if (not isinstance(param_space, dict) or not param_space
+                or any(not isinstance(v, (list, tuple)) or not v
+                       for v in param_space.values())):
+            raise HTTPException(status_code=400, detail="param_space 必须是非空 dict 且每项为非空列表")
         param_names = list(param_space.keys())
         param_values = [param_space[k] for k in param_names]
 
@@ -829,8 +912,10 @@ def ai_optimize_params(params: Dict[str, Any]):
         for v in param_values:
             total_combinations *= len(v)
         if total_combinations > 10000:
-            return {"result": "error", "error": f"参数组合数 {total_combinations} 超过上限 10000", "best_params": {}, "best_score": 0, "history": []}
+            raise HTTPException(status_code=413, detail=f"参数组合数 {total_combinations} 超过上限 10000")
         logger.info(f"AI参数优化开始: 策略={strategy}, 参数组合数={total_combinations}")
+        # 配额已按组合数预扣(中间件); 计算启动后失败不退款
+        _mark_compute_started(request)
 
         for idx, param_combo in enumerate(product(*param_values)):
             current_params = dict(zip(param_names, param_combo))
@@ -857,8 +942,10 @@ def ai_optimize_params(params: Dict[str, Any]):
                 )
 
                 score = result.get('sharpe_ratio', 0)
-                if score is None or (isinstance(score, float) and np.isnan(score)):
+                if score is None or not np.isfinite(float(score)):
                     score = result.get('total_return', 0)
+                if score is None or not np.isfinite(float(score)):
+                    raise ValueError("回测分数非有限值")
 
                 logger.debug(f"  组合 {idx+1}/{total_combinations}: {current_params} → score={score:.4f}")
 
@@ -868,44 +955,34 @@ def ai_optimize_params(params: Dict[str, Any]):
 
             optimization_history.append({
                 'params': current_params,
-                'score': float(score) if not np.isnan(float(score)) else float('-inf')
+                # 失败组合 score=null, 不写 -Infinity (非法 JSON)
+                'score': float(score) if np.isfinite(float(score)) else None
             })
 
             if score > best_score and not (isinstance(score, float) and np.isnan(score)):
                 best_score = score
                 best_params = current_params
 
-        optimization_history.sort(key=lambda x: x['score'], reverse=True)
+        optimization_history.sort(key=lambda x: x['score'] if x['score'] is not None else float('-inf'), reverse=True)
 
         if best_score == float('-inf'):
-            logger.warning(f"AI参数优化: 所有参数组合回测均失败")
-            return {
-                "result": "error",
-                "error": "所有参数组合回测均失败，请检查数据和策略配置",
-                "best_params": {k: v[0] if isinstance(v, list) and v else v for k, v in param_space.items()},
-                "best_score": 0,
-                "history": []
-            }
+            # 全失败: best_params=null, 不编造首组参数冒充最优
+            raise HTTPException(status_code=422,
+                detail="所有参数组合回测均失败，请检查数据和策略配置")
 
         logger.info(f"AI参数优化完成: 策略={strategy}, 最优参数={best_params}, 最优分数={best_score:.4f}")
-        return {
+        return _json_safe({
             "result": "success",
             "best_params": best_params,
             "best_score": float(best_score),
             "history": optimization_history[:10]
-        }
+        })
 
     except HTTPException:
         raise
     except Exception as e:
         logger.error(f"参数优化失败: {e}")
-        return {
-            "result": "error",
-            "error": _safe_err(e),
-            "best_params": {},
-            "best_score": 0,
-            "history": []
-        }
+        raise HTTPException(status_code=500, detail=_safe_err(e))
 
 
 def _generate_strategy_signals(
@@ -990,6 +1067,12 @@ def ai_diagnosis(params: Dict[str, Any]):
     try:
         result = params.get('result', {})
         context = params.get('context', {})
+        _known = ('total_return', 'sharpe_ratio', 'max_drawdown', 'win_rate', 'volatility')
+        if not isinstance(result, dict) or not any(
+                isinstance(result.get(k), (int, float)) and not isinstance(result.get(k), bool)
+                and np.isfinite(float(result[k])) for k in _known):
+            # 空结果旧版诊断为"各项指标正常"假成功
+            raise HTTPException(status_code=400, detail="result 须含至少一项有限数值指标")
 
         diagnosis_list = []
         suggestion_list = []
@@ -1046,10 +1129,7 @@ def ai_diagnosis(params: Dict[str, Any]):
         raise
     except Exception as e:
         logger.error(f"AI诊断失败: {e}")
-        return {
-            "diagnosis": "诊断过程出错",
-            "suggestion": "请检查输入参数"
-        }
+        raise HTTPException(status_code=500, detail="诊断过程出错，请检查输入参数")
 
 # ===========================================
 # 性能监控API
@@ -2096,7 +2176,10 @@ def batch_update_strategy_group(params: Dict[str, Any], request: Request):
         group_id = params.get('group_id')
         
         updated_count = strategy_service.batch_update_strategy_group(strategy_ids, group_id, owner_id=_owner_id(request))
-        
+        if updated_count < 0:
+            return {'status': 'error',
+                    'message': '批量更新分组失败(参数超限或持久化失败)',
+                    'updated_count': 0}
         return {
             'status': 'success',
             'message': f'已更新 {updated_count} 个策略的分组',
@@ -2139,7 +2222,10 @@ def batch_add_strategy_tags(params: Dict[str, Any], request: Request):
         tags = params.get('tags', [])
         
         updated_count = strategy_service.batch_add_strategy_tags(strategy_ids, tags, owner_id=_owner_id(request))
-        
+        if updated_count < 0:
+            return {'status': 'error',
+                    'message': '批量添加标签失败(参数超限或持久化失败)',
+                    'updated_count': 0, 'tags': tags}
         return {
             'status': 'success',
             'message': f'已为 {updated_count} 个策略添加标签',
@@ -2467,15 +2553,35 @@ async def get_hybrid_recommendation(params: Dict[str, Any], request: Request):
     if not engine:
         raise HTTPException(status_code=503, detail="混合推荐引擎不可用")
         
-    # 提取参数
-    user_id = params.get('user_id')
+    # 提取参数: user_id 只能是租户内子标识, 服务端派生全局 user_id,
+    # 客户端无法冒充其他租户的用户(画像/历史串号)。
+    client_user_id = params.get('user_id')
     context = params.get('context', {})
     stock_codes = params.get('stock_codes', [])
-    
-    if not user_id:
+    if not isinstance(client_user_id, str) or not client_user_id.strip():
         raise HTTPException(status_code=400, detail="缺少必要参数: user_id")
-        
+    client_user_id = client_user_id.strip()
+    if len(client_user_id) > 128:
+        raise HTTPException(status_code=400, detail="user_id 过长")
+    # 批次4: stock_codes 上限 (此前无上限, 单请求可塞全市场放大计算)
+    if stock_codes is None:
+        stock_codes = []
+    if (not isinstance(stock_codes, (list, tuple)) or len(stock_codes) > 500
+            or any(not isinstance(c, str) or not c.strip() or len(c) > 32
+                   for c in stock_codes)):
+        raise HTTPException(status_code=400,
+                            detail="stock_codes 须为 <=500 个代码字符串")
+    stock_codes = list(stock_codes)
+    tenant = getattr(request.state, "tenant", None)
+    tenant_id = getattr(tenant, "tenant_id", None) or "__unauthenticated__"
+    # 批次4 冒号碰撞: tenant_id 含 ':' 时 f"{tenant}:{user}" 可与另一
+    # 租户拼接碰撞; 长度前缀编码消除歧义
+    user_id = f"{len(tenant_id)}:{tenant_id}:{client_user_id}"
+    if isinstance(context, dict) and 'user_id' in context:
+        context = {**context, 'user_id': user_id}
+
     # 请求推荐
+    _mark_compute_started(request)
     request_id = await engine.request_hybrid_recommendation(user_id, context, stock_codes, owner_id=_owner_id(request))
     
     # 获取结果
@@ -2589,21 +2695,26 @@ async def warm_hybrid_cache(params: Dict[str, Any]):
     返回：
         dict: 预热结果
     """
+    user_ids = params.get('user_ids', None)
+    stock_codes = params.get('stock_codes', None)
+    for _name, _v in (('user_ids', user_ids), ('stock_codes', stock_codes)):
+        if _v is not None and (not isinstance(_v, (list, tuple)) or len(_v) > 500
+                               or any(not isinstance(x, str) or not x.strip() or len(x) > 128 for x in _v)):
+            raise HTTPException(status_code=400, detail=f"{_name} 须为 <=500 个字符串")
     # 获取混合推荐引擎
     engine = await get_hybrid_engine()
     if not engine:
         raise HTTPException(status_code=503, detail="混合推荐引擎不可用")
         
-    # 提取参数
-    user_ids = params.get('user_ids', None)
-    stock_codes = params.get('stock_codes', None)
-    
-    # 执行缓存预热
     try:
-        await engine.warm_cache(user_ids, stock_codes)
+        _res = await engine.warm_cache(user_ids, stock_codes)
+        if _res is False or (isinstance(_res, dict) and _res.get('success') is False):
+            raise HTTPException(status_code=500, detail="缓存预热失败")
         return {
             'status': 'success',
             'message': '缓存预热成功',
+            'warmed_users': len(user_ids or []),
+            'warmed_stocks': len(stock_codes or []),
             'timestamp': datetime.now().isoformat()
         }
     except HTTPException:
@@ -2647,7 +2758,9 @@ def main():
         import sys
         print("WARNING: HIKYUU_API_KEY not set; auto-generated key not printed. Set env for production.", file=sys.stderr)
         print("Set HIKYUU_API_KEY environment variable for production use.", file=sys.stderr)
-    uvicorn.run(app, host="0.0.0.0", port=8000)
+    # 批次4: 默认仅回环, 对外暴露须显式 FACTOR_API_HOST=0.0.0.0
+    uvicorn.run(app, host=os.environ.get("FACTOR_API_HOST", "127.0.0.1"),
+                port=int(os.environ.get("FACTOR_API_PORT", "8000")))
 
 if __name__ == "__main__":
     main()

@@ -196,25 +196,29 @@ class SentimentStockSelectorDialog(QDialog):
             except Exception as e:
                 logger.warning(f"获取股票列表失败: {e}")
 
-            if not stock_list:
-                self.selected_stocks = ["000001 平安银行", "600519 贵州茅台", "300750 宁德时代"]
-            else:
-                self.selected_stocks = self._select_by_real_momentum(stock_list, filter_val)
+            if stock_list is None or (hasattr(stock_list, 'empty') and stock_list.empty) or len(stock_list) == 0:
+                self.selected_stocks = []
+                self.result_list.clear()
+                self.backtest_result.clear()
+                logger.warning("情绪选股: 股票列表为空，无可选股票（不使用硬编码回退）")
+                QMessageBox.warning(self, "无数据", "股票列表为空，无法选股。请先导入/更新股票数据。")
+                return
+            self.selected_stocks = self._select_by_real_momentum(stock_list, filter_val)
 
             self.result_list.clear()
             for s in self.selected_stocks:
                 self.result_list.addItem(s)
             self.backtest_result.clear()
+            if not self.selected_stocks:
+                QMessageBox.warning(self, "无结果", "无可用真实价格数据，未选出股票。")
 
             logger.info(f"情绪选股完成: 指标={indicator}, 范围={min_val}-{max_val}, 结果数={len(self.selected_stocks)}")
 
         except Exception as e:
             logger.error(f"选股失败: {e}")
             QMessageBox.warning(self, "错误", f"选股失败: {e}")
-            self.selected_stocks = ["000001 平安银行", "600519 贵州茅台", "300750 宁德时代"]
+            self.selected_stocks = []
             self.result_list.clear()
-            for s in self.selected_stocks:
-                self.result_list.addItem(s)
 
     def _select_by_real_momentum(self, stock_list, filter_val, top_n=3):
         try:

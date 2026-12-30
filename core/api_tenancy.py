@@ -32,6 +32,9 @@ class Tenant:
     plan: str = "free"
     key_hash: str = ""
     usage: Dict[str, int] = field(default_factory=dict)  # YYYY-MM -> count
+    # 管理员范围须显式授予(默认 False): legacy 密钥默认只是普通租户,
+    # 不因 tenant_id=='legacy' 自动获得 admin/免计量。
+    is_admin: bool = False
 
 
 class TenantStore:
@@ -44,6 +47,9 @@ class TenantStore:
             with self._conn() as c:
                 c.execute("CREATE TABLE IF NOT EXISTS tenants "
                           "(tenant_id TEXT PRIMARY KEY, plan TEXT, key_hash TEXT UNIQUE)")
+                _cols = [r[1] for r in c.execute("PRAGMA table_info(tenants)")]
+                if "is_admin" not in _cols:
+                    c.execute("ALTER TABLE tenants ADD COLUMN is_admin INTEGER DEFAULT 0")
                 c.execute("CREATE TABLE IF NOT EXISTS usage "
                           "(tenant_id TEXT, month TEXT, used INTEGER, "
                           "PRIMARY KEY (tenant_id, month))")
@@ -55,9 +61,10 @@ class TenantStore:
                         continue
                     usage_by_tenant.setdefault(tid, {})[month] = used_i
                 c.execute("DELETE FROM usage WHERE month < strftime('%Y-%m','now','-13 months')")
-                for tid, plan, kh in c.execute("SELECT tenant_id, plan, key_hash FROM tenants"):
+                for tid, plan, kh, adm in c.execute(
+                        "SELECT tenant_id, plan, key_hash, is_admin FROM tenants"):
                     if plan in PLANS and kh:
-                        t = Tenant(tid, plan, kh)
+                        t = Tenant(tid, plan, kh, is_admin=bool(adm))
                         t.usage = dict(usage_by_tenant.get(tid, {}))
                         self._by_hash[kh] = t
             self._chmod_db_files()
@@ -84,13 +91,25 @@ class TenantStore:
             c.close()
             self._chmod_db_files()
 
-    @staticmethod
-    def _validate_tenant_id(tenant_id: str) -> str:
+    # 批次4: 保留名含哨兵 __unauthenticated__ (此前可创建冒充未鉴权
+    # owner 桶); 冒号禁止 (tenant:user 拼接碰撞串号)
+    _RESERVED = frozenset({
+        'legacy', 'admin', 'system', 'root', '__unauthenticated__',
+        'unauthenticated', 'anonymous', 'default',
+    })
+
+    @classmethod
+    def _validate_tenant_id(cls, tenant_id: str,
+                            allow_reserved: bool = False) -> str:
         if not isinstance(tenant_id, str) or not tenant_id.strip():
             raise ValueError("tenant_id must be a non-empty string")
         tenant_id = tenant_id.strip()
         if len(tenant_id) > 128:
             raise ValueError("tenant_id too long")
+        if ':' in tenant_id or any(c.isspace() for c in tenant_id):
+            raise ValueError("tenant_id must not contain ':' or whitespace")
+        if not allow_reserved and tenant_id.lower() in cls._RESERVED:
+            raise ValueError('reserved tenant_id')
         return tenant_id
 
     @staticmethod
@@ -113,8 +132,9 @@ class TenantStore:
                 ).fetchone()
                 if row and row[0] != t.tenant_id:
                     raise ValueError("key_hash already belongs to another tenant")
-                c.execute("INSERT OR REPLACE INTO tenants VALUES (?,?,?)",
-                          (t.tenant_id, t.plan, t.key_hash))
+                c.execute("INSERT OR REPLACE INTO tenants"
+                          "(tenant_id, plan, key_hash, is_admin) VALUES (?,?,?,?)",
+                          (t.tenant_id, t.plan, t.key_hash, 1 if t.is_admin else 0))
                 c.execute("COMMIT")
             except Exception:
                 c.execute("ROLLBACK")
@@ -152,8 +172,6 @@ class TenantStore:
         if plan not in PLANS:
             raise ValueError(f"unknown plan {plan}")
         tenant_id = self._validate_tenant_id(tenant_id)
-        if tenant_id.lower() in ('legacy', 'admin', 'system', 'root'):
-            raise ValueError('reserved tenant_id')  # R5: legacy=管理员保留名
         raw = "fw_" + secrets.token_urlsafe(32)
         t = Tenant(tenant_id, plan, hash_key(raw))
         with self._lock:
@@ -171,14 +189,16 @@ class TenantStore:
         return t, raw
 
     def register_hash(self, tenant_id: str, plan: str, key_hash: str,
-                      allow_reserved: bool = False) -> Tenant:
+                      allow_reserved: bool = False,
+                      is_admin: bool = False) -> Tenant:
         if plan not in PLANS:
             raise ValueError(f"unknown plan {plan}")
-        tenant_id = self._validate_tenant_id(tenant_id)
-        if not allow_reserved and tenant_id.lower() in ('legacy', 'admin', 'system', 'root'):
-            raise ValueError('reserved tenant_id')  # R6: 与 create 一致, 内部 legacy 显式放行
+        tenant_id = self._validate_tenant_id(
+            tenant_id, allow_reserved=allow_reserved)
+        if is_admin and not allow_reserved:
+            raise ValueError('is_admin requires allow_reserved')
         key_hash = self._validate_key_hash(key_hash)
-        t = Tenant(tenant_id, plan, key_hash)
+        t = Tenant(tenant_id, plan, key_hash, is_admin=bool(is_admin))
         with self._lock:
             owner = self._by_hash.get(key_hash)
             if owner is not None and owner.tenant_id != tenant_id:
@@ -202,7 +222,7 @@ class TenantStore:
             # instead of trusting a stale in-memory snapshot forever.
             with self._conn() as c:
                 row = c.execute(
-                    "SELECT tenant_id, plan FROM tenants WHERE key_hash=?", (kh,)
+                    "SELECT tenant_id, plan, is_admin FROM tenants WHERE key_hash=?", (kh,)
                 ).fetchone()
             if row is None or row[1] not in PLANS:
                 with self._lock:
@@ -211,10 +231,11 @@ class TenantStore:
             with self._lock:
                 t = self._by_hash.get(kh)
                 if t is None or t.tenant_id != row[0]:
-                    t = Tenant(row[0], row[1], kh)
+                    t = Tenant(row[0], row[1], kh, is_admin=bool(row[2]))
                     self._by_hash[kh] = t
                 else:
                     t.plan = row[1]
+                    t.is_admin = bool(row[2])
                 return t
         with self._lock:
             return self._by_hash.get(kh)
@@ -240,13 +261,23 @@ class TenantStore:
                 used = tenant.usage.get(month, 0)
         return used < quota, self._usage_info(tenant, month, used)
 
-    def meter(self, tenant: Tenant, now: Optional[datetime] = None) -> Tuple[bool, Dict]:
-        """Count one request; (allowed, usage_info). Quota exceeded -> not counted.
+    @staticmethod
+    def _validate_units(units) -> int:
+        if isinstance(units, bool) or not isinstance(units, int) or units < 1:
+            raise ValueError("units must be a positive int")
+        return units
+
+    def meter(self, tenant: Tenant, now: Optional[datetime] = None,
+              units: int = 1) -> Tuple[bool, Dict]:
+        """预扣 units 个配额单位(默认1/请求; optimize 按组合数传 units)。
+
+        (allowed, usage_info). Quota exceeded -> not counted (原子: 不部分扣).
 
         With SQLite, BEGIN IMMEDIATE serializes workers and the count is
         read from DB inside the transaction: a stale worker can no longer
         overwrite another worker's usage and refill quota.
         """
+        units = self._validate_units(units)
         month = (now or datetime.now(timezone.utc)).strftime("%Y-%m")
         quota = PLANS[tenant.plan]["monthly_requests"]
         with self._lock:
@@ -260,12 +291,12 @@ class TenantStore:
                             "SELECT used FROM usage WHERE tenant_id=? AND month=?",
                             (tenant.tenant_id, month)).fetchone()
                         used = max(0, int(row[0] or 0)) if row and str(row[0]).lstrip('-').isdigit() else 0
-                        if used >= quota:
+                        if used + units > quota:
                             c.execute("COMMIT")
                             tenant.usage[month] = used
                             return False, self._usage_info(tenant, month, used)
                         c.execute("INSERT OR REPLACE INTO usage VALUES (?,?,?)",
-                                  (tenant.tenant_id, month, used + 1))
+                                  (tenant.tenant_id, month, used + units))
                         c.execute("COMMIT")
                     except Exception:
                         try:
@@ -273,19 +304,21 @@ class TenantStore:
                         except sqlite3.Error:
                             pass
                         raise
-                tenant.usage[month] = used + 1
-                return True, self._usage_info(tenant, month, used + 1)
+                tenant.usage[month] = used + units
+                return True, self._usage_info(tenant, month, used + units)
             # R6: 内存模式也验身份, 撤销后/伪造 Tenant 不放行
             if self._by_hash.get(tenant.key_hash) is not tenant:
                 return False, self._usage_info(tenant, month, 0)
             used = tenant.usage.get(month, 0)
-            if used >= quota:
+            if used + units > quota:
                 return False, self._usage_info(tenant, month, used)
-            tenant.usage[month] = used + 1
-            return True, self._usage_info(tenant, month, used + 1)
+            tenant.usage[month] = used + units
+            return True, self._usage_info(tenant, month, used + units)
 
-    def refund(self, tenant: Tenant, now: Optional[datetime] = None, month: Optional[str] = None) -> None:
-        """Undo one meter(); pass reservation month to avoid cross-month misposting."""
+    def refund(self, tenant: Tenant, now: Optional[datetime] = None,
+               month: Optional[str] = None, units: int = 1) -> None:
+        """Undo meter(units); pass reservation month to avoid cross-month misposting."""
+        units = self._validate_units(units)
         month = month or (now or datetime.now(timezone.utc)).strftime("%Y-%m")
         with self._lock:
             if self._db_path:
@@ -300,7 +333,7 @@ class TenantStore:
                             "SELECT used FROM usage WHERE tenant_id=? AND month=?",
                             (tenant.tenant_id, month)).fetchone()
                         used = max(0, int(row[0] or 0)) if row and str(row[0]).lstrip('-').isdigit() else 0
-                        new_used = max(0, used - 1)
+                        new_used = max(0, used - units)
                         if row is not None:
                             c.execute("INSERT OR REPLACE INTO usage VALUES (?,?,?)",
                                       (tenant.tenant_id, month, new_used))
@@ -317,4 +350,4 @@ class TenantStore:
                 return  # R6: 身份不符不退款
             used = tenant.usage.get(month, 0)
             if used > 0:
-                tenant.usage[month] = used - 1
+                tenant.usage[month] = max(0, used - units)

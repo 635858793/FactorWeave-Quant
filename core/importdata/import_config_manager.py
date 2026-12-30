@@ -695,6 +695,17 @@ class ImportConfigManager:
             logger.error(f"获取导入历史失败: {e}")
             return []
 
+    def clear_history(self) -> int:
+        """真实删除全部导入历史，返回删除行数；失败向上抛，不假报成功。"""
+        db = UnifiedSQLiteAccess.get_instance(str(self.db_path))
+        with db.get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute("DELETE FROM import_history")
+            deleted = cursor.rowcount
+            conn.commit()
+        logger.info(f"已清除导入历史 {deleted} 条")
+        return deleted
+
     # 统计信息
     def get_statistics(self) -> Dict[str, Any]:
         """获取统计信息"""
@@ -747,6 +758,12 @@ class ImportConfigManager:
             logger.error(f"获取统计信息失败: {e}")
             return {}
 
+    @staticmethod
+    def _redact(obj):
+        if isinstance(obj,dict):
+            return {k:('***REDACTED***' if any(x in k.lower() for x in ('key','secret','password','token','credential')) and v else ImportConfigManager._redact(v)) for k,v in obj.items()}
+        if isinstance(obj,list): return [ImportConfigManager._redact(x) for x in obj]
+        return obj
     def export_config(self, file_path: str) -> bool:
         """导出配置"""
         try:
@@ -758,7 +775,10 @@ class ImportConfigManager:
                 'exported_at': datetime.now().isoformat()
             }
 
-            with open(file_path, 'w', encoding='utf-8') as f:
+            config_data=self._redact(config_data)
+            import os as _os
+            fd=_os.open(file_path,_os.O_WRONLY|_os.O_CREAT|_os.O_TRUNC,0o600)
+            with _os.fdopen(fd,'w',encoding='utf-8') as f:
                 json.dump(config_data, f, ensure_ascii=False, indent=2)
 
             logger.info(f"配置导出成功: {file_path}")
@@ -776,6 +796,10 @@ class ImportConfigManager:
 
             # 导入数据源配置
             for name, data in config_data.get('data_sources', {}).items():
+                data=dict(data); existing=self._data_sources.get(name)
+                for k in ('api_key','api_secret'):
+                    if data.get(k)=='***REDACTED***':
+                        data[k]=getattr(existing,k,None) if existing else None
                 config = DataSourceConfig.from_dict(data)
                 self.add_data_source(config)
 

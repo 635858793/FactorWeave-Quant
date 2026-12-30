@@ -17,7 +17,9 @@ class AIMultimodalAnalyzer:
             base64_image = base64.b64encode(image_bytes).decode('utf-8')
             image_url = f"data:image/jpeg;base64,{base64_image}"
 
-            prompt = f"请分析以下图片内容，结合用户输入：{user_input}" if user_input else "请分析以下图片内容。"
+            from core.utils.prompt_guard import wrap_untrusted
+            prompt = ("请分析以下图片内容。\n" + wrap_untrusted(user_input)
+                      if user_input else "请分析以下图片内容。")
 
             resp = self.client.chat.completions.create(
                 model="gpt-4o",
@@ -40,7 +42,9 @@ class AIMultimodalAnalyzer:
         try:
             df = pd.read_csv(table_path) if table_path.endswith(
                 '.csv') else pd.read_excel(table_path)
-            prompt = f"请分析以下表格内容，结合用户输入：{user_input}\n表格数据：{df.head(20).to_string()}"
+            from core.utils.prompt_guard import wrap_untrusted
+            prompt = ("请分析以下表格内容。\n" + wrap_untrusted(user_input)
+                      + "\n" + wrap_untrusted(df.head(20).to_string(), '表格数据'))
             resp = self.client.chat.completions.create(
                 model="gpt-4o",
                 messages=[{"role": "user", "content": prompt}],
@@ -55,7 +59,8 @@ class AIMultimodalAnalyzer:
         try:
             resp = self.client.chat.completions.create(
                 model="gpt-4o",
-                messages=[{"role": "user", "content": user_input}],
+                messages=[{"role": "user", "content":
+                           __import__('core.utils.prompt_guard', fromlist=['wrap_untrusted']).wrap_untrusted(user_input)}],
                 temperature=0.2
             )
             return {"result": resp.choices[0].message.content}

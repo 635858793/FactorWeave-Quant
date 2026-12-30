@@ -212,65 +212,14 @@ def calc_ma(close: pd.Series, n: int) -> pd.Series:
         return pd.Series([float('nan')] * len(close), index=close.index, name=f"MA{n}")
 
 def calc_macd(close: pd.Series, fast=12, slow=26, signal=9) -> Tuple[pd.Series, pd.Series, pd.Series]:
-    """
-    计算MACD指标的适配函数，兼容旧的 calc_macd 接口
-
-    参数:
-        close: 收盘价序列
-        fast: 快速EMA周期
-        slow: 慢速EMA周期
-        signal: 信号线周期
-
-    返回:
-        Tuple[Series, Series, Series]: MACD, Signal, Histogram
-    """
-    # 构造一个临时DataFrame
-    df = pd.DataFrame({'close': close})
-
-    # 直接使用新的指标算法库
-    result = calculate_macd(df, fastperiod=fast,
-                            slowperiod=slow, signalperiod=signal)
-
-    # 返回MACD序列
-    if 'MACD' in result.columns and 'MACDSignal' in result.columns and 'MACDHist' in result.columns:
-        return (
-            result['MACD'],
-            result['MACDSignal'],
-            result['MACDHist']
-        )
-    else:
-        # 返回全NaN序列
-        return (
-            pd.Series([float('nan')] * len(close),
-                      index=close.index, name="MACD"),
-            pd.Series([float('nan')] * len(close),
-                      index=close.index, name="MACD_signal"),
-            pd.Series([float('nan')] * len(close),
-                      index=close.index, name="MACD_hist")
-        )
+    """MACD 单源委托 indicators_algorithm (旧版走 library.oscillators 另一实现, 数值漂移)。"""
+    from core.indicators.indicators_algorithm import calc_macd as _f
+    return _f(close, fast=fast, slow=slow, signal=signal)
 
 def calc_rsi(close: pd.Series, n=14) -> pd.Series:
-    """
-    计算RSI指标的适配函数，兼容旧的 calc_rsi 接口
-
-    参数:
-        close: 收盘价序列
-        n: 周期
-
-    返回:
-        Series: RSI序列
-    """
-    # 构造一个临时DataFrame
-    df = pd.DataFrame({'close': close})
-
-    # 直接使用新的指标算法库
-    result = calculate_rsi(df, timeperiod=n)
-
-    # 返回RSI序列
-    if 'RSI' in result.columns:
-        return result['RSI']
-    else:
-        return pd.Series([float('nan')] * len(close), index=close.index, name=f"RSI{n}")
+    """RSI 单源委托 indicators_algorithm (Wilder 口径)。"""
+    from core.indicators.indicators_algorithm import calc_rsi as _f
+    return _f(close, n=n)
 
 def calc_kdj(df: pd.DataFrame, n=9, m1=3, m2=3) -> Tuple[pd.Series, pd.Series, pd.Series]:
     """
@@ -289,44 +238,9 @@ def calc_kdj(df: pd.DataFrame, n=9, m1=3, m2=3) -> Tuple[pd.Series, pd.Series, p
     return _calc_kdj(df['high'], df['low'], df['close'], n=n, m1=m1, m2=m2)
 
 def calc_boll(close: pd.Series, n=20, p=2) -> Tuple[pd.Series, pd.Series, pd.Series]:
-    """
-    计算布林带指标的适配函数，兼容旧的 calc_boll 接口
-
-    参数:
-        close: 收盘价序列
-        n: 周期
-        p: 标准差倍数
-
-    返回:
-        Tuple[Series, Series, Series]: 中轨, 上轨, 下轨
-    """
-    # 构造一个临时DataFrame
-    df = pd.DataFrame({'close': close})
-
-    # 调用新的指标计算服务
-    result = calculate_indicator('BBANDS', df, {
-        'timeperiod': n,
-        'nbdevup': p,
-        'nbdevdn': p
-    })
-
-    # 返回布林带序列
-    if 'BBMiddle' in result.columns and 'BBUpper' in result.columns and 'BBLower' in result.columns:
-        return (
-            result['BBMiddle'],
-            result['BBUpper'],
-            result['BBLower']
-        )
-    else:
-        # 返回全NaN序列
-        return (
-            pd.Series([float('nan')] * len(close),
-                      index=close.index, name="BOLL_mid"),
-            pd.Series([float('nan')] * len(close),
-                      index=close.index, name="BOLL_upper"),
-            pd.Series([float('nan')] * len(close),
-                      index=close.index, name="BOLL_lower")
-        )
+    """布林带单源委托 indicators_algorithm (ddof=0)。返回 (中,上,下)。"""
+    from core.indicators.indicators_algorithm import calc_boll as _f
+    return _f(close, n=n, p=p)
 
 def calc_atr(df: pd.DataFrame, n=14) -> pd.Series:
     """

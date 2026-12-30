@@ -17,7 +17,11 @@ class AIAlert:
         self.data_manager = data_manager
 
     def parse_condition(self, user_input: str) -> dict:
-        prompt = f"请将以下预警条件转为结构化规则JSON：{user_input}"
+        from core.utils.prompt_guard import wrap_untrusted
+        prompt = ("请将以下预警条件转为结构化规则JSON, 字段仅限 "
+                  "indicator/threshold/operator/stock_code, "
+                  "operator 仅限 > < >= <= ==：\n"
+                  + wrap_untrusted(user_input, '预警条件'))
         try:
             resp = self._client.chat.completions.create(
                 model="gpt-4o",
@@ -25,10 +29,37 @@ class AIAlert:
                 temperature=0.2
             )
             import json
-            return json.loads(resp.choices[0].message.content)
+            parsed = json.loads(resp.choices[0].message.content)
+            return self._validate_condition(parsed)
         except Exception as e:
             logger.error(f"LLM解析预警条件失败: {e}")
             return {}
+
+    @staticmethod
+    def _validate_condition(parsed) -> dict:
+        """LLM 输出 schema 校验, 不合格返回 {} (不启动预警)。"""
+        if not isinstance(parsed, dict):
+            return {}
+        indicator = parsed.get('indicator')
+        threshold = parsed.get('threshold')
+        operator = parsed.get('operator', '>')
+        stock_code = parsed.get('stock_code', '')
+        if not isinstance(indicator, str) or not indicator.strip():
+            return {}
+        if isinstance(threshold, bool) or not isinstance(
+                threshold, (int, float)):
+            return {}
+        import math
+        if not math.isfinite(float(threshold)):
+            return {}
+        if operator not in ('>', '<', '>=', '<=', '=='):
+            return {}
+        if not isinstance(stock_code, str):
+            return {}
+        return {'indicator': indicator.strip(),
+                'threshold': float(threshold),
+                'operator': operator,
+                'stock_code': stock_code.strip()}
 
     def start_alert(self, user_input: str, push_type: str):
         condition = self.parse_condition(user_input)
@@ -96,7 +127,7 @@ class AIAlert:
 
     def _fetch_indicator_value(self, indicator: str, stock_code: str = ''):
         """
-        从真实数据源获取当前指标值，失败时降级到模拟数据
+        从真实数据源获取当前指标值，无真实数据返回 None
 
         Args:
             indicator: 指标名称
@@ -111,15 +142,8 @@ class AIAlert:
         except Exception as e:
             logger.debug(f"从数据管理器获取指标失败，降级到模拟: {e}")
 
-        try:
-            value = self._fetch_ai_predicted_value(indicator)
-            if value is not None:
-                return value
-        except Exception as e:
-            logger.debug(f"AI预测指标值获取失败，降级到模拟: {e}")
-
-        # R6: 0.0 fabricated a real value and could false-trigger
-        # price<threshold alerts. Unavailable is None.
+        # 批次7: 删除 LLM 估算指标值触发预警的路径——编造的数值
+        # 不得触发真实预警。无真实数据即 None, 本轮不判定。
         logger.warning(f"无法获取 {indicator} 的真实指标值，本轮不判定")
         return None
 
@@ -187,25 +211,6 @@ class AIAlert:
         except Exception as e:
             logger.debug(f"真实数据获取失败({indicator}): {e}")
             raise
-
-    def _fetch_ai_predicted_value(self, indicator: str) -> float:
-        """尝试通过AI预测当前指标值"""
-        try:
-            prompt = (
-                f"根据当前A股市场状况，估算 {indicator} 指标的当前数值，"
-                f"请仅返回一个合理的浮点数，不要有任何其他文字。"
-            )
-            resp = self._client.chat.completions.create(
-                model="gpt-4o",
-                messages=[{"role": "user", "content": prompt}],
-                temperature=0.2,
-                max_tokens=10
-            )
-            text = resp.choices[0].message.content.strip()
-            return float(text)
-        except Exception as e:
-            logger.debug(f"AI预测指标值失败({indicator}): {e}")
-            return None
 
     def stop_alert(self):
         self.running = False

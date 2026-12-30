@@ -25,7 +25,6 @@ MagicMock/
 config/*.json
 !config/app_config.json
 !config/config.json
-!config/production.json
 **/.env
 config/*.env
 .pytest_cache/
@@ -34,3 +33,8 @@ dist/
 .venv*/
 htmlcov/
 .coverage
+
+deployment/current_config.json
+config/*.env
+config/production.json
+charts/

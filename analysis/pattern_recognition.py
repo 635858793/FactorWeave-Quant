@@ -1384,21 +1384,20 @@ class PatternRecognizer(BasePatternRecognizer):
             closes = data['close'].values.astype(np.float64)
 
             peaks, _ = find_local_extremes(highs, window=3)
-            avg_price = float(np.mean(closes))
-            tolerance = avg_price * 0.03
-
             for i in range(len(peaks) - 1):
                 p1 = peaks[i]
                 for j in range(i + 1, len(peaks)):
                     p2 = peaks[j]
                     if p2 - p1 < 5:
                         continue
+                    # 容差只用 p2 及以前均价 (全样本均价=未来函数)
+                    tolerance = float(np.mean(closes[:p2+1])) * 0.03
                     if abs(highs[p1] - highs[p2]) > tolerance:
                         continue
                     neckline = float(np.min(lows[p1:p2 + 1]))
                     if neckline >= min(highs[p1], highs[p2]):
                         continue
-                    for idx in range(p2 + 1, len(closes)):
+                    for idx in range(p2 + 3, len(closes)):  # p2 极值须 window=3 后才确认, 确认前不回填信号
                         if closes[idx] < neckline * 0.99:
                             results.append({
                                 'pattern_type': 'chart_pattern',
@@ -1430,21 +1429,19 @@ class PatternRecognizer(BasePatternRecognizer):
             closes = data['close'].values.astype(np.float64)
 
             _, troughs = find_local_extremes(lows, window=3)
-            avg_price = float(np.mean(closes))
-            tolerance = avg_price * 0.03
-
             for i in range(len(troughs) - 1):
                 t1 = troughs[i]
                 for j in range(i + 1, len(troughs)):
                     t2 = troughs[j]
                     if t2 - t1 < 5:
                         continue
+                    tolerance = float(np.mean(closes[:t2+1])) * 0.03
                     if abs(lows[t1] - lows[t2]) > tolerance:
                         continue
                     neckline = float(np.max(highs[t1:t2 + 1]))
                     if neckline <= max(lows[t1], lows[t2]):
                         continue
-                    for idx in range(t2 + 1, len(closes)):
+                    for idx in range(t2 + 3, len(closes)):
                         if closes[idx] > neckline * 1.01:
                             results.append({
                                 'pattern_type': 'chart_pattern',
@@ -1477,11 +1474,9 @@ class PatternRecognizer(BasePatternRecognizer):
 
             peaks, _ = find_local_extremes(highs, window=3)
             peaks = _merge_adjacent_extremes(peaks, highs, min_gap=4, is_peak=True)
-            avg_price = float(np.mean(closes))
-            tolerance = avg_price * 0.05
-
             for i in range(len(peaks) - 2):
                 l, h, r = peaks[i], peaks[i + 1], peaks[i + 2]
+                avg_price = float(np.mean(closes[:r+1])); tolerance = avg_price * 0.05
                 if not (l < h < r) or (h - l) < 4 or (r - h) < 4:
                     continue
                 head_h, left_h, right_h = highs[h], highs[l], highs[r]
@@ -1494,7 +1489,7 @@ class PatternRecognizer(BasePatternRecognizer):
                 neckline = float(min(np.min(lows[l:h + 1]), np.min(lows[h:r + 1])))
                 if neckline >= head_h:
                     continue
-                for idx in range(r + 1, len(closes)):
+                for idx in range(r + 3, len(closes)):
                     if closes[idx] < neckline * 0.99:
                         results.append({
                             'pattern_type': 'chart_pattern',
@@ -1527,11 +1522,9 @@ class PatternRecognizer(BasePatternRecognizer):
 
             _, troughs = find_local_extremes(lows, window=3)
             troughs = _merge_adjacent_extremes(troughs, lows, min_gap=4, is_peak=False)
-            avg_price = float(np.mean(closes))
-            tolerance = avg_price * 0.05
-
             for i in range(len(troughs) - 2):
                 l, h, r = troughs[i], troughs[i + 1], troughs[i + 2]
+                avg_price = float(np.mean(closes[:r+1])); tolerance = avg_price * 0.05
                 if not (l < h < r) or (h - l) < 4 or (r - h) < 4:
                     continue
                 head_l, left_l, right_l = lows[h], lows[l], lows[r]
@@ -1544,7 +1537,7 @@ class PatternRecognizer(BasePatternRecognizer):
                 neckline = float(max(np.max(highs[l:h + 1]), np.max(highs[h:r + 1])))
                 if neckline <= head_l:
                     continue
-                for idx in range(r + 1, len(closes)):
+                for idx in range(r + 3, len(closes)):
                     if closes[idx] > neckline * 1.01:
                         results.append({
                             'pattern_type': 'chart_pattern',
@@ -1577,11 +1570,9 @@ class PatternRecognizer(BasePatternRecognizer):
 
             peaks, _ = find_local_extremes(highs, window=3)
             peaks = _merge_adjacent_extremes(peaks, highs, min_gap=4, is_peak=True)
-            avg_price = float(np.mean(closes))
-            tolerance = avg_price * 0.04
-
             for i in range(len(peaks) - 2):
                 p1, p2, p3 = peaks[i], peaks[i + 1], peaks[i + 2]
+                tolerance = float(np.mean(closes[:p3+1])) * 0.04
                 if not (p1 < p2 < p3) or (p2 - p1) < 4 or (p3 - p2) < 4:
                     continue
                 if abs(highs[p1] - highs[p2]) > tolerance:
@@ -1591,7 +1582,7 @@ class PatternRecognizer(BasePatternRecognizer):
                 neckline = float(min(np.min(lows[p1:p2 + 1]), np.min(lows[p2:p3 + 1])))
                 if neckline >= min(highs[p1], highs[p3]):
                     continue
-                for idx in range(p3 + 1, len(closes)):
+                for idx in range(p3 + 3, len(closes)):
                     if closes[idx] < neckline * 0.99:
                         results.append({
                             'pattern_type': 'chart_pattern',
@@ -1624,11 +1615,9 @@ class PatternRecognizer(BasePatternRecognizer):
 
             _, troughs = find_local_extremes(lows, window=3)
             troughs = _merge_adjacent_extremes(troughs, lows, min_gap=4, is_peak=False)
-            avg_price = float(np.mean(closes))
-            tolerance = avg_price * 0.04
-
             for i in range(len(troughs) - 2):
                 t1, t2, t3 = troughs[i], troughs[i + 1], troughs[i + 2]
+                tolerance = float(np.mean(closes[:t3+1])) * 0.04
                 if not (t1 < t2 < t3) or (t2 - t1) < 4 or (t3 - t2) < 4:
                     continue
                 if abs(lows[t1] - lows[t2]) > tolerance:
@@ -1638,7 +1627,7 @@ class PatternRecognizer(BasePatternRecognizer):
                 neckline = float(max(np.max(highs[t1:t2 + 1]), np.max(highs[t2:t3 + 1])))
                 if neckline <= max(lows[t1], lows[t3]):
                     continue
-                for idx in range(t3 + 1, len(closes)):
+                for idx in range(t3 + 3, len(closes)):
                     if closes[idx] > neckline * 1.01:
                         results.append({
                             'pattern_type': 'chart_pattern',
@@ -1830,7 +1819,10 @@ class EnhancedPatternRecognizer(PatternRecognizer):
             
             # 根据成交量进行微调（仅作为辅助因素）
             if len(kdata) > 0 and 'volume' in kdata.columns:
-                volume_factor = min(kdata['volume'].iloc[-1] / kdata['volume'].mean(), 1.2)  # 限制最大调整幅度
+                _pi = int(getattr(pattern_result, 'index', len(kdata)-1) or 0)
+                _pi = min(max(_pi, 0), len(kdata)-1)
+                _vol = kdata['volume'].iloc[:_pi+1]
+                volume_factor = min(_vol.iloc[-1] / _vol.mean(), 1.2) if _vol.mean() else 1.0
                 adjusted_confidence = base_confidence * volume_factor
             else:
                 adjusted_confidence = base_confidence

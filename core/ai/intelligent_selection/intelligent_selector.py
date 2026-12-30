@@ -811,14 +811,11 @@ class IntelligentModelSelector:
             # 路径 2: 尝试用已初始化模型做交叉验证
             model_instance = self.initialized_models.get(model_type)
             if model_instance is not None and hasattr(model_instance, 'predict') and request is not None:
-                X = self._extract_features_from_request(request)
-                y = self._extract_target_from_request(request)
-                if X is not None and y is not None and len(X) > 0 and len(y) > 0:
+                X, y = self._aligned_xy(request)
+                if X is not None and y is not None and len(X) > 0:
                     try:
                         from sklearn.model_selection import cross_val_score
-                        min_len = min(len(X), len(y))
-                        X_cv = X[:min_len]
-                        y_cv = y[:min_len]
+                        X_cv, y_cv = X, y
                         n_splits = min(3, len(X_cv) - 1)
                         if n_splits >= 2:
                             scores = cross_val_score(
@@ -1054,10 +1051,10 @@ class IntelligentModelSelector:
         """
         predictions = []
 
-        X = self._extract_features_from_request(request)
-        y = self._extract_target_from_request(request)
+        X_all = self._extract_features_from_request(request)
+        X, y = self._aligned_xy(request)
 
-        if X is None or len(X) == 0:
+        if X_all is None or len(X_all) == 0:
             logger.warning(
                 f"[融合] 无可用的特征数据（{len(selected_models)} 个模型），"
                 f"所有预测值设为 0.0"
@@ -1086,15 +1083,23 @@ class IntelligentModelSelector:
                 use_fallback = False
 
                 if model_instance is not None and hasattr(model_instance, 'predict'):
-                    pred_values = model_instance.predict(X)
+                    pred_values = model_instance.predict(X_all[-1:])
+                elif X is None or y is None:
+                    # 对齐样本不足: 明示无预测, 不以同行标签训练
+                    predictions.append(ModelPrediction(
+                        model_type=model_type, prediction_value=0.0,
+                        confidence=model_selection.confidence,
+                        timestamp=datetime.now(),
+                        metadata={'is_real': False,
+                                  'reason': 'insufficient_aligned_samples'}))
+                    continue
                 else:
                     profile = self.model_profiles.get(model_type)
                     model_instance = self._create_fallback_model(model_type, profile) if profile else self._create_fallback_model(model_type, None)
-                    if y is not None and len(y) > 0:
-                        model_instance.fit(X, y)
+                    model_instance.fit(X, y)  # X[t]->close[t+1]
                     use_fallback = True
                     self._using_fallback_model = True
-                    pred_values = model_instance.predict(X)
+                    pred_values = model_instance.predict(X_all[-1:])
 
                 pred_values = np.atleast_1d(np.asarray(pred_values, dtype=np.float64))
                 if len(pred_values) == 0:
@@ -1138,6 +1143,20 @@ class IntelligentModelSelector:
 
         return predictions
 
+
+    def _aligned_xy(self, request):
+        """防标签泄漏对齐: X[t] 预测 close[t+1] (批次7: 此前
+        同行 close 同时是特征与标签, 模型背答案)。样本不足
+        返回 (None, None)。"""
+        X = self._extract_features_from_request(request)
+        y = self._extract_target_from_request(request)
+        if X is None or y is None:
+            return None, None
+        n = min(len(X), len(y))
+        if n < 3:
+            return None, None
+        return X[:n - 1], y[1:n]
+
     def _extract_features_from_request(self, request: SelectionRequest) -> Optional[np.ndarray]:
         """从 SelectionRequest 中提取特征矩阵 X"""
         try:
@@ -1157,7 +1176,9 @@ class IntelligentModelSelector:
 
             if request.market_data:
                 numeric_values = []
-                for v in request.market_data.values():
+                for _k, v in request.market_data.items():
+                    if _k in ('close', 'price', 'target', 'y', 'label'):
+                        continue  # 目标字段不进特征 (防标签泄漏)
                     try:
                         numeric_values.append(float(v))
                     except (TypeError, ValueError):

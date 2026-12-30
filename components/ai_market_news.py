@@ -41,7 +41,9 @@ class AIMarketNewsAnalyzer:
                 content = self.fetch_url_content(url)
             if not content:
                 return {"error": "无可分析内容"}
-            prompt = f"请对以下内容进行摘要、情感分析、投资建议和热点解读：\n{content[:2000]}"
+            from core.utils.prompt_guard import wrap_untrusted
+            prompt = ("请对以下内容进行摘要、情感分析、投资建议和热点解读：\n"
+                      + wrap_untrusted(content[:2000], '新闻内容'))
             resp = self.client.chat.completions.create(
                 model="gpt-4o",
                 messages=[{"role": "user", "content": prompt}],

@@ -1,15 +1,13 @@
 from loguru import logger
 #!/usr/bin/env python3
 """
-AI模型生成脚本
+AI模型生成脚本 —— 批次4 诚实标注 + 入口默认禁用。
 
-功能：
-1. 生成训练数据
-2. 训练4个AI预测模型：pattern_model, trend_model, sentiment_model, price_model
-3. 保存模型到 models/trained/ 目录
-
-使用方法：
-python scripts/generate_ai_models.py [--quick] [--model pattern|trend|sentiment|price|all]
+警告: 本脚本训练数据全部为 np.random 随机合成数据, 标签与特征无真实
+市场关系, 产出模型无任何预测能力, 此前保存到 models/trained/ 与真实
+模型同名同目录冒充训练成果。现默认拒绝运行; 仅显式
+--allow-synthetic-demo 才运行, 且产物文件名/元数据带 synthetic 标记,
+禁止用于任何预测/交易。真实训练请走真实数据管线。
 """
 
 import sys
@@ -231,13 +229,16 @@ class AIModelGenerator:
             test_loss, test_acc = model.evaluate(X_test, y_test_cat, verbose=0)
             logger.info(f"测试准确率: {test_acc:.4f}")
 
-            # 保存模型
-            model_path = self.models_dir / f"{model_type}_model.h5"
+            # 保存模型 (synthetic 前缀, 与真实模型隔离)
+            model_path = self.models_dir / f"synthetic_{model_type}_model.h5"
             model.save(str(model_path))
             logger.info(f" 模型已保存: {model_path}")
 
             # 保存训练信息
             info = {
+                'synthetic': True,
+                'data_source': 'np.random synthetic, no market relation',
+                'usable_for_prediction': False,
                 'model_type': model_type,
                 'training_date': datetime.now().isoformat(),
                 'test_accuracy': float(test_acc),
@@ -248,7 +249,7 @@ class AIModelGenerator:
                 'quick_mode': self.quick_mode
             }
 
-            info_path = self.models_dir / f"{model_type}_model_info.json"
+            info_path = self.models_dir / f"synthetic_{model_type}_model_info.json"
             import json
             with open(info_path, 'w', encoding='utf-8') as f:
                 json.dump(info, f, indent=2, ensure_ascii=False)
@@ -302,8 +303,15 @@ def main():
                         help='快速模式（较少训练轮次和数据）')
     parser.add_argument('--model', choices=['pattern', 'trend', 'sentiment', 'price', 'all'],
                         default='all', help='要生成的模型类型')
+    parser.add_argument('--allow-synthetic-demo', action='store_true',
+                        help='明知随机合成数据无预测能力, 仅作演示运行')
 
     args = parser.parse_args()
+    if not args.allow_synthetic_demo:
+        logger.error(
+            "已禁用: 本脚本用随机合成数据冒充训练, 产出模型无预测能力。"
+            "如确需演示, 显式加 --allow-synthetic-demo。")
+        sys.exit(2)
 
     logger.info("FactorWeave-Quant  AI模型生成器")
     logger.info("=" * 60)

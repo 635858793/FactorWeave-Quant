@@ -576,29 +576,33 @@ class DataSourceRouter:
             选中的数据源ID，如果没有可用数据源则返回None
         """
         try:
+            # 锁内只做快照; adapter.is_connected 可能触发网络探测,
+            # 持锁探测会堵死 register/record 等所有路由操作
             with self._lock:
-                # 获取支持该资产类型的数据源
                 available_sources = self._get_available_sources(request.asset_type)
-
                 if not available_sources:
                     logger.warning(f"没有支持 {request.asset_type.value} 的数据源")
                     return None
-
-                # 过滤通过熔断器检查的数据源
                 healthy_sources = [
                     source_id for source_id in available_sources
                     if self.circuit_breakers[source_id].can_execute()
                 ]
-
-                if not healthy_sources:
-                    logger.warning(f"所有支持 {request.asset_type.value} 的数据源都不可用")
-                    return None
-
-                # 进一步过滤：只选择已就绪的数据源（支持异步插件）
+                adapters = {sid: self.data_sources.get(sid)
+                            for sid in healthy_sources}
+                metrics_snapshot = dict(self.metrics)
+                routing_strategy = strategy or self.default_strategy
+                strategy_impl = self.routing_strategies.get(routing_strategy)
+                if not strategy_impl:
+                    strategy_impl = self.routing_strategies.get(
+                        RoutingStrategy.PRIORITY)
+            if not healthy_sources:
+                logger.warning(f"所有支持 {request.asset_type.value} 的数据源都不可用")
+                return None
+            if True:
                 ready_sources = []
                 for source_id in healthy_sources:
                     try:
-                        adapter = self.data_sources.get(source_id)
+                        adapter = adapters.get(source_id)
                         if adapter and adapter.is_connected():
                             ready_sources.append(source_id)
                         else:
@@ -611,20 +615,10 @@ class DataSourceRouter:
                     logger.debug(f"没有已就绪的数据源，使用健康数据源（可能需要等待连接）")
                     ready_sources = healthy_sources
 
-                # 选择路由策略
-                routing_strategy = strategy or self.default_strategy
-                strategy_impl = self.routing_strategies.get(routing_strategy)
-
                 if not strategy_impl:
-                    # 回退到优先级策略
-                    strategy_impl = self.routing_strategies.get(RoutingStrategy.PRIORITY)
-                    if not strategy_impl:
-                        # 简单选择第一个可用的
-                        return ready_sources[0]
-
-                # 执行路由选择（使用就绪的数据源）
+                    return ready_sources[0]
                 selected_source = strategy_impl.select_data_source(
-                    ready_sources, request, self.metrics
+                    ready_sources, request, metrics_snapshot
                 )
 
                 if selected_source:
@@ -978,8 +972,12 @@ class DataSourceRouter:
         """健康检查工作线程"""
         while not self._health_check_stop_event.wait(self.health_check_interval):
             try:
+                # 快照后锁外探测: health_check 是网络调用 (最长10s),
+                # 持锁逐个探测堵死全部路由/注册/记录
                 with self._lock:
-                    for source_id, adapter in self.data_sources.items():
+                    snapshot = list(self.data_sources.items())
+                if True:
+                    for source_id, adapter in snapshot:
                         try:
                             # 执行健康检查
                             start_time = time.time()

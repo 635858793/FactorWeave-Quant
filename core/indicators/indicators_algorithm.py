@@ -218,6 +218,20 @@ def calc_rsi(close: pd.Series, n: int = 14) -> pd.Series:
         logger.error(f"计算RSI指标失败: {e}")
         return pd.Series([float('nan')] * len(close), index=close.index, name=f"RSI{n}")
 
+# --- BOLL (single source; population std like TA-Lib) ---
+def calc_boll(close: pd.Series, n: int = 20, p: float = 2.0):
+    """布林带单源实现: 中轨=SMA, 带宽=p*总体标准差(ddof=0)。
+    旧多实现混用 ddof=1(pandas默认)/ddof=0(TA-Lib), 同数据带宽漂移。"""
+    if not isinstance(close, pd.Series):
+        raise TypeError("calc_boll: close参数必须为pd.Series类型")
+    if n <= 0:
+        raise ValueError(f"BOLL period must be > 0: {n}")
+    mid = close.rolling(window=n).mean()
+    std = close.rolling(window=n).std(ddof=0)
+    return (mid.rename("BOLL_mid"), (mid + p * std).rename("BOLL_upper"),
+            (mid - p * std).rename("BOLL_lower"))
+
+
 # --- KDJ ---
 
 
@@ -322,6 +336,7 @@ __all__ = [
     'calc_ma',
     'calc_macd',
     'calc_rsi',
+    'calc_boll',
     'calc_kdj',
     'calc_kdj_dataframe',
     'calc_kdj_dict',

@@ -24,8 +24,34 @@ from typing import Any, Dict, Optional, Tuple
 
 __all__ = [
     "CostModel", "FeeBreakdown", "DEFAULT_COST_MODEL", "A_SHARE_COST_MODEL",
-    "resolve_cost_model",
+    "resolve_cost_model", "stamp_tax_rate_for_date", "STAMP_TAX_CUT_DATE",
 ]
+
+# A-share stamp tax (sell side): 0.1% before 2023-08-28, halved to
+# 0.05% from 2023-08-28 (财政部/税务总局公告2023年第39号). Applying
+# today's 0.05% to pre-cut history understates sell costs by 5bp.
+STAMP_TAX_CUT_DATE = "2023-08-28"
+_STAMP_TAX_PRE_CUT = 0.001
+_STAMP_TAX_POST_CUT = 0.0005
+
+
+def stamp_tax_rate_for_date(trade_date) -> float:
+    """Statutory sell-side stamp rate on `trade_date` (date/datetime/
+    'YYYY-MM-DD'/'YYYYMMDD'). Unparseable -> post-cut default rate is
+    NOT assumed silently by callers that know the date; here it raises
+    so a bad date cannot quietly pick the cheaper rate."""
+    import datetime as _dt
+    if isinstance(trade_date, _dt.datetime):
+        d = trade_date.date()
+    elif isinstance(trade_date, _dt.date):
+        d = trade_date
+    else:
+        s = str(trade_date).strip()
+        if len(s) == 8 and s.isdigit():
+            s = f"{s[:4]}-{s[4:6]}-{s[6:]}"
+        d = _dt.date.fromisoformat(s[:10])
+    return _STAMP_TAX_PRE_CUT if d.isoformat() < STAMP_TAX_CUT_DATE \
+        else _STAMP_TAX_POST_CUT
 
 
 @dataclass(frozen=True)
@@ -77,7 +103,19 @@ class CostModel:
         return price * (1.0 + self.slippage_pct) if is_buy \
             else price * (1.0 - self.slippage_pct)
 
-    def fees(self, trade_value: float, is_sell: bool) -> FeeBreakdown:
+    def stamp_tax_pct_for(self, trade_date=None) -> float:
+        """Stamp rate for a trade date. Historical segmentation applies
+        only to the statutory default (0.05%): an explicitly configured
+        custom rate is the caller's modelling choice for all dates."""
+        if trade_date is None or self.stamp_tax_pct != _STAMP_TAX_POST_CUT:
+            return self.stamp_tax_pct
+        try:
+            return stamp_tax_rate_for_date(trade_date)
+        except Exception:
+            return self.stamp_tax_pct  # non-date index (bar number etc.)
+
+    def fees(self, trade_value: float, is_sell: bool,
+             trade_date=None) -> FeeBreakdown:
         """Fees on an executed trade value. Stamp tax is sell-only; a
         zero-value (non-)trade pays nothing, not even min commission."""
         import math
@@ -88,14 +126,15 @@ class CostModel:
             return FeeBreakdown()
         return FeeBreakdown(
             commission=max(value * self.commission_pct, self.min_commission),
-            stamp_tax=value * self.stamp_tax_pct if is_sell else 0.0,
+            stamp_tax=value * self.stamp_tax_pct_for(trade_date) if is_sell else 0.0,
             transfer_fee=value * self.transfer_fee_pct,
         )
 
-    def fees_for(self, shares: float, price: float, is_buy: bool) -> FeeBreakdown:
+    def fees_for(self, shares: float, price: float, is_buy: bool,
+                 trade_date=None) -> FeeBreakdown:
         """Fees for `shares` at reference `price` (slippage applied first)."""
         value = abs(float(shares)) * self.execution_price(price, is_buy)
-        return self.fees(value, is_sell=not is_buy)
+        return self.fees(value, is_sell=not is_buy, trade_date=trade_date)
 
     def buy_cost(self, shares: float, price: float) -> float:
         """Total cash out to buy `shares` at reference `price`."""
@@ -198,6 +237,25 @@ class CostModel:
             "lot_size": self.lot_size,
             "lot_step": self.lot_step,
         }
+
+
+def stamp_tax_rates_for_dates(dates, base_pct: float):
+    """Per-bar stamp rates (numpy float64) for njit cores. `dates` is a
+    sequence of date-like values or None (all bars at base_pct). Custom
+    base rates ( != statutory 0.05%) are respected for every bar."""
+    import numpy as np
+    if dates is None:
+        return None
+    dates = list(dates)
+    if base_pct != _STAMP_TAX_POST_CUT:
+        return np.full(len(dates), float(base_pct))
+    out = np.empty(len(dates), dtype=np.float64)
+    for i, d in enumerate(dates):
+        try:
+            out[i] = stamp_tax_rate_for_date(d)
+        except Exception:
+            out[i] = float(base_pct)  # unparseable bar date: base rate
+    return out
 
 
 def lot_for_code(code) -> tuple:

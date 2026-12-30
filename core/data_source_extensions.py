@@ -486,11 +486,16 @@ class DataSourcePluginAdapter:
                 is_healthy = self.plugin.test_connection()
                 status_code = 200 if is_healthy else 503
                 message = "连接正常" if is_healthy else "连接失败"
-            else:
-                # 如果没有test_connection方法，检查插件是否可用
-                is_healthy = self.plugin is not None
+            elif hasattr(self.plugin, 'is_connected'):
+                is_healthy = bool(self.plugin.is_connected())
                 status_code = 200 if is_healthy else 503
-                message = "插件可用" if is_healthy else "插件不可用"
+                message = "连接正常" if is_healthy else "未连接"
+            else:
+                # 无任何健康探针: 未知 != 健康, 旧实现 plugin 非 None
+                # 恒报健康, 死源永远留在候选里
+                is_healthy = False
+                status_code = 503
+                message = "插件无健康检查探针, 健康状态未知"
 
             response_time = (datetime.now() - start_time).total_seconds() * 1000
 
@@ -529,7 +534,8 @@ class DataSourcePluginAdapter:
 
     def get_kdata(self, symbol: str, freq: str = "D", start_date=None,
                   end_date=None, count: int = None,
-                  asset_type: Optional[AssetType] = None) -> pd.DataFrame:
+                  asset_type: Optional[AssetType] = None,
+                  adjustment: str = 'none') -> pd.DataFrame:
         """获取K线数据（R275 签名自适应）
 
         系统调用约定为 (symbol, freq, start_date, end_date, count)，
@@ -573,6 +579,22 @@ class DataSourcePluginAdapter:
             # 导致 _format_symbol 退化为默认上海市场，深市/北市代码格式错误）
             if 'asset_type' in params and asset_type is not None:
                 kwargs['asset_type'] = asset_type
+
+            # 复权透传: 插件不支持 adjustment 参数时, 请求非 none
+            # 必须 fail-closed 返回空 (failover 下一源), 不得拿
+            # 不复权价冒充 qfq/hfq 落库
+            adj = (adjustment or 'none')
+            if adj not in ('none', 'qfq', 'hfq'):
+                self.logger.warning(
+                    f"未知复权类型 {adj!r}, 拒绝请求 {self.plugin_id}")
+                return pd.DataFrame()
+            if 'adjustment' in params:
+                kwargs['adjustment'] = adj
+            elif adj != 'none':
+                self.logger.warning(
+                    f"插件 {self.plugin_id} 不支持复权参数, "
+                    f"请求 {adj} fail-closed")
+                return pd.DataFrame()
 
             return self.plugin.get_kdata(**kwargs)
         except Exception as e:

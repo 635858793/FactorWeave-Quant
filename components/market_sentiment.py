@@ -1010,89 +1010,10 @@ class MarketSentimentWidget(BaseAnalysisTab):
                     min_idx, j).setBackground(QColor("#ffcdd2"))
 
     def _initialize_sentiment_service(self):
-        """初始化情绪数据服务"""
-        try:
-            from core.containers.service_container import get_service_container
-        except ImportError:
-            logger.debug("ServiceContainer不可用，跳过情绪数据服务初始化")
-            self._sentiment_service = None
-            return
-
-        try:
-            from core.services.sentiment_data_service import SentimentDataService
-        except ImportError:
-            logger.debug("SentimentDataService模块不存在（已清理），跳过情绪数据服务初始化")
-            self._sentiment_service = None
-            return
-
-        try:
-            container = get_service_container()
-            if container:
-                try:
-                    self._sentiment_service = container.resolve(SentimentDataService)
-                    logger.info("市场情绪组件：情绪数据服务初始化成功")
-                except Exception as resolve_error:
-                    logger.warning(f"无法从服务容器获取情绪数据服务: {resolve_error}")
-                    self._try_manual_service_creation()
-            else:
-                self._try_manual_service_creation()
-        except Exception as e:
-            logger.error(f"市场情绪组件：初始化情绪数据服务失败: {e}")
-            self._sentiment_service = None
-
-    def _try_manual_service_creation(self):
-        """尝试手动创建情绪数据服务"""
-        try:
-            from core.services.sentiment_data_service import SentimentDataService, SentimentDataServiceConfig
-        except ImportError:
-            logger.debug("SentimentDataService模块不存在（已清理），跳过手动创建情绪数据服务")
-            self._sentiment_service = None
-            return
-
-        try:
-            from plugins.sentiment_data_sources import (
-                FMPSentimentPlugin, ExordeSentimentPlugin, NewsSentimentPlugin,
-                VIXSentimentPlugin, CryptoSentimentPlugin, AVAILABLE_PLUGINS
-            )
-
-            # 创建服务配置
-            config = SentimentDataServiceConfig(
-                cache_duration_minutes=5,
-                auto_refresh_interval_minutes=10,
-                enable_auto_refresh=False  # 在UI中手动控制刷新
-            )
-
-            # 创建服务
-            self._sentiment_service = SentimentDataService(config=config)  # log_manager已迁移到Loguru
-
-            # 注册真实数据源插件（排除模拟数据插件）
-            plugin_configs = [
-                # 只注册有真实API的插件
-                # ('fmp_sentiment', FMPSentimentPlugin, 10, 0.25),  # 需要API Key
-                # ('exorde_sentiment', ExordeSentimentPlugin, 20, 0.20),  # 需要API Key
-                # ('news_sentiment', NewsSentimentPlugin, 30, 0.15),  # 基于模拟数据，已禁用
-                ('vix_sentiment', VIXSentimentPlugin, 40, 0.50),  # 有真实数据源（Yahoo Finance）
-                # ('crypto_sentiment', CryptoSentimentPlugin, 50, 0.15),  # 需要API Key
-            ]
-
-            registered_count = 0
-            for plugin_name, plugin_class, priority, weight in plugin_configs:
-                try:
-                    plugin_instance = plugin_class()
-                    if self._sentiment_service.register_plugin(plugin_name, plugin_instance, priority=priority, weight=weight):
-                        registered_count += 1
-                        logger.info(f" 市场情绪组件：注册插件: {plugin_name}")
-                except Exception as e:
-                    logger.warning(f" 市场情绪组件：注册插件 {plugin_name} 失败: {e}")
-
-            # 初始化服务
-            if self._sentiment_service.initialize():
-                logger.info(f" 市场情绪组件：手动创建情绪数据服务成功，已注册 {registered_count} 个插件")
-            else:
-                logger.error("市场情绪组件：情绪数据服务初始化失败")
-                self._sentiment_service = None
-
-        except Exception as e:
-            logger.error(f" 市场情绪组件：手动创建情绪数据服务失败: {e}")
-            self._sentiment_service = None
+        """情绪数据服务未接入：core.services.sentiment_data_service 模块不存在，
+        诚实置空；数据走 data_manager.get_market_sentiment（若有），
+        否则 _fetch_market_sentiment_data 返回 source='unavailable'，
+        绝不编造情绪数值。"""
+        self._sentiment_service = None
+        logger.warning("市场情绪组件：情绪数据服务未接入（模块不存在），仅使用数据管理器/不可用状态")
 
