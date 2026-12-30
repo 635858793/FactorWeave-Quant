@@ -67,7 +67,7 @@ def test_auto_jit_system():
         stats = get_auto_jit_stats()
         logger.info(f"✓ AutoJIT统计: {len(stats)} 个函数有统计")
         
-        return True
+        return
         
     except AssertionError:
         raise
@@ -75,7 +75,7 @@ def test_auto_jit_system():
         logger.error(f"AutoJIT系统测试失败: {e}")
         import traceback
         traceback.print_exc()
-        return False
+        assert False, 'legacy return False'
 
 
 def test_jit_optimizer():
@@ -113,7 +113,7 @@ def test_jit_optimizer():
         assert jit_optimizer.is_enabled() == True, "JIT优化器应该被启用"
         logger.info("✓ JIT优化器启用功能通过")
         
-        return True
+        return
         
     except AssertionError:
         raise
@@ -121,7 +121,7 @@ def test_jit_optimizer():
         logger.error(f"JIT优化器测试失败: {e}")
         import traceback
         traceback.print_exc()
-        return False
+        assert False, 'legacy return False'
 
 
 def test_auto_jit_integration():
@@ -159,7 +159,7 @@ def test_auto_jit_integration():
         assert 'integration_test' in jit_usage['functions'], "集成测试函数应该被导入"
         logger.info("✓ 集成测试函数已导入到JIT优化器")
         
-        return True
+        return
         
     except AssertionError:
         raise
@@ -167,7 +167,7 @@ def test_auto_jit_integration():
         logger.error(f"AutoJIT与JIT优化器集成测试失败: {e}")
         import traceback
         traceback.print_exc()
-        return False
+        assert False, 'legacy return False'
 
 
 def test_config_manager():
@@ -199,13 +199,13 @@ def test_config_manager():
         monitoring = jit_config_manager.get_monitoring_config()
         logger.info(f"✓ 监控配置: {monitoring}")
         
-        return True
+        return
         
     except Exception as e:
         logger.error(f"配置管理器测试失败: {e}")
         import traceback
         traceback.print_exc()
-        return False
+        assert False, 'legacy return False'
 
 
 def test_ui_integration():
@@ -249,7 +249,7 @@ def test_ui_integration():
         assert enabled == True, "AutoJIT应该被启用"
         logger.info("✓ UI启用AutoJIT通过")
         
-        return True
+        return
         
     except AssertionError:
         raise
@@ -257,7 +257,7 @@ def test_ui_integration():
         logger.error(f"UI集成测试失败: {e}")
         import traceback
         traceback.print_exc()
-        return False
+        assert False, 'legacy return False'
 
 
 def test_system_initializer():
@@ -280,13 +280,13 @@ def test_system_initializer():
         status = get_jit_system_status()
         logger.info(f"✓ JIT系统状态: {status}")
         
-        return True
+        return
         
     except Exception as e:
         logger.error(f"系统初始化器测试失败: {e}")
         import traceback
         traceback.print_exc()
-        return False
+        assert False, 'legacy return False'
 
 
 def run_all_tests():

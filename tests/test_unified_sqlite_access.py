@@ -492,6 +492,17 @@ class TestUnifiedSQLiteAccessErrorHandling:
         """测试连接关闭异常处理"""
         with db_instance.get_connection() as conn:
             conn.execute("CREATE TABLE IF NOT EXISTS test (id INTEGER PRIMARY KEY)")
+        assert [tuple(r) for r in db_instance.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='test'"
+        )] == [('test',)]
+        bad = MagicMock()
+        bad.close.side_effect = RuntimeError("close boom")
+        db_instance._local.conn = bad
+        db_instance.close_connection()  # close抛错不传播, finally置None
+        assert bad.close.call_count == 1
+        assert db_instance._local.conn is None
+        db_instance.close_connection()
+        assert db_instance._local.conn is None
 
     def test_execute_many_with_partial_failure(self, db_with_table):
         """测试批量执行部分失败"""

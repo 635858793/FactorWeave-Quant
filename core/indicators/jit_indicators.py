@@ -20,7 +20,7 @@ except ImportError:
 
 def _get_cache_key(data: 'np.ndarray', indicator_type: str, params: Dict[str, Any]) -> str:
     """生成缓存键"""
-    data_hash = hashlib.md5(data.tobytes()).hexdigest()
+    data_hash = hashlib.md5(data.tobytes(), usedforsecurity=False).hexdigest()
     params_str = str(sorted(params.items()))
     return f"{indicator_type}_{data_hash}_{params_str}"
 

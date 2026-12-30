@@ -609,9 +609,9 @@ class UpdateHistoryWidget(QWidget):
                     return
                 recorder = get_incremental_update_recorder()
                 cutoff_date = datetime.now() - timedelta(days=30)
-                recorder.cleanup_old_records(cutoff_date)
+                removed = recorder.cleanup_old_records(cutoff_date)
                 self.refresh_records()
-                QMessageBox.information(self, "成功", "过期记录已清除")
+                QMessageBox.information(self, "成功", f"过期记录已清除,共 {removed} 条")
 
             except Exception as e:
                 logger.error(f"清除过期记录失败: {e}")

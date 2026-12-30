@@ -17,7 +17,7 @@ import pandas as pd
 import numpy as np
 
 
-def test_p0_1_performance():
+def _check_p0_1_performance():
     """P0-1 持仓同步机制性能测试"""
     print('=' * 60)
     print('P0-1: 持仓同步机制性能测试')
@@ -74,7 +74,7 @@ def test_p0_1_performance():
     return avg_time
 
 
-def test_p0_2_performance():
+def _check_p0_2_performance():
     """P0-2 风控检查响应性能测试"""
     print('=' * 60)
     print('P0-2: 风控检查响应性能测试')
@@ -127,7 +127,7 @@ def test_p0_2_performance():
     return avg_time
 
 
-def test_p0_3_performance():
+def _check_p0_3_performance():
     """P0-3 VWAP成交模型性能测试"""
     print('=' * 60)
     print('P0-3: VWAP成交模型性能测试')
@@ -251,9 +251,9 @@ if __name__ == '__main__':
     
     analyze_bottlenecks()
     
-    p0_1_time = test_p0_1_performance()
-    p0_2_time = test_p0_2_performance()
-    p0_3_times = test_p0_3_performance()
+    p0_1_time = _check_p0_1_performance()
+    p0_2_time = _check_p0_2_performance()
+    p0_3_times = _check_p0_3_performance()
     
     test_backtest_performance()
     
@@ -266,3 +266,33 @@ if __name__ == '__main__':
     for model, time_val in p0_3_times.items():
         print(f'  - {model.upper()}: {time_val:.4f}ms/次')
     print('=' * 60)
+
+
+def test_p0_1_performance():
+    # N4: 数据返回值改断言(原函数改 _check_* 供脚本调用)
+    result = _check_p0_1_performance()
+    assert result is not None
+    if isinstance(result,(int,float)):
+        assert result == result and result >= 0
+    else:
+        assert len(result) > 0
+
+
+def test_p0_2_performance():
+    # N4: 数据返回值改断言(原函数改 _check_* 供脚本调用)
+    result = _check_p0_2_performance()
+    assert result is not None
+    if isinstance(result,(int,float)):
+        assert result == result and result >= 0
+    else:
+        assert len(result) > 0
+
+
+def test_p0_3_performance():
+    # N4: 数据返回值改断言(原函数改 _check_* 供脚本调用)
+    result = _check_p0_3_performance()
+    assert result is not None
+    if isinstance(result,(int,float)):
+        assert result == result and result >= 0
+    else:
+        assert len(result) > 0

@@ -235,7 +235,7 @@ class SmartDataIntegration(QObject if PYQT5_AVAILABLE else object):
                 logger.error(f"取消注册UI组件失败: {e}")
 
     def _initialize_data_sources(self):
-        """初始化数据源信息"""
+        """初始化数据源信息(reliability/success_rate为路由先验权重,非实测;运行后EMA更新)"""
         try:
             # 默认数据源配置
             default_sources = [

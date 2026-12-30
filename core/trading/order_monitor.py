@@ -150,11 +150,12 @@ class OrderMonitor:
             return
         try:
             self.stop_monitoring()
+        except Exception as e:
+            # 停监控/退订失败不得阻断业务数据清空
+            logger.warning(f"OrderMonitor.dispose 停监控失败: {e}", exc_info=True)
+        finally:
             self._alerts.clear()
             self._order_create_times.clear()
-        except Exception as e:
-            logger.warning(f"OrderMonitor.dispose 失败: {e}", exc_info=True)
-        finally:
             self._disposed = True
         logger.info("订单监控器已释放")
 

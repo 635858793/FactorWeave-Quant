@@ -45,7 +45,7 @@ def test_position_properties():
         assert position2.profit_loss_pct == 0.0, f"profit_loss_pct 应为 0.0，实际为 {position2.profit_loss_pct}"
 
         logger.info("✓ Position 类属性测试通过")
-        return True
+        return
 
     except AssertionError:
         raise
@@ -53,7 +53,7 @@ def test_position_properties():
         logger.error(f"✗ Position 类属性测试失败: {e}")
         import traceback
         traceback.print_exc()
-        return False
+        assert False, 'legacy return False'
 
 
 def test_portfolio_chart_imports():
@@ -65,13 +65,13 @@ def test_portfolio_chart_imports():
 
         logger.info(f"matplotlib 可用状态: {MATPLOTLIB_AVAILABLE}")
         logger.info("✓ 交易面板 matplotlib 导入测试通过")
-        return True
+        return
 
     except Exception as e:
         logger.error(f"✗ 交易面板 matplotlib 导入测试失败: {e}")
         import traceback
         traceback.print_exc()
-        return False
+        assert False, 'legacy return False'
 
 
 def test_trading_panel_import():
@@ -81,13 +81,13 @@ def test_trading_panel_import():
     try:
         from gui.widgets.trading_panel import TradingPanel
         logger.info("✓ 交易面板导入测试通过")
-        return True
+        return
 
     except Exception as e:
         logger.error(f"✗ 交易面板导入测试失败: {e}")
         import traceback
         traceback.print_exc()
-        return False
+        assert False, 'legacy return False'
 
 
 def test_trading_service_import():
@@ -104,13 +104,13 @@ def test_trading_service_import():
             OrderType
         )
         logger.info("✓ 交易服务导入测试通过")
-        return True
+        return
 
     except Exception as e:
         logger.error(f"✗ 交易服务导入测试失败: {e}")
         import traceback
         traceback.print_exc()
-        return False
+        assert False, 'legacy return False'
 
 
 def test_portfolio_properties():
@@ -158,7 +158,7 @@ def test_portfolio_properties():
         logger.info(f"total_assets: {portfolio.total_assets}")
         logger.info(f"market_value: {portfolio.market_value}")
         logger.info("✓ Portfolio 类属性测试通过")
-        return True
+        return
 
     except AssertionError:
         raise
@@ -166,7 +166,7 @@ def test_portfolio_properties():
         logger.error(f"✗ Portfolio 类属性测试失败: {e}")
         import traceback
         traceback.print_exc()
-        return False
+        assert False, 'legacy return False'
 
 
 def run_all_tests():

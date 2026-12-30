@@ -239,7 +239,7 @@ class AnnouncementParser:
                 original_content=content,
                 category="其他公告",
                 subcategory="",
-                confidence_score=0.5
+                confidence_score=0.0  # 解析失败不编造0.5
             )
 
     def _classify_announcement(self, title: str, content: str) -> Tuple[str, str, float]:

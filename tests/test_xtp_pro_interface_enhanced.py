@@ -318,15 +318,12 @@ class TestXTPProTradingInterface:
         """测试获取市场类型"""
         # 测试上海市场
         sh_market = xtp_interface._get_market_type("600000")
-        assert sh_market is not None
-        
-        # 测试深圳市场
         sz_market = xtp_interface._get_market_type("000001")
-        assert sz_market is not None
-        
-        # 测试创业板
         cyb_market = xtp_interface._get_market_type("300001")
-        assert cyb_market is not None
+        assert sh_market != sz_market  # 市场映射互换即错市报单
+        assert cyb_market == sz_market
+        with pytest.raises(ValueError):
+            xtp_interface._get_market_type("920001")  # 北交所禁止默认落上海
         
         logger.info("✓ 获取市场类型测试通过")
     
@@ -334,11 +331,9 @@ class TestXTPProTradingInterface:
         """测试获取订单类型"""
         # 测试限价单
         limit_type = xtp_interface._get_order_type(OrderCategory.LIMIT)
-        assert limit_type is not None
-        
-        # 测试市价单
         market_type = xtp_interface._get_order_type(OrderCategory.MARKET)
-        assert market_type is not None
+        stop_type = xtp_interface._get_order_type(OrderCategory.STOP)
+        assert len({limit_type, market_type, stop_type}) == 3  # 市价不得冒充限价
         
         logger.info("✓ 获取订单类型测试通过")
     
@@ -346,11 +341,8 @@ class TestXTPProTradingInterface:
         """测试获取订单方向"""
         # 测试买入
         buy_side = xtp_interface._get_order_side(OrderType.BUY)
-        assert buy_side is not None
-        
-        # 测试卖出
         sell_side = xtp_interface._get_order_side(OrderType.SELL)
-        assert sell_side is not None
+        assert buy_side != sell_side  # 方向反了是真事故
         
         logger.info("✓ 获取订单方向测试通过")
 

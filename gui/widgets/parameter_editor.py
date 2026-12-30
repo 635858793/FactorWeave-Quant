@@ -870,7 +870,9 @@ class ParameterEditorWidget(QWidget):
                 
                 # 应用参数
                 if hasattr(self.strategy, 'set_parameter'):
-                    self.strategy.set_parameter(name, value)
+                    if self.strategy.set_parameter(name, value) is False:
+                        errors.append(f"参数 {name} 应用被拒绝(不在参数表或验证失败)")
+                        continue
                 else:
                     # 直接设置属性
                     setattr(self.strategy, name, value)
@@ -1048,7 +1050,10 @@ class ParameterEditorWidget(QWidget):
                     widget_data['slider'].setValue(int(best_value))
                 widget_data['slider'].blockSignals(False)
         
-        QMessageBox.information(self, "应用成功", f"已应用最优参数：{param_name}={best_value}")
+        if param_name in self.parameter_widgets:
+            QMessageBox.information(self, "已填入", f"最优参数已填入界面：{param_name}={best_value}（点「应用参数」后才写入策略）")
+        else:
+            QMessageBox.warning(self, "未应用", f"参数 {param_name} 不在当前参数表中，未应用最优参数")
     
     # ========== 第三阶段：预设管理和对比功能 ==========
     
@@ -1076,7 +1081,7 @@ class ParameterEditorWidget(QWidget):
         # 更新预设列表
         self._update_preset_list()
         
-        QMessageBox.information(self, "保存成功", f"预设 '{preset_name}' 已保存")
+        QMessageBox.information(self, "保存成功", f"预设 '{preset_name}' 已保存到本会话内存（重启后不保留）")
     
     def _update_preset_list(self):
         """更新预设列表显示"""

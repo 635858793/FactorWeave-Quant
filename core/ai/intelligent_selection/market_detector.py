@@ -243,7 +243,7 @@ class TrendStrengthAnalyzer:
             level=TrendStrengthState.NORMAL,
             strength=0.5,
             direction='sideways',
-            confidence=0.5,
+            confidence=0.0,  # 无数据不编造
             timestamp=datetime.now()
         )
 
@@ -310,7 +310,7 @@ class MarketRegimeClassifier:
         """获取默认分析结果"""
         return MarketRegimeAnalysis(
             regime=MarketRegime.STABLE,
-            confidence=0.5,
+            confidence=0.0,  # 无数据不编造
             duration=30,
             characteristics={},
             timestamp=datetime.now()
@@ -448,13 +448,13 @@ class MarketStateDetector:
             level=TrendStrengthState.NORMAL,
             strength=0.5,
             direction='sideways',
-            confidence=0.5,
+            confidence=0.0,  # 无数据不编造
             timestamp=datetime.now()
         )
         
         default_regime = MarketRegimeAnalysis(
             regime=MarketRegime.STABLE,
-            confidence=0.5,
+            confidence=0.0,  # 无数据不编造
             duration=30,
             characteristics={},
             timestamp=datetime.now()

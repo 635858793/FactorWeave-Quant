@@ -61,7 +61,7 @@ class AlertMessage:
     def get_fingerprint(self) -> str:
         """获取告警指纹用于去重"""
         content = f"{self.category}:{self.message}:{self.source}"
-        return hashlib.md5(content.encode()).hexdigest()
+        return hashlib.md5(content.encode(), usedforsecurity=False).hexdigest()
 
 
 class DeduplicationStrategy(Enum):

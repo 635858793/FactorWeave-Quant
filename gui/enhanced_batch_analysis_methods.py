@@ -217,7 +217,7 @@ class EnhancedBatchAnalysisMixin:
 
             if not selected_stocks:
                 QMessageBox.warning(self, "警告", "请至少选择一只股票")
-                return
+                return False
 
             # 从策略列表表格获取选中的策略
             selected_strategies = []
@@ -231,7 +231,7 @@ class EnhancedBatchAnalysisMixin:
 
             if not selected_strategies:
                 QMessageBox.warning(self, "警告", "请至少选择一个策略")
-                return
+                return False
 
             self.enhanced_batch_analysis_config = {
                 'stocks': selected_stocks,
@@ -259,10 +259,12 @@ class EnhancedBatchAnalysisMixin:
             self.batch_tabs.setCurrentIndex(1)
             self._run_enhanced_batch_analysis()
             self._add_batch_log("开始批量分析...")
+            return True
 
         except Exception as e:
             show_user_error(self, "错误", e, context='启动分析失败:', level='critical')
             self._reset_batch_ui_state()
+            return False
 
     def _run_enhanced_batch_analysis(self):
         """运行增强版批量分析"""
@@ -290,6 +292,7 @@ class EnhancedBatchAnalysisMixin:
 
                         if not getattr(self, '_batch_analysis_running', True):
                             future.cancel()
+                            self._batch_cancelled_count = getattr(self, '_batch_cancelled_count', 0) + 1
                             continue
 
                         try:
@@ -297,8 +300,13 @@ class EnhancedBatchAnalysisMixin:
                             if result:
                                 with self._batch_results_lock:
                                     self.enhanced_batch_results.append(result)
-
+                                # error/data_unavailable 结果不是成功:此前一律计入
+                                # 成功数且任务表恒显"完成100%",失败被假完成掩盖
+                                if result.get('error') or result.get('data_unavailable'):
+                                    self._batch_failed_count = getattr(self, '_batch_failed_count', 0) + 1
                                 self._schedule_ui_update(result, completed_tasks, total_tasks, stock, strategy)
+                            else:
+                                self._batch_failed_count = getattr(self, '_batch_failed_count', 0) + 1
 
                             completed_tasks += 1
 
@@ -307,6 +315,7 @@ class EnhancedBatchAnalysisMixin:
                                 self._post_to_ui(lambda p=progress: self._update_batch_progress(p))
 
                         except Exception as e:
+                            self._batch_failed_count = getattr(self, '_batch_failed_count', 0) + 1
                             self._post_to_ui(lambda es=e, sc=stock, st=strategy: self._add_batch_log(
                                 f"分析失败: {sc['code']} - {st}: {str(es)}"))
 
@@ -317,6 +326,8 @@ class EnhancedBatchAnalysisMixin:
                 self._post_to_ui(self._reset_batch_ui_state)
 
         self._batch_analysis_running = True
+        self._batch_failed_count = 0
+        self._batch_cancelled_count = 0
         self._batch_ui_queue = []
         self._batch_ui_lock = threading.Lock()
         try:
@@ -345,7 +356,14 @@ class EnhancedBatchAnalysisMixin:
             return self._run_real_backtest_analysis(stock, strategy)
         except Exception as e:
             logger.error(f"回测分析执行失败: {stock['code']} - {strategy}: {str(e)}")
-            return None
+            # 返回带 error 的结果而非 None,让上层计失败并在表里明示
+            return {'stock_code': stock.get('code','unknown'),
+                    'stock_name': stock.get('name','unknown'),
+                    'strategy': strategy, 'return_rate': None,
+                    'sharpe_ratio': None, 'max_drawdown': None,
+                    'win_rate': None, 'total_trades': 0,
+                    'analysis_time': time.strftime("%Y-%m-%d %H:%M:%S"),
+                    'error': str(e)}
 
     def _should_update_ui(self):
         """判断是否应该更新UI（节流控制）"""
@@ -502,7 +520,7 @@ class EnhancedBatchAnalysisMixin:
                     self._post_to_ui(lambda _m=f"调用真实回测失败: {str(e)}，返回空结果": self._add_batch_log(_m))
 
             mock_result = self._generate_improved_mock_result(stock, strategy)
-            self._publish_batch_analysis_event(mock_result)
+            # 数据不可用不发布 AnalysisCompleteEvent,不冒充分析完成
             return mock_result
         except Exception as e:
             return {
@@ -638,8 +656,9 @@ class EnhancedBatchAnalysisMixin:
         self.batch_tasks_table.setItem(row, 0, QTableWidgetItem(result['stock_code']))
         self.batch_tasks_table.setItem(row, 1, QTableWidgetItem(result['stock_name']))
         self.batch_tasks_table.setItem(row, 2, QTableWidgetItem(str(result['strategy'])))
-        self.batch_tasks_table.setItem(row, 3, QTableWidgetItem("完成"))
-        self.batch_tasks_table.setItem(row, 4, QTableWidgetItem("100%"))
+        _failed = bool(result.get('error') or result.get('data_unavailable'))
+        self.batch_tasks_table.setItem(row, 3, QTableWidgetItem("失败" if _failed else "完成"))
+        self.batch_tasks_table.setItem(row, 4, QTableWidgetItem("—" if _failed else "100%"))
         self.batch_tasks_table.setItem(row, 5, QTableWidgetItem(result['analysis_time']))
 
         self._add_batch_result_to_table(result)
@@ -672,11 +691,15 @@ class EnhancedBatchAnalysisMixin:
         self._update_batch_results_statistics()
         self.batch_tabs.setCurrentIndex(2)
 
-        total_results = len(self.enhanced_batch_results)
-        self._add_batch_log(f"批量分析完成，共处理 {total_results} 个任务")
+        failed = getattr(self, '_batch_failed_count', 0)
+        cancelled = getattr(self, '_batch_cancelled_count', 0)
+        # 成功数只数无 error 的真实结果,不把失败/数据不可用冒充成功
+        total_results = sum(1 for r in self.enhanced_batch_results
+                            if not (r.get('error') or r.get('data_unavailable')))
+        self._add_batch_log(f"批量分析结束，成功 {total_results} 个，失败 {failed} 个，取消 {cancelled} 个")
 
         QMessageBox.information(
-            self, "分析完成", f"批量分析已完成！\n共处理 {total_results} 个任务")
+            self, "分析结束", f"批量分析已结束！\n成功 {total_results} 个任务，失败 {failed} 个，取消 {cancelled} 个")
 
     def _update_batch_results_statistics(self):
         """更新批量分析结果统计"""
@@ -687,7 +710,7 @@ class EnhancedBatchAnalysisMixin:
         self.batch_total_combinations_label.setText(str(total_combinations))
 
         # 过滤数据不可用结果, 数值统计仅基于真实可用数据 (H1)
-        valid = [r for r in self.enhanced_batch_results if not r.get('data_unavailable')]
+        valid = [r for r in self.enhanced_batch_results if not (r.get('data_unavailable') or r.get('error'))]
 
         if not valid:
             # 全部结果数据不可用, 显示"暂无数据"并跳过数值计算

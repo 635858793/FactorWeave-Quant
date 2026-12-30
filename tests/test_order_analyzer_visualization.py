@@ -29,7 +29,7 @@ def test_visualization():
 
         if not report:
             print("❌ 综合分析报告生成失败")
-            return False
+            assert False, 'legacy return False'
 
         print("综合分析报告生成成功")
         print(f"   - 报告时间: {report.get('report_time', '未知')}")
@@ -92,13 +92,15 @@ def test_visualization():
         print("可视化功能测试完成")
         print("=" * 60)
 
-        return True
+        return
 
+    except AssertionError:
+        raise
     except Exception as e:
         print(f"\n❌ 测试失败: {e}")
         import traceback
         traceback.print_exc()
-        return False
+        assert False, 'legacy return False'
 
 
 if __name__ == "__main__":

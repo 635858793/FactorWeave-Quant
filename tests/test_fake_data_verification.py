@@ -62,6 +62,7 @@ TEST_FILE_PATTERNS = ['integration_test', 'quick_test', 'performance_integration
 def test_no_fake_data_in_source_files(pattern):
     """扫描所有生产代码，验证假数据模式已清除（仅生产目录，排除合法ML用途和测试文件）"""
     found = []
+    errors = []
     for target in SCAN_TARGETS:
         target_dir = PROJECT_ROOT / target
         if not target_dir.exists():
@@ -88,9 +89,10 @@ def test_no_fake_data_in_source_files(pattern):
                         pass
                     else:
                         found.append(f'{fpath.relative_to(PROJECT_ROOT)}:{line_no}: {line[:80]}')
-            except Exception:
-                pass
+            except Exception as e:
+                errors.append(f'{rel_path}: {type(e).__name__}: {e}')
 
+    assert errors == [], f'扫描读文件失败(可藏残留): {errors[:5]}'
     if found:
         for item in found[:20]:
             print(f'  RESIDUAL: {item}')
@@ -219,39 +221,12 @@ def test_advanced_risk_control_no_random():
 # ================== 4. 数据源插件返回正确性 ==================
 
 def test_plugins_return_proper_status():
-    """验证不可用插件返回正确状态（非假success=True）"""
-    try:
-        from plugins.sentiment_data_sources.crypto_sentiment_plugin import CryptoSentimentPlugin
-        p = CryptoSentimentPlugin()
-        # 主入口应返回不可用
-        try:
-            result = p.fetch_sentiment_data('BTC')
-            if isinstance(result, dict):
-                assert result.get('success') is not True, '不可用插件不应返回success=True'
-        except AssertionError:
-            raise
-        except AssertionError:
-            raise
-        except Exception:
-            pass
-    except ImportError:
-        pass
-
-    try:
-        from plugins.sentiment_data_sources.news_sentiment_plugin import NewsSentimentPlugin
-        p = NewsSentimentPlugin()
-        try:
-            result = p.fetch_sentiment('test')
-            if isinstance(result, dict):
-                assert result.get('success') is not True, '不可用插件不应返回success=True'
-        except AssertionError:
-            raise
-        except AssertionError:
-            raise
-        except Exception:
-            pass
-    except ImportError:
-        pass
+    """情绪插件现为 stub: fetch_sentiment_data 返回 None,不冒充 success。
+    真实现后须同步改此契约。"""
+    from plugins.sentiment_data_sources.crypto_sentiment_plugin import CryptoSentimentPlugin
+    from plugins.sentiment_data_sources.news_sentiment_plugin import NewsSentimentPlugin
+    assert CryptoSentimentPlugin().fetch_sentiment_data() is None
+    assert NewsSentimentPlugin().fetch_sentiment_data() is None
 
 
 def test_trade_api_returns_failure():

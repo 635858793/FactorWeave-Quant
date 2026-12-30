@@ -140,7 +140,9 @@ class ProfessionalDataValidator:
                 reasonableness_score, timeseries_score
             ])
 
-            # 确定质量等级
+            # 有硬错误时分数封顶,禁止无效数据显示GOOD高分
+            if errors:
+                quality_score = min(float(quality_score), 59.0)
             quality_level = self._determine_quality_level(quality_score)
 
             # 生成改进建议

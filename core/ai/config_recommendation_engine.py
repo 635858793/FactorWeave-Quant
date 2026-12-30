@@ -638,7 +638,9 @@ class ConfigRecommendationEngine:
                     'error_rate': 0.1,
                     'throughput': 1000.0,
                     'cpu_utilization': 0.5,
-                    'memory_utilization': 0.4
+                    'memory_utilization': 0.4,
+                    'is_default': True,
+                    'source': 'default_no_history'
                 }
             
             predictions = {}
@@ -672,6 +674,8 @@ class ConfigRecommendationEngine:
                         'memory_utilization': 0.4
                     }
                     predictions[target] = default_values.get(target, 0.5)
+                    predictions['is_default'] = True
+                    predictions['source'] = 'default_model_failed'
             
             return predictions
             
@@ -683,7 +687,9 @@ class ConfigRecommendationEngine:
                 'error_rate': 0.1,
                 'throughput': 1000.0,
                 'cpu_utilization': 0.5,
-                'memory_utilization': 0.4
+                'memory_utilization': 0.4,
+                'is_default': True,
+                'source': 'default_no_history'
             }
 
     def _select_best_config(self,
@@ -700,21 +706,21 @@ class ConfigRecommendationEngine:
             if objective == OptimizationObjective.MINIMIZE_TIME:
                 score = -perf.get('execution_time', 60.0)  # 负值，越小越好
             elif objective == OptimizationObjective.MAXIMIZE_THROUGHPUT:
-                score = perf.get('throughput', 1000.0)
+                score = perf.get('throughput', 0.0)
             elif objective == OptimizationObjective.MINIMIZE_ERROR_RATE:
                 score = -perf.get('error_rate', 0.1)
             elif objective == OptimizationObjective.MAXIMIZE_SUCCESS_RATE:
-                score = perf.get('success_rate', 0.9)
+                score = perf.get('success_rate', 0.0)
             elif objective == OptimizationObjective.MINIMIZE_RESOURCE_USAGE:
                 cpu_util = perf.get('cpu_utilization', 0.5)
                 mem_util = perf.get('memory_utilization', 0.4)
                 score = -(cpu_util + mem_util) / 2  # 负值，越小越好
             else:
                 # 默认综合评分
-                success_rate = perf.get('success_rate', 0.9)
+                success_rate = perf.get('success_rate', 0.0)
                 error_rate = perf.get('error_rate', 0.1)
                 exec_time = perf.get('execution_time', 60.0)
-                throughput = perf.get('throughput', 1000.0)
+                throughput = perf.get('throughput', 0.0)
                 
                 # 归一化并加权
                 score = (success_rate * 0.3 + 
@@ -798,10 +804,10 @@ class ConfigRecommendationEngine:
         try:
             score = 1.0
             
-            success_rate = performance.get('success_rate', 0.9)
+            success_rate = performance.get('success_rate', 0.0)
             error_rate = performance.get('error_rate', 0.1)
             execution_time = performance.get('execution_time', 60.0)
-            throughput = performance.get('throughput', 1000.0)
+            throughput = performance.get('throughput', 0.0)
             
             # 成功率和错误率的一致性
             if abs((success_rate + error_rate) - 1.0) > 0.2:
@@ -871,7 +877,7 @@ class ConfigRecommendationEngine:
                 rationale_parts.append(f"{change_desc}批次大小从{base_batch}到{rec_batch}")
             
             # 预期效果说明
-            success_rate = performance.get('success_rate', 0.9)
+            success_rate = performance.get('success_rate', 0.0)
             execution_time = performance.get('execution_time', 60.0)
             
             rationale_parts.append(f"预期成功率{success_rate:.1%}，执行时间{execution_time:.1f}秒")
@@ -889,7 +895,7 @@ class ConfigRecommendationEngine:
             
             max_workers = config.get('max_workers', 4)
             batch_size = config.get('batch_size', 1000)
-            success_rate = performance.get('success_rate', 0.9)
+            success_rate = performance.get('success_rate', 0.0)
             error_rate = performance.get('error_rate', 0.1)
             
             # 资源过载风险
@@ -944,10 +950,10 @@ class ConfigRecommendationEngine:
                     continue
                 
                 # 计算综合得分
-                success_rate = perf.get('success_rate', 0.9)
+                success_rate = perf.get('success_rate', 0.0)
                 error_rate = perf.get('error_rate', 0.1)
                 exec_time = perf.get('execution_time', 60.0)
-                throughput = perf.get('throughput', 1000.0)
+                throughput = perf.get('throughput', 0.0)
                 
                 score = (success_rate * 0.3 + 
                         (1 - error_rate) * 0.3 + 
@@ -1004,6 +1010,7 @@ class ConfigRecommendationEngine:
             
             # 估算性能
             expected_performance = {
+                'is_default': True, 'source': 'fallback_heuristic',  # 经验估算非实测
                 'execution_time': 60.0,
                 'success_rate': 0.9,
                 'error_rate': 0.1,
@@ -1031,6 +1038,7 @@ class ConfigRecommendationEngine:
                 },
                 confidence_score=0.3,
                 expected_performance={
+                    'is_default': True, 'source': 'fallback_heuristic',
                     'execution_time': 60.0,
                     'success_rate': 0.8,
                     'error_rate': 0.2,
@@ -1060,7 +1068,7 @@ class ConfigRecommendationEngine:
         }
         
         key_str = json.dumps(key_data, sort_keys=True)
-        return hashlib.md5(key_str.encode()).hexdigest()
+        return hashlib.md5(key_str.encode(), usedforsecurity=False).hexdigest()
 
     def get_feature_importance(self, target: str = 'success_rate') -> Dict[str, float]:
         """获取特征重要性"""

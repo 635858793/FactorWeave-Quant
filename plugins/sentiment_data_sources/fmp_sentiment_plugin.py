@@ -421,8 +421,8 @@ class FMPSentimentPlugin(BaseSentimentPlugin, ConfigurablePlugin):
         if not sentiment_data:
             return 50.0
 
-        total_score = sum(data.value * (data.confidence or 0.7) for data in sentiment_data)
-        total_weight = sum(data.confidence or 0.7 for data in sentiment_data)
+        total_score = sum(data.value * ((data.confidence or 0.0)) for data in sentiment_data)
+        total_weight = sum((data.confidence or 0.0) for data in sentiment_data)
 
         if total_weight > 0:
             composite_score = total_score / total_weight

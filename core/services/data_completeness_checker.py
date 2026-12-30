@@ -34,6 +34,11 @@ class CompletenessCheckResult:
     # 'reference_bars' = 期望日期取自库内指数参考 bar (真实交易日);
     # 'weekday_approx' = 无参考数据, 仅工作日近似 (节假日会误报缺失, 明示)
     calendar_source: str = 'weekday_approx'
+    # 台账 D5: 'full'=参考 bar 覆盖区间两端; 'partial'=参考 bar 只覆盖
+    # 中段 (两端洞不可见); 'approx'=工作日近似 (节假日/停牌不可分)。
+    # coverage != full 且无缺失时 status='unknown', 不冒充 complete。
+    calendar_coverage: str = 'approx'
+    unknown_dates: Set[datetime] = None
 
 
 @dataclass
@@ -85,8 +90,8 @@ class DataCompletenessChecker:
             existing_dates = await self._get_existing_data_dates(symbol, start_date, end_date)
 
             # Generate expected trading dates (真实参考 bar 优先)
-            expected_dates, calendar_source = await self._expected_trading_dates(
-                start_date, end_date, skip_weekends)
+            expected_dates, calendar_source, calendar_coverage, unknown_dates = \
+                await self._expected_trading_dates(start_date, end_date, skip_weekends)
 
             # Calculate missing dates
             missing_dates = expected_dates - existing_dates
@@ -94,7 +99,7 @@ class DataCompletenessChecker:
 
             # Determine status
             if len(missing_dates) == 0:
-                status = 'complete'
+                status = 'complete' if calendar_coverage == 'full' else 'unknown'
             elif len(missing_dates) < len(expected_dates) * 0.1:  # Less than 10% missing
                 status = 'partial'
             else:
@@ -114,7 +119,9 @@ class DataCompletenessChecker:
                 latest_data_date=latest_date,
                 earliest_data_date=earliest_date,
                 expected_count=len(expected_dates),
-                calendar_source=calendar_source
+                calendar_source=calendar_source,
+                calendar_coverage=calendar_coverage,
+                unknown_dates=unknown_dates
             )
 
             # Publish event
@@ -331,12 +338,20 @@ class DataCompletenessChecker:
                 d = v.date() if isinstance(v, datetime) else v
                 dates.add(datetime(d.year, d.month, d.day))
             if dates:
-                return dates, 'reference_bars'
+                weekdays = await self._generate_trading_calendar(
+                    start_date, end_date, skip_weekends, False)
+                unknown = weekdays - dates
+                # 参考 bar 两端未覆盖的工作日 = 洞不可见区; 中段非参考日
+                # 多为节假日, 不算 unknown。两端各容忍连续节假日 <=10 工作日
+                edge_unknown = {d for d in unknown
+                                if d < min(dates) or d > max(dates)}
+                coverage = 'full' if len(edge_unknown) <= 10 else 'partial'
+                return dates, 'reference_bars', coverage, edge_unknown
         except Exception as e:
             logger.warning(f"参考交易日查询失败, 退工作日近似: {e}")
         dates = await self._generate_trading_calendar(
             start_date, end_date, skip_weekends, False)
-        return dates, 'weekday_approx'
+        return dates, 'weekday_approx', 'approx', set()
 
     async def _generate_trading_calendar(
         self,

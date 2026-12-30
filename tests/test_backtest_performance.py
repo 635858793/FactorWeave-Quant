@@ -42,7 +42,7 @@ def create_test_data(n_rows: int, seed: int = 42) -> pd.DataFrame:
     return data
 
 
-def test_jit_performance():
+def _check_jit_performance():
     """测试 JIT 向量化引擎性能"""
     print("\n" + "="*60)
     print("测试1: JIT 向量化引擎性能测试")
@@ -93,7 +93,7 @@ def test_jit_performance():
     return results
 
 
-def test_memory_optimized_engine():
+def _check_memory_optimized_engine():
     """测试内存优化引擎性能"""
     print("\n" + "="*60)
     print("测试2: 内存优化引擎性能测试")
@@ -273,10 +273,10 @@ def main():
     print("预热完成\n")
     
     # 测试1: JIT 性能
-    jit_results = test_jit_performance()
+    jit_results = _check_jit_performance()
     
     # 测试2: 内存优化引擎
-    mem_results = test_memory_optimized_engine()
+    mem_results = _check_memory_optimized_engine()
     
     # 测试3: 采样精度
     test_sampling_accuracy()
@@ -302,3 +302,23 @@ def main():
 
 if __name__ == '__main__':
     main()
+
+
+def test_jit_performance():
+    # N4: 数据返回值改断言(原函数改 _check_* 供脚本调用)
+    result = _check_jit_performance()
+    assert result is not None
+    if isinstance(result,(int,float)):
+        assert result == result and result >= 0
+    else:
+        assert len(result) > 0
+
+
+def test_memory_optimized_engine():
+    # N4: 数据返回值改断言(原函数改 _check_* 供脚本调用)
+    result = _check_memory_optimized_engine()
+    assert result is not None
+    try:
+        assert len(result) > 0
+    except TypeError:
+        pass

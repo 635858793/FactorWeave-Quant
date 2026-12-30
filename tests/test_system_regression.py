@@ -35,13 +35,13 @@ def test_1_portfolio_chart_imports():
             logger.info(f"  matplotlib 组件导入: ✓")
         
         logger.info("✅ 测试1通过: 投资组合图表功能正常\n")
-        return True
+        return
         
     except Exception as e:
         logger.error(f"❌ 测试1失败: {e}")
         import traceback
         traceback.print_exc()
-        return False
+        assert False, 'legacy return False'
 
 
 def test_2_position_properties():
@@ -81,7 +81,7 @@ def test_2_position_properties():
         logger.info(f"  无数据 Position: avg_cost={p2.avg_cost}, profit_loss_pct={p2.profit_loss_pct}")
         
         logger.info("✅ 测试2通过: Position 类属性正常\n")
-        return True
+        return
         
     except AssertionError:
         raise
@@ -89,7 +89,7 @@ def test_2_position_properties():
         logger.error(f"❌ 测试2失败: {e}")
         import traceback
         traceback.print_exc()
-        return False
+        assert False, 'legacy return False'
 
 
 def test_3_portfolio_properties():
@@ -117,7 +117,7 @@ def test_3_portfolio_properties():
         logger.info(f"  market_value: {portfolio.market_value}")
         
         logger.info("✅ 测试3通过: Portfolio 类属性正常\n")
-        return True
+        return
         
     except AssertionError:
         raise
@@ -125,7 +125,7 @@ def test_3_portfolio_properties():
         logger.error(f"❌ 测试3失败: {e}")
         import traceback
         traceback.print_exc()
-        return False
+        assert False, 'legacy return False'
 
 
 def test_4_trading_panel_signals():
@@ -163,7 +163,7 @@ def test_4_trading_panel_signals():
             logger.info(f"  ✓ {method}")
         
         logger.info("✅ 测试4通过: TradingPanel 信号连接完整\n")
-        return True
+        return
         
     except AssertionError:
         raise
@@ -171,7 +171,7 @@ def test_4_trading_panel_signals():
         logger.error(f"❌ 测试4失败: {e}")
         import traceback
         traceback.print_exc()
-        return False
+        assert False, 'legacy return False'
 
 
 def test_5_event_bus_concurrency():
@@ -217,7 +217,7 @@ def test_5_event_bus_concurrency():
         logger.info(f"  ✓ 并发发布测试: 3线程 x 100次 = 300次事件")
         
         logger.info("✅ 测试5通过: 事件总线并发安全\n")
-        return True
+        return
         
     except AssertionError:
         raise
@@ -225,7 +225,7 @@ def test_5_event_bus_concurrency():
         logger.error(f"❌ 测试5失败: {e}")
         import traceback
         traceback.print_exc()
-        return False
+        assert False, 'legacy return False'
 
 
 def test_6_trading_service_locks():
@@ -255,7 +255,7 @@ def test_6_trading_service_locks():
             logger.info(f"  ✓ {lock}")
         
         logger.info("✅ 测试6通过: TradingService 锁机制完整\n")
-        return True
+        return
         
     except AssertionError:
         raise
@@ -263,7 +263,7 @@ def test_6_trading_service_locks():
         logger.error(f"❌ 测试6失败: {e}")
         import traceback
         traceback.print_exc()
-        return False
+        assert False, 'legacy return False'
 
 
 def test_7_event_subscription_chain():
@@ -297,7 +297,7 @@ def test_7_event_subscription_chain():
         logger.info(f"  ✓ TradingPanel 事件订阅完整")
         
         logger.info("✅ 测试7通过: 事件订阅链完整\n")
-        return True
+        return
         
     except AssertionError:
         raise
@@ -305,7 +305,7 @@ def test_7_event_subscription_chain():
         logger.error(f"❌ 测试7失败: {e}")
         import traceback
         traceback.print_exc()
-        return False
+        assert False, 'legacy return False'
 
 
 def test_8_exception_handling():
@@ -329,7 +329,7 @@ def test_8_exception_handling():
         assert try_count > 50, "TradingService 异常处理不足"
         
         logger.info("✅ 测试8通过: 异常处理充分\n")
-        return True
+        return
         
     except AssertionError:
         raise
@@ -337,7 +337,7 @@ def test_8_exception_handling():
         logger.error(f"❌ 测试8失败: {e}")
         import traceback
         traceback.print_exc()
-        return False
+        assert False, 'legacy return False'
 
 
 def test_9_ui_thread_safety():
@@ -367,7 +367,7 @@ def test_9_ui_thread_safety():
         logger.info(f"  ✓ QThread 异步执行")
         
         logger.info("✅ 测试9通过: UI 线程安全\n")
-        return True
+        return
         
     except AssertionError:
         raise
@@ -375,7 +375,7 @@ def test_9_ui_thread_safety():
         logger.error(f"❌ 测试9失败: {e}")
         import traceback
         traceback.print_exc()
-        return False
+        assert False, 'legacy return False'
 
 
 def test_10_data_refresh_mechanism():
@@ -411,7 +411,7 @@ def test_10_data_refresh_mechanism():
         logger.info(f"  ✓ 事件触发自动刷新")
         
         logger.info("✅ 测试10通过: 数据刷新机制完整\n")
-        return True
+        return
         
     except AssertionError:
         raise
@@ -419,7 +419,7 @@ def test_10_data_refresh_mechanism():
         logger.error(f"❌ 测试10失败: {e}")
         import traceback
         traceback.print_exc()
-        return False
+        assert False, 'legacy return False'
 
 
 def run_all_tests():

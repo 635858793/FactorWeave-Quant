@@ -570,11 +570,15 @@ class AdvancedRiskControlService:
                     'test_score': test_score
                 }
             
-            # 更新波动率预测模型
-            volatility_y = [data['advanced_risk_metrics'].volatility_forecast 
-                           for data in self.risk_data_history[-50:]]
-            if len(volatility_y) > 20:
-                self.ml_models['volatility_forecast'].fit(X_train_scaled, volatility_y[:len(X_train)])
+            # 更新波动率预测模型: 与 X 同窗口(-100)对齐, 目标为下一期
+            # volatility_forecast; 此前 y 取 -50 与 X_train 错位截断,
+            # 样本对不齐等于没在学, 且当期目标含当期 volatility 泄漏。
+            _recent = self.risk_data_history[-100:]
+            _vol = [d['advanced_risk_metrics'].volatility_forecast for d in _recent]
+            if len(_vol) > 21 and len(X_train) > 20:
+                _y_next = _vol[1:len(X_train) + 1]
+                if len(_y_next) == len(X_train):
+                    self.ml_models['volatility_forecast'].fit(X_train_scaled, _y_next)
             
             logger.info("机器学习模型更新完成")
             

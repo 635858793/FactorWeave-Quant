@@ -346,15 +346,20 @@ class TestDownloadHistoricalKlineData:
             )
 
         result = asyncio.run(run())
-        assert isinstance(result, dict)
+        assert isinstance(result, dict) and '000001' in result
+        # force_update 不走批量日期查询
+        mock_success_flow.duckdb_operations.execute_query.assert_not_called()
 
     def test_symbol_with_recent_data_skipped(self, mock_success_flow):
         """已有今日数据的symbol被跳过"""
         today = datetime.now()
+        # 覆盖判据需最新+最早+条数三齐 (只给最新日期历史有洞不跳过)
         mock_success_flow.duckdb_operations.execute_query = MagicMock(
             return_value=pd.DataFrame({
                 "symbol": ["000001"],
                 "latest_date": [today],
+                "earliest_date": [today - timedelta(days=730)],
+                "cnt": [500],
             })
         )
 
@@ -365,7 +370,7 @@ class TestDownloadHistoricalKlineData:
 
         result = asyncio.run(run())
         # 因为latest_date是今天, 应该被跳过; results为空
-        assert isinstance(result, dict)
+        assert result == {}
 
     def test_new_symbol_downloads(self, mock_success_flow):
         """新symbol (无最新数据) 正常下载"""
@@ -379,7 +384,7 @@ class TestDownloadHistoricalKlineData:
             )
 
         result = asyncio.run(run())
-        assert isinstance(result, dict)
+        assert isinstance(result, dict) and '000001' in result
 
     def test_empty_symbols_list(self, mock_success_flow):
         """空列表 → 空dict, 不触发请求"""
@@ -390,9 +395,9 @@ class TestDownloadHistoricalKlineData:
         assert result == {}
 
     def test_default_dates_applied(self, mock_success_flow):
-        """未传 start_date/end_date 时使用默认值"""
+        """未传 start_date/end_date 时默认近730天"""
         mock_success_flow.duckdb_operations.execute_query = MagicMock(
-            return_value=pd.DataFrame(columns=["symbol", "latest_date"])
+            return_value=pd.DataFrame(columns=["symbol", "latest_date", "earliest_date", "cnt"])
         )
 
         async def run():
@@ -401,7 +406,10 @@ class TestDownloadHistoricalKlineData:
             )
 
         result = asyncio.run(run())
-        assert isinstance(result, dict)
+        assert set(result.keys()) == {"000001"}
+        assert len(result["000001"]) == 2
+        query = mock_success_flow.uni_plugin_manager.create_request_context.call_args[0][0]
+        assert (query.end_date - query.start_date) == timedelta(days=730)
 
     def test_multi_symbol_mixed_skip_download(self, mock_success_flow):
         """多symbol: 有数据的跳过, 无数据的下载"""
@@ -410,7 +418,9 @@ class TestDownloadHistoricalKlineData:
         mock_success_flow.duckdb_operations.execute_query = MagicMock(
             return_value=pd.DataFrame({
                 "symbol": ["000001"],
-                "latest_date": [today],  # 只有000001有今天的数据
+                "latest_date": [today],
+                "earliest_date": [today - timedelta(days=730)],
+                "cnt": [500],
             })
         )
 
@@ -420,7 +430,7 @@ class TestDownloadHistoricalKlineData:
             )
 
         result = asyncio.run(run())
-        assert isinstance(result, dict)
+        assert set(result.keys()) == {"000002"}
 
 
 # ==================== SQL注入防护 (WHERE symbol IN) ====================

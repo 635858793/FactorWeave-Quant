@@ -84,7 +84,7 @@ def test_basic_order_creation():
             order_service.delete_order(order.order_id)
             logger.info("订单已删除")
 
-            return True
+            return
         else:
             logger.error("订单创建失败")
             assert False, "旧测试 return False 假通过(批次10改真失败)"
@@ -131,7 +131,7 @@ def test_order_query():
 
         logger.info(f"查询到 {len(orders)} 个订单")
 
-        return True
+        return
 
     except Exception as e:
         logger.error(f"测试失败: {e}")

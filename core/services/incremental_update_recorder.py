@@ -608,6 +608,20 @@ class IncrementalUpdateRecorder:
         """
         return [task for task in self._active_tasks.values() if task.status == status]
 
+    def delete_update_record(self, task_id: str) -> bool:
+        """按 task_id 删除历史与活动记录,返回是否真删到行"""
+        deleted = 0
+        with self.db_manager.get_connection(self.db_path) as conn:
+            for table in ("incremental_update_history", "incremental_update_tasks"):
+                before = conn.execute(
+                    f"SELECT COUNT(*) FROM {table} WHERE task_id = ?",
+                    (task_id,)).fetchone()[0]
+                if before:
+                    conn.execute(f"DELETE FROM {table} WHERE task_id = ?", (task_id,))
+                    deleted += int(before)
+            conn.commit()
+        return deleted > 0
+
     def clean_old_tasks(self, days: int = 30) -> int:
         """
         Clean old completed tasks from active tasks table
@@ -625,13 +639,28 @@ class IncrementalUpdateRecorder:
         """
 
         with self.db_manager.get_connection(self.db_path) as conn:
+            before = conn.execute(
+                "SELECT COUNT(*) FROM incremental_update_tasks "
+                "WHERE status = 'completed' AND completed_at < ?",
+                (cutoff_date,)).fetchone()[0]
             conn.execute(query, (cutoff_date,))
-            # Note: DuckDB doesn't have rowcount attribute like SQLite,
-            # we'll just log that cleanup was attempted
             conn.commit()
+        logger.info(f"Cleaned {before} old completed tasks older than {cutoff_date}")
+        return int(before)
 
-        logger.info(f"Cleaned old completed tasks older than {cutoff_date}")
-        return 0  # Return 0 since we can't easily get affected row count
+    def cleanup_old_records(self, cutoff_date) -> int:
+        """删除 cutoff 前的历史记录(incremental_update_history), 返回删除数。
+        GUI 历史页「清除30天前记录」调用; 此前方法不存在恒 AttributeError。"""
+        with self.db_manager.get_connection(self.db_path) as conn:
+            before = conn.execute(
+                "SELECT COUNT(*) FROM incremental_update_history "
+                "WHERE created_at < ?", (cutoff_date,)).fetchone()[0]
+            conn.execute(
+                "DELETE FROM incremental_update_history WHERE created_at < ?",
+                (cutoff_date,))
+            conn.commit()
+        logger.info(f"Cleaned {before} history records older than {cutoff_date}")
+        return int(before)
 
     def _save_active_task(self, task: UpdateTask):
         """Save task to active tasks table"""

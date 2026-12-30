@@ -75,8 +75,11 @@ class TestShutdownAllServicesFallback:
     def test_T03_no_dispose_service_no_raise(self):
         """无 dispose 方法的服务不得抛错 (R117-HVD-69 模板)"""
         c = UnifiedServiceContainer()
+        svc = _FakeService()
+        c.register_instance(_FakeService, svc)
         c.register_instance(_FakeNoDispose, _FakeNoDispose())
-        c.shutdown_all_services()  # 不应抛异常
+        c.shutdown_all_services()  # 无dispose者不抛且不中断其余释放
+        assert svc.disposed is True
 
     def test_T04_core_service_registered_path_still_works(self):
         """register_core_service 路径 (走 _initialized_services) 必须仍工作"""
@@ -148,7 +151,10 @@ class TestStrategyManagerDispose:
         sm._strategy_cache = None  # 模拟异常场景
         sm._strategy_service = None
         sm.service_container = None
-        sm.dispose()  # 不应抛异常
+        sm.dispose()  # 失败不抛
+        assert sm._disposed is True
+        sm.dispose()
+        assert sm._disposed is True
 
 
 if __name__ == "__main__":

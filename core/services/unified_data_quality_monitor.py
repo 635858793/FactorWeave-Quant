@@ -459,6 +459,7 @@ class UnifiedDataQualityMonitor:
         # 数值范围检查
         numeric_columns = rules.get('numeric_columns', [])
         for column in numeric_columns:
+            out_of_range = 0  # 每列重置,防跨列残留上一列的值
             if column not in data.columns:
                 continue
 
@@ -499,7 +500,7 @@ class UnifiedDataQualityMonitor:
                     ))
 
             # 计算准确性得分
-            valid_rate = (len(data) - invalid_count - out_of_range) / len(data) if 'out_of_range' in locals() else (len(data) - invalid_count) / len(data)
+            valid_rate = max(0.0, (len(data) - invalid_count - out_of_range) / len(data)) if len(data) else 0.0
             accuracy_scores.append(valid_rate)
 
         # OHLC逻辑检查（针对K线数据）
@@ -520,6 +521,8 @@ class UnifiedDataQualityMonitor:
                         recommendation="检查OHLC数据的逻辑一致性"
                     ))
 
+                if invalid_high > 0 or invalid_low > 0:
+                    accuracy_scores.append(max(0.0, 1.0 - (invalid_high + invalid_low) / max(1, len(data))))
                 if invalid_low > 0:
                     issues.append(QualityIssue(
                         issue_id=f"invalid_low_{int(time.time())}",
@@ -531,7 +534,7 @@ class UnifiedDataQualityMonitor:
                     ))
 
         # 计算总体准确性得分
-        overall_accuracy = np.mean(accuracy_scores) if accuracy_scores else 1.0
+        overall_accuracy = float(np.mean(accuracy_scores)) if accuracy_scores else 0.0  # 无可查列记0未知,不冒充满分
         threshold = rules.get('accuracy_threshold', 0.90)
         passed = overall_accuracy >= threshold
 
@@ -631,10 +634,10 @@ class UnifiedDataQualityMonitor:
         if not time_columns:
             return QualityCheckResult(
                 check_type=QualityCheckType.TIMELINESS,
-                score=1.0,
-                passed=True,
+                score=0.0,
+                passed=False,
                 issues=[],
-                details={'message': '未找到时间列，跳过及时性检查'}
+                details={'message': '未找到时间列，及时性未知', 'unknown': True}
             )
 
         time_column = time_columns[0]
@@ -677,7 +680,7 @@ class UnifiedDataQualityMonitor:
                 field_name=time_column,
                 recommendation="检查时间格式的标准化"
             ))
-            timeliness_score = 0.5
+            timeliness_score = 0.0  # 解析失败记0,不编造0.5
 
         passed = timeliness_score >= 0.8
 
@@ -862,7 +865,7 @@ class UnifiedDataQualityMonitor:
                     elif isinstance(rule_result, float):
                         rule_score = max(0.0, min(1.0, rule_result))
                     else:
-                        rule_score = 1.0
+                        rule_score = 0.0  # 返回类型非法记0,不冒充满分
                     rule_checks.append(rule_score)
                     if rule_score < 1.0:
                         issues.append(QualityIssue(
@@ -909,8 +912,8 @@ class UnifiedDataQualityMonitor:
         details['integrity_score'] = integrity_score
         details['checks_composition'] = {
             'column_integrity': integrity_checks[0] if len(integrity_checks) > 0 else 0,
-            'foreign_keys': np.mean(fk_checks) if fk_checks else 1.0,
-            'business_rules': np.mean(rule_checks) if rule_checks else 1.0,
+            'foreign_keys': float(np.mean(fk_checks)) if fk_checks else None,  # 未查记None
+            'business_rules': float(np.mean(rule_checks)) if rule_checks else None,
             'structural_valid': 1.0 if structural_valid else 0.5
         }
 
@@ -976,7 +979,7 @@ class UnifiedDataQualityMonitor:
                     ))
 
         # 计算总体符合性得分
-        overall_conformity = np.mean(conformity_scores) if conformity_scores else 1.0
+        overall_conformity = float(np.mean(conformity_scores)) if conformity_scores else 0.0  # 无规则可查记0未知
         passed = overall_conformity >= 0.9
 
         details['conformity_scores'] = conformity_scores

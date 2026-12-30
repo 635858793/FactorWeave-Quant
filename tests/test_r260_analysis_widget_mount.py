@@ -145,7 +145,10 @@ class TestExecuteChartUpdate:
     def test_no_pending_no_crash(self):
         """无挂起回调时幂等返回"""
         aw = self._make()
-        _aw_mod.AnalysisWidget._execute_chart_update(aw)  # 不应抛异常
+        _aw_mod.AnalysisWidget._execute_chart_update(aw)
+        assert aw._pending_chart_update is None
+        _aw_mod.AnalysisWidget._execute_chart_update(aw)
+        assert aw._pending_chart_update is None
 
 
 # ===========================================================================

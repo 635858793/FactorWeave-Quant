@@ -273,7 +273,10 @@ class XTPProTradingInterface(TradingInterface):
             order_req.quantity = order.order_quantity
             order_req.order_type = self._get_order_type(order.order_category)
             order_req.side = self._get_order_side(order.order_type)
-            order_req.price_type = xtp_api.XTP_PRICE_TYPE_LIMIT
+            from core.trading.order_models import OrderCategory as _OC
+            order_req.price_type = (xtp_api.XTP_PRICE_TYPE_MARKET
+                                    if order.order_category == _OC.MARKET
+                                    else xtp_api.XTP_PRICE_TYPE_LIMIT)
             
             result = self._xtp_api.InsertOrder(order_req)
             if result != 0:
@@ -418,6 +421,7 @@ class XTPProTradingInterface(TradingInterface):
                     details={
                         "order_status": order.order_status.value,
                         "filled_quantity": order.filled_quantity,
+                        "avg_price": getattr(order, 'filled_price', None),
                         "remaining_quantity": order.remaining_quantity,
                         "operation": "query", "simulated": _sim,
                     }
@@ -837,29 +841,29 @@ class XTPProTradingInterface(TradingInterface):
 
     def _get_market_type(self, stock_code: str) -> int:
         """获取市场类型"""
+        # 北交所(920/4/8开头)XTP市场枚举未核实,禁止默认落上海错市报单
+        if stock_code.startswith(('920', '4', '8')):
+            raise ValueError(f"XTP不支持/未核实北交所代码市场映射: {stock_code}")
         if not XTP_AVAILABLE:
-            # 模拟模式：根据股票代码判断市场
             if stock_code.startswith('6'):
                 return 1  # 上海市场
             elif stock_code.startswith('0') or stock_code.startswith('3'):
                 return 2  # 深圳市场
-            else:
-                return 1  # 默认上海市场
-        
+            raise ValueError(f"无法识别股票代码市场: {stock_code}")
         if stock_code.startswith('6'):
-            return xtp_api.XTP_MARKET_TYPE_SH  # 上海
+            return xtp_api.XTP_MARKET_TYPE_SH
         elif stock_code.startswith('0') or stock_code.startswith('3'):
-            return xtp_api.XTP_MARKET_TYPE_SZ  # 深圳
-        else:
-            return xtp_api.XTP_MARKET_TYPE_SH  # 默认上海
+            return xtp_api.XTP_MARKET_TYPE_SZ
+        raise ValueError(f"无法识别股票代码市场: {stock_code}")
 
     def _get_order_type(self, order_category) -> int:
         """获取订单类型"""
         from core.trading.order_models import OrderCategory
         
         if not XTP_AVAILABLE:
-            # 模拟模式：返回默认值
-            return 1  # 限价单
+            # 模拟模式与真实枚举同序区分,禁止市价冒充限价
+            return {OrderCategory.LIMIT: 1, OrderCategory.MARKET: 2,
+                    OrderCategory.STOP: 3, OrderCategory.STOP_LIMIT: 4}.get(order_category, 1)
         
         if order_category == OrderCategory.MARKET:
             return xtp_api.XTP_ORDER_TYPE_MARKET

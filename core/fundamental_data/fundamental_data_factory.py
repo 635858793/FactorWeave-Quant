@@ -49,6 +49,8 @@ class FundamentalDataFactory:
         data_class = cls._registry.get(asset_type)
         if data_class:
             try:
+                if data_class is StockFundamentalData:
+                    return data_class(symbol, raw_data)
                 return data_class(symbol, data_date, raw_data)
             except Exception as e:
                 logger.error(f"创建基本面数据失败: {asset_type}, {symbol}, 错误: {e}")

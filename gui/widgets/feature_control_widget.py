@@ -664,8 +664,8 @@ class FeatureControlWidget(QWidget):
 
         if reply == QMessageBox.Yes:
             try:
-                self.feature_service.reset_to_defaults(user_id="user")
-                self.status_bar.setText("已重置为默认配置")
+                ok = self.feature_service.reset_to_defaults(user_id="user")
+                self.status_bar.setText("已重置为默认配置" if ok else "已重置（保存失败，未持久化）")
                 self.refresh_features()
                 logger.info("已重置为默认配置")
             except Exception as e:
@@ -678,8 +678,13 @@ class FeatureControlWidget(QWidget):
             return
 
         try:
-            self.status_bar.setText("配置已保存")
-            logger.info("配置已保存")
+            ok = self.feature_service._save_feature_configs()
+            if ok:
+                self.status_bar.setText("配置已保存")
+                logger.info("配置已保存")
+            else:
+                self.status_bar.setText("配置保存失败（未持久化）")
+                self.show_error_message("保存失败: 配置未持久化")
         except Exception as e:
             logger.error(f"保存配置失败: {e}")
             self.show_error_message(f"保存失败: {e}")

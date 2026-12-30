@@ -1290,7 +1290,7 @@ class TETDataPipeline:
                         except Exception:
                             consistency_score *= 0.5
                 else:
-                    consistency_score *= 0.8  # 缺少必需字段
+                    consistency_score *= 0.5  # 缺必需字段重扣,不冒充可用
 
             # 综合评分
             quality_score = (completeness * 0.6 + consistency_score * 0.4)
@@ -1298,7 +1298,7 @@ class TETDataPipeline:
 
         except Exception as e:
             self.logger.error(f"质量评分计算失败: {e}")
-            return 0.5  # 默认中等质量
+            return 0.0  # 计算失败记0,不编造中等质量
 
     def _convert_data_types(self, data: pd.DataFrame, data_type: DataType) -> pd.DataFrame:
         """转换数据类型"""

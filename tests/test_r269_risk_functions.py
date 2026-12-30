@@ -370,8 +370,11 @@ def test_d2_subscriber_defensive_when_container_unavailable():
     event = SimpleNamespace(duration_minutes=30, alert={})
 
     with patch('core.containers.get_service_container', return_value=None):
-        subscriber._handle_risk_stop_trading(event)  # 不应抛异常
-        subscriber._handle_risk_emergency_liquidation(event)  # 不应抛异常
+        subscriber._handle_risk_stop_trading(event)
+        subscriber._handle_risk_emergency_liquidation(event)
+    # 容器不可用跳过执行, 但审计先行不丢
+    subscriber._audit_logger._on_risk_stop_trading.assert_called_once_with(event)
+    subscriber._audit_logger._on_risk_emergency_liquidation.assert_called_once_with(event)
 
 
 def test_d2_subscriber_initialize_subscribes_risk_events():

@@ -255,7 +255,10 @@ class ModelTrainingDialog(BaseDialog):
                     config=task_data['config'],
                     task_description=task_data.get('description', '')
                 )
-                QMessageBox.information(self, "成功", f"训练任务创建成功: {task_id}")
+                if getattr(self.training_service, '_database_service', None) is None:
+                    QMessageBox.warning(self, "部分成功", f"训练任务已创建（仅内存，未持久化，重启丢失）: {task_id}")
+                else:
+                    QMessageBox.information(self, "成功", f"训练任务创建成功: {task_id}")
                 self.load_tasks()
             except Exception as e:
                 show_user_error(self, "错误", e, context='创建训练任务失败:', level='critical')

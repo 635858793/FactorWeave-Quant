@@ -441,10 +441,10 @@ class ModelPerformanceEvaluator:
     
     def _assess_reliability(self, predictions: List[Dict[str, Any]], 
                            actuals: List[Dict[str, Any]]) -> float:
-        """评估可靠性"""
+        """误差一致性/稳定性评分（未校准，非概率可靠性）"""
         try:
             if len(predictions) < 5:
-                return 0.5  # 样本太少
+                return 0.0  # 样本太少不编造
             
             # 计算预测一致性
             consistency_score = self._calculate_consistency(predictions, actuals)
@@ -458,8 +458,8 @@ class ModelPerformanceEvaluator:
             return max(0, min(1, reliability))
             
         except Exception as e:
-            logger.error(f"可靠性评估失败: {e}")
-            return 0.5
+            logger.error(f"稳定性评分失败: {e}")
+            return 0.0
     
     def _calculate_consistency(self, predictions: List[Dict[str, Any]], 
                               actuals: List[Dict[str, Any]]) -> float:
@@ -488,14 +488,14 @@ class ModelPerformanceEvaluator:
             
         except Exception as e:
             logger.error(f"一致性计算失败: {e}")
-            return 0.5
+            return 0.0
     
     def _calculate_stability(self, predictions: List[Dict[str, Any]], 
                             actuals: List[Dict[str, Any]]) -> float:
         """计算稳定性"""
         try:
             if len(predictions) < 3:
-                return 0.5
+                return 0.0  # 样本太少不编造
             
             # 计算相邻预测的差异
             differences = []
@@ -515,14 +515,14 @@ class ModelPerformanceEvaluator:
                     differences.append(max(0, change_consistency))
             
             if not differences:
-                return 0.5
+                return 0.0  # 无证据不编造
             
             stability = np.mean(differences)
             return max(0, min(1, stability))
             
         except Exception as e:
             logger.error(f"稳定性计算失败: {e}")
-            return 0.5
+            return 0.0
     
     def _get_default_performance(self, model_type: str) -> ModelPerformance:
         """获取默认性能数据"""

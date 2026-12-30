@@ -1,12 +1,24 @@
-FROM python:3.11-slim
-WORKDIR /app
+# Hosted/API image: base deps only (no PyQt/ML/broker)
+# 台账 E5: 多阶段构建, gcc 只在 builder, 运行镜像无编译器;
+# 代码 root 所有只读, 仅 data/ logs/ 给 appuser 写。
+# 基础镜像 digest 钉版需联网查 registry 后写入, 不编造 (见台账 E5)。
+FROM python:3.11-slim AS builder
+WORKDIR /build
 RUN apt-get update && apt-get install -y --no-install-recommends gcc g++ \
     && rm -rf /var/lib/apt/lists/*
-# Hosted/API image: base deps only (no PyQt/ML/broker) for fast, reproducible builds
-COPY requirements-base.txt .
-RUN pip install --no-cache-dir -r requirements-base.txt
+# 分层 lock (pip-compile --generate-hashes, 约束=实测版本 lock-r6); 镜像未真构建验证见台账E7
+COPY requirements-lock-base.txt .
+RUN python -m venv /opt/venv \
+    && /opt/venv/bin/pip install --no-cache-dir --require-hashes -r requirements-lock-base.txt
+
+FROM python:3.11-slim
+WORKDIR /app
+COPY --from=builder /opt/venv /opt/venv
+ENV PATH="/opt/venv/bin:$PATH" NUMBA_CACHE_DIR=/app/data/numba-cache MPLCONFIGDIR=/app/data/mpl
 COPY . .
-RUN mkdir -p data logs && useradd -m appuser && chown -R appuser /app
+RUN mkdir -p data logs && useradd -m appuser \
+    && chown -R root:root /app && chmod -R a-w /app \
+    && chown -R appuser /app/data /app/logs && chmod u+w /app/data /app/logs
 USER appuser
 EXPOSE 8000
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 CMD python -c "import urllib.request,os;urllib.request.urlopen('http://127.0.0.1:'+os.environ.get('PORT','8000')+'/api/health',timeout=3)" || exit 1

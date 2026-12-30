@@ -29,11 +29,11 @@ class SectorFlowTab(SectorFlowTabPro):
         """分析完成处理 - 兼容原有接口"""
         try:
             self.hide_loading()
-            self.status_label.setText("分析完成")
-
-            if 'error' in results:
+            if isinstance(results, dict) and results.get('error'):
+                self.status_label.setText("分析失败")
                 self.error_occurred.emit(results['error'])
                 return
+            self.status_label.setText("分析完成")
 
             # 更新显示
             self._update_flow_display(results)

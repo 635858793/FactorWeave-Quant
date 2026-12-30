@@ -524,8 +524,11 @@ class CTPTradingInterface(TradingInterface):
                     return ExecutionResult(
                         order_id=order_id,
                         status=ExecutionStatus.SUCCESS,
-                        message="查询成功",
-                        details={'order_status': order.order_status.value}
+                        message="查询成功（本地记录, 非券商回报）",
+                        details={'order_status': order.order_status.value,
+                                 'filled_quantity': getattr(order, 'filled_quantity', 0),
+                                 'avg_price': getattr(order, 'filled_price', None),
+                                 'source': 'local_record'}
                     )
                 else:
                     return ExecutionResult(
@@ -594,6 +597,7 @@ class CTPTradingInterface(TradingInterface):
         """
         try:
             from core.trading.account_models import Position, PositionSide
+            from core.plugin_types import AssetType
             raw_positions = self.get_position()
             positions = []
             for symbol, pos_data in raw_positions.items():
@@ -605,14 +609,18 @@ class CTPTradingInterface(TradingInterface):
                         account_id=account_id,
                         stock_code=symbol,
                         stock_name=symbol,
-                        position_side=PositionSide.LONG,
+                        asset_type=AssetType.FUTURES,
+                        side=PositionSide.LONG,
                         quantity=long_qty,
                         available_quantity=long_qty - pos_data.get('long_frozen', 0),
-                        cost_price=0.0,
+                        open_price=0.0,
                         current_price=0.0,
                         market_value=0.0,
+                        cost_price=0.0,
+                        cost_value=0.0,
                         profit_loss=0.0,
                         profit_loss_ratio=0.0,
+                        open_time=datetime.now(),
                         update_time=datetime.now()
                     ))
                 if short_qty > 0:
@@ -621,20 +629,24 @@ class CTPTradingInterface(TradingInterface):
                         account_id=account_id,
                         stock_code=symbol,
                         stock_name=symbol,
-                        position_side=PositionSide.SHORT,
+                        asset_type=AssetType.FUTURES,
+                        side=PositionSide.SHORT,
                         quantity=short_qty,
                         available_quantity=short_qty - pos_data.get('short_frozen', 0),
-                        cost_price=0.0,
+                        open_price=0.0,
                         current_price=0.0,
                         market_value=0.0,
+                        cost_price=0.0,
+                        cost_value=0.0,
                         profit_loss=0.0,
                         profit_loss_ratio=0.0,
+                        open_time=datetime.now(),
                         update_time=datetime.now()
                     ))
             return positions
         except Exception as e:
             logger.error(f"查询CTP账户持仓信息失败: {e}")
-            return []
+            return None  # None=失败, []=真空仓
 
     def get_position(self, symbol: str = None) -> Dict[str, Any]:
         """

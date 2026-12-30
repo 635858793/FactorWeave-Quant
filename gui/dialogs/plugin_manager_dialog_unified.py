@@ -507,11 +507,15 @@ class PluginConfigDialog(QDialog):
                 else:
                     QMessageBox.warning(self, "\u4fdd\u5b58\u5931\u8d25", "\u65e0\u6cd5\u4fdd\u5b58\u63d2\u4ef6\u914d\u7f6e")
             else:
-                self.plugin_info.config.update(new_config)
+                updated = False
                 if hasattr(self.plugin_manager, 'update_plugin_config'):
-                    self.plugin_manager.update_plugin_config(self.plugin_info.name, new_config)
-                QMessageBox.information(self, "\u6210\u529f", "\u914d\u7f6e\u5df2\u4fdd\u5b58")
-                self.accept()
+                    updated = self.plugin_manager.update_plugin_config(self.plugin_info.name, new_config)
+                if updated:
+                    self.plugin_info.config.update(new_config)
+                    QMessageBox.information(self, "\u6210\u529f", "\u914d\u7f6e\u5df2\u66f4\u65b0\uff08\u4ec5\u5185\u5b58\uff0c\u672a\u843d\u76d8\uff09")
+                    self.accept()
+                else:
+                    QMessageBox.warning(self, "\u4fdd\u5b58\u5931\u8d25", "\u63d2\u4ef6\u672a\u52a0\u8f7d\u6216\u66f4\u65b0\u5931\u8d25\uff0c\u914d\u7f6e\u672a\u4fdd\u5b58")
 
         except Exception as e:
             logger.error(f"\u4fdd\u5b58\u914d\u7f6e\u5931\u8d25: {e}")

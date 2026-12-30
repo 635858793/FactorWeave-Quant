@@ -71,7 +71,7 @@ def test_parameter_types():
             widget.parameter_changed.emit(name, value)
         except Exception as e:
             print(f"✗ {name} 失败：{e}")
-            return False
+            assert False, 'legacy return False'
     
     print("\n" + "=" * 60)
     print(f"测试结果：成功发射 {len(widget.received_signals)} 个信号")
@@ -114,11 +114,11 @@ def test_parameter_types():
     if all_passed and len(widget.received_signals) == len(test_cases):
         print("✓ 所有测试通过！信号类型修复成功！")
         print("=" * 60)
-        return True
+        return
     else:
         print("✗ 测试失败")
         print("=" * 60)
-        return False
+        assert False, 'legacy return False'
 
 
 if __name__ == '__main__':

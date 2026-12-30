@@ -35,6 +35,18 @@ from core.utils.user_error import show_user_error
 logger = logger.bind(module=__name__)
 
 
+def _remote_server_blocked_reason(host, port) -> str:
+    """远端清单/插件可控服务器探测前校验 (lan_ok: 允许内网行情节点,
+    拦回环/链路本地/云元数据/敏感端口)。返回空串表示放行。"""
+    try:
+        from core.security.url_validator import validate_url
+        scheme = "https" if int(port) == 443 else "http"
+        ok, reason = validate_url(f"{scheme}://{host}:{int(port)}", mode="lan_ok")
+        return "" if ok else reason
+    except Exception as e:
+        return f"地址校验失败: {e}"
+
+
 class HealthCheckWorker(QThread):
     """健康检查工作线程"""
 
@@ -1174,7 +1186,7 @@ class DataSourcePluginConfigDialog(BaseDialog):
 
         if reply == QMessageBox.Yes:
             self.load_config()
-            QMessageBox.information(self, "重置完成", "配置已重置到默认值。")
+            QMessageBox.information(self, "重新加载", "已重新加载已保存配置(未重置为默认值,未落盘)。")
 
     def reset_metrics(self):
         """重置性能指标"""
@@ -1244,7 +1256,7 @@ class DataSourcePluginConfigDialog(BaseDialog):
                 pool_cleanup_interval = advanced.get("pool_cleanup_interval", 300)
 
                 # 存储一份完整 JSON 作为 config_data
-                config_manager.save_plugin_config(
+                saved = config_manager.save_plugin_config(
                     plugin_id=self.source_id,
                     config_data=config,
                     priority=priority,
@@ -1256,7 +1268,11 @@ class DataSourcePluginConfigDialog(BaseDialog):
                 )
             except Exception as db_err:
                 logger.error(f"保存配置到数据库失败: {db_err}")
+                saved = False
 
+            if not saved:
+                QMessageBox.warning(self, "保存失败", "配置未能写入数据库，未发送配置变更。")
+                return
             # 发送配置变更信号
             self.config_changed.emit(self.source_id, config)
 
@@ -1292,7 +1308,7 @@ class DataSourcePluginConfigDialog(BaseDialog):
                 pool_timeout = advanced.get("pool_timeout", 30)
                 pool_cleanup_interval = advanced.get("pool_cleanup_interval", 300)
 
-                config_manager.save_plugin_config(
+                saved = config_manager.save_plugin_config(
                     plugin_id=self.source_id,
                     config_data=config,
                     priority=priority,
@@ -1304,6 +1320,8 @@ class DataSourcePluginConfigDialog(BaseDialog):
                 )
             except Exception as db_err:
                 logger.error(f"保存配置到数据库失败: {db_err}")
+                saved = False
+            if not saved:
                 QMessageBox.warning(self, "部分成功", "配置保存失败，但将尝试重连。")
 
             # 重连适配器
@@ -1328,16 +1346,21 @@ class DataSourcePluginConfigDialog(BaseDialog):
                 success = adapter.connect()
                 if success:
                     # 重新加载线程池配置
+                    pool_reloaded = False
                     try:
                         from core.real_data_provider import get_real_data_provider
                         real_data_provider = get_real_data_provider()
                         if real_data_provider and hasattr(real_data_provider, 'reload_pool_config'):
                             real_data_provider.reload_pool_config()
+                            pool_reloaded = True
                             logger.info(f"已重新加载线程池配置: {self.source_id}")
                     except Exception as pool_err:
                         logger.warning(f"重新加载线程池配置失败: {pool_err}")
 
-                    QMessageBox.information(self, "已应用", "配置已保存并重连成功，线程池配置已更新。")
+                    parts = ["配置已保存" if saved else "配置未保存",
+                             "重连成功",
+                             "线程池配置已更新" if pool_reloaded else "线程池配置未更新"]
+                    QMessageBox.information(self, "已应用", "，".join(parts) + "。")
                     # 刷新状态与指标
                     self.status_label.setText("已连接")
                     self.status_label.setStyleSheet("color: #28a745; font-weight: bold;")
@@ -1683,7 +1706,12 @@ class DataSourcePluginConfigDialog(BaseDialog):
                         try:
                             # 检查URL是否是实际的数据API服务器
                             if self._is_data_api_server(url):
-                                response = requests.head(url, timeout=10, allow_redirects=True)
+                                from core.security.url_validator import validate_url
+                                _ok, _reason = validate_url(url, mode="lan_ok")
+                                if not _ok:
+                                    self.logger.warning(f"跳过不安全服务器地址 {url}: {_reason}")
+                                    continue
+                                response = requests.head(url, timeout=10, allow_redirects=False)
                                 if response.status_code < 400:
                                     from urllib.parse import urlparse
                                     parsed = urlparse(url)
@@ -2026,6 +2054,10 @@ class DataSourcePluginConfigDialog(BaseDialog):
                         import requests
                         import time
 
+                        _blocked = _remote_server_blocked_reason(server["host"], server["port"])
+                        if _blocked:
+                            return {**server, "status": "blocked", "response_time": 0,
+                                    "error_msg": f"地址被安全校验拦截: {_blocked}"}
                         # 构造测试URL
                         protocol = "https" if server["port"] == 443 else "http"
                         url = f"{protocol}://{server['host']}:{server['port']}"
@@ -2033,7 +2065,7 @@ class DataSourcePluginConfigDialog(BaseDialog):
                         start_time = time.time()
 
                         # 发送HEAD请求测试连接
-                        response = requests.head(url, timeout=10, allow_redirects=True)
+                        response = requests.head(url, timeout=10, allow_redirects=False)
 
                         end_time = time.time()
                         response_time = int((end_time - start_time) * 1000)
@@ -2067,6 +2099,10 @@ class DataSourcePluginConfigDialog(BaseDialog):
                         import socket
                         import time
 
+                        _blocked = _remote_server_blocked_reason(server["host"], server["port"])
+                        if _blocked:
+                            return {**server, "status": "blocked", "response_time": 0,
+                                    "error_msg": f"地址被安全校验拦截: {_blocked}"}
                         start_time = time.time()
 
                         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)

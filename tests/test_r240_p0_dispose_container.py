@@ -56,7 +56,10 @@ class TestModelTrainingDispose:
     def test_dispose_idempotent(self, training_service):
         """R78 幂等: 二次 dispose 安全"""
         training_service.dispose()
-        training_service.dispose()  # 不应抛异常
+        assert training_service._disposed is True
+        training_service._training_logs.append('sentinel-after-dispose')
+        training_service.dispose()  # 幂等短路, 不重跑清理
+        assert training_service._training_logs == ['sentinel-after-dispose']
 
 
 class TestContainer4Chain:

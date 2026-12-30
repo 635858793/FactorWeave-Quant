@@ -663,8 +663,13 @@ class SmartRecommendationPanel(QWidget):
             # 保存到配置服务
             config_service = self._get_config_service()
             if config_service:
-                config_service.set('hybrid_api.url', api_url)
-                config_service.set('hybrid_api.port', api_port)
+                saved = all([
+                    config_service.set('hybrid_api.url', api_url),
+                    config_service.set('hybrid_api.port', api_port),
+                ])
+                if not saved:
+                    QMessageBox.warning(self, "保存失败", "API配置落盘失败，未保存")
+                    return
                 logger.info(f"API配置已保存: {api_url}")
                 
                 # 更新混合推荐worker的API地址
@@ -1223,7 +1228,7 @@ class SmartRecommendationPanel(QWidget):
                     pass
             
             # 简化处理：直接刷新标签页
-            QMessageBox.information(self, "成功", "BettaFish系统初始化成功！")
+            QMessageBox.information(self, "提示", "BettaFish Agent与监控服务已初始化；仪表板组件已创建但未嵌入当前布局显示")
             
         except Exception as e:
             logger.error(f"初始化BettaFish系统失败: {e}")
@@ -3223,11 +3228,11 @@ class SmartRecommendationPanel(QWidget):
             layout.addWidget(title_label)
 
             # 步骤 3: 添加类型和评分信息
-            # 显示推荐类型、评分和置信度
+            # 显示推荐类型、评分和未校准评分
             info_label = QLabel(
                 f"类型: {recommendation_data.get('type', 'unknown').upper()} | "
                 f"评分: {recommendation_data.get('score', 0):.1f} | "
-                f"置信度: {recommendation_data.get('confidence', 0):.0%}"
+                f"未校准评分: {(recommendation_data.get('agreement_score') or recommendation_data.get('score') or 0):.3f}"
             )
             info_label.setFont(QFont("Arial", 10))
             layout.addWidget(info_label)

@@ -768,8 +768,8 @@ class EnhancedConfigManagementDialog(BaseDialog):
 
         layout.addLayout(button_layout)
 
-    def _load_all_configs(self):
-        """加载所有配置"""
+    def _load_all_configs(self) -> bool:
+        """加载所有配置; 返回是否成功装入界面。"""
         try:
             if os.path.exists(self.config_file):
                 with open(self.config_file, 'r', encoding='utf-8') as f:
@@ -795,10 +795,12 @@ class EnhancedConfigManagementDialog(BaseDialog):
                     system_config = SystemConfig(**config_data['system'])
                     self.system_config_widget.config = system_config
                     self.system_config_widget._load_config()
-
+                return True
+            return False
         except Exception as e:
             logger.error(f"加载配置失败: {e}")
             show_user_error(self, "警告", e, context='加载配置失败:', level='warning')
+            return False
 
     def _save_all_configs(self):
         """保存所有配置"""
@@ -842,16 +844,18 @@ class EnhancedConfigManagementDialog(BaseDialog):
             self.config_changed.emit('system', system_config)
 
             # 应用到服务
-            self._apply_to_services(risk_config, trading_config, monitoring_config, system_config)
+            applied = self._apply_to_services(risk_config, trading_config, monitoring_config, system_config)
 
-            QMessageBox.information(self, "成功", "配置已应用")
+            detail = "、".join(applied) if applied else "无服务注入，仅已写文件"
+            QMessageBox.information(self, "成功", f"配置已保存；服务应用: {detail}（监控配置未应用到服务）")
 
         except Exception as e:
             logger.error(f"应用配置失败: {e}")
             show_user_error(self, "错误", e, context='应用配置失败:', level='critical')
 
     def _apply_to_services(self, risk_config, trading_config, monitoring_config, system_config):
-        """应用配置到服务"""
+        """应用配置到服务; 返回实际应用的服务名列表。"""
+        applied = []
         try:
             # 应用到交易服务
             if self.trading_service:
@@ -869,17 +873,20 @@ class EnhancedConfigManagementDialog(BaseDialog):
                     'min_commission': trading_config.min_commission,
                     'slippage': trading_config.slippage
                 })
+                applied.append('交易服务')
 
             # 应用到策略服务
             if self.strategy_service:
                 # 更新并发限制
                 self.strategy_service._max_concurrent_backtests = system_config.max_concurrent_backtests
                 self.strategy_service._max_concurrent_optimizations = system_config.max_concurrent_optimizations
+                applied.append('策略服务')
 
             logger.info("配置已应用到服务")
 
         except Exception as e:
             logger.error(f"应用配置到服务失败: {e}")
+        return applied
 
     def _ok_clicked(self):
         """确定按钮点击"""
@@ -903,11 +910,12 @@ class EnhancedConfigManagementDialog(BaseDialog):
                     QMessageBox.warning(self, "错误", "配置文件格式不正确")
                     return
 
-                # 加载配置
+                # 加载配置 (仅装入界面, 未保存未应用; 后续保存将写回该文件)
                 self.config_file = file_path
-                self._load_all_configs()
-
-                QMessageBox.information(self, "成功", "配置导入成功")
+                if self._load_all_configs():
+                    QMessageBox.information(self, "成功", "配置已导入界面（尚未保存/应用，保存时将写回导入文件）")
+                else:
+                    QMessageBox.warning(self, "导入失败", "配置未能装入界面")
 
             except Exception as e:
                 logger.error(f"导入配置失败: {e}")
@@ -964,7 +972,7 @@ class EnhancedConfigManagementDialog(BaseDialog):
                 self.system_config_widget.config = SystemConfig()
                 self.system_config_widget._load_config()
 
-                QMessageBox.information(self, "成功", "配置已重置为默认值")
+                QMessageBox.information(self, "成功", "界面配置已重置为默认值（保存/应用后才生效）")
 
             except Exception as e:
                 logger.error(f"重置配置失败: {e}")

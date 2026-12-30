@@ -1276,7 +1276,7 @@ class DataQualityControlCenter(QWidget):
             new_rule = dialog.get_rule_data()
             self.quality_rules.append(new_rule)
             self.filter_rules()
-            QMessageBox.information(self, "添加成功", f"质量规则 '{new_rule.name}' 已添加")
+            QMessageBox.information(self, "添加成功", f"质量规则 '{new_rule.name}' 已添加（仅本次运行，未持久化）")
 
     def edit_quality_rule(self):
         """编辑质量规则"""
@@ -1298,7 +1298,7 @@ class DataQualityControlCenter(QWidget):
                             break
 
                     self.filter_rules()
-                    QMessageBox.information(self, "更新成功", f"质量规则 '{updated_rule.name}' 已更新")
+                    QMessageBox.information(self, "更新成功", f"质量规则 '{updated_rule.name}' 已更新（仅本次运行，未持久化）")
         else:
             QMessageBox.warning(self, "未选择规则", "请选择要编辑的规则")
 
@@ -1323,7 +1323,7 @@ class DataQualityControlCenter(QWidget):
                 if reply == QMessageBox.Yes:
                     self.quality_rules = [r for r in self.quality_rules if r.id != rule.id]
                     self.filter_rules()
-                    QMessageBox.information(self, "删除成功", f"质量规则 '{rule.name}' 已删除")
+                    QMessageBox.information(self, "删除成功", f"质量规则 '{rule.name}' 已删除（仅本次运行，未持久化）")
         else:
             QMessageBox.warning(self, "未选择规则", "请选择要删除的规则")
 
@@ -1350,7 +1350,7 @@ class DataQualityControlCenter(QWidget):
 
             self.filter_issues()
             self.update_overview_stats()
-            QMessageBox.information(self, "操作完成", f"{len(selected_rows)} 个问题已标记为已解决")
+            QMessageBox.information(self, "操作完成", f"{len(selected_rows)} 个问题已标记为已解决（仅本次运行，未持久化）")
 
     def export_issues(self):
         """导出质量问题"""

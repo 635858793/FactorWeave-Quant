@@ -1199,7 +1199,7 @@ class AISelectionIntegrationService:
             'nlp_query': criteria.nlp_query,
         }
         params_str = json.dumps(params_dict, sort_keys=True, default=str)
-        params_hash = hashlib.md5(params_str.encode()).hexdigest()
+        params_hash = hashlib.md5(params_str.encode(), usedforsecurity=False).hexdigest()
         sel = pd.Timestamp(criteria.selection_date)
         return f"{strategy_id}_{sel.strftime('%Y%m%d%H%M%S')}_{params_hash}"
 

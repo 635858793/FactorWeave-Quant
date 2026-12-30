@@ -710,7 +710,12 @@ class LeftPanel(BasePanel):
     def _initialize_data(self) -> None:
         """初始化数据"""
         try:
-            # 加载初始数据
+            # 回读已持久化收藏,重启后不显示为未收藏
+            if self.stock_service:
+                try:
+                    self.favorites = set(self.stock_service.get_favorites() or [])
+                except Exception as e:
+                    logger.error(f"回读收藏失败: {e}")
             self._load_stock_data()
 
         except Exception as e:
@@ -1078,8 +1083,8 @@ class LeftPanel(BasePanel):
                 self.favorites.add(stock_code)
                 self._update_stock_tree(self.current_stocks)
                 QMessageBox.information(
-                    main_window, "成功", f"已添加 {stock_name}({stock_code}) 到自选股")
-                logger.info(f"添加到自选股: {stock_name}({stock_code})")
+                    main_window, "成功", f"已添加 {stock_name}({stock_code}) 到本地临时自选（服务不可用，未持久化）")
+                logger.info(f"添加到本地临时自选: {stock_name}({stock_code})")
 
         except Exception as e:
             logger.error(f"添加到自选股失败: {e}")
@@ -1282,6 +1287,11 @@ class LeftPanel(BasePanel):
         try:
             # 从数据库获取已下载的股票列表
             stocks = self._get_stocks_from_database(search_text)
+            # 收藏筛选真过滤:此前按钮只触发加载不查收藏集,是死开关
+            if getattr(self, 'favorites_btn', None) is not None and self.favorites_btn.isChecked():
+                stocks = [st for st in stocks if st.get('code') in self.favorites]
+                if not stocks:
+                    self.status_label.setText("暂无收藏股票")
 
             if stocks:
                 logger.info(f"从数据库获取到 {len(stocks)} 只股票")
@@ -1831,13 +1841,14 @@ class LeftPanel(BasePanel):
     def _add_to_favorites(self, stock_code: str, stock_name: str) -> None:
         """添加到收藏"""
         try:
+            if not self.stock_service:
+                self.show_message("收藏失败:股票服务不可用", 'error')
+                return
+            if not self.stock_service.add_to_favorites(stock_code):
+                self.show_message(f"添加收藏失败:{stock_name}", 'error')
+                return
             self.favorites.add(stock_code)
-            if self.stock_service:
-                self.stock_service.add_to_favorites(stock_code)
-
-            # 刷新显示
             self._update_stock_tree(self.current_stocks)
-
             self.show_message(f"已添加 {stock_name} 到收藏", 'info')
             logger.info(f"Added to favorites: {stock_code}")
 
@@ -1848,13 +1859,14 @@ class LeftPanel(BasePanel):
     def _remove_from_favorites(self, stock_code: str) -> None:
         """从收藏中移除"""
         try:
+            if not self.stock_service:
+                self.show_message("移除收藏失败:股票服务不可用", 'error')
+                return
+            if not self.stock_service.remove_from_favorites(stock_code):
+                self.show_message(f"移除收藏失败:{stock_code}", 'error')
+                return
             self.favorites.discard(stock_code)
-            if self.stock_service:
-                self.stock_service.remove_from_favorites(stock_code)
-
-            # 刷新显示
             self._update_stock_tree(self.current_stocks)
-
             self.show_message(f"已从收藏中移除 {stock_code}", 'info')
             logger.info(f"Removed from favorites: {stock_code}")
 

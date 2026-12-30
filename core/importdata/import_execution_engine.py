@@ -484,7 +484,7 @@ class DataImportExecutionEngine(QObject):
             # 生成配置缓存键
             config_hash = hashlib.md5(
                 f"{config.data_source}_{config.asset_type}_{config.frequency.value}".encode()
-            ).hexdigest()[:8]
+            , usedforsecurity=False).hexdigest()[:8]
 
             cache_key = f"config_{config_hash}"
 
@@ -516,7 +516,7 @@ class DataImportExecutionEngine(QObject):
         try:
             config_hash = hashlib.md5(
                 f"{config.data_source}_{config.asset_type}_{config.frequency.value}".encode()
-            ).hexdigest()[:8]
+            , usedforsecurity=False).hexdigest()[:8]
 
             cache_key = f"config_{config_hash}"
 

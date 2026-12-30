@@ -20,7 +20,7 @@ def test_plugin_interface():
     try:
         from plugins.plugin_interface import IPlugin, IDataSourceStrategyPlugin
         logger.info("插件接口导入成功")
-        return True
+        return
     except Exception as e:
         logger.error(f"插件接口导入失败: {e}")
         import traceback
@@ -73,7 +73,7 @@ def test_order_models():
         )
 
         logger.info(f"订单创建成功: {order.order_id}")
-        return True
+        return
 
     except Exception as e:
         logger.error(f"订单模型测试失败: {e}")
@@ -101,7 +101,7 @@ def test_order_repository():
         order_id = repository.generate_order_id()
         logger.info(f"生成的订单ID: {order_id}")
 
-        return True
+        return
 
     except Exception as e:
         logger.error(f"订单仓库测试失败: {e}")
@@ -139,7 +139,7 @@ def test_order_service():
         order_service = service_container.resolve(OrderService)
 
         logger.info("订单服务创建成功")
-        return True
+        return
 
     except Exception as e:
         logger.error(f"订单服务测试失败: {e}")

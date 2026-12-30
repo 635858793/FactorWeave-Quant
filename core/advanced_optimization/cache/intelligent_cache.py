@@ -289,7 +289,7 @@ class L2DiskCache:
     
     def _get_file_path(self, key: str) -> str:
         """获取文件路径"""
-        hashed_key = hashlib.md5(key.encode()).hexdigest()
+        hashed_key = hashlib.md5(key.encode(), usedforsecurity=False).hexdigest()
         return os.path.join(self.cache_dir, f"{hashed_key}.cache")
     
     def get(self, key: str) -> Optional[Any]:

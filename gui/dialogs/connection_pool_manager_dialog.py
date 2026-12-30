@@ -473,17 +473,21 @@ class ConnectionPoolConfigWidget(QWidget):
                 QMessageBox.warning(self, "配置错误", msg)
                 return
             
-            self.config_manager.save_pool_config(pool_config)
+            saved_pool = self.config_manager.save_pool_config(pool_config)
             
             opt_config = DuckDBOptimizationConfig(
                 memory_limit_gb=self.memory_spin.value() or None,
                 threads=self.threads_spin.value() or None
             )
-            self.config_manager.save_optimization_config(opt_config)
+            saved_opt = self.config_manager.save_optimization_config(opt_config)
             
             if self.db.reload_pool(pool_config):
-                self.status_label.setText("配置已成功应用！")
-                QMessageBox.information(self, "成功", "连接池配置已更新并立即生效！")
+                if saved_pool and saved_opt:
+                    self.status_label.setText("配置已成功应用！")
+                    QMessageBox.information(self, "成功", "连接池配置已更新并立即生效！")
+                else:
+                    self.status_label.setText("已热重载但保存失败，重启后将丢失")
+                    QMessageBox.warning(self, "部分成功", "配置已热重载生效，但持久化保存失败，重启后将丢失")
             else:
                 self.status_label.setText("应用失败: 热重载失败")
                 QMessageBox.critical(self, "应用失败", "连接池热重载失败")
@@ -507,13 +511,18 @@ class ConnectionPoolConfigWidget(QWidget):
                 from core.database.connection_pool_config import ConnectionPoolConfig
                 default_config = ConnectionPoolConfig()
                 
-                if self.config_manager:
-                    self.config_manager.save_pool_config(default_config)
+                saved = self.config_manager.save_pool_config(default_config) if self.config_manager else False
                 
                 if self.db and self.db.reload_pool(default_config):
                     self.load_config()
-                    self.status_label.setText("已重置为默认配置")
-                    QMessageBox.information(self, "重置成功", "已重置为默认配置并立即生效")
+                    if saved:
+                        self.status_label.setText("已重置为默认配置")
+                        QMessageBox.information(self, "重置成功", "已重置为默认配置并立即生效")
+                    else:
+                        self.status_label.setText("已重置生效但保存失败，重启后将丢失")
+                        QMessageBox.warning(self, "部分成功", "已重置并生效，但持久化保存失败，重启后将丢失")
+                else:
+                    QMessageBox.warning(self, "重置失败", "连接池热重载失败，未生效")
             except Exception as e:
                 logger.error(f"重置配置失败: {e}")
                 show_user_error(self, "错误", e, context='重置失败:', level='critical')

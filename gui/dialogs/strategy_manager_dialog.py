@@ -1366,7 +1366,10 @@ class StrategyManagerDialog(BaseDialog):
     def _on_workflow_completed(self, workflow_data: Dict):
         logger.info(f"策略开发工作流完成: {workflow_data.get('name', 'Unknown')}")
         self._load_strategies()
-        QMessageBox.information(self, "工作流完成", f"策略 '{workflow_data.get('name', 'Unknown')}' 已成功创建并保存！")
+        if workflow_data.get('saved'):
+            QMessageBox.information(self, "工作流完成", f"策略 '{workflow_data.get('name', 'Unknown')}' 已成功创建并保存到 {workflow_data.get('save_path', '')}！")
+        else:
+            QMessageBox.information(self, "工作流完成", f"策略 '{workflow_data.get('name', 'Unknown')}' 工作流已完成，但尚未保存到文件。")
 
     # ===================== Theme & Data Loading =====================
 
@@ -1665,7 +1668,8 @@ class StrategyManagerDialog(BaseDialog):
                              'risk_config': {'max_position_size': editor.max_position_spin.value(),
                                              'max_drawdown': editor.max_drawdown_spin.value(),
                                              'volatility_limit': editor.volatility_spin.value()}}
-            self.database_service.update_ai_strategy(self.current_strategy_id, strategy_data)
+            if not self.database_service.update_ai_strategy(self.current_strategy_id, strategy_data):
+                QMessageBox.warning(self, "保存失败", "策略不存在或未更新，未保存"); return
             QMessageBox.information(self, "成功", "策略已更新"); dialog.accept(); self._load_ai_strategies()
         except json.JSONDecodeError as e: show_user_error(self, "JSON解析错误", e, context='JSON格式错误:', level='critical')
         except Exception as e: show_user_error(self, "错误", e, context='保存策略失败:', level='critical')
@@ -1687,7 +1691,8 @@ class StrategyManagerDialog(BaseDialog):
         if reply == QMessageBox.Yes:
             if not self.database_service: QMessageBox.warning(self, "警告", "数据库服务不可用"); return
             try:
-                self.database_service.delete_ai_strategy(self.current_strategy_id)
+                if not self.database_service.delete_ai_strategy(self.current_strategy_id):
+                    QMessageBox.warning(self, "删除失败", "策略不存在或未删除"); return
                 QMessageBox.information(self, "成功", "策略已删除"); self.current_strategy_id = None; self._load_ai_strategies()
             except Exception as e: show_user_error(self, "错误", e, context='删除策略失败:', level='critical')
 
@@ -2308,7 +2313,7 @@ class StrategyManagerDialog(BaseDialog):
                     try: best_params[name] = float(value)
                     except ValueError: best_params[name] = value
             if best_params:
-                QMessageBox.information(self, "应用参数", f"最佳参数已应用:\n{json.dumps(best_params, indent=2, ensure_ascii=False)}")
+                QMessageBox.information(self, "最佳参数", f"最佳参数如下(仅展示,未应用到策略):\n{json.dumps(best_params, indent=2, ensure_ascii=False)}")
         except Exception as e: logger.error(f"应用最佳参数失败: {e}")
 
     def _save_optimization_config(self):

@@ -251,7 +251,7 @@ class TestEventBusSubscription:
         def handler(event):
             pass
 
-        bus.unsubscribe(TestEvent, handler)
+        assert bus.unsubscribe(TestEvent, handler) is False
 
     def test_unsubscribe_global_nonexistent(self):
         """测试取消不存在的全局订阅"""
@@ -325,6 +325,10 @@ class TestEventBusPublishing:
         """测试发布无处理器事件"""
         bus = EventBus()
         bus.publish(TestEvent(message="test"))
+        stats = bus.get_stats()
+        assert stats['events_published'] == 1
+        assert stats['events_handled'] == 0
+        assert stats['history_size'] == 1
 
     def test_publish_with_filter(self):
         """测试发布带过滤器事件"""
@@ -698,6 +702,7 @@ class TestAsyncEventBus:
         bus.publish(TestEvent())
         
         time.sleep(0.1)
+        assert len(events_received) == 1
 
     def test_multiple_async_handlers(self):
         """测试多个异步处理器"""
@@ -738,6 +743,8 @@ class TestGlobalEventBus:
         try:
             bus = get_event_bus()
             assert isinstance(bus, EventBus)
+            assert get_event_bus() is bus  # 单例:二次获取同一总线
+            assert eb._global_event_bus is bus
         finally:
             eb._global_event_bus = original
 
@@ -853,6 +860,10 @@ class TestEventBusEdgeCases:
         bus.subscribe(TestEvent, lambda e: (_ for _ in ()).throw(ValueError("Test")))
         
         bus.publish(TestEvent())
+        stats = bus.get_stats()
+        assert stats['errors'] == 2
+        assert stats['events_deduplicated'] >= 1
+        assert stats['history_size'] == 2
 
     def test_publish_empty_kwargs(self):
         """测试发布空参数"""
@@ -948,7 +959,11 @@ class TestEventBusErrorHandling:
             raise ValueError("Test error")
 
         bus.subscribe(TestEvent, failing_handler)
+        received = []
+        bus.subscribe(TestEvent, lambda e: received.append(e))
         bus.publish(TestEvent())
+        assert len(received) == 1
+        assert bus.get_stats()['errors'] == 1
 
     def test_multiple_handlers_one_fails(self):
         """测试多个处理器一个失败"""
@@ -971,7 +986,12 @@ class TestEventBusErrorHandling:
         """测试发布无效事件"""
         bus = EventBus()
         
+        received = []
+        bus.subscribe("SimpleEvent", lambda e: received.append(e))
         bus.publish("SimpleEvent", data="test")
+        assert len(received) == 1
+        assert received[0].event_type == "SimpleEvent"
+        assert received[0].data == "test"
 
     def test_subscribe_with_invalid_handler(self):
         """测试订阅无效处理器"""
@@ -981,13 +1001,18 @@ class TestEventBusErrorHandling:
             pass
 
         bus.subscribe(TestEvent, handler)
-        bus.unsubscribe(TestEvent, handler)
+        assert len(bus) == 1
+        assert bus.unsubscribe(TestEvent, handler) is True
+        assert len(bus) == 0
 
     def test_event_bus_dispose_twice(self):
         """测试重复释放"""
         bus = EventBus()
+        bus.subscribe(TestEvent, lambda e: None)
         bus.dispose()
         bus.dispose()
+        assert len(bus) == 0
+        assert bus.get_stats()['history_size'] == 0
 
     def test_history_lock_contention(self):
         """测试历史锁竞争"""
@@ -1038,21 +1063,29 @@ class TestEventBusErrorHandling:
         """测试执行处理器回退"""
         bus = EventBus()
 
+        calls = []
+
         def complex_handler(arg1, arg2, **kwargs):
-            pass
+            calls.append((arg1, arg2))
 
         bus.subscribe(TestEvent, complex_handler)
         bus.publish(TestEvent())
+        assert calls == []
+        assert bus.get_stats()['errors'] == 1
 
     def test_execute_handler_var_keyword_fallback(self):
         """测试可变关键字参数回退"""
         bus = EventBus()
 
+        calls = []
+
         def kw_handler(**kwargs):
-            pass
+            calls.append(kwargs)
 
         bus.subscribe(TestEvent, kw_handler)
-        bus.publish(TestEvent())
+        bus.publish(TestEvent(message="hi"))
+        assert len(calls) == 1
+        assert calls[0]['message'] == "hi"
 
     def test_publish_handlers_copy(self):
         """测试发布时处理器复制"""

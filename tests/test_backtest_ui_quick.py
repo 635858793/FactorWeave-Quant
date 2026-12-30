@@ -91,7 +91,7 @@ def test_imports():
     assert failed == 0, f"{failed} import checks failed"
     assert passed >= 1
 
-def test_integration():
+def _check_integration():
     """测试集成点"""
     print("\n" + "="*60)
     print("测试2: 验证集成点")
@@ -142,7 +142,7 @@ def test_integration():
 
     return passed, failed
 
-def test_tabs():
+def _check_tabs():
     """测试性能Tab组件"""
     print("\n" + "="*60)
     print("测试3: 验证性能监控Tab组件")
@@ -185,11 +185,11 @@ def main():
     total_passed += p
     total_failed += f
 
-    p, f = test_integration()
+    p, f = _check_integration()
     total_passed += p
     total_failed += f
 
-    p, f = test_tabs()
+    p, f = _check_tabs()
     total_passed += p
     total_failed += f
 
@@ -209,3 +209,15 @@ def main():
 if __name__ == "__main__":
     success = main()
     sys.exit(0 if success else 1)
+
+
+def test_integration():
+    # N4: 数据返回值改断言(原函数改 _check_* 供脚本调用)
+    passed, failed = _check_integration()
+    assert failed == 0 and passed > 0
+
+
+def test_tabs():
+    # N4: 数据返回值改断言(原函数改 _check_* 供脚本调用)
+    passed, failed = _check_tabs()
+    assert failed == 0 and passed > 0

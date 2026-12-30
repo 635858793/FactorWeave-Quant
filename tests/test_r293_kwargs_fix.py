@@ -41,12 +41,17 @@ class TestDownloadSignatureContract:
     def test_valid_kwargs_bindable(self):
         """兼容性：现有合法参数集可绑定，不抛 TypeError"""
         sig = inspect.signature(EnhancedDuckDBDataDownloader.download_incremental_data)
-        sig.bind(
-            object(),  # self 占位（未绑定方法签名含 self）
-            symbols=['000001'],
+        bound = sig.bind(
+            object(), symbols=['000001'],
             end_date=datetime(2026, 8, 15),
-            strategy=DownloadStrategy.GAP_FILL,
-        )
+            strategy=DownloadStrategy.GAP_FILL)
+        assert bound.arguments['symbols'] == ['000001']
+        assert bound.arguments['strategy'] is DownloadStrategy.GAP_FILL
+        bound.apply_defaults()
+        assert bound.arguments['period'] == 'D'
+        assert bound.arguments['task_name'] is None
+        assert bound.arguments['progress_callback'] is None
+        assert bound.arguments['asset_type'].name == 'STOCK_A'
 
     def test_call_with_valid_kwargs_no_typeerror(self):
         """兼容性：以现有合法参数集调用 download_incremental_data 不抛 TypeError

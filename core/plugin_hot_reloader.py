@@ -339,7 +339,7 @@ class PluginHotReloader:
             str: 文件哈希值
         """
         content = file_path.read_text(encoding='utf-8')
-        return hashlib.md5(content.encode('utf-8')).hexdigest()
+        return hashlib.md5(content.encode('utf-8'), usedforsecurity=False).hexdigest()
     
     def reload_all_plugins(self, force: bool = False) -> List[ReloadResult]:
         """重载所有插件

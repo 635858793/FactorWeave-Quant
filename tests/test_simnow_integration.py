@@ -75,7 +75,7 @@ class TestSimNowIntegration:
                 SimNowEnvironmentInfo
             )
             logger.info("✓ SimNow配置模块导入成功")
-            return True
+            return
         except Exception as e:
             logger.error(f"✗ SimNow配置模块导入失败: {e}")
             raise AssertionError("check failed")
@@ -92,7 +92,7 @@ class TestSimNowIntegration:
             assert SimNowEnvironment.ENV_7X24.value == "env_7x24"
             
             logger.info("✓ SimNow环境枚举测试通过")
-            return True
+            return
         except Exception as e:
             logger.error(f"✗ SimNow环境枚举测试失败: {e}")
             raise AssertionError("check failed")
@@ -123,7 +123,7 @@ class TestSimNowIntegration:
             assert 'investor_id' in config_dict
             
             logger.info("✓ SimNow配置类测试通过")
-            return True
+            return
         except Exception as e:
             logger.error(f"✗ SimNow配置类测试失败: {e}")
             raise AssertionError("check failed")
@@ -153,7 +153,7 @@ class TestSimNowIntegration:
             assert account.ctp_quote_front == "tcp://180.168.146.187:10131"
             
             logger.info("✓ SimNow账户创建工具测试通过")
-            return True
+            return
         except Exception as e:
             logger.error(f"✗ SimNow账户创建工具测试失败: {e}")
             raise AssertionError("check failed")
@@ -177,7 +177,7 @@ class TestSimNowIntegration:
             assert len(all_info) == 4
             
             logger.info("✓ SimNow环境信息测试通过")
-            return True
+            return
         except Exception as e:
             logger.error(f"✗ SimNow环境信息测试失败: {e}")
             raise AssertionError("check failed")
@@ -190,7 +190,7 @@ class TestSimNowIntegration:
                 CTPMarketData
             )
             logger.info("✓ CTP行情接口导入成功")
-            return True
+            return
         except Exception as e:
             logger.error(f"✗ CTP行情接口导入失败: {e}")
             raise AssertionError("check failed")
@@ -215,7 +215,7 @@ class TestSimNowIntegration:
                 assert market_interface.connect() == False
                 assert market_interface.login() == False
                 logger.info("✓ CTP行情接口初始化测试通过（无CTP SDK，正确返回失败）")
-                return True
+                return
             
             assert market_interface.connect() == True
             assert market_interface.login() == True
@@ -225,7 +225,7 @@ class TestSimNowIntegration:
             assert market_interface._connected == False
             
             logger.info("✓ CTP行情接口初始化测试通过")
-            return True
+            return
         except Exception as e:
             logger.error(f"✗ CTP行情接口初始化测试失败: {e}")
             raise AssertionError("check failed")
@@ -251,7 +251,7 @@ class TestSimNowIntegration:
             assert hasattr(trading_service, 'get_ctp_quote')
             
             logger.info("✓ TradingService CTP支持测试通过")
-            return True
+            return
         except Exception as e:
             logger.error(f"✗ TradingService CTP支持测试失败: {e}")
             raise AssertionError("check failed")

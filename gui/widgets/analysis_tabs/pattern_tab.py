@@ -31,11 +31,11 @@ class PatternAnalysisTab(PatternAnalysisTabPro):
         """分析完成处理 - 兼容原有接口"""
         try:
             self.hide_loading()
-            self.status_label.setText("分析完成")
-
-            if 'error' in results:
+            if isinstance(results, dict) and results.get('error'):
+                self.status_label.setText("分析失败")
                 self.error_occurred.emit(results['error'])
                 return
+            self.status_label.setText("分析完成")
 
             # 更新显示
             self._update_results_display(results)
@@ -77,7 +77,7 @@ class PatternAnalysisTab(PatternAnalysisTabPro):
     def apply_confidence_preset(self, preset_text):
         """应用置信度预设"""
         presets = {
-            "高置信度(0.8+)": 0.8,
+            "高评分(0.8+)": 0.8,
             "中置信度(0.5+)": 0.5,
             "低置信度(0.3+)": 0.3,
             "全部(0.0+)": 0.0
@@ -670,7 +670,7 @@ class PatternAnalysisTab(PatternAnalysisTabPro):
 
                     # 基于置信度调整信号强度
                     if confidence >= 0.7:
-                        signal_value *= 1.0  # 高置信度
+                        signal_value *= 1.0  # 高评分
                     elif confidence >= 0.5:
                         signal_value *= 0.8  # 中置信度
                     else:
@@ -764,7 +764,7 @@ class PatternAnalysisTab(PatternAnalysisTabPro):
                     pattern_breakdown[pattern_type]['successful'] += 1
                 pattern_breakdown[pattern_type]['avg_confidence'] += confidence
 
-            # 计算平均置信度
+            # 计算平均未校准评分
             for pattern_type in pattern_breakdown:
                 count = pattern_breakdown[pattern_type]['count']
                 if count > 0:
@@ -973,7 +973,7 @@ class PatternAnalysisTab(PatternAnalysisTabPro):
                     if stats['count'] > 0:
                         success_rate = stats['successful'] / stats['count']
                         avg_conf = stats['avg_confidence']
-                        text += f" {pattern_type}: {stats['count']}个 (成功率{success_rate:.1%}, 平均置信度{avg_conf:.1%})\n"
+                        text += f" {pattern_type}: {stats['count']}个 (成功率{success_rate:.1%}, 平均未校准评分{avg_conf:.1%})\n"
 
             text += f"\n[TIME] 生成时间: {time_str}"
 
@@ -1083,11 +1083,11 @@ class PatternAnalysisTab(PatternAnalysisTabPro):
 - 中性信号: {stats.get('neutral_patterns', 0)} 个
 
 置信度分布:
-- 高置信度: {stats.get('confidence_stats', {}).get('high_confidence', 0)} 个
+- 高评分: {stats.get('confidence_stats', {}).get('high_confidence', 0)} 个
 - 中置信度: {stats.get('confidence_stats', {}).get('medium_confidence', 0)} 个
 - 低置信度: {stats.get('confidence_stats', {}).get('low_confidence', 0)} 个
 
-平均置信度: {stats.get('confidence_stats', {}).get('average', 0):.2%}
+平均未校准评分: {stats.get('confidence_stats', {}).get('average', 0):.2%}
 """
 
             self.stats_text.setText(text)

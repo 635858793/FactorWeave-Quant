@@ -394,8 +394,12 @@ class SecurityService(BaseService):
             # 优先从环境变量读取
             env_secret = os.environ.get("HIKYUU_JWT_SECRET")
             if env_secret:
-                logger.info("已从环境变量加载 JWT_SECRET")
-                return env_secret
+                if len(env_secret) < 32:
+                    # 弱密钥可离线爆破伪造 token, 拒绝使用并走文件/生成路径
+                    logger.error("环境变量 JWT_SECRET 长度不足32, 拒绝使用弱密钥")
+                else:
+                    logger.info("已从环境变量加载 JWT_SECRET")
+                    return env_secret
 
             # 尝试从配置文件读取
             config_dir = Path(__file__).parent.parent.parent / "config"
@@ -407,9 +411,16 @@ class SecurityService(BaseService):
                 except Exception: pass
                 with open(secret_file, "r", encoding="utf-8") as f:
                     secret = f.read().strip()
-                    if secret:
+                    if secret and len(secret) >= 32:
                         logger.info("已从配置文件加载 JWT_SECRET")
                         return secret
+                    if secret:
+                        logger.error("配置文件 JWT_SECRET 长度不足32, 轮换为强密钥(旧token失效)")
+                        new_secret = secrets.token_urlsafe(32)
+                        _fd = os.open(secret_file, os.O_WRONLY | os.O_TRUNC, 0o600)
+                        with os.fdopen(_fd, "w", encoding="utf-8") as _f:
+                            _f.write(new_secret)
+                        return new_secret
 
             # 创建新的JWT密钥并保存到文件
             new_secret = secrets.token_urlsafe(32)

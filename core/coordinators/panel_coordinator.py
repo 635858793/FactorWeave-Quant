@@ -478,7 +478,7 @@ class PanelCoordinator(BaseCoordinator):
         except Exception as e:
             logger.error(f"更新响应式布局失败: {e}")
 
-    def refresh_panel_data(self, panel_name: str) -> None:
+    def refresh_panel_data(self, panel_name: str) -> bool:
         """
         刷新指定面板的数据
 
@@ -490,10 +490,12 @@ class PanelCoordinator(BaseCoordinator):
             if panel and hasattr(panel, '_on_refresh_clicked'):
                 panel._on_refresh_clicked()
                 logger.info(f"面板 {panel_name} 数据已刷新")
-            else:
-                logger.warning(f"面板 {panel_name} 不支持刷新或不存在")
+                return True
+            logger.warning(f"面板 {panel_name} 不支持刷新或不存在")
+            return False
         except Exception as e:
             logger.error(f"刷新面板 {panel_name} 数据失败: {e}")
+            return False
 
     def get_layout_config(self) -> Dict[str, Any]:
         """获取布局配置"""

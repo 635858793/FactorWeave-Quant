@@ -1274,7 +1274,7 @@ class OrderManagementDialog(BaseDialog):
 
             if reply == QMessageBox.Yes:
                 result = self.order_service.cancel_order(order_id)
-                if result.status == 'success':
+                if getattr(result.status, 'value', result.status) == 'success':
                     QMessageBox.information(self, '成功', '订单已取消')
                     self.load_orders()
                     self.order_cancelled.emit({'order_id': order_id})
@@ -1306,8 +1306,8 @@ class OrderManagementDialog(BaseDialog):
         """提交订单"""
         try:
             result = self.order_service.submit_order(order_id)
-            if result.status == 'success':
-                QMessageBox.information(self, '成功', '订单已提交')
+            if getattr(result.status, 'value', result.status) in ('success', 'simulated'):
+                QMessageBox.information(self, '成功', '订单已提交' if getattr(result.status,'value',result.status)=='success' else '模拟提交（未真实下单）')
                 self.load_orders()
             else:
                 QMessageBox.warning(self, '失败', f'提交订单失败: {result.message}')
@@ -1433,7 +1433,7 @@ class OrderManagementDialog(BaseDialog):
             if dialog.exec_() == QDialog.Accepted:
                 # 重新加载订单以应用新的验证规则
                 self.load_orders()
-                QMessageBox.information(self, "设置已保存", "验证设置已更新")
+                QMessageBox.information(self, "设置已应用", "验证设置已更新（仅本次运行，重启后恢复默认）")
 
         except Exception as e:
             logger.error(f"显示验证设置失败: {e}")
@@ -1524,8 +1524,9 @@ class ValidationSettingsDialog(QDialog):
                 self.validator._config.get('validate_funds', False)
             )
             self.validate_funds_checkbox.setToolTip(
-                "验证账户资金是否充足（需要账户管理系统）"
+                "资金验证开关尚未接线，勾选不生效"
             )
+            self.validate_funds_checkbox.setEnabled(False)
             options_layout.addWidget(self.validate_funds_checkbox, 2, 0, 1, 2)
 
             # 持仓验证
@@ -1534,8 +1535,9 @@ class ValidationSettingsDialog(QDialog):
                 self.validator._config.get('validate_position', False)
             )
             self.validate_position_checkbox.setToolTip(
-                "验证持仓是否超过限制（需要账户管理系统）"
+                "持仓验证开关尚未接线，勾选不生效"
             )
+            self.validate_position_checkbox.setEnabled(False)
             options_layout.addWidget(self.validate_position_checkbox, 3, 0, 1, 2)
 
             options_group.setLayout(options_layout)
@@ -1618,7 +1620,7 @@ class ValidationSettingsDialog(QDialog):
             self.validator._config['min_order_price'] = self.min_order_price_spin.value()
             self.validator._config['max_order_price'] = self.max_order_price_spin.value()
 
-            logger.info("验证设置已保存")
+            logger.info("验证设置已应用（仅内存，未持久化）")
             self.accept()
 
         except Exception as e:

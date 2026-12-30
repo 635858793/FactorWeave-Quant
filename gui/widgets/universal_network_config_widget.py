@@ -436,35 +436,48 @@ class UniversalNetworkConfigWidget(QWidget):
             "请联系插件开发者添加默认端点配置。"
         )
 
+    def _probe_endpoint(self, endpoint) -> str:
+        """真 TCP 连接探测, 返回结果文案; 不做假完成。"""
+        import socket
+        from urllib.parse import urlparse
+        raw = (getattr(endpoint, 'url', '') or '').strip()
+        parsed = urlparse(raw if '://' in raw else f'//{raw}')
+        host = parsed.hostname
+        port = parsed.port or (443 if parsed.scheme == 'https' else 80)
+        if not host:
+            return f"{endpoint.name}: 地址无法解析"
+        # 插件/远端可控端点: lan_ok 校验拦回环/链路本地/敏感端口, 允许内网节点
+        from core.security.url_validator import validate_url
+        _scheme = parsed.scheme if parsed.scheme in ('http', 'https') else 'http'
+        _ok, _reason = validate_url(f"{_scheme}://{host}:{port}", mode="lan_ok")
+        if not _ok:
+            return f"{endpoint.name}: 地址被安全校验拦截 ({_reason})"
+        try:
+            with socket.create_connection((host, port), timeout=3):
+                return f"{endpoint.name}: 可达 {host}:{port}"
+        except OSError as e:
+            return f"{endpoint.name}: 不可达 {host}:{port} ({e})"
+
     def test_all_endpoints(self):
-        """测试所有端点"""
+        """测试所有端点(真实 TCP 探测)"""
         if not self.config or not self.config.endpoints:
             QMessageBox.warning(self, "警告", "没有可测试的端点")
             return
-
         self.test_endpoints_btn.setEnabled(False)
         self.status_label.setText("正在测试端点连接...")
-
-        # 这里应该实现异步测试逻辑
-        # 暂时显示消息
-        QTimer.singleShot(2000, self._test_endpoints_finished)
-
-    def _test_endpoints_finished(self):
-        """端点测试完成"""
+        results = [self._probe_endpoint(ep) for ep in self.config.endpoints]
         self.test_endpoints_btn.setEnabled(True)
-        self.status_label.setText("端点测试完成")
-        QMessageBox.information(self, "测试完成", "所有端点测试已完成，请查看统计信息")
+        ok = sum(1 for r in results if ': 可达' in r)
+        self.status_label.setText(f"端点测试完成: {ok}/{len(results)} 可达")
+        QMessageBox.information(self, "测试完成", "\n".join(results))
 
     def test_single_endpoint(self, index: int):
-        """测试单个端点"""
+        """测试单个端点(真实 TCP 探测)"""
         if not self.config or index >= len(self.config.endpoints):
             return
-
         endpoint = self.config.endpoints[index]
         self.status_label.setText(f"正在测试端点: {endpoint.name}")
-
-        # 这里应该实现单个端点测试逻辑
-        QTimer.singleShot(1000, lambda: self.status_label.setText(f"端点测试完成: {endpoint.name}"))
+        self.status_label.setText(self._probe_endpoint(endpoint))
 
     def add_endpoint(self):
         """添加端点"""
@@ -515,14 +528,18 @@ class UniversalNetworkConfigWidget(QWidget):
 
         self.test_proxies_btn.setEnabled(False)
         self.status_label.setText("正在测试代理...")
-
-        # 实现代理测试逻辑
-        QTimer.singleShot(3000, self._proxy_test_finished)
-
-    def _proxy_test_finished(self):
-        """代理测试完成"""
+        # 真 TCP 探测每个代理 host:port, 不做定时假完成
+        results = []
+        for line in proxy_text.splitlines():
+            addr = line.strip()
+            if not addr:
+                continue
+            ep = type('E', (), {'name': addr, 'url': addr})()
+            results.append(self._probe_endpoint(ep))
         self.test_proxies_btn.setEnabled(True)
-        self.status_label.setText("代理测试完成")
+        ok = sum(1 for r in results if ': 可达' in r)
+        self.status_label.setText(f"代理测试完成: {ok}/{len(results)} 可达")
+        QMessageBox.information(self, "代理测试", "\n".join(results) or "无可测试代理")
 
     def import_proxies(self):
         """导入代理"""
@@ -612,15 +629,13 @@ class UniversalNetworkConfigWidget(QWidget):
 
         self.test_config_btn.setEnabled(False)
         self.status_label.setText("正在测试网络配置...")
-
-        # 实现配置测试逻辑
-        QTimer.singleShot(2000, self._config_test_finished)
-
-    def _config_test_finished(self):
-        """配置测试完成"""
+        # 真 TCP 探测全部启用端点, 按可达数汇报, 不做定时假完成
+        endpoints = [ep for ep in (self.config.endpoints or []) if getattr(ep, 'enabled', True)]
+        results = [self._probe_endpoint(ep) for ep in endpoints]
         self.test_config_btn.setEnabled(True)
-        self.status_label.setText("网络配置测试完成")
-        QMessageBox.information(self, "测试完成", "网络配置测试已完成")
+        ok = sum(1 for r in results if ': 可达' in r)
+        self.status_label.setText(f"网络配置测试完成: {ok}/{len(results)} 端点可达")
+        QMessageBox.information(self, "测试完成", "\n".join(results) or "没有启用的端点可测试")
 
 
 class PluginNetworkConfigDialog(QWidget):

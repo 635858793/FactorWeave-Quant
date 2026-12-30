@@ -448,17 +448,10 @@ class DataQualityMonitor:
             logger.error(f" 数据质量监控表初始化失败: {e}")
 
     def start_monitoring(self) -> bool:
-        """启动数据质量监控"""
-        try:
-            logger.info("启动数据质量监控...")
-            # 这里可以添加定时监控逻辑
-            # 目前只是标记监控已启动
-            self._monitoring_active = True
-            logger.info("数据质量监控已启动")
-            return True
-        except Exception as e:
-            logger.error(f"启动数据质量监控失败: {e}")
-            return False
+        """启动数据质量监控（定时监控未接入，不假报成功）"""
+        self._monitoring_active = False
+        logger.warning("数据质量定时监控未接入，未启动")
+        return False
 
     def validate_data_quality(self, data: Dict[str, Any]) -> Dict[str, Any]:
         """
@@ -471,56 +464,39 @@ class DataQualityMonitor:
             验证结果字典
         """
         try:
+            # 未实测维度一律 None/unknown，不预置高分编造
             result = {
-                'overall_quality': 'good',
-                'completeness': 0.95,
-                'accuracy': 0.98,
-                'consistency': 0.92,
-                'timeliness': 0.88,
+                'overall_quality': 'unknown',
+                'completeness': None,
+                'accuracy': None,
+                'consistency': None,
+                'timeliness': None,
                 'issues': [],
                 'recommendations': []
             }
-
-            # 检查数据完整性
             if not data or len(data) == 0:
                 result['completeness'] = 0.0
                 result['overall_quality'] = 'poor'
                 result['issues'].append('数据为空')
                 result['recommendations'].append('检查数据源连接')
-
-            # 检查数据准确性
-            if 'records' in data:
+            elif isinstance(data.get('records'), list) and data['records']:
                 records = data['records']
-                if isinstance(records, list) and len(records) > 0:
-                    null_count = sum(1 for record in records if not record)
-                    if null_count > len(records) * 0.1:  # 超过10%的空记录
-                        result['accuracy'] = max(0.0, 1.0 - (null_count / len(records)))
-                        result['issues'].append(f'发现{null_count}条空记录')
-                        result['recommendations'].append('清理空记录')
-
-            # 更新总体质量评级
-            avg_score = (result['completeness'] + result['accuracy'] +
-                         result['consistency'] + result['timeliness']) / 4
-
-            if avg_score >= 0.9:
-                result['overall_quality'] = 'excellent'
-            elif avg_score >= 0.8:
-                result['overall_quality'] = 'good'
-            elif avg_score >= 0.6:
-                result['overall_quality'] = 'fair'
-            else:
-                result['overall_quality'] = 'poor'
-
+                null_count = sum(1 for record in records if not record)
+                result['completeness'] = 1.0 - null_count / len(records)
+                if null_count:
+                    result['issues'].append(f'发现{null_count}条空记录')
+                    result['recommendations'].append('清理空记录')
+            # 其余维度无实测方法，保持 None，总体 unknown 不冒充 excellent
             return result
 
         except Exception as e:
             logger.error(f"数据质量验证失败: {e}")
             return {
                 'overall_quality': 'error',
-                'completeness': 0.0,
-                'accuracy': 0.0,
-                'consistency': 0.0,
-                'timeliness': 0.0,
+                'completeness': None,
+                'accuracy': None,
+                'consistency': None,
+                'timeliness': None,
                 'issues': [f'验证过程出错: {str(e)}'],
                 'recommendations': ['检查数据格式和验证逻辑']
             }
@@ -559,14 +535,18 @@ class DataQualityMonitor:
         # 智能权重配置：根据数据用途动态调整
         weights = self._get_dynamic_weights(data_usage)
         
-        # 计算基础评分
-        base_score = sum(scores[key] * weights[key] for key in scores)
+        # 未知维度(None)不参与加权并按剩余权重归一,不冒充满分
+        known = {k: v for k, v in scores.items() if v is not None}
+        if not known:
+            return 0.0
+        wsum = sum(weights[k] for k in known)
+        base_score = sum(known[k] * weights[k] for k in known) / wsum if wsum else 0.0
         
         # 🌟 数据源可靠性调整（±5%）
         source_adjustment = self._get_source_reliability_adjustment(data_source)
         
-        # 最终评分 = 基础评分 × 数据源系数
-        final_score = min(1.0, base_score * source_adjustment)
+        # 口碑系数是先验非实测:只允许扣分,不许把分数抬过实测基础分
+        final_score = min(base_score, base_score * source_adjustment)
 
         logger.debug(f"[质量评分] 用途:{data_usage}, 基础:{base_score:.3f}, "
                     f"数据源:{data_source}, 调整系数:{source_adjustment:.2f}, "
@@ -696,8 +676,12 @@ class DataQualityMonitor:
         5. 🆕 零值/重复值检测
         """
         accuracy_score = 1.0
-        
+        if data is None or data.empty:
+            return 0.0
         if data_type == "kline" or "kline" in data_type:
+            # 必需列缺失直接扣分:缺OHLC的垃圾列不得近满分
+            _missing = [c for c in ('open','high','low','close','volume') if c not in data.columns]
+            accuracy_score -= 0.18 * len(_missing)
             # ============ 原有检查项 ============
             
             # 1. K线数据准确性检查
@@ -781,8 +765,10 @@ class DataQualityMonitor:
 
         return max(0.0, accuracy_score)
 
-    def _check_consistency(self, data: pd.DataFrame, data_type: str) -> float:
-        """检查数据一致性"""
+    def _check_consistency(self, data: pd.DataFrame, data_type: str):
+        """检查数据一致性;无datetime列无法查,返回None(未知不冒充满分)"""
+        if 'datetime' not in data.columns or len(data) <= 1:
+            return None
         consistency_score = 1.0
 
         # 检查时间序列连续性
@@ -802,8 +788,8 @@ class DataQualityMonitor:
 
         return consistency_score
 
-    def _check_timeliness(self, data: pd.DataFrame) -> float:
-        """检查数据及时性"""
+    def _check_timeliness(self, data: pd.DataFrame):
+        """检查数据及时性;无datetime/解析失败返回None(未知不冒充满分)"""
         if 'datetime' in data.columns and not data.empty:
             try:
                 latest_time = pd.to_datetime(data['datetime']).max()
@@ -824,9 +810,9 @@ class DataQualityMonitor:
                 else:
                     return 0.2
             except Exception:
-                return 1.0
+                return None
 
-        return 1.0
+        return None
 
     def record_quality_metrics(self, plugin_name: str, table_name: str,
                                data: pd.DataFrame, data_type: str,

@@ -66,13 +66,13 @@ def test_system_monitor_tab():
         logger.info(f"✓ ModernSystemMonitorTab有性能监控器: {has_performance_monitor}")
         
         logger.info("✓ ModernSystemMonitorTab增强功能测试通过")
-        return True
+        return
         
     except Exception as e:
         logger.error(f"✗ ModernSystemMonitorTab测试失败: {e}")
         import traceback
         logger.error(traceback.format_exc())
-        return False
+        assert False, 'legacy return False'
 
 
 def test_main_window_coordinator():
@@ -128,13 +128,13 @@ def test_main_window_coordinator():
         logger.info(f"✓ PerformanceMonitorWidget文件已删除: {not performance_file_exists}")
         
         logger.info("✓ MainWindowCoordinator集成测试通过")
-        return True
+        return
         
     except Exception as e:
         logger.error(f"✗ MainWindowCoordinator测试失败: {e}")
         import traceback
         logger.error(traceback.format_exc())
-        return False
+        assert False, 'legacy return False'
 
 
 def main():

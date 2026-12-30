@@ -533,7 +533,9 @@ class ConfigImpactAnalyzer:
                 'error_rate': 0.1,
                 'throughput': 1000.0,
                 'cpu_utilization': 0.5,
-                'memory_utilization': 0.4
+                'memory_utilization': 0.4,
+                'is_default': True,
+                'source': 'default_no_history'
             }
             
         except Exception as e:
@@ -544,7 +546,9 @@ class ConfigImpactAnalyzer:
                 'error_rate': 0.1,
                 'throughput': 1000.0,
                 'cpu_utilization': 0.5,
-                'memory_utilization': 0.4
+                'memory_utilization': 0.4,
+                'is_default': True,
+                'source': 'default_no_history'
             }
 
     def _predict_metric_change(self,
@@ -1336,7 +1340,7 @@ class ConfigImpactAnalyzer:
         }
         
         key_str = json.dumps(key_data, sort_keys=True)
-        return hashlib.md5(key_str.encode()).hexdigest()
+        return hashlib.md5(key_str.encode(), usedforsecurity=False).hexdigest()
 
     def get_analysis_summary(self, analysis: ConfigImpactAnalysis) -> Dict[str, Any]:
         """获取分析摘要"""

@@ -379,7 +379,7 @@ class DiskCache:
     def _get_cache_path(self, key: str) -> Path:
         """获取缓存文件路径"""
         # 使用hash避免文件名过长
-        hash_key = hashlib.md5(key.encode()).hexdigest()
+        hash_key = hashlib.md5(key.encode(), usedforsecurity=False).hexdigest()
         return self.cache_dir / f"{hash_key}.cache"
 
     def _load_index(self) -> None:
@@ -1526,7 +1526,7 @@ class CacheService(BaseService):
 
         except Exception as e:
             logger.error(f"Error clearing namespace '{name}': {e}")
-            return 0
+            return -1  # 失败与空命名空间(0)区分,调用方不得报成功
 
     def get_by_group(self, namespace: str, group: str) -> Dict[str, Any]:
         """

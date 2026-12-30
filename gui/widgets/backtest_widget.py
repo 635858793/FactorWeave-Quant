@@ -1567,6 +1567,9 @@ class ControlPanel(QWidget):
                 results_df.to_csv(file_path, index=False, encoding='utf-8-sig')
 
                 logger.info(f"CSV导出成功: {file_path}")
+            else:
+                QMessageBox.warning(self, "未导出", "不支持的文件扩展名，未写入任何文件（仅支持 .xlsx/.csv）")
+                return
 
             QMessageBox.information(
                 self,

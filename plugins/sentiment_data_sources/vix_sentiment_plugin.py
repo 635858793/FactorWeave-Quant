@@ -708,7 +708,7 @@ class VIXSentimentPlugin(BaseSentimentPlugin, ConfigurablePlugin):
 
         for data in sentiment_data:
             weight = 1.0
-            confidence = data.confidence or 0.8
+            confidence = (data.confidence or 0.0)
 
             # 根据指标类型调整权重
             if "恐慌指数" in data.indicator_name:

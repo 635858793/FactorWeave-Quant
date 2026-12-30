@@ -45,6 +45,7 @@ class MainMenuBar(QMenuBar):
         try:
             super().__init__(parent)
 
+            self.build_failures = []
             # 保存coordinator引用
             self.coordinator = coordinator
             # 延迟导入并初始化主题管理器
@@ -59,12 +60,31 @@ class MainMenuBar(QMenuBar):
             # 初始化UI
             self.init_ui()
 
-            logger.info("menu_bar_init", status="success")
+            if self.build_failures:
+                logger.warning(f"menu_bar_init 部分失败: {self.build_failures}")
+            else:
+                logger.info("menu_bar_init", status="success")
 
         except Exception as e:
             logger.info(f"初始化菜单栏失败: {str(e)}")
             logger.error(f"初始化菜单栏失败: {str(e)}")
             logger.error(traceback.format_exc())
+
+    def _record_build_failure(self, where, exc, menu=None):
+        """构建失败明示:记录+菜单内禁用占位,不静默消失"""
+        msg = f"{where}: {exc}"
+        if not hasattr(self, 'build_failures'):
+            self.build_failures = []
+        self.build_failures.append(msg)
+        logger.error(f"菜单构建失败 {msg}")
+        if menu is not None:
+            try:
+                act = QAction(f"⚠ {where}加载失败", self)
+                act.setEnabled(False)
+                act.setStatusTip(str(exc))
+                menu.addAction(act)
+            except Exception:
+                pass
 
     def init_ui(self):
         """初始化菜单栏"""
@@ -130,7 +150,7 @@ class MainMenuBar(QMenuBar):
             # 注意：信号连接已在connect_signals方法中统一处理，这里不再重复连接
 
         except Exception as e:
-            logger.error(f"初始化文件菜单失败: {str(e)}")
+            self._record_build_failure("文件菜单", e, getattr(self, "file_menu", None))
 
     def init_edit_menu(self):
         """初始化编辑菜单"""
@@ -165,7 +185,7 @@ class MainMenuBar(QMenuBar):
             # 注意：信号连接已在connect_signals方法中统一处理，这里不再重复连接
 
         except Exception as e:
-            logger.error(f"初始化编辑菜单失败: {str(e)}")
+            self._record_build_failure("编辑菜单", e, getattr(self, "edit_menu", None))
 
     def init_view_menu(self):
         """初始化视图菜单"""
@@ -222,7 +242,7 @@ class MainMenuBar(QMenuBar):
             self.theme_menu.addAction(self.dark_theme_action)
 
         except Exception as e:
-            logger.error(f"初始化视图菜单失败: {str(e)}")
+            self._record_build_failure("视图菜单", e, getattr(self, "view_menu", None))
 
     def init_analysis_menu(self):
         """初始化分析菜单"""
@@ -258,7 +278,7 @@ class MainMenuBar(QMenuBar):
             self.intelligent_model_selection_action.setShortcut("Ctrl+M")
             self.analysis_menu.addAction(self.intelligent_model_selection_action)
         except Exception as e:
-            logger.error(f"初始化分析菜单失败: {str(e)}")
+            self._record_build_failure("分析菜单", e, getattr(self, "analysis_menu", None))
 
     def init_strategy_menu(self):
         """初始化策略菜单"""
@@ -322,7 +342,7 @@ class MainMenuBar(QMenuBar):
             # 注意：信号连接已在connect_signals方法中统一处理，这里不再重复连接
 
         except Exception as e:
-            logger.error(f"初始化策略菜单失败: {str(e)}")
+            self._record_build_failure("策略菜单", e, getattr(self, "strategy_menu", None))
 
     def init_data_menu(self):
         """初始化数据菜单"""
@@ -381,7 +401,7 @@ class MainMenuBar(QMenuBar):
             # 避免重复连接导致方法被调用多次
 
         except Exception as e:
-            logger.error(f"初始化数据菜单失败: {str(e)}")
+            self._record_build_failure("数据菜单", e, getattr(self, "data_menu", None))
 
     def init_tools_menu(self):
         """初始化工具菜单"""
@@ -507,7 +527,7 @@ class MainMenuBar(QMenuBar):
             # 注意：信号连接已在connect_signals方法中统一处理，这里不再重复连接
 
         except Exception as e:
-            logger.error(f"初始化工具菜单失败: {str(e)}")
+            self._record_build_failure("工具菜单", e, getattr(self, "tools_menu", None))
 
     def init_performance_menu(self):
         """初始化性能监控菜单"""
@@ -559,7 +579,7 @@ class MainMenuBar(QMenuBar):
             # 注意：信号连接将在connect_signals方法中统一处理
 
         except Exception as e:
-            logger.error(f"初始化性能监控菜单失败: {str(e)}")
+            self._record_build_failure("性能监控菜单", e, getattr(self, "performance_menu", None))
 
     def init_advanced_menu(self):
         """初始化高级功能菜单"""
@@ -664,7 +684,7 @@ class MainMenuBar(QMenuBar):
             self.ai_training_menu.addAction(self.prediction_accuracy_action)
 
         except Exception as e:
-            logger.error(f"初始化高级功能菜单失败: {str(e)}")
+            self._record_build_failure("高级功能菜单", e, getattr(self, "advanced_menu", None))
 
     def init_debug_menu(self):
         """初始化调试菜单，添加显示/隐藏日志菜单项"""
@@ -674,7 +694,7 @@ class MainMenuBar(QMenuBar):
             # 信号连接已移至统一的信号连接处理中，避免重复连接
             self.debug_menu.addAction(self.toggle_log_action)
         except Exception as e:
-            logger.error(f"初始化调试菜单失败: {str(e)}")
+            self._record_build_failure("调试菜单", e, getattr(self, "debug_menu", None))
 
     def init_help_menu(self):
         """初始化帮助菜单"""
@@ -725,7 +745,7 @@ class MainMenuBar(QMenuBar):
             # 注意：信号连接已在connect_signals方法中统一处理，这里不再重复连接
 
         except Exception as e:
-            logger.error(f"初始化帮助菜单失败: {str(e)}")
+            self._record_build_failure("帮助菜单", e, getattr(self, "help_menu", None))
 
     def log_message(self, message: str, level: str = "info") -> None:
         """记录日志消息，统一调用主窗口或日志管理器"""
@@ -855,7 +875,7 @@ class MainMenuBar(QMenuBar):
             if hasattr(main_window, 'trading_widget'):
                 main_window.trading_widget.on_analyze()
             else:
-                QMessageBox.information(self, "分析", "分析功能已启动")
+                QMessageBox.warning(self, "分析不可用", "未找到交易面板，分析未启动")
         except Exception as e:
             show_user_error(self, "错误", e, context='启动分析失败:', level='critical')
 
@@ -1081,7 +1101,12 @@ class MainMenuBar(QMenuBar):
             ]
 
             for action_name, method_name in actions_to_connect:
-                if hasattr(self, action_name):
+              try:
+                if not hasattr(self, action_name):
+                    # 构建失败的动作二次静默:记录明示
+                    self._record_build_failure(f"菜单动作缺失 {action_name}", "未构建")
+                    continue
+                if True:
                     action = getattr(self, action_name)
 
                     # 优先检查MenuBar本身是否有这个方法（用于插件管理等直接方法）
@@ -1096,10 +1121,19 @@ class MainMenuBar(QMenuBar):
                             f"菜单动作无处理方法已禁用: {action_name} -> {method_name}")
                         action.setEnabled(False)
                         action.setStatusTip("该功能暂不可用")
+              except Exception as e:
+                # 单个动作连接失败不截断其余动作,失败动作禁用明示
+                self._record_build_failure(f"菜单信号连接 {action_name}", e)
+                try:
+                    _a = getattr(self, action_name, None)
+                    if _a is not None:
+                        _a.setEnabled(False)
+                        _a.setStatusTip("该功能暂不可用（信号连接失败）")
+                except Exception:
+                    pass
 
         except Exception as e:
-            logger.error(f"连接菜单信号失败: {str(e)}")
-            logger.info(f"连接菜单信号失败: {str(e)}")
+            self._record_build_failure("连接菜单信号", e)
 
     # ==================== 插件管理方法 ====================
 

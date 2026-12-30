@@ -243,7 +243,9 @@ class AISelectionBacktestService:
     
     @staticmethod
     def _simulate_sleeves(equities, initial_capital,
-                          rebalancing_frequency='none'):
+                          rebalancing_frequency='none',
+                          commission_pct=0.0003, slippage_pct=0.0002,
+                          min_commission=5.0):
         """袖套组合模拟 (批次7: 再平衡配置此前是死配置, panel.mean
         是买入持有漂移却标"固定权重")。
 
@@ -288,12 +290,26 @@ class AISelectionBacktestService:
                     rebalance = (cur.year, (cur.month - 1) // 3) != \
                         (nxt.year, (nxt.month - 1) // 3)
             if rebalance and total > 0:
-                # 再平衡真实换仓成本: 双边换手*(佣金+滑点双边+卖出印花)
-                # 此前零成本, 波动收割全额入账冒充收益
+                # B12: per-leg CostModel fees (min commission, stamp
+                # segments by date, transfer fee) + slippage on traded
+                # legs; config rates threaded in, not hardcoded.
+                from core.cost_model import CostModel as _CM
+                _cm = _CM(commission_pct=commission_pct,
+                          min_commission=min_commission,
+                          slippage_pct=slippage_pct)
                 _target = np.full(n, total / n)
-                _turnover = float(np.abs(_target - alloc).sum()) / total
-                _cost_rate = 0.0003 + 0.0002 + 0.0005 / 2  # 单边口径近似
-                alloc = _target * (1.0 - _turnover * _cost_rate)
+                _delta = _target - alloc
+                _cost = 0.0
+                for _d in _delta:
+                    if abs(_d) < 1e-9:
+                        continue
+                    _cost += _cm.fees(abs(_d), is_sell=_d < 0,
+                                      trade_date=idx[i]).total
+                    _cost += abs(_d) * slippage_pct
+                alloc = _target * max(0.0, 1.0 - _cost / total)
+                # B12: last-bar rebalance cost must enter the curve
+                # (previously combined[-1] was pre-cost).
+                combined_vals[-1] = float(alloc.sum())
         combined = pd.Series(combined_vals, index=idx)
         total = float(alloc.sum())
         weights = {str(c): float(alloc[j] / total) if total else 0.0
@@ -302,19 +318,20 @@ class AISelectionBacktestService:
 
     @staticmethod
     def _combine_sleeve_equities(equities, initial_capital,
-                                 rebalancing_frequency='none'):
+                                 rebalancing_frequency='none', **cost_kw):
         combined, panel, _ = AISelectionBacktestService._simulate_sleeves(
-            equities, initial_capital, rebalancing_frequency)
+            equities, initial_capital, rebalancing_frequency, **cost_kw)
         return combined, panel
 
     @classmethod
     def _aggregate_sleeve_results(cls, equities, sleeve_results,
                                   initial_capital, bench=None,
-                                  rebalancing_frequency='monthly'):
+                                  rebalancing_frequency='monthly',
+                                  **cost_kw):
         """组合曲线 + 指标全部由组合曲线重算(不抄最后一个袖套)。
         默认 monthly 与 AISelectionBacktestConfig 默认一致。"""
         combined, panel, final_weights = cls._simulate_sleeves(
-            equities, initial_capital, rebalancing_frequency)
+            equities, initial_capital, rebalancing_frequency, **cost_kw)
         cap = float(initial_capital)
         rets = combined.pct_change()
         if len(combined):
@@ -496,7 +513,10 @@ class AISelectionBacktestService:
             backtest_result_data = self._aggregate_sleeve_results(
                 equities, sleeve_results,
                 backtest_config.initial_capital, bench=bench,
-                rebalancing_frequency=backtest_config.rebalancing_frequency)
+                rebalancing_frequency=backtest_config.rebalancing_frequency,
+                commission_pct=backtest_config.commission_pct,
+                slippage_pct=backtest_config.slippage_pct,
+                min_commission=backtest_config.min_commission)
 
             # 6. 计算AI选股特有指标
             ai_selection_metrics = self._calculate_ai_selection_metrics(

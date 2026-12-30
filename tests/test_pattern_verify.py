@@ -65,7 +65,7 @@ def test_pattern_recognition():
     print(f"    测试形态: {pattern_types}")
     
     thresholds = [0.3, 0.4, 0.5, 0.6]
-    
+    counts = []
     for threshold in thresholds:
         print(f"\n[3] 测试置信度阈值: {threshold:.0%}")
         patterns = recognizer.identify_patterns(
@@ -74,10 +74,15 @@ def test_pattern_recognition():
             pattern_types=pattern_types
         )
         print(f"    识别结果: {len(patterns)} 个形态")
-        
+        counts.append(len(patterns))
+        for p in patterns:
+            assert 0.3 <= p.confidence <= 1.0
+            assert p.confidence >= threshold
         for p in patterns[:5]:
             print(f"      - {p.pattern_name}: {p.confidence:.1%}")
-    
+    # 阈值升高结果数不增(单调性真断言,此前只打印无断言)
+    assert counts == sorted(counts, reverse=True), counts
+
     print("\n[4] 测试不限制形态类型...")
     patterns = recognizer.identify_patterns(
         kdata,
@@ -86,9 +91,12 @@ def test_pattern_recognition():
     )
     print(f"    识别结果: {len(patterns)} 个形态")
     
+    assert isinstance(patterns, list)
+    for p in patterns:
+        assert 0.0 <= p.confidence <= 1.0
     for p in patterns[:5]:
         print(f"      - {p.pattern_name}: {p.confidence:.1%}")
-    
+
     print("\n" + "=" * 60)
     print("验证完成")
     print("=" * 60)

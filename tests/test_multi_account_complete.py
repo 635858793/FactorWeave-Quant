@@ -32,7 +32,7 @@ from core.trading.account_manager import AccountManager
 from core.trading.order_service import OrderService
 
 
-def test_account_models():
+def _check_account_models():
     """测试账号模型"""
     logger.info("=" * 60)
     logger.info("测试 1: 账号模型")
@@ -372,7 +372,7 @@ def main():
     logger.info("=" * 60)
     
     # 测试1：账号模型
-    accounts = test_account_models()
+    accounts = _check_account_models()
     if not accounts:
         logger.error("\n❌ 测试失败：账号模型测试未通过")
         return
@@ -399,3 +399,9 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+
+def test_account_models():
+    # N4: 数据返回值改断言(原函数改 _check_* 供脚本调用)
+    accounts = _check_account_models()
+    assert accounts is not None and len(accounts) == 3

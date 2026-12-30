@@ -91,6 +91,9 @@ class PatternResult:
     start_index: Optional[int] = None
     end_index: Optional[int] = None
     extra_data: Optional[Dict[str, Any]] = None
+    score: Optional[float] = None
+    confidence_source: str = 'rule_prior_unvalidated'
+    confidence_calibrated: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
         """转换为字典格式"""
@@ -107,6 +110,9 @@ class PatternResult:
             'price': self.price,
             'start_index': self.start_index,
             'end_index': self.end_index,
+            'score': self.score if self.score is not None else self.confidence,
+            'confidence_source': self.confidence_source,
+            'confidence_calibrated': self.confidence_calibrated,
         }
         if self.extra_data:
             result.update(self.extra_data)

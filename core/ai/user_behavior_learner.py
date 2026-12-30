@@ -1033,7 +1033,7 @@ class RecommendationEngine:
     def _generate_recommendation_id(self, user_id: str, title: str) -> str:
         """生成推荐ID"""
         content = f"{user_id}_{title}_{datetime.now().date()}"
-        return hashlib.md5(content.encode()).hexdigest()[:16]
+        return hashlib.md5(content.encode(), usedforsecurity=False).hexdigest()[:16]
 
 
 class UserBehaviorLearner:

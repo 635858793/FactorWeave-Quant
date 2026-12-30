@@ -42,7 +42,7 @@ def test_color_expansion_vectorization():
         print(f"  ✓ 每个颜色扩展为 4 个顶点（12 个值）")
 
         print("\n✅ 颜色扩展向量化测试通过！\n")
-        return True
+        return
 
     except AssertionError:
         raise
@@ -50,7 +50,7 @@ def test_color_expansion_vectorization():
         print(f"\n❌ 颜色扩展向量化测试失败：{e}\n")
         import traceback
         traceback.print_exc()
-        return False
+        assert False, 'legacy return False'
 
 
 def test_max_precomputation():
@@ -80,7 +80,7 @@ def test_max_precomputation():
             print(f"  ✓ volume[{i}]={volume} -> normalized={normalized:.4f}")
 
         print("\n✅ max 预计算测试通过！\n")
-        return True
+        return
 
     except AssertionError:
         raise
@@ -88,7 +88,7 @@ def test_max_precomputation():
         print(f"\n❌ max 预计算测试失败：{e}\n")
         import traceback
         traceback.print_exc()
-        return False
+        assert False, 'legacy return False'
 
 
 def test_bare_except_fix():
@@ -121,7 +121,7 @@ def test_bare_except_fix():
         print("  ✓ 正确捕获异常并设置默认值")
 
         print("\n✅ 裸 except 修复测试通过！\n")
-        return True
+        return
 
     except AssertionError:
         raise
@@ -129,7 +129,7 @@ def test_bare_except_fix():
         print(f"\n❌ 裸 except 修复测试失败：{e}\n")
         import traceback
         traceback.print_exc()
-        return False
+        assert False, 'legacy return False'
 
 
 def test_color_expansion_performance():
@@ -172,7 +172,7 @@ def test_color_expansion_performance():
 
         assert new_time < old_time, "新方法应该更快"
         print("\n✅ 颜色扩展性能测试通过！\n")
-        return True
+        return
 
     except AssertionError:
         raise
@@ -180,7 +180,7 @@ def test_color_expansion_performance():
         print(f"\n❌ 颜色扩展性能测试失败：{e}\n")
         import traceback
         traceback.print_exc()
-        return False
+        assert False, 'legacy return False'
 
 
 def test_color_expansion_correctness():
@@ -211,7 +211,7 @@ def test_color_expansion_correctness():
         print(f"  ✓ 颜色顺序正确：[R,R,R,R, G,G,G,G, B,B,B,B]")
 
         print("\n✅ 颜色扩展正确性测试通过！\n")
-        return True
+        return
 
     except AssertionError:
         raise
@@ -219,7 +219,7 @@ def test_color_expansion_correctness():
         print(f"\n❌ 颜色扩展正确性测试失败：{e}\n")
         import traceback
         traceback.print_exc()
-        return False
+        assert False, 'legacy return False'
 
 
 def main():

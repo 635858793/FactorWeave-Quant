@@ -810,31 +810,9 @@ class ModernRiskControlCenterTab(QWidget):
             show_user_error(self, "错误", e, context='操作失败：', level='critical')
 
     def _configure_notification_service(self):
-        """配置通知服务"""
-        try:
-            from gui.dialogs.external_alert_channel_config_dialog import ExternalAlertChannelConfigDialog
-            from core.services.notification_service import get_notification_service
-            
-            service = get_notification_service()
-            
-            dialog = ExternalAlertChannelConfigDialog(parent=self)
-            if dialog.exec_() == dialog.Accepted:
-                config = dialog.get_notification_config()
-                
-                # 保存通知配置
-                if service.update_notification_config(config):
-                    logger.info("通知服务配置已更新")
-                    QMessageBox.information(self, "成功", "通知服务配置已更新")
-                    
-                    # 重新加载通知服务配置
-                    self._reload_notification_config()
-                else:
-                    logger.warning("更新通知服务配置失败")
-                    QMessageBox.warning(self, "失败", "更新通知服务配置失败")
-        
-        except Exception as e:
-            logger.error(f"配置通知服务失败: {e}")
-            show_user_error(self, "错误", e, context='配置通知服务时发生错误：', level='critical')
+        """配置通知服务:保存链路未接入,明示不假成功"""
+        QMessageBox.information(self, "提示",
+            "通知服务配置保存未接入（对话框/服务均无配置读写方法），未做任何更改")
 
     def _check_risk_rules(self, risk_metrics: Dict[str, float]):
         """检查风险规则并处理告警"""
@@ -883,7 +861,7 @@ class ModernRiskControlCenterTab(QWidget):
                     notification_config['email_recipients'] = email_recipients
             
             if getattr(alert, 'sms_notification', False):
-                channels.append('sms')
+                logger.warning("短信通道未注册,跳过短信通知(不假装已发送)")
                 sms_recipients = getattr(alert, 'sms_recipients', '')
                 if sms_recipients:
                     notification_config['sms_recipients'] = sms_recipients
@@ -926,7 +904,7 @@ class ModernRiskControlCenterTab(QWidget):
                         'threshold_value': alert.threshold_value
                     }
                 )
-                logger.info(f"通知已通过NotificationService发送: {channels}")
+                logger.info(f"通知已入队NotificationService(送达待回执): {channels}")
             else:
                 logger.warning("未配置任何通知渠道")
 
@@ -1010,11 +988,7 @@ class ModernRiskControlCenterTab(QWidget):
 
     def _play_alert_sound(self, alert):
         """播放告警声音"""
-        try:
-            pass
-
-        except Exception as e:
-            logger.debug(f"播放告警声音失败: {e}")
+        logger.warning("告警声音未接入,未播放")
 
     def _send_email_notification(self, alert):
         """发送邮件通知"""
@@ -1037,7 +1011,7 @@ class ModernRiskControlCenterTab(QWidget):
                 channels=["default_email"],
                 notification_config={'email_recipients': recipients}
             )
-            logger.info(f"邮件通知已发送: {recipients}")
+            logger.info(f"邮件通知已入队(送达待回执): {recipients}")
 
         except Exception as e:
             logger.error(f"发送邮件通知失败: {e}")
@@ -1060,10 +1034,10 @@ class ModernRiskControlCenterTab(QWidget):
             service.send_notification(
                 title=f"[{alert.alert_level}] {alert.rule_name}",
                 content=alert.message,
-                channels=["sms"],
+                channels=[],  # 短信通道未注册,不假装发送
                 notification_config={'sms_recipients': recipients}
             )
-            logger.info(f"短信通知已发送: {recipients}")
+            logger.warning(f"短信通道未注册,未发送: {recipients}")
 
         except Exception as e:
             logger.error(f"发送短信通知失败: {e}")
@@ -1086,10 +1060,10 @@ class ModernRiskControlCenterTab(QWidget):
             service.send_notification(
                 title=f"[{alert.alert_level}] {alert.rule_name}",
                 content=alert.message,
-                channels=["webhook"],
+                channels=["default_webhook"],
                 notification_config={'webhook_url': webhook_url}
             )
-            logger.info(f"Webhook通知已发送: {webhook_url}")
+            logger.info(f"Webhook通知已入队(送达待回执): {webhook_url}")
 
         except Exception as e:
             logger.error(f"发送Webhook通知失败: {e}")
@@ -1112,10 +1086,10 @@ class ModernRiskControlCenterTab(QWidget):
             service.send_notification(
                 title=f"[{alert.alert_level}] {alert.rule_name}",
                 content=alert.message,
-                channels=["dingtalk"],
+                channels=["default_dingtalk"],
                 notification_config={'dingtalk_webhook_url': dingtalk_url}
             )
-            logger.info(f"钉钉通知已发送: {dingtalk_url}")
+            logger.info(f"钉钉通知已入队(送达待回执): {dingtalk_url}")
 
         except Exception as e:
             logger.error(f"发送钉钉通知失败: {e}")
@@ -1620,10 +1594,14 @@ class ModernRiskControlCenterTab(QWidget):
 
         toolbar.addStretch()
 
-        auto_update_check = QCheckBox("自动更新")
-        auto_update_check.setChecked(True)
-        auto_update_check.toggled.connect(self._toggle_auto_update)
-        toolbar.addWidget(auto_update_check)
+        # 动态风控引擎为本页本地预览,参数未下发交易/风控执行链;
+        # 自动更新只真刷新本页显示,不冒充风控生效
+        self.auto_update_check = QCheckBox("自动刷新显示(本地预览,未接交易风控)")
+        self.auto_update_check.setChecked(False)
+        self.auto_update_check.toggled.connect(self._toggle_auto_update)
+        toolbar.addWidget(self.auto_update_check)
+        self._dynamic_refresh_timer = QTimer(self)
+        self._dynamic_refresh_timer.timeout.connect(self._refresh_dynamic_adjustment)
 
         layout.addLayout(toolbar)
 
@@ -2124,7 +2102,7 @@ class ModernRiskControlCenterTab(QWidget):
             strategy = self.strategy_combo.currentData()
             if strategy:
                 self.dynamic_risk_engine.current_strategy = strategy
-                self.dynamic_adjustment_status.setText(f"策略已切换为: {strategy.value.replace('_', ' ').title()}")
+                self.dynamic_adjustment_status.setText(f"本地预览策略已切换为: {strategy.value.replace('_', ' ').title()}(未接交易风控)")
                 logger.info(f"调整策略已切换为: {strategy.value}")
         except Exception as e:
             logger.error(f"切换调整策略失败: {e}")
@@ -2176,7 +2154,7 @@ class ModernRiskControlCenterTab(QWidget):
                 new_params = {key: spinbox.value() for key, spinbox in param_inputs.items()}
                 self.dynamic_risk_engine.current_params.update(new_params)
                 self._update_params_display()
-                self.dynamic_adjustment_status.setText("手动调整已应用")
+                self.dynamic_adjustment_status.setText("手动调整已写入本地预览(未接交易风控,不影响下单)")
                 logger.info(f"手动风险调整已应用: {new_params}")
 
         except Exception as e:
@@ -2462,13 +2440,17 @@ class ModernRiskControlCenterTab(QWidget):
             logger.error(f"筛选调整历史失败: {e}")
 
     def _toggle_auto_update(self, enabled: bool):
-        """切换自动更新"""
+        """切换自动刷新显示:真启停定时器,只刷新本页本地预览数据"""
+        timer = getattr(self, '_dynamic_refresh_timer', None)
+        if timer is None:
+            timer = self._dynamic_refresh_timer = QTimer(self)
+            timer.timeout.connect(self._refresh_dynamic_adjustment)
         if enabled:
-            self.dynamic_adjustment_status.setText("自动更新已启用")
-            logger.info("动态调整自动更新已启用")
+            timer.start(5000)
+            self.dynamic_adjustment_status.setText("自动刷新显示已启用(本地预览,未接交易风控)")
         else:
-            self.dynamic_adjustment_status.setText("自动更新已禁用")
-            logger.info("动态调整自动更新已禁用")
+            timer.stop()
+            self.dynamic_adjustment_status.setText("自动刷新显示已禁用")
 
     def closeEvent(self, event):
         """关闭事件"""

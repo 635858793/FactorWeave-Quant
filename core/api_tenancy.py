@@ -188,6 +188,64 @@ class TenantStore:
             self._by_hash[t.key_hash] = t
         return t, raw
 
+    def _exists_locked(self, tenant_id: str) -> bool:
+        if any(t.tenant_id == tenant_id for t in self._by_hash.values()):
+            return True
+        if self._db_path:
+            with self._conn() as c:
+                return c.execute(
+                    "SELECT 1 FROM tenants WHERE tenant_id=?",
+                    (tenant_id,)).fetchone() is not None
+        return False
+
+    def create_if_absent(self, tenant_id: str, plan: str = "free"):
+        """P9:开通入口语义。已存在抛 ValueError,绝不静默轮换
+        (create() 重建即轮换,误调用会作废客户现行 key)。"""
+        if plan not in PLANS:
+            raise ValueError(f"unknown plan {plan}")
+        tid = self._validate_tenant_id(tenant_id)
+        with self._lock:
+            if self._exists_locked(tid):
+                raise ValueError(f"tenant already exists: {tid}")
+        return self.create(tid, plan)
+
+    def rotate(self, tenant_id: str):
+        """P9:显式轮换,保留 plan 与用量;不存在抛 ValueError。"""
+        tid = self._validate_tenant_id(tenant_id)
+        plan = None
+        with self._lock:
+            for t in self._by_hash.values():
+                if t.tenant_id == tid:
+                    plan = t.plan
+                    break
+            if plan is None and self._db_path:
+                with self._conn() as c:
+                    row = c.execute(
+                        "SELECT plan FROM tenants WHERE tenant_id=?",
+                        (tid,)).fetchone()
+                    plan = row[0] if row else None
+        if plan is None:
+            raise ValueError(f"tenant not found: {tid}")
+        return self.create(tid, plan)
+
+    def list_tenants(self):
+        """P9:列租户(不暴露 key_hash/raw key)。"""
+        out = {}
+        with self._lock:
+            for t in self._by_hash.values():
+                out[t.tenant_id] = {"tenant_id": t.tenant_id,
+                                    "plan": t.plan,
+                                    "is_admin": t.is_admin,
+                                    "usage": dict(t.usage)}
+        if self._db_path:
+            with self._conn() as c:
+                for tid, plan, adm in c.execute(
+                        "SELECT tenant_id, plan, is_admin FROM tenants"):
+                    out.setdefault(tid, {"tenant_id": tid, "plan": plan,
+                                         "is_admin": bool(adm),
+                                         "usage": {}})
+        return [out[k] for k in sorted(out)]
+
     def register_hash(self, tenant_id: str, plan: str, key_hash: str,
                       allow_reserved: bool = False,
                       is_admin: bool = False) -> Tenant:

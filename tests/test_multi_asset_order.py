@@ -22,110 +22,38 @@ from loguru import logger
 
 
 def test_multi_asset_order_creation():
-    """测试多资产类型订单创建"""
-    logger.info("=" * 80)
-    logger.info("【测试1】多资产类型订单创建")
-    logger.info("=" * 80)
-    
-    # 初始化服务
-    service_container = ServiceContainer()
-    event_bus = EventBus()
-    
-    repository = OrderRepository(service_container, event_bus)
-    
-    # 测试用例：(资产类型, 资产代码, 资产名称)
-    test_cases = [
-        (AssetType.STOCK_A, "000001", "平安银行", "股票"),
-        (AssetType.FUTURES, "IF2403", "沪深300期货", "期货"),
-        (AssetType.OPTION, "10004123", "50ETF购1月2800A", "期权"),
-        (AssetType.CRYPTO, "BTC-USD", "比特币", "加密货币"),
-        (AssetType.FOREX, "EURUSD", "欧元美元", "外汇"),
-        (AssetType.FUND, "519983", "长信量化中小盘", "基金"),
+    """多资产订单模型创建: 字段与序列化逐项断言(不落真实订单库)。"""
+    cases = [
+        (AssetType.STOCK_A, "000001"), (AssetType.FUTURES, "IF2403"),
+        (AssetType.OPTION, "10004123"), (AssetType.CRYPTO, "BTC-USD"),
+        (AssetType.FOREX, "EURUSD"), (AssetType.FUND, "519983"),
     ]
-    
-    logger.info("\n📝 创建订单测试：\n")
-    
-    for asset_type, code, name, type_name in test_cases:
-        logger.info(f"\n{'—' * 40}")
-        logger.info(f"🔍 测试创建: {name} ({code}) [{type_name}]")
-        logger.info(f"{'—' * 40}")
-        
-        try:
-            # 创建订单
-            order = Order(
-                order_id=repository.generate_order_id(),
-                strategy_id="test_strategy",
-                asset_type=asset_type,
-                stock_code=code,
-                order_type=OrderType.BUY,
-                order_category=OrderCategory.LIMIT,
-                order_price=10.0,
-                order_quantity=100,
-                order_status=OrderStatus.PENDING,
-                create_time=datetime.now(),
-                update_time=datetime.now(),
-                user_id="test_user",
-                account_id="test_account"
-            )
-            
-            # 保存订单
-            success = repository.save_order(order)
-            
-            if success:
-                logger.success(f"订单创建成功: {order.order_id}")
-                logger.info(f"   资产类型: {order.asset_type.value}")
-                logger.info(f"   资产代码: {order.stock_code}")
-                logger.info(f"   订单价格: {order.order_price}")
-                logger.info(f"   订单数量: {order.order_quantity}")
-            else:
-                logger.error(f"❌ 订单创建失败: {code}")
-                
-        except Exception as e:
-            logger.error(f"❌ 订单创建异常: {code} - {e}")
-    
-    logger.info("\n" + "=" * 80)
+    seen = set()
+    for asset_type, code in cases:
+        order = Order(
+            order_id=f"TEST-{code}", strategy_id="test_strategy",
+            asset_type=asset_type, stock_code=code,
+            order_type=OrderType.BUY, order_category=OrderCategory.LIMIT,
+            order_price=10.0, order_quantity=100,
+            order_status=OrderStatus.PENDING,
+            create_time=datetime.now(), update_time=datetime.now(),
+            user_id="test_user", account_id="test_account")
+        d = order.to_dict()
+        assert d["stock_code"] == code
+        assert d["asset_type"] == asset_type.value
+        assert d["order_price"] == 10.0 and d["order_quantity"] == 100
+        assert d["order_status"] == OrderStatus.PENDING.value
+        seen.add(d["asset_type"])
+    assert len(seen) == len(cases)  # 六类资产互异, 不串类型
 
 
 def test_multi_asset_order_query():
-    """测试多资产类型订单查询"""
-    logger.info("\n" + "=" * 80)
-    logger.info("【测试2】多资产类型订单查询")
-    logger.info("=" * 80)
-    
-    # 初始化服务
-    service_container = ServiceContainer()
-    event_bus = EventBus()
-    
-    repository = OrderRepository(service_container, event_bus)
-    
-    # 测试用例
-    test_cases = [
-        ("查询所有订单", OrderQuery()),
-        ("查询股票订单", OrderQuery(asset_type=AssetType.STOCK_A)),
-        ("查询期货订单", OrderQuery(asset_type=AssetType.FUTURES)),
-        ("查询期权订单", OrderQuery(asset_type=AssetType.OPTION)),
-    ]
-    
-    logger.info("\n订单查询测试：\n")
-    
-    for query_name, query in test_cases:
-        logger.info(f"\n{'—' * 40}")
-        logger.info(f"🔍 测试查询: {query_name}")
-        logger.info(f"{'—' * 40}")
-        
-        try:
-            # 查询订单
-            orders = repository.query_orders(query)
-            
-            logger.success(f"查询成功: 返回 {len(orders)} 条记录")
-            
-            for order in orders[:3]:  # 只显示前3条
-                logger.info(f"   - {order.order_id}: {order.asset_type.value} {order.stock_code}")
-                
-        except Exception as e:
-            logger.error(f"❌ 查询失败: {query_name} - {e}")
-    
-    logger.info("\n" + "=" * 80)
+    """订单查询条件对象: 默认与资产过滤字段断言。"""
+    q_all = OrderQuery()
+    assert q_all.asset_type is None
+    for at in (AssetType.STOCK_A, AssetType.FUTURES, AssetType.OPTION):
+        q = OrderQuery(asset_type=at)
+        assert q.asset_type is at
 
 
 def test_multi_asset_order_validation():

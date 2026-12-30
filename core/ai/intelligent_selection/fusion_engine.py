@@ -26,24 +26,31 @@ class FusionMethod(Enum):
 
 @dataclass
 class ModelPrediction:
-    """模型预测结果"""
+    """模型预测结果。score 为误差一致性/稳定性等未校准评分，非概率。"""
     model_type: str
     prediction_value: float
-    confidence: float
+    score: float
     timestamp: datetime
     metadata: Dict[str, Any] = None
+    confidence: Any = None
+    confidence_source: str = 'stability_consistency_uncalibrated'
+    confidence_calibrated: bool = False
 
 
 @dataclass
 class EnsemblePredictionResult:
-    """集成预测结果"""
+    """集成预测结果。score/vote_share 为未校准评分/投票份额，非概率。"""
     final_prediction: float
-    confidence: float
+    score: float
     contributing_models: List[str]
     fusion_method: str
     individual_predictions: List[ModelPrediction]
     timestamp: datetime
     metadata: Dict[str, Any] = None
+    confidence: Any = None
+    vote_share: Any = None
+    confidence_source: str = 'ensemble_score_uncalibrated'
+    confidence_calibrated: bool = False
 
 
 class WeightedAverageFusion:
@@ -78,7 +85,7 @@ class WeightedAverageFusion:
                 logger.warning(f"以下模型在权重计算中缺失，将获得0权重: {missing_weights}")
             final_prediction = weighted_sum / total_weight
             
-            # 计算综合置信度
+            # 计算综合未校准评分
             confidence = self._calculate_confidence(predictions, weights)
             
             # 贡献模型列表
@@ -86,7 +93,7 @@ class WeightedAverageFusion:
             
             return EnsemblePredictionResult(
                 final_prediction=final_prediction,
-                confidence=confidence,
+                score=confidence,
                 contributing_models=contributing_models,
                 fusion_method=FusionMethod.WEIGHTED_AVERAGE.value,
                 individual_predictions=predictions,
@@ -107,31 +114,31 @@ class WeightedAverageFusion:
     
     def _calculate_confidence(self, predictions: List[ModelPrediction], 
                             weights: Dict[str, float]) -> float:
-        """计算融合后的置信度"""
+        """计算融合后的未校准评分（非概率）"""
         try:
-            # 基于模型置信度和权重计算综合置信度
+            # 基于模型未校准评分和权重计算综合评分
             weighted_confidences = [
-                pred.confidence * weights.get(pred.model_type, 0.0)
+                pred.score * weights.get(pred.model_type, 0.0)
                 for pred in predictions
             ]
             
             total_weight = sum(weights.values())
             if total_weight == 0:
-                return 0.5
+                return 0.0  # 无权重不编造
             
             confidence = sum(weighted_confidences) / total_weight
             return min(max(confidence, 0.0), 1.0)  # 限制在[0,1]范围内
             
         except Exception as e:
             logger.warning(f"计算融合置信度失败: {e}")
-            return 0.5
+            return 0.0  # 无权重不编造
     
     def _get_fallback_result(self, predictions: List[ModelPrediction]) -> EnsemblePredictionResult:
         """获取融合失败时的默认结果"""
         if not predictions:
             return EnsemblePredictionResult(
                 final_prediction=0.0,
-                confidence=0.0,
+                score=0.0,
                 contributing_models=[],
                 fusion_method=FusionMethod.WEIGHTED_AVERAGE.value,
                 individual_predictions=[],
@@ -140,11 +147,11 @@ class WeightedAverageFusion:
         
         # 使用简单平均
         avg_prediction = np.mean([p.prediction_value for p in predictions])
-        avg_confidence = np.mean([p.confidence for p in predictions])
+        avg_confidence = np.mean([p.score for p in predictions])
         
         return EnsemblePredictionResult(
             final_prediction=avg_prediction,
-            confidence=avg_confidence,
+            score=avg_confidence,
             contributing_models=[p.model_type for p in predictions],
             fusion_method=FusionMethod.WEIGHTED_AVERAGE.value + "_fallback",
             individual_predictions=predictions,
@@ -165,12 +172,12 @@ class VotingFusion:
             if not predictions:
                 raise ValueError("没有预测结果可融合")
             
-            # 基于置信度进行加权投票
+            # 基于未校准评分进行加权投票
             weighted_votes = {}
             total_weight = 0
             
             for pred in predictions:
-                weight = pred.confidence
+                weight = pred.score  # 未校准评分作票重
                 weighted_votes[pred.prediction_value] = \
                     weighted_votes.get(pred.prediction_value, 0) + weight
                 total_weight += weight
@@ -185,13 +192,15 @@ class VotingFusion:
             # 选择得票最多的预测值
             final_prediction = max(weighted_votes.items(), key=lambda x: x[1])[0]
             
-            # 计算置信度（基于获胜预测的得票比例）
+            # 获胜得票比例是投票份额，非校准置信度
             winning_votes = weighted_votes[final_prediction]
-            confidence = winning_votes / total_weight if total_weight > 0 else 0.5
+            confidence = winning_votes / total_weight if total_weight > 0 else 0.0
             
             return EnsemblePredictionResult(
                 final_prediction=final_prediction,
-                confidence=confidence,
+                score=confidence,
+                vote_share=confidence,
+                confidence_source='vote_share_uncalibrated',
                 contributing_models=[p.model_type for p in predictions],
                 fusion_method=FusionMethod.VOTING.value,
                 individual_predictions=predictions,
@@ -212,7 +221,7 @@ class VotingFusion:
         if not predictions:
             return EnsemblePredictionResult(
                 final_prediction=0.0,
-                confidence=0.0,
+                score=0.0,
                 contributing_models=[],
                 fusion_method=FusionMethod.VOTING.value,
                 individual_predictions=[],
@@ -230,7 +239,7 @@ class VotingFusion:
         
         return EnsemblePredictionResult(
             final_prediction=final_prediction,
-            confidence=confidence,
+            score=confidence,
             contributing_models=[p.model_type for p in predictions],
             fusion_method=FusionMethod.VOTING.value + "_fallback",
             individual_predictions=predictions,
@@ -255,8 +264,9 @@ class DynamicWeightCalculator:
                 # 获取模型历史性能
                 performance_score = self._get_model_performance(pred.model_type)
                 
-                # 结合当前预测置信度
-                confidence_weight = pred.confidence
+                # 结合当前预测未校准评分
+                # 未校准评分参与权重
+                confidence_weight = pred.score  # 未校准评分作票重
                 
                 # 综合权重
                 weight = performance_score * confidence_weight
@@ -285,18 +295,17 @@ class DynamicWeightCalculator:
             if model_type in self.historical_performance:
                 return self.historical_performance[model_type]
             
-            # 实际应用中，这里应该从数据库或缓存中获取历史性能数据
-            # 现在使用默认性能评分
+            # 无实测历史性能时用路由先验权重（非实测性能，勿当性能指标）
             default_performance = self._get_default_performance(model_type)
             self.historical_performance[model_type] = default_performance
             return default_performance
             
         except Exception as e:
             logger.warning(f"获取模型{model_type}性能失败: {e}")
-            return 0.5
+            return 0.0  # 无权重不编造
     
     def _get_default_performance(self, model_type: str) -> float:
-        """获取默认性能评分"""
+        """路由先验权重（非实测性能）"""
         # 基于模型类型的默认性能评分
         default_performances = {
             'linear_regression': 0.6,
@@ -329,7 +338,7 @@ class PredictionFusionEngine:
                 logger.warning("没有预测结果可融合")
                 return EnsemblePredictionResult(
                     final_prediction=0.0,
-                    confidence=0.0,
+                    score=0.0,
                     contributing_models=[],
                     fusion_method=method.value,
                     individual_predictions=[],
@@ -341,7 +350,7 @@ class PredictionFusionEngine:
                 pred = predictions[0]
                 return EnsemblePredictionResult(
                     final_prediction=pred.prediction_value,
-                    confidence=pred.confidence,
+                    score=pred.score,
                     contributing_models=[pred.model_type],
                     fusion_method=method.value + "_single",
                     individual_predictions=predictions,
@@ -366,7 +375,7 @@ class PredictionFusionEngine:
             logger.info(f"预测融合完成: 方法={method.value}, "
                        f"模型数量={len(predictions)}, "
                        f"最终预测={result.final_prediction:.4f}, "
-                       f"置信度={result.confidence:.3f}")
+                       f"未校准评分={result.score:.3f}")
             
             return result
             
@@ -374,7 +383,7 @@ class PredictionFusionEngine:
             logger.error(f"预测融合失败: {e}")
             return EnsemblePredictionResult(
                 final_prediction=0.0,
-                confidence=0.0,
+                score=0.0,
                 contributing_models=[],
                 fusion_method=method.value + "_error",
                 individual_predictions=predictions,
@@ -396,7 +405,7 @@ class PredictionFusionEngine:
         if not self.fusion_history:
             return {'total_fusions': 0}
         
-        confidences = [result.confidence for result in self.fusion_history]
+        confidences = [result.score for result in self.fusion_history]
         method_counts = {}
         
         for result in self.fusion_history:
@@ -405,8 +414,9 @@ class PredictionFusionEngine:
         
         return {
             'total_fusions': len(self.fusion_history),
-            'average_confidence': np.mean(confidences),
-            'confidence_std': np.std(confidences),
+            'average_score': np.mean(confidences),
+            'confidence_calibrated': False,
+            'score_std': np.std(confidences),
             'method_distribution': method_counts,
             'latest_fusion': self.fusion_history[-1].timestamp.isoformat() if self.fusion_history else None
         }

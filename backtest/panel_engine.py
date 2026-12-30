@@ -53,7 +53,8 @@ def build_gate_masks(codes: Sequence[str], exec_price: np.ndarray,
                      tradestatus: Optional[np.ndarray] = None,
                      is_st: Optional[np.ndarray] = None,
                      prev_is_shifted_close: bool = False,
-                     use_volume_gate: bool = True) -> PanelMasks:
+                     use_volume_gate: bool = True,
+                     no_limit: Optional[np.ndarray] = None) -> PanelMasks:
     """Vectorized mirror of quant_rules.tradeability over a panel.
 
     exec_price is the price the gate judges (the execution/open price).
@@ -111,19 +112,22 @@ def build_gate_masks(codes: Sequence[str], exec_price: np.ndarray,
     can_sell = np.zeros((t_bars, n), dtype=bool)
     limit_up = np.full((t_bars, n), np.nan)
     limit_down = np.full((t_bars, n), np.nan)
+    nl = (np.zeros((1, 1), dtype=bool) if no_limit is None
+          else np.asarray(no_limit, dtype=bool))
     _masks_njit(np.ascontiguousarray(price), np.ascontiguousarray(prev),
                 np.ascontiguousarray(vol), np.ascontiguousarray(ts),
                 np.ascontiguousarray(st), pct, pct_st, known, has_vol,
                 tradestatus is not None, is_st is not None,
                 prev_is_shifted_close,
-                can_buy, can_sell, limit_up, limit_down)
+                can_buy, can_sell, limit_up, limit_down,
+                np.ascontiguousarray(nl), no_limit is not None)
     return PanelMasks(can_buy=can_buy, can_sell=can_sell,
                       limit_up=limit_up, limit_down=limit_down)
 
 
 @njit(cache=True, parallel=True)  # no fastmath: NaN checks are load-bearing
 def _masks_njit(price, prev, vol, ts, st, pct, pct_st, known, has_vol, has_ts, has_st, prev_shifted,
-                can_buy, can_sell, limit_up, limit_down):
+                can_buy, can_sell, limit_up, limit_down, no_limit, has_nl):
     """Single-pass parallel gate masks; semantics identical to the
     scalar quant_rules.tradeability (test-mirrored). The pure-numpy
     version allocated ~15 full-panel temporaries and dominated the
@@ -142,8 +146,13 @@ def _masks_njit(price, prev, vol, ts, st, pct, pct_st, known, has_vol, has_ts, h
             pc = pct_st[j] if (has_st and st[i, j]) else pct[j]
             up = np.floor(pv * (1.0 + pc) * 100.0 + 0.5 + 1e-9) / 100.0
             down = np.floor(pv * (1.0 - pc) * 100.0 + 0.5 + 1e-9) / 100.0
-            limit_up[i, j] = up
-            limit_down[i, j] = down
+            if has_nl and no_limit[i, j]:
+                # 新股无涨跌幅窗口 (台账 B5): 无涨停/跌停价, 不门控
+                up = np.inf
+                down = -np.inf
+            else:
+                limit_up[i, j] = up
+                limit_down[i, j] = down
             if not (p == p and p > 0.0 and p != np.inf):
                 continue
             tsv = ts[i, j] if has_ts else np.nan

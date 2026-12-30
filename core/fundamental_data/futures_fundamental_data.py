@@ -24,7 +24,11 @@ class FuturesFundamentalData(FundamentalDataBase):
     """期货基本面数据类"""
 
     def __init__(self, symbol: str, data_date: date, raw_data: Dict[str, Any]):
-        super().__init__(symbol, data_date, raw_data, AssetType.FUTURES)
+        super().__init__(asset_type='futures', asset_code=symbol, raw_data=raw_data)
+        self.data_date = data_date
+        self._calculate_indicators()
+
+    def _calculate_indicators(self):
         self._initialize_indicators()
 
     def _initialize_indicators(self):
@@ -180,7 +184,7 @@ class FuturesFundamentalData(FundamentalDataBase):
         weighted_score = 0.0
 
         for indicator in self._indicators.values():
-            normalized_score = indicator.get_normalized_score()
+            normalized_score = indicator.get_normalized_value()
             weighted_score += normalized_score * indicator.weight
             total_weight += indicator.weight
 
@@ -260,7 +264,7 @@ class FuturesFundamentalData(FundamentalDataBase):
         for indicator_name in liquidity_indicators:
             indicator = self.get_indicator(indicator_name)
             if indicator:
-                normalized_score = indicator.get_normalized_score()
+                normalized_score = indicator.get_normalized_value()
                 weighted_score += normalized_score * indicator.weight
                 total_weight += indicator.weight
 
@@ -275,7 +279,7 @@ class FuturesFundamentalData(FundamentalDataBase):
         for indicator_name in supply_demand_indicators:
             indicator = self.get_indicator(indicator_name)
             if indicator:
-                normalized_score = indicator.get_normalized_score()
+                normalized_score = indicator.get_normalized_value()
                 weighted_score += normalized_score * indicator.weight
                 total_weight += indicator.weight
 
@@ -285,19 +289,19 @@ class FuturesFundamentalData(FundamentalDataBase):
         """获取市场情绪评分（基于基差）"""
         indicator = self.get_indicator("BASIS")
         if indicator:
-            return indicator.get_normalized_score()
+            return indicator.get_normalized_value()
         return 0.0
 
     def get_seasonal_score(self) -> float:
         """获取季节性评分"""
         indicator = self.get_indicator("SEASONAL_FACTOR")
         if indicator:
-            return indicator.get_normalized_score()
+            return indicator.get_normalized_value()
         return 0.0
 
     def get_macro_score(self) -> float:
         """获取宏观评分"""
         indicator = self.get_indicator("MACRO_INDICATOR")
         if indicator:
-            return indicator.get_normalized_score()
+            return indicator.get_normalized_value()
         return 0.0

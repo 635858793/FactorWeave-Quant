@@ -939,7 +939,7 @@ class ExternalAlertChannelManagerDialog(BaseDialog):
 
         # 关闭按钮
         close_button = QPushButton("关闭")
-        close_button.clicked.connect(self.accept)
+        close_button.clicked.connect(self.reject)  # 关闭不等于已更新配置
         layout.addWidget(close_button)
 
     def load_channels(self):

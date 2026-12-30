@@ -45,6 +45,9 @@ class StockFundamentalData(FundamentalDataBase):
         # 计算各项指标
         self._calculate_indicators()
 
+    def get_key_indicators(self) -> Dict[str, float]:
+        return {name: ind.value for name, ind in self._indicators.items()}
+
     def _calculate_indicators(self):
         """计算所有基本面指标"""
         try:

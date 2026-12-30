@@ -83,8 +83,13 @@ class TestOrderMonitorDispose:
         """重复 dispose 必须幂等 (R78 铁律 #6, R235-D 教训)"""
         mon = self._make_monitor()
         mon.dispose()
+        calls = mon.event_bus.unsubscribe.call_count
+        assert calls == 7
         mon.dispose()  # 第二次调用不得抛错
         mon.dispose()  # 第三次调用不得抛错
+        # 幂等短路: 重复 dispose 不得重复退订
+        assert mon.event_bus.unsubscribe.call_count == calls
+        assert mon._disposed is True
 
     def test_T04_unsubscribes_all_events(self):
         """dispose 必须 unsubscribe 全部 7 个订阅事件 (R8 §8.1 铁律 #1)"""
@@ -114,6 +119,10 @@ class TestOrderMonitorDispose:
         # 让 unsubscribe 抛异常, dispose 不得向上抛
         mon.event_bus.unsubscribe.side_effect = RuntimeError("bus 已关闭")
         mon.dispose()  # 不应抛异常
+        # 退订失败仍须清空业务数据并置位, 不得半释放
+        assert mon._disposed is True
+        assert len(mon._alerts) == 0
+        assert len(mon._order_create_times) == 0
 
 
 class TestOrderServiceDispose:
@@ -157,6 +166,11 @@ class TestOrderServiceDispose:
         svc.dispose()
         svc.dispose()
         svc.dispose()  # 多次调用不得抛错
+        # 幂等短路: 子组件只释放一次
+        svc.monitor.dispose.assert_called_once()
+        svc.executor.dispose.assert_called_once()
+        assert svc.event_bus.unsubscribe.call_count == 2
+        assert svc._disposed is True
 
     def test_T04_unsubscribes_all_events(self):
         """dispose 必须 unsubscribe 全部 2 个订阅事件 (R8 §8.1 铁律 #1)"""
@@ -185,6 +199,11 @@ class TestOrderServiceDispose:
         svc = self._make_service()
         svc.monitor.dispose.side_effect = RuntimeError("monitor 已销毁")
         svc.dispose()  # 不应抛异常
+        # monitor 失败不得阻断 executor/analyzer 释放与锁清空
+        svc.executor.dispose.assert_called_once()
+        svc.analyzer.dispose.assert_called_once()
+        assert len(svc._order_locks) == 0
+        assert svc._disposed is True
 
 
 if __name__ == "__main__":

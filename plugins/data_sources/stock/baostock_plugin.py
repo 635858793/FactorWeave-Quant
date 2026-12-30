@@ -372,12 +372,12 @@ class BaostockPlugin(IDataSourcePlugin):
 
             # 复权映射: 未知值拒绝 (旧 .get 默认不复权却按请求值
             # 标 adj_type, 价格与标签名实不符)
+            adjustment = {'': 'none', None: 'none', '前复权': 'qfq',
+                          '后复权': 'hfq'}.get(adjustment, adjustment)
             if adjustment not in self._ADJ_MAP:
                 self.logger.warning(f"Baostock未知复权类型: {adjustment!r}")
                 return pd.DataFrame()
             bs_adj = self._ADJ_MAP[adjustment]
-            adjustment = {'': 'none', None: 'none', '前复权': 'qfq',
-                          '后复权': 'hfq'}.get(adjustment, adjustment)
 
             # 代码格式转换：600000.SH -> sh.600000
             bs_code = self._convert_symbol(symbol)

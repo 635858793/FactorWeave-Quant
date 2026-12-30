@@ -909,7 +909,8 @@ class FundFlowWidget(BaseAnalysisTab):
                 logger.info(f" 获取主力资金数据: {len(main_df)} 条记录")
 
             processed_data['timestamp'] = datetime.now()
-            processed_data['source'] = 'DataManager'
+            _has = any(isinstance(v, pd.DataFrame) and not v.empty for v in processed_data.values())
+            processed_data['source'] = 'DataManager' if _has else 'No_Data_Available'
 
             return processed_data
 
@@ -925,7 +926,7 @@ class FundFlowWidget(BaseAnalysisTab):
             # 获取资金流数据
             fund_flow_data = self._get_fund_flow_data_via_tet()
 
-            if fund_flow_data and fund_flow_data.get('source') != 'Fallback':
+            if fund_flow_data and fund_flow_data.get('source') not in ('Fallback', 'No_Data_Available', None) and any(isinstance(v, pd.DataFrame) and not v.empty for v in fund_flow_data.values()):
                 # 更新UI显示
                 self._update_ui_with_data(fund_flow_data)
                 if hasattr(self, 'status_label'):

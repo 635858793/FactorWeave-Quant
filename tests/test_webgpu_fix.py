@@ -12,62 +12,17 @@ project_root = Path(__file__).parent
 sys.path.insert(0, str(project_root))
 
 def test_color_conversion():
-    """测试颜色值转换修复"""
-    print("=" * 60)
-    print("测试 1: 颜色值转换修复")
-    print("=" * 60)
-    
-    try:
-        from matplotlib.collections import PolyCollection
-        import matplotlib.pyplot as plt
-        
-        # 创建测试数据
-        verts = [
-            [(0, 0), (0, 1), (1, 1), (1, 0)],
-            [(2, 0), (2, 2), (3, 2), (3, 0)]
-        ]
-        
-        # 测试 1: 使用 RGB 数组作为默认颜色（修复后的方式）
-        print("✓ 测试 RGB 数组默认颜色...")
-        collection = PolyCollection(
-            verts,
-            facecolors=[0.5, 0.5, 0.8],
-            alpha=0.7,
-            edgecolors='none'
-        )
-        print("  ✓ 成功：RGB 数组 [0.5, 0.5, 0.8] 有效")
-        
-        # 测试 2: 使用 facecolors 参数（原来的错误方式）
-        print("✓ 测试 'face' 字符串颜色（应该失败）...")
-        try:
-            collection_bad = PolyCollection(
-                verts,
-                facecolors='face',
-                alpha=0.7,
-                edgecolors='none'
-            )
-            print("  ✗ 意外成功：'face' 字符串应该是无效的")
-        except Exception as e:
-            print(f"  ✓ 符合预期：'face' 字符串确实无效 - {type(e).__name__}")
-        
-        # 测试 3: 使用 None 作为 facecolors（应该使用默认值）
-        print("✓ 测试 None facecolors...")
-        collection_none = PolyCollection(
-            verts,
-            facecolors=[0.5, 0.5, 0.8],  # 使用修复后的默认值
-            alpha=0.7,
-            edgecolors='none'
-        )
-        print("  ✓ 成功：使用默认 RGB 颜色")
-        
-        print("\n✅ 颜色值转换测试通过！\n")
-        return True
-        
-    except Exception as e:
-        print(f"\n❌ 颜色值转换测试失败：{e}\n")
-        import traceback
-        traceback.print_exc()
-        assert False, "旧测试 return False 假通过(批次10改真失败)"
+    """RGB 数组颜色有效; 'face' 字符串颜色必须报错(不吞)。"""
+    import pytest
+    from matplotlib.collections import PolyCollection
+    verts = [[(0, 0), (0, 1), (1, 1), (1, 0)],
+             [(2, 0), (2, 2), (3, 2), (3, 0)]]
+    collection = PolyCollection(verts, facecolors=[0.5, 0.5, 0.8],
+                                alpha=0.7, edgecolors='none')
+    assert collection.get_facecolor().tolist() == [[0.5, 0.5, 0.8, 0.7]]
+    assert collection.get_alpha() == 0.7
+    with pytest.raises(ValueError, match='not a valid color'):
+        PolyCollection(verts, facecolors='face', alpha=0.7, edgecolors='none')
 
 
 def test_array_boolean_check():
@@ -116,7 +71,7 @@ def test_array_boolean_check():
             print("  ✓ 正确使用 .all() 方法判断")
         
         print("\n✅ 数组布尔值判断测试通过！\n")
-        return True
+        return
         
     except Exception as e:
         print(f"\n❌ 数组布尔值判断测试失败：{e}\n")
@@ -174,7 +129,7 @@ def test_volume_data_processing():
         plt.close(fig)
         
         print("\n✅ 成交量渲染测试通过！\n")
-        return True
+        return
         
     except AssertionError:
         raise
@@ -237,7 +192,7 @@ def test_matplotlib_conversion():
         plt.close(fig)
         
         print("\n✅ matplotlib 渲染测试通过！\n")
-        return True
+        return
         
     except AssertionError:
         raise

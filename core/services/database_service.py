@@ -1269,7 +1269,7 @@ class DatabaseService(BaseService):
                 param_str = str(parameters)
             key_data += param_str
 
-        return f"{pool_name}:" + hashlib.md5(key_data.encode()).hexdigest()
+        return f"{pool_name}:" + hashlib.md5(key_data.encode(), usedforsecurity=False).hexdigest()
 
     def _get_from_query_cache(self, cache_key: str) -> Optional[Any]:
         """从查询缓存获取结果"""
@@ -1300,7 +1300,7 @@ class DatabaseService(BaseService):
         """检查点循环"""
         while not self._shutdown_event.is_set():
             try:
-                self._perform_checkpoint()
+                return self._perform_checkpoint()
                 self._shutdown_event.wait(self._config["checkpoint_interval"])
             except Exception as e:
                 logger.error(f"Error in checkpoint loop: {e}")
@@ -1310,7 +1310,7 @@ class DatabaseService(BaseService):
         """备份循环"""
         while not self._shutdown_event.is_set():
             try:
-                self._perform_backup()
+                return self._perform_backup()
                 self._shutdown_event.wait(self._config["backup_interval"])
             except Exception as e:
                 logger.error(f"Error in backup loop: {e}")
@@ -1326,60 +1326,58 @@ class DatabaseService(BaseService):
                 logger.error(f"Error in pool maintenance loop: {e}")
                 self._shutdown_event.wait(60)
 
-    def _perform_checkpoint(self) -> None:
-        """执行检查点"""
-        try:
-            for pool_name, config in self._pool_configs.items():
-                if config.db_type == DatabaseType.SQLITE:
-                    try:
-                        with self.get_connection(pool_name) as conn:
-                            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-
-                    except Exception as e:
-                        logger.warning(f"Checkpoint failed for pool {pool_name}: {e}")
-
+    def _perform_checkpoint(self) -> dict:
+        """执行检查点,返回 {ok, failed, skipped} 池计数"""
+        result = {"ok": 0, "failed": 0, "skipped": 0}
+        for pool_name, config in self._pool_configs.items():
+            if config.db_type != DatabaseType.SQLITE:
+                result["skipped"] += 1
+                continue
+            try:
+                with self.get_connection(pool_name) as conn:
+                    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                result["ok"] += 1
+            except Exception as e:
+                result["failed"] += 1
+                logger.warning(f"Checkpoint failed for pool {pool_name}: {e}")
+        if result["ok"]:
             self._last_checkpoint = datetime.now()
+        return result
 
-        except Exception as e:
-            logger.error(f"Checkpoint operation failed: {e}")
-
-    def _perform_backup(self) -> None:
-        """执行备份"""
-        try:
-            backup_dir = Path("backups") / datetime.now().strftime("%Y%m%d_%H%M%S")
-            backup_dir.mkdir(parents=True, exist_ok=True)
-
-            for pool_name, config in self._pool_configs.items():
-                try:
-                    source_path = Path(config.db_path)
-                    backup_path = backup_dir / f"{pool_name}_{source_path.name}"
-
-                    if source_path.exists():
-                        import shutil
-                        shutil.copy2(source_path, backup_path)
-                        logger.info(f"Backed up {pool_name} to {backup_path}")
-
-                except Exception as e:
-                    logger.warning(f"Backup failed for pool {pool_name}: {e}")
-
+    def _perform_backup(self) -> dict:
+        """执行备份,返回 {ok, failed, missing} 池计数"""
+        result = {"ok": 0, "failed": 0, "missing": 0}
+        backup_dir = Path("backups") / datetime.now().strftime("%Y%m%d_%H%M%S")
+        backup_dir.mkdir(parents=True, exist_ok=True)
+        for pool_name, config in self._pool_configs.items():
+            try:
+                source_path = Path(config.db_path)
+                if not source_path.exists():
+                    result["missing"] += 1
+                    continue
+                import shutil
+                shutil.copy2(source_path, backup_dir / f"{pool_name}_{source_path.name}")
+                result["ok"] += 1
+            except Exception as e:
+                result["failed"] += 1
+                logger.warning(f"Backup failed for pool {pool_name}: {e}")
+        if result["ok"]:
             self._last_backup = datetime.now()
+        return result
 
-        except Exception as e:
-            logger.error(f"Backup operation failed: {e}")
-
-    def backup_now(self) -> None:
+    def backup_now(self) -> dict:
         """立即执行数据库备份（公开接口）
 
         包装私有方法 _perform_backup，供外部（如数据管理对话框）调用。
         """
-        self._perform_backup()
+        return self._perform_backup()
 
-    def optimize_now(self) -> None:
+    def optimize_now(self) -> dict:
         """立即执行数据库优化（检查点）（公开接口）
 
         包装私有方法 _perform_checkpoint，供外部（如数据管理对话框）调用。
         """
-        self._perform_checkpoint()
+        return self._perform_checkpoint()
 
     def _maintain_connection_pools(self) -> None:
         """维护连接池"""
@@ -2854,8 +2852,9 @@ class DatabaseService(BaseService):
             status = ?,
             updated_at = CURRENT_TIMESTAMP
         WHERE id = ?
+        RETURNING id
         """
-        
+
         params = (
             strategy_data.get('name', ''),
             strategy_data.get('description', ''),
@@ -2870,8 +2869,10 @@ class DatabaseService(BaseService):
         )
         
         with self.get_connection("analytics_duckdb") as conn:
-            conn.execute(sql, params)
-            
+            rows = conn.execute(sql, params).fetchall()
+        if not rows:
+            logger.warning(f"AI strategy not found, update no-op: {strategy_id}")
+            return False
         logger.info(f"Updated AI strategy: {strategy_id}")
         return True
 
@@ -2923,12 +2924,15 @@ class DatabaseService(BaseService):
         UPDATE ai_strategies SET
             is_active = FALSE,
             updated_at = CURRENT_TIMESTAMP
-        WHERE id = ?
+        WHERE id = ? AND is_active = TRUE
+        RETURNING id
         """
-        
+
         with self.get_connection("analytics_duckdb") as conn:
-            conn.execute(sql, (strategy_id,))
-            
+            rows = conn.execute(sql, (strategy_id,)).fetchall()
+        if not rows:
+            logger.warning(f"AI strategy not found/active, delete no-op: {strategy_id}")
+            return False
         logger.info(f"Deleted AI strategy: {strategy_id}")
         return True
 

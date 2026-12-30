@@ -50,7 +50,7 @@ class SelectionCriteria:
 class ModelSelection:
     """模型选择结果"""
     model_type: str
-    confidence: float
+    stability_score: float  # 误差一致性/稳定性未校准评分，非置信度
     weight: float
     selection_reason: str
     timestamp: datetime = None
@@ -63,7 +63,9 @@ class ModelSelection:
         """转换为字典格式"""
         return {
             'model_type': self.model_type,
-            'confidence': self.confidence,
+            'confidence': None,
+            'stability_score': self.stability_score,
+            'confidence_calibrated': False,
             'weight': self.weight,
             'selection_reason': self.selection_reason,
             'timestamp': self.timestamp.isoformat()
@@ -75,7 +77,7 @@ class RankedOption:
     """排名选项"""
     option_id: str
     total_score: float
-    confidence: float
+    stability_score: float
     rank: int
     criteria_scores: Dict[str, float]
 
@@ -182,7 +184,7 @@ class MultiCriteriaDecisionMatrix:
             return [RankedOption(
                 option_id=options[0]['model_type'],
                 total_score=options[0].get('composite_score', 0.5),
-                confidence=options[0].get('confidence', 0.5),
+                stability_score=options[0].get('stability_score', 0.0),
                 rank=1,
                 criteria_scores=options[0]
             )] if options else []
@@ -211,12 +213,12 @@ class MultiCriteriaDecisionMatrix:
         ranked_options = []
         for i, option in enumerate(options):
             total_score = weighted_scores[i]
-            confidence = option.get('confidence', 0.5)
+            confidence = option.get('stability_score', 0.0)
             
             ranked_option = RankedOption(
                 option_id=option['model_type'],
                 total_score=total_score,
-                confidence=confidence,
+                stability_score=confidence,
                 rank=i + 1,
                 criteria_scores={criteria_names[j]: normalized_matrix[i][j] 
                                for j in range(len(criteria_names))}
@@ -260,7 +262,7 @@ class MultiCriteriaDecisionMatrix:
             ranked_option = RankedOption(
                 option_id=option['model_type'],
                 total_score=option.get('composite_score', 0.5),
-                confidence=option.get('confidence', 0.5),
+                stability_score=option.get('stability_score', 0.0),
                 rank=i + 1,
                 criteria_scores=option
             )
@@ -275,7 +277,7 @@ class EnsembleBuilder:
     def __init__(self, config: Dict[str, Any]):
         self.config = config
         self.method = config.get('method', 'weighted_average')
-        self.confidence_threshold = config.get('confidence_threshold', 0.7)
+        self.score_threshold = config.get('score_threshold', config.get('confidence_threshold', 0.7))  # 未校准评分阈值
     
     def build_ensemble(self, ranked_options: List[RankedOption], 
                       criteria: SelectionCriteria) -> List[ModelSelection]:
@@ -293,12 +295,12 @@ class EnsembleBuilder:
                 # 计算权重
                 weight = self._calculate_weight(option, selected_options, i)
                 
-                # 计算置信度
-                confidence = option.confidence
+                # 未校准稳定性评分
+                confidence = option.stability_score
                 
                 selection = ModelSelection(
                     model_type=option.option_id,
-                    confidence=confidence,
+                    stability_score=confidence,
                     weight=weight,
                     selection_reason=f"基于多标准决策分析排名第{option.rank}位",
                     timestamp=datetime.now()
@@ -336,7 +338,7 @@ class EnsembleBuilder:
         # 结合总分和排名
         score_weight = option.total_score
         rank_weight = 1.0 / (index + 1)  # 排名越高权重越大
-        confidence_weight = option.confidence
+        confidence_weight = option.stability_score
         
         # 综合权重
         combined_weight = (score_weight * 0.5 + 
@@ -346,8 +348,8 @@ class EnsembleBuilder:
         return combined_weight
     
     def _confidence_weighted_weight(self, option: RankedOption) -> float:
-        """基于置信度的权重"""
-        return option.confidence
+        """基于未校准稳定性评分的权重"""
+        return option.stability_score
     
     def _rank_weighted_weight(self, option: RankedOption, index: int) -> float:
         """基于排名的权重"""
@@ -453,12 +455,13 @@ class ModelSelectionStrategy:
     def _create_default_metrics(self):
         """创建默认指标"""
         from .performance_evaluator import ModelMetrics
+        # 无实测性能时全0,不编造0.6默认分参与选型
         return ModelMetrics(
-            accuracy=0.6,
-            precision=0.6,
-            recall=0.6,
-            f1_score=0.6,
-            mape=0.4,
+            accuracy=0.0,
+            precision=0.0,
+            recall=0.0,
+            f1_score=0.0,
+            mape=0.0,
             sharpe_ratio=0.0,
             timestamp=datetime.now()
         )
@@ -491,7 +494,7 @@ class ModelSelectionStrategy:
                     'market_fit_score': market_fit_score,
                     'resource_usage_score': resource_score,
                     'composite_score': performance.composite_score,
-                    'confidence': performance.reliability_score,
+                    'stability_score': performance.reliability_score,
                     'latency': self._estimate_latency(model_type),
                     'throughput': self._estimate_throughput(model_type),
                     'memory_usage': self._estimate_memory_usage(model_type)
@@ -607,7 +610,7 @@ class ModelSelectionStrategy:
             
             selection = ModelSelection(
                 model_type=model_type,
-                confidence=0.5,
+                stability_score=0.0,
                 weight=weight,
                 selection_reason="后备模型选择",
                 timestamp=datetime.now()

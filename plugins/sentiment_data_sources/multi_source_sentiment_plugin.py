@@ -144,7 +144,7 @@ class MultiSourceSentimentPlugin(BaseSentimentPlugin):
                                if key in data.source), "default")
             weight = source_weights.get(weight_key, 0.05)
 
-            confidence = data.confidence if data.confidence else 0.5
+            confidence = data.confidence if data.confidence else 0.0  # 缺失不得补权重
             adjusted_weight = weight * confidence
 
             # VIX反向处理

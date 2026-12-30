@@ -461,7 +461,10 @@ class TestF5DisposeTradingPanel(unittest.TestCase):
     def test_do_dispose_without_trading_panel_safe(self):
         """未创建实盘交易标签页 (无 _trading_panel) 时 dispose 不抛异常"""
         panel = _build_right_panel(event_bus=MagicMock())
-        panel._do_dispose()  # 不应抛 AttributeError
+        panel._do_dispose()  # 无_trading_panel仍退订其余事件
+        assert [c.args[0].__name__ for c in
+                panel.event_bus.unsubscribe.call_args_list] == [
+            'UIDataReadyEvent', 'AnalysisCompleteEvent']
 
 
 # ===========================================================================

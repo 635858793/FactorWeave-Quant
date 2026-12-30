@@ -600,7 +600,8 @@ class IntelligentConfigManager(ImportConfigManager):
             if ai_result:
                 return {
                     'recommendations': ai_result,
-                    'confidence': ai_result.get('confidence', 0.5)
+                    'confidence': ai_result.get('confidence'),
+                    'confidence_calibrated': False,
                 }
             else:
                 return {'recommendations': {}, 'confidence': 0.0}
@@ -1478,7 +1479,7 @@ class IntelligentConfigManager(ImportConfigManager):
 
             # 生成配置哈希
             config_str = f"{config.data_source}_{config.asset_type}_{config.frequency.value}_{config.max_workers}_{config.batch_size}"
-            config_hash = hashlib.md5(config_str.encode()).hexdigest()
+            config_hash = hashlib.md5(config_str.encode(), usedforsecurity=False).hexdigest()
 
             db = UnifiedSQLiteAccess.get_instance(self.db_path)
             with db.get_connection() as conn:

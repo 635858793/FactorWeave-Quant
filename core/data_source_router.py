@@ -897,16 +897,17 @@ class DataSourceRouter:
     def _supports_data_type(self, source_id: str, data_type: DataType) -> bool:
         """判断数据源是否声明支持指定数据类型
 
-        无法获取插件信息/声明缺失时保守返回 True（不过滤），避免误伤。
+        无法确认支持时 fail-closed 返回 False，与资产类型分支一致，
+        未知源不纳入可用集（此前 fail-open 会把未知源当支持）。
         """
         try:
             adapter = self.data_sources.get(source_id)
             if adapter is None:
-                return True
+                return False
             plugin_info = adapter.get_plugin_info()
             supported = getattr(plugin_info, 'supported_data_types', None)
             if not supported:
-                return True
+                return False
             if data_type in supported:
                 return True
             # 兼容字符串声明（如 'historical_kline'）
@@ -914,7 +915,7 @@ class DataSourceRouter:
                        or (isinstance(dt, str) and dt.lower() == data_type.value.lower())
                        for dt in supported)
         except Exception:
-            return True
+            return False
 
     def has_data_source(self, source_id: str) -> bool:
         """

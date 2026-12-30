@@ -43,13 +43,13 @@ def test_0_4_unified_container():
         print('OK set_service_container()可设置统一容器')
         print('OK get_service_container()返回UnifiedServiceContainer')
         print()
-        return True
+        return
     except AssertionError:
         raise
     except Exception as e:
         print(f'FAIL: {e}')
         print()
-        return False
+        assert False, 'legacy return False'
 
 
 def test_0_1_bettafish_monitoring_registration():
@@ -82,13 +82,13 @@ def test_0_1_bettafish_monitoring_registration():
         print('OK 容器解析返回正确类型')
         print('OK 单例模式验证通过')
         print()
-        return True
+        return
     except AssertionError:
         raise
     except Exception as e:
         print(f'FAIL: {e}')
         print()
-        return False
+        assert False, 'legacy return False'
 
 
 def test_0_2_indicator_service_registration():
@@ -117,13 +117,13 @@ def test_0_2_indicator_service_registration():
         print('OK IndicatorService注册成功')
         print('OK 容器解析返回正确类型')
         print()
-        return True
+        return
     except AssertionError:
         raise
     except Exception as e:
         print(f'FAIL: {e}')
         print()
-        return False
+        assert False, 'legacy return False'
 
 
 def test_0_3_monitoring_services_registration():
@@ -162,7 +162,7 @@ def test_0_3_monitoring_services_registration():
             results.append(False)
 
     print()
-    return all(results)
+    assert (all(results)); return
 
 
 def test_1_1_gui_no_fallback():
@@ -200,7 +200,7 @@ def test_1_1_gui_no_fallback():
             all_pass = False
 
     print()
-    return all_pass
+    assert (all_pass); return
 
 
 def test_1_2_core_no_direct_instantiation():
@@ -252,7 +252,7 @@ def test_1_2_core_no_direct_instantiation():
             all_pass = False
 
     print()
-    return all_pass
+    assert (all_pass); return
 
 
 def test_service_bootstrap_new_registrations():
@@ -285,11 +285,13 @@ def test_service_bootstrap_new_registrations():
                 all_pass = False
 
         print()
-        return all_pass
+        assert (all_pass); return
+    except AssertionError:
+        raise
     except Exception as e:
         print(f'FAIL: {e}')
         print()
-        return False
+        assert False, 'legacy return False'
 
 
 def test_main_py_unified_container():
@@ -316,11 +318,13 @@ def test_main_py_unified_container():
                 all_pass = False
 
         print()
-        return all_pass
+        assert (all_pass); return
+    except AssertionError:
+        raise
     except Exception as e:
         print(f'FAIL: {e}')
         print()
-        return False
+        assert False, 'legacy return False'
 
 
 if __name__ == '__main__':

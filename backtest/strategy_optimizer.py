@@ -585,6 +585,15 @@ class StrategyParameterOptimizer:
             "overlapping_windows": step_size < test_size,
             "warnings": [],
         }
+        if warmup_bars > 0:
+            # 台账 B9: warmup 前缀含样本内 bar, factory 若在前缀内建仓,
+            # 种子仓位带入 OOS 段 (入场价/成本在样本内)。指标预热合法
+            # (PIT 已知), 仓位种子须披露, 不冒充纯 OOS 冷启动。
+            results["warnings"].append(
+                "warmup prefix is in-sample: indicator warmup is PIT-legal, "
+                "but any position seeded inside the prefix carries into "
+                "the OOS tail; OOS metrics are not cold-start pure")
+            results["warmup_position_seeding"] = True
         if step_size < test_size:
             results["warnings"].append(
                 "step_size < test_size: test windows overlap; "

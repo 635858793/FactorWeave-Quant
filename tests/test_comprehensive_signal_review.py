@@ -80,7 +80,7 @@ def test_all_signal_types():
             print(f"✓ {name}: {value} ({actual_type})")
         except Exception as e:
             print(f"✗ {name} 失败：{e}")
-            return False
+            assert False, 'legacy return False'
     
     # 测试 2: data_updated 信号（3 参数）
     print("\n【测试 2】data_updated 信号（模拟 PerformanceDataUpdateManager）")
@@ -99,7 +99,7 @@ def test_all_signal_types():
             print(f"✓ {tab_name}/{data_type}: {actual_type}")
         except Exception as e:
             print(f"✗ {tab_name}/{data_type} 失败：{e}")
-            return False
+            assert False, 'legacy return False'
     
     # 验证接收到的信号
     print("\n【测试 3】验证信号接收")
@@ -113,11 +113,11 @@ def test_all_signal_types():
     
     if len(param_signals) != len(test_cases_2params):
         print(f"✗ parameter_changed 信号数量不匹配")
-        return False
+        assert False, 'legacy return False'
     
     if len(data_signals) != len(test_cases_3params):
         print(f"✗ data_updated 信号数量不匹配")
-        return False
+        assert False, 'legacy return False'
     
     print("✓ 所有信号都正确接收")
     
@@ -143,7 +143,7 @@ def test_all_signal_types():
     print("✓ 所有测试通过！信号类型修复方案验证成功！")
     print("=" * 80)
     
-    return True
+    return
 
 
 def analyze_signal_definitions():

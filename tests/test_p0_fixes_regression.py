@@ -57,7 +57,7 @@ def test_p0_1_position_sync():
     print('OK 事件处理器已注册')
     print('OK 节流机制已实现')
     print()
-    return True
+    return
 
 
 def test_p0_2_risk_check():
@@ -95,7 +95,7 @@ def test_p0_2_risk_check():
     print('OK 风控检查方法完整')
     print('OK 返回结果格式正确')
     print()
-    return True
+    return
 
 
 def test_p0_3_vwap_model():
@@ -133,7 +133,7 @@ def test_p0_3_vwap_model():
     print('OK 随机成交模型完整')
     print('OK 固定滑点模型完整')
     print()
-    return True
+    return
 
 
 def test_backtest_with_vwap():
@@ -164,7 +164,7 @@ def test_backtest_with_vwap():
     print(f'回测完成，使用VWAP成交模型')
     print('OK 回测引擎VWAP集成正常')
     print()
-    return True
+    return
 
 
 if __name__ == '__main__':

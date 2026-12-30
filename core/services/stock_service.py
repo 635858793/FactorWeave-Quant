@@ -16,6 +16,9 @@ from ..plugin_types import AssetType
 from datetime import datetime, timedelta
 import numpy as np
 import time
+import json
+import os
+from pathlib import Path
 
 # 移除MockDataManager，使用真正的FactorWeave-Quant数据管理器
 
@@ -120,23 +123,24 @@ class StockService(CacheableService, ConfigurableService):
         """创建降级数据访问层（返回空数据）"""
         try:
             self._data_access = DataAccess()
-            self._data_access._connected = True
+            self._data_access._connected = False  # 降级层未真连接，不假报
             logger.info("Created degraded data access layer")
         except Exception as e:
             logger.error(f"Failed to create degraded data access: {e}")
 
             class DegradedDataAccess:
                 def __init__(self):
-                    self._connected = True
+                    self._connected = False
+                    self.degraded = True
 
                 def connect(self):
-                    return True
+                    return False
 
                 def disconnect(self):
                     pass
 
                 def is_connected(self):
-                    return True
+                    return False
 
                 def get_kdata(self, stock_code, period='D', count=365):
                     # 返回空DataFrame
@@ -376,7 +380,12 @@ class StockService(CacheableService, ConfigurableService):
             success = self._stock_manager.add_to_favorites(stock_code)
             if success:
                 self._favorites.add(stock_code)
-                self._save_favorites()
+                if not self._save_favorites():
+                    # 持久化失败不报成功:回滚内存状态
+                    self._favorites.discard(stock_code)
+                    self._stock_manager._favorites.discard(stock_code)
+                    logger.error(f"收藏持久化失败,已回滚: {stock_code}")
+                    return False
 
                 # 清除相关缓存
                 self._clear_stock_list_cache()
@@ -406,7 +415,11 @@ class StockService(CacheableService, ConfigurableService):
             success = self._stock_manager.remove_from_favorites(stock_code)
             if success and stock_code in self._favorites:
                 self._favorites.remove(stock_code)
-                self._save_favorites()
+                if not self._save_favorites():
+                    self._favorites.add(stock_code)
+                    self._stock_manager._favorites.add(stock_code)
+                    logger.error(f"收藏持久化失败,已回滚: {stock_code}")
+                    return False
 
                 # 清除相关缓存
                 self._clear_stock_list_cache()
@@ -537,23 +550,47 @@ class StockService(CacheableService, ConfigurableService):
             self._stock_list = []
             logger.warning("加载股票列表失败，返回空列表。请检查数据源连接。")
 
+    def _favorites_file(self) -> Path:
+        env = os.environ.get('FACTOR_FAVORITES_FILE')
+        if env:
+            return Path(env)
+        return Path(__file__).resolve().parents[2] / 'config' / 'favorites.json'
+
     def _load_favorites(self) -> None:
-        """加载收藏列表"""
+        """加载收藏列表:优先落盘文件,其次启动配置。此前只读内存
+        config dict,保存也只写内存,重启即丢却报保存成功。"""
         try:
-            # 从配置中加载收藏列表
-            favorites_list = self.get_config_value('favorites', [])
-            self._favorites = set(favorites_list)
+            f = self._favorites_file()
+            if f.exists():
+                data = json.loads(f.read_text(encoding='utf-8'))
+                favorites_list = data.get('favorites', []) if isinstance(data, dict) else data
+            else:
+                favorites_list = self.get_config_value('favorites', [])
+            self._favorites = set(favorites_list or [])
+            if self._stock_manager is not None:
+                self._stock_manager._favorites = set(self._favorites)
             logger.debug(f"Loaded {len(self._favorites)} favorites")
         except Exception as e:
             logger.error(f"Failed to load favorites: {e}")
             self._favorites = set()
 
-    def _save_favorites(self) -> None:
-        """保存收藏列表"""
+    def _save_favorites(self) -> bool:
+        """保存收藏列表到落盘文件(原子写),返回是否真持久化。"""
         try:
-            self.update_config({'favorites': list(self._favorites)})
+            f = self._favorites_file()
+            f.parent.mkdir(parents=True, exist_ok=True)
+            tmp = f.with_suffix('.tmp')
+            tmp.write_text(json.dumps({'favorites': sorted(self._favorites)},
+                                      ensure_ascii=False), encoding='utf-8')
+            tmp.replace(f)
+            try:
+                self.update_config({'favorites': list(self._favorites)})
+            except Exception:
+                pass  # 落盘已成功,内存镜像失败不误报持久化失败
+            return True
         except Exception as e:
             logger.error(f"Failed to save favorites: {e}")
+            return False
 
     def _get_stock_info(self, stock_code: str) -> Optional[Dict[str, Any]]:
         """获取股票信息"""

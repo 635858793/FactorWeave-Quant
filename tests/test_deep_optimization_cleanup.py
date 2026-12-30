@@ -85,10 +85,9 @@ def test_import_errors():
             all_failed = False
         except (ImportError, ModuleNotFoundError):
             logger.info(f"✓ 导入正确失败: {module_name}.{class_name}")
-        except Exception as e:
-            logger.info(f"✓ 导入正确失败: {module_name}.{class_name} ({type(e).__name__})")
-    
-    assert all_failed, 'deleted modules still importable'
+        # 其余异常(语法/运行时)不吞: 模块复活但导入崩必须红
+
+    assert all_failed is True, 'deleted modules still importable'
 
 
 def test_menu_bar_import():

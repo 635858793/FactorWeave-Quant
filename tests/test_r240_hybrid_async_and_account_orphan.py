@@ -36,6 +36,7 @@ import asyncio
 import sys
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import MagicMock, call
 
 import pytest
 
@@ -119,16 +120,22 @@ class TestHybridInitializeFixes:
         from core.services.hybrid_recommendation_engine import HybridRecommendationEngine
 
         engine = HybridRecommendationEngine.__new__(HybridRecommendationEngine)
-        engine._event_bus = SimpleNamespace(unsubscribe=lambda *a, **k: None)
-        engine.performance_monitor = SimpleNamespace(stop_monitoring=lambda: None)
+        engine._event_bus = SimpleNamespace(unsubscribe=MagicMock())
+        engine.performance_monitor = SimpleNamespace(stop_monitoring=MagicMock())
         engine.main_cache = None
         engine.traditional_cache = None
         engine.bettafish_cache = None
         engine.fusion_cache = None
-        engine.cache_metrics = {}
-        engine.pending_requests = {}
+        engine.cache_metrics = {'a': 1}
+        engine.pending_requests = {'r': 1}
 
-        asyncio.run(engine.shutdown())  # RED: 修复前 L938 await None TypeError
+        asyncio.run(engine.shutdown())
+        assert engine.cache_metrics == {}
+        assert engine.pending_requests == {}
+        assert engine.performance_monitor.stop_monitoring.call_count == 1
+        unsub = engine._event_bus.unsubscribe
+        assert unsub.call_count == 1
+        assert unsub.call_args[0][0].__name__ == 'HybridRecommendationRequestedEvent'
 
 
 class TestBettaFishAgentRegistration:
@@ -180,12 +187,14 @@ class TestAccountLoadFailedOrphan:
         from core.coordinators.event_coordinator import EventCoordinator
 
         coord = EventCoordinator.__new__(EventCoordinator)
-        coord._main_window_coordinator = SimpleNamespace(
-            show_message=lambda msg, level=None: None)
-
+        show = MagicMock()
+        coord._main_window_coordinator = SimpleNamespace(show_message=show)
         ev = SimpleNamespace(error="db connection refused")
-        coord._on_account_load_failed(ev)  # 不抛
-        coord._on_account_load_failed(None)  # 兜底: event=None 不抛
+        coord._on_account_load_failed(ev)
+        coord._on_account_load_failed(None)
+        assert show.call_args_list == [
+            call('账户加载失败: db connection refused', level='error'),
+            call('账户加载失败: 未知错误', level='error')]
 
     def test_T08_startup_recheck_no_raise(self):
         """启动补查: 容器无 AccountManager 时 resolve 失败被吞, 不阻断订阅流程

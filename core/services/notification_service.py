@@ -54,6 +54,7 @@ class AlertStatus(Enum):
     SENT = "sent"
     DELIVERED = "delivered"
     FAILED = "failed"
+    PARTIAL = "partial"  # 部分渠道成功,失败渠道见channel_results
     SUPPRESSED = "suppressed"
 
 
@@ -116,6 +117,7 @@ class AlertMessage:
     retry_count: int = 0
     max_retries: int = 3
     metadata: Dict[str, Any] = field(default_factory=dict)
+    channel_results: Dict[str, Dict[str, Any]] = field(default_factory=dict)
 
     @property
     def is_expired(self) -> bool:
@@ -154,7 +156,7 @@ class NotificationStats:
     dingtalk_sent: int = 0
     desktop_sent: int = 0
     sound_sent: int = 0
-    avg_delivery_time: float = 0.0
+    avg_delivery_time: Optional[float] = None  # 无渠道回执数据时为 None,不编造 0.0
     last_update: datetime = field(default_factory=datetime.now)
 
 
@@ -174,7 +176,8 @@ class NotificationHistoryRecord:
     error_message: Optional[str] = None
     retry_count: int = 0
     metadata: Dict[str, Any] = field(default_factory=dict)
-    
+    channel_results: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+
     def to_dict(self) -> Dict[str, Any]:
         """转换为字典"""
         return {
@@ -190,7 +193,8 @@ class NotificationHistoryRecord:
             'delivered_time': self.delivered_time.isoformat() if self.delivered_time else None,
             'error_message': self.error_message,
             'retry_count': self.retry_count,
-            'metadata': self.metadata
+            'metadata': self.metadata,
+            'channel_results': self.channel_results
         }
 
 
@@ -390,7 +394,7 @@ class NotificationService(BaseService):
                 self._channels["default_desktop"] = desktop_channel
                 self._channels["default_sound"] = sound_channel
 
-            logger.info("✓ Default notification channels initialized (7 channels)")
+            logger.info(f"✓ Default notification channels initialized ({len(self._channels)} channels)")
 
         except Exception as e:
             logger.error(f"Failed to initialize default channels: {e}")
@@ -790,8 +794,11 @@ class NotificationService(BaseService):
                           alert_level: AlertLevel = AlertLevel.INFO,
                           template_id: Optional[str] = None,
                           variables: Optional[Dict[str, Any]] = None,
-                          notification_config: Optional[Dict[str, Any]] = None) -> str:
-        """发送通知"""
+                          notification_config: Optional[Dict[str, Any]] = None,
+                          metadata: Optional[Dict[str, Any]] = None) -> str:
+        """入队通知,返回message_id(入队不代表送达);metadata并入notification_config"""
+        if metadata:
+            notification_config = {**(notification_config or {}), 'metadata': metadata}
         try:
             message_id = str(uuid.uuid4())
 
@@ -934,7 +941,7 @@ class NotificationService(BaseService):
             dedup_parts = []
             
             if self._dedup_config["use_content_hash"]:
-                content_hash = hashlib.md5(f"{message.title}_{message.content}".encode()).hexdigest()[:16]
+                content_hash = hashlib.md5(f"{message.title}_{message.content}".encode(), usedforsecurity=False).hexdigest()[:16]
                 dedup_parts.append(content_hash)
             else:
                 dedup_parts.append(message.title)
@@ -1011,77 +1018,93 @@ class NotificationService(BaseService):
             }
 
     def _send_message_internal(self, message: AlertMessage) -> bool:
-        """内部消息发送方法"""
+        """内部消息发送:逐渠道回执落 channel_results,部分成功记 PARTIAL"""
         try:
-            message.sent_time = datetime.now()
             success_channels = 0
+            succeeded_types = []
+            message.channel_results = {}
 
             for channel_id in message.channels:
                 channel = self.get_channel(channel_id)
                 if not channel or not channel.enabled:
+                    message.channel_results[channel_id] = {
+                        'status': 'skipped', 'error': '渠道不存在或已禁用',
+                        'ts': datetime.now().isoformat()}
                     continue
-
-                # 检查速率限制
                 if self._is_rate_limited(channel):
                     logger.warning(f"Channel {channel_id} is rate limited")
+                    message.channel_results[channel_id] = {
+                        'status': 'skipped', 'error': 'rate_limited',
+                        'ts': datetime.now().isoformat()}
                     continue
-
-                # 发送到具体渠道
                 if self._send_to_channel(message, channel):
                     success_channels += 1
+                    succeeded_types.append(channel.notification_type)
                     channel.send_count += 1
                     channel.last_sent = datetime.now()
+                    message.channel_results[channel_id] = {
+                        'status': 'sent', 'error': None,
+                        'ts': datetime.now().isoformat()}
+                else:
+                    message.channel_results[channel_id] = {
+                        'status': 'failed', 'error': '渠道发送返回失败',
+                        'ts': datetime.now().isoformat()}
 
-            # 更新消息状态
-            # R240-P1-2: 写锁补全 — _notification_stats 读路径 (L1603-1607) 在
-            # _service_lock 内, 写路径原无锁 → 竞态 (子智能体 D 新增发现 P2)
+            failed_channels = len(message.channels) - success_channels
             with self._service_lock:
                 if success_channels > 0:
-                    message.status = AlertStatus.SENT
-                    message.delivered_time = datetime.now()
+                    # 只认 SENT/PARTIAL:无投递回执不冒充 DELIVERED
+                    message.status = (AlertStatus.SENT if failed_channels == 0
+                                      else AlertStatus.PARTIAL)
+                    message.sent_time = datetime.now()
                     self._notification_stats.total_sent += 1
-                    self._notification_stats.total_delivered += 1
-
-                    # 更新分类统计
-                    if any(ch.notification_type == NotificationType.EMAIL for ch_id in message.channels for ch in [self.get_channel(ch_id)] if ch):
-                        self._notification_stats.email_sent += 1
-                    if any(ch.notification_type == NotificationType.SMS for ch_id in message.channels for ch in [self.get_channel(ch_id)] if ch):
-                        self._notification_stats.sms_sent += 1
-                    if any(ch.notification_type == NotificationType.WEBHOOK for ch_id in message.channels for ch in [self.get_channel(ch_id)] if ch):
-                        self._notification_stats.webhook_sent += 1
-                    if any(ch.notification_type == NotificationType.DINGTALK for ch_id in message.channels for ch in [self.get_channel(ch_id)] if ch):
-                        self._notification_stats.dingtalk_sent += 1
-                    if any(ch.notification_type == NotificationType.DESKTOP for ch_id in message.channels for ch in [self.get_channel(ch_id)] if ch):
-                        self._notification_stats.desktop_sent += 1
-                    if any(ch.notification_type == NotificationType.SOUND for ch_id in message.channels for ch in [self.get_channel(ch_id)] if ch):
-                        self._notification_stats.sound_sent += 1
-
-                    # 记录历史
-                    self._add_to_history(message, success=True)
-
-                    logger.info(f"Message sent successfully: {message.message_id}")
-                    return True
-                else:
-                    message.status = AlertStatus.FAILED
-                    message.retry_count += 1
-                    self._notification_stats.total_failed += 1
-                
-                # 记录历史
+                    # 分类统计按实际成功渠道逐个计(同类型多渠道不去重)
+                    for t in succeeded_types:
+                        attr = {NotificationType.EMAIL: 'email_sent',
+                                NotificationType.SMS: 'sms_sent',
+                                NotificationType.WEBHOOK: 'webhook_sent',
+                                NotificationType.DINGTALK: 'dingtalk_sent',
+                                NotificationType.DESKTOP: 'desktop_sent',
+                                NotificationType.SOUND: 'sound_sent'}.get(t)
+                        if attr:
+                            setattr(self._notification_stats, attr,
+                                    getattr(self._notification_stats, attr) + 1)
+                    self._add_to_history(
+                        message, success=failed_channels == 0,
+                        error_message=None if failed_channels == 0 else
+                        f"部分渠道失败: {[c for c, r in message.channel_results.items() if r['status'] != 'sent']}")
+                    logger.info(f"Message sent ({message.status.value}): {message.message_id}")
+                    if failed_channels and message.retry_count < message.max_retries:
+                        # 只重发失败渠道,不重复打扰已成功渠道
+                        message.retry_count += 1
+                        message.channels = [c for c, r in message.channel_results.items()
+                                            if r['status'] == 'failed']
+                        if message.channels:
+                            with self._message_lock:
+                                self._pending_messages.append(message)
+                    return failed_channels == 0
+                message.status = AlertStatus.FAILED
+                message.retry_count += 1
+                self._notification_stats.total_failed += 1
                 self._add_to_history(message, success=False, error_message="所有渠道发送失败")
-
-                # 重试逻辑
                 if message.retry_count < message.max_retries:
                     with self._message_lock:
                         self._pending_messages.append(message)
                     logger.warning(f"Message failed, will retry: {message.message_id}")
                 else:
                     logger.error(f"Message failed permanently: {message.message_id}")
-
                 return False
 
         except Exception as e:
             logger.error(f"Failed to send message {message.message_id}: {e}")
             message.status = AlertStatus.FAILED
+            # 异常路径补账:不让失败被统计吞掉
+            try:
+                with self._service_lock:
+                    self._notification_stats.total_failed += 1
+                self._add_to_history(message, success=False, error_message=str(e))
+            except Exception:
+                pass
             return False
 
     def _is_rate_limited(self, channel: NotificationChannel) -> bool:
@@ -1189,9 +1212,12 @@ class NotificationService(BaseService):
                 with smtplib.SMTP(smtp_server, smtp_port) as server:
                     server.starttls()
                     server.login(username, password)
-                    server.send_message(msg)
+                    refused = server.send_message(msg)
                     server.quit()
-                
+
+                if refused:
+                    logger.error(f"Email partially refused: {sorted(refused)}")
+                    return False
                 logger.info(f"Email notification sent: {message.title} to {len(to_emails)} recipients")
                 return True
             else:
@@ -1403,7 +1429,7 @@ class NotificationService(BaseService):
                                 tray_icon = widget._system_tray_icon
                                 break
                     
-                    if tray_icon and tray_icon.isVisible():
+                    if tray_icon and tray_icon.isVisible() and tray_icon.supportsMessages():
                         icon = QSystemTrayIcon.Information
                         if message.alert_level == AlertLevel.CRITICAL:
                             icon = QSystemTrayIcon.Critical
@@ -1439,12 +1465,21 @@ class NotificationService(BaseService):
                     logger.error(f"Failed to show desktop notification: {e}")
                     return False
             
+            # 跨线程排队不等于已显示:无同步回执不得报成功
             if QApplication.instance() and QApplication.instance().thread() != threading.current_thread():
-                QTimer.singleShot(0, show_notification)
-            else:
-                show_notification()
-            
-            return True
+                result_box = {}
+                done = threading.Event()
+                def _run():
+                    try:
+                        result_box['ok'] = show_notification()
+                    finally:
+                        done.set()
+                QTimer.singleShot(0, _run)
+                if not done.wait(timeout=5):
+                    logger.error("Desktop notification queued but not confirmed within 5s")
+                    return False
+                return bool(result_box.get('ok'))
+            return bool(show_notification())
             
         except ImportError:
             logger.warning("PyQt5 not available for desktop notification")
@@ -1467,24 +1502,30 @@ class NotificationService(BaseService):
                 try:
                     from win10toast import ToastNotifier
                     toaster = ToastNotifier()
-                    toaster.show_toast(title, content, duration=duration // 1000, threaded=True)
+                    toaster.show_toast(title, content, duration=duration // 1000, threaded=False)
                     logger.info(f"Windows toast notification sent: {message.title}")
                     return True
                 except ImportError:
                     pass
             elif system == "Darwin":
                 # R3: argv-passed, no AppleScript string interpolation injection
-                subprocess.run([
+                r = subprocess.run([
                     'osascript', '-e',
                     'on run argv\ndisplay notification (item 1 of argv) with title (item 2 of argv)\nend run',
                     content, title
                 ], check=False, timeout=10)
+                if r.returncode != 0:
+                    logger.error(f"macOS notification failed rc={r.returncode}")
+                    return False
                 logger.info(f"macOS notification sent: {message.title}")
                 return True
             elif system == "Linux":
-                subprocess.run([
+                r = subprocess.run([
                     'notify-send', title, content
                 ], check=False, timeout=10)
+                if r.returncode != 0:
+                    logger.error(f"Linux notification failed rc={r.returncode}")
+                    return False
                 logger.info(f"Linux notification sent: {message.title}")
                 return True
             
@@ -1556,6 +1597,9 @@ class NotificationService(BaseService):
                                     logger.warning(f"Failed to play custom sound: {e}, using default")
                             
                             beep_params = get_beep_params(message.alert_level)
+                            if not beep_params:
+                                logger.info("Sound configured silent, not played")
+                                return False
                             for freq, duration in beep_params:
                                 winsound.Beep(freq, duration)
                             
@@ -1569,18 +1613,24 @@ class NotificationService(BaseService):
                     elif system == "Darwin":
                         import subprocess
                         if custom_sound_path and sound_type == "自定义声音文件":
-                            subprocess.run(['afplay', custom_sound_path], check=False, timeout=15)
+                            r = subprocess.run(['afplay', custom_sound_path], check=False, timeout=15)
                         else:
-                            subprocess.run(['afplay', '/System/Library/Sounds/Glass.aiff'], check=False, timeout=15)
+                            r = subprocess.run(['afplay', '/System/Library/Sounds/Glass.aiff'], check=False, timeout=15)
+                        if r.returncode != 0:
+                            logger.error(f"macOS sound failed rc={r.returncode}")
+                            return False
                         logger.info(f"macOS sound notification played: {message.title}")
                         return True
                     
                     elif system == "Linux":
                         import subprocess
                         if custom_sound_path and sound_type == "自定义声音文件":
-                            subprocess.run(['aplay', '-q', custom_sound_path], check=False, timeout=15)
+                            r = subprocess.run(['aplay', '-q', custom_sound_path], check=False, timeout=15)
                         else:
-                            subprocess.run(['aplay', '-q', '/usr/share/sounds/alsa/Front_Center.wav'], check=False, timeout=15)
+                            r = subprocess.run(['aplay', '-q', '/usr/share/sounds/alsa/Front_Center.wav'], check=False, timeout=15)
+                        if r.returncode != 0:
+                            logger.error(f"Linux sound failed rc={r.returncode}")
+                            return False
                         logger.info(f"Linux sound notification played: {message.title}")
                         return True
                     
@@ -1591,10 +1641,17 @@ class NotificationService(BaseService):
                     logger.error(f"Failed to play sound in thread: {e}")
                     return False
             
-            sound_thread = threading.Thread(target=play_sound, daemon=True)
+            # 线程启动不等于已播放:join取真实结果再计数
+            result_box = {}
+            def _play():
+                result_box['ok'] = play_sound()
+            sound_thread = threading.Thread(target=_play, daemon=True)
             sound_thread.start()
-            
-            return True
+            sound_thread.join(timeout=20)
+            if sound_thread.is_alive():
+                logger.error("Sound notification not confirmed within 20s")
+                return False
+            return bool(result_box.get('ok'))
             
         except Exception as e:
             logger.error(f"Failed to send sound notification: {e}")
@@ -1636,7 +1693,8 @@ class NotificationService(BaseService):
                 delivered_time=message.delivered_time,
                 error_message=error_message,
                 retry_count=message.retry_count,
-                metadata=message.metadata
+                metadata=message.metadata,
+                channel_results=dict(getattr(message, 'channel_results', {}) or {})
             )
             
             with self._history_lock:
@@ -1710,6 +1768,7 @@ class NotificationService(BaseService):
             
             # 统计
             success_count = sum(1 for r in records if r.status == AlertStatus.SENT)
+            partial_count = sum(1 for r in records if r.status == AlertStatus.PARTIAL)
             failed_count = sum(1 for r in records if r.status == AlertStatus.FAILED)
             suppressed_count = sum(1 for r in records if r.status == AlertStatus.SUPPRESSED)
             
@@ -1720,10 +1779,12 @@ class NotificationService(BaseService):
                 level_distribution[level] = level_distribution.get(level, 0) + 1
             
             # 渠道分布
+            # 按逐渠道真实回执计数,不按声明渠道编造发送量
             channel_distribution = {}
             for r in records:
-                for ch in r.channels:
-                    channel_distribution[ch] = channel_distribution.get(ch, 0) + 1
+                for ch, res in (getattr(r, 'channel_results', {}) or {}).items():
+                    if isinstance(res, dict) and res.get('status') == 'sent':
+                        channel_distribution[ch] = channel_distribution.get(ch, 0) + 1
             
             # 最近24小时
             recent_24h = datetime.now() - timedelta(hours=24)
@@ -1732,6 +1793,7 @@ class NotificationService(BaseService):
             return {
                 'total_count': len(records),
                 'success_count': success_count,
+                'partial_count': partial_count,
                 'failed_count': failed_count,
                 'suppressed_count': suppressed_count,
                 'level_distribution': level_distribution,

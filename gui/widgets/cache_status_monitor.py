@@ -1189,11 +1189,16 @@ class CacheStatusMonitor(QWidget):
                 if self.cache_service:
                     # 清除所有命名空间的缓存
                     namespaces = self.cache_service.list_namespaces()
+                    cleared = 0; failed = []
                     for ns in namespaces:
-                        self.cache_service.clear_namespace(ns)
+                        n = self.cache_service.clear_namespace(ns)
+                        if n is None or n < 0: failed.append(ns)
+                        else: cleared += n
 
-                if self.cache_service:
-                    QMessageBox.information(self, "清除完成", "缓存已成功清除")
+                if self.cache_service and failed:
+                    QMessageBox.warning(self, "部分失败", f"已清除 {cleared} 条，以下命名空间清除失败: {', '.join(failed)}")
+                elif self.cache_service:
+                    QMessageBox.information(self, "清除完成", f"缓存已成功清除（{cleared} 条）")
                 else:
                     QMessageBox.warning(self, "未接入", "缓存服务未接入，未清除")
                 logger.info("用户手动清除了缓存")
@@ -1238,8 +1243,11 @@ class CacheStatusMonitor(QWidget):
 
             success = self.cache_service.update_config(config)
             if success:
-                self.cache_service.save_config_to_db('default', 'ui_user')
-                QMessageBox.information(self, "配置成功", "缓存策略配置已成功应用并保存")
+                saved = self.cache_service.save_config_to_db('default', 'ui_user')
+                if saved:
+                    QMessageBox.information(self, "配置成功", "缓存策略配置已成功应用并保存")
+                else:
+                    QMessageBox.warning(self, "部分成功", "缓存策略配置已应用,但保存到数据库失败,重启后将丢失")
                 logger.info(f"应用缓存策略配置: {config}")
                 self._refresh_strategy_status()
             else:
@@ -1269,10 +1277,18 @@ class CacheStatusMonitor(QWidget):
                 'max_size_l2': 50000,
                 'default_ttl_minutes': 120
             }
-            self.cache_service.update_config(default_config)
-            self.cache_service.save_config_to_db('default', 'ui_reset')
-
-        QMessageBox.information(self, "重置完成", "策略配置已重置为默认值")
+            try:
+                updated = self.cache_service.update_config(default_config)
+                saved = self.cache_service.save_config_to_db('default', 'ui_reset')
+            except Exception as e:
+                show_user_error(self, "重置失败", e, context='策略配置重置失败:', level='critical')
+                return
+            if updated is False or saved is False:
+                QMessageBox.warning(self, "重置未完成", "界面已重置为默认值，但后端配置未确认保存")
+                return
+            QMessageBox.information(self, "重置完成", "策略配置已重置为默认值并保存")
+        else:
+            QMessageBox.warning(self, "重置未完成", "缓存服务不可用，仅界面控件已重置为默认值，后端未生效")
 
     def _format_bytes(self, bytes_value: int) -> str:
         """格式化字节数"""

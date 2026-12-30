@@ -27,10 +27,10 @@ from core.security.url_validator import SSRFBlockedError, assert_safe_url as _uv
 def _assert_webhook_url_safe(url: str) -> bool:
     """Webhook URL 安全校验 (R240-P0, L299/L390 sink 接入)
 
-    webhook_url 来自用户配置 (半可信), 用 dns_resolve=False 仅 IP 层黑名单
-    (防误配/防配置注入), 不引入 DNS 依赖以免告警功能因解析失败中断.
+    webhook_url 来自用户配置 (半可信), strict + DNS 解析校验 (台账 S5:
+    域名解析到内网此前完全不查); 解析失败 fail-closed 拦截告警发送.
     """
-    _uv_assert(url, dns_resolve=False, mode="strict")
+    _uv_assert(url, dns_resolve=True, mode="strict")
     return True
 
 

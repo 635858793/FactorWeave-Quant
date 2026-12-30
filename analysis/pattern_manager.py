@@ -90,7 +90,7 @@ class PatternManager:
 
                 try:
                     cursor.execute(
-                        'ALTER TABLE pattern_types ADD COLUMN success_rate REAL DEFAULT 0.7')
+                        'ALTER TABLE pattern_types ADD COLUMN success_rate REAL')  # 无实测NULL,不默认0.7编造
                 except sqlite3.OperationalError:
                     pass
 
@@ -141,6 +141,22 @@ class PatternManager:
                     CREATE INDEX IF NOT EXISTS idx_pattern_history_stock 
                     ON pattern_history(stock_code)
                 ''')
+
+                # 存量种子 success_rate(0.6~0.8/默认0.7)无实测来源且无回写方,
+                # 无已结算历史样本的形态一律清为NULL,防编造成功率继续展示
+                try:
+                    cursor.execute('''
+                        UPDATE pattern_types SET success_rate = NULL
+                        WHERE success_rate IS NOT NULL
+                          AND english_name NOT IN (
+                              SELECT pattern_type FROM pattern_history
+                              WHERE is_successful IS NOT NULL)
+                          AND name NOT IN (
+                              SELECT pattern_type FROM pattern_history
+                              WHERE is_successful IS NOT NULL)
+                    ''')
+                except sqlite3.OperationalError:
+                    pass
 
                 # 创建通达信形态导入表
                 cursor.execute('''
@@ -581,7 +597,7 @@ for i in range(len(kdata)):
         condition = {python_code}
         
         if condition:
-            confidence = 0.6  # 默认置信度
+            confidence = 0.0  # 无形态证据不编造
             datetime_val = str(kdata.iloc[i]['datetime']) if 'datetime' in kdata.columns else None
             
             result = create_result(
