@@ -2198,6 +2198,24 @@ class MiddlePanel(BasePanel):
                     stat['趋势判定'] = "震荡区间"
                 if std_ret >= _cfg.get('extreme_volatility', 9):  # 日收益标准差(%)达阈值
                     stat['波动判定'] = "极端波动"
+                # score_weights 接线: 加权评分 (因子归一口径明示, 权重归一)
+                _w = _cfg.get('score_weights') or {}
+                _sharpe = (returns.mean() / returns.std() * (252 ** 0.5)
+                           if len(returns) > 1 and returns.std() else 0.0)
+                _factors = {
+                    'ret': max(-1.0, min(1.0, ret / 100.0)),
+                    'up_ratio': up_ratio / 100.0,
+                    'mdd': -max_drawdown / 100.0,
+                    'vol': -min(volatility / 100.0, 1.0),
+                    'turnover': 0.0,
+                    'volatility_vol': 0.0,
+                    'skew': max(-1.0, min(1.0, float(returns.skew() or 0.0))) if len(returns) > 2 else 0.0,
+                    'sharpe': max(-1.0, min(1.0, float(_sharpe) / 3.0)),
+                }
+                _wsum = sum(abs(float(_w.get(k, 0) or 0)) for k in _factors)
+                if _wsum > 0:
+                    stat['加权评分'] = round(sum(
+                        _factors[k] * float(_w.get(k, 0) or 0) for k in _factors) / _wsum, 4)
                 if -max_drawdown <= _cfg.get('max_drawdown', -15):
                     stat['回撤判定'] = f"回撤超阈值（{_cfg.get('max_drawdown', -15)}%）"
             except Exception as _e:

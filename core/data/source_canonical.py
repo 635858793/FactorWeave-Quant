@@ -15,18 +15,39 @@ _ALIASES = {
     "baostock": "data_sources.stock.baostock_plugin",
     "yahoo": "data_sources.stock.yahoo_plugin",
     "Yahoo Finance": "data_sources.stock.yahoo_plugin",
-    "level2": "data_sources.stock.level2_plugin",
+    "level2": "data_sources.stock.level2_realtime_plugin",
+    "tencent": "data_sources.stock.tencent_plugin",
+    "腾讯": "data_sources.stock.tencent_plugin",
+    "miniqmt": "data_sources.stock.miniqmt_plugin",
+    "coinbase": "data_sources.crypto.coinbase_plugin",
     "huobi": "data_sources.crypto.huobi_plugin",
     "binance": "data_sources.crypto.binance_plugin",
     "okx": "data_sources.crypto.okx_plugin",
+    "tushare": "data_sources.stock.tushare_plugin",
+    "AKShare数据源插件": "data_sources.stock.akshare_plugin",
+    "东方财富股票数据源插件": "data_sources.stock.eastmoney_plugin",
+    "东方财富股票数据源": "data_sources.stock.eastmoney_plugin",
+    "新浪股票数据源": "data_sources.stock.sina_plugin",
+    "通达信股票数据源插件": "data_sources.stock.tongdaxin_plugin",
+    "腾讯股票数据源": "data_sources.stock.tencent_plugin",
 }
 
 
 def canonical_source(name):
+    if name is None:
+        return name
+    # NaN 制造伪源 'nan' 入库: fail-closed 返回 None
+    try:
+        if name != name:
+            return None
+    except Exception:
+        pass
     if not name:
         return name
     s = str(name).strip()
-    return _ALIASES.get(s, s)
+    if s.lower() in ("nan", "none", "null", ""):
+        return None
+    return _ALIASES.get(s, _ALIASES.get(s.lower(), s))
 
 
 def same_source(a, b):

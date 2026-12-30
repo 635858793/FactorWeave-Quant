@@ -1672,7 +1672,9 @@ class StrategyService(BaseService):
             opt_params = optimization_task.optimization_params
             algorithm = opt_params.get('algorithm', 'grid_search')
             target_metric = opt_params.get('target_metric', 'total_return')
-            param_ranges = opt_params.get('parameter_ranges', {})
+            param_ranges = opt_params.get('parameter_ranges') or opt_params.get('param_ranges') or {}
+            if isinstance(param_ranges, list):  # GUI 传 [{name,min,max,step,type}]
+                param_ranges = {r['name']: r for r in param_ranges if isinstance(r, dict) and r.get('name')}
 
             # 执行优化算法
             if algorithm == 'grid_search':
@@ -2171,7 +2173,10 @@ class StrategyService(BaseService):
         return {
             'best_parameters': task.best_parameters,
             'best_performance': task.best_performance,
-            'optimization_history': task.optimization_history
+            'optimization_history': task.optimization_history,
+            # 全量数据选参无 OOS 复评: 样本内最优必须明示
+            'evaluation_scope': 'in_sample',
+            'oos_validated': False,
         }
 
     def cancel_optimization(self, task_id: str) -> bool:
@@ -2216,10 +2221,12 @@ class StrategyService(BaseService):
                 'task_id': task_id,
                 'strategy_id': task.strategy_config.strategy_id,
                 'status': task.status.value,
-                'best_params': task.best_params,
-                'best_metric_value': task.best_metric_value,
+                'best_params': task.best_parameters,
+                'best_metric_value': (task.best_performance or {}).get(task.optimization_params.get('target_metric', 'total_return')),
+                'evaluation_scope': 'in_sample',
+                'oos_validated': False,
                 'target_metric': task.optimization_params.get('target_metric', 'total_return'),
-                'total_iterations': len(task.iteration_history),
+                'total_iterations': len(task.optimization_history),
                 'started_at': task.started_at.isoformat() if task.started_at else None,
                 'completed_at': task.completed_at.isoformat() if task.completed_at else None,
                 'duration_seconds': (task.completed_at - task.started_at).total_seconds() if task.started_at and task.completed_at else None

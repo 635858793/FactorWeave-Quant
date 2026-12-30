@@ -140,7 +140,12 @@ class SecurityMiddleware:
                         v = data.get(key)
                         if isinstance(v, (list, tuple)):
                             n = max(n, len(v))
-                return max(1, -(-min(n, 50) // 10))  # handler 截断50候选, 计量同口径
+                # hybrid stock_codes 上限500不截断50; recommend省略候选评估全部(≤200)
+                if path == "/api/hybrid/recommendation":
+                    return max(1, -(-min(n, 500) // 10))
+                if n == 0:
+                    return 20  # 省略候选=评估全部策略上限200
+                return max(1, -(-min(n, 50) // 10))
             except Exception:
                 return 1
         if path != "/api/ai/optimize_params":
@@ -151,6 +156,8 @@ class SecurityMiddleware:
                 return 1
             space = data.get("param_space", {"fast": [5, 10], "slow": [20, 50]})
             if not isinstance(space, dict) or not space:
+                return 1
+            if len(space) > 20:
                 return 1
             combos = 1
             for values in space.values():

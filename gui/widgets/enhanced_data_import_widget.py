@@ -3134,8 +3134,7 @@ class EnhancedDataImportWidget(QWidget):
             from core.services.incremental_data_analyzer import DownloadStrategy
 
             if self.download_service is not None:
-                # 设置间隙填充策略
-                self.download_service.set_download_strategy(DownloadStrategy.GAP_FILL)
+                # 策略由 download_incremental_data(strategy=...) 透传
 
                 # 开始下载（使用异步方式，避免阻塞UI）
                 from utils.async_utils import run_async_safe
@@ -3194,8 +3193,7 @@ class EnhancedDataImportWidget(QWidget):
             from core.services.incremental_data_analyzer import DownloadStrategy
 
             if self.download_service is not None:
-                # 设置最新数据策略
-                self.download_service.set_download_strategy(DownloadStrategy.LATEST_ONLY)
+                # 策略由 download_incremental_data(strategy=...) 透传
 
                 # 开始下载（使用异步方式，避免阻塞UI）
                 from utils.async_utils import run_async_safe
