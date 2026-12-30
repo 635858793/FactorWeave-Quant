@@ -1,4 +1,5 @@
 import asyncio
+import math
 import numpy as np
 import pandas as pd
 from typing import Dict, List, Optional, Tuple, Any, Union
@@ -65,6 +66,7 @@ class AdvancedRiskMetrics:
     # 行为金融风险
     herding_risk: float = 0.0  # 羊群效应风险
     sentiment_risk: float = 0.0  # 情绪风险
+    assessed: bool = False  # 默认未评估,全零不冒充零风险
 
 
 @dataclass
@@ -231,11 +233,17 @@ class AdvancedRiskControlService:
                 return
 
             basic_risk_metrics = await self._calculate_basic_risk_metrics(market_data)
+            if not basic_risk_metrics:
+                logger.warning("基础风险指标为空,跳过本轮(不以零分冒充低风险牛市)")
+                return
             
             # 计算高级风险指标
             advanced_risk_metrics = await self._calculate_advanced_risk_metrics(
                 market_data, basic_risk_metrics
             )
+            if not getattr(advanced_risk_metrics, 'assessed', False):
+                logger.warning("高级风险未评估,跳过本轮(不以全零冒充零风险中性)")
+                return
             
             # 检测市场状态
             market_regime = self._detect_market_regime(market_data, advanced_risk_metrics)
@@ -296,7 +304,9 @@ class AdvancedRiskControlService:
 
         return {
             'timestamp': datetime.now(),
+            # 多股同刻报价是截面,不是时序;标注口径防下游diff冒充收益序列
             'prices': prices,
+            'prices_basis': 'cross_sectional_quotes',
             'volumes': volumes if volumes else [0.0] * len(prices),
             'volatilities': volatilities if volatilities else [0.0] * len(prices),
             'indices': {}
@@ -308,7 +318,12 @@ class AdvancedRiskControlService:
             prices = market_data.get('prices', [])
             if not prices:
                 return {}
-            
+            # VaR/波动须时序价格;截面报价diff是股价高低差,冒充收益全错
+            if market_data.get('prices_basis') != 'time_series':
+                logger.warning("价格序列非时序口径(%s),基础风险指标未评估",
+                               market_data.get('prices_basis'))
+                return {}
+
             # 计算收益率
             returns = np.diff(np.log(prices))
             
@@ -384,9 +399,9 @@ class AdvancedRiskControlService:
                     avg_correlation = np.mean(correlation_matrix[np.triu_indices_from(correlation_matrix, k=1)])
                     advanced_metrics.correlation_breakdown = 1 - avg_correlation
                 except Exception:
-                    advanced_metrics.correlation_breakdown = 0
+                    advanced_metrics.correlation_breakdown = 1.0  # 未知按最高
             else:
-                advanced_metrics.correlation_breakdown = 0
+                advanced_metrics.correlation_breakdown = 1.0  # 样本不足未知按最高
             
             # 流动性风险
             volumes = market_data.get('volumes', [])
@@ -417,7 +432,13 @@ class AdvancedRiskControlService:
             # 行为金融风险指标
             advanced_metrics.herding_risk = self._calculate_herding_risk(market_data)
             advanced_metrics.sentiment_risk = self._calculate_sentiment_risk(market_data)
-            
+            # 任一加权字段非有限整轮未评估, 不自报 assessed+LOW
+            _fields = ('cvar','drawdown_risk','tail_risk','correlation_breakdown',
+                       'liquidity_at_risk','volatility_forecast','herding_risk',
+                       'sentiment_risk','entropic_risk','spectral_risk')
+            advanced_metrics.assessed = all(
+                isinstance(getattr(advanced_metrics, f, None), (int, float))
+                and math.isfinite(getattr(advanced_metrics, f)) for f in _fields)
             return advanced_metrics
             
         except Exception as e:
@@ -431,7 +452,7 @@ class AdvancedRiskControlService:
             volumes = market_data.get('volumes', [])
             
             if len(prices) < 2 or len(volumes) < 2:
-                return 0.0
+                return 1.0  # 未知按最高风险,不冒充零风险
             
             # 计算价格和成交量的相关性
             try:
@@ -440,11 +461,11 @@ class AdvancedRiskControlService:
                 herding_indicator = abs(correlation)
                 return min(herding_indicator, 1.0)
             except Exception:
-                return 0.0
+                return 1.0  # 未知按最高风险,不冒充零风险
             
         except Exception as e:
             logger.error(f"计算羊群效应风险失败: {e}")
-            return 0.0
+            return 1.0  # 未知按最高风险,不冒充零风险
     
     def _calculate_sentiment_risk(self, market_data: Dict[str, Any]) -> float:
         """计算情绪风险"""
@@ -453,7 +474,7 @@ class AdvancedRiskControlService:
             volatilities = market_data.get('volatilities', [])
             
             if len(prices) < 3 or len(volatilities) < 3:
-                return 0.0
+                return 1.0  # 未知按最高风险,不冒充零风险
             
             # 价格动量
             momentum = (prices[-1] - prices[-3]) / prices[-3]
@@ -468,7 +489,7 @@ class AdvancedRiskControlService:
             
         except Exception as e:
             logger.error(f"计算情绪风险失败: {e}")
-            return 0.0
+            return 1.0  # 未知按最高风险,不冒充零风险
     
     def _detect_market_regime(self, market_data: Dict[str, Any], 
                             advanced_metrics: AdvancedRiskMetrics) -> MarketRegime:
@@ -485,14 +506,14 @@ class AdvancedRiskControlService:
                 return MarketRegime.BEAR
             elif correlation_breakdown > 0.7:
                 return MarketRegime.BEAR
-            elif volatility < 0.15 and drawdown > -0.02:
+            elif 0 < volatility < 0.15 and drawdown > -0.02:
                 return MarketRegime.BULL
             else:
                 return MarketRegime.NEUTRAL
                 
         except Exception as e:
             logger.error(f"检测市场状态失败: {e}")
-            return MarketRegime.NEUTRAL
+            return MarketRegime.VOLATILE  # 未知按高波动,不冒充中性
     
     def _calculate_overall_risk_score(self, advanced_metrics: AdvancedRiskMetrics) -> float:
         """计算综合风险评分"""
@@ -525,15 +546,19 @@ class AdvancedRiskControlService:
                 'spectral_risk': abs(advanced_metrics.spectral_risk)
             }
             
+            if not getattr(advanced_metrics, 'assessed', False) or any(
+                    not (isinstance(v, (int, float)) and math.isfinite(v))
+                    for v in risk_values.values()):
+                return 1.0  # 未评估/NaN 按最高风险
             # 计算加权风险评分
-            total_score = sum(weights[key] * min(risk_values[key], 1.0) 
+            total_score = sum(weights[key] * min(risk_values[key], 1.0)
                             for key in weights.keys())
             
             return min(total_score, 1.0)
             
         except Exception as e:
             logger.error(f"计算综合风险评分失败: {e}")
-            return 0.5
+            return 1.0  # 评估失败按最高风险,不冒充中性
     
     async def _update_ml_models(self):
         """更新机器学习模型"""
@@ -627,6 +652,8 @@ class AdvancedRiskControlService:
             
             latest_data = self.risk_data_history[-1]
             risk_score = latest_data['risk_score']
+            if not (isinstance(risk_score, (int, float)) and math.isfinite(risk_score)):
+                risk_score = 1.0  # NaN 不落入正常风险中性调整
             market_regime = latest_data['market_regime']
             advanced_metrics = latest_data['advanced_risk_metrics']
             
@@ -738,8 +765,12 @@ class AdvancedRiskControlService:
             
             latest_data = self.risk_data_history[-1]
             
+            _assessed = bool(getattr(latest_data['advanced_risk_metrics'], 'assessed', False))
+            _age = (datetime.now() - latest_data['timestamp']).total_seconds()
             assessment = {
-                'status': 'success',
+                'status': 'success' if _assessed else 'degraded',
+                'assessed': _assessed,
+                'data_age_seconds': _age,
                 'timestamp': latest_data['timestamp'].isoformat(),
                 'risk_score': latest_data['risk_score'],
                 'risk_level': self._get_risk_level(latest_data['risk_score']),
@@ -771,7 +802,9 @@ class AdvancedRiskControlService:
             return {'status': 'error', 'message': str(e)}
     
     def _get_risk_level(self, risk_score: float) -> str:
-        """根据风险评分确定风险等级"""
+        """根据风险评分确定风险等级; 非有限按最高"""
+        if not (isinstance(risk_score, (int, float)) and math.isfinite(risk_score)):
+            return RiskLevel.CRITICAL.value
         if risk_score >= 0.8:
             return RiskLevel.CRITICAL.value
         elif risk_score >= 0.6:
@@ -808,8 +841,9 @@ class AdvancedRiskControlService:
             prediction = self.ml_models['risk_prediction'].predict(X_scaled)[0]
             
             # 计算置信度
-            train_score = self.model_performance.get('risk_prediction', {}).get('test_score', 0.5)
-            confidence = max(0.1, min(0.95, train_score))
+            train_score = self.model_performance.get('risk_prediction', {}).get('test_score')
+            # 无实测test_score不补0.5冒充置信,未知记0
+            confidence = max(0.0, min(0.95, train_score)) if train_score is not None else 0.0
             
             # 获取特征重要性
             feature_importance = dict(zip(

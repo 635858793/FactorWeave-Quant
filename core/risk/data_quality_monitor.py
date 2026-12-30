@@ -163,7 +163,12 @@ class DataQualityMonitor:
         """
         try:
             context = context or {}
-            
+            # 类型别名归一:插件枚举 historical_kline 等曾掉进 unknown 口径,
+            # accuracy/validity 硬封顶不触发,全零K线评 0.93 good。
+            _alias = {"historical_kline": "kline", "kline_data": "kline",
+                      "real_time_data": "real_time", "realtime": "real_time"}
+            data_type = _alias.get(str(data_type).lower(), str(data_type).lower())
+
             if isinstance(data, pd.DataFrame):
                 return self._evaluate_dataframe_quality(data, data_type, context)
             elif isinstance(data, list):
@@ -251,15 +256,22 @@ class DataQualityMonitor:
                 "检查数据格式和字段映射"
             ))
         
-        # 4. 时效性评估
+        # 4. 时效性评估:回填无期望截止日时未评估,不编造中性分进综合分
         timeliness_score = self._assess_timeliness(df, context)
-        metrics["timeliness"] = timeliness_score
+        if timeliness_score is None:
+            data_info["timeliness"] = "unassessed_backfill_no_expected_end"
+        else:
+            metrics["timeliness"] = timeliness_score
         
         # 5. 有效性评估
         validity_score = self._assess_validity(df, data_type)
         metrics["validity"] = validity_score
         
-        # 6. 异常检测
+        # 6. 唯一性评估(此前维度只在枚举里、从不计算,重复行不扣分)
+        uniqueness_score = self._assess_uniqueness(df)
+        metrics["uniqueness"] = uniqueness_score
+
+        # 7. 异常检测
         anomaly_score = self._detect_anomalies(df, data_type)
         metrics["anomaly_score"] = anomaly_score
         
@@ -271,8 +283,10 @@ class DataQualityMonitor:
                 "进行异常值处理和数据清洗"
             ))
         
-        # 计算综合评分
-        overall_score = self._calculate_overall_score(metrics)
+        # 计算综合评分:准确性/有效性硬封顶——整表零价/OHLC倒挂时
+        # accuracy=0,加权平均仍可达67-87分蒙混60分门,必须封顶。
+        overall_score = min(self._calculate_overall_score(metrics),
+                            accuracy_score, validity_score, uniqueness_score)
         quality_level = self._determine_quality_level(overall_score)
         
         # 生成建议
@@ -335,7 +349,7 @@ class DataQualityMonitor:
         available_fields = [col for col in required_fields if col in df.columns]
         
         if len(available_fields) < len(required_fields):
-            return 0.5  # 缺少必需字段
+            return 0.0  # 缺必需字段=不可评估,不给半分
         
         total_checks = len(df)
 
@@ -349,7 +363,7 @@ class DataQualityMonitor:
             ohlc_issue = (df.loc[valid_mask, 'high'] < max_oc) | (df.loc[valid_mask, 'low'] > min_oc)
             accuracy_issues += ohlc_issue.sum()
 
-            neg_price = (df.loc[valid_mask, available_fields] < 0).any(axis=1)
+            neg_price = (df.loc[valid_mask, available_fields] <= 0).any(axis=1)  # 零价同为坏数据
             accuracy_issues += neg_price.sum()
 
         return 1.0 - (accuracy_issues / total_checks) if total_checks > 0 else 0.0  # 空表未评估不给满分
@@ -398,6 +412,8 @@ class DataQualityMonitor:
     
     def _assess_consistency(self, df: pd.DataFrame, data_type: str) -> float:
         """评估数据一致性"""
+        if df is None or len(df) == 0:
+            return 0.0
         consistency_score = 1.0
         
         try:
@@ -435,51 +451,77 @@ class DataQualityMonitor:
         
         return consistency_score
     
+    def _assess_uniqueness(self, df: pd.DataFrame) -> float:
+        """唯一性:按业务键重复率扣分。
+
+        有时间列时键=symbol(若有)+时间列+frequency/adj_type/data_source
+        (若有),同股同日同频同源重复行即重复——整行 duplicated 会漏掉
+        同日不同价的冲突重复。无时间列时退化整行重复。异常记0不给满分。
+        """
+        try:
+            if df is None or df.empty:
+                return 0.0
+            time_col = next((c for c in ('timestamp', 'datetime', 'date', 'time')
+                             if c in df.columns), None)
+            if time_col is not None:
+                keys = [c for c in ('symbol', time_col, 'frequency',
+                                    'adj_type', 'data_source') if c in df.columns]
+                dup = int(df.duplicated(subset=keys).sum())
+            elif isinstance(df.index, pd.DatetimeIndex) or df.index.name in (
+                    'timestamp', 'datetime', 'date', 'time'):
+                # TET 变换把 datetime 挪进索引:不认索引时常量 OHLCV
+                # 整行全判重复,唯一性封顶把好数据误拒在质量门外。
+                _work = df.reset_index().rename(
+                    columns={df.index.name or 'index': '_time_key'})
+                keys = [c for c in ('symbol', '_time_key', 'frequency',
+                                    'adj_type', 'data_source')
+                        if c in _work.columns]
+                dup = int(_work.duplicated(subset=keys).sum())
+            else:
+                dup = int(df.duplicated().sum())
+            return max(0.0, min(1.0, 1.0 - dup / len(df)))
+        except Exception as e:
+            self.logger.warning(f"唯一性评估失败: {e}")
+            return 0.0
+
     def _assess_timeliness(self, df: pd.DataFrame, context: Dict[str, Any]) -> float:
         """评估数据时效性"""
         try:
             current_time = datetime.now()
-            
-            # 从上下文获取数据时间戳
-            data_timestamp = context.get('timestamp')
-            if data_timestamp:
-                if isinstance(data_timestamp, str):
-                    data_timestamp = pd.to_datetime(data_timestamp)
-                
-                time_diff = (current_time - data_timestamp).total_seconds()
-                
-                if time_diff <= self.thresholds.timeliness_excellent:
-                    return 1.0
-                elif time_diff <= self.thresholds.timeliness_good:
-                    return 0.9
-                elif time_diff <= self.thresholds.timeliness_fair:
-                    return 0.7
-                elif time_diff <= self.thresholds.timeliness_critical:
-                    return 0.5
-                else:
-                    return 0.2
-            
-            # 检查DataFrame中的时间字段
-            time_columns = ['datetime', 'timestamp', 'time']
-            for col in time_columns:
-                if col in df.columns:
-                    latest_time = df[col].max()
+            # 只认数据自身时间列;context 的 fetch_time 是取数时刻,
+            # 此前优先用它算时效,十年前的旧数据刚抓回即 timeliness=1.0。
+            time_columns = ['datetime', 'timestamp', 'time', 'date',
+                            'trade_date', 'report_date', 'announcement_date']
+            # TET 变换把 datetime 挪进索引,索引时间同样是数据自身时间
+            _series = [df[col] for col in time_columns if col in df.columns]
+            if isinstance(df.index, pd.DatetimeIndex) or df.index.name in time_columns:
+                _series.append(pd.Series(df.index))
+            for _s in _series:
+                if True:
+                    latest_time = _s.max()
                     if pd.notna(latest_time):
                         time_diff = (current_time - pd.to_datetime(latest_time)).total_seconds()
-                        # R285 修复：历史回填豁免——落库评估（backfill=True）时，K线
-                        # 最新交易日早于当天是历史补齐/增量回填的正常状态（如场景B 拉
-                        # 更早历史），原逻辑按时间差剧烈降分（>600s 即归 0）会把合法
-                        # 的历史回填数据判为"质量极差"，污染质量优选。回填场景给中性分。
+                        if time_diff < -86400:
+                            return 0.0  # 未来日期数据不给时效分
+                        # 历史回填:最新日早于当天是补齐正常状态,不能按
+                        # 分钟阈值降分;但恒给0.8是编造。给了期望截止日
+                        # 按实际差距评分,没给返回None未评估(不进综合分)。
                         if context.get('backfill'):
-                            return 0.8
-                        return 1.0 - min(time_diff / self.thresholds.timeliness_critical, 1.0)
-            
-            # 默认时效性评分
-            return 0.8
+                            expected = (context.get('expected_end')
+                                        or context.get('end_date'))
+                            if expected is None:
+                                return None
+                            gap_days = abs((pd.to_datetime(latest_time)
+                                            - pd.to_datetime(expected)).days)
+                            return max(0.0, 1.0 - gap_days / 30.0)
+                        return max(0.0, min(1.0,
+                            1.0 - min(max(time_diff, 0.0) / self.thresholds.timeliness_critical, 1.0)))
+            # 无时间字段未评估记0,不冒充高时效
+            return 0.0
             
         except Exception as e:
             self.logger.warning(f"时效性评估失败: {e}")
-            return 0.7
+            return 0.0
     
     def _assess_validity(self, df: pd.DataFrame, data_type: str) -> float:
         """评估数据有效性"""
@@ -519,7 +561,17 @@ class DataQualityMonitor:
                     price_issue = df['price'].notna() & ((df['price'] <= 0) | (df['price'] > 10000))
                     validity_issues += price_issue.sum()
             
-            validity_score = 1.0 - (validity_issues / max(total_checks, 1))
+            else:
+                # 非K线/行情此前 total_checks=0 恒满分;改查数值列有限性
+                import numpy as _np
+                _num = df.select_dtypes(include='number')
+                total_checks = int(_num.size)
+                if total_checks:
+                    validity_issues = int((~_np.isfinite(
+                        _num.to_numpy(dtype=float, na_value=_np.nan))).sum()
+                        - int(_num.isna().sum().sum()))
+            validity_score = (1.0 - (validity_issues / total_checks)
+                              if total_checks else 0.0)
             
         except Exception as e:
             self.logger.warning(f"有效性评估失败: {e}")
@@ -564,7 +616,7 @@ class DataQualityMonitor:
             
         except Exception as e:
             self.logger.warning(f"异常检测失败: {e}")
-            return 0.0
+            return 1.0  # 检测失败按最高异常率, 不冒充无异常
     
     def _detect_kline_anomalies(self, df: pd.DataFrame) -> int:
         """检测K线数据特有的异常"""

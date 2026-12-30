@@ -265,10 +265,10 @@ class DataService(BaseService):
             # 7. 启动后台任务
             self._start_background_tasks()
 
-            # 8. 验证系统健康状态
+            # 8. 验证系统健康状态(DEGRADED 不被无条件 READY 覆盖)
             self._validate_system_health()
-
-            self._status = DataServiceStatus.READY
+            if self._status != DataServiceStatus.DEGRADED:
+                self._status = DataServiceStatus.READY
 
             logger.info("DataService initialized successfully with full data management capabilities")
 
@@ -369,7 +369,7 @@ class DataService(BaseService):
                         # 注册到数据源管理
                         self._data_sources[plugin_name] = plugin
                         self._source_capabilities[plugin_name] = set(plugin.get_supported_data_types())
-                        self._source_health[plugin_name] = True
+                        self._source_health[plugin_name] = None  # 注册未探活=未知
 
                         logger.info(f"✓ Registered data source: {plugin_name}")
 
@@ -492,8 +492,12 @@ class DataService(BaseService):
             # 从数据源获取
             response = self._fetch_from_sources(request)
 
-            # 更新缓存
-            if response and response.data is not None and self._config["enable_cache"]:
+            # 更新缓存(迭代71: 空/错误/降级结果不入缓存防毒化)
+            _d = response.data if response else None
+            _cacheable = (response and response.error is None and _d is not None
+                          and not (hasattr(_d, 'empty') and _d.empty)
+                          and not (response.metadata or {}).get('degraded'))
+            if _cacheable and self._config["enable_cache"]:
                 self._update_cache(request, response)
 
             # 更新统计
@@ -594,17 +598,32 @@ class DataService(BaseService):
                         )
 
                         result = self._tet_engine.execute_query(query)
-                        if result and result.data is not None:
+                        # 迭代71: 必须查success/error_message/空帧/attrs标记,
+                        # 失败空结果不得包装成功入缓存毒化
+                        _err = getattr(result, 'error_message', None) if result else 'no result'
+                        _attrs = getattr(getattr(result, 'data', None), 'attrs', {}) or {}
+                        _empty = result is None or result.data is None or (
+                            hasattr(result.data, 'empty') and result.data.empty)
+                        if result and getattr(result, 'success', False) and not _err \
+                                and not _attrs.get('error') and not _empty:
                             quality = self._assess_data_quality(result.data, request)
-
+                            _meta = dict(result.metadata or {})
+                            if _attrs.get('partial') or _attrs.get('degraded'):
+                                _meta['degraded'] = True
+                                _meta['partial'] = bool(_attrs.get('partial'))
                             return DataResponse(
                                 request_id=request.request_id,
                                 data=result.data,
-                                metadata=result.metadata,
+                                metadata=_meta,
                                 quality=quality,
                                 source=source_name,
                                 timestamp=datetime.now()
                             )
+                        logger.warning(
+                            f"TET源 {source_name} 无可用数据 success="
+                            f"{getattr(result, 'success', None)} empty={_empty} err={_err or _attrs.get('error')}")
+                        self._source_health[source_name] = False
+                        continue
 
                 except Exception as e:
                     logger.warning(f"Failed to fetch from source {source_name}: {e}")
@@ -633,7 +652,7 @@ class DataService(BaseService):
             # 检查数据源是否支持请求的数据类型
             if request.data_type in capabilities:
                 # 检查数据源健康状态
-                if self._source_health.get(source_name, False):
+                if self._source_health.get(source_name) is not False:  # 未知可作候选,明确不健康才排除
                     suitable_sources.append(source_name)
 
         # 按优先级排序（这里可以加入更复杂的优先级逻辑）
@@ -644,12 +663,8 @@ class DataService(BaseService):
     def _assess_data_quality(self, data: Any, request: DataRequest) -> DataQualityLevel:
         """评估数据质量"""
         try:
-            if self._quality_manager:
-                # 使用质量管理器进行评估
-                # 这里需要适配质量管理器的接口
-                return DataQualityLevel.HIGH
+            # 无真评估接口时按数据本身判定,不得恒HIGH
 
-            # 简单的质量评估
             if data is None:
                 return DataQualityLevel.UNKNOWN
 
@@ -677,7 +692,9 @@ class DataService(BaseService):
             if self._unified_cache is None:
                 return
 
-            self._unified_cache.set(cache_key, cache_entry, ttl=ttl, namespace=self._cache_namespace)
+            if not self._unified_cache.set(cache_key, cache_entry, ttl=ttl, namespace=self._cache_namespace):
+                logger.error(f"缓存写入失败,不登记: {cache_key}")
+                return
             self._cache_metadata[cache_key] = response.metadata.copy()
 
         except Exception as e:
@@ -741,10 +758,10 @@ class DataService(BaseService):
 
             self._metrics.data_sources_active = active_sources
 
-            # 更新服务状态
-            if active_sources == 0:
+            # 任一源不健康即降级,不以过半冒充全健康
+            if not self._data_sources or active_sources == 0:
                 self._status = DataServiceStatus.OFFLINE
-            elif active_sources < len(self._data_sources) * 0.5:
+            elif active_sources < len(self._data_sources):
                 self._status = DataServiceStatus.DEGRADED
             else:
                 self._status = DataServiceStatus.READY
@@ -765,13 +782,14 @@ class DataService(BaseService):
             logger.error(f"Error collecting performance metrics: {e}")
 
     def _do_health_check(self) -> Dict[str, Any]:
-        """执行健康检查"""
+        """执行健康检查(现场探针,不回缓存状态冒充新鲜)。"""
         try:
+            self._perform_health_checks()
             return {
                 "status": self._status.value,
                 "data_sources_active": self._metrics.data_sources_active,
                 "data_sources_total": self._metrics.data_sources_total,
-                "cache_size": len(self._cache),
+                "cache_size": len(self._cache_metadata),
                 "pending_requests": len(self._pending_requests),
                 "active_requests": len(self._active_requests),
                 "avg_response_time": self._metrics.avg_response_time,
@@ -786,42 +804,49 @@ class DataService(BaseService):
         return self._metrics
 
     def get_cache_info(self) -> Dict[str, Any]:
-        """获取缓存信息"""
+        """获取缓存信息(大小扫实际键;零样本命中率 None 不冒充 0)"""
         with self._cache_lock:
+            _actual = None
+            if self._unified_cache is not None and hasattr(self._unified_cache, 'get_namespace_keys'):
+                _actual = len(set(self._unified_cache.get_namespace_keys(self._cache_namespace))
+                              | set(self._cache_metadata))
+            _total = self._metrics.cache_hits + self._metrics.cache_misses
             return {
-                "cache_size": len(self._cache),
-                "cache_hit_rate": (
-                    self._metrics.cache_hits / max(1, self._metrics.cache_hits + self._metrics.cache_misses)
-                ),
+                "cache_size": _actual if _actual is not None else len(self._cache_metadata),
+                "cache_hit_rate": (self._metrics.cache_hits / _total) if _total else None,
                 "ttl_config": {str(k): str(v) for k, v in self._cache_ttl_config.items()}
             }
 
     def clear_cache(self, data_type: Optional[DataType] = None) -> int:
-        """清理缓存"""
+        """清理真缓存(unified namespace),返回实际清除数"""
         try:
             with self._cache_lock:
+                if self._unified_cache is None:
+                    self._cache_metadata.clear(); return 0
                 if data_type is None:
-                    # 清理所有缓存
-                    cleared_count = len(self._cache)
-                    self._cache.clear()
+                    cleared = self._unified_cache.clear_namespace(self._cache_namespace)
+                    if cleared is None or cleared < 0:
+                        logger.error("DataService缓存清空失败,保留metadata登记")
+                        return -1
                     self._cache_metadata.clear()
                 else:
-                    # 清理特定类型的缓存
-                    data_type_str = str(data_type.value if hasattr(data_type, 'value') else data_type)
-                    keys_to_remove = [k for k in self._cache.keys() if data_type_str in k]
-                    cleared_count = len(keys_to_remove)
-
-                    for key in keys_to_remove:
-                        del self._cache[key]
-                        if key in self._cache_metadata:
-                            del self._cache_metadata[key]
-
-                logger.info(f"Cleared {cleared_count} cache entries")
-                return cleared_count
-
+                    dt = str(data_type.value if hasattr(data_type,'value') else data_type)
+                    # 扫命名空间实际键,不靠metadata登记猜(重启后登记为空会假清空)
+                    actual = set(self._unified_cache.get_namespace_keys(self._cache_namespace)) \
+                        if hasattr(self._unified_cache, 'get_namespace_keys') else set()
+                    keys=[k for k in (actual | set(self._cache_metadata)) if len(k.split('|'))>1 and k.split('|')[1]==dt]
+                    cleared=0
+                    for k in keys:
+                        self._unified_cache.delete(k, namespace=self._cache_namespace)
+                        if self._unified_cache.get(k, namespace=self._cache_namespace) is not None:
+                            logger.error(f"DataService缓存删除失败保留登记: {k}")
+                            return -1
+                        cleared+=1
+                        self._cache_metadata.pop(k,None)
+                logger.info(f"Cleared {cleared} cache entries")
+                return int(cleared or 0)
         except Exception as e:
-            logger.error(f"Error clearing cache: {e}")
-            return 0
+            logger.error(f"Error clearing cache: {e}"); return -1
 
     def _do_dispose(self) -> None:
         """清理资源"""
@@ -837,10 +862,11 @@ class DataService(BaseService):
                 self._cache_executor.shutdown(wait=True)
                 logger.info("Cache executor shutdown")
 
-            # 清理缓存
+            # 清理缓存:统一命名空间实际键一并失效,失败明示
+            if self.clear_cache() < 0:
+                logger.error("DataService dispose缓存清空失败,统一缓存仍有残留")
             with self._cache_lock:
                 self._cache.clear()
-                self._cache_metadata.clear()
 
             # 清理请求
             with self._request_lock:

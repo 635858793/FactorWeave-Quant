@@ -99,36 +99,50 @@ class RiskEventSubscriber:
 
     def _handle_risk_reduce_position(self, event):
         logger.warning(f"[RiskEventSubscriber] 收到减仓事件: reduce_ratio={getattr(event, 'reduce_ratio', 0)}")
-        self._audit_logger._on_risk_reduce_position(event)
+        # 自动减仓未接真执行(账户/比例/闸门待主人决策):仅告警,审计记未执行
+        logger.critical("减仓事件仅告警未自动执行,需人工处理")
+        self._audit_logger._on_risk_reduce_position(
+            event, success=False,
+            detail={'executed': False, 'reason': 'alert_only_auto_reduce_not_wired'})
 
     def _handle_risk_stop_trading(self, event):
         logger.warning(f"[RiskEventSubscriber] 收到停止交易事件: duration={getattr(event, 'duration_minutes', 30)}min")
-        self._audit_logger._on_risk_stop_trading(event)
-        # R269-D2: 自动响应 —— 熔断所有新订单 (OrderExecutor.halt_trading)
+        _ok, _detail = False, {}
         executor = self._resolve_executor()
         if executor is not None:
             try:
                 executor.halt_trading(
                     reason=f"停止交易事件 (duration={getattr(event, 'duration_minutes', 30)}min)",
                     duration_minutes=getattr(event, 'duration_minutes', 30))
+                _ok = bool(executor.is_halted()) if hasattr(executor, 'is_halted') else True
+                _detail = {'halted': _ok}
                 logger.critical("已执行风控响应: 熔断开仓(平仓豁免), 到期自动恢复")
             except Exception as e:
+                _detail = {'error': str(e)}
                 logger.error(f"风控熔断执行失败: {e}")
         else:
+            _detail = {'error': 'executor_unavailable'}
             logger.warning("OrderExecutor 不可用, 跳过熔断执行")
+        self._audit_logger._on_risk_stop_trading(event, success=_ok, detail=_detail)
 
     def _handle_risk_emergency_liquidation(self, event):
         logger.critical(f"[RiskEventSubscriber] 收到紧急平仓事件: {getattr(event, 'alert', {})}")
-        self._audit_logger._on_risk_emergency_liquidation(event)
+        _detail = {}
         # R269-D2: 自动响应 —— 取消所有活跃订单 + 熔断新订单
         order_service = self._resolve_order_service()
         if order_service is not None:
             try:
                 cancelled = order_service.cancel_all_active_orders()
-                logger.critical(f"已执行风控响应: 取消活跃订单 {cancelled} 笔")
+                _detail['cancelled'] = cancelled
+                if cancelled is None or cancelled < 0:
+                    logger.critical("风控响应: 活跃订单查询失败, 取消结果未知")
+                else:
+                    logger.critical(f"已执行风控响应: 取消活跃订单 {cancelled} 笔")
             except Exception as e:
+                _detail['cancel_error'] = str(e)
                 logger.error(f"取消活跃订单失败: {e}")
         else:
+            _detail['cancel_error'] = 'order_service_unavailable'
             logger.warning("OrderService 不可用, 跳过平仓执行")
         executor = self._resolve_executor()
         if executor is not None:
@@ -136,14 +150,24 @@ class RiskEventSubscriber:
                 executor.halt_trading(
                     reason="紧急平仓事件",
                     duration_minutes=getattr(event, 'duration_minutes', None))
+                _detail['halted'] = bool(executor.is_halted()) if hasattr(executor, 'is_halted') else True
             except Exception as e:
+                _detail['halt_error'] = str(e)
                 logger.error(f"风控熔断执行失败: {e}")
-            # 批次7: 紧急平仓必须真生成平仓单, 旧版只撤单不卖
             try:
                 result = executor.emergency_liquidate(reason="紧急平仓事件")
+                _detail['liquidate'] = result
                 logger.critical(f"紧急平仓单已生成: {result}")
             except Exception as e:
+                _detail['liquidate_error'] = str(e)
                 logger.critical(f"紧急平仓单生成失败: {e}")
+        else:
+            _detail['executor_error'] = 'executor_unavailable'
+        _liq = _detail.get('liquidate') or {}
+        _ok = bool(_detail.get('halted')) and not _detail.get('liquidate_error') and \
+            isinstance(_detail.get('cancelled'), int) and _detail['cancelled'] >= 0 and \
+            not _liq.get('skipped')
+        self._audit_logger._on_risk_emergency_liquidation(event, success=_ok, detail=_detail)
 
     def _resolve_executor(self):
         """防御式解析 OrderExecutor（未注册/不可用时返回 None）"""

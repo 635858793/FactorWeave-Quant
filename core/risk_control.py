@@ -1,3 +1,4 @@
+import math
 import numpy as np
 import pandas as pd
 from typing import Dict, List, Optional, Tuple
@@ -19,9 +20,15 @@ class RiskControlStrategy:
         """计算动态止损水平"""
         try:
             market_risk = risk_metrics.get('market_risk', {})
-            volatility = market_risk.get('volatility', 0.2)
-            beta = market_risk.get('beta', 1.0)
-
+            volatility = market_risk.get('volatility')
+            beta = market_risk.get('beta')
+            if not (isinstance(volatility, (int, float)) and math.isfinite(volatility)
+                    and volatility >= 0 and isinstance(beta, (int, float))
+                    and math.isfinite(beta)):
+                # 风险指标缺失不假设中性:按5%保守止损(与触发兜底同口径)
+                base_stop = price * 0.95 if position > 0 else price * 1.05 if position < 0 else price
+                self.stop_loss_levels[asset] = base_stop
+                return base_stop
             if position > 0:
                 base_stop = max(price * (1 - volatility * beta), price * 0.80)
             elif position < 0:
@@ -34,14 +41,18 @@ class RiskControlStrategy:
             direction = 1 if position > 0 else -1 if position < 0 else 0
             if direction:
                 distance = abs(price - base_stop)
-                position_ratio = abs(position) / self.position_limits.get(asset, 1.0)
+                _limit = self.position_limits.get(asset, 1.0)
+                position_ratio = (abs(position) / _limit
+                                  if isinstance(_limit, (int, float))
+                                  and math.isfinite(_limit) and _limit > 0 else 1.0)
                 if position_ratio > 0.8:
                     distance *= 0.8  # 重仓收紧止损距离
                 market_regime = self._detect_market_regime(risk_metrics)
                 # 逆势持仓收紧: 多头遇熊 / 空头遇牛
-                if (direction > 0 and market_regime == 'bear') or \
+                if market_regime == 'unknown' or \
+                        (direction > 0 and market_regime == 'bear') or \
                         (direction < 0 and market_regime == 'bull'):
-                    distance *= 0.8
+                    distance *= 0.8  # 状态未知按逆势收紧,不假设中性
                 base_stop = price - direction * distance
 
             self.stop_loss_levels[asset] = base_stop
@@ -57,9 +68,14 @@ class RiskControlStrategy:
         """计算动态止盈水平 (R270: 对称于 calculate_stop_loss)"""
         try:
             market_risk = risk_metrics.get('market_risk', {})
-            volatility = market_risk.get('volatility', 0.2)
-            beta = market_risk.get('beta', 1.0)
-
+            volatility = market_risk.get('volatility')
+            beta = market_risk.get('beta')
+            if not (isinstance(volatility, (int, float)) and math.isfinite(volatility)
+                    and volatility >= 0 and isinstance(beta, (int, float))
+                    and math.isfinite(beta)):
+                base_tp = price * 1.05 if position > 0 else price * 0.95 if position < 0 else price
+                self.take_profit_levels[asset] = base_tp
+                return base_tp
             if position > 0:
                 base_tp = min(price * (1 + volatility * beta), price * 1.20)
             elif position < 0:
@@ -105,7 +121,7 @@ class RiskControlStrategy:
                 return False, ""
 
             stop_price = self.stop_loss_levels.get(asset)
-            if stop_price is None or stop_price <= 0:
+            if stop_price is None or not math.isfinite(stop_price) or stop_price <= 0:
                 # R269-D3: 防御兜底 —— 无填充止损水平时按固定比例降级
                 # (多头 -5% / 空头 +5%), 消除"空 level 恒放行"空转 (原 :163-165 直接放行)。
                 # 注: 动态止损价由 order_executor._fill_stop_loss_level 正常路径填充。
@@ -144,7 +160,7 @@ class RiskControlStrategy:
                 return False, ""
 
             tp_price = self.take_profit_levels.get(asset)
-            if tp_price is None or tp_price <= 0:
+            if tp_price is None or not math.isfinite(tp_price) or tp_price <= 0:
                 # 无填充止盈水平时固定比例兜底 (多头 +5% / 空头 -5%)
                 tp_price = entry_price * (1 + 0.05) if position > 0 else entry_price * (1 - 0.05)
 
@@ -167,8 +183,12 @@ class RiskControlStrategy:
         """检测市场状态"""
         try:
             market_risk = risk_metrics.get('market_risk', {})
-            beta = market_risk.get('beta', 1.0)
-            volatility = market_risk.get('volatility', 0.2)
+            beta = market_risk.get('beta')
+            volatility = market_risk.get('volatility')
+            if not (isinstance(beta, (int, float)) and math.isfinite(beta)
+                    and isinstance(volatility, (int, float))
+                    and math.isfinite(volatility) and volatility >= 0):
+                return 'unknown'  # 缺失/NaN 不假设中性市场
 
             if beta > 1.2 and volatility > 0.25:
                 return 'bear'
@@ -179,4 +199,4 @@ class RiskControlStrategy:
 
         except Exception as e:
             logger.error(f"检测市场状态时出错: {str(e)}")
-            return 'neutral'
+            return 'unknown'

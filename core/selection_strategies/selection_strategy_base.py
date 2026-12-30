@@ -161,14 +161,19 @@ class SelectionStrategyBase(ABC):
             Dict[str, float]: 评分字典
         """
         scores = {}
+        self.last_failed_scores = []
         for fundamental_data in fundamental_data_list:
             try:
                 score = self.calculate_score(fundamental_data)
+                if score is None:
+                    self.last_failed_scores.append(fundamental_data.symbol)
+                    continue
                 scores[fundamental_data.symbol] = score
                 logger.debug(f"计算评分: {fundamental_data.symbol} = {score:.2f}")
             except Exception as e:
+                # 评分失败排除并登记,不以0分冒充已评估被选中
                 logger.error(f"计算评分失败: {fundamental_data.symbol}, 错误: {e}")
-                scores[fundamental_data.symbol] = 0.0
+                self.last_failed_scores.append(fundamental_data.symbol)
 
         return scores
 
@@ -189,7 +194,7 @@ class SelectionStrategyBase(ABC):
         return {
             symbol: score
             for symbol, score in scores.items()
-            if score >= min_score
+            if score is not None and score >= min_score
         }
 
     def select_top_assets(
@@ -207,7 +212,7 @@ class SelectionStrategyBase(ABC):
             List[str]: 选中的资产列表
         """
         sorted_assets = sorted(
-            scores.items(),
+            ((k, v) for k, v in scores.items() if v is not None),
             key=lambda x: x[1],
             reverse=True
         )

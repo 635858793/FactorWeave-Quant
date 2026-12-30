@@ -28,6 +28,7 @@ class AsyncPluginDiscoveryWorker(QThread):
         self.plugin_manager = plugin_manager
         self.data_standardizer = data_standardizer
         self._stop_requested = False
+        self._loaded = 0; self._failed = 0; self._skipped = 0; self._scan_error = None
 
     def run(self):
         """执行插件发现过程"""
@@ -49,10 +50,13 @@ class AsyncPluginDiscoveryWorker(QThread):
             if self._stop_requested:
                 return
 
-            # 完成
+            if self.plugin_manager is None or self._scan_error or (self._failed and not self._loaded):
+                self.discovery_failed.emit(self._scan_error or f"插件发现失败: loaded={self._loaded} failed={self._failed} skipped={self._skipped}")
+                return
             self.progress_updated.emit(100, "插件发现完成")
             self.discovery_completed.emit({
-                'status': 'success',
+                'status': 'partial' if (self._failed or self._skipped) else 'success',
+                'loaded': self._loaded, 'failed': self._failed, 'skipped': self._skipped,
                 'message': '插件发现和注册完成'
             })
 
@@ -64,7 +68,7 @@ class AsyncPluginDiscoveryWorker(QThread):
         """异步发现插件"""
         try:
             if not self.plugin_manager:
-                return
+                self._scan_error = 'plugin_manager_missing'; return
 
             # 扫描插件目录
             self.progress_updated.emit(15, "扫描插件文件...")
@@ -85,6 +89,8 @@ class AsyncPluginDiscoveryWorker(QThread):
 
                 # 在工作线程中加载插件
                 success = self._load_plugin_safe(plugin_name, plugin_path)
+                if success: self._loaded += 1
+                else: self._failed += 1
                 if success:
                     self.plugin_discovered.emit(plugin_name, {
                         'path': str(plugin_path),
@@ -104,6 +110,7 @@ class AsyncPluginDiscoveryWorker(QThread):
         """异步发现数据源插件"""
         try:
             if not self.data_standardizer:
+                self._skipped += 1
                 self.progress_updated.emit(90, "数据标准化器未就绪，跳过插件发现")
                 return
 
@@ -162,6 +169,7 @@ class AsyncPluginDiscoveryWorker(QThread):
 
         except Exception as e:
             logger.error(f"扫描插件文件失败: {e}")
+            self._scan_error = str(e)
 
         return plugin_files
 
@@ -175,10 +183,10 @@ class AsyncPluginDiscoveryWorker(QThread):
             return False
 
     def stop(self):
-        """停止插件发现"""
+        """停止插件发现;未停不报已停"""
         self._stop_requested = True
         self.quit()
-        self.wait(5000)  # 等待最多5秒
+        return bool(self.wait(5000))
 
 class AsyncPluginDiscoveryService(QObject):
     """异步插件发现服务"""
@@ -228,9 +236,11 @@ class AsyncPluginDiscoveryService(QObject):
         """停止插件发现"""
         if self.worker and self.is_discovering:
             logger.info("停止异步插件发现...")
-            self.worker.stop()
-            self.worker = None
-            self.is_discovering = False
+            if self.worker.stop():
+                self.worker = None
+                self.is_discovering = False
+            else:
+                logger.warning("插件发现线程未在5秒内停止,保留状态不宣告停止")
 
     def _on_discovery_completed(self, result: dict):
         """插件发现完成"""

@@ -100,6 +100,8 @@ class ConfigService(BaseService):
         self._config_data = {}
         self._default_config = {}
         self._config_watchers = {}
+        self._load_degraded = False
+        self.last_load_error = None
 
         # SQLite相关
         self._db_path = DB_PATH
@@ -247,7 +249,9 @@ class ConfigService(BaseService):
                 logger.info("使用默认配置并保存到文件")
         except Exception as e:
             logger.error(f"从文件加载配置失败: {e}")
-            self._config_data = self._default_config.copy()
+            self._load_degraded = True
+            self.last_load_error = str(e)
+            import copy as _c; self._config_data = _c.deepcopy(self._default_config)
 
     def _load_config_from_sqlite(self):
         """从SQLite加载配置"""
@@ -262,7 +266,9 @@ class ConfigService(BaseService):
 
                 for key, value, value_type in rows:
                     try:
-                        if value_type == 'json':
+                        if value_type == 'null':
+                            parsed_value = None
+                        elif value_type == 'json':
                             parsed_value = json.loads(value)
                         elif value_type == 'int':
                             parsed_value = int(value)
@@ -288,7 +294,9 @@ class ConfigService(BaseService):
 
         except Exception as e:
             logger.error(f"从SQLite加载配置失败: {e}")
-            self._config_data = self._default_config.copy()
+            self._load_degraded = True
+            self.last_load_error = str(e)
+            import copy as _c; self._config_data = _c.deepcopy(self._default_config)
 
     def _save_config_to_file(self) -> bool:
         """保存配置到文件"""
@@ -312,10 +320,12 @@ class ConfigService(BaseService):
                 target[key] = value
 
     def cleanup(self):
-        """清理资源"""
+        """清理资源;加载降级时禁止默认配置回写覆盖原配置"""
         try:
-            # 保存配置
-            self._save_config()
+            if self._load_degraded:
+                logger.warning("配置加载曾降级,跳过退出回写防覆盖原配置")
+            else:
+                self._save_config()
 
             logger.info("配置服务资源清理完成")
 
@@ -338,7 +348,6 @@ class ConfigService(BaseService):
             # 解除外部引用
             self._qt_object = None
             self._config_watchers = {}
-
             logger.info("ConfigService _do_dispose 完成")
 
         except Exception as e:
@@ -446,7 +455,9 @@ class ConfigService(BaseService):
     def _save_config_to_sqlite(self, key: str, value: Any) -> bool:
         """保存单个配置到SQLite; 返回是否成功(不吞错假保存)。"""
         try:
-            if isinstance(value, (dict, list)):
+            if value is None:
+                value_str, value_type = 'null', 'null'
+            elif isinstance(value, (dict, list)):
                 value_str = json.dumps(value, ensure_ascii=False)
                 value_type = 'json'
             elif isinstance(value, bool):
@@ -493,17 +504,19 @@ class ConfigService(BaseService):
                 items = []
                 for k, v in d.items():
                     new_key = f"{parent_key}{sep}{k}" if parent_key else k
-                    if isinstance(v, dict):
+                    if isinstance(v, dict) and v:
                         items.extend(flatten_dict(v, new_key, sep=sep).items())
                     else:
-                        items.append((new_key, v))
+                        items.append((new_key, v))  # 空dict保留不丢弃
                 return dict(items)
 
             flat_config = flatten_dict(self._config_data)
 
             operations = []
             for key, value in flat_config.items():
-                if isinstance(value, (dict, list)):
+                if value is None:
+                    value_str, value_type = 'null', 'null'
+                elif isinstance(value, (dict, list)):
                     value_str = json.dumps(value, ensure_ascii=False)
                     value_type = 'json'
                 elif isinstance(value, bool):
@@ -528,7 +541,13 @@ class ConfigService(BaseService):
             db = UnifiedSQLiteAccess.get_instance(self._db_path)
             if operations:
                 db.execute_in_transaction(operations)
-
+            # 差集删除:已删/重置键重启不复活(默认键保留由flat_config含默认)
+            with db.get_connection() as conn:
+                existing = {r[0] for r in conn.execute('SELECT key FROM app_config').fetchall()}
+                stale = existing - set(flat_config.keys())
+                if stale:
+                    conn.executemany('DELETE FROM app_config WHERE key=?', [(k,) for k in stale])
+                    conn.commit()
             return True
         except Exception as e:
             logger.error(f"保存所有配置到SQLite失败: {e}")

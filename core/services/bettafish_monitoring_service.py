@@ -1081,7 +1081,7 @@ class BettaFishMonitoringService:
             performance_summary = {
                 "total_checks": self.performance_stats["total_checks"],
                 "success_rate": (self.performance_stats["successful_checks"] / self.performance_stats["total_checks"] * 100) 
-                               if self.performance_stats["total_checks"] > 0 else 0,
+                               if self.performance_stats["total_checks"] > 0 else None,
                 "uptime_hours": uptime_hours,
                 "alerts_generated": self.performance_stats["alerts_generated"],
                 "alerts_resolved": self.performance_stats["alerts_resolved"]
@@ -1092,7 +1092,13 @@ class BettaFishMonitoringService:
                 "components": component_summary,
                 "alerts": alert_summary,
                 "performance": performance_summary,
-                "system_status": "healthy" if len(active_alerts) == 0 else "degraded"
+                # 无组件/未检查不报healthy; 组件FAILED/DEGRADED优先于告警数
+                "system_status": (
+                    "unknown" if not component_summary
+                    else "failed" if any(c["status"] == "failed" for c in component_summary.values())
+                    else "degraded" if (active_alerts or any(
+                        c["status"] in ("degraded", "unknown") for c in component_summary.values()))
+                    else "healthy")
             }
             
         except Exception as e:

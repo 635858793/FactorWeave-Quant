@@ -232,11 +232,21 @@ class BaseService(ABC):
         # 子类可以重写此方法添加自定义健康检查
         try:
             custom_health = self._do_health_check()
+            if not custom_health and health_status["status"] == "healthy":
+                # 无子类探针: 初始化成功 != 健康, 降 degraded 明示
+                health_status["status"] = "degraded"
+                health_status["probe"] = "none"
             if custom_health:
                 _base_status = health_status["status"]
                 health_status.update(custom_health)
                 if _base_status != "healthy":
                     health_status["status"] = _base_status  # 未初始化/已dispose不许子类覆盖为healthy
+                elif custom_health.get("health_check_error"):
+                    health_status["status"] = "degraded"  # 探针报错不许仍报healthy
+                elif "status" not in custom_health:
+                    # 子类只回指标 dict != 探针通过,降 degraded 明示
+                    health_status["status"] = "degraded"
+                    health_status["probe"] = "metrics_only"
         except Exception as e:
             health_status["custom_health_error"] = str(e)
             if health_status["status"] == "healthy":
@@ -498,12 +508,15 @@ class CacheableService(BaseService):
         """Backward-compatible alias used by bond/fund/index services."""
         self.put_to_cache(key, value, ttl=ttl)
 
-    def clear_cache(self) -> None:
+    def clear_cache(self) -> bool:
         if self._unified_cache is None:
-            return
-
-        self._unified_cache.clear_namespace(self._namespace)
+            return False
+        _n = self._unified_cache.clear_namespace(self._namespace)
+        if _n < 0:
+            logger.error(f"统一缓存命名空间 {self._namespace} 清空失败")
+            return False
         logger.debug(f"统一缓存命名空间 {self._namespace} 已清空")
+        return True
 
     def get_cache_stats(self) -> Dict[str, Any]:
         """

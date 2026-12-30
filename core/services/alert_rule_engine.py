@@ -53,7 +53,7 @@ class RuleCondition:
     evaluation_frequency_seconds: int = 60
     metadata: Dict[str, Any] = field(default_factory=dict)
 
-    def evaluate(self, current_value: Any, historical_values: List[Any] = None) -> bool:
+    def evaluate(self, current_value: Any, historical_values: List[Any] = None):  # True/False/None未知
         """
         评估条件是否满足
 
@@ -72,14 +72,19 @@ class RuleCondition:
             elif self.condition_type == RuleConditionType.PATTERN:
                 return self._evaluate_pattern(current_value)
             else:
-                return False
+                return None  # 未知条件类型未评估,不冒充未满足
         except Exception as e:
             logger.error(f"条件评估失败: {e}")
-            return False
+            return None
 
-    def _evaluate_threshold(self, current_value: Any) -> bool:
-        """评估阈值条件"""
+    def _evaluate_threshold(self, current_value: Any):
+        """评估阈值条件;NaN/转换失败=None未知,不静默不告警"""
         try:
+            import math as _math
+            if self.operator in (">", "<", ">=", "<="):
+                _cv, _tv = float(current_value), float(self.threshold_value)
+                if not (_math.isfinite(_cv) and _math.isfinite(_tv)):
+                    return None
             if self.operator == ">":
                 return float(current_value) > float(self.threshold_value)
             elif self.operator == "<":
@@ -97,17 +102,20 @@ class RuleCondition:
             elif self.operator == "matches":
                 return bool(re.match(str(self.threshold_value), str(current_value)))
             else:
-                return False
+                return None
         except (ValueError, TypeError):
-            return False
+            return None
 
-    def _evaluate_trend(self, current_value: Any, historical_values: List[Any]) -> bool:
-        """评估趋势条件"""
+    def _evaluate_trend(self, current_value: Any, historical_values: List[Any]):
+        """评估趋势条件;样本不足/NaN=None未知"""
         if len(historical_values) < 2:
-            return False
+            return None
 
         try:
             values = [float(v) for v in historical_values] + [float(current_value)]
+            import math as _math
+            if not all(_math.isfinite(v) for v in values):
+                return None
 
             if self.operator == "increasing":
                 return all(a < b for a, b in zip(values, values[1:]))
@@ -117,9 +125,9 @@ class RuleCondition:
                 threshold = float(self.threshold_value)
                 return all(abs(a - b) <= threshold for a, b in zip(values, values[1:]))
             else:
-                return False
+                return None
         except (ValueError, TypeError):
-            return False
+            return None
 
     def _evaluate_pattern(self, current_value: Any) -> bool:
         """评估模式条件"""
@@ -136,9 +144,9 @@ class RuleCondition:
                 keywords = pattern.split(",")
                 return any(keyword.strip() in value for keyword in keywords)
             else:
-                return False
+                return None
         except Exception:
-            return False
+            return None
 
 
 @dataclass
@@ -307,6 +315,7 @@ class AlertRule:
     last_execution: Optional[datetime] = None
     execution_count: int = 0
     last_reset_hour: int = field(default_factory=lambda: datetime.now().hour)
+    unknown_evaluations: int = 0  # 条件未评估计数,不静默吞告警
 
     def should_execute(self) -> bool:
         """判断是否应该执行规则"""
@@ -356,11 +365,18 @@ class AlertRule:
         for condition in self.conditions:
             metric_value = metrics.get(condition.metric_name)
             if metric_value is None:
+                self.unknown_evaluations += 1
                 conditions_met = False
                 break
 
             historical_values = historical_data.get(condition.metric_name, []) if historical_data else []
-            if not condition.evaluate(metric_value, historical_values):
+            _res = condition.evaluate(metric_value, historical_values)
+            if _res is None:
+                self.unknown_evaluations += 1
+                logger.warning(f"规则 {self.name} 条件 {condition.metric_name} 未评估(NaN/转换失败/样本不足),不冒充未满足")
+                conditions_met = False
+                break
+            if not _res:
                 conditions_met = False
                 break
 

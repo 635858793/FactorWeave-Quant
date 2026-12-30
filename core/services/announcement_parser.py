@@ -61,11 +61,11 @@ class ParsedAnnouncement:
     key_percentages: List[float] = field(default_factory=list)
 
     # 情绪分析
-    sentiment_score: float = 0.0  # -1到1
-    sentiment_label: str = "中性"  # 正面/负面/中性
+    sentiment_score: float = None  # -1到1,None=未评估不冒充中性
+    sentiment_label: str = "未知"  # 正面/负面/中性/未知
 
     # 重要性评级
-    importance_level: int = 3  # 1-5级，5最重要
+    importance_level: int = 5  # 1-5级，5最重要;未评估默认最高不报中等
     impact_assessment: str = ""
 
     # 实体识别
@@ -92,27 +92,27 @@ class AnnouncementParser:
             '业绩相关': {
                 'keywords': ['业绩预告', '业绩快报', '年报', '季报', '半年报', '净利润', '营业收入', '盈利'],
                 'patterns': [
-                    r'净利润.*?(\d+\.?\d*)[万亿千百十]?元',
-                    r'营业收入.*?(\d+\.?\d*)[万亿千百十]?元',
+                    r'净利润.*?(-?[\d,]+\.?\d*(?:万亿|千亿|千万|亿|万|千|百|十)?)元',
+                    r'营业收入.*?(-?[\d,]+\.?\d*(?:万亿|千亿|千万|亿|万|千|百|十)?)元',
                     r'同比.*?增长.*?(\d+\.?\d*)%',
-                    r'预计.*?净利润.*?(\d+\.?\d*)[万亿千百十]?元'
+                    r'预计.*?净利润.*?(-?[\d,]+\.?\d*(?:万亿|千亿|千万|亿|万|千|百|十)?)元'
                 ],
                 'importance_base': 4
             },
             '重大事项': {
                 'keywords': ['重大资产重组', '收购', '兼并', '投资', '合作协议', '战略合作', '重大合同'],
                 'patterns': [
-                    r'投资.*?(\d+\.?\d*)[万亿千百十]?元',
+                    r'投资.*?(-?[\d,]+\.?\d*(?:万亿|千亿|千万|亿|万|千|百|十)?)元',
                     r'收购.*?(\d+\.?\d*)%.*?股权',
-                    r'合同金额.*?(\d+\.?\d*)[万亿千百十]?元'
+                    r'合同金额.*?(-?[\d,]+\.?\d*(?:万亿|千亿|千万|亿|万|千|百|十)?)元'
                 ],
                 'importance_base': 4
             },
             '股权变动': {
                 'keywords': ['股权转让', '增持', '减持', '股东', '控股', '股份变动'],
                 'patterns': [
-                    r'增持.*?(\d+\.?\d*)[万千百十]?股',
-                    r'减持.*?(\d+\.?\d*)[万千百十]?股',
+                    r'增持.*?(-?[\d,]+\.?\d*(?:万|千|百|十)?)股',
+                    r'减持.*?(-?[\d,]+\.?\d*(?:万|千|百|十)?)股',
                     r'持股比例.*?(\d+\.?\d*)%'
                 ],
                 'importance_base': 3
@@ -122,14 +122,14 @@ class AnnouncementParser:
                 'patterns': [
                     r'每10股.*?派.*?(\d+\.?\d*)元',
                     r'股息率.*?(\d+\.?\d*)%',
-                    r'分红.*?(\d+\.?\d*)[万亿千百十]?元'
+                    r'分红.*?(-?[\d,]+\.?\d*(?:万亿|千亿|千万|亿|万|千|百|十)?)元'
                 ],
                 'importance_base': 2
             },
             '风险提示': {
                 'keywords': ['风险提示', '诉讼', '仲裁', '处罚', '调查', '违规', '停牌'],
                 'patterns': [
-                    r'诉讼.*?金额.*?(\d+\.?\d*)[万亿千百十]?元',
+                    r'诉讼.*?金额.*?(-?[\d,]+\.?\d*(?:万亿|千亿|千万|亿|万|千|百|十)?)元',
                     r'罚款.*?(\d+\.?\d*)[万千百十]?元'
                 ],
                 'importance_base': 4
@@ -161,8 +161,8 @@ class AnnouncementParser:
 
         # 数值提取模式
         self.amount_patterns = [
-            r'(\d+\.?\d*)[万亿千百十]?元',
-            r'(\d+\.?\d*)[万亿千百十]?股',
+            r'(-?[\d,]+\.?\d*(?:万亿|千亿|千万|亿|万|千|百|十)?)元',
+            r'(-?[\d,]+\.?\d*(?:万亿|千亿|千万|亿|万|千|百|十)?)股',
             r'(\d+\.?\d*)%',
             r'(\d{4})[年]?(\d{1,2})[月]?(\d{1,2})?[日]?'
         ]
@@ -268,7 +268,7 @@ class AnnouncementParser:
                     category_scores[category] = score
 
             if not category_scores:
-                return "其他公告", "", 0.5
+                return "其他公告", "", 0.0  # 未知分类置信0,不编0.5
 
             # 选择得分最高的分类
             best_category = max(category_scores, key=category_scores.get)
@@ -276,7 +276,7 @@ class AnnouncementParser:
 
             # 计算置信度
             total_score = sum(category_scores.values())
-            confidence = max_score / total_score if total_score > 0 else 0.5
+            confidence = max_score / total_score if total_score > 0 else 0.0
 
             # 子分类（简化处理）
             subcategory = self._get_subcategory(best_category, title, content)
@@ -285,7 +285,7 @@ class AnnouncementParser:
 
         except Exception as e:
             logger.error(f"公告分类失败: {e}")
-            return "其他公告", "", 0.5
+            return "其他公告", "", 0.0  # 未知分类置信0,不编0.5
 
     def _get_subcategory(self, category: str, title: str, content: str) -> str:
         """获取子分类"""
@@ -336,16 +336,20 @@ class AnnouncementParser:
                 # 提取业绩相关指标
 
                 # 净利润
-                net_profit_pattern = r'净利润.*?(\d+\.?\d*)[万亿千百十]?元'
+                net_profit_pattern = r'净利润.*?(-?[\d,]+\.?\d*(?:万亿|千亿|千万|亿|万|千|百|十)?)元'
                 matches = re.findall(net_profit_pattern, text)
                 if matches:
-                    metrics['净利润'] = self._convert_amount(matches[0])
+                    _v = self._convert_amount(matches[0])
+                    if _v is not None:
+                        metrics['净利润'] = _v
 
                 # 营业收入
-                revenue_pattern = r'营业收入.*?(\d+\.?\d*)[万亿千百十]?元'
+                revenue_pattern = r'营业收入.*?(-?[\d,]+\.?\d*(?:万亿|千亿|千万|亿|万|千|百|十)?)元'
                 matches = re.findall(revenue_pattern, text)
                 if matches:
-                    metrics['营业收入'] = self._convert_amount(matches[0])
+                    _v = self._convert_amount(matches[0])
+                    if _v is not None:
+                        metrics['营业收入'] = _v
 
                 # 同比增长率
                 growth_pattern = r'同比.*?增长.*?(\d+\.?\d*)%'
@@ -355,16 +359,20 @@ class AnnouncementParser:
 
             elif category == "重大事项":
                 # 提取投资金额
-                investment_pattern = r'投资.*?(\d+\.?\d*)[万亿千百十]?元'
+                investment_pattern = r'投资.*?(-?[\d,]+\.?\d*(?:万亿|千亿|千万|亿|万|千|百|十)?)元'
                 matches = re.findall(investment_pattern, text)
                 if matches:
-                    metrics['投资金额'] = self._convert_amount(matches[0])
+                    _v = self._convert_amount(matches[0])
+                    if _v is not None:
+                        metrics['投资金额'] = _v
 
                 # 合同金额
-                contract_pattern = r'合同金额.*?(\d+\.?\d*)[万亿千百十]?元'
+                contract_pattern = r'合同金额.*?(-?[\d,]+\.?\d*(?:万亿|千亿|千万|亿|万|千|百|十)?)元'
                 matches = re.findall(contract_pattern, text)
                 if matches:
-                    metrics['合同金额'] = self._convert_amount(matches[0])
+                    _v = self._convert_amount(matches[0])
+                    if _v is not None:
+                        metrics['合同金额'] = _v
 
             elif category == "股权变动":
                 # 持股比例
@@ -374,12 +382,14 @@ class AnnouncementParser:
                     metrics['持股比例'] = float(matches[0])
 
                 # 变动股数
-                shares_pattern = r'(增持|减持).*?(\d+\.?\d*)[万千百十]?股'
+                shares_pattern = r'(增持|减持).*?(-?[\d,]+\.?\d*(?:万|千|百|十)?)股'
                 matches = re.findall(shares_pattern, text)
                 if matches:
                     action, amount = matches[0]
                     metrics['变动类型'] = action
-                    metrics['变动股数'] = self._convert_amount(amount)
+                    _v = self._convert_amount(amount)
+                    if _v is not None:
+                        metrics['变动股数'] = _v
 
             elif category == "分红派息":
                 # 分红方案
@@ -435,12 +445,12 @@ class AnnouncementParser:
             amounts = []
 
             # 金额模式
-            amount_pattern = r'(\d+\.?\d*)[万亿千百十]?元'
+            amount_pattern = r'(-?[\d,]+\.?\d*(?:万亿|千亿|千万|亿|万|千|百|十)?)元'
             matches = re.findall(amount_pattern, content)
 
             for match in matches:
                 amount = self._convert_amount(match)
-                if amount > 0:
+                if amount is not None and amount != 0:
                     amounts.append(amount)
 
             return sorted(set(amounts), reverse=True)  # 去重并按金额降序排列
@@ -501,7 +511,7 @@ class AnnouncementParser:
 
         except Exception as e:
             logger.error(f"情绪分析失败: {e}")
-            return 0.0, "中性"
+            return None, "未知"  # 异常不编中性
 
     def _assess_importance(self, title: str, content: str, category: str,
                            key_metrics: Dict[str, Any]) -> Tuple[int, str]:
@@ -563,7 +573,7 @@ class AnnouncementParser:
 
         except Exception as e:
             logger.error(f"重要性评级失败: {e}")
-            return 3, "中等影响"
+            return 5, "未知影响(评级失败按最高)"
 
     def _generate_impact_assessment(self, category: str, importance_level: int,
                                     key_metrics: Dict[str, Any]) -> str:
@@ -692,33 +702,26 @@ class AnnouncementParser:
             logger.error(f"提取地区名称失败: {e}")
             return []
 
-    def _convert_amount(self, amount_str: str) -> float:
-        """转换金额字符串为数值"""
+    def _convert_amount(self, amount_str: str):
+        """转换金额字符串为数值;解析失败返回None未知,不报0元。
+
+        单位必须在捕获组内传入(旧正则把万/亿放在组外,金额被低估万倍);
+        符号与千分位保留(亏损负净利润不得变正)。
+        """
         try:
-            # 移除非数字字符（除了小数点）
-            clean_str = re.sub(r'[^\d.]', '', amount_str)
-            if not clean_str:
-                return 0.0
-
-            amount = float(clean_str)
-
-            # 根据单位进行转换
-            if '万' in amount_str:
-                amount *= 10000
-            elif '千万' in amount_str:
-                amount *= 10000000
-            elif '亿' in amount_str:
-                amount *= 100000000
-            elif '千亿' in amount_str:
-                amount *= 100000000000
-            elif '万亿' in amount_str:
-                amount *= 1000000000000
-
-            return amount
-
+            if amount_str is None:
+                return None
+            text = str(amount_str).strip().replace(',', '').replace('，', '')
+            m = re.fullmatch(r'(-?\d+\.?\d*)(万亿|千亿|千万|亿|万|千|百|十)?', text)
+            if not m:
+                return None
+            amount = float(m.group(1))
+            mult = {'万亿': 1e12, '千亿': 1e11, '千万': 1e7, '亿': 1e8,
+                    '万': 1e4, '千': 1e3, '百': 1e2, '十': 1e1}.get(m.group(2), 1.0)
+            return amount * mult
         except Exception as e:
             logger.error(f"转换金额失败: {amount_str}, {e}")
-            return 0.0
+            return None
 
     def batch_parse_announcements(self, announcements: List[Dict[str, str]]) -> List[ParsedAnnouncement]:
         """批量解析公告"""

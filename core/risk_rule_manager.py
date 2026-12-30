@@ -338,13 +338,15 @@ class RiskRuleManager:
                 return [self._row_to_rule(row) for row in rows]
 
         except Exception as e:
+            # 规则库故障不得清成无规则/无告警: 上抛由 check_rules 标记
             logger.error(f"获取风险规则列表失败: {e}")
-            return []
+            raise
 
     def check_rules(self, risk_metrics: Dict[str, float]) -> List[RiskAlert]:
         """检查风险规则并生成告警"""
         alerts = []
         current_time = datetime.now()
+        self.last_unknown_count = 0  # 每轮清零再计数, 不永久警告
 
         try:
             enabled_rules = self.get_all_rules(enabled_only=True)
@@ -358,8 +360,13 @@ class RiskRuleManager:
                 # 更新检查时间
                 self._last_check_time[rule.id] = current_time
 
-                # 检查规则条件
-                if self._check_rule_condition(rule, risk_metrics):
+                # 检查规则条件(None=指标缺失/异常未知,计数告警不冒充无告警)
+                _cond = self._check_rule_condition(rule, risk_metrics)
+                if _cond is None:
+                    self.last_unknown_count = getattr(self, 'last_unknown_count', 0) + 1
+                    logger.warning(f"风险规则 {rule.id} 指标 {rule.metric_name} 缺失/异常,未评估")
+                    continue
+                if _cond:
                     # 检查静默期
                     if self._is_in_silence_period(rule):
                         continue
@@ -375,16 +382,21 @@ class RiskRuleManager:
                         self._save_alert(alert)
                         self._update_rule_trigger_info(rule)
 
+            self.last_check_error = None
             return alerts
 
         except Exception as e:
             logger.error(f"检查风险规则失败: {e}")
+            self.last_check_error = str(e)  # 与真无告警区分,消费者可查
             return []
 
-    def _check_rule_condition(self, rule: RiskRule, risk_metrics: Dict[str, float]) -> bool:
-        """检查规则条件是否满足"""
+    def _check_rule_condition(self, rule: RiskRule, risk_metrics: Dict[str, float]):
+        """检查规则条件:True/False/None(指标缺失或异常=未知)。
+        缺失默认0会让>规则永不触发、<规则恒误报。"""
         try:
-            metric_value = risk_metrics.get(rule.metric_name, 0.0)
+            if rule.metric_name not in risk_metrics or risk_metrics[rule.metric_name] is None:
+                return None
+            metric_value = risk_metrics[rule.metric_name]
             threshold = rule.threshold_value
 
             if rule.operator == ">":
@@ -404,7 +416,7 @@ class RiskRuleManager:
 
         except Exception as e:
             logger.error(f"检查规则条件失败: {e}")
-            return False
+            return None
 
     def _is_in_silence_period(self, rule: RiskRule) -> bool:
         """检查是否在静默期内"""
@@ -539,7 +551,7 @@ class RiskRuleManager:
 
         except Exception as e:
             logger.error(f"获取告警记录失败: {e}")
-            return []
+            return None  # 故障与真无告警区分
 
     def acknowledge_alert(self, alert_id: int) -> bool:
         """确认告警"""

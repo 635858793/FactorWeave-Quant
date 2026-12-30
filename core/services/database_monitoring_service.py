@@ -34,7 +34,7 @@ class PoolMonitoringData:
     total_connections: int
     connection_utilization: float
     avg_wait_time: float
-    error_rate: float
+    error_rate: Optional[float]  # None=无样本/未评估, 不以0冒充最健康
     query_performance: Dict[str, float]  # P50, P95, P99 查询延迟
 
 
@@ -209,12 +209,12 @@ class DatabaseMonitoringService(BaseService):
             ]
             
             if not recent_queries:
-                return {"P50": 0.0, "P95": 0.0, "P99": 0.0, "avg": 0.0}
+                return {"P50": None, "P95": None, "P99": None, "avg": None}
             
             latencies = [q.execution_time for q in recent_queries if q.success]
             
             if not latencies:
-                return {"P50": 0.0, "P95": 0.0, "P99": 0.0, "avg": 0.0}
+                return {"P50": None, "P95": None, "P99": None, "avg": None}
             
             return {
                 "P50": statistics.median(latencies),
@@ -225,9 +225,9 @@ class DatabaseMonitoringService(BaseService):
             
         except Exception as e:
             logger.error(f"计算查询性能失败 {pool_name}: {e}")
-            return {"P50": 0.0, "P95": 0.0, "P99": 0.0, "avg": 0.0}
+            return {"P50": None, "P95": None, "P99": None, "avg": None}
     
-    def _calculate_error_rate(self, pool_name: str) -> float:
+    def _calculate_error_rate(self, pool_name: str) -> Optional[float]:
         """计算错误率"""
         try:
             recent_queries = [
@@ -236,17 +236,19 @@ class DatabaseMonitoringService(BaseService):
             ]
             
             if not recent_queries:
-                return 0.0
+                return None
             
             error_count = sum(1 for q in recent_queries if not q.success)
             return error_count / len(recent_queries)
             
         except Exception as e:
             logger.error(f"计算错误率失败 {pool_name}: {e}")
-            return 0.0
+            return None
     
     def _update_performance_stats(self, pool_name: str, query_performance: Dict[str, float]) -> None:
         """更新性能统计"""
+        if query_performance.get("avg") is None:
+            return  # 未评估不记0延迟
         stats = self._performance_stats[pool_name]
         stats["query_count"] += 1
         stats["total_time"] += query_performance["avg"]
@@ -277,13 +279,13 @@ class DatabaseMonitoringService(BaseService):
                     )
                 
                 # 检查查询延迟
-                if data.query_performance["P99"] >= self._thresholds["query_latency_p99"]:
+                if data.query_performance.get("P99") is not None and data.query_performance["P99"] >= self._thresholds["query_latency_p99"]:
                     await self._create_alert(
                         "critical", data.pool_name, "latency",
                         data.query_performance["P99"], self._thresholds["query_latency_p99"],
                         f"连接池 {data.pool_name} P99查询延迟 {data.query_performance['P99']:.2f}s，超过严重阈值"
                     )
-                elif data.query_performance["P95"] >= self._thresholds["query_latency_p95"]:
+                elif data.query_performance.get("P95") is not None and data.query_performance["P95"] >= self._thresholds["query_latency_p95"]:
                     await self._create_alert(
                         "high", data.pool_name, "latency",
                         data.query_performance["P95"], self._thresholds["query_latency_p95"],
@@ -291,13 +293,13 @@ class DatabaseMonitoringService(BaseService):
                     )
                 
                 # 检查错误率
-                if data.error_rate >= self._thresholds["error_rate_critical"]:
+                if data.error_rate is not None and data.error_rate >= self._thresholds["error_rate_critical"]:
                     await self._create_alert(
                         "critical", data.pool_name, "error_rate",
                         data.error_rate, self._thresholds["error_rate_critical"],
                         f"连接池 {data.pool_name} 错误率达到 {data.error_rate:.2%}，超过严重阈值"
                     )
-                elif data.error_rate >= self._thresholds["error_rate_high"]:
+                elif data.error_rate is not None and data.error_rate >= self._thresholds["error_rate_high"]:
                     await self._create_alert(
                         "high", data.pool_name, "error_rate",
                         data.error_rate, self._thresholds["error_rate_high"],
@@ -349,8 +351,8 @@ class DatabaseMonitoringService(BaseService):
                         "active_connections": latest.active_connections,
                         "total_connections": latest.total_connections,
                         "utilization": latest.connection_utilization,
-                        "avg_latency": latest.query_performance.get("avg", 0.0),
-                        "p95_latency": latest.query_performance.get("P95", 0.0),
+                        "avg_latency": latest.query_performance.get("avg"),
+                        "p95_latency": latest.query_performance.get("P95"),
                         "error_rate": latest.error_rate,
                         "last_update": latest.timestamp.isoformat(),
                         "status": self._get_pool_status(latest)
@@ -380,8 +382,10 @@ class DatabaseMonitoringService(BaseService):
             return "critical"
         elif data.connection_utilization >= self._thresholds["connection_utilization_high"]:
             return "warning"
-        elif data.error_rate >= self._thresholds["error_rate_high"]:
+        elif data.error_rate is not None and data.error_rate >= self._thresholds["error_rate_high"]:
             return "warning"
+        elif data.error_rate is None:
+            return "unknown"  # 错误率未评估不报healthy
         else:
             return "healthy"
     
@@ -432,8 +436,8 @@ class DatabaseMonitoringService(BaseService):
                     pool_summary[pool_name] = {
                         "avg_utilization": statistics.mean(d.connection_utilization for d in pool_data),
                         "max_utilization": max(d.connection_utilization for d in pool_data),
-                        "avg_latency": statistics.mean(d.query_performance.get("avg", 0) for d in pool_data),
-                        "avg_error_rate": statistics.mean(d.error_rate for d in pool_data),
+                        "avg_latency": (statistics.mean([d.query_performance["avg"] for d in pool_data if d.query_performance.get("avg") is not None]) if any(d.query_performance.get("avg") is not None for d in pool_data) else None),
+                        "avg_error_rate": (statistics.mean([d.error_rate for d in pool_data if d.error_rate is not None]) if any(d.error_rate is not None for d in pool_data) else None),
                         "data_points": len(pool_data)
                     }
             
@@ -441,13 +445,13 @@ class DatabaseMonitoringService(BaseService):
             all_latencies = []
             all_utilizations = []
             for d in period_data:
-                all_latencies.extend(list(d.query_performance.values()))
+                all_latencies.extend([v for v in d.query_performance.values() if v is not None])
                 all_utilizations.append(d.connection_utilization)
             
             performance_summary = {
                 "total_data_points": len(period_data),
                 "avg_system_utilization": statistics.mean(all_utilizations) if all_utilizations else 0,
-                "avg_query_latency": statistics.mean(all_latencies) if all_latencies else 0,
+                "avg_query_latency": statistics.mean(all_latencies) if all_latencies else None,
                 "peak_utilization": max(all_utilizations) if all_utilizations else 0
             }
             

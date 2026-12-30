@@ -26,7 +26,7 @@ class CompletenessCheckResult:
     start_date: datetime
     end_date: datetime
     missing_dates: Set[datetime]
-    completeness_percentage: float
+    completeness_percentage: Optional[float]  # 期望空=None unknown,不以0冒充
     status: str  # 'complete', 'partial', 'missing'
     latest_data_date: Optional[datetime] = None
     earliest_data_date: Optional[datetime] = None
@@ -47,7 +47,7 @@ class StockStatus:
     symbol: str
     name: str
     latest_date: datetime
-    completeness: float
+    completeness: Optional[float]  # None=未知/故障,不以0冒充
     status: str
     missing_dates_count: int
     total_trading_days: int
@@ -95,11 +95,13 @@ class DataCompletenessChecker:
 
             # Calculate missing dates
             missing_dates = expected_dates - existing_dates
-            completeness_percentage = (len(expected_dates) - len(missing_dates)) / len(expected_dates) * 100 if expected_dates else 0
+            completeness_percentage = (len(expected_dates) - len(missing_dates)) / len(expected_dates) * 100 if expected_dates else None
 
             # Determine status
-            if len(missing_dates) == 0:
-                status = 'complete' if calendar_coverage == 'full' else 'unknown'
+            if not expected_dates:
+                status = 'unknown'
+            elif len(missing_dates) == 0:
+                status = 'complete' if calendar_coverage == 'full' and not unknown_dates else 'unknown'
             elif len(missing_dates) < len(expected_dates) * 0.1:  # Less than 10% missing
                 status = 'partial'
             else:
@@ -129,10 +131,11 @@ class DataCompletenessChecker:
                 symbol=symbol,
                 completeness=completeness_percentage,
                 missing_count=len(missing_dates),
-                total_count=len(expected_dates)
+                total_count=len(expected_dates),
+                status=status
             ))
 
-            logger.info(f"Data completeness check completed for {symbol}: {completeness_percentage:.2f}% complete")
+            logger.info(f"Data completeness check {symbol}: {completeness_percentage} status={status}")
             return result
 
         except Exception as e:
@@ -172,6 +175,10 @@ class DataCompletenessChecker:
             symbol = symbols[i]
             if isinstance(result, Exception):
                 logger.error(f"Error checking completeness for {symbol}: {str(result)}")
+                return_results[symbol] = CompletenessCheckResult(
+                    symbol=symbol, start_date=start_date, end_date=end_date,
+                    missing_dates=set(), completeness_percentage=None,
+                    status='error', expected_count=0, unknown_dates=set())
                 continue
             return_results[symbol] = result
 
@@ -224,7 +231,7 @@ class DataCompletenessChecker:
                     symbol=symbol,
                     name="",
                     latest_date=None,
-                    completeness=0.0,
+                    completeness=None,
                     status="error",
                     missing_dates_count=0,
                     total_trading_days=0
@@ -258,7 +265,8 @@ class DataCompletenessChecker:
         report = {}
 
         for symbol, result in completeness_results.items():
-            if result.completeness_percentage < (1 - threshold) * 100:  # Above threshold missing
+            _pct = result.completeness_percentage
+            if result.status != 'complete' or (_pct is not None and _pct < (1 - threshold) * 100):
                 missing_dates_list = sorted(list(result.missing_dates))
 
                 # Group missing dates by contiguous periods
@@ -271,7 +279,9 @@ class DataCompletenessChecker:
                     'missing_periods': missing_periods,
                     'latest_date': result.latest_data_date,
                     'earliest_date': result.earliest_data_date,
-                    'status': result.status
+                    'status': result.status,
+                    'unknown_count': len(result.unknown_dates or set()),
+                    'calendar_coverage': result.calendar_coverage,
                 }
 
         return report
@@ -345,7 +355,7 @@ class DataCompletenessChecker:
                 # 多为节假日, 不算 unknown。两端各容忍连续节假日 <=10 工作日
                 edge_unknown = {d for d in unknown
                                 if d < min(dates) or d > max(dates)}
-                coverage = 'full' if len(edge_unknown) <= 10 else 'partial'
+                coverage = 'full' if not edge_unknown else 'partial'  # 边缘未知不得complete
                 return dates, 'reference_bars', coverage, edge_unknown
         except Exception as e:
             logger.warning(f"参考交易日查询失败, 退工作日近似: {e}")

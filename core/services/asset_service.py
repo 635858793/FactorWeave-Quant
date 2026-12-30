@@ -85,9 +85,7 @@ class AssetService:
                 try:
                     asset_type = AssetType(asset_type)
                 except ValueError:
-                    logger.warning(f"无效的资产类型字符串: {asset_type}, 使用默认值: {AssetType.STOCK_A.value}")
-                    asset_type = AssetType.STOCK_A
-            
+                    raise ValueError(f"无效的资产类型: {asset_type!r},拒绝改道 STOCK_A")
             logger.info(f" AssetService获取历史数据: {symbol} ({asset_type.value})")
 
             # 优先使用TET管道
@@ -122,7 +120,8 @@ class AssetService:
 
         except Exception as e:
             logger.error(f"获取历史数据失败 {symbol}: {e}")
-            return pd.DataFrame()
+            self.last_query_error = str(e)
+            _df = pd.DataFrame(); _df.attrs['error'] = str(e); return _df
 
     def get_asset_list(self, asset_type: Union[AssetType, str],
                        market: str = None, **filters) -> List[Dict[str, Any]]:
@@ -153,8 +152,7 @@ class AssetService:
             try:
                 asset_type = AssetType(asset_type)
             except ValueError:
-                logger.warning(f"无效的资产类型字符串: {asset_type}, 使用默认值: {AssetType.STOCK_A.value}")
-                asset_type = AssetType.STOCK_A
+                raise ValueError(f"无效的资产类型: {asset_type!r},拒绝改道 STOCK_A")
         
         try:
             logger.info(f"获取资产列表: {asset_type.value}")
@@ -174,7 +172,8 @@ class AssetService:
             return self.unified_data_manager._legacy_get_asset_list(asset_type, market)
 
         except Exception as e:
-            logger.error(f"获取资产列表失败 {asset_type.value}: {e}")
+            logger.error(f"获取资产列表失败 {asset_type}: {e}")
+            self.last_query_error = str(e)
             return []
 
     def get_real_time_data(self, symbols: List[str],
@@ -452,7 +451,7 @@ class AssetService:
                 # 检查TET管道状态
                 if not self.unified_data_manager.tet_enabled:
                     status['issues'].append('TET数据管道未启用')
-                    status['status'] = 'warning'
+                    status['status'] = 'degraded'
 
                 # 检查提供商状态
                 providers = self.get_provider_info()
@@ -461,7 +460,7 @@ class AssetService:
                 active_providers = [p for p in providers if p['status'] == 'active']
                 if len(active_providers) == 0:
                     status['issues'].append('没有活跃的数据提供商')
-                    status['status'] = 'warning'
+                    status['status'] = 'degraded'
 
                 # 检查核心服务
                 if not self.stock_service:
@@ -494,7 +493,8 @@ class AssetService:
                     logger.info("所有资产服务健康状态正常")
                 else:
                     logger.warning("部分资产服务状态异常")
-                    status['status'] = 'warning'
+                    if status.get('status') != 'error':
+                        status['status'] = 'degraded'
 
             except Exception as e:
                 status['status'] = 'error'

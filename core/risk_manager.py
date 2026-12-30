@@ -127,11 +127,19 @@ class RiskManager:
                 return True
 
             # signal<0 且无多头持仓 = 开空, 按 short 受限额 (旧版当 sell 全放行)
+            if amount is None:
+                logger.warning("check_trade开仓未传amount,拒绝")
+                return False
+            import math as _m
+            if not all(_m.isfinite(float(x)) for x in (signal, price, current_equity, amount)) \
+                    or price <= 0 or current_equity <= 0 or amount <= 0:
+                logger.warning("check_trade参数非有限/非正,拒绝开仓")
+                return False
             signal_type = 'buy' if signal > 0 else 'short'
             signal_dict = {
                 'type': signal_type,
                 'stock_code': stock_code,
-                'amount': amount if amount is not None else current_equity * self.max_single_position,
+                'amount': amount,
                 'price': price
             }
 
@@ -203,7 +211,8 @@ class RiskManager:
                 avg_cost = float(pos_data) if pos_data else 0
                 pos_amount = avg_cost
             if not avg_cost or avg_cost <= 0:
-                return True
+                logger.warning(f"持仓成本未知,拒绝加仓: {stock_code}")
+                return False
             # 持仓符号与开仓方向不一致 = 反向开仓, 不受原仓止损线拦截
             if signal['type'] == 'buy' and pos_amount < 0:
                 return True

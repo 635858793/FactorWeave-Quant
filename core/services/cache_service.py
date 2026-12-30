@@ -252,8 +252,8 @@ class MemoryCache:
                 import copy as _c; return _c.deepcopy(v) if isinstance(v,(list,dict,set)) else (v.copy(deep=True) if hasattr(v,'copy') and type(v).__name__=='DataFrame' else v)
             except Exception: return v
 
-    def set(self, key: str, value: Any, ttl: Optional[timedelta] = None) -> None:
-        """设置缓存值"""
+    def set(self, key: str, value: Any, ttl: Optional[timedelta] = None) -> bool:
+        """设置缓存值,返回是否真存入"""
         with self._lock:
             try:
                 if isinstance(value,(str,bytes,bytearray)):
@@ -267,12 +267,12 @@ class MemoryCache:
             entry = CacheEntry(
                 key=key,
                 value=value,
-                ttl=ttl or self.config.default_ttl,
+                ttl=ttl if ttl is not None else self.config.default_ttl,
                 size=size
             )
 
             if size > self.config.max_memory_mb*1024*1024:
-                return  # single entry exceeds budget: not cached
+                return False  # single entry exceeds budget: not cached
             self._evict_if_needed(size)
 
             # 添加到缓存
@@ -288,6 +288,7 @@ class MemoryCache:
             # LRU策略：移动到末尾
             if self.config.strategy == CacheStrategy.LRU:
                 self._cache.move_to_end(key)
+            return True
 
     def delete(self, key: str) -> bool:
         """删除缓存值"""
@@ -391,17 +392,22 @@ class DiskCache:
                     self._index = json.load(f)
         except Exception as e:
             logger.warning(f"Failed to load disk cache index: {e}")
+            try: index_path.replace(index_path.with_suffix('.json.corrupt'))
+            except Exception: pass
             self._index = {}
+            self._index_corrupt = True
 
-    def _save_index(self) -> None:
-        """保存索引"""
+    def _save_index(self) -> bool:
+        """保存索引,返回是否真落盘(失败不得报成功,重启会丢/复活)"""
         index_path = self.cache_dir / "index.json"
         try:
-            _tmp=index_path.with_suffix('.tmp')
+            _tmp=index_path.with_name(f'index.json.{__import__("os").getpid()}.tmp')
             with open(_tmp,'w') as f: json.dump(self._index,f)
             _tmp.replace(index_path)
+            return True
         except Exception as e:
             logger.error(f"Failed to save disk cache index: {e}")
+            return False
 
     def get(self, key: str) -> Optional[Any]:
         """获取缓存值"""
@@ -412,11 +418,14 @@ class DiskCache:
 
             entry_info = self._index[key]
 
-            # 检查是否过期
-            if 'ttl' in entry_info and entry_info['ttl']:
-                created_at = datetime.fromisoformat(entry_info['created_at'])
-                ttl = timedelta(seconds=entry_info['ttl'])
-                if datetime.now() - created_at > ttl:
+            # 检查是否过期(ttl=0立即过期;时间戳损坏不交付)
+            if entry_info.get('ttl') is not None:
+                try:
+                    created_at = datetime.fromisoformat(entry_info['created_at'])
+                    _ttl_s = float(entry_info['ttl'])
+                except Exception:
+                    self.delete(key); self._stats.misses += 1; return None
+                if _ttl_s != _ttl_s or datetime.now() - created_at > timedelta(seconds=_ttl_s):
                     self.delete(key)
                     self._stats.misses += 1
                     return None
@@ -425,8 +434,8 @@ class DiskCache:
             cache_path = self._get_cache_path(key)
             try:
                 if not cache_path.exists():
-                    # 索引和文件不一致，清理索引
                     del self._index[key]
+                    self._save_index()  # 幽灵键清理落盘,重启不复活
                     self._stats.misses += 1
                     return None
 
@@ -446,8 +455,8 @@ class DiskCache:
                 self._stats.misses += 1
                 return None
 
-    def set(self, key: str, value: Any, ttl: Optional[timedelta] = None) -> None:
-        """设置缓存值"""
+    def set(self, key: str, value: Any, ttl: Optional[timedelta] = None) -> bool:
+        """设置缓存值,返回是否真存入"""
         with self._lock:
             cache_path = self._get_cache_path(key)
 
@@ -466,7 +475,7 @@ class DiskCache:
                     'last_accessed': datetime.now().isoformat(),
                     'access_count': 0,
                     'size': size,
-                    'ttl': ttl.total_seconds() if ttl else None
+                    'ttl': ttl.total_seconds() if ttl is not None else None
                 }
 
                 self._stats.sets += 1
@@ -479,11 +488,13 @@ class DiskCache:
                     if _old is None: break
                     self.delete(_old)
 
-                # 保存索引
-                self._save_index()
+                if not self._save_index():
+                    return False  # 索引未落盘=不耐久,不报成功
+                return key in self._index and cache_path.exists()
 
             except Exception as e:
                 logger.error(f"Failed to write disk cache {key}: {e}")
+                return False
 
     def delete(self, key: str) -> bool:
         """删除缓存值"""
@@ -507,34 +518,25 @@ class DiskCache:
                 del self._index[key]
                 self._stats.entry_count = len(self._index)
 
-                # 保存索引
-                self._save_index()
-
-                return True
+                return self._save_index()  # 索引未落盘重启复活,不报删除成功
 
             except Exception as e:
                 logger.error(f"Failed to delete disk cache {key}: {e}")
                 return False
 
-    def clear(self) -> None:
-        """清空缓存"""
+    def clear(self) -> bool:
+        """清空缓存,返回是否真清空(单文件失败/索引未落盘不报成功)"""
         with self._lock:
-            try:
-                # 删除所有缓存文件
-                for cache_file in self.cache_dir.glob("*.cache"):
-                    cache_file.unlink()
-
-                # 清空索引
-                self._index.clear()
-                self._stats.total_size = 0
-                self._stats.entry_count = 0
-                self._stats.clears += 1
-
-                # 保存索引
-                self._save_index()
-
-            except Exception as e:
-                logger.error(f"Failed to clear disk cache: {e}")
+            _ok = True
+            for cache_file in self.cache_dir.glob("*.cache"):
+                try: cache_file.unlink()
+                except Exception as e:
+                    _ok = False; logger.error(f"Failed to clear disk cache file {cache_file}: {e}")
+            self._index.clear()
+            self._stats.total_size = 0
+            self._stats.entry_count = 0
+            self._stats.clears += 1
+            return _ok and self._save_index()
 
     def cleanup_expired(self) -> int:
         """清理过期条目"""
@@ -542,10 +544,14 @@ class DiskCache:
             expired_keys = []
 
             for key, entry_info in self._index.items():
-                if 'ttl' in entry_info and entry_info['ttl']:
-                    created_at = datetime.fromisoformat(entry_info['created_at'])
-                    ttl = timedelta(seconds=entry_info['ttl'])
-                    if datetime.now() - created_at > ttl:
+                if entry_info.get('ttl') is not None:
+                    try:
+                        created_at = datetime.fromisoformat(entry_info['created_at'])
+                        _ttl_s = float(entry_info['ttl'])
+                        _exp = _ttl_s != _ttl_s or datetime.now() - created_at > timedelta(seconds=_ttl_s)
+                    except Exception:
+                        _exp = True
+                    if _exp:
                         expired_keys.append(key)
 
             for key in expired_keys:
@@ -807,7 +813,16 @@ class CacheService(BaseService):
                 value = self._l2_cache.get(namespaced_key)
                 if value is not None:
                     if self._l1_cache:
-                        self._l1_cache.set(namespaced_key, value)
+                        # 回填TTL不得超过L2剩余寿命,否则过期后L1续命交付陈旧
+                        _rem=None
+                        try:
+                            _info=self._l2_cache._index.get(namespaced_key,{})
+                            if _info.get('ttl') is not None:
+                                _age=(datetime.now()-datetime.fromisoformat(_info['created_at'])).total_seconds()
+                                _rem=timedelta(seconds=max(0.0,float(_info['ttl'])-_age))
+                        except Exception:
+                            _rem=timedelta(seconds=0)
+                        self._l1_cache.set(namespaced_key, value, _rem)
 
                     self._update_metrics(CacheLevel.L2_DISK, CacheOperation.GET, True, start_time)
                     return value
@@ -822,7 +837,7 @@ class CacheService(BaseService):
 
     def set(self, key: str, value: Any, ttl: Optional[timedelta] = None,
             level: CacheLevel = CacheLevel.L1_MEMORY, namespace: str = None,
-            group: str = None, priority: int = 5) -> None:
+            group: str = None, priority: int = 5) -> bool:
         """
         设置缓存值
 
@@ -839,44 +854,66 @@ class CacheService(BaseService):
         namespace = namespace or self._default_namespace
         namespaced_key = f"{namespace}:{key}"
         priority = max(0, min(10, priority))
+        if isinstance(ttl, (int, float)) and not isinstance(ttl, bool):
+            ttl = timedelta(seconds=float(ttl))  # 秒数口径统一,防int TTL恒miss
+        elif ttl is not None and not isinstance(ttl, timedelta):
+            logger.error(f"非法TTL类型拒绝写入: {type(ttl)}")
+            return False
+        if ttl is None:
+            with self._namespace_lock:
+                _ns = self._namespaces.get(namespace)
+                if _ns is not None and _ns.default_ttl is not None:
+                    ttl = _ns.default_ttl
 
         try:
             self._record_access_pattern(namespaced_key)
 
-            with self._namespace_lock:
-                if namespace not in self._namespaces:
-                    self._namespaces[namespace] = NamespaceMetadata(name=namespace)
-                
-                ns_meta = self._namespaces[namespace]
-                ns_meta.keys.add(namespaced_key)
-                
-                if group:
-                    ns_meta.groups[group].add(namespaced_key)
-
-            with self._service_lock:
-                self._priority_queue[priority].add(namespaced_key)
-
+            stored = False
+            self.last_set_degraded = False
+            if level in (CacheLevel.L3_DISTRIBUTED, CacheLevel.L4_PERSISTENT):
+                self.last_set_degraded = True  # 未实现层级降为L1+L2明示,不冒充原层级成功
+                logger.warning(f"缓存层级{level}未实现,降级L1+L2: {namespaced_key}")
             if level == CacheLevel.L1_MEMORY and self._l1_cache:
-                self._l1_cache.set(namespaced_key, value, ttl)
-                self._update_metrics(CacheLevel.L1_MEMORY, CacheOperation.SET, True, start_time)
-
+                stored = bool(self._l1_cache.set(namespaced_key, value, ttl))
+                if stored and self._l2_cache and namespaced_key in getattr(self._l2_cache,'_index',{}):
+                    if not self._l2_cache.delete(namespaced_key):
+                        self.last_set_degraded = True
+                        logger.error(f"L2旧值失效失败,L1过期后可能复活: {namespaced_key}")
+                self._update_metrics(CacheLevel.L1_MEMORY, CacheOperation.SET, stored and not self.last_set_degraded, start_time)
             elif level == CacheLevel.L2_DISK and self._l2_cache:
-                self._l2_cache.set(namespaced_key, value, ttl)
-                self._update_metrics(CacheLevel.L2_DISK, CacheOperation.SET, True, start_time)
-
+                stored = bool(self._l2_cache.set(namespaced_key, value, ttl if ttl is not None else self._l2_config.default_ttl))
+                if stored and self._l1_cache:
+                    self._l1_cache.delete(namespaced_key)
+                self._update_metrics(CacheLevel.L2_DISK, CacheOperation.SET, stored, start_time)
             else:
                 if self._l1_cache:
-                    self._l1_cache.set(namespaced_key, value, ttl)
-                    self._update_metrics(CacheLevel.L1_MEMORY, CacheOperation.SET, True, start_time)
-
+                    ok1 = bool(self._l1_cache.set(namespaced_key, value, ttl))
+                    stored = stored or ok1
+                    self._update_metrics(CacheLevel.L1_MEMORY, CacheOperation.SET, ok1, start_time)
                 if self._l2_cache:
-                    l2_ttl = ttl or self._l2_config.default_ttl
-                    self._l2_cache.set(namespaced_key, value, l2_ttl)
-                    self._update_metrics(CacheLevel.L2_DISK, CacheOperation.SET, True, start_time)
+                    l2_ttl = ttl if ttl is not None else self._l2_config.default_ttl
+                    ok2 = bool(self._l2_cache.set(namespaced_key, value, l2_ttl))
+                    if ok1 != ok2:
+                        self.last_set_degraded = True  # 双层不一致明示,不冒充完全成功
+                    stored = stored or ok2
+                    self._update_metrics(CacheLevel.L2_DISK, CacheOperation.SET, ok2, start_time)
+
+            if stored:
+                with self._namespace_lock:
+                    if namespace not in self._namespaces:
+                        self._namespaces[namespace] = NamespaceMetadata(name=namespace)
+                    ns_meta = self._namespaces[namespace]
+                    ns_meta.keys.add(namespaced_key)
+                    if group:
+                        ns_meta.groups[group].add(namespaced_key)
+                with self._service_lock:
+                    self._priority_queue[priority].add(namespaced_key)
+            return stored
 
         except Exception as e:
             logger.error(f"Error setting cache key {namespaced_key}: {e}")
             self._update_metrics(level, CacheOperation.SET, False, start_time)
+            return False
 
     def delete(self, key: str, namespace: str = None) -> bool:
         """
@@ -895,22 +932,36 @@ class CacheService(BaseService):
         success = False
 
         try:
+            # 任一层残留都会复活:存在过的层必须删成功才算成功
+            _failed = False
             if self._l1_cache:
+                _present = namespaced_key in getattr(self._l1_cache, '_cache', {})
                 l1_success = self._l1_cache.delete(namespaced_key)
                 success = success or l1_success
+                if _present and not l1_success:
+                    _failed = True
                 self._update_metrics(CacheLevel.L1_MEMORY, CacheOperation.DELETE, l1_success, start_time)
 
             if self._l2_cache:
+                _present = namespaced_key in getattr(self._l2_cache, '_index', {})
                 l2_success = self._l2_cache.delete(namespaced_key)
                 success = success or l2_success
+                if _present and not l2_success:
+                    _failed = True
                 self._update_metrics(CacheLevel.L2_DISK, CacheOperation.DELETE, l2_success, start_time)
 
+            if _failed:
+                logger.error(f"缓存删除部分失败,保留登记防复活: {namespaced_key}")
+                return False
             with self._namespace_lock:
                 if namespace in self._namespaces:
                     ns_meta = self._namespaces[namespace]
                     ns_meta.keys.discard(namespaced_key)
                     for group_keys in ns_meta.groups.values():
                         group_keys.discard(namespaced_key)
+            with self._service_lock:
+                for _pq in self._priority_queue.values():
+                    _pq.discard(namespaced_key)
 
             return success
 
@@ -918,7 +969,7 @@ class CacheService(BaseService):
             logger.error(f"Error deleting cache key {namespaced_key}: {e}")
             return False
 
-    def clear(self, level: Optional[CacheLevel] = None) -> None:
+    def clear(self, level: Optional[CacheLevel] = None) -> bool:
         """
         清空缓存
 
@@ -926,27 +977,28 @@ class CacheService(BaseService):
             level: 缓存级别，None表示清空所有级别
         """
         start_time = time.time()
-
+        _ok = True
         try:
             if level is None or level == CacheLevel.L1_MEMORY:
                 if self._l1_cache:
                     self._l1_cache.clear()
                     self._update_metrics(CacheLevel.L1_MEMORY, CacheOperation.CLEAR, True, start_time)
-
             if level is None or level == CacheLevel.L2_DISK:
                 if self._l2_cache:
-                    self._l2_cache.clear()
-                    self._update_metrics(CacheLevel.L2_DISK, CacheOperation.CLEAR, True, start_time)
-
-            # 清空访问模式
+                    _ok = bool(self._l2_cache.clear()) and _ok
+                    self._update_metrics(CacheLevel.L2_DISK, CacheOperation.CLEAR, _ok, start_time)
             if level is None:
                 with self._pattern_lock:
-                    self._access_patterns.clear()
-                    self._hot_keys.clear()
-                    self._cold_keys.clear()
-
+                    self._access_patterns.clear(); self._hot_keys.clear(); self._cold_keys.clear()
+                # 命名空间/优先级登记与实际键对账:全清后不得留幻影登记
+                with self._namespace_lock:
+                    self._namespaces.clear()
+                with self._service_lock:
+                    for _pq in self._priority_queue.values(): _pq.clear()
+            return _ok
         except Exception as e:
             logger.error(f"Error clearing cache: {e}")
+            return False
 
     def exists(self, key: str) -> bool:
         """
@@ -1113,6 +1165,18 @@ class CacheService(BaseService):
                     metrics.avg_access_time = (metrics.avg_access_time + execution_time) / 2
 
                 metrics.last_update = datetime.now()
+                metrics.operation_count += 1
+                if operation == CacheOperation.GET:
+                    if success: metrics.stats.hits += 1
+                    else: metrics.stats.misses += 1
+                elif operation == CacheOperation.SET and success:
+                    metrics.stats.sets += 1
+                elif operation == CacheOperation.DELETE and success:
+                    metrics.stats.deletes += 1
+                elif operation == CacheOperation.CLEAR and success:
+                    metrics.stats.clears += 1
+                if not success:
+                    metrics.error_count += 1
 
                 # 记录操作历史
                 self._operation_history.append({
@@ -1288,8 +1352,9 @@ class CacheService(BaseService):
             if self._l1_cache:
                 self._l1_cache.clear()
 
+            # L2持久缓存停机保留,不主动清空(清缓存走显式运维动作)
             if self._l2_cache:
-                self._l2_cache.clear()
+                self._l2_cache._save_index()
 
             # 清理访问模式
             with self._pattern_lock:
@@ -1402,11 +1467,15 @@ class CacheService(BaseService):
         """
         try:
             with self._namespace_lock:
-                if name not in self._namespaces:
-                    return []
-                ns_meta = self._namespaces[name]
+                _prefix = f"{name}:"
+                _actual = set()
+                if self._l1_cache:
+                    _actual |= {k for k in getattr(self._l1_cache, '_cache', {}) if k.startswith(_prefix)}
+                if self._l2_cache:
+                    _actual |= {k for k in getattr(self._l2_cache, '_index', {}) if k.startswith(_prefix)}
+                _registered = self._namespaces[name].keys if name in self._namespaces else set()
                 result = []
-                for ns_key in ns_meta.keys:
+                for ns_key in (_registered | _actual):
                     original = ns_key.split(":", 1)[1] if ":" in ns_key else ns_key
                     result.append(original)
                 return result
@@ -1430,17 +1499,33 @@ class CacheService(BaseService):
                 return False
 
             with self._namespace_lock:
-                if name not in self._namespaces:
+                _prefix = f"{name}:"
+                _actual = set()
+                if self._l1_cache:
+                    _actual |= {k for k in getattr(self._l1_cache, '_cache', {}) if k.startswith(_prefix)}
+                if self._l2_cache:
+                    _actual |= {k for k in getattr(self._l2_cache, '_index', {}) if k.startswith(_prefix)}
+                if name not in self._namespaces and not _actual:
                     return False
-
+                if name not in self._namespaces:
+                    self._namespaces[name] = NamespaceMetadata(name=name)
                 ns_meta = self._namespaces[name]
+                ns_meta.keys |= _actual
 
-                for key in ns_meta.keys:
-                    if self._l1_cache:
-                        self._l1_cache.delete(key)
-                    if self._l2_cache:
-                        self._l2_cache.delete(key)
-
+                _failed = []
+                for key in list(ns_meta.keys):
+                    _present = (self._l1_cache and key in getattr(self._l1_cache, '_cache', {})) or \
+                               (self._l2_cache and key in getattr(self._l2_cache, '_index', {}))
+                    _ok = True
+                    if self._l1_cache and key in getattr(self._l1_cache, '_cache', {}):
+                        _ok = bool(self._l1_cache.delete(key)) and _ok
+                    if self._l2_cache and key in getattr(self._l2_cache, '_index', {}):
+                        _ok = bool(self._l2_cache.delete(key)) and _ok
+                    if _present and not _ok:
+                        _failed.append(key)
+                if _failed:
+                    logger.error(f"命名空间{name}部分删除失败保留登记防复活:{_failed}")
+                    return False
                 del self._namespaces[name]
 
                 logger.info(f"Deleted namespace '{name}' with {len(ns_meta.keys)} keys")
@@ -1504,19 +1589,40 @@ class CacheService(BaseService):
         """
         try:
             with self._namespace_lock:
+                # 重启后登记表为空但L2实际键仍在:按前缀扫实际键,不报0假清空
+                _prefix = f"{name}:"
+                _actual = set()
+                if self._l1_cache:
+                    _actual |= {k for k in getattr(self._l1_cache, '_cache', {}) if k.startswith(_prefix)}
+                if self._l2_cache:
+                    _actual |= {k for k in getattr(self._l2_cache, '_index', {}) if k.startswith(_prefix)}
                 if name not in self._namespaces:
-                    return 0
-
+                    if not _actual:
+                        return 0
+                    self._namespaces[name] = NamespaceMetadata(name=name)
                 ns_meta = self._namespaces[name]
+                ns_meta.keys |= _actual
                 cleared_count = 0
 
+                _failed = []
                 for key in list(ns_meta.keys):
-                    if self._l1_cache:
-                        self._l1_cache.delete(key)
-                    if self._l2_cache:
-                        self._l2_cache.delete(key)
-                    cleared_count += 1
-
+                    _present = (self._l1_cache and key in getattr(self._l1_cache, '_cache', {})) or \
+                               (self._l2_cache and key in getattr(self._l2_cache, '_index', {}))
+                    _ok = True
+                    if self._l1_cache and key in getattr(self._l1_cache, '_cache', {}):
+                        _ok = bool(self._l1_cache.delete(key)) and _ok
+                    if self._l2_cache and key in getattr(self._l2_cache, '_index', {}):
+                        _ok = bool(self._l2_cache.delete(key)) and _ok
+                    if _present and not _ok:
+                        _failed.append(key)
+                    elif _present:
+                        cleared_count += 1
+                if _failed:
+                    ns_meta.keys.intersection_update(_failed)
+                    for group_keys in ns_meta.groups.values():
+                        group_keys.intersection_update(_failed)
+                    logger.error(f"命名空间{name}部分清空失败保留登记:{_failed}")
+                    return -1
                 ns_meta.keys.clear()
                 for group_keys in ns_meta.groups.values():
                     group_keys.clear()
@@ -1587,15 +1693,25 @@ class CacheService(BaseService):
                     return 0
 
                 cleared_count = 0
+                _failed = []
                 for namespaced_key in list(ns_meta.groups[group]):
-                    if self._l1_cache:
-                        self._l1_cache.delete(namespaced_key)
-                    if self._l2_cache:
-                        self._l2_cache.delete(namespaced_key)
-
-                    ns_meta.keys.discard(namespaced_key)
-                    cleared_count += 1
-
+                    _present = (self._l1_cache and namespaced_key in getattr(self._l1_cache, '_cache', {})) or \
+                               (self._l2_cache and namespaced_key in getattr(self._l2_cache, '_index', {}))
+                    _ok = True
+                    if self._l1_cache and namespaced_key in getattr(self._l1_cache, '_cache', {}):
+                        _ok = bool(self._l1_cache.delete(namespaced_key)) and _ok
+                    if self._l2_cache and namespaced_key in getattr(self._l2_cache, '_index', {}):
+                        _ok = bool(self._l2_cache.delete(namespaced_key)) and _ok
+                    if _present and not _ok:
+                        _failed.append(namespaced_key)
+                    else:
+                        ns_meta.keys.discard(namespaced_key)
+                        if _present:
+                            cleared_count += 1
+                if _failed:
+                    ns_meta.groups[group].intersection_update(_failed)
+                    logger.error(f"分组{group}部分清空失败保留登记:{_failed}")
+                    return -1
                 ns_meta.groups[group].clear()
 
                 logger.info(f"Cleared {cleared_count} entries from group '{group}' in namespace '{namespace}'")
@@ -1603,7 +1719,7 @@ class CacheService(BaseService):
 
         except Exception as e:
             logger.error(f"Error clearing group '{group}' from namespace '{namespace}': {e}")
-            return 0
+            return -1
 
     def evict_by_priority(self, min_priority: int = 0, max_priority: int = 5) -> int:
         """
@@ -1624,15 +1740,20 @@ class CacheService(BaseService):
                     if priority not in self._priority_queue:
                         continue
 
+                    _failed = []
                     for namespaced_key in list(self._priority_queue[priority]):
-                        if self._l1_cache:
-                            self._l1_cache.delete(namespaced_key)
-                        if self._l2_cache:
-                            self._l2_cache.delete(namespaced_key)
-
-                        evicted_count += 1
-
-                    self._priority_queue[priority].clear()
+                        _present = (self._l1_cache and namespaced_key in getattr(self._l1_cache, '_cache', {})) or \
+                                   (self._l2_cache and namespaced_key in getattr(self._l2_cache, '_index', {}))
+                        _ok = True
+                        if self._l1_cache and namespaced_key in getattr(self._l1_cache, '_cache', {}):
+                            _ok = bool(self._l1_cache.delete(namespaced_key)) and _ok
+                        if self._l2_cache and namespaced_key in getattr(self._l2_cache, '_index', {}):
+                            _ok = bool(self._l2_cache.delete(namespaced_key)) and _ok
+                        if _present and not _ok:
+                            _failed.append(namespaced_key)
+                        elif _present:
+                            evicted_count += 1
+                    self._priority_queue[priority] = set(_failed)
 
             logger.info(f"Evicted {evicted_count} entries with priority {min_priority}-{max_priority}")
             return evicted_count
@@ -1898,12 +2019,12 @@ class _AsyncNamespaceCache:
             logger.warning(f"_AsyncNamespaceCache[{self._namespace}] get {key} 失败: {e}")
             return default
 
-    async def set(self, key: str, value: Any, ttl: Optional[timedelta] = None):
-        """异步设置缓存值"""
+    async def set(self, key: str, value: Any, ttl: Optional[timedelta] = None) -> bool:
         try:
-            self._cache_service.set(key, value, ttl=ttl, namespace=self._namespace)
+            return bool(self._cache_service.set(key, value, ttl=ttl, namespace=self._namespace))
         except Exception as e:
             logger.warning(f"_AsyncNamespaceCache[{self._namespace}] set {key} 失败: {e}")
+            return False
 
     async def delete(self, key: str) -> bool:
         """异步删除缓存值"""
@@ -1913,12 +2034,12 @@ class _AsyncNamespaceCache:
             logger.warning(f"_AsyncNamespaceCache[{self._namespace}] delete {key} 失败: {e}")
             return False
 
-    async def clear(self):
-        """异步清空命名空间缓存"""
+    async def clear(self) -> bool:
         try:
-            self._cache_service.clear_namespace(self._namespace)
+            return self._cache_service.clear_namespace(self._namespace) >= 0
         except Exception as e:
             logger.warning(f"_AsyncNamespaceCache[{self._namespace}] clear 失败: {e}")
+            return False
 
     async def get_keys(self) -> List[str]:
         """异步获取命名空间内所有原始缓存键"""

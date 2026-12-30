@@ -132,7 +132,10 @@ class CloudAPIClient:
                     raise ValueError(f"不支持的HTTP方法: {method}")
 
                 response.raise_for_status()
-                return response.json()
+                _body = response.json()
+                if not isinstance(_body, dict):
+                    raise ValueError(f"云端响应非dict协议错误: {type(_body).__name__}")
+                return _body
 
             except requests.exceptions.HTTPError as e:
                 status = e.response.status_code if e.response is not None else None
@@ -154,7 +157,7 @@ class CloudAPIClient:
         try:
             response = self._make_request(
                 'POST', '/api/v1/config', config_data)
-            return response.get('success', False)
+            return response.get('success') is True
         except Exception as e:
             logger.error(f"上传配置失败: {e}")
             return False
@@ -163,7 +166,10 @@ class CloudAPIClient:
         """下载配置"""
         try:
             response = self._make_request('GET', '/api/v1/config')
-            return response.get('data')
+            if response.get('success') is not True or not isinstance(response.get('data'), dict):
+                logger.error(f"下载配置服务端失败/缺data: {response.get('error')}")
+                return None
+            return response['data']
         except Exception as e:
             logger.error(f"下载配置失败: {e}")
             return None
@@ -173,7 +179,7 @@ class CloudAPIClient:
         try:
             response = self._make_request(
                 'POST', '/api/v1/strategies', strategy_data)
-            return response.get('success', False)
+            return response.get('success') is True
         except Exception as e:
             logger.error(f"上传策略失败: {e}")
             return False
@@ -182,7 +188,10 @@ class CloudAPIClient:
         """下载策略列表；失败返回 None（与真实空列表区分）。"""
         try:
             response = self._make_request('GET', '/api/v1/strategies')
-            return response.get('data', [])
+            if response.get('success') is not True or not isinstance(response.get('data'), list):
+                logger.error(f"下载策略服务端失败/缺data: {response.get('error')}")
+                return None
+            return response['data']
         except Exception as e:
             logger.error(f"下载策略失败: {e}")
             return None
@@ -192,7 +201,7 @@ class CloudAPIClient:
         try:
             response = self._make_request(
                 'POST', '/api/v1/indicators', indicator_data)
-            return response.get('success', False)
+            return response.get('success') is True
         except Exception as e:
             logger.error(f"上传指标失败: {e}")
             return False
@@ -201,12 +210,15 @@ class CloudAPIClient:
         """下载指标列表；失败返回 None（与真实空列表区分）。"""
         try:
             response = self._make_request('GET', '/api/v1/indicators')
-            return response.get('data', [])
+            if response.get('success') is not True or not isinstance(response.get('data'), list):
+                logger.error(f"下载指标服务端失败/缺data: {response.get('error')}")
+                return None
+            return response['data']
         except Exception as e:
             logger.error(f"下载指标失败: {e}")
             return None
 
-    def sync_data(self, data_type: str, last_sync: Optional[datetime] = None) -> Dict[str, Any]:
+    def sync_data(self, data_type: str, last_sync: Optional[datetime] = None) -> Optional[Dict[str, Any]]:
         """同步数据"""
         try:
             params = {'type': data_type}
@@ -214,19 +226,25 @@ class CloudAPIClient:
                 params['since'] = last_sync.isoformat()
 
             response = self._make_request('GET', '/api/v1/sync', params=params)
-            return response.get('data', {})
+            if response.get('success') is not True or not isinstance(response.get('data'), dict):
+                logger.error("同步数据服务端失败/缺data")
+                return None
+            return response['data']
         except Exception as e:
             logger.error(f"同步数据失败: {e}")
-            return {}
+            return None
 
-    def get_server_status(self) -> Dict[str, Any]:
+    def get_server_status(self) -> Optional[Dict[str, Any]]:
         """获取服务器状态"""
         try:
             response = self._make_request('GET', '/api/v1/status')
-            return response.get('data', {})
+            if response.get('success') is not True or not isinstance(response.get('data'), dict):
+                logger.error("服务器状态服务端失败/缺data")
+                return None
+            return response['data']
         except Exception as e:
             logger.error(f"获取服务器状态失败: {e}")
-            return {}
+            return None
 
 class CloudSyncManager:
     """云端同步管理器"""
@@ -243,6 +261,8 @@ class CloudSyncManager:
         self.sync_tasks: List[SyncTask] = []
         self.running = False
         self.sync_thread = None
+        self._stop_event = threading.Event()
+        self._start_lock = threading.Lock()
         self.last_sync_time = None
 
         # 回调函数
@@ -252,23 +272,33 @@ class CloudSyncManager:
         """添加同步回调"""
         self.sync_callbacks.append(callback)
 
-    def start_sync(self):
-        """启动自动同步"""
-        if self.running:
-            return
+    def start_sync(self) -> bool:
+        """启动自动同步;旧线程未真停时拒绝启动,防双循环。"""
+        with self._start_lock:
+            if self.sync_thread is not None and self.sync_thread.is_alive():
+                if self.running:
+                    return True
+                logger.error("云同步旧线程尚未停止,拒绝启动第二循环")
+                return False
+            self._stop_event.clear()
+            self.running = True
+            self.sync_thread = threading.Thread(
+                target=self._sync_loop, daemon=True)
+            self.sync_thread.start()
+            logger.info("云端同步服务已启动")
+            return True
 
-        self.running = True
-        self.sync_thread = threading.Thread(
-            target=self._sync_loop, daemon=True)
-        self.sync_thread.start()
-        logger.info("云端同步服务已启动")
-
-    def stop_sync(self):
-        """停止自动同步"""
+    def stop_sync(self, timeout: float = 10) -> bool:
+        """停止自动同步;线程未真结束不报已停止(假完成)。"""
         self.running = False
+        self._stop_event.set()
         if self.sync_thread:
-            self.sync_thread.join(timeout=10)
+            self.sync_thread.join(timeout=timeout)
+            if self.sync_thread.is_alive():
+                logger.error("云同步线程超时未停止,仍在运行")
+                return False
         logger.info("云端同步服务已停止")
+        return True
 
     def _sync_loop(self):
         """同步循环"""
@@ -281,11 +311,11 @@ class CloudSyncManager:
                 if self._should_auto_sync():
                     self._auto_sync()
 
-                time.sleep(60)  # 每分钟检查一次
+                self._stop_event.wait(60)  # 可中断等待,停机不假等60s
 
             except Exception as e:
                 logger.error(f"同步循环错误: {e}")
-                time.sleep(60)
+                self._stop_event.wait(60)
 
     def _should_auto_sync(self) -> bool:
         """判断是否应该自动同步"""
@@ -315,13 +345,21 @@ class CloudSyncManager:
             cloud_config = self.client.download_config()
             if cloud_config is None:
                 return False
-            if cloud_config:
+            if cloud_config and not self.sync_callbacks:
+                logger.error('云同步无回调应用数据,不得报成功')
+                return False
+            if True:  # 真实空配置也要回调清空,不跳过
+                _cb_ok = True
                 # 触发配置更新回调
                 for callback in self.sync_callbacks:
                     try:
-                        callback('config_updated', cloud_config)
+                        _r = callback('config_updated', cloud_config)
+                        if _r is False: _cb_ok = False
                     except Exception as e:
                         logger.error(f"配置更新回调失败: {e}")
+                        _cb_ok = False
+                if not _cb_ok:
+                    return False  # 回调未应用 != 同步成功,不推进last_sync_time
 
             return True
 
@@ -336,13 +374,21 @@ class CloudSyncManager:
             cloud_strategies = self.client.download_strategies()
             if cloud_strategies is None:
                 return False
-            if cloud_strategies:
+            if cloud_strategies and not self.sync_callbacks:
+                logger.error('云同步无回调应用数据,不得报成功')
+                return False
+            if True:
+                _cb_ok = True
                 # 触发策略更新回调
                 for callback in self.sync_callbacks:
                     try:
-                        callback('strategies_updated', cloud_strategies)
+                        _r = callback('strategies_updated', cloud_strategies)
+                        if _r is False: _cb_ok = False
                     except Exception as e:
                         logger.error(f"策略更新回调失败: {e}")
+                        _cb_ok = False
+                if not _cb_ok:
+                    return False
 
             return True
 
@@ -357,13 +403,21 @@ class CloudSyncManager:
             cloud_indicators = self.client.download_indicators()
             if cloud_indicators is None:
                 return False
-            if cloud_indicators:
+            if cloud_indicators and not self.sync_callbacks:
+                logger.error('云同步无回调应用数据,不得报成功')
+                return False
+            if True:
+                _cb_ok = True
                 # 触发指标更新回调
                 for callback in self.sync_callbacks:
                     try:
-                        callback('indicators_updated', cloud_indicators)
+                        _r = callback('indicators_updated', cloud_indicators)
+                        if _r is False: _cb_ok = False
                     except Exception as e:
                         logger.error(f"指标更新回调失败: {e}")
+                        _cb_ok = False
+                if not _cb_ok:
+                    return False
 
             return True
 
@@ -377,6 +431,9 @@ class CloudSyncManager:
             task for task in self.sync_tasks if task.status == "pending"]
 
         for task in pending_tasks:
+            if self._stop_event.is_set():
+                logger.info("云同步停止中,剩余pending任务不再执行")
+                break
             try:
                 task.status = "running"
                 task.start_time = datetime.now()
@@ -418,32 +475,43 @@ class CloudSyncManager:
 
     def _execute_download_task(self, task: SyncTask):
         """执行下载任务"""
-        if task.resource_type == "config":
+        _rt = {'strategy': 'strategies', 'indicator': 'indicators'}.get(
+            task.resource_type, task.resource_type)
+        if _rt == "config":
             data = self.client.download_config()
-        elif task.resource_type == "strategies":
+        elif _rt == "strategies":
             data = self.client.download_strategies()
-        elif task.resource_type == "indicators":
+        elif _rt == "indicators":
             data = self.client.download_indicators()
         else:
             raise ValueError(f"不支持的资源类型: {task.resource_type}")
 
-        if not data:
+        if data is None:
             raise Exception("下载失败")
+        if not self.sync_callbacks:
+            raise Exception("下载完成但无回调应用数据,不得报完成")
 
-        # 触发下载完成回调
+        # 触发下载完成回调:回调失败必须传播,不得假完成
+        _cb_errors = []
         for callback in self.sync_callbacks:
             try:
-                callback(f'{task.resource_type}_downloaded', data)
+                if callback(f'{task.resource_type}_downloaded', data) is False:
+                    _cb_errors.append('callback returned False')
             except Exception as e:
                 logger.error(f"下载回调失败: {e}")
+                _cb_errors.append(str(e))
+        if _cb_errors:
+            raise Exception(f"下载回调失败({len(_cb_errors)}个): {_cb_errors[0]}")
 
     def _execute_sync_task(self, task: SyncTask):
         """执行同步任务"""
-        if task.resource_type == "config":
+        _rt = {'strategy': 'strategies', 'indicator': 'indicators'}.get(
+            task.resource_type, task.resource_type)
+        if _rt == "config":
             ok = self.sync_config()
-        elif task.resource_type == "strategies":
+        elif _rt == "strategies":
             ok = self.sync_strategies()
-        elif task.resource_type == "indicators":
+        elif _rt == "indicators":
             ok = self.sync_indicators()
         else:
             ok = False
@@ -490,7 +558,9 @@ class CloudSyncManager:
     def get_sync_status(self) -> Dict[str, Any]:
         """获取同步状态"""
         return {
-            "running": self.running,
+            "running": bool(self.running and self.sync_thread is not None and self.sync_thread.is_alive()),
+            "thread_alive": bool(self.sync_thread is not None and self.sync_thread.is_alive()),
+            "stopping": bool(not self.running and self.sync_thread is not None and self.sync_thread.is_alive()),
             "last_sync": self.last_sync_time.isoformat() if self.last_sync_time else None,
             "pending_tasks": len([t for t in self.sync_tasks if t.status == "pending"]),
             "running_tasks": len([t for t in self.sync_tasks if t.status == "running"]),
@@ -512,14 +582,16 @@ class CloudAPIService:
         self.client = CloudAPIClient(config)
         self.sync_manager = CloudSyncManager(config)
 
-    def start_service(self):
+    def start_service(self) -> bool:
         """启动服务"""
-        self.sync_manager.start_sync()
-        logger.info("云端API服务已启动")
+        ok = self.sync_manager.start_sync()
+        if ok:
+            logger.info("云端API服务已启动")
+        return ok
 
-    def stop_service(self):
-        """停止服务"""
-        self.sync_manager.stop_sync()
+    def stop_service(self) -> bool:
+        """停止服务;未真停不报已停止"""
+        return self.sync_manager.stop_sync()
         logger.info("云端API服务已停止")
 
     def test_connection(self) -> bool:

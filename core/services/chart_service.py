@@ -374,7 +374,7 @@ class ChartService(CacheableService, ConfigurableService):
             stock_service = self._get_stock_service()
             if not stock_service:
                 logger.error("Stock service not available")
-                return {}
+                return {'error': 'stock_service_unavailable', 'stale': True, 'kline_data': []}
 
             # 使用默认值
             period = period or self._current_period
@@ -384,7 +384,8 @@ class ChartService(CacheableService, ConfigurableService):
             stock_info = stock_service.get_stock_info(stock_code)
             if not stock_info:
                 logger.warning(f"Stock info not found for {stock_code}")
-                return {}
+                return {'error': getattr(stock_service, 'last_error', None) or 'stock_info_not_found',
+                        'stale': True, 'kline_data': []}
 
             # 获取股票名称（处理不同类型的stock_info）
             if hasattr(stock_info, 'name'):
@@ -404,7 +405,9 @@ class ChartService(CacheableService, ConfigurableService):
                     'stock_name': stock_name,
                     'kline_data': [],
                     'indicators': {},
-                    'period': period
+                    'period': period,
+                    'error': (kline_data.attrs.get('error') if kline_data is not None else None) or 'no_kline_data',
+                    'stale': True,
                 }
 
             # 按日期过滤可见范围（向后兼容：不传日期参数则全量加载）
@@ -442,12 +445,16 @@ class ChartService(CacheableService, ConfigurableService):
                 'kline_data': kline_list,
                 'indicators': indicators_data,
                 'period': period,
+                'stale': bool(kline_data.attrs.get('stale')),
+                'as_of': kline_data.attrs.get('as_of'),
+                'partial': bool(kline_data.attrs.get('partial')),
+                'error': kline_data.attrs.get('error'),
                 'last_update': kline_data.index[-1].strftime('%Y-%m-%d %H:%M:%S') if not kline_data.empty else None
             }
 
         except Exception as e:
             logger.error(f"Failed to get chart data for {stock_code}: {e}")
-            return {}
+            return {'error': str(e), 'stale': True, 'kline_data': []}
 
     @staticmethod
     def _filter_kline_by_date(kline_data: pd.DataFrame,
@@ -812,7 +819,8 @@ class ChartService(CacheableService, ConfigurableService):
             stock_service = self._get_stock_service()
             if not stock_service:
                 logger.error("Stock service not available for get_kdata")
-                return pd.DataFrame()
+                _e = pd.DataFrame(); _e.attrs.update(error='stock_service_unavailable', stale=True)
+                return _e
 
             # 委托给股票服务获取数据（传递asset_type）
             kdata = stock_service.get_kdata(stock_code, period, count, asset_type=asset_type)
@@ -820,11 +828,13 @@ class ChartService(CacheableService, ConfigurableService):
                 return kdata
             else:
                 logger.warning(f"No kdata available for {stock_code} ({asset_type.value if asset_type else 'unknown'})")
-                return pd.DataFrame()
+                _e = pd.DataFrame(); _e.attrs.update(error='no_kdata', stale=True)
+                return _e
 
         except Exception as e:
             logger.error(f"Failed to get kdata for {stock_code}: {e}")
-            return pd.DataFrame()
+            _e = pd.DataFrame(); _e.attrs.update(error=str(e), stale=True)
+            return _e
 
     async def get_kdata_async(self, stock_code: str, period: str = 'D', count: int = 365,
                              asset_type: 'AssetType' = None) -> pd.DataFrame:

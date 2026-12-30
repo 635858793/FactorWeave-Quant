@@ -48,6 +48,7 @@ class BreakpointState:
     resume_time: Optional[datetime] = None
     status: str = "ready"  # ready, running, paused, completed, failed, stopped
     metadata: Dict[str, Any] = field(default_factory=dict)
+    strategy: str = "resume_from_failure"
     created_at: datetime = field(default_factory=datetime.now)
     last_updated: datetime = field(default_factory=datetime.now)
 
@@ -116,8 +117,12 @@ class BreakpointResumeManager(QObject):
                 strategy=strategy.value
             )
 
+            if task_id in self.breakpoints:
+                raise ValueError(f"断点已存在,拒绝覆盖: {task_id}")
             self.breakpoints[task_id] = breakpoint_state
-            self._save_breakpoint(task_id)
+            if not self._save_breakpoint(task_id):
+                del self.breakpoints[task_id]
+                raise IOError("断点保存失败,未创建")
             self.breakpoint_created.emit(task_id, task_name)
             logger.info(f"创建断点成功: {task_name} ({task_id})")
 
@@ -139,13 +144,13 @@ class BreakpointResumeManager(QObject):
             if breakpoint_state.status == "completed":
                 logger.info(f"任务已完成，无需启动: {task_id}")
                 return True
-
-            if breakpoint_state.status == "paused" and resume_if_paused:
-                self._resume_task(task_id)
-            else:
-                self._start_task(task_id)
-
-            return True
+            if breakpoint_state.status not in ("ready", "paused", "failed", "partial"):
+                logger.warning(f"状态 {breakpoint_state.status} 不可启动: {task_id}")
+                return False
+            if task_id in self.running_tasks and not self.running_tasks[task_id].done():
+                return False
+            self._start_task(task_id)
+            return breakpoint_state.status in ("running", "completed", "partial")
 
         except Exception as e:
             logger.error(f"启动任务失败: {e}")
@@ -169,9 +174,14 @@ class BreakpointResumeManager(QObject):
             ]
 
             if not symbols_to_download:
-                logger.info("所有股票已完成，无需下载")
-                breakpoint_state.status = "completed"
-                breakpoint_state.progress = 100.0
+                _done=len(breakpoint_state.completed_symbols); _fail=len(breakpoint_state.failed_symbols)
+                if not breakpoint_state.symbols or (_done==0 and _fail>0):
+                    breakpoint_state.status = "failed"
+                elif _fail>0:
+                    breakpoint_state.status = "partial"
+                else:
+                    breakpoint_state.status = "completed"
+                breakpoint_state.progress = 100.0 if breakpoint_state.status=="completed" else breakpoint_state.progress
                 self.task_completed.emit(task_id, {
                     'completed': len(breakpoint_state.completed_symbols),
                     'failed': len(breakpoint_state.failed_symbols),
@@ -253,16 +263,18 @@ class BreakpointResumeManager(QObject):
                     breakpoint_state.failed_symbols.append(symbol)
                     logger.error(f"下载异常: {symbol}, {e}")
 
-            # 检查任务是否完成
-            if len(breakpoint_state.completed_symbols) == total_symbols:
-                breakpoint_state.status = "completed"
-                breakpoint_state.progress = 100.0
-                self.task_completed.emit(task_id, {
-                    'completed': len(breakpoint_state.completed_symbols),
-                    'failed': len(breakpoint_state.failed_symbols),
-                    'skipped': len(breakpoint_state.skipped_symbols)
-                })
-                logger.info(f"任务完成: {task_id}")
+            if breakpoint_state.status != "stopped":
+                _done=len(breakpoint_state.completed_symbols); _fail=len(breakpoint_state.failed_symbols)
+                _total=len(breakpoint_state.symbols)
+                if _done+_fail >= _total and _total>0:
+                    breakpoint_state.status = ("completed" if _fail==0 else
+                        "failed" if _done==0 else "partial")
+                    breakpoint_state.progress = 100.0 if breakpoint_state.status=="completed" else breakpoint_state.progress
+                    self.task_completed.emit(task_id, {
+                        'completed': _done, 'failed': _fail,
+                        'skipped': len(breakpoint_state.skipped_symbols),
+                        'status': breakpoint_state.status})
+                    logger.info(f"任务终态 {breakpoint_state.status}: {task_id}")
 
         except Exception as e:
             breakpoint_state.status = "failed"
@@ -288,7 +300,8 @@ class BreakpointResumeManager(QObject):
                     self.running_tasks[task_id].cancel()
                     del self.running_tasks[task_id]
 
-                self._save_breakpoint(task_id)
+                if not self._save_breakpoint(task_id):
+                    return False
                 self.task_paused.emit(task_id, reason)
                 logger.info(f"任务已暂停: {task_id}")
 
@@ -319,9 +332,8 @@ class BreakpointResumeManager(QObject):
                 breakpoint_state.resume_time = datetime.now()
                 breakpoint_state.last_updated = datetime.now()
 
-                # 保存状态
-                self._save_breakpoint(task_id)
-
+                if not self._save_breakpoint(task_id):
+                    return False
                 # 重新启动任务
                 self._start_task(task_id)
                 self.task_resumed.emit(task_id)
@@ -346,15 +358,22 @@ class BreakpointResumeManager(QObject):
             breakpoint_state = self.breakpoints[task_id]
 
             if breakpoint_state.status in ["running", "paused"]:
+                # 先请求取消, 未确认不落 stopped 终态
+                _task = self.running_tasks.get(task_id)
+                if _task is not None and not _task.done():
+                    _task.cancel()
+                    breakpoint_state.status = "cancelling"
+                    breakpoint_state.last_updated = datetime.now()
+                    if not self._save_breakpoint(task_id):
+                        return False
+                    logger.info(f"任务停止已请求(未确认): {task_id}")
+                    return True
                 breakpoint_state.status = "stopped"
                 breakpoint_state.last_updated = datetime.now()
+                self.running_tasks.pop(task_id, None)
 
-                # 取消异步任务
-                if task_id in self.running_tasks:
-                    self.running_tasks[task_id].cancel()
-                    del self.running_tasks[task_id]
-
-                self._save_breakpoint(task_id)
+                if not self._save_breakpoint(task_id):
+                    return False
                 logger.info(f"任务已停止: {task_id}")
 
                 return True
@@ -369,12 +388,19 @@ class BreakpointResumeManager(QObject):
     def delete_breakpoint(self, task_id: str) -> bool:
         """删除断点"""
         try:
-            if task_id in self.breakpoints:
-                del self.breakpoints[task_id]
-                self._delete_breakpoint_file(task_id)
-                logger.info(f"断点已删除: {task_id}")
-                return True
-            return False
+            if task_id not in self.breakpoints:
+                return False
+            _task = self.running_tasks.get(task_id)
+            if _task is not None and not _task.done():
+                _task.cancel()
+                logger.warning(f"断点任务运行中,已请求取消,未确认前不删除: {task_id}")
+                return False
+            if not self._delete_breakpoint_file(task_id):
+                return False
+            del self.breakpoints[task_id]
+            self.running_tasks.pop(task_id, None)
+            logger.info(f"断点已删除: {task_id}")
+            return True
 
         except Exception as e:
             logger.error(f"删除断点失败: {e}")
@@ -418,14 +444,14 @@ class BreakpointResumeManager(QObject):
             logger.error(f"获取所有断点失败: {e}")
             return []
 
-    def _save_breakpoint(self, task_id: str):
-        """保存断点"""
+    def _save_breakpoint(self, task_id: str) -> bool:
+        """保存断点(原子写,返回是否落盘)。"""
         try:
             # 确保定时器已初始化
             self._ensure_save_timer()
 
             if task_id not in self.breakpoints:
-                return
+                return False
 
             breakpoint_state = self.breakpoints[task_id]
             file_path = os.path.join(self.storage_path, f"{task_id}.json")
@@ -452,11 +478,14 @@ class BreakpointResumeManager(QObject):
                 'resume_time': breakpoint_state.resume_time.isoformat() if breakpoint_state.resume_time else None
             }
 
-            with open(file_path, 'w', encoding='utf-8') as f:
+            _tmp = file_path + ".tmp"
+            with open(_tmp, 'w', encoding='utf-8') as f:
                 json.dump(state_dict, f, ensure_ascii=False, indent=2)
-
+            os.replace(_tmp, file_path)
+            return True
         except Exception as e:
             logger.error(f"保存断点失败: {e}")
+            return False
 
     def _load_breakpoint(self, task_id: str) -> Optional[BreakpointState]:
         """加载断点"""
@@ -483,7 +512,10 @@ class BreakpointResumeManager(QObject):
                 start_time=datetime.fromisoformat(state_dict['start_time']) if state_dict.get('start_time') else None,
                 pause_time=datetime.fromisoformat(state_dict['pause_time']) if state_dict.get('pause_time') else None,
                 resume_time=datetime.fromisoformat(state_dict['resume_time']) if state_dict.get('resume_time') else None,
-                status=state_dict['status'],
+                # 崩溃对账:文件里 running/cancelling 无活任务,降 paused 不假 running
+                status=('paused' if state_dict['status'] in ('running', 'cancelling')
+                        else state_dict['status']),
+                strategy=state_dict.get('strategy', 'resume_from_failure'),
                 metadata=state_dict.get('metadata', {}),
                 created_at=datetime.fromisoformat(state_dict['created_at']),
                 last_updated=datetime.fromisoformat(state_dict['last_updated'])
@@ -495,14 +527,15 @@ class BreakpointResumeManager(QObject):
             logger.error(f"加载断点失败: {e}")
             return None
 
-    def _delete_breakpoint_file(self, task_id: str):
-        """删除断点文件"""
+    def _delete_breakpoint_file(self, task_id: str) -> bool:
         try:
             file_path = os.path.join(self.storage_path, f"{task_id}.json")
             if os.path.exists(file_path):
                 os.remove(file_path)
+            return not os.path.exists(file_path)
         except Exception as e:
             logger.error(f"删除断点文件失败: {e}")
+            return False
 
     def _auto_save_breakpoints(self):
         """自动保存断点"""

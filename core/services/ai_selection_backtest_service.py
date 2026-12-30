@@ -496,10 +496,12 @@ class AISelectionBacktestService:
                        if x != backtest_config.benchmark_symbol]
             if not symbols:
                 raise ValueError("无非基准可回测标的（信号只有基准股）")
-            equities=[]; sleeve_results=[]
+            equities=[]; sleeve_results=[]; _dropped=[]
             for sym in symbols:
                 sub = ai_signals[ai_signals['symbol']==sym].sort_values('date')
-                if len(sub)<2: continue
+                if len(sub)<2:
+                    _dropped.append({'symbol': sym, 'reason': 'insufficient_bars'})
+                    continue
                 r = self.unified_engine.run_backtest(data=sub, signal_col='ai_signal', price_col='close',
                     initial_capital=backtest_config.initial_capital, position_size=backtest_config.position_size,
                     commission_pct=backtest_config.commission_pct, slippage_pct=backtest_config.slippage_pct,
@@ -509,6 +511,8 @@ class AISelectionBacktestService:
                 eq = r.get('equity_curve') if isinstance(r,dict) else None
                 if eq is not None and len(eq):
                     equities.append(eq.rename(sym)); sleeve_results.append(r)
+                else:
+                    _dropped.append({'symbol': sym, 'reason': 'no_equity_curve'})
             if not equities: raise ValueError("无可回测标的（逐股数据不足）")
             backtest_result_data = self._aggregate_sleeve_results(
                 equities, sleeve_results,
@@ -530,6 +534,12 @@ class AISelectionBacktestService:
                     pool_source='hardcoded_fixed_pool',
                     selection_date=start_date, hardcoded_pool=True)
             if isinstance(ai_selection_metrics, dict):
+                ai_selection_metrics['degraded'] = bool(getattr(ai_signals, 'attrs', {}).get('degraded')) or bool(getattr(personalized_criteria,'degraded',False))
+                ai_selection_metrics['degraded_reason'] = getattr(ai_signals, 'attrs', {}).get('degraded_reason')
+                ai_selection_metrics['pit_flags'] = getattr(ai_signals, 'attrs', {}).get('pit_flags')
+                ai_selection_metrics['sleeves_requested'] = len(symbols)
+                ai_selection_metrics['sleeves_included'] = len(equities)
+                ai_selection_metrics['sleeves_dropped'] = _dropped
                 ai_selection_metrics['survivorship_bias_warning'] = \
                     universe_metadata['survivorship_bias_warning']
                 ai_selection_metrics['universe_metadata'] = universe_metadata
@@ -562,8 +572,7 @@ class AISelectionBacktestService:
             
             # 11. 构建结果
             execution_time = (datetime.now() - start_time).total_seconds()
-            total_simulations = (backtest_config.monte_carlo_simulations 
-                               if backtest_config.enable_monte_carlo else 0)
+            total_simulations = int((monte_carlo_results or {}).get('simulations_count', 0) or 0)  # 实际成功数,不报配置满额
             
             result = AISelectionBacktestResult(
                 backtest_result=self._build_backtest_dataframe(backtest_result_data),
@@ -586,7 +595,10 @@ class AISelectionBacktestService:
             )
             
             # 12. 保存回测结果到数据库
-            self._save_backtest_result(user_id, result)
+            if not self._save_backtest_result(user_id, result):
+                logger.warning("AI选股回测结果未落库(degraded,结果仅内存返回)")
+                if isinstance(result.ai_selection_metrics, dict):
+                    result.ai_selection_metrics['persisted'] = False
             
             logger.info(f"AI选股回测完成 - 执行时间: {execution_time:.2f}秒")
             return result
@@ -716,6 +728,7 @@ class AISelectionBacktestService:
             data_filtered = data[(data['date'] >= start_date) & (data['date'] <= end_date)].copy()
 
             stock_scores = {}
+            _ai_degraded = None
             if self.ai_selection_service:
                 try:
                     result = self.ai_selection_service.select_stocks(
@@ -724,11 +737,17 @@ class AISelectionBacktestService:
                     )
                     if result.get("success") and result.get("data"):
                         stock_scores = result["data"].get("stock_scores", {})
+                        if result.get("degraded"):
+                            _ai_degraded = 'ai_selection_degraded'
                         logger.info(f"AI选股服务返回 {len(stock_scores)} 只股票的评分")
                     else:
+                        _ai_degraded = f"ai_selection_failed:{result.get('error', '未知错误')}"
                         logger.warning(f"AI选股服务返回失败: {result.get('error', '未知错误')}")
                 except Exception as ai_err:
+                    _ai_degraded = f'ai_selection_exception:{ai_err}'
                     logger.warning(f"调用AI选股服务失败: {ai_err}")
+            else:
+                _ai_degraded = 'ai_selection_service_missing'
 
             from core.quant_rules import parse_date as _pd_date
             _as_of = _pd_date(score_as_of) if score_as_of is not None else None
@@ -765,7 +784,10 @@ class AISelectionBacktestService:
             data_filtered['confidence'] = data_filtered['score']
 
             signal_df = data_filtered[['date', 'symbol', 'open', 'high', 'low', 'close',
-                                        'volume', 'ai_signal', 'signal_strength', 'confidence']].copy()
+                                        'volume', 'ai_signal', 'signal_strength', 'confidence', 'pit_flag']].copy()
+            signal_df.attrs['degraded'] = bool(_ai_degraded) or not stock_scores
+            signal_df.attrs['degraded_reason'] = _ai_degraded or ('no_stock_scores' if not stock_scores else None)
+            signal_df.attrs['pit_flags'] = sorted(set(data_filtered['pit_flag'].astype(str)))
             logger.info(f"生成AI选股信号完成 - {len(signal_df)}条记录")
             return signal_df
 
@@ -775,6 +797,9 @@ class AISelectionBacktestService:
             empty_data['ai_signal'] = 0
             empty_data['signal_strength'] = 0
             empty_data['confidence'] = 0
+            empty_data['pit_flag'] = 'signal_generation_failed'
+            empty_data.attrs['degraded'] = True
+            empty_data.attrs['degraded_reason'] = f'signal_generation_failed:{e}'
             return empty_data
     
     def _generate_single_stock_signal(self,
@@ -946,6 +971,12 @@ class AISelectionBacktestService:
                     perturbed_signals, historical_data, config
                 )
                 simulation_results.append(simulation_result)
+            _failed_sims = [r for r in simulation_results if not r.get('available', True)]
+            simulation_results = [r for r in simulation_results if r.get('available', True)]
+            if not simulation_results:
+                return {'available': False, 'simulations_count': 0,
+                        'failed_simulations': len(_failed_sims),
+                        'error': 'all monte carlo simulations failed'}
             returns = [r['total_return'] for r in simulation_results]
             max_drawdowns = [r['max_drawdown'] for r in simulation_results
                              if r['max_drawdown'] is not None]
@@ -954,6 +985,7 @@ class AISelectionBacktestService:
                 ai_signals, historical_data, config)
             monte_carlo_results = {
                 'simulations_count': len(simulation_results),
+                'failed_simulations': len(_failed_sims),
                 'benchmark_symbol': getattr(config, 'benchmark_symbol', '000300'),
                 'benchmark_return': benchmark_return,
                 'benchmark_excluded_from_simulation': True,
@@ -1124,15 +1156,11 @@ class AISelectionBacktestService:
             }
         except Exception as e:
             logger.error(f"简化回测失败: {e}")
-            return {
-                'total_return': 0.0,
-                'max_drawdown': None,
-                'sharpe_ratio': 0.0,
-                'total_trades': 0,
-                'final_capital': config.initial_capital,
-                'terminal_liquidation_cost': 0.0,
-                'costs_included': True,
-            }
+            # 失败路径不得以零收益计入Monte Carlo统计
+            return {'available': False, 'error': str(e),
+                    'total_return': None, 'max_drawdown': None,
+                    'sharpe_ratio': None, 'total_trades': 0,
+                    'final_capital': None, 'costs_included': False}
 
     def _run_stress_test(self,
                        backtest_result: pd.DataFrame,
@@ -1352,12 +1380,14 @@ class AISelectionBacktestService:
         try:
             if not self.database_service:
                 logger.warning("数据库服务不可用，跳过结果保存")
-                return
+                return False
             
-            # 准备保存数据
+            # 准备保存数据(config为普通类非dataclass,asdict恒抛TypeError致永不落库)
+            _cfg = {k: (v.value if hasattr(v, 'value') else v)
+                    for k, v in vars(result.backtest_config).items()}
             backtest_data = {
                 'user_id': user_id,
-                'backtest_config': json.dumps(asdict(result.backtest_config)),
+                'backtest_config': json.dumps(_cfg, default=str),
                 'total_return': result.unified_risk_metrics.total_return,
                 'annualized_return': result.unified_risk_metrics.annualized_return,
                 'volatility': result.unified_risk_metrics.volatility,
@@ -1374,7 +1404,7 @@ class AISelectionBacktestService:
                 'benchmark_return': result.unified_risk_metrics.benchmark_return,
                 'excess_return': result.unified_risk_metrics.excess_return,
                 'turnover_rate': getattr(result.unified_risk_metrics, 'turnover_rate', 0.0),
-                'backtest_data': json.dumps(asdict(result.backtest_config)),
+                'backtest_data': json.dumps(_cfg, default=str),
                 'daily_returns': json.dumps(result.backtest_result['returns'].tolist()),
                 'monthly_returns': json.dumps([]),
                 'trade_records': json.dumps([]),
@@ -1393,11 +1423,12 @@ class AISelectionBacktestService:
             
             if backtest_id:
                 logger.info(f"回测结果保存成功，ID: {backtest_id}")
-            else:
-                logger.warning("回测结果保存失败")
-                
+                return True
+            logger.warning("回测结果保存失败")
+            return False
         except Exception as e:
             logger.error(f"保存回测结果失败: {e}")
+            return False
     
     def generate_backtest_report(self,
                                result: AISelectionBacktestResult,
@@ -1475,10 +1506,10 @@ AI选股策略回测报告
             # 相对指标
             report += f"""
 相对指标
-   Beta系数: {metrics.beta:.3f}
-   Alpha收益: {metrics.alpha:+.2%}
-   信息比率: {metrics.information_ratio:.3f}
-   跟踪误差: {metrics.tracking_error:.2%}
+   Beta系数: {f'{metrics.beta:.3f}' if metrics.beta is not None else 'N/A(无基准)'}
+   Alpha收益: {f'{metrics.alpha:+.2%}' if metrics.alpha is not None else 'N/A(无基准)'}
+   信息比率: {f'{metrics.information_ratio:.3f}' if metrics.information_ratio is not None else 'N/A(无基准)'}
+   跟踪误差: {f'{metrics.tracking_error:.2%}' if metrics.tracking_error is not None else 'N/A(无基准)'}
    超额收益: {metrics.excess_return:+.2%}
 """
             
@@ -1506,7 +1537,9 @@ AI选股策略回测报告
 """
             
             # 选股准确性
-            if result.selection_accuracy:
+            if result.selection_accuracy and result.selection_accuracy.get('available') is False:
+                report += f"\n选股准确性: 不可算({result.selection_accuracy.get('reason') or result.selection_accuracy.get('error') or 'unavailable'})\n"
+            elif result.selection_accuracy:
                 accuracy = result.selection_accuracy
                 report += f"""
 选股准确性
@@ -1529,7 +1562,9 @@ AI选股策略回测报告
 """
             
             # 蒙特卡洛结果
-            if result.monte_carlo_results:
+            if result.monte_carlo_results and result.monte_carlo_results.get('available') is False:
+                report += f"\n蒙特卡洛模拟: 不可算({result.monte_carlo_results.get('reason') or result.monte_carlo_results.get('error') or 'unavailable'})\n"
+            elif result.monte_carlo_results:
                 mc_results = result.monte_carlo_results
                 _prob_out = mc_results.get('probability_of_outperformance')
                 _prob_out_txt = (f"{_prob_out:.1%}" if _prob_out is not None
@@ -1563,7 +1598,9 @@ AI选股策略回测报告
 """
             
             # 因子归因
-            if result.factor_attribution:
+            if result.factor_attribution and result.factor_attribution.get('available') is False:
+                report += f"\n因子归因分析: 不可算({result.factor_attribution.get('reason') or 'unavailable'})\n"
+            elif result.factor_attribution:
                 factor_attr = result.factor_attribution
                 report += f"""
 🔍 因子归因分析
@@ -1580,6 +1617,9 @@ AI选股策略回测报告
      贡献度: {data.get('contribution', 0):+.2%}
 """
             
+            _am = result.ai_selection_metrics or {}
+            if _am.get('degraded') or _am.get('persisted') is False or _am.get('sleeves_dropped'):
+                report += f"\n⚠️ 降级/落库披露: degraded={_am.get('degraded')} reason={_am.get('degraded_reason')} persisted={_am.get('persisted')} sleeves_dropped={_am.get('sleeves_dropped')}\n"
             # 报告结尾
             report += f"""
 报告生成完成 | 生成时间: {timestamp}
@@ -1616,6 +1656,8 @@ AI选股策略回测报告
         Returns:
             回测结果列表
         """
+        results = []
+        self._last_batch_failures = []
         try:
             logger.info(f"开始批量回测 - 用户: {user_id}, 组合数: {len(criteria_list) * len(strategy_list)}")
             
@@ -1624,8 +1666,6 @@ AI选股策略回测报告
             for criteria in criteria_list:
                 for strategy in strategy_list:
                     test_combinations.append((criteria, strategy))
-            
-            results = []
             
             # 使用线程池并行执行
             with ThreadPoolExecutor(max_workers=max_workers) as executor:
@@ -1652,13 +1692,17 @@ AI选股策略回测报告
                         logger.info(f"组合回测完成: {combination[1].value}")
                     except Exception as e:
                         logger.error(f"组合回测失败 {combination}: {e}")
+                        self._last_batch_failures.append(
+                            {'strategy': str(getattr(combination[1], 'value', combination[1])),
+                             'error': str(e)})
             
             logger.info(f"批量回测完成 - 成功: {len(results)}, 失败: {len(test_combinations) - len(results)}")
             return results
             
         except Exception as e:
             logger.error(f"批量回测失败: {e}")
-            return []
+            self._last_batch_failures.append({'error': str(e)})
+            return results
     
     def compare_backtest_results(self,
                                results: List[AISelectionBacktestResult],
@@ -1689,10 +1733,24 @@ AI选股策略回测报告
             for metric in comparison_metrics:
                 values = []
                 for i, result in enumerate(results):
-                    if hasattr(result.unified_risk_metrics, metric):
-                        values.append(getattr(result.unified_risk_metrics, metric))
-                    else:
-                        values.append(0.0)
+                    _v = getattr(result.unified_risk_metrics, metric, None)
+                    values.append(float(_v) if _v is not None else None)  # 缺指标不填0
+                _present = [(i, v) for i, v in enumerate(values) if v is not None]
+                if not _present:
+                    comparison[metric] = {'values': values, 'available': False,
+                                          'best_index': None, 'worst_index': None,
+                                          'mean': None, 'std': None, 'median': None}
+                    continue
+                _vals = [v for _, v in _present]
+                _higher = metric in ['total_return', 'annualized_return', 'sharpe_ratio', 'win_rate', 'profit_factor']
+                comparison[metric] = {
+                    'values': values, 'available': True,
+                    'best_index': max(_present, key=lambda x: x[1])[0] if _higher else min(_present, key=lambda x: x[1])[0],
+                    'worst_index': min(_present, key=lambda x: x[1])[0] if _higher else max(_present, key=lambda x: x[1])[0],
+                    'mean': float(np.mean(_vals)), 'std': float(np.std(_vals)),
+                    'median': float(np.median(_vals)),
+                    'missing_count': len(values) - len(_present)}
+                continue
                 
                 if values:
                     comparison[metric] = {
@@ -1709,7 +1767,7 @@ AI选股策略回测报告
             for metric in comparison_metrics:
                 if metric in comparison:
                     values = comparison[metric]['values']
-                    rankings[metric] = sorted(range(len(values)), key=lambda i: values[i], reverse=(metric in ['total_return', 'annualized_return', 'sharpe_ratio', 'win_rate', 'profit_factor']))
+                    rankings[metric] = sorted([i for i, v in enumerate(values) if v is not None], key=lambda i: values[i], reverse=(metric in ['total_return', 'annualized_return', 'sharpe_ratio', 'win_rate', 'profit_factor']))
             
             comparison['rankings'] = rankings
             
@@ -1782,7 +1840,7 @@ AI选股策略回测报告
                 )
                 
                 # 记录优化指标
-                optimization_value = getattr(result.unified_risk_metrics, optimization_metric, 0.0)
+                optimization_value = getattr(result.unified_risk_metrics, optimization_metric, None)
                 optimization_results.append({
                     'parameters': params,
                     'result': result,
@@ -1790,9 +1848,16 @@ AI选股策略回测报告
                 })
             
             # 排序并返回最佳参数
-            optimization_results.sort(key=lambda x: x['optimization_value'], reverse=True)
-            
-            best_result = optimization_results[0]
+            _valid = [r for r in optimization_results if r['optimization_value'] is not None]
+            if not _valid:
+                logger.error("参数优化全部缺优化指标,不填0选最优")
+                return {'best_parameters': None, 'best_value': None,
+                        'all_results': optimization_results,
+                        'optimization_metric': optimization_metric,
+                        'total_combinations': len(param_combinations),
+                        'failed_combinations': len(optimization_results)}
+            optimization_results.sort(key=lambda x: x['optimization_value'] if x['optimization_value'] is not None else float('-inf'), reverse=True)
+            best_result = _valid[0] if False else optimization_results[0]
             
             optimization_summary = {
                 'best_parameters': best_result['parameters'],

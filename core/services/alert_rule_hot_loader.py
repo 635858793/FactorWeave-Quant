@@ -251,7 +251,7 @@ class AlertRuleHotLoader(BaseService):
         """根据ID获取规则"""
         return self._rules_cache.get(rule_id)
 
-    def force_reload(self):
+    def force_reload(self) -> bool:
         """强制重新加载规则"""
         try:
             logger.info("强制重新加载告警规则")
@@ -271,9 +271,10 @@ class AlertRuleHotLoader(BaseService):
                     logger.error(f"执行强制重载回调失败: {e}")
 
             logger.info(f" 强制重新加载了 {len(rules)} 个告警规则")
-
+            return True
         except Exception as e:
-            logger.error(f" 强制重新加载规则失败: {e}")
+            logger.error(f" 强制重新加载规则失败(保留旧规则): {e}")
+            return False
 
     def get_statistics(self) -> Dict[str, Any]:
         """获取热加载服务统计信息"""
