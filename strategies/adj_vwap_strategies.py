@@ -73,7 +73,7 @@ class AdjMomentumPlugin(IStrategyPlugin):
             'plugin_author': 'FactorWeave-Quant Team',
             'plugin_type': 'strategy',
             'framework': '20-field-standard',
-            'capabilities': ['backtest', 'live_trading'],
+            'capabilities': ['backtest', 'simulated_trading'],
             'dependencies': []
         }
 
@@ -141,11 +141,10 @@ class AdjMomentumPlugin(IStrategyPlugin):
             # 转换为DataFrame
             df = market_data.to_dataframe()
 
-            # 确保有adj_close字段
-            if 'adj_close' not in df.columns:
-                # 如果没有，使用close作为adj_close
-                df['adj_close'] = df['close']
-                df['adj_factor'] = 1.0
+            # 无复权价不假设adj=close(除权跳空污染动量),fail-closed
+            if 'adj_close' not in df.columns or df['adj_close'].isnull().all():
+                logger.warning(f"缺adj_close,不发信号: {market_data.symbol}")
+                return []
 
             # 添加必需字段
             df['symbol'] = market_data.symbol
@@ -180,7 +179,7 @@ class AdjMomentumPlugin(IStrategyPlugin):
                     price=latest_price,
                     volume=100,
                     reason=f"正动量: {latest_momentum:.2%}",
-                    confidence=0.8
+                    score=min(abs(latest_momentum), 1.0)
                 )
                 signals.append(signal)
                 logger.info(f"生成买入信号: {market_data.symbol}, 动量={latest_momentum:.2%}")
@@ -197,7 +196,7 @@ class AdjMomentumPlugin(IStrategyPlugin):
                         price=latest_price,
                         volume=self.positions[market_data.symbol].quantity,
                         reason=f"负动量: {latest_momentum:.2%}",
-                        confidence=0.8
+                        score=min(abs(latest_momentum), 1.0)
                     )
                     signals.append(signal)
                     logger.info(f"生成卖出信号: {market_data.symbol}, 动量={latest_momentum:.2%}")
@@ -229,7 +228,7 @@ class AdjMomentumPlugin(IStrategyPlugin):
                 price=actual_price,
                 timestamp=signal.timestamp,
                 commission=commission,
-                status=TradeStatus.FILLED
+                status=TradeStatus.SIMULATED
             )
 
             self.trades.append(trade_result)
@@ -309,15 +308,15 @@ class AdjMomentumPlugin(IStrategyPlugin):
                 return TradingPerformanceMetrics(
                     total_return=0.0,
                     annual_return=0.0,
-                    sharpe_ratio=0.0,
-                    max_drawdown=0.0,
-                    win_rate=0.0,
-                    profit_factor=0.0,
+                    sharpe_ratio=None,
+                    max_drawdown=None,
+                    win_rate=None,
+                    profit_factor=None,
                     total_trades=0,
                     winning_trades=0,
                     losing_trades=0,
-                    avg_win=0.0,
-                    avg_loss=0.0,
+                    avg_win=None,
+                    avg_loss=None,
                     start_date=context.start_date,
                     end_date=context.end_date
                 )
@@ -338,13 +337,13 @@ class AdjMomentumPlugin(IStrategyPlugin):
             winning_trades = len(winning_pnls)
             losing_trades = len(losing_pnls)
             _closed = winning_trades + losing_trades
-            win_rate = winning_trades / _closed if _closed else 0
+            win_rate = winning_trades / _closed if _closed else None
 
-            avg_win = sum(winning_pnls) / len(winning_pnls) if winning_pnls else 0
-            avg_loss = sum(losing_pnls) / len(losing_pnls) if losing_pnls else 0
+            avg_win = sum(winning_pnls) / len(winning_pnls) if winning_pnls else None
+            avg_loss = sum(losing_pnls) / len(losing_pnls) if losing_pnls else None
 
             # 盈亏比
-            profit_factor = abs(avg_win / avg_loss) if avg_loss != 0 else 0
+            profit_factor = abs(avg_win / avg_loss) if avg_win is not None and avg_loss else None
 
             metrics = TradingPerformanceMetrics(
                 total_return=total_return,
@@ -362,7 +361,7 @@ class AdjMomentumPlugin(IStrategyPlugin):
                 end_date=context.end_date
             )
 
-            logger.info(f"性能计算完成: 总收益={total_return:.2%}, 胜率={win_rate:.1%}")
+            logger.info(f"性能计算完成: 总收益={total_return:.2%}, 胜率={win_rate}")
 
             return metrics
 
@@ -371,15 +370,15 @@ class AdjMomentumPlugin(IStrategyPlugin):
             return TradingPerformanceMetrics(
                 total_return=0.0,
                 annual_return=0.0,
-                sharpe_ratio=0.0,
-                max_drawdown=0.0,
-                win_rate=0.0,
-                profit_factor=0.0,
+                sharpe_ratio=None,
+                max_drawdown=None,
+                win_rate=None,
+                profit_factor=None,
                 total_trades=0,
                 winning_trades=0,
                 losing_trades=0,
-                avg_win=0.0,
-                avg_loss=0.0,
+                avg_win=None,
+                avg_loss=None,
                 start_date=context.start_date,
                 end_date=context.end_date
             )
@@ -399,15 +398,13 @@ class AdjMomentumPlugin(IStrategyPlugin):
         # 简化实现
         return 0.0
 
-    def _calculate_sharpe_ratio(self) -> float:
-        """计算夏普比率"""
-        # 简化实现
-        return 0.0
+    def _calculate_sharpe_ratio(self):
+        """未实现:返回None,不编造0夏普。完整回测走统一引擎。"""
+        return None
 
-    def _calculate_max_drawdown(self) -> float:
-        """计算最大回撤"""
-        # 简化实现
-        return 0.0
+    def _calculate_max_drawdown(self):
+        """未实现:返回None,不编造0回撤。"""
+        return None
 
 
 # 绩效口径: 胜率按已实现盈亏, 完整回测走统一引擎。
@@ -433,7 +430,7 @@ class VWAPReversionPlugin(IStrategyPlugin):
             'plugin_author': 'FactorWeave-Quant Team',
             'plugin_type': 'strategy',
             'framework': '20-field-standard',
-            'capabilities': ['backtest', 'live_trading'],
+            'capabilities': ['backtest', 'simulated_trading'],
             'dependencies': []
         }
 
@@ -515,20 +512,24 @@ class VWAPReversionPlugin(IStrategyPlugin):
             # 转换为DataFrame
             df = market_data.to_dataframe()
 
-            # 确保有vwap和turnover_rate字段
+            # 无vwap可由amount/volume真算;无amount不假设vwap=close
             if 'vwap' not in df.columns:
-                # 如果没有vwap，计算它
-                df['vwap'] = df['amount'] / df['volume'].replace(0, pd.NA) if 'amount' in df.columns else df['close']
-
+                if 'amount' in df.columns and 'volume' in df.columns:
+                    df['vwap'] = df['amount'] / df['volume'].replace(0, pd.NA)
+                else:
+                    logger.warning(f"缺vwap且无amount/volume,不发信号: {market_data.symbol}")
+                    return []
+            # 无换手率不假设流动性充足,fail-closed
             if 'turnover_rate' not in df.columns:
-                # 如果没有换手率，设置默认值
-                df['turnover_rate'] = 1.0  # 假设流动性充足
+                logger.warning(f"缺turnover_rate,不发信号: {market_data.symbol}")
+                return []
+            if 'high' not in df.columns or 'low' not in df.columns:
+                logger.warning(f"缺high/low,不编造OHLC: {market_data.symbol}")
+                return []
 
             # 添加必需字段
             df['symbol'] = market_data.symbol
             df['datetime'] = df.index
-            df['high'] = df.get('high', df['close'])
-            df['low'] = df.get('low', df['close'])
 
             # 验证数据
             if not self.original_strategy.validate_vwap_data(df):
@@ -568,7 +569,7 @@ class VWAPReversionPlugin(IStrategyPlugin):
                     price=latest_price,
                     volume=100,
                     reason=f"价格低于VWAP: {latest_deviation:.2%}",
-                    confidence=0.75
+                    score=min(abs(latest_deviation) / threshold, 1.0)
                 )
                 signals.append(signal)
                 logger.info(f"生成买入信号: {market_data.symbol}, 偏离度={latest_deviation:.2%}")
@@ -584,7 +585,7 @@ class VWAPReversionPlugin(IStrategyPlugin):
                         price=latest_price,
                         volume=self.positions[market_data.symbol].quantity,
                         reason=f"价格高于VWAP: {latest_deviation:.2%}",
-                        confidence=0.75
+                        score=min(abs(latest_deviation) / threshold, 1.0)
                     )
                     signals.append(signal)
                     logger.info(f"生成卖出信号: {market_data.symbol}, 偏离度={latest_deviation:.2%}")
@@ -613,7 +614,7 @@ class VWAPReversionPlugin(IStrategyPlugin):
                 price=actual_price,
                 timestamp=signal.timestamp,
                 commission=commission,
-                status=TradeStatus.FILLED
+                status=TradeStatus.SIMULATED
             )
 
             self.trades.append(trade_result)
@@ -687,15 +688,15 @@ class VWAPReversionPlugin(IStrategyPlugin):
                 return TradingPerformanceMetrics(
                     total_return=0.0,
                     annual_return=0.0,
-                    sharpe_ratio=0.0,
-                    max_drawdown=0.0,
-                    win_rate=0.0,
-                    profit_factor=0.0,
+                    sharpe_ratio=None,
+                    max_drawdown=None,
+                    win_rate=None,
+                    profit_factor=None,
                     total_trades=0,
                     winning_trades=0,
                     losing_trades=0,
-                    avg_win=0.0,
-                    avg_loss=0.0,
+                    avg_win=None,
+                    avg_loss=None,
                     start_date=context.start_date,
                     end_date=context.end_date
                 )
@@ -711,25 +712,25 @@ class VWAPReversionPlugin(IStrategyPlugin):
             winning_trades = sum(1 for x in _realized if x > 0)
             losing_trades = sum(1 for x in _realized if x < 0)
             _closed = winning_trades + losing_trades
-            win_rate = winning_trades / _closed if _closed else 0
+            win_rate = winning_trades / _closed if _closed else None
 
             metrics = TradingPerformanceMetrics(
                 total_return=total_return,
                 annual_return=annual_return,
-                sharpe_ratio=0.0,
-                max_drawdown=0.0,
+                sharpe_ratio=None,
+                max_drawdown=None,
                 win_rate=win_rate,
-                profit_factor=0.0,
+                profit_factor=None,
                 total_trades=len(self.trades),
                 winning_trades=winning_trades,
                 losing_trades=losing_trades,
-                avg_win=0.0,
-                avg_loss=0.0,
+                avg_win=None,
+                avg_loss=None,
                 start_date=context.start_date,
                 end_date=context.end_date
             )
 
-            logger.info(f"性能计算完成: 总收益={total_return:.2%}, 胜率={win_rate:.1%}")
+            logger.info(f"性能计算完成: 总收益={total_return:.2%}, 胜率={win_rate}")
             return metrics
 
         except Exception as e:
@@ -737,15 +738,15 @@ class VWAPReversionPlugin(IStrategyPlugin):
             return TradingPerformanceMetrics(
                 total_return=0.0,
                 annual_return=0.0,
-                sharpe_ratio=0.0,
-                max_drawdown=0.0,
-                win_rate=0.0,
-                profit_factor=0.0,
+                sharpe_ratio=None,
+                max_drawdown=None,
+                win_rate=None,
+                profit_factor=None,
                 total_trades=0,
                 winning_trades=0,
                 losing_trades=0,
-                avg_win=0.0,
-                avg_loss=0.0,
+                avg_win=None,
+                avg_loss=None,
                 start_date=context.start_date,
                 end_date=context.end_date
             )

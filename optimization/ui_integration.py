@@ -529,6 +529,13 @@ class UIIntegration:
             metrics = self.evaluator.evaluate_algorithm(
                 pattern_name, test_datasets)
 
+            if metrics.metadata.get('source') == 'no_data':
+                result_text = f"形态: {pattern_name}\n无测试数据，未评估（不展示恒零评分）"
+                if _can_show_modal():
+                    QMessageBox.information(None, f"性能评估 - {pattern_name}", result_text)
+                else:
+                    logger.info(result_text)
+                return
             # 显示结果
             result_text = f"""
 形态: {pattern_name}

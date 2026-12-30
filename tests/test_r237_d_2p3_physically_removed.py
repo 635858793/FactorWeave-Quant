@@ -84,6 +84,7 @@ class TestP3PostDeletion4SourceVerification:
         }
 
         callers = []
+        scanned = 0
         for subdir in ["core", "gui", "web", "tests"]:
             subdir_path = ROOT / subdir
             if not subdir_path.exists():
@@ -99,20 +100,23 @@ class TestP3PostDeletion4SourceVerification:
                     continue
                 try:
                     content = py_file.read_text(encoding="utf-8", errors="ignore")
-                except Exception:
-                    continue
+                except Exception as e:
+                    pytest.fail(f"扫描文件不可读 {rel}: {e} (不可读文件可能藏引用)")
+                scanned += 1
                 # 检查 import + class 引用
                 if f"import {class_name}" in content:
                     callers.append(f"{rel}: import {class_name}")
                 if f"from .{class_name}" in content or f"from core.events import {class_name}" in content:
                     callers.append(f"{rel}: from ... import {class_name}")
 
+        assert scanned > 100, f"阳性对照: 实际扫描 {scanned} 文件, 空扫假绿"
         assert len(callers) == 0, \
             f"[{class_name}] 有 {len(callers)} 业务调用方残留: {callers}"
 
     @pytest.mark.parametrize("class_name,description", P3_DEAD_CODE_EVENTS)
     def test_a4_no_publishers_or_subscribers(self, class_name, description):
         """源 4: 0 publish 端 + 0 subscribe 端残留"""
+        scanned = 0
         for subdir in ["core", "gui", "web"]:
             subdir_path = ROOT / subdir
             if not subdir_path.exists():
@@ -123,8 +127,9 @@ class TestP3PostDeletion4SourceVerification:
                     continue
                 try:
                     content = py_file.read_text(encoding="utf-8", errors="ignore")
-                except Exception:
-                    continue
+                except Exception as e:
+                    pytest.fail(f"扫描文件不可读 {rel}: {e} (不可读文件可能藏引用)")
+                scanned += 1
                 # publish(<ClassName>(
                 if f"publish({class_name}(" in content:
                     pytest.fail(f"[{class_name}] 有 publish 端残留: {rel}")
@@ -133,6 +138,7 @@ class TestP3PostDeletion4SourceVerification:
                     pytest.fail(f"[{class_name}] 有 subscribe 端残留: {rel}")
                 if f"subscribe('{class_name}'" in content or f'subscribe("{class_name}"' in content:
                     pytest.fail(f"[{class_name}] 有 subscribe 端残留: {rel}")
+        assert scanned > 100, f"阳性对照: 实际扫描 {scanned} 文件, 空扫假绿"
 
 
 # ==============================================================================
@@ -269,6 +275,7 @@ class TestP3PostDeletionRegression:
     def test_d4_no_prediction_event_references(self):
         """D4: 物理删除后全项目无 PredictionRecorded/AccuracyUpdated 引用 (除 types/__init__/tools/test)"""
         # 排除 types.py + __init__.py (即使残留也不影响业务) + tools/ + test_r237 自身
+        scanned = 0
         for subdir in ["core", "gui", "web", "tests"]:
             subdir_path = ROOT / subdir
             if not subdir_path.exists():
@@ -282,13 +289,15 @@ class TestP3PostDeletionRegression:
                     continue
                 try:
                     content = py_file.read_text(encoding="utf-8", errors="ignore")
-                except Exception:
-                    continue
+                except Exception as e:
+                    pytest.fail(f"扫描文件不可读 {rel}: {e} (不可读文件可能藏引用)")
+                scanned += 1
                 # 检查引用
                 if "PredictionRecordedEvent" in content and "types.py" not in rel and "__init__.py" not in rel:
                     pytest.fail(f"[{rel}] 仍引用 PredictionRecordedEvent (未删干净)")
                 if "PredictionAccuracyUpdatedEvent" in content and "types.py" not in rel and "__init__.py" not in rel:
                     pytest.fail(f"[{rel}] 仍引用 PredictionAccuracyUpdatedEvent (未删干净)")
+        assert scanned > 100, f"阳性对照: 实际扫描 {scanned} 文件, 空扫假绿"
 
 
 # ==============================================================================

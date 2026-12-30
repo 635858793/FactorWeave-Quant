@@ -1021,7 +1021,9 @@ class OrderManagementDialog(BaseDialog):
 
             if prediction:
                 message = f"订单成交概率预测:\n\n"
-                message += f"成交概率: {prediction.get('probability', 0):.2%}\n"
+                _prob = prediction.get('probability')
+                message += (f"历史成交率: {_prob:.2%} (样本{prediction.get('sample_size', 0)})\n"
+                            if isinstance(_prob, (int, float)) else "历史成交率: 无样本,未预测\n")
                 message += f"置信度: {prediction.get('confidence', '-')}\n\n"
 
                 factors = prediction.get('factors', {})

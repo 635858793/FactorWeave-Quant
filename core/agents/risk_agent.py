@@ -41,7 +41,9 @@ class RiskMetric:
     description: str
     threshold: float
     current_vs_threshold: float
-    confidence: float = 0.0  # 缺失不默认满格,非校准概率
+    confidence: float = None  # 未实测恒None,非校准概率
+    confidence_source: str = 'risk_metric_confidence_unmeasured'
+    confidence_calibrated: bool = False
 
 @dataclass
 class RiskAlert:
@@ -64,7 +66,10 @@ class RiskAssessmentResult:
     risk_decomposition: Dict[str, float]
     var_estimate: Optional[float]  # Value at Risk
     recommendations: List[str]
-    confidence: float
+    confidence: float = None  # 未校准,恒None
+    score: float = None  # 指标覆盖率评分(未校准),无指标None
+    confidence_source: str = 'risk_metric_coverage_uncalibrated'
+    confidence_calibrated: bool = False
 
 class RiskAssessmentAgent(BaseService):
     """风险评估Agent"""
@@ -160,7 +165,8 @@ class RiskAssessmentAgent(BaseService):
                 risk_decomposition=risk_decomposition,
                 var_estimate=var_estimate,
                 recommendations=recommendations,
-                confidence=min(0.9, self._calculate_confidence(risk_metrics))
+                confidence=None,
+                score=self._calculate_confidence(risk_metrics)
             )
             
             # 更新统计
@@ -200,7 +206,10 @@ class RiskAssessmentAgent(BaseService):
                     "stock_code": stock_code,
                     "risk_level": assessment.overall_risk_level.value,
                     "risk_score": assessment.risk_score,
-                    "confidence": assessment.confidence,
+                    "confidence": None,
+                    "score": assessment.score,
+                    "confidence_source": assessment.confidence_source,
+                    "confidence_calibrated": False,
                     "assessment_result": assessment,
                     "recommendations": assessment.recommendations,
                     "var_estimate": assessment.var_estimate,
@@ -910,18 +919,19 @@ class RiskAssessmentAgent(BaseService):
             logger.error(f"生成风险建议失败: {str(e)}")
             return ["风险建议生成失败，请谨慎操作"]
 
-    def _calculate_confidence(self, risk_metrics: List[RiskMetric]) -> float:
-        """计算评估置信度"""
+    def _calculate_confidence(self, risk_metrics: List[RiskMetric]):
+        """指标覆盖率评分(未校准,非概率): 有限值指标占比; 无指标None不冒充低置信。"""
         try:
             if not risk_metrics:
-                return 0.0
-            
-            avg_confidence = np.mean([metric.confidence for metric in risk_metrics])
-            return min(0.9, avg_confidence)
-            
+                return None
+            import math as _math
+            ok = sum(1 for m in risk_metrics
+                     if isinstance(getattr(m, 'value', None), (int, float))
+                     and _math.isfinite(m.value))
+            return ok / len(risk_metrics)
         except Exception as e:
-            logger.error(f"计算置信度失败: {str(e)}")
-            return 0.0
+            logger.error(f"计算覆盖率评分失败: {str(e)}")
+            return None
 
     def _update_processing_stats(self, processing_time: float):
         """更新处理统计"""

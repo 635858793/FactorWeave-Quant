@@ -1544,7 +1544,7 @@ class DatabaseService(BaseService):
                     logger.warning(f"连接池 {pool_name} 健康检查失败: {e}")
 
             return {
-                "status": "healthy" if healthy_pools > 0 else "unhealthy",
+                "status": ("healthy" if total_pools and healthy_pools == total_pools else "degraded" if healthy_pools else "unhealthy"),
                 "total_pools": total_pools,
                 "healthy_pools": healthy_pools,
                 "active_transactions": self._metrics.active_transactions,
@@ -4086,7 +4086,7 @@ class DatabaseService(BaseService):
                     execution_data['data_hash'],
                     execution_data.get('signals_count', 0),
                     execution_data.get('execution_duration', 0.0),
-                    execution_data.get('success', True),
+                    execution_data.get('success', False),  # 缺失不落库为成功
                     execution_data.get('error_message'),
                     json.dumps(execution_data.get('performance_metrics', {}))
                 ))

@@ -226,7 +226,7 @@ class PredictionAccuracyDialog(BaseDialog):
         self.records_table = QTableWidget()
         self.records_table.setColumnCount(6)
         self.records_table.setHorizontalHeaderLabels([
-            "记录ID", "模型版本", "预测类型", "预测时间", "置信度", "准确性"
+            "记录ID", "模型版本", "预测类型", "预测时间", "未校准评分", "准确性"
         ])
         self.records_table.horizontalHeader().setStretchLastSection(True)
         self.records_table.setSelectionBehavior(QTableWidget.SelectRows)
@@ -329,9 +329,9 @@ class PredictionAccuracyDialog(BaseDialog):
                     except Exception:
                         pass
                 self.records_table.setItem(row, 3, QTableWidgetItem(prediction_time))
-                # 置信度
-                confidence = record.get('confidence', 0.0)
-                confidence_item = QTableWidgetItem(f"{confidence:.2%}")
+                # 未校准评分: score优先,缺失未统计不显0%
+                _sc = record.get('score') if isinstance(record.get('score'), (int, float)) else record.get('confidence')
+                confidence_item = QTableWidgetItem(f"{_sc:.3f}" if isinstance(_sc, (int, float)) else "未统计")
                 self.records_table.setItem(row, 4, confidence_item)
                 # 准确性
                 accuracy = record.get('accuracy')

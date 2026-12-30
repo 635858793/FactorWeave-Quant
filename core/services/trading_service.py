@@ -861,7 +861,8 @@ class TradingService(BaseService, ModeAwareMixin):
         """执行健康检查"""
         try:
             return {
-                "status": "healthy",
+                "status": "unverified",  # 无券商探针不报healthy
+                "verified": False,  # 仅进程存活,无券商连接探针
                 "active_orders": len(self._active_orders),
                 "total_positions": len(self._positions),
                 "total_orders": self._trading_metrics.total_orders,

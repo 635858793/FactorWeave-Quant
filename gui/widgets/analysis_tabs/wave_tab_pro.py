@@ -293,7 +293,7 @@ class WaveAnalysisTabPro(BaseAnalysisTab):
         # 波浪表格
         self.elliott_table = QTableWidget(0, 8)
         self.elliott_table.setHorizontalHeaderLabels([
-            '波浪', '类型', '起始点', '结束点', '幅度', '时间', '置信度', '状态'
+            '波浪', '类型', '起始点', '结束点', '幅度', '时间', '未校准评分', '状态'
         ])
         self.elliott_table.setAlternatingRowColors(True)
         self.elliott_table.setSelectionBehavior(QAbstractItemView.SelectRows)
@@ -427,7 +427,7 @@ class WaveAnalysisTabPro(BaseAnalysisTab):
                 start_extreme, end_extreme, amplitude, precision, high_prices, low_prices
             )
 
-            status = '确认' if confidence >= confidence_threshold else '待确认'
+            status = '待确认(未验规则)'  # 未做艾略特三规则校验,评分达阈也不冒充确认
 
             time_days = (end_extreme['date'] - start_extreme['date']).days if hasattr(end_extreme['date'], 'days') else 0
 
@@ -438,7 +438,9 @@ class WaveAnalysisTabPro(BaseAnalysisTab):
                 'end': end_extreme,
                 'amplitude': amplitude,
                 'time': time_days,
-                'confidence': confidence,
+                'confidence': None,
+                'score': confidence,
+                'confidence_calibrated': False,
                 'status': status
             }
             waves.append(wave)
@@ -484,8 +486,8 @@ class WaveAnalysisTabPro(BaseAnalysisTab):
         return filtered_extremes if filtered_extremes else extremes
 
     def _calculate_wave_confidence(self, start_extreme, end_extreme, amplitude, precision, high_prices, low_prices):
-        """计算波浪置信度"""
-        confidence = 0.5
+        """波浪未校准评分:仅振幅/斐波那契证据,无常数底座;precision为用户参数不计证据"""
+        confidence = 0.0
 
         price_range = np.max(high_prices) - np.min(low_prices)
         if price_range > 0:
@@ -499,10 +501,7 @@ class WaveAnalysisTabPro(BaseAnalysisTab):
                 confidence += 0.15
                 break
 
-        precision_score = precision / 20.0
-        confidence += precision_score
-
-        confidence = max(0.5, min(0.95, confidence))
+        confidence = max(0.0, min(0.95, confidence))
 
         return confidence
 
@@ -575,7 +574,7 @@ class WaveAnalysisTabPro(BaseAnalysisTab):
                 'price': level_price,
                 'time': datetime.now().strftime('%Y-%m-%d'),
                 'strength': config['strength'],
-                'status': '有效'
+                'status': '未验证'
             })
 
         center_price = recent_low + price_range * 0.5
@@ -585,7 +584,7 @@ class WaveAnalysisTabPro(BaseAnalysisTab):
             'price': center_price,
             'time': datetime.now().strftime('%Y-%m-%d'),
             'strength': 'very_strong',
-            'status': '有效'
+            'status': '未验证'
         })
 
         for ratio in [0.25, 0.33, 0.67, 0.75]:
@@ -596,7 +595,7 @@ class WaveAnalysisTabPro(BaseAnalysisTab):
                 'price': level_price,
                 'time': datetime.now().strftime('%Y-%m-%d'),
                 'strength': 'strong' if ratio in [0.33, 0.67] else 'medium',
-                'status': '有效'
+                'status': '未验证'
             })
 
         if self.multi_timeframe_cb.isChecked() if hasattr(self, 'multi_timeframe_cb') else False:
@@ -614,7 +613,7 @@ class WaveAnalysisTabPro(BaseAnalysisTab):
                             'price': (cycle_high + cycle_low) / 2,
                             'time': str(cycle_date)[:10],
                             'strength': 'time_cycle',
-                            'status': '有效'
+                            'status': '未验证'
                         })
 
         return levels
@@ -675,7 +674,7 @@ class WaveAnalysisTabPro(BaseAnalysisTab):
                 'price': retracement_level,
                 'type': '回调位',
                 'strength': strength,
-                'validity': '有效',
+                'validity': '未验证',
                 'distance': distance_from_current,
                 'proximity': proximity
             })
@@ -687,7 +686,7 @@ class WaveAnalysisTabPro(BaseAnalysisTab):
                 'price': extension_level,
                 'type': '扩展位',
                 'strength': strength_ext,
-                'validity': '有效'
+                'validity': '未验证'
             })
 
         return levels
@@ -842,7 +841,7 @@ class WaveAnalysisTabPro(BaseAnalysisTab):
         wave_line = "（未检测到波浪结构）"
         if elliott_waves and isinstance(elliott_waves[-1], dict):
             last_wave = elliott_waves[-1]
-            confidence = last_wave.get('confidence', 0)
+            confidence = last_wave.get('score', 0)
             try:
                 conf_str = f"{float(confidence):.3f}"
             except (TypeError, ValueError):

@@ -322,7 +322,7 @@ class MigrationMonitor:
         self.add_event(event)
         self.logger.info(f"迁移开始: {self.migration_id}")
 
-    def complete_migration(self, success: bool = True):
+    def complete_migration(self, success: bool = False):
         """完成迁移"""
         self.end_time = datetime.datetime.now()
 
@@ -415,7 +415,7 @@ class MigrationMonitor:
 
             self.add_event(event)
 
-    def complete_task(self, task_id: str, success: bool = True, error_message: str = None):
+    def complete_task(self, task_id: str, success: bool = False, error_message: str = None):
         """完成任务"""
         if task_id not in self.tasks:
             raise ValueError(f"任务不存在: {task_id}")

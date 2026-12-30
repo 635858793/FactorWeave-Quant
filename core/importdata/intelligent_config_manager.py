@@ -95,9 +95,10 @@ class ConfigRecommendation:
     config_id: str
     recommendation_type: ConfigRecommendationType
     recommended_changes: Dict[str, Any]
-    expected_improvement: Dict[str, float]
-    confidence_score: float
-    reasoning: str
+    expected_improvement: Dict[str, float]  # 经验估算未验证,非实测改善
+    expected_improvement_basis: str = 'heuristic_unvalidated'
+    reasoning: str = ""
+    confidence_score: float = None  # 未校准规则推荐,None
     created_at: str = field(default_factory=lambda: datetime.now().isoformat())
 
 
@@ -146,7 +147,8 @@ class IntelligentConfigManager(ImportConfigManager):
         self._auto_template_learning: bool = True
         self._config_adaptation_rules: Dict[str, Any] = {}
         self._environment_profiles: Dict[str, Dict[str, Any]] = {}
-        self._performance_baselines: Dict[str, float] = {}
+        self._performance_baselines: Dict[str, Any] = {}
+        self._baseline_source: str = 'insufficient_history'
 
         # 自动配置线程锁
         self._auto_config_lock = threading.Lock()
@@ -247,7 +249,7 @@ class IntelligentConfigManager(ImportConfigManager):
                     original_config TEXT NOT NULL,
                     optimized_config TEXT NOT NULL,
                     performance_improvement REAL,
-                    success BOOLEAN DEFAULT TRUE,
+                    success BOOLEAN DEFAULT NULL,  -- NULL=未验证
                     created_at TEXT NOT NULL
                 )
             """)
@@ -451,13 +453,11 @@ class IntelligentConfigManager(ImportConfigManager):
         """建立性能基线"""
         try:
             if not self._performance_history:
-                # 设置默认基线
+                # 无历史不编造基线,自动优化禁用
                 self._performance_baselines = {
-                    'success_rate': 0.95,
-                    'error_rate': 0.05,
-                    'avg_execution_time': 60.0,
-                    'throughput': 1000.0
-                }
+                    'success_rate': None, 'error_rate': None,
+                    'avg_execution_time': None, 'throughput': None}
+                self._baseline_source = 'insufficient_history'
                 return
 
             # 基于历史数据计算基线
@@ -470,17 +470,15 @@ class IntelligentConfigManager(ImportConfigManager):
                 'throughput': df['throughput'].quantile(0.8)
             }
 
+            self._baseline_source = 'measured'
             logger.info(f"建立性能基线: {self._performance_baselines}")
 
         except Exception as e:
             logger.error(f"建立性能基线失败: {e}")
-            # 使用默认基线
             self._performance_baselines = {
-                'success_rate': 0.95,
-                'error_rate': 0.05,
-                'avg_execution_time': 60.0,
-                'throughput': 1000.0
-            }
+                'success_rate': None, 'error_rate': None,
+                'avg_execution_time': None, 'throughput': None}
+            self._baseline_source = 'insufficient_history' 
 
     def generate_intelligent_config(self,
                                     base_config: ImportTaskConfig,
@@ -588,7 +586,7 @@ class IntelligentConfigManager(ImportConfigManager):
             historical_data = pd.DataFrame(self._performance_history)
 
             if len(historical_data) < 10:
-                return {'recommendations': {}, 'confidence': 0.0}
+                return {'recommendations': {}, 'confidence': None, 'confidence_calibrated': False}
 
             # 使用AI服务进行参数优化
             ai_result = self.ai_service.predict(
@@ -604,11 +602,11 @@ class IntelligentConfigManager(ImportConfigManager):
                     'confidence_calibrated': False,
                 }
             else:
-                return {'recommendations': {}, 'confidence': 0.0}
+                return {'recommendations': {}, 'confidence': None, 'confidence_calibrated': False}
 
         except Exception as e:
             logger.error(f"获取AI参数推荐失败: {e}")
-            return {'recommendations': {}, 'confidence': 0.0}
+            return {'recommendations': {}, 'confidence': None, 'confidence_calibrated': False}
 
     def _apply_best_template(self, config: ImportTaskConfig) -> Optional[ImportTaskConfig]:
         """应用最佳配置模板"""
@@ -686,10 +684,10 @@ class IntelligentConfigManager(ImportConfigManager):
 
             # 2. 网络状况感知
             network_latency = self._measure_network_latency(config.data_source)
-            if network_latency > 1000:  # 高延迟
+            if network_latency is not None and network_latency > 1000:  # 高延迟
                 adjustments['timeout'] = 60
                 adjustments['retry_count'] = 5
-            elif network_latency < 100:  # 低延迟
+            elif network_latency is not None and network_latency < 100:  # 低延迟
                 adjustments['timeout'] = 15
                 adjustments['retry_count'] = 2
 
@@ -936,7 +934,7 @@ class IntelligentConfigManager(ImportConfigManager):
                     recommendation_type=ConfigRecommendationType.PERFORMANCE,
                     recommended_changes={'max_workers': min(config.max_workers * 2, 8)},
                     expected_improvement={'execution_time_reduction': 0.3, 'throughput_increase': 0.4},
-                    confidence_score=0.8,
+                    confidence_score=None,  # 规则推荐未校准,不编造置信
                     reasoning="CPU利用率较低，可以增加并发数提升性能"
                 ))
 
@@ -948,7 +946,7 @@ class IntelligentConfigManager(ImportConfigManager):
                     recommendation_type=ConfigRecommendationType.PERFORMANCE,
                     recommended_changes={'batch_size': min(config.batch_size * 2, 3000)},
                     expected_improvement={'execution_time_reduction': 0.2, 'throughput_increase': 0.3},
-                    confidence_score=0.7,
+                    confidence_score=None,  # 规则推荐未校准,不编造置信
                     reasoning="内存利用率较低，可以增加批次大小减少网络请求次数"
                 ))
 
@@ -965,7 +963,7 @@ class IntelligentConfigManager(ImportConfigManager):
             # 分析历史失败率
             failure_rate = self._calculate_config_failure_rate(config)
 
-            if failure_rate > 0.1:  # 失败率超过10%
+            if failure_rate is not None and failure_rate > 0.1:  # 无历史不推荐
                 recommendations.append(ConfigRecommendation(
                     recommendation_id=f"rel_retry_{config.task_id}_{datetime.now().strftime('%Y%m%d%H%M%S')}",
                     config_id=config.task_id,
@@ -975,7 +973,7 @@ class IntelligentConfigManager(ImportConfigManager):
                         'batch_size': max(100, config.batch_size // 2)
                     },
                     expected_improvement={'failure_rate_reduction': 0.5, 'success_rate_increase': 0.3},
-                    confidence_score=0.9,
+                    confidence_score=None,  # 规则推荐未校准,不编造置信
                     reasoning=f"当前失败率较高({failure_rate:.1%})，建议降低并发和批次大小提升稳定性"
                 ))
 
@@ -999,7 +997,7 @@ class IntelligentConfigManager(ImportConfigManager):
                     recommendation_type=ConfigRecommendationType.COST,
                     recommended_changes={'max_workers': max(1, config.max_workers - 1)},
                     expected_improvement={'cpu_cost_reduction': 0.2, 'total_cost_reduction': 0.15},
-                    confidence_score=0.7,
+                    confidence_score=None,  # 规则推荐未校准,不编造置信
                     reasoning="CPU成本较高，建议适当降低并发数"
                 ))
 
@@ -1339,7 +1337,7 @@ class IntelligentConfigManager(ImportConfigManager):
 
         return optimal_params
 
-    def _measure_network_latency(self, data_source: str) -> float:
+    def _measure_network_latency(self, data_source: str):
         """测量网络延迟"""
         try:
             import ping3
@@ -1354,10 +1352,10 @@ class IntelligentConfigManager(ImportConfigManager):
             host = test_hosts.get(data_source, 'www.baidu.com')
             latency = ping3.ping(host, timeout=2)
 
-            return latency * 1000 if latency else 1000  # 转换为毫秒
+            return latency * 1000 if latency else None  # 测不出不编造
 
         except Exception:
-            return 500  # 默认延迟
+            return None
 
     def _estimate_config_performance(self, config: ImportTaskConfig) -> Dict[str, float]:
         """估算配置性能"""
@@ -1368,7 +1366,7 @@ class IntelligentConfigManager(ImportConfigManager):
             'network_utilization': min(0.9, len(config.symbols) * 0.01)
         }
 
-    def _calculate_config_failure_rate(self, config: ImportTaskConfig) -> float:
+    def _calculate_config_failure_rate(self, config: ImportTaskConfig):
         """计算配置失败率"""
         # 从历史数据中计算失败率
         similar_configs = [
@@ -1378,12 +1376,12 @@ class IntelligentConfigManager(ImportConfigManager):
         ]
 
         if not similar_configs:
-            return 0.1  # 默认失败率
+            return None  # 无历史不编造失败率
 
         total_runs = len(similar_configs)
         failed_runs = sum(1 for h in similar_configs if h['success_rate'] < 0.8)
 
-        return failed_runs / total_runs if total_runs > 0 else 0.1
+        return failed_runs / total_runs if total_runs > 0 else None
 
     def _estimate_resource_cost(self, config: ImportTaskConfig) -> Dict[str, float]:
         """估算资源成本"""
@@ -1593,14 +1591,20 @@ class IntelligentConfigManager(ImportConfigManager):
             if (datetime.now() - self._last_auto_optimization).total_seconds() < self._auto_optimization_interval:
                 return False
 
-            # 检查性能是否低于基线
-            baseline_checks = [
-                current_metrics.get('success_rate', 1.0) < self._performance_baselines.get('success_rate', 0.95) * 0.9,
-                current_metrics.get('error_rate', 0.0) > self._performance_baselines.get('error_rate', 0.05) * 1.5,
-                current_metrics.get('execution_time', 0.0) > self._performance_baselines.get('avg_execution_time', 60.0) * 1.3
-            ]
-
-            return any(baseline_checks)
+            # 无实测基线/缺指标不自动改配置,不给乐观默认
+            if getattr(self, '_baseline_source', 'insufficient_history') != 'measured':
+                return False
+            pairs = [('success_rate', 'success_rate', 0.9, 'lt'),
+                     ('error_rate', 'error_rate', 1.5, 'gt'),
+                     ('execution_time', 'avg_execution_time', 1.3, 'gt')]
+            checks = []
+            for cur_key, base_key, factor, op in pairs:
+                cur = current_metrics.get(cur_key)
+                base = self._performance_baselines.get(base_key)
+                if cur is None or base is None:
+                    continue
+                checks.append(cur < base * factor if op == 'lt' else cur > base * factor)
+            return bool(checks) and any(checks)
 
         except Exception as e:
             logger.error(f"检查自动优化条件失败: {e}")
@@ -1785,8 +1789,8 @@ class IntelligentConfigManager(ImportConfigManager):
                     'auto_rule_based',
                     json.dumps(original_config.to_dict()),
                     json.dumps(optimized_config.to_dict()),
-                    performance_improvement,
-                    True,
+                    performance_improvement,  # 公式估算未验证
+                    None,  # success未验证,不记假成功
                     datetime.now().isoformat()
                 ))
 
@@ -2028,14 +2032,26 @@ class IntelligentConfigManager(ImportConfigManager):
         except Exception:
             return 0
 
-    def _calculate_auto_optimization_success_rate(self) -> float:
+    def _count_failed_auto_optimizations(self) -> int:
+        try:
+            db = UnifiedSQLiteAccess.get_instance(self.db_path)
+            with db.get_connection() as conn:
+                cursor = conn.cursor()
+                cursor.execute("SELECT COUNT(*) FROM auto_optimization_logs WHERE success = FALSE")
+                return cursor.fetchone()[0]
+        except Exception:
+            return 0
+
+    def _calculate_auto_optimization_success_rate(self):
         """计算自动优化成功率"""
         try:
             total = self._count_auto_optimizations()
             successful = self._count_successful_auto_optimizations()
-            return successful / total if total > 0 else 0.0
+            # 只统计已验证(success非NULL);无已验证返回None不编造
+            verified = successful + self._count_failed_auto_optimizations()
+            return successful / verified if verified > 0 else None
         except Exception:
-            return 0.0
+            return None
 
 
 def main():

@@ -499,6 +499,11 @@ class TestVariableViewer(unittest.TestCase):
         global_vars = {'z': 3}
         
         viewer.update_variables(local_vars, global_vars)
+        # 真断言:局部/全局两组都在树上,变量名可见
+        assert viewer.var_tree.topLevelItemCount() == 2
+        local_item = viewer.var_tree.topLevelItem(0)
+        names = {local_item.child(i).text(0) for i in range(local_item.childCount())}
+        assert names == {'x', 'y'}
 
 
 class TestCallStackViewer(unittest.TestCase):

@@ -106,6 +106,10 @@ class TestPoolSizeMeasurement(unittest.TestCase):
         print(f"  基线: RSS={baseline_rss:.1f} MB, 句柄={baseline_handles}")
         for line in report:
             print("  " + line)
+        self.assertEqual(len(report), len(SIZES))
+        self.assertGreater(baseline_rss, 0)
+        for line in report:
+            self.assertIn("RSS Δ=", line)
 
     def test_rebuild_all_pools_resizes_existing_pools(self):
         """HVD-E: rebuild_all_pools 将存量池重建为新容量 (显式传 pool_size)

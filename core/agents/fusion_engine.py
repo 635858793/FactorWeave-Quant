@@ -4,6 +4,7 @@ BettaFish信号融合引擎
 """
 
 import asyncio
+import math
 import time
 import numpy as np
 from datetime import datetime
@@ -39,11 +40,16 @@ class AgentSignal:
     agent_name: str
     signal_type: str
     signal_value: float  # -1 to 1, 负值看跌，正值看涨
-    confidence: float    # 规则先验未校准评分 0-1，非概率
-    timestamp: datetime
+    score: Any = None    # 规则先验未校准评分 0-1，非概率；None=未实测
+    timestamp: Any = None
     metadata: Dict[str, Any] = field(default_factory=dict)
     confidence_source: str = 'agent_rule_prior_uncalibrated'
     confidence_calibrated: bool = False
+
+    @property
+    def confidence(self):
+        """未校准先验不是概率置信度，恒 None 与全仓契约一致。"""
+        return None
 
 @dataclass
 class FusionResult:
@@ -219,6 +225,43 @@ class SignalFusionEngine:
         mapping = key_mapping.get(agent_name, {})
         return {mapping.get(k, k): v for k, v in output.items()}
 
+    @staticmethod
+    def _score_of(data: Any):
+        """未校准评分归一: score优先; 缺失/非数值/非有限返回None(未实测,不冒充低置信)。"""
+        for key in ('score', 'confidence'):
+            v = data.get(key) if isinstance(data, dict) else getattr(data, key, None)
+            if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v):
+                return max(0.0, min(1.0, float(v)))
+        return None
+
+    @staticmethod
+    def _weight_of(signal) -> float:
+        """融合权重因子: 已测score原值; 未实测用中性0.5权重政策(不展示为置信)。"""
+        v = getattr(signal, 'score', None)
+        return float(v) if isinstance(v, (int, float)) and math.isfinite(v) else 0.5
+
+    @staticmethod
+    def _mean_measured(agent_signals):
+        vals=[float(s.score) for s in agent_signals if isinstance(getattr(s,'score',None),(int,float)) and math.isfinite(s.score)]
+        return float(np.mean(vals)) if vals else None
+
+    @staticmethod
+    def _source_of(data: Any, default: str) -> str:
+        v = data.get('confidence_source') if isinstance(data, dict) else getattr(data, 'confidence_source', None)
+        return v if isinstance(v, str) and v else default
+
+    @staticmethod
+    def _entry_failed(entry: Any) -> bool:
+        """非success状态条目不建幻影中性信号。"""
+        if isinstance(entry, dict):
+            st = entry.get('status')
+            if st is not None and st != 'success':
+                return True
+            inner = entry.get('analysis_result') or entry.get('assessment_result')
+            if isinstance(inner, dict) and inner.get('status') not in (None, 'success'):
+                return True
+        return False
+
     def _extract_agent_signals(self, agent_results: Dict[str, Any]) -> List[AgentSignal]:
         """提取Agent信号"""
         signals = []
@@ -227,7 +270,7 @@ class SignalFusionEngine:
             agent_results = self._normalize_key_names(agent_results)
 
             # 舆情分析信号
-            if "sentiment_analysis" in agent_results:
+            if "sentiment_analysis" in agent_results and not self._entry_failed(agent_results["sentiment_analysis"]):
                 sentiment_entry = agent_results["sentiment_analysis"]
                 if isinstance(sentiment_entry, dict):
                     if sentiment_entry.get("status") == "success" and "analysis_result" in sentiment_entry:
@@ -239,17 +282,17 @@ class SignalFusionEngine:
 
                 if hasattr(sentiment_data, 'sentiment_score'):
                     sentiment_score = sentiment_data.sentiment_score
-                    sentiment_confidence = sentiment_data.confidence
+                    sentiment_confidence = self._score_of(sentiment_data)
                     news_count = getattr(sentiment_data, 'news_count', 0)
                     key_themes = getattr(sentiment_data, 'key_themes', [])
                 elif isinstance(sentiment_data, dict):
                     sentiment_score = sentiment_data.get('sentiment_score', 0.0)
-                    sentiment_confidence = sentiment_data.get('confidence', 0.0)  # 缺失不编造
+                    sentiment_confidence = self._score_of(sentiment_data)
                     news_count = sentiment_data.get('news_count', sentiment_data.get('source_count', 0))
                     key_themes = sentiment_data.get('key_themes', sentiment_data.get('keyword_analysis', []))
                 else:
                     sentiment_score = 0.0
-                    sentiment_confidence = 0.0  # 无数据不编造置信度
+                    sentiment_confidence = None  # 无数据未实测,不冒充低置信
                     news_count = 0
                     key_themes = []
 
@@ -267,16 +310,17 @@ class SignalFusionEngine:
                     agent_name="sentiment",
                         signal_type="sentiment",
                         signal_value=sentiment_score,
-                        confidence=sentiment_confidence,
+                        score=sentiment_confidence,
                         timestamp=datetime.now(),
                         metadata={
                             "news_count": news_count,
                             "key_themes": key_themes
-                        }
+                        },
+                        confidence_source=self._source_of(sentiment_data, 'sentiment_rule_prior_uncalibrated')
                     ))
 
             # 新闻分析信号
-            if "news_analysis" in agent_results:
+            if "news_analysis" in agent_results and not self._entry_failed(agent_results["news_analysis"]):
                 news_entry = agent_results["news_analysis"]
                 if isinstance(news_entry, dict):
                     if news_entry.get("status") == "success" and "analysis_result" in news_entry:
@@ -288,34 +332,46 @@ class SignalFusionEngine:
 
                 if hasattr(news_data, 'sentiment_score'):
                     news_sentiment = news_data.sentiment_score
-                    news_confidence = news_data.confidence
+                    news_confidence = self._score_of(news_data)
                     news_count = getattr(news_data, 'news_count', 0)
                     impact_analysis = getattr(news_data, 'impact_analysis', [])
                 elif isinstance(news_data, dict):
                     news_sentiment = news_data.get('sentiment_score', 0.0)
-                    news_confidence = news_data.get('confidence', 0.0)  # 缺失不编造
+                    news_confidence = self._score_of(news_data)
                     news_count = news_data.get('news_count', 0)
                     impact_analysis = news_data.get('impact_analysis', [])
                 else:
                     news_sentiment = 0.0
-                    news_confidence = 0.0  # 无数据不编造置信度
+                    news_confidence = None  # 无数据未实测,不冒充低置信
                     news_count = 0
                     impact_analysis = []
 
-                signals.append(AgentSignal(
+                _news_proxy = (
+                    (isinstance(news_entry, dict) and news_entry.get('has_real_data') is False)
+                    or (isinstance(news_data, dict) and (
+                        news_data.get('data_quality') == 'price_proxy'
+                        or news_data.get('has_real_data') is False
+                        or news_data.get('source_type') == 'price_proxy'))
+                    or getattr(news_data, 'has_real_data', None) is False
+                    or getattr(news_data, 'source_type', None) == 'price_proxy')
+                if _news_proxy:
+                    logger.warning("新闻为 price_proxy 同源代理, 融合中剔除")
+                else:
+                  signals.append(AgentSignal(
                     agent_name="news",
                     signal_type="news",
                     signal_value=news_sentiment,
-                    confidence=news_confidence,
+                    score=news_confidence,
                     timestamp=datetime.now(),
                     metadata={
                         "news_count": news_count,
                         "impact_analysis": impact_analysis
-                    }
+                    },
+                    confidence_source=self._source_of(news_data, 'news_rule_prior_uncalibrated')
                 ))
 
             # 技术分析信号
-            if "technical_analysis" in agent_results:
+            if "technical_analysis" in agent_results and not self._entry_failed(agent_results["technical_analysis"]):
                 tech_entry = agent_results["technical_analysis"]
                 if isinstance(tech_entry, dict):
                     if tech_entry.get("status") == "success" and "analysis_result" in tech_entry:
@@ -327,7 +383,7 @@ class SignalFusionEngine:
 
                 if hasattr(tech_data, 'overall_signal'):
                     tech_signal_value = self._technical_signal_to_value(tech_data.overall_signal)
-                    tech_confidence = tech_data.confidence
+                    tech_confidence = self._score_of(tech_data)
                     trend_direction = tech_data.trend_direction.value
                     indicators_count = len(tech_data.indicators)
                     patterns_count = len(tech_data.patterns)
@@ -335,13 +391,13 @@ class SignalFusionEngine:
                     tech_signal_value = tech_data.get('signal_value', tech_data.get('overall_signal', 0.0))
                     if isinstance(tech_signal_value, str):
                         tech_signal_value = 0.0
-                    tech_confidence = tech_data.get('confidence', 0.0)  # 缺失不编造
+                    tech_confidence = self._score_of(tech_data)
                     trend_direction = tech_data.get('trend_direction', 'unknown')
                     indicators_count = tech_data.get('indicators_count', 0)
                     patterns_count = tech_data.get('patterns_count', 0)
                 else:
                     tech_signal_value = 0.0
-                    tech_confidence = 0.0  # 无数据不编造置信度
+                    tech_confidence = None  # 无数据未实测,不冒充低置信
                     trend_direction = 'unknown'
                     indicators_count = 0
                     patterns_count = 0
@@ -350,17 +406,18 @@ class SignalFusionEngine:
                     agent_name="technical",
                     signal_type="technical",
                     signal_value=tech_signal_value,
-                    confidence=tech_confidence,
+                    score=tech_confidence,
                     timestamp=datetime.now(),
                     metadata={
                         "trend_direction": trend_direction,
                         "indicators_count": indicators_count,
                         "patterns_count": patterns_count
-                    }
+                    },
+                    confidence_source=self._source_of(tech_data, 'rule_prior_unvalidated')
                 ))
 
             # 风险评估信号（风险评估的信号是反向的）
-            if "risk_assessment" in agent_results:
+            if "risk_assessment" in agent_results and not self._entry_failed(agent_results["risk_assessment"]):
                 risk_entry = agent_results["risk_assessment"]
                 if isinstance(risk_entry, dict):
                     if risk_entry.get("status") == "success":
@@ -375,7 +432,7 @@ class SignalFusionEngine:
 
                 if hasattr(risk_data, 'overall_risk_level'):
                     risk_signal_value = self._risk_level_to_signal(risk_data.overall_risk_level)
-                    risk_confidence = risk_data.confidence
+                    risk_confidence = self._score_of(risk_data)
                     risk_score = risk_data.risk_score
                     risk_level = risk_data.overall_risk_level.value
                     alerts_count = len(risk_data.risk_alerts)
@@ -383,14 +440,14 @@ class SignalFusionEngine:
                     risk_level_str = risk_data.get('risk_level', 'MEDIUM')
                     risk_level_enum = getattr(RiskLevel, risk_level_str.upper(), RiskLevel.MEDIUM)
                     risk_signal_value = self._risk_level_to_signal(risk_level_enum)
-                    risk_confidence = risk_data.get('confidence', 0.0)  # 缺失不编造
-                    risk_score = risk_data.get('risk_score', 50.0)
+                    risk_confidence = self._score_of(risk_data)
+                    risk_score = risk_data.get('risk_score')  # 缺失不编造50
                     risk_level = risk_level_str
                     alerts_count = risk_data.get('alerts_count', len(risk_data.get('risk_alerts', [])))
                 else:
                     risk_signal_value = 0.0
-                    risk_confidence = 0.0  # 无数据不编造置信度
-                    risk_score = 50.0
+                    risk_confidence = None  # 无数据未实测,不冒充低置信
+                    risk_score = None
                     risk_level = 'MEDIUM'
                     alerts_count = 0
 
@@ -398,13 +455,14 @@ class SignalFusionEngine:
                     agent_name="risk",
                     signal_type="risk",
                     signal_value=risk_signal_value,
-                    confidence=risk_confidence,
+                    score=risk_confidence,
                     timestamp=datetime.now(),
                     metadata={
                         "risk_score": risk_score,
                         "risk_level": risk_level,
                         "alerts_count": alerts_count
-                    }
+                    },
+                    confidence_source=self._source_of(risk_data, 'risk_metric_confidence_unmeasured')
                 ))
 
             logger.debug(f"提取了{len(signals)}个Agent信号")
@@ -537,7 +595,7 @@ class SignalFusionEngine:
             total_confidence = 0
             
             for signal in agent_signals:
-                confidence_weight = signal.confidence
+                confidence_weight = self._weight_of(signal)
                 total_confidence += confidence_weight
                 
                 if signal.signal_value > 0.1:
@@ -592,20 +650,20 @@ class SignalFusionEngine:
         """基于置信度的融合"""
         try:
             # 按置信度排序信号
-            sorted_signals = sorted(agent_signals, key=lambda x: x.confidence, reverse=True)
+            sorted_signals = sorted(agent_signals, key=lambda x: self._weight_of(x), reverse=True)
             
             # 优先考虑高置信度信号
-            high_conf_signals = [s for s in sorted_signals if s.confidence > self.config["confidence_thresholds"]["high"]]
+            high_conf_signals = [s for s in sorted_signals if isinstance(s.score,(int,float)) and s.score > self.config["confidence_thresholds"]["high"]]
             
             if high_conf_signals:
                 # 只使用高置信度信号
                 final_signal = np.mean([s.signal_value for s in high_conf_signals])
-                confidence = np.mean([s.confidence for s in high_conf_signals])
+                confidence = self._mean_measured(high_conf_signals)
             else:
                 # 使用所有信号，但给予更高置信度信号更多权重
-                weights = [s.confidence**2 for s in agent_signals]  # 平方提高高置信度信号权重
+                weights = [self._weight_of(s)**2 for s in agent_signals]  # 平方提高高评分信号权重,未实测中性
                 final_signal = np.average([s.signal_value for s in agent_signals], weights=weights)
-                confidence = np.mean([s.confidence for s in agent_signals])
+                confidence = self._mean_measured(agent_signals)
             
             # 计算一致性
             consensus = self._calculate_consensus(agent_signals)
@@ -644,8 +702,9 @@ class SignalFusionEngine:
             # 计算中位数（更保守）
             final_signal = np.median(signals)
             
-            # 置信度降低（保守）
-            confidence = np.mean([s.confidence for s in agent_signals]) * 0.8
+            # 评分降低（保守）; 全未实测保持None
+            _m = self._mean_measured(agent_signals)
+            confidence = _m * 0.8 if _m is not None else None
             
             # 检查是否有强烈冲突
             max_signal = max(signals)
@@ -653,7 +712,8 @@ class SignalFusionEngine:
             
             if abs(max_signal - min_signal) > self.config["conflict_thresholds"]["extreme_divergence"]:  # 信号差异过大
                 final_signal = 0.0  # 趋于中性
-                confidence *= 0.5   # 降低置信度
+                if confidence is not None:
+                    confidence *= 0.5   # 降低评分
             
             # 计算一致性
             consensus = self._calculate_consensus(agent_signals)
@@ -692,22 +752,27 @@ class SignalFusionEngine:
             total_weighted_signal = 0.0
             total_weight = 0.0
             total_confidence = 0.0
+            measured_count = 0
             
             for signal in agent_signals:
                 agent_name = signal.agent_name
-                weight = weights.get(agent_name, 0.25)  # 默认权重
-                
-                weighted_signal = signal.signal_value * weight
-                total_weighted_signal += weighted_signal
+                base_weight = weights.get(agent_name, 0.25)
+                # 未校准评分参与权重:0.2地板+0.8*score,单调且零分不完全消失
+                _measured = signal.score if isinstance(getattr(signal,'score',None), (int, float)) and math.isfinite(signal.score) else None
+                _score = max(0.0, min(1.0, _measured)) if _measured is not None else 0.5  # 未实测中性权重
+                weight = base_weight * (0.2 + 0.8 * _score)
+                total_weighted_signal += signal.signal_value * weight
                 total_weight += weight
-                total_confidence += signal.confidence
+                if _measured is not None:
+                    total_confidence += _measured
+                    measured_count += 1
             
             if total_weight > 0:
                 final_signal = total_weighted_signal / total_weight
             else:
                 final_signal = 0.0
             
-            confidence = total_confidence / len(agent_signals)
+            confidence = total_confidence / measured_count if measured_count else None
             
             return final_signal, confidence
             

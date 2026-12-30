@@ -88,7 +88,7 @@ class RouteResult:
     fallback_sources: List[DataSource]
     route_reason: str
     confidence_score: float = 0.0
-    estimated_latency_ms: int = 0
+    estimated_latency_ms: int = None  # None=未实测
     cache_available: bool = False
     metadata: Dict[str, Any] = field(default_factory=dict)
 
@@ -102,6 +102,8 @@ class RouteResult:
             'fallback_sources': [s.value for s in self.fallback_sources],
             'route_reason': self.route_reason,
             'confidence_score': self.confidence_score,
+            'route_score': self.confidence_score,
+            'route_score_calibrated': False,
             'estimated_latency_ms': self.estimated_latency_ms,
             'cache_available': self.cache_available,
             'metadata': self.metadata
@@ -114,12 +116,13 @@ class DataSourceInfo:
     source: DataSource
     asset_types: List[AssetType]
     data_types: List[DataType]
-    is_available: bool = True
+    is_available: bool = False  # 未探活不假设可用,探活后置True
     last_check_time: Optional[datetime] = None
     success_rate: float = 1.0  # 路由先验权重,非实测;health_samples>0后为EMA实测
     health_samples: int = 0
-    avg_response_time_ms: int = 1000
-    quality_score: float = 0.8
+    avg_response_time_ms: int = 1000  # 路由先验,非实测;response_samples>0后为EMA实测
+    response_samples: int = 0
+    quality_score: float = 0.8  # 路由先验权重,非实测质量
     cost_per_request: float = 0.0
     rate_limit: Optional[int] = None
     metadata: Dict[str, Any] = field(default_factory=dict)
@@ -311,18 +314,22 @@ class DataRouter:
             source_info.last_check_time = datetime.now()
 
             if response_time_ms is not None:
-                # 使用指数移动平均更新响应时间
-                alpha = 0.3
-                source_info.avg_response_time_ms = int(
-                    alpha * response_time_ms + (1 - alpha) * source_info.avg_response_time_ms
-                )
+                if source_info.response_samples == 0:
+                    source_info.avg_response_time_ms = int(response_time_ms)  # 首样本不被先验污染
+                else:
+                    alpha = 0.3
+                    source_info.avg_response_time_ms = int(
+                        alpha * response_time_ms + (1 - alpha) * source_info.avg_response_time_ms
+                    )
+                source_info.response_samples += 1
 
             if success is not None:
                 # 使用指数移动平均更新成功率
                 alpha = 0.1
                 new_success_rate = 1.0 if success else 0.0
                 source_info.success_rate = (
-                    alpha * new_success_rate + (1 - alpha) * source_info.success_rate
+                    new_success_rate if source_info.health_samples == 0
+                    else alpha * new_success_rate + (1 - alpha) * source_info.success_rate
                 )
                 source_info.health_samples += 1
 
@@ -418,7 +425,8 @@ class DataRouter:
 
         with self._router_lock:
             for source, info in self._data_sources.items():
-                if (info.is_available and
+                # 未探活=先验候选(不冒充可用);探活失败明确排除
+                if (not (info.last_check_time is not None and not info.is_available) and
                     asset_type in info.asset_types and
                         data_type in info.data_types):
                     candidates.append(source)
@@ -493,7 +501,7 @@ class DataRouter:
         return self._select_most_reliable_sources(candidates)
 
     def _calculate_confidence_score(self, sources: List[DataSource]) -> float:
-        """计算路由置信度"""
+        """路由先验评分(未校准,非置信度概率);零样本仍为先验权重"""
         if not sources:
             return 0.0
 
@@ -504,15 +512,15 @@ class DataRouter:
                 return (source_info.success_rate * 0.6 +
                         source_info.quality_score * 0.4)
 
-        return 0.5  # 默认值
+        return 0.0  # 未知源不编造中等置信
 
-    def _estimate_latency(self, source: DataSource) -> int:
-        """估算延迟"""
+    def _estimate_latency(self, source: DataSource):
+        """实测延迟EMA;零样本/未知源None,不拿先验冒充实测"""
         with self._router_lock:
-            if source in self._data_sources:
-                return self._data_sources[source].avg_response_time_ms
-
-        return 1000  # 默认值
+            info = self._data_sources.get(source)
+            if info is not None and info.response_samples:
+                return info.avg_response_time_ms
+        return None
 
     def _check_cache_availability(self, request: DataRequest) -> bool:
         """检查缓存可用性"""
@@ -558,7 +566,8 @@ class DataRouter:
             return {
                 'total_routes': len(self._route_cache),
                 'data_sources_count': len(self._data_sources),
-                'available_sources': sum(1 for info in self._data_sources.values() if info.is_available),
+                'available_sources': sum(1 for info in self._data_sources.values() if info.is_available and info.last_check_time is not None),
+                'unverified_sources': sum(1 for info in self._data_sources.values() if info.last_check_time is None),
                 'route_stats': dict(self._route_stats),
                 'cache_hit_ratio': self._calculate_cache_hit_ratio()
             }
@@ -573,12 +582,17 @@ class DataRouter:
         with self._router_lock:
             return {
                 source.value: {
-                    'is_available': info.is_available,
-                    'success_rate': info.success_rate,
+                    'is_available': info.is_available if info.last_check_time is not None else None,  # 未探活=未验证
+                    'verified': info.last_check_time is not None,
+                    'success_rate': info.success_rate if info.health_samples else None,
+                    'prior_success_rate': info.success_rate,
                     'success_rate_measured': info.health_samples > 0,
                     'health_samples': info.health_samples,
-                    'avg_response_time_ms': info.avg_response_time_ms,
-                    'quality_score': info.quality_score,
+                    'avg_response_time_ms': info.avg_response_time_ms if info.response_samples else None,
+                    'prior_avg_response_time_ms': info.avg_response_time_ms,
+                    'response_samples': info.response_samples,
+                    'quality_score': None,
+                    'prior_quality_score': info.quality_score,
                     'supported_assets': [at.value for at in info.asset_types],
                     'supported_data_types': [dt.value for dt in info.data_types],
                     'last_check_time': info.last_check_time.isoformat() if info.last_check_time else None

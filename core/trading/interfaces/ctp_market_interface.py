@@ -122,6 +122,7 @@ class CTPMarketInterface:
         self._app: Optional[CtpBee] = None
         self._api: Optional[MarketDataApi] = None
         self._init_complete = False
+        self._login_timeout = 10.0  # 等待初始化回调秒数,超时不冒充已登录
 
         logger.info(f"初始化CTP行情接口: {self.config.broker_id}/{self.config.investor_id} (模拟环境: {self.config.use_simulation})")
 
@@ -255,11 +256,19 @@ class CTPMarketInterface:
                 logger.error("ctpbee未安装，无法登录CTP行情账户")
                 return False
 
+            self._init_complete = False
             self._start_app()
-
+            _deadline = time.time() + self._login_timeout
+            while not self._init_complete and time.time() < _deadline:
+                time.sleep(0.05)
+            if not self._init_complete:
+                self._connected = False
+                self._logged_in = False
+                logger.error("CTP行情初始化回调超时,未登录")
+                return False
             self._connected = True
             self._logged_in = True
-            logger.info("CTP行情账户登录成功")
+            logger.info("CTP行情账户登录成功(初始化回调已确认)")
             return True
 
         except Exception as e:
@@ -448,6 +457,8 @@ class CTPMarketInterface:
             logger.info("CTP行情API初始化完成")
             self._on_connected()
         else:
+            self._connected = False
+            self._logged_in = False
             logger.warning("CTP行情API初始化失败")
 
     def _on_tick_data(self, tick: TickData):

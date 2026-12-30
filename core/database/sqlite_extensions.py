@@ -69,7 +69,7 @@ class PerformanceStatistic:
     operation_type: str = ""  # insert, query, update, delete
     execution_time: float = 0.0
     row_count: int = 0
-    success: bool = True
+    success: bool = False
     error_message: Optional[str] = None
     timestamp: Optional[datetime] = None
     additional_info: Optional[Dict[str, Any]] = None

@@ -29,7 +29,7 @@ class MAStrategy(BaseStrategy):
         """初始化默认参数"""
         self.add_parameter("short_period", 5, int, "短期均线周期", 1, 100)
         self.add_parameter("long_period", 20, int, "长期均线周期", 1, 200)
-        self.add_parameter("min_confidence", 0.6, float, "最小置信度", 0.0, 1.0)
+        self.add_parameter("min_confidence", 0.6, float, "最小未校准评分(规则锚点分,非概率)", 0.0, 1.0)
 
     def generate_signals(self, data: pd.DataFrame) -> List[StrategySignal]:
         """生成移动平均线信号"""
@@ -87,9 +87,9 @@ class MAStrategy(BaseStrategy):
         return signals
 
     def calculate_confidence(self, data: pd.DataFrame, signal_index: int) -> float:
-        """计算信号置信度"""
+        """规则未校准评分(锚点+增量,非概率;门槛数值不变)"""
         if signal_index < 10:
-            return 0.5
+            return 0.0  # 数据不足不编造0.5,低门槛下也不放行
 
         # 基于价格趋势强度和成交量计算置信度
         recent_data = data.iloc[signal_index-10:signal_index+1]
@@ -127,7 +127,7 @@ class MACDStrategy(BaseStrategy):
         self.add_parameter("fast_period", 12, int, "快线周期", 1, 50)
         self.add_parameter("slow_period", 26, int, "慢线周期", 1, 100)
         self.add_parameter("signal_period", 9, int, "信号线周期", 1, 30)
-        self.add_parameter("min_confidence", 0.6, float, "最小置信度", 0.0, 1.0)
+        self.add_parameter("min_confidence", 0.6, float, "最小未校准评分(规则锚点分,非概率)", 0.0, 1.0)
 
     def generate_signals(self, data: pd.DataFrame) -> List[StrategySignal]:
         """生成MACD信号"""
@@ -186,9 +186,9 @@ class MACDStrategy(BaseStrategy):
         return signals
 
     def calculate_confidence(self, data: pd.DataFrame, signal_index: int) -> float:
-        """计算信号置信度"""
+        """规则未校准评分(锚点+增量,非概率;门槛数值不变)"""
         if signal_index < 10:
-            return 0.5
+            return 0.0  # 数据不足不编造0.5,低门槛下也不放行
 
         recent_data = data.iloc[signal_index-10:signal_index+1]
 
@@ -222,7 +222,7 @@ class RSIStrategy(BaseStrategy):
         self.add_parameter("period", 14, int, "RSI周期", 1, 50)
         self.add_parameter("oversold", 30, float, "超卖阈值", 10, 40)
         self.add_parameter("overbought", 70, float, "超买阈值", 60, 90)
-        self.add_parameter("min_confidence", 0.6, float, "最小置信度", 0.0, 1.0)
+        self.add_parameter("min_confidence", 0.6, float, "最小未校准评分(规则锚点分,非概率)", 0.0, 1.0)
 
     def generate_signals(self, data: pd.DataFrame) -> List[StrategySignal]:
         """生成RSI信号"""
@@ -273,9 +273,9 @@ class RSIStrategy(BaseStrategy):
         return signals
 
     def calculate_confidence(self, data: pd.DataFrame, signal_index: int) -> float:
-        """计算信号置信度"""
+        """规则未校准评分(锚点+增量,非概率;门槛数值不变)"""
         if signal_index < 10:
-            return 0.5
+            return 0.0  # 数据不足不编造0.5,低门槛下也不放行
 
         recent_data = data.iloc[signal_index-10:signal_index+1]
 
@@ -313,7 +313,7 @@ class KDJStrategy(BaseStrategy):
         self.add_parameter("d_period", 3, int, "D值平滑周期", 1, 10)
         self.add_parameter("oversold", 20, float, "超卖阈值", 10, 30)
         self.add_parameter("overbought", 80, float, "超买阈值", 70, 90)
-        self.add_parameter("min_confidence", 0.6, float, "最小置信度", 0.0, 1.0)
+        self.add_parameter("min_confidence", 0.6, float, "最小未校准评分(规则锚点分,非概率)", 0.0, 1.0)
 
     def generate_signals(self, data: pd.DataFrame) -> List[StrategySignal]:
         """生成KDJ信号"""
@@ -368,9 +368,9 @@ class KDJStrategy(BaseStrategy):
         return signals
 
     def calculate_confidence(self, data: pd.DataFrame, signal_index: int) -> float:
-        """计算信号置信度"""
+        """规则未校准评分(锚点+增量,非概率;门槛数值不变)"""
         if signal_index < 10:
-            return 0.5
+            return 0.0  # 数据不足不编造0.5,低门槛下也不放行
 
         recent_data = data.iloc[signal_index-10:signal_index+1]
 
@@ -403,7 +403,7 @@ class BollingerBandsStrategy(BaseStrategy):
         """初始化默认参数"""
         self.add_parameter("period", 20, int, "布林带周期", 5, 50)
         self.add_parameter("std_dev", 2.0, float, "标准差倍数", 1.0, 3.0)
-        self.add_parameter("min_confidence", 0.6, float, "最小置信度", 0.0, 1.0)
+        self.add_parameter("min_confidence", 0.6, float, "最小未校准评分(规则锚点分,非概率)", 0.0, 1.0)
 
     def generate_signals(self, data: pd.DataFrame) -> List[StrategySignal]:
         """生成布林带信号"""
@@ -458,9 +458,9 @@ class BollingerBandsStrategy(BaseStrategy):
         return signals
 
     def calculate_confidence(self, data: pd.DataFrame, signal_index: int) -> float:
-        """计算信号置信度"""
+        """规则未校准评分(锚点+增量,非概率;门槛数值不变)"""
         if signal_index < 10:
-            return 0.5
+            return 0.0  # 数据不足不编造0.5,低门槛下也不放行
 
         recent_data = data.iloc[signal_index-10:signal_index+1]
 

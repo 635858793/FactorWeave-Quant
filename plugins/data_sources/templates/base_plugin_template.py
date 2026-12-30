@@ -75,7 +75,8 @@ class BasePluginTemplate(IDataSourcePlugin, ABC):
         # 健康检查
         self._last_health_check = 0
         self._health_check_interval = 300  # 5分钟
-        self._health_score = 1.0
+        self._health_score = None  # 未实测不假设满分
+        self._last_health_result = None
 
         # 统计信息
         self._stats = {
@@ -210,9 +211,9 @@ class BasePluginTemplate(IDataSourcePlugin, ABC):
         子类必须实现，执行实际的连接逻辑（如测试API、建立WebSocket等）
 
         Returns:
-            bool: 连接是否成功
+            bool: 连接是否成功(基类未实现,默认未验证=False)
         """
-        return True
+        return False
 
     def is_connected(self) -> bool:
         """
@@ -233,11 +234,13 @@ class BasePluginTemplate(IDataSourcePlugin, ABC):
         try:
             # 避免频繁检查
             current_time = time.time()
-            if current_time - self._last_health_check < self._health_check_interval:
+            if (self._last_health_result is not None
+                    and current_time - self._last_health_check < self._health_check_interval):
+                cached = self._last_health_result
                 return HealthCheckResult(
-                    is_healthy=True,
-                    message=f"健康度: {self._health_score:.2f}",
-                    extra_info={'health_score': self._health_score, 'cached': True}
+                    is_healthy=cached.is_healthy,
+                    message=cached.message + " (缓存)",
+                    extra_info={**(cached.extra_info or {}), 'cached': True}
                 )
 
             self._last_health_check = current_time
@@ -246,17 +249,15 @@ class BasePluginTemplate(IDataSourcePlugin, ABC):
             is_healthy = self._perform_health_check()
 
             # 计算健康度
-            if is_healthy:
-                self._health_score = min(1.0, self._health_score + 0.1)
-            else:
-                self._health_score = max(0.0, self._health_score - 0.2)
+            base = self._health_score if self._health_score is not None else (0.6 if is_healthy else 0.4)
+            self._health_score = min(1.0, base + 0.1) if is_healthy else max(0.0, base - 0.2)
 
             # 计算错误率
             error_rate = 0.0
             if self._stats['total_requests'] > 0:
                 error_rate = self._stats['failed_requests'] / self._stats['total_requests']
 
-            return HealthCheckResult(
+            result = HealthCheckResult(
                 is_healthy=is_healthy and self._health_score > 0.5,
                 message=f"健康度: {self._health_score:.2f}, 错误率: {error_rate:.2%}",
                 extra_info={
@@ -266,6 +267,8 @@ class BasePluginTemplate(IDataSourcePlugin, ABC):
                     'failed_requests': self._stats['failed_requests']
                 }
             )
+            self._last_health_result = result
+            return result
 
         except Exception as e:
             self.logger.error(f"健康检查异常: {e}")

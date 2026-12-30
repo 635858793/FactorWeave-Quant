@@ -45,7 +45,7 @@ class StrategyLifecycleEvent:
     strategy_name: str
     event_type: str
     details: Dict[str, Any] = field(default_factory=dict)
-    success: bool = True
+    success: bool = False
     error_message: Optional[str] = None
 
 @dataclass
@@ -64,7 +64,7 @@ class StrategyInstance:
     metadata: Dict[str, Any] = field(default_factory=dict)
 
     def add_event(self, stage: LifecycleStage, event_type: str,
-                  details: Dict[str, Any] = None, success: bool = True,
+                  details: Dict[str, Any] = None, success: bool = False,
                   error_message: str = None):
         """添加生命周期事件"""
         event = StrategyLifecycleEvent(
@@ -151,7 +151,8 @@ class StrategyLifecycleManager:
                 instance.add_event(
                     LifecycleStage.CREATED,
                     "strategy_registered",
-                    {"strategy_class": type(strategy).__name__}
+                    {"strategy_class": type(strategy).__name__},
+                    success=True
                 )
 
                 self._strategy_instances[strategy.name] = instance
@@ -166,7 +167,8 @@ class StrategyLifecycleManager:
             return False
 
     def update_strategy_stage(self, strategy_name: str, stage: LifecycleStage,
-                              event_type: str = None, details: Dict[str, Any] = None) -> bool:
+                              event_type: str = None, details: Dict[str, Any] = None,
+                              success: bool = False) -> bool:
         """更新策略阶段
 
         Args:
@@ -188,7 +190,8 @@ class StrategyLifecycleManager:
                 instance.add_event(
                     stage,
                     event_type or f"stage_changed_to_{stage.value}",
-                    details or {}
+                    details or {},
+                    success=success
                 )
 
                 self.logger.debug(
@@ -219,7 +222,8 @@ class StrategyLifecycleManager:
                     instance = self._strategy_instances[strategy_name]
                     instance.add_event(
                         LifecycleStage.TERMINATED,
-                        "strategy_removed"
+                        "strategy_removed",
+                        success=True
                     )
 
                     del self._strategy_instances[strategy_name]

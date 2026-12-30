@@ -145,8 +145,9 @@ class AdjMomentumPlugin(IStrategyPlugin):
             # 检查数据是否包含复权价格列，如果没有，使用close列作为替代
             price_column = 'adj_close'
             if price_column not in data.columns or data[price_column].isnull().all():
-                logger.warning(f"数据缺少adj_close列，使用close列作为替代: {symbol}")
-                price_column = 'close'
+                # 不假设adj=close,除权跳空会污染动量
+                logger.warning(f"数据缺少adj_close列,不发信号: {symbol}")
+                return []
             
             # 获取参数
             lookback = self._parameters.get('lookback_period', 20)
@@ -250,7 +251,7 @@ class AdjMomentumPlugin(IStrategyPlugin):
                 price=signal.price,
                 timestamp=signal.timestamp,
                 commission=signal.price * 100 * context.commission_rate,
-                status=TradeStatus.FILLED,
+                status=TradeStatus.SIMULATED,
                 metadata={
                     'signal_strength': signal.strength,
                     'signal_reason': signal.reason

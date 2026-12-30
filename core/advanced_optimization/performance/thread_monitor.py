@@ -610,11 +610,12 @@ class ThreadMonitor:
             logger.error(f"计算线程质量指标失败: {e}")
             self.stats['error_count'] += 1
             return {
-                'thread_quality_score': 1.0,
-                'deadlock_risk_level': 0.0,
-                'thread_starvation_level': 0.0,
-                'load_balancing_efficiency': 1.0,
-                'concurrent_operations_per_second': 0.0
+                'thread_quality_score': 0.0,  # 算不出不报满分健康
+                'deadlock_risk_level': 1.0,
+                'thread_starvation_level': 1.0,
+                'load_balancing_efficiency': 0.0,
+                'concurrent_operations_per_second': 0.0,
+                'error': str(e)
             }
     
     def update_thread_status(self):

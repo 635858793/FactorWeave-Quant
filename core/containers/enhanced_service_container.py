@@ -196,7 +196,19 @@ class EnhancedServiceContainer(ServiceContainer):
                 # 更新健康状态
                 if service_type in self._service_health:
                     health = self._service_health[service_type]
-                    health.status = ServiceStatus.HEALTHY
+                    # 构造成功不等于健康:有探针跑探针,无探针标未验证(degraded)
+                    _probe = getattr(instance, 'perform_health_check', None)
+                    if callable(_probe):
+                        try:
+                            _r = _probe()
+                            _st = _r.get('status') if isinstance(_r, dict) else None
+                            health.status = (ServiceStatus.HEALTHY if _st == 'healthy'
+                                             else ServiceStatus.DEGRADED if _st == 'degraded'
+                                             else ServiceStatus.FAILED)
+                        except Exception:
+                            health.status = ServiceStatus.FAILED
+                    else:
+                        health.status = ServiceStatus.DEGRADED
                     health.last_check = datetime.now()
                     health.initialization_time = initialization_time
                     health.metrics.update({
@@ -359,8 +371,7 @@ class EnhancedServiceContainer(ServiceContainer):
             service_statuses = {}
 
             for service_type, health in self._service_health.items():
-                # 更新最后检查时间
-                health.last_check = now
+                # 无探针不刷新 last_check,不冒充刚查过
 
                 # 统计状态
                 if health.status == ServiceStatus.HEALTHY:
@@ -381,7 +392,8 @@ class EnhancedServiceContainer(ServiceContainer):
 
             report = {
                 "timestamp": now.isoformat(),
-                "overall_status": "healthy" if failed_count == 0 and degraded_count == 0 else "degraded" if failed_count == 0 else "failed",
+                "overall_status": ("healthy" if total_count > 0 and healthy_count == total_count
+                                   else "failed" if failed_count else "degraded"),
                 "summary": {
                     "total": total_count,
                     "healthy": healthy_count,

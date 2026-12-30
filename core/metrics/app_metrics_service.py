@@ -127,7 +127,7 @@ class ApplicationMetricsService:
             return wrapper
         return decorator
 
-    def record_operation(self, operation_name: str, duration: float, success: bool = True) -> None:
+    def record_operation(self, operation_name: str, duration: float, success: bool = False) -> None:
         """
         记录操作执行情况
 

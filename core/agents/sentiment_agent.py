@@ -198,7 +198,9 @@ class SentimentAnalysisAgent(BaseService):
                 'stock_code': stock_code,
                 'sentiment_score': sentiment_score,
                 'sentiment_type': sentiment_type,
-                'confidence': confidence,
+                'confidence': None,
+                'score': confidence,
+                'confidence_source': 'price_proxy_rule_prior_uncalibrated',
                 'data_sources': sentiment_data.get('sources', []),
                 'proxy_views': sentiment_data.get('views', []),
                 'has_real_data': False,
@@ -220,7 +222,10 @@ class SentimentAnalysisAgent(BaseService):
             self.event_bus.publish('bettafish.sentiment.analysis.completed',
                 stock_code=stock_code,
                 sentiment_score=sentiment_score,
-                confidence=confidence,
+                confidence=None,
+                score=confidence,
+                confidence_source='price_proxy_rule_prior_uncalibrated',
+                confidence_calibrated=False,
                 response_time=response_time
             )
             
@@ -319,7 +324,7 @@ class SentimentAnalysisAgent(BaseService):
                 keywords = ['下跌动量', '价格弱势', '破位']
             
             return {
-                'articles_count': len(df),
+                'articles_count': None,  # 价格代理无文章,K线根数不冒充文章数
                 'sentiment_distribution': {'positive': pos, 'negative': neg, 'neutral': neu},
                 'keywords': keywords,
                 'trending_score': trending,
@@ -385,7 +390,7 @@ class SentimentAnalysisAgent(BaseService):
                 keywords = ['缩量', '背离']
             
             return {
-                'posts_count': int(np.clip(volume[-min(5, n):].mean() / 1000.0, 1, 500)),
+                'posts_count': None,  # 价格代理无帖子,成交量不编造帖子数
                 'sentiment_distribution': {'positive': pos, 'negative': neg, 'neutral': neu},
                 'keywords': keywords,
                 'trending_score': trending,
@@ -519,7 +524,7 @@ class SentimentAnalysisAgent(BaseService):
                 keywords = ['空头排列', '趋势向下', '看空']
             
             return {
-                'reports_count': report_count,
+                'reports_count': None,  # 价格代理无研报,不编造报告数
                 'sentiment_distribution': {'positive': pos, 'negative': neg, 'neutral': neu},
                 'keywords': keywords,
                 'trending_score': trending,
@@ -536,14 +541,14 @@ class SentimentAnalysisAgent(BaseService):
             stock_code = sentiment_data.get('stock_code', context.get('stock_code', ''))
             if not stock_code:
                 logger.warning("舆情趋势分析: 未提供股票代码")
-                return {'direction': 'stable', 'momentum': 0.0, 'volatility': 0.2, 'peak_activity': datetime.now(), 'trend_strength': 0.0}
+                return {'direction': 'stable', 'momentum': 0.0, 'volatility': None, 'peak_activity': datetime.now(), 'trend_strength': 0.0}
             
             provider = self._get_data_provider()
             df = provider.get_real_kdata(stock_code, freq='D', count=60)
             
             if df.empty or len(df) < 26:
                 logger.warning(f"舆情趋势分析: {stock_code} 无法获取足够K线数据")
-                return {'direction': 'stable', 'momentum': 0.0, 'volatility': 0.2, 'peak_activity': datetime.now(), 'trend_strength': 0.0}
+                return {'direction': 'stable', 'momentum': 0.0, 'volatility': None, 'peak_activity': datetime.now(), 'trend_strength': 0.0}
             
             close = df['close'].values.astype(np.float64)
             
@@ -581,7 +586,7 @@ class SentimentAnalysisAgent(BaseService):
             }
         except Exception as e:
             logger.warning(f"舆情趋势分析失败: {e}")
-            return {'direction': 'stable', 'momentum': 0.0, 'volatility': 0.2, 'peak_activity': datetime.now(), 'trend_strength': 0.0}
+            return {'direction': 'stable', 'momentum': 0.0, 'volatility': None, 'peak_activity': datetime.now(), 'trend_strength': 0.0}
 
     def _calculate_sentiment_score(self, sentiment_data: Dict[str, Any],
                                  trend_analysis: Dict[str, Any]) -> float:
@@ -616,7 +621,7 @@ class SentimentAnalysisAgent(BaseService):
             base_score = 0.0
         
         # 考虑趋势影响
-        trend_factor = trend_analysis.get('trend_strength', 0.5)
+        trend_factor = trend_analysis.get('trend_strength') or 0.0  # 缺失不补0.5
         trend_direction = trend_analysis.get('momentum', 0.0)
         
         # 最终得分 = 基础得分 + 趋势影响
@@ -645,7 +650,7 @@ class SentimentAnalysisAgent(BaseService):
         consistency_score = self._calculate_data_consistency(raw_data)
         
         # 考虑趋势强度
-        trend_strength = trend_analysis.get('trend_strength', 0.5)
+        trend_strength = trend_analysis.get('trend_strength') or 0.0  # 缺失不补0.5
         
         # 综合置信度
         confidence = (source_confidence * 0.4 + 
@@ -657,7 +662,7 @@ class SentimentAnalysisAgent(BaseService):
     def _calculate_data_consistency(self, raw_data: Dict[str, Any]) -> float:
         """计算数据一致性"""
         if len(raw_data) < 2:
-            return 0.5
+            return 0.0  # 数据不足一致性未知,不补0.5
         
         # 简化的数据一致性计算
         scores = [
@@ -667,39 +672,39 @@ class SentimentAnalysisAgent(BaseService):
         ]
         
         if len(scores) < 2:
-            return 0.5
+            return 0.0
         
         # 计算得分方差（方差越小，一致性越高）
         try:
             variance = float(np.var(scores, ddof=1)) if len(scores) >= 2 else 0.0
             consistency = max(0.0, 1.0 - variance)
         except Exception:
-            consistency = 0.5
+            consistency = 0.0
         
         return consistency
 
     def _generate_sentiment_recommendation(self, sentiment_score: float, 
                                          confidence: float) -> Dict[str, Any]:
         """生成舆情建议"""
-        if sentiment_score > 0.5 and confidence > 0.7:
+        if sentiment_score > 0.5 and confidence > 0.35:
             return {
                 'action': 'POSITIVE',
                 'description': '舆情积极，建议关注',
-                'strength': 'STRONG'
+                'strength': 'MODERATE'  # price_proxy封顶,强度不冒充STRONG
             }
-        elif sentiment_score > 0.2 and confidence > 0.5:
+        elif sentiment_score > 0.2 and confidence > 0.2:
             return {
                 'action': 'SLIGHTLY_POSITIVE',
                 'description': '舆情偏积极，可谨慎关注',
                 'strength': 'MODERATE'
             }
-        elif sentiment_score < -0.5 and confidence > 0.7:
+        elif sentiment_score < -0.5 and confidence > 0.35:
             return {
                 'action': 'NEGATIVE',
                 'description': '舆情消极，建议谨慎',
-                'strength': 'STRONG'
+                'strength': 'MODERATE'  # price_proxy封顶,强度不冒充STRONG
             }
-        elif sentiment_score < -0.2 and confidence > 0.5:
+        elif sentiment_score < -0.2 and confidence > 0.2:
             return {
                 'action': 'SLIGHTLY_NEGATIVE',
                 'description': '舆情偏消极，观望为宜',
@@ -725,9 +730,9 @@ class SentimentAnalysisAgent(BaseService):
         total_volume = 0
         for source_data in sentiment_data.get('raw_data', {}).values():
             if 'posts_count' in source_data:
-                total_volume += source_data['posts_count']
+                total_volume += source_data['posts_count'] or 0
             elif 'articles_count' in source_data:
-                total_volume += source_data['articles_count']
+                total_volume += source_data['articles_count'] or 0
         
         if total_volume < 10:
             risk_factors.append('舆情数据量较少，分析可靠性较低')

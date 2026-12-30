@@ -558,7 +558,7 @@ class OrderValidator:
                     account_id=request.account_id,
                     order_statuses=[OrderStatus.FILLED],
                     start_time=None, end_time=now,
-                ))
+                ), raise_on_error=True)
                 daily_pnl, unknown_cost = self._realized_pnl_today(orders, start_of_day)
                 pnl_source = 'realized_cost_carryover'
                 filled_count = len(orders)

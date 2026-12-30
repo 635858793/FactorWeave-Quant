@@ -613,7 +613,8 @@ class PersonalizedStockSelectionEngine:
                     session_id=session_id,
                     action_type=ActionType.PREDICTION_REQUEST,
                     context={'action': 'personalized_stock_selection'},
-                    metadata={'personalization_data': session_data}
+                    metadata={'personalization_data': session_data},
+                    success=True
                 )
                 
         except Exception as e:

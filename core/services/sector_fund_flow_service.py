@@ -440,11 +440,13 @@ class SectorFundFlowService(QObject):
             # 设置AkShare为默认和最优数据源
             self._available_sources['akshare'] = {
                 'type': 'primary',
-                'health_score': 1.0,
+                'health_score': None,  # 未实测健康度,不编造满分
                 'supports_fund_flow': True,
                 'description': 'AkShare板块资金流数据源'
             }
             
+            self._rank_data_sources()
+            self._log_detection_results()
             logger.info("AkShare数据源已配置为板块资金流的默认数据源")
 
         except Exception as e:
@@ -586,7 +588,7 @@ class SectorFundFlowService(QObject):
                 else:
                     return 0.3
 
-            return 0.5  # 默认中等健康度
+            return 0.0  # 未知健康度不编造中等分
 
         except Exception as e:
             logger.debug(f"获取数据源 {source_id} 健康度失败: {e}")
@@ -624,7 +626,7 @@ class SectorFundFlowService(QObject):
             # 按照优先级排序：健康度 + 数据源类型权重
             def get_priority_score(item):
                 source_id, info = item
-                health_score = info['health_score']
+                health_score = info.get('health_score') or 0.0  # None=未实测
                 type_weight = 1.0 if info['type'] == 'tet_plugin' else 0.8  # TET插件优先
 
                 # 特殊加权
@@ -654,7 +656,9 @@ class SectorFundFlowService(QObject):
                 logger.info("[AWARD] 推荐数据源优先级排序:")
                 for i, source_id in enumerate(self._optimal_sources[:3], 1):
                     info = self._available_sources[source_id]
-                    logger.info(f"   {i}. {source_id} (健康度: {info['health_score']:.2f}, 类型: {info['type']})")
+                    _h = info.get('health_score')
+                logger.info(f"   {i}. {source_id} (健康度: {_h:.2f} 类型: {info['type']})" if _h is not None
+                            else f"   {i}. {source_id} (健康度: 未实测, 类型: {info['type']})")
 
                 # 设置当前最优数据源
                 self._current_source = self._optimal_sources[0]

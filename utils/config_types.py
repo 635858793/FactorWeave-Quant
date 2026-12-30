@@ -262,7 +262,7 @@ class DataConfig:
     # R285/R286: 低质量K线落库拒绝开关（默认 False 兼容）。
     # 开启后 store_standardized_data 对质量分 < 60 的 K 线批次拒绝落库（return False），
     # 从源头阻断坏数据入库；读取侧仍依赖质量分做存量坏数据识别与多源选优。
-    reject_low_quality_kline: bool = False
+    reject_low_quality_kline: bool = True  # 质量门默认开
 
     def to_dict(self) -> Dict[str, Any]:
         """Convert config to dictionary
@@ -309,7 +309,7 @@ class DataConfig:
             circuit_recovery_timeout_ms=data.get("circuit_recovery_timeout_ms", 60000),
             circuit_half_open_max_calls=data.get("circuit_half_open_max_calls", 3),
             circuit_sliding_window_size=data.get("circuit_sliding_window_size", 10),
-            reject_low_quality_kline=data.get("reject_low_quality_kline", False)
+            reject_low_quality_kline=data.get("reject_low_quality_kline", True)
         )
 
 

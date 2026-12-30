@@ -310,9 +310,9 @@ class BaostockPlugin(IDataSourcePlugin):
                              "timestamp": datetime.now()}
                 )
             return HealthCheckResult(
-                is_healthy=True,
-                message="Baostock数据源已连接",
-                details={"sdk_available": True, "connected": True,
+                is_healthy=False,
+                message="Baostock已登录未探活(未验证,过期无感)",
+                details={"sdk_available": True, "connected": True, "verified": False,
                          "timestamp": datetime.now()}
             )
         except Exception as e:

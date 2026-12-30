@@ -60,12 +60,12 @@ class QualityMetrics:
     symbol: Optional[str] = None
 
     # 质量评分 (0-1)
-    completeness_score: float = 0.0
-    accuracy_score: float = 0.0
-    timeliness_score: float = 0.0
-    consistency_score: float = 0.0
-    validity_score: float = 0.0
-    uniqueness_score: float = 0.0
+    completeness_score: float = None  # None=未知/无可查列,不冒充满分
+    accuracy_score: float = None
+    timeliness_score: float = None
+    consistency_score: float = None
+    validity_score: float = None
+    uniqueness_score: float = None
 
     # 综合评分
     overall_score: float = 0.0
@@ -346,10 +346,10 @@ class EnhancedDataQualityMonitor:
             if data.empty:
                 return 0.0
 
-            accuracy_score = 1.0
-
-            # 检查数值列的合理性
             numeric_columns = data.select_dtypes(include=[np.number]).columns
+            if len(numeric_columns) == 0:
+                return None  # 无数值列可查,未知不给满分
+            accuracy_score = 1.0
             for col in numeric_columns:
                 if col in ['price', 'volume', 'amount']:
                     # 价格、成交量、金额应为正数
@@ -369,7 +369,7 @@ class EnhancedDataQualityMonitor:
 
         except Exception as e:
             logger.error(f"计算准确性分数失败: {e}")
-            return 0.5
+            return None
 
     def _calculate_timeliness(self, data: 'pd.DataFrame', data_type: str) -> float:
         """计算及时性分数"""
@@ -390,7 +390,7 @@ class EnhancedDataQualityMonitor:
                     break
 
             if not timestamp_col:
-                return 0.8  # 无时间戳信息，给予中等分数
+                return None  # 无时间戳列,及时性未知
 
             # 计算数据延迟
             latest_time = pd.to_datetime(data[timestamp_col]).max()
@@ -414,7 +414,7 @@ class EnhancedDataQualityMonitor:
 
         except Exception as e:
             logger.error(f"计算及时性分数失败: {e}")
-            return 0.5
+            return None
 
     def _calculate_consistency(self, data: 'pd.DataFrame', data_source: str, data_type: str) -> float:
         """计算一致性分数"""
@@ -426,10 +426,10 @@ class EnhancedDataQualityMonitor:
                 return 0.0
 
             consistency_score = 1.0
-
-            # 检查数据格式一致性
+            _checked = False
             for col in data.columns:
                 if data[col].dtype == 'object':
+                    _checked = True
                     # 字符串列格式一致性检查
                     unique_formats = data[col].dropna().map(lambda x: type(x).__name__).nunique()
                     if unique_formats > 1:
@@ -438,17 +438,20 @@ class EnhancedDataQualityMonitor:
                 # 检查数值范围一致性
                 elif np.issubdtype(data[col].dtype, np.number):
                     if col in ['price', 'volume']:
+                        _checked = True
                         # 价格和成交量应该在合理范围内
                         q99 = data[col].quantile(0.99)
                         q01 = data[col].quantile(0.01)
                         if q99 / q01 > 1000:  # 极值比例过大
                             consistency_score -= 0.1
 
+            if not _checked:
+                return None
             return max(0.0, min(1.0, consistency_score))
 
         except Exception as e:
             logger.error(f"计算一致性分数失败: {e}")
-            return 0.5
+            return None
 
     def _calculate_validity(self, data: 'pd.DataFrame', data_type: str) -> float:
         """计算有效性分数"""
@@ -498,12 +501,17 @@ class EnhancedDataQualityMonitor:
                     ).sum()
                     invalid_count += invalid_ohlc
 
+            _known_type = data_type in ['stock_list', 'realtime_quote', 'kline_data']
+            _has_cols = any(c in data.columns for c in
+                            ['symbol', 'price', 'open', 'high', 'low', 'close', 'volume'])
+            if not _known_type or not _has_cols:
+                return None  # 未知类型/无可查列,有效性未知
             validity_score = 1.0 - (invalid_count / total_count) if total_count > 0 else 0.0
             return max(0.0, min(1.0, validity_score))
 
         except Exception as e:
             logger.error(f"计算有效性分数失败: {e}")
-            return 0.5
+            return None
 
     def _calculate_uniqueness(self, data: 'pd.DataFrame') -> float:
         """计算唯一性分数"""
@@ -522,7 +530,7 @@ class EnhancedDataQualityMonitor:
 
         except Exception as e:
             logger.error(f"计算唯一性分数失败: {e}")
-            return 0.5
+            return None
 
     def _calculate_overall_score(self, dimension_scores: Dict[QualityDimension, float]) -> float:
         """计算综合质量分数"""
@@ -537,11 +545,11 @@ class EnhancedDataQualityMonitor:
                 QualityDimension.UNIQUENESS: 0.05
             }
 
-            weighted_sum = sum(
-                dimension_scores.get(dim, 0.0) * weight
-                for dim, weight in weights.items()
-            )
-
+            known = {d: v for d, v in dimension_scores.items() if v is not None}
+            coverage = sum(weights[d] for d in known)
+            if coverage < 0.6:
+                return 0.0  # 可查维度权重不足,综合分未知按0不冒充高分
+            weighted_sum = sum(v * weights[d] for d, v in known.items()) / coverage
             return max(0.0, min(1.0, weighted_sum))
 
         except Exception as e:
@@ -556,8 +564,10 @@ class EnhancedDataQualityMonitor:
 
             for dimension, score in dimension_scores.items():
                 threshold = self.quality_thresholds.get(dimension, 0.8)
-
-                if score < threshold:
+                if score is None:
+                    issues.append(f"{dimension.value}维度未知(无可查列/类型)")
+                    recommendations.append("补齐可查列或标注数据契约后再评估")
+                elif score < threshold:
                     if dimension == QualityDimension.COMPLETENESS:
                         issues.append(f"数据完整性不足: {score:.1%}")
                         recommendations.append("检查数据源连接，确保数据完整获取")

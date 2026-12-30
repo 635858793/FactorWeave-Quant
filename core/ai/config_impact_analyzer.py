@@ -480,8 +480,8 @@ class ConfigImpactAnalyzer:
                 else:
                     change_percentage = 0.0
                 
-                # 计算预测置信度
-                confidence = self._calculate_prediction_confidence(metric, changes, context)
+                confidence = (0.0 if baseline_performance.get('is_default')
+                              else self._calculate_prediction_confidence(metric, changes, context))
                 
                 # 确定影响严重程度
                 impact_severity = self._determine_impact_severity(metric, change_percentage)

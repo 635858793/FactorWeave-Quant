@@ -149,7 +149,7 @@ class MarketSentimentWidget(BaseAnalysisTab):
                 self._sentiment_service.clear_selected_plugins()
 
                 response = self._sentiment_service.get_sentiment_data()
-                if response.success and response.data:
+                if response.success and response.data and response.composite_score is not None:
                     # 转换为组件期望的格式
                     sentiment_index = (response.composite_score + 1) / 2  # 转换到0-1范围
                     market_heat = sentiment_index * 100  # 转换为0-100范围

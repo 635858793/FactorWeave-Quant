@@ -50,14 +50,17 @@ def test_auto_jit_decorator():
     # 获取JIT摘要
     summary = get_auto_jit_summary()
     print(f"JIT摘要: {summary}")
+    assert summary['total_functions'] >= 1 and summary['total_calls'] >= 1
     
     # 获取所有JIT函数
     functions = get_auto_jit_functions()
     print(f"JIT函数数量: {len(functions)}")
+    assert 'test_function' in functions
     
     # 获取性能统计
     stats = get_auto_jit_stats()
     print(f"性能统计: {stats}")
+    assert 'test_function' in stats
     
     print("✓ auto_jit装饰器测试通过")
 
@@ -167,19 +170,22 @@ def test_performance_comparison():
         return total
     
     # 创建测试数据
+    np.random.seed(42)
     arr = np.random.randn(100)
+    expected = float(np.sum(np.outer(arr, arr)))
     
     # 测试JIT版本
     start = time.time()
     for _ in range(10):
-        _ = perf_test(arr)
+        result = perf_test(arr)
+        assert abs(result - expected) < 1e-6 * max(1.0, abs(expected))
     jit_time = time.time() - start
     print(f"JIT版本10次计算耗时: {jit_time:.4f}秒")
     
     # 获取性能统计
     stats = get_auto_jit_stats()
-    if 'perf_test' in stats:
-        print(f"性能统计: {stats['perf_test']}")
+    assert 'perf_test' in stats, "perf_test 应已注册统计"
+    print(f"性能统计: {stats['perf_test']}")
     
     print("✓ 性能对比测试通过")
 
@@ -220,17 +226,10 @@ def test_auto_discovery():
     print("测试自动发现功能")
     print("=" * 60)
     
-    # 测试自动发现
-    try:
-        registered = discover_and_register('core.indicators', 'calculate_')
-        print(f"自动发现的函数: {registered}")
-        
-        if registered:
-            print(f"成功发现并注册 {len(registered)} 个函数")
-        
-        print("✓ 自动发现功能测试通过")
-    except Exception as e:
-        print(f"自动发现功能测试跳过: {e}")
+    registered = discover_and_register('core.indicators', 'calculate_')
+    assert isinstance(registered, list) and registered, "应发现 calculate_ 函数"
+    assert all(name.startswith('calculate_') for name in registered)
+    assert 'calculate_rsi' in registered and 'calculate_macd' in registered
 
 
 def run_all_tests():

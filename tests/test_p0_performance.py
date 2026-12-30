@@ -184,20 +184,22 @@ def test_backtest_performance():
     
     engine = UnifiedBacktestEngine()
     
-    data_sizes = [1000, 10000, 100000]
+    data_sizes = [1000, 5000]
     models = ['fixed', 'vwap']
     
     for size in data_sizes:
         print(f'\n数据量: {size}条')
         print('-' * 40)
         
-        dates = pd.date_range('2024-01-01', periods=size, freq='min')
+        dates = pd.date_range('2024-01-01', periods=size, freq='D')
+        _close = 10.0 + np.sin(np.arange(size) / 20.0)
         data = pd.DataFrame({
-            'close': np.random.uniform(9.5, 10.5, size),
-            'high': np.random.uniform(10.0, 10.8, size),
-            'low': np.random.uniform(9.2, 10.0, size),
-            'volume': np.random.randint(100000, 1000000, size),
-            'signal': np.random.choice([1, 0, -1], size)
+            'open': _close,
+            'close': _close,
+            'high': _close * 1.01,
+            'low': _close * 0.99,
+            'volume': [1000000] * size,
+            'signal': [1 if i % 5 == 0 else (-1 if i % 5 == 3 else 0) for i in range(size)]
         }, index=dates)
         
         for model in models:
@@ -215,6 +217,8 @@ def test_backtest_performance():
             throughput = size / elapsed
             
             print(f'  {model.upper()}: {elapsed:.4f}秒, 吞吐量 {throughput:.0f} 条/秒')
+            assert isinstance(result, dict) and len(result['equity_curve']) == size
+            assert np.isfinite(result['final_equity']) and throughput > 0
     
     print()
 

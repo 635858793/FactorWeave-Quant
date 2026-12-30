@@ -621,9 +621,8 @@ class HuobiPlugin(HTTPAPIPluginTemplate):
         return {
             'total_requests': self._stats['total_requests'],
             'failed_requests': self._stats['failed_requests'],
-            'success_rate': (
-                1.0 - (self._stats['failed_requests'] / max(self._stats['total_requests'], 1))
-            ),
+            'success_rate': (None if self._stats['total_requests'] == 0 else
+                1.0 - self._stats['failed_requests'] / self._stats['total_requests']),
             'avg_response_time': self._stats['average_response_time'],
             'last_update': self._stats.get('last_request_time'),
             'health_score': self._health_score,

@@ -145,6 +145,7 @@ class TradeStatus(Enum):
     CANCELLED = "cancelled"
     REJECTED = "rejected"
     ERROR = "error"
+    SIMULATED = "simulated"  # 本地模拟成交,非真实成交
 
 class RiskLevel(Enum):
     """风险等级"""
@@ -210,7 +211,9 @@ class Signal:
     stop_loss: Optional[float] = None
     take_profit: Optional[float] = None
     position_size: Optional[float] = None
-    confidence: float = 0.0  # 未校准评分,缺失不默认满格
+    score: Optional[float] = None  # 未校准评分,非概率
+    confidence: Optional[float] = None  # 无概率校准恒None
+    confidence_calibrated: bool = False
 
 @dataclass
 class Position:
@@ -282,15 +285,15 @@ class TradingPerformanceMetrics:
     overall_score: float = 0.0
     total_return: float = 0.0
     annual_return: float = 0.0
-    sharpe_ratio: float = 0.0
-    max_drawdown: float = 0.0
-    win_rate: float = 0.0
-    profit_factor: float = 0.0
+    sharpe_ratio: Optional[float] = None  # 未计算为None,不编造0
+    max_drawdown: Optional[float] = None
+    win_rate: Optional[float] = None
+    profit_factor: Optional[float] = None
     total_trades: int = 0
     winning_trades: int = 0
     losing_trades: int = 0
-    avg_win: float = 0.0
-    avg_loss: float = 0.0
+    avg_win: Optional[float] = None
+    avg_loss: Optional[float] = None
     start_date: Optional[datetime] = None
     end_date: Optional[datetime] = None
     equity_curve: Optional[pd.Series] = None

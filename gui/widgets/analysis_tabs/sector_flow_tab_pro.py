@@ -558,7 +558,7 @@ class SectorFlowTabPro(BaseAnalysisTab):
         # 聪明资金表格
         self.smart_money_table = QTableWidget(0, 7)
         self.smart_money_table.setHorizontalHeaderLabels([
-            '时间', '板块', '资金类型', '金额(万)', '方向', '置信度', '影响'
+            '时间', '板块', '资金类型', '金额(万)', '方向', '未校准评分', '影响'
         ])
         layout.addWidget(self.smart_money_table)
 
@@ -631,6 +631,11 @@ class SectorFlowTabPro(BaseAnalysisTab):
 
             # 启动异步分析线程
             logger.info("[DEBUG] 创建分析线程")
+            _old = getattr(self, 'realtime_thread', None)
+            if _old is not None and _old.isRunning():
+                if hasattr(self, 'status_label'):
+                    self.status_label.setText('分析进行中,请勿重复启动')
+                return
             self.realtime_thread = SectorFlowAnalysisThread(self._realtime_monitoring_async)
             self.realtime_thread.analysis_completed.connect(self._on_realtime_analysis_completed)
             self.realtime_thread.error_occurred.connect(self._on_realtime_analysis_error)
@@ -665,6 +670,21 @@ class SectorFlowTabPro(BaseAnalysisTab):
             logger.error(f" [DEBUG] 详细错误: {traceback.format_exc()}")
             logger.info(f" [DEBUG] 详细错误: {traceback.format_exc()}")
             return {'error': str(e)}
+
+    def _checked_sector_names(self):
+        """读取三类板块勾选;无勾选返回空集(全量)"""
+        names = set()
+        for attr in ('行业_tree', '概念_tree', '风格_tree'):
+            tree = getattr(self, attr, None)
+            if tree is None:
+                continue
+            for i in range(tree.topLevelItemCount()):
+                group = tree.topLevelItem(i)
+                for j in range(group.childCount()):
+                    item = group.child(j)
+                    if item.checkState(0) == Qt.Checked:
+                        names.add(item.text(0))
+        return names
 
     def _process_new_sector_flow_data(self, ranking_data):
         """处理新的SectorDataService返回的数据"""
@@ -726,6 +746,13 @@ class SectorFlowTabPro(BaseAnalysisTab):
                     sector_data['flow_status'] = '强力流出'
 
                 monitor_data.append(sector_data)
+
+            # 板块勾选真过滤:有勾选只保留匹配板块,无勾选全量
+            checked = self._checked_sector_names()
+            if checked:
+                monitor_data = [d for d in monitor_data
+                                if any(c in d['sector_name'] or d['sector_name'] in c
+                                       for c in checked)]
 
             # 按主力净流入排序
             monitor_data.sort(key=lambda x: x['main_net_inflow'], reverse=True)
@@ -1029,6 +1056,11 @@ class SectorFlowTabPro(BaseAnalysisTab):
                 self.status_label.setText("正在进行流向预测...")
 
             # 启动异步分析线程
+            _old = getattr(self, 'prediction_thread', None)
+            if _old is not None and _old.isRunning():
+                if hasattr(self, 'status_label'):
+                    self.status_label.setText('分析进行中,请勿重复启动')
+                return
             self.prediction_thread = SectorFlowAnalysisThread(self._flow_prediction_async)
             self.prediction_thread.analysis_completed.connect(self._on_prediction_analysis_completed)
             self.prediction_thread.error_occurred.connect(self._on_prediction_analysis_error)
@@ -1290,6 +1322,11 @@ class SectorFlowTabPro(BaseAnalysisTab):
                 self.status_label.setText("正在分析板块轮动...")
 
             # 启动异步分析线程
+            _old = getattr(self, 'rotation_thread', None)
+            if _old is not None and _old.isRunning():
+                if hasattr(self, 'status_label'):
+                    self.status_label.setText('分析进行中,请勿重复启动')
+                return
             self.rotation_thread = SectorFlowAnalysisThread(self._sector_rotation_async)
             self.rotation_thread.analysis_completed.connect(self._on_sector_rotation_analysis_completed)
             self.rotation_thread.error_occurred.connect(self._on_sector_rotation_analysis_error)
@@ -1433,6 +1470,11 @@ class SectorFlowTabPro(BaseAnalysisTab):
                 self.status_label.setText("正在分析聪明资金...")
 
             # 启动异步分析线程
+            _old = getattr(self, 'smart_money_thread', None)
+            if _old is not None and _old.isRunning():
+                if hasattr(self, 'status_label'):
+                    self.status_label.setText('分析进行中,请勿重复启动')
+                return
             self.smart_money_thread = SectorFlowAnalysisThread(self._smart_money_async)
             self.smart_money_thread.analysis_completed.connect(self._on_smart_money_analysis_completed)
             self.smart_money_thread.error_occurred.connect(self._on_smart_money_analysis_error)
@@ -1506,20 +1548,18 @@ class SectorFlowTabPro(BaseAnalysisTab):
                         direction = '流入' if main_inflow > 0 else '流出'
 
                         # 根据资金规模和占比判断资金类型
-                        if abs_inflow > 100000000:  # 1亿以上
-                            if abs(main_ratio) > 10:  # 占比超过10%
-                                money_type = '机构资金'
-                            else:
-                                money_type = '外资'
-                        elif abs_inflow > 50000000:  # 5000万以上
-                            money_type = '私募'
-                        elif abs_inflow > 10000000:  # 1000万以上
-                            money_type = '游资'
+                        # 无账户级数据不能判定机构/外资/私募/游资,只按金额中性描述
+                        if abs_inflow > 100000000:
+                            money_type = '超大额资金'
+                        elif abs_inflow > 50000000:
+                            money_type = '大额资金'
+                        elif abs_inflow > 10000000:
+                            money_type = '中额资金'
                         else:
                             continue  # 金额太小，不算聪明资金
 
                         # 计算置信度（基于金额和占比）
-                        confidence = min(0.7 + abs(main_ratio) / 100 * 0.25, 0.95)
+                        confidence = min(abs(main_ratio) / 100, 1.0)  # 未校准评分=占比,无0.7地板
 
                         # 判断影响程度
                         if abs_inflow > 100000000 and abs(main_ratio) > 15:
@@ -1561,6 +1601,11 @@ class SectorFlowTabPro(BaseAnalysisTab):
                 self.status_label.setText("正在进行综合资金流分析...")
 
             # 启动异步分析线程
+            _old = getattr(self, 'comprehensive_thread', None)
+            if _old is not None and _old.isRunning():
+                if hasattr(self, 'status_label'):
+                    self.status_label.setText('分析进行中,请勿重复启动')
+                return
             self.comprehensive_thread = SectorFlowAnalysisThread(self._comprehensive_analysis_async)
             self.comprehensive_thread.analysis_completed.connect(self._on_comprehensive_analysis_completed)
             self.comprehensive_thread.error_occurred.connect(self._on_comprehensive_analysis_error)
@@ -1720,12 +1765,14 @@ class SectorFlowTabPro(BaseAnalysisTab):
         try:
             if hasattr(self, 'progress_bar'):
                 self.progress_bar.setVisible(False)
+            if isinstance(results, dict) and results.get('error'):
+                if hasattr(self, 'status_label'):
+                    self.status_label.setText("分析失败")
+                QMessageBox.warning(self, "错误", results['error'])
+                return
             if hasattr(self, 'status_label'):
                 self.status_label.setText("板块轮动分析完成")
 
-            if 'error' in results:
-                QMessageBox.warning(self, "错误", results['error'])
-                return
 
             # 更新板块轮动结果
             if 'rotation_data' in results:
@@ -1762,13 +1809,13 @@ class SectorFlowTabPro(BaseAnalysisTab):
 
             if hasattr(self, 'progress_bar'):
                 self.progress_bar.setVisible(False)
-            if hasattr(self, 'status_label'):
-                self.status_label.setText("聪明资金分析完成")
-
-            if 'error' in results:
-                logger.info(f" [DEBUG] 聪明资金分析出现错误: {results['error']}")
+            if isinstance(results, dict) and results.get('error'):
+                if hasattr(self, 'status_label'):
+                    self.status_label.setText("分析失败")
                 QMessageBox.warning(self, "错误", results['error'])
                 return
+            if hasattr(self, 'status_label'):
+                self.status_label.setText("聪明资金分析完成")
 
             # 更新聪明资金结果
             if 'smart_money_data' in results:
@@ -1818,12 +1865,14 @@ class SectorFlowTabPro(BaseAnalysisTab):
         try:
             if hasattr(self, 'progress_bar'):
                 self.progress_bar.setVisible(False)
+            if isinstance(results, dict) and results.get('error'):
+                if hasattr(self, 'status_label'):
+                    self.status_label.setText("分析失败")
+                QMessageBox.warning(self, "错误", results['error'])
+                return
             if hasattr(self, 'status_label'):
                 self.status_label.setText("综合分析完成")
 
-            if 'error' in results:
-                QMessageBox.warning(self, "错误", results['error'])
-                return
 
             # 更新所有分析结果
             if 'ranking_data' in results:
@@ -1866,12 +1915,14 @@ class SectorFlowTabPro(BaseAnalysisTab):
         try:
             if hasattr(self, 'progress_bar'):
                 self.progress_bar.setVisible(False)
+            if isinstance(results, dict) and results.get('error'):
+                if hasattr(self, 'status_label'):
+                    self.status_label.setText("分析失败")
+                QMessageBox.warning(self, "错误", results['error'])
+                return
             if hasattr(self, 'status_label'):
                 self.status_label.setText("流向预测完成")
 
-            if 'error' in results:
-                QMessageBox.warning(self, "错误", results['error'])
-                return
 
             # 兼容新结构 {'flow_prediction': ...} 与旧结构 {'prediction_data': ...}
             prediction = results.get('flow_prediction',

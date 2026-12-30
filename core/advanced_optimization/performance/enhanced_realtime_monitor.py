@@ -47,7 +47,9 @@ class AnomalyDetectionResult:
     """异常检测结果"""
     is_anomaly: bool
     anomaly_type: Optional[AnomalyType] = None
-    confidence: float = 0.0
+    score: float = 0.0  # 未校准异常评分,非概率
+    confidence: object = None
+    confidence_calibrated: bool = False
     severity: AlertSeverity = AlertSeverity.INFO
     description: str = ""
     detected_at: float = field(default_factory=time.time)
@@ -60,12 +62,14 @@ class AnomalyDetectionResult:
 class TrendAnalysis:
     """趋势分析结果"""
     direction: TrendDirection
-    confidence: float
+    score: float  # R2未校准评分
     slope: float
     r_squared: float
-    prediction_horizon: float  # 预测时间范围（秒）
+    prediction_horizon: float
     predicted_value: float
-    change_rate: float  # 变化率 (per second)
+    change_rate: float
+    confidence: object = None
+    confidence_calibrated: bool = False
 
 @dataclass
 class SmartThreshold:
@@ -152,7 +156,7 @@ class AnomalyDetector:
             # 数据不足，无法检测
             return AnomalyDetectionResult(
                 is_anomaly=False,
-                confidence=0.0,
+                score=0.0,
                 description="数据不足，无法检测异常"
             )
         
@@ -190,13 +194,13 @@ class AnomalyDetector:
         # 确定异常类型和严重程度
         anomaly_type = None
         severity = AlertSeverity.INFO
-        confidence = 0.0
+        score = 0.0
         description = ""
         
         if is_spike or is_outlier:
             anomaly_type = AnomalyType.SPIKE if is_spike else AnomalyType.OUTLIER
-            confidence = min(z_score / self.spike_threshold, 1.0)
-            severity = AlertSeverity.ERROR if confidence > 0.8 else AlertSeverity.WARNING
+            score = min(z_score / self.spike_threshold, 1.0)
+            severity = AlertSeverity.ERROR if score > 0.8 else AlertSeverity.WARNING
             
             if is_spike:
                 description = f"检测到突发异常，Z-Score: {z_score:.2f}"
@@ -205,20 +209,20 @@ class AnomalyDetector:
         
         elif is_degradation:
             anomaly_type = AnomalyType.DEGRADATION
-            confidence = 0.9
+            score = min(1.0, abs(1.0 - degradation_ratio))  # 由退化比例派生,不写死
             severity = AlertSeverity.CRITICAL
             description = f"检测到性能退化，退化比例: {degradation_ratio:.2f}"
         
         elif is_gradual_change:
             anomaly_type = AnomalyType.GRADUAL_CHANGE
-            confidence = min(abs(stats['trend_r2']), 1.0)
-            severity = AlertSeverity.WARNING if confidence > 0.7 else AlertSeverity.INFO
+            score = min(abs(stats['trend_r2']), 1.0)
+            severity = AlertSeverity.WARNING if score > 0.7 else AlertSeverity.INFO
             description = f"检测到渐进变化，趋势斜率: {stats['trend_slope']:.4f}"
         
         return AnomalyDetectionResult(
             is_anomaly=anomaly_type is not None,
             anomaly_type=anomaly_type,
-            confidence=confidence,
+            score=score,
             severity=severity,
             description=description,
             metric_name=metric_name,
@@ -258,7 +262,7 @@ class AnomalyDetector:
         
         return TrendAnalysis(
             direction=direction,
-            confidence=stats['trend_r2'],
+            score=stats['trend_r2'],
             slope=slope,
             r_squared=stats['trend_r2'],
             prediction_horizon=prediction_horizon,
@@ -585,13 +589,13 @@ class EnhancedRealtimeMonitor:
                 category=PerformanceCategory.ALL,
                 severity=anomaly_result.severity,
                 title=f"异常检测: {anomaly_result.metric_name}",
-                description=f"{anomaly_result.description}，置信度: {anomaly_result.confidence:.2f}",
+                description=f"{anomaly_result.description}，未校准评分: {anomaly_result.score:.2f}",
                 current_value=anomaly_result.current_value,
                 threshold_value=anomaly_result.baseline_value,
                 timestamp=time.time(),
                 metrics_data={
                     'anomaly_type': anomaly_result.anomaly_type.value,
-                    'confidence': anomaly_result.confidence,
+                    'score': anomaly_result.score, 'confidence': None, 'confidence_calibrated': False,
                     'baseline_value': anomaly_result.baseline_value,
                     'deviation': anomaly_result.deviation
                 }
@@ -613,7 +617,7 @@ class EnhancedRealtimeMonitor:
                 except Exception as e:
                     logger.error(f"趋势回调执行失败: {e}")
             
-            logger.debug(f"趋势分析: {metric_name} - {trend_result.direction.value} (置信度: {trend_result.confidence:.2f})")
+            logger.debug(f"趋势分析: {metric_name} - {trend_result.direction.value} (未校准评分: {trend_result.score:.2f})")
     
     def _perform_comprehensive_analysis(self, current_metrics: UnifiedPerformanceMetrics, timestamp: float):
         """执行综合分析"""
@@ -670,7 +674,8 @@ class EnhancedRealtimeMonitor:
             'alert_statistics': dict(self.alert_stats),
             'recent_anomalies': len([a for a in self.coordinator.active_alerts.values() 
                                    if time.time() - a.timestamp < 300]),
-            'system_health_score': getattr(self, '_last_overall_score', 1.0)
+            'system_health_score': getattr(self, '_last_overall_score', None),  # 未测不假设满分
+            'health_status': 'measured' if hasattr(self, '_last_overall_score') else 'unverified'
         }
     
     def stop_enhanced_monitoring(self):

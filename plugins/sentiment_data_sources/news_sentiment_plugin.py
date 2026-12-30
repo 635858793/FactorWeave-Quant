@@ -258,7 +258,7 @@ class NewsSentimentPlugin(BaseSentimentPlugin, ConfigurablePlugin):
         return SentimentResponse(
             success=False,
             data=[],
-            composite_score=50.0,
+            composite_score=None,
             error_message="新闻情绪数据源不可用：当前无真实新闻API数据源，需要配置NewsAPI、Alpha Vantage News等新闻数据源后启用",
             data_quality="unavailable",
             update_time=datetime.now()
@@ -305,22 +305,23 @@ class NewsSentimentPlugin(BaseSentimentPlugin, ConfigurablePlugin):
         else:
             return "利空"
 
-    def _calculate_confidence(self, score: float, source: str, algorithm: str) -> float:
-        base_confidence = 0.7
+    def _calculate_score(self, score: float, source: str, algorithm: str) -> float:
+        """未校准规则评分,非概率置信。"""
+        base_score = 0.7
 
         if source == "分析师报告":
-            base_confidence = 0.8
+            base_score = 0.8
         elif source == "公司公告":
-            base_confidence = 0.75
+            base_score = 0.75
         elif source == "财经新闻":
-            base_confidence = 0.7
+            base_score = 0.7
 
         if algorithm == "advanced":
-            base_confidence += 0.05
+            base_score += 0.05
         elif algorithm == "hybrid":
-            base_confidence += 0.03
+            base_score += 0.03
 
-        return max(0.1, min(1.0, base_confidence))
+        return max(0.1, min(1.0, base_score))
 
     def _calculate_sentiment_trend(self, sentiment_data: List[SentimentData]) -> Optional[SentimentData]:
         return None
@@ -367,7 +368,7 @@ class NewsSentimentPlugin(BaseSentimentPlugin, ConfigurablePlugin):
                 source_name = data.source.replace("新闻-", "").replace("趋势分析", "")
                 weight = source_weights.get(source_name, 0.1)
 
-                confidence = (data.confidence or 0.0)
+                confidence = (data.score or 0.0)
                 adjusted_weight = weight * confidence
 
                 total_score += data.value * adjusted_weight

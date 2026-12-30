@@ -321,7 +321,7 @@ class DataQualityMonitor:
                 
         except Exception as e:
             self.logger.warning(f"准确性评估失败: {e}")
-            accuracy_score = 0.8  # 默认分数
+            accuracy_score = 0.0  # 评估异常未实测,不给默认分
         
         return accuracy_score
     
@@ -352,7 +352,7 @@ class DataQualityMonitor:
             neg_price = (df.loc[valid_mask, available_fields] < 0).any(axis=1)
             accuracy_issues += neg_price.sum()
 
-        return 1.0 - (accuracy_issues / total_checks) if total_checks > 0 else 1.0
+        return 1.0 - (accuracy_issues / total_checks) if total_checks > 0 else 0.0  # 空表未评估不给满分
     
     def _assess_quote_accuracy(self, df: pd.DataFrame) -> float:
         """评估行情数据准确性"""
@@ -371,7 +371,7 @@ class DataQualityMonitor:
             change_issue = change_pct.notna() & (change_pct.abs() > 20)
             accuracy_issues += change_issue.sum()
 
-        return 1.0 - (accuracy_issues / total_checks) if total_checks > 0 else 1.0
+        return 1.0 - (accuracy_issues / total_checks) if total_checks > 0 else 0.0  # 空表未评估不给满分
     
     def _assess_generic_accuracy(self, df: pd.DataFrame) -> float:
         """通用准确性评估"""
@@ -379,6 +379,8 @@ class DataQualityMonitor:
         
         # 检查数值列的合理性
         numeric_columns = df.select_dtypes(include=[np.number]).columns
+        if len(df) == 0 or len(numeric_columns) == 0:
+            return 0.0  # 无可评估数值列,未实测不给满分
         
         for col in numeric_columns:
             # 检查无穷大和NaN
@@ -429,7 +431,7 @@ class DataQualityMonitor:
             
         except Exception as e:
             self.logger.warning(f"一致性评估失败: {e}")
-            consistency_score = 0.8
+            consistency_score = 0.0  # 评估异常未实测,不给默认分
         
         return consistency_score
     
@@ -521,7 +523,7 @@ class DataQualityMonitor:
             
         except Exception as e:
             self.logger.warning(f"有效性评估失败: {e}")
-            validity_score = 0.8
+            validity_score = 0.0  # 评估异常未实测,不给默认分
         
         return validity_score
     
@@ -798,10 +800,15 @@ class DataQualityMonitor:
         
         # 基本质量评估
         return QualityReport(
-            overall_score=0.7,
-            quality_level=QualityLevel.FAIR,
-            metrics={"completeness": 1.0},
-            issues=[],
+            overall_score=0.0,
+            quality_level=QualityLevel.CRITICAL,
+            metrics={},
+            issues=[QualityIssue(
+                QualityMetric.VALIDITY, "critical",
+                "未知数据类型未评估,不给及格分",
+                0.0, 1.0,
+                "提供结构化数据后重新评估"
+            )],
             recommendations=["提供更结构化的数据以获得准确的质量评估"],
             data_info={"type": str(type(data)), "data_type": data_type}
         )

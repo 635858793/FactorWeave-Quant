@@ -53,14 +53,14 @@ class DataSourceMetrics:
     avg_response_time_ms: float = 0.0
     last_request_time: Optional[datetime] = None
     current_connections: int = 0
-    health_score: float = 1.0        # 健康分数 0.0-1.0
+    health_score: float = 0.0        # 健康分数(零样本未知,不满分)
     weight: float = 1.0              # 权重
 
     @property
     def success_rate(self) -> float:
         """成功率"""
         if self.total_requests == 0:
-            return 1.0
+            return 0.0  # 零样本成功率未知,不满分
         return self.successful_requests / self.total_requests
 
     @property

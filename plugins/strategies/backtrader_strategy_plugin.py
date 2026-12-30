@@ -458,7 +458,7 @@ class BacktraderStrategyPlugin(IStrategyPlugin):
                 price=signal.price,
                 timestamp=signal.timestamp,
                 commission=commission,
-                status=TradeStatus.FILLED,
+                status=TradeStatus.SIMULATED,
                 metadata={'backtrader_strategy': True}
             )
 

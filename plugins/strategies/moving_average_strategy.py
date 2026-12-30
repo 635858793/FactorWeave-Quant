@@ -222,7 +222,7 @@ class MovingAverageStrategyPlugin(IStrategyPlugin):
                     reason=reason,
                     stop_loss=stop_loss,
                     take_profit=take_profit,
-                    confidence=confidence
+                    score=confidence
                 )
                 signals.append(signal)
 
@@ -308,10 +308,10 @@ class MovingAverageStrategyPlugin(IStrategyPlugin):
             price=signal.price,
             timestamp=signal.timestamp,
             commission=commission,
-            status=TradeStatus.FILLED,
+            status=TradeStatus.SIMULATED,
             metadata={
                 "strategy": "moving_average",
-                "confidence": signal.confidence,
+                "confidence": signal.confidence, "score": signal.score,
                 "reason": signal.reason
             }
         )

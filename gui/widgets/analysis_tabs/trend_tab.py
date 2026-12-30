@@ -44,6 +44,8 @@ class TrendAnalysisTab(BaseAnalysisTab):
 
     # 专业级信号
     trend_analysis_completed = pyqtSignal(dict)
+    trend_analysis_started = pyqtSignal(dict)
+    trend_analysis_error = pyqtSignal(dict)
     trend_alert = pyqtSignal(str, dict)  # 趋势预警信号
     trend_reversal_detected = pyqtSignal(dict)  # 趋势反转信号
 
@@ -413,7 +415,7 @@ class TrendAnalysisTab(BaseAnalysisTab):
         self.confidence_spin.setRange(0.5, 0.99)
         self.confidence_spin.setValue(0.8)
         self.confidence_spin.setDecimals(2)
-        self.confidence_spin.setToolTip("趋势信号的最低置信度要求")
+        self.confidence_spin.setToolTip("趋势信号的最低未校准评分要求")
         params_layout.addRow("评分阈值:", self.confidence_spin)
 
         layout.addWidget(params_group)
@@ -493,7 +495,7 @@ class TrendAnalysisTab(BaseAnalysisTab):
         # 趋势表格
         self.trend_table = QTableWidget(0, 8)
         self.trend_table.setHorizontalHeaderLabels([
-            '时间框架', '趋势方向', '强度', '置信度', '持续时间',
+            '时间框架', '趋势方向', '强度', '未校准评分', '持续时间',
             '目标价位', '风险等级', '操作建议'
         ])
 
@@ -612,21 +614,13 @@ class TrendAnalysisTab(BaseAnalysisTab):
             if hasattr(self, 'status_label') and self.status_label:
                 self.status_label.setText("执行综合趋势分析...")
 
+            self.trend_analysis_started.emit({'status': 'started'})
             self.run_analysis_async(self._comprehensive_analysis_async)
 
-            # 发射分析开始信号
-            self.trend_analysis_completed.emit({'status': 'started'})
-
         except Exception as e:
             logger.error(f"综合趋势分析启动失败: {e}")
             self._show_error_message("错误", f"趋势分析启动失败: {str(e)}")
-
-            # 发射分析开始信号
-            self.trend_analysis_completed.emit({'status': 'started'})
-
-        except Exception as e:
-            logger.error(f"综合趋势分析启动失败: {e}")
-            self._show_error_message("错误", f"趋势分析启动失败: {str(e)}")
+            self.trend_analysis_error.emit({'status': 'error', 'error': str(e)})
 
     def _comprehensive_analysis_async(self):
         """综合分析"""
@@ -845,7 +839,7 @@ class TrendAnalysisTab(BaseAnalysisTab):
         strength = min(abs(slope) / np.mean(prices) * 100, 100)  # 百分比强度
 
         # 置信度基于R²
-        confidence = r_squared
+        confidence = max(0.0, r_squared)  # R2作未校准评分,负值归0
 
         # 目标价位预测
         target_price = prices[-1] + slope * 5  # 预测5期后价格
@@ -881,7 +875,7 @@ class TrendAnalysisTab(BaseAnalysisTab):
         ss_tot = np.sum((prices - np.mean(prices)) ** 2)
         r_squared = 1 - (ss_res / ss_tot) if ss_tot != 0 else 0
 
-        confidence = r_squared
+        confidence = max(0.0, r_squared)  # R2作未校准评分,负值归0
         target_price = np.polyval(coeffs, len(prices) + 5)
 
         return {
@@ -958,7 +952,7 @@ class TrendAnalysisTab(BaseAnalysisTab):
 
         # 置信度基于平滑效果
         mse = np.mean((np.array(prices) - np.array(smoothed)) ** 2)
-        confidence = max(0.5, 1 - mse / np.var(prices))
+        confidence = max(0.0, 1 - mse / np.var(prices)) if np.var(prices) > 0 else 0.0  # 无0.5地板
 
         target_price = smoothed[-1] * (1 + recent_trend)
 
@@ -997,8 +991,8 @@ class TrendAnalysisTab(BaseAnalysisTab):
             'timeframe': 'daily',
             'type': '成交量趋势',
             'direction': direction,
-            'strength': f"{strength:.2f}%",
-            'confidence': f"{r_squared:.2%}",
+            'strength': strength,
+            'confidence': max(0.0, r_squared) * 100,  # 未校准评分0-100,非百分比概率
             'duration': f"{len(volumes)}期",
             'target_price': 'N/A',
             'risk_level': self._calculate_risk_level(strength, r_squared),
@@ -1053,9 +1047,9 @@ class TrendAnalysisTab(BaseAnalysisTab):
         """获取趋势建议"""
         if confidence > 0.7:
             if '上升' in direction and strength > 50:
-                return '买入'
+                return '规则信号偏多(未校准)'
             elif '下降' in direction and strength > 50:
-                return '卖出'
+                return '规则信号偏空(未校准)'
             else:
                 return '观望'
         else:
@@ -1089,14 +1083,13 @@ class TrendAnalysisTab(BaseAnalysisTab):
             if hasattr(self, 'status_label') and self.status_label:
                 self.status_label.setText("执行多时间框架分析...")
 
+            self.trend_analysis_started.emit({'status': 'multi_timeframe_started'})
             self.run_analysis_async(self._multi_timeframe_analysis_async)
-
-            # 发射分析开始信号
-            self.trend_analysis_completed.emit({'status': 'multi_timeframe_started'})
 
         except Exception as e:
             logger.error(f"多时间框架分析启动失败: {e}")
             self._show_error_message("错误", f"多时间框架分析失败: {str(e)}")
+            self.trend_analysis_error.emit({'status': 'error', 'error': str(e)})
 
     def _multi_timeframe_analysis_async(self):
         """异步多时间框架分析"""
@@ -1175,6 +1168,19 @@ class TrendAnalysisTab(BaseAnalysisTab):
 
         return stats
 
+    def _real_key_levels(self, current_price):
+        """关键位取真极值支撑阻力;无对应极值返回None,不编造百分比价位"""
+        levels = self._analyze_support_resistance()
+        supports = [float(l['price']) for l in levels if l.get('type') == '支撑位']
+        resistances = [float(l['price']) for l in levels if l.get('type') == '阻力位']
+        below = [x for x in supports if x < current_price]
+        above = [x for x in resistances if x > current_price]
+        return {
+            'resistance': min(above) if above else None,
+            'support': max(below) if below else None,
+            'basis': 'local_extremes' if (below or above) else 'unverified_no_extremes',
+        }
+
     def _generate_trend_predictions(self):
         """生成趋势预测"""
         try:
@@ -1203,10 +1209,8 @@ class TrendAnalysisTab(BaseAnalysisTab):
                         'description': '中性情景：区间震荡'
                     }
                 },
-                'key_levels': {
-                    'resistance': current_price * 1.04,  # 4%阻力位
-                    'support': current_price * 0.96     # 4%支撑位
-                }
+                'key_levels': self._real_key_levels(current_price),  # 真极值,无极值None未验证
+                'target_price_basis': 'scenario_assumption_unvalidated'
             }
 
             return predictions
@@ -1235,25 +1239,15 @@ class TrendAnalysisTab(BaseAnalysisTab):
                     current_price = self.current_kdata['close'].iloc[-1]
                     distance_pct = abs(low_prices[i] - current_price) / current_price
 
-                    if distance_pct < 0.02:  # 2%以内
-                        strength = '强'
-                        test_count = 4
-                        validity = 0.85
-                    elif distance_pct < 0.05:  # 5%以内
-                        strength = '中'
-                        test_count = 3
-                        validity = 0.75
-                    else:
-                        strength = '弱'
-                        test_count = 2
-                        validity = 0.65
+                    strength = '强' if distance_pct < 0.02 else ('中' if distance_pct < 0.05 else '弱')
+                    validity = None  # 未回测验证,不编造有效性百分比
 
                     level = {
                         'type': '支撑位',
                         'price': f"{low_prices[i]:.2f}",
                         'strength': strength,
-                        'test_count': test_count,
-                        'validity': f"{validity:.2%}"
+                        'test_count': int(np.sum(np.abs(low_prices - low_prices[i]) <= low_prices[i] * 0.005)),  # 真触碰次数
+                        'validity': '未验证' if validity is None else validity
                     }
                     levels.append(level)
 
@@ -1266,25 +1260,15 @@ class TrendAnalysisTab(BaseAnalysisTab):
                     current_price = self.current_kdata['close'].iloc[-1]
                     distance_pct = abs(high_prices[i] - current_price) / current_price
 
-                    if distance_pct < 0.02:  # 2%以内
-                        strength = '强'
-                        test_count = 4
-                        validity = 0.85
-                    elif distance_pct < 0.05:  # 5%以内
-                        strength = '中'
-                        test_count = 3
-                        validity = 0.75
-                    else:
-                        strength = '弱'
-                        test_count = 2
-                        validity = 0.65
+                    strength = '强' if distance_pct < 0.02 else ('中' if distance_pct < 0.05 else '弱')
+                    validity = None  # 未回测验证,不编造有效性百分比
 
                     level = {
                         'type': '阻力位',
                         'price': f"{high_prices[i]:.2f}",
                         'strength': strength,
-                        'test_count': test_count,
-                        'validity': f"{validity:.2%}"
+                        'test_count': int(np.sum(np.abs(high_prices - high_prices[i]) <= high_prices[i] * 0.005)),
+                        'validity': '未验证' if validity is None else validity
                     }
                     levels.append(level)
 
@@ -1623,9 +1607,9 @@ class TrendAnalysisTab(BaseAnalysisTab):
             # 安全获取并格式化confidence
             confidence_val = result.get('confidence', 0)
             if isinstance(confidence_val, (int, float)):
-                confidence_str = f"{confidence_val:.2f}%" if confidence_val != 0 else "0.00%"
+                confidence_str = f"{confidence_val:.2f}"  # 未校准评分非百分比
             else:
-                confidence_str = str(confidence_val) if '%' in str(confidence_val) else f"{float(str(confidence_val).replace('%', '') or 0):.2f}%"
+                confidence_str = f"{float(str(confidence_val).replace('%', '') or 0):.2f}"
 
             # 安全获取并格式化target_price
             target_price_val = result.get('target_price', 0)
@@ -1693,7 +1677,7 @@ class TrendAnalysisTab(BaseAnalysisTab):
                 f"下降 {stats.get('downward_trends', 0)} 个, "
                 f"震荡 {stats.get('sideways_trends', 0)} 个 | "
                 f"平均强度 {avg_strength_val:.1f}%, "
-                f"平均未校准评分 {avg_confidence_val:.1f}%"
+                f"平均未校准评分 {avg_confidence_val:.1f}"
             )
             self.trend_stats_label.setText(stats_text)
         except Exception as e:
@@ -1776,10 +1760,13 @@ class TrendAnalysisTab(BaseAnalysisTab):
 
         key_levels = predictions.get('key_levels', {})
         if key_levels:
+            _res = key_levels.get('resistance')
+            _sup = key_levels.get('support')
             text += f"""
-关键位:
-- 阻力位: {key_levels.get('resistance', 0):.2f}
-- 支撑位: {key_levels.get('support', 0):.2f}
+关键位(局部极值,无极值未验证):
+- 阻力位: {f'{_res:.2f}' if _res else '未验证'}
+- 支撑位: {f'{_sup:.2f}' if _sup else '未验证'}
+- 目标价为情景假设(未校准),非预测
 """
 
         text += f"\n生成时间: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}"
@@ -2033,11 +2020,11 @@ class TrendAnalysisTab(BaseAnalysisTab):
                 strength = min(abs(macd_trend) * 1000, 100)  # 放大并限制在100以内
 
                 # 计算置信度(基于信号线交叉和柱状图趋势一致性)
-                confidence = 0.5
+                confidence = 0.0  # 无地板分
                 if (signal_cross > 0 and hist_trend > 0) or (signal_cross < 0 and hist_trend < 0):
-                    confidence += 0.3
-                if abs(macd_trend) > 0.001:  # MACD趋势明显
-                    confidence += 0.2
+                    confidence += 0.6
+                if abs(macd_trend) > 0.001:
+                    confidence += 0.4
                 confidence = min(confidence * 100, 100)
 
                 return {
@@ -2109,11 +2096,11 @@ class TrendAnalysisTab(BaseAnalysisTab):
                 strength = min(abs(rsi_trend) + abs(current_rsi - 50) / 2, 100)
 
                 # 计算置信度(基于RSI的极值位置)
-                confidence = 0.5
-                if current_rsi > 70 or current_rsi < 30:  # 超买超卖区间
-                    confidence += 0.3
-                if abs(rsi_trend) > 10:  # 趋势明显
-                    confidence += 0.2
+                confidence = 0.0
+                if current_rsi > 70 or current_rsi < 30:
+                    confidence += 0.6
+                if abs(rsi_trend) > 10:
+                    confidence += 0.4
                 confidence = min(confidence * 100, 100)
 
                 return {
@@ -2198,7 +2185,7 @@ class TrendAnalysisTab(BaseAnalysisTab):
                 # 计算置信度(基于三线的一致性)
                 trends = [k_trend, d_trend, j_trend]
                 same_direction = sum(1 for t in trends if (t > 0) == (overall_trend > 0))
-                confidence = (same_direction / 3 * 0.6 + 0.4) * 100
+                confidence = same_direction / 3 * 100  # 一致性占比评分,无地板
 
                 return {
                     'timeframe': 'daily',

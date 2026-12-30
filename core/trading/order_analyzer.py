@@ -177,7 +177,7 @@ class OrderAnalyzer:
                 start_time, end_time = self._get_period_range(period)
 
             # 2. 查询订单
-            query = OrderQuery(limit=10000,start_time=start_time,end_time=end_time)
+            query = OrderQuery(limit=10000, stock_code=order_request.get('stock_code'))
             orders = self.repository.query_orders(query)
 
             # 3. 过滤时间范围内的订单
@@ -254,7 +254,7 @@ class OrderAnalyzer:
                 start_time, end_time = self._get_period_range(period)
 
             # 2. 查询已成交订单
-            query = OrderQuery(limit=10000,start_time=start_time,end_time=end_time)
+            query = OrderQuery(limit=10000)  # 原start_time/end_time未定义恒NameError
             orders = self.repository.query_orders(query)
 
             # 3. 过滤时间范围内的订单
@@ -324,7 +324,7 @@ class OrderAnalyzer:
                 start_time, end_time = self._get_period_range(period)
 
             # 2. 查询订单
-            query = OrderQuery(limit=10000,start_time=start_time,end_time=end_time)
+            query = OrderQuery(limit=10000)  # 原start_time/end_time未定义恒NameError
             orders = self.repository.query_orders(query)
 
             # 3. 过滤时间范围内的订单
@@ -590,7 +590,7 @@ class OrderAnalyzer:
                 start_time, end_time = self._get_period_range(period)
 
             # 2. 查询订单
-            query = OrderQuery(limit=10000,start_time=start_time,end_time=end_time)
+            query = OrderQuery(limit=10000)  # 原start_time/end_time未定义恒NameError
             orders = self.repository.query_orders(query)
 
             # 3. 过滤时间范围内的订单
@@ -1488,7 +1488,7 @@ class OrderAnalyzer:
             start_time, end_time = self._get_period_range(period)
 
             # 2. 查询订单
-            query = OrderQuery(limit=10000,start_time=start_time,end_time=end_time)
+            query = OrderQuery(limit=10000)  # 原start_time/end_time未定义恒NameError
             orders = self.repository.query_orders(query)
 
             # 3. 过滤时间范围内的订单
@@ -1663,7 +1663,7 @@ class OrderAnalyzer:
             logger.info("开始预测订单成交概率")
 
             # 1. 获取历史订单数据
-            query = OrderQuery(limit=10000,start_time=start_time,end_time=end_time)
+            query = OrderQuery(limit=10000)  # 原start_time/end_time未定义恒NameError
             orders = self.repository.query_orders(query)
 
             # 2. 筛选相似订单
@@ -1676,7 +1676,8 @@ class OrderAnalyzer:
 
             if not similar_orders:
                 return {
-                    'probability': 0.5,
+                    'probability': None,
+                    'sample_size': 0,
                     'confidence': 'LOW',
                     'factors': {
                         'historical_data': '无历史数据',
@@ -1706,6 +1707,7 @@ class OrderAnalyzer:
             logger.info(f"订单成交概率预测完成: {fill_probability:.2%} (置信度: {confidence})")
             return {
                 'probability': fill_probability,
+                'sample_size': len(similar_orders),
                 'confidence': confidence,
                 'factors': factors
             }
@@ -1713,11 +1715,11 @@ class OrderAnalyzer:
         except Exception as e:
             logger.error(f"预测订单成交概率失败: {e}")
             return {
-                'probability': 0.5,
-                'confidence': 'LOW',
-                'factors': {
-                    'error': str(e)
-                }
+                'probability': None,
+                'sample_size': 0,
+                'confidence': None,
+                'error': str(e),
+                'factors': {'error': str(e)}
             }
 
     def export_report_to_csv(self, report: Dict[str, Any], file_path: str) -> bool:

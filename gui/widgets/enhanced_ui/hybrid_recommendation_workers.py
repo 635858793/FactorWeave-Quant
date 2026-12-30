@@ -69,6 +69,7 @@ class HybridRecommendationWorker(QRunnable):
         """在后台线程中获取混合推荐数据"""
         if self.is_cancelled:
             self.logger.debug("请求已被取消，跳过执行")
+            self.signals.finished.emit()
             return
         try:
             self.logger.debug("开始获取混合推荐数据")
@@ -83,6 +84,7 @@ class HybridRecommendationWorker(QRunnable):
 
             if self.is_cancelled:
                 self.logger.debug("请求执行期间被取消，丢弃结果")
+                self.signals.finished.emit()
                 return
 
             # 检查响应状态

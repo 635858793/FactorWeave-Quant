@@ -885,7 +885,8 @@ class EnhancedRealtimeDataManager:
                 'valid_cache': valid_count,
                 'expired_cache': expired_count,
                 'cache_ttl_seconds': self._cache_ttl_seconds,
-                'cache_size_mb': len(self._level2_cache) * 0.001  # 估算
+                'cache_size_mb_estimate': len(self._level2_cache) * 0.001,  # 每条1KB粗估
+                'cache_size_estimated': True
             }
     
     def get_fallback_stats(self) -> Dict[str, Any]:
@@ -902,7 +903,7 @@ class EnhancedRealtimeDataManager:
             'total_symbols': len(self._fallback_stats),
             'total_fallbacks': total_fallbacks,
             'callback_failures': callback_failures,
-            'fallback_rate': callback_failures / total_fallbacks if total_fallbacks > 0 else 0,
+            'fallback_callback_failure_rate': callback_failures / total_fallbacks if total_fallbacks > 0 else None,
             'details': {
                 symbol: {
                     'total_fallbacks': stats['total_fallbacks'],
@@ -954,8 +955,10 @@ class EnhancedRealtimeDataManager:
             'fallback': fallback_stats,
             'polling': polling_stats,
             'summary': {
-                'callback_success_rate': 1 - fallback_stats['fallback_rate'],
-                'cache_hit_rate': cache_stats['valid_cache'] / max(1, cache_stats['total_cached']),
+                'callback_success_rate': None,  # 无回调总计数不编造成功率
+                'fallback_callback_failure_rate': fallback_stats['fallback_callback_failure_rate'],
+                'cache_hit_rate': None,  # 无hit/miss计数
+                'cache_valid_ratio': cache_stats['valid_cache'] / cache_stats['total_cached'] if cache_stats['total_cached'] else None,
                 'total_realtime_symbols': len(self.data_buffers)
             }
         }

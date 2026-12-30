@@ -26,6 +26,18 @@ from core.utils.user_error import show_user_error
 
 logger = logger
 
+def _pattern_score(d):
+    """形态未校准评分: score优先,旧confidence数值次之,None/缺失按0不崩。"""
+    if not isinstance(d, dict):
+        v = getattr(d, 'score', None)
+        return float(v) if isinstance(v, (int, float)) else 0.0
+    for k in ('score', 'confidence'):
+        v = d.get(k)
+        if isinstance(v, (int, float)):
+            return float(v)
+    return 0.0
+
+
 
 class AnalysisThread(QThread):
     """高性能分析线程 - 异步执行形态识别"""
@@ -155,6 +167,8 @@ class AnalysisThread(QThread):
             logger.debug("analysis_completed信号已发射")
 
         except Exception as e:
+            if getattr(self, 'is_cancelled', False):
+                return
             error_msg = f"分析过程中发生错误: {str(e)}"
             logger.error(error_msg)
             logger.error(f"错误详情: {traceback.format_exc()}")
@@ -180,7 +194,7 @@ class AnalysisThread(QThread):
         filtered_list = []
         for p in patterns:
             # 置信度检查
-            confidence = p.get('confidence', 0)
+            confidence = _pattern_score(p)
             if not (confidence >= min_conf - epsilon and confidence <= max_conf + epsilon):
                 logger.debug(f"过滤掉形态 '{p.get('pattern_name', 'N/A')}': "
                       f"置信度 {confidence:.2f} 不在 [{min_conf:.2f}, {max_conf:.2f}] 范围内。")
@@ -294,7 +308,7 @@ class AnalysisThread(QThread):
 
                 # 添加目标价和建议字段
                 pattern_name = pattern_dict.get('pattern_name', '')
-                confidence = pattern_dict.get('confidence', 0)
+                confidence = _pattern_score(pattern_dict)
                 price = pattern_dict.get('price', 0.0)
                 
                 # 计算目标价
@@ -326,7 +340,7 @@ class AnalysisThread(QThread):
                 pattern_dicts.append(pattern_dict)
 
             # 转换成列表，并按置信度排序
-            pattern_dicts.sort(key=lambda x: x.get('confidence', 0), reverse=True)
+            pattern_dicts.sort(key=lambda x: _pattern_score(x), reverse=True)
 
             logger.info(f"快速扫描完成，检测到 {len(pattern_dicts)} 个形态")
             return pattern_dicts
@@ -394,7 +408,7 @@ class AnalysisThread(QThread):
                 pattern_name = pattern.get('pattern_name', '')
                 stock_code = pattern.get('stock_code', 'UNKNOWN')
                 signal_type = pattern.get('signal', 'neutral')
-                confidence = pattern.get('confidence', 0)
+                confidence = _pattern_score(pattern)
                 index = pattern.get('index', 0)
                 price = pattern.get('price', 0.0)
                 
@@ -427,7 +441,7 @@ class AnalysisThread(QThread):
             for pattern_name in unique_patterns:
                 try:
                     effectiveness = pattern_manager.get_pattern_effectiveness(pattern_name, days=90)
-                    if effectiveness.get('success_rate', 0) > 0:
+                    if effectiveness.get('total_signals', 0) > 0:  # 真0%成功率也是证据,不丢弃
                         pattern_stats[pattern_name] = effectiveness
                 except Exception:
                     pass
@@ -508,7 +522,7 @@ class AnalysisThread(QThread):
                 # 合并预测结果
                 predictions = {
                     'direction': pattern_prediction.get('direction', 'N/A'),
-                    'confidence': pattern_prediction.get('confidence', 0),
+                    'confidence': None, 'score': _pattern_score(pattern_prediction),
                     'model_type': pattern_prediction.get('model_type', 'N/A'),
                     'model_path': pattern_prediction.get('model_path', 'N/A'),
                     'prediction_horizon': prediction_days,
@@ -516,7 +530,6 @@ class AnalysisThread(QThread):
                     'trend_prediction': trend_prediction,
                     'price_prediction': price_prediction,
                     'ai_model_used': bool(pattern_prediction.get('real_model_used')),
-                    'score': pattern_prediction.get('score'),
                     'confidence_calibrated': pattern_prediction.get('confidence_calibrated', False),
                     'timestamp': datetime.now().isoformat()
                 }
@@ -552,7 +565,7 @@ class AnalysisThread(QThread):
             if not patterns:
                 return {
                     'direction': '震荡',
-                    'confidence': 0.5,
+                    'confidence': None, 'score': 0.0, 'confidence_calibrated': False,
                     'model_type': 'fallback',
                     'model_display_name': '后备模型',
                     'ai_model_used': False,
@@ -576,7 +589,7 @@ class AnalysisThread(QThread):
 
             return {
                 'direction': direction,
-                'confidence': confidence,
+                'confidence': None, 'score': float(confidence), 'confidence_calibrated': False,
                 'model_type': 'pattern_analysis',
                 'model_display_name': '形态分析',
                 'ai_model_used': False,
@@ -589,7 +602,7 @@ class AnalysisThread(QThread):
             logger.error(f"AnalysisThread: 后备预测失败: {e}")
             return {
                 'direction': '未知',
-                'confidence': 0.5,
+                'confidence': None, 'score': 0.0, 'confidence_calibrated': False,
                 'model_type': 'error',
                 'model_display_name': '错误',
                 'ai_model_used': False,
@@ -616,7 +629,7 @@ class AnalysisThread(QThread):
             neutral_patterns = total_patterns - buy_patterns - sell_patterns
 
             # 置信度统计
-            confidences = [p.get('confidence', 0) for p in patterns]
+            confidences = [_pattern_score(p) for p in patterns]
             avg_confidence = np.mean(confidences)
             max_confidence = np.max(confidences)
             min_confidence = np.min(confidences)
@@ -629,11 +642,11 @@ class AnalysisThread(QThread):
 
             # 信号强度分析
             high_confidence_patterns = len(
-                [p for p in patterns if p.get('confidence', 0) >= 0.8])
+                [p for p in patterns if _pattern_score(p) >= 0.8])
             medium_confidence_patterns = len(
-                [p for p in patterns if 0.5 <= p.get('confidence', 0) < 0.8])
+                [p for p in patterns if 0.5 <= _pattern_score(p) < 0.8])
             low_confidence_patterns = len(
-                [p for p in patterns if p.get('confidence', 0) < 0.5])
+                [p for p in patterns if _pattern_score(p) < 0.5])
 
             statistics = {
                 'total_patterns': total_patterns,
@@ -674,7 +687,7 @@ class AnalysisThread(QThread):
             alerts = []
 
             for pattern in patterns:
-                confidence = pattern.get('confidence', 0)
+                confidence = _pattern_score(pattern)
                 signal = pattern.get('signal', 'neutral')
                 pattern_name = pattern.get('pattern_name', '未知形态')
 
@@ -854,6 +867,8 @@ class ProfessionalScanThread(QThread):
             logger.info(f" 专业扫描完成，检测到 {len(patterns)} 个形态")
 
         except Exception as e:
+            if getattr(self, 'is_cancelled', False):
+                return
             logger.error(f" 专业扫描线程执行失败: {e}")
             logger.error(traceback.format_exc())
             self.error_occurred.emit(f"专业扫描失败: {str(e)}")
@@ -910,7 +925,7 @@ class ProfessionalScanThread(QThread):
                 formatted_pattern = {
                     'name': pattern_dict.get('pattern_name', pattern_dict.get('name', pattern_dict.get('type', '未知形态'))),
                     'category': pattern_dict.get('pattern_category', pattern_dict.get('category', '未分类')),
-                    'confidence': pattern_dict.get('confidence', 0),
+                    'confidence': None, 'score': _pattern_score(pattern_dict),
                     'success_rate': pattern_dict.get('success_rate'),  # 无实测保持None,不编造0.7
                     'risk_level': pattern_dict.get('risk_level', 'medium'),
                     'signal_type': pattern_dict.get('signal', pattern_dict.get('signal_type', 'neutral')),
@@ -918,7 +933,7 @@ class ProfessionalScanThread(QThread):
                     'end_date': pattern_dict.get('end_date', ''),
                     'price_change': self.pattern_tab._calculate_price_change() if hasattr(self, 'pattern_tab') and self.pattern_tab else "+0.00%",
                     'target_price': self.pattern_tab._calculate_target_price(pattern_dict.get('pattern_name', ''), pattern_dict.get('signal')) if hasattr(self, 'pattern_tab') and self.pattern_tab else "N/A",
-                    'recommendation': self.pattern_tab._get_recommendation(pattern_dict.get('pattern_name', ''), pattern_dict.get('confidence', 0)) if hasattr(self, 'pattern_tab') and self.pattern_tab else "继续观察",
+                    'recommendation': self.pattern_tab._get_recommendation(pattern_dict.get('pattern_name', ''), _pattern_score(pattern_dict)) if hasattr(self, 'pattern_tab') and self.pattern_tab else "继续观察",
                     'real_data': True,
                     # 主图显示需要的字段
                     'index': pattern_dict.get('index', pattern_dict.get('start_index')),
@@ -944,7 +959,7 @@ class ProfessionalScanThread(QThread):
         # 过滤高质量形态
         high_quality = [
             p for p in patterns
-            if (p.get('confidence') or 0) > 0.7 and isinstance(p.get('success_rate'),(int,float)) and p['success_rate'] > 0.6
+            if _pattern_score(p) > 0.7 and isinstance(p.get('success_rate'),(int,float)) and p['success_rate'] > 0.6
         ]
 
         logger.info(f" 从 {len(patterns)} 个形态中过滤出 {len(high_quality)} 个高质量形态")
@@ -1509,7 +1524,7 @@ class PatternAnalysisTabPro(BaseAnalysisTab):
         self.patterns_table.cellClicked.connect(self._on_pattern_cell_clicked)
 
         # 设置列标题
-        column_headers = ["形态名称", "类型", "置信度", "成功率", "信号", "位置", "区间", "价格", "目标价", "建议"]
+        column_headers = ["形态名称", "类型", "未校准评分", "成功率", "信号", "位置", "区间", "价格", "目标价", "建议"]
         self.patterns_table.setHorizontalHeaderLabels(column_headers)
 
         # 设置列宽
@@ -2056,7 +2071,7 @@ class PatternAnalysisTabPro(BaseAnalysisTab):
             for pattern in patterns:
                 try:
                     signal_type = pattern.get('signal_type', 'neutral')
-                    confidence = pattern.get('confidence', 0)
+                    confidence = _pattern_score(pattern)
                     pattern_index = pattern.get('index', 0)
 
                     # 只有高评分的形态才生成信号
@@ -2405,6 +2420,26 @@ class PatternAnalysisTabPro(BaseAnalysisTab):
             iterator += 1
         return selected_patterns
 
+    def _next_analysis_generation(self):
+        self._analysis_generation = getattr(self, '_analysis_generation', 0) + 1
+        return self._analysis_generation
+
+    def _is_current_generation(self):
+        sender = self.sender()
+        gen = getattr(sender, 'generation', None) if sender is not None else None
+        return gen is None or gen == getattr(self, '_analysis_generation', None)
+
+    @staticmethod
+    def _disconnect_thread(thread):
+        for sig_name in ('progress_updated', 'analysis_completed',
+                         'error_occurred', 'pattern_stats_ready'):
+            sig = getattr(thread, sig_name, None)
+            if sig is not None:
+                try:
+                    sig.disconnect()
+                except Exception:
+                    pass
+
     def one_click_analysis(self):
         """一键分析 - 性能优化版（带线程安全检查）"""
         try:
@@ -2412,6 +2447,7 @@ class PatternAnalysisTabPro(BaseAnalysisTab):
             if hasattr(self, 'analysis_thread') and self.analysis_thread is not None:
                 if self.analysis_thread.isRunning():
                     logger.info("[一键分析] 检测到正在运行的分析任务，正在取消...")
+                    self._disconnect_thread(self.analysis_thread)
                     self.analysis_thread.cancel()
                     self.analysis_thread.wait(2000)
                     if self.analysis_thread.isRunning():
@@ -2478,7 +2514,7 @@ class PatternAnalysisTabPro(BaseAnalysisTab):
                 pattern_tab=self
             )
 
-            # 连接信号
+            self.analysis_thread.generation = self._next_analysis_generation()
             self.analysis_thread.progress_updated.connect(self.update_progress)
             self.analysis_thread.analysis_completed.connect(
                 self.on_analysis_completed)
@@ -2496,12 +2532,15 @@ class PatternAnalysisTabPro(BaseAnalysisTab):
             logger.error(f"[PatternAnalysisTabPro] 一键分析失败: {e}")
 
     def update_progress(self, value, message):
-        """更新进度显示"""
+        if not self._is_current_generation():
+            return
         self.progress_bar.setValue(value)
         self.status_label.setText(message)
 
     def on_analysis_completed(self, results):
-        """分析完成处理 - 修复版"""
+        if not self._is_current_generation():
+            logger.info("丢弃旧代分析结果")
+            return
 
         # 保存分析结果供回测使用
         self.analysis_results = results if isinstance(results, dict) else {'patterns': []}
@@ -2562,7 +2601,8 @@ class PatternAnalysisTabPro(BaseAnalysisTab):
             show_user_error(self, "错误", e, context='处理分析结果失败:', level='critical')
 
     def on_analysis_error(self, error_message):
-        """分析错误处理"""
+        if not self._is_current_generation():
+            return
         self.progress_bar.setVisible(False)
         self.status_label.setText("分析失败")
         QMessageBox.critical(self, "分析错误", error_message)
@@ -2681,7 +2721,7 @@ class PatternAnalysisTabPro(BaseAnalysisTab):
                 processed_pattern = {
                     'name': pattern_dict.get('pattern_name', pattern_dict.get('name', pattern_dict.get('type', '未知形态'))),
                     'category': pattern_dict.get('pattern_category', pattern_dict.get('category', '未分类')),
-                    'confidence': pattern_dict.get('confidence', 0),
+                    'confidence': None, 'score': _pattern_score(pattern_dict),
                     'success_rate': pattern_dict.get('success_rate'),  # 无实测保持None,不编造0.7
                     'risk_level': pattern_dict.get('risk_level', 'medium'),
                     'signal_type': pattern_dict.get('signal', pattern_dict.get('signal_type', 'neutral')),
@@ -2689,7 +2729,7 @@ class PatternAnalysisTabPro(BaseAnalysisTab):
                     'end_date': self._get_pattern_end_date(),
                     'price_change': self._calculate_price_change(),
                     'target_price': self._calculate_target_price(pattern_dict.get('pattern_name', ''), pattern_dict.get('signal')),
-                    'recommendation': self._get_recommendation(pattern_dict.get('pattern_name', ''), pattern_dict.get('confidence', 0)),
+                    'recommendation': self._get_recommendation(pattern_dict.get('pattern_name', ''), _pattern_score(pattern_dict)),
                     'real_data': True,  # 标记为真实数据
                     'analysis_type': 'professional',  # 专业扫描标识
                     'scan_mode': 'deep',  # 深度扫描模式
@@ -2775,7 +2815,7 @@ class PatternAnalysisTabPro(BaseAnalysisTab):
                 # 合并预测结果
                 predictions = {
                     'direction': pattern_prediction.get('direction', 'N/A'),
-                    'confidence': pattern_prediction.get('confidence', 0),
+                    'confidence': None, 'score': _pattern_score(pattern_prediction),
                     'model_type': pattern_prediction.get('model_type', 'N/A'),
                     'model_path': pattern_prediction.get('model_path', 'N/A'),
                     'prediction_horizon': self.prediction_days.value(),
@@ -2783,7 +2823,6 @@ class PatternAnalysisTabPro(BaseAnalysisTab):
                     'trend_prediction': trend_prediction,
                     'price_prediction': price_prediction,
                     'ai_model_used': bool(pattern_prediction.get('real_model_used')),
-                    'score': pattern_prediction.get('score'),
                     'confidence_calibrated': pattern_prediction.get('confidence_calibrated', False),
                     'timestamp': datetime.now().isoformat()
                 }
@@ -2860,13 +2899,12 @@ class PatternAnalysisTabPro(BaseAnalysisTab):
                 return {
                     'model_type': '规则模型',
                     'prediction_horizon': self.prediction_days.value() if hasattr(self, 'prediction_days') else 5,
-                    'confidence': 0.5,
+                    'confidence': None, 'score': 0.0, 'confidence_calibrated': False,
                     'direction': '震荡',
-                    'probability': 0.5,
                     'target_range': {'low': 0, 'high': 0},
-                    'pattern_prediction': {'direction': '震荡', 'confidence': 0.5},
-                    'trend_prediction': {'direction': '震荡', 'confidence': 0.5},
-                    'price_prediction': {'direction': '震荡', 'confidence': 0.5, 'current_price': 0},
+                    'pattern_prediction': {'direction': '震荡', 'confidence': None, 'score': 0.0},
+                    'trend_prediction': {'direction': '震荡', 'confidence': None, 'score': 0.0},
+                    'price_prediction': {'direction': '震荡', 'confidence': None, 'score': 0.0, 'current_price': 0},
                     'ai_model_used': False,
                     'fallback_reason': 'K线数据不足'
                 }
@@ -2900,21 +2938,20 @@ class PatternAnalysisTabPro(BaseAnalysisTab):
             predictions = {
                 'model_type': self.model_combo.currentText() + ' (后备模式)' if hasattr(self, 'model_combo') else '规则模型',
                 'prediction_horizon': self.prediction_days.value() if hasattr(self, 'prediction_days') else 5,
-                'confidence': confidence,
+                'confidence': None, 'score': float(confidence), 'confidence_calibrated': False,
                 'direction': direction,
-                'probability': confidence,
                 'target_range': {
                     'low': target_low,
                     'high': target_high
                 },
                 'pattern_prediction': {
                     'direction': direction,
-                    'confidence': confidence,
+                    'confidence': None, 'score': float(confidence),
                     'model_type': 'rule_based'
                 },
                 'trend_prediction': {
                     'direction': direction,
-                    'confidence': confidence,
+                    'confidence': None, 'score': float(confidence),
                     'model_type': 'rule_based'
                 },
                 'price_prediction': {
@@ -2938,13 +2975,12 @@ class PatternAnalysisTabPro(BaseAnalysisTab):
             return {
                 'model_type': '基础模型',
                 'prediction_horizon': 5,
-                'confidence': 0.5,
+                'confidence': None, 'score': 0.0, 'confidence_calibrated': False,
                 'direction': '震荡',
-                'probability': 0.5,
                 'target_range': {'low': 0, 'high': 0},
-                'pattern_prediction': {'direction': '震荡', 'confidence': 0.5},
-                'trend_prediction': {'direction': '震荡', 'confidence': 0.5},
-                'price_prediction': {'direction': '震荡', 'confidence': 0.5},
+                'pattern_prediction': {'direction': '震荡', 'confidence': None, 'score': 0.0},
+                'trend_prediction': {'direction': '震荡', 'confidence': None, 'score': 0.0},
+                'price_prediction': {'direction': '震荡', 'confidence': None, 'score': 0.0},
                 'ai_model_used': False,
                 'fallback_reason': '预测生成失败'
             }
@@ -2956,10 +2992,10 @@ class PatternAnalysisTabPro(BaseAnalysisTab):
 
         # R252-G4: 统一输出 avg_confidence/pattern_types/high_confidence_count,
         # 并对缺失 success_rate/risk_level/category 采用防御式访问
-        confidences = [p['confidence'] for p in patterns if isinstance(p.get('confidence'), (int, float))]
+        confidences = [_pattern_score(p) for p in patterns]
         success_rates = [p['success_rate'] for p in patterns if isinstance(p.get('success_rate'), (int, float))]
         high_confidence_count = len(
-            [p for p in patterns if p.get('confidence', 0) >= 0.8])
+            [p for p in patterns if _pattern_score(p) >= 0.8])
 
         # 形态类型分布 (优先 pattern_name，兼容 category/pattern_category)
         pattern_types = {}
@@ -2998,7 +3034,7 @@ class PatternAnalysisTabPro(BaseAnalysisTab):
             alerts = []
 
             for pattern in patterns:
-                confidence = pattern.get('confidence', 0.0)
+                confidence = _pattern_score(pattern)
                 success_rate = pattern.get('success_rate', 0.0)
                 signal_type = pattern.get('signal_type', 'neutral')
 
@@ -3176,7 +3212,8 @@ class PatternAnalysisTabPro(BaseAnalysisTab):
             return "继续观察"
 
     def batch_process_pattern_stats(self, patterns: List[Dict], kdata) -> None:
-        """批量处理形态历史统计数据（供扫描线程调用）"""
+        if not self._is_current_generation():
+            return
         if not patterns:
             return
         
@@ -3190,7 +3227,7 @@ class PatternAnalysisTabPro(BaseAnalysisTab):
                 pattern_name = pattern.get('pattern_name', '')
                 stock_code = pattern.get('stock_code', 'UNKNOWN')
                 signal_type = pattern.get('signal', 'neutral')
-                confidence = pattern.get('confidence', 0)
+                confidence = _pattern_score(pattern)
                 index = pattern.get('index', 0)
                 price = pattern.get('price', 0.0)
                 
@@ -3227,7 +3264,7 @@ class PatternAnalysisTabPro(BaseAnalysisTab):
             for pattern_name in unique_patterns:
                 try:
                     effectiveness = pattern_manager.get_pattern_effectiveness(pattern_name, days=90)
-                    if effectiveness.get('success_rate', 0) > 0:
+                    if effectiveness.get('total_signals', 0) > 0:  # 真0%成功率也是证据,不丢弃
                         pattern_stats[pattern_name] = effectiveness
                 except Exception:
                     pass
@@ -3298,7 +3335,7 @@ class PatternAnalysisTabPro(BaseAnalysisTab):
                     chart_pattern = {
                         'name': pattern.get('name', ''),
                         'type': pattern.get('category', ''),
-                        'confidence': pattern.get('confidence', 0),
+                        'confidence': None, 'score': _pattern_score(pattern),
                         'start_index': pattern.get('start_index'),
                         'end_index': pattern.get('end_index'),
                         'coordinates': pattern.get('coordinates', []),
@@ -3361,8 +3398,11 @@ class PatternAnalysisTabPro(BaseAnalysisTab):
             logger.info("数据验证通过")
 
             if hasattr(self, 'professional_scan_thread') and self.professional_scan_thread.isRunning():
+                self._disconnect_thread(self.professional_scan_thread)
                 self.professional_scan_thread.cancel()
                 self.professional_scan_thread.wait(1000)
+                if self.professional_scan_thread.isRunning():
+                    logger.warning("旧专业扫描线程未停止,新任务仍启动但旧信号已断开+generation隔离")
 
             if hasattr(self, 'progress_bar'):
                 self.progress_bar.setVisible(True)
@@ -3371,7 +3411,7 @@ class PatternAnalysisTabPro(BaseAnalysisTab):
                 self.status_label.setText("准备专业扫描...")
 
             self.professional_scan_thread = ProfessionalScanThread(self)
-
+            self.professional_scan_thread.generation = self._next_analysis_generation()
             self.professional_scan_thread.progress_updated.connect(self.update_progress)
             self.professional_scan_thread.analysis_completed.connect(self.on_analysis_completed)
             self.professional_scan_thread.error_occurred.connect(self.on_analysis_error)
@@ -3609,7 +3649,7 @@ class PatternAnalysisTabPro(BaseAnalysisTab):
             # 过滤高质量形态
             high_quality_patterns = [
                 p for p in patterns
-                if (p.get('confidence') or 0) > 0.7 and isinstance(p.get('success_rate'),(int,float)) and p['success_rate'] > 0.6
+                if _pattern_score(p) > 0.7 and isinstance(p.get('success_rate'),(int,float)) and p['success_rate'] > 0.6
             ]
 
             logger.info(f" 过滤出 {len(high_quality_patterns)} 个高质量形态")
@@ -3852,13 +3892,15 @@ class PatternAnalysisTabPro(BaseAnalysisTab):
             self.patterns_table.setItem(row, 1, category_item)
 
             # 3. 置信度 - 列2
-            confidence = pattern.get('confidence', pattern.get('confidence_level')) or 0.0
+            confidence = pattern.get('score')
+            if not isinstance(confidence, (int, float)):
+                confidence = pattern.get('confidence', pattern.get('confidence_level'))
             confidence_source = pattern.get('confidence_source', 'calculated')
-            
-            if isinstance(confidence, (int, float)) and not isinstance(confidence, str):
-                confidence_str = f"{confidence:.2%}"
+            if isinstance(confidence, (int, float)):
+                confidence_str = f"{confidence:.3f}"
             else:
-                confidence_str = str(confidence)
+                confidence_str = "N/A"
+                confidence = 0.0
             confidence_item = QTableWidgetItem(confidence_str)
             
             if confidence < 0.5:
@@ -4015,7 +4057,7 @@ class PatternAnalysisTabPro(BaseAnalysisTab):
             
             if not recommendation:
                 signal_val = pattern.get('signal', '')
-                confidence_val = pattern.get('confidence', 0)
+                confidence_val = _pattern_score(pattern)
                 success_rate_val = pattern.get('success_rate')
                 
                 if signal_val in ['buy', 'bullish']:
@@ -4119,7 +4161,7 @@ class PatternAnalysisTabPro(BaseAnalysisTab):
             logger.info(f"过滤统计: 输入{len(patterns)}个，跳过{skipped_count}个，有效{len(valid_patterns)}个")
 
             # 按置信度降序排序
-            valid_patterns.sort(key=lambda x: x.get('confidence', 0), reverse=True)
+            valid_patterns.sort(key=lambda x: x.get('score') if isinstance(x.get('score'), (int, float)) else (x.get('confidence') if isinstance(x.get('confidence'), (int, float)) else 0), reverse=True)
 
             logger.info(f"有效形态数: {len(valid_patterns)}（去重后）")
 
@@ -4155,11 +4197,14 @@ class PatternAnalysisTabPro(BaseAnalysisTab):
                 self.patterns_table.setItem(row, 1, category_item)
 
                 # 3. 置信度 - 列2
-                confidence = pattern.get('confidence', pattern.get('confidence_level')) or 0.0
-                if isinstance(confidence, (int, float)) and not isinstance(confidence, str):
-                    confidence_str = f"{confidence:.2%}"
+                confidence = pattern.get('score')
+                if not isinstance(confidence, (int, float)):
+                    confidence = pattern.get('confidence', pattern.get('confidence_level'))
+                if isinstance(confidence, (int, float)):
+                    confidence_str = f"{confidence:.3f}"
                 else:
-                    confidence_str = str(confidence)
+                    confidence_str = "N/A"
+                    confidence = 0.0
                 confidence_item = QTableWidgetItem(confidence_str)
                 # 根据置信度设置颜色
                 if confidence >= 0.8:
@@ -4574,15 +4619,15 @@ class PatternAnalysisTabPro(BaseAnalysisTab):
                 # 如果direction是字典，提取实际值
                 direction_data = predictions.get('direction', {})
                 direction = direction_data.get('direction', 'N/A')
-                base_confidence = direction_data.get('confidence', 0)
+                base_confidence = _pattern_score(direction_data)
             else:
                 direction = predictions.get('direction', 'N/A')
-                base_confidence = predictions.get('confidence', 0)
+                base_confidence = _pattern_score(predictions)
 
             confidence = predictions.get('confidence', base_confidence)
             # 未校准 score 不冒充置信度百分比
             _score = predictions.get('score')
-            confidence_text = (f"{confidence*100:.1f}%"
+            confidence_text = (f"未校准评分 {confidence:.3f}"
                                if isinstance(confidence, (int, float))
                                else f"未校准 score={_score}")
             if not isinstance(confidence, (int, float)):
@@ -4684,7 +4729,7 @@ class PatternAnalysisTabPro(BaseAnalysisTab):
 
 {direction_color} 核心预测结果
 ┌─────────────────────────────────────────────┐
-│  预测方向: {direction:<15} 置信度: {confidence_text} 
+│  预测方向: {direction:<15} {confidence_text} 
 │  风险等级: {risk_color} {risk_level:<12} 预测周期: {prediction_horizon}天 
 │  使用模型: {model_display_name:<20} 
 └─────────────────────────────────────────────┘
@@ -4955,7 +5000,7 @@ class PatternAnalysisTabPro(BaseAnalysisTab):
                         patterns.append({
                             'name': '均线金叉',
                             'category': 'TREND',
-                            'confidence': 0.75,
+                            'confidence': None, 'score': 0.75, 'confidence_calibrated': False,
                             'signal_type': 'bullish',
                             'success_rate': None,  # 未回测，不编造成功率
                             'success_rate_source': 'no_data',
@@ -4966,7 +5011,7 @@ class PatternAnalysisTabPro(BaseAnalysisTab):
                         patterns.append({
                             'name': '均线死叉',
                             'category': 'TREND',
-                            'confidence': 0.72,
+                            'confidence': None, 'score': 0.72, 'confidence_calibrated': False,
                             'signal_type': 'bearish',
                             'success_rate': None,  # 未回测，不编造成功率
                             'success_rate_source': 'no_data',
@@ -4984,7 +5029,7 @@ class PatternAnalysisTabPro(BaseAnalysisTab):
                     patterns.append({
                         'name': '向上突破',
                         'category': 'BREAKOUT',
-                        'confidence': 0.70,
+                        'confidence': None, 'score': 0.70, 'confidence_calibrated': False,
                         'signal_type': 'bullish',
                         'success_rate': None,  # 未回测，不编造成功率
                         'success_rate_source': 'no_data',
@@ -4995,7 +5040,7 @@ class PatternAnalysisTabPro(BaseAnalysisTab):
                     patterns.append({
                         'name': '向下破位',
                         'category': 'BREAKOUT',
-                        'confidence': 0.68,
+                        'confidence': None, 'score': 0.68, 'confidence_calibrated': False,
                         'signal_type': 'bearish',
                         'success_rate': None,  # 未回测，不编造成功率
                         'success_rate_source': 'no_data',

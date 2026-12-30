@@ -272,9 +272,9 @@ class IDataSourcePlugin(IPlugin):
         测试连接
 
         Returns:
-            bool: 连接是否正常
+            bool: 连接是否正常(基类未实现探针=未验证,返回False)
         """
-        return True
+        return False
 
     # === 新增：异步初始化接口 ===
 

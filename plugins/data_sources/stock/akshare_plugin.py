@@ -874,7 +874,7 @@ class AKSharePlugin(IDataSourcePlugin):
                 return HealthCheckResult(
                     is_healthy=False,
                     message="akshare库未安装",
-                    response_time=0,
+                    response_time=None,
                     extra_info={'error': 'akshare library not available'}
                 )
 
@@ -907,7 +907,7 @@ class AKSharePlugin(IDataSourcePlugin):
             return HealthCheckResult(
                 is_healthy=False,
                 message=f"健康检查异常: {str(e)}",
-                response_time=0,
+                response_time=None,
                 extra_info={'error': str(e)}
             )
 

@@ -68,7 +68,7 @@ class QueryResult:
     row_count: int
     columns: List[str]
     query_sql: str
-    success: bool = True
+    success: bool = False
     error_message: Optional[str] = None
 
 
@@ -498,7 +498,8 @@ class DuckDBOperations:
                     execution_time=execution_time,
                     row_count=len(result_df),
                     columns=list(result_df.columns),
-                    query_sql=query_sql
+                    query_sql=query_sql,
+                    success=True
                 )
 
                 logger.debug(f"查询完成: {table_name}, 返回 {len(result_df)} 行, "
@@ -735,7 +736,8 @@ class DuckDBOperations:
                     execution_time=execution_time,
                     row_count=len(result_df),
                     columns=list(result_df.columns) if not result_df.empty else [],
-                    query_sql=sql
+                    query_sql=sql,
+                    success=True
                 )
 
         except Exception as e:

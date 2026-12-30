@@ -1071,7 +1071,7 @@ class ModernStrategyPerformanceTab(QWidget):
                 ("月度VaR(95%)", trade_data.get('var_95_monthly', 0.0)*100, "%", "95%置信度的月度风险价值"),
                 ("条件VaR", trade_data.get('cvar_95', 0.0)*100, "%", "期望短缺值(CVaR)"),
                 ("盈利因子(几何)", trade_data.get('profit_factor_geometric', 1.0), "比率", "几何平均盈利因子"),
-                ("置信度评分", trade_data.get('pf_confidence_score', 0.5)*100, "%", "样本充足度评分"),
+                ("样本充足度评分(未校准)", trade_data.get('pf_confidence_score', 0), "分", "样本充足度评分,非概率"),
             ]
 
             self.trade_table.setRowCount(len(stats_data))

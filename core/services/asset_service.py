@@ -452,6 +452,7 @@ class AssetService:
                 # 检查TET管道状态
                 if not self.unified_data_manager.tet_enabled:
                     status['issues'].append('TET数据管道未启用')
+                    status['status'] = 'warning'
 
                 # 检查提供商状态
                 providers = self.get_provider_info()
@@ -483,9 +484,11 @@ class AssetService:
 
                 all_healthy = True
                 for service_name, state in service_states.items():
-                    if not state:
-                        logger.warning(f"服务 {service_name} 状态异常")
+                    _ok = state.get('status') in ('healthy', 'ok') if isinstance(state, dict) else bool(state)
+                    if not _ok:
+                        logger.warning(f"服务 {service_name} 状态异常: {state}")
                         all_healthy = False
+                        status['issues'].append(f'{service_name}状态异常')
 
                 if all_healthy:
                     logger.info("所有资产服务健康状态正常")

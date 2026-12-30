@@ -31,6 +31,8 @@ def convert_strategy_to_trading_signal(
     """
     enriched_metadata: Dict[str, Any] = dict(strategy_signal.metadata) if strategy_signal.metadata else {}
     enriched_metadata["strategy_name"] = strategy_signal.strategy_name
+    enriched_metadata["score"] = float(strategy_signal.confidence)
+    enriched_metadata["confidence_calibrated"] = bool(getattr(strategy_signal, "confidence_calibrated", False))
 
     if strategy_signal.stop_loss is not None:
         enriched_metadata["stop_loss"] = strategy_signal.stop_loss
@@ -122,5 +124,5 @@ class SignalToOrderConverter:
             order_price=float(signal.price),
             order_quantity=quantity,
             stop_price=signal.stop_loss,
-            metadata=dict(signal.metadata) if signal.metadata else {},
+            metadata={**(dict(signal.metadata) if signal.metadata else {}), 'score': float(signal.confidence), 'confidence_calibrated': bool(getattr(signal, 'confidence_calibrated', False))},
         )

@@ -62,6 +62,8 @@ class AsyncDataWorker(QRunnable):
             self.signals.data_ready.emit(data)
         except Exception as e:
             self.signals.error_occurred.emit(str(e))
+        finally:
+            self.signals.finished.emit()
 
 
 class AsyncStrategyWorker(QRunnable):
@@ -94,16 +96,11 @@ class AsyncStrategyWorker(QRunnable):
                     # 如果没有monitor，发送空数据
                     self.signals.data_ready.emit({})
             except Exception as calc_error:
-                # 计算错误也通过信号传递
                 self.signals.error_occurred.emit(f"策略性能计算失败: {str(calc_error)}")
-                return
-
-            # 发送完成信号
-            self.signals.finished.emit()
-
         except Exception as e:
-            # 发送错误信号
             self.signals.error_occurred.emit(str(e))
+        finally:
+            self.signals.finished.emit()  # 终态必达,消费者计数不泄漏
 
 
 class AlertHistorySignals(QObject):

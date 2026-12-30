@@ -58,7 +58,7 @@ class StandardData:
     source_info: Dict[str, Any]
     query: StandardQuery
     processing_time_ms: float = 0.0
-    success: bool = True  # 处理是否成功
+    success: bool = False  # 处理是否成功
     error_message: Optional[str] = None  # 错误信息（如有）
 
 
@@ -499,7 +499,8 @@ class TETDataPipeline:
                 metadata=self._build_metadata(query, raw_data, failover_result),
                 source_info=provider_info,
                 query=query,
-                processing_time_ms=processing_time
+                processing_time_ms=processing_time,
+                success=True
             )
 
             # 更新缓存

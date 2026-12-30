@@ -368,7 +368,7 @@ class MarketStateMonitor(QWidget):
         
         # 阶段置信度
         confidence_layout = QHBoxLayout()
-        confidence_layout.addWidget(QLabel("置信度:"))
+        confidence_layout.addWidget(QLabel("样本覆盖率:"))
         
         self.regime_confidence_label = QLabel("--")
         self.regime_confidence_label.setStyleSheet("""
@@ -836,7 +836,7 @@ class MarketStateMonitor(QWidget):
                 liquidity = 0.0
 
             regime = self._determine_market_regime(volatility, trend_strength, liquidity)
-            regime_confidence = len(quotes) / len(default_stocks)
+            regime_sample_coverage = len(quotes) / len(default_stocks) if default_stocks else 0.0
 
             return {
                 'timestamp': timestamp,
@@ -846,7 +846,7 @@ class MarketStateMonitor(QWidget):
                 'liquidity': liquidity,
                 'volume': total_volume,
                 'regime': regime,
-                'regime_confidence': regime_confidence,
+                'regime_sample_coverage': regime_sample_coverage,
                 # 仅4只样本股,不是全市场;UI必须标注样本范围
                 'sample_scope': f"{len(quotes)}只样本股(非全市场)",
                 'alerts': []
@@ -865,7 +865,7 @@ class MarketStateMonitor(QWidget):
             'liquidity': 0.0,
             'volume': 0,
             'regime': '市场数据不可用',
-            'regime_confidence': 0.0,
+            'regime_sample_coverage': 0.0,
             'alerts': ['数据不可用']
         }
 
@@ -971,8 +971,9 @@ class MarketStateMonitor(QWidget):
         self.current_regime_label.setText(
             f"当前阶段: {regime}" + (f"（{_scope}）" if _scope else ""))
         
-        confidence = market_data.get('regime_confidence', 0)
-        self.regime_confidence_label.setText(f"{confidence:.1%}")
+        coverage = market_data.get('regime_sample_coverage')
+        self.regime_confidence_label.setText(
+            f"{coverage:.1%}" if isinstance(coverage, (int, float)) else "未统计")
         
         # 更新转换历史
         if len(self.historical_data) >= 2:

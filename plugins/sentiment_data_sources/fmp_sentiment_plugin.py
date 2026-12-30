@@ -230,7 +230,7 @@ class FMPSentimentPlugin(BaseSentimentPlugin, ConfigurablePlugin):
             return SentimentResponse(
                 success=False,
                 data=[],
-                composite_score=50.0,
+                composite_score=None,
                 error_message="FMP插件已禁用",
                 data_quality="disabled",
                 update_time=datetime.now()
@@ -258,7 +258,7 @@ class FMPSentimentPlugin(BaseSentimentPlugin, ConfigurablePlugin):
                 return SentimentResponse(
                     success=False,
                     data=[],
-                    composite_score=50.0,
+                    composite_score=None,
                     error_message="FMP插件需要有效的API Key才能获取真实数据",
                     data_quality="unavailable",
                     update_time=datetime.now()
@@ -279,7 +279,7 @@ class FMPSentimentPlugin(BaseSentimentPlugin, ConfigurablePlugin):
                 return SentimentResponse(
                     success=False,
                     data=[],
-                    composite_score=50.0,
+                    composite_score=None,
                     error_message="未获取到FMP情绪数据",
                     data_quality="unavailable",
                     update_time=datetime.now()
@@ -290,7 +290,7 @@ class FMPSentimentPlugin(BaseSentimentPlugin, ConfigurablePlugin):
             return SentimentResponse(
                 success=False,
                 data=[],
-                composite_score=50.0,
+                composite_score=None,
                 error_message=f"FMP数据获取失败: {str(e)}",
                 data_quality="error",
                 update_time=datetime.now()
@@ -331,7 +331,7 @@ class FMPSentimentPlugin(BaseSentimentPlugin, ConfigurablePlugin):
                                 suggestion=f"{symbol}社交媒体情绪{status}，建议{signal}",
                                 timestamp=datetime.now(),
                                 source="FMP-Real",
-                                confidence=0.90,
+                                score=0.90,
                                 metadata={
                                     'api_source': 'FMP',
                                     'symbol': symbol,
@@ -421,8 +421,8 @@ class FMPSentimentPlugin(BaseSentimentPlugin, ConfigurablePlugin):
         if not sentiment_data:
             return 50.0
 
-        total_score = sum(data.value * ((data.confidence or 0.0)) for data in sentiment_data)
-        total_weight = sum((data.confidence or 0.0) for data in sentiment_data)
+        total_score = sum(data.value * ((data.score or 0.0)) for data in sentiment_data)
+        total_weight = sum((data.score or 0.0) for data in sentiment_data)
 
         if total_weight > 0:
             composite_score = total_score / total_weight

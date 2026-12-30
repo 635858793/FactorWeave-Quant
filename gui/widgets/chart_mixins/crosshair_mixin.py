@@ -204,7 +204,8 @@ class CrosshairMixin:
                 pattern_info = f"\n\n--- 形态识别 ---\n"
                 pattern_info += f"形态: {pattern_data.get('pattern_name', 'Unknown')}\n"
                 pattern_info += f"信号: {pattern_data.get('signal', 'neutral')}\n"
-                pattern_info += f"置信度: {pattern_data.get('confidence', 0):.3f}"
+                _ps = pattern_data.get('score') if isinstance(pattern_data.get('score'), (int, float)) else pattern_data.get('confidence')
+                pattern_info += f"未校准评分: {_ps:.3f}" if isinstance(_ps, (int, float)) else "未校准评分: 未统计"
                 info += pattern_info
 
             # 获取文本颜色（R292：涨停橙/跌停紫与K线渲染一致）

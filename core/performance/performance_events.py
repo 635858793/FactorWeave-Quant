@@ -171,7 +171,7 @@ class TradeMetricsUpdatedEvent(BaseEvent):
 class HealthCheckCompletedEvent(BaseEvent):
     """健康检查完成事件"""
     component_name: str = ""
-    status: str = "healthy"  # 'healthy', 'warning', 'error'
+    status: str = "unknown"  # 未探活不假设健康
     check_time: float = 0.0
     details: Dict[str, Any] = field(default_factory=dict)
     timestamp: datetime = field(default_factory=datetime.now)
@@ -248,7 +248,7 @@ class DataRefreshCompletedEvent(BaseEvent):
     """数据刷新完成事件"""
     tab_name: str = ""
     refresh_type: str = "full"  # 'full', 'incremental'
-    success: bool = True
+    success: bool = False
     error_message: Optional[str] = None
     refresh_time: float = 0.0
     timestamp: datetime = field(default_factory=datetime.now)

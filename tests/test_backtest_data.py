@@ -202,47 +202,20 @@ def test_incorrect_implementation():
 
 
 def test_real_scenario():
-    """测试 6: 真实场景模拟"""
-    print("=" * 60)
-    print("测试 6: 真实场景模拟")
-    print("=" * 60)
-    
-    # 从实际回测结果加载（如果存在）
+    """真实回测结果文件校验; 无文件诚实 skip, 不用模拟数据冒充真实。"""
     import json
-    from pathlib import Path
-    
+    import math
+    import pytest
     results_dir = Path(__file__).parent / 'backtest_results'
-    
-    if results_dir.exists():
-        json_files = list(results_dir.glob('*.json'))
-        if json_files:
-            latest_file = max(json_files, key=lambda p: p.stat().st_mtime)
-            print(f"✓ 找到最新回测结果：{latest_file.name}")
-            
-            try:
-                with open(latest_file, 'r') as f:
-                    results = json.load(f)
-                
-                equity_curve = results.get('equity_curve', [])
-                if isinstance(equity_curve, list):
-                    print(f"✓ 权益曲线数据点：{len(equity_curve)}")
-                    print(f"✓ 初始值：{equity_curve[0]:.2f}")
-                    print(f"✓ 最终值：{equity_curve[-1]:.2f}")
-                    print(f"✓ 收益率：{(equity_curve[-1] / equity_curve[0] - 1) * 100:.2f}%")
-                else:
-                    print("⚠ 权益曲线格式不正确")
-                    
-            except Exception as e:
-                print(f"✗ 读取失败：{e}")
-        else:
-            print("⚠ 未找到回测结果文件，使用模拟数据")
-            _check_backtest_data_integrity()
-    else:
-        print("⚠ 回测结果目录不存在，使用模拟数据")
-        _check_backtest_data_integrity()
-    
-    print()
-
+    json_files = list(results_dir.glob('*.json')) if results_dir.exists() else []
+    if not json_files:
+        pytest.skip("无真实回测结果文件 (tests/backtest_results/*.json), 不模拟冒充")
+    latest = max(json_files, key=lambda p: p.stat().st_mtime)
+    results = json.loads(latest.read_text(encoding='utf-8'))
+    equity = results.get('equity_curve', [])
+    assert isinstance(equity, list) and len(equity) > 1, "equity_curve 缺失/过短"
+    assert all(isinstance(v, (int, float)) and math.isfinite(v) for v in equity)
+    assert equity[0] > 0
 
 def main():
     """运行所有测试"""
@@ -282,20 +255,18 @@ if __name__ == '__main__':
 
 
 def test_backtest_data_integrity():
-    # N4: 数据返回值改断言(原函数改 _check_* 供脚本调用)
     result = _check_backtest_data_integrity()
-    assert result is not None
-    try:
-        assert len(result) > 0
-    except TypeError:
-        pass
+    assert len(result) == 243
+    assert result[0] == 100000
+    assert bool((result > 0).all())
 
 
 def test_data_point_generation():
-    # N4: 数据返回值改断言(原函数改 _check_* 供脚本调用)
     result = _check_data_point_generation()
-    assert result is not None
-    try:
-        assert len(result) > 0
-    except TypeError:
-        pass
+    assert len(result) == 243
+    assert result[0]['bar_index'] == 0
+    assert result[0]['cumulative_return'] == 0
+    assert result[-1]['bar_index'] == 242
+    assert result[-1]['total_bars'] == 243
+    assert abs(result[-1]['cumulative_return']
+               - (result[-1]['capital'] / 100000 - 1)) < 1e-12

@@ -47,13 +47,18 @@ class TradingSignal:
     signal_type: SignalSourceType
     direction: str  # "buy", "sell", "hold"
     strength: SignalStrength
-    confidence: float  # 规则先验评分 0-1，未校准非概率
+    score: float  # 规则先验评分 0-1，未校准非概率
     message: str
     details: Dict[str, Any]
     timestamp: datetime
     source_data: Dict[str, Any]
     confidence_source: str = 'rule_prior_unvalidated'
     confidence_calibrated: bool = False
+
+    @property
+    def confidence(self):
+        """未校准先验不是概率置信度，恒 None 与全仓契约一致。"""
+        return None
 
 @dataclass
 class AggregatedAlert:
@@ -126,7 +131,7 @@ class TechnicalSignalDetector:
                 signal_type=SignalSourceType.TECHNICAL,
                 direction="sell",
                 strength=SignalStrength.STRONG if rsi_value >= 85 else SignalStrength.MODERATE,
-                confidence=min(0.95, (rsi_value - 70) / 30),
+                score=min(0.95, (rsi_value - 70) / 30),
                 message=f"RSI严重超买 ({rsi_value:.1f})",
                 details={"rsi_value": rsi_value, "threshold": 80},
                 timestamp=timestamp,
@@ -138,7 +143,7 @@ class TechnicalSignalDetector:
                 signal_type=SignalSourceType.TECHNICAL,
                 direction="buy",
                 strength=SignalStrength.STRONG if rsi_value <= 15 else SignalStrength.MODERATE,
-                confidence=min(0.95, (30 - rsi_value) / 30),
+                score=min(0.95, (30 - rsi_value) / 30),
                 message=f"RSI严重超卖 ({rsi_value:.1f})",
                 details={"rsi_value": rsi_value, "threshold": 20},
                 timestamp=timestamp,
@@ -163,7 +168,7 @@ class TechnicalSignalDetector:
                             signal_type=SignalSourceType.TECHNICAL,
                             direction="buy",
                             strength=SignalStrength.MODERATE,
-                            confidence=0.7,
+                            score=0.7,
                             message="MACD金叉信号",
                             details={"dif": dif, "dea": dea},
                             timestamp=timestamp,
@@ -176,7 +181,7 @@ class TechnicalSignalDetector:
                             signal_type=SignalSourceType.TECHNICAL,
                             direction="sell",
                             strength=SignalStrength.MODERATE,
-                            confidence=0.7,
+                            score=0.7,
                             message="MACD死叉信号",
                             details={"dif": dif, "dea": dea},
                             timestamp=timestamp,
@@ -208,7 +213,7 @@ class TechnicalSignalDetector:
                         signal_type=SignalSourceType.TECHNICAL,
                         direction="buy",
                         strength=SignalStrength.MODERATE,
-                        confidence=0.65,
+                        score=0.65,
                         message="价格突破短期均线",
                         details={"price": current_price, "ma5": ma5, "ma20": ma20},
                         timestamp=timestamp,
@@ -220,7 +225,7 @@ class TechnicalSignalDetector:
                         signal_type=SignalSourceType.TECHNICAL,
                         direction="sell",
                         strength=SignalStrength.MODERATE,
-                        confidence=0.65,
+                        score=0.65,
                         message="价格跌破短期均线",
                         details={"price": current_price, "ma5": ma5, "ma20": ma20},
                         timestamp=timestamp,
@@ -239,8 +244,10 @@ class TechnicalSignalDetector:
 
             recent_data = kdata.tail(20)
             current_price = float(recent_data.iloc[-1]['close'])
-            recent_high = float(recent_data['high'].max())
-            recent_low = float(recent_data['low'].min())
+            # 与前19根比, 含当前根时 high>=close 使突破恒假
+            prior = recent_data.iloc[:-1]
+            recent_high = float(prior['high'].max())
+            recent_low = float(prior['low'].min())
 
             # 突破近期高点
             if current_price >= recent_high * 1.02:  # 2%的突破确认
@@ -249,7 +256,7 @@ class TechnicalSignalDetector:
                     signal_type=SignalSourceType.TECHNICAL,
                     direction="buy",
                     strength=SignalStrength.STRONG,
-                    confidence=0.8,
+                    score=0.8,
                     message=f"突破近期高点 ({recent_high:.2f})",
                     details={"current_price": current_price, "recent_high": recent_high},
                     timestamp=timestamp,
@@ -262,7 +269,7 @@ class TechnicalSignalDetector:
                     signal_type=SignalSourceType.TECHNICAL,
                     direction="sell",
                     strength=SignalStrength.STRONG,
-                    confidence=0.8,
+                    score=0.8,
                     message=f"跌破近期低点 ({recent_low:.2f})",
                     details={"current_price": current_price, "recent_low": recent_low},
                     timestamp=timestamp,
@@ -322,7 +329,7 @@ class SentimentSignalDetector:
                 signal_type=SignalSourceType.SENTIMENT,
                 direction="sell",
                 strength=SignalStrength.VERY_STRONG,
-                confidence=0.9,
+                score=0.9,
                 message=f"极度贪婪警告 ({fear_greed_index:.0f}/100)",
                 details={"fear_greed_index": fear_greed_index},
                 timestamp=timestamp,
@@ -334,7 +341,7 @@ class SentimentSignalDetector:
                 signal_type=SignalSourceType.SENTIMENT,
                 direction="buy",
                 strength=SignalStrength.VERY_STRONG,
-                confidence=0.9,
+                score=0.9,
                 message=f"极度恐惧机会 ({fear_greed_index:.0f}/100)",
                 details={"fear_greed_index": fear_greed_index},
                 timestamp=timestamp,
@@ -353,7 +360,7 @@ class SentimentSignalDetector:
                 signal_type=SignalSourceType.NEWS,
                 direction="buy",
                 strength=SignalStrength.MODERATE,
-                confidence=0.6,
+                score=0.6,
                 message=f"新闻情绪极度乐观 ({sentiment_score:.0f}/100)",
                 details={"news_sentiment": sentiment_score},
                 timestamp=timestamp,
@@ -365,7 +372,7 @@ class SentimentSignalDetector:
                 signal_type=SignalSourceType.NEWS,
                 direction="sell",
                 strength=SignalStrength.MODERATE,
-                confidence=0.6,
+                score=0.6,
                 message=f"新闻情绪极度悲观 ({sentiment_score:.0f}/100)",
                 details={"news_sentiment": sentiment_score},
                 timestamp=timestamp,
@@ -381,7 +388,7 @@ class SentimentSignalDetector:
                 signal_type=SignalSourceType.MONEY_FLOW,
                 direction="buy",
                 strength=SignalStrength.STRONG,
-                confidence=0.75,
+                score=0.75,
                 message=f"大量资金流入 ({money_flow:.2f})",
                 details={"money_flow": money_flow},
                 timestamp=timestamp,
@@ -393,7 +400,7 @@ class SentimentSignalDetector:
                 signal_type=SignalSourceType.MONEY_FLOW,
                 direction="sell",
                 strength=SignalStrength.STRONG,
-                confidence=0.75,
+                score=0.75,
                 message=f"大量资金流出 ({money_flow:.2f})",
                 details={"money_flow": money_flow},
                 timestamp=timestamp,
@@ -411,8 +418,8 @@ class SignalAggregator(QObject):
     - 信号优先级: 时间维度(最新信号) > 信号强度(SignalStrength) > 信号源可信度
     - 评分权重: 技术类(0.4) > 情绪类(0.3) > 基本面(0.2) > 资金流向(0.1)
     - 冲突处理: 同一方向至少2个信号才触发聚合警报，看涨/看跌分别独立聚合
-    - 综合置信度: Σ(置信度 × 权重 × 强度系数) / Σ(权重)，强度系数 = SignalStrength.value / 5.0
-    - 警报级别: confidence >= 0.8 → SUCCESS/DANGER, >= 0.6 → WARNING, < 0.6 → INFO
+    - 综合评分: Σ(置信度 × 权重 × 强度系数) / Σ(权重)，强度系数 = SignalStrength.value / 5.0
+    - 警报级别: score >= 0.8 → SUCCESS/DANGER, >= 0.6 → WARNING, < 0.6 → INFO
     - 特殊组合: 技术超买 + 情绪贪婪 → DANGER(0.9), 技术突破 + 情绪恐惧 → WARNING(0.7)
     """
 
@@ -553,15 +560,15 @@ class SignalAggregator(QObject):
         创建多信号聚合警报
 
         加权评分公式:
-        综合置信度 = Σ(信号置信度 × 信号源权重 × 强度系数) / Σ(信号源权重)
+        综合评分 = Σ(信号评分 × 信号源权重 × 强度系数) / Σ(信号源权重)
         - 信号源权重: TECHNICAL(0.4) > SENTIMENT(0.3) > FUNDAMENTAL(0.2) > MONEY_FLOW(0.1)
         - 强度系数: SignalStrength.value / 5.0，将1-5的强度映射到0.2-1.0
         """
         if not signals:
             return None
 
-        # 计算综合置信度 - 加权平均，考虑信号源类型权重和信号强度
-        weighted_confidence = 0
+        # 计算综合评分 - 加权平均，考虑信号源类型权重和信号强度
+        weighted_score = 0
         total_weight = 0
 
         for signal in signals:
@@ -569,18 +576,18 @@ class SignalAggregator(QObject):
             weight = self.signal_weights.get(signal.signal_type, 0.1)
             # 强度系数: 将SignalStrength(1-5)映射到0.2-1.0范围
             strength_multiplier = signal.strength.value / 5.0
-            weighted_confidence += signal.confidence * weight * strength_multiplier
+            weighted_score += signal.score * weight * strength_multiplier
             total_weight += weight
 
         if total_weight > 0:
-            overall_score = weighted_confidence / total_weight
+            overall_score = weighted_score / total_weight
         else:
             overall_score = 0.0  # 无信号不编造
 
-        # 根据综合置信度划分警报级别
-        # confidence >= 0.8: 高置信度 → SUCCESS(buy) / DANGER(sell)
-        # confidence >= 0.6: 中等置信度 → WARNING
-        # confidence < 0.6: 低置信度 → INFO
+        # 根据综合评分划分警报级别
+        # score >= 0.8: 高置信度 → SUCCESS(buy) / DANGER(sell)
+        # score >= 0.6: 中等置信度 → WARNING
+        # score < 0.6: 低置信度 → INFO
         if overall_score >= 0.8:
             level = AlertLevel.SUCCESS if direction == "buy" else AlertLevel.DANGER
         elif overall_score >= 0.6:
@@ -613,7 +620,7 @@ class SignalAggregator(QObject):
         """
         alerts = []
 
-        # 检测"技术超买 + 情绪贪婪"组合 - 双重看空确认，置信度0.9
+        # 检测"技术超买 + 情绪贪婪"组合 - 双重看空确认，评分均值
         technical_overbought = any(
             s.signal_type == SignalSourceType.TECHNICAL and
             s.direction == "sell" and
@@ -639,13 +646,13 @@ class SignalAggregator(QObject):
                 title=" 强烈卖出信号",
                 message="技术面超买 + 市场极度贪婪，建议谨慎或减仓",
                 signals=relevant_signals,
-                overall_score=sum(s.confidence for s in relevant_signals) / len(relevant_signals),
+                overall_score=sum(s.score for s in relevant_signals) / len(relevant_signals),
                 recommended_action="强烈建议卖出或减仓（未校准规则评分）",
                 timestamp=timestamp
             )
             alerts.append(alert)
 
-        # 检测"技术突破 + 情绪恐惧"组合（逆向思维机会）- 技术面向好但市场恐惧，置信度0.7
+        # 检测"技术突破 + 情绪恐惧"组合（逆向思维机会）- 技术面向好但市场恐惧，评分均值
         technical_breakthrough = any(
             s.signal_type == SignalSourceType.TECHNICAL and
             s.direction == "buy" and
@@ -670,7 +677,7 @@ class SignalAggregator(QObject):
                 title=" 谨慎乐观信号",
                 message="技术面突破 + 市场恐惧，可能存在逆向投资机会",
                 signals=relevant_signals,
-                overall_score=sum(s.confidence for s in relevant_signals) / len(relevant_signals),
+                overall_score=sum(s.score for s in relevant_signals) / len(relevant_signals),
                 recommended_action="谨慎买入，密切关注（未校准规则评分）",
                 timestamp=timestamp
             )
@@ -688,6 +695,6 @@ class SignalAggregator(QObject):
             "recent_signals": len(recent_signals),
             "buy_signals": len([s for s in recent_signals if s.direction == "buy"]),
             "sell_signals": len([s for s in recent_signals if s.direction == "sell"]),
-            "average_score": np.mean([s.confidence for s in recent_signals]) if recent_signals else 0,
+            "average_score": np.mean([s.score for s in recent_signals]) if recent_signals else 0,
             "signal_types": list(set(s.signal_type.value for s in recent_signals))
         }

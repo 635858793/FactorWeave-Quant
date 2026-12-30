@@ -93,3 +93,17 @@ def test_auto_repair_whitelist_blocks_irreversible():
     only_irreversible = SimpleNamespace(repair_suggestions=[
         RepairSuggestion("r1", RepairAction.REMOVE, 0.99, "删", risk_level="low")])
     assert detector._select_best_repair_suggestion(only_irreversible) is None
+
+
+def test_datasource_base_config_not_fake_success():
+    from core.data_source_extensions import IDataSourcePlugin
+    assert IDataSourcePlugin.update_config(object(), {"a": 1}) is False
+    ok, msg = IDataSourcePlugin.validate_config(
+        SimpleNamespace(get_config_schema=lambda: {}), {"a": 1})
+    assert ok is False and msg
+    ok, _ = IDataSourcePlugin.validate_config(
+        SimpleNamespace(get_config_schema=lambda: {"a": {}}), {"a": 1})
+    assert ok is True
+    ok, _ = IDataSourcePlugin.validate_config(
+        SimpleNamespace(get_config_schema=lambda: {"a": {}}), {"b": 1})
+    assert ok is False

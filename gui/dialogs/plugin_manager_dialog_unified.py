@@ -1373,7 +1373,7 @@ class PluginManagerDialogUnified(BaseDialog):
             self.data_source_table.setItem(row, 2, QTableWidgetItem(assets))
 
             # 健康分数
-            health_score = "0.85" if is_connected else "0.10"
+            health_score = "未实测"  # 连接状态不等于健康分,不编造0.85/0.10
             if hasattr(adapter, 'health_score'):
                 health_score = f"{adapter.health_score:.2f}"
             self.data_source_table.setItem(row, 3, QTableWidgetItem(health_score))

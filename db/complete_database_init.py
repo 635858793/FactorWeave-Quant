@@ -744,40 +744,14 @@ class CompleteDatabaseInitializer:
 
             conn.commit()
 
-            # 插入初始测试数据
-            self._insert_duckdb_initial_data(conn)
+            # 不插入测试缓存数据进生产库;清理存量测试行(幂等)
+            conn.execute("DELETE FROM analysis_cache WHERE cache_key LIKE 'test_analysis_%'")
+            conn.commit()
 
         finally:
             conn.close()
 
         logger.info("SUCCESS DuckDB分析数据库初始化完成")
-
-    def _insert_duckdb_initial_data(self, conn):
-        """插入DuckDB初始数据"""
-        logger.info("插入DuckDB初始数据...")
-
-        # 插入测试分析缓存数据（移除智能性能洞察相关数据）
-        test_cache_data = [
-            # 基础缓存数据保留
-            ("test_analysis_1", "technical_analysis",
-             '{"indicators": {"RSI": 65.5, "MACD": 0.25}, "signals": ["BUY"]}',
-             datetime.now() + timedelta(hours=1)),
-            ("test_analysis_2", "pattern_recognition",
-             '{"patterns": ["double_bottom", "ascending_triangle"], "confidence": 0.85}',
-             datetime.now() + timedelta(hours=2)),
-            ("test_analysis_3", "market_sentiment",
-             '{"sentiment_score": 0.72, "news_count": 15, "social_mentions": 245}',
-             datetime.now() + timedelta(hours=1)),
-        ]
-
-        for data in test_cache_data:
-            conn.execute("""
-                INSERT INTO analysis_cache 
-                (cache_key, cache_type, data, expires_at, created_at)
-                VALUES (?, ?, ?, ?, ?)
-            """, data)
-
-        conn.commit()
 
     def verify_database_integrity(self):
         """验证数据库完整性"""

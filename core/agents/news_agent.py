@@ -40,6 +40,8 @@ class NewsItem:
     news_type: NewsType
     impact_level: NewsImpact
     confidence: float
+    confidence_source: str = 'price_proxy_unmeasured'
+    confidence_calibrated: bool = False
     url: Optional[str] = None
     keywords: List[str] = None
     source_type: str = 'price_proxy'
@@ -55,6 +57,9 @@ class NewsAnalysisResult:
     key_themes: List[str]
     recommendations: List[str]
     confidence: float
+    score: float = 0.0
+    confidence_source: str = 'price_proxy_unmeasured'
+    confidence_calibrated: bool = False
 
 class NewsAnalysisAgent(BaseService):
     """
@@ -136,7 +141,7 @@ class NewsAnalysisAgent(BaseService):
             
             # 收集新闻数据
             news_items = await self._collect_news_data(stock_code, context)
-            has_real_data = len(news_items) > 0
+            has_real_data = any(getattr(n, 'source_type', None) != 'price_proxy' for n in news_items)
             
             if not news_items:
                 logger.warning(f"未找到{stock_code}相关新闻")
@@ -243,10 +248,11 @@ class NewsAnalysisAgent(BaseService):
                 impact_weights.append(confidence_weight)
             
             # 加权平均计算总体情绪
-            if sentiment_scores:
-                total_weight = sum(impact_weights)
+            total_weight = sum(impact_weights)
+            if sentiment_scores and total_weight > 0:
                 overall_sentiment = sum(s * w for s, w in zip(sentiment_scores, impact_weights)) / total_weight
             else:
+                # 无条目或权重全0(price_proxy置信未实测): 情绪未知按0,不除零恒崩
                 overall_sentiment = 0.0
             
             # 分析关键主题
@@ -264,7 +270,8 @@ class NewsAnalysisAgent(BaseService):
                 impact_analysis=self._analyze_impact_distribution(news_items),
                 key_themes=key_themes,
                 recommendations=recommendations,
-                confidence=min(0.9, sum(n.confidence for n in news_items) / len(news_items))
+                confidence=(sum(n.confidence for n in news_items) / len(news_items)) if news_items else 0.0,
+                score=(sum(n.confidence for n in news_items) / len(news_items)) if news_items else 0.0
             )
             
             return {
@@ -278,6 +285,9 @@ class NewsAnalysisAgent(BaseService):
                         "news_type": news.news_type.value,
                         "impact_level": news.impact_level.value,
                         "confidence": news.confidence,
+                        "confidence_source": news.confidence_source,
+                        "confidence_calibrated": False,
+                        "source_type": news.source_type,
                         "keywords": news.keywords
                     }
                     for news in news_items

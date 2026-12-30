@@ -964,8 +964,10 @@ class UnifiedDataManager:
             # 1. 多级缓存检查（增强缓存策略）
             cached_data = self._get_cached_data(cache_key)
             if cached_data is not None and not cached_data.empty:
-                logger.debug(f"缓存命中: {stock_code} ({asset_type.value})")
-                return cached_data
+                if self._quality_ok_df(cached_data, stock_code):
+                    logger.debug(f"缓存命中: {stock_code} ({asset_type.value})")
+                    return cached_data
+                logger.warning(f"缓存数据质量门未过,回源重拉: {stock_code}")
 
             # 2. 优先从DuckDB获取（DB优先）
             df = pd.DataFrame()
@@ -979,10 +981,7 @@ class UnifiedDataManager:
                     # （原 R264 只处理"空"不处理"低质量"，此处补全）。
                     from core.plugin_types import Period
                     frequency = Period.to_duckdb_frequency(period)
-                    db_score = self._get_db_quality_score(stock_code, frequency, asset_type)
-                    if db_score is not None and db_score < self._DB_QUALITY_MIN_SCORE:
-                        logger.warning(f"DB中 {stock_code} ({frequency}) 数据质量分偏低 "
-                                       f"{db_score:.1f} < {self._DB_QUALITY_MIN_SCORE}，触发回源重拉")
+                    if not self._db_read_quality_ok(df, stock_code, frequency, asset_type):
                         df = pd.DataFrame()
                     else:
                         # R263 增量更新：DB 命中后按需补齐（隔天增量 / 历史不足），
@@ -1018,6 +1017,11 @@ class UnifiedDataManager:
                             self._cache_data(cache_key, df)
                             logger.info(f"插件补齐并落库成功: {stock_code} ({asset_type.value}), 来源={plugin_id}, 记录数={len(df)}")
                         else:
+                            # 落库失败须区分:质量门拒绝的低质数据不得照样交付
+                            q = self._assess_kline_quality(df)
+                            if q is None or q < self._DB_QUALITY_MIN_SCORE:
+                                logger.warning(f"插件补齐数据质量门未过(score={q}),不交付: {stock_code}")
+                                return pd.DataFrame()
                             logger.warning(f"插件补齐成功但未落库: {stock_code}, 来源={plugin_id}, 记录数={len(df)} (不缓存, 下次重拉)")
                         return df
                 except Exception as e:
@@ -1515,8 +1519,10 @@ class UnifiedDataManager:
             # 1. 检查缓存
             cached_data = self._get_cached_data(cache_key)
             if cached_data is not None and not cached_data.empty:
-                logger.debug(f"从缓存获取K线数据: {stock_code} (数据源: {data_source})")
-                return cached_data
+                if self._quality_ok_df(cached_data, stock_code):
+                    logger.debug(f"从缓存获取K线数据: {stock_code} (数据源: {data_source})")
+                    return cached_data
+                logger.warning(f"缓存数据质量门未过,回源重拉: {stock_code}")
 
             # 2. 使用UniPluginDataManager获取数据
             # 未走完整 bootstrap 时 _uni_plugin_manager 为 None，延迟创建
@@ -1652,6 +1658,12 @@ class UnifiedDataManager:
                         else:
                             logger.info(f"[数据获取] 保留全部 {len(df)} 条数据（{'已指定日期范围' if start_date and end_date else '数据量未超限'}）")
 
+                        if not self._quality_ok_df(df, stock_code):
+                            empty = pd.DataFrame()
+                            empty.attrs.update(requested_source=data_source,
+                                               actual_source=None, is_degraded=False,
+                                               fallback_reason='quality_gate_rejected')
+                            return empty
                         # 缓存数据
                         self._cache_data(cache_key, df)
 
@@ -1955,6 +1967,56 @@ class UnifiedDataManager:
             logger.error(f"从DuckDB获取{asset_type}资产列表失败: {e}")
             return pd.DataFrame()
 
+    def _assess_kline_quality(self, df) -> Optional[float]:
+        """现场评估K线质量分;评估失败返回None(调用方fail-closed)。"""
+        try:
+            from core.data_quality_risk_manager import DataQualityRiskManager
+            mgr = getattr(self, '_read_quality_manager', None)
+            if mgr is None:
+                mgr = DataQualityRiskManager(); self._read_quality_manager = mgr
+            report = mgr.assess_quality(df, 'kline', {'source': 'db_read_gate', 'backfill': True})
+            score = report.get('quality_score')
+            return float(score) if score is not None else None
+        except Exception as e:
+            logger.warning(f"K线现场质量评估失败(fail-closed): {e}")
+            return None
+
+    def _db_read_quality_ok(self, df, symbol, frequency, asset_type) -> bool:
+        """DB直读质量门:有分看分,无分现场评估,评估不出不放行。"""
+        db_score = self._get_db_quality_score(symbol, frequency, asset_type)
+        if db_score is None:
+            db_score = self._assess_kline_quality(df)
+            if db_score is None:
+                logger.warning(f"DB直读 {symbol} 无质量分且现场评估失败,不放行回源")
+                return False
+            logger.info(f"DB直读 {symbol} 无历史质量分,现场评估 {db_score:.1f}")
+        if db_score < self._DB_QUALITY_MIN_SCORE:
+            logger.warning(f"DB直读 {symbol} 质量分 {db_score:.1f} < {self._DB_QUALITY_MIN_SCORE},不放行回源")
+            return False
+        return True
+
+    def _quality_ok_df(self, df, symbol='') -> bool:
+        """统一质量门:现场评估>=60才交付,评估不出fail-closed。"""
+        if df is None or df.empty:
+            return False
+        q = self._assess_kline_quality(df)
+        if q is None or q < self._DB_QUALITY_MIN_SCORE:
+            logger.warning(f"质量门未过(score={q}),不交付: {symbol}")
+            return False
+        return True
+
+    def _filter_quality_dict(self, result_dict, frequency, asset_type):
+        """批量直读逐股过质量门,未过置空不交付低质数据。"""
+        out = {}
+        for sym, df in (result_dict or {}).items():
+            if df is None or df.empty:
+                out[sym] = pd.DataFrame()
+            elif self._db_read_quality_ok(df, sym, frequency, asset_type):
+                out[sym] = df
+            else:
+                out[sym] = pd.DataFrame()
+        return out
+
     def _get_db_quality_score(self, symbol: str, frequency: str,
                               asset_type: AssetType = AssetType.STOCK_A) -> Optional[float]:
         """R285 修复4：查询 data_quality_monitor 该 symbol+frequency 最近一次质量分
@@ -2068,10 +2130,7 @@ class UnifiedDataManager:
                         -- 数据源优先级：有质量评分的优先，其次按数据源名称稳定排序
                         CASE 
                             WHEN dqm.quality_score IS NOT NULL THEN dqm.quality_score
-                            WHEN hkd.data_source IN ('tongdaxin','通达信','data_sources.stock.tongdaxin_plugin') THEN 60.0
-                            WHEN hkd.data_source IN ('akshare','data_sources.stock.akshare_plugin') THEN 55.0
-                            WHEN hkd.data_source IN ('tushare','data_sources.stock.tushare_plugin') THEN 65.0
-                            ELSE 50.0
+                            ELSE 0.0  -- 无质量分不编造回退分,排序垫底
                         END as effective_quality_score,
                         ROW_NUMBER() OVER (
                             PARTITION BY hkd.symbol, hkd.timestamp, hkd.frequency 
@@ -2079,10 +2138,7 @@ class UnifiedDataManager:
                                 -- 首先按有效质量分数排序（降序）
                                 CASE 
                                     WHEN dqm.quality_score IS NOT NULL THEN dqm.quality_score
-                                    WHEN hkd.data_source IN ('tongdaxin','通达信','data_sources.stock.tongdaxin_plugin') THEN 60.0
-                                    WHEN hkd.data_source IN ('akshare','data_sources.stock.akshare_plugin') THEN 55.0
-                                    WHEN hkd.data_source IN ('tushare','data_sources.stock.tushare_plugin') THEN 65.0
-                                    ELSE 50.0
+                                    ELSE 0.0  -- 无质量分不编造回退分,排序垫底
                                 END DESC,
                                 -- 其次按更新时间排序（降序，最新的优先）
                                 hkd.updated_at DESC
@@ -2970,10 +3026,8 @@ class UnifiedDataManager:
                         # 重拉并落库覆盖。
                         from core.plugin_types import Period
                         db_freq = Period.to_duckdb_frequency(period)
-                        db_score = self._get_db_quality_score(symbol, db_freq, asset_type)
-                        if db_score is not None and db_score < self._DB_QUALITY_MIN_SCORE:
-                            logger.warning(f" 主链路DB直读: {symbol} ({period}) 质量分偏低 "
-                                           f"{db_score:.1f}，改走TET网络管道重拉")
+                        if not self._db_read_quality_ok(db_df, symbol, db_freq, asset_type):
+                            logger.warning(f" 主链路DB直读: {symbol} ({period}) 质量门未过，改走TET网络管道重拉")
                         else:
                             # 数据不足/隔天增量：自动回源补齐 + 合并去重 + 落库更新
                             merged_df = self._incremental_fill_kdata(
@@ -3023,6 +3077,9 @@ class UnifiedDataManager:
                                     f"{len(result.data)} 条 | 数据源: {data_source or 'Unknown'}")
                     except Exception as persist_error:
                         logger.warning(f" TET历史K线落库失败: {symbol} - {persist_error}")
+                        # 落库被质量门拒绝的低质数据不得照样交付
+                        if not self._quality_ok_df(result.data, symbol):
+                            return pd.DataFrame()
 
                     # R278 数据治理：TET 主链路灌入增强数据质量监控器（六维度评分 + 低分告警）。
                     # 此前 monitor_data_quality 全项目零调用，监控器无真实数据可监控。
@@ -3085,7 +3142,7 @@ class UnifiedDataManager:
         try:
             if not self.tet_enabled or not self.tet_pipeline:
                 logger.warning(f"TET模式未启用，无法获取分时数据: {symbol}")
-                return pd.DataFrame()
+                return pd.DataFrame(columns=['price','vol','amount'], index=pd.DatetimeIndex([]))  # 空形状契约: 列+DatetimeIndex
 
             from ..tet_data_pipeline import StandardQuery
             from ..plugin_types import DataType
@@ -3108,11 +3165,11 @@ class UnifiedDataManager:
                 logger.info(f" TET分时数据获取成功: {symbol} | {len(data)} 点")
                 return data
             logger.warning(f" TET分时数据为空: {symbol} {date or '实时'}")
-            return pd.DataFrame()
+            return pd.DataFrame(columns=['price','vol','amount'], index=pd.DatetimeIndex([]))  # 空形状契约: 列+DatetimeIndex
 
         except Exception as e:
             logger.warning(f" TET模式获取分时数据失败: {symbol} - {e}")
-            return pd.DataFrame()
+            return pd.DataFrame(columns=['price','vol','amount'], index=pd.DatetimeIndex([]))  # 空形状契约: 列+DatetimeIndex
 
     def get_intraday_data(self, symbol: str, date: str = None,
                           asset_type: AssetType = AssetType.STOCK_A, **kwargs) -> pd.DataFrame:
@@ -4348,10 +4405,7 @@ class UnifiedDataManager:
                                     CASE COALESCE(hkd.adj_type,'none') WHEN 'none' THEN 0 WHEN 'qfq' THEN 1 ELSE 2 END,
                                     CASE 
                                         WHEN dqm.quality_score IS NOT NULL THEN dqm.quality_score
-                                        WHEN hkd.data_source IN ('tongdaxin','通达信','data_sources.stock.tongdaxin_plugin') THEN 60.0
-                                        WHEN hkd.data_source IN ('akshare','data_sources.stock.akshare_plugin') THEN 55.0
-                                        WHEN hkd.data_source IN ('tushare','data_sources.stock.tushare_plugin') THEN 65.0
-                                        ELSE 50.0
+                                        ELSE 0.0  -- 无质量分不编造回退分,排序垫底
                                     END DESC,
                                     hkd.updated_at DESC
                             ) = 1
@@ -4571,7 +4625,7 @@ class UnifiedDataManager:
                             else:
                                 # 如果视图查询没有数据，尝试查询基础表
                                 result_dict[symbol] = await self._get_kdata_from_base_table(
-                                    database_path, symbol, frequency, start_date, end_date, count
+                                    database_path, symbol, frequency, start_date, end_date, count, asset_type=asset_type
                                 )
                         
                         grouping_end = time.time()
@@ -4594,12 +4648,13 @@ class UnifiedDataManager:
                         logger.info(f"平均每条记录耗时: {total_time / len(df):.3f}秒")
                         logger.info("=" * 80)
 
+                        result_dict = self._filter_quality_dict(result_dict, frequency, asset_type)
                         logger.info(f"批量查询完成: {len(result_dict)}/{len(symbols)} 只股票有数据")
                         return result_dict
                     else:
                         logger.warning(f"批量查询结果为空，尝试使用基础表查询")
                         return await self._batch_query_from_base_table(
-                            database_path, symbols, frequency, start_date, end_date, count
+                            database_path, symbols, frequency, start_date, end_date, count, asset_type=asset_type
                         )
 
                 except Exception as view_error:
@@ -4632,7 +4687,7 @@ class UnifiedDataManager:
                     import traceback
                     logger.error(f"详细错误:\n{traceback.format_exc()}")
                     return await self._batch_query_from_base_table(
-                        database_path, symbols, frequency, start_date, end_date, count
+                        database_path, symbols, frequency, start_date, end_date, count, asset_type=asset_type
                     )
 
         except Exception as e:
@@ -4643,7 +4698,7 @@ class UnifiedDataManager:
 
     async def _get_kdata_from_base_table(self, database_path: str, symbol: str, frequency: str,
                                        start_date: datetime = None, end_date: datetime = None,
-                                       count: int = 365) -> pd.DataFrame:
+                                       count: int = 365, asset_type=None) -> pd.DataFrame:
         """从基础表查询单个股票的数据"""
         try:
             self._ensure_kline_columns(database_path)
@@ -4689,6 +4744,8 @@ class UnifiedDataManager:
 
                 if not df.empty:
                     df = self._standardize_kdata_format(df, symbol)
+                    if not self._db_read_quality_ok(df, symbol, frequency, asset_type or AssetType.STOCK_A):
+                        return pd.DataFrame()
                     return df
 
             return pd.DataFrame()
@@ -4699,7 +4756,7 @@ class UnifiedDataManager:
 
     async def _batch_query_from_base_table(self, database_path: str, symbols: List[str], frequency: str,
                                          start_date: datetime = None, end_date: datetime = None,
-                                         count: int = 365) -> Dict[str, pd.DataFrame]:
+                                         count: int = 365, asset_type=None) -> Dict[str, pd.DataFrame]:
         """从基础表批量查询数据"""
         try:
             self._ensure_kline_columns(database_path)
@@ -4773,7 +4830,7 @@ class UnifiedDataManager:
                         else:
                             result_dict[symbol] = pd.DataFrame()
 
-                    return result_dict
+                    return self._filter_quality_dict(result_dict, frequency, asset_type or AssetType.STOCK_A)
                 else:
                     logger.warning(f"基础表批量查询结果为空")
                     return {symbol: pd.DataFrame() for symbol in symbols}

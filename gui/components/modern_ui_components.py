@@ -699,8 +699,8 @@ class RealtimeIndicator(QWidget):
     def __init__(self, parent=None, theme_manager=None):
         super().__init__(parent)
         self.theme_manager = theme_manager
-        self.is_connected = True
-        self.last_update_time = datetime.now()
+        self.is_connected = False  # 未验证默认离线,不假实时
+        self.last_update_time = None
         
         # 连接主题变化信号
         if self.theme_manager:
@@ -722,13 +722,13 @@ class RealtimeIndicator(QWidget):
         self.status_dot.setObjectName("statusDot")
         layout.addWidget(self.status_dot)
         
-        self.status_label = QLabel("实时")
+        self.status_label = QLabel("未连接")
         self.status_label.setObjectName("statusLabel")
         layout.addWidget(self.status_label)
         
         layout.addStretch()
         
-        self.time_label = QLabel(f"最后更新: {self.last_update_time.strftime('%H:%M:%S')}")
+        self.time_label = QLabel("最后更新: —")
         self.time_label.setObjectName("timeLabel")
         layout.addWidget(self.time_label)
         

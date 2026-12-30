@@ -146,7 +146,7 @@ class TradingSignalPanel(QWidget):
         
         self.signals_table = QTableWidget(0, 6)
         self.signals_table.setHorizontalHeaderLabels([
-            "时间", "股票代码", "信号类型", "强度", "置信度", "状态"
+            "时间", "股票代码", "信号类型", "强度", "评分(未校准)", "状态"
         ])
         self.signals_table.horizontalHeader().setStretchLastSection(True)
         self.signals_table.setAlternatingRowColors(True)
@@ -189,8 +189,8 @@ class TradingSignalPanel(QWidget):
         """创建统计信息选项卡"""
         layout = QVBoxLayout(widget)
         
-        # 成功率统计
-        success_group = QGroupBox("信号成功率")
+        # 占比统计(非成功率/准确率/盈利率)
+        success_group = QGroupBox("信号占比统计")
         success_layout = QGridLayout(success_group)
         
         self.success_rate_label = QLabel("0.0%")
@@ -314,7 +314,10 @@ class TradingSignalPanel(QWidget):
             self.signals_table.setItem(row, 3, strength_item)
             
             # 置信度
-            confidence_item = QTableWidgetItem(f"{signal.get('confidence', 0):.2f}")
+            _sc = signal.get('score')
+            if not isinstance(_sc, (int, float)):
+                _sc = signal.get('confidence')
+            confidence_item = QTableWidgetItem(f"{_sc:.2f}" if isinstance(_sc, (int, float)) else "—")  # 未校准评分,None不崩
             self.signals_table.setItem(row, 4, confidence_item)
             
             # 状态
@@ -346,7 +349,7 @@ class TradingSignalPanel(QWidget):
         success_rate = (confirmed / total * 100) if total > 0 else 0.0
         self.success_rate_label.setText(f"{success_rate:.1f}%")
 
-        high_confidence = sum(1 for s in self._signals_data if s.get('confidence', 0) >= 0.7)
+        high_confidence = sum(1 for s in self._signals_data if isinstance(s.get('score') if isinstance(s.get('score'), (int, float)) else s.get('confidence'), (int, float)) and (s.get('score') if isinstance(s.get('score'), (int, float)) else s.get('confidence')) >= 0.7)  # 高分占比,非准确率
         accuracy = (high_confidence / total * 100) if total > 0 else 0.0
         self.accuracy_label.setText(f"{accuracy:.1f}%")
 

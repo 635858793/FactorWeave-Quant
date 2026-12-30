@@ -92,13 +92,21 @@ class TechnicalSignal:
     symbol: str
     signal_type: SignalType
     strength: float  # 信号强度 0-1
-    confidence: float  # 信号置信度 0-1
-    source_indicator: str
+    confidence: float = None  # 未校准,不冒充概率
+    source_indicator: str = ''
     price_target: Optional[Decimal] = None
     stop_loss: Optional[Decimal] = None
     generated_time: datetime = field(default_factory=datetime.now)
     expiry_time: Optional[datetime] = None
     metadata: Dict[str, Any] = field(default_factory=dict)
+    score: float = 0.0  # 未校准规则评分
+    confidence_calibrated: bool = False
+
+    def __post_init__(self):
+        if self.confidence is not None:
+            if not self.score:
+                self.score = float(self.confidence)
+            self.confidence = None
 
 
 @dataclass
@@ -486,12 +494,15 @@ class AnalysisService(BaseService):
         avg_gains = np.convolve(gains, np.ones(period) / period, mode='valid')
         avg_losses = np.convolve(losses, np.ones(period) / period, mode='valid')
 
-        rsi_values = np.full(len(avg_gains), 100.0)
+        rsi_values = np.full(len(avg_gains), np.nan)  # 平盘无信号,不报100假超买
         valid_mask = avg_losses != 0
+        rsi_values[(avg_losses == 0) & (avg_gains > 0)] = 100.0
         rs = np.divide(avg_gains, avg_losses, where=valid_mask, out=np.zeros_like(avg_gains))
         rsi_values[valid_mask] = 100.0 - (100.0 / (1.0 + rs[valid_mask]))
 
         for idx, rsi_val in enumerate(rsi_values):
+            if rsi_val != rsi_val:
+                continue
             data_idx = period + idx
             if data_idx < len(market_data):
                 values.append(IndicatorValue(
@@ -655,7 +666,7 @@ class AnalysisService(BaseService):
                             symbol=symbol,
                             signal_type=SignalType.SELL,
                             strength=min((latest_rsi.value - 70) / 30, 1.0),
-                            confidence=0.7,
+                            score=0.7,  # RSI规则先验未校准
                             source_indicator="rsi",
                             metadata={"rsi_value": latest_rsi.value}
                         )
@@ -666,7 +677,7 @@ class AnalysisService(BaseService):
                             symbol=symbol,
                             signal_type=SignalType.BUY,
                             strength=min((30 - latest_rsi.value) / 30, 1.0),
-                            confidence=0.7,
+                            score=0.7,  # RSI规则先验未校准
                             source_indicator="rsi",
                             metadata={"rsi_value": latest_rsi.value}
                         )
@@ -992,7 +1003,7 @@ class AnalysisService(BaseService):
         try:
             cache_stats = self._unified_cache.get_namespace_stats(self._cache_namespace) if self._unified_cache else {}
             return {
-                "status": "healthy",
+                "status": "healthy" if self._indicators else "degraded",
                 "total_indicators": len(self._indicators),
                 "active_indicators": self._analysis_metrics.active_indicators,
                 "total_signals": len(self._signals),

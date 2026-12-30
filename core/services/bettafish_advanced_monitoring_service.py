@@ -489,7 +489,7 @@ class BettaFishAdvancedMonitoringService(BettaFishMonitoringService):
                 r_squared = 1 - (ss_res / ss_tot) if ss_tot > 0 else 0
                 
                 # 计算置信度（基于R²值）
-                confidence = min(r_squared, 1.0)
+                confidence = max(0.0, min(r_squared, 1.0))  # R2拟合优度非置信,负值截断
                 
                 # 确定趋势方向
                 if abs(slope) < 0.01:
@@ -529,7 +529,7 @@ class BettaFishAdvancedMonitoringService(BettaFishMonitoringService):
                         metric_name=metric,
                         component=component,
                         direction=direction,
-                        confidence=0.5,  # 较低的置信度
+                        confidence=0.0,  # 无matplotlib拟合未知,不补0.5
                         change_rate=change_rate,
                         analysis_time=datetime.now(),
                         historical_data=historical_data
@@ -548,7 +548,7 @@ class BettaFishAdvancedMonitoringService(BettaFishMonitoringService):
             if abs(trend.change_rate) > self.trend_analysis_config["change_rate_threshold"] * 2:
                 severity = AlertSeverity.ERROR
             
-            message = f"{trend.component}的{trend.metric_name}呈{trend.direction.value}趋势，变化率: {trend.change_rate:.4f}/小时，置信度: {trend.confidence:.2f}"
+            message = f"{trend.component}的{trend.metric_name}呈{trend.direction.value}趋势，变化率: {trend.change_rate:.4f}/小时，拟合优度R2: {trend.confidence:.2f}"
             
             await self._create_alert(
                 trend.component,

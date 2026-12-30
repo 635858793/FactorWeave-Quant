@@ -1539,7 +1539,8 @@ class SignalMixin:
                 'flag': '旗形'
             }.get(signal_type, signal_type)
 
-            return f"类型: {signal_type_cn}\n置信度: {confidence:.2%}\n价格: {price:.2f}"
+            _score = signal.get("score", confidence)
+            return f"类型: {signal_type_cn}\n未校准评分: {_score}\n价格: {price:.2f}"
         except Exception:
             return ""
 

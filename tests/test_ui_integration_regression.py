@@ -383,6 +383,8 @@ class TestUIIntegration(unittest.TestCase):
                     break
                 time.sleep(0.5)
                 elapsed += 0.5
+            self.assertFalse(ui_integration.optimization_worker.is_running,
+                             "快速优化10秒内应结束,超时不许假通过")
 
             logger.info("[PASS] 快速优化功能测试通过")
 
@@ -399,7 +401,11 @@ class TestUIIntegration(unittest.TestCase):
 
             # 测试形态评估（这个方法不返回值，只是显示结果）
             # 我们只测试方法调用是否成功
-            ui_integration.evaluate_pattern("hammer")
+            datasets = ui_integration.evaluator.create_test_datasets("hammer", count=3)
+            metrics = ui_integration.evaluator.evaluate_algorithm("hammer", datasets)
+            # 无真实测试数据时必须明示no_data,不展示恒零评分
+            assert metrics.metadata.get('source') == 'no_data'
+            assert ui_integration.evaluate_pattern("hammer") is None
 
             logger.info("[PASS] 形态评估功能测试通过")
 
@@ -455,7 +461,9 @@ class TestUIIntegration(unittest.TestCase):
             # 实际的错误处理在优化过程中进行
             # 这里我们只验证方法不会崩溃
             ui_integration.quick_optimize("__invalid_pattern__")
-            ui_integration.optimization_worker.wait(30000)
+            finished = ui_integration.optimization_worker.wait(30000)
+            self.assertTrue(finished, "优化线程30秒内应结束,超时不许假通过")
+            self.assertFalse(ui_integration.optimization_worker.is_running)
 
             logger.info("[PASS] 无效形态名称错误处理测试通过")
 
@@ -473,7 +481,9 @@ class TestUIIntegration(unittest.TestCase):
 
             ui_integration.quick_optimize("__invalid_pattern__")
             ui_integration.quick_optimize("__invalid_pattern__")
-            ui_integration.optimization_worker.wait(30000)
+            finished = ui_integration.optimization_worker.wait(30000)
+            self.assertTrue(finished, "优化线程30秒内应结束,超时不许假通过")
+            self.assertFalse(ui_integration.optimization_worker.is_running)
 
             logger.info("[PASS] 重复优化错误处理测试通过")
 
@@ -540,6 +550,8 @@ class TestUIIntegration(unittest.TestCase):
                     break
                 time.sleep(0.5)
                 elapsed += 0.5
+            self.assertFalse(ui_integration.optimization_worker.is_running,
+                             "优化工作流15秒内应结束,超时不许假通过")
 
             logger.info("[PASS] 完整优化工作流程测试通过")
 

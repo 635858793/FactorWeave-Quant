@@ -329,15 +329,18 @@ class UnifiedBacktestEngine:
 
         # 初始化数据验证器
         self.data_validator = None
+        self._validator_error = None
         try:
             from backtest.backtest_validator import ProfessionalBacktestValidator, BacktestValidationLevel
             validation_level = BacktestValidationLevel.PROFESSIONAL
             self.data_validator = ProfessionalBacktestValidator(validation_level)
             self.logger.info("数据验证器初始化成功")
         except ImportError as e:
-            self.logger.warning(f"数据验证器导入失败: {e}")
+            self._validator_error = f"数据验证器导入失败: {e}"
+            self.logger.warning(self._validator_error)
         except Exception as e:
-            self.logger.error(f"数据验证器初始化失败: {e}")
+            self._validator_error = f"数据验证器初始化失败: {e}"
+            self.logger.error(self._validator_error)
 
         # 初始化结果存储
         self.results = None
@@ -484,6 +487,8 @@ class UnifiedBacktestEngine:
             slippage_pct=slippage_pct, min_commission=min_commission,
             stamp_tax_pct=stamp_tax_pct, transfer_fee_pct=transfer_fee_pct,
             allow_short=allow_short)
+        self._backtest_warnings = [
+            "成交时点: 信号于t日收盘形成、t+1日收盘成交; 止损/止盈仅按收盘价判定"]
         # R3: 整手按板块推导 (科创200/1、北交100/1), 显式 cost_model 优先。
         if cost_model is None:
             try:
@@ -496,13 +501,12 @@ class UnifiedBacktestEngine:
                     _ls, _lst = _lot_for_code(_code)
                     if (_ls, _lst) != (cm.lot_size, cm.effective_lot_step):
                         cm = cm.with_overrides(lot_size=_ls, lot_step=_lst)
-            except Exception:
-                pass
+            except Exception as _lot_err:
+                self._backtest_warnings.append(
+                    f"整手推导失败, 使用默认整手{cm.lot_size}股(科创/北交所可能不准): {_lot_err}")
         self.cost_model = cm
         # R3: adjusted prices distort lot/min-commission/notional; label it.
         self._adj_warning = None
-        self._backtest_warnings = [
-            "成交时点: 信号于t日收盘形成、t+1日收盘成交; 止损/止盈仅按收盘价判定"]
         if execution_model in ('vwap', 'typical_price'):
             self._backtest_warnings.append(
                 "typical_price 模型: 无日内量价数据, 用前日高低+基准价的"
@@ -535,8 +539,9 @@ class UnifiedBacktestEngine:
             if 'is_st' not in data.columns:
                 self._backtest_warnings.append(
                     "数据无is_st列: 按非ST涨跌停假设, ST标的判定不可用")
-        except Exception:
-            pass
+        except Exception as _warn_err:
+            self._backtest_warnings.append(
+                f"复权/代码/is_st假设标注生成失败, 假设未知: {_warn_err}")
         try:
             engine_type = "向量化引擎" if self.use_vectorized_engine and self.vectorized_engine else "标准引擎"
             self.logger.info(f"开始统一回测，级别：{self.backtest_level.value}，引擎：{engine_type}，成交模型：{execution_model}")
@@ -571,16 +576,8 @@ class UnifiedBacktestEngine:
                 except Exception as e:
                     self.logger.debug(f"开始进度回调失败：{e}")
 
-            # 检查是否为空数据处理结果
             if processed_data.empty:
-                self.logger.info("空数据处理完成")
-                # 【新增】空数据时也要通知完成
-                if progress_callback and callable(progress_callback):
-                    try:
-                        progress_callback(0, total_bars, {"status": "empty_data"})
-                    except Exception as e:
-                        self.logger.debug(f"空数据进度回调失败：{e}")
-                return processed_data
+                raise ValueError("预处理后数据为空, 拒绝回测(不返回伪空结果)")
 
             # 智能选择回测引擎
             selected_engine = self._select_optimal_engine(
@@ -749,25 +746,28 @@ class UnifiedBacktestEngine:
 
         t_preprocess_start = time.perf_counter()
 
-        # 使用专业数据验证器（如果可用）
-        if self.data_validator:
-            try:
-                # 验证输入数据
-                validation_result = self.data_validator.validate_backtest_data(
-                    processed_data, signal_col, price_col
-                )
-                if hasattr(validation_result, 'is_valid'):
-                    if not validation_result.is_valid:
-                        # fail-closed: is_valid=False 拒绝回测, 不产脏净值
-                        raise ValueError(f"数据验证失败: {validation_result.errors}")
-                    else:
-                        self.logger.info("数据验证通过")
-                else:
-                    self.logger.info("数据验证完成")
-            except ValueError:
-                raise
-            except Exception as e:
-                self.logger.warning(f"数据验证器执行失败: {e}")
+        # 专业数据验证器 fail-closed: 不可用/异常/形态异常一律拒绝,
+        # 不静默跳过校验产脏净值
+        if self.data_validator is None:
+            raise ValueError(
+                "数据验证器不可用, 拒绝未校验回测: "
+                f"{getattr(self, '_validator_error', None) or '未初始化'}")
+        try:
+            _code = None
+            for _col in ('symbol', 'code', 'stock_code', 'ts_code'):
+                if _col in processed_data.columns and len(processed_data):
+                    _code = str(processed_data[_col].iloc[0]); break
+            validation_result = self.data_validator.validate_backtest_data(
+                processed_data, signal_col, stock_code=_code
+            )
+        except ValueError:
+            raise
+        except Exception as e:
+            raise ValueError(f"数据验证器执行失败, 拒绝回测: {e}") from e
+        if getattr(validation_result, 'is_valid', None) is not True:
+            raise ValueError(
+                f"数据验证失败: {getattr(validation_result, 'errors', validation_result)}")
+        self.logger.info("数据验证通过")
 
         # 数据预处理（使用修复版的预处理逻辑）
         processed_data = self._kdata_preprocess(
@@ -1020,17 +1020,14 @@ class UnifiedBacktestEngine:
         if data is None:
             raise ValueError("输入数据为None")
         if data.empty:
-            # 空数据返回空的DataFrame，包含必要的列结构
-            self.logger.warning("输入数据为空，返回空结果")
-            empty_result = pd.DataFrame(columns=['capital', 'position', 'returns'])
-            return empty_result
+            raise ValueError("输入数据为空, 拒绝回测(不返回伪空结果)")
 
         # 检查必要列
         required_columns = ['open', 'high', 'low', 'close', 'volume']
         missing_columns = [col for col in required_columns if col not in data.columns]
 
         if missing_columns:
-            self.logger.warning(f"数据缺少列: {missing_columns}")
+            raise ValueError(f"数据缺少必需列: {missing_columns}")
 
         # 检查信号和价格列
         if signal_col not in data.columns:
@@ -1078,7 +1075,11 @@ class UnifiedBacktestEngine:
             self.logger.error(f"信号数据类型转换失败: {e}")
             raise ValueError(f"信号数据格式错误: {e}")
 
-        # 检查缺失值
+        # 必需列缺失值 fail-closed (OHLCV NaN 进引擎会静默扭曲净值)
+        _req_null = {c: int(data[c].isnull().sum())
+                     for c in required_columns if data[c].isnull().any()}
+        if _req_null:
+            raise ValueError(f"必需列存在缺失值, 拒绝回测: {_req_null}")
         null_counts = data.isnull().sum()
         if null_counts.any():
             self.logger.warning(f"数据中存在缺失值: {null_counts[null_counts > 0].to_dict()}")
@@ -1095,13 +1096,10 @@ class UnifiedBacktestEngine:
         try:
             from utils.data_preprocessing import kdata_preprocess
             return kdata_preprocess(df, context)
-        except ImportError:
-            # 如果导入失败，返回原数据
-            self.logger.warning("无法导入统一的数据预处理模块，使用原数据")
-            return df
+        except ImportError as e:
+            raise ValueError(f"数据预处理模块不可用, 拒绝未清洗回测: {e}") from e
         except Exception as e:
-            self.logger.error(f"数据预处理失败: {str(e)}")
-            return df
+            raise ValueError(f"数据预处理失败, 拒绝回测: {e}") from e
 
     def _run_core_backtest(self, data: pd.DataFrame, signal_col: str, price_col: str,
                            initial_capital: float, position_size: float,
@@ -1672,16 +1670,20 @@ class UnifiedBacktestEngine:
         rm.current_equity = equity
         rm.peak_equity = peak
         rm.current_positions = {}
-        max_dd = float(getattr(rm, 'max_drawdown', 1.0))
+        if not hasattr(rm, 'max_drawdown'):
+            return False, 'risk_manager_missing_max_drawdown_fail_closed'
+        max_dd = float(rm.max_drawdown)
         drawdown = (peak - equity) / peak if peak > 0 else 0.0
         if drawdown >= max_dd:
             if stats is not None:
                 stats['risk_blocked_opens'] = \
                     stats.get('risk_blocked_opens', 0) + 1
             return False, f'max_drawdown({drawdown:.2%}>={max_dd:.2%})'
-        cap_frac = min(
-            float(getattr(rm, 'max_position_size', 1.0)),
-            float(getattr(rm, 'max_single_position', 1.0)))
+        if not (hasattr(rm, 'max_position_size')
+                and hasattr(rm, 'max_single_position')):
+            return False, 'risk_manager_missing_position_limits_fail_closed'
+        cap_frac = min(float(rm.max_position_size),
+                       float(rm.max_single_position))
         if equity <= 0 or amount > cap_frac * equity * (1 + 1e-9):
             if stats is not None:
                 stats['risk_blocked_opens'] = \
@@ -2493,8 +2495,9 @@ class PortfolioBacktestEngine:
         for _sym, _df in portfolio_data.items():
             try:
                 _days = pd.to_datetime(_df.index).normalize()
-            except Exception:
-                continue
+            except Exception as e:
+                raise ValueError(
+                    f"组合回测索引不可解析({_sym}), 无法确认日线粒度, 拒绝: {e}") from e
             if _days.duplicated().any():
                 raise ValueError(
                     f"组合回测不支持日内K线({_sym}同日多根bar): "

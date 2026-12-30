@@ -1910,8 +1910,10 @@ class NotificationService(BaseService):
     def _do_health_check(self) -> Dict[str, Any]:
         """执行健康检查"""
         try:
+            _alive = self._processing_thread.is_alive() if self._processing_thread else False
+            _active_ch = sum(1 for ch in self._channels.values() if ch.enabled)
             return {
-                "status": "healthy",
+                "status": "unhealthy" if not _alive else ("degraded" if not _active_ch else "healthy"),
                 "total_channels": len(self._channels),
                 "active_channels": sum(1 for ch in self._channels.values() if ch.enabled),
                 "total_rules": len(self._alert_rules),

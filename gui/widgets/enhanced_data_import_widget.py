@@ -4193,20 +4193,31 @@ class EnhancedDataImportWidget(QWidget):
         self.refresh_single_task(task_id)
 
     def on_task_completed(self, task_id: str, result):
-        """任务完成回调"""
+        """任务终态回调: 引擎对FAILED/PARTIAL也emit此信号,必须看result终态。"""
         self._import_running_task_id = None
         self._set_start_buttons_enabled(True)
+        _status = getattr(result, 'status', None)
+        _status = getattr(_status, 'value', _status)
+        _success = getattr(result, 'success', None)
+        if _success is None:
+            _success = str(_status).lower() in ('completed', 'success')
+        _failed = getattr(result, 'failed_records', 0) or 0
+        _done = getattr(result, 'processed_records', 0) or 0
+        if _success:
+            _msg = "任务完成!"
+        elif _done:
+            _msg = f"任务部分完成: 成功{_done} 失败{_failed}"
+        else:
+            _msg = f"任务失败: 失败{_failed}条"
         if hasattr(self, 'progress_bar'):
-            self.progress_bar.setValue(100)
+            self.progress_bar.setValue(100 if _success else self.progress_bar.value())
         if hasattr(self, 'progress_label'):
-            self.progress_label.setText("任务完成!")
-        self.log_message(f"任务完成: {task_id}")
-
-        # 通知监控面板任务已完成
+            self.progress_label.setText(_msg)
+        self.log_message(f"{_msg} {task_id}")
         if hasattr(self, 'download_monitoring'):
             self.download_monitoring.update_progress({
-                'progress': 1.0,
-                'message': '任务已完成',
+                'progress': 1.0 if _success else 0.0,
+                'message': _msg,
                 'task_id': task_id,
                 'task_name': self.task_name_edit.text()
             })

@@ -896,7 +896,7 @@ class IntelligentModelSelector:
             'high': 0.8,
             'extreme': 0.7
         }
-        return factors.get(volatility_level, 0.9)
+        return factors.get(volatility_level, 1.0)  # unknown中性不奖不罚
     
     def _get_trend_factor(self, trend_level: str) -> float:
         """获取趋势强度调整因子"""
@@ -1218,7 +1218,7 @@ class IntelligentModelSelector:
     def _assess_data_quality(self, request: SelectionRequest) -> float:
         """评估数据质量"""
         try:
-            quality_score = 0.8  # 基础质量分数
+            quality_score = 0.8 if (request.kline_data or getattr(request, 'market_data', None)) else 0.0  # 无数据不给0.8
             
             # 检查K线数据完整性
             if request.kline_data:
@@ -1241,7 +1241,7 @@ class IntelligentModelSelector:
             
         except Exception as e:
             logger.warning(f"数据质量评估失败: {e}")
-            return 0.5
+            return 0.0
     
     def _generate_cache_key(self, data: Dict[str, Any], prediction_type: str) -> str:
         """生成缓存键"""

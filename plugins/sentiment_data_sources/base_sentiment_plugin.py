@@ -160,16 +160,10 @@ class BaseSentimentPlugin(ISentimentDataSource):
                         if not self.config.get(field):
                             self._safe_log("info", f"插件配置不完整: {field} 为空")
                             return False
-                        return True
+                        return False  # 有key≠连接正常,无探针未验证
 
-            # 方法3：检查插件是否已正确初始化
-            if hasattr(self, 'context') and self.context is not None:
-                return True
-            elif not hasattr(self, 'context'):
-                # 如果插件不需要context，也认为连接正常
-                return True
-
-            return True  # 默认认为连接正常（避免阻塞）
+            # 无探针/无配置证据: 未验证, 不假设连接正常
+            return False
 
         except Exception as e:
             self._safe_log("warning", f"连接测试失败: {e}")
@@ -208,8 +202,8 @@ class BaseSentimentPlugin(ISentimentDataSource):
             test_thread.join(timeout=5.0)  # 最多等待5秒
 
             if test_thread.is_alive():
-                self._safe_log("info", "异步连接测试超时，假设连接正常")
-                return True
+                self._safe_log("info", "异步连接测试超时，判定未连接")
+                return False
 
             return result[0]
 
@@ -241,8 +235,8 @@ class BaseSentimentPlugin(ISentimentDataSource):
                     # 如果需要API配置，检查是否已设置
                     return any(self.config.get(field) for field in api_fields if field in self.config)
 
-            # 默认认为已连接（对于不需要特殊连接的插件）
-            return True
+            # 无探针证据不假设已连接
+            return False
 
         except Exception as e:
             self._safe_log("warning", f"连接状态检查失败: {e}")
@@ -295,7 +289,7 @@ class BaseSentimentPlugin(ISentimentDataSource):
         quality_score += timeliness * 0.3
 
         # 检查数据置信度
-        avg_confidence = np.mean([d.confidence for d in complete_data]) if complete_data else 0
+        avg_confidence = np.mean([(d.score or 0.0) for d in complete_data]) if complete_data else 0
         quality_score += avg_confidence * 0.3
 
         return min(1.0, quality_score)
@@ -326,7 +320,7 @@ class BaseSentimentPlugin(ISentimentDataSource):
         return SentimentResponse(
             success=False,
             data=[],
-            composite_score=50.0,  # 中性分数
+            composite_score=None,  # 失败不补中性分
             error_message=error_msg,
             data_quality="error",
             update_time=datetime.now()

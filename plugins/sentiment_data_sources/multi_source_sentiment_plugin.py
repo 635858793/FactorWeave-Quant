@@ -83,7 +83,7 @@ class MultiSourceSentimentPlugin(BaseSentimentPlugin):
             return SentimentResponse(
                 success=False,
                 data=[],
-                composite_score=50.0,
+                composite_score=None,  # 无数据不补中性分
                 error_message="多源情绪插件已禁用，请使用专门的数据源插件（如FMP、VIX等）",
                 data_quality="unavailable",
                 update_time=datetime.now()
@@ -93,7 +93,7 @@ class MultiSourceSentimentPlugin(BaseSentimentPlugin):
             return SentimentResponse(
                 success=False,
                 data=[],
-                composite_score=50.0,
+                composite_score=None,  # 无数据不补中性分
                 error_message=f"数据获取异常: {str(e)}",
                 data_quality="error",
                 update_time=datetime.now()
@@ -119,10 +119,10 @@ class MultiSourceSentimentPlugin(BaseSentimentPlugin):
         logger.warning("加密市场情绪: 当前无真实API配置，无法获取Crypto Fear&Greed数据")
         return None
 
-    def _calculate_composite_score(self, sentiment_data: List[SentimentData]) -> float:
+    def _calculate_composite_score(self, sentiment_data: List[SentimentData]):
         """计算多源综合情绪指数"""
         if not sentiment_data:
-            return 50.0
+            return None  # 无数据不补中性分
 
         total_weighted_score = 0.0
         total_weight = 0.0
@@ -144,7 +144,7 @@ class MultiSourceSentimentPlugin(BaseSentimentPlugin):
                                if key in data.source), "default")
             weight = source_weights.get(weight_key, 0.05)
 
-            confidence = data.confidence if data.confidence else 0.0  # 缺失不得补权重
+            confidence = data.score if data.score else 0.0  # 缺失不得补权重
             adjusted_weight = weight * confidence
 
             # VIX反向处理
@@ -167,7 +167,7 @@ class MultiSourceSentimentPlugin(BaseSentimentPlugin):
         if total_weight > 0:
             composite_score = total_weighted_score / total_weight
         else:
-            composite_score = 50.0
+            return None  # 权重全零(置信缺失)不补中性分
 
         return max(0.0, min(100.0, round(composite_score, 2)))
 

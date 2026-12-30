@@ -1060,7 +1060,7 @@ class SmartRecommendationPanel(QWidget):
             ("正面反馈", "positive_feedback", 0, 1),
             ("负面反馈", "negative_feedback", 0, 2),
             ("平均评分", "average_rating", 1, 0),
-            ("推荐准确率", "accuracy_rate", 1, 1),
+            ("推荐准确率(未统计)", "accuracy_rate", 1, 1),
             ("用户满意度", "satisfaction_rate", 1, 2)
         ]
 
@@ -1269,7 +1269,7 @@ class SmartRecommendationPanel(QWidget):
                         self.hybrid_worker.signals.disconnect()
                     except Exception as e:
                         logger.warning(f"断开旧 hybrid_worker 信号连接失败: {e}")
-                self.hybrid_worker.deleteLater()
+                (self.hybrid_worker.deleteLater() if hasattr(self.hybrid_worker, 'deleteLater') else None)
             
             self.hybrid_worker = HybridRecommendationWorker(params)
             self.hybrid_worker.signals.recommendations_ready.connect(self._display_hybrid_recommendations)
@@ -1579,7 +1579,7 @@ class SmartRecommendationPanel(QWidget):
                         self.cache_warmup_worker.signals.disconnect()
                     except Exception as e:
                         logger.warning(f"断开旧 cache_warmup_worker 信号连接失败: {e}")
-                self.cache_warmup_worker.deleteLater()
+                (self.cache_warmup_worker.deleteLater() if hasattr(self.cache_warmup_worker, 'deleteLater') else None)
             
             self.cache_warmup_worker = CacheWarmupWorker(params)
             self.cache_warmup_worker.signals.success.connect(self._on_cache_warmup_success)
@@ -1610,7 +1610,7 @@ class SmartRecommendationPanel(QWidget):
                         self.cache_clear_worker.signals.disconnect()
                     except Exception as e:
                         logger.warning(f"断开旧 cache_clear_worker 信号连接失败: {e}")
-                self.cache_clear_worker.deleteLater()
+                (self.cache_clear_worker.deleteLater() if hasattr(self.cache_clear_worker, 'deleteLater') else None)
             
             self.cache_clear_worker = CacheClearWorker()
             self.cache_clear_worker.signals.success.connect(self._on_cache_clear_success)
@@ -1641,7 +1641,7 @@ class SmartRecommendationPanel(QWidget):
                         self.cache_stats_worker.signals.disconnect()
                     except Exception as e:
                         logger.warning(f"断开旧 cache_stats_worker 信号连接失败: {e}")
-                self.cache_stats_worker.deleteLater()
+                (self.cache_stats_worker.deleteLater() if hasattr(self.cache_stats_worker, 'deleteLater') else None)
             
             self.cache_stats_worker = CacheStatsWorker()
             self.cache_stats_worker.signals.success.connect(self._on_cache_stats_success)
@@ -2218,7 +2218,7 @@ class SmartRecommendationPanel(QWidget):
                         self._recommendation_worker.error.disconnect()
                     except Exception as e:
                         logger.warning(f"断开旧 _recommendation_worker 信号连接失败: {e}")
-                    self._recommendation_worker.deleteLater()
+                    (self._recommendation_worker.deleteLater() if hasattr(self._recommendation_worker, 'deleteLater') else None)
                 
                 self._recommendation_worker = RecommendationWorker(
                     self.recommendation_engine,
@@ -2996,7 +2996,7 @@ class SmartRecommendationPanel(QWidget):
             average_rating = total_rating / rating_count if rating_count > 0 else 0.0
             satisfaction_rate = positive_feedback / total_feedback if total_feedback > 0 else 0.0
             
-            accuracy_rate = satisfaction_rate
+            accuracy_rate = None  # 无推荐命中实测,不拿满意度冒充准确率
             
             stats_data = {
                 'total_feedback': total_feedback,
@@ -3009,7 +3009,9 @@ class SmartRecommendationPanel(QWidget):
             
             for key, value in stats_data.items():
                 if key in self.feedback_stats:
-                    if isinstance(value, float):
+                    if value is None:
+                        self.feedback_stats[key].setText("--")
+                    elif isinstance(value, float):
                         if key in ['accuracy_rate', 'satisfaction_rate']:
                             self.feedback_stats[key].setText(f"{value:.1%}")
                         else:
@@ -3760,7 +3762,7 @@ class SmartRecommendationPanel(QWidget):
                         if not self._connection_test_worker.wait(3000):
                             logger.warning("连接测试线程3秒内未停止，继续等待至多5秒")
                             self._connection_test_worker.wait(5000)
-                    self._connection_test_worker.deleteLater()
+                    (self._connection_test_worker.deleteLater() if hasattr(self._connection_test_worker, 'deleteLater') else None)
                 except Exception as e:
                     logger.warning(f"停止连接测试线程失败: {e}")
                 self._connection_test_worker = None
