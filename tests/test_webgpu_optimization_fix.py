@@ -44,6 +44,8 @@ def test_color_expansion_vectorization():
         print("\n✅ 颜色扩展向量化测试通过！\n")
         return True
 
+    except AssertionError:
+        raise
     except Exception as e:
         print(f"\n❌ 颜色扩展向量化测试失败：{e}\n")
         import traceback
@@ -80,6 +82,8 @@ def test_max_precomputation():
         print("\n✅ max 预计算测试通过！\n")
         return True
 
+    except AssertionError:
+        raise
     except Exception as e:
         print(f"\n❌ max 预计算测试失败：{e}\n")
         import traceback
@@ -119,6 +123,8 @@ def test_bare_except_fix():
         print("\n✅ 裸 except 修复测试通过！\n")
         return True
 
+    except AssertionError:
+        raise
     except Exception as e:
         print(f"\n❌ 裸 except 修复测试失败：{e}\n")
         import traceback
@@ -168,6 +174,8 @@ def test_color_expansion_performance():
         print("\n✅ 颜色扩展性能测试通过！\n")
         return True
 
+    except AssertionError:
+        raise
     except Exception as e:
         print(f"\n❌ 颜色扩展性能测试失败：{e}\n")
         import traceback
@@ -205,6 +213,8 @@ def test_color_expansion_correctness():
         print("\n✅ 颜色扩展正确性测试通过！\n")
         return True
 
+    except AssertionError:
+        raise
     except Exception as e:
         print(f"\n❌ 颜色扩展正确性测试失败：{e}\n")
         import traceback

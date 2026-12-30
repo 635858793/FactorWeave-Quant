@@ -176,6 +176,8 @@ def test_volume_data_processing():
         print("\n✅ 成交量渲染测试通过！\n")
         return True
         
+    except AssertionError:
+        raise
     except Exception as e:
         print(f"\n❌ 成交量渲染测试失败：{e}\n")
         import traceback
@@ -237,6 +239,8 @@ def test_matplotlib_conversion():
         print("\n✅ matplotlib 渲染测试通过！\n")
         return True
         
+    except AssertionError:
+        raise
     except Exception as e:
         print(f"\n❌ matplotlib 渲染测试失败：{e}\n")
         import traceback

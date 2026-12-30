@@ -83,6 +83,8 @@ def test_2_position_properties():
         logger.info("✅ 测试2通过: Position 类属性正常\n")
         return True
         
+    except AssertionError:
+        raise
     except Exception as e:
         logger.error(f"❌ 测试2失败: {e}")
         import traceback
@@ -117,6 +119,8 @@ def test_3_portfolio_properties():
         logger.info("✅ 测试3通过: Portfolio 类属性正常\n")
         return True
         
+    except AssertionError:
+        raise
     except Exception as e:
         logger.error(f"❌ 测试3失败: {e}")
         import traceback
@@ -161,6 +165,8 @@ def test_4_trading_panel_signals():
         logger.info("✅ 测试4通过: TradingPanel 信号连接完整\n")
         return True
         
+    except AssertionError:
+        raise
     except Exception as e:
         logger.error(f"❌ 测试4失败: {e}")
         import traceback
@@ -213,6 +219,8 @@ def test_5_event_bus_concurrency():
         logger.info("✅ 测试5通过: 事件总线并发安全\n")
         return True
         
+    except AssertionError:
+        raise
     except Exception as e:
         logger.error(f"❌ 测试5失败: {e}")
         import traceback
@@ -249,6 +257,8 @@ def test_6_trading_service_locks():
         logger.info("✅ 测试6通过: TradingService 锁机制完整\n")
         return True
         
+    except AssertionError:
+        raise
     except Exception as e:
         logger.error(f"❌ 测试6失败: {e}")
         import traceback
@@ -289,6 +299,8 @@ def test_7_event_subscription_chain():
         logger.info("✅ 测试7通过: 事件订阅链完整\n")
         return True
         
+    except AssertionError:
+        raise
     except Exception as e:
         logger.error(f"❌ 测试7失败: {e}")
         import traceback
@@ -319,6 +331,8 @@ def test_8_exception_handling():
         logger.info("✅ 测试8通过: 异常处理充分\n")
         return True
         
+    except AssertionError:
+        raise
     except Exception as e:
         logger.error(f"❌ 测试8失败: {e}")
         import traceback
@@ -355,6 +369,8 @@ def test_9_ui_thread_safety():
         logger.info("✅ 测试9通过: UI 线程安全\n")
         return True
         
+    except AssertionError:
+        raise
     except Exception as e:
         logger.error(f"❌ 测试9失败: {e}")
         import traceback
@@ -397,6 +413,8 @@ def test_10_data_refresh_mechanism():
         logger.info("✅ 测试10通过: 数据刷新机制完整\n")
         return True
         
+    except AssertionError:
+        raise
     except Exception as e:
         logger.error(f"❌ 测试10失败: {e}")
         import traceback

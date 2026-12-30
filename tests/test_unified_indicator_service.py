@@ -263,6 +263,8 @@ def _check_error_fallback():
         try:
             result = calculate_indicator('MA', empty_data, timeperiod=5)
             assert result is None or (isinstance(result, pd.DataFrame) and result.empty)
+        except AssertionError:
+            raise
         except Exception:
             pass  # 明确报错同样合格
         print("  ✓ 空数据正确处理")
@@ -278,6 +280,8 @@ def _check_error_fallback():
         print("\n✓ 错误回退机制测试通过")
         return True
         
+    except AssertionError:
+        raise
     except Exception as e:
         print(f"\n✗ 测试失败: {e}")
         import traceback

@@ -47,6 +47,8 @@ def test_position_properties():
         logger.info("✓ Position 类属性测试通过")
         return True
 
+    except AssertionError:
+        raise
     except Exception as e:
         logger.error(f"✗ Position 类属性测试失败: {e}")
         import traceback
@@ -158,6 +160,8 @@ def test_portfolio_properties():
         logger.info("✓ Portfolio 类属性测试通过")
         return True
 
+    except AssertionError:
+        raise
     except Exception as e:
         logger.error(f"✗ Portfolio 类属性测试失败: {e}")
         import traceback

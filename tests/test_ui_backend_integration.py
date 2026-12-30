@@ -69,6 +69,8 @@ def test_auto_jit_system():
         
         return True
         
+    except AssertionError:
+        raise
     except Exception as e:
         logger.error(f"AutoJIT系统测试失败: {e}")
         import traceback
@@ -113,6 +115,8 @@ def test_jit_optimizer():
         
         return True
         
+    except AssertionError:
+        raise
     except Exception as e:
         logger.error(f"JIT优化器测试失败: {e}")
         import traceback
@@ -157,6 +161,8 @@ def test_auto_jit_integration():
         
         return True
         
+    except AssertionError:
+        raise
     except Exception as e:
         logger.error(f"AutoJIT与JIT优化器集成测试失败: {e}")
         import traceback
@@ -245,6 +251,8 @@ def test_ui_integration():
         
         return True
         
+    except AssertionError:
+        raise
     except Exception as e:
         logger.error(f"UI集成测试失败: {e}")
         import traceback

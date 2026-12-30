@@ -230,6 +230,8 @@ def test_plugins_return_proper_status():
                 assert result.get('success') is not True, '不可用插件不应返回success=True'
         except AssertionError:
             raise
+        except AssertionError:
+            raise
         except Exception:
             pass
     except ImportError:
@@ -242,6 +244,8 @@ def test_plugins_return_proper_status():
             result = p.fetch_sentiment('test')
             if isinstance(result, dict):
                 assert result.get('success') is not True, '不可用插件不应返回success=True'
+        except AssertionError:
+            raise
         except AssertionError:
             raise
         except Exception:

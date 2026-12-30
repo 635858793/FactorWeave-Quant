@@ -75,6 +75,8 @@ def test_ctp_config():
         
         logger.info("✓ CTP配置测试通过")
         return True
+    except AssertionError:
+        raise
     except Exception as e:
         logger.error(f"✗ CTP配置测试失败: {e}")
         return False
@@ -102,6 +104,8 @@ def test_ctp_market_interface_init():
         
         logger.info("✓ CTP行情接口初始化测试通过")
         return True
+    except AssertionError:
+        raise
     except Exception as e:
         logger.error(f"✗ CTP行情接口初始化测试失败: {e}")
         return False
@@ -129,6 +133,8 @@ def test_ctp_trading_interface_init():
         
         logger.info("✓ CTP交易接口初始化测试通过")
         return True
+    except AssertionError:
+        raise
     except Exception as e:
         logger.error(f"✗ CTP交易接口初始化测试失败: {e}")
         return False
@@ -156,6 +162,8 @@ def test_trading_service_ctp_support():
             return True
         logger.error(f"✗ TradingService CTP支持测试失败: {e}")
         return False
+    except AssertionError:
+        raise
     except Exception as e:
         if "numpy" in str(e).lower() or "dtype size changed" in str(e):
             logger.warning(f"⚠ TradingService测试跳过(numpy版本兼容问题): {e}")
@@ -183,6 +191,8 @@ def test_simnow_config():
         
         logger.info("✓ SimNow配置测试通过")
         return True
+    except AssertionError:
+        raise
     except Exception as e:
         logger.error(f"✗ SimNow配置测试失败: {e}")
         return False

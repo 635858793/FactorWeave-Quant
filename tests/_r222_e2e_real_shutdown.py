@@ -116,6 +116,8 @@ try:
             f"DatabaseAdapterFactory 关闭应成功, 实际: {result_dict.get('DatabaseAdapterFactory')}"
         assert DatabaseAdapterFactory._disposed is True, \
             "DatabaseAdapterFactory._disposed 应被设置"
+except AssertionError:
+    raise
 except Exception as e:
     import traceback
     traceback.print_exc()

@@ -61,6 +61,8 @@ try:
     run = opt.optimize(mf, {'period': [5,10,15,20,25], 'mode': ['fast','slow']}, cfg)
     assert run.status == 'completed' and len(run.results) > 0
     results.append(("PASS", f"strategy_optimizer BAYESIAN: {len(run.results)} results, best={run.best_result.score:.2f}"))
+except AssertionError:
+    raise
 except Exception as e:
     results.append(("FAIL", f"strategy_optimizer BAYESIAN: {e}"))
 
@@ -83,6 +85,8 @@ try:
     result = mgr._bayesian_optimization(MS(), None, pr, fn, max_evaluations=15, parallel=False)
     assert result.total_evaluations > 0
     results.append(("PASS", f"parameter_manager BAYESIAN: {result.total_evaluations} evals, best={result.best_score:.2f}"))
+except AssertionError:
+    raise
 except Exception as e:
     import traceback
     results.append(("FAIL", f"parameter_manager BAYESIAN: {e}\n{traceback.format_exc()}"))
@@ -103,6 +107,8 @@ try:
     assert OptParameterType.DISCRETE.value == 'discrete'
     assert OptParameterType.ORDINAL.value == 'ordinal'
     results.append(("PASS", "OptParameterType enum values correct"))
+except AssertionError:
+    raise
 except Exception as e:
     results.append(("FAIL", f"OptParameterType: {e}"))
 
@@ -115,6 +121,8 @@ try:
     d = ParameterSpec("d", OptParameterType.DISCRETE, bounds=(1, 10))
     assert d.denormalize(d.normalize(5)) == 5
     results.append(("PASS", "ParameterSpec roundtrip correct"))
+except AssertionError:
+    raise
 except Exception as e:
     results.append(("FAIL", f"ParameterSpec: {e}"))
 

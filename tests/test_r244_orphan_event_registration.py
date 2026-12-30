@@ -25,9 +25,8 @@ from core.services.service_bootstrap import (
 
 # 权威注册清单 (与 4 路审计子智能体交叉验证结果一致; R292 追加 2 项)
 EXPECTED = [
-    # 字符串形式 (13)
+    # 字符串形式 (12, service_reset 发布方已删于第三轮1000批次1)
     'performance.periodic_report',
-    'service_reset',
     'environment.changed',
     'auto_training.completed',
     'auto_training.failed',
@@ -70,7 +69,7 @@ class TestOrphanEventRegistration(unittest.TestCase):
     def test_T02_publish_no_warning_for_registered_string_events(self):
         register_orphan_event_types(self.bus)
         string_events = [e for e in EXPECTED
-                         if '.' in e or e in ('service_reset', 'plugin_unloaded',
+                         if '.' in e or e in ('plugin_unloaded',
                                               'data_source_switched', 'order_fill_saved',
                                               'gpu_acceleration_initialized')]
         with patch('core.events.event_bus.logger') as mock_logger:

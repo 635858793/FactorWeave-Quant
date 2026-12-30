@@ -268,6 +268,8 @@ class TestDatabaseIntegration:
             for field in required_fields:
                 assert field in field_names, f"缺少复权字段: {field}"
             print("✅ K线数据schema包含所有复权字段")
+        except AssertionError:
+            raise
         except Exception as e:
             print(f"⚠️ Schema测试跳过: {e}")
 
