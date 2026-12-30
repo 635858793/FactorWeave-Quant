@@ -38,10 +38,11 @@ class TestBaseRepository:
             repo.logger = mock_logger
             return repo
 
-    def test_base_repository_init(self, base_repo):
+    def test_base_repository_init(self, base_repo, mock_logger):
         """测试 BaseRepository 初始化"""
-        assert base_repo.logger is not None
-        assert base_repo.data_manager is not None
+        assert base_repo.logger is mock_logger
+        assert isinstance(base_repo.data_manager, MagicMock)
+        assert base_repo.is_connected() is True
 
     def test_is_connected_when_disconnected(self, base_repo):
         """测试连接状态（StockRepository 自动连接）"""
@@ -674,6 +675,8 @@ class TestMetricsRepository:
             mock_connect.side_effect = Exception("Database error")
 
             metrics_repo.store_metric('sharpe_ratio', 1.5, 'risk')
+        # DB 错误被吞但必须可观测: 不写脏数据
+        assert metrics_repo.query_metrics('sharpe_ratio', category='risk') == []
 
     def test_update_metric_success(self, metrics_repo):
         """测试成功更新指标"""
@@ -739,13 +742,22 @@ class TestMetricsRepository:
         metrics_repo.store_metric('memory_usage', 60.0, 'system')
         metrics_repo.store_metric('disk_usage', 70.0, 'system')
 
+        # 存入的是当前时间戳, 2024 区间应为空 (此前只断言 not None 掩盖空结果)
         result = metrics_repo.query_historical_data(
             datetime(2024, 1, 1),
             datetime(2024, 12, 31),
             'resource_metrics_summary'
         )
-
-        assert result is not None
+        assert result == []
+        wide = metrics_repo.query_historical_data(
+            datetime(2020, 1, 1),
+            datetime(2100, 1, 1),
+            'resource_metrics_summary'
+        )
+        assert len(wide) == 1
+        assert wide[0]['cpu'] == 50.0
+        assert wide[0]['mem'] == 60.0
+        assert wide[0]['disk'] == 70.0
 
     def test_cleanup_old_data(self, metrics_repo):
         """测试清理旧数据"""
@@ -899,51 +911,67 @@ class TestOrderRepository:
         """测试获取活跃订单"""
         mock_db_service = order_repo.service_container.resolve.return_value
         
+        hits = {'n': 0}
         def mock_execute_query_side_effect(*args, **kwargs):
             sql = args[0] if args else ''
             if 'WHERE' in sql and 'account_id' in sql:
-                return [sample_order_data.to_dict()]
+                hits['n'] += 1
+                # 跨资产扇出多池: 只首池有此单, 其余池为空
+                return [sample_order_data.to_dict()] if hits['n'] == 1 else []
             return []
         
         mock_db_service.fetch_all = MagicMock(side_effect=mock_execute_query_side_effect)
 
         result = order_repo.get_active_orders(account_id=sample_order_data.account_id)
 
-        assert len(result) > 0
+        assert len(result) == 1
+        assert result[0].order_id == sample_order_data.order_id
+        sql = mock_db_service.fetch_all.call_args[0][0]
+        assert 'account_id' in sql
 
     def test_get_orders_by_strategy(self, order_repo, sample_order_data):
         """测试按策略获取订单"""
         mock_db_service = order_repo.service_container.resolve.return_value
         
+        hits = {'n': 0}
         def mock_execute_query_side_effect(*args, **kwargs):
             sql = args[0] if args else ''
             if 'WHERE' in sql and 'strategy_id' in sql:
-                return [sample_order_data.to_dict()]
+                hits['n'] += 1
+                # 跨资产扇出多池: 只首池有此单, 其余池为空
+                return [sample_order_data.to_dict()] if hits['n'] == 1 else []
             return []
         
         mock_db_service.fetch_all = MagicMock(side_effect=mock_execute_query_side_effect)
 
         result = order_repo.get_orders_by_strategy('STRAT_001', limit=1)
 
-        assert result is not None
-        assert len(result) > 0
+        assert len(result) == 1
+        assert result[0].order_id == sample_order_data.order_id
+        sql = mock_db_service.fetch_all.call_args[0][0]
+        assert 'strategy_id' in sql
 
     def test_get_orders_by_stock(self, order_repo, sample_order_data):
         """测试按股票获取订单"""
         mock_db_service = order_repo.service_container.resolve.return_value
         
+        hits = {'n': 0}
         def mock_execute_query_side_effect(*args, **kwargs):
             sql = args[0] if args else ''
             if 'WHERE' in sql and 'stock_code' in sql:
-                return [sample_order_data.to_dict()]
+                hits['n'] += 1
+                # 跨资产扇出多池: 只首池有此单, 其余池为空
+                return [sample_order_data.to_dict()] if hits['n'] == 1 else []
             return []
         
         mock_db_service.fetch_all = MagicMock(side_effect=mock_execute_query_side_effect)
 
         result = order_repo.get_orders_by_stock('600000', limit=1)
 
-        assert result is not None
-        assert len(result) > 0
+        assert len(result) == 1
+        assert result[0].order_id == sample_order_data.order_id
+        sql = mock_db_service.fetch_all.call_args[0][0]
+        assert 'stock_code' in sql
 
     def test_update_order_success(self, order_repo, sample_order_data):
         """测试成功更新订单"""
@@ -1101,11 +1129,11 @@ class TestAccountRepository:
                 repo.crypto_utils = mock_crypto
                 return repo
 
-    def test_init_account_repository(self, account_repo):
+    def test_init_account_repository(self, account_repo, mock_crypto):
         """测试 AccountRepository 初始化"""
-        assert account_repo.service_container is not None
-        assert account_repo.event_bus is not None
-        assert account_repo.crypto_utils is not None
+        assert isinstance(account_repo.service_container, MagicMock)
+        assert isinstance(account_repo.event_bus, MagicMock)
+        assert account_repo.crypto_utils is mock_crypto
 
     def test_save_account_success(self, account_repo, sample_account_data):
         """测试成功保存账户"""
@@ -1372,7 +1400,9 @@ class TestRepositoryIntegration:
             }
 
             stock_info = repo.get_stock_info('600000')
-            assert stock_info is not None
+            assert stock_info.code == '600000'
+            assert stock_info.name == '浦发银行'
+            repo.data_manager.get_stock_info.assert_called_once_with('600000')
 
     def test_order_state_transitions(self, temp_dir, mock_logger):
         """测试订单状态转换"""

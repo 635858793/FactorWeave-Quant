@@ -124,4 +124,4 @@ class TestAggregateChunkContract:
         result = aggregator.aggregate_chunk(data, 0, 30, quality_level=8)
 
         assert isinstance(result, np.ndarray), type(result)
-        assert len(result) > 0
+        assert result.tolist() == [0, 11.5, 19.5, 27.5]  # step8聚合精确值

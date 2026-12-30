@@ -71,7 +71,7 @@ def test_stock_screener():
     
     if len(has_implementation) == len(required_methods):
         print(f"✓ 所有参数获取方法已正确实现")
-        return True
+        return
     else:
         assert False, "旧测试 return False 假通过(批次10改真失败)"
 
@@ -101,7 +101,7 @@ def test_sentiment_stock_selector():
             # 检查是否使用了 data_manager
             if 'self.data_manager' in body:
                 print(f"  ✓ 使用了 data_manager 进行真实筛选")
-            return True
+            return
         else:
             print(f"  ✗ select_stocks 仍有TODO")
             assert False, "旧测试 return False 假通过(批次10改真失败)"
@@ -132,7 +132,7 @@ def test_ai_alert():
         # 检查是否有条件比较逻辑
         if any(op in content for op in ['triggered =', 'operator ==', 'threshold']):
             print(f"  ✓ 包含条件检查逻辑")
-            return True
+            return
         else:
             print(f"  ✗ 缺少条件检查逻辑")
             assert False, "旧测试 return False 假通过(批次10改真失败)"
@@ -180,7 +180,7 @@ def test_plugin_yahoo_finance():
     
     if len(found) >= 4:
         print(f"  ✓ 插件核心方法已实现")
-        return True
+        return
     else:
         assert False, "旧测试 return False 假通过(批次10改真失败)"
 
@@ -207,7 +207,7 @@ def test_eastmoney_plugin():
         body = match.group(1).strip()
         if body and not '# TODO' in body and body != 'pass':
             print(f"  ✓ get_real_time_quotes 已实现")
-            return True
+            return
         else:
             print(f"  ✗ get_real_time_quotes 仍有TODO")
             assert False, "旧测试 return False 假通过(批次10改真失败)"
@@ -238,7 +238,7 @@ def test_ui_sentiment_monitor():
         body = match.group(1).strip()
         if body and not '# TODO' in body and body != 'pass':
             print(f"  ✓ _update_alert_threshold 已实现")
-            return True
+            return
         else:
             print(f"  ✗ _update_alert_threshold 仍有TODO")
             assert False, "旧测试 return False 假通过(批次10改真失败)"
@@ -280,7 +280,7 @@ def test_ui_multi_agent():
     
     if len(found) == len(methods):
         print(f"  ✓ 所有日志方法已实现")
-        return True
+        return
     else:
         assert False, "旧测试 return False 假通过(批次10改真失败)"
 
@@ -294,11 +294,11 @@ def test_system_monitor():
     file_path = "gui/widgets/performance/tabs/system_monitor_tab.py"
     if not os.path.exists(file_path):
         print(f"  ⚠ 文件不存在: {file_path}")
-        return True  # 可能重构了
+        return
     
     tree, content = analyze_file(file_path)
     if tree is None:
-        return True
+        return
     
     # 检查关键方法
     methods = ['refresh_data', 'refresh_metrics', 'export_alerts', 'refresh_recommendations', 'apply_recommendations', 'export_history']
@@ -314,7 +314,7 @@ def test_system_monitor():
     
     if len(found) >= 4:
         print(f"  ✓ 监控面板核心功能已实现")
-        return True
+        return
     else:
         print(f"  ✗ 缺少实现")
         assert False, "旧测试 return False 假通过(批次10改真失败)"
@@ -351,7 +351,7 @@ def test_main_window_coordinator():
     
     if len(found) >= 2:
         print(f"  ✓ 导入导出功能已实现")
-        return True
+        return
     else:
         print(f"  ✗ 缺少实现")
         assert False, "旧测试 return False 假通过(批次10改真失败)"

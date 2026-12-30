@@ -197,12 +197,18 @@ class TestRefreshSafety:
     def test_no_kdata_is_safe(self):
         """current_kdata=None 不抛异常"""
         w = _make_widget(None)
-        w._refresh_x_date_ticks()  # 不应抛异常
+        w._refresh_x_date_ticks()
+        w.indicator_ax.set_xticks.assert_not_called()
+        w.indicator_ax.set_xticklabels.assert_not_called()
+        w.price_ax.get_xlim.assert_not_called()
 
     def test_empty_kdata_is_safe(self):
         """空表不抛异常"""
         w = _make_widget(pd.DataFrame(columns=['datetime', 'close']))
         w._refresh_x_date_ticks()
+        w.indicator_ax.set_xticks.assert_not_called()
+        w.indicator_ax.set_xticklabels.assert_not_called()
+        w.price_ax.get_xlim.assert_not_called()
 
     def test_idempotent_double_call(self):
         """连续两次回调结果一致（_limit_xlim 二次 set_xlim 触发安全）"""

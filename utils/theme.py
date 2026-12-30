@@ -421,10 +421,11 @@ class ThemeManager(QObject):
         """获取当前主题"""
         return self._current_theme
 
-    def set_theme(self, theme_name: str):
+    def set_theme(self, theme_name: str) -> bool:
         row = self._get_theme_content(theme_name)
         if not row:
-            return
+            logger.error(f"主题不存在,未切换: {theme_name}")
+            return False
         type_, content, base_type = row
 
         # 根据数据库中的 base_type 设置主题枚举
@@ -496,6 +497,7 @@ class ThemeManager(QObject):
             QTimer.singleShot(50, self._refresh_all_widgets)
 
             logger.info(f"JSON主题切换: {theme_name} (base_type={base_type}, 异步刷新...)")
+        return True
 
     def get_theme_colors(self, theme: Optional[Theme] = None) -> Dict[str, Any]:
         """获取主题颜色
@@ -1087,9 +1089,10 @@ class ThemeManager(QObject):
     def add_theme(self, name, type_, content, origin='user'):
         self._upsert_theme(name, type_, content, origin)
 
-    def delete_theme(self, name):
+    def delete_theme(self, name) -> bool:
         with self.db.get_connection() as conn:
-            conn.execute('DELETE FROM themes WHERE name=?', (name,))
+            cur = conn.execute('DELETE FROM themes WHERE name=?', (name,))
+            return cur.rowcount > 0
 
     def rename_theme(self, old_name: str, new_name: str) -> bool:
         """重命名主题

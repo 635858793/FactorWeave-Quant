@@ -52,7 +52,7 @@ def test_process_single_batch_call_chain():
         assert len(ax.add_collection.call_args_list) > 0, "成交量渲染应添加集合"
 
         print("\n✅ 成交量渲染调用链测试通过！\n")
-        return True
+        return
 
     except AssertionError:
         raise
@@ -60,7 +60,7 @@ def test_process_single_batch_call_chain():
         print(f"\n❌ 成交量渲染调用链测试失败：{e}\n")
         import traceback
         traceback.print_exc()
-        return False
+        assert False, 'legacy return False'
 
 
 def test_render_moderngl_call_chain():
@@ -88,7 +88,7 @@ def test_render_moderngl_call_chain():
         print(f"  ✓ 每个颜色扩展为 4 个顶点颜色")
 
         print("\n✅ _render_moderngl 调用链测试通过！\n")
-        return True
+        return
 
     except AssertionError:
         raise
@@ -96,7 +96,7 @@ def test_render_moderngl_call_chain():
         print(f"\n❌ _render_moderngl 调用链测试失败：{e}\n")
         import traceback
         traceback.print_exc()
-        return False
+        assert False, 'legacy return False'
 
 
 def test_render_with_gpu_call_chain():
@@ -120,13 +120,13 @@ def test_render_with_gpu_call_chain():
         print("    5. moderngl_context.buffer(expanded_colors)")
 
         print("\n✅ _render_with_gpu 调用链测试通过！\n")
-        return True
+        return
 
     except Exception as e:
         print(f"\n❌ _render_with_gpu 调用链测试失败：{e}\n")
         import traceback
         traceback.print_exc()
-        return False
+        assert False, 'legacy return False'
 
 
 def test_gradient_color_call_chain():
@@ -167,7 +167,7 @@ def test_gradient_color_call_chain():
         assert len(ax.add_collection.call_args_list) > 0, "渲染后应添加集合"
 
         print("\n✅ 成交量颜色调用链测试通过！\n")
-        return True
+        return
 
     except AssertionError:
         raise
@@ -175,7 +175,7 @@ def test_gradient_color_call_chain():
         print(f"\n❌ 成交量颜色调用链测试失败：{e}\n")
         import traceback
         traceback.print_exc()
-        return False
+        assert False, 'legacy return False'
 
 
 def test_backend_selection_call_chain():
@@ -199,13 +199,13 @@ def test_backend_selection_call_chain():
             print(f"  ✓ {backend.name}: {name}")
 
         print("\n✅ 后端选择调用链测试通过！\n")
-        return True
+        return
 
     except Exception as e:
         print(f"\n❌ 后端选择调用链测试失败：{e}\n")
         import traceback
         traceback.print_exc()
-        return False
+        assert False, 'legacy return False'
 
 
 def main():

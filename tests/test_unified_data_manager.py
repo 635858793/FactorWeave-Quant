@@ -512,12 +512,16 @@ class TestUnifiedDataManager:
         assert info is None
 
     def test_search_stocks(self, data_manager, sample_stock_data):
-        """测试搜索股票"""
-        data_manager.add_stock(sample_stock_data)
-
-        results = data_manager.search_stocks('浦发')
-
-        assert isinstance(results, list)
+        """测试搜索股票：精确命中且关键词按字面处理"""
+        import pandas as pd
+        data_manager.get_stock_list = lambda: pd.DataFrame([
+            {'code': '600000', 'name': '浦发银行'},
+            {'code': '000001', 'name': '平安银行'},
+        ])
+        assert [r['code'] for r in data_manager.search_stocks('浦发')] == ['600000']
+        assert data_manager.search_stocks('不存在') == []
+        assert data_manager.search_stocks('.') == []
+        assert data_manager.search_stocks('(') == []
 
     def test_search_stocks_not_found(self, data_manager):
         """测试搜索不存在的股票"""
@@ -626,8 +630,18 @@ class TestUnifiedDataManager:
             time_range=365
         )
 
-        hash_value = hash(request)
-        assert isinstance(hash_value, int)
+        twin = DataRequest(request_id="other", symbol="600000",
+                           asset_type=AssetType.STOCK_A, data_type="kdata",
+                           period="D", time_range=365)
+        assert hash(request) == hash(twin)
+        assert len({request, twin}) == 1
+        other = DataRequest(request_id="x", symbol="600000",
+                            asset_type=AssetType.STOCK_A, data_type="kdata",
+                            period="W", time_range=365)
+        assert hash(request) != hash(other)
+        unhashable = DataRequest(request_id="y", symbol="600000",
+                                 parameters={'a': [1, 2], 'b': {'c': 1}})
+        assert isinstance(hash(unhashable), int)
 
     def test_cache_data_operations(self, data_manager):
         """测试缓存数据操作"""
@@ -820,18 +834,13 @@ class TestUnifiedDataManagerEdgeCases:
                             with patch('core.performance.cache_manager.MultiLevelCacheManager'):
                                 from core.services.unified_data_manager import UnifiedDataManager
 
-                                # 测试空路径时是否正确处理
-                                try:
-                                    manager = UnifiedDataManager(
-                                        service_container=mock_service_container,
-                                        event_bus=mock_event_bus
-                                    )
-                                    # 如果创建成功，检查conn是否为None
-                                    assert manager.conn is None or manager.conn is not None
-                                except AssertionError:
-                                    raise
-                                except Exception:
-                                    pass
+                                # 空路径契约: 构造不崩, 但 db_access 必须显式降级为 None
+                                # (UnifiedSQLiteAccess 对空路径 fail-closed 抛 ValueError 被捕获)
+                                manager = UnifiedDataManager(
+                                    service_container=mock_service_container,
+                                    event_bus=mock_event_bus
+                                )
+                                assert manager.db_access is None
 
     def test_concurrent_request_handling(self, temp_dir, mock_service_container, mock_event_bus):
         """测试并发请求处理"""

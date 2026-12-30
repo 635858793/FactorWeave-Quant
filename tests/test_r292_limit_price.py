@@ -107,7 +107,7 @@ class TestClassifyLimitUpDown:
     def test_gem_limit_up_20(self):
         closes, highs, lows = self._df_like(10.00, [12.00], '300750')
         lu, ld = classify_limit_up_down(closes, highs, lows, '300750')
-        assert lu[1]
+        assert lu[1] and not ld[1]
 
     def test_gem_10pct_not_limit(self):
         # 双创涨 10% 不是涨停（旧阈值误判）
@@ -130,7 +130,7 @@ class TestClassifyLimitUpDown:
         # 昨收 13.57 → 涨停价 四舍五入 round(13.57*1.1) = 14.93
         closes, highs, lows = self._df_like(13.57, [14.93])
         lu, ld = classify_limit_up_down(closes, highs, lows, '600519')
-        assert lu[1]
+        assert lu[1] and not ld[1]
 
     def test_first_bar_never_limit(self):
         closes, highs, lows = self._df_like(10.00, [11.00, 12.10])
@@ -140,12 +140,18 @@ class TestClassifyLimitUpDown:
     def test_bse_limit_30(self):
         closes, highs, lows = self._df_like(10.00, [13.00], '830001')
         lu, ld = classify_limit_up_down(closes, highs, lows, '830001')
-        assert lu[1]
+        assert lu[1] and not ld[1]
 
     def test_st_limit_5(self):
         closes, highs, lows = self._df_like(10.00, [10.50], '600001')
         lu, ld = classify_limit_up_down(closes, highs, lows, '600001', '*ST广夏')
-        assert lu[1]
+        assert lu[1] and not ld[1]
+
+    def test_st_one_cent_below_not_limit(self):
+        # ST 涨停价 10.50, 差一分 10.49 不算涨停
+        closes, highs, lows = self._df_like(10.00, [10.49], '600001')
+        lu, ld = classify_limit_up_down(closes, highs, lows, '600001', '*ST广夏')
+        assert not lu[1] and not ld[1]
 
     def test_st_main_board_no_name_not_limit(self):
         # 无名称时 ST 5% 涨停按主板 10% 判定 → 漏判（安全侧，不误判）

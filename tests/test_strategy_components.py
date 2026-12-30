@@ -91,17 +91,37 @@ class TestPythonSyntaxHighlighter(unittest.TestCase):
         self.assertIsNotNone(self.highlighter.rules)
         self.assertGreater(len(self.highlighter.rules), 0)
 
+    def _applied(self):
+        fmts = self.document.firstBlock().layout().additionalFormats()
+        return [(f.start, f.length,
+                 f.format.foreground().color().name(),
+                 f.format.fontItalic()) for f in fmts]
+
+    def _color(self, key):
+        return self.highlighter.formats[key].foreground().color().name()
+
     def test_keyword_highlight(self):
         self.document.setPlainText('def test(): pass')
         self.highlighter.rehighlight()
+        applied = self._applied()
+        # def(0,3) 与 pass(12,4) 必须真落 keyword 格式, 函数名落 function 格式
+        self.assertIn((0, 3, self._color('keyword'), False), applied)
+        self.assertIn((12, 4, self._color('keyword'), False), applied)
+        self.assertIn((4, 4, self._color('function'), False), applied)
 
     def test_string_highlight(self):
         self.document.setPlainText('x = "hello world"')
         self.highlighter.rehighlight()
+        applied = self._applied()
+        # 引号串整体(4,13)必须真落 string 格式, 不是只跑不崩
+        self.assertIn((4, 13, self._color('string'), False), applied)
 
     def test_comment_highlight(self):
         self.document.setPlainText('# This is a comment')
         self.highlighter.rehighlight()
+        applied = self._applied()
+        # 整行注释(0,19)必须真落 comment 格式且斜体
+        self.assertIn((0, 19, self._color('comment'), True), applied)
 
 
 class TestWorkflowStage(unittest.TestCase):

@@ -81,7 +81,7 @@ def test_strategy():
     
     assert isinstance(signals, list)
     assert all(hasattr(sg, 'signal_type') or isinstance(sg, dict) for sg in signals)
-    return len(signals) > 0
+    assert (len(signals) > 0); return
 
 if __name__ == "__main__":
     try:

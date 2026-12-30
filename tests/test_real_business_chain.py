@@ -17,7 +17,7 @@ from unittest.mock import MagicMock, patch
 import json
 
 
-def test_p0_1_real_business_chain():
+def _check_p0_1_real_business_chain():
     """P0-1 真实业务调用链验证：持仓同步机制"""
     print('=' * 70)
     print('P0-1: 真实业务调用链性能验证 - 持仓同步机制')
@@ -123,7 +123,7 @@ def test_p0_1_real_business_chain():
         return None
 
 
-def test_p0_2_real_business_chain():
+def _check_p0_2_real_business_chain():
     """P0-2 真实业务调用链验证：风控检查响应"""
     print('=' * 70)
     print('P0-2: 真实业务调用链性能验证 - 风控检查响应')
@@ -241,7 +241,7 @@ def test_p0_2_real_business_chain():
         return None
 
 
-def test_p0_3_real_business_chain():
+def _check_p0_3_real_business_chain():
     """P0-3 真实业务调用链验证：VWAP成交模型"""
     print('=' * 70)
     print('P0-3: 真实业务调用链性能验证 - VWAP成交模型')
@@ -428,9 +428,9 @@ if __name__ == '__main__':
     
     analyze_system_framework()
     
-    p0_1_result = test_p0_1_real_business_chain()
-    p0_2_result = test_p0_2_real_business_chain()
-    p0_3_result = test_p0_3_real_business_chain()
+    p0_1_result = _check_p0_1_real_business_chain()
+    p0_2_result = _check_p0_2_real_business_chain()
+    p0_3_result = _check_p0_3_real_business_chain()
     
     identify_issues_and_optimize()
     
@@ -441,3 +441,33 @@ if __name__ == '__main__':
     print(f'P0-2 风控检查: {p0_2_result:.4f}ms/次' if p0_2_result else 'P0-2: 测试失败')
     print(f'P0-3 VWAP模型: {p0_3_result:.4f}ms/次' if p0_3_result else 'P0-3: 测试失败')
     print('=' * 70)
+
+
+def test_p0_1_real_business_chain():
+    # N4: 数据返回值改断言(原函数改 _check_* 供脚本调用)
+    result = _check_p0_1_real_business_chain()
+    assert result is not None
+    if isinstance(result,(int,float)):
+        assert result == result and result >= 0
+    else:
+        assert len(result) > 0
+
+
+def test_p0_2_real_business_chain():
+    # N4: 数据返回值改断言(原函数改 _check_* 供脚本调用)
+    result = _check_p0_2_real_business_chain()
+    assert result is not None
+    if isinstance(result,(int,float)):
+        assert result == result and result >= 0
+    else:
+        assert len(result) > 0
+
+
+def test_p0_3_real_business_chain():
+    # N4: 数据返回值改断言(原函数改 _check_* 供脚本调用)
+    result = _check_p0_3_real_business_chain()
+    assert result is not None
+    if isinstance(result,(int,float)):
+        assert result == result and result >= 0
+    else:
+        assert len(result) > 0

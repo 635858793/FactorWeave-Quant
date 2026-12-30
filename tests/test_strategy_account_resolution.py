@@ -53,7 +53,7 @@ def test_strategy_manager_with_service():
             logger.info("正确返回 None（策略不存在）")
         else:
             logger.error("❌ 应该返回 None")
-            return False
+            assert False, 'legacy return False'
         
         # 测试获取所有策略
         logger.info("\n测试 3: 获取所有策略")
@@ -72,19 +72,21 @@ def test_strategy_manager_with_service():
                 logger.info(f"   默认账号: {strategy.default_account_id}")
             else:
                 logger.error("❌ 获取策略失败")
-                return False
+                assert False, 'legacy return False'
         
         logger.info("=" * 60)
         logger.info("StrategyManager 测试通过")
         logger.info("=" * 60)
         
-        return True
+        return
         
+    except AssertionError:
+        raise
     except Exception as e:
         logger.error(f"❌ 测试失败: {e}")
         import traceback
         traceback.print_exc()
-        return False
+        assert False, 'legacy return False'
 
 
 def test_account_resolution_with_strategy():
@@ -135,13 +137,13 @@ def test_account_resolution_with_strategy():
         logger.info("订单执行器测试通过")
         logger.info("=" * 60)
         
-        return True
+        return
         
     except Exception as e:
         logger.error(f"❌ 测试失败: {e}")
         import traceback
         traceback.print_exc()
-        return False
+        assert False, 'legacy return False'
 
 
 def main():

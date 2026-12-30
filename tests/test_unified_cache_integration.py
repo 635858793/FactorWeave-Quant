@@ -186,8 +186,11 @@ class TestUnifiedCacheIntegration:
         
         stats = cache.get_stats()
         
-        assert stats is not None
         assert isinstance(stats, dict)
+        l1 = stats['l1_memory']
+        assert l1['entry_count'] == 2
+        assert l1['misses'] >= 1 and l1['hits'] >= 2
+        assert abs(l1['hit_rate'] - l1['hits'] / (l1['hits'] + l1['misses'])) < 1e-9
 
 
 class TestCacheFallback:

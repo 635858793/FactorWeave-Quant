@@ -91,14 +91,14 @@ class TestTradingPanelRegression:
 
             if price is None:
                 logger.warning(f"无法获取{test_symbol}的实时价格，可能是市场未开盘")
-                return True
+                return
 
             if price <= 0:
                 logger.error(f"获取的价格无效: {price}")
                 assert False, "旧测试 return False 假通过(批次10改真失败)"
 
             logger.info(f"成功获取{test_symbol}的实时价格: {price}")
-            return True
+            return
 
         except AssertionError:
             raise
@@ -143,7 +143,7 @@ class TestTradingPanelRegression:
                 logger.info(f"资金充足，预期可以买入（需要: {required_funds}, 可用: {portfolio.available_cash}）")
 
             logger.info("交易确认和资金验证功能正常")
-            return True
+            return
 
         except AssertionError:
             raise
@@ -172,10 +172,10 @@ class TestTradingPanelRegression:
 
             if quote is None:
                 logger.warning(f"无法获取{test_symbol}的行情，可能是市场未开盘")
-                return True
+                return
 
             logger.info(f"成功获取{test_symbol}的行情: {quote}")
-            return True
+            return
 
         except AssertionError:
             raise
@@ -220,7 +220,7 @@ class TestTradingPanelRegression:
                 assert False, "旧测试 return False 假通过(批次10改真失败)"
 
             logger.info("价格输入和订单类型选择功能正常")
-            return True
+            return
 
         except AssertionError:
             raise
@@ -264,7 +264,7 @@ class TestTradingPanelRegression:
                 assert False, "旧测试 return False 假通过(批次10改真失败)"
 
             logger.info("事件驱动刷新机制正常")
-            return True
+            return
 
         except AssertionError:
             raise
@@ -294,7 +294,7 @@ class TestTradingPanelRegression:
             logger.info(f"清空持仓结果: {success}, {message}")
 
             logger.info("清空持仓功能正常")
-            return True
+            return
 
         except AssertionError:
             raise
@@ -328,7 +328,7 @@ class TestTradingPanelRegression:
             logger.info(f"当前活跃订单数量: {len(orders)}")
 
             logger.info("订单状态跟踪功能正常")
-            return True
+            return
 
         except AssertionError:
             raise
@@ -359,7 +359,7 @@ class TestTradingPanelRegression:
             logger.info(f"撤销订单结果: {success}, {message}")
 
             logger.info("交易撤销功能正常")
-            return True
+            return
 
         except AssertionError:
             raise
@@ -390,7 +390,7 @@ class TestTradingPanelRegression:
                 assert False, "旧测试 return False 假通过(批次10改真失败)"
 
             logger.info("用户体验细节功能正常")
-            return True
+            return
 
         except AssertionError:
             raise
