@@ -142,15 +142,15 @@ class QualityScoreGauge(QWidget):
     def __init__(self, title: str, parent=None):
         super().__init__(parent)
         self.title = title
-        self.score = 0.0
+        self.score = None  # 未评估, 不以0冒充实测
         self.target_score = 0.8
         self.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
         self.setMinimumSize(120, 120)
         self.setMaximumSize(120, 120)
 
-    def set_score(self, score: float):
-        """设置评分"""
-        self.score = max(0.0, min(1.0, score))
+    def set_score(self, score):
+        """设置评分; None=未评估未知态"""
+        self.score = None if score is None else max(0.0, min(1.0, score))
         self.update()
 
     def set_target(self, target: float):
@@ -173,6 +173,14 @@ class QualityScoreGauge(QWidget):
         painter.setPen(self._TARGET_PEN)
         painter.drawArc(rect, 90 * 16 - target_angle, 10 * 16)
 
+        if self.score is None:
+            painter.setPen(self._TEXT_PEN)
+            painter.setFont(self._FONT_VALUE)
+            painter.drawText(rect, Qt.AlignCenter, "未评估")
+            painter.setFont(self._FONT_TITLE)
+            title_rect = rect.adjusted(0, rect.height() + 5, 0, rect.height() + 25)
+            painter.drawText(title_rect, Qt.AlignCenter, self.title)
+            return
         score_angle = int(self.score * 360 * 16)
 
         if self.score >= self.target_score:
@@ -557,7 +565,7 @@ class DataQualityControlCenter(QWidget):
         # 状态栏
         status_layout = QHBoxLayout()
 
-        self.quality_status_label = QLabel("🟢 数据质量良好")
+        self.quality_status_label = QLabel("⚪ 暂无数据/未扫描")
         self.quality_status_label.setStyleSheet("""
             QLabel {
                 background-color: #d4edda;
@@ -891,12 +899,17 @@ class DataQualityControlCenter(QWidget):
                     'uniqueness': QualityMetricType.UNIQUENESS
                 }
 
+                _got = False
                 for metric_name, value in metrics_data.items():
                     if metric_name in metric_type_map:
                         metric_type = metric_type_map[metric_name]
-                        if metric_type in self.quality_metrics:
+                        if value is None:
+                            self.quality_metrics.pop(metric_type, None)
+                        elif metric_type in self.quality_metrics:
                             self.quality_metrics[metric_type].value = value
-                            self.quality_metrics[metric_type].timestamp = datetime.now()
+                            _got = True
+                if _got:
+                    self._last_scan_at = datetime.now()
             else:
                 pass
         except Exception as e:
@@ -908,9 +921,10 @@ class DataQualityControlCenter(QWidget):
     def update_quality_gauges(self):
         """更新质量仪表盘"""
         # 计算整体质量评分
-        if self.quality_metrics:
-            overall_score = sum(metric.value for metric in self.quality_metrics.values()) / len(self.quality_metrics)
-            self.overall_gauge.set_score(overall_score)
+        _vals = [m.value for m in self.quality_metrics.values() if m.value is not None]
+        # 分母固定全部6维,缺失不缩水满分;覆盖率单独披露
+        self._metric_coverage = len(_vals) / 6
+        self.overall_gauge.set_score(sum(_vals) / 6 if _vals else None)
 
         # 更新各项指标仪表盘
         gauge_mapping = {
@@ -920,10 +934,12 @@ class DataQualityControlCenter(QWidget):
             QualityMetricType.VALIDITY: self.validity_gauge,
             QualityMetricType.UNIQUENESS: self.uniqueness_gauge
         }
+        if hasattr(self, 'timeliness_gauge'):
+            gauge_mapping[QualityMetricType.TIMELINESS] = self.timeliness_gauge
 
         for metric_type, gauge in gauge_mapping.items():
-            if metric_type in self.quality_metrics:
-                gauge.set_score(self.quality_metrics[metric_type].value)
+            gauge.set_score(self.quality_metrics[metric_type].value
+                            if metric_type in self.quality_metrics else None)
 
     def update_overview_stats(self):
         """更新概览统计（使用真实数据）"""
@@ -949,11 +965,21 @@ class DataQualityControlCenter(QWidget):
         active_rules = len([rule for rule in self.quality_rules if rule.enabled])
         self.active_rules_label.setText(str(active_rules))
 
-        # 最后扫描时间
-        self.last_scan_time_label.setText(datetime.now().strftime("%H:%M:%S"))
-
-        # 更新状态
-        if unresolved_issues == 0:
+        # 最后扫描时间: 无指标=未扫描, 不编造当前时间
+        _has_metrics = any(m.value is not None for m in getattr(self, 'quality_metrics', {}).values())
+        if not _has_metrics:
+            self.last_scan_time_label.setText("未扫描")
+            self.quality_status_label.setText("⚪ 暂无数据/未扫描")
+            return
+        _scan = getattr(self, '_last_scan_at', None)
+        self.last_scan_time_label.setText(
+            _scan.strftime("%H:%M:%S") if _scan else "未扫描")
+        _cov = getattr(self, '_metric_coverage', 0)
+        _vals = [m.value for m in self.quality_metrics.values() if m.value is not None]
+        _score = sum(_vals) / 6 if _vals else None
+        # 绿灯须覆盖全+规则已接入+分数达标,零issue alone不够(可能无异常源)
+        if unresolved_issues == 0 and _cov >= 1 and active_rules > 0 \
+                and _score is not None and _score >= 0.8:
             self.quality_status_label.setText("🟢 数据质量优秀")
             self.quality_status_label.setStyleSheet("""
                 QLabel {
@@ -964,6 +990,12 @@ class DataQualityControlCenter(QWidget):
                     font-weight: bold;
                 }
             """)
+        elif _cov < 1 or active_rules == 0:
+            self.quality_status_label.setText(
+                f"⚪ 覆盖不全/规则未接入（覆盖{_cov:.0%}）")
+            self.quality_status_label.setStyleSheet(
+                "QLabel {background-color:#e2e3e5;color:#383d41;padding:5px 10px;"
+                "border-radius:3px;font-weight:bold;}")
         elif unresolved_issues <= 5:
             self.quality_status_label.setText("🟡 数据质量良好")
             self.quality_status_label.setStyleSheet("""
@@ -1664,6 +1696,8 @@ class DataQualityControlCenter(QWidget):
             }
 
             for metric_name, value in metrics_data.items():
+                if value is None:
+                    continue  # 未评估不建指标, 防全None字典冒充已扫描
                 if metric_name in metric_type_map:
                     metric_type = metric_type_map[metric_name]
                     metric = QualityMetric(

@@ -640,11 +640,13 @@ class IntelligentConfigWidget(QWidget):
 
             if reply == QMessageBox.Yes:
                 # 应用推荐的配置变更
-                self.config_manager.update_import_task(
+                _ok = self.config_manager.update_import_task(
                     recommendation.config_id,
                     **recommendation.recommended_changes
                 )
-
+                if not _ok:
+                    self.show_error_message("应用推荐失败", "任务不存在或更新被拒绝，未应用")
+                    return
                 self.show_info_message("成功", "推荐已应用")
                 self.recommendation_applied.emit(recommendation.config_id, recommendation.recommendation_id)
 

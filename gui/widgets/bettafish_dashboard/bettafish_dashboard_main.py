@@ -236,7 +236,7 @@ class BettaFishDashboard(QWidget):
                 if hasattr(panel, 'update_data'):
                     panel.update_data()
 
-            self.last_update_label.setText(f"\u6700\u540e\u66f4\u65b0\uff1a{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+            self.last_update_label.setText(f"刷新尝试：{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}（各面板数据时间见其标记）")
 
             self._update_status_indicators()
 

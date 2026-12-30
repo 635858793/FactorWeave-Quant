@@ -153,7 +153,7 @@ class RiskAssessmentPanel(QWidget):
         title_layout.addWidget(title_label)
         
         # 风险状态指示器
-        self.risk_status_label = QLabel("● 风险监控中")
+        self.risk_status_label = QLabel("○ 风险监控状态未知/未检测")
         self.risk_status_label.setStyleSheet("color: green; font-weight: bold;")
         title_layout.addWidget(self.risk_status_label)
         
@@ -450,7 +450,7 @@ class RiskAssessmentPanel(QWidget):
 
     def _update_detail_metrics(self):
         """更新详细指标"""
-        if not self._risk_data:
+        if not self._risk_data or self._risk_data.get('data_available') is False:
             self.var_label.setText("暂无数据")
             self.max_drawdown_label.setText("暂无数据")
             self.sharpe_ratio_label.setText("暂无数据")
@@ -464,12 +464,11 @@ class RiskAssessmentPanel(QWidget):
             self.breakdown_chart.setText("暂无风险数据")
             return
 
-        self.var_label.setText(f"{self._risk_data.get('var_95', 0):.2f}%")
-        self.max_drawdown_label.setText(f"{self._risk_data.get('max_drawdown', 0):.2f}%")
-        self.sharpe_ratio_label.setText(f"{self._risk_data.get('sharpe_ratio', 0):.2f}")
-        self.volatility_label.setText(f"{self._risk_data.get('volatility', 0):.2f}%")
-        self.correlation_label.setText(f"{self._risk_data.get('correlation', 0):.2f}")
-        self.concentration_label.setText(f"{self._risk_data.get('concentration', 0):.2f}%")
+        def _fmt(k,suf=''):
+            v=self._risk_data.get(k); return f"{v:.2f}{suf}" if isinstance(v,(int,float)) else "未评估"
+        self.var_label.setText(_fmt('var_95','%')); self.max_drawdown_label.setText(_fmt('max_drawdown','%'))
+        self.sharpe_ratio_label.setText(_fmt('sharpe_ratio')); self.volatility_label.setText(_fmt('volatility','%'))
+        self.correlation_label.setText(_fmt('correlation')); self.concentration_label.setText(_fmt('concentration','%'))
 
         risk_types = ["market_risk", "liquidity_risk", "credit_risk", "operational_risk", "concentration_risk"]
         risk_names = ["市场风险", "流动性风险", "信用风险", "操作风险", "集中度风险"]
@@ -479,7 +478,10 @@ class RiskAssessmentPanel(QWidget):
                 risk_level = self._risk_data[risk_type]
                 label = self.status_checks[risk_names[i]]
 
-                if risk_level == "low":
+                if risk_level == "unknown":
+                    label.setText("未知")
+                    label.setStyleSheet("color: gray;")
+                elif risk_level == "low":
                     label.setText("正常")
                     label.setStyleSheet("color: green;")
                 elif risk_level == "medium":
@@ -495,14 +497,19 @@ class RiskAssessmentPanel(QWidget):
 
     def _update_detail_table(self):
         """更新详细指标表格"""
-        if self._risk_data:
+        if self._risk_data and self._risk_data.get('data_available') is not False:
+            def _lvl(k,hi,mid):
+                v=self._risk_data.get(k)
+                return "未评估" if not isinstance(v,(int,float)) else ("高" if v>=hi else "中等" if v>=mid else "低")
+            def _val(k,suf=''):
+                v=self._risk_data.get(k); return f"{v:.2f}{suf}" if isinstance(v,(int,float)) else "未评估"
             metrics = [
-                ("VaR (95%)", f"{self._risk_data.get('var_95', 0):.2f}%", "低"),
-                ("最大回撤", f"{self._risk_data.get('max_drawdown', 0):.2f}%", "低"),
-                ("夏普比率", f"{self._risk_data.get('sharpe_ratio', 0):.2f}", "良好"),
-                ("波动率", f"{self._risk_data.get('volatility', 0):.2f}%", "中等"),
-                ("相关性", f"{self._risk_data.get('correlation', 0):.2f}", "低"),
-                ("集中度", f"{self._risk_data.get('concentration', 0):.2f}%", "中等")
+                ("VaR (95%)", _val('var_95','%'), _lvl('var_95',5,2)),
+                ("最大回撤", _val('max_drawdown','%'), _lvl('max_drawdown',20,10)),
+                ("夏普比率", _val('sharpe_ratio'), "未评估" if not isinstance(self._risk_data.get('sharpe_ratio'),(int,float)) else ("良好" if self._risk_data['sharpe_ratio']>=1 else "中等" if self._risk_data['sharpe_ratio']>=0 else "高")),
+                ("波动率", _val('volatility','%'), _lvl('volatility',40,20)),
+                ("相关性", _val('correlation'), _lvl('correlation',0.8,0.5)),
+                ("集中度", _val('concentration','%'), _lvl('concentration',50,25)),
             ]
             
             self.detail_table.setRowCount(len(metrics))
@@ -525,11 +532,13 @@ class RiskAssessmentPanel(QWidget):
             self.breakdown_chart.setText("暂无风险数据")
             return
 
-        market_pct = self._risk_data.get('market_risk_pct', 0)
-        liquidity_pct = self._risk_data.get('liquidity_risk_pct', 0)
-        credit_pct = self._risk_data.get('credit_risk_pct', 0)
-        operational_pct = self._risk_data.get('operational_risk_pct', 0)
-        concentration_pct = self._risk_data.get('concentration_risk_pct', 0)
+        if not self._risk_data.get('breakdown_available'):
+            self.breakdown_chart.setText("风险分解未评估"); return
+        market_pct = self._risk_data.get('market_risk_pct') or 0
+        liquidity_pct = self._risk_data.get('liquidity_risk_pct') or 0
+        credit_pct = self._risk_data.get('credit_risk_pct') or 0
+        operational_pct = self._risk_data.get('operational_risk_pct') or 0
+        concentration_pct = self._risk_data.get('concentration_risk_pct') or 0
 
         def bar_chart(value):
             blocks = min(20, int(value / 5))

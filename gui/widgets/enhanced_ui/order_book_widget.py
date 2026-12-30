@@ -594,14 +594,27 @@ class OrderBookWidget(QWidget):
             return
 
         try:
-            # 计算各种指标
+            # 计算各种指标;零价/NaN/负量是坏盘口,不得显示0.000冒充真实价差
+            import math as _math
+            def _ok(levels):
+                return all(_math.isfinite(float(l.get('price', 0))) and float(l.get('price', 0)) > 0
+                           and _math.isfinite(float(l.get('volume', 0))) and float(l.get('volume', 0)) >= 0
+                           for l in levels[:10])
+            if not _ok(bids) or not _ok(asks):
+                for _k in self.metrics_labels:
+                    self.metrics_labels[_k].setText("--")
+                return
             best_bid = bids[0]['price']
             best_ask = asks[0]['price']
+            if best_ask < best_bid:  # 交叉盘口坏数据
+                for _k in self.metrics_labels:
+                    self.metrics_labels[_k].setText("--")
+                return
 
             # 买卖比
             total_bid_volume = sum(bid['volume'] for bid in bids[:10])
             total_ask_volume = sum(ask['volume'] for ask in asks[:10])
-            buy_sell_ratio = total_bid_volume / total_ask_volume if total_ask_volume > 0 else 0
+            buy_sell_ratio = total_bid_volume / total_ask_volume if total_ask_volume > 0 else None
 
             # 价差
             spread = best_ask - best_bid
@@ -610,7 +623,8 @@ class OrderBookWidget(QWidget):
             mid_price = (best_bid + best_ask) / 2
 
             # 不平衡度
-            imbalance = (total_bid_volume - total_ask_volume) / (total_bid_volume + total_ask_volume) * 100
+            imbalance = ((total_bid_volume - total_ask_volume) / (total_bid_volume + total_ask_volume) * 100
+                         if (total_bid_volume + total_ask_volume) > 0 else None)
 
             # 深度强度（前5档的平均量）
             depth_strength = (sum(bid['volume'] for bid in bids[:5]) +
@@ -627,18 +641,25 @@ class OrderBookWidget(QWidget):
             order_flow_imbalance = self._calculate_order_flow_imbalance(bids, asks)
 
             # 更新显示
-            self.metrics_labels['buy_sell_ratio'].setText(f"{buy_sell_ratio:.2f}")
+            self.metrics_labels['buy_sell_ratio'].setText(
+                f"{buy_sell_ratio:.2f}" if buy_sell_ratio is not None else "--")
             self.metrics_labels['spread'].setText(f"{spread:.{self.price_precision}f}")
             self.metrics_labels['mid_price'].setText(f"{mid_price:.{self.price_precision}f}")
-            self.metrics_labels['imbalance'].setText(f"{imbalance:.1f}%")
+            self.metrics_labels['imbalance'].setText(
+                f"{imbalance:.1f}%" if imbalance is not None else "--")
             self.metrics_labels['depth_strength'].setText(f"{depth_strength:,.0f}")
-            self.metrics_labels['price_impact'].setText(f"{price_impact:.{self.price_precision}f}")
+            self.metrics_labels['price_impact'].setText(
+                f"{price_impact:.{self.price_precision}f}" if price_impact is not None else "--")
             
             # 更新新指标显示
-            self.metrics_labels['vwap'].setText(f"{vwap:.{self.price_precision}f}")
-            self.metrics_labels['twap'].setText(f"{twap:.{self.price_precision}f}")
-            self.metrics_labels['buy_sell_pressure'].setText(f"{buy_sell_pressure:.2f}")
-            self.metrics_labels['order_flow_imbalance'].setText(f"{order_flow_imbalance:.2f}")
+            self.metrics_labels['vwap'].setText(
+                f"{vwap:.{self.price_precision}f}" if vwap is not None else "--")
+            self.metrics_labels['twap'].setText(
+                f"{twap:.{self.price_precision}f}" if twap is not None else "--")
+            self.metrics_labels['buy_sell_pressure'].setText(
+                f"{buy_sell_pressure:.2f}" if buy_sell_pressure is not None else "--")
+            self.metrics_labels['order_flow_imbalance'].setText(
+                f"{order_flow_imbalance:.2f}" if order_flow_imbalance is not None else "--")
 
         except Exception as e:
             logger.error(f"计算分析指标失败: {e}")
@@ -648,7 +669,7 @@ class OrderBookWidget(QWidget):
         try:
             # 简化的价格影响计算
             if not bids or not asks:
-                return 0.0
+                return None  # 无盘口未知,不冒充完全平衡
 
             best_bid = bids[0]['price']
             best_ask = asks[0]['price']
@@ -665,15 +686,14 @@ class OrderBookWidget(QWidget):
                 total_cost += take_volume * ask['price']
                 remaining_volume -= take_volume
 
-            if volume > 0:
+            if volume > 0 and remaining_volume <= 0:
                 avg_price = total_cost / volume
                 return avg_price - best_ask
-
-            return 0.0
+            return None  # 深度不足/量无效未知,不报0冲击
 
         except Exception as e:
             logger.error(f"计算价格影响失败: {e}")
-            return 0.0
+            return None
 
     def _update_stats(self):
         """更新统计信息"""
@@ -687,22 +707,19 @@ class OrderBookWidget(QWidget):
         total_bid_volume = sum(bid['volume'] for bid in bids)
         total_ask_volume = sum(ask['volume'] for ask in asks)
 
-        # 加权平均价格
-        if bids:
-            weighted_bid_price = sum(bid['price'] * bid['volume'] for bid in bids) / total_bid_volume
-        else:
-            weighted_bid_price = 0
-
-        if asks:
-            weighted_ask_price = sum(ask['price'] * ask['volume'] for ask in asks) / total_ask_volume
-        else:
-            weighted_ask_price = 0
+        # 加权平均价格;零量/无盘口未知,不显示0.000
+        weighted_bid_price = (sum(bid['price'] * bid['volume'] for bid in bids) / total_bid_volume
+                              if bids and total_bid_volume > 0 else None)
+        weighted_ask_price = (sum(ask['price'] * ask['volume'] for ask in asks) / total_ask_volume
+                              if asks and total_ask_volume > 0 else None)
 
         # 更新显示
         self.total_bid_volume.setText(f"总买量: {total_bid_volume:,.0f}")
         self.total_ask_volume.setText(f"总卖量: {total_ask_volume:,.0f}")
-        self.weighted_bid_price.setText(f"加权买价: {weighted_bid_price:.{self.price_precision}f}")
-        self.weighted_ask_price.setText(f"加权卖价: {weighted_ask_price:.{self.price_precision}f}")
+        self.weighted_bid_price.setText(
+            f"加权买价: {weighted_bid_price:.{self.price_precision}f}" if weighted_bid_price else "加权买价: --")
+        self.weighted_ask_price.setText(
+            f"加权卖价: {weighted_ask_price:.{self.price_precision}f}" if weighted_ask_price else "加权卖价: --")
 
         # 更新时间
         current_time = datetime.now().strftime("%H:%M:%S")
@@ -737,7 +754,7 @@ class OrderBookWidget(QWidget):
         """计算流动性评分"""
         try:
             if not bids or not asks:
-                return 0.0
+                return None  # 无盘口未知,不冒充完全平衡
 
             # 基于订单簿深度和数量的流动性评分
             total_volume = sum(bid['volume'] for bid in bids) + sum(ask['volume'] for ask in asks)
@@ -749,13 +766,13 @@ class OrderBookWidget(QWidget):
 
         except Exception as e:
             logger.error(f"计算流动性评分失败: {e}")
-            return 0.0
+            return None  # 样本不足/失败未知,不报0低波动/零流动性
 
     def _calculate_volatility_indicator(self) -> float:
         """计算波动性指标"""
         try:
             if len(self.historical_snapshots) < 2:
-                return 0.0
+                return None  # 样本不足/失败未知,不报0低波动/零流动性
 
             # 基于历史快照计算价格波动
             recent_snapshots = self.historical_snapshots[-10:]  # 最近10个快照
@@ -771,17 +788,17 @@ class OrderBookWidget(QWidget):
                     mid_prices.append(mid_price)
 
             if len(mid_prices) < 2:
-                return 0.0
+                return None  # 样本不足/失败未知,不报0低波动/零流动性
 
             # 计算价格变化的标准差
             price_changes = [abs(mid_prices[i] - mid_prices[i-1]) for i in range(1, len(mid_prices))]
-            volatility = np.std(price_changes) if price_changes else 0.0
+            volatility = np.std(price_changes) if price_changes else None
 
             return volatility
 
         except Exception as e:
             logger.error(f"计算波动性指标失败: {e}")
-            return 0.0
+            return None  # 样本不足/失败未知,不报0低波动/零流动性
 
     def _calculate_market_pressure(self, bids: List[Dict], asks: List[Dict]) -> str:
         """计算市场压力"""
@@ -792,7 +809,9 @@ class OrderBookWidget(QWidget):
             total_bid_volume = sum(bid['volume'] for bid in bids[:5])  # 前5档
             total_ask_volume = sum(ask['volume'] for ask in asks[:5])
 
-            ratio = total_bid_volume / total_ask_volume if total_ask_volume > 0 else 0
+            if total_ask_volume <= 0 or total_bid_volume < 0:
+                return "未知"
+            ratio = total_bid_volume / total_ask_volume
 
             if ratio > 1.5:
                 return "买盘压力"
@@ -819,7 +838,7 @@ class OrderBookWidget(QWidget):
         """
         try:
             if not bids or not asks:
-                return 0.0
+                return None  # 无盘口未知,不冒充完全平衡
             
             # 获取时间窗口内的历史快照
             cutoff_time = datetime.now() - timedelta(seconds=time_window)
@@ -833,7 +852,7 @@ class OrderBookWidget(QWidget):
                 total_value = sum(bid['price'] * bid['volume'] for bid in bids)
                 total_value += sum(ask['price'] * ask['volume'] for ask in asks)
                 total_volume = sum(bid['volume'] for bid in bids) + sum(ask['volume'] for ask in asks)
-                return total_value / total_volume if total_volume > 0 else 0.0
+                return total_value / total_volume if total_volume > 0 else None
             
             # 使用历史快照计算VWAP
             total_value = 0.0
@@ -852,11 +871,11 @@ class OrderBookWidget(QWidget):
                     total_value += ask['price'] * ask['volume']
                     total_volume += ask['volume']
             
-            return total_value / total_volume if total_volume > 0 else 0.0
+            return total_value / total_volume if total_volume > 0 else None
         
         except Exception as e:
             logger.error(f"计算VWAP失败: {e}")
-            return 0.0
+            return None
 
     def _calculate_twap(self, time_window: int = 300) -> float:
         """
@@ -870,7 +889,7 @@ class OrderBookWidget(QWidget):
         """
         try:
             if len(self.historical_snapshots) < 2:
-                return 0.0
+                return None  # 快照不足未知,不显示0.000
             
             # 获取时间窗口内的历史快照
             cutoff_time = datetime.now() - timedelta(seconds=time_window)
@@ -880,7 +899,7 @@ class OrderBookWidget(QWidget):
             ]
             
             if not relevant_snapshots:
-                return 0.0
+                return None  # 快照不足未知,不显示0.000
             
             # 计算每个快照的中间价
             mid_prices = []
@@ -894,7 +913,7 @@ class OrderBookWidget(QWidget):
                     mid_prices.append(mid_price)
             
             if not mid_prices:
-                return 0.0
+                return None  # 快照不足未知,不显示0.000
             
             # 计算时间加权平均价
             total_weighted_price = 0.0
@@ -910,7 +929,7 @@ class OrderBookWidget(QWidget):
         
         except Exception as e:
             logger.error(f"计算TWAP失败: {e}")
-            return 0.0
+            return None  # 快照不足未知,不显示0.000
 
     def _calculate_buy_sell_pressure(self, bids: List[Dict], asks: List[Dict]) -> float:
         """
@@ -925,14 +944,14 @@ class OrderBookWidget(QWidget):
         """
         try:
             if not bids or not asks:
-                return 0.0
+                return None  # 无盘口未知,不冒充完全平衡
             
             total_bid_volume = sum(bid['volume'] for bid in bids)
             total_ask_volume = sum(ask['volume'] for ask in asks)
             
             total_volume = total_bid_volume + total_ask_volume
             if total_volume == 0:
-                return 0.0
+                return None
             
             # 买卖压力指数
             pressure = (total_bid_volume - total_ask_volume) / total_volume
@@ -940,7 +959,7 @@ class OrderBookWidget(QWidget):
         
         except Exception as e:
             logger.error(f"计算买卖压力指数失败: {e}")
-            return 0.0
+            return None
 
     def _calculate_order_flow_imbalance(self, bids: List[Dict], asks: List[Dict]) -> float:
         """
@@ -955,14 +974,14 @@ class OrderBookWidget(QWidget):
         """
         try:
             if not bids or not asks:
-                return 0.0
+                return None  # 无盘口未知,不冒充完全平衡
             
             total_bid_volume = sum(bid['volume'] for bid in bids)
             total_ask_volume = sum(ask['volume'] for ask in asks)
             
             total_volume = total_bid_volume + total_ask_volume
             if total_volume == 0:
-                return 0.0
+                return None
             
             # 订单流不平衡度
             imbalance = abs(total_bid_volume - total_ask_volume) / total_volume
@@ -970,7 +989,7 @@ class OrderBookWidget(QWidget):
         
         except Exception as e:
             logger.error(f"计算订单流不平衡度失败: {e}")
-            return 0.0
+            return None
 
     def _export_data(self):
         """导出订单簿数据"""

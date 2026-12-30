@@ -817,17 +817,23 @@ class ModernSystemMonitorTab(QWidget):
 
         try:
             risk_status = data.get('risk_status')
-            risk_alerts = data.get('risk_alerts', [])
+            risk_alerts = data.get('risk_alerts', [])  # None=查询失败未评估
 
             # 更新风险监控状态
             if "风险监控状态" in self.cards:
-                if risk_status and risk_status.get('monitoring_status') == 'active':
+                _ms = (risk_status or {}).get('monitoring_status')
+                if _ms == 'active' and not (risk_status or {}).get('last_monitor_error'):
                     self.cards["风险监控状态"].update_value("运行中", "up")
-                else:
+                elif _ms == 'inactive':
                     self.cards["风险监控状态"].update_value("停止", "down")
+                else:
+                    self.cards["风险监控状态"].update_value("未知", "neutral")
 
             # 更新风险预警数量
             if "风险预警数量" in self.cards:
+                if risk_alerts is None:
+                    self.cards["风险预警数量"].update_value("--", "neutral")
+                    risk_alerts = []
                 alert_count = len(risk_alerts)
                 trend = "up" if alert_count > 5 else "down" if alert_count == 0 else "neutral"
                 self.cards["风险预警数量"].update_value(str(alert_count), trend)
@@ -837,7 +843,7 @@ class ModernSystemMonitorTab(QWidget):
                 distribution = risk_status.get('risk_distribution', {})
                 # 计算主要风险等级
                 max_count = 0
-                main_level = "低"
+                main_level = None  # 空分布=未评估, 不默认低风险
                 level_mapping = {
                     'very_low': '极低', 'low': '低', 'medium': '中',
                     'high': '高', 'critical': '严重', 'extreme': '极高'
@@ -849,12 +855,14 @@ class ModernSystemMonitorTab(QWidget):
                         main_level = level_mapping.get(level, '未知')
 
                 trend = "down" if main_level in ['极低', '低'] else "up" if main_level in ['严重', '极高'] else "neutral"
-                self.cards["风险等级"].update_value(main_level, trend)
+                if risk_status.get('last_monitor_error') or risk_status.get('assessed') is False:
+                    main_level = None
+                self.cards["风险等级"].update_value(main_level or "未评估", trend)
 
             # 更新AI预测状态
             if "AI预测状态" in self.cards:
-                # 这里可以检查AI服务的状态
-                self.cards["AI预测状态"].update_value("正常", "up")
+                # 无真实AI服务状态来源, 不编造正常
+                self.cards["AI预测状态"].update_value("--", "neutral")
 
             # 更新异常检测数
             if "异常检测数" in self.cards:
@@ -865,10 +873,8 @@ class ModernSystemMonitorTab(QWidget):
 
             # 更新风险分析延迟
             if "风险分析延迟" in self.cards:
-                delay = 0
-                logger.warning("风险分析延迟数据不可用，使用默认值0")
-                trend = "neutral"
-                self.cards["风险分析延迟"].update_value(str(delay), trend)
+                logger.warning("风险分析延迟数据不可用")
+                self.cards["风险分析延迟"].update_value("--", "neutral")
 
         except Exception as e:
             logger.error(f"更新风险监控统计失败: {e}")

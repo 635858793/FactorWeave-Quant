@@ -746,7 +746,7 @@ class PredictionResultsPanel(QWidget):
         layout.setContentsMargins(5, 5, 5, 5)
         
         # 状态信息
-        self.overall_status_label = QLabel("🟢 系统正常")
+        self.overall_status_label = QLabel("⚪ 暂无数据")
         self.overall_status_label.setStyleSheet("""
             QLabel {
                 font-size: 12px;
@@ -878,8 +878,17 @@ class PredictionResultsPanel(QWidget):
             # 更新总体状态
             self._update_overall_status()
             
-            # 更新时间戳
-            self.last_update_label.setText(f"最后更新: {datetime.now().strftime('%H:%M:%S')}")
+            # 最后更新=最新结果时间+年龄,重渲染不刷新冒充新数据
+            if self.historical_results:
+                _ts = self.historical_results[-1].get('timestamp')
+                if _ts is not None:
+                    _age = (datetime.now() - _ts).total_seconds()
+                    self.last_update_label.setText(
+                        f"数据时间: {_ts.strftime('%H:%M:%S')}（{_age:.0f}秒前）")
+                else:
+                    self.last_update_label.setText("数据时间: 未知")
+            else:
+                self.last_update_label.setText("数据时间: --（无结果）")
             
         except Exception as e:
             logger.error(f"更新显示数据时出错: {e}")
@@ -998,14 +1007,16 @@ class PredictionResultsPanel(QWidget):
         self.accuracy_tracking['total_predictions'] = total_predictions
         self.accuracy_tracking['correct_predictions'] = correct_predictions
         
+        _unfinished = len(self.historical_results) - total_predictions
         if total_predictions > 0:
             overall_accuracy = correct_predictions / total_predictions
-            self.accuracy_tracking['accuracy_history'].append(overall_accuracy)
-            
-            # 更新显示
-            self.total_predictions_label.setText(f"总预测数: {total_predictions}")
-            self.correct_predictions_label.setText(f"正确预测数: {correct_predictions}")
-            self.overall_accuracy_label.setText(f"总体准确率: {overall_accuracy:.1%}")
+            if getattr(self, '_acc_hist_count', None) != total_predictions:
+                self._acc_hist_count = total_predictions
+                self.accuracy_tracking['accuracy_history'].append(overall_accuracy)
+            self.total_predictions_label.setText(
+                f"已完成: {total_predictions}（未完成 {_unfinished}）")
+            self.correct_predictions_label.setText(f"accuracy>0.8 数: {correct_predictions}")
+            self.overall_accuracy_label.setText(f">0.8 占比: {overall_accuracy:.1%}")
         
         # 更新模型准确性表格
         self._update_model_accuracy_table()
@@ -1101,8 +1112,10 @@ class PredictionResultsPanel(QWidget):
     def _update_overall_status(self):
         """更新总体状态"""
         # 检查最近的预测准确性
-        recent_results = [r for r in self.historical_results if 
-                         (self.current_time - r['timestamp']).seconds < 3600]  # 最近1小时
+        _now = datetime.now()
+        recent_results = [r for r in self.historical_results
+                         if r.get('accuracy') is not None
+                         and 0 <= (_now - r['timestamp']).total_seconds() < 3600]
         
         if recent_results:
             recent_accuracy = sum(r.get('accuracy', 0) for r in recent_results) / len(recent_results)
@@ -1146,7 +1159,7 @@ class PredictionResultsPanel(QWidget):
                     }
                 """
         else:
-            status_text = "🟢 系统正常"
+            status_text = "⚪ 暂无近1小时结果"
             status_style = """
                 QLabel {
                     font-size: 12px;
@@ -1172,7 +1185,7 @@ class PredictionResultsPanel(QWidget):
             self.refresh_btn.setEnabled(False)
             QTimer.singleShot(1000, lambda: self.refresh_btn.setEnabled(True))  # 1秒后恢复
             
-            logger.info("预测结果数据已刷新")
+            logger.info("刷新已触发(未取到新结果时数据时间不变)")
             
         except Exception as e:
             logger.error(f"刷新数据时出错: {e}")

@@ -799,13 +799,15 @@ class MarketStateMonitor(QWidget):
                 except Exception:
                     continue
 
-            if not quotes:
+            if len(quotes) < 3:
+                # 样本不足不推导市场阶段/流动性
                 return self._get_no_data_market_state(timestamp)
 
             import numpy as np
 
             prices = [q.get('price', 0) for q in quotes if q.get('price', 0) > 0]
-            change_pcts = [q.get('change_pct', 0) for q in quotes]
+            change_pcts = [q['change_pct'] for q in quotes
+                           if isinstance(q.get('change_pct'), (int, float))]
             volumes = [q.get('volume', 0) for q in quotes if q.get('volume', 0) > 0]
 
             avg_price = sum(prices) / len(prices) if prices else 0
@@ -815,7 +817,7 @@ class MarketStateMonitor(QWidget):
             volatility = min(raw_volatility / 10.0, 1.0)
 
             up_count = sum(1 for c in change_pcts if c > 0)
-            trend_strength = up_count / len(change_pcts) if change_pcts else 0.5
+            trend_strength = up_count / len(change_pcts) if change_pcts else 0.0  # 无数据未评估
 
             if trend_strength > 0.55:
                 trend_direction = 'up'
@@ -824,18 +826,9 @@ class MarketStateMonitor(QWidget):
             else:
                 trend_direction = 'sideways'
 
-            if volumes:
-                vol_min = min(volumes)
-                vol_max = max(volumes)
-                if vol_max > vol_min:
-                    normalized_volumes = [(v - vol_min) / (vol_max - vol_min) for v in volumes]
-                    liquidity = sum(normalized_volumes) / len(normalized_volumes)
-                else:
-                    liquidity = 0.5
-            else:
-                liquidity = 0.0
-
-            regime = self._determine_market_regime(volatility, trend_strength, liquidity)
+            # 样本内min-max归一化恒约0.5不是市场流动性:未接入绝对口径=None
+            liquidity = None
+            regime = self._determine_market_regime(volatility, trend_strength, liquidity or 0)
             regime_sample_coverage = len(quotes) / len(default_stocks) if default_stocks else 0.0
 
             return {
@@ -939,16 +932,20 @@ class MarketStateMonitor(QWidget):
     
     def _update_overview_display(self, market_data: Dict[str, Any]):
         """更新概览显示"""
-        # 更新波动率
-        volatility = market_data.get('volatility', 0)
-        self.current_volatility_label.setText(f"{volatility:.1%}")
+        _scope = market_data.get('sample_scope', '')
+        volatility = market_data.get('volatility')
+        self.current_volatility_label.setText(
+            f"{volatility:.1%}（{_scope}）" if isinstance(volatility, (int, float)) else "N/A")
         
-        vol_status = self._get_status_text(volatility, self.alert_thresholds['volatility_low'], self.alert_thresholds['volatility_high'])
+        vol_status = (self._get_status_text(volatility, self.alert_thresholds['volatility_low'], self.alert_thresholds['volatility_high'])
+                      if isinstance(volatility, (int, float)) else "未知")
         self.volatility_status_label.setText(f"状态: {vol_status}")
         
         # 更新趋势
-        trend_strength = market_data.get('trend_strength', 0)
-        self.trend_strength_label.setText(f"{trend_strength:.1%}")
+        trend_strength = market_data.get('trend_strength')
+        self.trend_strength_label.setText(
+            f"{trend_strength:.1%}（{_scope}）" if isinstance(trend_strength, (int, float)) else "N/A")
+        trend_strength = trend_strength if isinstance(trend_strength, (int, float)) else 0
         
         trend_direction = market_data.get('trend_direction', 'unknown')
         direction_icon = "↗️" if trend_direction in ('upward','up') else "↘️" if trend_direction in ('downward','down') else "➡️"
@@ -958,8 +955,9 @@ class MarketStateMonitor(QWidget):
         self.trend_stability_label.setText(f"稳定性: {trend_stability}")
         
         # 更新流动性
-        liquidity = market_data.get('liquidity', 0)
-        self.liquidity_level_label.setText(f"{liquidity:.1%}")
+        liquidity = market_data.get('liquidity')
+        self.liquidity_level_label.setText(
+            f"{liquidity:.1%}" if isinstance(liquidity, (int, float)) else "未接入")
         
         volume = market_data.get('volume', 0)
         volume_str = f"{volume:,}" if volume > 1000000 else f"{volume/1000:.0f}K"

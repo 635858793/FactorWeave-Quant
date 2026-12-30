@@ -149,12 +149,12 @@ class MultiAgentStatusPanel(QWidget):
         
         # 系统指标
         self.system_metrics = {
-            'total_agents': QLabel("0"),
-            'running_agents': QLabel("0"),
-            'total_cpu_usage': QLabel("0%"),
-            'total_memory_usage': QLabel("0MB"),
-            'avg_response_time': QLabel("0秒"),
-            'overall_error_rate': QLabel("0%")
+            'total_agents': QLabel("未接入"),
+            'running_agents': QLabel("未接入"),
+            'total_cpu_usage': QLabel("未接入"),
+            'total_memory_usage': QLabel("未接入"),
+            'avg_response_time': QLabel("未接入"),
+            'overall_error_rate': QLabel("未接入")
         }
         
         # 添加系统指标标签
@@ -356,7 +356,13 @@ class MultiAgentStatusPanel(QWidget):
             if self._monitoring_service and hasattr(self._monitoring_service, 'get_agents_status'):
                 agents_data = self._monitoring_service.get_agents_status()
                 if agents_data:
-                    self._agents_data.update(agents_data)
+                    # 替换而非update:下线Agent不永久保留;非Agent键不进分母
+                    _meta = {k: agents_data[k] for k in
+                             ('performance_history', 'resource_history', 'logs')
+                             if k in agents_data}
+                    self._agents_data = {k: v for k, v in agents_data.items()
+                                         if k not in _meta and isinstance(v, dict)}
+                    self._agents_data.update(_meta)
                     if 'performance_history' in agents_data:
                         self._agents_data['performance_history'] = agents_data['performance_history']
                     if 'resource_history' in agents_data:
@@ -420,48 +426,57 @@ class MultiAgentStatusPanel(QWidget):
             self.agent_status_table.setItem(row, 1, status_item)
             
             # CPU使用率
-            cpu_item = QTableWidgetItem(f"{agent_data.get('cpu_usage', 0):.1f}%")
+            _v = agent_data.get('cpu_usage')
+            cpu_item = QTableWidgetItem(f"{_v:.1f}%" if isinstance(_v, (int, float)) else "N/A")
             self.agent_status_table.setItem(row, 2, cpu_item)
             
             # 内存使用
-            memory_item = QTableWidgetItem(f"{agent_data.get('memory_usage', 0):.1f}MB")
+            _v = agent_data.get('memory_usage')
+            memory_item = QTableWidgetItem(f"{_v:.1f}MB" if isinstance(_v, (int, float)) else "N/A")
             self.agent_status_table.setItem(row, 3, memory_item)
             
             # 响应时间
-            response_time_item = QTableWidgetItem(f"{agent_data.get('response_time', 0):.2f}秒")
+            _v = agent_data.get('response_time')
+            response_time_item = QTableWidgetItem(f"{_v:.2f}秒" if isinstance(_v, (int, float)) else "N/A")
             self.agent_status_table.setItem(row, 4, response_time_item)
             
             # 错误率
-            error_rate_item = QTableWidgetItem(f"{agent_data.get('error_rate', 0):.2f}%")
+            _v = agent_data.get('error_rate')
+            error_rate_item = QTableWidgetItem(f"{_v:.2f}%" if isinstance(_v, (int, float)) else "N/A")
             self.agent_status_table.setItem(row, 5, error_rate_item)
             
             # 最后更新
+            _lu = agent_data.get('last_update')
             last_update_item = QTableWidgetItem(
-                agent_data.get('last_update', datetime.now()).strftime('%H:%M:%S')
-            )
+                _lu.strftime('%H:%M:%S') if hasattr(_lu, 'strftime') else "N/A")
             self.agent_status_table.setItem(row, 6, last_update_item)
             
             # 设置行高
             self.agent_status_table.setRowHeight(row, 30)
 
     def _update_system_metrics(self):
-        """更新系统指标"""
-        # 计算系统指标
-        total_agents = len(self._agents_data)
-        running_agents = sum(1 for agent in self._agents_data.values() 
-                            if agent.get('status') == '运行中')
-        total_cpu = sum(agent.get('cpu_usage', 0) for agent in self._agents_data.values())
-        total_memory = sum(agent.get('memory_usage', 0) for agent in self._agents_data.values())
-        avg_response_time = sum(agent.get('response_time', 0) for agent in self._agents_data.values()) / max(1, total_agents)
-        overall_error_rate = sum(agent.get('error_rate', 0) for agent in self._agents_data.values()) / max(1, total_agents)
-        
-        # 更新系统指标标签
-        self.system_metrics['total_agents'].setText(str(total_agents))
-        self.system_metrics['running_agents'].setText(str(running_agents))
-        self.system_metrics['total_cpu_usage'].setText(f"{total_cpu:.1f}%")
-        self.system_metrics['total_memory_usage'].setText(f"{total_memory:.1f}MB")
-        self.system_metrics['avg_response_time'].setText(f"{avg_response_time:.2f}秒")
-        self.system_metrics['overall_error_rate'].setText(f"{overall_error_rate:.2f}%")
+        """系统指标:无Agent数据=未接入,不报0错误假健康。"""
+        _agents = [v for k, v in self._agents_data.items()
+                   if k not in ('performance_history', 'resource_history', 'logs')
+                   and isinstance(v, dict)]
+        if not _agents:
+            for _lbl in self.system_metrics.values():
+                _lbl.setText("未接入")
+            return
+        def _avg(key):
+            _vs = [a[key] for a in _agents if isinstance(a.get(key), (int, float))]
+            return sum(_vs) / len(_vs) if _vs else None
+        def _sum(key):
+            _vs = [a[key] for a in _agents if isinstance(a.get(key), (int, float))]
+            return sum(_vs) if _vs else None
+        _f = lambda v, fmt: format(v, fmt) if v is not None else "N/A"
+        self.system_metrics['total_agents'].setText(str(len(_agents)))
+        self.system_metrics['running_agents'].setText(
+            str(sum(1 for a in _agents if a.get('status') == '运行中')))
+        self.system_metrics['total_cpu_usage'].setText(_f(_sum('cpu_usage'), '.1f') + ('%' if _sum('cpu_usage') is not None else ''))
+        self.system_metrics['total_memory_usage'].setText(_f(_sum('memory_usage'), '.1f') + ('MB' if _sum('memory_usage') is not None else ''))
+        self.system_metrics['avg_response_time'].setText(_f(_avg('response_time'), '.2f') + ('秒' if _avg('response_time') is not None else ''))
+        self.system_metrics['overall_error_rate'].setText(_f(_avg('error_rate'), '.2f') + ('%' if _avg('error_rate') is not None else ''))
 
     def _update_agent_performance_table(self):
         """更新Agent性能表格"""

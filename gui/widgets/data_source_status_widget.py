@@ -729,7 +729,7 @@ class DataSourceStatusWidget(QWidget):
                                     'name': name,
                                     'status': 'healthy' if health_status else 'error',
                                     'last_update': datetime.now(),
-                                    'response_time': stats.get('avg_response_time', 0.0),
+                                    'response_time': stats.get('avg_response_time'),
                                     'health_score': 1.0 if health_status else 0.0
                                 }
 
@@ -738,8 +738,8 @@ class DataSourceStatusWidget(QWidget):
                                     'total_requests': stats.get('total_requests', 0),
                                     'successful_requests': stats.get('successful_requests', 0),
                                     'failed_requests': stats.get('failed_requests', 0),
-                                    'avg_response_time': stats.get('avg_response_time', 0.0),
-                                    'success_rate': stats.get('success_rate', 0.0)
+                                    'avg_response_time': stats.get('avg_response_time'),
+                                    'success_rate': stats.get('success_rate')
                                 }
 
                                 logger.info(f"   添加数据管理器数据源: {source_id} ({name}) - {mock_status_data[source_id]['status']}")
@@ -754,7 +754,10 @@ class DataSourceStatusWidget(QWidget):
                 'total_requests': sum(m['total_requests'] for m in mock_metrics_data.values()),
                 'successful_routes': sum(m['successful_requests'] for m in mock_metrics_data.values()),
                 'failed_routes': sum(m['failed_requests'] for m in mock_metrics_data.values()),
-                'avg_routing_time': sum(m['avg_response_time'] for m in mock_metrics_data.values()) / max(len(mock_metrics_data), 1)
+                'avg_routing_time': (lambda _vs: sum(_vs) / len(_vs) if _vs else None)(
+                    [m['avg_response_time'] for m in mock_metrics_data.values()
+                     if isinstance(m.get('avg_response_time'), (int, float))
+                     and m.get('total_requests')])
             }
 
             # 更新UI
@@ -836,8 +839,9 @@ class DataSourceStatusWidget(QWidget):
                     success_rate = f"{data['success_rate']:.1%}"
                     self.status_table.setItem(row, 3, QTableWidgetItem(success_rate))
 
-                    # 更新最后检查时间
-                    last_check = datetime.now().strftime("%H:%M:%S")
+                    # 最后检查: 用真实请求时间, 无则未检查, 不编造 now
+                    _lrt = data.get('last_request_time')
+                    last_check = str(_lrt) if _lrt not in (None, '', 'N/A') else "未检查"
                     self.status_table.setItem(row, 4, QTableWidgetItem(last_check))
 
                     break
@@ -892,7 +896,7 @@ class DataSourceStatusWidget(QWidget):
             self.total_sources_card.update_value(str(total_sources))
             self.healthy_sources_card.update_value(
                 str(healthy_sources),
-                "#28a745" if healthy_sources == total_sources else "#ffc107"
+                "#6c757d" if total_sources == 0 else "#28a745" if healthy_sources == total_sources else "#ffc107"
             )
             self.total_requests_card.update_value(str(total_requests))
             self.avg_response_time_card.update_value(f"{avg_response_time:.1f}")

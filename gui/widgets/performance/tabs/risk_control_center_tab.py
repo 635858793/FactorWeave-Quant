@@ -1,3 +1,4 @@
+import math
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
@@ -153,7 +154,7 @@ class ModernRiskControlCenterTab(QWidget):
         risk_level_group = QGroupBox("风险等级")
         risk_level_layout = QHBoxLayout()
 
-        self.risk_level_label = QLabel("当前风险等级: 低风险")
+        self.risk_level_label = QLabel("当前风险等级: 未评估")
         self.risk_level_label.setStyleSheet("font-size: 0.9em; font-weight: bold; color: #27ae60;")
         risk_level_layout.addWidget(self.risk_level_label)
 
@@ -162,7 +163,7 @@ class ModernRiskControlCenterTab(QWidget):
         # 风险等级进度条
         self.risk_level_bar = QProgressBar()
         self.risk_level_bar.setMaximum(100)
-        self.risk_level_bar.setValue(25)  # 默认低风险
+        self.risk_level_bar.setValue(0)  # 未评估, 不冒充低风险
         self.risk_level_bar.setStyleSheet("""
             QProgressBar {
                 border: 0.15em solid grey;
@@ -361,8 +362,8 @@ class ModernRiskControlCenterTab(QWidget):
             # 更新风险指标卡片
             for name, value in risk_metrics.items():
                 if name in self.risk_cards:
-                    if value == 0:
-                        self.risk_cards[name].update_value("正常", "up")
+                    if value is None or not math.isfinite(value):
+                        self.risk_cards[name].update_value("N/A", "neutral")
                     else:
                         # 根据风险类型判断趋势（风险越高越危险）
                         if value > 80:
@@ -395,32 +396,39 @@ class ModernRiskControlCenterTab(QWidget):
         except Exception as e:
             logger.error(f"在主线程中更新风险UI失败: {e}")
 
-    def _save_risk_metrics_history(self, risk_metrics: Dict[str, float], overall_risk: float):
+    def _save_risk_metrics_history(self, risk_metrics: Dict[str, float], overall_risk):
         """保存风险指标历史数据"""
         try:
             from db.models.performance_history_models import get_performance_history_manager, RiskHistoryRecord
             from datetime import datetime
 
+            if overall_risk is None:
+                return  # 未评估不落库, 不以假0污染历史
+            _g=lambda k: (risk_metrics[k] if k in risk_metrics and risk_metrics[k] is not None and math.isfinite(risk_metrics[k]) else None)
+            _weighted=['VaR(95%)','最大回撤','波动率','仓位风险','市场风险','流动性风险','集中度风险']
+            _coverage=sum(1 for k in _weighted if _g(k) is not None)/len(_weighted)
             # 创建风险历史记录
             record = RiskHistoryRecord(
                 timestamp=datetime.now(),
                 symbol="PORTFOLIO",  # 组合级别的风险
-                var_95=risk_metrics.get('VaR(95%)', 0.0),
-                max_drawdown=risk_metrics.get('最大回撤', 0.0),
-                volatility=risk_metrics.get('波动率', 0.0),
-                beta=risk_metrics.get('Beta系数', 1.0),
-                sharpe_ratio=risk_metrics.get('夏普比率', 0.0),
-                position_risk=risk_metrics.get('仓位风险', 0.0),
-                market_risk=risk_metrics.get('市场风险', 0.0),
-                sector_risk=risk_metrics.get('行业风险', 0.0),
-                liquidity_risk=risk_metrics.get('流动性风险', 0.0),
-                credit_risk=risk_metrics.get('信用风险', 0.0),
-                operational_risk=risk_metrics.get('操作风险', 0.0),
-                concentration_risk=risk_metrics.get('集中度风险', 0.0),
+                var_95=_g('VaR(95%)'),
+                max_drawdown=_g('最大回撤'),
+                volatility=_g('波动率'),
+                beta=_g('Beta系数'),
+                sharpe_ratio=_g('夏普比率'),
+                position_risk=_g('仓位风险'),
+                market_risk=_g('市场风险'),
+                sector_risk=_g('行业风险'),
+                liquidity_risk=_g('流动性风险'),
+                credit_risk=_g('信用风险'),
+                operational_risk=_g('操作风险'),
+                concentration_risk=_g('集中度风险'),
                 overall_risk_score=overall_risk,
                 risk_level=self._get_risk_level_text(overall_risk),
-                portfolio_value=0.0,  # 这里应该从实际组合获取
-                notes=""
+                portfolio_value=None,  # 未取到组合市值不编造0
+                notes="",
+                assessed=True,
+                coverage=_coverage
             )
 
             # 保存到数据库
@@ -435,8 +443,10 @@ class ModernRiskControlCenterTab(QWidget):
         except Exception as e:
             logger.debug(f"保存风险历史数据失败: {e}")
 
-    def _get_risk_level_text(self, risk_value: float) -> str:
+    def _get_risk_level_text(self, risk_value) -> str:
         """根据风险值获取风险等级文本"""
+        if risk_value is None or not math.isfinite(risk_value):
+            return "未评估"
         if risk_value < 15:
             return "低风险"
         elif risk_value < 35:
@@ -466,22 +476,27 @@ class ModernRiskControlCenterTab(QWidget):
             total_weight = 0
 
             for metric, weight in weights.items():
-                if metric in risk_metrics:
-                    weighted_risk += risk_metrics[metric] * weight
+                _v = risk_metrics.get(metric)
+                if _v is not None and math.isfinite(_v):
+                    weighted_risk += _v * weight
                     total_weight += weight
 
             if total_weight > 0:
                 return weighted_risk / total_weight
-            else:
-                return 0
+            return None  # 无有效指标未评估, 不冒充0分低风险
 
         except Exception as e:
             logger.error(f"计算综合风险等级失败: {e}")
-            return 0
+            return None
 
-    def _update_risk_level(self, risk_value: float):
+    def _update_risk_level(self, risk_value):
         """更新风险等级显示 - 基于行业标准的动态阈值"""
         try:
+            if risk_value is None or not math.isfinite(risk_value):
+                self.risk_level_label.setText("当前风险等级: 未评估 (无有效风险指标)")
+                self.risk_level_label.setStyleSheet("font-size: 14px; font-weight: bold; color: #7f8c8d;")
+                self.risk_level_bar.setValue(0)
+                return
             # 基于量化交易行业标准的风险等级划分
             if risk_value < 15:
                 level = "低风险"
@@ -821,7 +836,12 @@ class ModernRiskControlCenterTab(QWidget):
 
             rule_manager = get_risk_rule_manager()
             alerts = rule_manager.check_rules(risk_metrics)
-
+            _err = getattr(rule_manager, 'last_check_error', None)
+            _unknown = getattr(rule_manager, 'last_unknown_count', 0)
+            if _err or _unknown:
+                logger.warning(f"风险规则未完全评估: error={_err} unknown={_unknown}")
+                if hasattr(self, 'dynamic_adjustment_status'):
+                    self.dynamic_adjustment_status.setText(f"风险规则未评估(异常/缺指标{_unknown}条)")
             # 处理生成的告警
             for alert in alerts:
                 self._handle_risk_alert(alert)
@@ -1271,6 +1291,8 @@ class ModernRiskControlCenterTab(QWidget):
             if risk_metrics:
                 card_metrics = self._map_enhanced_risk_metrics_to_cards(risk_metrics)
                 self.update_risk_data(card_metrics)
+            else:
+                self.update_risk_data({})  # 空指标清陈旧卡值
 
             # 获取最新预警
             alerts = self.enhanced_risk_monitor.get_risk_alerts(1, False)  # 最近1小时
@@ -1316,10 +1338,7 @@ class ModernRiskControlCenterTab(QWidget):
         if market_metrics:
             card_metrics['市场风险'] = max(market_metrics)
 
-        # 未从EnhancedRiskMonitor直接获取的指标保持0（无数据）
-        for leftover_key in ['最大回撤', '夏普比率', '行业风险', '信用风险', '操作风险']:
-            if leftover_key not in card_metrics:
-                card_metrics[leftover_key] = 0.0
+        # 未获取的指标不填0冒充实测, 缺失不进综合分分母
 
         return card_metrics
 
@@ -1327,14 +1346,22 @@ class ModernRiskControlCenterTab(QWidget):
         """从增强数据更新风险等级"""
         try:
             if not risk_status or 'risk_distribution' not in risk_status:
+                self._update_risk_level(None)
+                return
+            if risk_status.get('last_monitor_error') or risk_status.get('assessed') is False:
+                self._update_risk_level(None)  # 当前轮异常/未评估, 旧分布不冒充低风险
+                self.risk_level_label.setText("当前风险等级: 未评估(监控异常)")
                 return
 
             distribution = risk_status['risk_distribution']
 
             # 计算整体风险分数
-            total_metrics = sum(distribution.values())
+            _known={k:v for k,v in distribution.items() if k in ('very_low','low','medium','high','critical','extreme') and v}
+            total_metrics = sum(_known.values())
             if total_metrics == 0:
+                self._update_risk_level(None)  # 全未知/空分布未评估, 不留陈旧标签
                 return
+            distribution=_known
 
             # 计算加权风险分数
             risk_weights = {
@@ -1344,7 +1371,7 @@ class ModernRiskControlCenterTab(QWidget):
 
             weighted_score = 0
             for level, count in distribution.items():
-                weight = risk_weights.get(level, 0.5)
+                weight = risk_weights[level]
                 weighted_score += (count / total_metrics) * weight
 
             # 更新风险等级显示
@@ -1373,7 +1400,8 @@ class ModernRiskControlCenterTab(QWidget):
                 color = "#c0392b"
                 bar_color = "#c0392b"
 
-            self.risk_level_label.setText(f"当前风险等级: {level_text}")
+            self._last_risk_level_text = f"当前风险等级: {level_text}"
+            self.risk_level_label.setText(self._last_risk_level_text)
             self.risk_level_label.setStyleSheet(f"font-size: 14px; font-weight: bold; color: {color};")
 
             # 更新进度条颜色
@@ -1393,11 +1421,17 @@ class ModernRiskControlCenterTab(QWidget):
             logger.error(f"更新风险等级显示失败: {e}")
 
     def _update_alerts_from_enhanced_data(self, alerts):
-        """从增强数据更新预警显示"""
+        """从增强数据更新预警显示: None=未评估, 空=真无告警, 有=计数展示。"""
         try:
-            if not alerts:
-                return
-
+            self._enhanced_alerts = alerts
+            if alerts is None:
+                self.risk_level_label.setText("当前风险等级: 未评估(告警查询失败)")
+            elif alerts:
+                self.risk_level_label.setText(f"当前风险等级: 有 {len(alerts)} 条未解决告警")
+                for _a in alerts[:5]:
+                    logger.warning(f"风险告警: {_a.get('title') if isinstance(_a, dict) else _a}")
+            elif getattr(self, '_last_risk_level_text', None):
+                self.risk_level_label.setText(self._last_risk_level_text)  # 告警清零恢复等级, 不留陈旧告警文案
         except Exception as e:
             logger.error(f"更新预警显示失败: {e}")
 
@@ -1627,7 +1661,7 @@ class ModernRiskControlCenterTab(QWidget):
         layout.addWidget(sub_tab_widget)
 
         # 状态栏
-        self.dynamic_adjustment_status = QLabel("就绪")
+        self.dynamic_adjustment_status = QLabel("本地预览·未评估")
         layout.addWidget(self.dynamic_adjustment_status)
 
         return tab
@@ -1855,7 +1889,7 @@ class ModernRiskControlCenterTab(QWidget):
         self.successful_adjustments_label = QLabel("0")
         self.successful_adjustments_label.setAlignment(Qt.AlignCenter)
 
-        self.success_rate_label = QLabel("0%")
+        self.success_rate_label = QLabel("暂无数据")
         self.success_rate_label.setAlignment(Qt.AlignCenter)
 
         self.avg_impact_label = QLabel("0.00")
@@ -1904,8 +1938,10 @@ class ModernRiskControlCenterTab(QWidget):
         try:
             self.dynamic_adjustment_status.setText("正在刷新数据...")
             self._update_dynamic_adjustment_display()
-            self.dynamic_adjustment_status.setText("数据已刷新")
-            logger.info("动态调整数据已刷新")
+            _ev = getattr(self.dynamic_risk_engine, 'last_evaluation', None) or {}
+            self.dynamic_adjustment_status.setText(
+                "本地预览·已评估" if _ev.get('assessed') else "本地预览·未评估(仅重渲染本地参数)")
+            logger.info("动态调整显示已刷新(本地预览)")
         except Exception as e:
             logger.error(f"刷新动态调整数据失败: {e}")
             self.dynamic_adjustment_status.setText(f"刷新失败: {e}")
@@ -2045,7 +2081,7 @@ class ModernRiskControlCenterTab(QWidget):
 
             self.total_adjustments_label.setText(str(total_adjustments))
             self.successful_adjustments_label.setText(str(successful_adjustments))
-            self.success_rate_label.setText(f"{success_rate:.1f}%")
+            self.success_rate_label.setText(f"{success_rate:.1f}%" if total_adjustments > 0 else "暂无数据/未评估")
             self.avg_impact_label.setText(f"{avg_impact:.4f}")
 
             current_params = self.dynamic_risk_engine.current_params
@@ -2078,7 +2114,7 @@ class ModernRiskControlCenterTab(QWidget):
                 self.adjustment_performance_table.setItem(row, 2, QTableWidgetItem(f"{current_value:.4f}"))
                 self.adjustment_performance_table.setItem(row, 3, QTableWidgetItem(f"{change_ratio:.2%}"))
 
-                status_item = QTableWidgetItem("正常")
+                status_item = QTableWidgetItem("未评估" if total_adjustments == 0 else "正常")
                 if abs(change_ratio) > 0.1:
                     status_item.setText("大幅变化")
                     status_item.setForeground(QBrush(QColor(244, 67, 54)))
