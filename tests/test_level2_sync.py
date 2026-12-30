@@ -143,3 +143,20 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+
+# --- batch5: was a script-only file (0 tests collected). Importing it
+# must stay side-effect free; the manual main() is not run by pytest.
+def test_script_module_imports_without_side_effects():
+    import importlib.util
+    import pathlib
+    spec = importlib.util.spec_from_file_location(
+        "script_test_level2_sync", pathlib.Path(__file__))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    assert module is not None
+
+
+def test_manual_main_requires_live_environment():
+    import pytest
+    pytest.skip("manual script: requires a live Level-2 feed; run by hand, not in CI")

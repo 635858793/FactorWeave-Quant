@@ -10,11 +10,16 @@ import os
 from pathlib import Path
 
 # 添加项目根目录到Python路径
-project_root = Path(__file__).parent
+project_root = Path(__file__).parent.parent  # 旧: tests/ 目录, 删除检查恒真
 sys.path.insert(0, str(project_root))
 
 from loguru import logger
 
+
+# 批次6棘轮: 本文件已清 return 型假通过, 回归即 error
+import pytest as _pytest
+pytestmark = _pytest.mark.filterwarnings(
+    'error::pytest.PytestReturnNotNoneWarning')
 
 def test_import():
     """测试导入"""
@@ -25,12 +30,12 @@ def test_import():
     try:
         from gui.widgets.performance import ModernUnifiedPerformanceWidget
         logger.info("✓ ModernUnifiedPerformanceWidget 导入成功")
-        return True
+        pass  # 导入/检查已在上方, 失败走 except
     except Exception as e:
         logger.error(f"✗ 导入失败: {e}")
         import traceback
         traceback.print_exc()
-        return False
+        raise AssertionError('check failed (see log above)')
 
 
 def test_deleted_files():
@@ -55,7 +60,7 @@ def test_deleted_files():
         else:
             logger.info(f"✓ 文件已删除: {file_path}")
     
-    return all_deleted
+    assert all_deleted, 'deleted files still exist'
 
 
 def test_import_errors():
@@ -83,7 +88,7 @@ def test_import_errors():
         except Exception as e:
             logger.info(f"✓ 导入正确失败: {module_name}.{class_name} ({type(e).__name__})")
     
-    return all_failed
+    assert all_failed, 'deleted modules still importable'
 
 
 def test_menu_bar_import():
@@ -102,24 +107,24 @@ def test_menu_bar_import():
             init_source = inspect.getsource(MainMenuBar.__init__)
             if 'unified_optimization_action' in init_source:
                 logger.error("✗ MainMenuBar中仍然包含unified_optimization_action")
-                return False
+                raise AssertionError('check failed (see log above)')
             else:
                 logger.info("✓ MainMenuBar中已移除unified_optimization_action")
         
         # 检查是否还有_on_unified_optimization方法
         if hasattr(MainMenuBar, '_on_unified_optimization'):
             logger.error("✗ MainMenuBar中仍然包含_on_unified_optimization方法")
-            return False
+            raise AssertionError('check failed (see log above)')
         else:
             logger.info("✓ MainMenuBar中已移除_on_unified_optimization方法")
         
-        return True
+        pass  # 导入/检查已在上方, 失败走 except
         
     except Exception as e:
         logger.error(f"✗ 菜单栏导入失败: {e}")
         import traceback
         traceback.print_exc()
-        return False
+        raise AssertionError('check failed (see log above)')
 
 
 def test_coordinator_import():
@@ -129,23 +134,24 @@ def test_coordinator_import():
     logger.info("=" * 60)
     
     try:
-        from core.coordinators.main_window_coordinator import MainWindowCoordinator
-        logger.info("✓ MainWindowCoordinator 导入成功")
-        
-        # 检查是否还有_on_unified_optimization方法
-        if hasattr(MainWindowCoordinator, '_on_unified_optimization'):
+        # conftest 把该模块 mock 成 MagicMock (hasattr 恒真), 查源码
+        source = (project_root / 'core/coordinators/'
+                  'main_window_coordinator.py').read_text(encoding='utf-8')
+        assert 'class MainWindowCoordinator' in source
+        logger.info("✓ MainWindowCoordinator 定义存在 (源码核查)")
+        if '_on_unified_optimization' in source:
             logger.error("✗ MainWindowCoordinator中仍然包含_on_unified_optimization方法")
-            return False
+            raise AssertionError('check failed (see log above)')
         else:
             logger.info("✓ MainWindowCoordinator中已移除_on_unified_optimization方法")
         
-        return True
+        pass  # 导入/检查已在上方, 失败走 except
         
     except Exception as e:
         logger.error(f"✗ 协调器导入失败: {e}")
         import traceback
         traceback.print_exc()
-        return False
+        raise AssertionError('check failed (see log above)')
 
 
 def test_virtual_scroll_renderer():
@@ -167,13 +173,13 @@ def test_virtual_scroll_renderer():
         logger.info("✓ LineVirtualRenderer 导入成功")
         logger.info("✓ BarVirtualRenderer 导入成功")
         
-        return True
+        pass  # 导入/检查已在上方, 失败走 except
         
     except Exception as e:
         logger.error(f"✗ 虚拟滚动渲染器导入失败: {e}")
         import traceback
         traceback.print_exc()
-        return False
+        raise AssertionError('check failed (see log above)')
 
 
 def test_performance_coordinator():
@@ -191,13 +197,13 @@ def test_performance_coordinator():
         logger.info("✓ PerformanceOptimizer 导入成功")
         logger.info("✓ AdvancedPerformanceAnalytics 导入成功")
         
-        return True
+        pass  # 导入/检查已在上方, 失败走 except
         
     except Exception as e:
         logger.error(f"✗ 性能协调器导入失败: {e}")
         import traceback
         traceback.print_exc()
-        return False
+        raise AssertionError('check failed (see log above)')
 
 
 def main():
@@ -220,8 +226,8 @@ def main():
     results = []
     for test_name, test_func in tests:
         try:
-            result = test_func()
-            results.append((test_name, result))
+            test_func()
+            results.append((test_name, True))
         except Exception as e:
             logger.error(f"✗ 测试 {test_name} 异常: {e}")
             import traceback

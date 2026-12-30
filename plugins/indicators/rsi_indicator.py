@@ -96,16 +96,10 @@ class RSIIndicatorPlugin(IIndicatorPluginV2):
         if len(data) < period + 1:
             raise ValueError(f"数据长度不足，需要至少{period + 1}个数据点")
 
-        close_prices = data['close']
-        price_changes = close_prices.diff()
-        gains = price_changes.where(price_changes > 0, 0)
-        losses = -price_changes.where(price_changes < 0, 0)
-        avg_gain = gains.ewm(alpha=1.0 / period, adjust=False).mean()
-        avg_loss = losses.ewm(alpha=1.0 / period, adjust=False).mean()
-        rs = avg_gain / avg_loss.replace(0, np.inf)
-        rsi = 100 - (100 / (1 + rs))
-        rsi = rsi.fillna(50)
-        return {'rsi': rsi}
+        unknown=set(params)-{'period','overbought_level','oversold_level'}
+        if unknown: raise ValueError(f'未知参数: {sorted(unknown)}')
+        from core.indicators.indicators_algorithm import calc_rsi
+        return {'rsi':calc_rsi(data['close'].astype(float),period)}
 
     def create_config_widget(self, parent: Optional[QWidget] = None) -> QWidget:
         widget = QWidget(parent)

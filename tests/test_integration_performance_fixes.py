@@ -17,7 +17,10 @@ from typing import Dict, Any, List, Tuple, Optional
 import numpy as np
 import pandas as pd
 import pytest
-pytestmark = pytest.mark.skip(reason='script-style perf benchmark, run directly')
+# 批次7: 去掉整文件 skip; 等价性断言进 pytest, 耗时只记录不设
+# 易抖阈值。脚本入口 main() 保留全量基准。
+pytestmark = pytest.mark.filterwarnings(
+    "error::pytest.PytestReturnNotNoneWarning")
 
 
 # ============================================================================
@@ -121,7 +124,7 @@ def completeness_NEW(data, required_columns):
     return float(complete_rows) / len(data)
 
 
-def test_fix1_completeness(data):
+def check_fix1_completeness(data):
     cols = ['open', 'high', 'low', 'close', 'volume']
     old_r = completeness_OLD(data, cols)
     new_r = completeness_NEW(data, cols)
@@ -157,7 +160,7 @@ def convert_values_NEW(data):
     }
 
 
-def test_fix2_tolist(data):
+def check_fix2_tolist(data):
     old_r = convert_tolist_OLD(data)
     new_r = convert_values_NEW(data)
     eq = (np.allclose(old_r['open'], new_r['open']) and
@@ -220,7 +223,7 @@ def volume_batch_NEW(volumes, is_up, up_color='#ff4444', down_color='#44ff44', o
     return valid_verts, cols
 
 
-def test_fix3_volume_batch():
+def check_fix3_volume_batch():
     rng = np.random.RandomState(42)
     volumes = rng.uniform(100, 10000, 5000).astype(np.float64)
     is_up = rng.choice([True, False], 5000)
@@ -280,7 +283,7 @@ def cpu_fallback_verts_NEW(data):
            (rects_up if len(rects_up) > 0 else rects_down), shadows_arr
 
 
-def test_fix4_cpu_fallback(data):
+def check_fix4_cpu_fallback(data):
     old_r, _ = cpu_fallback_verts_OLD(data)
     new_r, _ = cpu_fallback_verts_NEW(data)
     eq = len(old_r) == len(new_r)
@@ -316,7 +319,7 @@ def quality_cache_NEW(df):
     return []
 
 
-def test_fix5_quality_cache(data):
+def check_fix5_quality_cache(data):
     df = data.copy()
     df['datetime'] = df.index
     df['quality_score'] = np.random.uniform(0.5, 1.0, len(df))
@@ -355,7 +358,7 @@ def std_kdata_NEW(df, numeric_cols=NUMERIC_COLS):
     return df
 
 
-def test_fix6_std_kdata(data):
+def check_fix6_std_kdata(data):
     df1 = data.copy()
     df2 = data.copy()
     r1 = std_kdata_OLD(df1)
@@ -408,7 +411,7 @@ def candle_verts_NEW(data):
            down_rects if len(down_rects) > 0 else np.empty((0, 4))
 
 
-def test_fix7_candle_bar(data):
+def check_fix7_candle_bar(data):
     old_up, old_down = candle_verts_OLD(data)
     new_up, new_down = candle_verts_NEW(data)
     eq = (len(old_up) == len(new_up)) and (len(old_down) == len(new_down))
@@ -445,7 +448,7 @@ def ohlcv_NEW(records):
     return {'open': opens, 'high': highs, 'low': lows, 'close': closes, 'volume': volumes}
 
 
-def test_fix8_ohlcv():
+def check_fix8_ohlcv():
     rng = np.random.RandomState(42)
     records = []
     for i in range(200):
@@ -511,7 +514,7 @@ def search_NEW(all_stocks, conditions):
     return df.to_dict('records')
 
 
-def test_fix9_search():
+def check_fix9_search():
     rng = np.random.RandomState(42)
     all_stocks = []
     for i in range(5000):
@@ -661,15 +664,15 @@ def main():
     pt = PerfTimer()
 
     tests = [
-        ("F1", "data_adapter._calculate_completeness", lambda: test_fix1_completeness(data_5000)),
-        ("F2", "data_adapter._convert_*_data .tolist→.values", lambda: test_fix2_tolist(data_5000)),
-        ("F3", "webgpu._process_single_batch", lambda: test_fix3_volume_batch()),
-        ("F4", "webgpu._render_cpu_fallback", lambda: test_fix4_cpu_fallback(data_500)),
-        ("F5", "unified_data_manager quality_score", lambda: test_fix5_quality_cache(data_5000)),
-        ("F6", "unified_data_manager _standardize (verify optimal)", lambda: test_fix6_std_kdata(data_5000)),
-        ("F7", "matplotlib_adapter plot_candlestick", lambda: test_fix7_candle_bar(data_500)),
-        ("F8", "aggregators get_ohlcv", lambda: test_fix8_ohlcv()),
-        ("F9", "stock_service advanced_search (with I/O sim)", lambda: test_fix9_search()),
+        ("F1", "data_adapter._calculate_completeness", lambda: check_fix1_completeness(data_5000)),
+        ("F2", "data_adapter._convert_*_data .tolist→.values", lambda: check_fix2_tolist(data_5000)),
+        ("F3", "webgpu._process_single_batch", lambda: check_fix3_volume_batch()),
+        ("F4", "webgpu._render_cpu_fallback", lambda: check_fix4_cpu_fallback(data_500)),
+        ("F5", "unified_data_manager quality_score", lambda: check_fix5_quality_cache(data_5000)),
+        ("F6", "unified_data_manager _standardize (verify optimal)", lambda: check_fix6_std_kdata(data_5000)),
+        ("F7", "matplotlib_adapter plot_candlestick", lambda: check_fix7_candle_bar(data_500)),
+        ("F8", "aggregators get_ohlcv", lambda: check_fix8_ohlcv()),
+        ("F9", "stock_service advanced_search (with I/O sim)", lambda: check_fix9_search()),
     ]
 
     total_pass = 0
@@ -734,3 +737,55 @@ def main():
 
 if __name__ == "__main__":
     sys.exit(main())
+
+# ---- pytest 入口: 新旧实现等价性 (passed 字段即等价判定) ----
+@pytest.fixture(autouse=True)
+def _fast_benchmark(monkeypatch):
+    # 等价性与耗时无关; 基准轮次降到 2 防 CI 慢/抖
+    orig = PerfTimer.__dict__['compare'].__func__
+    monkeypatch.setattr(
+        PerfTimer, 'compare',
+        staticmethod(lambda o, n, runs=30: orig(o, n, runs=2)))
+def test_fix1_completeness_equivalence():
+    r = check_fix1_completeness(generate_kline_data(500, seed=1))
+    assert r.passed, r
+
+
+def test_fix2_tolist_equivalence():
+    r = check_fix2_tolist(generate_kline_data(500, seed=1))
+    assert r.passed, r
+
+
+def test_fix3_volume_batch_equivalence():
+    r = check_fix3_volume_batch()
+    assert r.passed, r
+
+
+def test_fix4_cpu_fallback_equivalence():
+    r = check_fix4_cpu_fallback(generate_kline_data(200, seed=1))
+    assert r.passed, r
+
+
+def test_fix5_quality_cache_equivalence():
+    r = check_fix5_quality_cache(generate_kline_data(500, seed=1))
+    assert r.passed, r
+
+
+def test_fix6_std_kdata_equivalence():
+    r = check_fix6_std_kdata(generate_kline_data(500, seed=1))
+    assert r.passed, r
+
+
+def test_fix7_candle_bar_equivalence():
+    r = check_fix7_candle_bar(generate_kline_data(200, seed=1))
+    assert r.passed, r
+
+
+def test_fix8_ohlcv_equivalence():
+    r = check_fix8_ohlcv()
+    assert r.passed, r
+
+
+def test_fix9_search_equivalence():
+    r = check_fix9_search()
+    assert r.passed, r

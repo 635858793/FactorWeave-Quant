@@ -16,6 +16,11 @@ from datetime import datetime
 project_root = Path(__file__).parent.parent
 sys.path.insert(0, str(project_root))
 
+# 批次6棘轮: 本文件已清 return 型假通过, 回归即 error
+import pytest as _pytest
+pytestmark = _pytest.mark.filterwarnings(
+    'error::pytest.PytestReturnNotNoneWarning')
+
 class TestResult:
     """测试结果记录"""
     def __init__(self):
@@ -358,6 +363,12 @@ def main():
     success = result.print_report()
     
     return 0 if success else 1
+
+
+def test_final_verification(monkeypatch):
+    """真断言版: 旧文件 0 个 test_, 只有脚本 main。"""
+    monkeypatch.chdir(project_root)
+    assert main() == 0, 'final verification failures (see report above)'
 
 
 if __name__ == "__main__":

@@ -317,16 +317,19 @@ class IntelligentConfigWidget(QWidget):
         # 操作按钮
         button_layout = QHBoxLayout()
 
-        create_template_btn = QPushButton("➕ 创建模板")
-        create_template_btn.clicked.connect(self.create_template)
+        create_template_btn = QPushButton("➕ 创建模板（未接入）")
+        create_template_btn.setEnabled(False)
+        create_template_btn.setToolTip("配置模板功能未接入")
         button_layout.addWidget(create_template_btn)
 
-        apply_template_btn = QPushButton("应用模板")
-        apply_template_btn.clicked.connect(self.apply_template)
+        apply_template_btn = QPushButton("应用模板（未接入）")
+        apply_template_btn.setEnabled(False)
+        apply_template_btn.setToolTip("配置模板功能未接入")
         button_layout.addWidget(apply_template_btn)
 
-        delete_template_btn = QPushButton("🗑️ 删除模板")
-        delete_template_btn.clicked.connect(self.delete_template)
+        delete_template_btn = QPushButton("🗑️ 删除模板（未接入）")
+        delete_template_btn.setEnabled(False)
+        delete_template_btn.setToolTip("配置模板功能未接入")
         button_layout.addWidget(delete_template_btn)
 
         button_layout.addStretch()
@@ -350,21 +353,23 @@ class IntelligentConfigWidget(QWidget):
         """设置信号连接"""
         pass
 
-    def load_initial_data(self):
-        """加载初始数据"""
-        try:
-            # 加载任务列表
-            self.refresh_task_list()
-
-            # 加载统计信息
-            self.refresh_statistics()
-
-            # 加载配置模板
-            self.refresh_templates()
-
-        except Exception as e:
-            logger.error(f"加载初始数据失败: {e}")
-            self.show_error_message("加载数据失败", str(e))
+    def load_initial_data(self) -> bool:
+        """加载初始数据; 返回是否全部成功(子刷新失败不再假报已刷新)。"""
+        ok = True
+        for _fn in (self.refresh_task_list, self.refresh_statistics,
+                    self.refresh_templates):
+            try:
+                if _fn() is False:
+                    ok = False
+            except Exception as e:
+                logger.error(f"加载初始数据失败: {e}")
+                ok = False
+        if not ok:
+            from core.utils.user_error import show_user_error
+            show_user_error(self, "加载数据失败",
+                            RuntimeError("部分数据刷新失败"),
+                            context="加载初始数据失败:", level="warning")
+        return ok
 
     def refresh_task_list(self):
         """刷新任务列表"""
@@ -377,6 +382,8 @@ class IntelligentConfigWidget(QWidget):
 
         except Exception as e:
             logger.error(f"刷新任务列表失败: {e}")
+            return False
+        return True
 
     def refresh_statistics(self):
         """刷新统计信息"""
@@ -804,8 +811,10 @@ class IntelligentConfigWidget(QWidget):
 
     def refresh_all_data(self):
         """刷新所有数据"""
-        self.load_initial_data()
-        self.status_label.setText("数据已刷新")
+        if self.load_initial_data():
+            self.status_label.setText("数据已刷新")
+        else:
+            self.status_label.setText("刷新失败（见日志）")
 
     def show_info_message(self, title: str, message: str):
         """显示信息消息"""

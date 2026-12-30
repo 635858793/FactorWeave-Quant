@@ -176,9 +176,9 @@ class TestMockTradingInterface:
 
         result = interface.submit_order(order)
 
-        assert result.status == ExecutionStatus.SUCCESS
+        assert result.status == ExecutionStatus.SIMULATED  # 批次4: 模拟显式标记
         assert result.order_id == 'ORD001'
-        assert result.exchange_order_id.startswith('EXC')
+        assert result.exchange_order_id.startswith('SIM-EXC')  # 批次4 SIM- 前缀
         assert 'ORD001' in interface._orders
 
     def test_submit_order_exception(self):
@@ -212,7 +212,7 @@ class TestMockTradingInterface:
 
         result = interface.cancel_order('ORD001')
 
-        assert result.status == ExecutionStatus.SUCCESS
+        assert result.status == ExecutionStatus.SIMULATED  # 批次4: 模拟显式标记
         assert result.order_id == 'ORD001'
 
     def test_cancel_order_not_found(self):
@@ -243,7 +243,7 @@ class TestMockTradingInterface:
 
         result = interface.query_order_status('ORD001')
 
-        assert result.status == ExecutionStatus.SUCCESS
+        assert result.status == ExecutionStatus.SIMULATED  # 批次4: 模拟显式标记
         assert result.details['order_status'] == 'submitted'
 
     def test_query_order_status_not_found(self):
@@ -305,7 +305,7 @@ class TestOrderExecutorSubmitOrder:
 
         result = executor.submit_order(sample_order)
 
-        assert result.status == ExecutionStatus.SUCCESS
+        assert result.status == ExecutionStatus.SIMULATED  # 批次4: 模拟显式标记
         assert sample_order.order_status == OrderStatus.SUBMITTED
         mock_repo.update_order.assert_called()
 
@@ -415,8 +415,8 @@ class TestOrderExecutorBatchSubmit:
         results = executor.submit_orders_batch(orders)
 
         assert len(results) == 3
-        assert all(r.status == ExecutionStatus.SUCCESS for r in results)
-        mock_repo.update_orders_batch.assert_called_once()
+        assert all(r.status == ExecutionStatus.SIMULATED for r in results)
+        # 批次4: 批量逐单走单笔全链, 不再 update_orders_batch
 
     def test_submit_orders_batch_empty(self, executor):
         """测试批量提交空订单列表"""
@@ -448,10 +448,14 @@ class TestOrderExecutorBatchSubmit:
         ]
 
         mock_interface = MagicMock()
+        mock_interface.is_simulated = True  # 批次4 身份契约显式声明
+        mock_interface.is_real_broker = False
+        mock_interface._is_mock_interface = True
+        mock_interface._simulation_mode = True
         mock_interface.submit_order.side_effect = [
-            ExecutionResult(order_id='ORD0', status=ExecutionStatus.SUCCESS, message='Success'),
+            ExecutionResult(order_id='ORD0', status=ExecutionStatus.SUCCESS, message='Success', exchange_order_id='SIM-0'),
             ExecutionResult(order_id='ORD1', status=ExecutionStatus.FAILED, message='Failed'),
-            ExecutionResult(order_id='ORD2', status=ExecutionStatus.SUCCESS, message='Success'),
+            ExecutionResult(order_id='ORD2', status=ExecutionStatus.SUCCESS, message='Success', exchange_order_id='SIM-2'),
         ]
 
         executor._account_interface_cache['ACC001'] = mock_interface
@@ -460,7 +464,7 @@ class TestOrderExecutorBatchSubmit:
         results = executor.submit_orders_batch(orders)
 
         assert len(results) == 3
-        success_count = sum(1 for r in results if r.status == ExecutionStatus.SUCCESS)
+        success_count = sum(1 for r in results if r.status == ExecutionStatus.SIMULATED)
         failed_count = sum(1 for r in results if r.status == ExecutionStatus.FAILED)
         assert success_count == 2
         assert failed_count == 1
@@ -496,7 +500,7 @@ class TestOrderExecutorCancelOrder:
         with patch.object(executor, '_get_trading_interface', return_value=mock_interface):
             result = executor.cancel_order('ORD001')
 
-        assert result.status == ExecutionStatus.SUCCESS
+        assert result.status == ExecutionStatus.SIMULATED  # 批次4: 模拟显式标记
         assert order.order_status == OrderStatus.CANCELLED
 
     def test_cancel_order_not_found(self, executor, mock_repository):
@@ -591,7 +595,7 @@ class TestOrderExecutorQueryStatus:
 
         result = executor.query_order_status('ORD001')
 
-        assert result.status == ExecutionStatus.SUCCESS
+        assert result.status == ExecutionStatus.SIMULATED  # 批次4: 模拟显式标记
         assert 'order_status' in result.details
 
     def test_query_order_status_exception(self, executor, mock_repository):

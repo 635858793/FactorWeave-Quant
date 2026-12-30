@@ -115,7 +115,9 @@ class TencentIntradayProvider:
                         amount = float(amount_raw)
                     except (TypeError, ValueError):
                         amount = None
-                # amount 接口未提供时用 price*vol 近似
+                # 腾讯 vol 为手: 出口统一股; amount 近似按股算
+                # (旧 price*vol(手) 少 100 倍)
+                vol = vol * 100
                 if amount is None:
                     amount = round(price * vol, 2)
                 records.append({'datetime': ts, 'price': price,

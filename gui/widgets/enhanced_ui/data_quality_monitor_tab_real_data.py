@@ -143,38 +143,42 @@ class RealDataQualityProvider:
     def _calculate_completeness(self, stats: Dict) -> float:
         """计算完整性"""
         try:
-            total_expected = stats.get('expected_records', 1000)
-            total_actual = stats.get('actual_records', 950)
+            total_expected = stats.get('expected_records')
+            total_actual = stats.get('actual_records')
+            if total_expected is None or total_actual is None:
+                return None
             
             # 如果没有数据，返回默认值
             if total_expected == 0 and total_actual == 0:
                 logger.debug("完整性计算：无数据，返回默认值0.95")
-                return 0.95
+                return None  # unknown, not a fabricated high score
             
             # 如果预期记录数为0，避免除零错误
             if total_expected == 0:
-                return 0.95
+                return None  # unknown, not a fabricated high score
             
             return min(1.0, total_actual / total_expected)
         except Exception as e:
             logger.warning(f"完整性计算失败: {e}，返回默认值0.95")
-            return 0.95
+            return None  # unknown, not a fabricated high score
 
     def _calculate_accuracy(self, stats: Dict) -> float:
         """计算准确性"""
         try:
             error_count = stats.get('error_count', 0)
-            total_count = stats.get('total_count', 1000)
+            total_count = stats.get('total_count')
+            if not total_count:
+                return None
             
             # 如果没有数据，返回默认值
             if total_count == 0:
                 logger.debug("准确性计算：无数据，返回默认值0.97")
-                return 0.97
+                return None  # unknown, not a fabricated high score
             
             return 1.0 - (error_count / total_count)
         except Exception as e:
             logger.warning(f"准确性计算失败: {e}，返回默认值0.97")
-            return 0.97
+            return None  # unknown, not a fabricated high score
 
     def _calculate_timeliness(self, stats: Dict) -> float:
         """计算时效性"""
@@ -189,68 +193,68 @@ class RealDataQualityProvider:
                     return 1.0 - (delay_seconds - 60) / 240 * 0.2
                 else:
                     return 0.80
-            return 0.90
+            return None  # no last_update_time: unknown
         except Exception:
-            return 0.90
+            return None
 
     def _calculate_consistency(self, stats: Dict) -> float:
         """计算一致性"""
         try:
             inconsistent_count = stats.get('inconsistent_records', 0)
-            total_count = stats.get('total_count', 1000)
+            total_count = stats.get('total_count')
+            if not total_count:
+                return None
             
             # 如果没有数据，返回默认值
             if total_count == 0:
                 logger.debug("一致性计算：无数据，返回默认值0.92")
-                return 0.92
+                return None  # unknown, not a fabricated high score
             
             return 1.0 - (inconsistent_count / total_count)
         except Exception as e:
             logger.warning(f"一致性计算失败: {e}，返回默认值0.92")
-            return 0.92
+            return None  # unknown, not a fabricated high score
 
     def _calculate_validity(self, stats: Dict) -> float:
         """计算有效性"""
         try:
             invalid_count = stats.get('invalid_records', 0)
-            total_count = stats.get('total_count', 1000)
+            total_count = stats.get('total_count')
+            if not total_count:
+                return None
             
             # 如果没有数据，返回默认值
             if total_count == 0:
                 logger.debug("有效性计算：无数据，返回默认值0.94")
-                return 0.94
+                return None  # unknown, not a fabricated high score
             
             return 1.0 - (invalid_count / total_count)
         except Exception as e:
             logger.warning(f"有效性计算失败: {e}，返回默认值0.94")
-            return 0.94
+            return None  # unknown, not a fabricated high score
 
     def _calculate_uniqueness(self, stats: Dict) -> float:
         """计算唯一性"""
         try:
             duplicate_count = stats.get('duplicate_records', 0)
-            total_count = stats.get('total_count', 1000)
+            total_count = stats.get('total_count')
+            if not total_count:
+                return None
             
             # 如果没有数据，返回默认值
             if total_count == 0:
                 logger.debug("唯一性计算：无数据，返回默认值0.96")
-                return 0.96
+                return None  # unknown, not a fabricated high score
             
             return 1.0 - (duplicate_count / total_count)
         except Exception as e:
             logger.warning(f"唯一性计算失败: {e}，返回默认值0.96")
-            return 0.96
+            return None  # unknown, not a fabricated high score
 
     def _get_default_metrics(self) -> Dict[str, float]:
-        """获取默认指标（当服务不可用时）"""
-        return {
-            'completeness': 0.95,
-            'accuracy': 0.97,
-            'timeliness': 0.90,
-            'consistency': 0.92,
-            'validity': 0.94,
-            'uniqueness': 0.96
-        }
+        """服务不可用时指标为未知(None)，不编造高分冒充健康。"""
+        return {k: None for k in ('completeness', 'accuracy',
+                'timeliness', 'consistency', 'validity', 'uniqueness')}
 
     def get_data_sources_quality(self) -> List[Dict[str, Any]]:
         """获取数据源质量信息（带缓存）"""
@@ -276,18 +280,13 @@ class RealDataQualityProvider:
                 is_connected = (hasattr(plugin_info, 'enabled') and plugin_info.enabled) or \
                     (hasattr(plugin_info, 'status') and plugin_info.status == PluginStatus.ENABLED)
 
-                # 评估质量（如果有数据）
-                score = 0.0
-                completeness = 0.0
-                accuracy = 0.0
-                timeliness = 0.0
-
-                if is_connected:
-                    # 简化评估 - 可以扩展为真实的数据质量检查
-                    score = 0.90 + (hash(plugin_name) % 10) / 100  # 0.90-0.99
-                    completeness = score + 0.03
-                    accuracy = score + 0.02
-                    timeliness = score - 0.02
+                # No per-source quality measurement is wired up:
+                # score stays None (未接入). The old hash(plugin_name)
+                # score fabricated 0.90-0.99 health from the name.
+                score = None
+                completeness = None
+                accuracy = None
+                timeliness = None
 
                 source_data = {
                     "name": plugin_name,
@@ -314,11 +313,8 @@ class RealDataQualityProvider:
             return self._get_default_sources()
 
     def _get_default_sources(self) -> List[Dict[str, Any]]:
-        """获取默认数据源"""
-        return [
-            {"name": "System", "connected": True, "score": 0.95,
-             "completeness": 0.98, "accuracy": 0.96, "timeliness": 0.92}
-        ]
+        """无数据源信息时返回空，不编造 System 健康源。"""
+        return []
 
     def get_datatypes_quality(self) -> List[Dict[str, Any]]:
         """获取数据类型质量统计"""
@@ -377,41 +373,18 @@ class RealDataQualityProvider:
             logger.error(f"获取数据类型质量失败: {e}")
             return self._get_default_datatypes()
 
-    def _count_records(self, datatype: str) -> int:
-        """统计记录数"""
-        try:
-            # 简化实现 - 可以扩展为真实的数据库查询
-            return 100000  # 占位符
-        except Exception:
-            return 0
+    def _count_records(self, datatype: str):
+        """记录数未接入真实查询时返回 None（未知），不返回占位数字。"""
+        return None
 
-    def _assess_datatype_quality(self, datatype: str, count: int) -> Dict[str, Any]:
-        """评估数据类型质量"""
-        if count > 0:
-            # 简化评估 - 基于记录数量
-            score = 0.90 if count > 10000 else 0.85
-            return {
-                "score": score,
-                "anomalies": max(0, int(count * 0.0001)),  # 0.01%异常率
-                "missing_rate": 0.01,
-                "error_rate": 0.005
-            }
-        else:
-            return {
-                "score": 0.0,
-                "anomalies": 0,
-                "missing_rate": 1.0,
-                "error_rate": 0.0
-            }
+    def _assess_datatype_quality(self, datatype: str, count) -> Dict[str, Any]:
+        """未接入真实质量评估：分数/异常率未知(None)，不按记录数编造。"""
+        return {"score": None, "anomalies": None,
+                "missing_rate": None, "error_rate": None}
 
     def _get_default_datatypes(self) -> List[Dict[str, Any]]:
-        """获取默认数据类型统计"""
-        return [
-            {"type": "KLINE", "count": 125000, "score": 0.94,
-             "anomalies": 12, "missing_rate": 0.02, "error_rate": 0.01},
-            {"type": "STOCK_LIST", "count": 5000, "score": 0.96,
-             "anomalies": 3, "missing_rate": 0.01, "error_rate": 0.01}
-        ]
+        """无统计时返回空，不编造记录数/分数。"""
+        return []
 
     def get_anomaly_stats(self) -> Dict[str, int]:
         """获取异常统计"""
@@ -424,8 +397,8 @@ class RealDataQualityProvider:
 
             return {
                 'today_anomalies': stats.get('critical_count', 0) + stats.get('poor_count', 0),
-                'week_anomalies': stats.get('total_evaluations', 0) // 10,
-                'month_anomalies': stats.get('total_evaluations', 0) // 3,
+                'week_anomalies': None,   # no time-windowed stats wired
+                'month_anomalies': None,
                 'critical_anomalies': stats.get('critical_count', 0),
                 'warning_anomalies': stats.get('poor_count', 0),
                 'normal_anomalies': stats.get('fair_count', 0)
@@ -436,15 +409,8 @@ class RealDataQualityProvider:
             return self._get_default_anomaly_stats()
 
     def _get_default_anomaly_stats(self) -> Dict[str, int]:
-        """获取默认异常统计"""
-        return {
-            'today_anomalies': 2,
-            'week_anomalies': 15,
-            'month_anomalies': 60,
-            'critical_anomalies': 1,
-            'warning_anomalies': 5,
-            'normal_anomalies': 10
-        }
+        """监控未接入时异常统计未知(空)，不编造数量。"""
+        return {}
 
     def get_anomaly_records(self) -> List[Dict[str, Any]]:
         """获取异常记录"""
@@ -470,17 +436,10 @@ class RealDataQualityProvider:
                                 "impact": self._map_severity(issue.severity)
                             })
 
-            # 如果没有异常，返回空列表（表示系统健康）
+            # No anomalies in history != proven healthy (monitor may
+            # never have run): return empty, UI shows 未接入/无记录.
             if not anomalies:
-                return [{
-                    "time": datetime.now(),
-                    "source": "System",
-                    "datatype": "All",
-                    "severity": "正常",
-                    "type": "状态检查",
-                    "description": "当前无质量异常，系统运行正常",
-                    "impact": "无"
-                }]
+                return []
 
             return anomalies[:20]  # 返回最近20条
 

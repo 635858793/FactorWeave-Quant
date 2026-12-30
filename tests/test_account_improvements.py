@@ -38,7 +38,7 @@ def test_enums():
         logger.info(f"  - {interface_type.name}: {interface_type.value}")
     
     logger.info("\n✓ 枚举类型测试通过\n")
-    return True
+    assert True  # reached without exception
 
 
 def test_account_model():
@@ -97,13 +97,13 @@ def test_account_model():
         logger.info(f"  交易接口类型一致: {account.trading_interface_type == account_restored.trading_interface_type}")
         
         logger.info("\n✓ Account 模型测试通过\n")
-        return True
+        assert True  # reached without exception
         
     except Exception as e:
         logger.error(f"✗ Account 模型测试失败: {e}")
         import traceback
         traceback.print_exc()
-        return False
+        raise
 
 
 def test_different_interface_types():
@@ -197,22 +197,31 @@ def test_different_interface_types():
             
         except Exception as e:
             logger.error(f"  ✗ 账户创建失败: {e}")
-            return False
+            raise
     
     logger.info("\n✓ 不同交易接口类型测试通过\n")
-    return True
+    assert True  # reached without exception
 
 
-def test_account_manager_integration():
+def test_account_manager_integration(tmp_path=None, monkeypatch=None):
     """测试 AccountManager 集成"""
     logger.info("=" * 60)
     logger.info("测试 4: AccountManager 集成")
     logger.info("=" * 60)
     
     try:
-        # 初始化服务容器和事件总线
+        # Isolate the account DB: never write to the real data dir.
+        import os, tempfile
+        data_dir = str(tmp_path) if tmp_path is not None else tempfile.mkdtemp()
+        if monkeypatch is not None:
+            monkeypatch.setenv('FACTORWEAVE_DATA_DIR', data_dir)
+        else:
+            os.environ['FACTORWEAVE_DATA_DIR'] = data_dir
+        from core.services.database_service import DatabaseService
         event_bus = EventBus()
         service_container = ServiceContainer()
+        service_container.register(EventBus, event_bus)
+        service_container.register(DatabaseService)
         
         # 创建账户管理器
         account_manager = AccountManager(service_container, event_bus)
@@ -245,8 +254,7 @@ def test_account_manager_integration():
         if account_manager.create_account(account):
             logger.info("  ✓ 账户创建成功")
         else:
-            logger.error("  ✗ 账户创建失败")
-            return False
+            raise AssertionError("账户创建失败")
         
         # 查询账户
         logger.info("\n查询账户...")
@@ -257,8 +265,7 @@ def test_account_manager_integration():
             logger.info(f"    机构类型: {retrieved_account.institution_type.value}")
             logger.info(f"    交易接口类型: {retrieved_account.trading_interface_type.value}")
         else:
-            logger.error("  ✗ 账户查询失败")
-            return False
+            raise AssertionError("账户查询失败")
         
         # 查询所有账户
         logger.info("\n查询所有账户...")
@@ -269,13 +276,13 @@ def test_account_manager_integration():
             logger.info(f"    - {acc.account_id}: {acc.account_name} ({acc.institution_name})")
         
         logger.info("\n✓ AccountManager 集成测试通过\n")
-        return True
+        assert True  # reached without exception
         
     except Exception as e:
         logger.error(f"✗ AccountManager 集成测试失败: {e}")
         import traceback
         traceback.print_exc()
-        return False
+        raise
 
 
 def main():
@@ -287,10 +294,15 @@ def main():
     results = []
     
     # 运行所有测试
-    results.append(("枚举类型定义", test_enums()))
-    results.append(("Account 模型", test_account_model()))
-    results.append(("不同交易接口类型", test_different_interface_types()))
-    results.append(("AccountManager 集成", test_account_manager_integration()))
+    for _name, _fn in [("枚举类型定义", test_enums),
+                       ("Account 模型", test_account_model),
+                       ("不同交易接口类型", test_different_interface_types),
+                       ("AccountManager 集成", test_account_manager_integration)]:
+        try:
+            _fn()
+            results.append((_name, True))
+        except Exception:
+            results.append((_name, False))
     
     # 输出测试结果汇总
     logger.info("=" * 60)

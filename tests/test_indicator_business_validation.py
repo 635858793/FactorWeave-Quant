@@ -336,3 +336,20 @@ def run_business_validation():
 if __name__ == "__main__":
     success = run_business_validation()
     sys.exit(0 if success else 1)
+
+
+# ---- pytest 入口 (批次7: 此前零收集, 脚本式 print 不算测试) ----
+def test_rsi_business_logic():
+    assert bool(verify_rsi_business_logic()) is True
+
+
+def test_macd_business_logic():
+    assert verify_macd_business_logic() is True
+
+
+def test_bbands_business_logic():
+    assert bool(verify_bbands_business_logic()) is True
+
+
+def test_signal_consistency():
+    assert verify_signal_consistency() is True

@@ -295,7 +295,7 @@ class TestShortCoverIntegration:
         short_order = _make_order('ORD_SHORT_001', '000001', OrderType.SHORT)
 
         result = interface.submit_order(short_order)
-        assert result.status == ExecutionStatus.SUCCESS
+        assert result.status == ExecutionStatus.SIMULATED  # 批次4 模拟显式标记
 
         fill_records = interface.get_fill_records()
         assert len(fill_records) >= 1
@@ -317,7 +317,7 @@ class TestShortCoverIntegration:
         buy_order = _make_order('ORD_BUY_001', '000001', OrderType.BUY)
 
         result = interface.submit_order(buy_order)
-        assert result.status == ExecutionStatus.SUCCESS
+        assert result.status == ExecutionStatus.SIMULATED  # 批次4 模拟显式标记
 
         fill_records = interface.get_fill_records()
         fill = fill_records[0]
@@ -334,7 +334,7 @@ class TestShortCoverIntegration:
         sell_order = _make_order('ORD_SELL_001', '000001', OrderType.SELL)
 
         result = interface.submit_order(sell_order)
-        assert result.status == ExecutionStatus.SUCCESS
+        assert result.status == ExecutionStatus.SIMULATED  # 批次4 模拟显式标记
 
         fill_records = interface.get_fill_records()
         fill = fill_records[0]
@@ -351,7 +351,7 @@ class TestShortCoverIntegration:
         cover_order = _make_order('ORD_COVER_001', '000001', OrderType.COVER)
 
         result = interface.submit_order(cover_order)
-        assert result.status == ExecutionStatus.SUCCESS
+        assert result.status == ExecutionStatus.SIMULATED  # 批次4 模拟显式标记
 
         fill_records = interface.get_fill_records()
         fill = fill_records[0]

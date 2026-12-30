@@ -106,6 +106,13 @@ class AKShareWrapper:
         Returns:
             包装后的函数
         """
+        _ALIASES = {
+            'stock_zh_a_hist': 'stock_zh_a_hist_em',
+            'stock_sector_fund_flow_rank': 'stock_fund_flow_sector_rank_em',
+            'stock_sector_fund_flow_summary': 'stock_fund_flow_sector_summary_em',
+        }
+        if not hasattr(ak, name) and name in _ALIASES:
+            name = _ALIASES[name]
         if not hasattr(ak, name):
             raise AttributeError(f"AKShare没有属性或方法: {name}")
         

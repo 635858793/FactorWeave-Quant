@@ -140,13 +140,13 @@ def test_new_fields():
     print("✓ 所有测试通过！")
     print("=" * 60)
     
-    return True
+    assert True  # reached without exception
 
 
 if __name__ == "__main__":
     try:
-        success = test_new_fields()
-        sys.exit(0 if success else 1)
+        test_new_fields()
+        sys.exit(0)
     except Exception as e:
         print(f"\n✗ 测试失败: {e}")
         import traceback

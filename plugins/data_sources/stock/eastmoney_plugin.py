@@ -106,6 +106,14 @@ class EastMoneyStockPlugin(IDataSourcePlugin):
             response = self.session.get(test_url, timeout=10, params={'pn': 1, 'pz': 1, 'po': 1, 'fid': 'f3'})
 
             if response.status_code == 200:
+                # 200 不等于可用: 校验 payload 真有 data
+                try:
+                    payload = response.json()
+                except Exception:
+                    payload = None
+                if not payload or not payload.get('data'):
+                    self.logger.error("东方财富连接响应无数据 payload")
+                    return False
                 self.initialized = True
                 self.logger.info("东方财富数据源连接成功")
                 return True
@@ -223,9 +231,10 @@ class EastMoneyStockPlugin(IDataSourcePlugin):
                     self.plugin_state = PluginLifecycle.CONNECTED
                     return True
                 else:
-                    logger.warning("⚠️ 东方财富插件连接成功，但测试数据异常")
-                    self.plugin_state = PluginLifecycle.CONNECTED  # 仍然认为连接成功
-                    return True
+                    logger.warning("东方财富测试数据异常, 不报连接成功")
+                    self.plugin_state = PluginLifecycle.FAILED
+                    self.last_error = "eastmoney probe payload empty"
+                    return False
             else:
                 raise Exception(f"API返回状态码: {response.status_code}")
 
@@ -272,20 +281,14 @@ class EastMoneyStockPlugin(IDataSourcePlugin):
             )
 
         except Exception as e:
+            # 网络异常就是不健康 (旧实现 initialized 时恒报健康,
+            # 死源永远留在 failover 候选首位吃超时)
             response_time = (time.time() - start_time) * 1000
-            # 如果插件已初始化，网络异常时仍认为插件可用
-            if self.initialized:
-                return HealthCheckResult(
-                    is_healthy=True,
-                    response_time=response_time,
-                    message=f"插件可用但网络异常: {str(e)[:50]}"
-                )
-            else:
-                return HealthCheckResult(
-                    is_healthy=False,
-                    response_time=response_time,
-                    message=str(e)
-                )
+            return HealthCheckResult(
+                is_healthy=False,
+                response_time=response_time,
+                message=f"网络异常: {str(e)[:80]}"
+            )
 
     def get_asset_list(self, asset_type, market: str = None):
         """获取资产列表"""
@@ -424,72 +427,65 @@ class EastMoneyStockPlugin(IDataSourcePlugin):
         )
 
     def get_stock_list(self) -> pd.DataFrame:
-        """获取股票列表"""
+        """获取股票列表 (分页拉全; 旧单页 pz=5000 在全市场 >5000
+        只时静默截断)。volume 东财口径为手, 出口统一为股。"""
         try:
             self.request_count += 1
-
             base_url = self.config.get('base_url', DEFAULT_CONFIG['base_url'])
             api = self.config.get('api_urls', DEFAULT_CONFIG['api_urls'])
             url = f"{base_url}{api['stock_list']}"
-            params = {
-                'pn': '1',
-                'pz': '5000',  # 获取更多数据
-                'po': '1',
-                'np': '1',
-                'fltt': '2',
-                'invt': '2',
-                'fid': 'f3',
-                'fs': 'm:0+t:6,m:0+t:80,m:1+t:2,m:1+t:23',  # A股主要板块
-                'fields': 'f12,f14,f2,f3,f4,f5,f6,f7,f8,f9,f10,f11,f15,f16,f17,f18,f23'
-            }
-
-            response = self.session.get(url, params=params, timeout=self.timeout)
-
-            if response.status_code == 200:
+            page_size = 1000
+            rows = []
+            total = None
+            page = 1
+            while True:
+                params = {
+                    'pn': str(page), 'pz': str(page_size),
+                    'po': '1', 'np': '1', 'fltt': '2', 'invt': '2',
+                    'fid': 'f3',
+                    'fs': 'm:0+t:6,m:0+t:80,m:1+t:2,m:1+t:23',
+                    'fields': 'f12,f14,f2,f3,f4,f5,f6,f7,f8,f9,f10,f11,f15,f16,f17,f18,f23'
+                }
+                response = self.session.get(url, params=params, timeout=self.timeout)
+                if response.status_code != 200:
+                    raise Exception(f"API请求失败: {response.status_code}")
                 data = response.json()
-                if data and 'data' in data and data['data']:
-                    stock_data = data['data']['diff']
-
-                    # 转换为DataFrame
-                    df = pd.DataFrame(stock_data)
-
-                    # 重命名列
-                    column_mapping = {
-                        'f12': 'code',
-                        'f14': 'name',
-                        'f2': 'close',
-                        'f3': 'pct_change',
-                        'f4': 'change',
-                        'f5': 'volume',
-                        'f6': 'amount',
-                        'f7': 'amplitude',
-                        'f8': 'turnover',
-                        'f9': 'pe_ratio',
-                        'f10': 'volume_ratio',
-                        'f11': 'total_mv',
-                        'f15': 'high',
-                        'f16': 'low',
-                        'f17': 'open',
-                        'f18': 'pre_close',
-                        'f23': 'pb_ratio'
-                    }
-
-                    df = df.rename(columns=column_mapping)
-
-                    # 数据类型转换
-                    numeric_cols = ['close', 'pct_change', 'change', 'volume', 'amount',
-                                    'amplitude', 'turnover', 'pe_ratio', 'volume_ratio',
-                                    'total_mv', 'high', 'low', 'open', 'pre_close', 'pb_ratio']
-
-                    for col in numeric_cols:
-                        if col in df.columns:
-                            df[col] = pd.to_numeric(df[col], errors='coerce')
-
-                    logger.info(f"获取东方财富股票列表成功，共 {len(df)} 只股票")
-                    return df
-
-            raise Exception(f"API请求失败: {response.status_code}")
-
+                payload = (data or {}).get('data') or {}
+                diff = payload.get('diff') or []
+                if total is None:
+                    total = payload.get('total')
+                rows.extend(diff)
+                if not diff or len(diff) < page_size:
+                    break
+                if total is not None and len(rows) >= int(total):
+                    break
+                page += 1
+                if page > 50:  # 防死循环上限, 截断明示
+                    logger.warning(f"股票列表分页达上限, 已取 {len(rows)} 条")
+                    break
+            if not rows:
+                return pd.DataFrame()
+            df = pd.DataFrame(rows).rename(columns={
+                'f12': 'code', 'f14': 'name', 'f2': 'close',
+                'f3': 'pct_change', 'f4': 'change', 'f5': 'volume',
+                'f6': 'amount', 'f7': 'amplitude', 'f8': 'turnover',
+                'f9': 'pe_ratio', 'f10': 'volume_ratio', 'f11': 'total_mv',
+                'f15': 'high', 'f16': 'low', 'f17': 'open',
+                'f18': 'pre_close', 'f23': 'pb_ratio'})
+            numeric_cols = ['close', 'pct_change', 'change', 'volume', 'amount',
+                            'amplitude', 'turnover', 'pe_ratio', 'volume_ratio',
+                            'total_mv', 'high', 'low', 'open', 'pre_close', 'pb_ratio']
+            for col in numeric_cols:
+                if col in df.columns:
+                    df[col] = pd.to_numeric(df[col], errors='coerce')
+            if 'volume' in df.columns:
+                df['volume'] = df['volume'] * 100  # 手 -> 股
+            df = df.drop_duplicates(subset=['code'], keep='first')
+            if total is not None and len(df) < int(total):
+                logger.warning(
+                    f"股票列表不完整: {len(df)}/{total} (分页未取全)")
+            logger.info(f"获取东方财富股票列表成功，共 {len(df)} 只股票")
+            return df
         except Exception as e:
             self.last_error = str(e)
             logger.error(f"获取股票列表失败: {e}")
@@ -568,13 +564,13 @@ class EastMoneyStockPlugin(IDataSourcePlugin):
             klt = period_mapping.get(period, '101')
 
             # 复权类型映射
-            adjustment_map = {
-                'qfq': '1',   # 前复权
-                'hfq': '2',   # 后复权
-                'none': '0',  # 不复权
-                'both': '1'   # 默认前复权
-            }
-            fqt = adjustment_map.get(adjustment, '0')
+            adjustment_map = {'qfq': '1', 'hfq': '2', 'none': '0'}
+            if adjustment not in adjustment_map:
+                # 未知/'both' 拒绝: 旧式默认不复权/前复权却按请求
+                # 值标 adj_type, 价格与标签名实不符
+                logger.warning(f"东方财富未知复权类型: {adjustment!r}")
+                return pd.DataFrame()
+            fqt = adjustment_map[adjustment]
 
             base_url = self.config.get('base_url', DEFAULT_CONFIG['base_url'])
             api = self.config.get('api_urls', DEFAULT_CONFIG['api_urls'])
@@ -606,7 +602,7 @@ class EastMoneyStockPlugin(IDataSourcePlugin):
                                 'close': float(parts[2]),
                                 'high': float(parts[3]),
                                 'low': float(parts[4]),
-                                'volume': int(parts[5]),
+                                'volume': int(parts[5]) * 100,  # 手->股
                                 'amount': float(parts[6]),
                                 'amplitude': float(parts[7]) if len(parts) > 7 else 0,
                                 'pct_change': float(parts[8]) if len(parts) > 8 else 0,
@@ -640,8 +636,9 @@ class EastMoneyStockPlugin(IDataSourcePlugin):
         """获取统计信息"""
         return {
             'total_requests': self.request_count,
-            'success_rate': 1.0 if self.last_error is None else 0.8,
-            'avg_response_time': 0.3,
+            # 无真实成功/耗时计数: 明示未知, 不编造 1.0/0.8/0.3
+            'success_rate': None,
+            'avg_response_time': None,
             'last_update': datetime.now().isoformat(),
             'last_error': self.last_error,
             'supported_markets': list(self.supported_markets.keys()),
@@ -680,7 +677,7 @@ class EastMoneyStockPlugin(IDataSourcePlugin):
         Returns:
             List[str]: 支持的复权类型 ['qfq', 'hfq', 'none', 'both']
         """
-        return ['qfq', 'hfq', 'none', 'both']
+        return ['qfq', 'hfq', 'none']
 
     def shutdown(self) -> None:
         """关闭插件，释放资源"""

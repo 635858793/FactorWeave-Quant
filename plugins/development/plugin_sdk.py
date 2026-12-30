@@ -12,6 +12,10 @@ from typing import Dict, Any, List, Optional
 from datetime import datetime
 from pathlib import Path
 import subprocess
+import sys
+import re
+import hashlib
+import ast
 import tempfile
 
 from ..plugin_interface import PluginType, PluginCategory, PluginMetadata
@@ -30,8 +34,9 @@ import pandas as pd
 from typing import Dict, Any, Optional
 from PyQt5.QtWidgets import QWidget, QFormLayout
 
-from ..plugin_interface import (
-    I{plugin_type}Plugin, PluginMetadata, PluginType, PluginCategory,
+from loguru import logger
+from plugins.plugin_interface import (
+    {interface_name}, PluginMetadata, PluginType, PluginCategory,
     plugin_metadata, register_plugin, PluginContext
 )
 
@@ -51,7 +56,7 @@ from ..plugin_interface import (
     tags={tags}
 )
 @register_plugin(PluginType.{plugin_type_enum})
-class {class_name}(I{plugin_type}Plugin):
+class {class_name}({interface_name}):
     """{name}插件"""
     
     def __init__(self):
@@ -78,22 +83,19 @@ class {class_name}(I{plugin_type}Plugin):
             self._context = context
             
             # 加载配置
-            config = context.get_plugin_config(self.metadata.name)
-            if config:
-                self._config.update(config)
-            
-            context.logger.info(f"{self.metadata.name}插件初始化成功")
+            if context is not None and getattr(context,'config_manager',None) is not None:
+                config = context.get_plugin_config(self.metadata.name)
+                if config: self._config.update(config)
+            logger.info(f"{self.metadata.name}插件初始化成功")
             return True
             
         except Exception as e:
-            if context:
-                context.logger.error(f"{self.metadata.name}插件初始化失败: {{e}}")
+            logger.error(f"{self.metadata.name}插件初始化失败: {{e}}")
             return False
     
     def cleanup(self) -> None:
         """清理插件资源"""
-        if self._context:
-            self._context.logger.info(f"{self.metadata.name}插件清理完成")
+        logger.info(f"{self.metadata.name}插件清理完成")
     
     {specific_methods}
 '''
@@ -182,8 +184,7 @@ class {class_name}(I{plugin_type}Plugin):
         Returns:
             指标计算结果
         """
-        # 在这里实现指标计算逻辑
-        pass
+        raise NotImplementedError('指标计算未实现')
     
     def get_plot_config(self) -> Dict[str, Any]:
         """获取绘图配置"""
@@ -214,8 +215,7 @@ class {class_name}(I{plugin_type}Plugin):
         Returns:
             交易信号
         """
-        # 在这里实现信号生成逻辑
-        pass
+        raise NotImplementedError('信号生成未实现')
 ''',
 
         PluginType.DATA_SOURCE: '''
@@ -239,8 +239,7 @@ class {class_name}(I{plugin_type}Plugin):
         Returns:
             数据
         """
-        # 在这里实现数据获取逻辑
-        pass
+        raise NotImplementedError('数据获取未实现')
 ''',
 
         PluginType.ANALYSIS: '''
@@ -259,8 +258,7 @@ class {class_name}(I{plugin_type}Plugin):
         Returns:
             分析结果
         """
-        # 在这里实现分析逻辑
-        pass
+        raise NotImplementedError('分析未实现')
 ''',
 
         PluginType.UI_COMPONENT: '''
@@ -278,8 +276,7 @@ class {class_name}(I{plugin_type}Plugin):
         Returns:
             组件实例
         """
-        # 在这里实现组件创建逻辑
-        pass
+        raise NotImplementedError('组件创建未实现')
 ''',
 
         PluginType.EXPORT: '''
@@ -304,8 +301,7 @@ class {class_name}(I{plugin_type}Plugin):
         Returns:
             是否导出成功
         """
-        # 在这里实现数据导出逻辑
-        pass
+        raise NotImplementedError('数据导出未实现')
 ''',
 
         PluginType.NOTIFICATION: '''
@@ -325,8 +321,7 @@ class {class_name}(I{plugin_type}Plugin):
         Returns:
             是否发送成功
         """
-        # 在这里实现通知发送逻辑
-        pass
+        raise NotImplementedError('通知发送未实现')
 ''',
 
         PluginType.CHART_TOOL: '''
@@ -409,10 +404,12 @@ class PluginSDK:
         if tags is None:
             tags = []
 
-        # 创建项目目录
-        project_name = name.lower().replace("", "_")
+        project_name = re.sub(r'[^a-z0-9_]+','_',name.lower()).strip('_')
+        if not project_name or project_name[0].isdigit(): project_name='plugin_'+project_name
         project_dir = self.projects_dir / project_name
-        project_dir.mkdir(exist_ok=True)
+        if project_dir.exists() and any(project_dir.iterdir()):
+            raise FileExistsError(f'项目已存在且非空: {project_dir}')
+        project_dir.mkdir(parents=True,exist_ok=True)
 
         # 生成类名
         class_name = self._generate_class_name(name, plugin_type)
@@ -436,30 +433,31 @@ class PluginSDK:
             'main_module': main_module.replace('.py', ''),
             'main_class': class_name,
             'config_defaults': "{}",
-            'specific_methods': PluginTemplate.SPECIFIC_METHODS.get(plugin_type, "").format(name=name)
+            'interface_name': {PluginType.INDICATOR:'IIndicatorPlugin',PluginType.STRATEGY:'IDataSourceStrategyPlugin',
+                PluginType.DATA_SOURCE:'IDataSourcePlugin',PluginType.ANALYSIS:'IAnalysisPlugin',
+                PluginType.UI_COMPONENT:'IUIComponentPlugin',PluginType.EXPORT:'IExportPlugin',
+                PluginType.NOTIFICATION:'INotificationPlugin',PluginType.CHART_TOOL:'IChartToolPlugin'}.get(plugin_type,'IPlugin'),
+            'specific_methods': PluginTemplate.SPECIFIC_METHODS.get(plugin_type, "").replace('{name}',name)
         }
 
         # 生成主模块文件
         main_file = project_dir / main_module
         with open(main_file, 'w', encoding='utf-8') as f:
-            f.write(PluginTemplate.INDICATOR_TEMPLATE.format(**template_vars))
-
-        # 生成plugin.json
-        plugin_json = project_dir / "plugin.json"
-        with open(plugin_json, 'w', encoding='utf-8') as f:
-            json.dump(PluginTemplate.PLUGIN_JSON_TEMPLATE, f,
-                      indent=2, ensure_ascii=False)
-
-        # 替换plugin.json中的占位符
-        with open(plugin_json, 'r', encoding='utf-8') as f:
-            content = f.read()
-
-        for key, value in template_vars.items():
-            content = content.replace(f"{{{key}}}", str(value))
-
-        with open(plugin_json, 'w', encoding='utf-8') as f:
+            content=PluginTemplate.INDICATOR_TEMPLATE
+            for _k,_v in template_vars.items():
+                _v=str(_v).replace('\\','\\\\').replace('"','\\"').replace('\n',' ') if _k in ('name','description','author','email','website','license') else str(_v)
+                content=content.replace('{'+_k+'}',_v)
             f.write(content)
 
+        plugin_json = project_dir / "plugin.json"
+        with open(plugin_json, 'w', encoding='utf-8') as f:
+            json.dump({"name":name,"version":"1.0.0","description":template_vars['description'],
+                       "author":author,"email":email,"website":website,"license":license,
+                       "plugin_type":plugin_type.value,"category":category.value,
+                       "dependencies":dependencies,"min_framework_version":"2.0.0",
+                       "max_framework_version":"3.0.0","tags":tags,
+                       "main_module":template_vars['main_module'],"main_class":class_name},
+                      f,indent=2,ensure_ascii=False)
         # 生成README.md
         config_docs = "暂无配置参数"
         readme_vars = template_vars.copy()
@@ -467,7 +465,9 @@ class PluginSDK:
 
         readme_file = project_dir / "README.md"
         with open(readme_file, 'w', encoding='utf-8') as f:
-            f.write(PluginTemplate.README_TEMPLATE.format(**readme_vars))
+            content=PluginTemplate.README_TEMPLATE
+            for _k,_v in readme_vars.items(): content=content.replace('{'+_k+'}',str(_v))
+            f.write(content)
 
         # 生成requirements.txt
         requirements_file = project_dir / "requirements.txt"
@@ -546,8 +546,18 @@ class PluginSDK:
                 result['valid'] = False
                 result['errors'].append(f"plugin.json格式错误: {e}")
 
-        # 检查Python语法
-        for py_file in project_path.glob("*.py"):
+        # 主类存在性(AST, 不执行插件代码)
+        try:
+            cfg=json.loads((project_path/'plugin.json').read_text(encoding='utf-8'))
+            mf=project_path/f"{cfg.get('main_module','')}.py"
+            if mf.exists():
+                tree=ast.parse(mf.read_text(encoding='utf-8'))
+                classes={n.name for n in tree.body if isinstance(n,ast.ClassDef)}
+                if cfg.get('main_class') not in classes:
+                    result['valid']=False;result['errors'].append(f"主类不存在: {cfg.get('main_class')}")
+        except Exception as e:
+            result['valid']=False;result['errors'].append(f"主类校验失败: {e}")
+        for py_file in project_path.rglob("*.py"):
             if not self._check_python_syntax(py_file):
                 result['valid'] = False
                 result['errors'].append(f"Python语法错误: {py_file.name}")
@@ -594,27 +604,21 @@ class PluginSDK:
 
         output_dir.mkdir(exist_ok=True)
 
-        # 创建临时目录
         with tempfile.TemporaryDirectory() as temp_dir:
             temp_path = Path(temp_dir)
-
-            # 复制项目文件
             for item in project_path.iterdir():
-                if item.name in ['.git', '__pycache__', 'dist', 'build']:
+                if item.name in ['.git','__pycache__','dist','build','tests'] or item.name.startswith('.'):
                     continue
-
-                if item.is_file():
+                if item.is_file() and item.suffix.lower() in ('.py','.json','.md','.txt'):
                     shutil.copy2(item, temp_path / item.name)
-                elif item.is_dir():
+                elif item.is_dir() and item.name=='resources':
                     shutil.copytree(item, temp_path / item.name)
-
-            # 创建zip文件
-            zip_name = f"{plugin_name.replace(' ', '_')}-{plugin_version}.zip"
-            zip_path = output_dir / zip_name
-
-            shutil.make_archive(str(zip_path).replace(
-                '.zip', ''), 'zip', temp_dir)
-
+            safe_name=re.sub(r'[^A-Za-z0-9_.-]+','_',str(plugin_name)).strip('._') or 'plugin'
+            safe_ver=re.sub(r'[^A-Za-z0-9_.-]+','_',str(plugin_version))
+            zip_path = output_dir / f"{safe_name}-{safe_ver}.zip"
+            shutil.make_archive(str(zip_path.with_suffix('')), 'zip', temp_dir)
+            digest=hashlib.sha256(zip_path.read_bytes()).hexdigest()
+            Path(str(zip_path)+'.sha256').write_text(f"{digest}  {zip_path.name}\n",encoding='utf-8')
         return str(zip_path)
 
     def test_plugin(self, project_dir: str) -> Dict[str, Any]:
@@ -638,6 +642,7 @@ class PluginSDK:
         test_files = list(project_path.glob("tests/test_*.py"))
 
         if not test_files:
+            result['passed']=False;result['errors'].append('没有找到测试文件')
             result['warnings'] = ["没有找到测试文件"]
             return result
 
@@ -645,8 +650,8 @@ class PluginSDK:
         for test_file in test_files:
             try:
                 # 使用subprocess运行pytest
-                cmd = ["python", "-m", "pytest", str(test_file), "-v"]
-                process = subprocess.run(cmd, capture_output=True, text=True,
+                cmd = [sys.executable, "-m", "pytest", str(test_file), "-v"]
+                process = subprocess.run(cmd, capture_output=True, text=True, timeout=120,
                                          cwd=str(project_path))
 
                 test_result = {
@@ -767,7 +772,7 @@ class Test{template_vars['class_name']}(unittest.TestCase):
         # 模拟插件上下文
         self.mock_context = Mock()
         self.mock_context.get_plugin_config.return_value = {{}}
-        self.mock_context.# log_manager已迁移到Loguru
+        self.mock_context.config_manager=None
     
     def test_initialize(self):
         """测试插件初始化"""

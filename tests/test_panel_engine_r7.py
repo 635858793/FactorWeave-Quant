@@ -105,7 +105,11 @@ def test_native_dividend_and_bonus_booking():
                            initial_capital=100_000)
     shares_bought = r.positions[1, 0]
     assert r.positions[2, 0] == pytest.approx(shares_bought * 2)
-    assert r.div_received[0] == pytest.approx(shares_bought * 0.5)
+    # div_received is NET of dividend tax (20% short holding, no dates);
+    # gross stays available for reconciliation
+    assert r.div_gross[0] == pytest.approx(shares_bought * 0.5)
+    assert r.div_received[0] == pytest.approx(shares_bought * 0.5 * 0.8)
+    assert r.div_tax_paid[0] == pytest.approx(shares_bought * 0.5 * 0.2)
     # 100k in, price halved but shares doubled + 0.5/share cash on top,
     # minus buy fees/slippage: equity clearly above the no-booking path
     r_none = run_panel_backtest(["600519"], open_p, close_p, signals,

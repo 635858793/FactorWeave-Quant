@@ -28,13 +28,21 @@ from core.events import EventBus
 from core.services.database_service import DatabaseService
 
 
-def test_account_persistence():
+def test_account_persistence(tmp_path=None, monkeypatch=None):
     """测试账号持久化功能"""
     
     print("=" * 80)
     print("测试账号持久化功能")
     print("=" * 80)
     
+    # Isolate the account DB: never write to the real data dir.
+    import tempfile
+    data_dir = str(tmp_path) if tmp_path is not None else tempfile.mkdtemp()
+    if monkeypatch is not None:
+        monkeypatch.setenv('FACTORWEAVE_DATA_DIR', data_dir)
+    else:
+        os.environ['FACTORWEAVE_DATA_DIR'] = data_dir
+
     # 初始化服务
     event_bus = EventBus()
     service_container = ServiceContainer()
@@ -84,17 +92,17 @@ def test_account_persistence():
     
     if not success:
         print("  ✗ 账号保存失败！")
-        return False
+        raise AssertionError("account persistence check failed")
     
     print("  ✓ 账号保存成功")
     
     # 步骤3：直接查询数据库验证数据存在
     print("\n[步骤3] 直接查询数据库验证数据存在...")
-    db_path = Path(project_root) / "data" / "tradeaccount.sqlite"
+    db_path = Path(data_dir) / "data" / "tradeaccount.sqlite"
     
     if not db_path.exists():
         print(f"  ✗ 数据库文件不存在: {db_path}")
-        return False
+        raise AssertionError("account persistence check failed")
     
     conn = sqlite3.connect(str(db_path))
     cursor = conn.cursor()
@@ -106,7 +114,7 @@ def test_account_persistence():
     
     if row is None:
         print("  ✗ 数据库中未找到账号记录！")
-        return False
+        raise AssertionError("account persistence check failed")
     
     print(f"  ✓ 数据库中找到账号记录:")
     print(f"    - account_id: {row[0]}")
@@ -145,7 +153,7 @@ def test_account_persistence():
     
     if loaded_account is None:
         print("  ✗ 重新加载后未找到账号！")
-        return False
+        raise AssertionError("account persistence check failed")
     
     print(f"  ✓ 重新加载的账号:")
     print(f"    - account_id: {loaded_account.account_id}")
@@ -174,7 +182,7 @@ def test_account_persistence():
         print("\n  ✗ 数据验证失败:")
         for error in errors:
             print(f"    - {error}")
-        return False
+        raise AssertionError("account persistence check failed")
     
     print("\n  ✓ 所有字段验证通过")
     
@@ -186,13 +194,13 @@ def test_account_persistence():
     print("\n" + "=" * 80)
     print("✓ 账号持久化功能测试通过！")
     print("=" * 80)
-    return True
+    assert True  # reached without exception
 
 
 if __name__ == "__main__":
     try:
-        success = test_account_persistence()
-        sys.exit(0 if success else 1)
+        test_account_persistence()
+        sys.exit(0)
     except Exception as e:
         print(f"\n✗ 测试过程中发生异常: {e}")
         import traceback

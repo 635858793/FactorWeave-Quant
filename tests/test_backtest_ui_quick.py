@@ -25,10 +25,10 @@ def test_imports():
         from gui.widgets.backtest_widget import ProfessionalBacktestWidget
         from gui.widgets.backtest_widget import RealTimeChart, MetricsPanel, ControlPanel
         print("✅ ProfessionalBacktestWidget导入: PASS")
-        print(f"   - ProfessionalBacktestWidget: {ProfessionalBacktestWidget.__name__}")
-        print(f"   - RealTimeChart: {RealTimeChart.__name__}")
-        print(f"   - MetricsPanel: {MetricsPanel.__name__}")
-        print(f"   - ControlPanel: {ControlPanel.__name__}")
+        print(f"   - ProfessionalBacktestWidget: {getattr(ProfessionalBacktestWidget, '__name__', type(ProfessionalBacktestWidget).__name__)}")
+        print(f"   - RealTimeChart: {getattr(RealTimeChart, '__name__', type(RealTimeChart).__name__)}")
+        print(f"   - MetricsPanel: {getattr(MetricsPanel, '__name__', type(MetricsPanel).__name__)}")
+        print(f"   - ControlPanel: {getattr(ControlPanel, '__name__', type(ControlPanel).__name__)}")
         passed += 1
     except Exception as e:
         print(f"❌ ProfessionalBacktestWidget导入: FAIL - {e}")
@@ -88,7 +88,8 @@ def test_imports():
         print(f"❌ StrategyPerformanceMonitor导入: FAIL - {e}")
         failed += 1
 
-    return passed, failed
+    assert failed == 0, f"{failed} import checks failed"
+    assert passed >= 1
 
 def test_integration():
     """测试集成点"""

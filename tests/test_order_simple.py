@@ -25,7 +25,7 @@ def test_plugin_interface():
         logger.error(f"插件接口导入失败: {e}")
         import traceback
         traceback.print_exc()
-        return False
+        assert False, "旧测试 return False 假通过(批次10改真失败)"
 
 
 def test_order_models():
@@ -79,7 +79,7 @@ def test_order_models():
         logger.error(f"订单模型测试失败: {e}")
         import traceback
         traceback.print_exc()
-        return False
+        assert False, "旧测试 return False 假通过(批次10改真失败)"
 
 
 def test_order_repository():
@@ -107,7 +107,7 @@ def test_order_repository():
         logger.error(f"订单仓库测试失败: {e}")
         import traceback
         traceback.print_exc()
-        return False
+        assert False, "旧测试 return False 假通过(批次10改真失败)"
 
 
 def test_order_service():
@@ -145,7 +145,7 @@ def test_order_service():
         logger.error(f"订单服务测试失败: {e}")
         import traceback
         traceback.print_exc()
-        return False
+        assert False, "旧测试 return False 假通过(批次10改真失败)"
 
 
 def main():

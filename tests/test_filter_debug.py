@@ -97,6 +97,12 @@ def test_filter():
             print(f"  过滤: {p.get('pattern_name')}, conf={confidence:.2f}, succ={success_rate:.2f}")
     
     print(f"\n筛选后剩余: {len(filtered)} / {len(pattern_dicts)}")
+    # 真断言(批次10)
+    assert isinstance(patterns, list)
+    assert len(filtered) <= len(pattern_dicts)
+    for p in filtered:
+        assert 0.6 <= p.get('confidence', 0.5) <= 1.0
+        assert 0.6 <= p.get('success_rate', 0.7) <= 1.0
 
 if __name__ == "__main__":
     test_filter()

@@ -17,6 +17,14 @@ from loguru import logger
 project_root = Path(__file__).parent
 sys.path.insert(0, str(project_root))
 
+# 数据路径锚定（须在 core/gui 等重型导入之前）：数据根 =
+# $FACTORWEAVE_DATA_DIR 或仓库根，并 chdir 到数据根。否则从仓库外启动时
+# 各模块相对默认路径（data/、config/、logs/…）会落到启动目录、与仓库内
+# 数据分叉。规则见 core/paths.py。
+from core.paths import anchor_data_root
+_data_root = anchor_data_root()
+logger.info(f"数据根锚定: {_data_root}")
+
 from utils.exception_handler import setup_exception_handler
 from utils.warning_suppressor import suppress_warnings
 from core.coordinators import MainWindowCoordinator
@@ -87,7 +95,8 @@ class FactorWeaveQuantApplication:
         """
         try:
             logger.info("=" * 60)
-            logger.info("FactorWeave-Quant 2.0 启动中...")
+            from core.version import get_version
+            logger.info(f"FactorWeave-Quant v{get_version()} 启动中...")
             logger.info("=" * 60)
 
             # 1. 创建Qt应用程序
@@ -120,7 +129,7 @@ class FactorWeaveQuantApplication:
             self._create_main_window()
             logger.info("主窗口创建完成")
 
-            logger.info("FactorWeave-Quant  2.0 初始化完成")
+            logger.info(f"FactorWeave-Quant v{get_version()} 初始化完成")
             return True
 
         except Exception as e:
@@ -155,7 +164,8 @@ class FactorWeaveQuantApplication:
         # 创建应用程序实例
         self.app = QApplication(sys.argv)
         self.app.setApplicationName("FactorWeave-Quant")
-        self.app.setApplicationVersion("2.0")
+        from core.version import get_version
+        self.app.setApplicationVersion(get_version())
         self.app.setOrganizationName("FactorWeave 团队")
 
         # 设置应用程序图标
@@ -397,7 +407,8 @@ def main():
             # 创建QApplication实例
             app = QApplication(sys.argv)
             app.setApplicationName("FactorWeave-Quant")
-            app.setApplicationVersion("2.0")
+            from core.version import get_version
+            app.setApplicationVersion(get_version())
             app.setOrganizationName("FactorWeave 团队")
 
             cache_dir = os.path.join(os.path.expanduser("~"), ".factorweave", "cache")

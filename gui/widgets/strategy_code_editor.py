@@ -1935,8 +1935,12 @@ class StrategyCodeEditor(QWidget):
 
         except ImportError:
             logger.debug("flake8库未安装，无法进行代码风格检查")
+            QTimer.singleShot(0, self, lambda: self._status_label.setText(
+                '语法检查完成（flake8未安装，风格未检查）'))
         except Exception as e:
             logger.debug(f"代码风格检查失败: {e}")
+            QTimer.singleShot(0, self, lambda: self._status_label.setText(
+                '代码检查失败（见日志）'))
 
     def _update_errors_on_main_thread(self, errors: List[Dict]):
         self.error_widget.update_errors(errors)
@@ -2187,8 +2191,11 @@ class StrategyCodeEditor(QWidget):
 
     def _check_code(self):
         code = self.code_editor.toPlainText()
+        # _check_code_errors is async (flake8 thread) or reports
+        # syntax errors itself; claiming 检查完成 immediately was
+        # fake success. Completion is set in _update_errors_on_main_thread.
+        self._status_label.setText('代码检查中…')
         self._check_code_errors(code)
-        self._status_label.setText('代码检查完成')
 
     def _insert_template(self):
         dialog = TemplateDialog(self)

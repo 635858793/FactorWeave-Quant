@@ -1092,7 +1092,7 @@ class TongdaxinStockPlugin(IDataSourcePlugin):
         Returns:
             List[str]: 支持的复权类型 ['qfq', 'hfq', 'none', 'both']
         """
-        return ['qfq', 'hfq', 'none', 'both']
+        return ['none']  # pytdx 原生不复权, 不宣称 qfq/hfq
 
     def initialize(self, config: Dict[str, Any]) -> bool:
         """
@@ -1835,33 +1835,18 @@ class TongdaxinStockPlugin(IDataSourcePlugin):
         return symbol
 
     def _convert_symbol_to_tdx_format(self, symbol: str) -> tuple:
-        """将股票代码转换为通达信格式"""
-        try:
-            # 先标准化股票代码格式
-            normalized_symbol = self._normalize_stock_code(symbol)
-            self.logger.info(f"股票代码标准化: {symbol} -> {normalized_symbol}")
-
-            if '.' in normalized_symbol:
-                code, exchange = normalized_symbol.split('.')
-                if exchange.upper() == 'SH':
-                    return (1, code)
-                elif exchange.upper() == 'SZ':
-                    return (0, code)
-                elif exchange.upper() in ('BJ','BSE'):
-                    raise ValueError(f"北交所代码通达信插件不支持: {symbol}")
-                raise ValueError(f"未知交易所后缀: {symbol}")
-            else:
-                # 根据代码前缀判断市场
-                if normalized_symbol.lower().startswith('bj') or normalized_symbol.startswith(('920','43','83','87','88')):
-                    raise ValueError(f"北交所代码通达信插件不支持: {symbol}")
-                if normalized_symbol.startswith(('60', '68', '11', '12', '13', '18')):
-                    return (1, normalized_symbol)
-                return (0, normalized_symbol)
-
-        except ValueError:
-            raise
-        except Exception:
-            return (0, normalized_symbol if 'normalized_symbol' in locals() else symbol)
+        """股票代码 -> (tdx market, code)。市场判定单源 infer_market:
+        旧手写前缀把 900 沪市B股判深市、18 深市基金判沪市、未知
+        代码默认深市, 拉错市场数据还不报错。北交所/未知 fail-closed。"""
+        from core.quant_rules import infer_market
+        raw = str(symbol or '').strip()
+        mkt = infer_market(raw)
+        if mkt == 'BJ':
+            raise ValueError(f"北交所代码通达信插件不支持: {symbol}")
+        if mkt is None:
+            raise ValueError(f"无法判定市场, 拒绝猜测: {symbol}")
+        digits = ''.join(ch for ch in raw if ch.isdigit())[-6:]
+        return (1 if mkt == 'SH' else 0, digits)
 
     def get_stock_list(self) -> pd.DataFrame:
         """获取股票列表 - 只返回A股股票"""
@@ -2056,6 +2041,17 @@ class TongdaxinStockPlugin(IDataSourcePlugin):
 
         return False
 
+    @staticmethod
+    def _label_unadjusted(df, adjustment):
+        """pytdx 返回不复权价: 如实标 none 并保留请求值。
+        分批路径旧实现直接 return 无标签, 下游按请求口径误标。"""
+        if df is not None and not df.empty:
+            df = df.copy()
+            df['adj_type'] = 'none'
+            df['adj_source'] = 'none'
+            df['adj_requested'] = adjustment
+        return df
+
     def get_kline_data(self, symbol: str, period: str = 'daily',
                        start_date: str = None, end_date: str = None,
                        count: int = 800, adjustment: str = 'none') -> pd.DataFrame:
@@ -2201,7 +2197,7 @@ class TongdaxinStockPlugin(IDataSourcePlugin):
                             start_date=start_date,
                             end_date=end_date
                         )
-                        return df
+                        return self._label_unadjusted(df, adjustment)
                     else:
                         logger.info(f"请求count={effective_count}超过pytdx单次限制({MAX_COUNT_PER_REQUEST})，启用串行分批获取模式")
                         # 使用串行分批获取方法
@@ -2215,7 +2211,7 @@ class TongdaxinStockPlugin(IDataSourcePlugin):
                             start_date=start_date,
                             end_date=end_date
                         )
-                        return df
+                        return self._label_unadjusted(df, adjustment)
                 elif effective_count > MAX_COUNT_PER_REQUEST:
                     logger.warning(f"请求count={effective_count}超过pytdx单次限制({MAX_COUNT_PER_REQUEST})，分批获取已禁用，自动调整为{MAX_COUNT_PER_REQUEST}")
                     effective_count = MAX_COUNT_PER_REQUEST
@@ -2261,12 +2257,7 @@ class TongdaxinStockPlugin(IDataSourcePlugin):
                         if start_date or end_date:
                             df = self._smart_filter_by_date_range(df, start_date, end_date, symbol)
 
-                        # 添加复权类型标识
-                        # pytdx returns UNadjusted prices; never label
-                        # them qfq/hfq or downstream backtests use wrong prices.
-                        df['adj_type'] = 'none'
-                        df['adj_source'] = 'none'
-                        df['adj_requested'] = adjustment
+                        df = self._label_unadjusted(df, adjustment)
                         
                         self.request_count += 1
                         logger.info(f"获取 {symbol} K线数据成功，周期: {period}, 共 {len(df)} 条记录，复权类型: {adjustment}")
@@ -2753,7 +2744,8 @@ class TongdaxinStockPlugin(IDataSourcePlugin):
     def _process_numeric_columns(self, df: pd.DataFrame, symbol: str) -> pd.DataFrame:
         """处理数值列"""
         try:
-            # 标准化列名
+            # 标准化列名 (pytdx K线 bar vol 单位为股, 不换算;
+            # 分时/实时 quote vol 为手, 已在各自出口 ×100)
             column_mapping = {
                 'vol': 'volume',
                 'amount': 'amount',
@@ -3135,7 +3127,7 @@ class TongdaxinStockPlugin(IDataSourcePlugin):
             for idx, item in enumerate(raw):
                 ts = timestamps[idx] if idx < len(timestamps) else timestamps[-1] + timedelta(minutes=idx - len(timestamps) + 1)
                 price = float(item.get('price', 0))
-                vol = int(item.get('vol', 0))
+                vol = int(item.get('vol', 0)) * 100  # pytdx 分时 vol 为手 -> 股
                 rows.append({
                     'datetime': ts,
                     'price': price,
@@ -3184,7 +3176,7 @@ class TongdaxinStockPlugin(IDataSourcePlugin):
                                 'high': quote.get('high', 0),
                                 'low': quote.get('low', 0),
                                 'pre_close': quote.get('last_close', 0),
-                                'volume': quote.get('vol', 0),
+                                'volume': (quote.get('vol', 0) or 0) * 100,  # 手->股
                                 'amount': quote.get('amount', 0),
                                 'bid1': quote.get('bid1', 0),
                                 'bid_vol1': quote.get('bid_vol1', 0),

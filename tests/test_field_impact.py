@@ -46,7 +46,7 @@ def create_complete_data(size):
 
 def test_backtest_performance():
     """测试回测性能"""
-    sizes = [10000, 50000, 100000, 250000]
+    sizes = [1000, 5000]  # 批次10: 原 25万行性能基准在套件里烧 CPU 数分钟, 缩为冒烟样本
     
     print("\n" + "="*80)
     print("回测性能对比：完整字段 vs 缺失字段")
@@ -100,6 +100,7 @@ def test_backtest_performance():
         # 对比
         diff = time_incomplete - time_complete
         print(f"\n性能差异: {diff*1000:.2f}ms ({diff/time_complete*100:.1f}%)")
+        assert result1 is not None and result2 is not None
 
 if __name__ == '__main__':
     test_backtest_performance()

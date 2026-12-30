@@ -500,3 +500,17 @@ def run_comprehensive_validation():
 if __name__ == "__main__":
     success = run_comprehensive_validation()
     sys.exit(0 if success else 1)
+
+
+# ---- pytest 入口 (批次7: 此前零收集) ----
+def test_indicator_accuracy_pass_rate():
+    data = create_realistic_test_data(500)
+    results = AccuracyValidator().validate_all(data)
+    assert results['summary']['total_count'] > 0
+    assert results['summary']['pass_rate'] >= 0.9, results['summary']
+
+
+def test_call_chain_analysis_structure():
+    results = CallChainAnalyzer().analyze()
+    assert len(results['chains']) >= 1
+    assert all(c.get('status') for c in results['chains'])

@@ -11,6 +11,11 @@ from typing import List, Dict, Optional
 import json
 
 # 导入告警相关枚举和类
+# 批次6棘轮: 本文件已清 return 型假通过, 回归即 error
+import pytest as _pytest
+pytestmark = _pytest.mark.filterwarnings(
+    'error::pytest.PytestReturnNotNoneWarning')
+
 class AlertSeverity:
     """告警级别"""
     INFO = "info"
@@ -200,7 +205,7 @@ class TestExternalAlertChannels:
     """外部告警渠道测试"""
 
     @pytest.fixture
-    def test_alert(self):
+    def alert_fixture(self):
         """测试告警数据"""
         return Alert(
             alert_id="test_alert_001",
@@ -214,7 +219,7 @@ class TestExternalAlertChannels:
         )
 
     @pytest.mark.asyncio
-    async def test_email_alert_channel(self, test_alert):
+    async def test_email_alert_channel(self, alert_fixture):
         """测试邮件告警渠道"""
         # 创建邮件渠道
         email_channel = EmailAlertChannel(
@@ -227,13 +232,13 @@ class TestExternalAlertChannels:
         )
 
         # 发送告警
-        result = await email_channel.send_alert(test_alert)
+        result = await email_channel.send_alert(alert_fixture)
 
         # 验证结果
         assert result, "Email alert should be sent successfully"
 
     @pytest.mark.asyncio
-    async def test_sms_alert_channel_tencent(self, test_alert):
+    async def test_sms_alert_channel_tencent(self, alert_fixture):
         """测试腾讯云SMS告警渠道"""
         # 创建SMS渠道（腾讯云）
         sms_channel = SMSAlertChannel(
@@ -245,19 +250,19 @@ class TestExternalAlertChannels:
         )
 
         # 发送告警
-        result = await sms_channel.send_alert(test_alert)
+        result = await sms_channel.send_alert(alert_fixture)
 
         # 验证结果
         assert result, "Tencent SMS alert should be sent successfully"
 
         # 验证消息格式
-        formatted_message = sms_channel._format_message(test_alert)
+        formatted_message = sms_channel._format_message(alert_fixture)
         assert "BettaFish系统告警" in formatted_message
         assert "test_bettafish_agent" in formatted_message
         assert "CRITICAL" in formatted_message
 
     @pytest.mark.asyncio
-    async def test_sms_alert_channel_mock(self, test_alert):
+    async def test_sms_alert_channel_mock(self, alert_fixture):
         """测试模拟SMS告警渠道"""
         # 创建SMS渠道（模拟）
         sms_channel = SMSAlertChannel(
@@ -269,13 +274,13 @@ class TestExternalAlertChannels:
         )
 
         # 发送告警
-        result = await sms_channel.send_alert(test_alert)
+        result = await sms_channel.send_alert(alert_fixture)
 
         # 验证结果
         assert result, "Mock SMS alert should be sent successfully"
 
     @pytest.mark.asyncio
-    async def test_webhook_alert_channel(self, test_alert):
+    async def test_webhook_alert_channel(self, alert_fixture):
         """测试Webhook告警渠道"""
         # 创建Webhook渠道
         webhook_channel = WebhookAlertChannel(
@@ -284,13 +289,13 @@ class TestExternalAlertChannels:
         )
 
         # 发送告警
-        result = await webhook_channel.send_alert(test_alert)
+        result = await webhook_channel.send_alert(alert_fixture)
 
         # 验证结果
         assert result, "Webhook alert should be sent successfully"
 
     @pytest.mark.asyncio
-    async def test_multiple_channels(self, test_alert):
+    async def test_multiple_channels(self, alert_fixture):
         """测试多渠道并发发送"""
         # 创建多个告警渠道
         channels = [
@@ -315,7 +320,7 @@ class TestExternalAlertChannels:
         ]
         
         # 并发发送告警
-        tasks = [channel.send_alert(test_alert) for channel in channels]
+        tasks = [channel.send_alert(alert_fixture) for channel in channels]
         results = await asyncio.gather(*tasks, return_exceptions=True)
 
         # 验证结果
@@ -326,7 +331,7 @@ class TestExternalAlertChannels:
             else:
                 assert result, f"Channel {i} should send alert successfully"
 
-    def test_alert_formatting(self, test_alert):
+    def test_alert_formatting(self, alert_fixture):
         """测试告警消息格式化"""
         sms_channel = SMSAlertChannel(
             api_key="test_key",
@@ -336,7 +341,7 @@ class TestExternalAlertChannels:
             provider="tencent"
         )
 
-        formatted_message = sms_channel._format_message(test_alert)
+        formatted_message = sms_channel._format_message(alert_fixture)
 
         # 验证格式化结果
         assert "BettaFish系统告警" in formatted_message
@@ -348,5 +353,5 @@ class TestExternalAlertChannels:
         assert "响应时间超过阈值" in formatted_message
 
         # 验证时间格式
-        timestamp_str = test_alert.timestamp.strftime("%Y-%m-%d %H:%M:%S")
+        timestamp_str = alert_fixture.timestamp.strftime("%Y-%m-%d %H:%M:%S")
         assert timestamp_str in formatted_message

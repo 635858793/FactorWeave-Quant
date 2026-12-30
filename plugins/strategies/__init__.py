@@ -10,12 +10,6 @@ from .moving_average_strategy import *
 from .mean_reversion_strategy import *
 
 __all__ = [
-    # 趋势跟踪策略
-    'TrendFollowingStrategy',
-
-    # 自适应策略
-    'AdaptiveStrategy',
-    
     # 双均线策略
     'MovingAverageStrategyPlugin',
     
