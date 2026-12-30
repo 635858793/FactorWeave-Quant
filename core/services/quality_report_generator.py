@@ -94,7 +94,7 @@ class QualityTrend:
 
     # 趋势分析结果
     trend_direction: str  # "improving", "declining", "stable"
-    trend_strength: float  # 0-1
+    trend_strength: object  # 0-1 or None(未知)
     correlation_with_overall: float
 
     # 统计信息
@@ -144,6 +144,8 @@ class QualityReportGenerator:
         self._scheduler_thread = None
         self.scheduled_reports: Dict[str, Dict[str, Any]] = {}
 
+        self.last_fetch_error = None
+        self._degraded_sections = []
         logger.info("数据质量报告生成器初始化完成")
 
     async def generate_report(self, config: ReportConfig = None) -> Dict[str, Any]:
@@ -166,11 +168,18 @@ class QualityReportGenerator:
             start_date, end_date = self._determine_time_range(config)
 
             # 获取质量数据
+            self._degraded_sections = []
             quality_metrics = self._get_quality_metrics(config, start_date, end_date)
-
+            if self.last_fetch_error:
+                return {'success': False, 'empty': False, 'degraded': True,
+                        'error': f'质量数据获取失败: {self.last_fetch_error}'}
             if not quality_metrics:
                 logger.warning("没有找到质量数据，生成空报告")
-                return self._generate_empty_report(config)
+                empty = self._generate_empty_report(config)
+                if config.output_path:
+                    await self._save_report(empty, config)
+                    empty['saved_to'] = config.output_path
+                return empty
 
             # 分析质量趋势
             quality_trends = await self._analyze_quality_trends(quality_metrics, config)
@@ -213,7 +222,11 @@ class QualityReportGenerator:
 
             if config.output_path:
                 await self._save_report(formatted_report, config)
-            if isinstance(formatted_report,dict): formatted_report.setdefault('success',True)
+            if isinstance(formatted_report,dict):
+                formatted_report.setdefault('success',True)
+                if self._degraded_sections:
+                    formatted_report['degraded'] = True
+                    formatted_report['degraded_sections'] = list(self._degraded_sections)
 
             logger.info(f"数据质量报告生成完成: {len(quality_metrics)} 个指标")
             return formatted_report
@@ -280,10 +293,11 @@ class QualityReportGenerator:
                     if metric.overall_score >= config.min_quality_score
                 ]
 
+            self.last_fetch_error = None
             return filtered_metrics
-
         except Exception as e:
             logger.error(f"获取质量指标数据失败: {e}")
+            self.last_fetch_error = str(e)  # 取数失败 != 真空
             return []
 
     async def _analyze_quality_trends(self, quality_metrics: List[QualityMetrics], config: ReportConfig) -> List[QualityTrend]:
@@ -360,13 +374,16 @@ class QualityReportGenerator:
 
         except Exception as e:
             logger.error(f"分析质量趋势失败: {e}")
+            self._degraded_sections.append("分析质量趋势失败: " + str(e))
             return []
 
     def _calculate_trend(self, values: List[float]) -> Tuple[str, float]:
         """计算趋势方向和强度"""
         try:
-            if len(values) < 2:
-                return "stable", 0.0
+            _vals=[float(v) for v in values if v is not None and np.isfinite(float(v))]
+            if len(_vals) < 2:
+                return "unknown", None
+            values=_vals
 
             # 使用线性回归计算趋势
             x = np.arange(len(values))
@@ -377,8 +394,9 @@ class QualityReportGenerator:
 
             # 计算相关系数作为趋势强度
             if np.std(y)==0: return "stable",0.0
+            if not np.isfinite(slope): return "unknown", None
             correlation = np.corrcoef(x, y)[0, 1]
-            trend_strength = abs(correlation) if np.isfinite(correlation) else 0.0
+            trend_strength = abs(correlation) if np.isfinite(correlation) else None
 
             # 确定趋势方向
             if abs(slope) < 0.001:  # 阈值可调整
@@ -392,7 +410,7 @@ class QualityReportGenerator:
 
         except Exception as e:
             logger.error(f"计算趋势失败: {e}")
-            return "stable", 0.0
+            return "unknown", None
 
     def _predict_next_score(self, values: List[float]) -> Tuple[Optional[float], Optional[Tuple[float, float]]]:
         """预测下一个质量分数"""
@@ -567,15 +585,19 @@ class QualityReportGenerator:
                 return ""
 
             # 计算各维度平均分数
-            dimensions = ['完整性', '准确性', '及时性', '一致性', '有效性', '唯一性']
-            avg_scores = [
-                np.mean([m.completeness_score for m in quality_metrics]),
-                np.mean([m.accuracy_score for m in quality_metrics]),
-                np.mean([m.timeliness_score for m in quality_metrics]),
-                np.mean([m.consistency_score for m in quality_metrics]),
-                np.mean([m.validity_score for m in quality_metrics]),
-                np.mean([m.uniqueness_score for m in quality_metrics])
-            ]
+            def _mean(vals):
+                vals = [v for v in vals if v is not None]
+                return float(np.mean(vals)) if vals else None
+            _dims = [('完整性', 'completeness_score'), ('准确性', 'accuracy_score'),
+                     ('及时性', 'timeliness_score'), ('一致性', 'consistency_score'),
+                     ('有效性', 'validity_score'), ('唯一性', 'uniqueness_score')]
+            _pairs = [(name, _mean([getattr(m, attr) for m in quality_metrics]))
+                      for name, attr in _dims]
+            _pairs = [(n, v) for n, v in _pairs if v is not None]  # 未评估维度不绘图冒充
+            if len(_pairs) < 3:
+                return ""
+            dimensions = [n for n, _ in _pairs]
+            avg_scores = [v for _, v in _pairs]
 
             fig, ax = plt.subplots(figsize=(8, 8), subplot_kw=dict(projection='polar'))
 
@@ -761,6 +783,7 @@ class QualityReportGenerator:
 
         except Exception as e:
             logger.error(f"检测质量异常失败: {e}")
+            self._degraded_sections.append("检测质量异常失败: " + str(e))
             return []
 
     async def _generate_recommendations(self, quality_metrics: List[QualityMetrics], quality_trends: List[QualityTrend], anomalies: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -786,11 +809,20 @@ class QualityReportGenerator:
                     })
 
                 # 基于质量维度的建议
-                avg_completeness = np.mean([m.completeness_score for m in quality_metrics])
-                avg_accuracy = np.mean([m.accuracy_score for m in quality_metrics])
-                avg_timeliness = np.mean([m.timeliness_score for m in quality_metrics])
+                def _mean2(vals):
+                    vals = [v for v in vals if v is not None]
+                    return float(np.mean(vals)) if vals else None
+                avg_completeness = _mean2([m.completeness_score for m in quality_metrics])
+                avg_accuracy = _mean2([m.accuracy_score for m in quality_metrics])
+                avg_timeliness = _mean2([m.timeliness_score for m in quality_metrics])
+                if avg_completeness is None or avg_accuracy is None or avg_timeliness is None:
+                    recommendations.append({
+                        'type': 'quality_unassessed', 'priority': 'medium',
+                        'title': '部分质量维度未评估',
+                        'description': '完整性/准确性/及时性存在未评估维度(None),不得按满分或0分解读',
+                        'actions': ['检查无可查列的数据源与质量监控配置']})
 
-                if avg_completeness < 0.8:
+                if avg_completeness is not None and avg_completeness < 0.8:
                     recommendations.append({
                         'type': 'completeness_improvement',
                         'priority': 'medium',
@@ -803,7 +835,7 @@ class QualityReportGenerator:
                         ]
                     })
 
-                if avg_accuracy < 0.8:
+                if avg_accuracy is not None and avg_accuracy < 0.8:
                     recommendations.append({
                         'type': 'accuracy_improvement',
                         'priority': 'high',
@@ -816,7 +848,7 @@ class QualityReportGenerator:
                         ]
                     })
 
-                if avg_timeliness < 0.8:
+                if avg_timeliness is not None and avg_timeliness < 0.8:
                     recommendations.append({
                         'type': 'timeliness_improvement',
                         'priority': 'medium',
@@ -831,7 +863,7 @@ class QualityReportGenerator:
 
             # 基于趋势的建议
             for trend in quality_trends:
-                if trend.trend_direction == 'declining' and trend.trend_strength > 0.5:
+                if trend.trend_direction == 'declining' and (trend.trend_strength or 0) > 0.5:
                     recommendations.append({
                         'type': 'trend_alert',
                         'priority': 'high',
@@ -864,6 +896,7 @@ class QualityReportGenerator:
 
         except Exception as e:
             logger.error(f"生成改进建议失败: {e}")
+            self._degraded_sections.append('recommendations: ' + str(e))
             return []
 
     def _generate_summary(self, quality_metrics: List[QualityMetrics], quality_trends: List[QualityTrend]) -> Dict[str, Any]:
@@ -1131,8 +1164,11 @@ class QualityReportGenerator:
 共 {recommendations_count} 条建议
         """
 
-    def schedule_report(self, report_id: str, config: ReportConfig, schedule: str):
-        """调度定期报告生成"""
+    def schedule_report(self, report_id: str, config: ReportConfig, schedule: str) -> bool:
+        """调度定期报告生成;未知周期拒绝不编造每小时"""
+        if schedule not in ('hourly', 'daily', 'weekly', 'monthly'):
+            logger.error(f"未知报告调度周期拒绝: {schedule}")
+            return False
         try:
             self.scheduled_reports[report_id] = {
                 'config': config,
@@ -1145,9 +1181,10 @@ class QualityReportGenerator:
                 self.start_scheduler()
 
             logger.info(f"报告调度已设置: {report_id} - {schedule}")
-
+            return True
         except Exception as e:
             logger.error(f"设置报告调度失败: {e}")
+            return False
 
     def start_scheduler(self):
         """启动报告调度器"""
@@ -1164,17 +1201,20 @@ class QualityReportGenerator:
         except Exception as e:
             logger.error(f"启动报告调度器失败: {e}")
 
-    def stop_scheduler(self):
-        """停止报告调度器"""
+    def stop_scheduler(self) -> bool:
+        """停止报告调度器,返回线程是否真停"""
         try:
             self._scheduler_active = False
             if self._scheduler_thread:
                 self._scheduler_thread.join(timeout=5)
-
+                if self._scheduler_thread.is_alive():
+                    logger.warning("报告调度器线程未在超时内停止")
+                    return False
             logger.info("报告调度器已停止")
-
+            return True
         except Exception as e:
             logger.error(f"停止报告调度器失败: {e}")
+            return False
 
     def _scheduler_loop(self):
         """调度器循环"""
@@ -1187,10 +1227,12 @@ class QualityReportGenerator:
 
                     if current_time >= next_run:
                         from utils.async_utils import run_async_safe
-                        run_async_safe(self.generate_report(schedule_info['config']))
-
-                        # 更新调度信息
+                        result = run_async_safe(self.generate_report(schedule_info['config']))
+                        ok = isinstance(result, dict) and result.get('success') is not False
                         schedule_info['last_run'] = current_time
+                        schedule_info['last_success'] = ok
+                        if not ok:
+                            logger.error(f"定时质量报告生成失败: {report_id} {result}")
                         schedule_info['next_run'] = self._calculate_next_run(schedule_info['schedule'])
 
                 # 等待下一次检查
@@ -1205,18 +1247,20 @@ class QualityReportGenerator:
         try:
             current_time = datetime.now()
 
-            if schedule == 'daily':
+            if schedule == 'hourly':
+                return current_time + timedelta(hours=1)
+            elif schedule == 'daily':
                 return current_time + timedelta(days=1)
             elif schedule == 'weekly':
                 return current_time + timedelta(weeks=1)
             elif schedule == 'monthly':
                 return current_time + timedelta(days=30)
-            else:
-                return current_time + timedelta(hours=1)  # 默认1小时
-
+            raise ValueError(f"未知调度周期: {schedule}")
+        except ValueError:
+            raise
         except Exception as e:
             logger.error(f"计算下次运行时间失败: {e}")
-            return datetime.now() + timedelta(hours=1)
+            raise
 
     def cleanup(self):
         """清理资源"""

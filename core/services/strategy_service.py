@@ -53,6 +53,7 @@ class BacktestStatus(Enum):
     RUNNING = "running"
     COMPLETED = "completed"
     FAILED = "failed"
+    CANCELLING = "cancelling"
     CANCELLED = "cancelled"
 
 
@@ -62,6 +63,7 @@ class OptimizationStatus(Enum):
     RUNNING = "running"
     COMPLETED = "completed"
     FAILED = "failed"
+    CANCELLING = "cancelling"
     CANCELLED = "cancelled"
 
 
@@ -145,6 +147,7 @@ class BacktestTask:
     created_at: datetime = field(default_factory=datetime.now)
     started_at: Optional[datetime] = None
     completed_at: Optional[datetime] = None
+    cancel_requested: bool = False
 
 
 @dataclass
@@ -164,6 +167,7 @@ class OptimizationTask:
     created_at: datetime = field(default_factory=datetime.now)
     started_at: Optional[datetime] = None
     completed_at: Optional[datetime] = None
+    cancel_requested: bool = False
 
 
 class StrategyService(BaseService):
@@ -304,6 +308,12 @@ class StrategyService(BaseService):
         """
         import inspect
 
+        # 信号故障契约:插件异常/数据不足须置 last_signal_error,
+        # 与真实无信号区分;故障不得包装成无交易 COMPLETED/可评估
+        try:
+            plugin.last_signal_error = None
+        except Exception:
+            pass
         try:
             sig = inspect.signature(plugin.generate_signals)
             params = list(sig.parameters.keys())
@@ -311,21 +321,30 @@ class StrategyService(BaseService):
 
             if len(params) == 2:
                 logger.debug(f"调用 2 参数版本: generate_signals(data, context)")
-                return plugin.generate_signals(market_data_df, context)
+                return self._check_signal_result(plugin, plugin.generate_signals(market_data_df, context))
             elif len(params) == 1:
                 logger.debug(f"调用 1 参数版本: generate_signals(data)")
-                return plugin.generate_signals(market_data_df)
+                return self._check_signal_result(plugin, plugin.generate_signals(market_data_df))
             else:
                 logger.warning(f"未知参数数量: {len(params)}，尝试 2 参数调用")
-                return plugin.generate_signals(market_data_df, context)
+                return self._check_signal_result(plugin, plugin.generate_signals(market_data_df, context))
 
         except (ValueError, TypeError) as e:
             logger.warning(f"签名检查失败，使用回退调用: {e}")
             try:
-                return plugin.generate_signals(market_data_df, context)
+                return self._check_signal_result(plugin, plugin.generate_signals(market_data_df, context))
             except TypeError as e2:
                 logger.warning(f"2参数调用失败，尝试1参数: {e2}")
-                return plugin.generate_signals(market_data_df)
+                return self._check_signal_result(plugin, plugin.generate_signals(market_data_df))
+
+    @staticmethod
+    def _check_signal_result(plugin, signals):
+        err = getattr(plugin, 'last_signal_error', None)
+        if err:
+            raise RuntimeError(f"信号生成故障: {err}")
+        if signals is None:
+            raise RuntimeError("信号生成返回 None(故障,非真实无信号)")
+        return signals
 
     def _do_initialize(self) -> None:
         """初始化策略服务"""
@@ -1215,6 +1234,18 @@ class StrategyService(BaseService):
                     )
                 )
                 self._running_backtests[task_id] = async_task
+                def _bt_done(_t, _tid=task_id, _task=backtest_task):
+                    self._running_backtests.pop(_tid, None)
+                    if _t.cancelled():
+                        if _task.status not in (BacktestStatus.COMPLETED, BacktestStatus.FAILED, BacktestStatus.CANCELLED):
+                            _task.status = BacktestStatus.CANCELLED
+                            _task.completed_at = datetime.now()
+                    elif _t.exception() is not None:
+                        if _task.status not in (BacktestStatus.COMPLETED, BacktestStatus.FAILED, BacktestStatus.CANCELLED):
+                            _task.status = BacktestStatus.FAILED
+                            _task.error_message = f"回测超时/异常: {type(_t.exception()).__name__}"
+                            _task.completed_at = datetime.now()
+                async_task.add_done_callback(_bt_done)
             except asyncio.TimeoutError:
                 backtest_task.status = BacktestStatus.FAILED
                 backtest_task.error_message = f"回测任务超时，已超过 {self._backtest_timeout_seconds} 秒"
@@ -1236,6 +1267,10 @@ class StrategyService(BaseService):
         strategy_id = backtest_task.strategy_config.strategy_id
         plugin_type = backtest_task.strategy_config.plugin_type
 
+        if backtest_task.cancel_requested:
+            backtest_task.status = BacktestStatus.CANCELLED
+            backtest_task.completed_at = datetime.now()
+            return
         try:
             backtest_task.status = BacktestStatus.RUNNING
             backtest_task.started_at = datetime.now()
@@ -1344,6 +1379,13 @@ class StrategyService(BaseService):
             # 更新插件状态为IDLE
             self._update_plugin_last_used(plugin)
 
+            if backtest_task.cancel_requested:
+                # 取消已请求: 丢弃结果/缓存, 终态 CANCELLED 不被 COMPLETED 覆盖
+                backtest_task.result = None
+                backtest_task.status = BacktestStatus.CANCELLED
+                backtest_task.completed_at = datetime.now()
+                logger.info(f"回测任务已取消(结果丢弃): {task_id}")
+                return
             # 保存结果
             backtest_task.result = performance
             backtest_task.status = BacktestStatus.COMPLETED
@@ -1353,7 +1395,8 @@ class StrategyService(BaseService):
             execution_time = (backtest_task.completed_at - backtest_task.started_at).total_seconds()
             
             # 缓存性能结果
-            cache_key = f"{strategy_id}_{hash(str(backtest_task.strategy_config.parameters))}"
+            cache_key = f"{strategy_id}_{task_id}_{hash(str(backtest_task.strategy_config.parameters))}"
+            if len(self._performance_cache)>=128: self._performance_cache.pop(next(iter(self._performance_cache)),None)
             self._performance_cache[cache_key] = performance
 
             logger.info(f"回测任务完成: {task_id}, 策略: {strategy_id}, 执行时间: {execution_time:.2f}秒, 信号数量: {len(signals)}")
@@ -1370,7 +1413,15 @@ class StrategyService(BaseService):
             except Exception as e:
                 logger.warning(f"发布策略停止事件失败: {e}")
 
+        except asyncio.CancelledError:
+            backtest_task.status = BacktestStatus.CANCELLED
+            backtest_task.completed_at = datetime.now()
+            raise
         except Exception as e:
+            if backtest_task.cancel_requested:
+                backtest_task.status = BacktestStatus.CANCELLED
+                backtest_task.completed_at = datetime.now()
+                return
             backtest_task.status = BacktestStatus.FAILED
             backtest_task.error_message = str(e)
             backtest_task.completed_at = datetime.now()
@@ -1434,6 +1485,8 @@ class StrategyService(BaseService):
         if not isinstance(result, dict) or result.get('equity_curve') is None:
             raise RuntimeError('统一引擎未返回净值曲线，绩效不可用')
         equity = pd.Series(result['equity_curve']).astype(float)
+        if len(equity) == 0:
+            raise RuntimeError('统一引擎净值曲线为空，绩效不可用')
         drawdown = equity / equity.cummax() - 1.0
         trades = result.get('trades') or []
         pnls = []
@@ -1446,12 +1499,12 @@ class StrategyService(BaseService):
         gross_win = sum(wins); gross_loss = abs(sum(losses))
         dates = list(df.index)
         return PerformanceMetrics(
-            total_return=float(equity.iloc[-1] / capital - 1.0) if len(equity) else 0.0,
-            annual_return=float(result.get('annualized_return', 0.0) or 0.0),
-            sharpe_ratio=float(result.get('sharpe_ratio', 0.0) or 0.0),
-            max_drawdown=float(abs(drawdown.min())) if len(drawdown) else 0.0,
-            win_rate=float(len(wins) / len(pnls)) if pnls else float(result.get('win_rate', 0.0) or 0.0),
-            profit_factor=float(gross_win / gross_loss) if gross_loss > 0 else float(result.get('profit_factor', 0.0) or 0.0),
+            total_return=float(equity.iloc[-1] / capital - 1.0),
+            annual_return=(float(result['annualized_return']) if result.get('annualized_return') is not None else None),
+            sharpe_ratio=(float(result['sharpe_ratio']) if result.get('sharpe_ratio') is not None else None),
+            max_drawdown=float(abs(drawdown.min())),
+            win_rate=(float(len(wins) / len(pnls)) if pnls else (float(result['win_rate']) if result.get('win_rate') is not None else None)),
+            profit_factor=(float(gross_win / gross_loss) if gross_loss > 0 else (float(result['profit_factor']) if result.get('profit_factor') is not None else None)),
             total_trades=int(result.get('total_trades', len(trades)) or 0),
             winning_trades=len(wins), losing_trades=len(losses),
             avg_win=float(gross_win / len(wins)) if wins else 0.0,
@@ -1537,16 +1590,22 @@ class StrategyService(BaseService):
                 logger.warning(f"取消回测: 任务不存在 {task_id}")
                 return False
             if _task is not None and _task.status in (
-                    BacktestStatus.COMPLETED, BacktestStatus.FAILED):
+                    BacktestStatus.COMPLETED, BacktestStatus.FAILED,
+                    BacktestStatus.CANCELLED):
                 logger.warning(f"取消回测: 任务已终态 {_task.status}")
                 return False
+            if _task is not None:
+                _task.cancel_requested = True
             if task_id in self._running_backtests:
+                # 运行中只请求取消: 状态 CANCELLING, 执行体确认后才落 CANCELLED
+                if _task is not None:
+                    _task.status = BacktestStatus.CANCELLING
                 self._running_backtests[task_id].cancel()
-                del self._running_backtests[task_id]
-
-            if task_id in self._backtest_tasks:
-                self._backtest_tasks[task_id].status = BacktestStatus.CANCELLED
-
+                logger.info(f"回测取消已请求(运行中): {task_id}")
+                return True
+            if _task is not None:
+                _task.status = BacktestStatus.CANCELLED
+                _task.completed_at = datetime.now()
             logger.info(f"回测任务已取消: {task_id}")
             return True
 
@@ -1633,6 +1692,18 @@ class StrategyService(BaseService):
                     )
                 )
                 self._running_optimizations[task_id] = async_task
+                def _opt_done(_t, _tid=task_id, _task=optimization_task):
+                    self._running_optimizations.pop(_tid, None)
+                    if _t.cancelled():
+                        if _task.status not in (OptimizationStatus.COMPLETED, OptimizationStatus.FAILED, OptimizationStatus.CANCELLED):
+                            _task.status = OptimizationStatus.CANCELLED
+                            _task.completed_at = datetime.now()
+                    elif _t.exception() is not None:
+                        if _task.status not in (OptimizationStatus.COMPLETED, OptimizationStatus.FAILED, OptimizationStatus.CANCELLED):
+                            _task.status = OptimizationStatus.FAILED
+                            _task.error_message = f"优化超时/异常: {type(_t.exception()).__name__}"
+                            _task.completed_at = datetime.now()
+                async_task.add_done_callback(_opt_done)
             except asyncio.TimeoutError:
                 optimization_task.status = OptimizationStatus.FAILED
                 optimization_task.error_message = f"优化任务超时，已超过 {self._optimization_timeout_seconds} 秒"
@@ -1652,6 +1723,10 @@ class StrategyService(BaseService):
         optimization_task = self._optimization_tasks[task_id]
         strategy_id = optimization_task.strategy_config.strategy_id
 
+        if optimization_task.cancel_requested:
+            optimization_task.status = OptimizationStatus.CANCELLED
+            optimization_task.completed_at = datetime.now()
+            return
         try:
             optimization_task.status = OptimizationStatus.RUNNING
             optimization_task.started_at = datetime.now()
@@ -1686,6 +1761,19 @@ class StrategyService(BaseService):
             else:
                 raise ValueError(f"不支持的优化算法: {algorithm}")
 
+            if optimization_task.cancel_requested:
+                optimization_task.best_parameters = None
+                optimization_task.best_performance = None
+                optimization_task.status = OptimizationStatus.CANCELLED
+                optimization_task.completed_at = datetime.now()
+                logger.info(f"优化任务已取消(结果丢弃): {task_id}")
+                return
+            if optimization_task.best_parameters is None:
+                optimization_task.status = OptimizationStatus.FAILED
+                optimization_task.error_message = '优化全部迭代失败, 无最佳参数'
+                optimization_task.completed_at = datetime.now()
+                logger.error(f"优化任务失败(全迭代无结果): {task_id}")
+                return
             optimization_task.status = OptimizationStatus.COMPLETED
             optimization_task.completed_at = datetime.now()
 
@@ -1703,7 +1791,15 @@ class StrategyService(BaseService):
             except Exception as e:
                 logger.warning(f"发布优化停止事件失败: {e}")
 
+        except asyncio.CancelledError:
+            optimization_task.status = OptimizationStatus.CANCELLED
+            optimization_task.completed_at = datetime.now()
+            raise
         except Exception as e:
+            if optimization_task.cancel_requested:
+                optimization_task.status = OptimizationStatus.CANCELLED
+                optimization_task.completed_at = datetime.now()
+                return
             optimization_task.status = OptimizationStatus.FAILED
             optimization_task.error_message = str(e)
             optimization_task.completed_at = datetime.now()
@@ -1768,11 +1864,12 @@ class StrategyService(BaseService):
                         'iteration': i + 1,
                         'parameters': params.copy(),
                         'performance': performance,
-                        'score': score
+                        'score': score,
+                        'status': 'evaluated' if score is not None else 'unevaluated',
                     })
 
-                    # 更新最佳结果
-                    if score > best_score:
+                    # 更新最佳结果(未评估不参与选优, 缺失不得以0胜全负)
+                    if score is not None and score > best_score:
                         best_score = score
                         best_params = params.copy()
                         best_performance = performance
@@ -1835,11 +1932,12 @@ class StrategyService(BaseService):
                         'iteration': i + 1,
                         'parameters': params.copy(),
                         'performance': performance,
-                        'score': score
+                        'score': score,
+                        'status': 'evaluated' if score is not None else 'unevaluated',
                     })
 
-                    # 更新最佳结果
-                    if score > best_score:
+                    # 更新最佳结果(未评估不参与选优, 缺失不得以0胜全负)
+                    if score is not None and score > best_score:
                         best_score = score
                         best_params = params.copy()
                         best_performance = performance
@@ -1905,7 +2003,14 @@ class StrategyService(BaseService):
                 if hasattr(plugin, '_current_symbol'):
                     plugin._current_symbol = optimization_task.market_data.symbol
                 market_data_df = optimization_task.market_data.to_dataframe()
-                _sigs = self._call_generate_signals(plugin, market_data_df, optimization_task.context)
+                try:
+                    _sigs = self._call_generate_signals(plugin, market_data_df, optimization_task.context)
+                except RuntimeError as _sig_err:
+                    optimization_task.optimization_history.append({
+                        'iteration': iteration[0], 'parameters': kwargs.copy(),
+                        'performance': None, 'score': None,
+                        'status': 'unevaluated', 'error': str(_sig_err)})
+                    return float('-inf')
                 performance = self._performance_from_signals(
                     optimization_task.market_data, optimization_task.context, _sigs)
                 score = self._evaluate_performance(performance, target_metric)
@@ -1914,10 +2019,12 @@ class StrategyService(BaseService):
                     'iteration': iteration[0],
                     'parameters': kwargs.copy(),
                     'performance': performance,
-                    'score': score
+                    'score': score,
+                    'status': 'evaluated' if score is not None else 'unevaluated',
                 })
                 optimization_task.progress = iteration[0] / max_iterations
-                return score
+                # 未评估给GP最差惩罚, 不当真实0分学习
+                return score if score is not None else float('-inf')
 
             return float('-inf')
 
@@ -1937,8 +2044,9 @@ class StrategyService(BaseService):
             maximize=True,
         )
 
-        best_entry = max(optimization_task.optimization_history,
-                         key=lambda x: x['score'], default=None)
+        _evaluated = [x for x in optimization_task.optimization_history
+                      if x.get('score') is not None]
+        best_entry = max(_evaluated, key=lambda x: x['score'], default=None)
         if best_entry:
             optimization_task.best_parameters = best_entry['parameters']
             optimization_task.best_performance = best_entry['performance']
@@ -2112,40 +2220,35 @@ class StrategyService(BaseService):
 
         return params
 
-    def _evaluate_performance(self, performance: PerformanceMetrics, target_metric: str) -> float:
-        """评估性能指标"""
+    def _evaluate_performance(self, performance: PerformanceMetrics, target_metric: str) -> Optional[float]:
+        """评估性能指标; 缺失/非有限返 None(未评估), 不填0冒充满分参与选优"""
         def _safe_float(value):
-            """安全地将值转换为 float，处理 pandas Series 等情况"""
             if value is None:
-                return 0.0
+                return None
             if hasattr(value, 'iloc'):
                 try:
-                    if hasattr(value, 'empty') and not value.empty:
-                        return float(value.iloc[0])
-                    elif len(value) > 0:
-                        return float(value.iloc[0])
-                    else:
-                        return 0.0
+                    if len(value) == 0:
+                        return None
+                    value = value.iloc[0]
                 except (TypeError, ValueError, IndexError):
-                    return 0.0
+                    return None
             try:
-                return float(value)
+                v = float(value)
             except (TypeError, ValueError):
-                return 0.0
-        
-        if target_metric == 'total_return':
-            return _safe_float(performance.total_return)
-        elif target_metric == 'sharpe_ratio':
-            return _safe_float(performance.sharpe_ratio)
-        elif target_metric == 'max_drawdown':
-            return -_safe_float(performance.max_drawdown)  # 负值，因为回撤越小越好
-        elif target_metric == 'win_rate':
-            return _safe_float(performance.win_rate)
-        elif target_metric == 'profit_factor':
-            return _safe_float(performance.profit_factor)
-        else:
-            # 默认使用总收益率
-            return _safe_float(performance.total_return)
+                return None
+            return v if np.isfinite(v) else None
+        metrics = {
+            'total_return': performance.total_return,
+            'sharpe_ratio': performance.sharpe_ratio,
+            'win_rate': performance.win_rate,
+            'profit_factor': performance.profit_factor,
+        }
+        if target_metric == 'max_drawdown':
+            v = _safe_float(performance.max_drawdown)
+            return -v if v is not None else None
+        if target_metric not in metrics:
+            raise ValueError(f"未知优化目标指标: {target_metric}")
+        return _safe_float(metrics[target_metric])
 
     def get_optimization_status(self, task_id: str) -> Optional[Dict[str, Any]]:
         """获取优化状态"""
@@ -2187,15 +2290,20 @@ class StrategyService(BaseService):
                 logger.warning(f"取消优化: 任务不存在 {task_id}")
                 return False
             if _task is not None and _task.status in (
-                    OptimizationStatus.COMPLETED, OptimizationStatus.FAILED):
+                    OptimizationStatus.COMPLETED, OptimizationStatus.FAILED,
+                    OptimizationStatus.CANCELLED):
                 return False
+            if _task is not None:
+                _task.cancel_requested = True
             if task_id in self._running_optimizations:
+                if _task is not None:
+                    _task.status = OptimizationStatus.CANCELLING
                 self._running_optimizations[task_id].cancel()
-                del self._running_optimizations[task_id]
-
-            if task_id in self._optimization_tasks:
-                self._optimization_tasks[task_id].status = OptimizationStatus.CANCELLED
-
+                logger.info(f"优化取消已请求(运行中): {task_id}")
+                return True
+            if _task is not None:
+                _task.status = OptimizationStatus.CANCELLED
+                _task.completed_at = datetime.now()
             logger.info(f"优化任务已取消: {task_id}")
             return True
 
@@ -2284,43 +2392,58 @@ class StrategyService(BaseService):
                 return None
 
             def _safe_float(value):
-                """安全地将值转换为 float，处理 pandas Series 等情况"""
                 if value is None:
-                    return 0.0
+                    return None
                 if hasattr(value, 'iloc'):
                     try:
-                        if hasattr(value, 'empty') and not value.empty:
-                            return float(value.iloc[0])
-                        elif len(value) > 0:
-                            return float(value.iloc[0])
-                        else:
-                            return 0.0
+                        if len(value) == 0:
+                            return None
+                        value = value.iloc[0]
                     except (TypeError, ValueError, IndexError):
-                        return 0.0
+                        return None
                 try:
-                    return float(value)
+                    v = float(value)
                 except (TypeError, ValueError):
-                    return 0.0
+                    return None
+                return v if np.isfinite(v) else None
 
-            total_returns = [_safe_float(p.total_return) for p in performances]
-            sharpe_ratios = [_safe_float(p.sharpe_ratio) for p in performances]
-            max_drawdowns = [_safe_float(p.max_drawdown) for p in performances]
-            win_rates = [_safe_float(p.win_rate) for p in performances]
+            def _valid(attr):
+                return [v for v in (_safe_float(getattr(p, attr)) for p in performances)
+                        if v is not None]
 
+            total_returns = _valid('total_return')
+            sharpe_ratios = _valid('sharpe_ratio')
+            max_drawdowns = _valid('max_drawdown')
+            win_rates = _valid('win_rate')
+            _n = len(performances)
+            valid_counts = {'total_return': len(total_returns),
+                            'sharpe_ratio': len(sharpe_ratios),
+                            'max_drawdown': len(max_drawdowns),
+                            'win_rate': len(win_rates)}
+            missing_counts = {k: _n - v for k, v in valid_counts.items()}
+
+            def _mean(xs):
+                return float(np.mean(xs)) if xs else None
+
+            _avg_ret, _avg_dd = _mean(total_returns), _mean(max_drawdowns)
             evaluation = {
                 'strategy_id': strategy_id,
-                'total_backtests': len(performances),
+                'total_backtests': _n,
+                'valid_counts': valid_counts,
+                'missing_counts': missing_counts,
                 'performance_stats': {
-                    'avg_total_return': np.mean(total_returns),
-                    'std_total_return': np.std(total_returns),
-                    'min_total_return': np.min(total_returns),
-                    'max_total_return': np.max(total_returns),
-                    'avg_sharpe_ratio': np.mean(sharpe_ratios),
-                    'avg_max_drawdown': np.mean(max_drawdowns),
-                    'avg_win_rate': np.mean(win_rates),
+                    'avg_total_return': _avg_ret,
+                    'std_total_return': float(np.std(total_returns)) if total_returns else None,
+                    'min_total_return': float(np.min(total_returns)) if total_returns else None,
+                    'max_total_return': float(np.max(total_returns)) if total_returns else None,
+                    'avg_sharpe_ratio': _mean(sharpe_ratios),
+                    'avg_max_drawdown': _avg_dd,
+                    'avg_win_rate': _mean(win_rates),
                 },
-                'consistency_score': 1 - (np.std(total_returns) / np.mean(total_returns)) if np.mean(total_returns) != 0 else 0,
-                'risk_adjusted_return': np.mean(total_returns) / (np.mean(max_drawdowns) + 0.01),  # 避免除零
+                'consistency_score': (1 - (np.std(total_returns) / np.mean(total_returns))
+                                      if total_returns and np.mean(total_returns) != 0 else None),
+                'risk_adjusted_return': (_avg_ret / (_avg_dd + 0.01)
+                                         if _avg_ret is not None and _avg_dd is not None else None),
                 'evaluation_date': datetime.now()
             }
 
@@ -2334,11 +2457,15 @@ class StrategyService(BaseService):
         """比较多个策略"""
         try:
             evaluations = {}
+            excluded = []
 
             for strategy_id in strategy_ids:
                 evaluation = self.evaluate_strategy_performance(strategy_id, owner_id=owner_id)
                 if evaluation:
                     evaluations[strategy_id] = evaluation
+                else:
+                    excluded.append({'strategy_id': strategy_id,
+                                     'reason': 'no_evaluation'})
 
             if not evaluations:
                 return None
@@ -2348,18 +2475,19 @@ class StrategyService(BaseService):
                 'strategies': evaluations,
                 'rankings': {
                     'by_total_return': sorted(evaluations.keys(),
-                                              key=lambda s: evaluations[s]['performance_stats']['avg_total_return'],
+                                              key=lambda s: (evaluations[s]['performance_stats']['avg_total_return'] if evaluations[s]['performance_stats']['avg_total_return'] is not None else float('-inf')),
                                               reverse=True),
                     'by_sharpe_ratio': sorted(evaluations.keys(),
-                                              key=lambda s: evaluations[s]['performance_stats']['avg_sharpe_ratio'],
+                                              key=lambda s: (evaluations[s]['performance_stats']['avg_sharpe_ratio'] if evaluations[s]['performance_stats']['avg_sharpe_ratio'] is not None else float('-inf')),
                                               reverse=True),
                     'by_consistency': sorted(evaluations.keys(),
-                                             key=lambda s: evaluations[s]['consistency_score'],
+                                             key=lambda s: (evaluations[s]['consistency_score'] if evaluations[s]['consistency_score'] is not None else float('-inf')),
                                              reverse=True),
                     'by_risk_adjusted_return': sorted(evaluations.keys(),
-                                                      key=lambda s: evaluations[s]['risk_adjusted_return'],
+                                                      key=lambda s: (evaluations[s]['risk_adjusted_return'] if evaluations[s]['risk_adjusted_return'] is not None else float('-inf')),
                                                       reverse=True)
                 },
+                'excluded': excluded,
                 'comparison_date': datetime.now()
             }
 
@@ -2461,8 +2589,8 @@ class StrategyService(BaseService):
                 return {
                     'total': 0,
                     'by_status': {},
-                    'avg_duration_seconds': 0,
-                    'success_rate': 0
+                    'avg_duration_seconds': None,
+                    'success_rate': None
                 }
 
             # 单次遍历: 状态计数 + 完成列表 + 失败计数
@@ -2472,7 +2600,7 @@ class StrategyService(BaseService):
             for task in tasks.values():
                 status_value = task.status.value if hasattr(task.status, 'value') else task.status
                 by_status[status_value] = by_status.get(status_value, 0) + 1
-                if task.status == status_enum.COMPLETED and task.started_at and task.completed_at:
+                if task.status == status_enum.COMPLETED:
                     completed_tasks.append(task)
                 elif task.status == status_enum.FAILED:
                     failed_count += 1
@@ -2480,19 +2608,18 @@ class StrategyService(BaseService):
             # 计算平均执行时间
             avg_duration = 0
             if completed_tasks:
-                durations = [(task.completed_at - task.started_at).total_seconds()
-                           for task in completed_tasks]
-                avg_duration = np.mean(durations)
+                durations = [(task.completed_at - task.started_at).total_seconds() for task in completed_tasks if task.started_at and task.completed_at]
+                avg_duration = np.mean(durations) if durations else None
 
             # 计算成功率
             success_count = len(completed_tasks)
-            success_rate = success_count / (success_count + failed_count) if (success_count + failed_count) > 0 else 0
+            success_rate = success_count / (success_count + failed_count) if (success_count + failed_count) > 0 else None
 
             return {
                 'total': total,
                 'by_status': by_status,
-                'avg_duration_seconds': round(avg_duration, 2),
-                'success_rate': round(success_rate, 4)
+                'avg_duration_seconds': round(avg_duration,2) if avg_duration is not None else None,
+                'success_rate': round(success_rate,4) if success_rate is not None else None
             }
         except Exception as e:
             logger.error(f"计算任务统计失败: {e}")

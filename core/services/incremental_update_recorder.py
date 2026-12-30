@@ -24,6 +24,7 @@ class UpdateStatus(Enum):
     PENDING = "pending"
     RUNNING = "running"
     COMPLETED = "completed"
+    PARTIAL = "partial"
     FAILED = "failed"
     PAUSED = "paused"
     CANCELLED = "cancelled"
@@ -344,6 +345,13 @@ class IncrementalUpdateRecorder:
             return False
 
         task = self._active_tasks[task_id]
+        if getattr(task, 'failed_symbols', 0):
+            logger.error(f"complete_task拒绝: failed_symbols={task.failed_symbols} 不得COMPLETED")
+            task.status = UpdateStatus.FAILED if not getattr(task, 'success_symbols', 0) else UpdateStatus.PARTIAL if hasattr(UpdateStatus, 'PARTIAL') else UpdateStatus.FAILED
+            task.completed_at = datetime.now()
+            self._save_to_history(task, execution_time)
+            del self._active_tasks[task_id]
+            return False
         task.status = UpdateStatus.COMPLETED
         task.completed_at = datetime.now()
         task.new_records_count = new_records_count

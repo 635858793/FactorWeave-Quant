@@ -349,6 +349,8 @@ class PredictionTrackingService(BaseService):
                     raise ValueError(f"预测记录不存在: {record_id}")
 
                 record = self._prediction_records[record_id]
+                if record.get('accuracy') is not None and record.get('actual_result') is not None:
+                    return record['accuracy']  # 已结算幂等,防重复计数刷准确率
                 record['actual_result'] = actual_result
 
                 # 计算准确性
@@ -371,7 +373,7 @@ class PredictionTrackingService(BaseService):
                                     record_id=record_id,
                                     accuracy=accuracy)
 
-            logger.debug(f"更新预测准确性: {record_id} -> {accuracy:.2f}")
+            logger.debug(f"更新预测准确性: {record_id} -> {accuracy}")
             return accuracy
 
         except Exception as e:
@@ -395,33 +397,36 @@ class PredictionTrackingService(BaseService):
         try:
             if prediction_type == PredictionType.PATTERN.value:
                 # 形态预测：比较方向
-                pred_direction = prediction_result.get('direction', '')
-                actual_direction = actual_result.get('direction', '')
+                pred_direction = prediction_result.get('direction')
+                actual_direction = actual_result.get('direction')
+                if not pred_direction or not actual_direction: return None
                 return 1.0 if pred_direction == actual_direction else 0.0
 
             elif prediction_type == PredictionType.TREND.value:
                 # 趋势预测：比较趋势方向
-                pred_trend = prediction_result.get('trend', '')
-                actual_trend = actual_result.get('trend', '')
+                pred_trend = prediction_result.get('trend')
+                actual_trend = actual_result.get('trend')
+                if not pred_trend or not actual_trend: return None
                 return 1.0 if pred_trend == actual_trend else 0.0
 
             elif prediction_type == PredictionType.PRICE.value:
                 # 价格预测：计算价格误差
-                pred_price = prediction_result.get('price', 0)
-                actual_price = actual_result.get('price', 0)
-                if actual_price == 0:
-                    return 0.0
+                pred_price = prediction_result.get('price')
+                actual_price = actual_result.get('price')
+                if not isinstance(pred_price,(int,float)) or not isinstance(actual_price,(int,float)) or actual_price == 0:
+                    return None
                 error = abs(pred_price - actual_price) / actual_price
                 # 误差越小，准确性越高（误差5%以内算准确）
                 return max(0.0, 1.0 - error * 2) if error <= 0.05 else 0.0
 
             else:
                 # 默认：比较主要字段
+                if not prediction_result or not actual_result: return None
                 return 1.0 if prediction_result == actual_result else 0.0
 
         except Exception as e:
             logger.warning(f"计算准确性失败: {e}")
-            return 0.0
+            return None
 
     def _update_prediction_accuracy_in_database(self, record_id: str,
                                                actual_result: Dict[str, Any],
@@ -450,6 +455,7 @@ class PredictionTrackingService(BaseService):
             raise
 
     def _update_statistics(self, record: Dict[str, Any]) -> None:
+        if record.get('accuracy') is None: return  # 未评估不入分母
         """更新准确性统计"""
         try:
             model_version_id = record['model_version_id']

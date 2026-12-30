@@ -30,13 +30,14 @@ class RecoveryAction(Enum):
 @dataclass
 class HealthMetrics:
     """健康指标数据类"""
-    cpu_usage: float = 0.0
-    memory_usage: float = 0.0
-    disk_usage: float = 0.0
-    network_latency: float = 0.0
-    error_rate: float = 0.0
-    response_time: float = 0.0
-    active_connections: int = 0
+    # None=未测量, 不以0冒充最健康 (错误率0/响应0是最优值)
+    cpu_usage: Optional[float] = None
+    memory_usage: Optional[float] = None
+    disk_usage: Optional[float] = None
+    network_latency: Optional[float] = None
+    error_rate: Optional[float] = None
+    response_time: Optional[float] = None
+    active_connections: Optional[int] = None
     timestamp: datetime = field(default_factory=datetime.now)
 
 @dataclass
@@ -141,7 +142,7 @@ class HealthMonitor:
             self.stop_event.wait(self.check_interval)
     
     def _collect_health_metrics(self):
-        """Collect real local-node metrics via psutil (unknowns stay 0)."""
+        """Collect real local-node metrics via psutil (unknowns stay None)."""
         try:
             import psutil
             metrics = HealthMetrics(
@@ -180,11 +181,16 @@ class HealthMonitor:
         try:
             critical_count = 0
             warning_count = 0
-            
-            # 检查各项指标
+            unknown_count = 0
+            assessed_count = 0
+
+            # 检查各项指标 (None=未测量, 不以0冒充最健康)
             for metric_name, thresholds in self.health_thresholds.items():
-                value = getattr(metrics, metric_name, 0)
-                
+                value = getattr(metrics, metric_name, None)
+                if value is None:
+                    unknown_count += 1
+                    continue
+                assessed_count += 1
                 if value >= thresholds['critical']:
                     critical_count += 1
                 elif value >= thresholds['warning']:
@@ -193,10 +199,12 @@ class HealthMonitor:
             # 判断整体状态
             if critical_count > 0:
                 return HealthStatus.CRITICAL
-            elif warning_count >= 2:  # 多个警告指标
-                return HealthStatus.WARNING
             elif warning_count > 0:
                 return HealthStatus.WARNING
+            elif assessed_count == 0:
+                return HealthStatus.UNKNOWN
+            elif unknown_count > 0:
+                return HealthStatus.DEGRADED  # 部分维度未评估, 不报全健康
             else:
                 return HealthStatus.HEALTHY
                 
@@ -219,13 +227,17 @@ class HealthMonitor:
                 return {'status': 'insufficient_data'}
             
             # 计算趋势
+            def _avg(attr):
+                vals = [getattr(m, attr) for m in recent_metrics
+                        if getattr(m, attr) is not None]
+                return sum(vals) / len(vals) if vals else None
             trend_data = {
                 'total_samples': len(recent_metrics),
                 'time_range': duration_minutes,
-                'avg_cpu': sum(m.cpu_usage for m in recent_metrics) / len(recent_metrics),
-                'avg_memory': sum(m.memory_usage for m in recent_metrics) / len(recent_metrics),
-                'avg_response_time': sum(m.response_time for m in recent_metrics) / len(recent_metrics),
-                'avg_error_rate': sum(m.error_rate for m in recent_metrics) / len(recent_metrics),
+                'avg_cpu': _avg('cpu_usage'),
+                'avg_memory': _avg('memory_usage'),
+                'avg_response_time': _avg('response_time'),
+                'avg_error_rate': _avg('error_rate'),
                 'status': 'unknown'  # 真状态见current_status,下方回填
             }
             
@@ -254,6 +266,8 @@ class FailureDetector:
         self.detection_history: Dict[str, List[FailureEvent]] = defaultdict(list)
         self.active_failures: Dict[str, Set[str]] = defaultdict(set)
         self.lock = Lock()
+        self.last_detection_error: Optional[str] = None
+        self.last_detection_unknown: List[str] = []
     
     def detect_failures(self, node_id: str, metrics: HealthMetrics) -> List[FailureEvent]:
         """检测故障"""
@@ -264,26 +278,35 @@ class FailureDetector:
                 # 检查各种故障模式
                 failures = []
                 
-                # 高错误率检测
-                if metrics.error_rate > self.failure_patterns['high_error_rate']['threshold']:
+                unknown = []
+                # 高错误率检测 (None=未测量, 不当0%健康)
+                if metrics.error_rate is None:
+                    unknown.append('error_rate')
+                elif metrics.error_rate > self.failure_patterns['high_error_rate']['threshold']:
                     failures.append(self._create_failure_event(
                         node_id, 'high_error_rate', 'critical',
                         f"错误率过高: {metrics.error_rate:.2%}", metrics
                     ))
                 
                 # 响应时间过慢检测
-                if metrics.response_time > self.failure_patterns['slow_response']['threshold']:
+                if metrics.response_time is None:
+                    unknown.append('response_time')
+                elif metrics.response_time > self.failure_patterns['slow_response']['threshold']:
                     failures.append(self._create_failure_event(
                         node_id, 'slow_response', 'warning',
                         f"响应时间过慢: {metrics.response_time:.0f}ms", metrics
                     ))
                 
                 # 资源耗尽检测
-                if (metrics.cpu_usage > self.failure_patterns['resource_exhaustion']['cpu'] or
-                    metrics.memory_usage > self.failure_patterns['resource_exhaustion']['memory']):
+                if metrics.cpu_usage is None:
+                    unknown.append('cpu_usage')
+                if metrics.memory_usage is None:
+                    unknown.append('memory_usage')
+                if ((metrics.cpu_usage or 0) > self.failure_patterns['resource_exhaustion']['cpu'] or
+                    (metrics.memory_usage or 0) > self.failure_patterns['resource_exhaustion']['memory']):
                     failures.append(self._create_failure_event(
                         node_id, 'resource_exhaustion', 'critical',
-                        f"资源耗尽: CPU {metrics.cpu_usage:.1f}%, 内存 {metrics.memory_usage:.1f}%", metrics
+                        f"资源耗尽: CPU {metrics.cpu_usage}%, 内存 {metrics.memory_usage}%", metrics
                     ))
                 
                 # 过滤重复故障
@@ -293,11 +316,14 @@ class FailureDetector:
                         self.active_failures[node_id].add(failure_key)
                         self.detection_history[node_id].append(failure)
                         detected_failures.append(failure)
-                
+
+                self.last_detection_error = None
+                self.last_detection_unknown = unknown
                 return detected_failures
                 
         except Exception as e:
             logger.error(f"故障检测失败: {e}")
+            self.last_detection_error = str(e)
             return []
     
     def _create_failure_event(self, node_id: str, failure_type: str, severity: str, 
@@ -567,6 +593,9 @@ class FaultToleranceManager:
             if status in [HealthStatus.WARNING, HealthStatus.CRITICAL, HealthStatus.FAILED]:
                 # 检测具体故障
                 failures = self.failure_detector.detect_failures(node_id, metrics)
+                if self.failure_detector.last_detection_error:
+                    logger.error(f"故障检测未评估(node={node_id}): "
+                                 f"{self.failure_detector.last_detection_error}")
                 
                 # 为每个故障创建和执行恢复计划
                 for failure in failures:
@@ -649,6 +678,10 @@ class FaultToleranceManager:
                 'enabled': self.enabled,
                 'monitoring_active': self.health_monitor.monitoring_active,
                 'failure_statistics': failure_stats,
+                'detection_status': ('error' if self.failure_detector.last_detection_error
+                                     else 'ok'),
+                'last_detection_error': self.failure_detector.last_detection_error,
+                'last_detection_unknown': list(self.failure_detector.last_detection_unknown),
                 'recovery_statistics': recovery_stats,
                 'timestamp': datetime.now().isoformat()
             }
@@ -667,6 +700,9 @@ class FaultToleranceManager:
                 'node_id': node_id,
                 'health_trend': health_trend,
                 'failure_statistics': failure_stats,
+                'detection_status': ('error' if self.failure_detector.last_detection_error
+                                     else 'ok'),
+                'last_detection_error': self.failure_detector.last_detection_error,
                 'timestamp': datetime.now().isoformat()
             }
             

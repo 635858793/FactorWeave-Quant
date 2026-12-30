@@ -435,13 +435,15 @@ class IncrementalDataAnalyzer:
         )
 
         if symbol not in missing_report:
-            return GapFillPlan(
-                symbol=symbol,
-                gap_periods=[],
-                filling_strategy="no_gaps",
-                estimated_records=0,
-                priority=3
-            )
+            return GapFillPlan(symbol=symbol, gap_periods=[],
+                               filling_strategy="no_gaps", estimated_records=0, priority=3)
+        if missing_report[symbol].get('status') in ('unknown', 'error'):
+            # 查不清不得当无缺口: 明示未判定,整窗保守补
+            return GapFillPlan(symbol=symbol,
+                               gap_periods=[{'start': await self._gap_window_start(symbol, end_date), 'end': end_date}],
+                               filling_strategy="unknown_unjudged",
+                               estimated_records=missing_report[symbol].get('missing_count', 0),
+                               priority=2)
 
         gap_info = missing_report[symbol]
         # gap_fill_threshold 接线: 单段最大填充天数, 超长洞分段逐段补
@@ -456,7 +458,7 @@ class IncrementalDataAnalyzer:
                 _start = _chunk_end + timedelta(days=1)
 
         # Prioritize recent gaps
-        priority = 1 if end_date - max(g['end'] for g in gap_periods) < timedelta(days=30) else 2
+        priority = 1 if gap_periods and end_date - max(g['end'] for g in gap_periods) < timedelta(days=30) else 2
         if len(gap_periods) > 3:
             priority = 3
 

@@ -149,7 +149,7 @@ class ExtensionService(BaseService):
 
         # 2. 初始化所有扩展点（默认启用）
         for point in ExtensionPoint:
-            self._extension_point_enabled[point] = True
+            self._extension_point_enabled.setdefault(point, True)
         logger.info(f"✓ {len(ExtensionPoint)} extension points initialized")
 
         # 3. 注册系统默认钩子

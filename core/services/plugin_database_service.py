@@ -40,6 +40,7 @@ class PluginDatabaseService(QObject):
 
         # 缓存：减少数据库查询
         self._status_cache: Dict[str, PluginStatus] = {}
+        self._status_cache_time: Dict[str, float] = {}
         self._plugins_cache: List[Dict[str, Any]] = []
         self._cache_timestamp = 0
         self._cache_ttl = 60  # 缓存60秒
@@ -110,9 +111,9 @@ class PluginDatabaseService(QObject):
             )
 
             if success:
-                # 更新缓存
-                self._status_cache[plugin_name] = new_status
                 self._invalidate_cache()
+                self._status_cache[plugin_name] = new_status
+                self._status_cache_time[plugin_name] = datetime.now().timestamp()
 
                 # 发射状态变更信号
                 self.plugin_status_changed.emit(plugin_name, old_status_str, new_status.value)
@@ -129,22 +130,17 @@ class PluginDatabaseService(QObject):
     def get_plugin_status(self, plugin_name: str) -> Optional[PluginStatus]:
         """获取插件状态（优先从缓存）"""
         try:
-            # 检查缓存
-            if plugin_name in self._status_cache:
+            _ts = self._status_cache_time.get(plugin_name, 0)
+            if plugin_name in self._status_cache and datetime.now().timestamp() - _ts < 30:
                 return self._status_cache[plugin_name]
-
-            # 从数据库查询
             status = self.db_manager.get_plugin_status(plugin_name)
-
-            # 更新缓存
             if status:
                 self._status_cache[plugin_name] = status
-
+                self._status_cache_time[plugin_name] = datetime.now().timestamp()
             return status
-
         except Exception as e:
             logger.error(f"获取插件状态失败: {plugin_name}, 错误: {e}")
-            return None
+            raise
 
     def get_all_plugins(self, force_refresh: bool = False) -> List[Dict[str, Any]]:
         """获取所有插件信息（带缓存）"""
@@ -197,23 +193,28 @@ class PluginDatabaseService(QObject):
             self._plugins_cache = plugins
             self._cache_timestamp = current_time
 
-            # 更新状态缓存
             for plugin in plugins:
-                self._status_cache[plugin['name']] = PluginStatus(plugin['status'])
-
+                try:
+                    self._status_cache[plugin['name']] = PluginStatus(plugin['status'])
+                    self._status_cache_time[plugin['name']] = current_time
+                except Exception as e:
+                    logger.error(f"插件状态坏行 {plugin.get('name')}: {e}")
+                    raise
             return plugins
-
         except Exception as e:
             logger.error(f"获取所有插件信息失败: {e}")
-            return []
+            raise  # 假空触发同步全禁用,同步须中止
 
     def get_plugins_by_status(self, status: PluginStatus) -> List[Dict[str, Any]]:
-        """根据状态获取插件列表"""
+        """根据状态获取插件列表:故障抛错,不以假空冒充无插件"""
         try:
-            return self.db_manager.get_plugins_by_status(status)
+            result = self.db_manager.get_plugins_by_status(status)
+            self.last_query_error = None
+            return result
         except Exception as e:
             logger.error(f"根据状态获取插件失败: {e}")
-            return []
+            self.last_query_error = str(e)
+            raise
 
     def get_status_statistics(self) -> Dict[str, int]:
         """获取状态统计信息"""
@@ -230,7 +231,8 @@ class PluginDatabaseService(QObject):
 
         except Exception as e:
             logger.error(f"获取状态统计失败: {e}")
-            return {}
+            self.last_query_error = str(e)
+            return {'error': str(e), 'degraded': True, 'total': None}
 
     def record_performance_metric(self, plugin_name: str, metric_name: str,
                                   metric_value: float, metric_unit: str = "",
@@ -266,8 +268,7 @@ class PluginDatabaseService(QObject):
                 real_plugins = plugin_manager.get_all_plugin_metadata()
                 logger.info(f"发现 {len(real_plugins)} 个真实插件")
 
-            # 第二步：获取数据库中所有插件记录
-            db_plugins = self.get_all_plugins()
+            db_plugins = self.get_all_plugins(force_refresh=True)  # 故障抛错中止,不判全是新插件
             db_plugin_names = set(plugin['name'] for plugin in db_plugins)
             logger.info(f"数据库中有 {len(db_plugin_names)} 个插件记录")
 
@@ -292,8 +293,11 @@ class PluginDatabaseService(QObject):
                     logger.error(f"处理新插件失败: {plugin_name}, 错误: {e}")
                     sync_results[plugin_name] = False
 
-            # 第四步：处理数据库存在但真实不存在的插件 - 从数据库删除
-            orphan_plugins = db_plugin_names - real_plugin_names
+            # 第四步：孤立记录处理。发现为空(扫描失败/未加载)时禁止删库,
+            # 否则一次偶发失败删光全部插件记录;只标missing不删(待主人定删除策略)
+            orphan_plugins = (db_plugin_names - real_plugin_names) if real_plugin_names else set()
+            if not real_plugin_names and db_plugin_names:
+                logger.error("插件发现为空,跳过孤立记录清理防删库")
 
             for plugin_name in orphan_plugins:
                 try:
@@ -316,10 +320,8 @@ class PluginDatabaseService(QObject):
                     # 获取数据库中的当前状态
                     current_db_status = self.get_plugin_status(plugin_name)
 
-                    # 如果是用户设置的启用/禁用状态，只更新运行时状态
+                    actual_runtime_status = self._determine_actual_status(plugin_name, plugin_manager)
                     if current_db_status in [PluginStatus.ENABLED, PluginStatus.DISABLED]:
-                        # 检查运行时状态是否与期望一致
-                        actual_runtime_status = self._determine_actual_status(plugin_name, plugin_manager)
 
                         # 根据数据库状态决定期望的运行时状态
                         if current_db_status == PluginStatus.ENABLED:
@@ -334,10 +336,18 @@ class PluginDatabaseService(QObject):
                                 logger.info(f"插件 {plugin_name} 应该禁用但在运行，尝试禁用")
                     else:
                         # 对于其他状态（如LOADED、UNLOADED、ERROR），更新为实际状态
-                        actual_status = self._determine_actual_status(plugin_name, plugin_manager)
-                        self.update_plugin_status(plugin_name, actual_status, "状态同步")
+                        actual_status = actual_runtime_status
+                        if not self.update_plugin_status(plugin_name, actual_status, "状态同步"):
+                            sync_results[plugin_name] = False
+                            continue
 
-                    sync_results[plugin_name] = True
+                    # 期望与实际不一致时不得报同步成功
+                    _mismatch = (
+                        (current_db_status == PluginStatus.ENABLED
+                         and actual_runtime_status not in [PluginStatus.ENABLED, PluginStatus.LOADED])
+                        or (current_db_status == PluginStatus.DISABLED
+                            and actual_runtime_status in [PluginStatus.ENABLED, PluginStatus.LOADED]))
+                    sync_results[plugin_name] = not _mismatch
 
                 except Exception as e:
                     logger.error(f"同步现有插件状态失败: {plugin_name}, 错误: {e}")
@@ -401,8 +411,9 @@ class PluginDatabaseService(QObject):
             return False
 
     def _invalidate_cache(self):
-        """使缓存失效"""
+        """使缓存失效(状态缓存一并清,否则禁用后仍读旧ENABLED)"""
         self._cache_timestamp = 0
+        self._status_cache.clear(); self._status_cache_time.clear()
 
     def export_plugin_data(self, format: str = "json") -> Optional[str]:
         """导出插件数据"""

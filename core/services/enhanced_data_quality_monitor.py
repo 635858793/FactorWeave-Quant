@@ -335,7 +335,7 @@ class EnhancedDataQualityMonitor:
 
         except Exception as e:
             logger.error(f"计算完整性分数失败: {e}")
-            return 0.0
+            return None
 
     def _calculate_accuracy(self, data: 'pd.DataFrame', data_source: str, data_type: str) -> float:
         """计算准确性分数"""
@@ -523,7 +523,16 @@ class EnhancedDataQualityMonitor:
                 return 0.0
 
             total_records = len(data)
-            duplicate_records = data.duplicated().sum()
+            # 业务键重复优先:整行 duplicated 漏同日不同价冲突重复
+            _time = next((c for c in ('timestamp', 'datetime', 'date', 'time')
+                          if c in data.columns), None)
+            if _time is not None:
+                _keys = [c for c in ('symbol', _time, 'frequency',
+                                     'adj_type', 'data_source')
+                         if c in data.columns]
+                duplicate_records = data.duplicated(subset=_keys).sum()
+            else:
+                duplicate_records = data.duplicated().sum()
 
             uniqueness = 1.0 - (duplicate_records / total_records)
             return max(0.0, min(1.0, uniqueness))

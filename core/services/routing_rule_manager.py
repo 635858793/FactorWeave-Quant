@@ -397,9 +397,9 @@ class RoutingRuleManager:
                 rule_config.updated_at = datetime.now()
 
                 self.rules[rule_config.rule_id] = rule_config
-
-                # 保存到配置
-                self._save_rule_to_config(rule_config)
+                if not self._save_rule_to_config(rule_config):
+                    del self.rules[rule_config.rule_id]
+                    return False
 
                 # 清除缓存
                 self._clear_cache()
@@ -420,16 +420,15 @@ class RoutingRuleManager:
                     return False
 
                 rule_config = self.rules[rule_id]
-
-                # 更新字段
+                import copy as _copy
+                _snapshot = _copy.deepcopy(rule_config)
                 for field, value in updates.items():
                     if hasattr(rule_config, field):
                         setattr(rule_config, field, value)
-
                 rule_config.updated_at = datetime.now()
-
-                # 保存到配置
-                self._save_rule_to_config(rule_config)
+                if not self._save_rule_to_config(rule_config):
+                    self.rules[rule_id] = _snapshot
+                    return False
 
                 # 清除缓存
                 self._clear_cache()
@@ -449,10 +448,9 @@ class RoutingRuleManager:
                     logger.warning(f"规则不存在: {rule_id}")
                     return False
 
+                if not self._remove_rule_from_config(rule_id):
+                    return False
                 del self.rules[rule_id]
-
-                # 从配置中删除
-                self._remove_rule_from_config(rule_id)
 
                 # 清除缓存
                 self._clear_cache()
@@ -501,7 +499,7 @@ class RoutingRuleManager:
                 return self._rule_cache[cache_key]
 
             matching_rules = []
-
+            _match_error = False
             with self._lock:
                 for rule in self.rules.values():
                     try:
@@ -509,13 +507,14 @@ class RoutingRuleManager:
                             matching_rules.append(rule)
                             rule.match_count += 1
                     except Exception as e:
+                        _match_error = True
                         logger.error(f"规则匹配检查失败 {rule.rule_id}: {e}")
 
             # 按优先级排序
             matching_rules.sort(key=lambda x: x.priority)
 
-            # 更新缓存
-            self._rule_cache[cache_key] = matching_rules
+            if not _match_error:
+                self._rule_cache[cache_key] = matching_rules
 
             # 更新统计
             evaluation_time = time.time() - start_time
@@ -748,7 +747,7 @@ class RoutingRuleManager:
                 'errors': [f'导入过程异常: {e}']
             }
 
-    def _save_rule_to_config(self, rule_config: RoutingRuleConfig):
+    def _save_rule_to_config(self, rule_config: RoutingRuleConfig) -> bool:
         """保存规则到配置服务"""
         try:
             # 获取现有配置
@@ -769,34 +768,30 @@ class RoutingRuleManager:
             # 更新配置
             config_data[rule_config.rule_id] = rule_dict
 
-            # 保存配置
-            self.config_service.set_config("routing_rules", config_data)
-
+            return self.config_service.set_config("routing_rules", config_data) is not False
         except Exception as e:
             logger.error(f"保存规则到配置失败: {e}")
+            return False
 
-    def _remove_rule_from_config(self, rule_id: str):
+    def _remove_rule_from_config(self, rule_id: str) -> bool:
         """从配置服务中删除规则"""
         try:
             config_data = self.config_service.get_config("routing_rules", {})
 
             if rule_id in config_data:
                 del config_data[rule_id]
-                self.config_service.set_config("routing_rules", config_data)
-
+                return self.config_service.set_config("routing_rules", config_data) is not False
+            return True
         except Exception as e:
             logger.error(f"从配置删除规则失败: {e}")
+            return False
 
     def _generate_cache_key(self, context: Dict[str, Any]) -> str:
         """生成缓存键"""
         try:
             # 使用主要字段生成缓存键
-            key_parts = []
-            for field in ['data_type', 'asset_type', 'data_source', 'symbol']:
-                value = context.get(field, '')
-                key_parts.append(f"{field}:{value}")
-
-            return "|".join(key_parts)
+            import json as _json
+            return _json.dumps(context, sort_keys=True, default=str)
 
         except Exception as e:
             logger.error(f"生成缓存键失败: {e}")

@@ -357,14 +357,18 @@ class ModelTrainingService(BaseService):
     def _get_metadata_file(self, task_id: str) -> Path:
         return self._metadata_storage_path / f"{task_id}.json"
 
-    def _persist_training_metadata(self, task_id: str, metadata: Dict[str, Any]) -> None:
+    def _persist_training_metadata(self, task_id: str, metadata: Dict[str, Any]) -> bool:
         try:
             metadata_path = self._get_metadata_file(task_id)
             metadata_path.parent.mkdir(parents=True, exist_ok=True)
-            with open(metadata_path, 'w', encoding='utf-8') as f:
+            _tmp = metadata_path.with_suffix('.tmp')
+            with open(_tmp, 'w', encoding='utf-8') as f:
                 json.dump(metadata, f, ensure_ascii=False, indent=2)
+            _tmp.replace(metadata_path)
+            return True
         except Exception as e:
             logger.warning(f"保存训练元数据失败({task_id}): {e}")
+            return False
 
     def _load_training_metadata(self, task_id: str) -> Dict[str, Any]:
         try:
@@ -553,6 +557,14 @@ class ModelTrainingService(BaseService):
                     raise ValueError(f"任务不存在: {task_id}")
 
                 task = self._training_tasks[task_id]
+                _terminal = {TrainingTaskStatus.COMPLETED.value, TrainingTaskStatus.FAILED.value, TrainingTaskStatus.CANCELLED.value}
+                if task.get('status') in _terminal and status.value != task.get('status'):
+                    logger.warning(f"终态不可覆盖: {task_id} {task.get('status')} -> {status.value} 已拒绝")
+                    return
+                if task.get('cancel_requested') and status != TrainingTaskStatus.CANCELLED:
+                    # 取消请求优先: 进度/完成回写不得复活已请求取消的任务
+                    status = TrainingTaskStatus.CANCELLED
+                    progress = task.get('progress')
                 task['status'] = status.value
                 task['updated_at'] = datetime.now().isoformat()
 
@@ -981,6 +993,10 @@ class ModelTrainingService(BaseService):
             # 执行训练循环
             self.log_training_event(task_id, "INFO", "开始训练循环...")
             epochs = config.get('epochs', 10)
+            if not isinstance(epochs, int) or isinstance(epochs, bool) or epochs < 1:
+                self.update_task_status(task_id, TrainingTaskStatus.FAILED)
+                self.log_training_event(task_id, "ERROR", f"epochs非法({epochs}),拒绝零训练报完成")
+                return
             batch_size = config.get('batch_size', 32)
 
             for epoch in range(epochs):
@@ -990,6 +1006,10 @@ class ModelTrainingService(BaseService):
 
                 # 训练一个epoch
                 loss = self._train_epoch(model, train_dataset, epoch, batch_size, config)
+                if loss is None:
+                    self.update_task_status(task_id, TrainingTaskStatus.FAILED)
+                    self.log_training_event(task_id, "ERROR", "训练epoch无真实loss,终止任务")
+                    return
 
                 # 更新进度
                 progress = 20.0 + (epoch + 1) / epochs * 60.0
@@ -1049,6 +1069,9 @@ class ModelTrainingService(BaseService):
                     metadata['updated_at'] = datetime.now().isoformat()
                     self._persist_training_metadata(task_id, metadata)
 
+            if self._should_stop_training(task_id):
+                self.update_task_status(task_id, TrainingTaskStatus.CANCELLED)
+                return
             # 评估模型
             self.update_task_status(task_id, TrainingTaskStatus.EVALUATING, progress=85.0)
             self.log_training_event(task_id, "INFO", "开始模型评估...")
@@ -1066,7 +1089,14 @@ class ModelTrainingService(BaseService):
                 self._persist_training_metadata(task_id, task_metadata)
 
             metrics = self.evaluate_model(task_id, model, training_data, config)
+            if not metrics or metrics.get('error') or metrics.get('validation_samples') == 0:
+                self.update_task_status(task_id, TrainingTaskStatus.FAILED)
+                self.log_training_event(task_id, "ERROR", "评估失败/零样本,不存模型不报完成")
+                return
 
+            if self._should_stop_training(task_id):
+                self.update_task_status(task_id, TrainingTaskStatus.CANCELLED)
+                return
             # 保存模型
             self.log_training_event(task_id, "INFO", "保存模型...")
             model_path = self.save_model(task_id, model, model_type, metrics, config)
@@ -1100,7 +1130,7 @@ class ModelTrainingService(BaseService):
         task = self.get_training_task(task_id)
         if not task:
             return True
-        return task['status'] in [TrainingTaskStatus.CANCELLED.value,
+        return bool(task.get('cancel_requested')) or task['status'] in [TrainingTaskStatus.CANCELLED.value,
                                   TrainingTaskStatus.FAILED.value]
 
     def _prepare_training_data(self, model_type: str, config: Dict[str, Any]) -> Dict[str, Any]:
@@ -1878,7 +1908,7 @@ class ModelTrainingService(BaseService):
                     losses.append(batch_loss)
 
                 if not losses:
-                    return 1.0
+                    return None  # 无batch不编loss=1.0假训练
 
                 if np is not None:
                     return float(np.mean(losses))
@@ -1889,7 +1919,7 @@ class ModelTrainingService(BaseService):
 
         except Exception as e:
             logger.error(f"训练epoch失败: {e}")
-            return 1.0
+            return None
 
     def _iterate_batches(self, features: Any, targets: Any, batch_size: int):
         """将训练数据按批次迭代输出"""
@@ -2067,14 +2097,18 @@ class ModelTrainingService(BaseService):
                 task = self._training_tasks[task_id]
                 if task['status'] not in [TrainingTaskStatus.PENDING.value,
                                           TrainingTaskStatus.PREPARING.value,
-                                          TrainingTaskStatus.TRAINING.value]:
+                                          TrainingTaskStatus.TRAINING.value,
+                                          TrainingTaskStatus.EVALUATING.value]:
                     raise ValueError(f"任务状态不允许取消: {task['status']}")
-
-            # 更新状态
-            self.update_task_status(task_id, TrainingTaskStatus.CANCELLED)
-            self.log_training_event(task_id, "INFO", "训练任务已取消")
-
-            logger.info(f"训练任务已取消: {task_id}")
+                _was_pending = task['status'] == TrainingTaskStatus.PENDING.value
+                task['cancel_requested'] = True
+            if _was_pending:
+                self.update_task_status(task_id, TrainingTaskStatus.CANCELLED)
+                self.log_training_event(task_id, "INFO", "训练任务已取消(未启动)")
+            else:
+                # 运行中只请求取消, 线程在检查点真停后落 CANCELLED
+                self.log_training_event(task_id, "INFO", "训练取消已请求,等待线程检查点停止")
+            logger.info(f"训练取消已请求: {task_id}")
             return True
 
         except Exception as e:
@@ -2097,21 +2131,19 @@ class ModelTrainingService(BaseService):
                     raise ValueError(f"任务不存在: {task_id}")
 
                 task = self._training_tasks[task_id]
-                if task['status'] == TrainingTaskStatus.TRAINING.value:
-                    raise ValueError("训练中的任务不能删除，请先取消")
-
-                del self._training_tasks[task_id]
-
-            # 从数据库删除
+                if task['status'] in (TrainingTaskStatus.PENDING.value,
+                        TrainingTaskStatus.PREPARING.value, TrainingTaskStatus.TRAINING.value,
+                        TrainingTaskStatus.EVALUATING.value):
+                    raise ValueError("活跃任务不能删除，请先取消并等待终态")
+            # DB 先删成功才删内存/发事件,防重启复活
             if self._database_service:
-                try:
-                    with self._database_service.get_connection("strategy_sqlite") as conn:
-                        cursor = conn.cursor()
-                        cursor.execute("DELETE FROM training_tasks WHERE task_id = ?", (task_id,))
-                        cursor.execute("DELETE FROM training_logs WHERE training_task_id = ?", (task_id,))
-                        conn.commit()
-                except Exception as db_err:
-                    logger.warning(f"从数据库删除任务失败: {db_err}")
+                with self._database_service.get_connection("strategy_sqlite") as conn:
+                    cursor = conn.cursor()
+                    cursor.execute("DELETE FROM training_tasks WHERE task_id = ?", (task_id,))
+                    cursor.execute("DELETE FROM training_logs WHERE training_task_id = ?", (task_id,))
+                    conn.commit()
+            with self._task_lock:
+                self._training_tasks.pop(task_id, None)
 
             self._event_bus.publish("training.task.deleted", task_id=task_id)
 

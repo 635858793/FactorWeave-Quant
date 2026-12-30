@@ -48,6 +48,14 @@ class SectorFlowConfig:
     fallback_data_source: str = "akshare"  # 降级数据源
 
 
+def _empty_flow_df(status, error=None):
+    df = pd.DataFrame()
+    df.attrs['status'] = status
+    if error:
+        df.attrs['error'] = error
+    return df
+
+
 class SectorFundFlowService(QObject):
     """板块资金流数据服务"""
 
@@ -188,10 +196,15 @@ class SectorFundFlowService(QObject):
         cache_key = f"sector_flow_rank_{indicator}"
 
         try:
-            # 检查缓存
-            if not force_refresh and self._is_cache_valid(cache_key):
-                logger.info(f"📦 使用缓存的板块资金流排行数据: {indicator}")
-                return self._get_from_cache(cache_key)
+            # 检查缓存(一次取用, 不对DataFrame求真值)
+            if not force_refresh:
+                _cached = self._get_from_cache(cache_key)
+                if _cached is not None and not _cached.empty:
+                    logger.info(f"📦 使用缓存的板块资金流排行数据: {indicator}")
+                    _cached = _cached.copy()
+                    _cached.attrs['status'] = 'ok'
+                    _cached.attrs['source'] = 'cache'
+                    return _cached
 
             logger.info(f"获取板块资金流排行数据: {indicator}")
 
@@ -211,12 +224,14 @@ class SectorFundFlowService(QObject):
                 return df
             else:
                 logger.warning("未获取到板块资金流排行数据")
-                return pd.DataFrame()
+                _err = getattr(self, 'last_flow_error', None)
+                return _empty_flow_df('error' if _err else 'empty', _err)
 
         except Exception as e:
             logger.error(f"[ERROR] 获取板块资金流排行失败: {e}")
+            self.last_flow_error = str(e)
             self.error_occurred.emit(f"获取板块资金流排行失败: {str(e)}")
-            return pd.DataFrame()
+            return _empty_flow_df('error', str(e))
 
     def get_sector_flow_summary(self, symbol: str, indicator: str = "今日") -> pd.DataFrame:
         """获取板块资金流汇总
@@ -237,12 +252,17 @@ class SectorFundFlowService(QObject):
                 # 过滤指定板块
                 df = df[df['板块名称'] == symbol]
             
+            if df.empty:
+                return _empty_flow_df('empty')
+            df.attrs['status'] = 'ok'
             logger.info(f" 板块资金流汇总获取成功: {symbol}, {len(df)} 条记录")
             return df
 
         except Exception as e:
             logger.error(f" 获取板块资金流汇总失败: {e}")
-            return pd.DataFrame()
+            self.last_flow_error = str(e)
+            self.error_occurred.emit(f"获取板块资金流汇总失败: {str(e)}")
+            return _empty_flow_df('error', str(e))
 
     def get_sector_flow_history(self, symbol: str, period: str = "近6月") -> pd.DataFrame:
         """获取板块历史资金流
@@ -255,14 +275,13 @@ class SectorFundFlowService(QObject):
             pd.DataFrame: 板块历史资金流数据
         """
         try:
-            # 这里可以扩展为支持历史数据获取
-            # 当前返回空数据作为占位符
             logger.info(f" 板块历史资金流功能待实现: {symbol}, {period}")
-            return pd.DataFrame()
+            self.error_occurred.emit("板块历史资金流功能未实现")
+            return _empty_flow_df('not_implemented', 'sector_flow_history_not_implemented')
 
         except Exception as e:
             logger.error(f" 获取板块历史资金流失败: {e}")
-            return pd.DataFrame()
+            return _empty_flow_df('error', str(e))
 
     def get_concept_flow_history(self, symbol: str, period: str = "近6月") -> pd.DataFrame:
         """获取概念历史资金流
@@ -275,14 +294,13 @@ class SectorFundFlowService(QObject):
             pd.DataFrame: 概念历史资金流数据
         """
         try:
-            # 这里可以扩展为支持概念历史数据获取
-            # 当前返回空数据作为占位符
             logger.info(f" 概念历史资金流功能待实现: {symbol}, {period}")
-            return pd.DataFrame()
+            self.error_occurred.emit("概念历史资金流功能未实现")
+            return _empty_flow_df('not_implemented', 'concept_flow_history_not_implemented')
 
         except Exception as e:
             logger.error(f" 获取概念历史资金流失败: {e}")
-            return pd.DataFrame()
+            return _empty_flow_df('error', str(e))
 
     def switch_data_source(self, source: str) -> bool:
         """切换数据源
@@ -294,10 +312,11 @@ class SectorFundFlowService(QObject):
             bool: 是否切换成功
         """
         try:
+            if source not in (self._available_sources or {}):
+                logger.error(f" 数据源未注册/未探活, 拒绝切换: {source}")
+                self.error_occurred.emit(f"数据源不可用: {source}")
+                return False
             logger.info(f" 切换数据源到: {source}")
-
-            # 这里可以扩展为支持数据源切换
-            # 当前只是记录日志
             self._current_source = source
 
             # 清理缓存
@@ -367,17 +386,23 @@ class SectorFundFlowService(QObject):
 
         except Exception as e:
             logger.warning(f"数据标准化失败: {e}")
+            df.attrs['status'] = 'degraded'
+            df.attrs['error'] = f"standardize_failed:{e}"
             return df
+
+    def _get_from_cache(self, cache_key: str):
+        if not self.config.enable_cache or self._unified_cache is None:
+            return None
+        try:
+            return self._unified_cache.get(cache_key, namespace=self._cache_namespace)
+        except Exception as e:
+            self.last_flow_error = f"cache_get_failed:{e}"
+            return None
 
     def _is_cache_valid(self, cache_key: str) -> bool:
         """检查缓存是否有效 - 使用统一缓存服务"""
-        if not self.config.enable_cache:
-            return False
-
-        if self._unified_cache is None:
-            return False
-
-        return self._unified_cache.get(cache_key, namespace=self._cache_namespace)
+        _v = self._get_from_cache(cache_key)
+        return _v is not None and not (hasattr(_v, 'empty') and _v.empty)
 
     def _update_cache(self, cache_key: str, data: Any) -> None:
         """更新缓存 - 使用统一缓存服务"""
@@ -438,10 +463,21 @@ class SectorFundFlowService(QObject):
 
             # 系统现在使用AkShare作为主要数据源
             # 设置AkShare为默认和最优数据源
+            try:
+                import akshare as _ak
+                _supports = bool(getattr(_ak, 'stock_sector_fund_flow_rank', None)
+                                 or getattr(_ak, 'stock_fund_flow_sector_rank_em', None))
+                _probe_error = None if _supports else 'akshare_fund_flow_api_missing'
+            except Exception as _e:
+                _supports = False
+                _probe_error = f"akshare_import_failed:{_e}"
+            self.last_flow_error = _probe_error
             self._available_sources['akshare'] = {
                 'type': 'primary',
                 'health_score': None,  # 未实测健康度,不编造满分
-                'supports_fund_flow': True,
+                'supports_fund_flow': _supports,
+                'probed': True,
+                'probe_error': _probe_error,
                 'description': 'AkShare板块资金流数据源'
             }
             
@@ -586,13 +622,13 @@ class SectorFundFlowService(QObject):
                 if hasattr(result, 'is_healthy') and result.is_healthy:
                     return 1.0
                 else:
-                    return 0.3
+                    return 0.0  # 探活不健康记 0,不编造 0.3 中等分
 
             return 0.0  # 未知健康度不编造中等分
 
         except Exception as e:
             logger.debug(f"获取数据源 {source_id} 健康度失败: {e}")
-            return 0.1
+            return 0.0  # 评估异常未实测,不编造 0.1
 
     def _test_legacy_source_health(self, source_id: str, source_instance) -> float:
         """测试传统数据源健康状态"""
@@ -836,5 +872,16 @@ class SectorFundFlowService(QObject):
                                            if info.get('supports_fund_flow', False)),
             'cache_enabled': self.config.enable_cache,
             'auto_refresh_enabled': self.config.enable_auto_refresh,
-            'cache_size': len(self._cache) if self.config.enable_cache else 0
+            'cache_size': self._real_cache_size(),
+            'last_error': getattr(self, 'last_flow_error', None),
+            'not_implemented': ['sector_flow_history', 'concept_flow_history'],
         }
+
+    def _real_cache_size(self) -> int:
+        if not self.config.enable_cache or self._unified_cache is None:
+            return 0
+        try:
+            keys = self._unified_cache.get_namespace_keys(self._cache_namespace)
+            return len(keys or [])
+        except Exception:
+            return 0

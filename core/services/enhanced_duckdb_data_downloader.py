@@ -251,7 +251,7 @@ class EnhancedDuckDBDataDownloader:
                     if data is not None and not (hasattr(data, 'empty') and data.empty) \
                             and not (isinstance(data, (dict, list)) and len(data) == 0):
                         # 存储到DuckDB（失败向上抛，不计成功）
-                        await self._store_fundamental_data_to_duckdb(data, symbol, data_type)
+                        await self._store_fundamental_data_to_duckdb(data, symbol, data_type, asset_type)
                         symbol_results[data_type] = data
                         logger.debug(f"成功下载 {symbol} {data_type} 数据")
                     else:
@@ -301,7 +301,7 @@ class EnhancedDuckDBDataDownloader:
                     return pd.DataFrame()
 
                 # 存储到DuckDB（失败向上抛，外层返回空而非假成功）
-                await self._store_stock_list_to_duckdb(cleaned_data, market)
+                await self._store_stock_list_to_duckdb(cleaned_data, market, asset_type)
 
                 logger.info(f"成功下载股票列表: {len(cleaned_data)} 只股票")
                 return cleaned_data
@@ -950,7 +950,8 @@ class EnhancedDuckDBDataDownloader:
         symbol: str,
         download_range: Tuple[datetime, datetime],
         strategy: DownloadStrategy,
-        period: str = "D"
+        period: str = "D",
+        asset_type: AssetType = AssetType.STOCK_A
     ) -> pd.DataFrame:
         """
         下载单个符号原始数据（辅助方法）
@@ -969,7 +970,7 @@ class EnhancedDuckDBDataDownloader:
         query = StandardQuery(
             symbol=symbol,
             data_type=DataType.HISTORICAL_KLINE,
-            asset_type=AssetType.STOCK_A,
+            asset_type=asset_type,
             start_date=start_date,
             end_date=end_date,
             extra_params={'period': period}
@@ -1038,6 +1039,18 @@ class EnhancedDuckDBDataDownloader:
         """
         if data.empty:
             return 0
+
+        # 增量直写与全量直写同门:低质不入库污染直读(此前兄弟方法漏网无门)
+        try:
+            from core.data_quality_risk_manager import DataQualityRiskManager
+            _mgr = getattr(self, '_quality_manager', None)
+            if _mgr is None:
+                _mgr = DataQualityRiskManager(); self._quality_manager = _mgr
+            _score = _mgr.assess_quality(data, 'kline', {'source': 'enhanced_downloader_incremental', 'backfill': True}).get('quality_score')
+        except Exception as _qe:
+            raise RuntimeError(f"K线质量评估失败(fail-closed): {symbol} {_qe}")
+        if _score is None or float(_score) < 60.0:
+            raise RuntimeError(f"K线质量门未过(score={_score}),拒绝增量入库: {symbol}")
 
         if 'datetime' in data.columns:
             data = data.sort_values('datetime')
@@ -1179,10 +1192,14 @@ class EnhancedDuckDBDataDownloader:
             return False
         # 期望条数粗估 (工作日 * 频率密度), 密度 <60% 视为有洞
         days = max(1, (end_date - start_date).days)
-        per_day = {'D': 0.68, 'W': 0.14, 'M': 0.033}.get(
+        # 分钟线同样走密度门(每交易日根数*工作日占比), 首尾各1行
+        # 中间全洞不得判覆盖完整跳过下载; 未知周期宁可重下
+        per_day = {'D': 0.68, 'W': 0.14, 'M': 0.033,
+                   '1M': 240 * 0.68, '5M': 48 * 0.68, '15M': 16 * 0.68,
+                   '30M': 8 * 0.68, '60M': 4 * 0.68, '1H': 4 * 0.68}.get(
             str(period).upper(), None)
         if per_day is None:
-            return True  # 分钟线密度口径不同, 只看首尾
+            return False
         expected = days * per_day
         return count >= expected * 0.6
 
@@ -1252,6 +1269,17 @@ class EnhancedDuckDBDataDownloader:
             # 统一表由 asset_database_manager 初始化时确保存在, 不再走动态表 ensure。
             table_name = 'historical_kline_data'
 
+            # 直写前过统一质量门,低质不入库污染直读
+            try:
+                from core.data_quality_risk_manager import DataQualityRiskManager
+                _mgr = getattr(self, '_quality_manager', None)
+                if _mgr is None:
+                    _mgr = DataQualityRiskManager(); self._quality_manager = _mgr
+                _score = _mgr.assess_quality(data, 'kline', {'source': 'enhanced_downloader', 'backfill': True}).get('quality_score')
+            except Exception as _qe:
+                raise RuntimeError(f"K线质量评估失败(fail-closed): {symbol} {_qe}")
+            if _score is None or float(_score) < 60.0:
+                raise RuntimeError(f"K线质量门未过(score={_score}),拒绝入库: {symbol}")
             store_data = self._prepare_kline_data_for_storage(data, symbol, period)
             if store_data.empty:
                 raise ValueError(f"存储K线数据失败 {symbol}: 列名无法映射到 {table_name} 表结构")
@@ -1381,6 +1409,10 @@ class EnhancedDuckDBDataDownloader:
             else:
                 df = data
 
+            if 'symbol' in df.columns:
+                _bad = df['symbol'].astype(str) != str(symbol)
+                if _bad.any():
+                    raise ValueError(f"基本面symbol逐行校验失败 {symbol}: 混入{sorted(set(df.loc[_bad,'symbol'].astype(str)))[:5]}")
             df['symbol'] = symbol
 
             # R258-P0 (交叉审查修正): 财务统一表主键 (symbol, report_date, report_type)
@@ -1398,8 +1430,15 @@ class EnhancedDuckDBDataDownloader:
                         break
                 else:
                     raise ValueError(f"基本面缺 report_date, 拒绝落库 {symbol} {data_type}")
-            if 'report_type' not in df.columns:
-                df['report_type'] = 'annual'
+            if df['report_date'].isna().any():
+                raise ValueError(f"基本面 report_date 含空行, 拒绝落库 {symbol} {data_type}")
+            if 'report_type' not in df.columns or df['report_type'].isna().all():
+                # 按报告期月份真实派生,不编造 annual 把季报标成年报
+                _months = pd.to_datetime(df['report_date'], errors='coerce').dt.month
+                if _months.isna().any():
+                    raise ValueError(f"基本面 report_date 不可解析, 拒绝落库 {symbol}")
+                df['report_type'] = _months.map(
+                    {3: 'q1', 6: 'semiannual', 9: 'q3', 12: 'annual'}).fillna('other')
 
             # 插入数据
             result = self.duckdb_operations.insert_dataframe(

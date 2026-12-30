@@ -462,7 +462,7 @@ class PluginService(BaseService):
                 'export': PluginType.EXPORT,
                 'notification': PluginType.NOTIFICATION
             }
-            return type_mapping.get(type_str.lower(), PluginType.DATA_SOURCE)
+            return type_mapping.get(type_str.lower())  # 未知不编造能力
 
     def _parse_priority(self, priority_str: str) -> PluginPriority:
         """解析优先级"""
@@ -476,14 +476,14 @@ class PluginService(BaseService):
         try:
             return AssetType(asset_str.lower())
         except ValueError:
-            return AssetType.STOCK_A  # 默认股票类型
+            return None
 
     def _parse_data_type(self, data_type_str: str) -> DataType:
         """解析数据类型"""
         try:
             return DataType(data_type_str.lower())
         except ValueError:
-            return DataType.REAL_TIME_QUOTE  # 默认实时行情
+            return None
 
     def _register_plugin(self, metadata: PluginMetadata) -> None:
         """注册插件"""
@@ -498,10 +498,12 @@ class PluginService(BaseService):
                 # 注册插件
                 self._plugins[plugin_id] = metadata
 
-                # 更新索引
-                self._plugins_by_type[metadata.plugin_type].append(plugin_id)
-                self._plugins_by_state[metadata.state].append(plugin_id)
-                self._plugins_by_priority[metadata.priority].append(plugin_id)
+                for _idx, _key in ((self._plugins_by_type, metadata.plugin_type),
+                                   (self._plugins_by_state, metadata.state),
+                                   (self._plugins_by_priority, metadata.priority)):
+                    for _lst in _idx.values():
+                        while plugin_id in _lst: _lst.remove(plugin_id)
+                    if plugin_id not in _idx[_key]: _idx[_key].append(plugin_id)
 
                 # 记录事件
                 self._record_event(plugin_id, PluginLifecycleStage.DISCOVER, True)
@@ -641,8 +643,10 @@ class PluginService(BaseService):
         try:
             metadata = self._plugins[plugin_id]
 
+            if metadata.state == PluginLifecycle.FAILED:
+                return False
             if metadata.state != PluginLifecycle.DISCOVERED:
-                return True  # 已经加载或失败
+                return True
 
             # 检查依赖
             for dependency in metadata.dependencies:
@@ -801,7 +805,8 @@ class PluginService(BaseService):
 
             # 调用初始化方法（使用统一的 config 参数）
             if hasattr(plugin_instance, 'initialize'):
-                plugin_instance.initialize(config=None)
+                if plugin_instance.initialize(config=None) is False:
+                    raise RuntimeError('initialize返回失败')
 
             # 保存实例
             self._plugin_instances[plugin_id] = plugin_instance
@@ -846,7 +851,8 @@ class PluginService(BaseService):
 
             # 调用激活方法
             if hasattr(plugin_instance, 'activate'):
-                plugin_instance.activate()
+                if plugin_instance.activate() is False:
+                    raise RuntimeError('activate返回失败')
 
             metadata.activation_time = datetime.now()
 
@@ -1003,20 +1009,24 @@ class PluginService(BaseService):
     def sync_from_plugin_manager(self, plugin_manager=None) -> int:
         """从PluginManager同步插件列表（可选，PluginManager作为统一注册源）"""
         if plugin_manager is None:
-            try:
-                from core.plugin_manager import PluginManager
-            except ImportError:
-                return 0
+            logger.error("sync_from_plugin_manager无manager实例,拒绝假同步")
+            self.last_sync_error = 'no_plugin_manager'
+            return 0
         try:
-            all_plugins = plugin_manager.get_all_plugins() if plugin_manager else {}
+            all_plugins = plugin_manager.get_all_plugins()
+            for _name in list(self._plugin_instances):
+                if _name not in all_plugins and _name not in self._plugins:
+                    del self._plugin_instances[_name]  # 同步删除僵尸
             count = 0
             for plugin_name, plugin_instance in all_plugins.items():
-                if plugin_name not in self._plugin_instances:
+                if self._plugin_instances.get(plugin_name) is not plugin_instance:
                     self._plugin_instances[plugin_name] = plugin_instance
                     count += 1
+            self.last_sync_error = None
             return count
         except Exception as e:
-            logger.debug(f"从PluginManager同步失败: {e}")
+            self.last_sync_error = str(e)
+            logger.error(f"从PluginManager同步失败: {e}")
             return 0
 
     def get_plugins_from_manager(self) -> Dict[str, Any]:
@@ -1030,7 +1040,9 @@ class PluginService(BaseService):
     # 公共接口方法
 
     def get_plugin(self, plugin_id: str) -> Optional[Any]:
-        """获取插件实例"""
+        _m = self._plugins.get(plugin_id)
+        if _m is not None and _m.state == PluginLifecycle.FAILED:
+            return None
         return self._plugin_instances.get(plugin_id)
 
     def get_plugins_by_type(self, plugin_type: PluginType) -> List[str]:
@@ -1051,9 +1063,8 @@ class PluginService(BaseService):
             return False
 
         metadata = self._plugins[plugin_id]
-        if metadata.state == PluginLifecycle.INITIALIZED:
+        if metadata.state in (PluginLifecycle.INITIALIZED, PluginLifecycle.DEACTIVATED):
             return self._activate_plugin(plugin_id)
-
         return False
 
     def deactivate_plugin(self, plugin_id: str) -> bool:
@@ -1068,7 +1079,8 @@ class PluginService(BaseService):
 
             plugin_instance = self._plugin_instances.get(plugin_id)
             if plugin_instance and hasattr(plugin_instance, 'deactivate'):
-                plugin_instance.deactivate()
+                if plugin_instance.deactivate() is False:
+                    return False
 
             self._set_plugin_state(plugin_id, PluginLifecycle.DEACTIVATED)
             self._record_event(plugin_id, PluginLifecycleStage.DEACTIVATE, True)
@@ -1099,10 +1111,12 @@ class PluginService(BaseService):
                 active_plugins = len(self._plugins_by_state.get(PluginLifecycle.ACTIVATED, []))
                 failed_plugins = len(self._plugins_by_state.get(PluginLifecycle.FAILED, []))
 
-                health_rate = active_plugins / total_plugins if total_plugins > 0 else 0
+                health_rate = active_plugins / total_plugins if total_plugins > 0 else None
 
                 return {
-                    "status": "healthy" if health_rate > 0.5 else "degraded" if health_rate > 0 else "unhealthy",
+                    "status": ("unknown" if total_plugins == 0 else
+                               "degraded" if failed_plugins > 0 or active_plugins < total_plugins
+                               else "unverified"),
                     "total_plugins": total_plugins,
                     "active_plugins": active_plugins,
                     "failed_plugins": failed_plugins,

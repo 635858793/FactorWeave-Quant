@@ -620,9 +620,16 @@ class NotificationService(BaseService):
         """完全停止通知服务（清理待发送队列并暂停）"""
         try:
             with self._message_lock:
+                dropped = list(self._pending_messages)
                 self._pending_messages.clear()
+            for m in dropped:
+                m.status = AlertStatus.FAILED
+                self._add_to_history(m, success=False, error_message="stopped before send")
+            if dropped:
+                with self._service_lock:
+                    self._notification_stats.total_failed += len(dropped)
             self._pause_processing.clear()
-            logger.warning("All notifications stopped - queue cleared and service paused")
+            logger.warning(f"All notifications stopped - {len(dropped)} queued marked failed, service paused")
             return True
         except Exception as e:
             logger.error(f"Failed to stop all notifications: {e}")
@@ -829,9 +836,11 @@ class NotificationService(BaseService):
             if self._is_duplicate_message(message):
                 logger.info(f"Duplicate message suppressed: {message_id}")
                 message.status = AlertStatus.SUPPRESSED
-                # R240-P1-2: 写锁补全 (读路径 L1603-1607 在 _service_lock 内, 写路径原无锁)
+                with self._message_lock:
+                    self._messages[message_id] = message  # 抑制可查,不假装已发
                 with self._service_lock:
                     self._notification_stats.total_suppressed += 1
+                self._add_to_history(message, success=False, error_message="duplicate suppressed")
                 return message_id
 
             # 添加到发送队列
@@ -864,15 +873,15 @@ class NotificationService(BaseService):
                         logger.debug(f"Alert rule {rule_id} is in cooldown")
                         return None
 
-                # 检查条件
-                if not self._evaluate_rule_condition(rule, metric_value):
+                # 检查条件(None=未评估,不得当条件不成立静默吞告警)
+                _cond = self._evaluate_rule_condition(rule, metric_value)
+                if _cond is None:
+                    logger.warning(f"Alert rule {rule_id} condition unknown, not evaluated")
+                    return None
+                if not _cond:
                     return None
 
-                # 更新规则触发信息
-                rule.last_triggered = datetime.now()
-                rule.trigger_count += 1
-
-                # 生成警报消息
+                # 生成警报消息(冷却在成功入队后记,失败/抑制不阻断重试)
                 title = f"警报：{rule.name}"
                 content = f"规则：{rule.description}\n当前值：{metric_value}\n阈值：{rule.threshold_value}"
 
@@ -901,15 +910,19 @@ class NotificationService(BaseService):
                     },
                     notification_config=notification_config
                 )
-
-                return message_id
+                if message_id:
+                    _msg = self._messages.get(message_id)
+                    if _msg is None or _msg.status != AlertStatus.SUPPRESSED:
+                        rule.last_triggered = datetime.now()
+                        rule.trigger_count += 1
+                return message_id or None
 
         except Exception as e:
             logger.error(f"Failed to send alert for rule {rule_id}: {e}")
             return None
 
-    def _evaluate_rule_condition(self, rule: AlertRule, value: Any) -> bool:
-        """评估规则条件"""
+    def _evaluate_rule_condition(self, rule: AlertRule, value: Any):
+        """评估规则条件:True/False/None(未评估:异常或未知条件)。"""
         try:
             if rule.condition == RuleCondition.GREATER_THAN:
                 return float(value) > float(rule.threshold_value)
@@ -924,11 +937,15 @@ class NotificationService(BaseService):
             elif rule.condition == RuleCondition.NOT_CONTAINS:
                 return str(rule.threshold_value) not in str(value)
 
-            return False
+            self.last_unknown_count = getattr(self, 'last_unknown_count', 0) + 1
+            self.last_evaluate_error = f'unknown_condition:{rule.condition}'
+            return None
 
         except Exception as e:
+            self.last_unknown_count = getattr(self, 'last_unknown_count', 0) + 1
+            self.last_evaluate_error = str(e)
             logger.error(f"Failed to evaluate rule condition: {e}")
-            return False
+            return None
 
     def _is_duplicate_message(self, message: AlertMessage) -> bool:
         """检查消息是否重复（增强版）"""
@@ -979,9 +996,8 @@ class NotificationService(BaseService):
                     last_sent = self._sent_cache[dedup_key]
                     logger.debug(f"Duplicate message detected: {dedup_key}, last sent at {last_sent}")
                     return True
-
-                self._sent_cache[dedup_key] = current_time
-
+                # 入队时不写去重缓存:未送达/失败/清队列后重发不得被抑制
+                message.metadata['_dedup_key'] = dedup_key
             return False
 
         except Exception as e:
@@ -1057,6 +1073,10 @@ class NotificationService(BaseService):
                     message.status = (AlertStatus.SENT if failed_channels == 0
                                       else AlertStatus.PARTIAL)
                     message.sent_time = datetime.now()
+                    _dk = message.metadata.get('_dedup_key')
+                    if _dk:
+                        with self._dedup_lock:
+                            self._sent_cache[_dk] = datetime.now()
                     self._notification_stats.total_sent += 1
                     # 分类统计按实际成功渠道逐个计(同类型多渠道不去重)
                     for t in succeeded_types:
@@ -1912,8 +1932,15 @@ class NotificationService(BaseService):
         try:
             _alive = self._processing_thread.is_alive() if self._processing_thread else False
             _active_ch = sum(1 for ch in self._channels.values() if ch.enabled)
+            _paused = self.is_notification_paused()
+            _oldest = None
+            if self._pending_messages:
+                _oldest = (datetime.now() - min(m.created_time for m in self._pending_messages)).total_seconds()
+            _degraded = (not _active_ch) or _paused or (_oldest is not None and _oldest > 300)
             return {
-                "status": "unhealthy" if not _alive else ("degraded" if not _active_ch else "healthy"),
+                "status": "unhealthy" if not _alive else ("degraded" if _degraded else "healthy"),
+                "paused": _paused,
+                "oldest_pending_seconds": _oldest,
                 "total_channels": len(self._channels),
                 "active_channels": sum(1 for ch in self._channels.values() if ch.enabled),
                 "total_rules": len(self._alert_rules),

@@ -133,6 +133,7 @@ class DistributedTask:
     result: Optional[Dict[str, Any]] = None
     error_message: Optional[str] = None
     cancel_requested: bool = False
+    result_unknown: bool = False
 
     def __post_init__(self):
         if self.created_time is None:
@@ -160,6 +161,7 @@ class NodeDiscovery:
         self.discovery_port = discovery_port
         self.running = False
         self.discovery_thread = None
+        self._generation = 0
         self.discovered_nodes: Dict[str, NodeInfo] = {}
         self.callbacks: List[Callable[[NodeInfo], None]] = []
 
@@ -173,21 +175,28 @@ class NodeDiscovery:
             return
 
         self.running = True
+        self._generation += 1
+        _gen = self._generation
         self.discovery_thread = threading.Thread(
-            target=self._discovery_worker, daemon=True)
+            target=self._discovery_worker, args=(_gen,), daemon=True)
         self.discovery_thread.start()
         logger.info(f"节点发现服务已启动，端口: {self.discovery_port}")
 
-    def stop_discovery(self):
-        """停止节点发现"""
+    def stop_discovery(self) -> bool:
+        """停止节点发现; 线程仍活返回 False 不假报"""
         self.running = False
+        self._generation += 1  # 代次失效, 重启不复活旧线程
         if self.discovery_thread:
             self.discovery_thread.join(timeout=5)
+            if self.discovery_thread.is_alive():
+                logger.warning("节点发现线程未停")
+                return False
         logger.info("节点发现服务已停止")
+        return True
 
-    def _discovery_worker(self):
+    def _discovery_worker(self, generation=None):
         """发现工作线程"""
-        while self.running:
+        while self.running and generation == self._generation:
             try:
                 # 广播发现消息
                 self._broadcast_discovery()
@@ -246,7 +255,7 @@ class NodeDiscovery:
 
             sock.settimeout(3)  # 3秒超时
 
-            while self.running:
+            while self.running and getattr(self,'_generation',0)==getattr(self,'_listen_generation',getattr(self,'_generation',0)):
                 try:
                     data, addr = sock.recvfrom(1024)
                     message = json.loads(data.decode())
@@ -382,13 +391,13 @@ class DistributedTaskScheduler:
                     node_id=node_id,
                     ip_address=host,
                     port=port,
-                    status="active",
+                    status="unknown",
                     node_type=node_type,
                     cpu_usage=0.0,
                     memory_usage=0.0,
                     task_count=0,
                     last_heartbeat=datetime.now(),
-                    capabilities=["data_fetch", "data_process"],
+                    capabilities=[],  # 待节点申报, 不编造
                     api_key=api_key
                 )
                 self.nodes[node_id] = new_node
@@ -470,12 +479,22 @@ class DistributedTaskScheduler:
             self.executor.submit(_probe)
 
     def remove_node(self, node_id: str) -> bool:
-        """移除节点"""
+        """移除节点:同步注销 bridge 注册表与健康缓存,防移除后仍被路由"""
+        removed = False
         if node_id in self.nodes:
             del self.nodes[node_id]
+            removed = True
+        bridge = getattr(self, 'http_bridge', None)
+        if bridge is not None and hasattr(bridge, 'remove_node'):
+            if node_id in getattr(bridge, 'available_nodes', {}):
+                bridge.remove_node(node_id)
+                removed = True
+        cache = getattr(self, 'node_health_cache', None)
+        if isinstance(cache, dict):
+            cache.pop(node_id, None)
+        if removed:
             logger.info(f"移除节点: {node_id}")
-            return True
-        return False
+        return removed
 
     def get_all_nodes_status(self) -> List[Dict[str, Any]]:
         """
@@ -606,7 +625,8 @@ class DistributedTaskScheduler:
                 loop = asyncio.get_event_loop()
                 result = loop.run_until_complete(test())
 
-                if result:
+                _st = result.get('status') if isinstance(result, dict) else None
+                if result and _st in ('healthy', 'active', 'busy', 'idle', 'online'):
                     response_time = (datetime.now() - start_time).total_seconds() * 1000
                     logger.info(f"节点 {node_id} 连接成功，响应时间: {response_time:.2f}ms")
                     return {
@@ -614,6 +634,9 @@ class DistributedTaskScheduler:
                         'response_time': round(response_time, 2),
                         'node_status': result
                     }
+                if result:
+                    return {'success': False, 'node_status': _st or 'unknown',
+                            'error': f'节点状态非健康: {_st or "unknown"}'}
 
             # Fallback: 真实HTTP测试
             import time
@@ -632,7 +655,13 @@ class DistributedTaskScheduler:
 
                 if response.status_code == 200:
                     health_data = response.json()
-                    node_status = health_data.get('status', 'active')
+                    node_status = health_data.get('status')
+                    if node_status not in ('healthy', 'active', 'busy', 'idle', 'online'):
+                        node.status = node_status or 'unknown'
+                        return {'success': False,
+                                'response_time': round(response_time, 2),
+                                'node_status': node_status or 'unknown',
+                                'error': f'节点状态非健康: {node_status or "unknown"}'}
                     logger.info(f"节点 {node_id} 连接成功，响应时间: {response_time:.2f}ms")
 
                     node.status = node_status
@@ -854,7 +883,11 @@ class DistributedTaskScheduler:
                     if loop.is_running():
                         # 如果事件循环已运行，使用run_coroutine_threadsafe
                         future = asyncio.run_coroutine_threadsafe(execute(), loop)
-                        task_result = future.result(timeout=320)
+                        try:
+                            task_result = future.result(timeout=320)
+                        except Exception:
+                            future.cancel()
+                            raise
                     else:
                         # 否则直接运行
                         task_result = loop.run_until_complete(execute())
@@ -925,6 +958,8 @@ class DistributedTaskScheduler:
             logger.info(f"任务 {task.task_id} 在节点 {node.node_id} 上执行完成")
 
         except Exception as e:
+            if type(e).__name__ == 'RemoteResultUnknownError':
+                task.result_unknown=True
             if type(e).__name__ == 'RemoteNotAcceptedError' and not task.cancel_requested:
                 # 未接单: 安全转本地执行 (失败重排/降级), 不报 failed
                 logger.warning(f"远程未接单, 转本地执行 {task.task_id}: {e}")
@@ -936,7 +971,7 @@ class DistributedTaskScheduler:
             import traceback
             logger.error(traceback.format_exc())
             with self._lock:
-                task.status = "cancelled" if task.cancel_requested else "failed"
+                task.status = "cancelled" if task.cancel_requested else ("timeout_unknown" if task.result_unknown else "failed")
                 task.error_message = str(e)
                 task.end_time = datetime.now()
                 self.running_tasks.pop(task.task_id, None)
@@ -946,7 +981,10 @@ class DistributedTaskScheduler:
 
     def _execute_analysis_task(self, task: DistributedTask, node: NodeInfo) -> Dict[str, Any]:
         """执行真实分析任务"""
-        stock_code = task.task_data.get("stock_code", "000001")
+        stock_code = task.task_data.get("stock_code")
+        if not stock_code:
+            return {"task_type": "analysis", "status": "failed",
+                    "error": "missing stock_code", "processed_by": node.node_id, "is_mock": False}
         analysis_type = task.task_data.get("analysis_type", "technical")
 
         try:
@@ -1017,8 +1055,11 @@ class DistributedTaskScheduler:
 
     def _execute_backtest_task(self, task: DistributedTask, node: NodeInfo) -> Dict[str, Any]:
         """执行真实回测任务"""
-        stock_code = task.task_data.get("stock_code", "000001")
-        strategy = task.task_data.get("strategy", "ma_cross")
+        stock_code = task.task_data.get("stock_code")
+        strategy = task.task_data.get("strategy")
+        if not stock_code or not strategy:
+            return {"task_type": "backtest", "status": "failed",
+                    "error": "missing stock_code/strategy", "processed_by": node.node_id, "is_mock": False}
         period = task.task_data.get("period", "1y")
         initial_capital = task.task_data.get("initial_capital", 100000)
 
@@ -1288,19 +1329,30 @@ class DistributedService:
 
         logger.info("分布式服务已启动")
 
-    def stop_service(self):
-        """停止分布式服务"""
+    def stop_service(self) -> bool:
+        """停止分布式服务; 返回是否真停(线程仍活不假报已停止)"""
         self.running = False
         self.node_discovery.stop_discovery()
         if self._registry_server is not None:
             self._registry_server.shutdown()
             self._registry_server.server_close()
             self._registry_server = None
-
-        if hasattr(self, 'schedule_thread'):
+        try:
+            self.task_scheduler.executor.shutdown(wait=False, cancel_futures=True)
+        except Exception:
+            pass
+        _alive=False
+        if hasattr(self, 'schedule_thread') and self.schedule_thread is not None:
             self.schedule_thread.join(timeout=5)
-
+            _alive=self.schedule_thread.is_alive()
+        _disc=getattr(self.node_discovery,'discovery_thread',None)
+        if _disc is not None and _disc.is_alive():
+            _alive=True
+        if _alive:
+            logger.warning("分布式服务停止未完成: 线程仍存活")
+            return False
         logger.info("分布式服务已停止")
+        return True
 
     def _start_registry_server(self):
         if not self._master_api_key:
@@ -1378,7 +1430,7 @@ class DistributedService:
                 time.sleep(5)
 
     def submit_analysis_task(self, stock_code: str, analysis_type: str = "technical") -> str:
-        """提交分析任务"""
+        if not stock_code: raise ValueError("stock_code required")
         task = DistributedTask(
             task_id=str(uuid.uuid4()),
             task_type="analysis",
@@ -1391,7 +1443,7 @@ class DistributedService:
         return self.task_scheduler.submit_task(task)
 
     def submit_backtest_task(self, stock_code: str, strategy: str, period: str = "1y") -> str:
-        """提交回测任务"""
+        if not stock_code or not strategy: raise ValueError("stock_code/strategy required")
         task = DistributedTask(
             task_id=str(uuid.uuid4()),
             task_type="backtest",
@@ -1554,7 +1606,19 @@ class DistributedService:
                     task = self.task_scheduler.running_tasks[full_task_id]
                     task.cancel_requested = True
                     task.status = 'cancelling'
-                    logger.info(f"任务 {full_task_id} 已请求取消 (运行中)")
+                    _bridge = getattr(self.task_scheduler, 'http_bridge', None)
+                    if _bridge is not None and hasattr(_bridge, 'cancel_task'):
+                        def _remote_cancel(_tid=full_task_id, _node=task.assigned_node):
+                            try:
+                                import asyncio as _aio
+                                _receipt = _aio.run(_bridge.cancel_task(_tid, _node))
+                                logger.info(f"远程取消回执 {_tid}: {_receipt}")
+                                if not _receipt.get('cancelled'):
+                                    task.error_message = f"remote cancel unconfirmed: {_receipt}"
+                            except Exception as _e:
+                                task.error_message = f"remote cancel unconfirmed: {type(_e).__name__}"
+                        threading.Thread(target=_remote_cancel, daemon=True).start()
+                    logger.info(f"任务 {full_task_id} 已请求取消 (运行中,远程回执待确认)")
                     return True
                 for i, task in enumerate(self.task_scheduler.task_queue):
                     if task.task_id == full_task_id:
@@ -1596,6 +1660,12 @@ class DistributedService:
                     logger.warning(f"未找到任务 {task_id}")
                     return ""
 
+            if original_task.status not in ('completed','failed','cancelled'):
+                logger.warning(f"任务 {task_id} 非终态({original_task.status}), 禁止重试防双跑")
+                return ""
+            if getattr(original_task,'result_unknown',False):
+                logger.warning(f"任务 {task_id} 结果未知, 禁止自动重试")
+                return ""
             # 创建新任务（复制原始任务数据）
             new_task = DistributedTask(
                 task_id=str(uuid.uuid4()),
@@ -1615,7 +1685,9 @@ class DistributedService:
             return ""
 
     def submit_task(self, task: DistributedTask) -> str:
-        """提交任务（通用方法，与UI监控对话框兼容）"""
+        """提交任务（通用方法，与UI监控对话框兼容）; 未运行拒绝不假接收"""
+        if not self.running:
+            raise RuntimeError("分布式服务未运行, 拒绝提交")
         return self.task_scheduler.submit_task(task)
 
     def get_nodes_info(self) -> List[NodeInfo]:

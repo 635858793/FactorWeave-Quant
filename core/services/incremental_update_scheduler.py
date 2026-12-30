@@ -83,6 +83,9 @@ class IncrementalUpdateScheduler(QObject):
         self.check_timer = None
         self._lock = threading.Lock()
         self._tasks_file = Path(self.TASKS_FILE)
+        self._load_incomplete = False
+        self.last_save_error = None
+        self._futures = set()
         self._init_scheduler()
 
     def _ensure_check_timer(self):
@@ -121,7 +124,16 @@ class IncrementalUpdateScheduler(QObject):
         try:
             if schedule_days is None:
                 schedule_days = ["monday", "tuesday", "wednesday", "thursday", "friday"]
-            task_id = f"scheduled_task_{int(datetime.now().timestamp())}"
+            # 无效时间/星期拒绝建任务,不编造成09:30/周一至周五
+            _parts = str(schedule_time).split(':')
+            if len(_parts) != 2 or not (0 <= int(_parts[0]) <= 23 and 0 <= int(_parts[1]) <= 59):
+                raise ValueError(f"无效schedule_time: {schedule_time}")
+            _valid_days = {'monday','tuesday','wednesday','thursday','friday','saturday','sunday'}
+            if schedule_type == ScheduleType.WEEKLY:
+                if not schedule_days or any(str(d).lower() not in _valid_days for d in schedule_days):
+                    raise ValueError(f"无效schedule_days: {schedule_days}")
+            import uuid
+            task_id = f"scheduled_task_{uuid.uuid4().hex[:16]}"
 
             task = ScheduledTask(
                 task_id=task_id,
@@ -142,7 +154,12 @@ class IncrementalUpdateScheduler(QObject):
 
             self.tasks[task_id] = task
             self._setup_task_schedule(task)
-            self._save_tasks()
+            if task.enabled and task.next_run is None:
+                del self.tasks[task_id]
+                raise ValueError(f"任务调度时间无效,无法计算next_run: {schedule_time} {schedule_days}")
+            if not self._save_tasks():
+                del self.tasks[task_id]
+                raise IOError(f"定时任务落盘失败: {self.last_save_error}")
             self.task_scheduled.emit(task_id, name)
             logger.info(f"创建定时任务成功: {name} ({task_id})")
 
@@ -184,7 +201,9 @@ class IncrementalUpdateScheduler(QObject):
                 task.next_run = self._calculate_next_run_time(task)
             self.task_started.emit(task_id)
             logger.info(f"开始执行定时任务: {task.name}")
-            self.executor.submit(self._execute_task_in_thread, task)
+            _fut = self.executor.submit(self._execute_task_in_thread, task)
+            self._futures.add(_fut)
+            _fut.add_done_callback(self._futures.discard)
 
         except Exception as e:
             self.task_failed.emit(task_id, str(e))
@@ -266,9 +285,14 @@ class IncrementalUpdateScheduler(QObject):
                 strategy=task.download_strategy.value
             )
 
-            # 只下任务标的/频率, 不忽略 task.symbols/frequency 全库下载
+            if not download_plan.symbols_to_download:
+                # 计划为空=已最新,不回退全量重下冒充增量
+                self.recorder.complete_task(task_id, 0, 0.0)
+                return {'success_count': 0, 'failed_count': 0,
+                        'skipped_count': len(task.symbols or []),
+                        'total_records': 0, 'no_work': True}
             success_stats = await self.downloader.download_incremental_data(
-                symbols=download_plan.symbols_to_download or task.symbols,
+                symbols=download_plan.symbols_to_download,
                 end_date=end_date,
                 strategy=task.download_strategy,
                 period=period_value,
@@ -300,14 +324,14 @@ class IncrementalUpdateScheduler(QObject):
         """计算下次运行时间"""
         try:
             now = datetime.now()
-            hour, minute = 9, 30
-            if task.schedule_time:
-                try:
-                    parts = task.schedule_time.split(':')
-                    hour = int(parts[0])
-                    minute = int(parts[1]) if len(parts) > 1 else 0
-                except (ValueError, IndexError):
-                    pass
+            try:
+                parts = str(task.schedule_time).split(':')
+                hour, minute = int(parts[0]), int(parts[1])
+                if not (0 <= hour <= 23 and 0 <= minute <= 59):
+                    raise ValueError(task.schedule_time)
+            except (ValueError, IndexError, TypeError):
+                logger.error(f"无效schedule_time不编造默认: {task.schedule_time}")
+                return None
 
             if task.schedule_type == ScheduleType.DAILY:
                 next_run = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
@@ -323,7 +347,8 @@ class IncrementalUpdateScheduler(QObject):
                 allowed_days = [weekday_map.get(d.lower(), -1) for d in task.schedule_days]
                 allowed_days = [d for d in allowed_days if d >= 0]
                 if not allowed_days:
-                    allowed_days = [0, 1, 2, 3, 4]
+                    logger.error(f"WEEKLY无有效星期不编造周一至周五: {task.schedule_days}")
+                    return None
 
                 next_run = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
                 if next_run <= now:
@@ -417,8 +442,19 @@ class IncrementalUpdateScheduler(QObject):
         """启用任务"""
         try:
             if task_id in self.tasks:
-                self.tasks[task_id].enabled = True
-                self._save_tasks()
+                task = self.tasks[task_id]
+                prev_next = task.next_run
+                task.enabled = True
+                task.next_run = self._calculate_next_run_time(task)  # 启用重算,不留None/过去时间
+                if task.next_run is None:
+                    task.enabled = False
+                    task.next_run = prev_next
+                    logger.error(f"启用失败:调度时间无效 {task_id}")
+                    return False
+                if not self._save_tasks():
+                    task.enabled = False
+                    task.next_run = prev_next
+                    return False
                 self.task_enabled.emit(task_id, True)
                 logger.info(f"任务已启用: {task_id}")
                 return True
@@ -432,7 +468,9 @@ class IncrementalUpdateScheduler(QObject):
         try:
             if task_id in self.tasks:
                 self.tasks[task_id].enabled = False
-                self._save_tasks()
+                if not self._save_tasks():
+                    self.tasks[task_id].enabled = True
+                    return False
                 self.task_enabled.emit(task_id, False)
                 logger.info(f"任务已禁用: {task_id}")
                 return True
@@ -445,7 +483,10 @@ class IncrementalUpdateScheduler(QObject):
         """删除任务"""
         try:
             if task_id in self.tasks:
-                del self.tasks[task_id]
+                removed = self.tasks.pop(task_id)
+                if not self._save_tasks():  # delete本身落盘,重启不复活
+                    self.tasks[task_id] = removed
+                    return False
                 logger.info(f"任务已删除: {task_id}")
                 self.schedule_updated.emit()
                 return True
@@ -502,6 +543,10 @@ class IncrementalUpdateScheduler(QObject):
                     self.executor = ThreadPoolExecutor(
                         max_workers=4, thread_name_prefix="IncrementalScheduler")
                 self._ensure_check_timer()
+                if self.check_timer is None:
+                    logger.error("增量更新调度器启动失败:检查定时器未创建")
+                    self.running = False
+                    return False
                 self.running = True
                 logger.info("增量更新调度器已启动")
             return bool(self.running)
@@ -518,16 +563,20 @@ class IncrementalUpdateScheduler(QObject):
                 if self.check_timer:
                     self.check_timer.stop()
                     self.check_timer = None
+                in_flight = sum(1 for f in list(self._futures) if not f.done())
                 self.executor.shutdown(wait=False)
                 self._save_tasks()
+                if in_flight:
+                    logger.warning(f"增量更新调度器已停调度,但{in_flight}个在跑任务未结束")
+                    return False  # 不假报已完全停止
                 logger.info("增量更新调度器已停止")
             return not self.running
         except Exception as e:
             logger.error(f"停止调度器失败: {e}")
             return False
     
-    def _save_tasks(self):
-        """保存任务到文件"""
+    def _save_tasks(self) -> bool:
+        """保存任务到文件,返回是否真落盘"""
         try:
             self._tasks_file.parent.mkdir(parents=True, exist_ok=True)
             
@@ -553,13 +602,28 @@ class IncrementalUpdateScheduler(QObject):
                     }
                     tasks_data.append(task_dict)
             
-            with open(self._tasks_file, 'w', encoding='utf-8') as f:
-                json.dump(tasks_data, f, ensure_ascii=False, indent=2)
-            
+            import os, tempfile
+            if self._load_incomplete and self._tasks_file.exists():
+                import shutil
+                shutil.copy2(self._tasks_file, str(self._tasks_file) + '.pre-overwrite.bak')
+                self._load_incomplete = False
+            fd, tmp = tempfile.mkstemp(dir=str(self._tasks_file.parent), prefix='.sched-', suffix='.tmp')
+            try:
+                with os.fdopen(fd, 'w', encoding='utf-8') as f:
+                    json.dump(tasks_data, f, ensure_ascii=False, indent=2)
+                    f.flush(); os.fsync(f.fileno())
+                os.replace(tmp, self._tasks_file)
+            except BaseException:
+                try: os.unlink(tmp)
+                except OSError: pass
+                raise
+            self.last_save_error = None
             logger.info(f"已保存 {len(tasks_data)} 个定时任务到 {self._tasks_file}")
-            
+            return True
         except Exception as e:
             logger.error(f"保存任务失败: {e}")
+            self.last_save_error = str(e)
+            return False
     
     def _load_tasks(self):
         """从文件加载任务"""
@@ -571,8 +635,10 @@ class IncrementalUpdateScheduler(QObject):
             with open(self._tasks_file, 'r', encoding='utf-8') as f:
                 tasks_data = json.load(f)
             
+            bad = 0
             with self._lock:
                 for task_dict in tasks_data:
+                  try:
                     schedule_type_value = task_dict.get('schedule_type')
                     schedule_type = ScheduleType(schedule_type_value) if schedule_type_value else ScheduleType.WEEKLY
                     
@@ -601,7 +667,12 @@ class IncrementalUpdateScheduler(QObject):
                     
                     if task.enabled and task.next_run is None:
                         task.next_run = self._calculate_next_run_time(task)
-            
+                  except Exception as e:
+                    bad += 1
+                    logger.error(f"定时任务记录损坏已跳过: {e}")
+            if bad:
+                self._load_incomplete = True
+                logger.error(f"{bad}条定时任务记录损坏,保存前将备份原文件")
             logger.info(f"已加载 {len(self.tasks)} 个定时任务")
             
         except Exception as e:
@@ -609,7 +680,4 @@ class IncrementalUpdateScheduler(QObject):
     
     def remove_task(self, task_id: str) -> bool:
         """删除任务并保存"""
-        result = self.delete_task(task_id)
-        if result:
-            self._save_tasks()
-        return result
+        return self.delete_task(task_id)  # delete已落盘

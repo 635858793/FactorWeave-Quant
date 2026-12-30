@@ -408,7 +408,8 @@ class SecurityService(BaseService):
             if secret_file.exists():
                 try:
                     if os.name!="nt": os.chmod(secret_file,0o600)
-                except Exception: pass
+                except Exception as _ce:
+                    logger.warning(f"密钥文件权限收紧失败, 可能宽权限暴露: {_ce}")
                 with open(secret_file, "r", encoding="utf-8") as f:
                     secret = f.read().strip()
                     if secret and len(secret) >= 32:
@@ -1142,7 +1143,9 @@ class SecurityService(BaseService):
             uptime = (current_time - self._start_time).total_seconds()
 
             return {
-                "status": "healthy" if self._credentials else "degraded",
+                # 有凭据不等于认证链健康:无探针不报healthy
+                "status": "unverified" if self._credentials else "degraded",
+                "verified": False,
                 "active_users": len(self._active_sessions),
                 "total_users": len(self._credentials),
                 "blocked_users": sum(1 for c in self._credentials.values() if c.is_locked),
@@ -1153,7 +1156,8 @@ class SecurityService(BaseService):
                 "threat_detection_enabled": self._config["enable_threat_detection"],
                 "success_rate": (
                     self._security_metrics.successful_authentications /
-                    max(1, self._security_metrics.total_authentications) * 100
+                    self._security_metrics.total_authentications * 100
+                    if self._security_metrics.total_authentications else None
                 ),
                 "uptime_seconds": uptime
             }

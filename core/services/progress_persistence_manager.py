@@ -402,9 +402,12 @@ class ProgressPersistenceManager(QObject):
                 current_item=""
             )
 
+            if task_id in self.active_progress:
+                raise ValueError(f"任务进度已存在,拒绝覆盖: {task_id}")
             self.active_progress[task_id] = progress
-            self.save_progress(task_id)
-
+            if not self.save_progress(task_id):
+                del self.active_progress[task_id]
+                raise IOError("任务进度保存失败,未创建")
             logger.info(f"创建任务进度: {task_id}")
             return progress
 
@@ -494,6 +497,9 @@ class ProgressPersistenceManager(QObject):
             progress = self.load_progress(task_id)
             if not progress:
                 return None
+            if progress.status in (ProgressStatus.COMPLETED, ProgressStatus.FAILED, ProgressStatus.CANCELLED):
+                logger.warning(f"终态任务不可恢复为暂停: {task_id} {progress.status}")
+                return None
 
             if checkpoint_id:
                 # 恢复到指定检查点
@@ -522,7 +528,9 @@ class ProgressPersistenceManager(QObject):
             progress.updated_at = datetime.now().isoformat()
 
             self.active_progress[task_id] = progress
-
+            if not self.save_progress(task_id):
+                logger.warning(f"恢复状态保存失败: {task_id}")
+                return None
             logger.info(f"从检查点恢复任务: {task_id} -> {checkpoint.checkpoint_id}")
 
             return {
@@ -570,13 +578,21 @@ class ProgressPersistenceManager(QObject):
             logger.error(f"加载任务进度失败: {e}")
             return None
 
-    def complete_task(self, task_id: str, success: bool = True) -> bool:
+    def complete_task(self, task_id: str, success: bool = False) -> bool:
         """完成任务"""
         try:
             if task_id not in self.active_progress:
                 return False
 
             progress = self.active_progress[task_id]
+            if success and (getattr(progress, 'failed_items', 0) or
+                            (getattr(progress, 'total_items', 0) and
+                             getattr(progress, 'processed_items', 0) < progress.total_items)):
+                logger.error(f"complete_task拒绝: 有失败/未处理项不得COMPLETED {task_id}")
+                success = False
+            if progress.status in (ProgressStatus.COMPLETED, ProgressStatus.FAILED,
+                                   ProgressStatus.CANCELLED):
+                return False  # 终态不可覆盖
             progress.status = ProgressStatus.COMPLETED if success else ProgressStatus.FAILED
             progress.updated_at = datetime.now().isoformat()
 
@@ -599,6 +615,9 @@ class ProgressPersistenceManager(QObject):
                 return False
 
             progress = self.active_progress[task_id]
+            if progress.status in (ProgressStatus.COMPLETED, ProgressStatus.FAILED,
+                                   ProgressStatus.CANCELLED):
+                return False  # 终态不可覆盖
             progress.status = ProgressStatus.CANCELLED
             progress.updated_at = datetime.now().isoformat()
             progress.current_phase = "已取消"

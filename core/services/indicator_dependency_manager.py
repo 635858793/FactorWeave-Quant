@@ -8,6 +8,7 @@
 版本: 1.0
 日期: 2025-09-21
 """
+from __future__ import annotations
 
 import asyncio
 import threading
@@ -299,7 +300,7 @@ class IndicatorDependencyManager:
         try:
             # 检查缓存
             if not force_recompute:
-                cached_result = self._get_cached_result(indicator_id, symbol)
+                cached_result = self._get_cached_result(indicator_id, symbol, data_point)
                 if cached_result:
                     self.compute_stats['cache_hits'] += 1
                     return cached_result
@@ -321,7 +322,7 @@ class IndicatorDependencyManager:
 
             # 缓存结果
             if result:
-                self._cache_result(indicator_id, symbol, result)
+                self._cache_result(indicator_id, symbol, result, data_point)
 
             return result
 
@@ -397,16 +398,19 @@ class IndicatorDependencyManager:
             logger.error(f"检查循环依赖失败: {e}")
             return False
 
-    def _get_cached_result(self, indicator_id: str, symbol: str) -> Optional[IndicatorValue]:
-        """获取缓存结果"""
-        try:
-            cache_key = f"{indicator_id}_{symbol}"
+    @staticmethod
+    def _cache_key(indicator_id, symbol, data_point=None):
+        # 键含 symbol+周期+数据时点: 节点单槽不校验 symbol 会跨股串值, 已弃用
+        dp = data_point or {}
+        ts = dp.get('timestamp') or dp.get('datetime') or dp.get('date') or ''
+        period = dp.get('period') or dp.get('frequency') or ''
+        return f"{indicator_id}_{symbol}_{period}_{ts}"
 
-            # 检查节点缓存
-            if indicator_id in self.compute_nodes:
-                node = self.compute_nodes[indicator_id]
-                if node.is_cache_valid():
-                    return node.cached_result
+    def _get_cached_result(self, indicator_id: str, symbol: str,
+                           data_point: Dict[str, Any] = None) -> Optional[IndicatorValue]:
+        """获取缓存结果(只认复合键全局缓存, 不读节点单槽)"""
+        try:
+            cache_key = self._cache_key(indicator_id, symbol, data_point)
 
             # 检查全局缓存
             if cache_key in self.compute_cache:
@@ -423,18 +427,11 @@ class IndicatorDependencyManager:
             logger.error(f"获取缓存结果失败: {e}")
             return None
 
-    def _cache_result(self, indicator_id: str, symbol: str, result: IndicatorValue):
-        """缓存计算结果"""
+    def _cache_result(self, indicator_id: str, symbol: str, result: IndicatorValue,
+                      data_point: Dict[str, Any] = None):
+        """缓存计算结果(复合键; 节点单槽不再写, 防跨股串值)"""
         try:
-            cache_key = f"{indicator_id}_{symbol}"
-
-            # 更新节点缓存
-            if indicator_id in self.compute_nodes:
-                node = self.compute_nodes[indicator_id]
-                node.cached_result = result
-                node.cache_expiry = datetime.now() + self.cache_ttl
-
-            # 更新全局缓存
+            cache_key = self._cache_key(indicator_id, symbol, data_point)
             self.compute_cache[cache_key] = result
 
         except Exception as e:
@@ -470,7 +467,7 @@ class IndicatorDependencyManager:
                 data_point = req['data_point']
 
                 requested_indicators.add(indicator_id)
-                request_map[indicator_id] = (symbol, data_point)
+                request_map[(indicator_id, symbol)] = (symbol, data_point)  # 同指标多股不互相覆盖
 
             # 使用拓扑排序确定计算顺序
             try:
@@ -492,9 +489,9 @@ class IndicatorDependencyManager:
             # 构建计算顺序
             compute_order = []
             for indicator_id in topo_order:
-                if indicator_id in request_map:
-                    symbol, data_point = request_map[indicator_id]
-                    compute_order.append((indicator_id, symbol, data_point))
+                for (ind, _sym), (symbol, data_point) in request_map.items():
+                    if ind == indicator_id:
+                        compute_order.append((indicator_id, symbol, data_point))
 
             return compute_order
 
@@ -522,6 +519,8 @@ class IndicatorDependencyManager:
 
             # 执行实际计算（这里需要集成实际的计算引擎）
             result = await self._perform_calculation(config, task.data_point, dependency_results)
+            if result is None:
+                raise Exception("指标计算引擎未接入或无结果, 不计成功")
 
             # 更新任务状态
             task.status = ComputeStatus.COMPLETED

@@ -280,7 +280,7 @@ class ServiceHealthMonitor(QObject):
                 try:
                     # 这里需要更复杂的逻辑来映射服务名到类型
                     # 暂时使用简单的检查
-                    registered = True  # 假设已注册
+                    registered = False  # 无名->类型映射探针, 不假设已注册
                 except Exception:
                     registered = False
 
@@ -316,8 +316,12 @@ class ServiceHealthMonitor(QObject):
                     f"High memory usage: {metrics.memory_usage_mb:.2f}MB"
                 )
 
-            # 如果没有问题，标记为健康
-            if (metrics.response_time_ms < 5000 and
+            # 无指标样本(request_count=0)不得判健康
+            if metrics.request_count <= 0:
+                self._update_service_health_status(
+                    service_name, ServiceStatus.UNKNOWN.value,
+                    "No metric samples, health unverified")
+            elif (metrics.response_time_ms < 5000 and
                 metrics.error_count == 0 and
                     metrics.memory_usage_mb < 1000):
                 self._update_service_health_status(service_name, ServiceStatus.HEALTHY.value)
@@ -550,7 +554,7 @@ class ServiceHealthMonitor(QObject):
 
                     parts = []
                     for name, metrics in self.monitor._service_metrics.items():
-                        status_class = "healthy"
+                        status_class = "unknown" if not metrics.request_count else "healthy"
                         if metrics.error_count > 0:
                             status_class = "error"
                         elif metrics.response_time_ms > 1000:
@@ -621,8 +625,11 @@ class ServiceHealthMonitor(QObject):
         healthy_services = 0
         unhealthy_services = 0
 
+        unknown_services = 0
         for metrics in self._service_metrics.values():
-            if metrics.error_count == 0 and metrics.response_time_ms < 5000:
+            if not metrics.request_count:
+                unknown_services += 1  # 零样本未评估, 不计健康
+            elif metrics.error_count == 0 and metrics.response_time_ms < 5000:
                 healthy_services += 1
             else:
                 unhealthy_services += 1
@@ -634,6 +641,7 @@ class ServiceHealthMonitor(QObject):
             'total_services': total_services,
             'healthy_services': healthy_services,
             'unhealthy_services': unhealthy_services,
+            'unknown_services': unknown_services,
             'active_alerts': active_alerts,
             'monitoring_active': self._monitoring_active
         }
@@ -683,7 +691,8 @@ class ServiceHealthMonitor(QObject):
         if hasattr(self, '_status_label'):
             summary = self.get_health_summary()
             status_text = (
-                f"Services: {summary['healthy_services']}/{summary['total_services']} healthy | "
+                f"Services: {summary['healthy_services']}/{summary['total_services']} healthy, "
+                f"{summary.get('unknown_services', 0)} unknown | "
                 f"Alerts: {summary['active_alerts']} | "
                 f"Status: {'🟢 Active' if summary['monitoring_active'] else '🔴 Inactive'}"
             )
@@ -692,7 +701,7 @@ class ServiceHealthMonitor(QObject):
         if hasattr(self, '_services_text'):
             services_info = []
             for name, metrics in self._service_metrics.items():
-                status = "🟢" if metrics.error_count == 0 else "🔴"
+                status = "⚪" if not metrics.request_count else "🟢" if metrics.error_count == 0 else "🔴"
                 services_info.append(
                     f"{status} {name}: {metrics.response_time_ms:.1f}ms, "
                     f"{metrics.memory_usage_mb:.1f}MB, {metrics.error_count} errors"

@@ -276,6 +276,9 @@ class SmartRecommendationEngine:
         
         # 数据库服务
         self.database_service = database_service
+        self.last_recommendation_status = None
+        self.last_recommendation_error = None
+        self._subroute_errors = []
 
         # 推荐模型
         self.user_item_matrix: Optional[pd.DataFrame] = None
@@ -328,6 +331,7 @@ class SmartRecommendationEngine:
 
                 # 标记需要重新训练
                 self._model_trained = False
+                self.recommendation_cache.clear()
 
                 # 保存到数据库
                 if self.database_service:
@@ -359,6 +363,7 @@ class SmartRecommendationEngine:
 
                 # 标记需要重新训练
                 self._model_trained = False
+                self.recommendation_cache.clear()
 
                 # 保存到数据库
                 if self.database_service:
@@ -642,6 +647,10 @@ class SmartRecommendationEngine:
     async def get_recommendations(self, user_id: str, recommendation_type: RecommendationType = None,
                                   count: int = 10, asset_type: AssetType = None) -> List[Recommendation]:
         """获取推荐结果（支持资产类型）"""
+        # 每调用重置状态, 旧error/degraded不残留冒充本次
+        self.last_recommendation_status = None
+        self.last_recommendation_error = None
+        self._subroute_errors = []
         try:
             import time
             start_time = time.time()
@@ -656,6 +665,7 @@ class SmartRecommendationEngine:
 
             if cached_recommendations:
                 self.recommendation_stats['cache_hits'] += 1
+                self.last_recommendation_status = 'ok'
                 return cached_recommendations
 
             self.recommendation_stats['cache_misses'] += 1
@@ -667,17 +677,29 @@ class SmartRecommendationEngine:
             # 生成推荐
             recommendations = await self._generate_recommendations(user_id, recommendation_type, count)
 
-            # 缓存结果
-            self._cache_recommendations(cache_key, recommendations)
+            # 缓存结果(空结果不缓存,防cache_size虚高与旧空遮蔽新数据)
+            if recommendations:
+                self._cache_recommendations(cache_key, recommendations)
 
             # 更新统计
             recommendation_time = time.time() - start_time
             self._update_recommendation_stats(recommendation_time)
 
+            if self.last_recommendation_status is None:
+                if self._subroute_errors and recommendations:
+                    self.last_recommendation_status = 'partial'
+                    self.last_recommendation_error = ';'.join(self._subroute_errors)
+                elif self._subroute_errors and not recommendations:
+                    self.last_recommendation_status = 'error'
+                    self.last_recommendation_error = ';'.join(self._subroute_errors)
+                else:
+                    self.last_recommendation_status = 'ok' if recommendations else 'empty'
             logger.info(f"为用户 {user_id} 生成了 {len(recommendations)} 个推荐")
             return recommendations
 
         except Exception as e:
+            self.last_recommendation_status = 'error'
+            self.last_recommendation_error = str(e)
             logger.error(f"获取推荐失败: {e}")
             return []
 
@@ -711,7 +733,16 @@ class SmartRecommendationEngine:
             # 修复：如果协同过滤和内容推荐都没有结果，降级到热门推荐
             if len(recommendations) == 0:
                 logger.warning("协同过滤和内容推荐均无结果，降级到热门推荐")
-                return await self._generate_popular_recommendations(user_id, recommendation_type, count)
+                self.last_recommendation_status = 'degraded_popular_fallback'
+                _reason = ('cf_and_content_error' if self._subroute_errors
+                           else 'cf_and_content_empty')
+                if self._subroute_errors:
+                    self.last_recommendation_error = ';'.join(self._subroute_errors)
+                _pop = await self._generate_popular_recommendations(user_id, recommendation_type, count)
+                for _r in _pop:
+                    _r.metadata = {**(_r.metadata or {}), 'degraded': True,
+                                   'degraded_reason': _reason}
+                return _pop
 
             # 去重和排序
             recommendations = self._deduplicate_and_rank_recommendations(recommendations)
@@ -727,6 +758,7 @@ class SmartRecommendationEngine:
             logger.error(f"生成推荐失败: {e}")
             import traceback
             logger.error(traceback.format_exc())
+            self._subroute_errors.append(f"generate:{e}")
             return []
 
     async def _collaborative_filtering_recommendations(self, user_id: str, recommendation_type: RecommendationType = None,
@@ -800,7 +832,7 @@ class SmartRecommendationEngine:
             return recommendations
 
         except Exception as e:
-            logger.error(f"协同过滤推荐失败: {e}")
+            logger.error(f"协同过滤推荐失败: {e}"); self._subroute_errors.append(f"cf:{e}")
             return []
 
     async def _content_based_recommendations(self, user_id: str, recommendation_type: RecommendationType = None,
@@ -851,7 +883,7 @@ class SmartRecommendationEngine:
             return recommendations
 
         except Exception as e:
-            logger.error(f"内容基础推荐失败: {e}")
+            logger.error(f"内容基础推荐失败: {e}"); self._subroute_errors.append(f"content:{e}")
             return []
 
     async def _generate_popular_recommendations(self, user_id: str, recommendation_type: RecommendationType = None,
@@ -873,9 +905,9 @@ class SmartRecommendationEngine:
 
             logger.info(f"排序后内容项数量: {len(popular_items)}")
 
-            for item in popular_items[:count]:
-                if recommendation_type and item.item_type != recommendation_type:
-                    continue
+            _filtered = [i for i in popular_items
+                         if not recommendation_type or i.item_type == recommendation_type]
+            for item in _filtered[:count]:
 
                 # 修复：计算热度分数，如果热度为0则使用基础分数0.5
                 heat_value = item.view_count + item.like_count * 2 + item.share_count * 3
@@ -883,8 +915,8 @@ class SmartRecommendationEngine:
                     popularity_score = heat_value / 100
                     popularity_score = min(1.0, popularity_score)
                 else:
-                    # 所有新内容给予基础分数0.5
-                    popularity_score = 0.5
+                    # 冷启动零热度不给中性分冒充热度, 与真实低热度同尺记0
+                    popularity_score = 0.0
 
                 # 转换推荐类型为资产类型
                 asset_type = recommendation_type_to_asset_type(item.item_type)
@@ -900,7 +932,7 @@ class SmartRecommendationEngine:
                     explanation="热门内容推荐" if heat_value > 0 else "新内容推荐",
                     confidence=0.0,  # 热门推荐不编造置信
                     asset_type=asset_type,
-                    metadata=item.metadata
+                    metadata={**(item.metadata or {}), 'cold_start': heat_value == 0}
                 )
 
                 recommendations.append(recommendation)
@@ -909,7 +941,7 @@ class SmartRecommendationEngine:
             return recommendations
 
         except Exception as e:
-            logger.error(f"生成热门推荐失败: {e}")
+            logger.error(f"生成热门推荐失败: {e}"); self._subroute_errors.append(f"popular:{e}")
             import traceback
             logger.error(traceback.format_exc())
             return []
@@ -1048,15 +1080,22 @@ class SmartRecommendationEngine:
 
             logger.info("开始训练推荐模型...")
 
-            # 构建用户-物品矩阵
+            self.last_train_error = None
             await self._build_user_item_matrix()
-
-            # 计算相似度矩阵
+            if getattr(self, 'last_train_error', None) or \
+                    self.user_item_matrix is None or self.user_item_matrix.empty:
+                self._model_trained = False
+                self.last_train_error = self.last_train_error or '用户-物品矩阵为空'
+                logger.error(f"推荐模型训练未完成: {self.last_train_error}")
+                self._training_active = False
+                return
             await self._compute_similarity_matrices()
-
-            # 训练SVD模型
             await self._train_svd_model()
-
+            if getattr(self, 'last_train_error', None):
+                self._model_trained = False
+                logger.error(f"推荐模型训练未完成: {self.last_train_error}")
+                self._training_active = False
+                return
             self._model_trained = True
             self._training_active = False
 
@@ -1107,6 +1146,7 @@ class SmartRecommendationEngine:
             logger.info(f"用户-物品矩阵构建完成: {self.user_item_matrix.shape}")
 
         except Exception as e:
+            self.last_train_error = str(e)
             logger.error(f"构建用户-物品矩阵失败: {e}")
 
     async def _compute_similarity_matrices(self):
@@ -1134,6 +1174,7 @@ class SmartRecommendationEngine:
             logger.info("相似度矩阵计算完成")
 
         except Exception as e:
+            self.last_train_error = str(e)
             logger.error(f"计算相似度矩阵失败: {e}")
 
     async def _train_svd_model(self):
@@ -1148,6 +1189,7 @@ class SmartRecommendationEngine:
             logger.info("SVD模型训练完成")
 
         except Exception as e:
+            self.last_train_error = str(e)
             logger.error(f"训练SVD模型失败: {e}")
 
     def _get_user_similarities(self, user_id: str) -> pd.Series:
@@ -1214,10 +1256,13 @@ class SmartRecommendationEngine:
                     similarity_score += user_preferences[category_key]
                     total_weight += user_preferences[category_key]
 
-            # 归一化
-            if total_weight > 0:
-                similarity_score = similarity_score / total_weight
-                similarity_score = min(1.0, similarity_score / 10)  # 缩放到0-1范围
+            # 归一化:分母=全部正偏好权重(原分子分母同为命中和,比值恒1再/10封顶0.1,
+            # 阈值0.1严格大于致内容路恒空)
+            _pref_total = sum(v for v in user_preferences.values() if v and v > 0)
+            if _pref_total > 0:
+                similarity_score = min(1.0, similarity_score / _pref_total)
+            else:
+                similarity_score = 0.0
 
             return similarity_score
 

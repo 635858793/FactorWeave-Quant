@@ -1,0 +1,55 @@
+"""带TTL的负缓存:一次失败不得整会话毒化标的。
+
+下层普遍把异常吞成空结果, 上层无法区分真空与失败,
+故默认TTL短(60s); 只有调用方确证真空时才可显式长缓存。
+"""
+import threading
+import time
+
+
+class NegativeCache:
+    def __init__(self, default_ttl: float = 60.0, max_entries: int = 5000):
+        self._expiry = {}
+        self._reasons = {}
+        self.default_ttl = default_ttl
+        self.max_entries = max_entries
+        self._lock = threading.Lock()
+
+    def add(self, key, ttl: float = None, reason: str = "empty_or_error"):
+        with self._lock:
+            if len(self._expiry) >= self.max_entries:
+                now = time.monotonic()
+                for k in [k for k, exp in self._expiry.items() if exp <= now]:
+                    del self._expiry[k]; self._reasons.pop(k, None)
+                while len(self._expiry) >= self.max_entries:
+                    oldest = min(self._expiry, key=self._expiry.get)
+                    del self._expiry[oldest]; self._reasons.pop(oldest, None)
+            self._expiry[key] = time.monotonic() + (self.default_ttl if ttl is None else ttl)
+            self._reasons[key] = reason
+
+    def reason(self, key):
+        return self._reasons.get(key) if key in self else None
+
+    def __contains__(self, key) -> bool:
+        with self._lock:
+            exp = self._expiry.get(key)
+            if exp is None:
+                return False
+            if time.monotonic() >= exp:
+                del self._expiry[key]; self._reasons.pop(key, None)
+                return False
+            return True
+
+    def discard(self, key):
+        with self._lock:
+            self._expiry.pop(key, None); self._reasons.pop(key, None)
+            for k in [k for k in self._expiry if isinstance(k, str)
+                      and k.startswith(f"{key}|")]:
+                del self._expiry[k]; self._reasons.pop(k, None)
+
+    def clear(self):
+        with self._lock:
+            self._expiry.clear(); self._reasons.clear()
+
+    def __len__(self):
+        return len([k for k in list(self._expiry) if k in self])

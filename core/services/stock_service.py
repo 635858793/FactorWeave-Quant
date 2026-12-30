@@ -9,6 +9,7 @@ from loguru import logger
 import pandas as pd
 from typing import Dict, List, Optional, Any
 from .base_service import CacheableService, ConfigurableService
+from .negative_cache import NegativeCache
 from ..events import StockSelectedEvent, DataUpdateEvent
 from ..business.stock_manager import StockManager
 from ..data.data_access import DataAccess
@@ -59,11 +60,15 @@ class StockService(CacheableService, ConfigurableService):
         self._current_stock = None
         self._stock_list = []
         self._favorites = set()
-        self.use_mock_data = False  # 数据源是否降级
+        self.use_mock_data = False
+        self.last_error = None
+        self.last_advanced_search_error = None
+        self._advanced_search_missing_realtime = 0
+        self._advanced_search_dropped = 0
 
         # 添加负缓存机制
-        self._no_data_cache = set()  # 缓存没有数据的股票
-        self._no_info_cache = set()  # 缓存没有基本信息的股票
+        self._no_data_cache = NegativeCache()  # 无数据负缓存(带TTL,防永久毒化)
+        self._no_info_cache = NegativeCache()
         self._last_query_time = {}   # 记录最后查询时间，避免频繁查询
 
     def _do_initialize(self) -> None:
@@ -175,6 +180,11 @@ class StockService(CacheableService, ConfigurableService):
         cache_key = f"stock_list_{market}_{industry}"
         cached_result = self.get_from_cache(cache_key)
         if cached_result is not None:
+            cached_result = cached_result.copy()
+            try:
+                from core.services.unified_data_manager import UnifiedDataManager as _UDM
+                _UDM._stamp_kdata_attrs(cached_result, count, period)
+            except Exception: pass
             return cached_result
 
         try:
@@ -194,11 +204,15 @@ class StockService(CacheableService, ConfigurableService):
                 stock_list.append(stock_dict)
 
             # 缓存结果
-            self.put_to_cache(cache_key, stock_list)
+            if stock_list:  # 空不入缓存防毒化
+                self.put_to_cache(cache_key, stock_list)
 
+            self.last_stock_list_error = getattr(
+                self._stock_manager, 'last_stock_list_error', None)
             return stock_list
 
         except Exception as e:
+            self.last_stock_list_error = str(e)
             logger.error(f"Failed to get stock list: {e}")
             return []
 
@@ -218,22 +232,22 @@ class StockService(CacheableService, ConfigurableService):
         """
         self._ensure_initialized()
 
-        if stock_code in self._no_data_cache:
-            logger.debug(
-                f"Stock {stock_code} is in no-data cache, returning None")
+        _neg_key = f"{stock_code}|{period}|{count}|{asset_type}"
+        if _neg_key in self._no_data_cache:
+            self.last_error = self._no_data_cache.reason(_neg_key) or f"negative_cache:{stock_code}"
             return None
 
-        cache_key = f"stock_data_{stock_code}_{period}_{count}"
+        cache_key = f"stock_data_{stock_code}_{period}_{count}_{asset_type}"
         cached_result = self.get_from_cache(cache_key)
         if cached_result is not None:
             return cached_result
 
         current_time = time.time()
-        last_query_key = f"{stock_code}_{period}_{count}"
+        last_query_key = f"{stock_code}_{period}_{count}_{asset_type}"
         if last_query_key in self._last_query_time:
             time_diff = current_time - self._last_query_time[last_query_key]
             if time_diff < 0.1:
-                logger.debug(f"Query too frequent for {stock_code}, skipping")
+                self.last_error = f"throttled:{stock_code}"
                 return None
 
         self._last_query_time[last_query_key] = current_time
@@ -242,7 +256,13 @@ class StockService(CacheableService, ConfigurableService):
             kdata = self._data_access.get_kdata(stock_code, period, count, asset_type=asset_type)
 
             if kdata is not None and not kdata.empty:
-                self.put_to_cache(cache_key, kdata)
+                try:
+                    from core.services.unified_data_manager import UnifiedDataManager as _UDM
+                    _UDM._stamp_kdata_attrs(kdata, count, period)
+                except Exception: pass
+                if not kdata.attrs.get('error') and not kdata.attrs.get('partial'):
+                    self.put_to_cache(cache_key, kdata, ttl=300)
+                self.last_error = kdata.attrs.get('error')
 
                 event = DataUpdateEvent(
                     data_type="stock_data",
@@ -256,14 +276,16 @@ class StockService(CacheableService, ConfigurableService):
 
                 return kdata
             else:
-                self._no_data_cache.add(stock_code)
-                logger.debug(
-                    f"No data for {stock_code}, added to no-data cache")
+                _err = getattr(kdata,'attrs',{}).get('error') if kdata is not None else None
+                self.last_error = _err or f"no_data:{stock_code}"
+                try: self._no_data_cache.add(_neg_key, ttl=60 if _err else None, reason=f'error:{_err}' if _err else 'empty')
+                except TypeError: self._no_data_cache.add(_neg_key)
                 return None
-
         except Exception as e:
+            self.last_error = str(e)
             logger.error(f"Failed to get stock data for {stock_code}: {e}")
-            self._no_data_cache.add(stock_code)
+            try: self._no_data_cache.add(_neg_key, ttl=60, reason=f'error:{e}')
+            except TypeError: self._no_data_cache.add(_neg_key, ttl=60)
             return None
 
     def get_kdata(self, stock_code: str, period: str = 'D', count: int = 365,
@@ -292,15 +314,15 @@ class StockService(CacheableService, ConfigurableService):
                         logger.debug(f"路由到UnifiedDataManager查询{asset_type.value}资产: {stock_code}")
                         return data_manager.get_kdata(stock_code, period, count, asset_type=asset_type)
                 except Exception as e:
+                    self.last_error = str(e)
                     logger.error(f"UnifiedDataManager路由失败: {e}")
-                    return pd.DataFrame()
+                    _df = pd.DataFrame(); _df.attrs['error'] = str(e); return _df
 
         # 股票资产或未指定类型，使用传统方法
         stock_data = self.get_stock_data(stock_code, period, count, asset_type=asset_type)
         if stock_data is not None:
             return stock_data
-
-        return pd.DataFrame()
+        _df = pd.DataFrame(); _df.attrs.update(error=self.last_error, stale=True); return _df
 
     def get_kline_data(self, stock_code: str, period: str = 'D', count: int = 365, asset_type=None) -> pd.DataFrame:
         """
@@ -474,14 +496,18 @@ class StockService(CacheableService, ConfigurableService):
                 }
                 results.append(stock_dict)
 
-            # 缓存结果
-            self.put_to_cache(cache_key, results)
-
+            _search_err = getattr(self._stock_manager, 'last_search_error', None)
+            if results:
+                self.put_to_cache(cache_key, results, ttl=300)
+                self.last_error = None
+            elif _search_err:
+                self.last_error = f"search_failed:{_search_err}"
+            else:
+                self.last_error = f"no_search_result:{keyword}"
             return results
-
         except Exception as e:
-            logger.error(
-                f"Failed to search stocks with keyword '{keyword}': {e}")
+            self.last_error = str(e)
+            logger.error(f"Failed to search stocks with keyword '{keyword}': {e}")
             return []
 
     def get_stock_info(self, stock_code: str) -> Optional[Dict[str, Any]]:
@@ -518,37 +544,36 @@ class StockService(CacheableService, ConfigurableService):
                 else:
                     stock_info_dict = stock_info
                 
-                # 缓存结果
-                self.put_to_cache(cache_key, stock_info_dict)
+                self.put_to_cache(cache_key, stock_info_dict, ttl=300)
+                self.last_error = None
                 return stock_info_dict
             else:
-                # 添加到负缓存
-                self._no_info_cache.add(stock_code)
-                logger.debug(
-                    f"No info for {stock_code}, added to no-info cache")
+                self.last_error = f"no_info:{stock_code}"
+                try: self._no_info_cache.add(stock_code, reason='empty')
+                except TypeError: self._no_info_cache.add(stock_code)
                 return None
-
         except Exception as e:
+            self.last_error = str(e)
             logger.error(f"Failed to get stock info for {stock_code}: {e}")
-            # 查询失败也加入负缓存
-            self._no_info_cache.add(stock_code)
+            try: self._no_info_cache.add(stock_code, ttl=60, reason=f'error:{e}')
+            except TypeError: self._no_info_cache.add(stock_code, ttl=60)
             return None
 
-    def _load_stock_list(self) -> None:
-        """加载股票列表"""
+    def _load_stock_list(self) -> bool:
         try:
             if self.use_mock_data:
                 self._stock_list = []
-                logger.warning("真实数据源不可用，股票列表为空")
-            else:
-                stock_info_list = self._data_access.get_stock_list()
-                self._stock_list = [stock_info.to_dict()
-                                    for stock_info in stock_info_list]
-                logger.debug(f"Loaded {len(self._stock_list)} stocks")
+                self.last_stock_list_error = "真实数据源不可用"
+                return False
+            stock_info_list = self._data_access.get_stock_list()
+            self._stock_list = [s.to_dict() if hasattr(s, 'to_dict') else s for s in (stock_info_list or [])]
+            self.last_stock_list_error = getattr(self._data_access, 'last_stock_list_error', None) or (None if self._stock_list else "股票列表为空")
+            return bool(self._stock_list)
         except Exception as e:
+            self.last_stock_list_error = str(e); self.last_error = str(e)
             logger.error(f"Failed to load stock list: {e}")
             self._stock_list = []
-            logger.warning("加载股票列表失败，返回空列表。请检查数据源连接。")
+            return False
 
     def _favorites_file(self) -> Path:
         env = os.environ.get('FACTOR_FAVORITES_FILE')
@@ -622,8 +647,7 @@ class StockService(CacheableService, ConfigurableService):
             # 清除所有缓存
             self.clear_cache()
 
-            # 重新加载股票列表
-            self._load_stock_list()
+            _list_ok = self._load_stock_list()
 
             # 重新加载收藏列表
             self._load_favorites()
@@ -634,11 +658,18 @@ class StockService(CacheableService, ConfigurableService):
                     # 这里可以调用数据访问层的数据更新方法
                     # 具体实现取决于数据访问层的API
                     if hasattr(self._data_access, 'refresh_data'):
-                        self._data_access.refresh_data()
+                        if self._data_access.refresh_data() is False:
+                            self.last_error = "data_access refresh_data返回失败"
+                            return False
                 except Exception as e:
-                    logger.warning(
-                        f"Failed to refresh data from data access layer: {e}")
-
+                    self.last_error = str(e)
+                    logger.warning(f"Failed to refresh data from data access layer: {e}")
+                    return False
+            if not _list_ok or not self._stock_list:
+                self.last_error = getattr(self, 'last_stock_list_error', None) or "刷新后股票列表为空"
+                logger.error(f"股票数据刷新失败: {self.last_error}")
+                return False
+            self.last_error = None
             logger.info(f"股票数据刷新完成，共加载 {len(self._stock_list)} 只股票")
             return True
 
@@ -657,13 +688,13 @@ class StockService(CacheableService, ConfigurableService):
         Returns:
             符合条件的资产列表
         """
+        self._advanced_search_missing_realtime = 0
+        self._advanced_search_dropped = 0
+        self.last_advanced_search_error = None
         try:
-            logger.info(f"开始执行高级搜索... 资产类型: {asset_type.value}")
-
             all_stocks = self.get_stock_list()
-            
             if not all_stocks:
-                logger.info("高级搜索完成，找到 0 只符合条件的资产")
+                self.last_advanced_search_error = getattr(self, 'last_stock_list_error', None) or "股票池为空(源失败或无数据)"
                 return []
 
             df = pd.DataFrame(all_stocks)
@@ -707,14 +738,10 @@ class StockService(CacheableService, ConfigurableService):
                     asset_data = _realtime_cache[code]
 
                     if not asset_data:
-                        asset_data = {
-                            'price': 0,
-                            'volume': 0,
-                            'turnover_rate': 0,
-                            'market_cap': 0,
-                            'metric_type': 'market_cap'
-                        }
-                        logger.debug(f"资产 {code} 没有实时数据，使用默认值")
+                        # 无实时数据不得以0价/0量/0市值冒充行情参与筛选展示
+                        self._advanced_search_missing_realtime = \
+                            getattr(self, '_advanced_search_missing_realtime', 0) + 1
+                        continue
 
                     latest_price = asset_data.get('price', 0)
                     if latest_price < conditions.get("min_price", 0) or latest_price > conditions.get("max_price", 10000):
@@ -742,14 +769,21 @@ class StockService(CacheableService, ConfigurableService):
                     filtered_stocks.append(stock_info_dict)
 
                 except Exception as e:
+                    self._advanced_search_dropped = \
+                        getattr(self, '_advanced_search_dropped', 0) + 1
                     logger.warning(
                         f"处理资产 {stock_info.get('code', '未知')} 失败: {e}")
                     continue
 
+            if self._advanced_search_missing_realtime or self._advanced_search_dropped:
+                self.last_advanced_search_error = (
+                    f"partial: missing_realtime={self._advanced_search_missing_realtime} "
+                    f"dropped={self._advanced_search_dropped}")
             logger.info(f"高级搜索完成，找到 {len(filtered_stocks)} 只符合条件的资产")
             return filtered_stocks
 
         except Exception as e:
+            self.last_advanced_search_error = str(e)
             logger.error(f"执行高级搜索失败: {e}")
             return []
 
@@ -820,12 +854,16 @@ class StockService(CacheableService, ConfigurableService):
 
             # 获取最新一条数据
             latest = kdata.iloc[-1]
-
-            # 构造实时数据
+            _close = latest.get('close')
+            if _close is None or float(_close) <= 0:
+                self.last_error = f"no_valid_close:{stock_code}"
+                return None
+            _bar = kdata.index[-1]
             realtime_data = {
-                'price': float(latest.get('close', 0)),
-                'volume': float(latest.get('volume', 0)),
-                'turnover_rate': float(latest.get('turnover', 0)) if 'turnover' in latest else 0
+                'price': float(_close),
+                'volume': float(latest.get('volume', 0) or 0),
+                'turnover_rate': float(latest.get('turnover', 0) or 0) if 'turnover' in latest else None,
+                'bar_date': str(_bar), 'stale': True, 'delayed': True,
             }
 
             # 使用市值计算器计算市值
@@ -844,7 +882,7 @@ class StockService(CacheableService, ConfigurableService):
                 # 将市值数据合并到实时数据中
                 realtime_data.update(result_dict)
             else:
-                realtime_data['market_cap'] = 0
+                realtime_data['market_cap'] = None
                 realtime_data['metric_type'] = 'market_cap'
 
             return realtime_data
@@ -913,8 +951,7 @@ class StockService(CacheableService, ConfigurableService):
             if self._data_access and hasattr(self._data_access, 'get_fundamental_data'):
                 fundamental_data = self._data_access.get_fundamental_data(stock_code)
                 if fundamental_data:
-                    shares_data['total_shares'] = fundamental_data.get('total_shares', 0)
-                    shares_data['circulating_shares'] = fundamental_data.get('circulating_shares', 0)
+                    shares_data.update({k:v for k,v in (('total_shares',fundamental_data.get('total_shares')),('circulating_shares',fundamental_data.get('circulating_shares'))) if v})
             
             # 如果没有数据，尝试从股票信息获取
             if not shares_data.get('total_shares'):
@@ -956,7 +993,8 @@ class StockService(CacheableService, ConfigurableService):
             }
             
             if not stock_codes:
-                logger.warning("股票代码列表为空，跳过批量更新")
+                result['error'] = '股票代码列表为空'
+                self.last_error = result['error']
                 return result
             
             logger.info(f"开始批量更新 {len(stock_codes)} 只股票的股本数据...")
@@ -985,7 +1023,9 @@ class StockService(CacheableService, ConfigurableService):
             # Phase 2: 批量写入数据库 (单连接 + executemany)
             if records:
                 try:
-                    self._batch_save_stock_shares_to_db(records)
+                    _saved = self._batch_save_stock_shares_to_db(records)
+                    if _saved != len(records):
+                        raise RuntimeError(f"股本落盘行数不符: {_saved}/{len(records)}")
                     result['success_count'] = len(records)
                 except Exception as e:
                     logger.error(f"批量写入股本数据失败: {e}")
@@ -1024,13 +1064,14 @@ class StockService(CacheableService, ConfigurableService):
                 update_date
             ))
         
-        if self._data_access and hasattr(self._data_access, 'uni_plugin_manager'):
-            uni_plugin_manager = self._data_access.uni_plugin_manager
-            if uni_plugin_manager and hasattr(uni_plugin_manager, 'asset_db_manager'):
-                asset_db_manager = uni_plugin_manager.asset_db_manager
-                
+        _mgr = getattr(getattr(self._data_access, 'uni_plugin_manager', None), 'asset_db_manager', None)
+        if _mgr is None:
+            raise RuntimeError("无股本DB写入通道,拒绝假落盘")
+        if True:
+            asset_db_manager = _mgr
+            if True:
                 with asset_db_manager.get_connection(AssetType.STOCK_A) as conn:
-                    conn.executemany("""
+                    _cur = conn.executemany("""
                         INSERT INTO stock_shares 
                         (stock_code, stock_name, total_shares, circulating_shares, 
                          total_market_cap, circulating_market_cap, update_date)
@@ -1043,8 +1084,9 @@ class StockService(CacheableService, ConfigurableService):
                             total_market_cap = excluded.total_market_cap,
                             circulating_market_cap = excluded.circulating_market_cap
                     """, batch_data)
-        
-        logger.info(f"批量写入 {len(records)} 条股本数据完成")
+                    _rc = _cur.rowcount if _cur is not None else -1
+        logger.info(f"批量写入 {len(records)} 条股本数据完成 rowcount={_rc}")
+        return len(batch_data) if _rc in (-1, len(batch_data)) else _rc
     
     def _get_crypto_supply_data(self, crypto_code: str) -> Dict[str, Any]:
         """
@@ -1068,8 +1110,7 @@ class StockService(CacheableService, ConfigurableService):
             if self._data_access and hasattr(self._data_access, 'get_crypto_info'):
                 crypto_info = self._data_access.get_crypto_info(crypto_code)
                 if crypto_info:
-                    supply_data['total_supply'] = crypto_info.get('total_supply', 0)
-                    supply_data['circulating_supply'] = crypto_info.get('circulating_supply', 0)
+                    supply_data.update({k:v for k,v in (('total_supply',crypto_info.get('total_supply')),('circulating_supply',crypto_info.get('circulating_supply'))) if v})
             
             # 缓存结果（缓存5分钟）
             if supply_data:
@@ -1103,7 +1144,7 @@ class StockService(CacheableService, ConfigurableService):
             if self._data_access and hasattr(self._data_access, 'get_fund_info'):
                 fund_info = self._data_access.get_fund_info(fund_code)
                 if fund_info:
-                    units_data['total_units'] = fund_info.get('total_units', 0)
+                    units_data.update({k:v for k,v in (('total_units',fund_info.get('total_units')),) if v})
             
             # 缓存结果（缓存1小时）
             if units_data:
@@ -1138,7 +1179,7 @@ class StockService(CacheableService, ConfigurableService):
                 kdata = self._data_access.get_kdata(futures_code, period='D', count=1)
                 if kdata is not None and not kdata.empty:
                     latest = kdata.iloc[-1]
-                    oi_data['open_interest'] = latest.get('open_interest', 0)
+                    oi_data.update({k:v for k,v in (('open_interest',latest.get('open_interest')),) if v})
             
             # 缓存结果
             if oi_data:
@@ -1172,7 +1213,7 @@ class StockService(CacheableService, ConfigurableService):
             if self._data_access and hasattr(self._data_access, 'get_index_info'):
                 index_info = self._data_access.get_index_info(index_code)
                 if index_info:
-                    mc_data['total_market_cap'] = index_info.get('total_market_cap', 0)
+                    mc_data.update({k:v for k,v in (('total_market_cap',index_info.get('total_market_cap')),) if v})
             
             # 缓存结果（缓存5分钟）
             if mc_data:

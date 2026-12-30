@@ -833,7 +833,7 @@ class MarketService(BaseService):
         """执行健康检查"""
         try:
             return {
-                "status": "healthy" if self._stocks else "degraded",
+                "status": "unverified" if self._stocks else "degraded", "verified": False,
                 "total_stocks": len(self._stocks),
                 "active_stocks": self._market_metrics.active_stocks,
                 "total_industries": len(self._industries),
