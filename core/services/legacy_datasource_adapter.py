@@ -270,12 +270,20 @@ class LegacyDataSourceAdapter(IDataSourcePlugin):
         }
 
     def validate_config(self, config: Dict[str, Any]) -> Tuple[bool, str]:
-        """验证配置"""
-        return True, ""
+        """验证配置：转发底层，无底层实现则明示不支持"""
+        fn = getattr(self.legacy_source, 'validate_config', None)
+        if fn is None:
+            return False, "底层数据源不支持配置验证"
+        result = fn(config)
+        return result if isinstance(result, tuple) else (bool(result), "")
 
     def update_config(self, config: Dict[str, Any]) -> bool:
-        """更新配置"""
-        return True
+        """更新配置：转发底层，无底层实现返回False不空转假成功"""
+        fn = getattr(self.legacy_source, 'update_config', None)
+        if fn is None:
+            logger.warning(f"传统数据源 {self.source_id} 不支持配置更新，未应用")
+            return False
+        return bool(fn(config))
 
     def get_statistics(self) -> Dict[str, Any]:
         """获取统计信息"""

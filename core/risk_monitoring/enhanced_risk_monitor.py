@@ -87,7 +87,7 @@ class RiskMetric:
     level: RiskLevel
     category: RiskCategory
     timestamp: datetime = field(default_factory=datetime.now)
-    confidence: float = 1.0
+    confidence: float = 0.0  # 未校准评分,缺失不默认满格
     trend: str = "stable"  # increasing, decreasing, stable
     prediction: Optional[float] = None
 
@@ -209,7 +209,7 @@ class EnhancedRiskMonitor:
                         level TEXT NOT NULL,
                         category TEXT NOT NULL,
                         timestamp DATETIME NOT NULL,
-                        confidence REAL DEFAULT 1.0,
+                        confidence REAL DEFAULT 0.0,
                         trend TEXT DEFAULT 'stable',
                         prediction REAL
                     )
@@ -793,7 +793,7 @@ class EnhancedRiskMonitor:
             # 基于历史数据的方差计算置信度
             history = self._get_metric_history(metric_name, limit=20)
             if len(history) < 5:
-                return 0.8  # 默认置信度
+                return 0.0  # 历史不足置信未知,不编造0.8
 
             values = [h['value'] for h in history]
             std_dev = np.std(values)
@@ -810,7 +810,7 @@ class EnhancedRiskMonitor:
 
         except Exception as e:
             logger.error(f"计算置信度失败: {e}")
-            return 0.8
+            return 0.0
 
     def _metric_to_score(self, metric: RiskMetric) -> float:
         """将风险指标转换为分数"""

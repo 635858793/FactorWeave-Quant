@@ -492,15 +492,14 @@ class IncrementalDataAnalyzer:
         # Get existing dates in the range
         existing_dates = await self.completeness_checker._get_existing_data_dates(symbol, start_date, end_date)
 
-        # Generate expected trading dates
-        expected_dates = await self.completeness_checker._generate_trading_calendar(
-            start_date, end_date, skip_weekends, skip_holidays
-        )
-
-        # Calculate missing dates
-        missing_dates = expected_dates - existing_dates
-
-        return missing_dates
+        # 台账 D5: 与 checker 同口径走参考 bar; 工作日近似下节假日
+        # 必误报缺失, unknown 不触发下载 (返回空, 不冒充真缺失)
+        expected_dates, source, coverage, _unknown = \
+            await self.completeness_checker._expected_trading_dates(
+                start_date, end_date, skip_weekends)
+        if source != 'reference_bars':
+            return set()
+        return expected_dates - existing_dates
 
     async def _estimate_records_count(
         self,

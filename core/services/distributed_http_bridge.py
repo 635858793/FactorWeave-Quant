@@ -33,7 +33,7 @@ def _assert_node_url_safe(url: str) -> bool:
     与 distributed_service 一致: mode="lan_ok" 允许内网 (集群节点),
     仍拦截回环/链路本地/元数据 — 防伪节点将请求指向本机/云元数据.
     """
-    _uv_assert(url, dns_resolve=False, mode="lan_ok")
+    _uv_assert(url, dns_resolve=True, mode="lan_ok")
     return True
 
 from distributed_node.api.models import (

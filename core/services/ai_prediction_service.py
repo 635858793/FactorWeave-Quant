@@ -968,7 +968,7 @@ class AIPredictionService(BaseService):
 
             # 生成最终的缓存键
             cache_content = f"{basic_info}{time_info}{content_info}{kwargs_str}"
-            cache_key = hashlib.md5(cache_content.encode('utf-8')).hexdigest()[:16]
+            cache_key = hashlib.md5(cache_content.encode('utf-8'), usedforsecurity=False).hexdigest()[:16]
 
             return f"{method}_{cache_key}"
 
@@ -1542,7 +1542,7 @@ class AIPredictionService(BaseService):
             'total_patterns': len(valid_patterns),
             'bullish_signals': len(buy_signals),
             'bearish_signals': len(sell_signals),
-            'avg_confidence': np.mean([p.get('confidence', 0.5) for p in valid_patterns])
+            'avg_confidence': np.mean([p.get('confidence') or 0.0 for p in valid_patterns])
         }
 
         # 根据模型类型进行不同的预测处理
@@ -1751,9 +1751,10 @@ class AIPredictionService(BaseService):
                             logger.warning(f"  已加载模型预测失败，尝试其他模型: {e}")
 
                     if prediction_strength is None:
-                        # 尝试从 models/trained/ 加载真实 .h5 模型（price/trend）
+                        # 只加载与 PATTERN 语义一致的模型; 此前拿 price/trend
+                        # 模型吃 pattern 特征, 特征语义错配却标 real_model_used
                         from pathlib import Path as _Path
-                        for _model_name in ("price_model.h5", "trend_model.h5"):
+                        for _model_name in ("pattern_model.h5",):
                             _model_path = _Path("models/trained") / _model_name
                             if _model_path.exists() and _model_path.stat().st_size > 0:
                                 try:
@@ -1952,7 +1953,7 @@ class AIPredictionService(BaseService):
                 direction = result.get('direction', '震荡')
                 score = result.get('score')
                 if score is None:
-                    score = result.get('confidence') or 0.5
+                    score = result.get('score', result.get('confidence')) or 0.0
                 direction_votes[direction] += weight * score
                 total_score += weight * score
                 total_weight += weight
@@ -2120,7 +2121,7 @@ class AIPredictionService(BaseService):
             if model.is_classifier:
                 predicted_class = int(predictions[0])
                 proba = model.predict_proba(feature_array)
-                confidence = float(np.max(proba)) if proba is not None else 0.6
+                confidence = float(np.max(proba)) if proba is not None else None  # 无概率不编造0.6
                 result = self._format_prediction_result(predicted_class, confidence, prediction_type)
                 result['model_type'] = 'incremental_ml'
                 result['feature_vector'] = feature_array.flatten().tolist()
@@ -2128,10 +2129,10 @@ class AIPredictionService(BaseService):
 
             predicted_value = float(predictions[0])
             direction = "上涨" if predicted_value > 0 else ("下跌" if predicted_value < 0 else "震荡")
-            confidence = min(max(abs(predicted_value) * 10, 0.3), 0.9)
+            score = min(max(abs(predicted_value) * 10, 0.3), 0.9)  # 启发式强度,非校准概率
             return {
                 'direction': direction,
-                'confidence': confidence,
+                'confidence': None, 'confidence_calibrated': False, 'score': score,
                 'predicted_change': predicted_value,
                 'model_type': 'incremental_regressor',
                 'feature_vector': feature_array.flatten().tolist(),
@@ -2815,7 +2816,7 @@ class AIPredictionService(BaseService):
         logger.info("=== 统计模型形态预测开始 ===")
 
         # 统计分析方法
-        pattern_confidence_std = np.std([p.get('confidence', 0.5) for p in patterns])
+        pattern_confidence_std = np.std([p.get('confidence') or 0.0 for p in patterns])
         signal_ratio = pattern_analysis['bullish_signals'] / max(pattern_analysis['total_patterns'], 1)
 
         # 基于统计显著性检验
@@ -2947,7 +2948,7 @@ class AIPredictionService(BaseService):
             direction = result.get('direction', '震荡')
             score = result.get('score')
             if score is None:
-                score = result.get('confidence') or 0.5
+                score = result.get('score', result.get('confidence')) or 0.0
             direction_votes[direction] += weight * score
             total_score += weight * score
             total_weight += weight
@@ -2980,7 +2981,7 @@ class AIPredictionService(BaseService):
             return {}
 
         # 计算形态统计特征
-        confidences = [p.get('confidence', 0.5) for p in patterns]
+        confidences = [p.get('confidence') or 0.0 for p in patterns]
         signal_types = [p.get('signal_type', 'neutral') for p in patterns]
 
         return {
@@ -3076,7 +3077,7 @@ class AIPredictionService(BaseService):
                     predicted_time = model.predict(features_scaled)[0]
 
                     # 计算置信度（基于模型性能）
-                    confidence = model_data.get('r2_score', 0.7)
+                    confidence = model_data.get('r2_score') or 0.0  # 无实测R2不编造
 
                     # 特征重要性
                     feature_importance = {}

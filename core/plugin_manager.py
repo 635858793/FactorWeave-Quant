@@ -2473,9 +2473,10 @@ class PluginManager:
 
             plugin_instance = self.plugin_instances[plugin_name]
 
-            # 更新插件实例的配置
             if hasattr(plugin_instance, 'update_config'):
-                plugin_instance.update_config(config)
+                if plugin_instance.update_config(config) is False:
+                    logger.error(f"插件 {plugin_name} 配置更新被拒绝/未应用")
+                    return False
 
             # 更新元数据中的配置
             if plugin_name in self.plugin_metadata:

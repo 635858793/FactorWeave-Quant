@@ -494,21 +494,24 @@ class IncrementalUpdateScheduler(QObject):
             logger.error(f"获取所有任务失败: {e}")
             return []
 
-    def start_scheduler(self):
-        """启动调度器"""
+    def start_scheduler(self) -> bool:
+        """启动调度器; 返回是否处于运行态 (失败不假报成功)。"""
         try:
             if not self.running:
-                self.running = True
                 if getattr(self.executor, '_shutdown', False):
                     self.executor = ThreadPoolExecutor(
                         max_workers=4, thread_name_prefix="IncrementalScheduler")
                 self._ensure_check_timer()
+                self.running = True
                 logger.info("增量更新调度器已启动")
+            return bool(self.running)
         except Exception as e:
+            self.running = False
             logger.error(f"启动调度器失败: {e}")
+            return False
 
-    def stop_scheduler(self):
-        """停止调度器"""
+    def stop_scheduler(self) -> bool:
+        """停止调度器; 返回是否已停止。"""
         try:
             if self.running:
                 self.running = False
@@ -518,8 +521,10 @@ class IncrementalUpdateScheduler(QObject):
                 self.executor.shutdown(wait=False)
                 self._save_tasks()
                 logger.info("增量更新调度器已停止")
+            return not self.running
         except Exception as e:
             logger.error(f"停止调度器失败: {e}")
+            return False
     
     def _save_tasks(self):
         """保存任务到文件"""

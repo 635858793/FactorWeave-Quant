@@ -15,7 +15,7 @@ from enum import Enum
 
 from loguru import logger
 
-from core.fundamental_data.fundamental_data_base import FundamentalData
+from core.fundamental_data.fundamental_data_base import FundamentalDataBase as FundamentalData
 from core.plugin_types import AssetType
 
 

@@ -142,8 +142,50 @@ def price_limit_pct(code: str, is_st: bool = False) -> Optional[float]:
     return 0.10
 
 
-def limit_prices(prev_close: float, code: str, is_st: bool = False) -> Tuple[Optional[float], Optional[float]]:
+def _ipo_no_limit(code: str, listing_age_bars, list_date=None) -> bool:
+    """新股无涨跌幅窗口 (台账 B5, 子审计口径修正): 科创板前5日、
+    创业板 2020-08-24 注册制起前5日、主板 2023-04 全面注册制起前5日、
+    北交所首日无涨跌幅。listing_age_bars=上市后第几个交易日(1=首日),
+    None=未知 -> False 保守。list_date 未知时按现行注册制口径,
+    历史回测须传 list_date 区分年代 (注册制前首日 44/-36)。"""
+    if listing_age_bars is None:
+        return False
+    try:
+        age = int(listing_age_bars)
+    except (TypeError, ValueError):
+        return False
+    if age < 1:
+        return False
+    c = "".join(ch for ch in str(code) if ch.isdigit())[-6:]
+    ld = None
+    if list_date is not None:
+        try:
+            ld = parse_date(list_date)
+        except Exception:
+            ld = None
+    if c.startswith(("688", "689")):
+        return age <= 5
+    if c.startswith(("300", "301")):
+        return age <= 5 and (ld is None or ld >= date(2020, 8, 24))
+    if c.startswith(("4", "8", "920")):
+        return age == 1
+    return age <= 5 and (ld is None or ld >= date(2023, 4, 10))
+
+
+def limit_prices(prev_close: float, code: str, is_st: bool = False,
+                 listing_age_bars=None, list_date=None) -> Tuple[Optional[float], Optional[float]]:
+    if _ipo_no_limit(code, listing_age_bars, list_date):
+        return None, None  # 无涨跌幅: 无涨停/跌停价
     pct = price_limit_pct(code, is_st)
+    # 注册制前主板/创业板首日 44/-36 (list_date 明确在注册制前才适用)
+    _main_ipo_first = False
+    if listing_age_bars is not None and list_date is not None:
+        try:
+            _ld = parse_date(list_date)
+            _main_ipo_first = int(listing_age_bars) == 1 and pct in (0.10, 0.20) \
+                and not _ipo_no_limit(code, listing_age_bars, list_date)
+        except Exception:
+            _main_ipo_first = False
     import math
     if pct is None or prev_close is None or not math.isfinite(float(prev_close)) or prev_close <= 0:
         return None, None
@@ -155,6 +197,8 @@ def limit_prices(prev_close: float, code: str, is_st: bool = False) -> Tuple[Opt
     rate = Decimal(str(pct))
     def _tick(v) -> float:
         return float(v.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+    if _main_ipo_first:
+        return _tick(base * Decimal("1.44")), _tick(base * Decimal("0.64"))
     return _tick(base * (1 + rate)), _tick(base * (1 - rate))
 
 
@@ -181,7 +225,8 @@ class Tradeability:
 
 def tradeability(code: str, price: float, prev_close: Optional[float] = None,
                  volume: Optional[float] = None, tradestatus: Any = None,
-                 is_st: bool = False, sellable_qty: Optional[float] = None) -> Tradeability:
+                 is_st: bool = False, sellable_qty: Optional[float] = None,
+                 listing_age_bars=None, list_date=None) -> Tradeability:
     """Limit-up blocks buys (queue), limit-down blocks sells, suspension blocks both,
     T+1: sellable_qty is quantity bought before today."""
     import math
@@ -199,7 +244,7 @@ def tradeability(code: str, price: float, prev_close: Optional[float] = None,
     if prev_close is not None:
         if not math.isfinite(float(prev_close)) or float(prev_close) <= 0:
             return Tradeability(False, False, "invalid_prev_close")
-        up, down = limit_prices(prev_close, code, is_st)
+        up, down = limit_prices(prev_close, code, is_st, listing_age_bars, list_date)
         if up is not None and price >= up - 1e-9:
             can_buy, reason = False, "limit_up"
         if down is not None and price <= down + 1e-9:

@@ -42,7 +42,7 @@ def _assert_node_url_safe(url: str) -> bool:
     仍拦截回环/链路本地/元数据 (127.0.0.1, 169.254.169.254 等) —
     防攻击者注册伪节点将请求指向本机/云元数据.
     """
-    _uv_assert(url, dns_resolve=False, mode="lan_ok")
+    _uv_assert(url, dns_resolve=True, mode="lan_ok")
     return True
 
 # 心跳 TTL (R8): 超过此秒数无心跳/健康探测成功, active/busy 节点降 inactive。

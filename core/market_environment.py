@@ -67,8 +67,8 @@ class MarketEnvironment:
             indicators = self._calculate_indicators(data)
 
             if not indicators:
-                logger.warning("指标计算失败，返回默认状态")
-                return True
+                logger.warning("指标计算失败，市场环境未知，不适合交易")
+                return False
 
             # 2. 分析市场状态
             self._analyze_trend(indicators)
@@ -81,7 +81,7 @@ class MarketEnvironment:
 
         except Exception as e:
             logger.error(f"市场环境分析错误: {str(e)}")
-            return True
+            return False  # 未知不放行
 
     def _calculate_indicators(self, data):
         """计算技术指标
@@ -365,7 +365,7 @@ class MarketEnvironment:
 
         except Exception as e:
             logger.info(f"市场环境判断错误: {str(e)}")
-            return True
+            return False  # 未知不放行
 
     def get_market_state(self):
         """获取当前市场状态"""

@@ -201,9 +201,11 @@ class FeatureControlService:
             
             with open(self.config_path, 'w', encoding='utf-8') as f:
                 json.dump(config_data, f, indent=2, ensure_ascii=False)
-                
+            return True
+
         except Exception as e:
             self.logger.error(f"Failed to save feature config: {e}")
+            return False
     
     def _check_feature_availability(self):
         """检查功能可用性"""
@@ -268,7 +270,7 @@ class FeatureControlService:
         feature.last_updated = time.time()
         
         # 保存配置
-        self._save_feature_configs()
+        return self._save_feature_configs()
         
         # 通知状态变更
         self._notify_status_change(feature_name, old_status, feature.status, user_id)
@@ -294,7 +296,7 @@ class FeatureControlService:
         feature.last_updated = time.time()
         
         # 保存配置
-        self._save_feature_configs()
+        return self._save_feature_configs()
         
         # 通知状态变更
         self._notify_status_change(feature_name, old_status, feature.status, user_id)
@@ -370,7 +372,7 @@ class FeatureControlService:
         feature.last_updated = time.time()
         
         # 保存配置
-        self._save_feature_configs()
+        return self._save_feature_configs()
         
         # 检查是否需要重启
         if feature.require_restart:
@@ -424,7 +426,7 @@ class FeatureControlService:
             self.logger.info(f"All features reset to defaults by {user_id or 'system'}")
         
         # 保存配置
-        self._save_feature_configs()
+        return self._save_feature_configs()
     
     def get_user_preferences(self, user_id: str) -> Dict[str, Any]:
         """获取用户偏好设置"""

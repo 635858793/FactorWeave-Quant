@@ -279,21 +279,139 @@ def assert_safe_url(url: str, *, dns_resolve: bool = True, mode: str = "strict")
     return url
 
 
-def safe_urlopen(req, timeout=10, mode="lan_ok"):
-    """校验 URL 后禁重定向打开。webhook 用户配置允许 RFC1918 内网
-    (lan_ok), 但拦回环/链路本地(含云元数据)/组播/保留; 重定向
-    一律不跟随, 防 302 跳内网。校验失败抛 SSRFBlockedError。"""
-    import urllib.request
+class _PinnedResponse:
+    """http.client 响应兼容层 (status/getcode/read/headers/上下文)。"""
+
+    def __init__(self, resp, conn):
+        self._resp, self._conn = resp, conn
+        self.status = resp.status
+        self.headers = resp.headers
+
+    def getcode(self):
+        return self.status
+
+    def read(self, *a, **k):
+        return self._resp.read(*a, **k)
+
+    def close(self):
+        try:
+            self._resp.close()
+        finally:
+            self._conn.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+        return False
+
+
+def safe_urlopen(req, timeout=10, mode="lan_ok", _resolver=None, _connector=None):
+    """校验并钉 IP 打开 URL (台账 S5: 防 DNS TOCTOU 重绑定)。
+
+    一次解析、全量校验、只连已校验 IP; TLS SNI/证书与 Host 头仍用
+    原主机名; 重定向不跟随 (3xx 抛 HTTPError, 与旧 _NoRedirect 语义
+    一致)。明确不走环境代理 (http_proxy 等): 钉 IP 直连与代理语义
+    冲突, 静默 honor 环境变量会绕过校验; 需代理时另行显式设计。
+    webhook 用户配置允许 RFC1918 内网 (lan_ok), 拦回环/链路本地
+    (含云元数据)/组播/保留。校验失败抛 SSRFBlockedError。
+    _resolver/_connector 仅供测试注入, 非环境后门。
+    """
+    import http.client
+    import ssl
+    import time
+    import urllib.error
+
     url = req.full_url if hasattr(req, "full_url") else str(req)
-    ok, reason = validate_url(url, mode=mode)
+    ok, reason = validate_url(url, dns_resolve=False, mode=mode)
     if not ok:
         raise SSRFBlockedError(reason)
+    parsed = urlparse(url.strip())
+    host = parsed.hostname.rstrip(".")
+    scheme = parsed.scheme.lower()
+    port = parsed.port or (443 if scheme == "https" else 80)
+    deadline = time.monotonic() + timeout
 
-    class _NoRedirect(urllib.request.HTTPRedirectHandler):
-        def redirect_request(self, *a, **k):
-            return None
+    def _remaining():
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError("safe_urlopen 总超时")
+        return left
 
-    return urllib.request.build_opener(_NoRedirect).open(req, timeout=timeout)
+    ip_literal = parse_ip_literal(host)
+    if ip_literal is not None:
+        family = socket.AF_INET6 if isinstance(ip_literal, ipaddress.IPv6Address) \
+            else socket.AF_INET
+        sockaddr = (str(ip_literal), port, 0, 0) if family == socket.AF_INET6 \
+            else (str(ip_literal), port)
+        infos = [(family, socket.SOCK_STREAM, 6, "", sockaddr)]
+    else:
+        resolver = _resolver or socket.getaddrinfo
+        try:
+            infos = resolver(host, port, proto=socket.IPPROTO_TCP)
+        except socket.gaierror:
+            raise SSRFBlockedError(f"域名 {host} DNS 解析失败 (fail-closed)")
+        if not infos:
+            raise SSRFBlockedError(f"域名 {host} 无解析结果 (fail-closed)")
+        for info in infos:  # 全量校验, 任一命中即拒
+            ip = parse_ip_literal(str(info[4][0]))
+            if ip is None or _is_blocked_ip(ip, mode=mode):
+                raise SSRFBlockedError(
+                    f"域名 {host} 解析到内网/保留地址 {info[4][0]} (可能 DNS 重绑定)")
+
+    connector = _connector or socket.create_connection
+    last_err = None
+    sock = None
+    for family, _type, _proto, _canon, sockaddr in infos:
+        try:
+            sock = connector(sockaddr, timeout=_remaining())
+            break
+        except OSError as e:  # 只换下一个已校验 IP, 绝不重解析
+            last_err = e
+    if sock is None:
+        raise last_err or OSError("连接失败")
+    try:
+        sock.settimeout(_remaining())
+        if scheme == "https":
+            ctx = ssl.create_default_context()
+            server_hostname = host.encode("idna").decode("ascii") \
+                if ip_literal is None else host
+            sock = ctx.wrap_socket(sock, server_hostname=server_hostname)
+            sock.settimeout(_remaining())
+        conn_cls = http.client.HTTPSConnection if scheme == "https" \
+            else http.client.HTTPConnection
+        conn = conn_cls(host=host, port=port, timeout=_remaining())
+        conn.sock = sock  # 预置已连接 socket: http.client 不再解析
+        path = parsed.path or "/"
+        if parsed.query:
+            path += "?" + parsed.query
+        headers = {}
+        raw_headers = req.headers if hasattr(req, "headers") else {}
+        for k, v in dict(raw_headers).items():
+            if k.lower() in ("host", "proxy-authorization"):
+                continue  # Host 由 http.client 按原主机生成, 防 vhost 混淆
+            headers[k] = v
+        data = req.data if hasattr(req, "data") else None
+        if data is not None and not isinstance(data, (bytes, bytearray)):
+            raise SSRFBlockedError("safe_urlopen 仅支持 bytes 请求体")
+        method = req.get_method() if hasattr(req, "get_method") else "GET"
+        conn.request(method, path, body=data, headers=headers)
+        resp = conn.getresponse()
+    except Exception:
+        try:
+            sock.close()
+        except Exception:
+            pass
+        raise
+    wrapped = _PinnedResponse(resp, conn)
+    if resp.status in (301, 302, 303, 307, 308):
+        body = wrapped.read()
+        wrapped.close()
+        import io
+        raise urllib.error.HTTPError(
+            url, resp.status, resp.reason, resp.headers, io.BytesIO(body))
+    return wrapped
 
 
 __all__ = ["SSRFBlockedError", "validate_url", "assert_safe_url", "safe_urlopen",

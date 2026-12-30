@@ -859,6 +859,11 @@ class EnhancedDuckDBDataDownloader:
                     )
 
                     if not completeness_result.missing_dates:
+                        if getattr(completeness_result, 'status', '') == 'unknown':
+                            # 台账 D5: 日历覆盖不全, 无缺失不等于完整
+                            logger.warning(f"{symbol} 日历覆盖不全, 完整性未知")
+                            partial_count += 1
+                            continue
                         logger.info(f"未发现 {symbol} 的数据间隙")
                         ok_count += 1
                         continue

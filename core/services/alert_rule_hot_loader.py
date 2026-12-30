@@ -87,7 +87,7 @@ class AlertRuleHotLoader(BaseService):
     def _calculate_rule_hash(self, rule: AlertRule) -> str:
         """计算规则哈希值"""
         rule_data = f"{rule.name}_{rule.metric_name}_{rule.operator}_{rule.threshold_value}_{rule.enabled}_{rule.updated_at}"
-        return hashlib.md5(rule_data.encode()).hexdigest()
+        return hashlib.md5(rule_data.encode(), usedforsecurity=False).hexdigest()
 
     def start(self):
         """启动热加载服务"""

@@ -210,7 +210,9 @@ class RecommendationFusionEngine:
                 'stock_code': stock_code,
                 'score': score,
                 'reason': f"BettaFish推荐: {signal.get('reasoning', '基于智能体分析')}",
-                'confidence': signal.get('confidence', 0.5),
+                'confidence': None,
+                'agreement_score': signal.get('score', signal.get('confidence')) or 0.0,
+                'confidence_calibrated': False,
                 'recommendation_type': signal.get('signal_type', 'HOLD'),
                 'metadata': {
                     'source': 'bettafish',
@@ -230,8 +232,8 @@ class RecommendationFusionEngine:
             # 基础分数
             base_score = signal.get('strength', 0.5)
             
-            # 置信度调整
-            confidence = signal.get('confidence', 0.5)
+            # 未校准评分调整（缺失不编造）
+            confidence = signal.get('score', signal.get('confidence')) or 0.0
             
             # 风险级别调整
             risk_level = signal.get('risk_level', 'MEDIUM')
@@ -246,7 +248,7 @@ class RecommendationFusionEngine:
             if agents_consensus:
                 consensus_score = sum(agents_consensus.values()) / len(agents_consensus)
             else:
-                consensus_score = 0.5
+                consensus_score = 0.0  # 无共识数据不编造
                 
             # 综合分数计算
             final_score = base_score * confidence * risk_factor * (0.5 + 0.5 * consensus_score)
@@ -256,7 +258,7 @@ class RecommendationFusionEngine:
             
         except Exception as e:
             logger.error(f"计算BettaFish信号分数失败: {e}")
-            return 0.5
+            return 0.0  # 计算失败不编造分数
             
     def _fuse_single_recommendation(self, traditional_rec: Dict, bettafish_rec: Dict) -> Dict:
         """融合单个推荐"""
@@ -274,10 +276,10 @@ class RecommendationFusionEngine:
             # 选择置信度较高的原因
             reason = bettafish_rec.get('reason', traditional_rec.get('reason', ''))
             
-            # 选择置信度较高的置信度
-            confidence = max(
-                traditional_rec.get('confidence', 0.5),
-                bettafish_rec.get('confidence', 0.5)
+            # 两路未校准评分加权平均（非置信度，缺失按0）
+            confidence = (
+                (traditional_rec.get('agreement_score', traditional_rec.get('confidence')) or 0.0) * self.weights['traditional'] +
+                (bettafish_rec.get('agreement_score', bettafish_rec.get('confidence')) or 0.0) * self.weights['bettafish']
             )
             
             # 融合元数据
@@ -299,7 +301,9 @@ class RecommendationFusionEngine:
                 'stock_code': traditional_rec.get('stock_code', bettafish_rec.get('stock_code')),
                 'score': fused_score,
                 'reason': reason,
-                'confidence': confidence,
+                'confidence': None,
+                'agreement_score': confidence,
+                'confidence_calibrated': False,
                 'recommendation_type': recommendation_type,
                 'metadata': metadata
             }
@@ -1140,7 +1144,7 @@ class HybridRecommendationEngine(BaseService):
             
             # 生成MD5哈希作为键
             key_string = json.dumps(key_content, sort_keys=True)
-            cache_key = hashlib.md5(key_string.encode()).hexdigest()
+            cache_key = hashlib.md5(key_string.encode(), usedforsecurity=False).hexdigest()
             
             return f"hybrid_rec_{cache_key}"
             
@@ -1168,7 +1172,7 @@ class HybridRecommendationEngine(BaseService):
             
             # 生成MD5哈希作为键
             key_string = json.dumps(key_content, sort_keys=True)
-            cache_key = hashlib.md5(key_string.encode()).hexdigest()
+            cache_key = hashlib.md5(key_string.encode(), usedforsecurity=False).hexdigest()
             
             return f"fusion_{cache_key}"
             
@@ -1231,7 +1235,7 @@ class HybridRecommendationEngine(BaseService):
                 'context': json.dumps(context, sort_keys=True, default=str),
                 'stock_codes': sorted(stock_codes) if stock_codes else []
             }
-            cache_key = hashlib.md5(json.dumps(key_content, sort_keys=True).encode()).hexdigest()
+            cache_key = hashlib.md5(json.dumps(key_content, sort_keys=True).encode(), usedforsecurity=False).hexdigest()
             
             # 尝试从缓存获取
             cached_result = await self.traditional_cache.get(cache_key)
@@ -1270,7 +1274,7 @@ class HybridRecommendationEngine(BaseService):
                 'user_id': user_id,
                 'stock_codes': sorted(stock_codes) if stock_codes else []
             }
-            cache_key = hashlib.md5(json.dumps(key_content, sort_keys=True).encode()).hexdigest()
+            cache_key = hashlib.md5(json.dumps(key_content, sort_keys=True).encode(), usedforsecurity=False).hexdigest()
             
             # 尝试从缓存获取
             cached_result = await self.bettafish_cache.get(cache_key)
@@ -1308,7 +1312,7 @@ class HybridRecommendationEngine(BaseService):
                 'context': json.dumps(context, sort_keys=True, default=str),
                 'stock_codes': sorted(stock_codes) if stock_codes else []
             }
-            cache_key = hashlib.md5(json.dumps(key_content, sort_keys=True).encode()).hexdigest()
+            cache_key = hashlib.md5(json.dumps(key_content, sort_keys=True).encode(), usedforsecurity=False).hexdigest()
             
             # 缓存结果
             await self.traditional_cache.set(cache_key, recommendations)
@@ -1338,7 +1342,7 @@ class HybridRecommendationEngine(BaseService):
                 'user_id': user_id,
                 'stock_codes': sorted(stock_codes) if stock_codes else []
             }
-            cache_key = hashlib.md5(json.dumps(key_content, sort_keys=True).encode()).hexdigest()
+            cache_key = hashlib.md5(json.dumps(key_content, sort_keys=True).encode(), usedforsecurity=False).hexdigest()
             
             # 缓存结果
             await self.bettafish_cache.set(cache_key, signals)

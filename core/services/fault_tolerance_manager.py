@@ -588,37 +588,43 @@ class FaultToleranceManager:
             """重启服务回调"""
             logger.info(f"执行服务重启: 节点 {failure_event.node_id}")
             # 这里应该实现实际的服务重启逻辑
-            return True
+            logger.warning('恢复动作未接入，未执行')
+            return False
         
         def failover_node_callback(failure_event: FailureEvent) -> bool:
             """节点故障转移回调"""
             logger.info(f"执行节点故障转移: 节点 {failure_event.node_id}")
             # 这里应该实现实际的故障转移逻辑
-            return True
+            logger.warning('恢复动作未接入，未执行')
+            return False
         
         def scale_up_callback(failure_event: FailureEvent) -> bool:
             """扩容回调"""
             logger.info(f"执行系统扩容: 节点 {failure_event.node_id}")
             # 这里应该实现实际的扩容逻辑
-            return True
+            logger.warning('恢复动作未接入，未执行')
+            return False
         
         def isolate_node_callback(failure_event: FailureEvent) -> bool:
             """隔离节点回调"""
             logger.info(f"执行节点隔离: 节点 {failure_event.node_id}")
             # 这里应该实现实际的节点隔离逻辑
-            return True
+            logger.warning('恢复动作未接入，未执行')
+            return False
         
         def notify_admin_callback(failure_event: FailureEvent) -> bool:
             """通知管理员回调"""
             logger.warning(f"通知管理员: 节点 {failure_event.node_id} 发生故障 - {failure_event.description}")
             # 这里应该实现实际的通知逻辑（邮件、短信、钉钉等）
-            return True
+            logger.warning('恢复动作未接入，未执行')
+            return False
         
         def auto_heal_callback(failure_event: FailureEvent) -> bool:
             """自动修复回调"""
             logger.info(f"执行自动修复: 节点 {failure_event.node_id}")
             # 这里应该实现实际的自动修复逻辑
-            return True
+            logger.warning('恢复动作未接入，未执行')
+            return False
         
         # 注册回调
         self.recovery_engine.register_recovery_callback(RecoveryAction.RESTART_SERVICE, restart_service_callback)

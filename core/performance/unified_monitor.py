@@ -239,7 +239,7 @@ class PerformanceCache:
             if len(self._cache) >= self.max_size:
                 self._evict_least_used()
 
-            data_hash = hashlib.md5(str(data).encode()).hexdigest()[:8]
+            data_hash = hashlib.md5(str(data).encode(), usedforsecurity=False).hexdigest()[:8]
             entry = CacheEntry(
                 data=data,
                 timestamp=datetime.now(),
@@ -543,7 +543,7 @@ class SmartUpdater:
     def _calculate_hash(self, data: Any) -> str:
         """计算数据哈希"""
         try:
-            return hashlib.md5(str(data).encode()).hexdigest()
+            return hashlib.md5(str(data).encode(), usedforsecurity=False).hexdigest()
         except Exception:
             return str(time.time())
 

@@ -29,6 +29,15 @@ class PluginNetworkConfig:
     default_headers: Optional[Dict[str, str]] = None
     timeout: int = 30
     retry_config: Optional[Dict[str, Any]] = None
+    # GUI 网络配置页字段(内存配置,未持久化)
+    rate_limit_enabled: bool = False
+    requests_per_minute: int = 60
+    request_delay: float = 0.0
+    retry_count: int = 3
+    retry_delay: float = 1.0
+    user_agent: str = ""
+    proxy_enabled: bool = False
+    proxy_list: List[str] = None
 
 
 class INetworkConfigurable(Protocol):
@@ -60,6 +69,14 @@ class UniversalNetworkManager:
     def register_plugin_config(self, plugin_id: str, config: PluginNetworkConfig):
         """注册插件网络配置"""
         self.configs[plugin_id] = config
+
+    def update_plugin_config(self, plugin_id: str, config: PluginNetworkConfig) -> bool:
+        """更新插件网络配置(内存),并失效旧会话使新配置生效"""
+        if not plugin_id or config is None:
+            return False
+        self.configs[plugin_id] = config
+        self.sessions.pop(plugin_id, None)
+        return True
 
     def get_plugin_config(self, plugin_id: str) -> Optional[PluginNetworkConfig]:
         """获取插件网络配置"""

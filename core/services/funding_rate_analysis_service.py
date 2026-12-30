@@ -85,7 +85,7 @@ class FundingRateAnalysisService(BaseService):
             
             kline_data = self.data_access.get_kline_data(params)
             
-            if kline_data and kline_data.data is not None:
+            if kline_data and kline_data.data is not None and not kline_data.data.empty:
                 df = kline_data.data
                 if self._unified_cache is not None:
                     self._unified_cache.set(cache_key, df, ttl=timedelta(seconds=self._cache_ttl), namespace=self._cache_namespace)
