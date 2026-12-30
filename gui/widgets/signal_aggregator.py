@@ -688,7 +688,7 @@ class SignalAggregator(QObject):
     def get_signal_statistics(self) -> Dict[str, Any]:
         """获取信号统计信息"""
         recent_signals = [s for s in self.signal_history if
-                          (datetime.now() - s.timestamp).seconds < 3600]  # 最近1小时
+                          (datetime.now() - s.timestamp).total_seconds() < 3600]  # 最近1小时
 
         return {
             "total_signals": len(self.signal_history),

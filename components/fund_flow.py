@@ -235,8 +235,8 @@ class FlowDataCalculationWorker(QThread):
             names = top10[name_col].tolist()
             net_flows_raw = pd.to_numeric(top10[net_inflow_col], errors='coerce').fillna(0)
 
-            inflows_raw = pd.to_numeric(top10[inflow_col], errors='coerce').fillna(abs(net_flows_raw) * 0.6) if inflow_col else abs(net_flows_raw) * 0.6
-            outflows_raw = pd.to_numeric(top10[outflow_col], errors='coerce').fillna(abs(net_flows_raw) * 0.4) if outflow_col else abs(net_flows_raw) * 0.4
+            inflows_raw = pd.to_numeric(top10[inflow_col], errors='coerce') if inflow_col else pd.Series([float('nan')]*len(top10),index=top10.index)
+            outflows_raw = pd.to_numeric(top10[outflow_col], errors='coerce') if outflow_col else pd.Series([float('nan')]*len(top10),index=top10.index)
 
             net_flows_arr = net_flows_raw.values
             inflows_arr = np.array(inflows_raw) if hasattr(inflows_raw, 'values') else np.array(inflows_raw)
@@ -281,8 +281,8 @@ class FlowDataCalculationWorker(QThread):
                     if 'date' in main_df.columns and 'net_inflow' in main_df.columns:
                         dates = pd.to_datetime(main_df['date'])
                         flow = pd.to_numeric(main_df['net_inflow'], errors='coerce').fillna(0).values
-                        sizes = ['超大单', '大单', '中单', '小单']
-                        values = np.array([30, 25, 25, 20])
+                        sizes = []
+                        values = np.array([])
                         return {
                             'flow_data': {
                                 'dates': dates,
@@ -293,9 +293,9 @@ class FlowDataCalculationWorker(QThread):
                                 'values': values
                             },
                             'activity_data': {
-                                'data': np.zeros((5, 5)),
-                                'times': ['09:30', '10:30', '11:30', '14:00', '15:00'],
-                                'types': ['买入', '卖出', '净买入', '净卖出', '成交额']
+                                'data': np.zeros((0, 5)),
+                                'times': [],
+                                'types': []
                             }
                         }
         except ImportError:
@@ -340,8 +340,10 @@ class FlowDataCalculationWorker(QThread):
                     )
                     if north_data is not None and not north_data.empty:
                         dates = pd.to_datetime(north_data.index)
-                        inflows = north_data.get('inflow', pd.Series([0])).values
-                        outflows = north_data.get('outflow', pd.Series([0])).values
+                        if 'inflow' not in north_data.columns or 'outflow' not in north_data.columns:
+                            return None
+                        inflows = pd.to_numeric(north_data['inflow'], errors='coerce').values
+                        outflows = pd.to_numeric(north_data['outflow'], errors='coerce').values
                         return {
                             'dates': dates,
                             'inflows': inflows,
@@ -976,57 +978,58 @@ class FundFlowWidget(BaseAnalysisTab):
         """更新概览指标"""
         try:
             # 计算总体指标
-            total_net_inflow = 0
-            north_net_inflow = 0
-            main_force_inflow = 0
+            # 迭代71: 缺失=None未知,不以0.00亿冒充实测零流入
+            total_net_inflow = None
+            north_net_inflow = None
+            main_force_inflow = None
 
             # 从行业数据计算总净流入
             if 'industry_flow' in data and not data['industry_flow'].empty:
                 industry_df = data['industry_flow']
                 if 'net_inflow' in industry_df.columns:
-                    total_net_inflow = industry_df['net_inflow'].sum()
+                    _v = industry_df['net_inflow'].sum(); total_net_inflow = float(_v) if _v == _v else None
                 elif '今日主力净流入-净额' in industry_df.columns:
-                    total_net_inflow = industry_df['今日主力净流入-净额'].sum()
+                    _v = industry_df['今日主力净流入-净额'].sum(); total_net_inflow = float(_v) if _v == _v else None
                 elif '主力净流入-净额' in industry_df.columns:
-                    total_net_inflow = industry_df['主力净流入-净额'].sum()
+                    _v = industry_df['主力净流入-净额'].sum(); total_net_inflow = float(_v) if _v == _v else None
 
             # 从北向资金数据计算
             if 'north_flow' in data and not data['north_flow'].empty:
                 north_df = data['north_flow']
                 if 'net_inflow' in north_df.columns:
-                    north_net_inflow = north_df['net_inflow'].iloc[-1] if len(north_df) > 0 else 0
+                    _v = north_df['net_inflow'].iloc[-1] if len(north_df) > 0 else None; north_net_inflow = float(_v) if _v is not None and _v == _v else None
                 elif '净流入' in north_df.columns:
-                    north_net_inflow = north_df['净流入'].iloc[-1] if len(north_df) > 0 else 0
+                    _v = north_df['净流入'].iloc[-1] if len(north_df) > 0 else None; north_net_inflow = float(_v) if _v is not None and _v == _v else None
 
             # 从概念数据计算主力资金
             if 'concept_flow' in data and not data['concept_flow'].empty:
                 concept_df = data['concept_flow']
                 if 'net_inflow' in concept_df.columns:
-                    main_force_inflow = concept_df['net_inflow'].sum()
+                    _v = concept_df['net_inflow'].sum(); main_force_inflow = float(_v) if _v == _v else None
 
             # 更新标签显示
             if hasattr(self, 'net_inflow_label'):
-                self.net_inflow_label.setText(f"净流入: {total_net_inflow:.2f}亿")
+                self.net_inflow_label.setText(f"净流入: {total_net_inflow:.2f}亿" if total_net_inflow is not None else "净流入: --/无数据")
                 self.net_inflow_label.setStyleSheet(f"""
                     font-size: 14px; padding: 8px; border-radius: 4px;
-                    background-color: {'#e8f5e8' if total_net_inflow >= 0 else '#ffebee'};
-                    color: {'#2e7d32' if total_net_inflow >= 0 else '#c62828'};
+                    background-color: {'#eeeeee' if total_net_inflow is None else '#e8f5e8' if total_net_inflow >= 0 else '#ffebee'};
+                    color: {'#616161' if total_net_inflow is None else '#2e7d32' if total_net_inflow >= 0 else '#c62828'};
                 """)
 
             if hasattr(self, 'north_flow_label'):
-                self.north_flow_label.setText(f"北向资金: {north_net_inflow:.2f}亿")
+                self.north_flow_label.setText(f"北向资金: {north_net_inflow:.2f}亿" if north_net_inflow is not None else "北向资金: --/无数据")
                 self.north_flow_label.setStyleSheet(f"""
                     font-size: 14px; padding: 8px; border-radius: 4px;
-                    background-color: {'#e3f2fd' if north_net_inflow >= 0 else '#fce4ec'};
-                    color: {'#1565c0' if north_net_inflow >= 0 else '#ad1457'};
+                    background-color: {'#eeeeee' if north_net_inflow is None else '#e3f2fd' if north_net_inflow >= 0 else '#fce4ec'};
+                    color: {'#616161' if north_net_inflow is None else '#1565c0' if north_net_inflow >= 0 else '#ad1457'};
                 """)
 
             if hasattr(self, 'main_force_label'):
-                self.main_force_label.setText(f"主力资金: {main_force_inflow:.2f}亿")
+                self.main_force_label.setText(f"主力资金: {main_force_inflow:.2f}亿" if main_force_inflow is not None else "主力资金: --/无数据")
                 self.main_force_label.setStyleSheet(f"""
                     font-size: 14px; padding: 8px; border-radius: 4px;
-                    background-color: {'#f3e5f5' if main_force_inflow >= 0 else '#fce4ec'};
-                    color: {'#7b1fa2' if main_force_inflow >= 0 else '#c62828'};
+                    background-color: {'#eeeeee' if main_force_inflow is None else '#f3e5f5' if main_force_inflow >= 0 else '#fce4ec'};
+                    color: {'#616161' if main_force_inflow is None else '#7b1fa2' if main_force_inflow >= 0 else '#c62828'};
                 """)
 
         except Exception as e:
@@ -1448,7 +1451,8 @@ class FundFlowWidget(BaseAnalysisTab):
         try:
             # 更新数据缓存
             self._data_cache.update(data)
-            self._cache_time[datetime.now()] = data
+            for _k in data:
+                self._cache_time[_k] = time.time()
 
             # 更新各个指标
             self._update_flow_indicators(data)

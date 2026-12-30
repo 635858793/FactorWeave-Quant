@@ -6,6 +6,7 @@
 """
 
 import json
+import math
 from datetime import datetime, timedelta
 from typing import Dict, List, Optional, Any
 from pathlib import Path
@@ -18,22 +19,24 @@ class RiskHistoryRecord:
     """风险历史记录"""
     timestamp: datetime
     symbol: str
-    var_95: float
-    max_drawdown: float
-    volatility: float
-    beta: float
-    sharpe_ratio: float
-    position_risk: float
-    market_risk: float
-    sector_risk: float
-    liquidity_risk: float
-    credit_risk: float
-    operational_risk: float
-    concentration_risk: float
-    overall_risk_score: float
+    var_95: Optional[float]
+    max_drawdown: Optional[float]
+    volatility: Optional[float]
+    beta: Optional[float]
+    sharpe_ratio: Optional[float]
+    position_risk: Optional[float]
+    market_risk: Optional[float]
+    sector_risk: Optional[float]
+    liquidity_risk: Optional[float]
+    credit_risk: Optional[float]
+    operational_risk: Optional[float]
+    concentration_risk: Optional[float]
+    overall_risk_score: Optional[float]
     risk_level: str
-    portfolio_value: float = 0.0
+    portfolio_value: Optional[float] = None
     notes: str = ""
+    assessed: bool = False
+    coverage: Optional[float] = None
 
 @dataclass
 class ExecutionHistoryRecord:
@@ -96,9 +99,16 @@ class PerformanceHistoryManager:
                         risk_level TEXT DEFAULT 'unknown',
                         portfolio_value REAL DEFAULT 0.0,
                         notes TEXT DEFAULT '',
+                        assessed INTEGER DEFAULT 0,
+                        coverage REAL,
                         created_at TEXT DEFAULT CURRENT_TIMESTAMP
                     )
                 ''')
+                for _col,_ddl in (('assessed','ALTER TABLE risk_history ADD COLUMN assessed INTEGER DEFAULT 0'),('coverage','ALTER TABLE risk_history ADD COLUMN coverage REAL')):
+                    try:
+                        cursor.execute(_ddl)
+                    except Exception:
+                        pass  # 列已存在
 
                 # 创建执行历史表
                 cursor.execute('''
@@ -139,7 +149,15 @@ class PerformanceHistoryManager:
             self.logger.error(f"初始化性能历史数据表失败: {e}")
 
     def save_risk_record(self, record: RiskHistoryRecord) -> bool:
-        """保存风险历史记录"""
+        """保存风险历史记录; 非有限值拒绝, 未评估不得以假0冒充"""
+        for _f in ('var_95','max_drawdown','volatility','beta','sharpe_ratio',
+                   'position_risk','market_risk','sector_risk','liquidity_risk',
+                   'credit_risk','operational_risk','concentration_risk',
+                   'overall_risk_score','portfolio_value','coverage'):
+            _v=getattr(record,_f,None)
+            if _v is not None and not math.isfinite(_v):
+                self.logger.error(f"风险记录字段 {_f} 非有限, 拒绝保存")
+                return False
         try:
             db = UnifiedSQLiteAccess.get_instance(str(self.db_path))
             with db.get_connection() as conn:
@@ -150,8 +168,8 @@ class PerformanceHistoryManager:
                         timestamp, symbol, var_95, max_drawdown, volatility, beta,
                         sharpe_ratio, position_risk, market_risk, sector_risk,
                         liquidity_risk, credit_risk, operational_risk, concentration_risk,
-                        overall_risk_score, risk_level, portfolio_value, notes
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        overall_risk_score, risk_level, portfolio_value, notes, assessed, coverage
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ''', (
                     record.timestamp.isoformat(),
                     record.symbol,
@@ -170,7 +188,9 @@ class PerformanceHistoryManager:
                     record.overall_risk_score,
                     record.risk_level,
                     record.portfolio_value,
-                    record.notes
+                    record.notes,
+                    1 if record.assessed else 0,
+                    record.coverage
                 ))
                 self.logger.debug(f"风险历史记录已保存: {record.symbol} at {record.timestamp}")
                 return True
@@ -252,7 +272,7 @@ class PerformanceHistoryManager:
                     SELECT timestamp, symbol, var_95, max_drawdown, volatility, beta,
                            sharpe_ratio, position_risk, market_risk, sector_risk,
                            liquidity_risk, credit_risk, operational_risk, concentration_risk,
-                           overall_risk_score, risk_level, portfolio_value, notes
+                           overall_risk_score, risk_level, portfolio_value, notes, assessed, coverage
                     FROM risk_history
                     {where_clause}
                     ORDER BY timestamp DESC
@@ -282,7 +302,9 @@ class PerformanceHistoryManager:
                         overall_risk_score=row[14],
                         risk_level=row[15],
                         portfolio_value=row[16],
-                        notes=row[17]
+                        notes=row[17],
+                        assessed=bool(row[18]) if len(row)>18 and row[18] is not None else False,
+                        coverage=row[19] if len(row)>19 else None
                     )
                     records.append(record)
 
@@ -376,13 +398,14 @@ class PerformanceHistoryManager:
                 return {}
 
             # 计算统计信息
-            var_values = [r.var_95 for r in records if r.var_95 > 0]
-            drawdown_values = [r.max_drawdown for r in records if r.max_drawdown > 0]
-            volatility_values = [r.volatility for r in records if r.volatility > 0]
-            risk_scores = [r.overall_risk_score for r in records if r.overall_risk_score > 0]
+            var_values = [r.var_95 for r in records if r.var_95 is not None and r.var_95 > 0]
+            drawdown_values = [r.max_drawdown for r in records if r.max_drawdown is not None and r.max_drawdown > 0]
+            volatility_values = [r.volatility for r in records if r.volatility is not None and r.volatility > 0]
+            risk_scores = [r.overall_risk_score for r in records if r.assessed and r.overall_risk_score is not None]
 
             stats = {
                 'total_records': len(records),
+                'assessed_records': sum(1 for r in records if r.assessed),
                 'avg_var': sum(var_values) / len(var_values) if var_values else 0,
                 'max_var': max(var_values) if var_values else 0,
                 'avg_drawdown': sum(drawdown_values) / len(drawdown_values) if drawdown_values else 0,

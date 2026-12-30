@@ -254,18 +254,31 @@ class RiskEvaluator:
         """
         metrics = {}
 
-        if trading_volumes.empty:
+        if trading_volumes is None or trading_volumes.empty:
             return metrics
-
-        # 平均日交易量
+        # NaN/inf/负成交量不得落LOW:只用有限非负样本,无有效样本未评估
+        import numpy as _np
+        _vals = _np.asarray(trading_volumes, dtype=float)
+        _valid = _vals[_np.isfinite(_vals) & (_vals >= 0)]
+        if len(_valid) == 0:
+            return metrics
+        trading_volumes = pd.Series(_valid)
         avg_volume = trading_volumes.mean()
-
-        # 交易量波动率
-        volume_volatility = trading_volumes.std() / avg_volume if avg_volume > 0 else 0
-
-        # 流动性比率（基于交易量稳定性）
-        liquidity_ratio = 1 / \
-            (1 + volume_volatility) if volume_volatility > 0 else 1
+        if not _np.isfinite(avg_volume) or avg_volume <= 0:
+            # 全零成交量:流动性未评估(靠zero_ratio报HIGH),不编ratio=1
+            zero_volume_ratio = float((trading_volumes == 0).mean())
+            metrics['zero_volume_ratio'] = RiskMetric(
+                name="零交易日比例", value=zero_volume_ratio,
+                level=RiskLevel.HIGH if zero_volume_ratio >= 0.15 else RiskLevel.MEDIUM if zero_volume_ratio >= 0.05 else RiskLevel.LOW,
+                type=RiskType.LIQUIDITY, description="无交易日占比",
+                recommendation=self._get_zero_volume_recommendation(RiskLevel.HIGH))
+            return metrics
+        volume_volatility = trading_volumes.std() / avg_volume
+        if not _np.isfinite(volume_volatility):
+            volume_volatility = 0.0 if len(_valid) == 1 else float('nan')
+            if volume_volatility != volume_volatility:
+                return metrics
+        liquidity_ratio = 1 / (1 + volume_volatility)
         level = self._determine_risk_level(
             1 - liquidity_ratio, self.risk_thresholds['liquidity_ratio'])
 
@@ -378,7 +391,8 @@ class RiskEvaluator:
             'risk_metrics': {},
             'risk_summary': {},
             'recommendations': [],
-            'overall_risk_level': RiskLevel.LOW.value
+            'overall_risk_level': 'UNKNOWN',
+            'assessed': False
         }
 
         all_metrics = {}
@@ -417,6 +431,9 @@ class RiskEvaluator:
             all_metrics)
         report['overall_risk_level'] = self._calculate_overall_risk_level(
             all_metrics)
+        report['assessed'] = bool(all_metrics)
+        report['n_obs'] = int(len(returns)) if returns is not None else 0
+        report['coverage'] = sorted(report['risk_metrics'].keys())
 
         return report
 
@@ -528,7 +545,7 @@ class RiskEvaluator:
     def _calculate_overall_risk_level(self, metrics: Dict[str, RiskMetric]) -> str:
         """计算整体风险等级"""
         if not metrics:
-            return RiskLevel.LOW.value
+            return 'UNKNOWN'  # 空集未评估不得报LOW
 
         risk_scores = {
             RiskLevel.LOW: 1,

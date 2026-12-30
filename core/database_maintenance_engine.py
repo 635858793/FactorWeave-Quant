@@ -47,6 +47,7 @@ class MaintenanceStatus(Enum):
     PENDING = "pending"
     RUNNING = "running"
     COMPLETED = "completed"
+    PARTIAL = "partial"
     FAILED = "failed"
     CANCELLED = "cancelled"
 
@@ -272,23 +273,23 @@ class DatabaseMaintenanceEngine:
         """
         with self._engine_lock:
             task = self._tasks.get(task_id)
-
-        if not task:
-            logger.error(f"任务不存在: {task_id}")
-            return False
-
-        if task.status != MaintenanceStatus.PENDING:
-            logger.warning(f"任务状态不允许执行: {task_id} ({task.status.value})")
-            return False
-
-        # 提交到线程池执行
+            if not task:
+                logger.error(f"任务不存在: {task_id}")
+                return False
+            if task.status != MaintenanceStatus.PENDING:
+                logger.warning(f"任务状态不允许执行: {task_id} ({task.status.value})")
+                return False
+            task.status = MaintenanceStatus.RUNNING  # 原子CAS,防取消后复活/重复提交
         future = self.executor.submit(self._execute_task_internal, task)
+        task._future = future
 
         logger.info(f"提交维护任务执行: {task_id}")
         return True
 
     def _execute_task_internal(self, task: MaintenanceTask):
         """内部任务执行方法"""
+        if task.status == MaintenanceStatus.CANCELLED:
+            return
         task.status = MaintenanceStatus.RUNNING
         task.started_at = datetime.now()
         task.progress = 0.0
@@ -319,7 +320,29 @@ class DatabaseMaintenanceEngine:
                 raise ValueError(f"不支持的任务类型: {task.task_type}")
 
             task.result = result
-            task.status = MaintenanceStatus.COMPLETED
+            # 按子项结果聚合: 全失败 FAILED / 部分 PARTIAL / 未实现 FAILED
+            _subs = []
+            def _scan(_o):
+                if isinstance(_o, dict):
+                    _st = _o.get('status') or _o.get('check_result') or _o.get('overall_status')
+                    if _st or 'error' in _o:
+                        _subs.append({'status': _st or 'error'})
+                    for _v in _o.values():
+                        _scan(_v)
+                elif isinstance(_o, list):
+                    for _x in _o:
+                        _scan(_x)
+            _scan(result)
+            _bad = [x for x in _subs if x.get('status') in
+                    ('failed', 'issues_found', 'error', 'not_implemented', 'unknown')]
+            if _subs and len(_bad) == len(_subs):
+                task.status = MaintenanceStatus.FAILED
+                task.error_message = f"全部子项失败/未实现 ({len(_bad)}/{len(_subs)})"
+            elif _bad:
+                task.status = MaintenanceStatus.PARTIAL
+                task.error_message = f"部分子项失败 ({len(_bad)}/{len(_subs)})"
+            else:
+                task.status = MaintenanceStatus.COMPLETED
             task.progress = 100.0
 
             logger.info(f"维护任务执行完成: {task.task_id}")
@@ -373,9 +396,12 @@ class DatabaseMaintenanceEngine:
         db_path = self.asset_db_manager.get_database_path(asset_type)
 
         # 基本信息
-        file_size_mb = os.path.getsize(db_path) / (1024 * 1024) if os.path.exists(db_path) else 0
+        _db_exists = os.path.exists(db_path)
+        file_size_mb = os.path.getsize(db_path) / (1024 * 1024) if _db_exists else 0
 
         issues = []
+        if not _db_exists:
+            issues.append("数据库文件不存在(健康检查可能已自动建空库,掩盖丢失)")
         recommendations = []
 
         with self.asset_db_manager.get_connection(asset_type) as conn:
@@ -451,10 +477,14 @@ class DatabaseMaintenanceEngine:
                 except Exception as e:
                     issues.append(f"完整性检查失败: {e}")
 
+        if table_count == 0 or record_count == 0:
+            issues.append(f"空库: table_count={table_count} record_count={record_count},健康未知不报满分")
         # 计算性能分数
         performance_score = self._calculate_performance_score(
             file_size_mb, fragmentation_ratio, len(issues)
         )
+        if table_count == 0 or record_count == 0:
+            performance_score = min(performance_score, 10.0)
 
         # 文件大小检查
         if file_size_mb > 1000:  # 超过1GB
@@ -799,6 +829,7 @@ class DatabaseMaintenanceEngine:
         """执行数据归档"""
         # 简化实现，实际应该将旧数据移动到归档存储
         return {
+            'status': 'not_implemented',
             'message': '数据归档功能待实现',
             'archive_time': datetime.now().isoformat()
         }
@@ -847,7 +878,12 @@ class DatabaseMaintenanceEngine:
         if task.status == MaintenanceStatus.PENDING:
             task.status = MaintenanceStatus.CANCELLED
             return True
-
+        if task.status == MaintenanceStatus.RUNNING:
+            fut = getattr(task,'_future',None)
+            if fut is not None and fut.cancel():
+                task.status = MaintenanceStatus.CANCELLED
+                return True
+            return False  # 已真正运行,取消未确认不报成功
         return False
 
     def get_maintenance_history(self, limit: int = 100) -> List[Dict[str, Any]]:

@@ -728,7 +728,7 @@ class UpdateHistoryWidget(QWidget):
                     success = manager.stop_task(self.selected_record_id)
 
                     if success:
-                        QMessageBox.information(self, "成功", "任务已停止")
+                        QMessageBox.information(self, "已请求停止", "已请求停止任务，等待确认（终态待确认）")
                         self.refresh_records()
                     else:
                         QMessageBox.warning(self, "警告", "任务停止失败")

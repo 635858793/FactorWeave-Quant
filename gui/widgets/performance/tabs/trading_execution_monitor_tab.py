@@ -352,7 +352,7 @@ class ModernTradingExecutionMonitorTab(QWidget):
             # 更新执行指标卡片
             for name, value in execution_metrics.items():
                 if name in self.execution_cards:
-                    if value == 0:
+                    if value is None or value == 0:
                         self.execution_cards[name].update_value("--", "neutral")
                     else:
                         # 根据指标类型判断趋势
@@ -391,10 +391,13 @@ class ModernTradingExecutionMonitorTab(QWidget):
             }
 
             score = 0
-
+            _wsum = 0.0
+            import math as _math
             for metric, weight in weights.items():
-                if metric in metrics:
-                    value = metrics[metric]
+                if metric in metrics and metrics[metric] is not None \
+                        and _math.isfinite(float(metrics[metric])):
+                    value = float(metrics[metric])
+                    _wsum += abs(weight)
 
                     if weight > 0:
                         # 正向指标：直接加权 (值域0-100)
@@ -444,15 +447,21 @@ class ModernTradingExecutionMonitorTab(QWidget):
 
                         score += max(0, min(100, normalized_value)) * abs(weight)
 
-            return max(0, min(100, score))
+            if _wsum <= 0:
+                return None  # 无实测指标未评估,不报0分
+            return max(0, min(100, score / _wsum))
 
         except Exception as e:
             logger.error(f"计算执行质量评分失败: {e}")
-            return 0
+            return None
 
-    def _update_execution_score(self, score: float):
-        """更新执行质量评分显示"""
+    def _update_execution_score(self, score):
+        """更新执行质量评分显示;None=未评估"""
         try:
+            if score is None:
+                self.execution_score_label.setText("执行质量评分: N/A (未评估)")
+                self.execution_score_bar.setValue(0)
+                return
             if score >= 90:
                 level = "优秀"
                 color = "#27ae60"
@@ -566,7 +575,7 @@ class ModernTradingExecutionMonitorTab(QWidget):
         except Exception as e:
             logger.error(f"添加实时订单失败: {e}")
 
-    def _calculate_twap_deviation(self, order_data: Dict[str, Any]) -> float:
+    def _calculate_twap_deviation(self, order_data: Dict[str, Any]):  # None=未知,不报0偏差
         """计算TWAP偏差"""
         try:
             from core.trading.execution_benchmarks import get_execution_benchmarks
@@ -577,7 +586,7 @@ class ModernTradingExecutionMonitorTab(QWidget):
             order_time = order_data.get('time', '')
 
             if not symbol or not execution_price or not order_time:
-                return 0.0
+                return None
 
             # 解析订单时间
             if isinstance(order_time, str):
@@ -596,18 +605,18 @@ class ModernTradingExecutionMonitorTab(QWidget):
             benchmarks = get_execution_benchmarks()
             benchmark_prices = benchmarks.get_benchmark_prices(symbol, start_time, end_time)
 
-            twap_price = benchmark_prices.get('twap', 0)
-            if twap_price > 0:
+            twap_price = benchmark_prices.get('twap')
+            if twap_price and twap_price > 0:
                 deviation = benchmarks.calculate_execution_deviation(execution_price, twap_price)
                 return deviation
 
-            return 0.0
+            return None
 
         except Exception as e:
             logger.debug(f"TWAP偏差计算失败: {e}")
-            return 0.0
+            return None
 
-    def _calculate_vwap_deviation(self, order_data: Dict[str, Any]) -> float:
+    def _calculate_vwap_deviation(self, order_data: Dict[str, Any]):  # None=未知,不报0偏差
         """计算VWAP偏差"""
         try:
             from core.trading.execution_benchmarks import get_execution_benchmarks
@@ -618,7 +627,7 @@ class ModernTradingExecutionMonitorTab(QWidget):
             order_time = order_data.get('time', '')
 
             if not symbol or not execution_price or not order_time:
-                return 0.0
+                return None
 
             # 解析订单时间
             if isinstance(order_time, str):
@@ -636,16 +645,16 @@ class ModernTradingExecutionMonitorTab(QWidget):
             benchmarks = get_execution_benchmarks()
             benchmark_prices = benchmarks.get_benchmark_prices(symbol, start_time, end_time)
 
-            vwap_price = benchmark_prices.get('vwap', 0)
-            if vwap_price > 0:
+            vwap_price = benchmark_prices.get('vwap')
+            if vwap_price and vwap_price > 0:
                 deviation = benchmarks.calculate_execution_deviation(execution_price, vwap_price)
                 return deviation
 
-            return 0.0
+            return None
 
         except Exception as e:
             logger.debug(f"VWAP偏差计算失败: {e}")
-            return 0.0
+            return None
 
     def update_execution_analysis(self):
         """更新执行分析"""
@@ -798,7 +807,7 @@ class ModernTradingExecutionMonitorTab(QWidget):
                 '平均滑点': abs(order_data.get('slippage', 0)),
                 '交易成本': order_data.get('cost', 0),
                 '市场冲击': order_data.get('market_impact', 0),
-                '执行效率': 90.0,  # 默认值
+                # 执行效率无实测来源,不编造90分参与评分
                 '订单完成率': 100.0 if order_data.get('status') == 'filled' else 0.0
             }
             quality_score = self._calculate_execution_score(execution_metrics)
@@ -819,7 +828,7 @@ class ModernTradingExecutionMonitorTab(QWidget):
                 market_impact_pct=order_data.get('market_impact', 0),
                 twap_deviation_pct=twap_deviation,
                 vwap_deviation_pct=vwap_deviation,
-                implementation_shortfall_pct=0.0,  # 需要更多数据计算
+                implementation_shortfall_pct=None,  # 无决策价未知,不报0完美执行
                 execution_quality_score=quality_score,
                 order_status=order_data.get('status', 'unknown'),
                 venue=order_data.get('venue', ''),

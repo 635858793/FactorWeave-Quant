@@ -202,7 +202,7 @@ class RiskExporter:
             story.append(Spacer(1, 12))
 
             # 风险概览表格
-            risk_data = [["指标名称","当前值","风险等级","阈值","状态"]] + self._risk_rows(risk_report)[:5]
+            risk_data = [["指标名称","当前值","风险等级","阈值","状态"]] + self._risk_rows(risk_report)  # 全量,不静默截断
 
             table = Table(risk_data)
             table.setStyle(TableStyle([
@@ -225,7 +225,9 @@ class RiskExporter:
                 story.append(alert_title)
                 story.append(Spacer(1, 6))
 
-                for alert in risk_report['alerts'][:5]:  # 只显示前5个告警
+                if len(risk_report['alerts']) > 20:
+                    story.append(Paragraph(f"告警共{len(risk_report['alerts'])}条,以下显示前20条(已截断)", styles['Normal']))
+                for alert in risk_report['alerts'][:20]:
                     import html as _html; alert_text = f"• {_html.escape(str(alert.get('message', '')))}"
                     alert_para = Paragraph(alert_text, styles['Normal'])
                     story.append(alert_para)
@@ -375,14 +377,11 @@ class RiskExporter:
             fig = go.Figure()
 
             # 添加风险指标柱状图
-            indicators = ['VaR(95%)', '最大回撤', '波动率', '夏普比率', 'Beta系数']
-            values = [
-                risk_report.get('var_95', 0),
-                risk_report.get('max_drawdown', 0),
-                risk_report.get('volatility', 0),
-                risk_report.get('sharpe_ratio', 0),
-                risk_report.get('beta', 1)
-            ]
+            _pairs = [('VaR(95%)','var_95'), ('最大回撤','max_drawdown'), ('波动率','volatility'),
+                      ('夏普比率','sharpe_ratio'), ('Beta系数','beta')]
+            _present = [(n, risk_report[k]) for n, k in _pairs if risk_report.get(k) is not None]
+            indicators = [n for n, _ in _present]  # 缺失不画0风险
+            values = [v for _, v in _present]
 
             fig.add_trace(go.Bar(
                 x=indicators,

@@ -78,7 +78,7 @@ class CryptoGrowthStrategy(SelectionStrategyBase):
 
         except Exception as e:
             logger.error(f"计算加密货币成长评分失败: {fundamental_data.symbol}, 错误: {e}")
-            return 0.0
+            return None  # 评分失败未评估,不以0分被选中
 
     def select_assets(
         self,

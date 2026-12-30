@@ -36,6 +36,7 @@ class ExternalAlertConfigPersistence:
         self.backup_dir = self.config_dir / 'backups'
         self.backup_dir.mkdir(exist_ok=True)
 
+        self.last_load_error = None
         logger.info(f"外部告警渠道配置持久化初始化完成: {self.config_dir}")
 
     def save_channel_config(self, channel_type: str, config: Dict[str, Any]) -> bool:
@@ -50,10 +51,10 @@ class ExternalAlertConfigPersistence:
             是否保存成功
         """
         try:
-            # 读取现有配置
             all_configs = self.load_all_configs()
-
-            # 更新指定渠道配置
+            if self.last_load_error:
+                logger.error("现有配置读取失败,拒绝覆盖保存防丢其它渠道")
+                return False
             all_configs[channel_type] = config
 
             # 保存所有配置
@@ -115,16 +116,19 @@ class ExternalAlertConfigPersistence:
 
             with open(self.config_file, 'r', encoding='utf-8') as f:
                 configs = json.load(f)
-
+            if not isinstance(configs, dict):
+                raise ValueError("配置格式错误:必须是字典")
+            self.last_load_error = None
             logger.debug(f"加载外部告警渠道配置成功: {list(configs.keys())}")
             return configs
-
         except json.JSONDecodeError as e:
             logger.error(f"配置文件JSON格式错误: {e}")
-            # 尝试从备份恢复
-            return self._restore_from_backup()
+            restored = self._restore_from_backup()
+            self.last_load_error = None if restored else str(e)
+            return restored
         except Exception as e:
             logger.error(f"加载所有渠道配置失败: {e}")
+            self.last_load_error = str(e)
             return {}
 
     def delete_channel_config(self, channel_type: str) -> bool:
@@ -138,18 +142,17 @@ class ExternalAlertConfigPersistence:
             是否删除成功
         """
         try:
-            # 读取现有配置
             all_configs = self.load_all_configs()
-
-            # 删除指定渠道配置
-            if channel_type in all_configs:
-                del all_configs[channel_type]
-                for b in self.backup_dir.glob('channel_configs_*.json'):
-                    b.unlink(missing_ok=True)  # 删渠道同步清含凭据备份
-
-                # 保存剩余配置
-                return self._save_all_configs(all_configs)
-
+            if self.last_load_error:
+                return False
+            if channel_type not in all_configs:
+                logger.warning(f"删除不存在的渠道配置: {channel_type}")
+                return False
+            del all_configs[channel_type]
+            if not self._save_all_configs(all_configs):
+                return False  # 保存失败不删备份
+            for b in self.backup_dir.glob('channel_configs_*.json'):
+                b.unlink(missing_ok=True)
             return True
 
         except Exception as e:
@@ -167,8 +170,11 @@ class ExternalAlertConfigPersistence:
             是否导出成功
         """
         try:
-            configs = self._redact(self.load_all_configs())
-
+            raw = self.load_all_configs()
+            if self.last_load_error or not raw:
+                logger.error("无可导出配置或读取失败")
+                return False
+            configs = self._redact(raw)
             with open(export_path, 'w', encoding='utf-8') as f:
                 json.dump(configs, f, indent=2, ensure_ascii=False)
             os.chmod(export_path, 0o600)
@@ -194,12 +200,21 @@ class ExternalAlertConfigPersistence:
             with open(import_path, 'r', encoding='utf-8') as f:
                 configs = json.load(f)
 
-            # 验证配置格式
-            if not isinstance(configs, dict):
-                raise ValueError("配置格式错误：必须是字典类型")
-
-            # 保存配置
-            return self.save_all_configs(configs)
+            if not isinstance(configs, dict) or not configs:
+                raise ValueError("配置格式错误:必须是非空字典,拒绝清空全部配置")
+            existing = self.load_all_configs()
+            if self.last_load_error:
+                return False
+            # 脱敏占位***回导入保留现有真实凭据,不覆盖
+            def _merge(new, old):
+                if isinstance(new, dict):
+                    return {k: _merge(v, (old or {}).get(k) if isinstance(old, dict) else None)
+                            for k, v in new.items()}
+                if new == '***' and old not in (None, '***'):
+                    return old
+                return new
+            merged = {k: _merge(v, existing.get(k)) for k, v in configs.items()}
+            return self.save_all_configs(merged)
 
         except Exception as e:
             logger.error(f"导入配置失败: {e}")
@@ -227,9 +242,18 @@ class ExternalAlertConfigPersistence:
             是否保存成功
         """
         try:
-            with open(self.config_file, 'w', encoding='utf-8') as f:
-                json.dump(configs, f, indent=2, ensure_ascii=False)
-            os.chmod(self.config_file, 0o600)  # 含SMTP/webhook凭据
+            import tempfile
+            fd, tmp = tempfile.mkstemp(dir=str(self.config_dir), prefix='.channel-', suffix='.tmp')
+            try:
+                with os.fdopen(fd, 'w', encoding='utf-8') as f:
+                    json.dump(configs, f, indent=2, ensure_ascii=False)
+                    f.flush(); os.fsync(f.fileno())
+                os.chmod(tmp, 0o600)
+                os.replace(tmp, self.config_file)
+            except BaseException:
+                try: os.unlink(tmp)
+                except OSError: pass
+                raise
 
             logger.debug(f"保存外部告警渠道配置成功: {list(configs.keys())}")
             return True

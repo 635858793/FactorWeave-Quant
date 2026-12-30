@@ -420,7 +420,7 @@ class AlertConfigDatabase:
 
         except Exception as e:
             logger.error(f"加载通知配置失败: {e}")
-            return NotificationConfig()
+            raise  # 故障不冒充默认配置(会静默关邮件/短信)
 
     # ==================== 告警规则管理 ====================
 
@@ -452,6 +452,10 @@ class AlertConfigDatabase:
                         rule.email_recipients, rule.sms_recipients, rule.webhook_url, rule.dingtalk_webhook_url,
                         rule.message_template, rule.updated_at, rule.id
                     ))
+                    if cursor.rowcount == 0:
+                        conn.rollback()
+                        logger.error(f"告警规则更新零行 id={rule.id}")
+                        return None
                     rule_id = rule.id
                 else:
                     # 插入新规则
@@ -497,13 +501,13 @@ class AlertConfigDatabase:
 
                 for row in rows:
                     rule_dict = dict(zip(columns, row))
-                    rules.append(AlertRule(**rule_dict))
-
+                    # 字段漂移只取已知字段,坏行抛错保留旧规则不整表清零
+                    known = {f for f in AlertRule.__dataclass_fields__}
+                    rules.append(AlertRule(**{k: v for k, v in rule_dict.items() if k in known}))
                 return rules
-
         except Exception as e:
             logger.error(f"加载告警规则失败: {e}")
-            return []
+            raise  # 故障不冒充真空,热加载保留旧规则
 
     def delete_alert_rule(self, rule_id: int) -> bool:
         """删除告警规则"""
@@ -585,7 +589,7 @@ class AlertConfigDatabase:
 
         except Exception as e:
             logger.error(f"加载告警历史失败: {e}")
-            return []
+            raise
 
     def save_risk_history(self, record: AlertRiskHistoryRecord) -> Optional[int]:
         """保存告警风险历史记录"""
@@ -648,7 +652,7 @@ class AlertConfigDatabase:
 
         except Exception as e:
             logger.error(f"加载风险历史记录失败: {e}")
-            return []
+            raise
 
     def clear_alert_history(self, hours: int = None) -> bool:
         """清空告警历史"""
@@ -691,7 +695,9 @@ class AlertConfigDatabase:
             if 'notifications' in config_data:
                 notifications = config_data['notifications']
                 notification_config = NotificationConfig(**notifications)
-                self.save_notification_config(notification_config)
+                if not self.save_notification_config(notification_config):
+                    logger.error("通知配置迁移保存失败")
+                    return False
                 logger.info("通知配置迁移完成")
 
             # 迁移告警规则
@@ -718,8 +724,9 @@ class AlertConfigDatabase:
                         sound_notification=rule_data.get('notifications', {}).get('sound', True),
                         message_template=rule_data.get('notifications', {}).get('message_template', '')
                     )
-                    self.save_alert_rule(alert_rule)
-
+                    if self.save_alert_rule(alert_rule) is None:
+                        logger.error(f"告警规则迁移保存失败: {alert_rule.name}")
+                        return False
                 logger.info(f"告警规则迁移完成，共 {len(rules)} 条规则")
 
             logger.info("配置文件迁移完成")

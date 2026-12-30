@@ -75,6 +75,7 @@ class OrderMonitor:
         # 优化：使用更长的检查间隔，因为主要依赖事件驱动
         self._check_interval = 300  # 检查间隔（秒）- 改为5分钟
         self._last_check_time = datetime.now()
+        self.last_check_error = None  # 与真无告警区分
 
         # 跟踪订单的创建时间，用于超时检查
         self._order_create_times: Dict[str, datetime] = {}
@@ -199,12 +200,13 @@ class OrderMonitor:
             self._cleanup_completed_orders()
 
             self._last_check_time = datetime.now()
-
+            self.last_check_error = None
             logger.debug(f"轻量级订单检查完成: 发现 {len(alerts)} 个告警")
             return alerts
 
         except Exception as e:
             logger.error(f"检查订单异常: {e}")
+            self.last_check_error = str(e)
             return []
 
     def _check_order_timeout(self, order: Order, now: datetime) -> List[OrderAlert]:
@@ -487,14 +489,19 @@ class OrderMonitor:
             active_orders = self.repository.get_active_orders()
 
             # 统计最近1小时订单
-            recent_query = OrderQuery(limit=1000)
-            recent_orders = self.repository.query_orders(recent_query)
-            recent_orders = [o for o in recent_orders if o.create_time >= one_hour_ago]
+            def _paged(since):
+                out, offset = [], 0
+                while True:
+                    page = self.repository.query_orders(
+                        OrderQuery(limit=1000, offset=offset, start_time=since))
+                    out.extend(page)
+                    if len(page) < 1000:
+                        break
+                    offset += 1000
+                return [o for o in out if o.create_time >= since]
 
-            # 统计最近1天订单
-            daily_query = OrderQuery(limit=10000)
-            daily_orders = self.repository.query_orders(daily_query)
-            daily_orders = [o for o in daily_orders if o.create_time >= one_day_ago]
+            recent_orders = _paged(one_hour_ago)
+            daily_orders = _paged(one_day_ago)
 
             # 统计告警
             recent_alerts = [alert for alert in self._alerts if alert.alert_time >= one_hour_ago]
@@ -529,6 +536,7 @@ class OrderMonitor:
                 'monitoring_status': {
                     'enabled': self._monitoring_enabled,
                     'last_check_time': self._last_check_time.isoformat(),
+                    'last_check_error': self.last_check_error,
                     'check_interval': self._config['check_interval']
                 }
             }
@@ -538,7 +546,7 @@ class OrderMonitor:
 
         except Exception as e:
             logger.error(f"生成监控报告异常: {e}")
-            return {}
+            return {'error': str(e), 'active_orders': None}
 
     def update_config(self, config: Dict[str, Any]):
         """更新配置"""

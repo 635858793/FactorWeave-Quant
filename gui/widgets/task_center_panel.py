@@ -42,11 +42,15 @@ class TaskCenterPanel(QWidget):
 
     def register_handler(self, tid, pause=None, cancel=None):
         self._handlers[str(tid)]=(pause,cancel)
+    TERMINAL = ("完成", "失败", "已取消")
     def _emit_selected(self, signal):
         it = self.tree.currentItem()
         while it is not None and it.parent() is not None:
             it = it.parent()
         if it is not None:
+            if it.text(1) in self.TERMINAL:
+                self.summary.setText(f"任务已终态({it.text(1)}),不可暂停/取消")
+                return
             tid = it.data(0, Qt.UserRole)
             if tid is not None:
                 signal.emit(str(tid))
@@ -55,16 +59,19 @@ class TaskCenterPanel(QWidget):
                     fn=h[0] if signal is self.pause_requested else h[1]
                     if callable(fn):
                         try: fn()
-                        except Exception: pass
+                        except Exception as e:
+                            self.summary.setText(f"任务操作失败: {e}")
+                            if it.childCount(): it.child(0).setText(0, f"操作失败: {e}")
 
     def clear_finished(self):
         for tid, it in list(self._items.items()):
-            if it.text(1) in ("完成", "失败", "已取消"):
+            if it.text(1) in self.TERMINAL:
                 self.tree.takeTopLevelItem(self.tree.indexOfTopLevelItem(it))
-                del self._items[tid]
+                del self._items[tid]; self._handlers.pop(str(tid), None)
         self._refresh_summary()
 
     def remove(self, tid):
+        self._handlers.pop(str(tid), None)
         it = self._items.pop(tid, None)
         if it is not None:
             self.tree.takeTopLevelItem(self.tree.indexOfTopLevelItem(it))
@@ -81,6 +88,8 @@ class TaskCenterPanel(QWidget):
             it.setData(0, Qt.UserRole, tid); self.tree.addTopLevelItem(it)
             child = QTreeWidgetItem([detail or "—", "", "", ""])
             it.addChild(child); self._items[tid] = it
+        elif it.text(1) in self.TERMINAL and status not in self.TERMINAL:
+            return  # 终态不复活
         else:
             it.setText(0, title); it.setText(1, status)
             it.setText(2, f"{progress}%"); it.setText(3, eta)

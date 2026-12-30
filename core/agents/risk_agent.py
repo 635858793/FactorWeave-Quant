@@ -137,6 +137,11 @@ class RiskAssessmentAgent(BaseService):
             
             # 计算各类风险指标
             risk_metrics = await self._calculate_risk_metrics(price_data, fundamental_data)
+            if not risk_metrics:
+                # 指标全失败曾落 VERY_LOW+50分+success缓存冒充极低风险
+                return {"status": "insufficient_data",
+                        "message": "风险指标计算失败,未评估",
+                        "stock_code": stock_code}
             
             # 识别风险警报
             risk_alerts = self._identify_risk_alerts(risk_metrics)
@@ -177,6 +182,10 @@ class RiskAssessmentAgent(BaseService):
             # 缓存结果
             self._risk_cache[cache_key] = {
                 "status": "success",
+                "degraded": bool(getattr(self, 'last_data_stale', False)),
+                "data_stale": bool(getattr(self, 'last_data_stale', False)),
+                "data_as_of": getattr(self, 'last_data_as_of', None),
+                "data_age_days": getattr(self, 'last_data_age_days', None),
                 "assessment_result": assessment_result
             }
             
@@ -213,7 +222,11 @@ class RiskAssessmentAgent(BaseService):
                     "assessment_result": assessment,
                     "recommendations": assessment.recommendations,
                     "var_estimate": assessment.var_estimate,
-                    "risk_alerts": assessment.risk_alerts
+                    "risk_alerts": assessment.risk_alerts,
+                    "degraded": result.get("degraded", False),
+                    "data_stale": result.get("data_stale", False),
+                    "data_as_of": result.get("data_as_of"),
+                    "data_age_days": result.get("data_age_days")
                 }
             return result
         except Exception as e:
@@ -232,6 +245,9 @@ class RiskAssessmentAgent(BaseService):
             df = await self._fetch_real_price_data(stock_code)
             if df is not None and not df.empty and len(df) >= self.config["min_data_points"]:
                 self.has_real_data = True
+                self.last_data_stale = bool(getattr(df, 'attrs', {}).get('stale', False))
+                self.last_data_as_of = getattr(df, 'attrs', {}).get('as_of')
+                self.last_data_age_days = getattr(df, 'attrs', {}).get('age_days')
                 logger.info(f"成功从真实数据源获取{stock_code}风险价格数据: {len(df)}条")
                 return df
             self.has_real_data = False
@@ -393,6 +409,9 @@ class RiskAssessmentAgent(BaseService):
     def _create_beta_metric(self, beta: float) -> RiskMetric:
         """创建Beta风险指标"""
         threshold = self.config["risk_thresholds"]["beta"]
+        if beta is None:
+            return RiskMetric("Beta", None, RiskLevel.VERY_HIGH,
+                              "Beta未评估(无市场数据)", threshold, None)
         
         if beta < 0.8:
             level = RiskLevel.LOW
@@ -415,6 +434,9 @@ class RiskAssessmentAgent(BaseService):
     def _create_drawdown_metric(self, max_drawdown: float) -> RiskMetric:
         """创建最大回撤风险指标"""
         threshold = self.config["risk_thresholds"]["max_drawdown"]
+        if max_drawdown is None:
+            return RiskMetric("MaxDrawdown", None, RiskLevel.VERY_HIGH,
+                              "最大回撤未评估", threshold, None)
         
         if max_drawdown < threshold * 0.5:
             level = RiskLevel.LOW
@@ -437,6 +459,9 @@ class RiskAssessmentAgent(BaseService):
     def _create_sharpe_metric(self, sharpe_ratio: float) -> RiskMetric:
         """创建夏普比率风险指标"""
         threshold = self.config["risk_thresholds"]["sharpe_ratio"]
+        if sharpe_ratio is None:
+            return RiskMetric("SharpeRatio", None, RiskLevel.VERY_HIGH,
+                              "夏普比率未评估", threshold, None)
         
         if sharpe_ratio > threshold * 2:
             level = RiskLevel.LOW
@@ -461,8 +486,8 @@ class RiskAssessmentAgent(BaseService):
         try:
             market_returns = await self._fetch_market_returns(len(returns))
             if market_returns is None or len(market_returns) < 30:
-                logger.warning("无法获取市场指数收益率数据，使用默认Beta=1.0")
-                return 1.0
+                logger.warning("无法获取市场指数收益率数据,Beta未评估")
+                return None
 
             min_len = min(len(returns), len(market_returns))
             aligned_returns = returns.iloc[-min_len:]
@@ -471,12 +496,12 @@ class RiskAssessmentAgent(BaseService):
             covariance = np.cov(aligned_returns, aligned_market)[0, 1]
             market_variance = np.var(aligned_market)
 
-            beta = covariance / market_variance if market_variance > 0 else 1.0
+            beta = covariance / market_variance if market_variance > 0 else None
             return beta
 
         except Exception as e:
-            logger.warning(f"计算Beta失败: {str(e)}，使用默认Beta=1.0")
-            return 1.0
+            logger.warning(f"计算Beta失败: {str(e)},Beta未评估")
+            return None
 
     async def _fetch_market_returns(self, count: int) -> Optional[pd.Series]:
         """获取市场指数收益率"""
@@ -505,7 +530,7 @@ class RiskAssessmentAgent(BaseService):
             
         except Exception as e:
             logger.error(f"计算最大回撤失败: {str(e)}")
-            return 0.0
+            return None  # 未知不冒充无回撤
 
     def _calculate_sharpe_ratio(self, returns: pd.Series, risk_free_rate: float = 0.02) -> float:
         """计算夏普比率"""
@@ -519,7 +544,7 @@ class RiskAssessmentAgent(BaseService):
             
         except Exception as e:
             logger.error(f"计算夏普比率失败: {str(e)}")
-            return 0.0
+            return None
 
     def _calculate_liquidity_risk(self, price_data: pd.DataFrame) -> RiskMetric:
         """计算流动性风险"""
@@ -556,14 +581,16 @@ class RiskAssessmentAgent(BaseService):
             
         except Exception as e:
             logger.error(f"计算流动性风险失败: {str(e)}")
-            return RiskMetric("LiquidityRisk", 1.0, RiskLevel.MEDIUM, "流动性风险计算失败", 0.6, 1.67)
+            return RiskMetric("LiquidityRisk", None, RiskLevel.VERY_HIGH, "流动性风险计算失败", 0.6, 1.67)
 
     def _calculate_concentration_risk(self, fundamental_data: Dict[str, Any]) -> RiskMetric:
         """计算集中度风险"""
         try:
             # 基于市值、行业分布等计算集中度风险
-            market_cap = fundamental_data.get("market_cap", 1e9)
-            
+            market_cap = fundamental_data.get("market_cap")
+            if market_cap is None:
+                return RiskMetric("ConcentrationRisk", None, RiskLevel.VERY_HIGH,
+                                  "市值缺失,集中度未评估", 0.6, None)
             # 小市值股票风险更高
             if market_cap < 1e9:  # 小于100亿
                 level = RiskLevel.HIGH
@@ -586,13 +613,17 @@ class RiskAssessmentAgent(BaseService):
             
         except Exception as e:
             logger.error(f"计算集中度风险失败: {str(e)}")
-            return RiskMetric("ConcentrationRisk", 0.6, RiskLevel.MEDIUM, "集中度风险计算失败", 0.6, 1.0)
+            return RiskMetric("ConcentrationRisk", None, RiskLevel.VERY_HIGH, "集中度风险计算失败", 0.6, 1.0)
 
     def _calculate_credit_risk(self, fundamental_data: Dict[str, Any]) -> RiskMetric:
         """计算信用风险"""
         try:
-            debt_ratio = fundamental_data.get("debt_ratio", 0.3)
-            current_ratio = fundamental_data.get("current_ratio", 1.5)
+            debt_ratio = fundamental_data.get("debt_ratio")
+            current_ratio = fundamental_data.get("current_ratio")
+            roe = fundamental_data.get("roe")
+            if debt_ratio is None or current_ratio is None or roe is None:
+                return RiskMetric("CreditRisk", None, RiskLevel.VERY_HIGH,
+                                  "基本面字段缺失,信用未评估", 0.6, None)
             
             # 信用风险评分
             credit_score = 0
@@ -618,7 +649,6 @@ class RiskAssessmentAgent(BaseService):
                 credit_score += 0
             
             # ROE评分
-            roe = fundamental_data.get("roe", 0.1)
             if roe > 0.15:
                 credit_score += 40
             elif roe > 0.1:
@@ -650,14 +680,17 @@ class RiskAssessmentAgent(BaseService):
             
         except Exception as e:
             logger.error(f"计算信用风险失败: {str(e)}")
-            return RiskMetric("CreditRisk", 0.6, RiskLevel.MEDIUM, "信用风险计算失败", 0.6, 1.0)
+            return RiskMetric("CreditRisk", None, RiskLevel.VERY_HIGH, "信用风险计算失败", 0.6, 1.0)
 
     def _calculate_market_risk(self, returns: pd.Series, fundamental_data: Dict[str, Any]) -> RiskMetric:
         """计算市场风险"""
         try:
             # 基于行业、市值等计算市场风险
-            industry = fundamental_data.get("industry", "unknown")
-            market_cap = fundamental_data.get("market_cap", 1e9)
+            industry = fundamental_data.get("industry")
+            market_cap = fundamental_data.get("market_cap")
+            if industry is None or market_cap is None:
+                return RiskMetric("MarketRisk", None, RiskLevel.VERY_HIGH,
+                                  "行业/市值缺失,市场风险未评估", 1.2, None)
             
             # 行业风险系数
             industry_risk_map = {
@@ -666,10 +699,12 @@ class RiskAssessmentAgent(BaseService):
                 "consumer": 0.9,
                 "energy": 1.1,
                 "healthcare": 1.0,
-                "unknown": 1.0
             }
             
-            industry_factor = industry_risk_map.get(industry, 1.0)
+            if industry not in industry_risk_map:
+                return RiskMetric("MarketRisk", None, RiskLevel.VERY_HIGH,
+                                  f"行业未映射({industry}),市场风险未评估", 1.2, None)
+            industry_factor = industry_risk_map[industry]
             
             # 市值风险系数
             if market_cap < 1e9:
@@ -701,7 +736,7 @@ class RiskAssessmentAgent(BaseService):
             
         except Exception as e:
             logger.error(f"计算市场风险失败: {str(e)}")
-            return RiskMetric("MarketRisk", 1.0, RiskLevel.MEDIUM, "市场风险计算失败", 1.2, 0.83)
+            return RiskMetric("MarketRisk", None, RiskLevel.VERY_HIGH, "市场风险计算失败", 1.2, 0.83)
 
     def _identify_risk_alerts(self, risk_metrics: List[RiskMetric]) -> List[RiskAlert]:
         """识别风险警报"""
@@ -734,7 +769,8 @@ class RiskAssessmentAgent(BaseService):
             
         except Exception as e:
             logger.error(f"识别风险警报失败: {str(e)}")
-            return []
+            self.last_alert_error = str(e)
+            return alerts  # 保留已识别, 不全丢冒充无告警
 
     def _map_metric_to_risk_type(self, metric_name: str) -> RiskType:
         """将指标名称映射到风险类型"""
@@ -764,7 +800,7 @@ class RiskAssessmentAgent(BaseService):
                     RiskLevel.MEDIUM: 0.6,
                     RiskLevel.HIGH: 0.8,
                     RiskLevel.VERY_HIGH: 1.0
-                }.get(metric.risk_level, 0.5)
+                }.get(metric.risk_level, 1.0)  # 未知等级按最高
                 
                 decomposition[metric.name] = risk_value
                 total_risk += risk_value
@@ -778,7 +814,8 @@ class RiskAssessmentAgent(BaseService):
             
         except Exception as e:
             logger.error(f"分解风险失败: {str(e)}")
-            return {}
+            self.last_alert_error = str(e)
+            return decomposition
 
     async def _calculate_var(self, price_data: pd.DataFrame) -> Optional[float]:
         """计算VaR (Value at Risk)"""
@@ -810,6 +847,8 @@ class RiskAssessmentAgent(BaseService):
                               risk_alerts: List[RiskAlert]) -> RiskLevel:
         """确定总体风险等级"""
         try:
+            if not risk_metrics:
+                return RiskLevel.VERY_HIGH  # 未评估按最高风险拦截,不冒充极低
             # 统计各风险等级的数量
             risk_counts = {
                 RiskLevel.VERY_LOW: 0,
@@ -840,13 +879,13 @@ class RiskAssessmentAgent(BaseService):
                 
         except Exception as e:
             logger.error(f"确定总体风险等级失败: {str(e)}")
-            return RiskLevel.MEDIUM
+            return RiskLevel.VERY_HIGH  # 未知按最高,不冒充中性
 
     def _calculate_risk_score(self, risk_metrics: List[RiskMetric]) -> float:
         """计算风险评分 (0-100)"""
         try:
             if not risk_metrics:
-                return 50.0
+                return 100.0  # 未评估按最高风险,不冒充中性50
             
             # 风险等级映射到分数
             risk_score_map = {
@@ -862,19 +901,20 @@ class RiskAssessmentAgent(BaseService):
             total_weight = 0
             
             for metric in risk_metrics:
-                score = risk_score_map.get(metric.risk_level, 50)
+                if metric.risk_level not in risk_score_map:
+                    continue  # 未知等级不按中性50计
+                score = risk_score_map[metric.risk_level]
                 weight = 1.0  # 等权;置信为未校准评分不作权重(原恒0致风险分恒50)
                 total_score += score * weight
                 total_weight += weight
             
             if total_weight > 0:
                 return total_score / total_weight
-            else:
-                return 50.0
-                
+            return None  # 无可评估指标不给中性50
+
         except Exception as e:
             logger.error(f"计算风险评分失败: {str(e)}")
-            return 50.0
+            return None
 
     def _generate_risk_recommendations(self, risk_metrics: List[RiskMetric], 
                                      risk_alerts: List[RiskAlert],
@@ -901,7 +941,7 @@ class RiskAssessmentAgent(BaseService):
             for metric in risk_metrics:
                 if metric.name == "Volatility" and metric.risk_level in [RiskLevel.HIGH, RiskLevel.VERY_HIGH]:
                     recommendations.append("波动率过高，建议减小仓位或选择更稳定的投资标的")
-                elif metric.name == "Beta" and metric.value > 1.5:
+                elif metric.name == "Beta" and metric.value is not None and metric.value > 1.5:
                     recommendations.append("Beta系数较高，系统性风险较大，注意市场整体走势")
                 elif metric.name == "LiquidityRisk" and metric.risk_level in [RiskLevel.HIGH, RiskLevel.VERY_HIGH]:
                     recommendations.append("流动性风险较高，谨防无法及时止损的风险")
@@ -910,7 +950,7 @@ class RiskAssessmentAgent(BaseService):
             
             # 基于VaR的建议
             var_metric = next((m for m in risk_metrics if m.name == "VaR"), None)
-            if var_metric and var_metric.value > 0.05:
+            if var_metric and var_metric.value is not None and var_metric.value > 0.05:
                 recommendations.append(f"VaR较高({var_metric.value:.2%})，建议控制单笔交易风险")
             
             return recommendations
@@ -955,11 +995,24 @@ class RiskAssessmentAgent(BaseService):
     async def cleanup_cache(self):
         """清理过期缓存"""
         current_time = time.time()
+        def _entry_time(value):
+            # 时间在嵌套结果对象/内层 dict 上, 原查顶层键恒不淘汰
+            if not isinstance(value, dict):
+                return None
+            ts = value.get("assessment_time")
+            if isinstance(ts, datetime):
+                return ts
+            for inner in value.values():
+                ts = getattr(inner, "assessment_time", None)
+                if isinstance(ts, datetime):
+                    return ts
+                if isinstance(inner, dict) and isinstance(inner.get("assessment_time"), datetime):
+                    return inner["assessment_time"]
+            return None
         expired_keys = [
             key for key, value in self._risk_cache.items()
-            if isinstance(value, dict) and "assessment_time" in value
-            and isinstance(value["assessment_time"], datetime)
-            and (current_time - value["assessment_time"].timestamp()) > self._cache_ttl
+            if (_ts := _entry_time(value)) is None
+            or (current_time - _ts.timestamp()) > self._cache_ttl
         ]
         
         for key in expired_keys:

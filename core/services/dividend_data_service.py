@@ -65,6 +65,9 @@ class DividendDataService(BaseService):
         
         self._memory_cache: Dict[str, List[DividendEvent]] = {}
         self._memory_cache_time: Dict[str, float] = {}
+        self._errors: Dict[str, str] = {}
+        self._incomplete: Dict[str, str] = {}
+        self.last_error = None
         self._cache_ttl = 7 * 24 * 3600
         
         self._hot_stocks = ['000001', '600000', '600519', '000002', '601318', '601941']
@@ -123,35 +126,48 @@ class DividendDataService(BaseService):
             del self._memory_cache[oldest]
             del self._memory_cache_time[oldest]
 
-        if events:  # empty may be fetch failure; never cache 7d
+        if events and symbol not in self._incomplete and symbol not in self._errors:
             self._memory_cache[symbol] = events
             self._memory_cache_time[symbol] = time.time()
         
         return events
     
     def _fetch_dividend_data(self, symbol: str) -> List[DividendEvent]:
-        """从数据源获取分红数据"""
+        """按symbol记录错误/不完整,不用实例级last_error跨股清错"""
         events = []
-        
+        self._errors.pop(symbol, None); self._incomplete.pop(symbol, None)
         if self._akshare:
             try:
-                events = self._fetch_from_akshare(symbol)
+                events, incomplete = self._fetch_from_akshare(symbol)
+                if incomplete:
+                    self._incomplete[symbol] = incomplete
             except Exception as e:
                 logger.error(f"从AKShare获取分红数据失败 {symbol}: {e}")
-        
+                self._errors[symbol] = str(e)
+        else:
+            self._errors[symbol] = 'akshare_unavailable'
+        self.last_error = self._errors.get(symbol) or self._incomplete.get(symbol)
         return events
+
+    def _symbol_error(self, symbol):
+        sym = str(symbol).strip().lower()
+        for _p in ('sh','sz','bj'):
+            if sym.startswith(_p) and sym[2:].isdigit(): sym=sym[2:]; break
+        sym=sym.split('.')[0]
+        return self._errors.get(sym) or self._incomplete.get(sym)
     
-    def _fetch_from_akshare(self, symbol: str) -> List[DividendEvent]:
-        """从AKShare获取分红数据"""
-        events = []
-        
+    def _fetch_from_akshare(self, symbol: str):
+        """返回(events, incomplete_reason);接口失败抛错不吞"""
+        events = []; bad_rows = 0
         try:
             symbol_clean = symbol.split('.')[0] if '.' in symbol else symbol
             
             df = self._akshare.stock_dividend_cnftp(symbol=symbol_clean)
             
-            if df is None or df.empty:
-                return events
+            if df is None:
+                raise RuntimeError('akshare dividend returned None')
+            if df.empty:
+                return events, None
             
             seen = set()
             for row_dict in df.to_dict('records'):
@@ -179,15 +195,15 @@ class DividendDataService(BaseService):
                     )
                     events.append(event)
                 except Exception as e:
-                    logger.debug(f"解析分红记录失败: {e}")
+                    bad_rows += 1
+                    logger.warning(f"解析分红记录失败: {e}")
                     continue
             
-            logger.debug(f"从AKShare获取 {symbol} 分红数据成功: {len(events)} 条")
-            
-        except Exception as e:
-            logger.debug(f"AKShare分红接口调用失败: {e}")
-        
-        return events
+            logger.debug(f"从AKShare获取 {symbol} 分红数据: {len(events)} 条 bad={bad_rows}")
+        except Exception:
+            raise
+        incomplete = f'incomplete_rows={bad_rows}' if bad_rows else None
+        return events, incomplete
     
     def _corp_actions(self, events, prices=None):
         """DividendEvents -> CorpActions (single mapping in quant_rules).
@@ -223,6 +239,9 @@ class DividendDataService(BaseService):
         from core.quant_rules import adjustment_factors
         events = self.get_dividend_data(symbol)
         days = pd.date_range(start=start_date, end=end_date, freq='D')
+        _err = self._symbol_error(symbol)
+        if _err:
+            raise RuntimeError(f"分红数据获取失败/不完整,拒绝因子冒充完整复权: {_err}")
         if not events:
             return pd.Series([1.0] * len(days), index=days)
         factors = adjustment_factors(
@@ -249,6 +268,9 @@ class DividendDataService(BaseService):
                 adj_type: str) -> pd.Series:
         from core.quant_rules import adjustment_factors, parse_date
         events = self.get_dividend_data(symbol)
+        _err = self._symbol_error(symbol)
+        if _err:
+            raise RuntimeError(f"分红数据获取失败/不完整,拒绝原价/部分事件冒充复权: {_err}")
         if not events or len(prices) == 0:
             return prices
         dates = [parse_date(d) for d in prices.index]
@@ -271,9 +293,10 @@ class DividendDataService(BaseService):
         if symbol:
             self._memory_cache.pop(symbol, None)
             self._memory_cache_time.pop(symbol, None)
+            self._errors.pop(symbol, None); self._incomplete.pop(symbol, None)
         else:
-            self._memory_cache.clear()
-            self._memory_cache_time.clear()
+            self._memory_cache.clear(); self._memory_cache_time.clear()
+            self._errors.clear(); self._incomplete.clear()
         
         logger.info(f"分红数据缓存已清除: {symbol or '全部'}")
 

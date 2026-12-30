@@ -38,11 +38,8 @@ class MarketEnvironment:
 
         # 初始化市场状态
         self.market_state = {
-            'trend': 'neutral',      # 趋势状态：up/down/neutral
-            'volatility': 'normal',  # 波动率状态：high/normal/low
-            'volume': 'normal',      # 成交量状态：high/normal/low
-            'strength': 0.0,         # 趋势强度
-            'regime': 'normal'       # 市场状态：bull/bear/neutral
+            'trend': 'unknown', 'volatility': 'unknown', 'volume': 'unknown',
+            'strength': None, 'regime': 'unknown'
         }
         
     def set_param(self, name, value):
@@ -159,9 +156,8 @@ class MarketEnvironment:
 
             # 确保数据有效性
             if len(ma_short) < 5 or len(ma_mid) < 5 or len(ma_long) < 5:
-                logger.warning("数据长度不足，使用默认趋势")
-                self.market_state['trend'] = 'neutral'
-                self.market_state['strength'] = 0.0
+                self.market_state['trend'] = 'unknown'
+                self.market_state['strength'] = None
                 return
 
             # 短期趋势 (使用最后几个有效数据点)
@@ -191,14 +187,13 @@ class MarketEnvironment:
 
                 self.market_state['strength'] = abs(trend_strength)
             else:
-                logger.warning("有效数据不足，设置默认趋势")
-                self.market_state['trend'] = 'neutral'
-                self.market_state['strength'] = 0.0
+                self.market_state['trend'] = 'unknown'
+                self.market_state['strength'] = None
 
         except Exception as e:
             logger.error(f"趋势分析错误: {str(e)}")
-            self.market_state['trend'] = 'neutral'
-            self.market_state['strength'] = 0.0
+            self.market_state['trend'] = 'unknown'
+            self.market_state['strength'] = None
 
     def _analyze_volatility(self, indicators):
         """分析波动率"""
@@ -208,8 +203,7 @@ class MarketEnvironment:
             # 获取最新的有效波动率值
             volatility_clean = volatility.dropna()
             if len(volatility_clean) == 0:
-                logger.warning("波动率数据为空，使用默认值")
-                self.market_state['volatility'] = 'normal'
+                self.market_state['volatility'] = 'unknown'
                 return
                 
             current_volatility = volatility_clean.iloc[-1]
@@ -224,7 +218,7 @@ class MarketEnvironment:
 
         except Exception as e:
             logger.error(f"波动率分析错误: {str(e)}")
-            self.market_state['volatility'] = 'normal'
+            self.market_state['volatility'] = 'unknown'
 
     def _analyze_volume(self, indicators):
         """分析成交量"""
@@ -237,16 +231,14 @@ class MarketEnvironment:
             volume_ma_clean = volume_ma.dropna()
             
             if len(volume_clean) == 0 or len(volume_ma_clean) == 0:
-                logger.warning("成交量数据为空，使用默认值")
-                self.market_state['volume'] = 'normal'
+                self.market_state['volume'] = 'unknown'
                 return
                 
             current_volume = volume_clean.iloc[-1]
             current_volume_ma = volume_ma_clean.iloc[-1]
             
             if current_volume_ma == 0:
-                logger.warning("成交量均值为零，使用默认值")
-                self.market_state['volume'] = 'normal'
+                self.market_state['volume'] = 'unknown'
                 return
                 
             volume_ratio = current_volume / current_volume_ma
@@ -261,7 +253,7 @@ class MarketEnvironment:
 
         except Exception as e:
             logger.error(f"成交量分析错误: {str(e)}")
-            self.market_state['volume'] = 'normal'
+            self.market_state['volume'] = 'unknown'
 
     def _analyze_market_regime(self, indicators):
         """分析市场状态"""
@@ -280,8 +272,7 @@ class MarketEnvironment:
 
             if (len(rsi_clean) == 0 or len(macd_clean) == 0 or 
                 len(boll_clean) == 0 or len(close_clean) == 0):
-                logger.warning("市场状态指标数据不足，使用默认值")
-                self.market_state['regime'] = 'neutral'
+                self.market_state['regime'] = 'unknown'
                 return
 
             current_rsi = rsi_clean.iloc[-1]
@@ -342,7 +333,7 @@ class MarketEnvironment:
 
         except Exception as e:
             logger.error(f"市场状态分析错误: {str(e)}")
-            self.market_state['regime'] = 'neutral'
+            self.market_state['regime'] = 'unknown'
 
     def _judge_market_environment(self):
         """综合判断市场环境"""

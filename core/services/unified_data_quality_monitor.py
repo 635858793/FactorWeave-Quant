@@ -87,8 +87,9 @@ class QualityRuleEngine:
         }
 
     def get_rules(self, data_type: str) -> Dict[str, Any]:
-        """获取数据类型对应的规则"""
-        return self.rules.get(data_type, self.rules.get('kline', {}))
+        """获取规则(迭代71: 深拷贝,防调用方update永久污染默认规则假通过)"""
+        import copy as _copy
+        return _copy.deepcopy(self.rules.get(data_type, self.rules.get('kline', {})))
 
     def add_custom_rule(self, data_type: str, rule_name: str, rule_config: Dict[str, Any]):
         """添加自定义规则"""
@@ -380,6 +381,8 @@ class UnifiedDataQualityMonitor:
     def _check_completeness(self, data: pd.DataFrame, rules: Dict[str, Any],
                             data_type: str) -> QualityCheckResult:
         """检查数据完整性"""
+        if data is None or len(data) == 0:
+            return QualityCheckResult(check_type=QualityCheckType.COMPLETENESS, score=0.0, passed=False, issues=[], details={'message': '无数据, 未评估', 'unknown': True})
         issues = []
         details = {}
 
@@ -452,6 +455,8 @@ class UnifiedDataQualityMonitor:
     def _check_accuracy(self, data: pd.DataFrame, rules: Dict[str, Any],
                         data_type: str) -> QualityCheckResult:
         """检查数据准确性"""
+        if data is None or len(data) == 0:
+            return QualityCheckResult(check_type=QualityCheckType.ACCURACY, score=0.0, passed=False, issues=[], details={'message': '无数据, 未评估', 'unknown': True})
         issues = []
         details = {}
         accuracy_scores = []
@@ -552,6 +557,8 @@ class UnifiedDataQualityMonitor:
     def _check_consistency(self, data: pd.DataFrame, rules: Dict[str, Any],
                            data_type: str) -> QualityCheckResult:
         """检查数据一致性"""
+        if data is None or len(data) == 0:
+            return QualityCheckResult(check_type=QualityCheckType.CONSISTENCY, score=0.0, passed=False, issues=[], details={'message': '无数据, 未评估', 'unknown': True})
         issues = []
         details = {}
         consistency_score = 1.0
@@ -604,11 +611,21 @@ class UnifiedDataQualityMonitor:
                         ))
             except Exception as e:
                 logger.debug(f"日期一致性检查失败: {e}")
+                issues.append(QualityIssue(
+                    issue_id=f"date_unparseable_{int(time.time())}",
+                    dimension=QualityCheckType.CONSISTENCY,
+                    level=QualityIssueLevel.HIGH,
+                    title="日期列不可解析",
+                    description=f"日期列 '{date_column}' 解析失败,一致性未评估不给满分",
+                    field_name=date_column,
+                    recommendation="修复日期格式后重检"))
+                details['date_unparseable'] = True
 
         # 计算一致性得分
         if issues:
             consistency_score = max(0.0, 1.0 - len(issues) * 0.1)
-
+        if details.get('date_unparseable'):
+            consistency_score = 0.0
         passed = consistency_score >= 0.8
         details['consistency_score'] = consistency_score
 
@@ -623,6 +640,8 @@ class UnifiedDataQualityMonitor:
     def _check_timeliness(self, data: pd.DataFrame, rules: Dict[str, Any],
                           data_type: str) -> QualityCheckResult:
         """检查数据及时性"""
+        if data is None or len(data) == 0:
+            return QualityCheckResult(check_type=QualityCheckType.TIMELINESS, score=0.0, passed=False, issues=[], details={'message': '无数据, 未评估', 'unknown': True})
         issues = []
         details = {}
         timeliness_score = 1.0
@@ -695,6 +714,8 @@ class UnifiedDataQualityMonitor:
     def _check_validity(self, data: pd.DataFrame, rules: Dict[str, Any],
                         data_type: str) -> QualityCheckResult:
         """检查数据有效性"""
+        if data is None or len(data) == 0:
+            return QualityCheckResult(check_type=QualityCheckType.VALIDITY, score=0.0, passed=False, issues=[], details={'message': '无数据, 未评估', 'unknown': True})
         issues = []
         details = {}
         validity_scores = []
@@ -743,6 +764,8 @@ class UnifiedDataQualityMonitor:
     def _check_uniqueness(self, data: pd.DataFrame, rules: Dict[str, Any],
                           data_type: str) -> QualityCheckResult:
         """检查数据唯一性"""
+        if data is None or len(data) == 0:
+            return QualityCheckResult(check_type=QualityCheckType.UNIQUENESS, score=0.0, passed=False, issues=[], details={'message': '无数据, 未评估', 'unknown': True})
         issues = []
         details = {}
 
@@ -800,6 +823,8 @@ class UnifiedDataQualityMonitor:
     def _check_integrity(self, data: pd.DataFrame, rules: Dict[str, Any],
                          data_type: str) -> QualityCheckResult:
         """检查数据完整性（引用完整性、结构完整性和业务规则完整性）"""
+        if data is None or len(data) == 0:
+            return QualityCheckResult(check_type=QualityCheckType.INTEGRITY, score=0.0, passed=False, issues=[], details={'message': '无数据, 未评估', 'unknown': True})
         issues = []
         details = {}
         integrity_checks = []
@@ -905,16 +930,16 @@ class UnifiedDataQualityMonitor:
                         field_name=col,
                         recommendation=f"确保 '{col}' 列为正确的数值类型"
                     ))
-        integrity_checks.append(1.0 if structural_valid else 0.5)
+        integrity_checks.append(1.0 if structural_valid else 0.0)
 
-        integrity_score = np.mean(integrity_checks) if integrity_checks else 0.5
+        integrity_score = np.mean(integrity_checks) if integrity_checks else 0.0
         passed = integrity_score >= 0.9
         details['integrity_score'] = integrity_score
         details['checks_composition'] = {
             'column_integrity': integrity_checks[0] if len(integrity_checks) > 0 else 0,
             'foreign_keys': float(np.mean(fk_checks)) if fk_checks else None,  # 未查记None
             'business_rules': float(np.mean(rule_checks)) if rule_checks else None,
-            'structural_valid': 1.0 if structural_valid else 0.5
+            'structural_valid': 1.0 if structural_valid else 0.0
         }
 
         return QualityCheckResult(
@@ -928,6 +953,8 @@ class UnifiedDataQualityMonitor:
     def _check_conformity(self, data: pd.DataFrame, rules: Dict[str, Any],
                           data_type: str) -> QualityCheckResult:
         """检查数据符合性（格式、标准等）"""
+        if data is None or len(data) == 0:
+            return QualityCheckResult(check_type=QualityCheckType.CONFORMITY, score=0.0, passed=False, issues=[], details={'message': '无数据, 未评估', 'unknown': True})
         issues = []
         details = {}
         conformity_scores = []
@@ -1186,6 +1213,25 @@ class UnifiedDataQualityMonitor:
     def get_statistics(self) -> Dict[str, Any]:
         """获取监控统计信息"""
         return self._stats.copy()
+
+    def get_quality_summary(self) -> Dict[str, Any]:
+        """五维质量汇总(UI adapter接线):聚合缓存报告,零样本未评估不压0"""
+        with self._cache_lock:
+            reports = list(self._quality_cache.values())
+        dims = ('completeness', 'accuracy', 'consistency', 'timeliness', 'validity')
+        if not reports:
+            return {'overall_score': None, **{d: None for d in dims},
+                    'assessed': False, 'report_count': 0}
+        out = {'assessed': True, 'report_count': len(reports)}
+        out['overall_score'] = sum(float(r.overall_score) for r in reports) / len(reports)
+        for d in dims:
+            vals = []
+            for r in reports:
+                for dim, score in (getattr(r, 'dimension_scores', {}) or {}).items():
+                    if getattr(dim, 'value', str(dim)) == d:
+                        vals.append(float(score.score))
+            out[d] = sum(vals) / len(vals) if vals else None
+        return out
 
     def start_real_time_monitoring(self, interval_seconds: int = 300):
         """启动实时质量监控"""

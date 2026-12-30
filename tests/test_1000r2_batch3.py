@@ -16,7 +16,19 @@ def test_alert_export_redacted_and_0600(tmp_path):
     assert not list(p.backup_dir.glob("*.json"))
 
 def test_specified_source_fail_closed_source():
-    src=open("core/services/unified_data_manager.py").read()
-    assert "不降级换源" in src and "specified_source_failed" in src
-    eng=open("core/importdata/import_execution_engine.py").read()
-    assert "按实际源落库" in eng
+    # 指定源失败真跑:空df+溯源attrs,不降级调用get_kdata换源
+    from types import SimpleNamespace
+    from core.services.unified_data_manager import UnifiedDataManager
+    mgr = UnifiedDataManager.__new__(UnifiedDataManager)
+    mgr._get_cached_data = lambda k: None
+    def _boom(**k):
+        raise RuntimeError("plugin down")
+    mgr._uni_plugin_manager = SimpleNamespace(get_kline_data=_boom)
+    def _no_fallback(*a, **k):
+        raise AssertionError("指定源失败不得降级换源")
+    mgr.get_kdata = _no_fallback
+    out = mgr.get_kdata_from_source("600519", data_source="sina_plugin")
+    assert out.empty
+    assert out.attrs["fallback_reason"] == "specified_source_failed"
+    assert out.attrs["actual_source"] is None
+    assert out.attrs["requested_source"] == "sina_plugin"

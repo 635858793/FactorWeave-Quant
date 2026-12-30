@@ -193,6 +193,14 @@ class MLPredictor:
         hour = datetime.fromtimestamp(access_pattern.access_time).hour
         pattern['time_buckets'][hour] += 1
 
+def _is_empty_value(v):
+    if v is None: return True
+    try:
+        import pandas as _pd
+        if isinstance(v, (_pd.DataFrame, _pd.Series)): return v.empty
+    except Exception: pass
+    return isinstance(v, (dict, list, tuple, set, str)) and len(v) == 0
+
 class L1MemoryCache:
     """L1内存缓存"""
     
@@ -207,11 +215,15 @@ class L1MemoryCache:
         """获取缓存项"""
         with self.lock:
             if key in self.cache:
-                value, timestamp = self.cache[key]
-                
-                # 检查TTL
-                if time.time() - timestamp < self.ttl_seconds:
-                    # 更新访问顺序
+                _entry = self.cache[key]
+                value, timestamp = _entry[0], _entry[1]
+                _ttl = _entry[2] if len(_entry) > 2 else self.ttl_seconds
+                if _ttl is not None and time.time() - timestamp < _ttl:
+                    if value is None:
+                        # 空占位不是命中
+                        del self.cache[key]
+                        self.stats['misses'] += 1
+                        return None
                     self.cache.move_to_end(key)
                     self.stats['hits'] += 1
                     return value
@@ -223,16 +235,17 @@ class L1MemoryCache:
             return None
     
     def set(self, key: str, value: Any, ttl_seconds: Optional[int] = None):
-        """设置缓存项"""
+        if _is_empty_value(value): return False
         with self.lock:
             if len(self.cache) >= self.max_size and key not in self.cache:
                 # 淘汰最久未使用的项
                 self.cache.popitem(last=False)
                 self.stats['evictions'] += 1
             
-            ttl = ttl_seconds or self.ttl_seconds
-            self.cache[key] = (value, time.time())
+            ttl = ttl_seconds if ttl_seconds is not None else self.ttl_seconds
+            self.cache[key] = (value, time.time(), ttl)
             self.cache.move_to_end(key)
+            return True
     
     def clear(self):
         """清空缓存"""
@@ -279,13 +292,16 @@ class L2DiskCache:
                 logger.warning(f"加载索引失败: {e}")
         return {}
     
-    def _save_index(self):
-        """保存索引"""
+    def _save_index(self) -> bool:
         try:
-            with open(self.index_file, 'w') as f:
+            _tmp = f"{self.index_file}.{__import__('os').getpid()}.tmp"
+            with open(_tmp, 'w') as f:
                 json.dump(self.index, f)
+            os.replace(_tmp, self.index_file)
+            return True
         except Exception as e:
             logger.error(f"保存索引失败: {e}")
+            return False
     
     def _get_file_path(self, key: str) -> str:
         """获取文件路径"""
@@ -304,9 +320,14 @@ class L2DiskCache:
                     
                     # 检查TTL
                     timestamp = self.index[key].get('timestamp', 0)
-                    if time.time() - timestamp < self.index[key].get('ttl', 3600):
-                        self.stats['hits'] += 1
-                        return data['value']
+                    _ttl = self.index[key].get('ttl', 3600)
+                    if time.time() - timestamp < _ttl:
+                        if _is_empty_value(data.get('value')):
+                            self._remove_key(key)
+                        else:
+                            self.stats['hits'] += 1
+                            self._last_remaining = max(0.0, _ttl - (time.time() - timestamp))
+                            return data['value']
                     else:
                         # 过期，删除
                         self._remove_key(key)
@@ -319,7 +340,7 @@ class L2DiskCache:
             return None
     
     def set(self, key: str, value: Any, ttl_seconds: int = 3600):
-        """设置缓存项"""
+        if _is_empty_value(value): return False
         with self.lock:
             file_path = self._get_file_path(key)
             
@@ -345,13 +366,12 @@ class L2DiskCache:
                     'file_path': file_path
                 }
                 
-                self._save_index()
-                
+                return self._save_index()
             except Exception as e:
                 logger.error(f"写入缓存失败 {key}: {e}")
+                return False
     
-    def _remove_key(self, key: str):
-        """删除缓存项"""
+    def _remove_key(self, key: str) -> bool:
         if key in self.index:
             file_path = self._get_file_path(key)
             if os.path.exists(file_path):
@@ -359,7 +379,10 @@ class L2DiskCache:
                     os.remove(file_path)
                 except Exception as e:
                     logger.warning(f"删除缓存文件失败: {e}")
+                    return False  # 文件残留不删索引假装已删
             del self.index[key]
+            return self._save_index()
+        return False
     
     def _get_cache_size(self) -> int:
         """获取缓存大小"""
@@ -388,11 +411,12 @@ class L2DiskCache:
         
         self._save_index()
     
-    def clear(self):
-        """清空缓存"""
+    def clear(self) -> bool:
         with self.lock:
+            _ok = True
             for key in list(self.index.keys()):
-                self._remove_key(key)
+                _ok = self._remove_key(key) and _ok
+            return _ok and self._save_index()
     
     def get_stats(self) -> Dict[str, Any]:
         """获取统计信息"""
@@ -493,8 +517,7 @@ class IntelligentCache:
             access_time = (time.time() - start_time) * 1000
             self._record_access(key, "hit_l2", access_time)
             
-            # 提升到L1缓存
-            self.l1_cache.set(key, value)
+            self.l1_cache.set(key, value, ttl_seconds=getattr(self.l2_cache, '_last_remaining', None))
             return value, CacheLevel.L2_DISK.value
         
         # 缓存未命中
@@ -504,8 +527,7 @@ class IntelligentCache:
     
     def set(self, key: str, value: Any, ttl_seconds: Optional[int] = None,
             preload_hints: Optional[List[str]] = None):
-        """设置缓存项"""
-        # 计算数据大小
+        if _is_empty_value(value): return False
         data_size = len(pickle.dumps(value))
         
         # 设置到L1缓存
@@ -614,8 +636,8 @@ class IntelligentCache:
                 f"预加载功能尚未实现真实数据加载器，键 '{key}' 存入了空占位标记。"
                 "请根据实际业务逻辑实现具体的数据获取逻辑。"
             )
-            self.l1_cache.set(key, None, ttl_seconds=1800)
-            self.preload_stats['hits'] += 1
+            # 无真实加载器:不存空占位、不编造hits,记skipped
+            self.preload_stats['skipped'] += 1
 
         except Exception as e:
             logger.error(f"预加载失败 {key}: {e}")

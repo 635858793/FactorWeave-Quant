@@ -403,7 +403,9 @@ class IncrementalSchedulerConfigWidget(QWidget):
                 row = self.task_table.rowCount()
                 self.task_table.insertRow(row)
                 
-                self.task_table.setItem(row, 0, QTableWidgetItem(task.get('name', '')))
+                _name_item = QTableWidgetItem(task.get('name', ''))
+                _name_item.setData(Qt.UserRole, task.get('task_id'))
+                self.task_table.setItem(row, 0, _name_item)
                 
                 schedule_type = task.get('schedule_type')
                 schedule_type_text = self._get_schedule_type_text(schedule_type)
@@ -523,11 +525,7 @@ class IncrementalSchedulerConfigWidget(QWidget):
             return
         
         task_name = name_item.text()
-        task_id = None
-        for tid, task in self.tasks.items():
-            if task.get('name') == task_name:
-                task_id = tid
-                break
+        task_id = name_item.data(Qt.UserRole)
         
         if task_id:
             dialog = IncrementalTaskDialog(self.scheduler, task_id, parent=self)
@@ -547,11 +545,7 @@ class IncrementalSchedulerConfigWidget(QWidget):
             return
         
         task_name = name_item.text()
-        task_id = None
-        for tid, task in self.tasks.items():
-            if task.get('name') == task_name:
-                task_id = tid
-                break
+        task_id = name_item.data(Qt.UserRole)
         
         if task_id:
             reply = QMessageBox.question(
@@ -593,11 +587,7 @@ class IncrementalSchedulerConfigWidget(QWidget):
             return
         
         task_name = name_item.text()
-        task_id = None
-        for tid, task in self.tasks.items():
-            if task.get('name') == task_name:
-                task_id = tid
-                break
+        task_id = name_item.data(Qt.UserRole)
         
         if task_id and self.scheduler:
             try:
@@ -780,19 +770,19 @@ class IncrementalTaskDialog(QDialog):
         
         try:
             existing_task_id = self.existing_task.get('task_id') if self.existing_task else None
-            if existing_task_id:
-                self.scheduler.remove_task(existing_task_id)
-            
+            _ex = self.existing_task or {}
             task_id = self.scheduler.create_scheduled_task(
-                name=name,
-                symbols=symbols,
-                schedule_type=schedule_type,
-                schedule_time=schedule_time,
+                name=name, symbols=symbols,
+                data_type=_ex.get('data_type', "K线数据"),
+                frequency=_ex.get('frequency', "日线"),
+                schedule_type=schedule_type, schedule_time=schedule_time,
                 schedule_days=schedule_days,
                 incremental_days=self.incremental_days_spin.value(),
                 gap_threshold=self.gap_threshold_spin.value(),
-                enabled=self.enabled_cb.isChecked()
-            )
+                download_strategy=_ex.get('download_strategy'),
+                enabled=self.enabled_cb.isChecked())
+            if existing_task_id and not self.scheduler.remove_task(existing_task_id):
+                QMessageBox.warning(self, "部分失败", "新任务已创建,但旧任务删除失败,请手动删除旧任务")
             
             self.task_id = task_id
             self.accept()

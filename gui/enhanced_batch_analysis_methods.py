@@ -406,7 +406,8 @@ class EnhancedBatchAnalysisMixin:
                 if stock_service and hasattr(stock_service, 'get_kline_data'):
                     data = stock_service.get_kline_data(stock_code, period, count)
                     import time
-                    self._kline_cache[cache_key] = (data, time.time())
+                    if data is not None and not (hasattr(data, 'empty') and data.empty):
+                        self._kline_cache[cache_key] = (data.copy() if hasattr(data, 'copy') else data, time.time())
                     return data
         except Exception as e:
             logger.warning(f"获取K线数据失败: {stock_code}: {str(e)}")
@@ -564,7 +565,7 @@ class EnhancedBatchAnalysisMixin:
             strategy = str(meta.get('name') or getattr(strategy, 'plugin_type', '')
                            or getattr(strategy, 'strategy_id', '') or strategy)
 
-        if "MA" in strategy or "均线" in strategy:
+        if "MACD" not in strategy and ("MA" in strategy or "均线" in strategy):  # MACD含MA, 先排除防走均线分支
             data['signal'] = 0
             if 'ma5' in data.columns and 'ma20' in data.columns:
                 data.loc[data['ma5'] > data['ma20'], 'signal'] = 1
@@ -572,7 +573,7 @@ class EnhancedBatchAnalysisMixin:
 
         elif "MACD" in strategy:
             data['signal'] = 0
-            if 'macd' in data.columns and 'signal' in data.columns:
+            if 'macd' in data.columns and 'macd_signal' in data.columns:  # 原查signal恒真(mac d_signal缺失KeyError被吞)
                 data.loc[data['macd'] > data['macd_signal'], 'signal'] = 1
                 data.loc[data['macd'] < data['macd_signal'], 'signal'] = -1
 

@@ -323,17 +323,17 @@ class CTPMarketInterface:
                 logger.warning("ctpbee未安装，无法订阅真实行情")
                 return False
 
+            _ok = 0
             with self._data_lock:
                 for symbol in symbols:
-                    self._subscriptions.add(symbol)
                     try:
                         self._api.action.subscribe(symbol)
-                        logger.debug(f"订阅合约成功: {symbol}")
+                        self._subscriptions.add(symbol)  # 成功后才登记
+                        _ok += 1
                     except Exception as e:
                         logger.warning(f"订阅合约失败: {symbol}, {e}")
-
-            logger.info(f"CTP行情订阅成功: {len(symbols)} 个合约")
-            return True
+            logger.info(f"CTP行情订阅成功: {_ok}/{len(symbols)} 个合约")
+            return _ok > 0 and _ok == len(symbols)
 
         except Exception as e:
             logger.error(f"订阅CTP行情失败: {e}")
@@ -352,12 +352,23 @@ class CTPMarketInterface:
         try:
             logger.info(f"取消订阅CTP行情: {symbols}")
 
+            if not self._api or not CTP_AVAILABLE:
+                logger.warning("CTP API不可用,退订未确认")
+                return False
+            _ok = 0
             with self._data_lock:
                 for symbol in symbols:
-                    self._subscriptions.discard(symbol)
-
-            logger.info(f"CTP行情取消订阅成功: {len(symbols)} 个合约")
-            return True
+                    try:
+                        _unsub = getattr(self._api.action, 'unsubscribe', None)
+                        if _unsub is None:
+                            raise RuntimeError('unsubscribe not supported by api')
+                        _unsub(symbol)
+                        self._subscriptions.discard(symbol)
+                        _ok += 1
+                    except Exception as e:
+                        logger.warning(f"退订合约失败: {symbol}, {e}")
+            logger.info(f"CTP行情取消订阅成功: {_ok}/{len(symbols)} 个合约")
+            return _ok > 0 and _ok == len(symbols)
 
         except Exception as e:
             logger.error(f"取消订阅CTP行情失败: {e}")

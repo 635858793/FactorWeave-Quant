@@ -296,6 +296,17 @@ async def get_node_stats(api_key: str = Depends(verify_api_key), executor: TaskE
     )
 
 
+@app.post("/api/v1/task/{task_id}/cancel")
+async def cancel_task(task_id: str, api_key: str = Depends(verify_api_key), executor: TaskExecutor = Depends(get_task_executor)):
+    """远程取消: 以执行器回执为准, 运行中只报 cancelling 未确认。"""
+    result = executor.cancel_task(task_id)
+    if result.get("status") == "not_found":
+        raise HTTPException(status_code=404, detail=f"任务不存在: {task_id}")
+    return APIResponse(success=bool(result.get("cancelled")),
+        message="取消已请求(运行中未确认)" if result.get("status")=="cancelling" else ("已取消" if result.get("cancelled") else "任务已终态,未取消"),
+        data=result)
+
+
 @app.post("/api/v1/node/shutdown")
 async def shutdown_node(api_key: str = Depends(verify_api_key)):
     """关闭节点（需要API密钥）"""
@@ -305,19 +316,29 @@ async def shutdown_node(api_key: str = Depends(verify_api_key)):
     import asyncio
     asyncio.create_task(_shutdown())
 
+    import os as _os
+    _standalone = _os.environ.get('FACTOR_NODE_STANDALONE')=='1'
     return APIResponse(
-        success=True,
-        message="节点正在关闭...",
-        data={"shutdown_in_seconds": 5}
+        success=False,
+        message="关闭已受理(accepted), 排空后退出, 非已关闭" if _standalone else "调度器停止已请求; 嵌入式宿主退出不受支持(unsupported), 节点进程不会自行退出",
+        data={"status": "accepted" if _standalone else "scheduler_stopping_host_exit_unsupported", "shutdown_in_seconds": 5, "standalone": _standalone}
     )
 
 
 async def _shutdown():
-    """延迟关闭"""
-    import asyncio
+    """延迟关闭: 先停调度排空, 再请求宿主退出(不 sys.exit 杀嵌入宿主)"""
+    import asyncio, os, signal
+    try:
+        from distributed_node.task_executor import TaskExecutor
+        _ex=globals().get('_task_executor')
+        if _ex is not None:
+            _ex.stop_scheduler()
+    except Exception:
+        pass
     await asyncio.sleep(5)
-    import sys
-    sys.exit(0)
+    # 仅独立进程形态发 SIGTERM 走宿主优雅退出; 嵌入式由宿主决定
+    if os.environ.get('FACTOR_NODE_STANDALONE')=='1':
+        os.kill(os.getpid(), signal.SIGTERM)
 
 
 # 错误处理器

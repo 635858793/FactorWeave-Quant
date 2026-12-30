@@ -850,8 +850,8 @@ class ExternalAlertChannelManagerDialog(BaseDialog):
         )
 
         self.init_ui()
+        self._init_config_persistence()  # 先持久化再回读,重开不显示未配置
         self.load_channels()
-        self._init_config_persistence()
 
     def _init_config_persistence(self):
         """初始化配置持久化"""
@@ -943,7 +943,12 @@ class ExternalAlertChannelManagerDialog(BaseDialog):
         layout.addWidget(close_button)
 
     def load_channels(self):
-        """加载渠道列表"""
+        """加载渠道列表并回读已保存配置"""
+        if self.config_persistence:
+            try:
+                self.channel_configs = self.config_persistence.load_all_configs() or {}
+            except Exception as e:
+                logger.error(f"回读渠道配置失败: {e}")
         self.channel_list.clear()
 
         channels = [
@@ -1012,9 +1017,8 @@ class ExternalAlertChannelManagerDialog(BaseDialog):
                 self, "保存失败", "渠道配置保存失败，请查看日志")
             return
         self.channel_configs[channel_type] = config
-        
-        if channel_type in ['desktop', 'sound']:
-            self._save_to_database(channel_type, config)
+        if channel_type in ['desktop', 'sound'] and not self._save_to_database(channel_type, config):
+            QMessageBox.warning(self, "部分保存失败", "渠道配置已保存，但数据库同步失败，桌面/声音通知可能未生效")
 
         self.on_channel_selected(self.channel_list.currentItem())
     
@@ -1051,11 +1055,14 @@ class ExternalAlertChannelManagerDialog(BaseDialog):
                 current_config.sound_warning = config.get('warning_sound', '低频提示音')
                 current_config.sound_info = config.get('info_sound', '轻微提示音')
             
-            db.save_notification_config(current_config)
+            ok = db.save_notification_config(current_config)
+            if ok is False:
+                return False
             logger.info(f"已保存 {channel_type} 配置到数据库")
-            
+            return True
         except Exception as e:
             logger.error(f"保存配置到数据库失败: {e}")
+            return False
 
     def delete_channel(self):
         """删除渠道"""
@@ -1073,17 +1080,18 @@ class ExternalAlertChannelManagerDialog(BaseDialog):
         )
 
         if reply == QMessageBox.Yes:
-            if self.config_persistence and not \
-                    self.config_persistence.delete_channel_config(
-                        channel_type):
+            if not self.config_persistence:
+                QMessageBox.warning(self, "删除失败", "配置持久化未初始化，未删除")
+                return
+            if not self.config_persistence.delete_channel_config(channel_type):
                 QMessageBox.warning(
                     self, "删除失败", "渠道配置删除失败，请查看日志")
                 return
             if channel_type in self.channel_configs:
                 del self.channel_configs[channel_type]
                 
-                if channel_type in ['desktop', 'sound']:
-                    self._disable_in_database(channel_type)
+                if channel_type in ['desktop', 'sound'] and not self._disable_in_database(channel_type):
+                    QMessageBox.warning(self, "部分删除失败", "渠道配置已删除，但数据库禁用失败")
 
             self.on_channel_selected(current_item)
     
@@ -1103,11 +1111,14 @@ class ExternalAlertChannelManagerDialog(BaseDialog):
             elif channel_type == 'sound':
                 current_config.sound_enabled = False
             
-            db.save_notification_config(current_config)
+            ok = db.save_notification_config(current_config)
+            if ok is False:
+                return False
             logger.info(f"已在数据库中禁用 {channel_type} 渠道")
-            
+            return True
         except Exception as e:
             logger.error(f"禁用渠道失败: {e}")
+            return False
 
     def export_config(self):
         """导出配置"""
@@ -1166,7 +1177,7 @@ class ExternalAlertChannelManagerDialog(BaseDialog):
                         QMessageBox.information(
                             self,
                             "导入成功",
-                            "配置已成功导入，请刷新查看"
+                            "配置已成功导入"
                         )
                         # 重新加载配置
                         self.load_channels()

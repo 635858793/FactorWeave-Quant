@@ -16,14 +16,9 @@ class ExecutionBenchmarks:
 
     def __init__(self):
         self.logger = logger.bind(module=self.__class__.__name__)
-    
-    @property
-    def logger(self):
-        """获取日志记录器"""
-        return logger
 
     def calculate_twap(self, kdata: pd.DataFrame, start_time: datetime,
-                       end_time: datetime) -> float:
+                       end_time: datetime) -> Optional[float]:
         """
         计算时间加权平均价格 (TWAP)
 
@@ -37,7 +32,7 @@ class ExecutionBenchmarks:
         """
         try:
             if kdata.empty:
-                return 0.0
+                return None
 
             # 确保数据按时间排序
             if 'datetime' in kdata.columns:
@@ -48,14 +43,14 @@ class ExecutionBenchmarks:
                 time_col = 'date'
             else:
                 self.logger.warning("K线数据缺少时间字段")
-                return 0.0
+                return None
 
             # 筛选时间范围内的数据
             mask = (kdata[time_col] >= start_time) & (kdata[time_col] <= end_time)
             filtered_data = kdata[mask].copy()
 
             if filtered_data.empty:
-                return 0.0
+                return None
 
             # 计算每个时间段的典型价格 (High + Low + Close) / 3
             if all(col in filtered_data.columns for col in ['high', 'low', 'close']):
@@ -64,8 +59,11 @@ class ExecutionBenchmarks:
                 typical_prices = filtered_data['close']
             else:
                 self.logger.warning("K线数据缺少价格字段")
-                return 0.0
+                return None
 
+            typical_prices = typical_prices[np.isfinite(typical_prices) & (typical_prices > 0)]
+            if typical_prices.empty:
+                return None
             # 计算时间权重（假设每个K线时间段相等）
             twap = typical_prices.mean()
 
@@ -74,10 +72,10 @@ class ExecutionBenchmarks:
 
         except Exception as e:
             self.logger.error(f"TWAP计算失败: {e}")
-            return 0.0
+            return None
 
     def calculate_vwap(self, kdata: pd.DataFrame, start_time: datetime,
-                       end_time: datetime) -> float:
+                       end_time: datetime) -> Optional[float]:
         """
         计算成交量加权平均价格 (VWAP)
 
@@ -91,7 +89,7 @@ class ExecutionBenchmarks:
         """
         try:
             if kdata.empty:
-                return 0.0
+                return None
 
             # 确保数据按时间排序
             if 'datetime' in kdata.columns:
@@ -102,14 +100,14 @@ class ExecutionBenchmarks:
                 time_col = 'date'
             else:
                 self.logger.warning("K线数据缺少时间字段")
-                return 0.0
+                return None
 
             # 筛选时间范围内的数据
             mask = (kdata[time_col] >= start_time) & (kdata[time_col] <= end_time)
             filtered_data = kdata[mask].copy()
 
             if filtered_data.empty:
-                return 0.0
+                return None
 
             # 检查必要字段
             if 'volume' not in filtered_data.columns:
@@ -123,13 +121,13 @@ class ExecutionBenchmarks:
                 typical_prices = filtered_data['close']
             else:
                 self.logger.warning("K线数据缺少价格字段")
-                return 0.0
+                return None
 
             # 计算VWAP = Σ(典型价格 × 成交量) / Σ(成交量)
             volumes = filtered_data['volume']
 
             # 过滤零成交量的数据
-            valid_mask = volumes > 0
+            valid_mask = (volumes > 0) & np.isfinite(volumes) & np.isfinite(typical_prices) & (typical_prices > 0)
             if not valid_mask.any():
                 self.logger.warning("所有数据成交量为零，使用TWAP替代")
                 return self.calculate_twap(kdata, start_time, end_time)
@@ -141,8 +139,8 @@ class ExecutionBenchmarks:
             total_value = (valid_prices * valid_volumes).sum()
             total_volume = valid_volumes.sum()
 
-            if total_volume == 0:
-                return 0.0
+            if not total_volume or not np.isfinite(total_volume):
+                return None
 
             vwap = total_value / total_volume
 
@@ -151,10 +149,10 @@ class ExecutionBenchmarks:
 
         except Exception as e:
             self.logger.error(f"VWAP计算失败: {e}")
-            return 0.0
+            return None
 
     def calculate_execution_deviation(self, execution_price: float,
-                                      benchmark_price: float) -> float:
+                                      benchmark_price: float) -> Optional[float]:
         """
         计算执行偏差
 
@@ -166,15 +164,16 @@ class ExecutionBenchmarks:
             float: 执行偏差（百分比）
         """
         try:
-            if benchmark_price == 0:
-                return 0.0
+            if not benchmark_price or not np.isfinite(benchmark_price) or benchmark_price <= 0 \
+                    or not np.isfinite(execution_price) or execution_price <= 0:
+                return None  # 无基准未知,不报0偏差完美执行
 
             deviation = ((execution_price - benchmark_price) / benchmark_price) * 100
             return float(deviation)
 
         except Exception as e:
             self.logger.error(f"执行偏差计算失败: {e}")
-            return 0.0
+            return None
 
     def calculate_implementation_shortfall(self, decision_price: float,
                                            execution_price: float,
@@ -191,11 +190,12 @@ class ExecutionBenchmarks:
             Dict[str, float]: 实施缺口分析结果
         """
         try:
-            if decision_price == 0 or shares == 0:
+            if not decision_price or not np.isfinite(decision_price) or decision_price <= 0 or not shares \
+                    or not np.isfinite(execution_price) or execution_price <= 0:
                 return {
-                    'implementation_shortfall': 0.0,
-                    'shortfall_bps': 0.0,
-                    'shortfall_amount': 0.0
+                    'implementation_shortfall': None,
+                    'shortfall_bps': None,
+                    'shortfall_amount': None
                 }
 
             # 计算实施缺口
@@ -220,9 +220,9 @@ class ExecutionBenchmarks:
         except Exception as e:
             self.logger.error(f"实施缺口计算失败: {e}")
             return {
-                'implementation_shortfall': 0.0,
-                'shortfall_bps': 0.0,
-                'shortfall_amount': 0.0
+                'implementation_shortfall': None,
+                'shortfall_bps': None,
+                'shortfall_amount': None
             }
 
     def calculate_market_impact(self, pre_trade_price: float,
@@ -242,11 +242,12 @@ class ExecutionBenchmarks:
             Dict[str, float]: 市场冲击分析结果
         """
         try:
-            if pre_trade_price == 0 or avg_daily_volume == 0:
+            if not pre_trade_price or not np.isfinite(pre_trade_price) or pre_trade_price <= 0 or not avg_daily_volume \
+                    or not np.isfinite(post_trade_price) or post_trade_price <= 0:
                 return {
-                    'market_impact': 0.0,
-                    'impact_bps': 0.0,
-                    'participation_rate': 0.0
+                    'market_impact': None,
+                    'impact_bps': None,
+                    'participation_rate': None
                 }
 
             # 计算价格冲击
@@ -270,9 +271,9 @@ class ExecutionBenchmarks:
         except Exception as e:
             self.logger.error(f"市场冲击计算失败: {e}")
             return {
-                'market_impact': 0.0,
-                'impact_bps': 0.0,
-                'participation_rate': 0.0
+                'market_impact': None,
+                'impact_bps': None,
+                'participation_rate': None
             }
 
     def get_benchmark_prices(self, symbol: str, start_time: datetime,
@@ -303,12 +304,12 @@ class ExecutionBenchmarks:
             if kdata is None or kdata.empty:
                 self.logger.warning(f"无法获取{symbol}的K线数据")
                 return {
-                    'twap': 0.0,
-                    'vwap': 0.0,
-                    'open': 0.0,
-                    'close': 0.0,
-                    'high': 0.0,
-                    'low': 0.0
+                    'twap': None,
+                    'vwap': None,
+                    'open': None,
+                    'close': None,
+                    'high': None,
+                    'low': None
                 }
 
             # 计算各种基准价格
@@ -319,10 +320,16 @@ class ExecutionBenchmarks:
             first_row = kdata.iloc[0] if len(kdata) > 0 else None
             last_row = kdata.iloc[-1] if len(kdata) > 0 else None
 
-            open_price = float(first_row['open']) if first_row is not None and 'open' in first_row else 0.0
-            close_price = float(last_row['close']) if last_row is not None and 'close' in last_row else 0.0
-            high_price = float(kdata['high'].max()) if 'high' in kdata.columns else 0.0
-            low_price = float(kdata['low'].min()) if 'low' in kdata.columns else 0.0
+            def _pos(v):
+                try:
+                    v = float(v)
+                except (TypeError, ValueError):
+                    return None
+                return v if np.isfinite(v) and v > 0 else None
+            open_price = _pos(first_row['open']) if first_row is not None and 'open' in first_row else None
+            close_price = _pos(last_row['close']) if last_row is not None and 'close' in last_row else None
+            high_price = _pos(kdata['high'].max()) if 'high' in kdata.columns else None
+            low_price = _pos(kdata['low'].min()) if 'low' in kdata.columns else None
 
             result = {
                 'twap': twap,
@@ -333,18 +340,18 @@ class ExecutionBenchmarks:
                 'low': low_price
             }
 
-            self.logger.info(f"基准价格计算完成: {symbol}, TWAP={twap:.4f}, VWAP={vwap:.4f}")
+            self.logger.info(f"基准价格计算完成: {symbol}, TWAP={twap}, VWAP={vwap}")
             return result
 
         except Exception as e:
             self.logger.error(f"基准价格获取失败: {e}")
             return {
-                'twap': 0.0,
-                'vwap': 0.0,
-                'open': 0.0,
-                'close': 0.0,
-                'high': 0.0,
-                'low': 0.0
+                'twap': None,
+                'vwap': None,
+                'open': None,
+                'close': None,
+                'high': None,
+                'low': None
             }
 
 # 全局实例

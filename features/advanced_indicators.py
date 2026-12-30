@@ -122,7 +122,8 @@ def create_pattern_recognition_features(df):
 
     # 替换可能的NaN（当极差为0时）
     df_new.replace([np.inf, -np.inf], np.nan, inplace=True)
-    df_new.fillna(0, inplace=True)
+    # 缺失OHLC保留NaN未知,禁止编成0价十字星;相对列缺失亦保留
+    _valid = df_new[required_cols].notna().all(axis=1) & (df_new['total_range']>0)
 
     # 下降趋势检测（用于锤子线前提条件）
     df_new['is_downtrend'] = ((df_new['close'] < df_new['close'].shift(1)) &
@@ -136,7 +137,7 @@ def create_pattern_recognition_features(df):
                            (df_new['is_downtrend'])).astype(int)
 
     # 十字星 (极小实体，上下影线均存在)
-    df_new['is_doji'] = (df_new['rel_body_size'] < 0.1).astype(int)
+    df_new['is_doji'] = ((df_new['rel_body_size'] < 0.1) & _valid).astype(int)
 
     # 蜻蜓十字星：长下影线，几乎无上影线
     df_new['is_dragonfly_doji'] = (df_new['rel_body_size'] < 0.1) & \
@@ -248,18 +249,21 @@ def create_market_regime_features(df):
     dx = 100 * np.abs(plus_di - minus_di) / (plus_di + minus_di).replace(0, np.nan)
     df['adx'] = dx.rolling(window=14).mean()
 
-    # 市场状态分类
-    df['market_regime'] = 'sideways'  # 默认横盘
-    df.loc[(df['adx'] > 25) & (plus_di > minus_di), 'market_regime'] = 'uptrend'  # 上升趋势
-    df.loc[(df['adx'] > 25) & (plus_di < minus_di), 'market_regime'] = 'downtrend'  # 下降趋势
-    df.loc[df['volatility_20'] > df['volatility_20'].rolling(window=60).mean() * 1.5, 'market_regime'] = 'high_volatility'  # 高波动
+    # 市场状态分类:warmup/ADX或波动率NaN未知,不编造横盘标签喂特征工程
+    _known = df['adx'].notna() & plus_di.notna() & minus_di.notna() & df['volatility_20'].notna()
+    df['market_regime'] = 'unknown'
+    df.loc[_known, 'market_regime'] = 'sideways'
+    df.loc[_known & (df['adx'] > 25) & (plus_di > minus_di), 'market_regime'] = 'uptrend'
+    df.loc[_known & (df['adx'] > 25) & (plus_di < minus_di), 'market_regime'] = 'downtrend'
+    _vol_base = df['volatility_20'].rolling(window=60).mean()
+    df.loc[_known & _vol_base.notna() & (df['volatility_20'] > _vol_base * 1.5), 'market_regime'] = 'high_volatility'
 
     # 支撑阻力位
     df['resistance'] = df['high'].rolling(window=20).max()
     df['support'] = df['low'].rolling(window=20).min()
 
     # 价格相对位置
-    df['price_position'] = (df['close'] - df['support']) / (df['resistance'] - df['support'])
+    df['price_position'] = (df['close'] - df['support']) / (df['resistance'] - df['support']).replace(0, np.nan)
 
     return df
 

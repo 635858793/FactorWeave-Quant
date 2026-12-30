@@ -162,8 +162,12 @@ class RecommendationFusionEngine:
             bettafish_recs = self._convert_bettafish_signals_to_recommendations(bettafish_signals)
             
             # 创建股票到推荐的映射
-            stock_to_traditional = {rec['stock_code']: rec for rec in traditional_recs}
-            stock_to_bettafish = {rec['stock_code']: rec for rec in bettafish_recs}
+            stock_to_traditional = {}
+            for rec in traditional_recs:
+                _c=rec['stock_code']; stock_to_traditional[_c]=max([stock_to_traditional.get(_c),rec],key=lambda r:(r.get('score') or 0) if r else -1)
+            stock_to_bettafish = {}
+            for rec in bettafish_recs:
+                _c=rec['stock_code']; stock_to_bettafish[_c]=max([stock_to_bettafish.get(_c),rec],key=lambda r:(r.get('score') or 0) if r else -1)
             
             # 获取所有股票代码
             all_stocks = set(stock_to_traditional.keys()) | set(stock_to_bettafish.keys())
@@ -177,13 +181,13 @@ class RecommendationFusionEngine:
                 if traditional_rec and bettafish_rec:
                     # 如果两者都有，则融合
                     fused_rec = self._fuse_single_recommendation(traditional_rec, bettafish_rec)
-                    fused_recommendations.append(fused_rec)
+                    fused_rec['coverage']=1.0; fused_recommendations.append(fused_rec)
                 elif traditional_rec:
                     # 只有传统推荐
-                    fused_recommendations.append(traditional_rec)
+                    fused_recommendations.append({**traditional_rec,'coverage':0.5,'single_source':True})
                 elif bettafish_rec:
                     # 只有BettaFish推荐
-                    fused_recommendations.append(bettafish_rec)
+                    fused_recommendations.append({**bettafish_rec,'coverage':0.5,'single_source':True})
             
             # 按分数排序
             fused_recommendations.sort(key=lambda x: x.get('score', 0), reverse=True)
@@ -192,7 +196,10 @@ class RecommendationFusionEngine:
             
         except Exception as e:
             logger.error(f"推荐融合失败: {e}")
-            return traditional_recs or bettafish_signals  # 返回任一可用的推荐
+            self.last_fusion_error = str(e)
+            _fallback = traditional_recs or bettafish_signals
+            return [{**r, 'degraded': True, 'degraded_reason': 'fusion_failed'}
+                    if isinstance(r, dict) else r for r in (_fallback or [])]
             
     def _convert_bettafish_signals_to_recommendations(self, signals: List[Dict]) -> List[Dict]:
         """将BettaFish信号转换为推荐格式"""
@@ -213,11 +220,11 @@ class RecommendationFusionEngine:
                 'confidence': None,
                 'agreement_score': signal.get('score', signal.get('confidence')) or 0.0,
                 'confidence_calibrated': False,
-                'recommendation_type': signal.get('signal_type', 'HOLD'),
+                'recommendation_type': signal.get('signal_type') or signal.get('recommendation_type') or 'UNKNOWN',
                 'metadata': {
                     'source': 'bettafish',
                     'signal_strength': signal.get('strength') or 0.0,
-                    'risk_level': signal.get('risk_level', 'MEDIUM'),
+                    'risk_level': signal.get('risk_level') or 'UNKNOWN',
                     'agents_consensus': signal.get('agents_consensus', {})
                 }
             }
@@ -236,12 +243,10 @@ class RecommendationFusionEngine:
             confidence = signal.get('score', signal.get('confidence')) or 0.0
             
             # 风险级别调整
-            risk_level = signal.get('risk_level', 'MEDIUM')
-            risk_factor = {
-                'LOW': 1.2,      # 低风险增加分数
-                'MEDIUM': 1.0,   # 中风险保持不变
-                'HIGH': 0.7      # 高风险降低分数
-            }.get(risk_level, 1.0)
+            risk_level = signal.get('risk_level') or (signal.get('metadata') or {}).get('risk_level')
+            # 未知风险按最高风险折扣,不落MEDIUM中性
+            risk_factor = {'LOW': 1.2, 'MEDIUM': 1.0, 'HIGH': 0.7}.get(
+                str(risk_level).upper() if risk_level else '', 0.7)
             
             # 共识度调整
             agents_consensus = signal.get('agents_consensus', {})
@@ -264,15 +269,16 @@ class RecommendationFusionEngine:
     def _fuse_single_recommendation(self, traditional_rec: Dict, bettafish_rec: Dict) -> Dict:
         """融合单个推荐"""
         try:
-            # 计算加权分数
-            traditional_score = traditional_rec.get('score', 0.5)
-            bettafish_score = bettafish_rec.get('score', 0.5)
-            
-            # 融合分数
-            fused_score = (
-                traditional_score * self.weights['traditional'] +
-                bettafish_score * self.weights['bettafish']
-            )
+            # 计算加权分数:缺失一路不补0.5中性分,按在场一路归一权重
+            traditional_score = traditional_rec.get('score')
+            bettafish_score = bettafish_rec.get('score')
+            _present = [(sc, self.weights[k]) for sc, k in
+                        ((traditional_score, 'traditional'),
+                         (bettafish_score, 'bettafish'))
+                        if isinstance(sc, (int, float)) and sc > 0]  # 零分=无信号,不占权重分母
+            _wsum = sum(w for _, w in _present)
+            fused_score = (sum(sc * w for sc, w in _present) / _wsum
+                           if _present and _wsum > 0 else 0.0)
             
             # 选择置信度较高的原因
             reason = bettafish_rec.get('reason', traditional_rec.get('reason', ''))
@@ -288,6 +294,10 @@ class RecommendationFusionEngine:
                 'source': 'hybrid',
                 'traditional_score': traditional_score,
                 'bettafish_score': bettafish_score,
+                'missing_scores': [k for sc, k in
+                                   ((traditional_score, 'traditional'),
+                                    (bettafish_score, 'bettafish'))
+                                   if not (isinstance(sc, (int, float)) and sc > 0)],
                 'traditional_metadata': traditional_rec.get('metadata', {}),
                 'bettafish_metadata': bettafish_rec.get('metadata', {})
             }
@@ -393,7 +403,7 @@ class ResultComparisonAnalyzer:
                 
             recommendation = {
                 'stock_code': stock_code,
-                'score': signal.get('strength', 0.5),
+                'score': signal.get('strength') or 0.0,  # 缺失不补中性分
                 'recommendation_type': signal.get('signal_type', 'HOLD')
             }
             
@@ -406,7 +416,7 @@ class ResultComparisonAnalyzer:
         """计算一致性分数"""
         try:
             if not traditional_recs or not bettafish_recs:
-                return 0.5  # 缺乏数据时返回中性分数
+                return None  # 无数据不编造中性一致性
                 
             # 获取排序后的股票列表
             traditional_stocks = [rec['stock_code'] for rec in sorted(traditional_recs, key=lambda x: x.get('score', 0), reverse=True)]
@@ -415,7 +425,7 @@ class ResultComparisonAnalyzer:
             # 计算前10个股票的交集比例
             top_n = min(10, len(traditional_stocks), len(bettafish_stocks))
             if top_n == 0:
-                return 0.5
+                return None
                 
             intersection = set(traditional_stocks[:top_n]) & set(bettafish_stocks[:top_n])
             consistency = len(intersection) / top_n
@@ -424,7 +434,7 @@ class ResultComparisonAnalyzer:
             
         except Exception as e:
             logger.error(f"计算一致性分数失败: {e}")
-            return 0.5
+            return None
             
     def _analyze_stock_differences(self, traditional_recs: List[Dict], 
                                  bettafish_recs: List[Dict]) -> Dict[str, List[str]]:
@@ -706,9 +716,13 @@ class HybridRecommendationEngine(BaseService):
             bettafish_task = self._get_bettafish_recommendations(user_id, stock_codes, context)
             
             # 等待所有任务完成
-            traditional_result, bettafish_result = await asyncio.gather(
+            (traditional_result, _trad_status, _trad_err), \
+                (bettafish_result, _bf_status, _bf_err) = await asyncio.gather(
                 traditional_task, bettafish_task
             )
+            _source_status = {'traditional': _trad_status, 'bettafish': _bf_status}
+            _errors = [{'source': k, 'message': v} for k, v in
+                       (('traditional', _trad_err), ('bettafish', _bf_err)) if v]
             
             # 融合推荐结果
             hybrid_recommendations = self.fusion_algorithm.fuse_recommendations(
@@ -736,7 +750,25 @@ class HybridRecommendationEngine(BaseService):
                 user_id, hybrid_recommendations, request_id, processing_time
             )
             owner=(self.pending_requests.pop(request_id,{}) or {}).get('owner_id')
-            self._results[request_id]={'owner_id':owner,'expires':time.time()+600,'result':{'user_id':user_id,'recommendations':hybrid_recommendations,'processing_time':processing_time,'timestamp':completion_event.timestamp}}
+            _fusion_err = getattr(self.fusion_algorithm, 'last_fusion_error', None)
+            if _fusion_err:
+                _errors.append({'source': 'fusion', 'message': _fusion_err})
+                self.fusion_algorithm.last_fusion_error = None
+            _has_items = bool(hybrid_recommendations)
+            _any_error = bool(_errors) or 'error' in _source_status.values() \
+                or 'unavailable' in _source_status.values()
+            if _any_error and not _has_items:
+                _status = 'error'
+            elif _any_error and _has_items:
+                _status = 'partial'
+            elif not _has_items:
+                _status = 'empty'
+            elif not validation_result.is_valid:
+                _status = 'degraded'
+            else:
+                _status = 'ok'
+            _degraded = _status in ('partial', 'degraded', 'error')
+            self._results[request_id]={'owner_id':owner,'expires':time.time()+600,'result':{'user_id':user_id,'recommendations':hybrid_recommendations,'processing_time':processing_time,'timestamp':completion_event.timestamp,'status':_status,'degraded':bool(_degraded),'errors':_errors,'source_status':_source_status,'data_available':_has_items,'traditional_count':len(traditional_result or []),'bettafish_count':len(bettafish_result or [])}}
             # prune expired
             now=time.time(); self._results={k:v for k,v in self._results.items() if v['expires']>now}
             self.event_bus.publish(completion_event)
@@ -757,7 +789,14 @@ class HybridRecommendationEngine(BaseService):
             # 更新错误指标
             await self._update_cache_metrics("main", "get", False, error=str(e))
             
-            self.pending_requests.pop(event.request_id,None)
+            _owner=(self.pending_requests.pop(event.request_id,{}) or {}).get('owner_id')
+            self._results[event.request_id]={'owner_id':_owner,'expires':time.time()+600,
+                'result':{'user_id':event.user_id,'recommendations':[],
+                          'processing_time':None,'timestamp':time.time(),
+                          'status':'error','degraded':True,
+                          'errors':[{'source':'hybrid','message':str(e)}],
+                          'source_status':{},'data_available':False,
+                          'traditional_count':0,'bettafish_count':0}}
             error_event = HybridRecommendationErrorEvent(
                 event.request_id, e, {'user_id': event.user_id}
             )
@@ -771,11 +810,11 @@ class HybridRecommendationEngine(BaseService):
             # 尝试从缓存获取
             cached_result = await self._get_cached_traditional_recommendations(user_id, context, stock_codes or [])
             if cached_result:
-                return cached_result
+                return cached_result, 'ok', None
                 
             if not self.traditional_engine:
                 logger.warning("传统推荐引擎未初始化")
-                return []
+                return [], 'unavailable', 'traditional_engine_not_initialized'
                 
             # 获取推荐
             recommendations = await self.traditional_engine.get_recommendations(
@@ -787,14 +826,21 @@ class HybridRecommendationEngine(BaseService):
             # 转换为字典格式
             result = [self._convert_recommendation_to_dict(rec) for rec in recommendations]
             
-            # 缓存结果
-            await self._cache_traditional_recommendations(user_id, context, stock_codes or [], result)
-            
-            return result
+            # 缓存结果(空不缓存)
+            if result:
+                await self._cache_traditional_recommendations(user_id, context, stock_codes or [], result)
+            _eng_status = getattr(self.traditional_engine, 'last_recommendation_status', None)
+            if _eng_status == 'error' and not result:
+                return result, 'error', getattr(
+                    self.traditional_engine, 'last_recommendation_error', 'traditional_error')
+            if _eng_status in ('partial', 'degraded_popular_fallback'):
+                return result, 'degraded', getattr(
+                    self.traditional_engine, 'last_recommendation_error', None)
+            return result, ('ok' if result else 'empty'), None
             
         except Exception as e:
             logger.error(f"获取传统推荐失败: {e}")
-            return []
+            return [], 'error', str(e)
             
     async def _get_bettafish_recommendations(self, user_id: str, 
                                            stock_codes: List[str], 
@@ -804,11 +850,11 @@ class HybridRecommendationEngine(BaseService):
             # 尝试从缓存获取
             cached_result = await self._get_cached_bettafish_signals(user_id, stock_codes or [], context)
             if cached_result:
-                return cached_result
+                return cached_result, 'ok', None
                 
             if not self.bettafish_agent:
                 logger.warning("BettaFish智能体未初始化")
-                return []
+                return [], 'unavailable', 'bettafish_agent_not_initialized'
                 
             # 获取交易信号
             signals = await self.bettafish_agent.get_trading_signals(
@@ -819,14 +865,18 @@ class HybridRecommendationEngine(BaseService):
             # 转换为字典格式
             result = [self._convert_signal_to_dict(signal) for signal in signals]
             
-            # 缓存结果
-            await self._cache_bettafish_signals(user_id, stock_codes or [], result)
-            
-            return result
+            if result:
+                await self._cache_bettafish_signals(user_id, stock_codes or [], result)
+            _bf_err = getattr(self.bettafish_agent, 'last_signal_error', None)
+            if _bf_err and not result:
+                return result, 'error', _bf_err
+            if _bf_err:
+                return result, 'degraded', _bf_err
+            return result, ('ok' if result else 'empty'), None
             
         except Exception as e:
             logger.error(f"获取BettaFish推荐失败: {e}")
-            return []
+            return [], 'error', str(e)
             
     def _convert_recommendation_to_dict(self, recommendation: Recommendation) -> Dict:
         """将推荐对象转换为字典"""
@@ -835,7 +885,9 @@ class HybridRecommendationEngine(BaseService):
             'score': recommendation.score,
             'reason': recommendation.explanation,
             'confidence': recommendation.confidence,
-            'recommendation_type': recommendation.reason.value,  # 使用推荐原因作为类型
+            'recommendation_type': recommendation.reason.value,
+            'agreement_score': getattr(recommendation, 'agreement_score', None),
+            'confidence_calibrated': getattr(recommendation, 'confidence_calibrated', False),
             'metadata': recommendation.metadata
         }
         
@@ -845,7 +897,10 @@ class HybridRecommendationEngine(BaseService):
             'stock_code': signal.stock_code,
             'score': getattr(signal, 'score', None),
             'strength': signal.strength,
-            'reason': signal.reasoning.get('summary', ''),
+            'reason': signal.reasoning.get('summary', '') if isinstance(signal.reasoning, dict) else str(signal.reasoning or ''),
+            'reasoning': signal.reasoning.get('summary', '') if isinstance(signal.reasoning, dict) else str(signal.reasoning or ''),
+            'signal_type': signal.signal_type,
+            'risk_level': signal.risk_level,
             'confidence': None,
             'confidence_source': getattr(signal, 'confidence_source', 'agent_rule_prior_uncalibrated'),
             'confidence_calibrated': False,
@@ -908,16 +963,23 @@ class HybridRecommendationEngine(BaseService):
         _pend=self.pending_requests.get(request_id)
         if owner_id is not None and _pend is not None and _pend.get('owner_id') != owner_id:
             return None  # R5 等待路径同样查owner
-        if request_id not in self.pending_requests and timeout<=10:
-            return None  # unknown/finished-and-expired: caller maps to 404, not 504
+        if request_id not in self.pending_requests:
+            return None  # unknown id 快速返回,不干等满超时冒充504
         result_event = await self._wait_for_recommendation_completion(request_id, timeout)
         
         if result_event:
+            _stored=self._results.get(request_id)
+            if _stored and _stored['expires']>time.time():
+                if owner_id is None or _stored.get('owner_id') == owner_id:
+                    return _stored['result']
             return {
                 'user_id': result_event.user_id,
                 'recommendations': result_event.hybrid_recommendations,
                 'processing_time': result_event.processing_time,
-                'timestamp': result_event.timestamp
+                'timestamp': result_event.timestamp,
+                'status': 'ok' if result_event.hybrid_recommendations else 'empty',
+                'degraded': False, 'errors': [], 'source_status': {},
+                'data_available': bool(result_event.hybrid_recommendations),
             }
         else:
             logger.warning(f"获取推荐结果超时: {request_id}")
@@ -946,9 +1008,23 @@ class HybridRecommendationEngine(BaseService):
                 result = completion_event
                 event.set()
                 
-        # 订阅完成事件 (R242-B-001: 改订阅类, 匹配发布端类名)
+        async def on_error(error_event):
+            nonlocal result
+            if getattr(error_event, 'request_id', None) == request_id:
+                _r = (self._results.get(request_id) or {}).get('result') or {}
+                result = HybridRecommendationCompletedEvent(
+                    _r.get('user_id'), [], request_id, _r.get('processing_time'))
+                event.set()
         self.event_bus.subscribe(HybridRecommendationCompletedEvent, on_completion)
-        
+        self.event_bus.subscribe(HybridRecommendationErrorEvent, on_error)
+        # 订阅后复查已存结果: 完成事件落在查结果与订阅之间不丢失
+        _stored = self._results.get(request_id)
+        if _stored and _stored.get('expires', 0) > time.time():
+            _r = _stored.get('result') or {}
+            result = HybridRecommendationCompletedEvent(
+                _r.get('user_id'), _r.get('recommendations'),
+                request_id, _r.get('processing_time'))
+            event.set()
         try:
             # 等待事件触发或超时
             await asyncio.wait_for(event.wait(), timeout=timeout)
@@ -959,6 +1035,10 @@ class HybridRecommendationEngine(BaseService):
         finally:
             # 取消订阅 (R242-B-001: 与订阅端类名一致)
             self.event_bus.unsubscribe(HybridRecommendationCompletedEvent, on_completion)
+            try:
+                self.event_bus.unsubscribe(HybridRecommendationErrorEvent, on_error)
+            except Exception:
+                pass
             
         return result
         
@@ -1359,7 +1439,7 @@ class HybridRecommendationEngine(BaseService):
             logger.error(f"缓存BettaFish信号失败: {e}")
             await self._update_cache_metrics("bettafish", "set", False, error=str(e))
             
-    async def warm_cache(self, user_ids: List[str] = None, stock_codes: List[str] = None) -> None:
+    async def warm_cache(self, user_ids: List[str] = None, stock_codes: List[str] = None) -> Dict[str, Any]:
         """
         缓存预热策略
         
@@ -1386,14 +1466,19 @@ class HybridRecommendationEngine(BaseService):
                 context = {'warmup': True, 'source': 'cache_warmup'}
                 warmup_tasks.append(self._preload_user_recommendations(user_id, context, stock_codes[:20]))
                 
-            # 并发执行预热任务
+            _results = []
             if warmup_tasks:
-                await asyncio.gather(*warmup_tasks, return_exceptions=True)
-                
-            logger.info(f"缓存预热完成，预热了 {len(user_ids[:10])} 个用户")
-            
+                _results = await asyncio.gather(*warmup_tasks, return_exceptions=True)
+            _failed = sum(1 for r in _results if isinstance(r, BaseException))
+            _warmed = len(_results) - _failed
+            logger.info(f"缓存预热完成，成功 {_warmed} 失败 {_failed}")
+            return {"success": _failed == 0 and _warmed > 0,
+                    "warmed_users": _warmed, "failed_users": _failed,
+                    "warmed_stocks": len(stock_codes[:20]) if _warmed else 0}
         except Exception as e:
             logger.error(f"缓存预热失败: {e}")
+            return {"success": False, "warmed_users": 0, "failed_users": 0,
+                    "warmed_stocks": 0, "error": str(e)}
             
     async def _get_popular_users(self) -> List[str]:
         """
@@ -1510,15 +1595,16 @@ class HybridRecommendationEngine(BaseService):
             context: 推荐上下文
             stock_codes: 股票代码列表
         """
-        try:
-            # 生成预热的混合推荐
-            await self.request_hybrid_recommendation(user_id, context, stock_codes)
-            
-            # 等待预热完成
-            await asyncio.sleep(0.1)  # 短暂延迟避免过载
-            
-        except Exception as e:
-            logger.debug(f"预热用户 {user_id} 推荐失败: {e}")
+        # 等结果真落 _results 且非空才计预热成功,不以发布事件冒充
+        _rid = await self.request_hybrid_recommendation(user_id, context, stock_codes)
+        for _ in range(50):
+            _entry = self._results.get(_rid)
+            if _entry:
+                if _entry['result'].get('recommendations'):
+                    return
+                raise RuntimeError(f"预热结果为空/降级: {user_id}")
+            await asyncio.sleep(0.1)
+        raise TimeoutError(f"预热超时未落结果: {user_id}")
             
     async def _invalidate_cache_by_pattern(self, pattern: str) -> int:
         """
@@ -1708,7 +1794,7 @@ class HybridRecommendationEngine(BaseService):
             logger.error(f"获取详细缓存统计失败: {e}")
             return {'error': str(e)}
             
-    async def clear_cache(self) -> None:
+    async def clear_cache(self) -> bool:
         """
         清空所有缓存
         
@@ -1716,18 +1802,15 @@ class HybridRecommendationEngine(BaseService):
             None
         """
         try:
-            # 清空多层缓存
-            if self.main_cache:
-                await self.main_cache.clear()
-                
-            if self.traditional_cache:
-                await self.traditional_cache.clear()
-                
-            if self.bettafish_cache:
-                await self.bettafish_cache.clear()
-                
-            if self.fusion_cache:
-                await self.fusion_cache.clear()
+            _results = []
+            for _c in (self.main_cache, self.traditional_cache, self.bettafish_cache, self.fusion_cache):
+                if _c is None:
+                    _results.append(False)  # 未初始化不报清空成功
+                else:
+                    _results.append(await _c.clear() is not False)
+            if not all(_results):
+                logger.error(f"混合缓存部分清空失败: {_results}")
+                return False
             
             # 重置缓存指标
             self.cache_metrics.clear()
@@ -1735,7 +1818,7 @@ class HybridRecommendationEngine(BaseService):
                 await self._initialize_cache_metrics()
                 
             logger.info("已清空所有缓存")
-            
+            return True
         except Exception as e:
             logger.error(f"清空缓存失败: {e}")
             raise

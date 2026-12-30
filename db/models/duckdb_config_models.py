@@ -409,10 +409,8 @@ class DuckDBConfigManager:
                 if profile.is_active and not old_profile.is_active:
                     conn.execute("UPDATE duckdb_config_profiles SET is_active = 0")
 
-                # 更新配置
                 profile.updated_at = datetime.now().isoformat()
-
-                conn.execute("""
+                _cur = conn.execute("""
                     UPDATE duckdb_config_profiles SET
                         profile_name = ?, description = ?, workload_type = ?,
                         memory_limit = ?, max_memory = ?, buffer_pool_size = ?, temp_memory_limit = ?,
@@ -443,7 +441,10 @@ class DuckDBConfigManager:
                     profile.http_timeout, profile.http_retries, profile.is_active, profile.is_default,
                     profile.updated_at, profile.id
                 ))
-
+                if _cur.rowcount == 0:
+                    conn.rollback()
+                    logger.error(f"更新零行(竞态删除): {profile.id}")
+                    return False
                 # 记录历史
                 self._record_history(profile.id, 'update', old_profile.to_json(), profile.to_json(), updated_by)
                 logger.info(f" 更新DuckDB配置配置文件: {profile.profile_name}")
@@ -458,15 +459,17 @@ class DuckDBConfigManager:
         try:
             db = UnifiedSQLiteAccess.get_instance(str(self.db_path))
             with db.get_connection() as conn:
-                # 取消所有活动配置
+                # 先验存在再切换,目标不存在不灭全部活动配置
+                _exists = conn.execute(
+                    "SELECT 1 FROM duckdb_config_profiles WHERE id = ?", (profile_id,)).fetchone()
+                if not _exists:
+                    logger.error(f"配置配置文件不存在: {profile_id}")
+                    return False
                 conn.execute("UPDATE duckdb_config_profiles SET is_active = 0")
-
-                # 激活指定配置
                 cursor = conn.execute(
                     "UPDATE duckdb_config_profiles SET is_active = 1, updated_at = ? WHERE id = ?",
                     (datetime.now().isoformat(), profile_id)
                 )
-
                 if cursor.rowcount > 0:
                     # 记录历史
                     profile = self.get_profile(profile_id)

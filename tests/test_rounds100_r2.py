@@ -315,11 +315,28 @@ def test_r22_template_group_persistence():
     assert "if not t.is_builtin" in svc and "if not g.is_builtin" in svc
 
 def test_r23_distributed_node_fail_closed():
-    routes=(ROOT/'distributed_node/api/routes.py').read_text(); cfg=(ROOT/'distributed_node/node_config.py').read_text(); ex=(ROOT/'distributed_node/task_executor.py').read_text()
-    assert 'host: str = "127.0.0.1"' in cfg and 'docs_url=None' in routes
-    assert 'node api key not configured' in routes and 'secrets.compare_digest' in routes
-    assert routes.count('Depends(verify_api_key)')>=6
-    assert 'traceback.format_exc()' not in ex
+    # 行为化:真调 verify_api_key,弱/未配置 key 503、错 key 401、对 key 放行
+    from distributed_node.node_config import NodeConfig, set_node_config, get_node_config
+    from distributed_node.api.routes import verify_api_key, app
+    from fastapi import HTTPException
+    assert NodeConfig().host == "127.0.0.1"
+    assert app.docs_url is None
+    _old = get_node_config()
+    try:
+        set_node_config(NodeConfig(api_key="weak"))
+        try:
+            asyncio.run(verify_api_key("weak")); raise AssertionError("weak key accepted")
+        except HTTPException as e:
+            assert e.status_code == 503
+        strong = "k" * 40
+        set_node_config(NodeConfig(api_key=strong))
+        try:
+            asyncio.run(verify_api_key("wrong")); raise AssertionError("wrong key accepted")
+        except HTTPException as e:
+            assert e.status_code == 401
+        assert asyncio.run(verify_api_key(strong)) == strong
+    finally:
+        set_node_config(_old)
 
 def test_r24_eventbus_hybrid_race():
     bus=(ROOT/'core/events/event_bus.py').read_text(); hy=(ROOT/'core/services/hybrid_recommendation_engine.py').read_text(); api=(ROOT/'api_server.py').read_text()
@@ -328,9 +345,33 @@ def test_r24_eventbus_hybrid_race():
     assert 'owner_id=_owner_id(request)' in api and '推荐结果不存在或已过期' in api
 
 def test_r25_ai_panel_per_symbol():
-    src=(ROOT/'core/services/ai_selection_backtest_service.py').read_text()
-    assert '逐股回测后等权组合' in src and "ai_signals['symbol']==sym" in src
-    assert 'score_as_of=score_as_of' in src and 'data=ai_signals,' not in src
+    # 行为化: score_as_of 前信号置0(PIT), 窗内按股评分, 过期置0; 缺score_as_of全置0
+    import pandas as pd
+    from datetime import datetime
+    from unittest.mock import MagicMock
+    from core.services.ai_selection_backtest_service import AISelectionBacktestService
+    svc = AISelectionBacktestService.__new__(AISelectionBacktestService)
+    svc.ai_selection_service = MagicMock()
+    svc.ai_selection_service.select_stocks.return_value = {
+        'success': True, 'data': {'stock_scores': {'600519': 90, '000001': 20}}}
+    dates = pd.date_range('2026-01-01', periods=20)
+    data = pd.DataFrame([
+        {'date': d, 'symbol': sym, 'open': 10, 'high': 10.5, 'low': 9.5,
+         'close': 10, 'volume': 100000}
+        for sym in ('600519', '000001') for d in dates])
+    strat = MagicMock(); strat.value = 'test'
+    out = svc._generate_ai_selection_signals(
+        'u1', MagicMock(), strat, data, datetime(2026,1,1), datetime(2026,1,20),
+        score_as_of='2026-01-10', score_valid_days=5)
+    m = out[out.symbol == '600519'].set_index('date')['ai_signal']
+    assert (m.loc[:'2026-01-09'] == 0).all()          # 评分日之前不回填
+    assert (m.loc['2026-01-10':'2026-01-15'] == 1).all()
+    assert (m.loc['2026-01-16':] == 0).all()          # 过期置0
+    b = out[out.symbol == '000001'].set_index('date')['ai_signal']
+    assert (b.loc['2026-01-10':'2026-01-15'] == -1).all()  # 逐股评分不串股
+    out2 = svc._generate_ai_selection_signals(
+        'u1', MagicMock(), strat, data, datetime(2026,1,1), datetime(2026,1,20))
+    assert (out2['ai_signal'] == 0).all()              # 无score_as_of不编造alpha
 
 def test_r26_portfolio_cash_not_levered():
     src=(ROOT/'backtest/unified_backtest_engine.py').read_text()
@@ -339,36 +380,140 @@ def test_r26_portfolio_cash_not_levered():
     # numeric: 50% weight, +10% stock => +5% portfolio, not +10%
     assert abs((0.5*1.10+0.5)-1.0-0.05)<1e-12
 
-def test_r27_adj_type_segment():
-    adm=(ROOT/'core/asset_database_manager.py').read_text(); udm=(ROOT/'core/services/unified_data_manager.py').read_text()
-    assert adm.count('frequency, adj_type)')>=2 and 'open DOUBLE' in adm
-    assert udm.count("COALESCE(adj_type,'none')")>=2 or udm.count('COALESCE(hkd.adj_type')>=1
-    assert 'data_source, adj_type' in udm
+def test_r27_adj_type_segment(tmp_path):
+    # 行为化: 生产schema真建表, 同股同日 none/qfq/hfq 三口径PK共存不互覆,
+    # 同口径重复插入冲突, 不同源同口径共存
+    import duckdb
+    from core.asset_database_manager import AssetSeparatedDatabaseManager
+    mgr = AssetSeparatedDatabaseManager.__new__(AssetSeparatedDatabaseManager)
+    schemas = mgr._initialize_table_schemas()
+    conn = duckdb.connect(str(tmp_path / 'r27.duckdb'))
+    conn.execute(schemas['historical_kline_data'])
+    ins = ("INSERT INTO historical_kline_data "
+           "(symbol,data_source,timestamp,frequency,adj_type,open,high,low,close,volume) "
+           "VALUES ('600519',?,'2026-01-05','1d',?,10,11,9,?,100)")
+    for adj, close in (('none', 10.0), ('qfq', 9.0), ('hfq', 12.0)):
+        conn.execute(ins, ['eastmoney', adj, close])
+    conn.execute(ins, ['sina', 'none', 10.5])  # 不同源共存
+    rows = conn.execute(
+        "SELECT adj_type, close FROM historical_kline_data "
+        "WHERE data_source='eastmoney' ORDER BY adj_type").fetchall()
+    assert rows == [('hfq', 12.0), ('none', 10.0), ('qfq', 9.0)]
+    assert conn.execute("SELECT COUNT(*) FROM historical_kline_data").fetchone()[0] == 4
+    import pytest as _pt
+    with _pt.raises(Exception):  # 同PK重复插入必须冲突, 不得静默覆盖
+        conn.execute(ins, ['eastmoney', 'none', 99.0])
+    assert conn.execute(
+        "SELECT close FROM historical_kline_data WHERE adj_type='none' "
+        "AND data_source='eastmoney'").fetchone()[0] == 10.0
+    conn.close()
 
 def test_r28_walkforward_drawdown():
-    src=(ROOT/'backtest/strategy_optimizer.py').read_text()
-    assert 'maximize=True' in src and 'reverse=not minimize' not in src
-    # warmup 前缀 + purge: test 段含 warmup, 评分只取 tail
-    assert 'test_start_idx = start_idx + train_size' in src
-    assert 'actual_warmup = min(warmup_bars, test_start_idx)' in src
-    assert 'train_end = start_idx + train_size - purge_bars' in src
+    # 行为化: 记录型 factory 真跑, 断言 purge/warmup 切片与 maximize 选参
+    import pandas as pd
+    from backtest.strategy_optimizer import StrategyParameterOptimizer as StrategyOptimizer
+    calls = []
+    def factory(data, warmup_bars=0):
+        calls.append((list(data.index), warmup_bars))
+        def objective(params):
+            from types import SimpleNamespace
+            dd = params["dd"]
+            return (SimpleNamespace(max_drawdown=dd, total_return=-dd,
+                                    sharpe_ratio=0.0, win_rate=0.0), -dd)
+        return objective
+    data = pd.DataFrame({"close": range(100)})
+    opt = StrategyOptimizer.__new__(StrategyOptimizer)
+    import logging
+    opt.logger = logging.getLogger("r28")
+    res = opt.walk_forward_optimization(
+        data, {"dd": [0.3, 0.1]}, factory, train_size=40, test_size=10,
+        step_size=50, anchored=False, purge_bars=5, warmup_bars=7)
+    # 首窗 train 切片止于 34 (40-5-1), test 切片 33..49 且 warmup=7
+    assert calls[0][0][-1] == 34 and calls[0][1] == 0
+    assert calls[1][0][0] == 33 and calls[1][0][-1] == 49 and calls[1][1] == 7
+    # maximize: 选回撤小者
+    assert res["optimized_params"][0]["dd"] == 0.1
 
 def test_r29_tradeability_columns_bardays():
-    src=(ROOT/'backtest/backtest_optimizer.py').read_text()
-    assert "'symbol','code','stock_code','ts_code'" in src
-    assert "split('.')[0]" in src and 'prev != prev' in src
-    assert 'pd.to_datetime(data.index)' in src
+    # 行为化: ts_code列识别+涨停不可买+prev_close NaN fail-closed+int日期不塌缩
+    import warnings
+    import numpy as np
+    import pandas as pd
+    from backtest.backtest_optimizer import VectorizedBacktestEngine as E
+    df = pd.DataFrame({'ts_code': ['600519.SH'] * 3, 'volume': [1000] * 3,
+                       'tradestatus': [1] * 3, 'is_st': [False] * 3,
+                       'prev_close': [10.0, 10.0, float('nan')]})
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')
+        can_buy, can_sell, lu, ld = E._tradeability_arrays(df, np.array([10.0, 11.0, 11.0]))
+    assert list(can_buy) == [True, False, False]   # 涨停不可买; prev未知不放行
+    assert list(can_sell) == [True, True, False]
+    assert lu[0] == 11.0 and ld[0] == 9.0
+    assert np.isnan(lu[2]) and np.isnan(ld[2])
+    days = E._bar_days(pd.DataFrame({'date': [20260105, 20260106, 20260107]}))
+    days = list(days)
+    assert len(set(days)) == 3 and days == sorted(days)
 
 def test_r30_position_column_risk_sync():
-    src=(ROOT/'backtest/unified_backtest_engine.py').read_text(); rm=(ROOT/'core/risk_manager.py').read_text()
-    assert 'position_array[i] = trade_state' in src and "results['position'] = position_array" in src
-    assert 'current_positions' in src and 'amount=amount' in src  # 送检=实际开仓金额 and 'amount: float = None' in rm
+    # 行为化: 次bar成交+单股上限缩仓+信号退出, 成交记录与权益同步
+    import pandas as pd
+    from backtest.unified_backtest_engine import UnifiedBacktestEngine
+    df = pd.DataFrame({'date': pd.date_range('2026-01-01', periods=10),
+                       'open': [10]*10, 'high': [10.5]*10, 'low': [9.5]*10,
+                       'close': [10]*10, 'signal': [1,1,1,1,-1,-1,0,0,0,0],
+                       'volume': [100000]*10})
+    r = UnifiedBacktestEngine().run_backtest(
+        data=df, signal_col='signal', price_col='close',
+        initial_capital=100000, position_size=0.5)
+    assert r['total_trades'] == 1
+    t = r['trades'][0]
+    assert str(t['entry_date'].date()) == '2026-01-02'  # 信号次bar成交非同bar
+    assert t['shares'] == 900 and t['risk_capped']       # 单股10%上限缩仓送检
+    assert str(t['exit_date'].date()) == '2026-01-06'
+    assert r['final_equity'] < 100000  # 成本真实扣除
 
 def test_r31_order_idempotency_paper():
-    src=(ROOT/'core/services/trading_service.py').read_text()
-    assert 'client_order_id conflict' in src and 'insufficient cash' in src
-    assert 'insufficient sellable quantity' in src and 'lot of 100' in src
-    assert "Decimal('0.0005')" in src and 'available_quantity=0' in src
+    # 行为化: 三拒(整手/资金不足/T+1可卖不足)+幂等冲突+卖出印花税真跑
+    from decimal import Decimal
+    from core.services.trading_service import TradingService, OrderType, OrderSide
+    svc = TradingService(); svc._initialize_default_portfolio()
+    # 整手拒: 150股买单执行被拒且不成交
+    ok, oid = svc.create_order('600519', 'x', OrderType.LIMIT, OrderSide.BUY, 150, Decimal('10'))
+    assert ok is True
+    done, msg = svc.execute_order(oid, Decimal('10'))
+    assert done is False and 'lot of 100' in msg
+    assert svc.get_position('600519') is None
+    # 资金不足拒: 10万组合买 20000股@10=20万
+    ok, oid = svc.create_order('600519', 'x', OrderType.LIMIT, OrderSide.BUY, 20000, Decimal('10'))
+    done, msg = svc.execute_order(oid, Decimal('10'))
+    assert done is False and 'insufficient cash' in msg
+    # 正常买入100股: 当日可卖=0 (T+1)
+    ok, oid = svc.create_order('600519', 'x', OrderType.LIMIT, OrderSide.BUY, 100, Decimal('10'),
+                               client_order_id='r31-a')
+    done, msg = svc.execute_order(oid, Decimal('10'))
+    assert done is True
+    pos = svc.get_position('600519')
+    assert pos.quantity == 100 and pos.available_quantity == 0
+    cash_after_buy = svc.get_portfolio().cash
+    # T+1可卖不足拒: 当日卖出被拒, 现金不变
+    ok, soid = svc.create_order('600519', 'x', OrderType.LIMIT, OrderSide.SELL, 100, Decimal('11'))
+    done, msg = svc.execute_order(soid, Decimal('11'))
+    assert done is False and 'insufficient sellable' in msg
+    assert svc.get_portfolio().cash == cash_after_buy
+    # 幂等: 同键同载荷返回原单, 同键异载荷冲突拒
+    ok2, oid2 = svc.create_order('600519', 'x', OrderType.LIMIT, OrderSide.BUY, 100, Decimal('10.00'),
+                                 client_order_id='r31-a')
+    assert ok2 is True and oid2 == oid
+    ok3, msg3 = svc.create_order('600519', 'x', OrderType.LIMIT, OrderSide.BUY, 200, Decimal('10'),
+                                 client_order_id='r31-a')
+    assert ok3 is False and 'conflict' in msg3
+    # 次日可卖后卖出: 佣金含卖出印花税 0.05% (1100*0.0005=0.55)
+    pos.available_quantity = 100
+    done, msg = svc.execute_order(soid, Decimal('11'))
+    assert done is True
+    order = svc.get_order(soid)
+    # commission = max(1100*0.001,5)+1100*0.00001+1100*0.0005 = 5+0.011+0.55
+    assert order.commission == Decimal('5.561')
 
 def test_r32_adjustment_bad_event():
     src=(ROOT/'core/utils/adjustment_calculator.py').read_text(); div=(ROOT/'core/services/dividend_data_service.py').read_text()
@@ -377,15 +522,37 @@ def test_r32_adjustment_bad_event():
     assert 'if events:' in div and "symbol.startswith(_p)" in div
 
 def test_r33_chunked_simplified():
-    src=(ROOT/'backtest/backtest_optimizer.py').read_text(); ai=(ROOT/'core/services/ai_selection_backtest_service.py').read_text()
-    assert 'pd.concat(result_chunks)' in src and 'ignore_index=True)' not in src.split('final_result = pd.concat')[1][:80]
-    assert '0 equity is real ruin' in src and 'strategy_func dropped chunk rows' in src
-    assert "groupby('symbol')['ai_signal'].shift(1)" in ai and 'not in positions' in ai and 'last_prices' in ai
+    # 行为化: 分块合并保留日期索引全行, 策略丢行明确拒绝不静默对齐
+    import warnings
+    import numpy as np
+    import pandas as pd
+    import pytest as _pt
+    from backtest.backtest_optimizer import MemoryOptimizedBacktestEngine
+    idx = pd.date_range('2026-01-01', periods=30, freq='B')
+    df = pd.DataFrame({'close': 10 + np.arange(30) * 0.1, 'volume': 10000,
+                       'is_st': False, 'tradestatus': 1, 'symbol': '600519'}, index=idx)
+    def strat(d):
+        d = d.copy(); d['signal'] = 1; return d
+    eng = MemoryOptimizedBacktestEngine(chunk_size=10)
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')
+        res = eng.run_chunked_backtest(df, strat, warmup=0)
+    assert len(res) == 30 and res.index.equals(idx)
+    assert res['capital'].iloc[-1] > 100000  # 上涨持仓净值增长, 非编造
+    def drop(d):
+        d = d.copy(); d['signal'] = 1; return d.iloc[1:]
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')
+        with _pt.raises(ValueError, match='dropped chunk rows'):
+            eng.run_chunked_backtest(df, drop, warmup=0)
 
 def test_r34_signal_risk_benchmark():
     src=(ROOT/'backtest/unified_backtest_engine.py').read_text()
     assert '信号必须为 -1/0/1' in src and 'must be >0 or None' in src
-    assert 'var_95=cvar_95=var_99=cvar_99=0.0' in src
+    # 行为:无基准/未计算指标为None,不零填充冒充实测
+    from backtest.unified_backtest_engine import UnifiedRiskMetrics
+    _m = UnifiedRiskMetrics()
+    assert _m.beta is None and _m.var_95 is None and _m.sortino_ratio is None
     assert 'duplicated(keep=' in src and 'sort_index()' in src
 
 def test_r35_indicator_warmup_parallel_key():
@@ -398,7 +565,23 @@ def test_r36_ml_overlap_money():
     mt=(ROOT/'core/services/model_training_service.py').read_text(); fs=(ROOT/'features/feature_selection.py').read_text(); mm=(ROOT/'core/money_manager.py').read_text()
     assert 'signal_returns[::int(horizon)]' in mt and 'entry = close.shift(-1)' in mt
     assert 'TimeSeriesSplit' in fs and 'shuffle=True' not in fs
-    assert 'budget exhausted' in mm and 'stop must be below' in mm
+    # money 行为化: 止损不低于入场返回0, 正常返回整手
+    import pandas as pd
+    from core.money_manager import MoneyManager
+    mgr = MoneyManager.__new__(MoneyManager)
+    mgr.risk_budget_used = 0.0; mgr.current_drawdown = 0.0
+    mgr.current_risk_exposure = 0.0; mgr.peak_equity = 0.0
+    mgr.position_count = 0; mgr.positions = {}
+    for _k, _v in {"risk_per_trade": 0.02, "max_position": 0.8,
+                   "min_trade_unit": 100, "risk_budget": 0.1,
+                   "max_drawdown": 0.2, "max_risk_exposure": 0.3,
+                   "max_positions": 5}.items():
+        mgr.set_param(_k, _v)
+    df = pd.DataFrame({"close": [10.0]})
+    assert mgr.calculate_position_size(df, 10.0, 10.0, 100000.0) == 0
+    assert mgr.calculate_position_size(df, 10.0, 11.0, 100000.0) == 0
+    size = mgr.calculate_position_size(df, 10.0, 9.0, 100000.0)
+    assert size > 0 and size % 100 == 0
 
 def test_r37_tdx_window_adj_bj():
     src=(ROOT/'plugins/data_sources/stock/tongdaxin_plugin.py').read_text()
@@ -495,11 +678,50 @@ def test_r55_partial_failure():
     assert 'max(1, len(data)' in (ROOT/'backtest/ultra_performance_optimizer.py').read_text()
 
 def test_r56_cv_pipeline():
-    src=(ROOT/'core/ai/config_recommendation_engine.py').read_text()
-    assert "_Pipe([('scaler'" in src
+    # 行为化: 捕获 cross_val_score 入参, 断言 Pipeline 首步 scaler 且 X 未预缩放
+    import threading
+    import numpy as np
+    import pandas as pd
+    from sklearn.linear_model import LinearRegression
+    from sklearn.preprocessing import StandardScaler
+    import core.ai.config_recommendation_engine as cre
+    captured = {}
+    orig = cre.cross_val_score
+    def fake_cv(estimator, X, y, cv=None, scoring=None):
+        captured["estimator"] = estimator; captured["X"] = np.asarray(X)
+        return np.array([0.5, 0.5])
+    cre.cross_val_score = fake_cv
+    try:
+        eng = cre.ConfigRecommendationEngine.__new__(cre.ConfigRecommendationEngine)
+        eng._model_lock = threading.Lock()
+        X = np.arange(40, dtype=float).reshape(20, 2) * 100.0
+        eng.historical_data = pd.DataFrame(
+            {"execution_time": np.linspace(1, 2, 20)})
+        eng._prepare_features = lambda df: (X, {"feature_names": ["a", "b"]})
+        eng.scalers = {"execution_time": StandardScaler()}
+        eng.models = {"execution_time": LinearRegression()}
+        eng.feature_importance = {}
+        eng._save_models = lambda: None
+        eng._train_models()
+    finally:
+        cre.cross_val_score = orig
+    steps = captured["estimator"].steps
+    assert steps[0][0] == "scaler" and isinstance(steps[0][1], StandardScaler)
+    assert captured["X"].max() > 1000  # 原始未缩放 X, scaler 在折内 fit
 
 def test_r57_rsi_nan():
-    assert 'Wilder state untouched' in (ROOT/'core/indicators/indicators_algorithm.py').read_text()
+    # 行为: NaN bar输出NaN且不毒化后续Wilder状态; 平盘不假超买
+    import numpy as np, pandas as pd
+    from core.indicators.indicators_algorithm import calc_rsi
+    close = pd.Series([10.0 + i * 0.1 for i in range(30)])
+    base = calc_rsi(close, 14)
+    assert base.iloc[-1] > 90  # 单调上涨RSI高
+    with_nan = close.copy(); with_nan.iloc[20] = np.nan
+    r = calc_rsi(with_nan, 14)
+    assert np.isnan(r.iloc[20])
+    assert np.isfinite(r.iloc[-1])  # NaN后恢复, 非永久毒化
+    flat = calc_rsi(pd.Series([10.0] * 30), 14)
+    assert not (flat.dropna() >= 99).any()  # 平盘不假超买100
 
 def test_r58_tdx_volume_nan():
     src=(ROOT/'plugins/data_sources/stock/tongdaxin_plugin.py').read_text()

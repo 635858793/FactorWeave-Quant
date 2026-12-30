@@ -123,7 +123,7 @@ class ISentimentDataSource(ABC):
             float: 综合评分 (-1到1)
         """
         if not data:
-            return 0.0
+            return None  # 无数据不补中性0
 
         # 默认权重
         default_weights = {
@@ -156,7 +156,7 @@ class ISentimentDataSource(ABC):
 
         # 避免除零错误
         if total_weight == 0:
-            return 0.0
+            return None  # 零权重不补中性0
 
         # 归一化到-1到1范围
         composite_score = total_score / total_weight
@@ -296,9 +296,11 @@ class BaseSentimentPlugin(ISentimentDataSource):
                 response.composite_score = self.calculate_composite_sentiment(response.data)
                 response.data_quality = self.validate_data_quality(response.data)
 
-            # 缓存结果
-            self._cache['sentiment_data'] = response
-            self._last_fetch_time = datetime.now()
+            if response.success and response.data:
+                self._cache['sentiment_data'] = response
+                self._last_fetch_time = datetime.now()
+            else:
+                self._cache.pop('sentiment_data',None); self._last_fetch_error=getattr(response,'error_message',None) or 'empty'
 
             return response
 

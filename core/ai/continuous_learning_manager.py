@@ -67,6 +67,10 @@ class ModelMetrics:
     sample_count: int = 0
     training_time: Optional[float] = None
     inference_time: Optional[float] = None
+    # 出处:自报metrics无评估出处不得进自动激活门;
+    # evaluation_source如 temporal_oos/cross_sectional/manual,空=未声明
+    evaluation_source: str = ""
+    assessed: bool = False
 
 
 @dataclass
@@ -140,8 +144,9 @@ class DataDriftDetector:
             common_columns = set(ref_df.columns) & set(cur_df.columns)
             if not common_columns:
                 return {
-                    'drift_detected': False,
-                    'drift_score': 0.0,
+                    'drift_detected': None,
+                    'drift_score': None,
+                    'assessed': False,
                     'reason': 'no_common_features'
                 }
 
@@ -161,8 +166,14 @@ class DataDriftDetector:
 
                 drift_scores[column] = drift_score
 
-            # 计算总体漂移分数
-            overall_drift_score = np.mean(list(drift_scores.values()))
+            _assessed = [v for v in drift_scores.values()
+                         if v is not None and np.isfinite(float(v))]
+            if not _assessed:
+                return {'drift_detected': None, 'drift_score': None,
+                        'assessed': False,
+                        'feature_drift_scores': drift_scores,
+                        'threshold': self.threshold}
+            overall_drift_score = float(np.mean(_assessed))
             drift_detected = overall_drift_score > self.threshold
 
             return {
@@ -178,9 +189,11 @@ class DataDriftDetector:
 
         except Exception as e:
             logger.error(f"数据漂移检测失败: {e}")
+            # 异常=未知,不得报无漂移(消费者只看布尔会永不触发重训练)
             return {
-                'drift_detected': False,
-                'drift_score': 0.0,
+                'drift_detected': None,
+                'drift_score': None,
+                'assessed': False,
                 'error': str(e)
             }
 
@@ -221,7 +234,7 @@ class DataDriftDetector:
 
         except Exception as e:
             logger.error(f"卡方检验失败: {e}")
-            return 0.0
+            return None  # 未评估不稀释成无漂移
 
 
 class PerformanceMonitor:
@@ -297,7 +310,8 @@ class PerformanceMonitor:
         except Exception as e:
             logger.error(f"性能退化检查失败: {e}")
             return {
-                'degradation_detected': False,
+                'degradation_detected': None,
+                'assessed': False,
                 'error': str(e)
             }
 
@@ -383,7 +397,9 @@ class ModelVersionManager:
                             timestamp=datetime.fromisoformat(metrics_data['timestamp']),
                             sample_count=metrics_data.get('sample_count', 0),
                             training_time=metrics_data.get('training_time'),
-                            inference_time=metrics_data.get('inference_time')
+                            inference_time=metrics_data.get('inference_time'),
+                            evaluation_source=metrics_data.get('evaluation_source', ''),
+                            assessed=bool(metrics_data.get('assessed', False))
                         )
 
                         version = ModelVersion(
@@ -436,7 +452,9 @@ class ModelVersionManager:
                             'timestamp': version.metrics.timestamp.isoformat(),
                             'sample_count': version.metrics.sample_count,
                             'training_time': version.metrics.training_time,
-                            'inference_time': version.metrics.inference_time
+                            'inference_time': version.metrics.inference_time,
+                            'evaluation_source': version.metrics.evaluation_source,
+                            'assessed': version.metrics.assessed
                         },
                         'config': version.config,
                         'metadata': version.metadata,
@@ -448,12 +466,41 @@ class ModelVersionManager:
 
             with open(versions_file, 'w', encoding='utf-8') as f:
                 json.dump(data, f, indent=2, ensure_ascii=False)
-
+            return True
         except Exception as e:
             logger.error(f"保存版本信息失败: {e}")
+            return False
+
+    @staticmethod
+    def _metrics_valid(version: ModelVersion) -> bool:
+        """自报metrics合法性:数值有限且在[0,1]、样本数非负整数、
+        metrics的model_id/version与版本一致。出处真实性无法在此证明,
+        由assessed/evaluation_source声明+自动激活门把关。"""
+        import math
+        m = version.metrics
+        if m is None or m.model_id != version.model_id or m.version != version.version:
+            return False
+        for v in (m.accuracy, m.precision, m.recall, m.f1_score):
+            if not isinstance(v, (int, float)) or isinstance(v, bool) \
+                    or not math.isfinite(v) or not (0.0 <= v <= 1.0):
+                return False
+        for v in (m.auc_score,):
+            if v is not None and (not math.isfinite(v) or not (0.0 <= v <= 1.0)):
+                return False
+        if not isinstance(m.sample_count, int) or isinstance(m.sample_count, bool) \
+                or m.sample_count < 0:
+            return False
+        return True
 
     def add_version(self, version: ModelVersion) -> bool:
         """添加新版本"""
+        if not self._metrics_valid(version):
+            logger.error(f"拒绝添加版本:metrics非法或与版本不一致 {version.model_id} v{version.version}")
+            return False
+        # 禁止绕过证据门直接以活跃状态入库:激活只能走activate_version(留审计)
+        if version.is_active:
+            logger.warning(f"版本 {version.model_id} v{version.version} 以is_active入库被降为未激活,须显式激活")
+            version.is_active = False
         try:
             with self._lock:
                 if version.model_id not in self.versions:
@@ -461,16 +508,9 @@ class ModelVersionManager:
 
                 self.versions[version.model_id].append(version)
 
-                # 如果是活跃版本，更新活跃版本映射
-                if version.is_active:
-                    # 取消其他版本的活跃状态
-                    for v in self.versions[version.model_id]:
-                        if v.version != version.version:
-                            v.is_active = False
-
-                    self.active_versions[version.model_id] = version.version
-
-                self._save_versions()
+                if not self._save_versions():
+                    self.versions[version.model_id].remove(version)
+                    return False  # 落盘失败不报添加成功
                 return True
 
         except Exception as e:
@@ -497,7 +537,8 @@ class ModelVersionManager:
         if model_id not in self.versions:
             return None
 
-        versions = self.versions[model_id]
+        # 只在已评估版本里选最佳:自报未评估metrics不得冒充最佳
+        versions = [v for v in self.versions[model_id] if v.metrics.assessed]
         if not versions:
             return None
 
@@ -530,15 +571,32 @@ class ModelVersionManager:
                 if not target_version:
                     return False
 
-                # 取消所有版本的活跃状态
+                prev_id = self.active_versions.get(model_id)
+                prev_version = next((v for v in self.versions[model_id]
+                                     if v.version == prev_id), None)
                 for version in self.versions[model_id]:
                     version.is_active = False
-
-                # 激活目标版本
                 target_version.is_active = True
                 self.active_versions[model_id] = version_id
-
-                self._save_versions()
+                # 激活审计落盘:前后版本+指标对照,供回滚与追溯
+                target_version.metadata['activation'] = {
+                    'previous_version': prev_id,
+                    'previous_accuracy': prev_version.metrics.accuracy if prev_version else None,
+                    'previous_f1': prev_version.metrics.f1_score if prev_version else None,
+                    'accuracy': target_version.metrics.accuracy,
+                    'f1_score': target_version.metrics.f1_score,
+                    'sample_count': target_version.metrics.sample_count,
+                    'activated_at': datetime.now().isoformat(),
+                }
+                if not self._save_versions():
+                    # 落盘失败回滚内存状态,不报激活成功
+                    target_version.is_active = False
+                    if prev_version is not None:
+                        prev_version.is_active = True
+                        self.active_versions[model_id] = prev_id
+                    else:
+                        self.active_versions.pop(model_id, None)
+                    return False
                 return True
 
         except Exception as e:
@@ -566,8 +624,12 @@ class ModelVersionManager:
             to_keep = []
             to_remove = []
 
+            _prev_active = None
+            for _v in versions:
+                if _v.is_active:
+                    _prev_active = (_v.metadata.get('activation') or {}).get('previous_version')
             for version in versions:
-                if version.is_active or version.is_baseline or len(to_keep) < keep_count:
+                if version.is_active or version.is_baseline or version.version == _prev_active or len(to_keep) < keep_count:
                     to_keep.append(version)
                 else:
                     to_remove.append(version)
@@ -819,7 +881,7 @@ class ContinuousLearningManager:
             result = self._compute_baseline_training(task)
 
             task.completed_at = datetime.now()
-            task.status = "completed"
+            task.status = "completed" if result.get('success', False) else "failed"
             task.progress = 1.0
             task.result = result
 
@@ -904,14 +966,49 @@ class ContinuousLearningManager:
             )
 
             # 添加版本
-            self.version_manager.add_version(version)
+            if not self.version_manager.add_version(version):
+                logger.error(f"新版本落盘失败,不激活: {task.model_id} v{metrics.version}")
+                return
 
-            # 如果启用自动激活且性能更好，则激活新版本
+            # 自动激活门:默认开去留待主人决策,但激活前必须过证据门——
+            # 无样本/指标非法/仅 accuracy 单指标胜出不得自动换模型。
             if self.config.get('auto_activation', True):
                 current_active = self.version_manager.get_active_version(task.model_id)
-                if not current_active or metrics.accuracy > current_active.metrics.accuracy:
-                    self.version_manager.activate_version(task.model_id, metrics.version)
-                    logger.info(f"自动激活新版本: {task.model_id} v{metrics.version}")
+                min_samples = int(self.config.get('auto_activation_min_samples', 30))
+                import math as _math
+                _acc_ok = (
+                    isinstance(metrics.accuracy, (int, float))
+                    and _math.isfinite(metrics.accuracy)
+                    and 0.0 < metrics.accuracy <= 1.0
+                )
+                _f1_ok = (
+                    isinstance(metrics.f1_score, (int, float))
+                    and _math.isfinite(metrics.f1_score)
+                    and 0.0 <= metrics.f1_score <= 1.0
+                )
+                if not _acc_ok or not _f1_ok or metrics.sample_count < min_samples \
+                        or not metrics.assessed or not metrics.evaluation_source:
+                    logger.warning(
+                        f"自动激活被证据门拒绝: {task.model_id} v{metrics.version} "
+                        f"accuracy={metrics.accuracy} f1={metrics.f1_score} "
+                        f"sample_count={metrics.sample_count} < {min_samples} 或指标非法,保持未激活"
+                    )
+                elif not current_active:
+                    # 首个版本无对照基线:不无条件激活,须人工确认
+                    logger.warning(
+                        f"自动激活跳过: {task.model_id} v{metrics.version} 无现行激活版本作基线对照,保持未激活待人工确认"
+                    )
+                elif (metrics.accuracy > current_active.metrics.accuracy
+                      and metrics.f1_score >= current_active.metrics.f1_score):
+                    if self.version_manager.activate_version(task.model_id, metrics.version):
+                        logger.info(f"自动激活新版本: {task.model_id} v{metrics.version}")
+                    else:
+                        logger.error(f"自动激活落盘失败,未激活: {task.model_id} v{metrics.version}")
+                else:
+                    logger.info(
+                        f"自动激活跳过: {task.model_id} v{metrics.version} "
+                        f"accuracy/f1 未同时胜出现行版本,保持未激活"
+                    )
 
             # 清理旧版本
             removed_count = self.version_manager.cleanup_old_versions(
@@ -953,12 +1050,22 @@ class ContinuousLearningManager:
         except Exception as e:
             logger.error(f"定期检查失败: {e}")
 
+    _last_trigger_at = {}
+
     def _check_learning_triggers(self, model_id: str):
         """检查学习触发条件"""
         try:
             # 检查数据漂移
             drift_result = self.drift_detector.detect_drift()
             if drift_result.get('drift_detected', False):
+                # 去重/冷却:同模型1小时内不重复入队,防任务洪泛
+                _now = datetime.now()
+                _last = self._last_trigger_at.get(model_id)
+                if _last and (_now - _last).total_seconds() < 3600:
+                    return
+                if any(t.model_id == model_id for t in self.active_tasks.values()):
+                    return
+                self._last_trigger_at[model_id] = _now
                 logger.info(f"检测到数据漂移: {model_id}")
                 self.trigger_learning(
                     model_id=model_id,

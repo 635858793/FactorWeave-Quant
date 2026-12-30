@@ -6,6 +6,8 @@ from loguru import logger
 class RiskAlertSystem:
     def __init__(self):
         self.alert_history = []
+        self.last_unknown_count = 0
+        self.last_check_error = None
         self.alert_levels = {
             'low': {'threshold': 0.3, 'action': 'monitor'},
             'medium': {'threshold': 0.5, 'action': 'reduce_position'},
@@ -40,8 +42,12 @@ class RiskAlertSystem:
 
         # 检查VaR和ES
         var_alerts = self._check_var_es(
-            risk_metrics.get('var', 0), risk_metrics.get('es', 0))
+            risk_metrics.get('var'), risk_metrics.get('es'))
         alerts.extend(var_alerts)
+        # 缺失指标计数 unknown, 不以 0 冒充已评估
+        self.last_unknown_count = sum(
+            1 for k in ('market_risk','sector_risk','liquidity_risk','var','es','correlation_risk','tail_risk')
+            if risk_metrics.get(k) is None)
 
         # 检查相关性风险
         correlation_alerts = self._check_correlation_risk(
@@ -65,7 +71,7 @@ class RiskAlertSystem:
         alerts = []
 
         # 检查Beta
-        if market_risk.get('beta', 0) > 1.5:
+        if market_risk.get('beta') is not None and market_risk['beta'] > 1.5:
             alerts.append({
                 'type': 'market_risk',
                 'metric': 'beta',
@@ -75,7 +81,7 @@ class RiskAlertSystem:
             })
 
         # 检查夏普比率
-        if market_risk.get('sharpe_ratio', 0) < 0.5:
+        if market_risk.get('sharpe_ratio') is not None and market_risk['sharpe_ratio'] < 0.5:
             alerts.append({
                 'type': 'market_risk',
                 'metric': 'sharpe_ratio',
@@ -91,7 +97,7 @@ class RiskAlertSystem:
         alerts = []
 
         # 检查行业集中度
-        if sector_risk.get('herfindahl_index', 0) > 0.3:
+        if sector_risk.get('herfindahl_index') is not None and sector_risk['herfindahl_index'] > 0.3:
             alerts.append({
                 'type': 'sector_risk',
                 'metric': 'herfindahl_index',
@@ -118,7 +124,7 @@ class RiskAlertSystem:
         alerts = []
 
         # 检查成交量波动率
-        if liquidity_risk.get('volume_volatility', 0) > 0.5:
+        if liquidity_risk.get('volume_volatility') is not None and liquidity_risk['volume_volatility'] > 0.5:
             alerts.append({
                 'type': 'liquidity_risk',
                 'metric': 'volume_volatility',
@@ -128,7 +134,7 @@ class RiskAlertSystem:
             })
 
         # 检查买卖价差
-        if liquidity_risk.get('avg_spread', 0) > 0.01:
+        if liquidity_risk.get('avg_spread') is not None and liquidity_risk['avg_spread'] > 0.01:
             alerts.append({
                 'type': 'liquidity_risk',
                 'metric': 'avg_spread',
@@ -144,7 +150,7 @@ class RiskAlertSystem:
         alerts = []
 
         # 检查VaR
-        if var < -0.05:
+        if var is not None and var < -0.05:
             alerts.append({
                 'type': 'var_es',
                 'metric': 'var',
@@ -154,7 +160,7 @@ class RiskAlertSystem:
             })
 
         # 检查ES
-        if es < -0.07:
+        if es is not None and es < -0.07:
             alerts.append({
                 'type': 'var_es',
                 'metric': 'es',
@@ -170,7 +176,7 @@ class RiskAlertSystem:
         alerts = []
 
         # 检查平均相关性
-        if correlation_risk.get('avg_correlation', 0) > 0.7:
+        if correlation_risk.get('avg_correlation') is not None and correlation_risk['avg_correlation'] > 0.7:
             alerts.append({
                 'type': 'correlation_risk',
                 'metric': 'avg_correlation',
@@ -186,7 +192,7 @@ class RiskAlertSystem:
         alerts = []
 
         # 检查峰度
-        if tail_risk.get('kurtosis', 0) > 3:
+        if tail_risk.get('kurtosis') is not None and tail_risk['kurtosis'] > 3:
             alerts.append({
                 'type': 'tail_risk',
                 'metric': 'kurtosis',
@@ -196,7 +202,7 @@ class RiskAlertSystem:
             })
 
         # 检查极端损失概率
-        if tail_risk.get('extreme_loss_prob', 0) > 0.1:
+        if tail_risk.get('extreme_loss_prob') is not None and tail_risk['extreme_loss_prob'] > 0.1:
             alerts.append({
                 'type': 'tail_risk',
                 'metric': 'extreme_loss_prob',

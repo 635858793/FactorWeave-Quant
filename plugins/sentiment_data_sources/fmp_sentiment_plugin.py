@@ -315,9 +315,11 @@ class FMPSentimentPlugin(BaseSentimentPlugin, ConfigurablePlugin):
                             # 处理真实API响应
                             latest_data = data[0]  # 获取最新数据
 
-                            sentiment_score = latest_data.get('stocktwitsBullishPercent', 50.0)
+                            sentiment_score = latest_data.get('stocktwitsBullishPercent')
                             if sentiment_score is None:
-                                sentiment_score = 50.0
+                                # 缺字段不填50冒充中性实测,跳过该symbol
+                                self._safe_log("warning", f"FMP数据缺stocktwitsBullishPercent字段,跳过 {symbol}")
+                                break
 
                             status = self._get_sentiment_status(sentiment_score)
                             signal = self._get_trading_signal(sentiment_score)
@@ -326,17 +328,17 @@ class FMPSentimentPlugin(BaseSentimentPlugin, ConfigurablePlugin):
                                 indicator_name=f"{symbol}社交情绪",
                                 value=round(float(sentiment_score), 2),
                                 status=status,
-                                change=round(latest_data.get('change', 0.0), 2),
+                                change=(round(float(latest_data['change']), 2) if latest_data.get('change') is not None else None),
                                 signal=signal,
                                 suggestion=f"{symbol}社交媒体情绪{status}，建议{signal}",
-                                timestamp=datetime.now(),
+                                timestamp=self._parse_data_date(latest_data.get('date')),
                                 source="FMP-Real",
-                                score=0.90,
+                                score=None,  # 无校准依据,不写死0.90高置信
                                 metadata={
                                     'api_source': 'FMP',
                                     'symbol': symbol,
                                     'bullish_percent': sentiment_score,
-                                    'bearish_percent': latest_data.get('stocktwitsBearishPercent', 50.0),
+                                    'bearish_percent': latest_data.get('stocktwitsBearishPercent'),
                                     'last_updated': latest_data.get('date', '')
                                 }
                             )
@@ -416,19 +418,20 @@ class FMPSentimentPlugin(BaseSentimentPlugin, ConfigurablePlugin):
         else:
             return "减仓"
 
-    def _calculate_fmp_composite_score(self, sentiment_data: List[SentimentData]) -> float:
-        """计算FMP综合情绪指数"""
-        if not sentiment_data:
-            return 50.0
+    @staticmethod
+    def _parse_data_date(raw):
+        # 数据日期解析失败标epoch陈旧,不用now冒充新鲜
+        try:
+            return datetime.fromisoformat(str(raw)[:19])
+        except Exception:
+            return datetime(1970, 1, 1)
 
-        total_score = sum(data.value * ((data.score or 0.0)) for data in sentiment_data)
-        total_weight = sum((data.score or 0.0) for data in sentiment_data)
-
-        if total_weight > 0:
-            composite_score = total_score / total_weight
-        else:
-            composite_score = 50.0
-
+    def _calculate_fmp_composite_score(self, sentiment_data: List[SentimentData]):
+        """计算FMP综合情绪指数,无数据返None不补中性50"""
+        vals = [d.value for d in sentiment_data if d.value is not None]
+        if not vals:
+            return None
+        composite_score = sum(vals) / len(vals)
         return max(0.0, min(100.0, round(composite_score, 2)))
 
 # 插件工厂函数

@@ -2158,6 +2158,7 @@ class RightPanel(BasePanel):
             
             industries = self.industry_service.get_industry_list(source="eastmoney")
             result['industries'] = industries if industries else []
+            result['error'] = getattr(self.industry_service, 'last_query_error', None)
             
             if self.industry_service._industry_manager:
                 try:
@@ -2205,6 +2206,8 @@ class RightPanel(BasePanel):
                 refresh_btn.setText("刷新行业数据")
             
             industries = result.get('industries', [])
+            if not industries and overview_table:
+                overview_table.setRowCount(0)  # 空/失败清陈旧行, 不冒充当前数据
             if industries and overview_table:
                 overview_table.setRowCount(len(industries[:20]))
                 for i, ind in enumerate(industries[:20]):
@@ -2213,6 +2216,8 @@ class RightPanel(BasePanel):
                 logger.info(f"已更新行业概况表格，共 {len(industries[:20])} 条数据")
             
             performance = result.get('performance', {})
+            if not (performance and performance.get('sectors')) and performance_table:
+                performance_table.setRowCount(0)
             if performance and performance.get('sectors') and performance_table:
                 sectors = performance['sectors'][:20]
                 performance_table.setRowCount(len(sectors))
@@ -2227,6 +2232,8 @@ class RightPanel(BasePanel):
                 rotation = result.get('rotation', {})
                 if rotation and rotation.get('summary'):
                     hotspot_text.setText(f"行业轮动信号:\n{rotation.get('summary', '暂无')}")
+                elif result.get('error'):
+                    hotspot_text.setText(f"行业数据获取失败/未评估: {result['error']}")
                 else:
                     hotspot_text.setText("暂无热点分析数据")
             

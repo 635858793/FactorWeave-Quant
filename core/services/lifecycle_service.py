@@ -107,6 +107,7 @@ class ExecutionTask:
     result: Optional[Any] = None
     error: Optional[str] = None
     dependencies: List[str] = field(default_factory=list)
+    cancel_requested: bool = False
 
 
 class LifecycleService(BaseService):
@@ -172,6 +173,7 @@ class LifecycleService(BaseService):
 
     def _do_initialize(self) -> None:
         """初始化生命周期服务"""
+        self._shutdown_event.clear()
         try:
             # 从服务容器获取任务调度器
             from ..containers.service_container import get_service_container
@@ -203,6 +205,8 @@ class LifecycleService(BaseService):
         try:
             # 停止所有监控
             self._shutdown_event.set()
+            self._lifecycle_active=False
+            self._task_execution_active=False
 
             # 停止所有托管服务
             self._stop_all_services()
@@ -322,10 +326,9 @@ class LifecycleService(BaseService):
                 task = self._execution_tasks.get(task_id)
                 if task and task.status == TaskStatus.PENDING:
                     # 检查依赖是否满足
-                    if self._are_dependencies_satisfied(task):
+                    if self._are_dependencies_satisfied(task) and len(self._running_tasks)+len(executable_tasks) < self._config["max_concurrent_tasks"]:
                         executable_tasks.append(task_id)
                         self._task_queue.remove(task_id)
-                        break  # 一次只执行一个任务
 
         # 异步执行任务
         for task_id in executable_tasks:
@@ -349,8 +352,9 @@ class LifecycleService(BaseService):
         task.status = TaskStatus.RUNNING
         task.started_at = datetime.now()
 
-        # 提交到线程池执行
+        if self._executor is None: raise RuntimeError('executor not initialized/disposed')
         future = self._executor.submit(self._execute_task_by_id, task_id)
+        with self._execution_lock: self._running_tasks[task_id]=future
 
         # 添加完成回调
         def task_completed(fut):
@@ -359,6 +363,9 @@ class LifecycleService(BaseService):
             if not current_task:
                 return
 
+            with self._execution_lock: self._running_tasks.pop(task_id,None)
+            if current_task.cancel_requested:
+                current_task.status=TaskStatus.CANCELLED; current_task.completed_at=datetime.now(); return
             try:
                 result = fut.result()
                 current_task.result = result
@@ -391,9 +398,7 @@ class LifecycleService(BaseService):
             raise ValueError(f"Task {task_id} not found")
 
         try:
-            logger.debug(f"Executing task {task.name} with function {task.task_function} and args {task.args}")
-            # 执行任务函数
-            result = task.task_function(*task.args, **task.kwargs)
+            result = self._call_with_timeout(task)
             logger.debug(f"Task {task.name} completed with result: {result}")
             return result
         except Exception as e:
@@ -401,15 +406,20 @@ class LifecycleService(BaseService):
             logger.exception(f"Full traceback for task {task.name}:")
             raise
 
+    def _call_with_timeout(self, task):
+        if not task.timeout:
+            return task.task_function(*task.args, **task.kwargs)
+        box={}
+        def run():
+            try: box['r']=task.task_function(*task.args, **task.kwargs)
+            except BaseException as e: box['e']=e
+        th=threading.Thread(target=run,daemon=True); th.start(); th.join(task.timeout)
+        if th.is_alive(): raise TimeoutError(f"Task {task.task_id} timed out after {task.timeout}s (worker thread may continue)")
+        if 'e' in box: raise box['e']
+        return box.get('r')
     def _process_task_queue(self) -> None:
-        """处理任务队列"""
-        with self._tasks_lock:
-            while self._task_queue and len(self._running_tasks) < self._config["max_concurrent_tasks"]:
-                task_id = self._task_queue.pop(0)
-                task = self._execution_tasks.get(task_id)
-
-                if task and task.status == TaskStatus.PENDING:
-                    self._execute_task(task)
+        """处理任务队列(统一单路径)"""
+        self._process_pending_tasks()
 
     def _execute_task(self, task: ExecutionTask) -> None:
         """执行任务"""
@@ -443,24 +453,10 @@ class LifecycleService(BaseService):
         """运行任务的实际执行逻辑"""
         try:
             # 执行任务函数
-            if task.timeout:
-                # 带超时的执行
-                import signal
+            result = self._call_with_timeout(task)
 
-                def timeout_handler(signum, frame):
-                    raise TimeoutError(f"Task {task.task_id} timed out after {task.timeout} seconds")
-
-                signal.signal(signal.SIGALRM, timeout_handler)
-                signal.alarm(int(task.timeout))
-
-                try:
-                    result = task.task_function(*task.args, **task.kwargs)
-                finally:
-                    signal.alarm(0)
-            else:
-                result = task.task_function(*task.args, **task.kwargs)
-
-            # 更新任务状态
+            if getattr(task,'cancel_requested',False):
+                task.status=TaskStatus.CANCELLED; task.completed_at=datetime.now(); return None
             task.status = TaskStatus.COMPLETED
             task.result = result
             task.completed_at = datetime.now()
@@ -469,7 +465,12 @@ class LifecycleService(BaseService):
             return result
 
         except Exception as e:
-            # 处理失败
+            # 迭代71: 已取消任务异常后不得重试复活
+            if getattr(task, 'cancel_requested', False):
+                task.status = TaskStatus.CANCELLED
+                task.error = f"cancelled: {e}"
+                task.completed_at = datetime.now()
+                return None
             task.retry_count += 1
 
             if task.retry_count <= task.max_retries:
@@ -512,7 +513,7 @@ class LifecycleService(BaseService):
                     completed_tasks.append(task_id)
 
                     task = self._execution_tasks.get(task_id)
-                    if task:
+                    if task and task.status == TaskStatus.RUNNING:
                         if future.exception():
                             task.status = TaskStatus.FAILED
                             task.error = str(future.exception())
@@ -850,7 +851,9 @@ class LifecycleService(BaseService):
         Returns:
             任务ID
         """
-        task_id = f"task_{int(datetime.now().timestamp() * 1000000)}"
+        if getattr(self,'_disposed',False) or self._shutdown_event.is_set() or self._executor is None:
+            raise RuntimeError('LifecycleService not running/disposed: task not accepted')
+        import uuid; task_id = f"task_{uuid.uuid4().hex}"
 
         task = ExecutionTask(
             task_id=task_id,
@@ -898,12 +901,14 @@ class LifecycleService(BaseService):
         with self._execution_lock:
             if task_id in self._running_tasks:
                 future = self._running_tasks[task_id]
+                task = self._execution_tasks.get(task_id)
+                if task: task.cancel_requested=True
                 if future.cancel():
-                    task = self._execution_tasks.get(task_id)
                     if task:
                         task.status = TaskStatus.CANCELLED
                         task.completed_at = datetime.now()
                     return True
+                return False  # 运行中未确认取消,终态由执行路径落CANCELLED
 
         return False
 

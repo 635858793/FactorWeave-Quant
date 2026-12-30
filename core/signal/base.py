@@ -89,10 +89,15 @@ class BaseSignal:
         Returns:
             List[Signal]: 计算得到的交易信号列表
         """
+        self.last_error = None
+        self.degraded = False
+        self.partial = False
         try:
             # 数据验证和标准化
             if data is None or len(data) == 0:
                 logger.warning(f"信号计算收到空数据，直接返回 - {symbol}")
+                self.last_error = 'insufficient_data'
+                self.degraded = True
                 return []
             
             # 标准化数据格式
@@ -102,6 +107,8 @@ class BaseSignal:
             
             if standardized_data is None or len(standardized_data) == 0:
                 logger.warning(f"数据标准化失败 - {symbol}")
+                self.last_error = 'standardize_failed'
+                self.degraded = True
                 return []
                 
             # 清空之前的信号
@@ -121,6 +128,8 @@ class BaseSignal:
             
         except Exception as e:
             logger.error(f"信号计算失败 {symbol}: {str(e)}")
+            self.last_error = str(e)
+            self.degraded = True
             return []
 
     def _calculate_indicators(self, data: pd.DataFrame) -> Dict[str, pd.DataFrame]:
@@ -170,6 +179,8 @@ class BaseSignal:
             
         except Exception as e:
             logger.error(f"技术指标计算失败: {str(e)}")
+            self.last_error = str(e)
+            self.degraded = True
             return {}
 
     def _generate_signals(self, data: pd.DataFrame, indicators: Dict[str, pd.DataFrame], symbol: str) -> List[Signal]:
@@ -180,6 +191,8 @@ class BaseSignal:
             n = len(data)
             if n < max(self.get_param("n_slow", 26), self.get_param("rsi_window", 14)):
                 logger.warning(f"数据长度不足，无法生成信号: {n}")
+                self.last_error = 'insufficient_data'
+                self.degraded = True
                 return signals
             
             for i in range(1, n):
@@ -194,7 +207,7 @@ class BaseSignal:
                         timestamp=timestamp,
                         signal_type='buy',
                         price=current_price,
-                        strength=buy_signal.get('strength', 0.5),
+                        strength=buy_signal.get('strength') or 0.0,  # 缺失不补中性0.5
                         confidence=buy_signal.get('confidence') or 0.0,
                         metadata=buy_signal.get('metadata', {}),
                         reason=buy_signal.get('reason', '')
@@ -208,7 +221,7 @@ class BaseSignal:
                         timestamp=timestamp,
                         signal_type='sell',
                         price=current_price,
-                        strength=sell_signal.get('strength', 0.5),
+                        strength=sell_signal.get('strength') or 0.0,  # 缺失不补中性0.5
                         confidence=sell_signal.get('confidence') or 0.0,
                         metadata=sell_signal.get('metadata', {}),
                         reason=sell_signal.get('reason', '')
@@ -216,7 +229,10 @@ class BaseSignal:
                     
         except Exception as e:
             logger.error(f"信号生成失败: {str(e)}")
-            
+            self.last_error = str(e)
+            self.degraded = True
+            self.partial = bool(signals)
+
         return signals
 
     def _check_buy_signal(self, data: pd.DataFrame, indicators: Dict[str, pd.DataFrame], i: int) -> Optional[Dict[str, Any]]:

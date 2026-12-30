@@ -57,6 +57,7 @@ class SelectionStatus(Enum):
     PENDING = "pending"
     PROCESSING = "processing"
     COMPLETED = "completed"
+    PARTIAL = "partial"
     FAILED = "failed"
     EXPIRED = "expired"
 
@@ -774,7 +775,9 @@ class AISelectionIntegrationService:
         try:
             # 使用DatabaseService保存策略
             if hasattr(self._database_service, 'save_ai_strategy'):
-                await self._database_service.save_ai_strategy(strategy_data)
+                _r = await self._database_service.save_ai_strategy(strategy_data)
+                if _r is False:
+                    raise RuntimeError('save_ai_strategy 返回 False,未落盘')
             else:
                 # 如果DatabaseService没有相应方法，直接保存到数据库
                 await self._save_strategy_to_db(strategy_data)
@@ -866,25 +869,35 @@ class AISelectionIntegrationService:
             result.explanations = await self._generate_explanations(result, selection_criteria, error_collector)
             result.overall_explanation = await self._generate_overall_explanation(result)
             
-            # 计算性能指标
+            # 计算性能指标(合并保留 detailed_scores 等既有字段,不整体覆盖)
             if progress_callback:
                 progress_callback(98, "计算组合指标...")
-            result.portfolio_metrics = await self._calculate_portfolio_metrics(result)
-            
-            # 缓存结果
-            self._cache_result(cache_key, result)
-            
-            # 发布事件：选股完成
-            self._event_bus.publish("ai_selection.completed",
-                strategy_id=strategy_id,
-                result_id=result.result_id,
-                selected_stocks=result.selected_stocks
-            )
+            _pm = await self._calculate_portfolio_metrics(result)
+            _old_pm = result.portfolio_metrics if isinstance(result.portfolio_metrics, dict) else {}
+            result.portfolio_metrics = {**_old_pm, **(_pm or {})}
+            if 'detailed_scores' in _old_pm:
+                result.portfolio_metrics['detailed_scores'] = _old_pm['detailed_scores']
+
+            _failed = getattr(result.status, 'value', str(result.status)).lower() in ('failed', 'error')
+            _partial = getattr(result.status, 'value', str(result.status)).lower() == 'partial'
+            if _partial:
+                result.portfolio_metrics = {**(result.portfolio_metrics or {}), 'degraded': True}
+            if _failed or _partial:
+                self._event_bus.publish("ai_selection.failed",
+                    strategy_id=strategy_id, result_id=result.result_id)
+            else:
+                # 缓存结果(FAILED不写成功缓存防失败复活)
+                self._cache_result(cache_key, result)
+                self._event_bus.publish("ai_selection.completed",
+                    strategy_id=strategy_id,
+                    result_id=result.result_id,
+                    selected_stocks=result.selected_stocks
+                )
             
             result.computation_time = (datetime.now() - start_time).total_seconds()
             
             if progress_callback:
-                progress_callback(100, "选股完成")
+                progress_callback(100, "选股失败" if _failed else ("选股部分完成(降级)" if _partial else "选股完成"))
             
             logger.info(f"选股完成: {strategy_id}, 选中 {len(result.selected_stocks)} 只股票")
             return result
@@ -941,17 +954,19 @@ class AISelectionIntegrationService:
                 f"constituent_effective_date=None/未知)")
 
         if not candidate_stocks:
+            _severe = [e for e in getattr(error_collector, '_errors', [])
+                       if getattr(e, 'severity', None) in (ErrorSeverity.HIGH, ErrorSeverity.CRITICAL)]
             return StockSelectionResult(
                 result_id=result_id,
                 strategy_id=strategy_id,
                 selection_date=criteria.selection_date,
-                status=SelectionStatus.COMPLETED,
+                status=SelectionStatus.FAILED if _severe else SelectionStatus.COMPLETED,
                 criteria=criteria,
                 selected_stocks=[],
                 stock_scores={},
                 weights={},
                 explanations=[],
-                overall_explanation="没有找到符合条件的股票",
+                overall_explanation=("候选池获取失败, 选股未完成" if _severe else "没有找到符合条件的股票"),
                 portfolio_metrics={},
                 survivorship_bias_warning=(
                     universe_metadata['survivorship_bias_warning']),
@@ -962,6 +977,17 @@ class AISelectionIntegrationService:
         if progress_callback:
             progress_callback(20, f"获取 {len(candidate_stocks)} 只股票的数据...")
         stock_data = await self._get_stock_data_batch(candidate_stocks, criteria, error_collector)
+        _coverage = (len(stock_data)/len(candidate_stocks)) if candidate_stocks else 0
+        _severe2 = [e for e in getattr(error_collector,'_errors',[])
+                    if getattr(e,'severity',None) in (ErrorSeverity.HIGH,ErrorSeverity.CRITICAL)]
+        if _coverage == 0:
+            return StockSelectionResult(result_id=result_id, strategy_id=strategy_id,
+                selection_date=criteria.selection_date, status=SelectionStatus.FAILED,
+                criteria=criteria, selected_stocks=[], stock_scores={}, weights={},
+                explanations=[], overall_explanation="候选数据全失败,选股未完成",
+                portfolio_metrics={'coverage':0.0,'degraded':True},
+                survivorship_bias_warning=universe_metadata['survivorship_bias_warning'],
+                universe_metadata=universe_metadata)
         
         # 执行策略计算
         if progress_callback:
@@ -973,6 +999,16 @@ class AISelectionIntegrationService:
         if progress_callback:
             progress_callback(80, "计算权重分配...")
         weights = self._calculate_weights(selected_stocks, scores, criteria)
+        if selected_stocks and not weights:
+            # 全零/负分无区分度:不编造等权组合,诚实空选股
+            return StockSelectionResult(result_id=result_id, strategy_id=strategy_id,
+                selection_date=criteria.selection_date, status=SelectionStatus.PARTIAL,
+                criteria=criteria, selected_stocks=[], stock_scores={}, weights={},
+                explanations=[], overall_explanation="候选评分全零/负分,无合格选股(未编造权重)",
+                portfolio_metrics={'coverage': _coverage, 'degraded': True,
+                                   'reason': 'non_positive_scores'},
+                survivorship_bias_warning=universe_metadata['survivorship_bias_warning'],
+                universe_metadata=universe_metadata)
         
         # 保存详细评分到结果
         if progress_callback:
@@ -982,7 +1018,7 @@ class AISelectionIntegrationService:
             result_id=result_id,
             strategy_id=strategy_id,
             selection_date=criteria.selection_date,
-            status=SelectionStatus.COMPLETED,
+            status=(SelectionStatus.PARTIAL if (_coverage < 1 or _severe2) else SelectionStatus.COMPLETED),
             criteria=criteria,
             selected_stocks=selected_stocks,
             stock_scores=dict(zip(selected_stocks, [scores[stock] for stock in selected_stocks])),
@@ -1024,7 +1060,20 @@ class AISelectionIntegrationService:
                     # 批量获取所有行业的股票
                     industry_stocks_dict = await self._get_industry_stocks_batch(criteria.industries)
                     
-                    # 合并所有行业的股票
+                    # 合并所有行业的股票;逐行业缺失须标记,部分池不冒充完整
+                    _missing = [i for i in criteria.industries
+                                if not industry_stocks_dict.get(i)]
+                    if _missing:
+                        self._last_candidate_pool_partial = True
+                        self._last_candidate_pool_missing_industries = _missing
+                        error_collector.add_error(
+                            error_type=ErrorType.DATA_FETCH,
+                            error_message=f"指定行业部分成分缺失: {_missing}",
+                            error_detail="候选池为部分集,非完整指定行业池",
+                            severity=ErrorSeverity.HIGH)
+                    else:
+                        self._last_candidate_pool_partial = False
+                        self._last_candidate_pool_missing_industries = []
                     for industry, stocks in industry_stocks_dict.items():
                         candidate_stocks.extend(stocks)
                         logger.info(f"行业 {industry} 获取到 {len(stocks)} 只股票")
@@ -1052,6 +1101,14 @@ class AISelectionIntegrationService:
             if candidate_stocks:
                 self._last_candidate_pool_source = \
                     'industry_constituents_current'
+            if criteria.industries and not candidate_stocks:
+                # 指定行业但成分为空/查询失败: 禁止回退全池静默扩大选股范围
+                error_collector.add_error(
+                    error_type=ErrorType.DATA_FETCH,
+                    error_message="指定行业成分股为空或查询失败, 中止选股不回退全池",
+                    error_detail=str(criteria.industries),
+                    severity=ErrorSeverity.HIGH)
+                return []
             # 如果没有指定行业，获取主要股票池
             if not candidate_stocks:
                 candidate_stocks = await self._get_main_stock_pool(criteria, error_collector)
@@ -1076,6 +1133,9 @@ class AISelectionIntegrationService:
                 error_detail=str(e),
                 severity=ErrorSeverity.HIGH
             )
+            if criteria.industries:
+                # 指定行业场景外层异常禁止回退全池静默扩大范围
+                return []
             # 返回基础股票池作为后备
             return await self._get_main_stock_pool(criteria, error_collector)
     
@@ -1120,12 +1180,14 @@ class AISelectionIntegrationService:
                 stocks = await self._data_manager.get_industry_stocks(industry)
                 return [stock for stock in stocks if stock]
             
-            # 如果无法获取行业股票，返回空列表
+            # 如果无法获取行业股票，返回空列表并标记
             logger.warning(f"无法获取行业 {industry} 的股票列表")
+            self.last_industry_error = f'industry_unavailable:{industry}'
             return []
-            
+
         except Exception as e:
             logger.error(f"获取行业 {industry} 股票列表失败: {e}")
+            self.last_industry_error = str(e)
             return []
     
     async def _get_main_stock_pool(self, criteria: StockSelectionCriteria, error_collector: ErrorCollector) -> List[str]:
@@ -1144,8 +1206,15 @@ class AISelectionIntegrationService:
                 if stock_list is not None and not stock_list.empty:
                     return stock_list['code'].tolist() if 'code' in stock_list.columns else []
             
-            # 如果无法获取主要股票池，返回空列表
             logger.warning("无法获取主要股票池")
+            _err = None
+            try:
+                _sl = self._data_manager.get_stock_list() if hasattr(self._data_manager,'get_stock_list') else None
+                _err = getattr(_sl,'attrs',{}).get('error') if _sl is not None else None
+            except Exception: pass
+            error_collector.add_error(error_type=ErrorType.DATA_FETCH,
+                error_message="候选池为空/查询失败", error_detail=str(_err or 'empty_pool'),
+                severity=ErrorSeverity.HIGH)
             return []
             
         except Exception as e:
@@ -1668,7 +1737,7 @@ class AISelectionIntegrationService:
         """计算流动性评分"""
         try:
             if price_data.empty or 'volume' not in price_data.columns:
-                return 50.0  # 默认中等评分
+                return 0.0  # 无量数据未评估记0,不冒充中等流动性
                 
             # 计算平均成交量
             avg_volume = price_data['volume'].tail(20).mean()
@@ -1685,7 +1754,7 @@ class AISelectionIntegrationService:
                 
         except Exception as e:
             logger.warning(f"计算流动性评分失败: {e}")
-            return 50.0
+            return 0.0
     
     def _calculate_rsi(self, prices: pd.Series, period: int = 14) -> pd.Series:
         """RSI via single Wilder source (was Cutler rolling-mean variant)."""
@@ -1730,23 +1799,21 @@ class AISelectionIntegrationService:
         if not selected_stocks:
             return {}
         
-        # 根据评分计算权重
-        total_score = sum(scores[stock] for stock in selected_stocks)
-        
-        if total_score == 0:
-            # 平均分配
-            weight = 1.0 / len(selected_stocks)
-            return {stock: weight for stock in selected_stocks}
-        
-        weights = {}
-        for stock in selected_stocks:
-            weights[stock] = scores[stock] / total_score
+        # 只对正分归一:全零不编造等权,负分不反向加权
+        _pos = {s: float(scores[s]) for s in selected_stocks
+                if isinstance(scores.get(s), (int, float)) and scores[s] > 0}
+        if not _pos:
+            return {}
+        total_score = sum(_pos.values())
+        weights = {stock: _pos.get(stock, 0.0) / total_score
+                   for stock in selected_stocks}
         
         # 根据风险等级调整权重分散度
         if criteria.risk_level == RiskLevel.CONSERVATIVE:
             # 保守型：更均匀的权重分布
-            avg_weight = 1.0 / len(selected_stocks)
-            for stock in selected_stocks:
+            _pos_stocks = [s for s in selected_stocks if weights[s] > 0]
+            avg_weight = 1.0 / len(_pos_stocks)
+            for stock in _pos_stocks:
                 weights[stock] = (weights[stock] + avg_weight) / 2
         
         return weights
@@ -1877,6 +1944,13 @@ class AISelectionIntegrationService:
                                 fundamental_data_dict[stock_code] = {}
                 except Exception as e:
                     logger.warning(f"批量获取基本面数据失败: {e}")
+                # _error失败项不塞进fundamental_data喂解释生成,剔除并计数
+                _fd_err = [c for c, v in fundamental_data_dict.items()
+                           if isinstance(v, dict) and v.get('_error')]
+                for _c in _fd_err:
+                    fundamental_data_dict[_c] = {}
+                if _fd_err:
+                    logger.warning(f"基本面失败项剔除 {len(_fd_err)} 只: {_fd_err[:5]}")
                 
                 # 转换为统一格式
                 stock_data = {}
@@ -2423,18 +2497,18 @@ class AISelectionIntegrationService:
                     key_indicators["Volume_Ratio"] = round(current_volume / avg_volume, 2) if avg_volume > 0 else 0
                 
                 # 价格趋势
-                if len(price_data) >= 5:
+                if len(price_data) >= 5 and price_data['close'].iloc[-5]:
                     price_change = (price_data['close'].iloc[-1] - price_data['close'].iloc[-5]) / price_data['close'].iloc[-5]
-                    technical_signals["price_trend"] = "up" if price_change > 0 else "down"
+                    technical_signals["price_trend"] = "up" if price_change > 0 else "down" if price_change < 0 else "flat"
                 else:
-                    technical_signals["price_trend"] = "neutral"
+                    technical_signals["price_trend"] = "unknown"
                 
                 # 成交量趋势
-                if 'volume' in price_data.columns and len(price_data) >= 5:
+                if 'volume' in price_data.columns and len(price_data) >= 5 and price_data['volume'].iloc[-5]:
                     volume_change = (price_data['volume'].iloc[-1] - price_data['volume'].iloc[-5]) / price_data['volume'].iloc[-5]
-                    technical_signals["volume_trend"] = "increasing" if volume_change > 0 else "decreasing"
+                    technical_signals["volume_trend"] = "increasing" if volume_change > 0 else "decreasing" if volume_change < 0 else "flat"
                 else:
-                    technical_signals["volume_trend"] = "neutral"
+                    technical_signals["volume_trend"] = "unknown"
                 
                 # 支撑位和阻力位
                 if len(price_data) >= 20:
@@ -2476,36 +2550,17 @@ class AISelectionIntegrationService:
         except Exception as e:
             logger.warning(f"获取股票 {stock_code} 技术指标失败: {e}")
         
-        # 如果没有获取到指标，使用默认值
-        if not key_indicators:
-            key_indicators = {
-                "RSI": 50.0,
-                "MACD": 0.0,
-                "SMA_20": 1.0,
-                "Volume_Ratio": 1.0
-            }
-        
-        if not technical_signals:
-            technical_signals = {
-                "price_trend": "neutral",
-                "volume_trend": "neutral",
-                "support_level": "unknown",
-                "resistance_level": "unknown"
-            }
-        
-        if not fundamental_signals:
-            fundamental_signals = {
-                "pe_ratio": 0.0,
-                "pb_ratio": 0.0,
-                "roe": 0.0,
-                "debt_ratio": 0.0
-            }
-        
-        # 风险评估
+        # 无数据不编造中性指标/风险:缺失=None/unknown
+        for _k in ("RSI", "MACD", "SMA_20", "Volume_Ratio"):
+            key_indicators.setdefault(_k, None)
+        for _k in ("price_trend", "volume_trend", "support_level", "resistance_level"):
+            technical_signals.setdefault(_k, "unknown")
+        for _k in ("pe_ratio", "pb_ratio", "roe", "debt_ratio"):
+            fundamental_signals.setdefault(_k, None)
         risk_assessment = {
-            "volatility": "moderate",
-            "liquidity": "good",
-            "sector_risk": "low",
+            "volatility": "unknown",
+            "liquidity": "unknown",
+            "sector_risk": "unknown",
             "overall_risk": result.criteria.risk_level.value
         }
         
@@ -2522,7 +2577,7 @@ class AISelectionIntegrationService:
                 else:
                     risk_assessment["volatility"] = "high"
         except Exception as e:
-            logger.warning(f"波动率风险评估失败 {stock_code}，保留默认 moderate: {e}")
+            logger.warning(f"波动率风险评估失败 {stock_code}，标 unknown: {e}")
         
         # 计算流动性
         try:
@@ -2534,7 +2589,7 @@ class AISelectionIntegrationService:
                 else:
                     risk_assessment["liquidity"] = "moderate"
         except Exception as e:
-            logger.warning(f"流动性风险评估失败 {stock_code}，保留默认 good: {e}")
+            logger.warning(f"流动性风险评估失败 {stock_code}，标 unknown: {e}")
         
         return SelectionExplanation(
             stock_code=stock_code,
@@ -2603,17 +2658,16 @@ class AISelectionIntegrationService:
         try:
             # 使用DatabaseService的save_ai_strategy方法
             if hasattr(self._database_service, 'save_ai_strategy'):
-                await self._database_service.save_ai_strategy(strategy_data)
-                logger.info(f"策略保存成功: {strategy_data['strategy_id']}")
+                _r = await self._database_service.save_ai_strategy(strategy_data)
             else:
-                # 如果DatabaseService没有save_ai_strategy方法，使用通用保存方法
-                await self._database_service.save_data(
-                    'ai_strategies',
-                    strategy_data
-                )
-                logger.info(f"策略保存成功（通用方法）: {strategy_data['strategy_id']}")
+                _r = await self._database_service.save_data('ai_strategies', strategy_data)
+            if _r is False:
+                raise RuntimeError('save_ai_strategy 返回 False,未落盘')
+            logger.info(f"策略保存成功: {strategy_data['strategy_id']}")
+            return True
         except Exception as e:
             logger.error(f"保存策略到数据库失败: {e}")
+            raise
             raise
     
     def _validate_selection_criteria(self, criteria: StockSelectionCriteria) -> None:
@@ -2989,9 +3043,12 @@ class AISelectionIntegrationService:
             
             # 保存所有股票的选股结果
             if results_to_save:
-                self._database_service.save_ai_selection_results(results_to_save)
-            
-            logger.info(f"成功保存选股结果: {result.result_id}, 共 {len(results_to_save)} 只股票")
+                _ok = self._database_service.save_ai_selection_results(results_to_save)
+                if _ok is False:
+                    raise RuntimeError("选股结果落库回执失败")
+                logger.info(f"成功保存选股结果: {result.result_id}, 共 {len(results_to_save)} 只股票")
+            else:
+                logger.info(f"选股结果为空,未落库: {result.result_id}")
         except Exception as e:
             logger.error(f"保存选股结果失败: {e}")
             raise
@@ -3540,8 +3597,10 @@ class AISelectionIntegrationService:
             if result.portfolio_metrics and isinstance(result.portfolio_metrics, dict):
                 detailed_scores = result.portfolio_metrics.get("detailed_scores", {})
             
+            _status = result.status.value if result.status else "completed"
             return {
-                "success": True,
+                "success": _status not in ("failed", "error"),
+                "degraded": _status not in ("completed", "success"),
                 "data": {
                     "result_id": result.result_id,
                     "strategy_id": result.strategy_id,

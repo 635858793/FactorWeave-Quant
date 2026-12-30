@@ -567,27 +567,13 @@ class RiskMonitorWidget(QWidget):
         layout.addStretch()
 
     def update_risk_metrics(self, portfolio: Portfolio, performance_stats: Dict[str, Any]):
-        """更新风险指标"""
-        # 计算风险指标（简化计算）
-        total_assets = portfolio.total_assets
-        initial_assets = Decimal('100000')  # 假设初始资金
-
-        # 最大回撤（简化）
-        current_return = (total_assets - initial_assets) / initial_assets
-        max_drawdown = min(0, current_return) * 100
-        self.max_drawdown_label.setText(f"{max_drawdown:.2f}%")
-
-        # 夏普比率（简化）
-        sharpe_ratio = current_return / 0.1 if current_return != 0 else 0  # 假设无风险利率为0，标准差为0.1
-        self.sharpe_ratio_label.setText(f"{sharpe_ratio:.2f}")
-
-        # 波动率（简化）
-        volatility = abs(current_return) * 100
-        self.volatility_label.setText(f"{volatility:.2f}%")
-
-        # VaR（简化）
-        var_95 = total_assets * Decimal('0.05')  # 假设95% VaR为总资产的5%
-        self.var_label.setText(f"{var_95:.2f}")
+        """风险指标:无净值序列不编造回撤/夏普/波动/VaR,只用真实统计或N/A。"""
+        def _fmt(v, suffix=''):
+            return f"{float(v):.2f}{suffix}" if isinstance(v, (int, float)) else "N/A（未接入）"
+        self.max_drawdown_label.setText(_fmt(performance_stats.get('max_drawdown'), '%'))
+        self.sharpe_ratio_label.setText(_fmt(performance_stats.get('sharpe_ratio')))
+        self.volatility_label.setText(_fmt(performance_stats.get('volatility'), '%'))
+        self.var_label.setText(_fmt(performance_stats.get('var_95')))
 
         # 检查风险警告
         self._check_risk_warnings(portfolio, performance_stats)
@@ -1006,24 +992,16 @@ class EnhancedTradingMonitorWidget(QWidget):
         try:
             # 获取性能统计
             stats = self.trading_service.get_performance_stats()
-            active_strategies = stats.get('active_strategies', 0)
-            total_strategies = stats.get('total_strategies', 0)
-
-            # 清空列表
             self.active_strategy_list.clear()
-
-            # 添加统计信息
-            summary_item = QListWidgetItem(f"活跃策略: {active_strategies}/{total_strategies}")
+            if stats.get('error'):
+                self.active_strategy_list.addItem(
+                    QListWidgetItem(f"策略统计不可用: {stats['error']}"))
+                return
+            _n = stats.get('active_orders_positions')
+            summary_item = QListWidgetItem(
+                f"活跃订单+持仓: {_n if _n is not None else '未知'}（策略列表未接入）")
             summary_item.setBackground(QColor(240, 240, 240))
             self.active_strategy_list.addItem(summary_item)
-
-            # 这里可以添加具体的策略状态信息
-            # 由于当前架构限制，我们显示简化信息
-            if active_strategies > 0:
-                for i in range(min(active_strategies, 5)):  # 最多显示5个
-                    strategy_item = QListWidgetItem(f"策略 #{i+1} - 运行中")
-                    strategy_item.setBackground(QColor(144, 238, 144))
-                    self.active_strategy_list.addItem(strategy_item)
 
         except Exception as e:
             logger.error(f"更新活跃策略失败: {e}")

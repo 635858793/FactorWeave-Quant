@@ -52,8 +52,8 @@ class TechnicalAnalyzer:
     def analyze_trend(self, data: pd.DataFrame) -> Dict[str, Any]:
         """分析趋势"""
         try:
-            if 'close' not in data.columns:
-                return {'trend_direction': 'NEUTRAL', 'trend_strength': 0.0}
+            if 'close' not in data.columns or len(data) < 200:
+                return {'trend_direction': 'UNKNOWN', 'trend_strength': None}
 
             # 使用多个移动平均线判断趋势
             ma_short = data['close'].rolling(20).mean()
@@ -96,8 +96,9 @@ class TechnicalAnalyzer:
             }
 
         except Exception as e:
-            # logger.error(f"趋势分析失败: {e}") # 假设没有logger
-            return {'trend_direction': 'NEUTRAL', 'trend_strength': 0.0}
+            import logging
+            logging.getLogger(__name__).error(f"趋势分析失败: {e}")
+            return {'trend_direction': 'UNKNOWN', 'trend_strength': None}
 
     def analyze_support_resistance(self, data: pd.DataFrame, window: int = 20) -> Dict[str, List[float]]:
         """寻找支撑阻力位"""
@@ -141,7 +142,7 @@ class TechnicalAnalyzer:
         try:
             if isinstance(kdata, pd.DataFrame):
                 if 'close' not in kdata.columns:
-                    return {'rsi': 0, 'macd': 0, 'macd_signal': 0, 'macd_histogram': 0, 'roc': 0.0, 'momentum_score': 0.0}
+                    return {'rsi': None, 'macd': None, 'macd_signal': None, 'macd_histogram': None, 'roc': None, 'momentum_score': None}
                 closes = kdata['close'].values
                 rsi = ta.RSI(closes, timeperiod=14)
                 macd, macd_signal, macd_hist = ta.MACD(closes, fastperiod=12, slowperiod=26, signalperiod=9)
@@ -177,11 +178,11 @@ class TechnicalAnalyzer:
         """
         try:
             # Handle NaN values and get last valid values
-            rsi_val = rsi[-1] if len(rsi) > 0 and not np.isnan(rsi[-1]) else 50
+            rsi_val = rsi[-1] if len(rsi) > 0 and not np.isnan(rsi[-1]) else np.nan
             macd_val = macd[-1] if len(macd) > 0 and not np.isnan(macd[-1]) else 0
             
             # Normalize indicators
-            rsi_norm = (rsi_val - 50) / 50  # Center around 0
+            rsi_norm = (rsi_val - 50) / 50 if not np.isnan(rsi_val) else 0.0  # NaN不冒充中性50
             
             # Calculate MACD normalization using recent values
             macd_recent = macd[-10:] if len(macd) >= 10 else macd

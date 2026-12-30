@@ -242,7 +242,7 @@ class BacktestResultManager:
         except Exception as e:
             logger.error(f"初始化持久化目录失败: {e}")
     
-    def add_result(self, result: BacktestResult) -> None:
+    def add_result(self, result: BacktestResult) -> bool:
         """添加回测结果
         
         Args:
@@ -257,8 +257,10 @@ class BacktestResultManager:
             if len(self._results[result.stock_code]) > 10:
                 self._results[result.stock_code] = self._results[result.stock_code][-10:]
             
-            self._save_to_db(result)
-        
+            _persisted = self._save_to_db(result)
+        if not _persisted:
+            logger.error(f"回测结果落盘失败, 不发完成事件: {result.stock_code}")
+            return False
         self._event_bus.publish(AnalysisCompleteEvent(
             stock_code=result.stock_code,
             analysis_type="backtest",
@@ -272,12 +274,12 @@ class BacktestResultManager:
         ))
         
         logger.info(f"添加回测结果: {result.stock_code} - {result.strategy_name}")
+        return True
     
-    def _save_to_db(self, result: BacktestResult) -> None:
+    def _save_to_db(self, result: BacktestResult) -> bool:
         """保存单条结果到 DuckDB"""
         if not self._duckdb_available:
-            self._save_to_json(result.stock_code)
-            return
+            return self._save_to_json(result.stock_code)
         
         try:
             import datetime
@@ -299,11 +301,12 @@ class BacktestResultManager:
             ]
             self._execute_sql(insert_sql, params)
             logger.debug(f"保存回测结果到 DuckDB: {result.stock_code}")
+            return True
         except Exception as e:
             logger.warning(f"保存到 DuckDB 失败，回退到 JSON: {e}")
-            self._save_to_json(result.stock_code)
+            return self._save_to_json(result.stock_code)
     
-    def _save_to_json(self, stock_code: str) -> None:
+    def _save_to_json(self, stock_code: str) -> bool:
         """保存到 JSON 文件（后备方案）"""
         try:
             file_path = os.path.join(self._persistence_dir, f"{stock_code}.json")
@@ -319,8 +322,10 @@ class BacktestResultManager:
                     json.dump(results_dict, f, ensure_ascii=False, indent=2, default=str)
             
             logger.debug(f"保存回测结果到文件: {file_path}")
+            return True
         except Exception as e:
             logger.error(f"保存回测结果失败: {e}")
+            return False
     
     def get_latest_result(self, stock_code: str) -> Optional[BacktestResult]:
         """获取最新的回测结果
@@ -406,13 +411,15 @@ class BacktestResultManager:
             if stock_code in self._results and 0 <= result_index < len(self._results[stock_code]):
                 del self._results[stock_code][result_index]
                 # 同步 DB: 旧只写 JSON, 重启从 DB 加载已删结果复活
+                ok = True
                 if self._duckdb_available:
                     remaining=list(self._results[stock_code])
-                    self._delete_from_db(stock_code)
-                    for r in remaining: self._save_to_db(r)
-                self._save_to_json(stock_code)
-                logger.info(f"删除回测结果: {stock_code} 第{result_index}条")
-                return True
+                    ok = self._delete_from_db(stock_code) and ok
+                    for r in remaining:
+                        ok = self._save_to_db(r) and ok
+                ok = self._save_to_json(stock_code) and ok
+                logger.info(f"删除回测结果: {stock_code} 第{result_index}条 ok={ok}")
+                return ok
             logger.warning(f"删除回测结果失败: {stock_code} 索引{result_index}无效")
             return False
     

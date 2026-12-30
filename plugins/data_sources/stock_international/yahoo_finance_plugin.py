@@ -56,6 +56,8 @@ class YahooFinanceDataSourcePlugin(IDataSourcePlugin):
         self.last_error = None
         self.config = {}
         self.has_real_data = False
+        self._context = None
+        self._connected_ok = False
 
     def get_plugin_info(self) -> PluginInfo:
         return PluginInfo(
@@ -161,19 +163,20 @@ class YahooFinanceDataSourcePlugin(IDataSourcePlugin):
         """
         try:
             # 检查缓存
-            cache_key = f"{symbol}_{data_type}_{str(params)}"
+            cache_key = f"{symbol}_{data_type}_{start_date}_{end_date}_{str(params)}"  # 日期须入键防串缓存
             if self._config['cache_enabled'] and cache_key in self._cache:
                 cache_time, cached_data = self._cache[cache_key]
-                if (datetime.now() - cache_time).seconds < self._config['cache_duration']:
-                    if self._context:
-                        self._context.logger.debug(f"从缓存返回数据: {symbol}")
-                    return cached_data
+                if (datetime.now() - cache_time).total_seconds() < self._config['cache_duration']:
+                    return cached_data.copy() if hasattr(cached_data, 'copy') else cached_data
 
-            # 根据数据类型获取数据
+            # 位置区间必须转发, 不得静默忽略
+            _p = dict(params)
+            if start_date is not None: _p.setdefault('start_date', start_date)
+            if end_date is not None: _p.setdefault('end_date', end_date)
             if data_type in ("stock_daily", DataType.HISTORICAL_KLINE.value):
-                data = self._fetch_daily_data(symbol, **params)
+                data = self._fetch_daily_data(symbol, **_p)
             elif data_type == "stock_intraday":
-                data = self._fetch_intraday_data(symbol, **params)
+                data = self._fetch_intraday_data(symbol, **_p)
             elif data_type == "stock_info":
                 data = self._fetch_stock_info(symbol, **params)
             elif data_type == "market_summary":
@@ -181,20 +184,20 @@ class YahooFinanceDataSourcePlugin(IDataSourcePlugin):
             else:
                 raise ValueError(f"不支持的数据类型: {data_type}")
 
-            # 缓存数据
+            # 空结果不入缓存毒化, 不报成功
+            _empty = data is None or (hasattr(data, 'empty') and data.empty)
+            if _empty:
+                if not self.last_error:
+                    self.last_error = f"Yahoo无数据: {symbol} ({data_type})"
+                _df = pd.DataFrame(); _df.attrs['error'] = self.last_error
+                return _df
             if self._config['cache_enabled']:
-                self._cache[cache_key] = (datetime.now(), data)
-
-            if self._context:
-                self._context.logger.info(
-                    f"成功获取数据: {symbol} ({data_type})")
-
+                self._cache[cache_key] = (datetime.now(), data.copy())
+            self.last_error = None
             return data
 
         except Exception as e:
-            if self._context:
-                self._context.logger.error(
-                    f"获取数据失败: {symbol} ({data_type}) - {e}")
+            self.last_error = str(e)
             raise
 
     def get_real_time_data(self, symbols: List[str]) -> Dict[str, Any]:
@@ -202,9 +205,19 @@ class YahooFinanceDataSourcePlugin(IDataSourcePlugin):
         try:
             result: Dict[str, Any] = {}
             for sym in symbols:
-                # 这里用日线最后一条作为模拟实时
+              try:
                 df = self._fetch_daily_data(sym)
+                if df is None or df.empty:
+                    result[sym] = {'symbol': sym, 'price': None, 'stale': True,
+                                   'error': self.last_error or '无数据'}
+                    continue
                 last = df.iloc[-1]
+                _bar_ts = df.index[-1]
+                try:
+                    _bar_iso = _bar_ts.isoformat()
+                    _age_days = (datetime.now() - _bar_ts.to_pydatetime().replace(tzinfo=None)).days
+                except Exception:
+                    _bar_iso, _age_days = str(_bar_ts), None
                 result[sym] = {
                     'symbol': sym,
                     'price': float(last['close']),
@@ -212,26 +225,36 @@ class YahooFinanceDataSourcePlugin(IDataSourcePlugin):
                     'high': float(last['high']),
                     'low': float(last['low']),
                     'volume': float(last['volume']),
-                    'timestamp': datetime.now().isoformat()
+                    # 日线收盘冒充实时: 时间戳用 bar 日期并披露陈旧
+                    'timestamp': _bar_iso,
+                    'bar_date': _bar_iso,
+                    'fetched_at': datetime.now().isoformat(),
+                    'data_age_days': _age_days,
+                    'stale': True,
+                    'delayed': True,
                 }
+              except Exception as _e:
+                result[sym] = {'symbol': sym, 'price': None, 'stale': True, 'error': str(_e)}
             return result
-        except Exception:
+        except Exception as e:
+            self.last_error = str(e)
             return {}
 
     def _fetch_daily_data(self, symbol: str, **params) -> pd.DataFrame:
         try:
             import yfinance as yf
             ticker = yf.Ticker(symbol)
-            hist_params = {'period': '1y', 'interval': '1d'}
-            start_date = params.get('start_date')
-            end_date = params.get('end_date')
-            if start_date:
-                hist_params['start'] = start_date
-            if end_date:
-                hist_params['end'] = end_date
+            hist_params = {'interval': params.get('interval', '1d')}
+            start_date = params.get('start_date'); end_date = params.get('end_date')
+            if start_date or end_date:
+                if start_date: hist_params['start'] = start_date
+                if end_date: hist_params['end'] = end_date
+            else:
+                hist_params['period'] = params.get('period', '1y')
             df = ticker.history(**hist_params)
             if df.empty:
                 self.has_real_data = False
+                self.last_error = 'Yahoo返回空数据'
                 logger.warning(f"Yahoo Finance: 获取 {symbol} 日线数据为空")
                 return pd.DataFrame()
             columns_map = {
@@ -244,6 +267,7 @@ class YahooFinanceDataSourcePlugin(IDataSourcePlugin):
             return df
         except Exception as e:
             self.has_real_data = False
+            self.last_error = str(e)
             logger.warning(f"Yahoo Finance: 获取 {symbol} 日线数据失败: {e}")
             return pd.DataFrame()
 
@@ -252,16 +276,17 @@ class YahooFinanceDataSourcePlugin(IDataSourcePlugin):
             import yfinance as yf
             interval = params.get('interval', '1m')
             ticker = yf.Ticker(symbol)
-            hist_params = {'period': '5d', 'interval': interval}
-            start_date = params.get('start_date')
-            end_date = params.get('end_date')
-            if start_date:
-                hist_params['start'] = start_date
-            if end_date:
-                hist_params['end'] = end_date
+            hist_params = {'interval': interval}
+            start_date = params.get('start_date'); end_date = params.get('end_date')
+            if start_date or end_date:
+                if start_date: hist_params['start'] = start_date
+                if end_date: hist_params['end'] = end_date
+            else:
+                hist_params['period'] = params.get('period', '5d')
             df = ticker.history(**hist_params)
             if df.empty:
                 self.has_real_data = False
+                self.last_error = 'Yahoo返回空数据'
                 logger.warning(f"Yahoo Finance: 获取 {symbol} 分钟线数据为空")
                 return pd.DataFrame()
             columns_map = {
@@ -274,6 +299,7 @@ class YahooFinanceDataSourcePlugin(IDataSourcePlugin):
             return df
         except Exception as e:
             self.has_real_data = False
+            self.last_error = str(e)
             logger.warning(f"Yahoo Finance: 获取 {symbol} 分钟线数据失败: {e}")
             return pd.DataFrame()
 
@@ -284,6 +310,7 @@ class YahooFinanceDataSourcePlugin(IDataSourcePlugin):
             info = ticker.info
             if not info:
                 self.has_real_data = False
+                self.last_error = 'Yahoo返回空数据'
                 logger.warning(f"Yahoo Finance: 获取 {symbol} 股票信息为空")
                 return pd.DataFrame()
             data = pd.DataFrame([{
@@ -299,6 +326,7 @@ class YahooFinanceDataSourcePlugin(IDataSourcePlugin):
             return data
         except Exception as e:
             self.has_real_data = False
+            self.last_error = str(e)
             logger.warning(f"Yahoo Finance: 获取 {symbol} 股票信息失败: {e}")
             return pd.DataFrame()
 
@@ -331,6 +359,7 @@ class YahooFinanceDataSourcePlugin(IDataSourcePlugin):
             return data
         except Exception as e:
             self.has_real_data = False
+            self.last_error = str(e)
             logger.warning(f"Yahoo Finance: 获取市场摘要失败: {e}")
             return pd.DataFrame()
 
@@ -413,11 +442,10 @@ class YahooFinanceDataSourcePlugin(IDataSourcePlugin):
             # 尝试获取测试数据
             test_data = self.fetch_data("AAPL", "stock_daily")
 
-            return {
-                'success': True,
-                'message': '连接成功',
-                'data_points': len(test_data)
-            }
+            _n = len(test_data) if test_data is not None else 0
+            return {'success': _n > 0,
+                    'message': '连接成功' if _n > 0 else f'连接无数据: {self.last_error}',
+                    'data_points': _n}
 
         except Exception as e:
             return {
@@ -526,6 +554,7 @@ class YahooFinanceDataSourcePlugin(IDataSourcePlugin):
             if response.status_code == 200:
                 self.connection_time = datetime.now()
                 self.last_activity = datetime.now()
+                self._connected_ok = True
                 logger.info(f"{self.__class__.__name__} 连接成功")
                 return True
             else:
@@ -542,6 +571,8 @@ class YahooFinanceDataSourcePlugin(IDataSourcePlugin):
             if self.session:
                 self.session.close()
             self.connection_time = None
+            self._connected_ok = False
+            self._cache.clear()
             logger.info(f"{self.__class__.__name__} 断开连接")
             return True
         except Exception as e:
@@ -549,12 +580,8 @@ class YahooFinanceDataSourcePlugin(IDataSourcePlugin):
             return False
 
     def is_connected(self) -> bool:
-        """检查连接状态"""
-        if hasattr(self, 'initialized') and self.initialized:
-            return self.initialized
-        if self.session and self.connection_time:
-            return True
-        return False
+        """检查连接状态: 以真实connect成功为准, initialized不算连接"""
+        return bool(getattr(self, '_connected_ok', False) and self.session and self.connection_time)
 
     def get_connection_info(self):
         """获取连接信息"""
@@ -596,22 +623,29 @@ class YahooFinanceDataSourcePlugin(IDataSourcePlugin):
         """获取K线数据"""
         try:
             import yfinance as yf
+            _FREQ = {'D':'1d','d':'1d','1D':'1d','W':'1wk','M':'1mo','60':'60m','1H':'60m','30':'30m','15':'15m','5':'5m','1':'1m'}
             ticker = yf.Ticker(symbol)
-            params = {'period': '1y', 'interval': freq}
-            if start_date:
-                params['start'] = start_date
-            if end_date:
-                params['end'] = end_date
+            params = {'interval': _FREQ.get(str(freq), str(freq))}
+            if start_date or end_date:
+                if start_date: params['start'] = start_date
+                if end_date: params['end'] = end_date
+            else:
+                params['period'] = '1y'
+            df = ticker.history(**params)  # count不透传, 取数后tail
+            if df is None or df.empty:
+                self.last_error = f"Yahoo无K线数据: {symbol}"
+                _df = pd.DataFrame(); _df.attrs['error'] = self.last_error; return _df
+            df = df.reset_index().rename(columns={'index':'date','Date':'date','Datetime':'date','Open':'open','High':'high','Low':'low','Close':'close','Volume':'volume'})
+            _cols = [c for c in ['date','open','high','low','close','volume'] if c in df.columns]
+            df = df[_cols]
             if count:
-                params['count'] = count
-            df = ticker.history(**params)
-            if not df.empty:
-                df = df.reset_index()
-                df.columns = ['date', 'open', 'high', 'low', 'close', 'volume']
+                df = df.tail(int(count)).reset_index(drop=True)
+            self.last_error = None
             return df
         except Exception as e:
+            self.last_error = str(e)
             logger.error(f"获取K线数据失败: {e}")
-            return pd.DataFrame()
+            _df = pd.DataFrame(); _df.attrs['error'] = str(e); return _df
 
     def get_real_time_quotes(self, symbols: List[str]) -> List[Dict[str, Any]]:
         """获取实时行情"""
@@ -624,15 +658,20 @@ class YahooFinanceDataSourcePlugin(IDataSourcePlugin):
                     ticker = tickers.tickers.get(symbol)
                     if ticker:
                         info = ticker.info
+                        _price = info.get('currentPrice') or info.get('regularMarketPrice')
                         result.append({
                             'symbol': symbol,
-                            'price': info.get('currentPrice', 0),
-                            'change': info.get('regularMarketChange', 0),
-                            'change_pct': info.get('regularMarketChangePercent', 0),
-                            'volume': info.get('volume', 0),
-                            'timestamp': datetime.now()
+                            'price': float(_price) if _price else None,  # 缺价不以0冒充现价
+                            'change': info.get('regularMarketChange'),
+                            'change_pct': info.get('regularMarketChangePercent'),
+                            'volume': info.get('volume'),
+                            'timestamp': datetime.now(),
+                            'stale': not bool(_price),
+                            'error': None if _price else 'Yahoo无现价',
                         })
                 except Exception as e:
+                    self.last_error = str(e)
+                    result.append({'symbol': symbol, 'price': None, 'stale': True, 'error': str(e)})
                     logger.warning(f"获取{symbol}行情失败: {e}")
             return result
         except Exception as e:

@@ -151,10 +151,14 @@ class FundamentalDataManager:
             standard_data_list = []
             for item in data_list:
                 try:
-                    # 添加基本信息
+                    # 逐行身份校验:插件返回错symbol不改写成请求身份冒充溯源
+                    _rs = item.get('symbol') or item.get('code')
+                    if _rs and str(_rs).split('.')[0] != str(symbol).split('.')[0]:
+                        logger.warning(f"财务数据symbol不符丢弃: {_rs} != {symbol}")
+                        continue
                     item['symbol'] = symbol
                     item['report_type'] = report_type
-                    item['source'] = plugin_id
+                    item.setdefault('source', plugin_id)
                     # R4 PIT: 公告日映射, 无源字段不编造 (pit_fundamental_ok fail-closed)
                     if not item.get('announcement_date'):
                         for _k in ('NOTICE_DATE','notice_date','公告日期','announce_date'):
@@ -196,6 +200,7 @@ class FundamentalDataManager:
         logger.info(f"获取公司公告: 股票={symbol}, 类型={announcement_type}, 插件={source_plugin_id}")
 
         all_announcements = []
+        _anno_errors = []
 
         for plugin_id, plugin in self.fundamental_plugins.items():
             if source_plugin_id and plugin_id != source_plugin_id:
@@ -226,9 +231,11 @@ class FundamentalDataManager:
                     logger.info(f"从插件 {plugin_id} 获取到 {len(processed_announcements)} 条公告")
 
             except Exception as e:
+                _anno_errors.append(f"{plugin_id}: {e}")
                 logger.error(f"从插件 {plugin_id} 获取公司公告失败: {e}")
 
         # 去重和排序
+        self.last_announcement_error = '; '.join(_anno_errors) or None
         unique_announcements = self._deduplicate_announcements(all_announcements)
         logger.info(f"获取公司公告完成，共 {len(unique_announcements)} 条（去重后）")
 
@@ -290,6 +297,7 @@ class FundamentalDataManager:
         logger.info(f"获取分析师评级: 股票={symbol}, 插件={source_plugin_id}")
 
         all_ratings = []
+        _rating_errors = []
 
         for plugin_id, plugin in self.fundamental_plugins.items():
             if source_plugin_id and plugin_id != source_plugin_id:
@@ -320,8 +328,10 @@ class FundamentalDataManager:
                     logger.info(f"从插件 {plugin_id} 获取到 {len(processed_ratings)} 条评级")
 
             except Exception as e:
+                _rating_errors.append(f"{plugin_id}: {e}")
                 logger.error(f"从插件 {plugin_id} 获取分析师评级失败: {e}")
 
+        self.last_rating_error = '; '.join(_rating_errors) or None
         if all_ratings:
             df = pd.DataFrame(all_ratings)
             # 按评级日期排序
@@ -374,7 +384,8 @@ class FundamentalDataManager:
         comprehensive_data = {
             'symbol': symbol,
             'asset_type': asset_type.value,
-            'update_time': datetime.now().isoformat(),
+            'update_time': datetime.now().isoformat(),  # 兼容旧键,语义=取数时刻非数据新鲜度
+            'fetched_at': datetime.now().isoformat(),
             'financial_statements': {},
             'announcements': [],
             'analyst_ratings': None,
@@ -409,6 +420,28 @@ class FundamentalDataManager:
             if ratings is not None and not ratings.empty:
                 comprehensive_data['analyst_ratings'] = ratings.to_dict('records')
 
+            _missing = [k for k in ('income_statement','balance_sheet','cash_flow')
+                        if k not in comprehensive_data['financial_statements']]
+            # 报告期陈旧入degraded:报表多年旧不因刚取数就新鲜(容忍约2季+披露滞后,待主人定)
+            _report_dates = []
+            for _recs in comprehensive_data['financial_statements'].values():
+                for _r in _recs:
+                    for _k in ('report_date', 'end_date', 'date', 'REPORT_DATE'):
+                        if _r.get(_k):
+                            _report_dates.append(str(_r[_k])[:10]); break
+            _latest_report = max(_report_dates) if _report_dates else None
+            comprehensive_data['latest_report_date'] = _latest_report
+            _report_stale = True
+            if _latest_report:
+                try:
+                    _report_stale = (datetime.now() - datetime.fromisoformat(_latest_report)).days > 270
+                except Exception:
+                    _report_stale = True
+            comprehensive_data['report_stale'] = _report_stale
+            comprehensive_data['degraded'] = bool(
+                _missing or not announcements or _report_stale
+                or comprehensive_data['analyst_ratings'] is None)
+            comprehensive_data['missing_sections'] = _missing
             # 生成摘要
             comprehensive_data['summary'] = self._generate_fundamental_summary(comprehensive_data)
 
@@ -458,9 +491,7 @@ class FundamentalDataManager:
 
             # 财务健康度（简化评估）
             financial_statements = data.get('financial_statements', {})
-            if financial_statements.get('income_statement'):
-                # 基于收入增长等指标进行简单评估
-                summary['financial_health'] = 'stable'  # 简化处理
+            # 无真实健康度模型:有报表不等于stable,保持unknown不编造
 
         except Exception as e:
             logger.warning(f"生成基本面摘要失败: {e}")

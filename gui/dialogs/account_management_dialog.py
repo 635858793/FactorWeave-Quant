@@ -291,7 +291,11 @@ class AccountManagementDialog(BaseDialog):
 
             self.update_account_table()
 
-            self.status_label.setText(f"加载完成，共 {len(self.accounts)} 个账户")
+            _err = getattr(self.account_manager, 'last_query_error', None)
+            if _err:
+                self.status_label.setText(f"账户查询失败(非真空): {_err}")
+            else:
+                self.status_label.setText(f"加载完成，共 {len(self.accounts)} 个账户")
 
         except Exception as e:
             logger.error(f"加载账户失败: {e}")
@@ -395,7 +399,11 @@ class AccountManagementDialog(BaseDialog):
 
             self.update_position_table()
 
-            self.status_label.setText(f"加载完成，共 {len(self.positions)} 个持仓")
+            _err = getattr(self.account_manager, 'last_query_error', None)
+            if _err:
+                self.status_label.setText(f"持仓查询失败(非真空仓): {_err}")
+            else:
+                self.status_label.setText(f"加载完成，共 {len(self.positions)} 个持仓")
 
         except Exception as e:
             logger.error(f"加载持仓失败: {e}")
@@ -512,6 +520,8 @@ class AccountManagementDialog(BaseDialog):
         """显示账户详情"""
         try:
             summary = self.account_manager.get_account_summary(account.account_id)
+            if not summary and getattr(self.account_manager, 'last_query_error', None):
+                QMessageBox.warning(self, '查询失败', f"账户汇总查询失败: {self.account_manager.last_query_error}")
             if summary:
                 dialog = AccountDetailDialog(summary, self)
                 dialog.exec_()

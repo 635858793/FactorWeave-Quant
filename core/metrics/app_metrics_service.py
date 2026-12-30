@@ -31,14 +31,14 @@ class OperationMetrics:
     last_execution_time: Optional[float] = None
 
     @property
-    def avg_duration(self) -> float:
-        """计算平均持续时间"""
-        return self.total_duration / max(self.call_count, 1)
+    def avg_duration(self):
+        """平均持续时间;零样本未评估=None"""
+        return self.total_duration / self.call_count if self.call_count else None
 
     @property
-    def success_rate(self) -> float:
-        """计算成功率"""
-        return 1.0 - (self.error_count / max(self.call_count, 1))
+    def success_rate(self):
+        """成功率;零样本未评估=None,不报100%"""
+        return 1.0 - (self.error_count / self.call_count) if self.call_count else None
 
     def to_dict(self) -> Dict[str, Any]:
         """转换为字典"""
@@ -136,7 +136,7 @@ class ApplicationMetricsService:
             duration: 执行时间（秒）
             success: 是否成功
         """
-        if self._disposed:
+        if self._disposed or not self._enabled:
             return
 
         with self._metrics_lock:
@@ -243,6 +243,9 @@ class ApplicationMetricsService:
 
     def enable(self) -> None:
         """启用度量服务"""
+        if self._disposed:
+            logger.warning("度量服务已dispose,enable拒绝(状态不自相矛盾)")
+            return
         self._enabled = True
 
     def disable(self) -> None:
@@ -256,7 +259,7 @@ class ApplicationMetricsService:
         Returns:
             是否启用
         """
-        return self._enabled
+        return self._enabled and not self._disposed
 
     def _start_flush_timer(self) -> None:
         """启动定期刷新定时器"""
@@ -341,12 +344,14 @@ class ApplicationMetricsService:
         """
         if self._disposed:
             return
-        self._disposed = True
         self._stop_flush_timer()
+        _flushed = self.flush() if self._dirty else True
+        self._disposed = True
         self._enabled = False
-        if self._dirty:
-            self.flush()
-        logger.info("应用性能度量服务已停止，指标数据已持久化")
+        if _flushed:
+            logger.info("应用性能度量服务已停止，指标数据已持久化")
+        else:
+            logger.error("应用性能度量服务已停止，指标持久化失败(dirty数据未落盘)")
 
     def measure_time(self, operation_name: Optional[str] = None) -> Callable:
         """

@@ -213,9 +213,11 @@ class Portfolio:
             pos.market_value or (pos.current_price or pos.cost_price) * pos.quantity
             for pos in self.positions.values()
         ))
-        self.total_market_value = Decimal(self.cash) + positions_value
+        # total_market_value 只含持仓市值;现金在 total_assets 中另加,
+        # 此前现金双算致总资产/盈亏虚增、敞口失真
+        self.total_market_value = positions_value
 
-        # 盈亏计算，确保都是Decimal
+        # 盈亏计算，确保都是Decimal(持仓市值-持仓成本,不含现金)
         self.total_profit_loss = self.total_market_value - self.total_cost
 
         if self.total_cost > Decimal('0'):
@@ -281,6 +283,7 @@ class TradingService(BaseService, ModeAwareMixin):
         # 交易历史记录
         self._trade_history: List[TradeRecord] = []
         self._trade_history_lock = threading.RLock()
+        self.last_query_error = None  # 查询故障标记,空结果不得冒充真无
 
         # 交易配置
         self._trading_config = {
@@ -448,20 +451,24 @@ class TradingService(BaseService, ModeAwareMixin):
                 return False, "quantity must be positive int"
             if price is not None and (not price.is_finite() or price<=0):
                 return False, "price must be positive finite"
-            fingerprint=(symbol,str(side),int(quantity),str(price))
-            if client_order_id:
-                seen=getattr(self,'_idem_seen',None)
-                if seen is None: seen=self._idem_seen={}
-                if str(client_order_id) in seen:
-                    oid,fp=seen[str(client_order_id)]
-                    if fp!=fingerprint: return False, "client_order_id conflict: payload differs"
-                    return True, oid
-            order_id=str(uuid.uuid4())
-            order = TradingOrder(order_id=order_id,symbol=symbol,symbol_name=symbol_name,order_type=order_type,side=side,quantity=int(quantity),price=price)
-            if client_order_id:
-                self._idem_seen[str(client_order_id)]=(order_id,fingerprint)
-
+            # 指纹须含 order_type:限价/市价同键重试是载荷冲突,
+            # 此前不含会静默返回原单冒充幂等命中。价格归一化:
+            # Decimal('10.00') 与 Decimal('10.0') 是同一载荷,
+            # str 直比会误杀合法重试。check-add 全程持锁防并发双创建。
+            fingerprint=(symbol,str(order_type),str(side),int(quantity),
+                         str(price.normalize()) if price is not None else None)
             with self._order_lock:
+                if client_order_id:
+                    seen=getattr(self,'_idem_seen',None)
+                    if seen is None: seen=self._idem_seen={}
+                    if str(client_order_id) in seen:
+                        oid,fp=seen[str(client_order_id)]
+                        if fp!=fingerprint: return False, "client_order_id conflict: payload differs"
+                        return True, oid
+                order_id=str(uuid.uuid4())
+                order = TradingOrder(order_id=order_id,symbol=symbol,symbol_name=symbol_name,order_type=order_type,side=side,quantity=int(quantity),price=price)
+                if client_order_id:
+                    self._idem_seen[str(client_order_id)]=(order_id,fingerprint)
                 self._orders[order_id] = order
                 self._active_orders[order_id] = order
                 self._trading_metrics.total_orders += 1
@@ -613,6 +620,8 @@ class TradingService(BaseService, ModeAwareMixin):
                     return False, "Order not found"
 
                 order = self._orders[order_id]
+                if order.status == OrderStatus.FILLED:
+                    return True, "Order already filled (idempotent retry)"
                 if not order.is_active:
                     return False, f"Order is not active"
                 if order.quantity<=0 or filled_price is None or not filled_price.is_finite() or filled_price<=0:
@@ -634,10 +643,12 @@ class TradingService(BaseService, ModeAwareMixin):
                 if order.side==OrderSide.SELL:
                     commission += trade_amount * Decimal('0.0005')  # stamp tax sell-only
                 pf=self._portfolios.get(self._default_portfolio_id)
-                if order.side==OrderSide.BUY and pf is not None and trade_amount+commission>pf.cash:
+                if pf is None:
+                    # 组合未初始化不得无现金约束成交(fail-open)
+                    return False, "portfolio not initialized"
+                if order.side==OrderSide.BUY and trade_amount+commission>pf.cash:
                     return False, "insufficient cash"
-                if pf is not None:
-                    pf.cash += (-(trade_amount+commission) if order.side==OrderSide.BUY else (trade_amount-commission))
+                pf.cash += (-(trade_amount+commission) if order.side==OrderSide.BUY else (trade_amount-commission))
 
                 # 更新订单
                 order.filled_quantity = order.quantity
@@ -657,19 +668,14 @@ class TradingService(BaseService, ModeAwareMixin):
             # 更新持仓
             self._update_position_from_trade(order, filled_price, commission)
 
-            # 发布交易执行事件
-            self._event_bus.publish(
-                TradeExecutedEvent(
-                    order_id=order_id,
-                    symbol=order.symbol,
-                    symbol_name=order.symbol_name,
-                    side=str(order.side),
-                    quantity=order.quantity,
-                    price=float(filled_price),
-                    commission=float(commission),
-                    timestamp=datetime.now()
-                )
-            )
+            # 发布事件失败不得把已成交翻成失败
+            try:
+                self._event_bus.publish(TradeExecutedEvent(trade_record={
+                    'order_id': order_id, 'symbol': order.symbol,
+                    'side': str(order.side), 'quantity': order.quantity,
+                    'price': float(filled_price), 'commission': float(commission)}))
+            except Exception as _e:
+                logger.warning(f"TradeExecutedEvent发布失败(已成交): {_e}")
 
             logger.info(f"Order executed: {order_id} - {order.quantity}@{filled_price}")
             return True, "Order executed successfully"
@@ -711,16 +717,13 @@ class TradingService(BaseService, ModeAwareMixin):
                             del self._positions[order.symbol]
                             self._trading_metrics.total_positions -= 1
 
-            # 发布持仓更新事件
-            self._event_bus.publish(
-                PositionUpdatedEvent(
-                    symbol=order.symbol,
-                    symbol_name=order.symbol_name,
-                    quantity=self._positions.get(order.symbol, Position(symbol=order.symbol, symbol_name=order.symbol_name, quantity=0)).quantity,
-                    cost_price=float(self._positions.get(order.symbol, Position(symbol=order.symbol, symbol_name=order.symbol_name, quantity=0, cost_price=Decimal('0'))).cost_price),
-                    timestamp=datetime.now()
-                )
-            )
+            try:
+                _pos = self._positions.get(order.symbol)
+                self._event_bus.publish(PositionUpdatedEvent(
+                    portfolio=self._portfolios.get(self._default_portfolio_id),
+                    updated_positions=[_pos] if _pos is not None else []))
+            except Exception as _e:
+                logger.warning(f"PositionUpdatedEvent发布失败: {_e}")
 
         except Exception as e:
             logger.error(f"Failed to update position from trade: {e}")
@@ -817,45 +820,29 @@ class TradingService(BaseService, ModeAwareMixin):
                 # 获取交易指标
                 metrics = self.get_trading_metrics()
 
-                # 统计活跃策略数量（基于活跃订单和持仓）
-                active_strategies = len(self._active_orders) + len([p for p in self._positions.values() if p.quantity > 0])
-                total_strategies = len(self._orders)
-
-                # 计算成功率（如果有filled_orders）
-                success_rate = 0.0
-                if metrics.filled_orders > 0:
-                    # 使用filled_orders与total_orders的比率作为成功率
-                    success_rate = metrics.filled_orders / max(metrics.total_orders, 1) * 100
-
+                # 口径:活跃订单+持仓数,不是策略数;不冒充策略统计
+                active_orders_positions = len(self._active_orders) + len([p for p in self._positions.values() if p.quantity > 0])
+                success_rate = (metrics.filled_orders / metrics.total_orders * 100
+                                if metrics.total_orders > 0 else None)
                 return {
-                    'active_strategies': active_strategies,
-                    'total_strategies': max(total_strategies, 1),  # 至少为1避免除零
+                    'active_strategies': None, 'total_strategies': None,
+                    'active_orders_positions': active_orders_positions,
                     'total_orders': metrics.total_orders,
                     'filled_orders': metrics.filled_orders,
                     'cancelled_orders': metrics.cancelled_orders,
                     'success_rate': success_rate,
-                    'total_profit_loss': float(portfolio.total_profit_loss) if portfolio else 0.0,
-                    'total_profit_loss_pct': portfolio.total_profit_loss_pct if portfolio else 0.0,
-                    'win_rate': 0.0,  # 需要基于历史交易记录计算
-                    'max_drawdown': 0.0,  # 需要基于历史净值计算
-                    'sharpe_ratio': 0.0,  # 需要基于历史收益计算
+                    'total_profit_loss': float(portfolio.total_profit_loss) if portfolio else None,
+                    'total_profit_loss_pct': portfolio.total_profit_loss_pct if portfolio else None,
+                    'win_rate': None, 'max_drawdown': None, 'sharpe_ratio': None,
                 }
 
         except Exception as e:
             logger.error(f"Failed to get performance stats: {e}")
-            return {
-                'active_strategies': 0,
-                'total_strategies': 1,
-                'total_orders': 0,
-                'filled_orders': 0,
-                'cancelled_orders': 0,
-                'success_rate': 0.0,
-                'total_profit_loss': 0.0,
-                'total_profit_loss_pct': 0.0,
-                'win_rate': 0.0,
-                'max_drawdown': 0.0,
-                'sharpe_ratio': 0.0,
-            }
+            return {'error': str(e), 'active_strategies': None, 'total_strategies': None,
+                    'total_orders': None, 'filled_orders': None, 'cancelled_orders': None,
+                    'success_rate': None, 'total_profit_loss': None,
+                    'total_profit_loss_pct': None, 'win_rate': None,
+                    'max_drawdown': None, 'sharpe_ratio': None}
 
     def _do_health_check(self) -> Dict[str, Any]:
         """执行健康检查"""
@@ -909,9 +896,11 @@ class TradingService(BaseService, ModeAwareMixin):
                     key=lambda x: x.timestamp,
                     reverse=True
                 )
+                self.last_query_error = None
                 return sorted_history[:limit]
 
         except Exception as e:
+            self.last_query_error = str(e)
             logger.error(f"获取交易历史失败: {e}")
             return []
 
@@ -924,6 +913,12 @@ class TradingService(BaseService, ModeAwareMixin):
         """
         try:
             with self._trade_history_lock:
+                # 幂等:同order_id重试不得双记交易记录(execute_order幂等但记录曾每次追加)
+                _oid = getattr(trade_record, 'order_id', None)
+                if _oid and any(getattr(r, 'order_id', None) == _oid
+                                for r in self._trade_history):
+                    logger.debug(f"交易记录已存在,跳过重复添加: order_id={_oid}")
+                    return
                 self._trade_history.append(trade_record)
 
                 # 限制历史记录数量，避免内存过度使用
@@ -1000,6 +995,8 @@ class TradingService(BaseService, ModeAwareMixin):
             (success, message) 成功标志和消息
         """
         try:
+            if self.get_mode() == TradingMode.LIVE:
+                return False, "模拟盘不支持真实撤单, 请走券商撤单链路"
             with self._order_lock:
                 if order_id not in self._orders:
                     return False, f"订单 {order_id} 不存在"
@@ -1018,8 +1015,8 @@ class TradingService(BaseService, ModeAwareMixin):
                 self._trading_metrics.cancelled_orders += 1
                 self._trading_metrics.active_orders = len(self._active_orders)
 
-                logger.info(f"订单已撤销: {order_id}")
-                return True, f"订单 {order_id} 已成功撤销"
+                logger.info(f"模拟订单已撤销: {order_id}")
+                return True, f"模拟订单 {order_id} 已撤销（未真实撤单）"
 
         except Exception as e:
             logger.error(f"撤销订单失败: {e}")
@@ -1043,9 +1040,11 @@ class TradingService(BaseService, ModeAwareMixin):
                 if target_id not in self._portfolios:
                     self._create_default_portfolio(target_id)
 
+                self.last_query_error = None
                 return self._portfolios.get(target_id)
 
         except Exception as e:
+            self.last_query_error = str(e)
             logger.error(f"获取投资组合失败: {e}")
             return None
 
@@ -1082,9 +1081,11 @@ class TradingService(BaseService, ModeAwareMixin):
         """获取所有投资组合"""
         try:
             with self._portfolio_lock:
+                self.last_query_error = None
                 return self._portfolios.copy()
 
         except Exception as e:
+            self.last_query_error = str(e)
             logger.error(f"获取所有投资组合失败: {e}")
             return {}
 
@@ -1243,16 +1244,33 @@ class TradingService(BaseService, ModeAwareMixin):
         """
         try:
             with self._ctp_lock:
+                was_connected = (account_id in self._ctp_interfaces
+                                 or account_id in self._ctp_market_interfaces)
                 if account_id in self._ctp_interfaces:
                     ctp_interface = self._ctp_interfaces[account_id]
                     ctp_interface.disconnect()
                     del self._ctp_interfaces[account_id]
-                
+
                 if account_id in self._ctp_market_interfaces:
                     ctp_market_interface = self._ctp_market_interfaces[account_id]
                     ctp_market_interface.disconnect()
                     del self._ctp_market_interfaces[account_id]
-            
+
+            # 同步注销注入 OrderExecutor 的同一实例,否则下单路径
+            # 仍复用已断开接口(禁用复活)
+            try:
+                from core.trading.order_executor import OrderExecutor
+                resolve_oe = getattr(
+                    self._service_container, 'try_resolve', self._service_container.resolve)
+                order_executor = resolve_oe(OrderExecutor)
+                if order_executor is not None and hasattr(order_executor, 'clear_trading_interface'):
+                    order_executor.clear_trading_interface(account_id)
+            except Exception as e:
+                logger.warning(f"注销 OrderExecutor CTP 接口失败: {e}")
+                return False, f"CTP已断开但执行器接口注销失败,待对账: {e}"
+
+            if not was_connected:
+                return False, f"CTP账户未连接(already_disconnected): {account_id}"
             logger.info(f"CTP账户已断开: {account_id}")
             return True, f"CTP账户已断开: {account_id}"
             

@@ -44,22 +44,22 @@ class AlertLevel(Enum):
 class RealTimeMetrics:
     """实时指标数据类"""
     timestamp: datetime
-    current_return: float
-    cumulative_return: float
-    current_drawdown: float
-    max_drawdown: float
-    sharpe_ratio: float
-    volatility: float
-    var_95: float
-    position_count: int
-    trade_count: int
-    win_rate: float
-    profit_factor: float
+    current_return: Optional[float]
+    cumulative_return: Optional[float]
+    current_drawdown: Optional[float]
+    max_drawdown: Optional[float]
+    sharpe_ratio: Optional[float]
+    volatility: Optional[float]
+    var_95: Optional[float]
+    position_count: Optional[int]
+    trade_count: Optional[int]
+    win_rate: Optional[float]
+    profit_factor: Optional[float]
 
     # 性能指标
-    execution_time: float
-    memory_usage: float
-    cpu_usage: float
+    execution_time: Optional[float]
+    memory_usage: Optional[float]
+    cpu_usage: Optional[float]
 
 @dataclass
 class AlertMessage:
@@ -69,8 +69,8 @@ class AlertMessage:
     category: str
     message: str
     metric_name: str
-    current_value: float
-    threshold_value: float
+    current_value: Optional[float]
+    threshold_value: Optional[float]
     recommendation: str
 
 class RealTimeBacktestMonitor:
@@ -363,6 +363,9 @@ class RealTimeBacktestMonitor:
 
                 # 计算实时指标
                 metrics = self._calculate_real_time_metrics(result, start_time)
+                if metrics is None:
+                    processed_rows = end_row
+                    continue
 
                 # 检查预警
                 alerts = self._check_alerts(metrics)
@@ -419,53 +422,62 @@ class RealTimeBacktestMonitor:
                 result_df = backtest_result
                 
                 # 计算累计收益
-                if 'returns' in result_df.columns:
+                if 'returns' in result_df.columns and len(result_df) > 0:
                     cumulative_series = (1 + result_df['returns']).cumprod()
-                    cumulative_return = cumulative_series.iloc[-1] - 1 if len(cumulative_series) > 0 else 0
+                    cumulative_return = cumulative_series.iloc[-1] - 1
                 else:
-                    cumulative_return = 0.0
+                    cumulative_return = None
                 
                 # 计算当前回撤
-                current_drawdown = 0.0
+                current_drawdown = None
                 if 'returns' in result_df.columns and len(result_df) > 0:
                     cumulative_series = (1 + result_df['returns']).cumprod()
                     running_max = cumulative_series.cummax()
                     current_drawdown = (
-                        (cumulative_series.iloc[-1] - running_max.iloc[-1]) / running_max.iloc[-1]) if running_max.iloc[-1] != 0 else 0
+                        (cumulative_series.iloc[-1] - running_max.iloc[-1]) / running_max.iloc[-1]) if running_max.iloc[-1] != 0 else None
                 
                 # 从DataFrame计算其他指标
                 if 'position' in result_df.columns:
                     position_count = int((result_df['position'] != 0).sum())
                 else:
-                    position_count = 0
+                    position_count = None
                 
                 # 获取最新的单期收益
                 if 'returns' in result_df.columns and len(result_df) > 0:
                     latest_return = result_df['returns'].iloc[-1]
                 else:
-                    latest_return = 0.0
+                    latest_return = None
                 
-                # 创建默认的风险指标
+                # DataFrame分支:能从returns实测的算,算不了=None未知,不硬编码全零假安全
                 from backtest.unified_backtest_engine import UnifiedRiskMetrics
+                _rets = (result_df['returns'].dropna().astype(float)
+                         if 'returns' in result_df.columns else pd.Series(dtype=float))
+                _rets = _rets[np.isfinite(_rets)]
+                _vol = float(_rets.std()) if len(_rets) >= 2 else None
+                _sharpe = (float(_rets.mean() / _vol) if _vol and _vol > 0 else None)
+                _var = float(_rets.quantile(0.05)) if len(_rets) >= 20 else None
+                _win = float((_rets > 0).mean()) if len(_rets) else None
                 risk_metrics = UnifiedRiskMetrics(
                     total_return=cumulative_return,
-                    max_drawdown=abs(current_drawdown),
-                    annualized_return=cumulative_return * 12 if len(result_df) >= 12 else cumulative_return,
-                    sharpe_ratio=0.0, sortino_ratio=0.0, volatility=0.0,
-                    var_95=0.0, win_rate=0.0, profit_factor=0.0
+                    max_drawdown=abs(current_drawdown) if current_drawdown is not None else None,
+                    annualized_return=None,
+                    sharpe_ratio=_sharpe, sortino_ratio=None, volatility=_vol,
+                    var_95=_var, win_rate=_win, profit_factor=None
                 )
-                trade_stats = {'total_trades': 0}
+                trade_stats = {'total_trades': None}  # 无成交明细未知,不报0笔
                 
             elif isinstance(backtest_result, dict):
                 # 如果是字典格式
                 result_df = backtest_result.get('backtest_result', pd.DataFrame())
                 risk_metrics = backtest_result.get('risk_metrics', None)
-                trade_stats = backtest_result.get('trade_statistics', {'total_trades': 0})
+                trade_stats = backtest_result.get('trade_statistics') or {'total_trades': None}
                 
                 # 确保我们有所有必要的数据
                 if risk_metrics is None:
                     from backtest.unified_backtest_engine import UnifiedRiskMetrics
-                    risk_metrics = UnifiedRiskMetrics()
+                    risk_metrics = UnifiedRiskMetrics(
+                        total_return=None, max_drawdown=None, sharpe_ratio=None,
+                        volatility=None, var_95=None, win_rate=None, profit_factor=None)
                 
                 # 计算累计收益
                 if 'returns' in result_df.columns and len(result_df) > 0:
@@ -475,30 +487,23 @@ class RealTimeBacktestMonitor:
                     cumulative_return = risk_metrics.total_return
                 
                 # 计算当前回撤
-                current_drawdown = risk_metrics.current_drawdown if hasattr(risk_metrics, 'current_drawdown') else 0.0
+                current_drawdown = getattr(risk_metrics, 'current_drawdown', None)
                 
                 # 获取最新的单期收益
                 if 'returns' in result_df.columns and len(result_df) > 0:
                     latest_return = result_df['returns'].iloc[-1]
                 else:
-                    latest_return = 0.0
+                    latest_return = None
                 
                 # 仓位计数
                 if 'position' in result_df.columns:
                     position_count = int((result_df['position'] != 0).sum())
                 else:
-                    position_count = 0
+                    position_count = None
                     
             else:
-                # 默认情况，创建空DataFrame
-                result_df = pd.DataFrame()
-                from backtest.unified_backtest_engine import UnifiedRiskMetrics
-                risk_metrics = UnifiedRiskMetrics()
-                trade_stats = {'total_trades': 0}
-                cumulative_return = 0.0
-                current_drawdown = 0.0
-                latest_return = 0.0
-                position_count = 0
+                logger.error(f"未知回测结果类型 {type(backtest_result)},不产出全零指标")
+                return None
 
             # 性能指标
             execution_time = time.time() - start_time
@@ -515,7 +520,7 @@ class RealTimeBacktestMonitor:
                 volatility=risk_metrics.volatility,
                 var_95=risk_metrics.var_95,
                 position_count=position_count,
-                trade_count=trade_stats.get('total_trades', 0),
+                trade_count=trade_stats.get('total_trades'),
                 win_rate=risk_metrics.win_rate,
                 profit_factor=risk_metrics.profit_factor,
                 execution_time=execution_time,
@@ -525,27 +530,21 @@ class RealTimeBacktestMonitor:
 
         except Exception as e:
             logger.error(f"计算实时指标失败: {e}")
-            return RealTimeMetrics(
-                timestamp=datetime.now(),
-                current_return=0, cumulative_return=0, current_drawdown=0,
-                max_drawdown=0, sharpe_ratio=0, volatility=0, var_95=0,
-                position_count=0, trade_count=0, win_rate=0, profit_factor=0,
-                execution_time=0, memory_usage=0, cpu_usage=0
-            )
+            return None  # 失败不产出全零假安全指标落库
 
     def _get_memory_usage(self) -> float:
         """获取内存使用率"""
         try:
             return psutil.virtual_memory().percent
         except Exception:
-            return 0.0
+            return None
 
     def _get_cpu_usage(self) -> float:
         """获取CPU使用率"""
         try:
             return psutil.cpu_percent(interval=0.1)
         except Exception:
-            return 0.0
+            return None
 
     def _check_alerts(self, metrics: RealTimeMetrics) -> List[AlertMessage]:
         """检查预警条件"""
@@ -593,9 +592,14 @@ class RealTimeBacktestMonitor:
         """检查单个指标的预警"""
         alerts = []
         thresholds = self.alert_thresholds.get(metric_name, {})
-
+        if current_value is None or (isinstance(current_value, float) and not np.isfinite(current_value)):
+            return [AlertMessage(
+                timestamp=datetime.now(), level=AlertLevel.WARNING,
+                category="数据质量", message=f"{metric_name} 未评估,无法判断预警",
+                metric_name=metric_name, current_value=None,
+                threshold_value=None, recommendation="检查指标计算链路")]
         for level_name, threshold in thresholds.items():
-            if condition_func(current_value, threshold) and abs(current_value) >= abs(threshold):
+            if condition_func(current_value, threshold):
                 level = AlertLevel(level_name)
 
                 alert = AlertMessage(

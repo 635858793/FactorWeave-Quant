@@ -52,7 +52,7 @@ class NewsAnalysisResult:
     stock_code: str
     analysis_time: datetime
     news_count: int
-    sentiment_score: float  # -1 to 1
+    sentiment_score: float = None  # -1 to 1; None=无数据未评估
     impact_analysis: Dict[str, float]
     key_themes: List[str]
     recommendations: List[str]
@@ -113,8 +113,10 @@ class NewsAnalysisAgent(BaseService):
         当前版本未实现真实新闻API连接，调用此方法后仅更改为标记状态。
         待后续版本集成新闻抓取API后生效。
         """
-        self._use_real_sources = True
-        logger.info("新闻Agent: 已标记启用真实数据源（框架预留）")
+        # 真实新闻 API 未接入: 不置真标记冒充真实来源
+        self._use_real_sources = False
+        logger.warning("新闻Agent: 真实数据源未接入, 保持价格代理模式")
+        return False
 
     def disable_real_sources(self):
         """
@@ -144,12 +146,15 @@ class NewsAnalysisAgent(BaseService):
             has_real_data = any(getattr(n, 'source_type', None) != 'price_proxy' for n in news_items)
             
             if not news_items:
-                logger.warning(f"未找到{stock_code}相关新闻")
+                _cerr = getattr(self, 'last_collect_error', None)
+                logger.warning(f"未找到{stock_code}相关新闻 err={_cerr}")
                 return {
-                    "status": "no_news",
-                    "message": "未找到相关新闻数据",
+                    # 迭代71: 采集失败与真无新闻区分,不冒充中性
+                    "status": "error" if _cerr else "no_news",
+                    "message": f"新闻采集失败: {_cerr}" if _cerr else "未找到相关新闻数据",
                     "stock_code": stock_code,
-                    "has_real_data": False
+                    "has_real_data": False,
+                    "degraded": True,
                 }
             
             # 分析新闻内容
@@ -178,6 +183,7 @@ class NewsAnalysisAgent(BaseService):
 
     async def _collect_news_data(self, stock_code: str,
                                context: Dict[str, Any] = None) -> List[NewsItem]:
+        self.last_collect_error = None
         try:
             from core.real_data_provider import get_real_data_provider
 
@@ -224,9 +230,11 @@ class NewsAnalysisAgent(BaseService):
 
         except ImportError as e:
             logger.warning(f"RealDataProvider不可用: {e}")
+            self.last_collect_error = f"provider_unavailable: {e}"
             return []
         except Exception as e:
             logger.error(f"收集新闻数据失败: {str(e)}")
+            self.last_collect_error = str(e)
             return []
 
     async def _analyze_news_content(self, news_items: List[NewsItem], 
@@ -252,8 +260,8 @@ class NewsAnalysisAgent(BaseService):
             if sentiment_scores and total_weight > 0:
                 overall_sentiment = sum(s * w for s, w in zip(sentiment_scores, impact_weights)) / total_weight
             else:
-                # 无条目或权重全0(price_proxy置信未实测): 情绪未知按0,不除零恒崩
-                overall_sentiment = 0.0
+                # 迭代71: 无条目/权重全0情绪未知=None,不以0冒充中性出观望建议
+                overall_sentiment = None
             
             # 分析关键主题
             key_themes = self._extract_key_themes(news_items)
@@ -275,7 +283,8 @@ class NewsAnalysisAgent(BaseService):
             )
             
             return {
-                "status": "success",
+                "status": "success" if overall_sentiment is not None else "degraded",
+                "degraded": overall_sentiment is None,
                 "analysis_result": analysis_result,
                 "raw_news": [
                     {
@@ -343,7 +352,8 @@ class NewsAnalysisAgent(BaseService):
                                 news_items: List[NewsItem]) -> List[str]:
         """生成建议"""
         recommendations = []
-        
+        if sentiment_score is None:
+            return ["新闻数据不足，情绪未评估，不作方向建议"]
         if sentiment_score > 0.5:
             recommendations.append("新闻情绪偏向积极，可关注后续发展")
             recommendations.append("结合基本面分析考虑是否加仓")
@@ -414,11 +424,24 @@ class NewsAnalysisAgent(BaseService):
     async def cleanup_cache(self):
         """清理过期缓存"""
         current_time = time.time()
+        def _entry_time(value):
+            # 时间在嵌套结果对象/内层 dict 上, 原查顶层键恒不淘汰
+            if not isinstance(value, dict):
+                return None
+            ts = value.get("analysis_time")
+            if isinstance(ts, datetime):
+                return ts
+            for inner in value.values():
+                ts = getattr(inner, "analysis_time", None)
+                if isinstance(ts, datetime):
+                    return ts
+                if isinstance(inner, dict) and isinstance(inner.get("analysis_time"), datetime):
+                    return inner["analysis_time"]
+            return None
         expired_keys = [
             key for key, value in self._news_cache.items()
-            if isinstance(value, dict) and "analysis_time" in value
-            and isinstance(value["analysis_time"], datetime)
-            and (current_time - value["analysis_time"].timestamp()) > self._cache_ttl
+            if (_ts := _entry_time(value)) is None
+            or (current_time - _ts.timestamp()) > self._cache_ttl
         ]
         
         for key in expired_keys:

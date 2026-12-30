@@ -119,6 +119,7 @@ class StockScreenerWidget(BaseAnalysisPanel):
         """
         super().__init__(parent)
         self.data_manager = data_manager
+        self.screener = StockScreener(data_manager) if data_manager is not None else None
         # log_manager已迁移到Loguru
         # 先初始化所有依赖属性
         self.template_manager = TemplateManager(
@@ -201,7 +202,7 @@ class StockScreenerWidget(BaseAnalysisPanel):
 
             # Add result table first
             self.paged_table = PagedTableWidget(
-                columns=["股票代码", "股票名称", "最新价", "涨跌幅", "筛选得分"], page_size=100)
+                columns=["股票代码", "股票名称", "最新价", "涨跌幅", "筛选得分", "数据日期", "陈旧天数"], page_size=100)
             self.paged_table.table.setToolTip("分页显示大数据量选股结果，支持排序和筛选")
             result_layout.addWidget(self.paged_table)
 
@@ -297,9 +298,9 @@ class StockScreenerWidget(BaseAnalysisPanel):
             mf_layout.addWidget(self.run_multi_factor_btn)
             # 结果表格
             self.multi_factor_result = QTableWidget()
-            self.multi_factor_result.setColumnCount(8)
+            self.multi_factor_result.setColumnCount(10)
             self.multi_factor_result.setHorizontalHeaderLabels(
-                ["股票代码", "名称", "行业", "最新价", "涨跌幅", "PE", "PB", "综合得分"])
+                ["股票代码", "名称", "行业", "最新价", "涨跌幅", "PE", "PB", "综合得分", "数据日期", "陈旧天数"])
             mf_layout.addWidget(self.multi_factor_result)
             # 导出按钮
             self.export_multi_factor_btn = QPushButton("导出选股结果")
@@ -531,8 +532,13 @@ class StockScreenerWidget(BaseAnalysisPanel):
             if not valid:
                 QMessageBox.warning(self, "参数错误", f"请修正以下参数后再筛选：\n{msg}")
                 return
+            if self.screener is None:
+                QMessageBox.warning(self, "未接入", "选股器未接入数据管理器,无法筛选")
+                return
+            _smap = {"技术指标选股": "技术指标筛选", "基本面选股": "基本面筛选",
+                     "资金面选股": "资金流向筛选", "综合选股": "综合筛选"}
             params = {
-                'strategy_type': self.strategy_type.currentText(),
+                'strategy_type': _smap.get(self.strategy_type.currentText(), self.strategy_type.currentText()),
                 'template': self.template_combo.currentText(),
                 'technical': self.get_technical_params(),
                 'fundamental': self.get_fundamental_params(),
@@ -587,9 +593,11 @@ class StockScreenerWidget(BaseAnalysisPanel):
         try:
             if hasattr(self, 'pe_ratio') and hasattr(self, 'pe_condition'):
                 params['pe_ratio'] = self.pe_ratio.value()
+                params['pe_max'] = self.pe_ratio.value()  # core契约键
                 params['pe_condition'] = self.pe_condition.currentText()
             if hasattr(self, 'pb_ratio') and hasattr(self, 'pb_condition'):
                 params['pb_ratio'] = self.pb_ratio.value()
+                params['pb_max'] = self.pb_ratio.value()
                 params['pb_condition'] = self.pb_condition.currentText()
             if hasattr(self, 'market_cap'):
                 params['market_cap'] = self.market_cap.value()
@@ -604,6 +612,7 @@ class StockScreenerWidget(BaseAnalysisPanel):
         try:
             if hasattr(self, 'net_inflow'):
                 params['net_inflow'] = self.net_inflow.value()
+                params['main_force_amount'] = self.net_inflow.value()
             if hasattr(self, 'turnover_rate'):
                 params['turnover_rate'] = self.turnover_rate.value()
             if hasattr(self, 'cap_weight'):
@@ -641,7 +650,9 @@ class StockScreenerWidget(BaseAnalysisPanel):
                     'name': self.paged_table.table.item(row, 1).text(),
                     'close': float(self.paged_table.table.item(row, 2).text()),
                     'change_percent': float(self.paged_table.table.item(row, 3).text().rstrip('%')),
-                    'score': float(self.paged_table.table.item(row, 4).text())
+                    'score': float(self.paged_table.table.item(row, 4).text()),
+                    'bar_date': (self.paged_table.table.item(row, 5).text() if self.paged_table.table.columnCount()>5 and self.paged_table.table.item(row, 5) else 'N/A'),
+                    'stale_days': (self.paged_table.table.item(row, 6).text() if self.paged_table.table.columnCount()>6 and self.paged_table.table.item(row, 6) else 'N/A')
                 })
 
             if not data:
@@ -986,7 +997,9 @@ class StockScreenerWidget(BaseAnalysisPanel):
                     'name': self.paged_table.table.item(row, 1).text(),
                     'close': float(self.paged_table.table.item(row, 2).text()),
                     'change_percent': float(self.paged_table.table.item(row, 3).text().rstrip('%')),
-                    'score': float(self.paged_table.table.item(row, 4).text())
+                    'score': float(self.paged_table.table.item(row, 4).text()),
+                    'bar_date': (self.paged_table.table.item(row, 5).text() if self.paged_table.table.columnCount()>5 and self.paged_table.table.item(row, 5) else 'N/A'),
+                    'stale_days': (self.paged_table.table.item(row, 6).text() if self.paged_table.table.columnCount()>6 and self.paged_table.table.item(row, 6) else 'N/A')
                 })
 
             # 转换为DataFrame并排序
@@ -1042,7 +1055,9 @@ class StockScreenerWidget(BaseAnalysisPanel):
                     'name': self.paged_table.table.item(row, 1).text(),
                     'close': float(self.paged_table.table.item(row, 2).text()),
                     'change_percent': float(self.paged_table.table.item(row, 3).text().rstrip('%')),
-                    'score': float(self.paged_table.table.item(row, 4).text())
+                    'score': float(self.paged_table.table.item(row, 4).text()),
+                    'bar_date': (self.paged_table.table.item(row, 5).text() if self.paged_table.table.columnCount()>5 and self.paged_table.table.item(row, 5) else 'N/A'),
+                    'stale_days': (self.paged_table.table.item(row, 6).text() if self.paged_table.table.columnCount()>6 and self.paged_table.table.item(row, 6) else 'N/A')
                 })
 
             # 转换为DataFrame并筛选
@@ -1110,7 +1125,9 @@ class StockScreenerWidget(BaseAnalysisPanel):
                     'name': self.paged_table.table.item(row, 1).text(),
                     'close': float(self.paged_table.table.item(row, 2).text()),
                     'change_percent': float(self.paged_table.table.item(row, 3).text().rstrip('%')),
-                    'score': float(self.paged_table.table.item(row, 4).text())
+                    'score': float(self.paged_table.table.item(row, 4).text()),
+                    'bar_date': (self.paged_table.table.item(row, 5).text() if self.paged_table.table.columnCount()>5 and self.paged_table.table.item(row, 5) else 'N/A'),
+                    'stale_days': (self.paged_table.table.item(row, 6).text() if self.paged_table.table.columnCount()>6 and self.paged_table.table.item(row, 6) else 'N/A')
                 })
             if not data:
                 return
@@ -1417,7 +1434,7 @@ class StockScreenerWidget(BaseAnalysisPanel):
                     self.paged_table.table.setItem(i, 0, code_item)
 
                     # 设置股票名称
-                    name_item = QTableWidgetItem(str(row['name']))
+                    name_item = QTableWidgetItem(str(row['name']) if pd.notna(row['name']) else 'N/A')
                     self.paged_table.table.setItem(i, 1, name_item)
 
                     # 设置最新价
@@ -1442,6 +1459,10 @@ class StockScreenerWidget(BaseAnalysisPanel):
                     score_item.setTextAlignment(
                         Qt.AlignRight | Qt.AlignVCenter)
                     self.paged_table.table.setItem(i, 4, score_item)
+                    _bd=row.get('bar_date') if hasattr(row,'get') else None
+                    self.paged_table.table.setItem(i, 5, QTableWidgetItem(str(_bd) if _bd is not None and str(_bd)!='nan' else 'N/A'))
+                    _sd=row.get('stale_days') if hasattr(row,'get') else None
+                    self.paged_table.table.setItem(i, 6, QTableWidgetItem(str(_sd) if _sd is not None and str(_sd)!='nan' else 'N/A'))
 
                 # 统计分析
                 if not results.empty:
@@ -1456,7 +1477,7 @@ class StockScreenerWidget(BaseAnalysisPanel):
                                   QTableWidgetItem(""),
                                   QTableWidgetItem(
                                       f"{change_arr.mean():.3f}%"),
-                                  QTableWidgetItem(f"{score_arr.mean():.3f}")]
+                                  QTableWidgetItem(f"{score_arr.mean():.3f}"), QTableWidgetItem(""), QTableWidgetItem("")]
                     for j, item in enumerate(mean_items):
                         item.setBackground(QColor("#fffde7"))
                         item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
@@ -1467,7 +1488,7 @@ class StockScreenerWidget(BaseAnalysisPanel):
                                  QTableWidgetItem(""),
                                  QTableWidgetItem(
                                      f"{change_arr[max_idx]:.3f}%"),
-                                 QTableWidgetItem(f"{score_arr[max_idx]:.3f}")]
+                                 QTableWidgetItem(f"{score_arr[max_idx]:.3f}"), QTableWidgetItem(""), QTableWidgetItem("")]
                     for j, item in enumerate(max_items):
                         item.setBackground(QColor("#ffe082"))
                         item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
@@ -2008,8 +2029,11 @@ class StockScreenerWidget(BaseAnalysisPanel):
             elif method == "增强型特征选择":
                 _nxt = all_df.groupby('code', sort=False)['close'].shift(-1)
                 _fwd = _nxt / all_df['close'] - 1.0
-                y = (_fwd > 0).astype(int)  # 次日涨跌, 不跨股串扰
-                selected, _ = enhanced_feature_selection(_num, y)
+                # 末行标签未知(NaN)剔除,不编成跌(0);全样本拟合属
+                # in-sample选择,得分非OOS证据
+                _valid = _fwd.notna()
+                y = (_fwd[_valid] > 0).astype(int)
+                selected, _ = enhanced_feature_selection(_num[_valid], y)
                 selected = [_num.columns[i] for i in selected
                             if _num.columns[i] != 'code']
             else:
@@ -2027,17 +2051,36 @@ class StockScreenerWidget(BaseAnalysisPanel):
             # cross-sectionally across codes at that date -- not a
             # full-history rank averaged per code (stale + self-ranked).
             latest = all_df.groupby('code', sort=False).tail(1).copy()
-            latest['score'] = 0.0
+            _excluded_stale = 0
+            if not _date_col:
+                QMessageBox.warning(self, "无日期", "数据无日期列, 无法验证新鲜度, 多因子选股未执行")
+                return
+            # 绝对新鲜度门(与 core screener 一致默认10日): 无日期/NaT/未来/超限剔除并计数
+            latest['bar_date'] = latest[_date_col]
+            _ref = pd.Timestamp.now().normalize()
+            latest['stale_days'] = (_ref - latest['bar_date'].dt.normalize()).dt.days
+            _before = len(latest)
+            latest = latest[latest['bar_date'].notna() & (latest['stale_days'] >= 0) & (latest['stale_days'] <= 10)]
+            _excluded_stale = _before - len(latest)
+            if latest.empty:
+                QMessageBox.warning(self, "数据陈旧", f"全部 {_before} 只股票数据超10日/无日期/未来日期, 多因子选股未执行")
+                return
+            # score=截面rank加权分(非概率/置信度);缺失因子不计入分母
+            _num_score = pd.Series(0.0, index=latest.index)
+            _den_score = pd.Series(0.0, index=latest.index)
             for feat in selected:
                 if feat in latest.columns:
-                    latest['score'] += pd.to_numeric(
-                        latest[feat], errors='coerce').rank(
-                        pct=True).fillna(0.0) * weights.get(feat, 1.0)
+                    _r = pd.to_numeric(
+                        latest[feat], errors='coerce').rank(pct=True)
+                    _w = weights.get(feat, 1.0)
+                    _num_score += _r.fillna(0.0) * _w
+                    _den_score += _r.notna() * _w
+            latest['score'] = _num_score / _den_score.replace(0, pd.NA)
             for _c in ('industry', 'name', 'pe', 'pb', 'change'):
                 if _c not in latest.columns:
                     latest[_c] = None
             result = latest[['code', 'score', 'close', 'industry',
-                             'name', 'pe', 'pb', 'change']]
+                             'name', 'pe', 'pb', 'change', 'bar_date', 'stale_days']]
             result = result.sort_values(
                 'score', ascending=False).head(100).reset_index(drop=True)
             self.multi_factor_result.setRowCount(len(result))
@@ -2045,21 +2088,20 @@ class StockScreenerWidget(BaseAnalysisPanel):
                 self.multi_factor_result.setItem(
                     i, 0, QTableWidgetItem(str(row['code'])))
                 self.multi_factor_result.setItem(
-                    i, 1, QTableWidgetItem(str(row['name'])))
+                    i, 1, QTableWidgetItem(str(row['name']) if pd.notna(row['name']) else 'N/A'))
                 self.multi_factor_result.setItem(
-                    i, 2, QTableWidgetItem(str(row['industry'])))
-                self.multi_factor_result.setItem(
-                    i, 3, QTableWidgetItem(f"{row['close']:.3f}"))
-                self.multi_factor_result.setItem(i, 4, QTableWidgetItem(
-                    f"{row['change']:.3f}%" if 'change' in row else '-'))
-                self.multi_factor_result.setItem(i, 5, QTableWidgetItem(
-                    f"{row['pe']:.3f}" if 'pe' in row else '-'))
-                self.multi_factor_result.setItem(i, 6, QTableWidgetItem(
-                    f"{row['pb']:.3f}" if 'pb' in row else '-'))
-                self.multi_factor_result.setItem(
-                    i, 7, QTableWidgetItem(f"{row['score']:.4f}"))
+                    i, 2, QTableWidgetItem(str(row['industry']) if pd.notna(row['industry']) else 'N/A'))
+                _fmt=lambda v,suf='': (f"{float(v):.3f}{suf}" if v is not None and str(v)!='nan' and pd.notna(v) else 'N/A')
+                self.multi_factor_result.setItem(i, 3, QTableWidgetItem(_fmt(row['close'])))
+                self.multi_factor_result.setItem(i, 4, QTableWidgetItem(_fmt(row['change'],'%')))
+                self.multi_factor_result.setItem(i, 5, QTableWidgetItem(_fmt(row['pe'])))
+                self.multi_factor_result.setItem(i, 6, QTableWidgetItem(_fmt(row['pb'])))
+                self.multi_factor_result.setItem(i, 7, QTableWidgetItem(
+                    f"{row['score']:.4f}" if pd.notna(row['score']) else 'N/A'))
+                self.multi_factor_result.setItem(i, 8, QTableWidgetItem(str(pd.Timestamp(row['bar_date']).date())))
+                self.multi_factor_result.setItem(i, 9, QTableWidgetItem(str(int(row['stale_days']))))
             self.multi_factor_result.resizeColumnsToContents()
-            QMessageBox.information(self, "多因子选股完成", "多因子选股已完成，结果已展示。")
+            QMessageBox.information(self, "多因子选股完成", f"多因子选股已完成(截面日 {_ref.date()}, 新鲜度剔除 {_excluded_stale} 只; 增强特征选择为样本内、非OOS)。")
         except Exception as e:
             logger.error(f"多因子选股异常: {str(e)}")
             QMessageBox.critical(self, "多因子选股异常", str(e))
@@ -2078,7 +2120,7 @@ class StockScreenerWidget(BaseAnalysisPanel):
                     for col in range(self.multi_factor_result.columnCount())
                 ])
             df = pd.DataFrame(
-                data, columns=["股票代码", "名称", "行业", "最新价", "涨跌幅", "PE", "PB", "综合得分"])
+                data, columns=["股票代码", "名称", "行业", "最新价", "涨跌幅", "PE", "PB", "综合得分", "数据日期", "陈旧天数"])
             file_path, _ = QFileDialog.getSaveFileName(
                 self, "导出多因子选股结果", "多因子选股结果", "Excel Files (*.xlsx);;CSV Files (*.csv)")
             if file_path:

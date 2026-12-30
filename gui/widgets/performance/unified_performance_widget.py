@@ -644,8 +644,9 @@ class ModernUnifiedPerformanceWidget(QWidget):
                 self._update_data_quality_tab(current_time)
             # 健康检查标签页 (index 6) - 按需检查，不需要定时更新
 
-            # 更新状态栏时间
-            self.data_update_time.setText("数据更新: " + current_time.toString("hh:mm:ss"))
+            # 状态栏只在真取数成功时刷新时间,缓存/失败不冒充新鲜
+            if any(v == current_time for v in getattr(self, '_last_update_time', {}).values()):
+                self.data_update_time.setText("数据更新: " + current_time.toString("hh:mm:ss"))
 
             # 记录执行时间
             execution_time = time.time() - start_time
@@ -778,16 +779,8 @@ class ModernUnifiedPerformanceWidget(QWidget):
 
                     combined_data = {
                         'performance_metrics': algo_stats,
-                        'tuning_metrics': {
-                            '调优进度': 0,
-                            '性能提升': 0,
-                            '参数空间': 0,
-                            '收敛速度': 0,
-                            '最优解质量': 0,
-                            '迭代次数': 0,
-                            '稳定性': 0,
-                            '调优效率': 0
-                        },
+                        'tuning_metrics': {k: None for k in
+                            ('调优进度','性能提升','参数空间','收敛速度','最优解质量','迭代次数','稳定性','调优效率')},
                         # R6: no benchmark distribution exists; do not
                         # fabricate 基准=100 / 百分位=75.
                         'benchmark_metrics': {
@@ -809,23 +802,13 @@ class ModernUnifiedPerformanceWidget(QWidget):
                 except Exception as e:
                     logger.error(f"获取算法优化数据失败: {e}")
                     default_data = {
-                        'performance_metrics': {
-                            '执行时间': 0, '计算准确率': 0, '内存效率': 0, '并发度': 0,
-                            '错误率': 0, '吞吐量': 0, '缓存效率': 0, '算法复杂度': 0
-                        },
-                        'tuning_metrics': {
-                            '调优进度': 0, '性能提升': 0, '参数空间': 0, '收敛速度': 0,
-                            '最优解质量': 0, '迭代次数': 0, '稳定性': 0, '调优效率': 0
-                        },
-                        'benchmark_metrics': {
-                            '当前性能': 0, '基准性能': 0, '性能比率': 0, '排名百分位': 0,
-                            '改进空间': 0, '稳定性评分': 0, '效率评级': 0, '综合评分': 0
-                        }
+                        'performance_metrics': {k: None for k in ('执行时间','计算准确率','内存效率','并发度','错误率','吞吐量','缓存效率','算法复杂度')},
+                        'tuning_metrics': {k: None for k in ('调优进度','性能提升','参数空间','收敛速度','最优解质量','迭代次数','稳定性','调优效率')},
+                        'benchmark_metrics': {k: None for k in ('当前性能','基准性能','性能比率','排名百分位','改进空间','稳定性评分','效率评级','综合评分')}
                     }
-                    self._data_cache[cache_key] = default_data
                     self.algorithm_optimization_tab.update_data(default_data)
-
-                self._last_update_time[cache_key] = current_time
+                else:
+                    self._last_update_time[cache_key] = current_time
             else:
                 cached_data = self._data_cache.get(cache_key, {})
                 if cached_data:
@@ -864,36 +847,16 @@ class ModernUnifiedPerformanceWidget(QWidget):
                     # R268-F2: 移除 `prof_risk = ProfessionalRiskMetrics()` 实例化后从未使用的死代码
 
                     if not risk_metrics:
-                        risk_metrics = {
-                            'VaR(95%)': 0.0,
-                            '最大回撤': 0.0,
-                            '波动率': 0.0,
-                            'Beta系数': 0.0,
-                            '夏普比率': 0.0,
-                            '仓位风险': 0.0,
-                            '市场风险': 0.0,
-                            '行业风险': 0.0,
-                            '流动性风险': 0.0,
-                            '信用风险': 0.0,
-                            '操作风险': 0.0,
-                            '集中度风险': 0.0
-                        }
-
-                    self._data_cache[cache_key] = {'risk_metrics': risk_metrics}
+                        risk_metrics = {k: None for k in ('VaR(95%)','最大回撤','波动率','Beta系数','夏普比率','仓位风险','市场风险','行业风险','流动性风险','信用风险','操作风险','集中度风险')}
+                    else:
+                        self._data_cache[cache_key] = {'risk_metrics': risk_metrics}
+                        self._last_update_time[cache_key] = current_time
                     self.risk_control_tab.update_data({'risk_metrics': risk_metrics})
-                    logger.debug(f"风险控制数据已刷新: VaR={risk_metrics.get('VaR(95%)', 0):.2f}%")
 
                 except Exception as e:
                     logger.error(f"获取风险控制数据失败: {e}")
-                    default_risk = {
-                        'VaR(95%)': 0, '最大回撤': 0, '波动率': 0, 'Beta系数': 0,
-                        '夏普比率': 0, '仓位风险': 0, '市场风险': 0, '行业风险': 0,
-                        '流动性风险': 0, '信用风险': 0, '操作风险': 0, '集中度风险': 0
-                    }
-                    self._data_cache[cache_key] = {'risk_metrics': default_risk}
+                    default_risk = {k: None for k in ('VaR(95%)','最大回撤','波动率','Beta系数','夏普比率','仓位风险','市场风险','行业风险','流动性风险','信用风险','操作风险','集中度风险')}
                     self.risk_control_tab.update_data({'risk_metrics': default_risk})
-
-                self._last_update_time[cache_key] = current_time
             else:
                 cached_data = self._data_cache.get(cache_key, {})
                 if cached_data:
@@ -941,29 +904,14 @@ class ModernUnifiedPerformanceWidget(QWidget):
                         logger.debug(f"数据库执行数据获取失败: {e}")
 
                     if not execution_metrics:
-                        execution_metrics = {
-                            '平均延迟': 0.0,
-                            '成交率': 0.0,
-                            '平均滑点': 0.0,
-                            '交易成本': 0.0,
-                            '市场冲击': 0.0,
-                            '执行效率': 0.0,
-                            '订单完成率': 0.0,
-                            '部分成交率': 0.0,
-                            '撤单率': 0.0,
-                            'TWAP偏差': 0.0,
-                            'VWAP偏差': 0.0,
-                            '实施缺口': 0.0
-                        }
-
-                    self._data_cache[cache_key] = {'execution_metrics': execution_metrics}
+                        execution_metrics = {k: None for k in ('平均延迟','成交率','平均滑点','交易成本','市场冲击','执行效率','订单完成率','部分成交率','撤单率','TWAP偏差','VWAP偏差','实施缺口')}
+                    else:
+                        self._data_cache[cache_key] = {'execution_metrics': execution_metrics}
+                        self._last_update_time[cache_key] = current_time
                     self.execution_monitor_tab.update_data({'execution_metrics': execution_metrics})
-                    logger.debug(f"交易执行数据已刷新: 成交率={execution_metrics.get('成交率', 0):.1f}%")
 
                 except Exception as e:
                     logger.error(f"获取交易执行数据失败: {e}")
-
-                self._last_update_time[cache_key] = current_time
             else:
                 cached_data = self._data_cache.get(cache_key, {})
                 if cached_data:

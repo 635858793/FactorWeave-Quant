@@ -377,9 +377,15 @@ class ProfessionalBacktestValidator:
                 except Exception:
                     errors.append("无法解析时间列")
                     return 0.0
+            elif 'date' in data.columns:
+                try:
+                    time_series = pd.to_datetime(data['date'])
+                except Exception:
+                    errors.append("无法解析时间列")
+                    return 0.0
             else:
                 warnings.append("未找到时间列")
-                return 80.0
+                return 0.0  # 未评估记0,不给80分
         else:
             time_series = data.index
 

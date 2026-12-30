@@ -672,6 +672,7 @@ class SinaPlugin(StandardDataSourcePlugin):
                     page += 1
 
                 except Exception as page_error:
+                    self.last_error = f'partial_page_{page}: {page_error}'
                     self.logger.error(f"获取第{page}页股票列表失败: {page_error}")
                     break
 
@@ -680,6 +681,7 @@ class SinaPlugin(StandardDataSourcePlugin):
             return stocks
 
         except Exception as e:
+            self.last_error = str(e)
             self.logger.error(f"获取股票列表失败: {e}")
             return []
 

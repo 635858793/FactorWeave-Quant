@@ -67,7 +67,7 @@ class IntelligentModelControlPanel(QWidget):
         status_layout = QGridLayout(status_group)
         
         # 系统运行状态
-        self.status_label = QLabel("🟢 运行中")
+        self.status_label = QLabel("⚪ 状态未知/未检测")
         self.status_label.setStyleSheet("""
             QLabel {
                 font-size: 14px;

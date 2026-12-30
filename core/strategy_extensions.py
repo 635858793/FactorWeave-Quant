@@ -245,12 +245,12 @@ class TradeResult:
 @dataclass
 class PerformanceMetrics:
     """性能指标"""
-    total_return: float
-    annual_return: float
-    sharpe_ratio: float
-    max_drawdown: float
-    win_rate: float
-    profit_factor: float
+    total_return: Optional[float]  # 未计算为None,不编造0参与排名
+    annual_return: Optional[float]
+    sharpe_ratio: Optional[float]
+    max_drawdown: Optional[float]
+    win_rate: Optional[float]
+    profit_factor: Optional[float]
     total_trades: int
     winning_trades: int
     losing_trades: int
@@ -643,8 +643,14 @@ class StrategyPluginAdapter:
     def generate_signals(self, market_data: StandardMarketData, context: StrategyContext) -> List[Signal]:
         """生成交易信号"""
         start_time = time.time()
+        self.last_signal_error = None
         try:
             signals = self.plugin.generate_signals(market_data, context)
+            _err = getattr(self.plugin, 'last_signal_error', None)
+            if _err:
+                self._error_count += 1
+                self.last_signal_error = _err
+                return []
 
             # 更新统计
             self._signal_count += len(signals)
@@ -654,6 +660,7 @@ class StrategyPluginAdapter:
             return signals
         except Exception as e:
             self._error_count += 1
+            self.last_signal_error = str(e)
             self.logger.error(f"信号生成失败: {e}")
             return []
 

@@ -55,7 +55,11 @@ class AutoTrainingConfig:
     # 须显式 allow_unsafe_pickle_deploy=True 才落盘, 加载端走 safe_load)
     auto_deploy: bool = False
     allow_unsafe_pickle_deploy: bool = False
+    allow_cross_sectional_deploy: bool = False  # 截面指标非时序OOS,默认不得据此部署
+    panel_stride: int = 20  # 面板样本步长=标签窗,防标签重叠
+    panel_max_points: int = 24
     deploy_threshold: float = 0.7
+    min_test_samples: int = 30  # 部署门测试样本下限,主人可调
     
     # 调度配置
     schedule_interval: int = 7  # 天
@@ -188,6 +192,8 @@ class AutoTrainingPipeline:
                 progress_callback("正在训练模型...", 0.4)
             
             model, metrics = await self._train_model(dataset, config, progress_callback)
+            if model is None or not metrics:
+                raise RuntimeError(f"训练未产生模型/指标(model_type={config.model_type}),不得报COMPLETED")
             result.metrics = metrics
             
             # 步骤 3: 评估模型
@@ -195,6 +201,9 @@ class AutoTrainingPipeline:
                 progress_callback("正在评估模型...", 0.7)
             
             evaluation_result = await self._evaluate_model(model, dataset, config)
+            self._last_evaluation = {k:(float(v) if isinstance(v,(int,float)) and not isinstance(v,bool) else v) for k,v in evaluation_result.items()}
+            evaluation_result['deployed_model_refit_on_full_data'] = True
+            result.metrics = {**metrics, **{k: v for k, v in evaluation_result.items()}}
             
             # 检查是否满足部署条件
             should_deploy = self._should_deploy_model(evaluation_result, config)
@@ -211,8 +220,12 @@ class AutoTrainingPipeline:
                 result.deployed = False
                 logger.warning(f"模型未满足部署条件: {evaluation_result}")
             
-            # 完成
-            result.status = AutoTrainingStatus.COMPLETED
+            # 评估失败不报完成假成功
+            if evaluation_result.get('error'):
+                result.status = AutoTrainingStatus.FAILED
+                result.error_message = f"模型评估失败: {evaluation_result['error']}"
+            else:
+                result.status = AutoTrainingStatus.COMPLETED
             result.completed_at = datetime.now()
             result.duration_seconds = (result.completed_at - start_time).total_seconds()
             
@@ -263,11 +276,13 @@ class AutoTrainingPipeline:
             config.stock_pool = await self._get_main_stock_pool()
         
         # 收集数据
-        dataset = await self._data_collector.collect_training_data(
+        # 面板化:每股多时点,才能按日期切分做真时序OOS;单截面已弃用
+        dataset = await self._data_collector.collect_panel_dataset(
             stock_codes=config.stock_pool,
-            lookback_days=config.lookback_days,
+            lookback_days=max(config.lookback_days, 504),
             min_return=config.min_return,
-            max_return=config.max_return
+            stride=config.panel_stride,
+            max_points=config.panel_max_points
         )
         
         # 获取统计信息
@@ -276,6 +291,62 @@ class AutoTrainingPipeline:
         
         return dataset
     
+
+    @staticmethod
+    def _sorted_samples(dataset):
+        return sorted(dataset.samples, key=lambda x: x.timestamp)
+
+    @classmethod
+    def _temporal_split_indices(cls, dataset, test_fraction=0.2):
+        """按唯一日期切分+purge:训练样本标签窗末端须早于测试首日。
+        返回(train_idx,test_idx,basis);日期不足退截面口径明示。"""
+        samples = dataset.samples
+        dates = sorted({x.timestamp.date() for x in samples})
+        if len(dates) < 5:
+            n = len(samples); cut = int(n * (1 - test_fraction))
+            return list(range(cut)), list(range(cut, n)), 'cross_sectional_code_order_not_temporal'
+        n_test_dates = max(1, int(len(dates) * test_fraction))
+        test_start = dates[-n_test_dates]
+        if any(getattr(x,'label_end_timestamp',None) is None for x in samples):
+            n=len(samples); cut=int(n*(1-test_fraction))
+            return list(range(cut)), list(range(cut,n)), 'temporal_unpurged_label_end_missing'
+        train_idx, test_idx = [], []
+        for i, x in enumerate(samples):
+            if x.timestamp.date() >= test_start:
+                test_idx.append(i)
+            else:
+                end = getattr(x, 'label_end_timestamp', None)
+                # 标签窗与测试期重叠的训练样本purge掉,防未来泄漏
+                if end is not None and end.date() >= test_start:
+                    continue
+                train_idx.append(i)
+        if not train_idx or not test_idx:
+            return train_idx, test_idx, 'temporal_insufficient_after_purge'
+        return train_idx, test_idx, 'temporal_oos'
+
+    @classmethod
+    def _temporal_cv_splits(cls, dataset, n_splits=5):
+        """按日期分折+purge的CV切分(索引基于dataset.samples原序)。"""
+        samples = dataset.samples
+        dates = sorted({x.timestamp.date() for x in samples})
+        if len(dates) < n_splits + 1:
+            return []
+        fold = max(1, len(dates) // (n_splits + 1))
+        splits = []
+        for k in range(n_splits):
+            test_dates = dates[fold * (k + 1): fold * (k + 2)] if k < n_splits - 1 else dates[fold * (k + 1):]
+            if not test_dates:
+                continue
+            test_start = test_dates[0]
+            train_idx = [i for i, x in enumerate(samples)
+                         if x.timestamp.date() < test_start
+                         and not (getattr(x, 'label_end_timestamp', None) is not None
+                                  and x.label_end_timestamp.date() >= test_start)]
+            test_idx = [i for i, x in enumerate(samples) if x.timestamp.date() in set(test_dates)]
+            if train_idx and test_idx:
+                splits.append((train_idx, test_idx))
+        return splits
+
     async def _train_model(
         self,
         dataset: TrainingDataset,
@@ -303,10 +374,15 @@ class AutoTrainingPipeline:
             from sklearn.model_selection import cross_val_score, TimeSeriesSplit
             from sklearn.metrics import accuracy_score, precision_score, recall_score, f1_score
             
-            # 交叉验证
-            cv_scores = cross_val_score(selector.model, X, y, cv=TimeSeriesSplit(n_splits=5), scoring='accuracy')
-            metrics['cv_accuracy'] = float(cv_scores.mean())
-            metrics['cv_accuracy_std'] = float(cv_scores.std())
+            splits = self._temporal_cv_splits(dataset)
+            if splits:
+                cv_scores = cross_val_score(selector.model, X, y, cv=splits, scoring='accuracy')
+                metrics['cv_basis'] = 'temporal_date_purged'
+                metrics['cv_accuracy'] = float(cv_scores.mean())
+                metrics['cv_accuracy_std'] = float(cv_scores.std())
+                metrics['cv_folds'] = len(splits)
+            else:
+                metrics['cv_basis'] = 'insufficient_dates_no_cv'
             
             # 训练集评估
             y_pred = selector.model.predict(X)
@@ -341,12 +417,24 @@ class AutoTrainingPipeline:
             from sklearn.model_selection import train_test_split
             from sklearn.metrics import accuracy_score, precision_score, recall_score, f1_score, roc_auc_score
             
-            # 划分训练集和测试集
-            X_train, X_test, y_train, y_test = train_test_split(
-                X, y, test_size=0.2, shuffle=False  # temporal: no shuffle leakage
-            )
+            train_idx, test_idx, basis = self._temporal_split_indices(dataset)
+            if not train_idx or not test_idx:
+                metrics['test_basis'] = basis
+                metrics['error'] = '日期切分后训练/测试样本为空,不得评估冒充OOS'
+                return metrics
+            X_train, X_test = X.iloc[train_idx], X.iloc[test_idx]
+            y_train, y_test = y.iloc[train_idx], y.iloc[test_idx]
+            metrics['test_basis'] = basis
+            metrics['test_sample_count'] = len(test_idx)
+            metrics['train_sample_count'] = len(train_idx)
             
-            # 在训练集上训练
+            # 评估用clone,不得原地refit污染待部署模型
+            try:
+                from sklearn.base import clone as _clone
+                model = _clone(model)
+            except Exception:
+                import copy as _copy
+                model = _copy.deepcopy(model)
             if hasattr(model, 'fit'):
                 model.fit(X_train, y_train)
             
@@ -355,6 +443,10 @@ class AutoTrainingPipeline:
             
             # 计算指标
             metrics['test_accuracy'] = float(accuracy_score(y_test, y_pred))
+            _maj = y_train.mode().iloc[0] if len(y_train) else 0
+            metrics['majority_baseline_accuracy'] = float((y_test == _maj).mean()) if len(y_test) else 0.0
+            from sklearn.metrics import balanced_accuracy_score
+            metrics['test_balanced_accuracy'] = float(balanced_accuracy_score(y_test, y_pred))
             metrics['test_precision'] = float(precision_score(y_test, y_pred, average='weighted'))
             metrics['test_recall'] = float(recall_score(y_test, y_pred, average='weighted'))
             metrics['test_f1'] = float(f1_score(y_test, y_pred, average='weighted'))
@@ -381,6 +473,21 @@ class AutoTrainingPipeline:
         """判断是否应该部署模型: 指标缺失/评估失败一律不部署"""
         if 'test_accuracy' not in evaluation_result or 'test_f1' not in evaluation_result:
             return False
+        # NaN/越界指标比较恒False会过门:有限且[0,1]才算数;测试样本须有下限
+        import math as _math
+        for _k in ('test_accuracy', 'test_f1', 'majority_baseline_accuracy',
+                   'test_balanced_accuracy'):
+            _v = evaluation_result.get(_k)
+            if _v is not None and (not isinstance(_v, (int, float))
+                                   or not _math.isfinite(_v)
+                                   or not (0.0 <= _v <= 1.0)):
+                return False
+        _n = evaluation_result.get('test_sample_count')
+        if not isinstance(_n, int) or _n < int(getattr(config, 'min_test_samples', 30)):
+            return False
+        # 截面代码序切分指标不是时间外样本,不得冒充OOS放行部署
+        if evaluation_result.get('test_basis') != 'temporal_oos' and not getattr(config, 'allow_cross_sectional_deploy', False):
+            return False
         # 检查准确率
         if 'test_accuracy' in evaluation_result:
             if evaluation_result['test_accuracy'] < config.min_accuracy:
@@ -391,6 +498,13 @@ class AutoTrainingPipeline:
             if evaluation_result['test_f1'] < config.min_f1_score:
                 return False
         
+        # 须显著优于多数类基线,全预测多数类不得过门
+        _base = evaluation_result.get('majority_baseline_accuracy')
+        if _base is None or evaluation_result['test_accuracy'] <= _base:
+            return False  # 基线缺失不跳过门
+        _bal = evaluation_result.get('test_balanced_accuracy')
+        if _bal is None or _bal <= 0.5:
+            return False  # balanced缺失不跳过门
         # 检查部署阈值
         if 'test_accuracy' in evaluation_result:
             if evaluation_result['test_accuracy'] < config.deploy_threshold:
@@ -432,11 +546,13 @@ class AutoTrainingPipeline:
             'model_type': config.model_type,
             'model_params': config.model_params,
             'deployed_at': datetime.now().isoformat(),
+            'evaluation': getattr(self,'_last_evaluation',None),
+            'deployed_model_refit_on_full_data': True,
+            'label_definition': 'close_t_to_close_t+20_monotone_middle_band_excluded_costs_not_deducted',
             'config': {
                 'stock_pool': config.stock_pool,
                 'lookback_days': config.lookback_days,
                 'min_return': config.min_return,
-                'max_return': config.max_return
             }
         }
         
@@ -550,11 +666,9 @@ class AutoTrainingPipeline:
                 with open(model_path, 'rb') as f:
                     model = safe_load(f)
                 
-                # 更新 AI 选股器
-                # 这里需要根据实际情况更新
-                logger.info(f"已回滚到模型版本: {training_id}")
-                
-                return True
+                # 选股器替换未接线: 加载成功 != 回滚成功
+                logger.error(f"模型回滚未接线选股器, 未生效: {training_id}")
+                return False
         except Exception as e:
             logger.error(f"回滚模型失败: {e}")
             return False

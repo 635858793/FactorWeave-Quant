@@ -77,6 +77,7 @@ class ImportStatus(Enum):
     PENDING = "pending"         # 等待中
     RUNNING = "running"         # 运行中
     COMPLETED = "completed"     # 已完成
+    PARTIAL = "partial"         # 部分成功(有失败行/股)
     FAILED = "failed"           # 失败
     PAUSED = "paused"          # 暂停
     CANCELLED = "cancelled"     # 已取消
@@ -181,10 +182,12 @@ class ImportTaskConfig:
                 try:
                     filtered_data['frequency'] = DataFrequency(freq_value)
                 except (ValueError, KeyError):
-                    logger.warning(f"无效的频率值 '{freq_value}'，使用默认值 DAILY")
-                    filtered_data['frequency'] = DataFrequency.DAILY
+                    _alias = DUCKDB_FREQUENCY_TO_DATA_FREQUENCY.get(str(freq_value))
+                    if _alias is None:
+                        raise ValueError(f"无效的频率值 {freq_value!r},拒绝静默降级日线")
+                    filtered_data['frequency'] = _alias
             elif freq_value and not isinstance(freq_value, DataFrequency):
-                filtered_data['frequency'] = DataFrequency.DAILY
+                raise ValueError(f"无效的频率类型 {type(freq_value).__name__},拒绝静默降级日线")
 
             # 处理mode字段（可能是字符串或枚举值）
             mode_value = filtered_data.get('mode')
@@ -192,10 +195,9 @@ class ImportTaskConfig:
                 try:
                     filtered_data['mode'] = ImportMode(mode_value)
                 except (ValueError, KeyError):
-                    logger.warning(f"无效的导入模式 '{mode_value}'，使用默认值 MANUAL")
-                    filtered_data['mode'] = ImportMode.MANUAL
+                    raise ValueError(f"无效的导入模式 {mode_value!r},拒绝静默改 MANUAL")
             elif mode_value and not isinstance(mode_value, ImportMode):
-                filtered_data['mode'] = ImportMode.MANUAL
+                raise ValueError(f"无效的导入模式类型 {type(mode_value).__name__}")
 
             return cls(**filtered_data)
         except Exception as e:
@@ -213,11 +215,13 @@ class ImportProgress:
     imported_records: int = 0          # 已导入记录数
     skipped_records: int = 0           # 跳过记录数（重复/无需更新）
     duplicate_count: int = 0           # 重复记录数
-    error_count: int = 0               # 错误数量
+    error_count: int = 0               # 错误数量(股票单位)
+    failed_rows: int = 0               # 落盘失败行数(行单位, 与error_count分开)
     start_time: Optional[str] = None   # 开始时间
     end_time: Optional[str] = None     # 结束时间
     error_message: Optional[str] = None  # 错误信息
-    processed_symbols_list: List[str] = field(default_factory=list)  # 修复：已处理的股票列表（用于恢复）
+    processed_symbols_list: List[str] = field(default_factory=list)  # 已确认落盘的股票(恢复可跳过)
+    enqueued_symbols_list: List[str] = field(default_factory=list)  # 仅入队未确认落盘(恢复必须重处理)
 
     @property
     def progress_percentage(self) -> float:
@@ -568,7 +572,11 @@ class ImportConfigManager:
                 with db.get_connection() as conn:
                     cursor = conn.cursor()
                     cursor.execute("DELETE FROM import_tasks WHERE task_id = ?", (task_id,))
+                    _deleted = cursor.rowcount
                     cursor.execute("DELETE FROM import_progress WHERE task_id = ?", (task_id,))
+                    if not _deleted:
+                        logger.warning(f"删除导入任务不存在: {task_id}")
+                        return False
 
                 if task_id in self._tasks:
                     del self._tasks[task_id]
@@ -614,8 +622,22 @@ class ImportConfigManager:
             return False
 
     def get_progress(self, task_id: str) -> Optional[ImportProgress]:
-        """获取导入进度"""
-        return self._progress.get(task_id)
+        """获取导入进度(内存未命中回读DB, 重启后恢复可见)"""
+        if task_id in self._progress:
+            return self._progress[task_id]
+        try:
+            db = UnifiedSQLiteAccess.get_instance(str(self.db_path))
+            with db.get_connection() as conn:
+                row = conn.execute(
+                    "SELECT progress FROM import_progress WHERE task_id = ?", (task_id,)).fetchone()
+            if not row:
+                return None
+            progress = ImportProgress.from_dict(json.loads(row[0]))
+            self._progress[task_id] = progress
+            return progress
+        except Exception as e:
+            logger.error(f"回读导入进度失败 {task_id}: {e}")
+            return None
 
     def get_all_progress(self) -> Dict[str, ImportProgress]:
         """获取所有导入进度"""

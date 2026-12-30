@@ -15,6 +15,8 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Dict, Optional, Tuple
 
+from loguru import logger
+
 PLANS = {
     "free": {"monthly_requests": 1_000, "price_cny_month": 0},
     "starter": {"monthly_requests": 50_000, "price_cny_month": 39},
@@ -75,8 +77,8 @@ class TenantStore:
         for suffix in ("", "-wal", "-shm"):
             try:
                 os.chmod(self._db_path + suffix, 0o600)
-            except OSError:
-                pass
+            except OSError as _ce:
+                logger.warning(f"租户DB权限收紧失败 {suffix}: {_ce}")
 
     @contextmanager
     def _conn(self):

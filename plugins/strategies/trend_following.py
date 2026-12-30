@@ -113,7 +113,7 @@ class MovingAverageTrendStrategy(BaseStrategy):
         recent_data = data.iloc[start_idx:signal_index + 1]
 
         if len(recent_data) < 2:
-            return 0.5
+            return 0.0  # 样本不足未评估, 不托底中性置信
 
         # 基于价格趋势强度计算置信度
         price_change = (recent_data['close'].iloc[-1] -
@@ -217,7 +217,7 @@ class BreakoutStrategy(BaseStrategy):
         recent_data = data.iloc[max(0, signal_index-5):signal_index+1]
 
         if len(recent_data) < 2:
-            return 0.5
+            return 0.0  # 样本不足未评估, 不托底中性置信
 
         # 基于成交量和价格变化计算置信度
         volume_ratio = recent_data['volume'].iloc[-1] / \
@@ -315,7 +315,7 @@ class MomentumStrategy(BaseStrategy):
         recent_data = data.iloc[max(0, signal_index-5):signal_index+1]
 
         if len(recent_data) < 2:
-            return 0.5
+            return 0.0  # 样本不足未评估, 不托底中性置信
 
         # 基于动量强度和RSI极值计算置信度
         momentum_strength = abs(recent_data['momentum'].iloc[-1])
@@ -453,7 +453,7 @@ class AdaptiveTrendStrategy(BaseStrategy):
         recent_data = data.iloc[max(0, signal_index-5):signal_index+1]
 
         if len(recent_data) < 2:
-            return 0.5
+            return 0.0  # 样本不足未评估, 不托底中性置信
 
         # 基于趋势强度和一致性计算置信度
         trend_strength = abs(recent_data['trend_strength'].iloc[-1])
@@ -466,12 +466,12 @@ class AdaptiveTrendStrategy(BaseStrategy):
     def _calculate_trend_consistency(self, data: pd.DataFrame) -> float:
         """计算趋势一致性"""
         if len(data) < 3:
-            return 0.5
+            return 0.0
 
         # 计算价格变化方向的一致性
         price_changes = data['close'].diff().dropna()
         if len(price_changes) == 0:
-            return 0.5
+            return 0.0
 
         positive_changes = (price_changes > 0).sum()
         total_changes = len(price_changes)

@@ -680,9 +680,9 @@ class DataQualityMonitor:
         accuracy_score = 1.0
         if data is None or data.empty:
             return 0.0
-        if not (data_type == "kline" or "kline" in str(data_type)):
+        if not ("kline" in str(data_type) or str(data_type) in ("kdata", "ohlc")):
             return None  # 非kline无准确性检查规则,未知不给满分
-        if data_type == "kline" or "kline" in data_type:
+        if "kline" in str(data_type) or str(data_type) in ("kdata", "ohlc"):
             # 必需列缺失直接扣分:缺OHLC的垃圾列不得近满分
             _missing = [c for c in ('open','high','low','close','volume') if c not in data.columns]
             accuracy_score -= 0.18 * len(_missing)
@@ -729,6 +729,7 @@ class DataQualityMonitor:
                             logger.debug(f"[准确性] 价格异常波动: {extreme_count}条 ({error_rate:.2%})")
                 except Exception as e:
                     logger.debug(f"[准确性] 价格波动检测失败: {e}")
+                    accuracy_score -= 0.15  # 子检查异常扣分,不保持近满分
             
             # 4. 🆕 成交量异常检测（成交量突增10倍以上）
             if 'volume' in data.columns and len(data) > 5:
@@ -744,6 +745,7 @@ class DataQualityMonitor:
                             logger.debug(f"[准确性] 成交量异常: {extreme_count}条 ({error_rate:.2%})")
                 except Exception as e:
                     logger.debug(f"[准确性] 成交量异常检测失败: {e}")
+                    accuracy_score -= 0.10
             
             # 5. 🆕 零值检测（收盘价为0通常是错误数据）
             if 'close' in data.columns:

@@ -239,8 +239,9 @@ class UnifiedServiceContainer(ServiceContainer):
                 self.resolve_with_lifecycle(dep_type)
 
     def _update_service_status(self, service_type: Type, status: ServiceStatus) -> None:
-        """更新服务状态"""
+        """更新服务状态(健康表+初始化状态同步,防shutdown后状态不一致)"""
         with self._health_lock:
+            self._initialization_status[service_type] = status
             if service_type in self._service_health:
                 self._service_health[service_type].status = status
                 self._service_health[service_type].last_check = datetime.now()
@@ -413,6 +414,9 @@ class UnifiedServiceContainer(ServiceContainer):
                                 logger.error(f"✗ {service_type.__name__}.{method_name}() failed: {e}")
 
                     self._initialized_services.discard(service_type)
+                    self._instances.pop(service_type, None)
+                    for _scope_instances in self._scoped_instances.values():
+                        _scope_instances.pop(service_type, None)
                     self._update_service_status(service_type, ServiceStatus.DISPOSED)
                     logger.info(f"✓ {service_type.__name__} disposed successfully")
             except Exception as e:

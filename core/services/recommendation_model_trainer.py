@@ -507,8 +507,10 @@ class RecommendationModelTrainer:
                     'item_categories_count': len(content_item.categories),
                 })
 
-                # 目标变量（评分）
+                # 目标变量（评分）:异常无标签样本剔除,不编造中性标签
                 rating = self._calculate_implicit_rating(interaction)
+                if rating is None:
+                    continue
                 feature_row['rating'] = rating
 
                 features_data.append(feature_row)
@@ -954,8 +956,8 @@ class RecommendationModelTrainer:
             # 增量更新（这里需要根据具体算法实现）
             # 大多数sklearn模型不支持增量学习，需要使用支持的算法或重新训练
 
-            logger.info(f"在线学习更新完成: {model_id}")
-            return True
+            logger.error(f"在线学习增量更新未实现, 未更新模型: {model_id}")
+            return False
 
         except Exception as e:
             logger.error(f"在线学习更新失败: {e}")
@@ -968,13 +970,16 @@ class RecommendationModelTrainer:
             features_data = []
 
             for interaction in interactions:
+                rating = self._calculate_implicit_rating(interaction)
+                if rating is None:
+                    continue  # 无标签样本剔除,不编造中性标签
                 # 构建特征（简化实现）
                 feature_row = {
                     'user_id': interaction.user_id,
                     'item_id': interaction.item_id,
                     'interaction_type': interaction.interaction_type,
                     'timestamp': interaction.timestamp.timestamp(),
-                    'rating': self._calculate_implicit_rating(interaction)
+                    'rating': rating
                 }
                 features_data.append(feature_row)
 
@@ -996,7 +1001,9 @@ class RecommendationModelTrainer:
                 'comment': 0.7
             }
 
-            score = base_scores.get(interaction.interaction_type, 0.5)
+            if interaction.interaction_type not in base_scores:
+                return None  # 未知交互类型无标签定义,不编造0.5
+            score = base_scores[interaction.interaction_type]
 
             # 考虑交互时长
             if interaction.duration:
@@ -1011,7 +1018,7 @@ class RecommendationModelTrainer:
 
         except Exception as e:
             logger.error(f"计算隐式评分失败: {e}")
-            return 0.5
+            return None  # 标签未知返回None由调用方剔除,不编造0.5中性标签
 
     def _encode_activity_level(self, activity_level: str) -> int:
         """编码活跃度级别"""

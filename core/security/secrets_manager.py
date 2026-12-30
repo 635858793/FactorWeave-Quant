@@ -293,7 +293,7 @@ class SecretsManager:
             # 从最近的审计记录中获取实际 source
             with self._audit_lock:
                 # 找最近一次成功的同 name 记录
-                actual_source = "env"  # 默认
+                actual_source = "unknown"  # 无审计记录不编造来源
                 for record in reversed(self._audit_log):
                     if record.secret_name == name and record.success:
                         actual_source = record.source
@@ -331,6 +331,9 @@ class SecretsManager:
         - 调用 reload() 后, 下次 get_secret() 自动使用新密钥
         """
         with self._cache_lock:
+            if self._rotated_secrets:
+                logger.warning("reload 将丢弃进程内轮换覆盖(未持久化),轮换值不再生效: %s",
+                               sorted(self._rotated_secrets))
             self._cache.clear()
             self._rotated_secrets.clear()
         self._load_version()
@@ -409,6 +412,8 @@ class SecretsManager:
             "new_version": version,
             "rotated_at": datetime.now(timezone.utc).isoformat(),
             "success": True,
+            # 仅进程内/env生效,未写持久存储,重启丢失须运维落盘
+            "persisted": False,
         }
 
     def get_rotation_reminder(self, name: str) -> Dict[str, Any]:
@@ -419,12 +424,14 @@ class SecretsManager:
         """
         last_rotation = getattr(self, "_last_rotation", {}).get(name)
         if not last_rotation:
+            # 从未轮换/无记录:年龄未知,不能报满90天未逾期冒充新鲜
             return {
                 "secret_name": name,
-                "days_remaining": self.ROTATION_PERIOD_DAYS,
-                "overdue": False,
+                "days_remaining": None,
+                "overdue": None,
                 "last_rotation": None,
                 "rotation_period_days": self.ROTATION_PERIOD_DAYS,
+                "status": "unknown_no_rotation_record",
             }
 
         try:

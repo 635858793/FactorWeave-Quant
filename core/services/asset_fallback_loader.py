@@ -216,8 +216,12 @@ class AssetFallbackLoader:
             if self.index_service is not None:
                 if hasattr(self.index_service, 'get_index_list'):
                     index_list = self.index_service.get_index_list()
+                    if isinstance(index_list, list):
+                        index_list = pd.DataFrame(index_list)
                     if index_list is not None and not index_list.empty:
                         df = index_list.copy()
+                        if getattr(self.index_service, 'last_list_degraded', False):
+                            df.attrs.update(degraded='builtin_sample', partial=True)
                         df['asset_type'] = asset_type.value
                         logger.debug(f"从 IndexService 获取指数资产列表: {len(df)} 条")
                         return df
@@ -257,9 +261,11 @@ class AssetFallbackLoader:
             {'code': '000905', 'name': '中证500', 'market': 'SH', 'industry': '大盘指数', 'sector': 'index'},
         ]
         df = pd.DataFrame(common_indexes)
+        df.attrs.update(degraded='builtin_sample', partial=True)
         df['asset_type'] = 'index'
         df['list_date'] = None
         df['status'] = 'active'
+        df.attrs.update(degraded='builtin_sample', partial=True, source='builtin')
         logger.info(f"📦 返回内置常用指数列表: {len(df)} 条")
         return df
 
@@ -273,8 +279,12 @@ class AssetFallbackLoader:
             if self.fund_service is not None:
                 if hasattr(self.fund_service, 'get_fund_list'):
                     fund_list = self.fund_service.get_fund_list()
+                    if isinstance(fund_list, list):
+                        fund_list = pd.DataFrame(fund_list)
                     if fund_list is not None and not fund_list.empty:
                         df = fund_list.copy()
+                        if getattr(self.fund_service, 'last_list_degraded', False):
+                            df.attrs.update(degraded='builtin_sample', partial=True)
                         df['asset_type'] = asset_type.value
                         logger.debug(f"从 FundService 获取基金资产列表: {len(df)} 条")
                         return df
@@ -309,8 +319,12 @@ class AssetFallbackLoader:
             if self.bond_service is not None:
                 if hasattr(self.bond_service, 'get_bond_list'):
                     bond_list = self.bond_service.get_bond_list()
+                    if isinstance(bond_list, list):
+                        bond_list = pd.DataFrame(bond_list)
                     if bond_list is not None and not bond_list.empty:
                         df = bond_list.copy()
+                        if getattr(self.bond_service, 'last_list_degraded', False):
+                            df.attrs.update(degraded='builtin_sample', partial=True)
                         df['asset_type'] = asset_type.value
                         logger.debug(f"从 BondService 获取债券资产列表: {len(df)} 条")
                         return df
@@ -387,6 +401,7 @@ class AssetFallbackLoader:
         df['asset_type'] = 'crypto'
         df['list_date'] = None
         df['status'] = 'active'
+        df.attrs.update(degraded='builtin_sample', partial=True, source='builtin')
         logger.info(f"📦 返回内置常用加密货币列表: {len(df)} 条")
         return df
 
@@ -436,6 +451,7 @@ class AssetFallbackLoader:
         df['asset_type'] = 'futures'
         df['list_date'] = None
         df['status'] = 'active'
+        df.attrs.update(degraded='builtin_sample', partial=True, source='builtin')
         logger.info(f"📦 返回内置常用期货列表: {len(df)} 条")
         return df
 
@@ -485,6 +501,7 @@ class AssetFallbackLoader:
         df['asset_type'] = 'forex'
         df['list_date'] = None
         df['status'] = 'active'
+        df.attrs.update(degraded='builtin_sample', partial=True, source='builtin')
         logger.info(f"📦 返回内置常用外汇列表: {len(df)} 条")
         return df
 
@@ -586,6 +603,7 @@ class AssetFallbackLoader:
         df['asset_type'] = 'commodity'
         df['list_date'] = None
         df['status'] = 'active'
+        df.attrs.update(degraded='builtin_sample', partial=True, source='builtin')
         logger.info(f"📦 返回内置常用大宗商品列表: {len(df)} 条")
         return df
 
@@ -672,6 +690,7 @@ class AssetFallbackLoader:
         df['asset_type'] = 'macro'
         df['list_date'] = None
         df['status'] = 'active'
+        df.attrs.update(degraded='builtin_sample', partial=True, source='builtin')
         logger.info(f"📦 返回内置常用宏观经济指标列表: {len(df)} 条")
         return df
 
@@ -693,7 +712,9 @@ class AssetFallbackLoader:
         df['asset_type'] = 'fund'
         df['list_date'] = None
         df['status'] = 'active'
+        df.attrs.update(degraded='builtin_sample', partial=True, source='builtin')
         logger.info(f"📦 返回内置常用基金列表: {len(df)} 条")
+        df.attrs.update(degraded='builtin_sample', partial=True)
         return df
 
     def _get_common_bonds(self) -> pd.DataFrame:
@@ -709,7 +730,9 @@ class AssetFallbackLoader:
         df['asset_type'] = 'bond'
         df['list_date'] = None
         df['status'] = 'active'
+        df.attrs.update(degraded='builtin_sample', partial=True, source='builtin')
         logger.info(f"📦 返回内置常用债券列表: {len(df)} 条")
+        df.attrs.update(degraded='builtin_sample', partial=True)
         return df
 
     def _get_common_options(self) -> pd.DataFrame:
@@ -726,6 +749,7 @@ class AssetFallbackLoader:
         df['asset_type'] = 'option'
         df['list_date'] = None
         df['status'] = 'active'
+        df.attrs.update(degraded='builtin_sample', partial=True, source='builtin')
         logger.info(f"📦 返回内置常用期权列表: {len(df)} 条")
         return df
 
@@ -743,6 +767,7 @@ class AssetFallbackLoader:
         df['asset_type'] = 'warrant'
         df['list_date'] = None
         df['status'] = 'active'
+        df.attrs.update(degraded='builtin_sample', partial=True, source='builtin')
         logger.info(f"📦 返回内置常用涡轮列表: {len(df)} 条")
         return df
 
@@ -800,6 +825,7 @@ class AssetFallbackLoader:
         df['asset_type'] = f'{sector_type}_sector'
         df['list_date'] = None
         df['status'] = 'active'
+        df.attrs.update(degraded='builtin_sample', partial=True, source='builtin')
         logger.info(f"📦 返回内置{sector_type}板块列表: {len(df)} 条")
         return df
 

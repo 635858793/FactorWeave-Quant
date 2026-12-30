@@ -570,8 +570,8 @@ class AIExplainabilityService(BaseService):
         if category_consistencies:
             return sum(category_consistencies) / len(category_consistencies)
         else:
-            # 如果只有一个类别或每个类别只有一个因子，返回中等一致性
-            return 0.5
+            # 无可比样本: 未评估返回 0, 不冒充中等一致性 0.5
+            return 0.0
 
     def _save_explanation_to_db(self, explanation_data: ExplanationData, selection_result_id: Optional[str] = None) -> None:
         """保存解释数据到数据库

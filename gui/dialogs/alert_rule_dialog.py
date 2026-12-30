@@ -564,7 +564,11 @@ class AlertRuleListWidget(QWidget):
         """从 DB 回读规则填充列表"""
         from PyQt5.QtWidgets import QTreeWidgetItem
         from core.services.alert_rule_adapter import list_rule_dicts
-        self.rules = list_rule_dicts(self.db_path)
+        try:
+            self.rules = list_rule_dicts(self.db_path)
+        except Exception as e:
+            show_user_error(self, "加载失败", e, context='告警规则加载失败(非真空):')
+            return
         self.rules_tree.clear()
         for rule in self.rules:
             item = QTreeWidgetItem([
@@ -607,9 +611,13 @@ class AlertRuleListWidget(QWidget):
             self, "确认删除", f"确定要删除规则 '{rule.get('name')}' 吗？",
             QMessageBox.Yes | QMessageBox.No)
         if reply == QMessageBox.Yes:
-            from core.services.alert_rule_adapter import delete_rule as _delete
-            if _delete(rule['id'], db_path=self.db_path):
+            from core.services.alert_rule_adapter import delete_rule_status as _delete
+            st = _delete(rule['id'], db_path=self.db_path)
+            if st["deleted"] and st["applied"]:
                 self.load_rules()
+            elif st["deleted"]:
+                self.load_rules()
+                QMessageBox.warning(self, "已删除但未生效", "规则已从库中删除，但引擎热加载失败，旧规则可能继续触发，请重启或重试")
             else:
                 QMessageBox.warning(self, "删除失败", "规则删除失败，请查看日志")
 
@@ -625,9 +633,11 @@ class AlertRuleListWidget(QWidget):
 
     def on_rule_saved(self, rule_data: Dict):
         """保存处理：落库 + 引擎热加载 + 列表回读"""
-        from core.services.alert_rule_adapter import save_rule_dict
-        rule_id = save_rule_dict(rule_data, db_path=self.db_path)
-        if rule_id is None:
+        from core.services.alert_rule_adapter import save_rule_dict_status
+        st = save_rule_dict_status(rule_data, db_path=self.db_path)
+        if not st["saved"]:
             QMessageBox.warning(self, "保存失败", "告警规则保存失败，请查看日志")
             return
         self.load_rules()
+        if not st["applied"]:
+            QMessageBox.warning(self, "已保存但未生效", "规则已落库，但引擎热加载失败，暂未生效，请重试保存或重启")

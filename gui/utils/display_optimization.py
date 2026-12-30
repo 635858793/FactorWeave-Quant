@@ -925,7 +925,7 @@ class MemoryManager(QObject):
             expired_widgets = []
 
             for widget_id, info in self.memory_usage.items():
-                if (current_time - info['last_accessed']).seconds > 300:  # 5分钟未访问
+                if (current_time - info['last_accessed']).total_seconds() > 300:  # 5分钟未访问
                     expired_widgets.append(widget_id)
 
             for widget_id in expired_widgets:

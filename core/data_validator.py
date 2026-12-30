@@ -229,8 +229,11 @@ class ProfessionalDataValidator:
         """验证数据一致性"""
         score = 100.0
 
-        # 检查OHLC关系
-        if all(col in data.columns for col in ["open", "high", "low", "close"]):
+        # 检查OHLC关系:缺列未评估记0,不停在满分
+        if not all(col in data.columns for col in ["open", "high", "low", "close"]):
+            errors.append("缺少OHLC列,一致性未评估")
+            return 0.0
+        if True:
             # High应该是最高价
             invalid_high = (
                 data["high"] < data[["open", "close"]].max(axis=1)).sum()
@@ -246,6 +249,9 @@ class ProfessionalDataValidator:
                 score -= 20
 
         # 检查成交量
+        if "volume" not in data.columns:
+            errors.append("缺少volume列,一致性未完整评估")
+            score -= 15
         if "volume" in data.columns:
             negative_volume = (data["volume"] < 0).sum()
             if negative_volume > 0:
@@ -259,7 +265,10 @@ class ProfessionalDataValidator:
         """验证数据合理性"""
         score = 100.0
 
-        if "close" in data.columns and len(data) > 1:
+        if "close" not in data.columns or len(data) <= 1:
+            errors.append("缺少close列或样本不足,合理性未评估")
+            return 0.0
+        if True:
             # 计算日收益率
             returns = data["close"].pct_change().dropna()
 
@@ -294,8 +303,10 @@ class ProfessionalDataValidator:
                 break
 
         if time_col is None:
+            if isinstance(data.index, pd.DatetimeIndex):
+                return 100.0 if data.index.is_monotonic_increasing else 50.0
             warnings.append("未找到时间列，无法验证时间序列")
-            return 80.0
+            return 0.0  # 未评估记0,不给80分冒充基本合格
 
         try:
             # 转换为datetime
@@ -316,8 +327,8 @@ class ProfessionalDataValidator:
                 score -= 20
 
         except Exception as e:
-            warnings.append(f"时间序列验证异常: {str(e)}")
-            score -= 20
+            errors.append(f"时间列不可解析: {str(e)}")
+            return 0.0  # 不可解析记0并进errors,不给80分冒充合格
 
         return max(0, score)
 
@@ -363,29 +374,64 @@ class ProfessionalDataValidator:
         return suggestions
 
     def validate_realtime_data(self, data, data_type=None) -> bool:
-        """实时单条验证: 须有symbol; 价格/量字段若存在须有限非负; 盘口须为列表。"""
+        """实时单条验证:须有symbol;价格字段若存在须有限正价(0价是缺失填充);
+        盘口逐档验dict+有限正价+非负量+排序+bid<ask;纯盘口(无顶层价)合法。"""
         import math as _math
         if not isinstance(data, dict) or not data:
             return False
         if not str(data.get('symbol') or '').strip():
             return False
+        def _num(v):
+            return (isinstance(v, (int, float)) and not isinstance(v, bool)
+                    and _math.isfinite(v))
         for k in ('price', 'last_price', 'open', 'high', 'low', 'close',
-                  'bid_price', 'ask_price'):
+                  'bid_price', 'ask_price', 'pre_close'):
             v = data.get(k)
-            if v is not None and (not isinstance(v, (int, float))
-                                  or isinstance(v, bool)
-                                  or not _math.isfinite(v) or v < 0):
+            if v is not None and (not _num(v) or v <= 0):
                 return False
-        for k in ('volume', 'amount', 'turnover'):
+        bid, ask = data.get('bid_price'), data.get('ask_price')
+        if bid is not None and ask is not None and bid >= ask:
+            return False  # 交叉/锁定盘口坏数据
+        for k in ('volume', 'amount', 'turnover', 'bid_volume', 'ask_volume'):
             v = data.get(k)
-            if v is not None and (not isinstance(v, (int, float))
-                                  or isinstance(v, bool)
-                                  or not _math.isfinite(v) or v < 0):
+            if v is not None and (not _num(v) or v < 0):
                 return False
-        for k in ('bids', 'asks', 'bid_levels', 'ask_levels'):
-            if k in data and data[k] is not None and not isinstance(data[k], (list, tuple)):
+        has_price = any(_num(data.get(k)) and data.get(k) > 0
+                        for k in ('price', 'last_price', 'close', 'bid_price', 'ask_price'))
+        for k, descending in (('bids', True), ('bid_levels', True),
+                              ('asks', False), ('ask_levels', False)):
+            levels = data.get(k)
+            if levels is None:
+                continue
+            if not isinstance(levels, (list, tuple)):
                 return False
-        return True
+            prices = []
+            for lv in levels:
+                if isinstance(lv, dict):
+                    price, vol = lv.get('price'), lv.get('volume', 0)
+                elif isinstance(lv, (list, tuple)) and len(lv) >= 2:
+                    price, vol = lv[0], lv[1]
+                else:
+                    return False
+                if not _num(price) or price <= 0 or not _num(vol) or vol < 0:
+                    return False
+                prices.append(price)
+            if prices:
+                has_price = True
+                ordered = sorted(prices, reverse=descending)
+                if prices != ordered:
+                    return False
+        # 顶层买卖一与盘口首档交叉同样拒绝
+        bids, asks = data.get('bids') or data.get('bid_levels'), data.get('asks') or data.get('ask_levels')
+        def _first(levels):
+            if not levels:
+                return None
+            lv = levels[0]
+            return lv.get('price') if isinstance(lv, dict) else lv[0]
+        fb, fa = _first(bids), _first(asks)
+        if fb is not None and fa is not None and fb >= fa:
+            return False
+        return has_price
 
     def validate_batch_data(self, data_dict: Dict[str, pd.DataFrame]) -> Dict[str, ValidationResult]:
         """

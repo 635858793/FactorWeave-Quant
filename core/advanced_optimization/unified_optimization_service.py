@@ -99,33 +99,27 @@ class UnifiedOptimizationService:
             self.logger.info("开始初始化统一优化服务...")
             
             # 根据配置启用模块
-            tasks = []
-            
-            if self.config.enable_cache:
-                tasks.append(self._init_cache_manager())
-            if self.config.enable_virtual_scroll:
-                tasks.append(self._init_virtual_scroll())
-            if self.config.enable_realtime_data:
-                tasks.append(self._init_realtime_processor())
-            if self.config.enable_ai_recommendation:
-                tasks.append(self._init_ai_recommender())
-            if self.config.enable_responsive_ui:
-                tasks.append(self._init_responsive_ui())
-            
-            # 并行初始化所有启用的模块
-            if tasks:
-                results = await asyncio.gather(*tasks, return_exceptions=True)
-                
-                # 检查初始化结果
-                for i, result in enumerate(results):
-                    if isinstance(result, Exception):
-                        self.logger.error(f"模块 {i} 初始化失败: {result}")
-                    else:
-                        self.logger.info(f"模块 {i} 初始化成功")
-            
+            _specs = []
+            if self.config.enable_cache: _specs.append(('cache', self._init_cache_manager()))
+            if self.config.enable_virtual_scroll: _specs.append(('virtual_scroll', self._init_virtual_scroll()))
+            if self.config.enable_realtime_data: _specs.append(('realtime', self._init_realtime_processor()))
+            if self.config.enable_ai_recommendation: _specs.append(('ai', self._init_ai_recommender()))
+            if self.config.enable_responsive_ui: _specs.append(('responsive_ui', self._init_responsive_ui()))
+            self.failed_modules = []
+            if _specs:
+                results = await asyncio.gather(*[t for _, t in _specs], return_exceptions=True)
+                for (name, _), result in zip(_specs, results):
+                    if isinstance(result, Exception) or result is False:
+                        self.failed_modules.append(name)
+                        self.logger.error(f"模块 {name} 初始化失败: {result}")
+            self.degraded = bool(self.failed_modules)
+            if _specs and len(self.failed_modules) == len(_specs):
+                self.is_initialized = False
+                return False
             self.is_initialized = True
-            self.logger.info("统一优化服务初始化完成")
-            return True
+            if self.degraded:
+                self.logger.warning(f"统一优化服务降级初始化,失败模块: {self.failed_modules}")
+            return not self.degraded
             
         except Exception as e:
             self.logger.error(f"❌ 统一优化服务初始化失败: {e}")

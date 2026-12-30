@@ -1,4 +1,5 @@
 from abc import ABC, abstractmethod
+import math
 import numpy as np
 import pandas as pd
 from loguru import logger
@@ -21,8 +22,8 @@ class TakeProfitStrategy(ABC):
     
     @abstractmethod
     def calculate_profit_price(self, data: pd.DataFrame, current_price: float, 
-                             position_info: Optional[Dict[str, Any]] = None) -> float:
-        """计算止盈价格"""
+                             position_info: Optional[Dict[str, Any]] = None) -> Optional[float]:
+        """计算止盈价格; 组件全失败/数据不足返回 None, 不以 0 冒充有效止盈"""
         pass
     
     def get_param(self, key: str, default: Any = None) -> Any:
@@ -62,9 +63,11 @@ class AdaptiveTakeProfit(TakeProfitStrategy):
                 self.set_param(key, value)
 
     def calculate_profit_price(self, data: pd.DataFrame, current_price: float, 
-                             position_info: Optional[Dict[str, Any]] = None) -> float:
-        """计算止盈价格"""
+                             position_info: Optional[Dict[str, Any]] = None) -> Optional[float]:
+        """计算止盈价格; 无有效组件返回 None(调用方降级固定比例)"""
         try:
+            if data is None or data.empty or not math.isfinite(current_price) or current_price <= 0:
+                return None
             if position_info is None:
                 position_info = {}
 
@@ -77,6 +80,7 @@ class AdaptiveTakeProfit(TakeProfitStrategy):
             trend = position_direction(position_info)
 
             # 2. 计算不同类型的止盈价格
+            _had_real_extreme = bool(position_info.get('highest_price') or position_info.get('lowest_price'))
             profits = {
                 'atr': self._calculate_atr_profit(current_price, atr, trend),
                 'ma': self._calculate_ma_profit(current_price, ma, trend),
@@ -85,6 +89,13 @@ class AdaptiveTakeProfit(TakeProfitStrategy):
                 'fixed': self._calculate_fixed_profit(current_price, trend)
             }
 
+            _valid=[k for k in ('atr','ma','trailing','volatility')
+                    if profits.get(k) is not None and math.isfinite(profits[k]) and profits[k]>0]
+            _data_driven=[k for k in _valid if k!='trailing']
+            _synthetic_trailing = not _had_real_extreme
+            self.last_components=_valid
+            self.last_degraded=(None if _data_driven else
+                ('trailing_only_synthetic' if _synthetic_trailing else 'trailing_only'))
             # 3. 选择最终的止盈价格
             profit_price = self._select_profit_price(
                 current_price, profits, position_info, trend)
@@ -93,9 +104,9 @@ class AdaptiveTakeProfit(TakeProfitStrategy):
 
         except Exception as e:
             logger.error(f"止盈价格计算错误: {str(e)}")
-            return 0.0
+            return None
 
-    def _calculate_atr(self, data: pd.DataFrame, method: str = None) -> float:
+    def _calculate_atr(self, data: pd.DataFrame, method: str = None) -> Optional[float]:
         """
         ATR计算，支持三种平滑方式：
           - 'sma':   简单移动平均SMA（当前默认，与旧版兼容）
@@ -119,19 +130,18 @@ class AdaptiveTakeProfit(TakeProfitStrategy):
             )
 
             period = self.get_param("atr_period")
-            if len(tr) < period:
-                return 0.0
-
+            if len(tr) < period or not np.all(np.isfinite(tr[-period:])):
+                return None
             if method == 'wilder':
-                return self._wilder_atr(tr, period)
+                atr = self._wilder_atr(tr, period)
             elif method == 'ema':
-                return self._ema_atr(tr, period)
+                atr = self._ema_atr(tr, period)
             else:
-                return np.mean(tr[-period:])
-
+                atr = np.mean(tr[-period:])
+            return float(atr) if atr is not None and math.isfinite(atr) and atr > 0 else None
         except Exception as e:
             logger.error(f"ATR计算错误: {str(e)}")
-            return 0.0
+            return None
 
     def _wilder_atr(self, tr: np.ndarray, period: int) -> float:
         tr_series = pd.Series(tr)
@@ -144,34 +154,47 @@ class AdaptiveTakeProfit(TakeProfitStrategy):
         tr_series = pd.Series(tr)
         return tr_series.ewm(span=period, adjust=False).mean().iloc[-1]
 
-    def _calculate_ma(self, data: pd.DataFrame) -> float:
-        """计算移动平均"""
+    def _calculate_ma(self, data: pd.DataFrame) -> Optional[float]:
+        """计算移动平均; 样本不足/NaN 返回 None"""
         try:
-            return data['close'].rolling(window=self.get_param("ma_period")).mean().iloc[-1]
+            period = self.get_param("ma_period")
+            if len(data) < period:
+                return None
+            ma = data['close'].rolling(window=period).mean().iloc[-1]
+            return float(ma) if ma is not None and math.isfinite(ma) and ma > 0 else None
         except Exception as e:
             logger.error(f"MA计算错误: {str(e)}")
-            return 0.0
+            return None
 
-    def _calculate_volatility(self, data: pd.DataFrame) -> float:
-        """计算波动率"""
+    def _calculate_volatility(self, data: pd.DataFrame) -> Optional[float]:
+        """计算波动率; 样本不足/NaN 返回 None"""
         try:
+            period = self.get_param("volatility_period")
+            if len(data) <= period:
+                return None
             returns = data['close'].pct_change()
-            return returns.rolling(window=self.get_param("volatility_period")).std().iloc[-1]
+            vol = returns.rolling(window=period).std().iloc[-1]
+            return float(vol) if vol is not None and math.isfinite(vol) and vol > 0 else None
         except Exception as e:
             logger.error(f"波动率计算错误: {str(e)}")
-            return 0.0
+            return None
 
     def _calculate_trend(self, data: pd.DataFrame) -> int:
         """计算趋势"""
         try:
             ma = data['close'].rolling(window=self.get_param("ma_period")).mean()
-            return 1 if data['close'].iloc[-1] > ma.iloc[-1] else -1
+            _last, _ma = data['close'].iloc[-1], ma.iloc[-1]
+            if _last is None or _ma is None or not math.isfinite(_last) or not math.isfinite(_ma):
+                return None
+            return 1 if _last > _ma else -1
         except Exception as e:
             logger.error(f"趋势计算错误: {str(e)}")
-            return 0
+            return None  # 失败不返中性0,方向判定不得自相矛盾
 
-    def _calculate_atr_profit(self, price: float, atr: float, trend: int) -> float:
-        """计算ATR止盈价格"""
+    def _calculate_atr_profit(self, price: float, atr: Optional[float], trend: int) -> Optional[float]:
+        """计算ATR止盈价格; ATR 无效返回 None 不参与融合"""
+        if atr is None or not math.isfinite(atr) or atr <= 0:
+            return None
         try:
             profit_distance = atr * self.get_param("atr_multiplier")
             if trend > 0:
@@ -180,10 +203,12 @@ class AdaptiveTakeProfit(TakeProfitStrategy):
                 return price - profit_distance
         except Exception as e:
             logger.error(f"ATR止盈计算错误: {str(e)}")
-            return 0.0
+            return None
 
-    def _calculate_ma_profit(self, price: float, ma: float, trend: int) -> float:
-        """计算均线止盈价格"""
+    def _calculate_ma_profit(self, price: float, ma: Optional[float], trend: int) -> Optional[float]:
+        """计算均线止盈价格; MA 无效返回 None"""
+        if ma is None or not math.isfinite(ma) or ma <= 0:
+            return None
         try:
             profit_distance = self.get_param("min_take_profit")
             if trend > 0:
@@ -192,7 +217,7 @@ class AdaptiveTakeProfit(TakeProfitStrategy):
                 return ma * (1 - profit_distance)
         except Exception as e:
             logger.error(f"均线止盈计算错误: {str(e)}")
-            return 0.0
+            return None
 
     def _calculate_trailing_profit(self, price: float, position_info: Dict[str, Any], trend: int) -> float:
         """计算跟踪止盈价格"""
@@ -212,10 +237,12 @@ class AdaptiveTakeProfit(TakeProfitStrategy):
                 return lowest_price * (1 + trailing_pct)
         except Exception as e:
             logger.error(f"跟踪止盈计算错误: {str(e)}")
-            return 0.0
+            return None
 
-    def _calculate_volatility_profit(self, price: float, volatility: float, trend: int = 1) -> float:
-        """计算波动率止盈价格"""
+    def _calculate_volatility_profit(self, price: float, volatility: Optional[float], trend: int = 1) -> Optional[float]:
+        """计算波动率止盈价格; 波动率无效返回 None"""
+        if volatility is None or not math.isfinite(volatility) or volatility <= 0:
+            return None
         try:
             profit_distance = price * volatility * self.get_param("volatility_factor")
             if trend < 0:
@@ -223,7 +250,7 @@ class AdaptiveTakeProfit(TakeProfitStrategy):
             return price + profit_distance
         except Exception as e:
             logger.error(f"波动率止盈计算错误: {str(e)}")
-            return 0.0
+            return None
 
     def _calculate_fixed_profit(self, price: float, trend: int = 1) -> float:
         """计算固定止盈价格"""
@@ -233,28 +260,21 @@ class AdaptiveTakeProfit(TakeProfitStrategy):
             return price * (1 + self.get_param("min_take_profit"))
         except Exception as e:
             logger.error(f"固定止盈计算错误: {str(e)}")
-            return 0.0
+            return None
 
-    def _select_profit_price(self, price: float, profits: Dict[str, float], 
-                           position_info: Dict[str, Any], trend: int) -> float:
-        """选择最终的止盈价格"""
+    def _select_profit_price(self, price: float, profits: Dict[str, Optional[float]],
+                           position_info: Dict[str, Any], trend: int) -> Optional[float]:
+        """选择最终的止盈价格; 失败组件剔除, 全失败返回 None,
+        不再以 0 参与 min 后被钳成最宽止盈冒充自适应结果"""
         try:
             entry_price = position_info.get('entry_price', price)
-            
-            if trend > 0:
-                profit_price = max(
-                    profits['atr'],
-                    profits['ma'],
-                    profits['trailing'],
-                    profits['volatility']
-                )
-            else:
-                profit_price = min(
-                    profits['atr'],
-                    profits['ma'],
-                    profits['trailing'],
-                    profits['volatility']
-                )
+            if not entry_price or not math.isfinite(entry_price) or entry_price <= 0:
+                entry_price = price
+            valid = [float(v) for k in ('atr', 'ma', 'trailing', 'volatility')
+                     if (v := profits.get(k)) is not None and math.isfinite(v) and v > 0]
+            if not valid:
+                return None
+            profit_price = max(valid) if trend > 0 else min(valid)
 
             if trend < 0:
                 min_profit = price * (1 - self.get_param("max_take_profit"))
@@ -281,4 +301,4 @@ class AdaptiveTakeProfit(TakeProfitStrategy):
 
         except Exception as e:
             logger.error(f"选择止盈价格错误: {str(e)}")
-            return 0.0
+            return None

@@ -263,7 +263,12 @@ class AsyncDataProcessor(QObject):
         """
         try:
             # 生成缓存键
-            cache_key = f"{indicator}_{hash(str(params))}_{len(data)}"
+            # 键含数据指纹: 同指标同参数同行数的不同股票/时段不得串用指标
+            import hashlib as _hl
+            _cols = [c for c in ('date', 'datetime', 'close', 'volume') if c in data.columns]
+            _fp = _hl.sha256(pd.util.hash_pandas_object(
+                data[_cols] if _cols else data, index=True).values.tobytes()).hexdigest()[:16]
+            cache_key = f"{indicator}_{hash(str(sorted(params.items())))}_{len(data)}_{_fp}"
 
             # 检查缓存
             with self._cache_lock:
@@ -275,6 +280,8 @@ class AsyncDataProcessor(QObject):
 
             # 缓存结果
             with self._cache_lock:
+                if len(self._cache) >= 512:
+                    self._cache.pop(next(iter(self._cache)))
                 self._cache[cache_key] = result
 
             return result

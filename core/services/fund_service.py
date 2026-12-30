@@ -1,6 +1,7 @@
 from typing import Optional, Dict, Any, List
 import pandas as pd
 from .base_service import BaseService, CacheableService, ConfigurableService
+from .negative_cache import NegativeCache
 from loguru import logger
 
 
@@ -26,8 +27,10 @@ class FundService(CacheableService, ConfigurableService):
         
         self._unified_data_manager = None
         self._fund_list = []
-        self._no_data_cache = set()
+        self._no_data_cache = NegativeCache()
         self._last_query_time = {}
+        self.last_error = None
+        self.last_list_degraded = False
         
     def _do_initialize(self) -> None:
         try:
@@ -60,15 +63,22 @@ class FundService(CacheableService, ConfigurableService):
                     fund_list = df.to_dict('records')
                     if fund_type:
                         fund_list = [f for f in fund_list if f.get('type') == fund_type]
-                    self.set_to_cache(cache_key, fund_list)
+                    self.last_list_attrs = dict(df.attrs)
+                    if fund_list and not df.attrs.get('partial') and not df.attrs.get('degraded'):
+                        self.set_to_cache(cache_key, fund_list)
                     self._fund_list = fund_list
+                    self.last_error = None; self.last_list_degraded = False
                     logger.info(f"真实数据路径: 获取基金列表成功, 共 {len(fund_list)} 条")
                     return fund_list
-            
+                self.last_error = (df.attrs.get('error') if df is not None else None) or 'empty_fund_list'
+            else:
+                self.last_error = 'udm_unavailable'
+            self.last_list_degraded = True
             logger.warning("降级路径: 无法获取真实基金列表")
             return self._get_default_fund_list(fund_type)
         except Exception as e:
             logger.error(f"获取基金列表失败: {e}")
+            self.last_error = str(e); self.last_list_degraded = True
             return self._get_default_fund_list(fund_type)
     
     def _get_default_fund_list(self, fund_type: Optional[str] = None) -> List[Dict[str, Any]]:
@@ -82,10 +92,17 @@ class FundService(CacheableService, ConfigurableService):
         cache_key = f"fund_kline_{fund_code}_{period}_{count}"
         cached_result = self.get_from_cache(cache_key)
         if cached_result is not None:
+            cached_result = cached_result.copy()
+            try:
+                from .unified_data_manager import UnifiedDataManager as _UDM
+                _UDM._stamp_kdata_attrs(cached_result, count, period)
+            except Exception:
+                pass
             return cached_result
         
-        if fund_code in self._no_data_cache:
-            return pd.DataFrame()
+        if f'{fund_code}|{period}|{count}' in self._no_data_cache:
+            _e = pd.DataFrame(); _e.attrs.update(error='negative_cached', stale=True)
+            return _e
         
         try:
             if self._unified_data_manager:
@@ -96,17 +113,25 @@ class FundService(CacheableService, ConfigurableService):
                     asset_type='fund'
                 )
                 if df is not None and not df.empty:
-                    self.set_to_cache(cache_key, df)
+                    if not df.attrs.get('error') and not df.attrs.get('partial'):
+                        self.set_to_cache(cache_key, df)
+                    self.last_error = None
                     logger.info(f"真实数据路径: 获取基金 {fund_code} K线数据成功, {len(df)} 条")
                     return df
                 else:
-                    self._no_data_cache.add(fund_code)
+                    self.last_error = (df.attrs.get('error') if df is not None else None) or 'empty_kline'
+                    self._no_data_cache.add(f'{fund_code}|{period}|{count}', reason=self.last_error)
             
             logger.warning(f"降级路径: 基金 {fund_code} 无真实K线数据")
-            return self._generate_mock_kline_data(fund_code, period, count)
+            _e = self._generate_mock_kline_data(fund_code, period, count)
+            _e.attrs.update(error=getattr(self, 'last_error', None) or 'udm_unavailable', stale=True)
+            return _e
         except Exception as e:
             logger.error(f"获取基金K线数据失败: {fund_code}, {e}")
-            return self._generate_mock_kline_data(fund_code, period, count)
+            self.last_error = str(e)
+            _e = self._generate_mock_kline_data(fund_code, period, count)
+            _e.attrs.update(error=str(e), stale=True)
+            return _e
     
     def _generate_mock_kline_data(self, fund_code: str, period: str, count: int) -> pd.DataFrame:
         logger.warning(f"降级路径: 基金 {fund_code} 无真实K线数据，返回空DataFrame")
@@ -135,6 +160,7 @@ class FundService(CacheableService, ConfigurableService):
             return None
         except Exception as e:
             logger.error(f"获取基金信息失败: {fund_code}, {e}")
+            self.last_error = str(e)
             return None
     
     def search_funds(self, keyword: str) -> List[Dict[str, Any]]:
@@ -148,7 +174,7 @@ class FundService(CacheableService, ConfigurableService):
         
         results = [
             fund for fund in fund_list
-            if keyword in fund.get('name', '').lower() or keyword in fund.get('code', '').lower()
+            if keyword in str(fund.get('name') or '').lower() or keyword in str(fund.get('code') or '').lower()
         ]
         
         return results
@@ -165,6 +191,9 @@ class FundService(CacheableService, ConfigurableService):
         
         try:
             df = self.get_kline_data(fund_code, period='D', count=365)
+            if start_date and not df.empty and 'date' in df.columns \
+                    and str(df['date'].iloc[0]) > str(start_date):
+                df = df.copy(); df.attrs.update(partial=True, partial_reason='nav_history_truncated_365')
             
             if start_date and not df.empty:
                 df = df[df['date'] >= start_date]
@@ -173,10 +202,14 @@ class FundService(CacheableService, ConfigurableService):
             
             if not df.empty:
                 self.set_to_cache(cache_key, df)
+            elif getattr(self, 'last_error', None):
+                df = df.copy(); df.attrs.update(error=self.last_error, stale=True)
             return df
         except Exception as e:
             logger.error(f"获取基金净值历史失败: {fund_code}, {e}")
-            return pd.DataFrame()
+            self.last_error = str(e)
+            _e = pd.DataFrame(); _e.attrs.update(error=str(e), stale=True)
+            return _e
     
     def get_fund_holdings(self, fund_code: str, 
                          date: Optional[str] = None) -> List[Dict[str, Any]]:
@@ -195,10 +228,12 @@ class FundService(CacheableService, ConfigurableService):
                     logger.info(f"真实数据路径: 获取基金 {fund_code} 持仓数据成功")
                     return holdings
             
+            self.last_error = 'holdings_unavailable'
             logger.warning(f"降级路径: 基金 {fund_code} 无真实持仓数据")
             return []
         except Exception as e:
             logger.warning(f"降级路径: 获取基金 {fund_code} 持仓数据失败: {e}")
+            self.last_error = str(e)
             return []
     
     def calculate_fund_return(self, fund_code: str, 
@@ -220,9 +255,13 @@ class FundService(CacheableService, ConfigurableService):
                 return None
             
             total_return = (end_price - start_price) / start_price * 100
-            daily_return = total_return / days
+            _span = max(1, len(df) - 1)
+            daily_return = total_return / _span
             
             return {
+                'stale': bool(df.attrs.get('stale')),
+                'as_of': df.attrs.get('as_of'),
+                'actual_bars': len(df),
                 'fund_code': fund_code,
                 'fund_name': self.get_fund_info(fund_code).get('name', fund_code) if self.get_fund_info(fund_code) else fund_code,
                 'start_date': oldest.get('date'),
@@ -244,16 +283,21 @@ class FundService(CacheableService, ConfigurableService):
             kline_df = self.get_kline_data(fund_code, period='D', count=1)
             if kline_df is not None and not kline_df.empty:
                 latest = kline_df.iloc[-1]
+                _open = latest.get('open'); _close = latest.get('close')
                 return {
                     'code': fund_code,
                     'name': self.get_fund_info(fund_code).get('name', fund_code) if self.get_fund_info(fund_code) else fund_code,
-                    'net_value': latest.get('close', 0),
+                    'net_value': _close,
                     'acc_value': None,  # 累计净值无真实数据源，不以单位净值倍数冒充
-                    'pct_change': ((latest.get('close', 0) - latest.get('open', 0)) / latest.get('open', 1) * 100) if latest.get('open', 0) else 0,
+                    'pct_change': ((_close - _open) / _open * 100) if _open else None,
+                    'bar_date': str(latest.get('date')) if latest.get('date') is not None else None,
+                    'is_realtime': False,
+                    'stale': bool(kline_df.attrs.get('stale')),
                 }
             return None
         except Exception as e:
             logger.error(f"获取基金实时行情失败: {fund_code}, {e}")
+            self.last_error = str(e)
             return None
     
     def clear_cache(self, fund_code: Optional[str] = None):

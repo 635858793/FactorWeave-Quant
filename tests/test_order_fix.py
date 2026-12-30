@@ -41,7 +41,7 @@ class _MemRepo:
     def get_order(self, order_id, **kw):
         return self.orders.get(order_id)
 
-    def query_orders(self, query):
+    def query_orders(self, query, raise_on_error=False):
         return [o for o in self.orders.values()
                 if not query.account_id or o.account_id == query.account_id]
 

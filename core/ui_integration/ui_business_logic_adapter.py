@@ -100,6 +100,8 @@ class UIDataModel:
     source_service: Optional[str] = None
     is_cached: bool = False
     cache_expiry: Optional[datetime] = None
+    stale: bool = False  # 陈旧数据必须显式透出,不得冒充新鲜
+    fetch_error: Optional[str] = None
 
 
 @dataclass
@@ -118,8 +120,9 @@ class TaskStatusUIModel(UIDataModel):
 @dataclass
 class AIStatusUIModel(UIDataModel):
     """AI状态UI模型"""
-    prediction_accuracy: float = 0.0
-    learning_progress: float = 0.0
+    prediction_accuracy: Optional[float] = None
+    learning_progress: Optional[float] = None
+    data_quality_score: Optional[float] = None
     recommendations_count: int = 0
     anomaly_alerts_count: int = 0
     active_models: List[str] = field(default_factory=list)
@@ -142,11 +145,13 @@ class PerformanceUIModel(UIDataModel):
 @dataclass
 class QualityUIModel(UIDataModel):
     """数据质量UI模型"""
-    overall_score: float = 0.0
-    completeness: float = 0.0
-    accuracy: float = 0.0
-    consistency: float = 0.0
-    timeliness: float = 0.0
+    overall_score: object = None
+    completeness: object = None
+    accuracy: object = None
+    consistency: object = None
+    timeliness: object = None
+    validity: object = None
+    assessed: bool = False
     anomaly_count: int = 0
     critical_issues: List[str] = field(default_factory=list)
 
@@ -179,6 +184,8 @@ class UIBusinessLogicAdapter(QObject):
 
         # 缓存管理
         self._cache: Dict[str, Any] = {}
+        self._cache_stale: Dict[str, bool] = {}
+        self.last_fetch_error = None
         self._cache_expiry: Dict[str, datetime] = {}
         self._cache_duration = timedelta(seconds=30)  # 默认30秒缓存
 
@@ -247,12 +254,19 @@ class UIBusinessLogicAdapter(QObject):
                     if self.service_container and self.service_container.is_registered(service_info.service_type):
                         instance = self.service_container.resolve(service_info.service_type)
                         service_info.instance = instance
-                        service_info.status = ServiceStatus.AVAILABLE
+                        # resolve 成功只证明已注册, 探针通过才 AVAILABLE
+                        _probe = getattr(instance, 'health_check', None) or getattr(instance, 'is_healthy', None)
+                        if callable(_probe):
+                            try:
+                                _ok = bool(_probe())
+                            except Exception:
+                                _ok = False
+                            service_info.status = ServiceStatus.AVAILABLE if _ok else ServiceStatus.ERROR
+                        else:
+                            service_info.status = ServiceStatus.UNKNOWN
                         service_info.last_check = datetime.now()
                         service_info.retry_count = 0
-
-                        logger.debug(f"服务 {name} 连接成功")
-                        self.service_status_changed.emit(name, "available")
+                        self.service_status_changed.emit(name, service_info.status.value)
 
                     else:
                         service_info.status = ServiceStatus.UNAVAILABLE
@@ -312,6 +326,13 @@ class UIBusinessLogicAdapter(QObject):
             tasks_data = self._get_cached_or_fetch('task_status',
                                                    lambda: self._fetch_task_status(task_manager))
 
+            if tasks_data is not None and len(tasks_data) == 0:
+                # 真空也要发信号清旧行,不得无限期残留
+                self.task_status_updated.emit(TaskStatusUIModel(
+                    task_id='', name='', status='无任务', progress=0.0,
+                    source_service='task_status_manager',
+                    stale=self._cache_stale.get('task_status', False),
+                    fetch_error=self.last_fetch_error if self._cache_stale.get('task_status') else None))
             if tasks_data:
                 for task_data in tasks_data:
                     ui_model = TaskStatusUIModel(
@@ -323,7 +344,7 @@ class UIBusinessLogicAdapter(QObject):
                         performance_metrics=task_data.get('metrics', {}),
                         dependencies=task_data.get('dependencies', []),
                         error_message=task_data.get('error'),
-                        source_service='task_status_manager'
+                        source_service='task_status_manager', stale=self._cache_stale.get('task_status', False), fetch_error=self.last_fetch_error if self._cache_stale.get('task_status') else None
                     )
                     self.task_status_updated.emit(ui_model)
 
@@ -351,7 +372,7 @@ class UIBusinessLogicAdapter(QObject):
                     recommendations_count=ai_data.get('recommendations_count', 0),
                     anomaly_alerts_count=ai_data.get('anomaly_alerts', 0),
                     last_prediction_time=ai_data.get('last_prediction'),
-                    source_service='ai_services'
+                    source_service='ai_services', stale=self._cache_stale.get('ai_status', False), fetch_error=self.last_fetch_error if self._cache_stale.get('ai_status') else None
                 )
                 self.ai_status_updated.emit(ui_model)
 
@@ -383,7 +404,7 @@ class UIBusinessLogicAdapter(QObject):
                     response_time=perf_data.get('response_time', 0.0),
                     distributed_nodes=perf_data.get('distributed_nodes', 0),
                     node_status=perf_data.get('node_status', {}),
-                    source_service='performance_services'
+                    source_service='performance_services', stale=self._cache_stale.get('performance', False), fetch_error=self.last_fetch_error if self._cache_stale.get('performance') else None
                 )
                 self.performance_updated.emit(ui_model)
 
@@ -405,14 +426,16 @@ class UIBusinessLogicAdapter(QObject):
 
             if quality_data:
                 ui_model = QualityUIModel(
-                    overall_score=quality_data.get('overall_score', 0.0),
-                    completeness=quality_data.get('completeness', 0.0),
-                    accuracy=quality_data.get('accuracy', 0.0),
-                    consistency=quality_data.get('consistency', 0.0),
-                    timeliness=quality_data.get('timeliness', 0.0),
+                    overall_score=quality_data.get('overall_score'),
+                    completeness=quality_data.get('completeness'),
+                    accuracy=quality_data.get('accuracy'),
+                    consistency=quality_data.get('consistency'),
+                    timeliness=quality_data.get('timeliness'),
+                    validity=quality_data.get('validity'),
+                    assessed=bool(quality_data.get('assessed', False)),
                     anomaly_count=quality_data.get('anomaly_count', 0),
                     critical_issues=quality_data.get('critical_issues', []),
-                    source_service='quality_services'
+                    source_service='quality_services', stale=self._cache_stale.get('quality', False), fetch_error=self.last_fetch_error if self._cache_stale.get('quality') else None
                 )
                 self.quality_updated.emit(ui_model)
 
@@ -425,9 +448,9 @@ class UIBusinessLogicAdapter(QObject):
 
         with self._lock:
             for name, service_info in self.services.items():
-                if service_info.status == ServiceStatus.ERROR and service_info.retry_count < service_info.max_retries:
+                if service_info.status in (ServiceStatus.ERROR, ServiceStatus.UNKNOWN, ServiceStatus.AVAILABLE) and service_info.retry_count < service_info.max_retries:
                     # 重试连接失败的服务
-                    if not service_info.last_check or (current_time - service_info.last_check).seconds > 30:
+                    if not service_info.last_check or (current_time - service_info.last_check).total_seconds() > 30:
                         self._retry_service_connection(name, service_info)
 
     def _retry_service_connection(self, name: str, service_info: ServiceInfo):
@@ -464,18 +487,27 @@ class UIBusinessLogicAdapter(QObject):
         if cache_key in self._cache:
             expiry_time = self._cache_expiry.get(cache_key)
             if expiry_time and current_time < expiry_time:
+                self._cache_stale[cache_key] = False
                 return self._cache[cache_key]
-
-        # 获取新数据
         try:
             data = fetch_func()
-            if data is not None:
-                self._cache[cache_key] = data
-                self._cache_expiry[cache_key] = current_time + self._cache_duration
+            if data is None:
+                raise RuntimeError(f"{cache_key} fetch返回None")
+            if not data and self._cache.get(cache_key):
+                # 空结果覆盖非空:可能是服务变空/故障,保留旧数据标陈旧,
+                # 不静默清零也不让旧行冒充新鲜(空终态口径待主人定版)
+                self._cache_stale[cache_key] = True
+                self.last_fetch_error = 'empty_result_after_nonempty'
+                return self._cache[cache_key]
+            self._cache[cache_key] = data
+            self._cache_expiry[cache_key] = current_time + self._cache_duration
+            self._cache_stale[cache_key] = False
+            self.last_fetch_error = None
             return data
         except Exception as e:
             logger.error(f"获取数据失败 ({cache_key}): {e}")
-            # 返回过期缓存数据（如果有）
+            self._cache_stale[cache_key] = True
+            self.last_fetch_error = str(e)
             return self._cache.get(cache_key)
 
     def _fetch_task_status(self, task_manager) -> Optional[List[Dict[str, Any]]]:
@@ -487,7 +519,7 @@ class UIBusinessLogicAdapter(QObject):
             return []
         except Exception as e:
             logger.error(f"获取任务状态失败: {e}")
-            return None
+            raise
 
     def _fetch_ai_status(self, ai_service, behavior_learner) -> Optional[Dict[str, Any]]:
         """获取AI状态数据"""
@@ -512,7 +544,7 @@ class UIBusinessLogicAdapter(QObject):
             return data
         except Exception as e:
             logger.error(f"获取AI状态失败: {e}")
-            return None
+            raise
 
     def _fetch_performance_data(self, perf_coordinator, cache_coordinator, distributed_service) -> Optional[Dict[str, Any]]:
         """获取性能数据"""
@@ -543,7 +575,7 @@ class UIBusinessLogicAdapter(QObject):
             return data
         except Exception as e:
             logger.error(f"获取性能数据失败: {e}")
-            return None
+            raise
 
     def _fetch_quality_data(self, quality_monitor, anomaly_detector) -> Optional[Dict[str, Any]]:
         """获取质量数据"""
@@ -553,24 +585,32 @@ class UIBusinessLogicAdapter(QObject):
             if quality_monitor and hasattr(quality_monitor, 'get_quality_summary'):
                 quality_summary = quality_monitor.get_quality_summary()
                 data.update({
-                    'overall_score': quality_summary.get('overall_score', 0.0),
-                    'completeness': quality_summary.get('completeness', 0.0),
-                    'accuracy': quality_summary.get('accuracy', 0.0),
-                    'consistency': quality_summary.get('consistency', 0.0),
-                    'timeliness': quality_summary.get('timeliness', 0.0)
+                    'overall_score': quality_summary.get('overall_score'),
+                    'completeness': quality_summary.get('completeness'),
+                    'accuracy': quality_summary.get('accuracy'),
+                    'consistency': quality_summary.get('consistency'),
+                    'timeliness': quality_summary.get('timeliness'),
+                    'validity': quality_summary.get('validity'),
+                    'assessed': quality_summary.get('assessed', False)
                 })
 
-            if anomaly_detector and hasattr(anomaly_detector, 'get_anomaly_summary'):
-                anomaly_summary = anomaly_detector.get_anomaly_summary()
+            if anomaly_detector and hasattr(anomaly_detector, 'get_anomaly_count'):
                 data.update({
-                    'anomaly_count': anomaly_summary.get('count', 0),
-                    'critical_issues': anomaly_summary.get('critical_issues', [])
+                    'anomaly_count': anomaly_detector.get_anomaly_count(),
+                    'critical_issues': (anomaly_detector.get_critical_count()
+                                        if hasattr(anomaly_detector, 'get_critical_count')
+                                        else None),
+                    'detection_status': getattr(anomaly_detector,
+                                                'last_detection_status', 'unknown'),
                 })
+            else:
+                data.update({'anomaly_count': None, 'critical_issues': None,
+                             'detection_status': 'unavailable'})
 
             return data
         except Exception as e:
             logger.error(f"获取质量数据失败: {e}")
-            return None
+            raise
 
     def _convert_task_to_dict(self, task) -> Dict[str, Any]:
         """将任务对象转换为字典"""
@@ -743,7 +783,7 @@ class UIBusinessLogicAdapter(QObject):
 
         except Exception as e:
             logger.error(f"获取任务详情失败: {e}")
-            return None
+            raise
 
     def get_import_engine_status(self) -> Dict[str, Any]:
         """获取导入引擎状态"""
@@ -999,8 +1039,9 @@ class UIBusinessLogicAdapter(QObject):
                 model_info = ai_service.get_model_info()
                 return {
                     'available': True,
+                    'degraded': True,  # 增强信息取不到,降级标注不冒充完整
                     'models': model_info.get('available_models', []),
-                    'accuracy': 0.0,
+                    'accuracy': None,
                     'total_predictions': 0
                 }
 
@@ -1232,7 +1273,7 @@ class UIBusinessLogicAdapter(QObject):
 
         except Exception as e:
             self.logger.error(f"获取配置推荐失败: {e}")
-            return None
+            raise
 
     def get_current_task_config(self):
         """获取当前任务配置"""
@@ -1253,7 +1294,7 @@ class UIBusinessLogicAdapter(QObject):
 
         except Exception as e:
             self.logger.error(f"获取当前任务配置失败: {e}")
-            return None
+            raise
 
     def apply_task_config(self, config: Dict[str, Any]) -> bool:
         """应用任务配置"""
@@ -1394,13 +1435,18 @@ class UIBusinessLogicAdapter(QObject):
             ai_status.core_service_status = "运行中" if ai_service else "不可用"
             ai_status.prediction_service_status = "运行中" if ai_service else "不可用"
             ai_status.learning_service_status = "运行中" if behavior_learner else "不可用"
-            ai_status.anomaly_detection_status = "运行中" if anomaly_detector else "不可用"
+            _det_status = getattr(anomaly_detector, 'last_detection_status', None) if anomaly_detector else None
+            ai_status.anomaly_detection_status = (
+                "不可用" if not anomaly_detector else
+                "未检测" if _det_status in (None, 'never_run') else
+                "检测失败" if _det_status in ('error', 'no_data') else
+                "部分未评估" if _det_status == 'partial' else "运行中")
             ai_status.recommendation_engine_status = "运行中" if recommendation_engine else "不可用"
             ai_status.prediction_model_status = "正常" if ai_service else "不可用"
             ai_status.user_behavior_learner_status = "学习中" if behavior_learner else "不可用"
             ai_status.last_update_time = datetime.now()
             ai_status.model_version = ""
-            ai_status.data_quality_score = 0.0
+            ai_status.data_quality_score = None  # 未接质量汇总不写死0冒充极差
 
             return ai_status
 
@@ -1408,9 +1454,9 @@ class UIBusinessLogicAdapter(QObject):
             self.logger.error(f"获取AI服务状态失败: {e}")
             # 返回默认状态
             return AIStatusUIModel(
-                prediction_accuracy=0.0,
+                prediction_accuracy=None,
                 active_models=[],
-                learning_progress=0.0,
+                learning_progress=None,
                 recommendations_count=0,
                 anomaly_alerts_count=0,
                 source_service='ui_adapter'
@@ -1487,12 +1533,11 @@ class UIBusinessLogicAdapter(QObject):
             if hasattr(distributed_service, 'get_cluster_status'):
                 status = distributed_service.get_cluster_status()
                 return {
-                    'node_count': status.get('total_nodes', 3),
-                    'active_nodes': status.get('active_nodes', 3),
-                    'load_distribution': status.get('load_distribution',
-                                                    {'node1': 0.6, 'node2': 0.7, 'node3': 0.5}),
+                    'node_count': status.get('total_nodes'),
+                    'active_nodes': status.get('active_nodes'),
+                    'load_distribution': status.get('load_distribution', {}),
                     'fault_status': status.get('fault_status', 'unknown'),
-                    'resource_utilization': status.get('resource_utilization', 0.65)
+                    'resource_utilization': status.get('resource_utilization'),
                 }
             else:
                 logger.warning("get_distributed_status: distributed_service 不支持 get_cluster_status，返回零值")
@@ -1516,13 +1561,9 @@ class UIBusinessLogicAdapter(QObject):
 
             if not quality_monitor:
                 return {
-                    'overall_score': 0.0,
-                    'completeness': 0.0,
-                    'accuracy': 0.0,
-                    'consistency': 0.0,
-                    'validity': 0.0,
-                    'anomaly_count': 0,
-                    'critical_issues': 0
+                    'overall_score': None, 'completeness': None, 'accuracy': None,
+                    'consistency': None, 'validity': None, 'anomaly_count': None,
+                    'critical_issues': None, 'assessed': False
                 }
 
             quality_data = {}
@@ -1530,30 +1571,35 @@ class UIBusinessLogicAdapter(QObject):
             if hasattr(quality_monitor, 'get_quality_summary'):
                 summary = quality_monitor.get_quality_summary()
                 quality_data.update({
-                    'overall_score': summary.get('overall_score', 0.0),
-                    'completeness': summary.get('completeness', 0.0),
-                    'accuracy': summary.get('accuracy', 0.0),
-                    'consistency': summary.get('consistency', 0.0),
-                    'validity': summary.get('validity', 0.0)
+                    'overall_score': summary.get('overall_score'),
+                    'completeness': summary.get('completeness'),
+                    'accuracy': summary.get('accuracy'),
+                    'consistency': summary.get('consistency'),
+                    'validity': summary.get('validity'),
+                    'assessed': summary.get('assessed', False)
                 })
 
             if anomaly_detector and hasattr(anomaly_detector, 'get_anomaly_count'):
                 quality_data.update({
                     'anomaly_count': anomaly_detector.get_anomaly_count(),
-                    'critical_issues': anomaly_detector.get_critical_count() if hasattr(anomaly_detector, 'get_critical_count') else 0
+                    'critical_issues': anomaly_detector.get_critical_count() if hasattr(anomaly_detector, 'get_critical_count') else None,
+                    'detection_status': getattr(anomaly_detector, 'last_detection_status', 'unknown')
                 })
             else:
-                logger.warning("get_data_quality_status: anomaly_detector 不可用，返回零值")
+                logger.warning("get_data_quality_status: anomaly_detector 不可用，返回未知")
                 quality_data.update({
-                    'anomaly_count': 0,
-                    'critical_issues': 0
+                    'anomaly_count': None,
+                    'critical_issues': None,
+                    'detection_status': 'unavailable'
                 })
 
             return quality_data
 
         except Exception as e:
             self.logger.error(f"获取数据质量状态失败: {e}")
-            return {}
+            return {'detection_status': 'error', 'error': str(e),
+                    'anomaly_count': None, 'critical_issues': None,
+                    'overall_score': None}
 
     def get_task_dependencies(self, task_id: str = None) -> dict:
         """获取任务依赖关系"""

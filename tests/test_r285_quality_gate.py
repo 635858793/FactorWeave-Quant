@@ -292,6 +292,12 @@ class TestFailoverQualityThreshold(unittest.TestCase):
         pl._stats = {'total_requests': 0, 'cache_hits': 0,
                      'fallback_used': 0, 'avg_processing_time': 0.0}
         pl.logger = __import__('loguru').logger
+        # 变换移入 failover 循环后 transform_data 依赖字段映射属性,
+        # __new__ 绕过 __init__ 须补齐真实初始化字段(空映射+无引擎
+        # 走基础映射,与 FieldMappingEngine 导入失败降级同口径)
+        pl.field_mappings = {}
+        pl.field_mapping_engine = None
+        pl.null_values = ['N/A', 'null', 'NULL', '', 'nan', 'NaN', 'None', '--', '-']
         return pl
 
     def _bad_df(self) -> pd.DataFrame:

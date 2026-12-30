@@ -341,7 +341,7 @@ class PluginDatabaseManager:
 
         except Exception as e:
             logger.error(f"获取插件状态失败: {e}")
-            return None
+            raise  # 故障不冒充不存在
 
     def get_all_plugins(self) -> List[PluginRecord]:
         """获取所有插件信息"""
@@ -394,7 +394,7 @@ class PluginDatabaseManager:
 
         except Exception as e:
             logger.error(f"获取所有插件信息失败: {e}")
-            return []
+            raise  # 假空会触发同步全禁用
 
     def get_plugins_by_status(self, status: PluginStatus) -> List[Dict[str, Any]]:
         """根据状态获取插件列表"""
@@ -897,6 +897,8 @@ class DataSourcePluginConfigManager:
 
                 cursor.execute(update_sql, update_values)
                 affected_rows = cursor.rowcount
+                if affected_rows == 0:
+                    conn.rollback(); logger.error("set_pool_config零行"); return False
 
                 logger.info(f"数据源实例池配置已更新: max_pool_size={max_pool_size}, "
                             f"pool_timeout={pool_timeout}, pool_cleanup_interval={pool_cleanup_interval}, "
@@ -961,7 +963,8 @@ class DataSourcePluginConfigManager:
                 '''
 
                 cursor.execute(update_sql, update_values)
-
+                if cursor.rowcount == 0:
+                    conn.rollback(); logger.error(f"update_plugin_pool_config零行 {plugin_id}"); return False
                 logger.info(f"插件 {plugin_id} 的实例池配置已更新: max_pool_size={max_pool_size}, "
                             f"pool_timeout={pool_timeout}, pool_cleanup_interval={pool_cleanup_interval}")
                 return True

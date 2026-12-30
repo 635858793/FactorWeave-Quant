@@ -528,7 +528,8 @@ class MarketSentimentWidget(BaseAnalysisTab):
                 logger.warning("UI刷新时市场情绪数据缺失，所有UI区域已置为暂无数据")
                 return
             self._data_cache.update(data)
-            self._cache_time[datetime.now()] = data
+            for _k in data:
+                self._cache_time[_k] = time.time()
             self._update_sentiment_index(data)
             self._update_heat_indicator(data)
             self._update_charts(data)

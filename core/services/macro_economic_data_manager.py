@@ -158,6 +158,9 @@ class MacroEconomicDataManager:
         # 缓存管理
         self._indicator_cache: Dict[str, List[EconomicIndicator]] = {}
         self._correlation_cache: Dict[str, IndicatorCorrelation] = {}
+        self._cache_ts = {}
+        self._cache_ttl = 3600
+        self.last_error = None
 
         # 配置
         self.supported_countries = ["CN", "US", "EU", "JP", "UK", "DE", "FR"]
@@ -263,8 +266,10 @@ class MacroEconomicDataManager:
         """
         try:
             cache_key = (f"{indicator_type.value}_{country}_{start_date.date()}_{end_date.date()}"
+                         f"_{frequency.value if frequency else 'any'}"
                          f"_{as_of.date() if as_of else 'latest'}")
-            if cache_key in self._indicator_cache:
+            import time as _time
+            if cache_key in self._indicator_cache and _time.time()-self._cache_ts.get(cache_key,0) < self._cache_ttl:
                 return self._indicator_cache[cache_key]
 
             indicators = await self._query_indicators_from_db(
@@ -283,12 +288,21 @@ class MacroEconomicDataManager:
                 indicators = [i for i in indicators
                               if i.release_date is not None and i.release_date <= as_of]
             indicators = self._deduplicate_and_sort_indicators(indicators)
-            self._indicator_cache[cache_key] = indicators
+            # 仅确认有数据或双源确认空才清错误;DB故障+外部空不包装成真无数据
+            if indicators or not getattr(self, 'last_query_error', None):
+                self.last_error = None
+            else:
+                self.last_error = self.last_query_error
+            if indicators:  # 空结果不入缓存防永久毒化
+                import time as _time
+                self._indicator_cache[cache_key] = indicators
+                self._cache_ts[cache_key] = _time.time()
             logger.info(f"经济指标获取完成: {indicator_type.value}-{country} {len(indicators)} 条"
                         + (f"（as_of={as_of.date()} PIT 过滤）" if as_of else ""))
             return indicators
         except Exception as e:
             logger.error(f"获取经济指标失败: {indicator_type.value} - {country}, {e}")
+            self.last_error = str(e)
             return []
 
     async def _query_indicators_from_db(self, indicator_type: EconomicIndicatorType, country: str,
@@ -325,13 +339,14 @@ class MacroEconomicDataManager:
                     revision=int(row[9]) if row[9] is not None and not pd.isna(row[9]) else 0,
                     is_preliminary=bool(row[10]) if row[10] is not None and not pd.isna(row[10]) else False,
                     is_revised=bool(row[11]) if row[11] is not None and not pd.isna(row[11]) else False,
-                    confidence_level=float(row[12]) if row[12] is not None and not pd.isna(row[12]) else 1.0,
-                    created_at=row[13] if row[13] is not None and not pd.isna(row[13]) else datetime.now(),
-                    updated_at=row[14] if row[14] is not None and not pd.isna(row[14]) else datetime.now(),
+                    confidence_level=float(row[12]) if row[12] is not None and not pd.isna(row[12]) else None,  # 空置信不编造满分
+                    created_at=row[13] if row[13] is not None and not pd.isna(row[13]) else None,
+                    updated_at=row[14] if row[14] is not None and not pd.isna(row[14]) else None,  # 空更新时间不冒充新鲜
                 ))
             return indicators
         except Exception as e:
             logger.error(f"从数据库查询经济指标失败: {e}")
+            self.last_query_error = str(e)
             return []
 
     @staticmethod
@@ -480,7 +495,9 @@ class MacroEconomicDataManager:
             if not indicators:
                 return True
 
-            # 检查最新数据的时间
+            # 更新时间未知=需更新,不冒充新鲜
+            if any(x.updated_at is None for x in indicators):
+                return True
             latest_indicator = max(indicators, key=lambda x: x.updated_at)
             time_diff = datetime.now() - latest_indicator.updated_at
 
@@ -542,7 +559,8 @@ class MacroEconomicDataManager:
 
             # 检查缓存
             cache_key = f"{indicator1.value}_{indicator2.value}_{country}_{correlation_type}_{lag_periods}_{start_date.date()}_{end_date.date()}"
-            if cache_key in self._correlation_cache:
+            import time as _time
+            if cache_key in self._correlation_cache and _time.time()-self._cache_ts.get('c:'+cache_key,0) < self._cache_ttl:
                 return self._correlation_cache[cache_key]
 
             # 获取两个指标的数据
@@ -609,6 +627,7 @@ class MacroEconomicDataManager:
 
             # 更新缓存
             self._correlation_cache[cache_key] = correlation
+            import time as _time; self._cache_ts['c:'+cache_key] = _time.time()
 
             logger.info(f"相关性计算完成: {correlation_coef:.4f} (p={p_value:.4f})")
             return correlation

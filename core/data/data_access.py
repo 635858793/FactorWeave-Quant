@@ -111,7 +111,10 @@ class DataAccess:
         if not self._connected:
             self.connect()
 
-        return self.stock_repo.get_stock_list(market)
+        _r = self.stock_repo.get_stock_list(market)
+        self.last_stock_list_error = getattr(self.stock_repo,'last_stock_list_error',None)
+        self.last_stock_list_partial = getattr(self.stock_repo,'last_stock_list_partial',False)
+        return _r
 
     def search_stocks(self, keyword: str) -> List[StockInfo]:
         """
@@ -126,7 +129,9 @@ class DataAccess:
         if not self._connected:
             self.connect()
 
-        return self.stock_repo.search_stocks(keyword)
+        _r = self.stock_repo.search_stocks(keyword)
+        self.last_search_error = getattr(self.stock_repo,'last_search_error',None)
+        return _r
 
     # K线数据相关方法
     def get_kline_data(self, stock_code, period: str = 'D',

@@ -350,10 +350,10 @@ class NewsSentimentPlugin(BaseSentimentPlugin, ConfigurablePlugin):
 
         return weights
 
-    def _calculate_news_composite_score(self, sentiment_data: List[SentimentData]) -> float:
-        """计算新闻综合情绪指数"""
+    def _calculate_news_composite_score(self, sentiment_data: List[SentimentData]):
+        """计算新闻综合情绪指数; 空集返回 None 不冒充中性 50"""
         if not sentiment_data:
-            return 50.0
+            return None
 
         try:
             # 获取权重配置
@@ -377,7 +377,7 @@ class NewsSentimentPlugin(BaseSentimentPlugin, ConfigurablePlugin):
             if total_weight > 0:
                 composite_score = total_score / total_weight
             else:
-                composite_score = 50.0
+                return None  # 零权重无数据不补中性50
 
             return max(0.0, min(100.0, round(composite_score, 2)))
 

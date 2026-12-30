@@ -8,7 +8,7 @@ import numpy as np
 import pandas as pd
 from datetime import datetime, timedelta
 from typing import Dict, Any, List, Optional, Union
-from dataclasses import dataclass, asdict
+from dataclasses import dataclass, asdict, field
 from collections import deque
 import json
 from loguru import logger
@@ -25,7 +25,7 @@ class ModelMetrics:
     f1_score: float
     mape: float  # Mean Absolute Percentage Error
     sharpe_ratio: float
-    timestamp: datetime
+    timestamp: datetime = field(default_factory=datetime.now)
 
 
 @dataclass
@@ -37,6 +37,7 @@ class ModelPerformance:
     reliability_score: float
     sample_size: int
     evaluation_timestamp: datetime
+    assessed: bool = True
     
     def to_dict(self) -> Dict[str, Any]:
         """转换为字典格式"""
@@ -542,7 +543,8 @@ class ModelPerformanceEvaluator:
             composite_score=0.0,
             reliability_score=0.0,
             sample_size=0,
-            evaluation_timestamp=datetime.now()
+            evaluation_timestamp=datetime.now(),
+            assessed=False  # 默认零分非实测
         )
     
     def get_performance_summary(self, model_type: str) -> Dict[str, Any]:

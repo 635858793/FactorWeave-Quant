@@ -774,42 +774,13 @@ class DataStandardizationEngine:
 
     def _store_standardized_data(self, data: pd.DataFrame, asset_type: AssetType,
                                  data_type: DataType, source: DataSource) -> bool:
-        """存储标准化数据"""
+        """存储标准化数据:统一走中央落库入口(质量门),不直写绕门;
+        非K线中央入口同样有门,未落库不报 stored 成功。"""
         try:
-            with self.asset_db_manager.get_connection(asset_type) as conn:
-                if data_type == DataType.HISTORICAL_KLINE:
-                    # 存储K线数据
-                    required_cols = ['symbol', 'data_source', 'timestamp', 'open', 'high', 'low', 'close', 'volume', 'amount', 'frequency']
-                    records = [
-                        (row.symbol, row.data_source, row.timestamp,
-                         row.open, row.high, row.low, row.close,
-                         row.volume, row.amount, row.frequency)
-                        for row in data[required_cols].itertuples(index=False)
-                    ]
-                    conn.executemany("""
-                        INSERT OR REPLACE INTO historical_kline_data 
-                        (symbol, data_source, timestamp, open, high, low, close, volume, amount, frequency)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """, records)
-
-                    # 记录数据源记录
-                    record_id = f"{data.iloc[0]['symbol']}_{source.value}_{datetime.now().strftime('%Y%m%d')}"
-                    conn.execute("""
-                        INSERT OR REPLACE INTO data_source_records 
-                        (record_id, symbol, data_source, data_type, start_date, end_date, record_count)
-                        VALUES (?, ?, ?, ?, ?, ?, ?)
-                    """, [
-                        record_id,
-                        data.iloc[0]['symbol'],
-                        source.value,
-                        data_type.value,
-                        data['timestamp'].min().date(),
-                        data['timestamp'].max().date(),
-                        len(data)
-                    ])
-
-                return True
-
+            if hasattr(self.asset_db_manager, 'store_standardized_data'):
+                return bool(self.asset_db_manager.store_standardized_data(
+                    data, asset_type, data_type))
+            return False
         except Exception as e:
             logger.error(f"存储标准化数据失败: {e}")
             return False

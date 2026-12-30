@@ -183,6 +183,8 @@ class UnifiedTimerManager:
             self._stats['total_tasks'] += 1
             if enabled:
                 self._stats['active_tasks'] += 1
+            else:
+                self._stats['paused_tasks'] += 1
 
             logger.info(f"定时器已注册: {name}, 间隔: {interval}s, 优先级: {priority.name}")
             return True
@@ -330,7 +332,7 @@ class UnifiedTimerManager:
                     while self._task_heap and self._task_heap[0].next_run_time <= current_time:
                         task = heapq.heappop(self._task_heap)
 
-                        if not task.enabled:
+                        if not task.enabled or self._tasks.get(task.name) is not task:
                             continue
 
                         # 避免定时器同时触发
@@ -343,8 +345,8 @@ class UnifiedTimerManager:
 
                         last_trigger_time = time.time()
 
-                        # 更新下次运行时间
-                        if task.enabled:
+                        # 更新下次运行时间(注销/暂停后不复活;重复堆条目靠注册校验去重)
+                        if task.enabled and self._tasks.get(task.name) is task and task not in self._task_heap:
                             task.update_next_run_time()
                             heapq.heappush(self._task_heap, task)
 

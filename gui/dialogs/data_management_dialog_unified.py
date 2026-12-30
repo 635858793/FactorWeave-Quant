@@ -1303,10 +1303,18 @@ class UnifiedDataManagementDialog(BaseDialog):
             return pd.DataFrame(), errors
         return pd.concat(frames, ignore_index=True), errors
 
-    def _launch_export(self, export_config):
+    def _launch_export(self, export_config, errors=None):
+        # 格式与扩展名错配拦截,不把xlsx写进.csv报成功
+        _ext = {'Excel': '.xlsx', 'CSV': '.csv', 'JSON': '.json', 'Parquet': '.parquet'}.get(export_config.get('format'))
+        if _ext and not str(export_config.get('file_path','')).lower().endswith(_ext):
+            QMessageBox.warning(self, "格式不匹配", f"导出格式{export_config.get('format')}与文件扩展名不符(应为{_ext}),请修正路径或格式")
+            return False
         self.export_thread = DataExportThread(export_config)
-        self.export_thread.export_completed.connect(
-            lambda path: self.data_exported.emit(path))
+        def _done(path, _err=list(errors or [])):
+            self.data_exported.emit(path)
+            if _err:
+                QMessageBox.warning(self, "导出部分完成", f"已导出: {path}\n以下代码无数据/失败:\n" + "\n".join(_err))
+        self.export_thread.export_completed.connect(_done)
         self.export_thread.export_failed.connect(
             lambda err: show_user_error(
                 self, "导出失败", err, context='导出失败:', level='critical'))
@@ -1350,7 +1358,7 @@ class UnifiedDataManagementDialog(BaseDialog):
                 'format': export_format,
                 'file_path': file_path,
                 'data': export_data,
-            })
+            }, errors=errors)
         except Exception as e:
             logger.warning(f"基础导出失败: {e}")
             show_user_error(self, "导出失败", e, context='导出失败:', level='warning')
@@ -1380,7 +1388,7 @@ class UnifiedDataManagementDialog(BaseDialog):
                 'include_index': self.advanced_index_cb.isChecked(),
                 'include_header': self.advanced_header_cb.isChecked(),
                 'row_limit': row_limit,
-            })
+            }, errors=errors)
         except Exception as e:
             logger.warning(f"高级导出失败: {e}")
             show_user_error(self, "导出失败", e, context='导出失败:', level='warning')
@@ -1440,9 +1448,12 @@ class UnifiedDataManagementDialog(BaseDialog):
 
             db_service = container.resolve(DatabaseService)
             r = db_service.backup_now() or {}
-            if r.get("ok"):
+            if r.get("ok") and not r.get("failed") and not r.get("missing"):
                 QMessageBox.information(self, "备份数据库",
-                    f"备份完成: 成功{r['ok']}池, 失败{r.get('failed',0)}池, 源缺失{r.get('missing',0)}池")
+                    f"备份完成: 成功{r['ok']}池")
+            elif r.get("ok"):
+                QMessageBox.warning(self, "备份数据库",
+                    f"备份部分完成: 成功{r['ok']}池, 失败{r.get('failed',0)}池, 源缺失{r.get('missing',0)}池, 请查看日志")
             else:
                 QMessageBox.warning(self, "备份数据库",
                     f"未备份任何数据库: 失败{r.get('failed',0)}池, 源缺失{r.get('missing',0)}池")
@@ -1615,8 +1626,12 @@ class UnifiedDataManagementDialog(BaseDialog):
                 sample_df, 'kline',
                 {'source': 'data_management_dialog', 'sample_rows': len(sample_df)}
             )
-            score = report.get('quality_score', 0)
-            self.quality_progress.setValue(int(score))
+            score = report.get('quality_score')
+            if score is None:
+                self.quality_progress.setValue(0)
+                score = 0
+            else:
+                self.quality_progress.setValue(int(score))
             self.quality_progress.setStyleSheet(self.quality_progress.styleSheet().replace(
                 '#28a745',
                 '#28a745' if score >= 80 else ('#ffc107' if score >= 60 else '#dc3545')
@@ -1635,7 +1650,7 @@ class UnifiedDataManagementDialog(BaseDialog):
                 row = self.quality_table.rowCount()
                 self.quality_table.insertRow(row)
                 self.quality_table.setItem(row, 0, QTableWidgetItem(check_name))
-                status_item = QTableWidgetItem("通过" if check_score >= 80 else ("警告" if check_score >= 60 else "异常"))
+                status_item = QTableWidgetItem("未评估" if check_score is None else ("通过" if check_score >= 80 else ("警告" if check_score >= 60 else "异常")))
                 self.quality_table.setItem(row, 1, status_item)
                 self.quality_table.setItem(row, 2, QTableWidgetItem(str(issues)))
                 self.quality_table.setItem(row, 3, QTableWidgetItem(detail))

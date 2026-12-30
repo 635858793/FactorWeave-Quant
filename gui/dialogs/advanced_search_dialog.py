@@ -49,17 +49,21 @@ class SearchWorker(QThread):
                 if container and container.is_registered(UnifiedDataManager):
                     data_manager = container.resolve(UnifiedDataManager)
                     stock_df = data_manager.get_stock_list()
+                    _attrs = getattr(stock_df, 'attrs', {}) or {}
+                    if _attrs.get('error'):
+                        self.search_error.emit(f"股票池获取失败: {_attrs['error']}")
+                        return
                     stocks = stock_df.to_dict('records') if stock_df is not None and not stock_df.empty else []
                 else:
-                    stocks = []
+                    self.search_error.emit("数据管理器未注册,无法搜索")
+                    return
             except Exception as e:
-                logger.warning(f"数据管理器不可用，搜索返回空: {e}")
-                stocks = []
-
+                logger.warning(f"数据管理器不可用: {e}")
+                self.search_error.emit(f"数据管理器不可用: {e}")
+                return
             total_stocks = len(stocks) if stocks else 0
-
             if total_stocks == 0:
-                self.search_completed.emit([])
+                self.search_error.emit("股票池为空(源失败或未导入),不是无命中")
                 return
 
             for i, stock_info in enumerate(stocks):
@@ -75,10 +79,10 @@ class SearchWorker(QThread):
                     'name': name,
                     'market': stock_info.get('market', '未知') if isinstance(stock_info, dict) else '未知',
                     'industry': stock_info.get('industry', '未知') if isinstance(stock_info, dict) else '未知',
-                    'price': stock_info.get('price', 0) if isinstance(stock_info, dict) else 0,
-                    'market_cap': stock_info.get('market_cap', 0) if isinstance(stock_info, dict) else 0,
-                    'volume': stock_info.get('volume', 0) if isinstance(stock_info, dict) else 0,
-                    'turnover_rate': stock_info.get('turnover_rate', 0) if isinstance(stock_info, dict) else 0
+                    'price': stock_info.get('price') if isinstance(stock_info, dict) else None,
+                    'market_cap': stock_info.get('market_cap') if isinstance(stock_info, dict) else None,
+                    'volume': stock_info.get('volume') if isinstance(stock_info, dict) else None,
+                    'turnover_rate': stock_info.get('turnover_rate') if isinstance(stock_info, dict) else None
                 }
 
                 if self._matches_criteria(stock):
@@ -112,27 +116,27 @@ class SearchWorker(QThread):
                 return False
 
             # 价格范围筛选
-            if params.get('price_min') and stock['price'] < params['price_min']:
+            if params.get('price_min') and (stock['price'] is None or stock['price'] < params['price_min']):
                 return False
-            if params.get('price_max') and stock['price'] > params['price_max']:
+            if params.get('price_max') and (stock['price'] is None or stock['price'] > params['price_max']):
                 return False
 
             # 市值范围筛选
-            if params.get('market_cap_min') and stock['market_cap'] < params['market_cap_min']:
+            if params.get('market_cap_min') and (stock['market_cap'] is None or stock['market_cap'] < params['market_cap_min']):
                 return False
-            if params.get('market_cap_max') and stock['market_cap'] > params['market_cap_max']:
+            if params.get('market_cap_max') and (stock['market_cap'] is None or stock['market_cap'] > params['market_cap_max']):
                 return False
 
             # 成交量范围筛选
-            if params.get('volume_min') and stock['volume'] < params['volume_min']:
+            if params.get('volume_min') and (stock['volume'] is None or stock['volume'] < params['volume_min']):
                 return False
-            if params.get('volume_max') and stock['volume'] > params['volume_max']:
+            if params.get('volume_max') and (stock['volume'] is None or stock['volume'] > params['volume_max']):
                 return False
 
             # 换手率范围筛选
-            if params.get('turnover_min') and stock['turnover_rate'] < params['turnover_min']:
+            if params.get('turnover_min') and (stock['turnover_rate'] is None or stock['turnover_rate'] < params['turnover_min']):
                 return False
-            if params.get('turnover_max') and stock['turnover_rate'] > params['turnover_max']:
+            if params.get('turnover_max') and (stock['turnover_rate'] is None or stock['turnover_rate'] > params['turnover_max']):
                 return False
 
             return True
@@ -528,14 +532,13 @@ class AdvancedSearchDialog(BaseDialog):
                     i, 2, QTableWidgetItem(stock['market']))
                 self.result_table.setItem(
                     i, 3, QTableWidgetItem(stock['industry']))
-                self.result_table.setItem(
-                    i, 4, QTableWidgetItem(f"{stock.get('price', 0):.2f}"))
+                _f = lambda v, fmt: format(v, fmt) if isinstance(v, (int, float)) else "N/A"
+                self.result_table.setItem(i, 4, QTableWidgetItem(_f(stock.get('price'), '.2f')))
+                _mc = stock.get('market_cap')
                 self.result_table.setItem(i, 5, QTableWidgetItem(
-                    f"{stock.get('market_cap', 0)/100000000:.2f}"))
-                self.result_table.setItem(
-                    i, 6, QTableWidgetItem(f"{stock.get('volume', 0):,}"))
-                self.result_table.setItem(i, 7, QTableWidgetItem(
-                    f"{stock.get('turnover_rate', 0):.2f}"))
+                    f"{_mc/100000000:.2f}" if isinstance(_mc, (int, float)) else "N/A"))
+                self.result_table.setItem(i, 6, QTableWidgetItem(_f(stock.get('volume'), ',')))
+                self.result_table.setItem(i, 7, QTableWidgetItem(_f(stock.get('turnover_rate'), '.2f')))
 
             # 更新统计信息
             self.result_label.setText(f"共找到 {len(results)} 只股票")

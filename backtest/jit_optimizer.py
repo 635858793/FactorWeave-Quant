@@ -601,8 +601,15 @@ def optimized_backtest_core(prices: np.ndarray, signals: np.ndarray,
                                   lot_step: float = float(DEFAULT_COST_MODEL.lot_size)) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     """JIT backtest core. Costs mirror core.cost_model.CostModel exactly:
     adverse slippage, min commission, sell-only stamp tax, transfer fee;
-    A-share short opening rejected unless allow_short."""
+    A-share short opening rejected unless allow_short.
+    WARNING benchmark-only core: NO market-rule gates (price limits,
+    suspension, volume, T+1); results are not comparable to the gated
+    unified engine and must not drive capital decisions."""
     n = len(prices)
+    if n == 0 or len(signals) != n:
+        return (np.zeros(0, dtype=np.float64),
+                np.zeros(0, dtype=np.float64),
+                np.zeros(0, dtype=np.float64))
     positions = np.zeros(n, dtype=np.float64)
     capital = np.zeros(n, dtype=np.float64)
     returns = np.zeros(n, dtype=np.float64)
@@ -663,18 +670,15 @@ def optimized_backtest_core(prices: np.ndarray, signals: np.ndarray,
 @njit(cache=True, fastmath=True)
 def calculate_sharpe_ratio_jit(returns: np.ndarray, risk_free_rate: float = 0.02) -> float:
     """计算夏普比率（JIT优化）"""
-    if len(returns) == 0:
-        return 0.0
-
     n = len(returns)
     if n < 2:
-        return 0.0
+        return np.nan  # undefined, not a measured zero
     mean_return = np.mean(returns)
     # Sample std (ddof=1), matching core.risk_metrics.sharpe_ratio.
     var = np.sum((returns - mean_return) ** 2) / (n - 1)
     std_return = np.sqrt(var)
     if std_return < 1e-12:
-        return 0.0
+        return np.nan  # zero-variance Sharpe undefined
     excess_mean = mean_return - risk_free_rate / 252.0
     return excess_mean / std_return * np.sqrt(252.0)
 
@@ -682,7 +686,7 @@ def calculate_sharpe_ratio_jit(returns: np.ndarray, risk_free_rate: float = 0.02
 def calculate_max_drawdown_jit(returns: np.ndarray) -> float:
     """计算最大回撤（JIT优化）"""
     if len(returns) == 0:
-        return 0.0
+        return np.nan
 
     cumulative = np.cumprod(1 + returns)
 
@@ -700,12 +704,9 @@ def calculate_max_drawdown_jit(returns: np.ndarray) -> float:
 @njit(cache=True, fastmath=True)
 def calculate_volatility_jit(returns: np.ndarray) -> float:
     """计算波动率（JIT优化）"""
-    if len(returns) == 0:
-        return 0.0
-
     n = len(returns)
     if n < 2:
-        return 0.0
+        return np.nan  # undefined, not a measured zero
     mean_return = np.mean(returns)
     var = np.sum((returns - mean_return) ** 2) / (n - 1)  # ddof=1
     return np.sqrt(var) * np.sqrt(252.0)
@@ -764,7 +765,9 @@ def rsi_jit(prices: np.ndarray, window: int = 14) -> np.ndarray:
 def batch_calculate_metrics(returns_matrix: np.ndarray) -> np.ndarray:
     """批量计算多个策略的指标（JIT优化）"""
     n_strategies, n_periods = returns_matrix.shape
-    metrics = np.zeros((n_strategies, 4))  # sharpe, max_dd, volatility, total_return
+    metrics = np.full((n_strategies, 4), np.nan)  # undefined until measured
+    if n_periods == 0:
+        return metrics
 
     for i in prange(n_strategies):
         returns = returns_matrix[i, :]

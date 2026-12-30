@@ -25,6 +25,18 @@ class CronParser:
             parts = cron_expr.strip().split()
             if len(parts) != 5:
                 return False
+            ranges=[(0,59),(0,23),(1,31),(1,12),(0,7)]
+            for expr,(lo,hi) in zip(parts,ranges):
+                for item in expr.split(','):
+                    base=item
+                    if '/' in item:
+                        base,step=item.rsplit('/',1)
+                        if not step.isdigit() or int(step)<=0: return False
+                    if base=='*': continue
+                    if '-' in base:
+                        a,b=base.split('-',1)
+                        if not(a.isdigit() and b.isdigit() and lo<=int(a)<=int(b)<=hi): return False
+                    elif not(base.isdigit() and lo<=int(base)<=hi): return False
             return True
         except Exception:
             return False
@@ -47,7 +59,9 @@ class CronParser:
                 return False
             if not CronParser._match_field(now.month, month_expr, 1, 12):
                 return False
-            if not CronParser._match_field(now.weekday(), weekday_expr, 0, 6):
+            # 标准cron星期:0/7=周日,1=周一..6=周六;weekday()周一=0不可直接匹配
+            _dow = now.isoweekday() % 7
+            if not (CronParser._match_field(_dow, weekday_expr, 0, 7) or (_dow == 0 and CronParser._match_field(7, weekday_expr, 0, 7))):
                 return False
 
             if last_executed:
@@ -114,15 +128,18 @@ class ScheduledTaskExecutor(QObject):
         self.import_engine = import_engine
         logger.info("导入引擎已绑定到定时任务执行器")
 
-    def start(self):
-        """启动定时任务执行器"""
+    def start(self) -> bool:
+        """启动定时任务执行器;定时器建不起来不假报已启动"""
         if self.running:
             logger.warning("定时任务执行器已在运行")
-            return
-
+            return True
+        if not self._start_timer():
+            self.running = False
+            logger.error("定时任务执行器启动失败:定时器未创建")
+            return False
         self.running = True
-        self._start_timer()
         logger.info("定时任务执行器已启动")
+        return True
 
     def stop(self):
         """停止定时任务执行器"""
@@ -132,19 +149,21 @@ class ScheduledTaskExecutor(QObject):
             self.check_timer = None
         logger.info("定时任务执行器已停止")
 
-    def _start_timer(self):
-        """启动定时检查"""
+    def _start_timer(self) -> bool:
+        """启动定时检查,返回是否真建起定时器"""
         try:
             from PyQt5.QtWidgets import QApplication
             if QApplication.instance() is None:
                 logger.warning("QApplication未初始化，无法创建定时器")
-                return
-
+                return False
             self.check_timer = QTimer()
             self.check_timer.timeout.connect(self.check_and_execute)
             self.check_timer.start(60000)  # 每分钟检查一次
+            return self.check_timer.isActive()
         except Exception as e:
             logger.error(f"启动定时器失败: {e}")
+            self.check_timer = None
+            return False
 
     def check_and_execute(self):
         """检查并执行到期的任务"""
@@ -198,17 +217,14 @@ class ScheduledTaskExecutor(QObject):
             logger.error(f"判断任务执行失败: {e}")
             return False
 
-    def _execute_task(self, task_id: str):
+    def _execute_task(self, task_id: str) -> bool:
         """执行任务"""
         try:
             task = self.config_manager.get_import_task(task_id)
             if not task:
                 logger.error(f"任务不存在: {task_id}")
                 self.task_executed.emit(task_id, False, "任务不存在")
-                return
-
-            with self._lock:
-                self.last_executed[task_id] = datetime.now()
+                return False
 
             self.task_triggered.emit(task_id, task.name)
             logger.info(f"触发定时任务: {task.name} ({task_id})")
@@ -226,19 +242,21 @@ class ScheduledTaskExecutor(QObject):
                 except Exception as e:
                     logger.error(f"创建导入引擎失败: {e}")
                     self.task_executed.emit(task_id, False, f"导入引擎创建失败: {e}")
-                    return
+                    return False
 
-            success = self.import_engine.start_task(task_id)
+            success = bool(self.import_engine.start_task(task_id))
             if success:
+                with self._lock: self.last_executed[task_id]=datetime.now()
                 logger.info(f"定时任务启动成功: {task_id}")
                 self.task_executed.emit(task_id, True, "任务已启动")
             else:
                 logger.error(f"定时任务启动失败: {task_id}")
                 self.task_executed.emit(task_id, False, "任务启动失败")
-
+            return success
         except Exception as e:
             logger.error(f"执行定时任务失败: {e}")
             self.task_executed.emit(task_id, False, str(e))
+            return False
 
     def get_scheduled_tasks(self) -> List[Dict]:
         """获取所有定时任务"""
@@ -271,8 +289,7 @@ class ScheduledTaskExecutor(QObject):
                 logger.error(f"任务不存在: {task_id}")
                 return False
 
-            self._execute_task(task_id)
-            return True
+            return bool(self._execute_task(task_id))
 
         except Exception as e:
             logger.error(f"立即触发任务失败: {e}")

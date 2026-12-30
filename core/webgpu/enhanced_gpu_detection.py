@@ -709,7 +709,7 @@ class GPULoadBalancer:
         
         for gpu_id, benchmark in self.performance_benchmarks.items():
             # 综合评分算法
-            base_score = benchmark['performance_score']
+            base_score = benchmark.get('heuristic_score') or 0
             
             # 考虑当前负载
             current_load = current_loads.get(gpu_id, 0.0)
@@ -718,10 +718,10 @@ class GPULoadBalancer:
             # 任务复杂度适应
             complexity_bonus = 0
             if task_complexity > 0.8:  # 高复杂度任务
-                if benchmark['performance_score'] > 100:
+                if (benchmark.get('heuristic_score') or 0) > 100:
                     complexity_bonus = 20
             elif task_complexity < 0.3:  # 低复杂度任务
-                if benchmark['performance_score'] < 80:
+                if (benchmark.get('heuristic_score') or 0) < 80:
                     complexity_bonus = 10
             
             # WebGPU支持加成
@@ -763,7 +763,7 @@ class GPULoadBalancer:
             status[gpu_id] = {
                 'name': adapter.name if adapter else f"GPU {gpu_id}",
                 'current_load': current_loads.get(gpu_id, 0.0),
-                'performance_score': benchmark['performance_score'],
+                'performance_score': benchmark.get('performance_score'), 'heuristic_score': benchmark.get('heuristic_score'), 'measured': benchmark.get('measured', False),
                 'memory_mb': adapter.memory_mb if adapter else 0,
                 'supports_webgpu': benchmark['webgpu_support'],
                 'vendor': adapter.vendor if adapter else 'Unknown',
@@ -825,7 +825,7 @@ class GPULoadBalancer:
         """高性能计算优化"""
         # 将高性能任务优先分配给最强的GPU
         best_gpu = max(self.performance_benchmarks.items(), 
-                      key=lambda x: x[1]['performance_score'])[0]
+                      key=lambda x: x[1].get('heuristic_score') or 0)[0]
         logger.info(f"高性能模式：优先使用GPU {best_gpu}")
     
     def _optimize_for_balanced(self):
@@ -860,7 +860,8 @@ class GPULoadBalancer:
         benchmark_time = time.time() - benchmark_start
         
         benchmark_result = {
-            'performance_score': performance_score,
+            'performance_score': None, 'heuristic_score': performance_score,
+            'measured': False,
             'webgpu_support': webgpu_support,
             'benchmark_time': benchmark_time,
             'timestamp': time.time()

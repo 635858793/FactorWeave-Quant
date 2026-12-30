@@ -470,13 +470,17 @@ class DuckDBConnectionPool:
                 # 2. 读写完整性测试：使用 TEMP TABLE（连接隔离，不影响其他连接）
                 rw_test_passed = False
                 rw_test_error = None
+                rw_test_rows = None
                 try:
-                    conn.execute("CREATE TEMP TABLE IF NOT EXISTS _health_rw_test (id INTEGER, value VARCHAR)")
-                    conn.execute("INSERT INTO _health_rw_test VALUES (1, 'health_check')")
-                    rw_count = conn.execute("SELECT COUNT(*) FROM _health_rw_test").fetchone()
                     conn.execute("DROP TABLE IF EXISTS _health_rw_test")
-                    rw_test_passed = True
-                    rw_test_rows = rw_count[0] if rw_count else 0
+                    conn.execute("CREATE TEMP TABLE _health_rw_test (id INTEGER, value VARCHAR)")
+                    conn.execute("INSERT INTO _health_rw_test VALUES (1, 'health_check')")
+                    rw_rows = conn.execute(
+                        "SELECT id, value FROM _health_rw_test").fetchall()
+                    conn.execute("DROP TABLE IF EXISTS _health_rw_test")
+                    rw_test_rows = len(rw_rows)
+                    # 行数与回读值都校验, TEMP 探针不证明主库可写
+                    rw_test_passed = rw_rows == [(1, 'health_check')]
                 except Exception as rw_err:
                     rw_test_error = str(rw_err)
                     logger.warning(f"DuckDB 读写完整性测试失败，降级为只读模式: {rw_err}")
@@ -487,6 +491,10 @@ class DuckDBConnectionPool:
 
                 # 3. 获取数据库信息
                 db_info = conn.execute("PRAGMA database_list").fetchall()
+                _tc = conn.execute(
+                    "SELECT COUNT(*) FROM information_schema.tables "
+                    "WHERE table_catalog = current_database()").fetchone()
+                main_table_count = _tc[0] if _tc else 0
 
                 # 修复：健康检查完成后，重新获取统计信息（因为get_connection可能改变了连接状态）
                 with self._lock:
@@ -496,7 +504,11 @@ class DuckDBConnectionPool:
 
                     stats = {
                         # 读写测试失败不得硬编码 healthy(批次10)
-                        'status': 'healthy' if rw_test_passed else 'degraded',
+                        # 空主库不报健康; TEMP探针过也不冒充主库可写已验
+                        'status': ('healthy' if (rw_test_passed and main_table_count > 0)
+                                   else 'degraded'),
+                        'main_table_count': main_table_count,
+                        'main_db_writable_verified': False,
                         'database_path': self.database_path,
                         'pool_size': self.pool_size,
                         'total_connections': total_connections_after,

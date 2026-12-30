@@ -364,6 +364,10 @@ class AnalysisService(BaseService):
                 return []
 
             config = self._indicators[indicator_id]
+            if not getattr(config, 'enabled', True):
+                logger.warning(f"Indicator {indicator_id} disabled, refuse calculate")
+                self.last_calculate_error = f"indicator_disabled:{indicator_id}"
+                return []
 
             # 获取市场数据
             market_data = self._get_market_data(symbol, timeframe, start_date, end_date)
@@ -373,9 +377,12 @@ class AnalysisService(BaseService):
             # 计算指标值
             values = self._compute_indicator_values(config, market_data)
 
-            # 缓存结果
-            cache_key = f"{indicator_id}_{symbol}_{timeframe.value}"
-            self._put_to_cache(cache_key, values, cache_type='indicator')
+            # 缓存结果(迭代71: 空结果不入缓存;键含日期与参数防错配)
+            if values:
+                _params = getattr(config, 'parameters', None) or getattr(config, 'params', None) or {}
+                cache_key = (f"{indicator_id}_{symbol}_{timeframe.value}_"
+                             f"{start_date}_{end_date}_{sorted(_params.items()) if isinstance(_params, dict) else _params}")
+                self._put_to_cache(cache_key, values, cache_type='indicator')
             for value in values:
                 self._indicator_values[indicator_id][f"{symbol}_{timeframe.value}_{value.timestamp}"] = value
 
@@ -899,7 +906,7 @@ class AnalysisService(BaseService):
                                 isinstance(raw_date, float) and pd.isna(raw_date)):
                             timestamp = pd.to_datetime(raw_date)
                     if timestamp is None or pd.isna(timestamp):
-                        timestamp = datetime.now()
+                        continue  # 无日期不得刷now冒充新鲜
 
                     def _num(key: str) -> Optional[float]:
                         val = row.get(key)
@@ -1003,7 +1010,7 @@ class AnalysisService(BaseService):
         try:
             cache_stats = self._unified_cache.get_namespace_stats(self._cache_namespace) if self._unified_cache else {}
             return {
-                "status": "healthy" if self._indicators else "degraded",
+                "status": "unverified" if self._indicators else "degraded", "verified": False,
                 "total_indicators": len(self._indicators),
                 "active_indicators": self._analysis_metrics.active_indicators,
                 "total_signals": len(self._signals),

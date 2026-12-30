@@ -195,7 +195,8 @@ class DataQualityRiskManager:
             self.logger.error(f"风险评估失败: {e}")
             return self._create_error_assessment(str(e), data_source, data_type)
 
-    def execute_with_monitoring(self, plugin_id: str, method: Callable, **kwargs) -> Tuple[Any, Any]:
+    def execute_with_monitoring(self, plugin_id: str, method: Callable,
+                                data_type: str = None, **kwargs) -> Tuple[Any, Any]:
         """
         执行插件方法并监控数据质量
         
@@ -224,14 +225,16 @@ class DataQualityRiskManager:
             context = {
                 'plugin_id': plugin_id,
                 'execution_time': execution_time,
-                'timestamp': datetime.now()
+                'fetch_time': datetime.now()  # 取数时刻,不得冒充数据时刻算时效
             }
             
             # 进行风险评估
             assessment = self.assess_risk(
                 data=result,
                 data_source=plugin_id,
-                data_type=kwargs.get('data_type', 'unknown'),
+                # 显式 data_type 优先;插件参数不含类型时曾恒 unknown,
+                # K线硬封顶不触发,坏数据判 valid 污染 failover。
+                data_type=data_type or kwargs.get('data_type', 'unknown'),
                 context=context
             )
             
@@ -316,7 +319,9 @@ class DataQualityRiskManager:
         return min(base_score, 1.0)
 
     def _determine_risk_level(self, risk_score: float, quality_report: QualityReport) -> RiskLevel:
-        """确定风险等级"""
+        """确定风险等级; 非有限分数按最高风险,不落LOW"""
+        if risk_score is None or not np.isfinite(float(risk_score)):
+            return RiskLevel.CRITICAL
         # 基于风险分数的基本判断
         if risk_score >= 0.8 or quality_report.quality_level == QualityLevel.CRITICAL:
             return RiskLevel.CRITICAL
@@ -568,14 +573,7 @@ class DataQualityRiskManager:
         total = self.risk_stats["total_assessments"]
 
         if total == 0:
-            return {
-                "completeness": 0,
-                "accuracy": 0,
-                "timeliness": 0,
-                "consistency": 0,
-                "validity": 0,
-                "uniqueness": 0
-            }
+            return {k: None for k in ("completeness","accuracy","timeliness","consistency","validity","uniqueness")}
 
         quality_metrics = {
             "completeness": 0,
@@ -594,13 +592,12 @@ class DataQualityRiskManager:
                 all_quality_scores.extend(recent_quality_scores)
 
         if all_quality_scores:
-            avg_quality = np.mean(all_quality_scores)
-            quality_metrics["completeness"] = avg_quality
-            quality_metrics["accuracy"] = avg_quality * 0.98
-            quality_metrics["timeliness"] = avg_quality * 0.95
-            quality_metrics["consistency"] = avg_quality * 0.97
-            quality_metrics["validity"] = avg_quality * 0.96
-            quality_metrics["uniqueness"] = avg_quality * 0.99
+            # 历史只存综合分,分项无实测记录:只报综合均值,
+            # 分项改 None 未评估,不用均分乘系数编造。
+            quality_metrics["overall"] = float(np.mean(all_quality_scores))
+            for _k in ("completeness", "accuracy", "timeliness",
+                       "consistency", "validity", "uniqueness"):
+                quality_metrics[_k] = None
 
         return quality_metrics
 
@@ -691,11 +688,11 @@ class DataQualityRiskManager:
             return {
                 "quality_score": int(round(report.overall_score * 100)),
                 "quality_level": report.quality_level.value,
-                "completeness": int(round(metrics.get("completeness", 0) * 100)),
-                "accuracy": int(round(metrics.get("accuracy", 0) * 100)),
-                "timeliness": int(round(metrics.get("timeliness", 0) * 100)),
-                "consistency": int(round(metrics.get("consistency", 0) * 100)),
-                "uniqueness": int(round(metrics.get("uniqueness", 0) * 100)),
+                "completeness": (int(round(metrics["completeness"] * 100)) if metrics.get("completeness") is not None else None),
+                "accuracy": (int(round(metrics["accuracy"] * 100)) if metrics.get("accuracy") is not None else None),
+                "timeliness": (int(round(metrics["timeliness"] * 100)) if metrics.get("timeliness") is not None else None),
+                "consistency": (int(round(metrics["consistency"] * 100)) if metrics.get("consistency") is not None else None),
+                "uniqueness": (int(round(metrics["uniqueness"] * 100)) if metrics.get("uniqueness") is not None else None),
                 "issues": len(report.issues),
                 "recommendations": report.recommendations,
             }

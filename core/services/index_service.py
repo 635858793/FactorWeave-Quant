@@ -1,6 +1,7 @@
 from typing import Optional, Dict, Any, List
 import pandas as pd
 from .base_service import BaseService, CacheableService, ConfigurableService
+from .negative_cache import NegativeCache
 from loguru import logger
 
 
@@ -26,8 +27,10 @@ class IndexService(CacheableService, ConfigurableService):
         
         self._unified_data_manager = None
         self._index_list = []
-        self._no_data_cache = set()
+        self._no_data_cache = NegativeCache()
         self._last_query_time = {}
+        self.last_error = None
+        self.last_list_degraded = False
         
     def _do_initialize(self) -> None:
         try:
@@ -57,13 +60,21 @@ class IndexService(CacheableService, ConfigurableService):
                 df = self._unified_data_manager.get_asset_list(asset_type='index', market=market or 'all')
                 if df is not None and not df.empty:
                     index_list = df.to_dict('records')
-                    self.set_to_cache(cache_key, index_list)
+                    self.last_list_attrs = dict(df.attrs)
+                    if index_list and not df.attrs.get('partial') and not df.attrs.get('degraded'):
+                        self.set_to_cache(cache_key, index_list)
                     self._index_list = index_list
+                    self.last_error = None; self.last_list_degraded = False
                     return index_list
-            
+                self.last_error = (df.attrs.get('error') if df is not None else None) or 'empty_index_list'
+            else:
+                self.last_error = 'udm_unavailable'
+            # 静态目录降级明示,不冒充实时指数列表
+            self.last_list_degraded = True
             return self._get_default_index_list(market)
         except Exception as e:
             logger.error(f"获取指数列表失败: {e}")
+            self.last_error = str(e); self.last_list_degraded = True
             return self._get_default_index_list(market)
     
     def _get_default_index_list(self, market: Optional[str] = None) -> List[Dict[str, Any]]:
@@ -83,8 +94,8 @@ class IndexService(CacheableService, ConfigurableService):
             {'code': 'SPX', 'name': '标普500', 'market': 'US'},
         ]
         
-        if market:
-            return [idx for idx in default_indices if idx['market'].upper() == market.upper()]
+        if market and str(market).lower() != 'all':
+            return [idx for idx in default_indices if idx['market'].upper() == str(market).upper()]
         return default_indices
     
     def get_kline_data(self, index_code: str, period: str = 'D', 
@@ -94,10 +105,17 @@ class IndexService(CacheableService, ConfigurableService):
         cache_key = f"index_kline_{index_code}_{period}_{count}"
         cached_result = self.get_from_cache(cache_key)
         if cached_result is not None:
+            cached_result = cached_result.copy()
+            try:
+                from .unified_data_manager import UnifiedDataManager as _UDM
+                _UDM._stamp_kdata_attrs(cached_result, count, period)
+            except Exception:
+                pass
             return cached_result
         
-        if index_code in self._no_data_cache:
-            return pd.DataFrame()
+        if f'{index_code}|{period}|{count}' in self._no_data_cache:
+            _e = pd.DataFrame(); _e.attrs.update(error='negative_cached', stale=True)
+            return _e
         
         try:
             if self._unified_data_manager:
@@ -108,15 +126,22 @@ class IndexService(CacheableService, ConfigurableService):
                     asset_type='index'
                 )
                 if df is not None and not df.empty:
-                    self.set_to_cache(cache_key, df)
+                    if not df.attrs.get('error') and not df.attrs.get('partial'):
+                        self.set_to_cache(cache_key, df)
+                    self.last_error = None
                     return df
                 else:
-                    self._no_data_cache.add(index_code)
-            
-            return pd.DataFrame()
+                    self.last_error = (df.attrs.get('error') if df is not None else None) or 'empty_kline'
+                    self._no_data_cache.add(f'{index_code}|{period}|{count}', reason=self.last_error)
+            else:
+                self.last_error = 'udm_unavailable'
+            _e = pd.DataFrame(); _e.attrs.update(error=self.last_error, stale=True)
+            return _e
         except Exception as e:
             logger.error(f"获取指数K线数据失败: {index_code}, {e}")
-            return pd.DataFrame()
+            self.last_error = str(e)
+            _e = pd.DataFrame(); _e.attrs.update(error=str(e), stale=True)
+            return _e
     
     def get_index_info(self, index_code: str) -> Optional[Dict[str, Any]]:
         self._ensure_initialized()
@@ -135,12 +160,13 @@ class IndexService(CacheableService, ConfigurableService):
             
             for idx in self._get_default_index_list(None):
                 if idx.get('code') == index_code:
-                    self.set_to_cache(cache_key, idx)
-                    return idx
+                    self.last_list_degraded = True
+                    return idx  # 硬编码目录不入info缓存冒充真实
             
             return None
         except Exception as e:
             logger.error(f"获取指数信息失败: {index_code}, {e}")
+            self.last_error = str(e)
             return None
     
     def search_indices(self, keyword: str) -> List[Dict[str, Any]]:
@@ -154,14 +180,14 @@ class IndexService(CacheableService, ConfigurableService):
         
         results = [
             idx for idx in index_list
-            if keyword in idx.get('name', '').lower() or keyword in idx.get('code', '').lower()
+            if keyword in str(idx.get('name') or '').lower() or keyword in str(idx.get('code') or '').lower()
         ]
         
         if not results:
             default_list = self._get_default_index_list(None)
             results = [
                 idx for idx in default_list
-                if keyword in idx.get('name', '').lower() or keyword in idx.get('code', '').lower()
+                if keyword in str(idx.get('name') or '').lower() or keyword in str(idx.get('code') or '').lower()
             ]
         
         return results
@@ -182,6 +208,9 @@ class IndexService(CacheableService, ConfigurableService):
                     return components
             except Exception as e:
                 logger.error(f"获取指数成分股失败: {index_code}, {e}")
+                self.last_error = str(e)
+                return []
+        self.last_error = 'components_unavailable'
         logger.warning(f"指数 {index_code} 成分股无真实数据源，返回空列表")
         return []
 
@@ -192,20 +221,25 @@ class IndexService(CacheableService, ConfigurableService):
             kline_df = self.get_kline_data(index_code, period='D', count=1)
             if kline_df is not None and not kline_df.empty:
                 latest = kline_df.iloc[-1]
+                _open = latest.get('open'); _close = latest.get('close')
                 return {
                     'code': index_code,
                     'name': self.get_index_info(index_code).get('name', index_code) if self.get_index_info(index_code) else index_code,
-                    'close': latest.get('close', 0),
-                    'open': latest.get('open', 0),
-                    'high': latest.get('high', 0),
-                    'low': latest.get('low', 0),
-                    'volume': latest.get('volume', 0),
-                    'amount': latest.get('amount', 0),
-                    'pct_change': ((latest.get('close', 0) - latest.get('open', 0)) / latest.get('open', 1) * 100) if latest.get('open', 0) else 0,
+                    'close': _close,
+                    'open': _open,
+                    'high': latest.get('high'),
+                    'low': latest.get('low'),
+                    'volume': latest.get('volume'),
+                    'amount': latest.get('amount'),
+                    'pct_change': ((_close - _open) / _open * 100) if _open else None,
+                    'bar_date': str(latest.get('date')) if latest.get('date') is not None else None,
+                    'is_realtime': False,
+                    'stale': bool(kline_df.attrs.get('stale')),
                 }
             return None
         except Exception as e:
             logger.error(f"获取指数实时行情失败: {index_code}, {e}")
+            self.last_error = str(e)
             return None
     
     def clear_cache(self, index_code: Optional[str] = None):

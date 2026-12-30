@@ -71,7 +71,6 @@ class RealDataProvider:
             '600036',  # 招商银行
             '600519',  # 贵州茅台
             '600887',  # 伊利股份
-            '000858',  # 五粮液
             '002304'   # 洋河股份
         ]
 
@@ -600,7 +599,7 @@ class RealDataProvider:
 
         except Exception as e:
             self.logger.error(f"获取默认测试股票失败: {e}")
-            return self._default_stocks[:count]
+            return []  # 未验证样本不冒充可用
 
     def create_real_test_datasets(self, pattern_name: str, count: int = 5) -> List[Dict[str, Any]]:
         """创建真实的测试数据集，替换虚假数据
@@ -1083,10 +1082,9 @@ class RealDataProvider:
                     count=1
                 )
 
-                # 如果能获取到数据，说明股票代码有效
-                # 如果获取不到数据，可能是无效代码或网络问题
-                # 这里我们需要进一步判断
-                return False  # 暂时认为是网络问题，不是无效代码
+                if test_data is None or (hasattr(test_data,'empty') and test_data.empty) or len(test_data)==0:
+                    return None  # 查不到=未知,不得判有效抬高质量分
+                return False
 
             except Exception as e:
                 error_msg = str(e).lower()
@@ -1102,13 +1100,11 @@ class RealDataProvider:
                     if keyword in error_msg:
                         return True
 
-                # 其他错误认为是网络或数据源问题
-                return False
+                return None  # 未知
 
         except Exception as e:
             self.logger.debug(f"检查股票代码有效性时出错 {code}: {e}")
-            # 出错时保守处理，认为不是无效代码
-            return False
+            return None
 
     def get_invalid_stock_codes_report(self, codes: List[str]) -> Dict[str, Any]:
         """
@@ -1123,14 +1119,17 @@ class RealDataProvider:
         try:
             invalid_codes = []
             valid_codes = []
+            unknown_codes = []
 
             self.logger.info(f"开始检查 {len(codes)} 个股票代码的有效性...")
 
             for i, code in enumerate(codes):
                 try:
-                    if self._is_invalid_stock_code(code):
+                    _r = self._is_invalid_stock_code(code)
+                    if _r is True:
                         invalid_codes.append(code)
-                        self.logger.debug(f"发现无效股票代码: {code}")
+                    elif _r is None:
+                        unknown_codes.append(code)
                     else:
                         valid_codes.append(code)
 
@@ -1140,12 +1139,13 @@ class RealDataProvider:
 
                 except Exception as e:
                     self.logger.warning(f"检查股票代码 {code} 时出错: {e}")
-                    valid_codes.append(code)  # 出错时保守处理
+                    unknown_codes.append(code)  # 检查异常不放行,单列未知
 
             report = {
                 'total_codes': len(codes),
                 'valid_codes': valid_codes,
                 'invalid_codes': invalid_codes,
+                'unknown_codes': unknown_codes,
                 'valid_count': len(valid_codes),
                 'invalid_count': len(invalid_codes),
                 'invalid_ratio': len(invalid_codes) / len(codes) if codes else 0
@@ -1162,11 +1162,12 @@ class RealDataProvider:
             self.logger.error(f"生成无效股票代码报告失败: {e}")
             return {
                 'total_codes': len(codes),
-                'valid_codes': codes,
+                'valid_codes': [],
                 'invalid_codes': [],
-                'valid_count': len(codes),
+                'unknown_codes': list(codes),
+                'valid_count': 0,
                 'invalid_count': 0,
-                'invalid_ratio': 0.0,
+                'invalid_ratio': None,
                 'error': str(e)
             }
 

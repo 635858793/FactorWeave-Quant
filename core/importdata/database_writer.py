@@ -57,7 +57,7 @@ class DatabaseWriterThread(threading.Thread):
         logger.info("DatabaseWriterThread 初始化完成")
 
     def put_write_task(self, task, timeout: float = 5.0) -> bool:
-        if self._stop_event.is_set() or self._stopped:
+        if self._stop_event.is_set() or self._stopped or not self.is_alive():
             logger.error("写入线程已停止, 拒绝入队 (原计成功丢数据)")
             return False
         try:
@@ -178,12 +178,14 @@ class DatabaseWriterThread(threading.Thread):
                         if asset_type is not None:
                             data_type = self._buffer_data_types.get(buffer_key, DataType.HISTORICAL_KLINE)
 
-                            self._flush_buffer_key(buffer_key, asset_type, data_type)
-                            if buffer_key in self._buffer_timestamps:
-                                del self._buffer_timestamps[buffer_key]
-                            if buffer_key in self._buffer_data_types:
-                                del self._buffer_data_types[buffer_key]
-                            self._buffer_asset_types.pop(buffer_key, None)
+                            _ok = self._flush_buffer_key(buffer_key, asset_type, data_type)
+                            if _ok:
+                                self._buffer_timestamps.pop(buffer_key, None)
+                                self._buffer_data_types.pop(buffer_key, None)
+                                self._buffer_asset_types.pop(buffer_key, None)
+                            else:
+                                # 失败保留元数据可重试,不 stranded
+                                self._buffer_timestamps[buffer_key] = time.time()
                     except Exception as e:
                         logger.debug(f"刷新超时缓冲区失败: {buffer_key}, {e}")
         except Exception as e:
@@ -211,8 +213,8 @@ class DatabaseWriterThread(threading.Thread):
 
                 if len(self._merge_buffer[task.buffer_key]) >= current_batch_threshold:
                     result = self._flush_buffer_key(task.buffer_key, task.asset_type, task.data_type)
-                    if task.buffer_key in self._buffer_timestamps:
-                        del self._buffer_timestamps[task.buffer_key]
+                    if result:
+                        self._buffer_timestamps.pop(task.buffer_key, None)
                     return result
 
             return True
@@ -267,6 +269,16 @@ class DatabaseWriterThread(threading.Thread):
             logger.error(f"刷新缓冲区失败: {buffer_key}, {e}")
             import traceback
             logger.error(traceback.format_exc())
+            _rows = 0
+            try:
+                _rows = sum(len(d) for d in self._merge_buffer.get(buffer_key, []))
+            except Exception:
+                _rows = 0
+            self._merge_buffer.pop(buffer_key, None)
+            with self._stats_lock:
+                self._failed_records += _rows  # 实测行数,未知不编造1行
+                if _rows == 0:
+                    self._failed_batches_unknown_rows = getattr(self, '_failed_batches_unknown_rows', 0) + 1
             return False
 
     def _flush_merge_buffer(self):
@@ -276,7 +288,12 @@ class DatabaseWriterThread(threading.Thread):
                 asset_type=self._buffer_asset_types.get(buffer_key)
                 data_type=self._buffer_data_types.get(buffer_key)
                 if asset_type is None or data_type is None:
-                    logger.error(f"缓冲区缺资产/数据类型, 拒绝按K线误写: {buffer_key}"); continue
+                    logger.error(f"缓冲区缺资产/数据类型, 拒绝按K线误写: {buffer_key}")
+                    _rows = sum(len(d) for d in self._merge_buffer.get(buffer_key, []))
+                    self._merge_buffer.pop(buffer_key, None)
+                    with self._stats_lock:
+                        self._failed_records += _rows
+                    continue
                 try: self._flush_buffer_key(buffer_key,asset_type,data_type)
                 except Exception as e: logger.error(f"刷新缓冲区失败: {buffer_key}, {e}")
 
@@ -299,6 +316,19 @@ class DatabaseWriterThread(threading.Thread):
             except Exception as e:
                 logger.error(f"停止写入线程失败: {e}")
                 self._flush_merge_buffer()
+        with self._merge_lock:
+            _residual = sum(len(d) for v in self._merge_buffer.values() for d in v)
+        # 队列未消费任务行数也是残留:超时未排空不得报干净停止
+        _qrows = 0
+        try:
+            with self.write_queue.mutex:
+                for _t in list(self.write_queue.queue):
+                    try: _qrows += len(_t.data)
+                    except Exception: pass
+        except Exception:
+            _qrows = 0
+        self._queue_residual_rows = _qrows
+        return _residual == 0 and _qrows == 0 and self.write_queue.empty() and not self.is_alive()
 
     def get_stats(self) -> Dict[str, Any]:
         with self._stats_lock:
@@ -313,5 +343,9 @@ class DatabaseWriterThread(threading.Thread):
                 'total_records': self._total_records,
                 'failed_records': self._failed_records,
                 'merge_buffer_size': merge_buffer_size,
+                'residual_rows': sum(len(d) for v in self._merge_buffer.values() for d in v) + int(getattr(self, '_queue_residual_rows', 0) or 0),
+                'queue_residual_rows': int(getattr(self, '_queue_residual_rows', 0) or 0),
+                'failed_batches_unknown_rows': int(getattr(self, '_failed_batches_unknown_rows', 0) or 0),
+                'persisted_records': self._total_records,
                 'is_stopped': self._stopped
             }

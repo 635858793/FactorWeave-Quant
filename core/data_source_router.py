@@ -55,6 +55,9 @@ class DataSourceMetrics:
     current_connections: int = 0
     health_score: float = 0.0        # 健康分数(零样本未知,不满分)
     weight: float = 1.0              # 权重
+    ema_success_rate: Optional[float] = None  # 近期成功率EMA,防终身累计稀释新故障
+    probe_successes: int = 0         # 探活成功单独记账,不进业务成功率
+    probe_failures: int = 0
 
     @property
     def success_rate(self) -> float:
@@ -235,7 +238,8 @@ class HealthBasedRoutingStrategy(IRoutingStrategy):
             health_score = metric.health_score * 0.4
             success_rate_score = metric.success_rate * 0.4
             # 响应时间越低越好，转换为分数
-            response_time_score = max(0, 1 - metric.avg_response_time_ms / 10000) * 0.2
+            response_time_score = (max(0, 1 - metric.avg_response_time_ms / 10000) * 0.2
+                                   if metric.successful_requests > 0 else 0.0)
 
             return health_score + success_rate_score + response_time_score
 
@@ -411,28 +415,32 @@ class DataSourceRouter:
         Returns:
             bool: 注册是否成功
         """
+        _pl = getattr(adapter, 'plugin', adapter)
+        if getattr(_pl, 'enabled', True) is False:
+            logger.warning(f"禁用数据源拒绝注册: {source_id}")
+            return False
         try:
             with self._lock:
                 if source_id in self.data_sources:
                     logger.warning(f"数据源 {source_id} 已存在，将被覆盖")
 
                 self.data_sources[source_id] = adapter
-                self.metrics[source_id] = DataSourceMetrics(weight=weight)
+                if source_id in self.metrics:
+                    self.metrics[source_id].weight = weight  # 重注册保留失败历史,防洗白
+                else:
+                    self.metrics[source_id] = DataSourceMetrics(weight=weight)
                 # R279 修复：重复注册保留既有熔断器（含 OPEN/HALF_OPEN 状态与失败历史）。
                 # 此前无条件新建 CircuitBreaker 会把已熔断的源重置为 CLOSED，
                 # 插件加载/数据源同步/插件发现等重复注册点都会让熔断状态"切换后失效"。
                 if source_id not in self.circuit_breakers:
                     self.circuit_breakers[source_id] = CircuitBreaker(source_id, self.circuit_breaker_config)
 
-                # 创建优先级策略（如果不存在）
                 if RoutingStrategy.PRIORITY not in self.routing_strategies:
-                    priorities = {sid: 0 for sid in self.data_sources.keys()}
-                    self.routing_strategies[RoutingStrategy.PRIORITY] = PriorityRoutingStrategy(priorities)
-
-                # 创建加权轮询策略（如果不存在）
+                    self.routing_strategies[RoutingStrategy.PRIORITY] = PriorityRoutingStrategy({})
+                self.routing_strategies[RoutingStrategy.PRIORITY].priorities[source_id] = priority
                 if RoutingStrategy.WEIGHTED_ROUND_ROBIN not in self.routing_strategies:
-                    weights = {sid: metrics.weight for sid, metrics in self.metrics.items()}
-                    self.routing_strategies[RoutingStrategy.WEIGHTED_ROUND_ROBIN] = WeightedRoundRobinRoutingStrategy(weights)
+                    self.routing_strategies[RoutingStrategy.WEIGHTED_ROUND_ROBIN] = WeightedRoundRobinRoutingStrategy({})
+                self.routing_strategies[RoutingStrategy.WEIGHTED_ROUND_ROBIN].weights[source_id] = weight
 
                 logger.info(f"数据源 {source_id} 注册成功，优先级: {priority}, 权重: {weight}")
 
@@ -530,6 +538,10 @@ class DataSourceRouter:
             with self._lock:
                 if source_id not in self.data_sources:
                     return False
+                _pl = getattr(self.data_sources[source_id], 'plugin',
+                              self.data_sources[source_id])
+                if getattr(_pl, 'enabled', True) is False:
+                    return False
 
                 circuit_breaker = self.circuit_breakers.get(source_id)
                 if not circuit_breaker:
@@ -610,10 +622,10 @@ class DataSourceRouter:
                     except Exception as e:
                         logger.warning(f"检查数据源 {source_id} 就绪状态失败: {e}")
 
-                # 如果没有就绪的数据源，使用健康的数据源（兼容旧插件）
                 if not ready_sources:
-                    logger.debug(f"没有已就绪的数据源，使用健康数据源（可能需要等待连接）")
-                    ready_sources = healthy_sources
+                    self.last_routing_error = 'no_connected_source'
+                    logger.warning("没有已连接数据源,断连源不冒充就绪")
+                    return None
 
                 if not strategy_impl:
                     return ready_sources[0]
@@ -656,8 +668,19 @@ class DataSourceRouter:
                 metrics = self.metrics[source_id]
                 circuit_breaker = self.circuit_breakers[source_id]
 
+                if from_health_check and success:
+                    # 探活浅成功单独记账:不进业务成功率/EMA,防稀释真实取数失败
+                    metrics.probe_successes += 1
+                    return
+                if from_health_check and not success:
+                    metrics.probe_failures += 1
+
                 # 更新指标
                 metrics.total_requests += 1
+                _ema_alpha = 0.2
+                _outcome = 1.0 if success else 0.0
+                metrics.ema_success_rate = (_outcome if metrics.ema_success_rate is None
+                    else metrics.ema_success_rate * (1 - _ema_alpha) + _outcome * _ema_alpha)
                 metrics.last_request_time = datetime.now()
 
                 if success:
@@ -726,6 +749,8 @@ class DataSourceRouter:
                 if metrics is not None:
                     metrics.total_requests += 1
                     metrics.failed_requests += 1
+                    metrics.ema_success_rate = (0.0 if metrics.ema_success_rate is None
+                        else metrics.ema_success_rate * 0.8)
                     metrics.last_request_time = datetime.now()
                 self._consecutive_failures[source_id] = 0  # R279: 已即时熔断，清零连续计数
                 self._update_health_score(source_id)
@@ -778,6 +803,7 @@ class DataSourceRouter:
             return healthy_sources
         except Exception as e:
             logger.error(f"获取可用数据源失败: {e}")
+            self.last_routing_error = str(e)
             return []
 
     def get_prioritized_sources(self, routing_request) -> List[str]:
@@ -809,16 +835,19 @@ class DataSourceRouter:
                     logger.warning(f"数据源 {sources} 全部处于熔断状态，TET failover 将快速失败")
                 return healthy_sources
 
-            # 各源近 7 天平均质量分（0-1），无画像的源给中性分 0.5（不惩罚也不奖励）
+            # 各源近 7 天平均质量分（0-1），无画像记0不给中性分
             quality_scores = self._get_source_quality_scores()
 
             def sort_key(source_id: str) -> Tuple[float, float]:
                 metric = self.metrics.get(source_id, DataSourceMetrics())
                 # 健康度：health_score + success_rate + 响应时间（与 HealthBasedRoutingStrategy 同构）
+                _speed = (max(0.0, 1.0 - metric.avg_response_time_ms / 10000.0)
+                          if metric.total_requests > 0
+                          and metric.avg_response_time_ms > 0 else 0.0)
                 health = (metric.health_score * 0.4
-                          + metric.success_rate * 0.4
-                          + max(0.0, 1.0 - metric.avg_response_time_ms / 10000.0) * 0.2)
-                quality = quality_scores.get(source_id, 0.5)
+                          + metric.success_rate * 0.4 + _speed * 0.2)
+                # 无质量画像不给中性0.5参与排序,未知排实测之后
+                quality = quality_scores.get(source_id, 0.0)
                 # 综合分：健康度为主(0.6)，质量画像为辅(0.4)；tie-break 用健康度
                 return (health * 0.6 + quality * 0.4, health)
 
@@ -828,6 +857,7 @@ class DataSourceRouter:
             return prioritized
         except Exception as e:
             logger.error(f"获取优先级数据源失败: {e}")
+            self.last_routing_error = str(e)
             return []
 
     def _get_source_quality_scores(self) -> Dict[str, float]:
@@ -835,7 +865,7 @@ class DataSourceRouter:
 
         数据来源：DataQualityRiskManager.get_source_risk_profile 聚合的
         risk_history（由 EnhancedDataQualityMonitor.monitor_data_quality
-        在 TET 主链路按真实数据源写入）。无画像/评估失败 → 中性 0.5。
+        在 TET 主链路按真实数据源写入）。无画像/评估失败 → 不入表,排序记0。
         """
         scores: Dict[str, float] = {}
         try:
@@ -849,7 +879,7 @@ class DataSourceRouter:
                     profile = risk_manager.get_source_risk_profile(sid, days=7)
                     avg = profile.get('average_quality_score')
                     if avg is not None:
-                        scores[sid] = max(0.0, min(1.0, float(avg) / 100.0))
+                        scores[sid] = max(0.0, min(1.0, float(avg)))  # 画像分本就是0-1,除100会把实测源压到~0
                 except Exception as source_error:
                     logger.debug(f"获取数据源 {sid} 质量画像失败: {source_error}")
         except Exception as e:
@@ -869,12 +899,25 @@ class DataSourceRouter:
         # 首先尝试使用配置的优先级
         if asset_type in self.asset_priorities:
             for sid in self.asset_priorities[asset_type]:
+                if sid not in self.data_sources:
+                    continue
+                _pl = getattr(self.data_sources[sid], 'plugin', self.data_sources[sid])
+                if getattr(_pl, 'enabled', True) is False:
+                    continue
+                try:
+                    if asset_type not in self.data_sources[sid].get_plugin_info().supported_asset_types:
+                        continue
+                except Exception:
+                    continue
                 if data_type is None or self._supports_data_type(sid, data_type):
                     available.append(sid)
 
         # 然后检查其他支持该资产类型的数据源
         for source_id, adapter in self.data_sources.items():
             if source_id not in available:
+                _pl = getattr(adapter, 'plugin', adapter)
+                if getattr(_pl, 'enabled', True) is False:
+                    continue
                 try:
                     logger.debug(f"正在检查数据源 {source_id} 的插件信息...")
                     plugin_info = adapter.get_plugin_info()
@@ -935,7 +978,8 @@ class DataSourceRouter:
         circuit_breaker = self.circuit_breakers[source_id]
 
         # 基于成功率和熔断器状态计算健康分数
-        success_rate_score = metrics.success_rate
+        success_rate_score = (metrics.ema_success_rate if metrics.ema_success_rate is not None
+                              else metrics.success_rate)
 
         # 熔断器状态影响
         if circuit_breaker.state == CircuitBreakerState.OPEN:
@@ -945,15 +989,16 @@ class DataSourceRouter:
         else:
             circuit_breaker_score = 1.0
 
-        # 响应时间影响（响应时间越短越好）
-        response_time_score = max(0, 1 - metrics.avg_response_time_ms / 10000)
-
-        # 综合计算健康分数
+        # 响应时间: 无成功样本记0, 失败不更新均值恒0不得满分
+        response_time_score = (max(0, 1 - metrics.avg_response_time_ms / 10000)
+                               if metrics.successful_requests > 0 else 0.0)
         metrics.health_score = (
             success_rate_score * 0.5 +
             circuit_breaker_score * 0.3 +
             response_time_score * 0.2
         )
+        if metrics.total_requests > 0 and metrics.successful_requests == 0:
+            metrics.health_score = min(metrics.health_score, 0.1)
 
     def _start_health_check(self) -> None:
         """启动健康检查线程"""

@@ -1089,10 +1089,10 @@ class UnifiedPerformanceMonitor:
             # 7. 专业盈利因子计算
             profit_factor_results = risk_calculator.calculate_enhanced_profit_factor(returns, method='all')
             metrics.update({
-                'profit_factor': profit_factor_results.get('profit_factor_arithmetic', 1.0),
-                'profit_factor_geometric': profit_factor_results.get('profit_factor_geometric', 1.0),
-                'profit_factor_weighted': profit_factor_results.get('profit_factor_weighted', 1.0),
-                'pf_confidence_score': profit_factor_results.get('confidence_score', 0.5)
+                'profit_factor': profit_factor_results.get('profit_factor_arithmetic'),
+                'profit_factor_geometric': profit_factor_results.get('profit_factor_geometric'),
+                'profit_factor_weighted': profit_factor_results.get('profit_factor_weighted'),
+                'pf_confidence_score': profit_factor_results.get('confidence_score')
             })
 
             # 8. 基准比较指标 (如果有基准)

@@ -159,6 +159,10 @@ class StrategyFactory:
 
                 # 先从数据库查找策略
                 all_strategies = self.database_service.list_strategies()
+                if all_strategies is None:
+                    self.logger.error(f"数据库故障, 策略列表不可用: {strategy_name}")
+                    self._creation_stats['failed_database_loads'] += 1
+                    return None
                 strategy_info = None
                 for s in all_strategies:
                     if s['name'] == strategy_name:
@@ -194,6 +198,10 @@ class StrategyFactory:
 
                 # 应用数据库中的参数
                 parameters = self.database_service.get_strategy_parameters(strategy_info['id'])
+                if parameters is None:
+                    self.logger.error("策略参数查询失败,中止加载不以默认参数冒充")
+                    self._creation_stats['failed_database_loads'] += 1
+                    return None
                 param_count = 0
                 for param_name, param_value in parameters.items():
                     if strategy.set_parameter(param_name, param_value):
@@ -262,6 +270,11 @@ class StrategyFactory:
             # 获取策略列表
             strategies_info = self.database_service.list_strategies(
                 strategy_type=strategy_type, is_active=True)
+            if strategies_info is None:
+                self.logger.error("数据库故障, 策略列表不可用(非无策略)")
+                self.last_batch_load_error = getattr(
+                    self.database_service, 'last_list_strategies_error', 'db_error')
+                return {}
             if not strategies_info:
                 self.logger.warning("数据库中没有找到匹配的策略")
                 return {}

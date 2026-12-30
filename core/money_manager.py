@@ -240,17 +240,18 @@ class EnhancedMoneyManager(MoneyManagerStrategy):
             logger.error(f"卖出比例计算错误: {str(e)}")
             return 1.0
 
-    def _calculate_atr(self, data: pd.DataFrame) -> float:
+    def _calculate_atr(self, data: pd.DataFrame):
         """计算ATR（向量化True Range）"""
         try:
             high_low = data['high'] - data['low']
             high_close = np.abs(data['high'] - data['close'].shift())
             low_close = np.abs(data['low'] - data['close'].shift())
             true_range = np.maximum(high_low, np.maximum(high_close, low_close))
-            return true_range.rolling(self.get_param("atr_period")).mean().iloc[-1]
+            _atr = true_range.rolling(self.get_param("atr_period")).mean().iloc[-1]
+            return float(_atr) if _atr is not None and np.isfinite(float(_atr)) else None
         except Exception as e:
             logger.info(f"ATR计算错误: {str(e)}")
-            return 0.0
+            return None  # ATR未知不编造0
 
     # ========================================================================
     # R237 HVD-237-B-002: 4 链 dispose 治理 (R78 铁律)

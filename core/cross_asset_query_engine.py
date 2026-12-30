@@ -316,11 +316,10 @@ class CrossAssetQueryEngine:
             result.execution_time_ms = execution_time
             result.execution_plan = execution_plan
 
-            # 更新统计
-            self._update_query_stats(request.query_type.value, True, execution_time)
-
-            # 缓存结果
-            self._cache_result(cache_key, result)
+            _ok = bool(getattr(result, 'success', False)) and not getattr(result, 'errors', None)
+            self._update_query_stats(request.query_type.value, _ok, execution_time)
+            if _ok:
+                self._cache_result(cache_key, result)
 
             logger.info(f"跨资产查询完成: {request.query_type.value}, {result.total_records} 条记录, {execution_time:.2f}ms")
 
@@ -659,21 +658,24 @@ class CrossAssetQueryEngine:
             raise
 
     def _generate_cache_key(self, request: CrossAssetQueryRequest) -> str:
-        """生成缓存键"""
-        # 简化的缓存键生成
-        key_parts = [
-            request.query_type.value,
-            request.data_type.value,
-            str(sorted(request.symbols) if request.symbols else ""),
-            str(sorted([at.value for at in request.asset_types]) if request.asset_types else ""),
-            str(request.start_date),
-            str(request.end_date),
-            str(sorted(request.fields) if request.fields else ""),
-            str(request.limit),
-            str(request.offset)
-        ]
-
-        return "|".join(key_parts)
+        """生成缓存键(迭代71: 完整请求规范化哈希,含filters/sort/agg/group/distinct,
+        此前遗漏致不同条件查询命中错配缓存)"""
+        import dataclasses, hashlib, json as _json
+        def _norm(v):
+            if dataclasses.is_dataclass(v):
+                return {k: _norm(x) for k, x in dataclasses.asdict(v).items()}
+            if isinstance(v, dict):
+                return {str(k): _norm(x) for k, x in sorted(v.items(), key=lambda kv: str(kv[0]))}
+            if isinstance(v, (list, tuple)):
+                return [_norm(x) for x in v]
+            if hasattr(v, 'value'):
+                return v.value
+            return str(v)
+        payload = _norm(request)
+        # parallel_execution不影响结果语义,剔除避免无谓miss
+        payload.pop('parallel_execution', None)
+        raw = _json.dumps(payload, sort_keys=True, ensure_ascii=False, default=str)
+        return hashlib.sha256(raw.encode()).hexdigest()
 
     def _get_cached_result(self, cache_key: str) -> Optional[QueryResult]:
         """获取缓存结果"""

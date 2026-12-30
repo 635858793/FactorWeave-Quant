@@ -183,12 +183,20 @@ class VersionManager:
                     SET is_active = 1 
                     WHERE id = ?
                 ''', (version_id,))
+                if cursor.rowcount != 1:
+                    conn.rollback()
+                    logger.info(f" 激活版本失败: 版本行不存在 {version_id}")
+                    return False
 
                 cursor.execute('''
                     UPDATE pattern_types 
                     SET algorithm_code = ?, parameters = ?
                     WHERE name = ?
                 ''', (version.algorithm_code, json.dumps(version.parameters), version.pattern_name))
+                if cursor.rowcount != 1:
+                    conn.rollback()
+                    logger.info(f" 激活版本失败: pattern_types无对应行 {version.pattern_name},代码未应用")
+                    return False
 
                 logger.info(f" 版本 {version.version_number} 已激活: {version.pattern_name}")
                 return True
@@ -287,7 +295,9 @@ class VersionManager:
 
                 cursor.execute(
                     'DELETE FROM algorithm_versions WHERE id = ?', (version_id,))
-
+                if cursor.rowcount != 1:
+                    conn.rollback(); return False
+                conn.commit()
                 logger.info(f" 版本 {version.version_number} 已删除")
                 return True
 
@@ -303,6 +313,9 @@ class VersionManager:
         best_score = -1
 
         for version in versions:
+            _meta = getattr(version.performance_metrics, 'metadata', None) or {}
+            if _meta.get('source') == 'no_data':
+                continue  # 未评估0分不得选为最佳
             if version.performance_metrics and version.performance_metrics.overall_score > best_score:
                 best_score = version.performance_metrics.overall_score
                 best_version = version

@@ -176,8 +176,11 @@ class BaseAggregator(ABC, Generic[T]):
         self._enabled = True
 
     def disable(self) -> None:
-        """禁用聚合器"""
+        """禁用聚合器并清缓冲,防旧事件与新批同 flush"""
         self._enabled = False
+        with self._lock:
+            self._stats['dropped_events'] += len(self._events)
+            self._events.clear(); self._first_timestamp=None
 
     def shutdown(self) -> None:
         """关闭聚合器，刷新剩余事件"""

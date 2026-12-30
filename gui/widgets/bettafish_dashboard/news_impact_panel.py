@@ -441,8 +441,12 @@ class NewsImpactPanel(QWidget):
             return
         
         # 提取数据
-        timestamps = [item.get('timestamp', datetime.now()) for item in historical_data]
-        impact_values = [item.get('impact_score', 0.5) for item in historical_data]
+        _pts = [(item.get('timestamp'), item.get('impact_score')) for item in historical_data
+                if item.get('timestamp') is not None and item.get('impact_score') is not None]
+        if not _pts:
+            return
+        timestamps = [t for t, _ in _pts]
+        impact_values = [v for _, v in _pts]  # 缺失跳过,不填0.5/now编造
         
         # 更新线条数据
         self.historical_line.set_data(range(len(impact_values)), impact_values)
@@ -461,11 +465,16 @@ class NewsImpactPanel(QWidget):
         stats = self._news_data.get('impact_statistics', {})
         
         # 更新统计标签
-        self.impact_stats['total_news'].setText(str(stats.get('total_count', 0)))
-        self.impact_stats['positive_impact'].setText(f"{stats.get('positive_percentage', 0):.1f}%")
-        self.impact_stats['negative_impact'].setText(f"{stats.get('negative_percentage', 0):.1f}%")
-        self.impact_stats['neutral_impact'].setText(f"{stats.get('neutral_percentage', 0):.1f}%")
-        self.impact_stats['avg_impact_time'].setText(f"{stats.get('average_impact_time', 0):.0f}分钟")
+        def _fmt(key, suffix):
+            v = stats.get(key)
+            return f"{v:.1f}{suffix}" if isinstance(v, (int, float)) else "--"
+        _tc = stats.get('total_count')
+        self.impact_stats['total_news'].setText(str(_tc) if _tc is not None else "--")
+        self.impact_stats['positive_impact'].setText(_fmt('positive_percentage', '%'))
+        self.impact_stats['negative_impact'].setText(_fmt('negative_percentage', '%'))
+        self.impact_stats['neutral_impact'].setText(_fmt('neutral_percentage', '%'))
+        _at = stats.get('average_impact_time')
+        self.impact_stats['avg_impact_time'].setText(f"{_at:.0f}分钟" if isinstance(_at, (int, float)) else "--")
 
     def _check_news_alerts(self):
         """检查新闻告警"""

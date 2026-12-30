@@ -168,7 +168,7 @@ class TradingConfirmationService(BaseService):
                 position = self._account_manager.get_position(getattr(order, 'account_id', 'default'), order.symbol)
                 _avail = getattr(position, 'available_quantity', None) if position else None
                 if _avail is None:
-                    _avail = position.quantity if position else 0
+                    _avail = 0  # 可用量未知不假设全可卖
                 if not position or _avail < order.quantity:
                     return {
                         'passed': False,

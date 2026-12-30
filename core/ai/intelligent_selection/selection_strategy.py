@@ -39,7 +39,7 @@ class SelectionCriteria:
     """选择标准"""
     prediction_type: str
     market_state: Dict[str, Any]
-    data_quality: str
+    data_quality: Optional[float]  # 0-1完整性评分,None=未评估
     latency_requirement: int  # 毫秒
     accuracy_requirement: float
     available_models: List[str]
@@ -54,6 +54,8 @@ class ModelSelection:
     weight: float
     selection_reason: str
     timestamp: datetime = None
+    degraded: bool = False
+    selection_mode: str = 'ranked'
     
     def __post_init__(self):
         if self.timestamp is None:
@@ -68,6 +70,8 @@ class ModelSelection:
             'confidence_calibrated': False,
             'weight': self.weight,
             'selection_reason': self.selection_reason,
+            'degraded': self.degraded,
+            'selection_mode': self.selection_mode,
             'timestamp': self.timestamp.isoformat()
         }
 
@@ -104,7 +108,7 @@ class ConstraintHandler:
             
         except Exception as e:
             logger.error(f"约束条件处理失败: {e}")
-            return options
+            return []  # 约束异常 fail-closed,不放行全部未过滤选项
     
     def _check_constraints(self, option: Dict[str, Any], 
                           criteria: SelectionCriteria) -> bool:
@@ -121,8 +125,8 @@ class ConstraintHandler:
         
         # 延迟约束
         if 'max_latency' in self.constraints:
-            latency = option.get('latency', 0)
-            if latency > self.constraints['max_latency']:
+            latency = option.get('latency')
+            if latency is None or latency > self.constraints['max_latency']:
                 return False
         
         # 吞吐量约束
@@ -133,8 +137,8 @@ class ConstraintHandler:
         
         # 内存约束
         if 'max_memory' in self.constraints:
-            memory = option.get('memory_usage', 0)
-            if memory > self.constraints['max_memory']:
+            memory = option.get('memory_usage')
+            if memory is None or memory > self.constraints['max_memory']:
                 return False
         
         # 最大模型数量约束
@@ -183,7 +187,7 @@ class MultiCriteriaDecisionMatrix:
         if len(options) <= 1:
             return [RankedOption(
                 option_id=options[0]['model_type'],
-                total_score=options[0].get('composite_score', 0.5),
+                total_score=options[0].get('composite_score', 0.0),
                 stability_score=options[0].get('stability_score', 0.0),
                 rank=1,
                 criteria_scores=options[0]
@@ -196,7 +200,7 @@ class MultiCriteriaDecisionMatrix:
         for option in options:
             row = []
             for criterion in criteria_names:
-                score = option.get(f'{criterion}_score', 0.5)
+                score = option.get(f'{criterion}_score', 0.0)  # 缺失准则记0不给中性分
                 row.append(score)
             decision_matrix.append(row)
         
@@ -254,14 +258,14 @@ class MultiCriteriaDecisionMatrix:
         """简单排名"""
         # 按综合得分排序
         sorted_options = sorted(options, 
-                              key=lambda x: x.get('composite_score', 0.5), 
+                              key=lambda x: x.get('composite_score', 0.0), 
                               reverse=True)
         
         ranked_options = []
         for i, option in enumerate(sorted_options):
             ranked_option = RankedOption(
                 option_id=option['model_type'],
-                total_score=option.get('composite_score', 0.5),
+                total_score=option.get('composite_score', 0.0),
                 stability_score=option.get('stability_score', 0.0),
                 rank=i + 1,
                 criteria_scores=option
@@ -492,6 +496,10 @@ class ModelSelectionStrategy:
                     'speed_score': speed_score,
                     'stability_score': stability_score,
                     'market_fit_score': market_fit_score,
+                    'market_fit_source': 'prior_unvalidated',
+                    'speed_source': 'prior_unvalidated',
+                    'resource_source': 'prior_unvalidated',
+                    'accuracy_source': 'unavailable_zero',
                     'resource_usage_score': resource_score,
                     'composite_score': performance.composite_score,
                     'stability_score': performance.reliability_score,
@@ -523,11 +531,17 @@ class ModelSelectionStrategy:
         """计算市场适应性评分"""
         try:
             # 基于市场状态评估模型适应性
-            volatility_level = market_state.get('volatility', {}).get('level', 'normal')
-            trend_strength = market_state.get('trend_strength', {}).get('level', 'normal')
-            market_regime = market_state.get('market_regime', {}).get('regime', 'stable')
-            
-            fit_score = 0.5  # 基准分数
+            if not isinstance(market_state, dict) or not market_state:
+                return 0.0  # 市场状态未知/形态不对不默认normal/stable给分
+            def _lvl(key, sub):
+                v = market_state.get(key)
+                return v.get(sub) if isinstance(v, dict) else v
+            volatility_level = _lvl('volatility', 'level')
+            trend_strength = _lvl('trend_strength', 'level')
+            market_regime = _lvl('market_regime', 'regime')
+            if not any((volatility_level, trend_strength, market_regime)):
+                return 0.0
+            fit_score = 0.0  # 无匹配证据记0,不给基准中性分
             
             # 根据模型类型和市场状态调整分数
             if model_type == 'lstm':
@@ -550,7 +564,7 @@ class ModelSelectionStrategy:
             
         except Exception as e:
             logger.error(f"市场适应性评分计算失败: {e}")
-            return 0.5
+            return 0.0
     
     def _calculate_resource_score(self, model_type: str) -> float:
         """计算资源使用评分"""
@@ -601,8 +615,11 @@ class ModelSelectionStrategy:
     
     def _get_fallback_selection(self, criteria: SelectionCriteria) -> List[ModelSelection]:
         """获取后备选择"""
-        # 选择最简单的模型作为后备
-        fallback_models = ['linear_regression', 'random_forest']
+        # 后备只能从可用模型中选,不硬选未必存在/未训练的模型
+        fallback_models = [m for m in ('linear_regression', 'random_forest')
+                           if m in (criteria.available_models or [])]
+        if not fallback_models:
+            return []
         
         selections = []
         for i, model_type in enumerate(fallback_models[:criteria.ensemble_size]):
@@ -612,7 +629,9 @@ class ModelSelectionStrategy:
                 model_type=model_type,
                 stability_score=0.0,
                 weight=weight,
-                selection_reason="后备模型选择",
+                selection_reason="后备模型选择(无实测性能,降级)",
+                degraded=True,
+                selection_mode='fallback',
                 timestamp=datetime.now()
             )
             selections.append(selection)

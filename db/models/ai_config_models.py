@@ -74,25 +74,25 @@ class AIPredictionConfigManager:
             logger.info("💡 系统将使用默认配置运行，功能完全正常")
             logger.info("📁 数据库文件将在首次使用时自动创建")
 
-    def load_default_config(self):
-        """加载默认配置到数据库"""
+    def load_default_config(self) -> bool:
+        """加载默认配置;文件缺失/失败返回False不假报重置成功"""
         try:
             default_config_path = Path("config/ai_prediction_config.json")
-            if default_config_path.exists():
-                with open(default_config_path, 'r', encoding='utf-8') as f:
-                    default_config = json.load(f)
-
-                # 将配置分组存储
-                for section_key, section_value in default_config.items():
-                    self._save_config_section(section_key, section_value,
-                                              f"AI预测{section_key}配置")
-
-                logger.info("默认AI预测配置已加载到数据库")
-            else:
-                logger.warning("默认配置文件不存在，跳过加载")
-
+            if not default_config_path.exists():
+                logger.warning("默认配置文件不存在")
+                return False
+            with open(default_config_path, 'r', encoding='utf-8') as f:
+                default_config = json.load(f)
+            if not isinstance(default_config, dict) or not default_config:
+                return False
+            for section_key, section_value in default_config.items():
+                self._save_config_section(section_key, section_value,
+                                          f"AI预测{section_key}配置")
+            logger.info("默认AI预测配置已加载到数据库")
+            return True
         except Exception as e:
             logger.error(f"加载默认配置失败: {e}")
+            return False
 
     def _save_config_section(self, key: str, value: Dict[str, Any], description: str = ""):
         """保存配置段到数据库"""
@@ -283,6 +283,8 @@ class AIPredictionConfigManager:
         """导出配置到文件"""
         try:
             configs = self.get_all_configs()
+            if not configs:
+                raise ValueError("无可导出配置(读取失败或为空),拒绝写空文件报成功")
             with open(file_path, 'w', encoding='utf-8') as f:
                 json.dump(configs, f, ensure_ascii=False, indent=2)
             logger.info(f"配置已导出到: {file_path}")
@@ -297,9 +299,10 @@ class AIPredictionConfigManager:
             with open(file_path, 'r', encoding='utf-8') as f:
                 configs = json.load(f)
 
+            if not isinstance(configs, dict) or not configs:
+                raise ValueError("导入文件为空或格式错误,拒绝零行报成功")
             for key, value in configs.items():
                 self.update_config(key, value, changed_by)
-
             logger.info(f"配置已从 {file_path} 导入")
 
         except Exception as e:
@@ -314,9 +317,21 @@ class AIPredictionConfigManager:
             backup_file = f"config/ai_config_backup_{current_time}.json"
             self.export_config(backup_file)
 
-            # 重新加载默认配置
-            self.load_default_config()
-
+            if not self.load_default_config():
+                raise IOError("默认配置加载失败,未重置(备份已保存)")
+            # 清除默认文件中不存在的旧键,不残留
+            try:
+                import json as _json
+                _defaults = _json.loads(Path("config/ai_prediction_config.json").read_text(encoding='utf-8'))
+                _extra = [k for k in self.get_all_configs() if k not in _defaults]
+                if _extra:
+                    db = UnifiedSQLiteAccess.get_instance(self.db_path)
+                    with db.get_connection() as conn:
+                        conn.executemany("DELETE FROM ai_prediction_config WHERE config_key=?",
+                                         [(k,) for k in _extra])
+                        conn.commit()
+            except Exception as e:
+                logger.warning(f"重置后清理多余键失败: {e}")
             logger.info(f"配置已重置为默认值，备份保存在: {backup_file}")
 
         except Exception as e:

@@ -53,13 +53,27 @@ class TETDataProvider:
             # 等待所有任务完成
             results = await asyncio.gather(*tasks, return_exceptions=True)
 
-            # 整合结果
-            multi_source_data = {
-                'kline_data': results[0] if not isinstance(results[0], Exception) else pd.DataFrame(),
-                'realtime_data': results[1] if not isinstance(results[1], Exception) else {},
-                'fundamental_data': results[2] if len(results) > 2 and not isinstance(results[2], Exception) else {},
-                'technical_indicators': results[3] if not isinstance(results[3], Exception) else {}
-            }
+            # 整合结果(按任务名映射,非A股无基本面任务时索引不错位)
+            _names = ['kline_data', 'realtime_data'] + \
+                (['fundamental_data'] if asset_type == AssetType.STOCK_A else []) + \
+                ['technical_indicators']
+            multi_source_data = {'kline_data': pd.DataFrame(), 'realtime_data': {},
+                                 'fundamental_data': {}, 'technical_indicators': {}}
+            _degraded = []
+            for _name, _res in zip(_names, results):
+                if isinstance(_res, Exception):
+                    _degraded.append(_name)
+                    if _name != 'kline_data':
+                        multi_source_data[_name] = {'_error': str(_res)}
+                else:
+                    multi_source_data[_name] = _res
+                    if isinstance(_res, dict) and _res.get('_error'):
+                        _degraded.append(_name)
+            if multi_source_data['kline_data'] is None or \
+                    (hasattr(multi_source_data['kline_data'], 'empty') and multi_source_data['kline_data'].empty):
+                _degraded.append('kline_data')
+            multi_source_data['degraded_sources'] = sorted(set(_degraded))
+            multi_source_data['degraded'] = bool(_degraded)
 
             self.logger.info(f" TET多源数据获取完成: {symbol}")
             return multi_source_data
@@ -68,9 +82,12 @@ class TETDataProvider:
             self.logger.error(f" TET多源数据获取失败: {symbol} - {e}")
             return {
                 'kline_data': pd.DataFrame(),
-                'realtime_data': {},
-                'fundamental_data': {},
-                'technical_indicators': {}
+                'realtime_data': {'_error': str(e)},
+                'fundamental_data': {'_error': str(e)},
+                'technical_indicators': {'_error': str(e)},
+                'degraded': True,
+                'degraded_sources': ['all'],
+                'error': str(e),
             }
 
     async def _get_historical_kline(self, symbol: str, asset_type: AssetType) -> pd.DataFrame:
@@ -119,7 +136,7 @@ class TETDataProvider:
 
         except Exception as e:
             self.logger.warning(f" TET实时行情获取失败: {symbol} - {e}")
-            return {}
+            return {'_error': str(e)}
 
     async def _get_fundamental_data(self, symbol: str, asset_type: AssetType) -> Dict[str, Any]:
         """获取基本面数据"""
@@ -147,7 +164,7 @@ class TETDataProvider:
 
         except Exception as e:
             self.logger.warning(f" TET基本面数据获取失败: {symbol} - {e}")
-            return {}
+            return {'_error': str(e)}
 
     async def _get_technical_indicators(self, symbol: str, asset_type: AssetType) -> Dict[str, Any]:
         """基于K线数据计算技术指标"""
@@ -188,7 +205,7 @@ class TETDataProvider:
 
         except Exception as e:
             self.logger.error(f" 技术指标计算失败: {symbol} - {e}")
-            return {}
+            return {'_error': str(e)}
 
     def _calculate_rsi(self, prices: pd.Series, period: int = 14) -> float:
         """计算RSI"""
@@ -196,10 +213,10 @@ class TETDataProvider:
             from core.indicators.indicators_algorithm import calc_rsi
             rsi = calc_rsi(prices.astype('float64'), n=period)
             if rsi.empty or pd.isna(rsi.iloc[-1]):
-                return 50.0
+                return None  # 无数据不编造中性RSI 50
             return float(rsi.iloc[-1])
         except Exception:
-            return 50.0
+            return None
 
     def _calculate_macd(self, prices: pd.Series, fast: int = 12, slow: int = 26, signal: int = 9) -> Dict[str, float]:
         """计算MACD"""
@@ -216,28 +233,28 @@ class TETDataProvider:
                 'histogram': float(histogram.iloc[-1])
             }
         except Exception:
-            return {'dif': 0.0, 'dea': 0.0, 'histogram': 0.0}
+            return {'dif': None, 'dea': None, 'histogram': None}  # 未知不补0
 
     def _calculate_ma(self, prices: pd.Series, period: int) -> float:
         """计算移动平均线"""
         try:
             ma = prices.rolling(window=period).mean()
-            return float(ma.iloc[-1]) if not ma.empty else 0.0
+            v = ma.iloc[-1] if not ma.empty else None
+            return float(v) if v is not None and v == v else None
         except Exception:
-            return 0.0
+            return None
 
     def _calculate_kdj(self, kdata: pd.DataFrame, period: int = 9) -> Dict[str, float]:
         """计算KDJ（委托给统一实现calc_kdj，仅返回最新值）"""
         from core.indicators.indicators_algorithm import calc_kdj
         try:
             k, d, j = calc_kdj(kdata['high'], kdata['low'], kdata['close'], n=period)
-            return {
-                'k': float(k.iloc[-1]) if not k.empty else 50.0,
-                'd': float(d.iloc[-1]) if not d.empty else 50.0,
-                'j': float(j.iloc[-1]) if not j.empty else 50.0
-            }
+            def _last(s):
+                v = s.iloc[-1] if not s.empty else None
+                return float(v) if v is not None and v == v else None
+            return {'k': _last(k), 'd': _last(d), 'j': _last(j)}
         except Exception:
-            return {'k': 50.0, 'd': 50.0, 'j': 50.0}
+            return {'k': None, 'd': None, 'j': None}  # 未知不补中性50
 
 
 class IntegratedSignalAggregatorService(CacheableService, ConfigurableService):
@@ -322,7 +339,7 @@ class IntegratedSignalAggregatorService(CacheableService, ConfigurableService):
 
             # 检查缓存
             cache_key = f"tet_signals_{symbol}_{asset_type.value}"
-            cached_result = self.get_cached_data(cache_key)
+            cached_result = self.get_from_cache(cache_key)
             if cached_result is not None:
                 logger.info(f" 使用缓存的TET信号分析结果: {symbol}")
                 return cached_result
@@ -350,14 +367,19 @@ class IntegratedSignalAggregatorService(CacheableService, ConfigurableService):
                 fundamental_data=fundamental_data
             )
 
-            # 缓存结果
-            self.cache_data(cache_key, alerts, ttl=self.cache_ttl)
+            # 缓存结果:子源降级/全空不缓存,防故障期真无信号毒化5分钟
+            self.last_degraded_sources = multi_source_data.get('degraded_sources', [])
+            if multi_source_data.get('degraded'):
+                logger.warning(f"信号分析降级{self.last_degraded_sources},结果不缓存: {symbol}")
+            else:
+                self.put_to_cache(cache_key, alerts, ttl=self.cache_ttl)
 
             logger.info(f" TET模式信号分析完成: {symbol} | 生成 {len(alerts)} 个警报")
             return alerts
 
         except Exception as e:
             logger.error(f" TET模式信号分析失败: {symbol} - {e}")
+            self.last_analysis_error = str(e)  # 失败与真无信号可区分
             return []
 
     def _extract_sentiment_data(self, realtime_data: Dict[str, Any], fundamental_data: Dict[str, Any]) -> Dict[str, Any]:
@@ -397,21 +419,12 @@ class IntegratedSignalAggregatorService(CacheableService, ConfigurableService):
 
                 sentiment_data['money_flow'] = money_flow
 
-            # 设置默认值
-            sentiment_data.setdefault('fear_greed_index', 50)
-            sentiment_data.setdefault('news_sentiment', 0.5)
-            sentiment_data.setdefault('money_flow', 0.0)
-            sentiment_data.setdefault('vix_index', 20)
+            # 缺失不填中性默认值:无数据与真中性须可区分,下游按缺失降权
+            sentiment_data.setdefault('money_flow', None)
 
         except Exception as e:
             logger.warning(f" 情绪数据提取失败: {e}")
-            # 返回默认情绪数据
-            sentiment_data = {
-                'fear_greed_index': 50,
-                'news_sentiment': 0.5,
-                'money_flow': 0.0,
-                'vix_index': 20
-            }
+            sentiment_data = {}  # 异常无数据,不编造中性情绪
 
         return sentiment_data
 

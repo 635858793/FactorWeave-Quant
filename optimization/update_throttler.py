@@ -109,18 +109,17 @@ class UpdateThrottler:
         if not self.is_running:
             return
 
-        self.is_running = False
-
-        # 取消所有防抖定时器
         with self.timers_lock:
             for timer in self.debounce_timers.values():
                 timer.cancel()
             self.debounce_timers.clear()
-
-        # 等待队列清空
-        while not self.update_queue.empty():
-            time.sleep(0.1)
-
+        try:
+            self.update_queue.join()
+        except Exception:
+            pass
+        self.is_running = False
+        if self.worker_thread is not None:
+            self.worker_thread.join(timeout=2.0)
         logger.info("UpdateThrottler已停止")
 
     def _worker_loop(self):

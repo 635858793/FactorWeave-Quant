@@ -1,6 +1,7 @@
 from typing import Optional, Dict, Any, List
 import pandas as pd
 from .base_service import BaseService, CacheableService, ConfigurableService
+from .negative_cache import NegativeCache
 from loguru import logger
 
 
@@ -27,8 +28,10 @@ class BondService(CacheableService, ConfigurableService):
         
         self._unified_data_manager = None
         self._bond_list = []
-        self._no_data_cache = set()
+        self._no_data_cache = NegativeCache()
         self._last_query_time = {}
+        self.last_error = None
+        self.last_list_degraded = False
         
     def _do_initialize(self) -> None:
         try:
@@ -61,13 +64,20 @@ class BondService(CacheableService, ConfigurableService):
                     bond_list = df.to_dict('records')
                     if bond_type:
                         bond_list = [b for b in bond_list if b.get('type') == bond_type]
-                    self.set_to_cache(cache_key, bond_list)
+                    self.last_list_attrs = dict(df.attrs)
+                    if bond_list and not df.attrs.get('partial') and not df.attrs.get('degraded'):
+                        self.set_to_cache(cache_key, bond_list)
                     self._bond_list = bond_list
+                    self.last_error = None; self.last_list_degraded = False
                     return bond_list
-            
+                self.last_error = (df.attrs.get('error') if df is not None else None) or 'empty_bond_list'
+            else:
+                self.last_error = 'udm_unavailable'
+            self.last_list_degraded = True
             return self._get_default_bond_list(bond_type)
         except Exception as e:
             logger.error(f"获取债券列表失败: {e}")
+            self.last_error = str(e); self.last_list_degraded = True
             return self._get_default_bond_list(bond_type)
     
     def _get_default_bond_list(self, bond_type: Optional[str] = None) -> List[Dict[str, Any]]:
@@ -83,10 +93,17 @@ class BondService(CacheableService, ConfigurableService):
         cache_key = f"bond_kline_{bond_code}_{period}_{count}"
         cached_result = self.get_from_cache(cache_key)
         if cached_result is not None:
+            cached_result = cached_result.copy()
+            try:
+                from .unified_data_manager import UnifiedDataManager as _UDM
+                _UDM._stamp_kdata_attrs(cached_result, count, period)
+            except Exception:
+                pass
             return cached_result
         
-        if bond_code in self._no_data_cache:
-            return pd.DataFrame()
+        if f'{bond_code}|{period}|{count}' in self._no_data_cache:
+            _e = pd.DataFrame(); _e.attrs.update(error='negative_cached', stale=True)
+            return _e
         
         try:
             if self._unified_data_manager:
@@ -97,15 +114,23 @@ class BondService(CacheableService, ConfigurableService):
                     asset_type='bond'
                 )
                 if df is not None and not df.empty:
-                    self.set_to_cache(cache_key, df)
+                    if not df.attrs.get('error') and not df.attrs.get('partial'):
+                        self.set_to_cache(cache_key, df)
+                    self.last_error = None
                     return df
                 else:
-                    self._no_data_cache.add(bond_code)
+                    self.last_error = (df.attrs.get('error') if df is not None else None) or 'empty_kline'
+                    self._no_data_cache.add(f'{bond_code}|{period}|{count}', reason=self.last_error)
             
-            return self._generate_mock_kline_data(bond_code, period, count)
+            _e = self._generate_mock_kline_data(bond_code, period, count)
+            _e.attrs.update(error=getattr(self, 'last_error', None) or 'udm_unavailable', stale=True)
+            return _e
         except Exception as e:
             logger.error(f"获取债券K线数据失败: {bond_code}, {e}")
-            return self._generate_mock_kline_data(bond_code, period, count)
+            self.last_error = str(e)
+            _e = self._generate_mock_kline_data(bond_code, period, count)
+            _e.attrs.update(error=str(e), stale=True)
+            return _e
     
     def _generate_mock_kline_data(self, bond_code: str, period: str, count: int) -> pd.DataFrame:
         logger.warning(f"债券K线数据不可用({bond_code})，返回空DataFrame。请配置数据源以获取真实数据。")
@@ -134,6 +159,7 @@ class BondService(CacheableService, ConfigurableService):
             return None
         except Exception as e:
             logger.error(f"获取债券信息失败: {bond_code}, {e}")
+            self.last_error = str(e)
             return None
     
     def search_bonds(self, keyword: str) -> List[Dict[str, Any]]:
@@ -147,14 +173,14 @@ class BondService(CacheableService, ConfigurableService):
         
         results = [
             bond for bond in bond_list
-            if keyword in bond.get('name', '').lower() or keyword in bond.get('code', '').lower()
+            if keyword in str(bond.get('name') or '').lower() or keyword in str(bond.get('code') or '').lower()
         ]
         
         if not results:
             default_list = self._get_default_bond_list(None)
             results = [
                 bond for bond in default_list
-                if keyword in bond.get('name', '').lower() or keyword in bond.get('code', '').lower()
+                if keyword in str(bond.get('name') or '').lower() or keyword in str(bond.get('code') or '').lower()
             ]
         
         return results
@@ -174,7 +200,9 @@ class BondService(CacheableService, ConfigurableService):
             
             yield_data = []
             for bond in bonds:
-                if 'yield' in bond and 'maturity' in bond:
+                if bond.get('yield') is not None and bond.get('maturity') is not None \
+                        and bond.get('code') and bond.get('name') \
+                        and not (isinstance(bond.get('yield'), float) and bond['yield'] != bond['yield']):
                     yield_data.append({
                         'maturity': bond['maturity'],
                         'yield': bond['yield'],
@@ -187,10 +215,14 @@ class BondService(CacheableService, ConfigurableService):
             if not df.empty:
                 df = df.sort_values('maturity')
                 self.set_to_cache(cache_key, df)
+            elif getattr(self, 'last_error', None):
+                df.attrs.update(error=self.last_error, stale=True)
             return df
         except Exception as e:
             logger.error(f"获取收益率曲线失败: {e}")
-            return pd.DataFrame()
+            self.last_error = str(e)
+            _e = pd.DataFrame(); _e.attrs.update(error=str(e), stale=True)
+            return _e
     
     def calculate_bond_duration(self, bond_code: str,
                                yield_to_maturity: Optional[float] = None) -> Optional[Dict[str, Any]]:
@@ -215,18 +247,24 @@ class BondService(CacheableService, ConfigurableService):
             if kline_df is not None and not kline_df.empty:
                 latest = kline_df.iloc[-1]
                 bond_info = self.get_bond_info(bond_code)
+                _open = latest.get('open'); _close = latest.get('close')
                 return {
                     'code': bond_code,
                     'name': bond_info.get('name', bond_code) if bond_info else bond_code,
-                    'price': latest.get('close', 0),
-                    'yield': bond_info.get('yield', 0) if bond_info else 0,
-                    'pct_change': ((latest.get('close', 0) - latest.get('open', 0)) / latest.get('open', 1) * 100) if latest.get('open', 0) else 0,
-                    'volume': latest.get('volume', 0),
-                    'amount': latest.get('amount', 0),
+                    'price': _close,
+                    'yield': bond_info.get('yield') if bond_info else None,
+                    'pct_change': ((_close - _open) / _open * 100) if _open else None,
+                    'volume': latest.get('volume'),
+                    'amount': latest.get('amount'),
+                    # 日线收盘冒充实时须明示bar日期/陈旧
+                    'bar_date': str(latest.get('date')) if latest.get('date') is not None else None,
+                    'is_realtime': False,
+                    'stale': bool(kline_df.attrs.get('stale')),
                 }
             return None
         except Exception as e:
             logger.error(f"获取债券实时行情失败: {bond_code}, {e}")
+            self.last_error = str(e)
             return None
     
     def calculate_bond_return(self, bond_code: str,
@@ -251,6 +289,8 @@ class BondService(CacheableService, ConfigurableService):
             bond_info = self.get_bond_info(bond_code)
             
             return {
+                'stale': bool(df.attrs.get('stale')),
+                'as_of': df.attrs.get('as_of'),
                 'bond_code': bond_code,
                 'bond_name': bond_info.get('name', bond_code) if bond_info else bond_code,
                 'start_date': oldest.get('date'),
@@ -258,7 +298,7 @@ class BondService(CacheableService, ConfigurableService):
                 'start_price': start_price,
                 'end_price': end_price,
                 'total_return': round(total_return, 2),
-                'annual_yield': bond_info.get('yield', 0) if bond_info else 0,
+                'annual_yield': bond_info.get('yield') if bond_info else None,
                 'days': days,
             }
         except Exception as e:

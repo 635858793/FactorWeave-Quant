@@ -343,25 +343,29 @@ class SentimentMonitorPanel(QWidget):
                     gauge_widgets[1].setText("\u6570\u636e\u52a0\u8f7d\u4e2d...")
             return
 
-        overall_value = int(self._sentiment_data.get('overall_sentiment', 0) * 100)
+        _v=self._sentiment_data.get('overall_sentiment')
+        overall_value = int(_v * 100) if _v is not None else 0
         overall_gauge, overall_label = getattr(self, '\u6574\u4f53\u8206\u60c5_gauge')
         overall_gauge.setValue(overall_value)
-        overall_label.setText(f"{self._sentiment_data.get('overall_sentiment', 0):.2f}")
+        overall_label.setText(f"{_v:.2f}" if _v is not None else "N/A")
 
-        market_value = int(self._sentiment_data.get('market_sentiment', 0) * 100)
+        _v=self._sentiment_data.get('market_sentiment')
+        market_value = int(_v * 100) if _v is not None else 0
         market_gauge, market_label = getattr(self, '\u5e02\u573a\u60c5\u7eea_gauge')
         market_gauge.setValue(market_value)
-        market_label.setText(f"{self._sentiment_data.get('market_sentiment', 0):.2f}")
+        market_label.setText(f"{_v:.2f}" if _v is not None else "N/A")
 
-        social_value = int(self._sentiment_data.get('social_sentiment', 0) * 100)
+        _v=self._sentiment_data.get('social_sentiment')
+        social_value = int(_v * 100) if _v is not None else 0
         social_gauge, social_label = getattr(self, '\u793e\u4ea4\u8206\u60c5_gauge')
         social_gauge.setValue(social_value)
-        social_label.setText(f"{self._sentiment_data.get('social_sentiment', 0):.2f}")
+        social_label.setText(f"{_v:.2f}" if _v is not None else "N/A")
 
-        news_value = int(self._sentiment_data.get('news_sentiment', 0) * 100)
+        _v=self._sentiment_data.get('news_sentiment')
+        news_value = int(_v * 100) if _v is not None else 0
         news_gauge, news_label = getattr(self, '\u65b0\u95fb\u8206\u60c5_gauge')
         news_gauge.setValue(news_value)
-        news_label.setText(f"{self._sentiment_data.get('news_sentiment', 0):.2f}")
+        news_label.setText(f"{_v:.2f}" if _v is not None else "N/A")
 
     def _update_chart(self):
         """更新舆情图表"""
@@ -373,10 +377,10 @@ class SentimentMonitorPanel(QWidget):
         
         # 提取时间戳和数值
         timestamps = [item.get('timestamp', datetime.now()) for item in trend_data]
-        market_values = [item.get('market_sentiment', 0.5) for item in trend_data]
-        social_values = [item.get('social_sentiment', 0.5) for item in trend_data]
-        news_values = [item.get('news_sentiment', 0.5) for item in trend_data]
-        overall_values = [item.get('overall_sentiment', 0.5) for item in trend_data]
+        market_values = [item.get('market_sentiment') for item in trend_data]
+        social_values = [item.get('social_sentiment') for item in trend_data]
+        news_values = [item.get('news_sentiment') for item in trend_data]
+        overall_values = [item.get('overall_sentiment') for item in trend_data]
         
         # 更新线条数据
         self.line_market.set_data(range(len(market_values)), market_values)
@@ -407,10 +411,12 @@ class SentimentMonitorPanel(QWidget):
             # 设置事件文本
             event_time = event.get('timestamp', datetime.now())
             event_title = event.get('title', '未知事件')
-            event_sentiment = event.get('sentiment_score', 0.5)
+            event_sentiment = event.get('sentiment_score')
             
-            # 根据情绪值设置颜色
-            if event_sentiment > 0.7:
+            # 根据情绪值设置颜色; 缺失不填中性0.5
+            if event_sentiment is None:
+                pass
+            elif event_sentiment > 0.7:
                 item.setBackground(QColor(46, 204, 113, 100))  # 绿色
             elif event_sentiment < 0.3:
                 item.setBackground(QColor(231, 76, 60, 100))  # 红色
@@ -418,7 +424,8 @@ class SentimentMonitorPanel(QWidget):
                 item.setBackground(QColor(241, 196, 15, 100))  # 黄色
             
             # 设置文本
-            item.setText(f"{event_time.strftime('%H:%M:%S')} - {event_title} (情绪: {event_sentiment:.2f})")
+            _es=f"{event_sentiment:.2f}" if event_sentiment is not None else "N/A"
+            item.setText(f"{event_time.strftime('%H:%M:%S')} - {event_title} (情绪: {_es})")
             
             # 存储事件数据
             item.setData(Qt.UserRole, event)

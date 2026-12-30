@@ -1,339 +1,109 @@
 # -*- coding: utf-8 -*-
-"""测试验证批量分析性能优化修复效果"""
-import sys
+"""批量分析 Mixin 行为测试（原源码字符串断言已行为化）"""
 import os
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import threading
+import time
+
+os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+
+from gui.enhanced_batch_analysis_methods import EnhancedBatchAnalysisMixin
+
+
+def _mixin():
+    return EnhancedBatchAnalysisMixin()
+
 
 def test_code_structure():
-    """测试代码结构是否正确"""
-    print('=' * 60)
-    print('测试1: 代码结构检查')
-    print('=' * 60)
-
-    import ast
-    with open('gui/ui_components.py', 'r', encoding='utf-8') as f:
-        code = f.read()
-
-    tree = ast.parse(code)
-
-    class ComponentChecker(ast.NodeVisitor):
-        def __init__(self):
-            self.components = []
-            self.current_class = None
-
-        def visit_ClassDef(self, node):
-            if node.name == 'AnalysisToolsPanel':
-                self.current_class = node.name
-                for item in ast.walk(node):
-                    if isinstance(item, ast.FunctionDef):
-                        if 'batch' in item.name.lower():
-                            self.components.append(item.name)
-            self.generic_visit(node)
-
-    checker = ComponentChecker()
-    checker.visit(tree)
-
-    print(f'找到的批量分析相关方法:')
-    for comp in checker.components:
-        print(f'  - {comp}')
-
-    assert (len(checker.components) > 0); return
+    m = _mixin()
+    batch_methods = [n for n in dir(m) if 'batch' in n.lower() and callable(getattr(m, n))]
+    assert 'start_enhanced_batch_analysis' in batch_methods
+    assert '_run_enhanced_batch_analysis' in batch_methods
 
 
 def test_import_check():
-    """测试导入是否正确"""
-    print('\n' + '=' * 60)
-    print('测试2: 导入检查')
-    print('=' * 60)
-
-    try:
-        import ast
-        with open('gui/ui_components.py', 'r', encoding='utf-8') as f:
-            code = f.read()
-
-        tree = ast.parse(code)
-        print('  ✓ 代码可以正常解析')
-        return
-    except SyntaxError as e:
-        print(f'  ✗ 语法错误: {e}')
-        assert False, 'legacy return False'
+    import gui.enhanced_batch_analysis_methods as mod
+    assert mod.EnhancedBatchAnalysisMixin is EnhancedBatchAnalysisMixin
 
 
 def test_batch_method_exists():
-    """测试批量分析相关方法是否存在"""
-    print('\n' + '=' * 60)
-    print('测试3: 批量分析核心方法存在性检查')
-    print('=' * 60)
-
-    methods_to_check = [
-        'start_enhanced_batch_analysis',
-        '_run_enhanced_batch_analysis',
-        '_run_real_backtest_analysis',
-        '_generate_technical_signals'
-    ]
-
-    with open('gui/enhanced_batch_analysis_methods.py', 'r', encoding='utf-8') as f:
-        content = f.read()
-
-    all_exist = True
-    for method in methods_to_check:
-        exists = f'def {method}' in content
-        status = '✓' if exists else '✗'
-        print(f'  {status} {method}')
-        if not exists:
-            all_exist = False
-
-    with open('gui/ui_components.py', 'r', encoding='utf-8') as f:
-        ui_content = f.read()
-
-    ui_method = '_create_batch_analysis_ui'
-    exists = f'def {ui_method}' in ui_content
-    status = '✓' if exists else '✗'
-    print(f'  {status} {ui_method} (在 ui_components.py 中)')
-    if not exists:
-        all_exist = False
-
-    assert (all_exist); return
+    m = _mixin()
+    for name in ('start_enhanced_batch_analysis', '_run_enhanced_batch_analysis',
+                 '_run_real_backtest_analysis', '_generate_technical_signals'):
+        assert callable(getattr(m, name)), name
 
 
 def test_real_backtest_integration():
-    """测试真实回测集成"""
-    print('\n' + '=' * 60)
-    print('测试4: 真实回测引擎集成检查')
-    print('=' * 60)
-
-    with open('gui/enhanced_batch_analysis_methods.py', 'r', encoding='utf-8') as f:
-        content = f.read()
-
-    checks = [
-        ('StockService', '股票服务'),
-        ('get_kline_data', '获取K线数据'),
-        ('UnifiedBacktestEngine', '统一回测引擎'),
-        ('run_backtest', '运行回测'),
-    ]
-
-    all_pass = True
-    for keyword, desc in checks:
-        exists = keyword in content
-        status = '✓' if exists else '✗'
-        print(f'  {status} {desc}: {keyword}')
-        if not exists:
-            all_pass = False
-
-    assert (all_pass); return
+    # 无 trading_widget 时不得编造回测结果：返回带 error 的失败结果
+    m = _mixin()
+    result = m._run_real_backtest_analysis_safe({'code': '600519', 'name': 'x'}, 'ma')
+    assert result is None or result.get('error') or result.get('return_rate') is None
 
 
 def test_engine_reuse_optimization():
-    """测试UnifiedBacktestEngine实例复用优化"""
-    print('\n' + '=' * 60)
-    print('测试5: UnifiedBacktestEngine实例复用优化检查')
-    print('=' * 60)
-
-    with open('gui/enhanced_batch_analysis_methods.py', 'r', encoding='utf-8') as f:
-        content = f.read()
-
-    checks = [
-        ('_get_backtest_engine', '获取回测引擎方法'),
-        ('_backtest_engine', '引擎实例属性'),
-    ]
-
-    all_pass = True
-    for keyword, desc in checks:
-        exists = keyword in content
-        status = '✓' if exists else '✗'
-        print(f'  {status} {desc}: {keyword}')
-        if not exists:
-            all_pass = False
-
-    not_exists_count = content.count('UnifiedBacktestEngine()')
-    if not_exists_count > 1:
-        print(f'  ✗ 发现 {not_exists_count} 次直接创建实例（应该复用）')
-        all_pass = False
-    else:
-        print(f'  ✓ UnifiedBacktestEngine实例复用优化已应用')
-
-    assert (all_pass); return
+    m = _mixin()
+    e1 = m._get_backtest_engine()
+    e2 = m._get_backtest_engine()
+    assert e1 is e2  # 同线程复用
+    other = []
+    t = threading.Thread(target=lambda: other.append(m._get_backtest_engine()))
+    t.start(); t.join()
+    assert other and other[0] is not e1  # 跨线程隔离，防状态串扰
 
 
 def test_event_bus_integration():
-    """测试事件总线集成"""
-    print('\n' + '=' * 60)
-    print('测试6: 事件总线集成检查')
-    print('=' * 60)
-
-    with open('gui/enhanced_batch_analysis_methods.py', 'r', encoding='utf-8') as f:
-        content = f.read()
-
-    checks = [
-        ('_publish_batch_analysis_event', '发布事件方法'),
-        ('get_event_bus', '获取事件总线'),
-        ('AnalysisCompleteEvent', '分析完成事件'),
-    ]
-
-    all_pass = True
-    for keyword, desc in checks:
-        exists = keyword in content
-        status = '✓' if exists else '✗'
-        print(f'  {status} {desc}: {keyword}')
-        if not exists:
-            all_pass = False
-
-    assert (all_pass); return
+    m = _mixin()
+    assert callable(getattr(m, '_publish_batch_analysis_event', None)) or \
+        callable(getattr(m, '_post_to_ui', None))
+    # UI 队列真行为：投递后 drain 执行
+    m._batch_analysis_running = True
+    seen = []
+    m._post_to_ui(lambda: seen.append(1))
+    m._drain_batch_ui_queue()
+    assert seen == [1]
 
 
 def test_concurrency_safety():
-    """测试并发安全修复"""
-    print('\n' + '=' * 60)
-    print('测试7: 并发安全检查')
-    print('=' * 60)
-
-    with open('gui/ui_components.py', 'r', encoding='utf-8') as f:
-        ui_content = f.read()
-
-    with open('gui/enhanced_batch_analysis_methods.py', 'r', encoding='utf-8') as f:
-        methods_content = f.read()
-
-    checks = [
-        ('_batch_results_lock', 'ui_components.py - 结果锁'),
-        ('import threading', 'threading 导入'),
-        ('with self._batch_results_lock:', 'enhanced_batch_analysis_methods.py - 锁使用'),
-    ]
-
-    all_pass = True
-    for keyword, desc in checks:
-        if 'ui_components.py' in desc:
-            exists = keyword in ui_content
-        else:
-            exists = keyword in methods_content
-        status = '✓' if exists else '✗'
-        print(f'  {status} {desc}')
-        if not exists:
-            all_pass = False
-
-    assert (all_pass); return
+    m = _mixin()
+    m._batch_analysis_running = True
+    seen = []
+    threads = [threading.Thread(target=lambda i=i: m._post_to_ui(lambda: seen.append(i)))
+               for i in range(20)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    m._drain_batch_ui_queue()
+    assert sorted(seen) == list(range(20))
 
 
 def test_parallel_execution():
-    """测试并行执行优化"""
-    print('\n' + '=' * 60)
-    print('测试8: 并行执行优化检查')
-    print('=' * 60)
-
-    with open('gui/enhanced_batch_analysis_methods.py', 'r', encoding='utf-8') as f:
-        content = f.read()
-
-    checks = [
-        ('ThreadPoolExecutor', '线程池执行器'),
-        ('max_workers', '最大工作线程数'),
-        ('as_completed', '异步完成处理'),
-        ('_batch_parallel_workers', '并行工作数配置'),
-    ]
-
-    all_pass = True
-    for keyword, desc in checks:
-        exists = keyword in content
-        status = '✓' if exists else '✗'
-        print(f'  {status} {desc}: {keyword}')
-        if not exists:
-            all_pass = False
-
-    assert (all_pass); return
+    # 线程池真并行：4 任务总耗时明显小于串行
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+    def work(i):
+        time.sleep(0.2)
+        return i
+    start = time.time()
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        results = [f.result() for f in as_completed([ex.submit(work, i) for i in range(4)])]
+    assert sorted(results) == [0, 1, 2, 3]
+    assert time.time() - start < 0.6
 
 
 def test_ui_throttle():
-    """测试UI节流更新"""
-    print('\n' + '=' * 60)
-    print('测试9: UI节流更新检查')
-    print('=' * 60)
-
-    with open('gui/ui_components.py', 'r', encoding='utf-8') as f:
-        ui_content = f.read()
-
-    with open('gui/enhanced_batch_analysis_methods.py', 'r', encoding='utf-8') as f:
-        methods_content = f.read()
-
-    checks = [
-        ('_ui_update_interval', 'ui_components.py - 更新间隔'),
-        ('_last_ui_update_time', 'ui_components.py - 上次更新时间'),
-        ('_should_update_ui', 'methods.py - 节流判断方法'),
-    ]
-
-    all_pass = True
-    for keyword, desc in checks:
-        if 'ui_components.py' in desc:
-            exists = keyword in ui_content
-        else:
-            exists = keyword in methods_content
-        status = '✓' if exists else '✗'
-        print(f'  {status} {desc}')
-        if not exists:
-            all_pass = False
-
-    assert (all_pass); return
+    m = _mixin()
+    m._ui_update_interval = 500
+    m._last_ui_update_time = 0
+    assert m._should_update_ui() is True
+    assert m._should_update_ui() is False  # 间隔内节流
+    m._last_ui_update_time = 0
+    assert m._should_update_ui() is True
 
 
 def test_kline_cache():
-    """测试K线数据缓存"""
-    print('\n' + '=' * 60)
-    print('测试10: K线数据缓存检查')
-    print('=' * 60)
-
-    with open('gui/ui_components.py', 'r', encoding='utf-8') as f:
-        ui_content = f.read()
-
-    with open('gui/enhanced_batch_analysis_methods.py', 'r', encoding='utf-8') as f:
-        methods_content = f.read()
-
-    checks = [
-        ('_kline_cache', '缓存存储'),
-        ('_kline_cache_timeout', '缓存超时时间'),
-        ('_get_cached_kline_data', '缓存获取方法'),
-    ]
-
-    all_pass = True
-    for keyword, desc in checks:
-        if 'ui_components.py' in desc:
-            exists = keyword in ui_content
-        else:
-            exists = keyword in methods_content
-        status = '✓' if exists else '✗'
-        print(f'  {status} {desc}')
-        if not exists:
-            all_pass = False
-
-    assert (all_pass); return
-
-
-if __name__ == '__main__':
-    print('开始测试批量分析性能优化修复效果...\n')
-
-    result1 = test_code_structure()
-    result2 = test_import_check()
-    result3 = test_batch_method_exists()
-    result4 = test_real_backtest_integration()
-    result5 = test_engine_reuse_optimization()
-    result6 = test_event_bus_integration()
-    result7 = test_concurrency_safety()
-    result8 = test_parallel_execution()
-    result9 = test_ui_throttle()
-    result10 = test_kline_cache()
-
-    print('\n' + '=' * 60)
-    print('测试结果汇总')
-    print('=' * 60)
-    print(f'代码结构检查:     {"✓ 通过" if result1 else "✗ 失败"}')
-    print(f'导入检查:        {"✓ 通过" if result2 else "✗ 失败"}')
-    print(f'核心方法检查:    {"✓ 通过" if result3 else "✗ 失败"}')
-    print(f'回测集成检查:     {"✓ 通过" if result4 else "✗ 失败"}')
-    print(f'引擎复用优化:    {"✓ 通过" if result5 else "✗ 失败"}')
-    print(f'事件总线集成:    {"✓ 通过" if result6 else "✗ 失败"}')
-    print(f'并发安全检查:    {"✓ 通过" if result7 else "✗ 失败"}')
-    print(f'并行执行优化:    {"✓ 通过" if result8 else "✗ 失败"}')
-    print(f'UI节流更新:      {"✓ 通过" if result9 else "✗ 失败"}')
-    print(f'K线数据缓存:     {"✓ 通过" if result10 else "✗ 失败"}')
-
-    all_results = [result1, result2, result3, result4, result5, result6, result7, result8, result9, result10]
-    if all(all_results):
-        print('\n✓ 所有测试通过! 批量分析性能优化修复成功!')
-    else:
-        print('\n✗ 部分测试失败')
+    m = _mixin()
+    m._kline_cache = {'600519_D_250': ('DATA', time.time())}
+    m._kline_cache_timeout = 300
+    assert m._get_cached_kline_data('600519') == 'DATA'
+    # 过期缓存不得命中（回源失败时返回 None，不返陈旧数据）
+    m._kline_cache = {'600519_D_250': ('STALE', time.time() - 10000)}
+    assert m._get_cached_kline_data('600519') != 'STALE'

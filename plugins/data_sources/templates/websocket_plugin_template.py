@@ -477,8 +477,10 @@ class WebSocketPluginTemplate(BasePluginTemplate):
         if main_conn.state != WebSocketState.CONNECTED:
             return False
 
-        # 检查是否有消息接收（最近60秒内）
-        if main_conn.last_message_time > 0:
+        # 从未收到消息不判健康;最近60秒内须有消息
+        if main_conn.last_message_time <= 0:
+            return False
+        if True:
             if time.time() - main_conn.last_message_time > 60:
                 self.logger.warning("长时间未收到消息")
                 return False

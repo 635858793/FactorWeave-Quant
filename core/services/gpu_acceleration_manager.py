@@ -203,13 +203,16 @@ class GPUAccelerationManager(BaseService):
                 # 设置活动GPU
                 self._select_active_gpu()
                 
-                # 更新状态
-                if self._active_gpu:
+                # 更新状态: 仅检测到GPU硬件 != GPU加速就绪。
+                # WebGPU上下文不存在时渲染/计算实际走CPU,必须报FALLBACK,
+                # 不得报READY让上层以为GPU加速可用(CPU冒充GPU统计)。
+                if self._active_gpu and self._webgpu_context is not None:
                     self._status = GPUAccelerationStatus.READY
                     logger.info(f"GPU加速初始化成功，使用GPU: {self._active_gpu.name}")
                 else:
                     self._status = GPUAccelerationStatus.FALLBACK
-                    logger.warning("GPU加速初始化失败，使用CPU降级模式")
+                    logger.warning("GPU加速上下文不可用，使用CPU降级模式"
+                                   f"(检测到GPU={len(self._gpu_info)}个,上下文={self._webgpu_context is not None})")
                 
                 self._initialized = True
                 self._initialization_time = time.time() - start_time
@@ -228,7 +231,7 @@ class GPUAccelerationManager(BaseService):
                 if self._config and self._config.auto_fallback_on_error:
                     self._status = GPUAccelerationStatus.FALLBACK
                     logger.info("启用自动降级模式")
-                self._initialized = True
+                self._initialized = False  # 失败不置已初始化, 允许重试
                 self._metrics["error_count"] += 1
                 self._metrics["last_error"] = str(e)
     
@@ -357,7 +360,9 @@ class GPUAccelerationManager(BaseService):
     
     def is_gpu_available(self) -> bool:
         """检查GPU是否可用"""
-        return self._status == GPUAccelerationStatus.READY and self._active_gpu is not None
+        return (self._status == GPUAccelerationStatus.READY
+                and self._active_gpu is not None
+                and self._webgpu_context is not None)
     
     def get_performance_stats(self) -> Dict[str, Any]:
         """获取性能统计"""
@@ -368,7 +373,14 @@ class GPUAccelerationManager(BaseService):
         """执行GPU加速任务"""
         if not self.is_gpu_available():
             logger.warning("GPU不可用，使用CPU执行任务")
-            return task_func(*args, **kwargs)
+            _t0 = time.time()
+            try:
+                return task_func(*args, **kwargs)
+            finally:
+                with self._lock:
+                    self._performance_stats["cpu_tasks_processed"] = \
+                        self._performance_stats.get("cpu_tasks_processed", 0) + 1
+                    self._performance_stats["cpu_time_used"] += time.time() - _t0
         
         try:
             start_time = time.time()
@@ -376,11 +388,13 @@ class GPUAccelerationManager(BaseService):
             # 执行任务
             result = task_func(*args, **kwargs)
             
-            # 更新统计
+            # task_func是普通Python函数,实际在CPU执行;无真GPU分发不得记gpu_time
             execution_time = time.time() - start_time
             with self._lock:
                 self._performance_stats["tasks_processed"] += 1
-                self._performance_stats["gpu_time_used"] += execution_time
+                self._performance_stats["cpu_tasks_processed"] = \
+                    self._performance_stats.get("cpu_tasks_processed", 0) + 1
+                self._performance_stats["cpu_time_used"] += execution_time
             
             return result
             
@@ -392,7 +406,14 @@ class GPUAccelerationManager(BaseService):
             # 如果启用自动降级，使用CPU重试
             if self._config.auto_fallback_on_error:
                 logger.info("使用CPU降级执行任务")
-                return task_func(*args, **kwargs)
+                _t0 = time.time()
+                try:
+                    return task_func(*args, **kwargs)
+                finally:
+                    with self._lock:
+                        self._performance_stats["cpu_tasks_processed"] = \
+                            self._performance_stats.get("cpu_tasks_processed", 0) + 1
+                        self._performance_stats["cpu_time_used"] += time.time() - _t0
             else:
                 raise
     
@@ -418,6 +439,9 @@ class GPUAccelerationManager(BaseService):
                 "gpu_count": len(self._gpu_info),
                 "active_gpu": self._active_gpu.name if self._active_gpu else None,
                 "webgpu_context_available": self._webgpu_context is not None,
+                "gpu_available": self.is_gpu_available(),
+                "degraded": not self.is_gpu_available(),
+                "execution_mode": "gpu" if self.is_gpu_available() else "cpu_fallback",
                 "performance_stats": self._performance_stats,
                 "config": self._config.to_dict() if self._config else None
             }

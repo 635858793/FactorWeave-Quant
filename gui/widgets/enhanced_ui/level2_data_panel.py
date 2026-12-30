@@ -675,7 +675,9 @@ class Level2DataPanel(QWidget):
             self.event_bus.subscribe(StockSelectedEvent, self._on_stock_selected)
 
     def _on_symbol_changed(self, symbol: str):
-        """股票代码变更处理"""
+        """股票代码变更处理:重置数据时间戳,新股不继承旧股新鲜度"""
+        if symbol != self.current_symbol:
+            self._last_data_at = None
         self.current_symbol = symbol
         self.symbol_selected.emit(symbol)
         logger.info(f"股票代码变更: {symbol}")
@@ -823,6 +825,7 @@ class Level2DataPanel(QWidget):
             if symbol != self.current_symbol:
                 return
 
+            self._last_data_at = datetime.now()
             # 更新缓存
             self.level2_data_cache[symbol] = data
 
@@ -865,7 +868,7 @@ class Level2DataPanel(QWidget):
             if len(self.tick_data_cache[symbol]) > 100:
                 self.tick_data_cache[symbol].pop(0)
 
-            # 更新UI
+            self._last_data_at = datetime.now()
             self._update_tick_display(data)
 
         except Exception as e:
@@ -883,18 +886,27 @@ class Level2DataPanel(QWidget):
             # 更新缓存
             self.order_book_cache[symbol] = data
 
-            # 更新UI
+            self._last_data_at = datetime.now()
             self._update_order_book_display(data)
 
         except Exception as e:
             logger.error(f"处理订单簿数据失败: {e}")
 
     def _update_display(self):
-        """定时更新显示"""
+        """定时器只刷数据年龄,不把旧行情时间刷成现在冒充实时。"""
         try:
-            if self.current_symbol:
-                self.update_time_label.setText(f"更新时间: {datetime.now().strftime('%H:%M:%S')}")
-
+            if not self.current_symbol:
+                return
+            _at = getattr(self, '_last_data_at', None)
+            if _at is None:
+                self.update_time_label.setText("数据时间: --（未收到行情）")
+                return
+            _age = (datetime.now() - _at).total_seconds()
+            _stale = " ⚠已断流/陈旧" if _age > 10 else ""
+            self.update_time_label.setText(
+                f"数据时间: {_at.strftime('%H:%M:%S')}（{_age:.0f}秒前{_stale}）")
+            self.update_time_label.setStyleSheet(
+                "color: #c0392b; font-weight: bold;" if _age > 10 else "")
         except Exception as e:
             logger.error(f"更新显示失败: {e}")
 
@@ -1288,7 +1300,9 @@ class Level2DataPanel(QWidget):
             logger.error(f"显示对比对话框失败: {e}")
 
     def set_symbol(self, symbol: str):
-        """设置当前股票代码"""
+        """设置当前股票代码:重置数据时间戳"""
+        if symbol != self.current_symbol:
+            self._last_data_at = None
         self.current_symbol = symbol
         self.symbol_combo.setCurrentText(symbol)
         self.symbol_selected.emit(symbol)

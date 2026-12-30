@@ -295,48 +295,15 @@ class StockDataWorker(QThread):
                                             related.append({
                                                 'code': code,
                                                 'name': name or code,
-                                                'correlation': 0.0
+                                                'correlation': None, 'relation': 'industry_peer_correlation_not_calculated'
                                             })
                                             if len(related) >= 5:
                                                 break
 
-                    if not related and hasattr(self.data_manager, 'get_stock_list'):
-                        stock_list = self.data_manager.get_stock_list()
-                        for stock in stock_list:
-                            code = stock.get('code', '') if isinstance(stock, dict) else getattr(stock, 'code', '')
-                            name = stock.get('name', '') if isinstance(stock, dict) else getattr(stock, 'name', '')
-                            if code and code != self.stock_code:
-                                related.append({
-                                    'code': code,
-                                    'name': name or code,
-                                    'correlation': 0.0
-                                })
-                            if len(related) >= 5:
-                                break
+
                 except Exception as e:
                     self.logger.warning(f"通过数据管理器获取关联股票失败: {e}")
 
-            if not related:
-                try:
-                    from core.real_data_provider import get_real_data_provider
-                    provider = get_real_data_provider()
-                    stocks = provider.get_default_test_stocks(10)
-                    for code in stocks:
-                        if code != self.stock_code:
-                            try:
-                                quote = provider.get_real_quote(code)
-                                name = quote.get('name', code) if quote else code
-                            except Exception:
-                                name = code
-                            related.append({
-                                'code': code,
-                                'name': name,
-                                'correlation': 0.0
-                            })
-                        if len(related) >= 5:
-                            break
-                except Exception as e:
-                    self.logger.warning(f"通过RealDataProvider获取关联股票失败: {e}")
 
             return related[:5]
 
@@ -958,6 +925,10 @@ class StockDetailDialog(BaseDialog):
         """更新相关股票"""
         try:
             if not related_stocks:
+                self.related_table.setRowCount(1)
+                self.related_table.setItem(0, 0, QTableWidgetItem("无同业数据"))
+                self.related_table.setItem(0, 1, QTableWidgetItem("未接入/获取失败"))
+                self.related_table.setItem(0, 2, QTableWidgetItem("未计算"))
                 return
 
             self.related_table.setRowCount(len(related_stocks))
@@ -968,9 +939,9 @@ class StockDetailDialog(BaseDialog):
                 self.related_table.setItem(
                     i, 1, QTableWidgetItem(stock.get('name', '')))
 
-                correlation = stock.get('correlation', 0)
+                correlation = stock.get('correlation')
                 correlation_text = f"{correlation:.2f}" if isinstance(
-                    correlation, (int, float)) else str(correlation)
+                    correlation, (int, float)) else "未计算"
                 self.related_table.setItem(
                     i, 2, QTableWidgetItem(correlation_text))
 

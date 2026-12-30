@@ -502,6 +502,7 @@ class DataQualityMonitorTab(QWidget):
         metrics_group.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         # 创建质量指标标签
         self.quality_metrics = {}
+        self._raw_quality_metrics = {}  # 原始指标值, None/缺失=未评估, 不读控件0冒充
         metrics_items = [
             ("数据完整性", "completeness", 0, 0),
             ("数据准确性", "accuracy", 0, 2),
@@ -518,7 +519,7 @@ class DataQualityMonitorTab(QWidget):
             progress = QProgressBar()
             progress.setRange(0, 100)
             progress.setTextVisible(True)
-            progress.setFormat("%p%")
+            progress.setFormat("未评估")  # 无实测前不显示0%冒充实测
             metrics_layout.addWidget(progress, row, col + 1)
 
             self.quality_metrics[key] = progress
@@ -1034,10 +1035,16 @@ class DataQualityMonitorTab(QWidget):
                 self._stop_refresh_animation('quality_metrics')
                 return
 
-            # 更新进度条
+            # 更新进度条 (原始值留存, None=未评估显示未知不留旧值/0%)
+            self._raw_quality_metrics = dict(metrics_data)
+            for key in self.quality_metrics:
+                if metrics_data.get(key) is None:
+                    self.quality_metrics[key].setValue(0)
+                    self.quality_metrics[key].setFormat("未评估")
             for key, value in metrics_data.items():
                 if key in self.quality_metrics and value is not None:
                     progress_value = int(value * 100)
+                    self.quality_metrics[key].setFormat("%p%")
                     self.quality_metrics[key].setValue(progress_value)
 
                     # 根据质量评分设置颜色
@@ -1340,25 +1347,22 @@ class DataQualityMonitorTab(QWidget):
         formatted_anomalies = []
         for anomaly in anomalies_data:
             formatted_anomalies.append({
-                "time": anomaly.get('time', datetime.now()),
+                "time": anomaly.get('time'),
                 "source": anomaly.get('source', 'Unknown'),
                 "datatype": anomaly.get('datatype', 'N/A'),
-                "severity": anomaly.get('severity', '正常'),
+                "severity": anomaly.get('severity', '未知'),
                 "type": anomaly.get('type', 'Unknown'),
                 "description": anomaly.get('description', ''),
-                "impact": anomaly.get('impact', '轻微')
+                "impact": anomaly.get('impact', '未知')
             })
-
-        # 如果没有异常，显示"系统正常"
         if not formatted_anomalies:
+            _err = getattr(self, '_anomaly_fetch_error', None)
             formatted_anomalies = [{
-                "time": datetime.now(),
-                "source": "System",
-                "datatype": "All",
-                "severity": "正常",
-                "type": "状态检查",
-                "description": "当前无质量异常，系统运行正常",
-                "impact": "无"
+                "time": None, "source": "System", "datatype": "All",
+                "severity": "未知" if _err else "正常", "type": "状态检查",
+                "description": (f"异常源不可用: {_err}" if _err
+                                else "异常源已查询,当前无质量异常记录"),
+                "impact": "未知" if _err else "无"
             }]
 
         anomalies_data = formatted_anomalies
@@ -1367,7 +1371,8 @@ class DataQualityMonitorTab(QWidget):
 
         for row, anomaly in enumerate(anomalies_data):
             # 时间
-            time_str = anomaly['time'].strftime("%H:%M:%S")
+            _t = anomaly.get('time')
+            time_str = _t.strftime("%H:%M:%S") if hasattr(_t, 'strftime') else "N/A"
             self.anomaly_table.setItem(row, 0, QTableWidgetItem(time_str))
 
             # 数据源
@@ -1410,9 +1415,9 @@ class DataQualityMonitorTab(QWidget):
         # 只检查UI中显示的质量指标，避免对额外的指标进行告警
         for metric, value in metrics_data.items():
             # 只检查在self.quality_metrics中定义的指标
-            if metric not in self.quality_metrics:
-                continue
-                
+            if metric not in self.quality_metrics or value is None:
+                continue  # 未评估不告警也不当正常, 由状态层披露
+
             if value < self.alert_threshold:
                 alert_info = {
                     'metric': metric,
@@ -1436,9 +1441,9 @@ class DataQualityMonitorTab(QWidget):
         """显示当前质量指标状态"""
         try:
             # 获取当前质量指标
-            current_metrics = {}
-            for key, progress in self.quality_metrics.items():
-                current_metrics[key] = progress.value() / 100.0
+            current_metrics = {k: v for k, v in
+                               getattr(self, '_raw_quality_metrics', {}).items()
+                               if v is not None}
 
             # 显示日志
             _get_logger().info(f"当前质量指标状态: {current_metrics}")
@@ -1462,26 +1467,27 @@ class DataQualityMonitorTab(QWidget):
                 _get_logger().warning("报告生成器未初始化")
                 return
 
-            # 生成简单报告
+            # 生成简单报告: 只用原始实测值, 未评估明示, 数据源状态不编造
+            _raw = getattr(self, '_raw_quality_metrics', {}) or {}
+            def _fmt(k):
+                v = _raw.get(k)
+                return "未评估" if v is None else f"{v:.0%}"
+            _unknown = [k for k in self.quality_metrics if _raw.get(k) is None]
             report_content = f"""
 # 数据质量监控报告
 
 **生成时间**: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}
 
 ## 质量指标概览
-- 数据完整性: {self.quality_metrics['completeness'].value()}%
-- 数据准确性: {self.quality_metrics['accuracy'].value()}%
-- 数据及时性: {self.quality_metrics['timeliness'].value()}%
-- 数据一致性: {self.quality_metrics['consistency'].value()}%
-- 数据有效性: {self.quality_metrics['validity'].value()}%
-- 数据唯一性: {self.quality_metrics['uniqueness'].value()}%
+- 数据完整性: {_fmt('completeness')}
+- 数据准确性: {_fmt('accuracy')}
+- 数据及时性: {_fmt('timeliness')}
+- 数据一致性: {_fmt('consistency')}
+- 数据有效性: {_fmt('validity')}
+- 数据唯一性: {_fmt('uniqueness')}
 
 ## 数据源状态
-- FactorWeave-Quant: 正常
-- Sina: 正常
-- Eastmoney: 正常
-- Tushare: 异常
-- Local: 正常
+- 未在本报告中评估 (见数据源质量表实测结果)
 
 ## 异常统计
 - 今日异常: {self.anomaly_stats['today_anomalies'].text()}
@@ -1489,9 +1495,7 @@ class DataQualityMonitorTab(QWidget):
 - 本月异常: {self.anomaly_stats['month_anomalies'].text()}
 
 ## 建议
-1. 检查Tushare数据源连接
-2. 优化数据及时性
-3. 加强异常监控
+{("1. 以下指标未评估, 先接入真实质量数据: " + ", ".join(_unknown)) if _unknown else "1. 指标均已评估, 按低分项排查"}
             """
 
             self.report_preview.setText(report_content)
@@ -1587,7 +1591,7 @@ class DataQualityMonitorTab(QWidget):
             'enabled': self.monitoring_enabled,
             'interval': self.check_interval,
             'threshold': self.alert_threshold,
-            'quality_scores': {key: progress.value() for key, progress in self.quality_metrics.items()},
+            'quality_scores': dict(getattr(self, '_raw_quality_metrics', {})),  # None=未评估
             'anomaly_count': len(self.anomaly_history_cache)
         }
 
@@ -1672,9 +1676,12 @@ class DataQualityMonitorTab(QWidget):
         """获取真实异常记录（带缓存）"""
         def fetch():
             try:
-                return self.real_data_provider.get_anomaly_records()
+                _r = self.real_data_provider.get_anomaly_records()
+                self._anomaly_fetch_error = None
+                return _r
             except Exception as e:
                 _get_logger().error(f"获取异常记录失败: {e}")
+                self._anomaly_fetch_error = str(e)
                 return []
         return self._get_cached_data('anomaly_records', fetch)
 

@@ -1500,7 +1500,7 @@ class MiddlePanel(BasePanel):
 
         except Exception as e:
             logger.error(f"验证周期和时间范围兼容性失败: {e}")
-            return True  # 出错时默认返回兼容
+            return False  # 校验异常fail-closed,不假设兼容
 
     def _validate_data_count(self, data, time_range: str) -> bool:
         """验证数据量是否与时间范围匹配
@@ -1562,7 +1562,7 @@ class MiddlePanel(BasePanel):
 
         except Exception as e:
             logger.error(f"验证数据量失败: {e}")
-            return True  # 出错时默认返回正常
+            return False  # 校验异常fail-closed,不假设正常
 
     def _on_chart_type_changed(self, chart_type) -> None:
         """处理图表类型变更事件"""

@@ -44,31 +44,31 @@ class MonitoringStatus(Enum):
 class OptimizationMetrics:
     """优化指标数据结构"""
     # 缓存相关指标
-    cache_hit_rate: float = 0.0
-    cache_avg_access_time: float = 0.0
-    cache_memory_usage: float = 0.0
-    cache_preload_hits: int = 0
+    cache_hit_rate: Optional[float] = None  # 未测未知,不以0冒充实测
+    cache_avg_access_time: Optional[float] = None  # 未测未知,不以0冒充实测
+    cache_memory_usage: Optional[float] = None  # 未测未知,不以0冒充实测
+    cache_preload_hits: Optional[int] = None
     
     # 虚拟化相关指标
-    virtualization_render_time: float = 0.0
-    virtualization_chunks_count: int = 0
-    virtualization_quality_level: int = 1
-    virtualization_memory_usage: float = 0.0
+    virtualization_render_time: Optional[float] = None  # 未测未知,不以0冒充实测
+    virtualization_chunks_count: Optional[int] = None
+    virtualization_quality_level: Optional[int] = None
+    virtualization_memory_usage: Optional[float] = None  # 未测未知,不以0冒充实测
     
     # AI推荐相关指标
-    ai_recommendation_count: int = 0
-    ai_confidence_score: float = 0.0
-    ai_user_satisfaction: float = 0.0
+    ai_recommendation_count: Optional[int] = None
+    ai_confidence_score: Optional[float] = None  # 未测未知,不以0冒充实测
+    ai_user_satisfaction: Optional[float] = None  # 未测未知,不以0冒充实测
     
     # 网络相关指标
-    network_latency: float = 0.0
-    network_throughput: float = 0.0
-    network_error_rate: float = 0.0
+    network_latency: Optional[float] = None  # 未测未知,不以0冒充实测
+    network_throughput: Optional[float] = None  # 未测未知,不以0冒充实测
+    network_error_rate: Optional[float] = None  # 未测未知,不以0冒充实测
     
     # 综合指标
-    overall_optimization_score: float = 0.0
-    performance_improvement: float = 0.0
-    resource_efficiency: float = 0.0
+    overall_optimization_score: Optional[float] = None  # 未测未知,不以0冒充实测
+    performance_improvement: Optional[float] = None  # 未测未知,不以0冒充实测
+    resource_efficiency: Optional[float] = None  # 未测未知,不以0冒充实测
     
     # 时间戳
     timestamp: float = field(default_factory=time.time)
@@ -102,7 +102,7 @@ class DeepOptimizationMonitor:
             'total_collections': 0,
             'error_count': 0,
             'last_collection_time': None,
-            'avg_collection_interval': 0.0
+            'avg_collection_interval': None
         }
         
         # 告警阈值
@@ -149,8 +149,10 @@ class DeepOptimizationMonitor:
         )
         self.monitoring_thread.start()
         
-        # 等待线程启动
-        while self.status == MonitoringStatus.STARTING:
+        # 等待线程启动(有界,线程死亡不无限等)
+        for _ in range(100):
+            if self.status != MonitoringStatus.STARTING or not self.monitoring_thread.is_alive():
+                break
             await asyncio.sleep(0.1)
         
         if self.status == MonitoringStatus.RUNNING:
@@ -158,17 +160,17 @@ class DeepOptimizationMonitor:
         else:
             logger.error("❌ 深度优化实时监控启动失败")
     
-    def stop_monitoring(self):
-        """停止监控"""
-        logger.info("停止深度优化实时监控")
-        
-        self.status = MonitoringStatus.STOPPED
+    def stop_monitoring(self, timeout: float = 5.0) -> bool:
+        """停止监控;线程未真结束不报已停止。"""
         self.stop_event.set()
-        
         if self.monitoring_thread and self.monitoring_thread.is_alive():
-            self.monitoring_thread.join(timeout=5.0)
-        
+            self.monitoring_thread.join(timeout=timeout)
+            if self.monitoring_thread.is_alive():
+                logger.error("深度优化实时监控线程超时未停止")
+                return False
+        self.status = MonitoringStatus.STOPPED
         logger.info("深度优化实时监控已停止")
+        return True
     
     def pause_monitoring(self):
         """暂停监控"""
@@ -204,8 +206,9 @@ class DeepOptimizationMonitor:
                 # 计算平均收集间隔
                 if self.stats['total_collections'] > 1:
                     current_interval = time.time() - last_collection_time
+                    _prev = self.stats['avg_collection_interval'] or current_interval
                     self.stats['avg_collection_interval'] = (
-                        (self.stats['avg_collection_interval'] * (self.stats['total_collections'] - 1) + current_interval) /
+                        (_prev * (self.stats['total_collections'] - 1) + current_interval) /
                         self.stats['total_collections']
                     )
                 
@@ -218,8 +221,7 @@ class DeepOptimizationMonitor:
                 if self.status == MonitoringStatus.STARTING:
                     self.status = MonitoringStatus.RUNNING
                 
-                # 等待下一次收集
-                time.sleep(interval_seconds)
+                self.stop_event.wait(interval_seconds)
                 
             except Exception as e:
                 self.stats['error_count'] += 1
@@ -250,12 +252,11 @@ class DeepOptimizationMonitor:
             )
             
             # 更新当前指标
+            _all = {**cache_metrics, **virtual_metrics, **ai_metrics,
+                    **network_metrics, **overall_metrics}
+            _fields = set(OptimizationMetrics.__dataclass_fields__)
             self.current_metrics = OptimizationMetrics(
-                **cache_metrics,
-                **virtual_metrics,
-                **ai_metrics,
-                **network_metrics,
-                **overall_metrics,
+                **{k: v for k, v in _all.items() if k in _fields},
                 timestamp=current_time
             )
             
@@ -268,7 +269,7 @@ class DeepOptimizationMonitor:
             # 记录到统一监控系统
             self._record_to_unified_monitor(self.current_metrics)
             
-            logger.debug(f"收集优化指标完成 - 总体分数: {self.current_metrics.overall_optimization_score:.2f}")
+            logger.debug(f"收集优化指标完成 - 总体分数: {self.current_metrics.overall_optimization_score}")
             
         except Exception as e:
             logger.error(f"收集优化指标失败: {e}")
@@ -289,44 +290,44 @@ class DeepOptimizationMonitor:
                     # 提取关键指标
                     if 'overall' in stats:
                         overall = stats['overall']
-                        metrics['cache_hit_rate'] = overall.get('total_hit_rate', 0.0)
-                        metrics['cache_avg_access_time'] = overall.get('avg_access_time_ms', 0.0)
+                        metrics['cache_hit_rate'] = overall.get('total_hit_rate')
+                        metrics['cache_avg_access_time'] = overall.get('avg_access_time_ms')
                     
                     if 'preload' in stats:
                         preload = stats['preload']
-                        metrics['cache_preload_hits'] = preload.get('hits', 0)
+                        metrics['cache_preload_hits'] = preload.get('hits')
                     
                     # 内存使用情况
                     if 'l1_cache' in stats:
                         l1_stats = stats['l1_cache']
-                        metrics['cache_memory_usage'] = l1_stats.get('memory_usage_mb', 0.0)
+                        metrics['cache_memory_usage'] = l1_stats.get('memory_usage_mb')
                     
                 else:
                     # 如果没有comprehensive_stats方法，使用默认值
                     metrics.update({
-                        'cache_hit_rate': 0.0,
-                        'cache_avg_access_time': 0.0,
-                        'cache_memory_usage': 0.0,
-                        'cache_preload_hits': 0,
+                        'cache_hit_rate': None,
+                        'cache_avg_access_time': None,
+                        'cache_memory_usage': None,
+                        'cache_preload_hits': None,
                         'cache_metrics_source': 'unavailable'
                     })
             else:
                 # 默认缓存指标
                 metrics.update({
-                    'cache_hit_rate': 0.0,
-                    'cache_avg_access_time': 0.0,
-                    'cache_memory_usage': 0.0,
-                    'cache_preload_hits': 0,
+                    'cache_hit_rate': None,
+                    'cache_avg_access_time': None,
+                    'cache_memory_usage': None,
+                    'cache_preload_hits': None,
                     'cache_metrics_source': 'unavailable'
                 })
                 
         except Exception as e:
             logger.warning(f"收集缓存指标失败: {e}")
             metrics.update({
-                'cache_hit_rate': 0.0,
-                'cache_avg_access_time': 0.0,
-                'cache_memory_usage': 0.0,
-                'cache_preload_hits': 0
+                'cache_hit_rate': None,
+                'cache_avg_access_time': None,
+                'cache_memory_usage': None,
+                'cache_preload_hits': None
             })
         
         return metrics
@@ -344,39 +345,38 @@ class DeepOptimizationMonitor:
                     perf_stats = vrenderer.get_performance_stats()
                     
                     metrics.update({
-                        'virtualization_render_time': perf_stats.get('avg_render_time_ms', 0.0),
-                        'virtualization_chunks_count': perf_stats.get('rendered_chunks_count', 0),
-                        'virtualization_quality_level': perf_stats.get('current_quality_level', 1)
+                        'virtualization_render_time': perf_stats.get('avg_render_time_ms'),
+                        'virtualization_chunks_count': perf_stats.get('rendered_chunks_count'),
+                        'virtualization_quality_level': perf_stats.get('current_quality_level')
                     })
                     
                     # 估算内存使用
-                    chunks_count = perf_stats.get('rendered_chunks_count', 0)
-                    metrics['virtualization_memory_usage'] = chunks_count * 2.5  # 假设每个块2.5MB
+                    metrics['virtualization_memory_usage'] = perf_stats.get('memory_usage_mb')  # 无实测未知,不按块数编造
                     
                 else:
                     # 默认虚拟化指标
                     metrics.update({
-                        'virtualization_render_time': 25.0,
-                        'virtualization_chunks_count': 5,
-                        'virtualization_quality_level': 1,
-                        'virtualization_memory_usage': 12.5
+                        'virtualization_render_time': None,
+                        'virtualization_chunks_count': None,
+                        'virtualization_quality_level': None,
+                        'virtualization_memory_usage': None
                     })
             else:
                 # 默认虚拟化指标
                 metrics.update({
-                    'virtualization_render_time': 30.0,
-                    'virtualization_chunks_count': 3,
-                    'virtualization_quality_level': 1,
-                    'virtualization_memory_usage': 7.5
+                    'virtualization_render_time': None,
+                    'virtualization_chunks_count': None,
+                    'virtualization_quality_level': None,
+                    'virtualization_memory_usage': None
                 })
                 
         except Exception as e:
             logger.warning(f"收集虚拟化指标失败: {e}")
             metrics.update({
-                'virtualization_render_time': 0.0,
-                'virtualization_chunks_count': 0,
-                'virtualization_quality_level': 1,
-                'virtualization_memory_usage': 0.0
+                'virtualization_render_time': None,
+                'virtualization_chunks_count': None,
+                'virtualization_quality_level': None,
+                'virtualization_memory_usage': None
             })
         
         return metrics
@@ -394,32 +394,32 @@ class DeepOptimizationMonitor:
                     ai_stats = recommender.get_recommendation_stats()
                     
                     metrics.update({
-                        'ai_recommendation_count': ai_stats.get('total_recommendations', 0),
-                        'ai_confidence_score': ai_stats.get('avg_confidence_score', 0.0),
-                        'ai_user_satisfaction': ai_stats.get('user_satisfaction_rate', 0.0)
+                        'ai_recommendation_count': ai_stats.get('total_recommendations'),
+                        'ai_confidence_score': ai_stats.get('avg_confidence_score'),
+                        'ai_user_satisfaction': ai_stats.get('user_satisfaction_rate')
                     })
                     
                 else:
                     # 无AI统计接口:不编造默认指标
                     metrics.update({
-                        'ai_recommendation_count': 0,
-                        'ai_confidence_score': 0.0,
-                        'ai_user_satisfaction': 0.0
+                        'ai_recommendation_count': None,
+                        'ai_confidence_score': None,
+                        'ai_user_satisfaction': None
                     })
             else:
                 # 无AI推荐器:不编造默认指标
                 metrics.update({
-                    'ai_recommendation_count': 0,
-                    'ai_confidence_score': 0.0,
-                    'ai_user_satisfaction': 0.0
+                    'ai_recommendation_count': None,
+                    'ai_confidence_score': None,
+                    'ai_user_satisfaction': None
                 })
                 
         except Exception as e:
             logger.warning(f"收集AI指标失败: {e}")
             metrics.update({
-                'ai_recommendation_count': 0,
-                'ai_confidence_score': 0.0,
-                'ai_user_satisfaction': 0.0
+                'ai_recommendation_count': None,
+                'ai_confidence_score': None,
+                'ai_user_satisfaction': None
             })
         
         return metrics
@@ -432,24 +432,24 @@ class DeepOptimizationMonitor:
             import psutil
             net_io = psutil.net_io_counters()
             metrics.update({
-                'network_latency': 0.0,
-                'network_throughput': float(net_io.bytes_sent + net_io.bytes_recv),
-                'network_error_rate': 0.0
+                'network_latency': None,  # psutil计数测不出延迟,未知不报0完美
+                'network_throughput': None,  # 累计字节非吞吐率,无时间差未知
+                'network_error_rate': None
             })
         except ImportError:
             logger.warning("psutil不可用，网络指标返回默认零值")
             metrics.update({
-                'network_latency': 0.0,
-                'network_throughput': 0.0,
-                'network_error_rate': 0.0
+                'network_latency': None,  # psutil计数测不出延迟,未知不报0完美
+                'network_throughput': None,
+                'network_error_rate': None
             })
             
         except Exception as e:
             logger.warning(f"收集网络指标失败: {e}")
             metrics.update({
-                'network_latency': 0.0,
-                'network_throughput': 0.0,
-                'network_error_rate': 0.0
+                'network_latency': None,  # psutil计数测不出延迟,未知不报0完美
+                'network_throughput': None,
+                'network_error_rate': None
             })
         
         return metrics
@@ -458,57 +458,46 @@ class DeepOptimizationMonitor:
                                  virtual_metrics: Dict[str, Any],
                                  ai_metrics: Dict[str, Any],
                                  network_metrics: Dict[str, Any]) -> Dict[str, Any]:
-        """计算综合指标"""
-        try:
-            # 计算总体优化分数
-            cache_score = cache_metrics.get('cache_hit_rate', 0.0)
-            render_score = max(0, 1.0 - virtual_metrics.get('virtualization_render_time', 50) / 50)
-            ai_score = ai_metrics.get('ai_confidence_score', 0.0)
-            network_score = max(0, 1.0 - network_metrics.get('network_latency', 100) / 100)
-            
-            # 加权平均计算总体分数
-            weights = {'cache': 0.3, 'render': 0.25, 'ai': 0.25, 'network': 0.2}
-            overall_score = (
-                weights['cache'] * cache_score +
-                weights['render'] * render_score +
-                weights['ai'] * ai_score +
-                weights['network'] * network_score
-            )
-            
-            # 计算性能改进率（基于历史数据的简单计算）
-            performance_improvement = overall_score * 0.8 + 0.1  # 基础改进率
-            
-            # 计算资源效率
-            memory_efficiency = max(0, 1.0 - (
-                cache_metrics.get('cache_memory_usage', 0) +
-                virtual_metrics.get('virtualization_memory_usage', 0)
-            ) / 200.0)  # 假设200MB为最大内存使用
-            
-            network_efficiency = max(0, 1.0 - network_metrics.get('network_error_rate', 0) / 0.01)
+        """综合指标:只对实测分量加权并重归一;全未测=None,不编造改进率。"""
+        import math as _math
+        def _fin(v):
+            return v is not None and _math.isfinite(float(v))
+        parts = []  # (weight, score)
+        if _fin(cache_metrics.get('cache_hit_rate')):
+            parts.append((0.3, max(0.0, min(1.0, float(cache_metrics['cache_hit_rate'])))))
+        if _fin(virtual_metrics.get('virtualization_render_time')):
+            parts.append((0.25, max(0.0, 1.0 - float(virtual_metrics['virtualization_render_time']) / 50)))
+        if _fin(ai_metrics.get('ai_confidence_score')):
+            parts.append((0.25, max(0.0, min(1.0, float(ai_metrics['ai_confidence_score'])))))
+        if _fin(network_metrics.get('network_latency')):
+            parts.append((0.2, max(0.0, 1.0 - float(network_metrics['network_latency']) / 100)))
+        overall_score = (sum(w * sc for w, sc in parts) / sum(w for w, _ in parts)) if parts else None
+        # 资源效率:内存与错误率都实测才算
+        mem = [cache_metrics.get('cache_memory_usage'), virtual_metrics.get('virtualization_memory_usage')]
+        err = network_metrics.get('network_error_rate')
+        if all(_fin(v) for v in mem) and _fin(err):
+            memory_efficiency = max(0.0, 1.0 - (float(mem[0]) + float(mem[1])) / 200.0)
+            network_efficiency = max(0.0, 1.0 - float(err) / 0.01)
             resource_efficiency = (memory_efficiency + network_efficiency) / 2.0
-            
-            return {
-                'overall_optimization_score': overall_score,
-                'performance_improvement': performance_improvement,
-                'resource_efficiency': resource_efficiency
-            }
-            
-        except Exception as e:
-            logger.warning(f"计算综合指标失败: {e}")
-            return {
-                'overall_optimization_score': 0.0,
-                'performance_improvement': 0.0,
-                'resource_efficiency': 0.0
-            }
-    
+        else:
+            resource_efficiency = None
+        return {
+            'overall_optimization_score': overall_score,
+            'performance_improvement': None,  # 无基线对照未知,不编造基础改进率
+            'resource_efficiency': resource_efficiency
+        }
+
     def _record_to_unified_monitor(self, metrics: OptimizationMetrics):
         """记录指标到统一监控系统"""
         try:
             if not self.unified_monitor:
                 return
             
+            def _rec(name, value, cat, typ, description):
+                if value is not None:  # 未测不记录0污染监控
+                    self.unified_monitor.record_metric(name, value, cat, typ, description=description)
             # 记录缓存相关指标
-            self.unified_monitor.record_metric(
+            _rec(
                 "deep_opt_cache_hit_rate",
                 metrics.cache_hit_rate,
                 PerformanceCategory.CACHE,
@@ -516,7 +505,7 @@ class DeepOptimizationMonitor:
                 description="深度优化缓存命中率"
             )
             
-            self.unified_monitor.record_metric(
+            _rec(
                 "deep_opt_cache_access_time",
                 metrics.cache_avg_access_time,
                 PerformanceCategory.CACHE,
@@ -525,7 +514,7 @@ class DeepOptimizationMonitor:
             )
             
             # 记录虚拟化相关指标
-            self.unified_monitor.record_metric(
+            _rec(
                 "deep_opt_virtual_render_time",
                 metrics.virtualization_render_time,
                 PerformanceCategory.UI,
@@ -534,7 +523,7 @@ class DeepOptimizationMonitor:
             )
             
             # 记录AI推荐相关指标
-            self.unified_monitor.record_metric(
+            _rec(
                 "deep_opt_ai_confidence",
                 metrics.ai_confidence_score,
                 PerformanceCategory.ALGORITHM,
@@ -543,7 +532,7 @@ class DeepOptimizationMonitor:
             )
             
             # 记录网络相关指标
-            self.unified_monitor.record_metric(
+            _rec(
                 "deep_opt_network_latency",
                 metrics.network_latency,
                 PerformanceCategory.NETWORK,
@@ -552,7 +541,7 @@ class DeepOptimizationMonitor:
             )
             
             # 记录综合指标
-            self.unified_monitor.record_metric(
+            _rec(
                 "deep_opt_overall_score",
                 metrics.overall_optimization_score,
                 PerformanceCategory.SYSTEM,
@@ -569,7 +558,7 @@ class DeepOptimizationMonitor:
             metrics = self.current_metrics
             
             # 检查缓存告警
-            if metrics.cache_hit_rate < self.alert_thresholds['cache_hit_rate_min']:
+            if metrics.cache_hit_rate is not None and metrics.cache_hit_rate < self.alert_thresholds['cache_hit_rate_min']:
                 self._trigger_alert(
                     "low_cache_hit_rate",
                     {
@@ -580,7 +569,7 @@ class DeepOptimizationMonitor:
                 )
             
             # 检查渲染时间告警
-            if metrics.virtualization_render_time > self.alert_thresholds['render_time_max']:
+            if metrics.virtualization_render_time is not None and metrics.virtualization_render_time > self.alert_thresholds['render_time_max']:
                 self._trigger_alert(
                     "high_render_time",
                     {
@@ -591,7 +580,7 @@ class DeepOptimizationMonitor:
                 )
             
             # 检查网络延迟告警
-            if metrics.network_latency > self.alert_thresholds['network_latency_max']:
+            if metrics.network_latency is not None and metrics.network_latency > self.alert_thresholds['network_latency_max']:
                 self._trigger_alert(
                     "high_network_latency",
                     {
@@ -602,7 +591,7 @@ class DeepOptimizationMonitor:
                 )
             
             # 检查AI置信度告警
-            if metrics.ai_confidence_score < self.alert_thresholds['ai_confidence_min']:
+            if metrics.ai_confidence_score is not None and metrics.ai_confidence_score < self.alert_thresholds['ai_confidence_min']:
                 self._trigger_alert(
                     "low_ai_confidence",
                     {
@@ -613,7 +602,7 @@ class DeepOptimizationMonitor:
                 )
             
             # 检查总体优化分数告警
-            if metrics.overall_optimization_score < self.alert_thresholds['optimization_score_min']:
+            if metrics.overall_optimization_score is not None and metrics.overall_optimization_score < self.alert_thresholds['optimization_score_min']:
                 self._trigger_alert(
                     "low_optimization_score",
                     {

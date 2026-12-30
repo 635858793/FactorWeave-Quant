@@ -10,6 +10,7 @@ from typing import Optional, Dict, Any
 from enum import Enum
 
 from loguru import logger
+import math
 
 from core.plugin_types import AssetType
 
@@ -50,7 +51,7 @@ class MarketCapResult:
         if self.market_cap is not None:
             return f"MarketCapResult({self.market_cap:.2f} {self.unit})"
         else:
-            return f"MarketCapResult({self.alternative_metric}={self.alternative_value:.2f})"
+            return f"MarketCapResult({self.alternative_metric}={self.alternative_value})"
 
 
 class MarketCapCalculator(ABC):
@@ -117,20 +118,20 @@ class StockMarketCapCalculator(MarketCapCalculator):
             MarketCapResult: 市值计算结果
         """
         try:
-            if price <= 0:
+            if price is None or not math.isfinite(float(price)) or price <= 0:
                 return MarketCapResult()
             
             total_shares = additional_data.get('total_shares')
             circulating_shares = additional_data.get('circulating_shares')
             
-            if total_shares and total_shares > 0:
+            if total_shares and math.isfinite(float(total_shares)) and total_shares > 0:
                 market_cap = price * total_shares
                 logger.debug(f"股票市值计算: {price} × {total_shares} = {market_cap}")
                 return MarketCapResult(market_cap=market_cap, unit="CNY")
-            elif circulating_shares and circulating_shares > 0:
+            elif circulating_shares and math.isfinite(float(circulating_shares)) and circulating_shares > 0:
                 market_cap = price * circulating_shares
                 logger.debug(f"股票流通市值计算: {price} × {circulating_shares} = {market_cap}")
-                return MarketCapResult(market_cap=market_cap, unit="CNY")
+                return MarketCapResult(market_cap=None, alternative_metric='circulating_market_cap', alternative_value=market_cap, unit="CNY")
             else:
                 logger.warning("缺少股本数据，无法计算股票市值")
                 return MarketCapResult()
@@ -166,20 +167,20 @@ class CryptoMarketCapCalculator(MarketCapCalculator):
             MarketCapResult: 市值计算结果
         """
         try:
-            if price <= 0:
+            if price is None or not math.isfinite(float(price)) or price <= 0:
                 return MarketCapResult()
             
             total_supply = additional_data.get('total_supply')
             circulating_supply = additional_data.get('circulating_supply')
             
-            if total_supply and total_supply > 0:
+            if total_supply and math.isfinite(float(total_supply)) and total_supply > 0:
                 market_cap = price * total_supply
                 logger.debug(f"加密货币市值计算: {price} × {total_supply} = {market_cap}")
                 return MarketCapResult(market_cap=market_cap, unit="USD")
-            elif circulating_supply and circulating_supply > 0:
+            elif circulating_supply and math.isfinite(float(circulating_supply)) and circulating_supply > 0:
                 market_cap = price * circulating_supply
                 logger.debug(f"加密货币流通市值计算: {price} × {circulating_supply} = {market_cap}")
-                return MarketCapResult(market_cap=market_cap, unit="USD")
+                return MarketCapResult(market_cap=None, alternative_metric='circulating_market_cap', alternative_value=market_cap, unit="USD")
             else:
                 logger.warning("缺少供应量数据，无法计算加密货币市值")
                 return MarketCapResult()
@@ -215,7 +216,7 @@ class FundMarketCapCalculator(MarketCapCalculator):
             MarketCapResult: 市值计算结果
         """
         try:
-            if price <= 0:
+            if price is None or not math.isfinite(float(price)) or price <= 0:
                 return MarketCapResult()
             
             total_units = additional_data.get('total_units')
@@ -257,7 +258,7 @@ class FuturesMarketCapCalculator(MarketCapCalculator):
             MarketCapResult: 返回持仓量作为替代指标
         """
         try:
-            open_interest = additional_data.get('open_interest', 0)
+            open_interest = additional_data.get('open_interest')  # 缺失=None不编造0
             logger.debug(f"期货持仓量: {open_interest}")
             return MarketCapResult(
                 alternative_metric='open_interest',
@@ -294,7 +295,7 @@ class ForexMarketCapCalculator(MarketCapCalculator):
             MarketCapResult: 返回交易量作为替代指标
         """
         try:
-            volume = additional_data.get('volume', 0)
+            volume = additional_data.get('volume')  # 缺失=None不编造0
             logger.debug(f"外汇交易量: {volume}")
             return MarketCapResult(
                 alternative_metric='volume',

@@ -76,7 +76,7 @@ class EnhancedSignal(BaseSignal):
         # 增强信号特有属性
         self.signal_history: List[Tuple[datetime, int]] = []  # 历史信号
         self.last_signal = 0      # 上一个信号
-        self.market_regime = "neutral"  # 市场状态
+        self.market_regime = "unknown"
         self.volatility = 0.0     # 市场波动率
         self._prev_macd_state = None  # MACD先前交叉状态: True=金叉, False=死叉, None=初始
         self._prev_ma_state = None    # MA先前交叉状态: True=金叉, False=死叉, None=初始
@@ -118,10 +118,14 @@ class EnhancedSignal(BaseSignal):
             latest_features = features[-1:] if len(features) > 1 else features
             prediction = self.ml_model.predict_proba(latest_features)[:, 1]
             
+            self.last_ml_error = None
+            self.last_ml_degraded = False
             return prediction[-1] if prediction[-1] > self.get_param("ml_threshold") else 0.0
             
         except Exception as e:
-            logger.warning(f"机器学习信号计算错误: {str(e)}")
+            self.last_ml_error = str(e)
+            self.last_ml_degraded = True
+            logger.warning(f"机器学习信号计算错误(降级,非真中性): {str(e)}")
             return 0.0
 
     def _prepare_ml_features(self, data: pd.DataFrame) -> Optional[np.ndarray]:
@@ -211,7 +215,7 @@ class EnhancedSignal(BaseSignal):
         if self.get_param("enable_ml") and self.ml_model and n:
             final[-1] += self._calculate_ml_signal(data) * ml_w
         self._last_regime = ("bullish" if rel[-1] > ts else
-                             "bearish" if rel[-1] < -ts else "neutral") if n and not np.isnan(rel[-1]) else "neutral"
+                             "bearish" if rel[-1] < -ts else "neutral") if n and not np.isnan(rel[-1]) else "unknown"
         return final
 
     def _calculate(self, data: pd.DataFrame, record=None) -> float:
@@ -219,7 +223,7 @@ class EnhancedSignal(BaseSignal):
             return 0.0
         series = self._signal_series(data)
         signal_strength = float(series[-1])
-        self.market_regime = getattr(self, '_last_regime', 'neutral')
+        self.market_regime = getattr(self, '_last_regime', 'unknown')
         self.volatility = self._calculate_volatility_pandas(data)
         timestamp = data.index[-1]
         thr = float(self.get_param("min_signal_strength", 0.4))

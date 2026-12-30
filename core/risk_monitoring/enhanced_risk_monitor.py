@@ -160,6 +160,8 @@ class EnhancedRiskMonitor:
 
         # 监控状态
         self.is_monitoring = False
+        self.last_monitor_error = None
+        self.last_unknown_count = 0
 
         # 预测缓存
         self._prediction_cache = {}  # 预测结果缓存
@@ -293,10 +295,14 @@ class EnhancedRiskMonitor:
                 if self.alert_system and risk_metrics:
                     try:
                         system_alerts = self.alert_system.check_risk_alerts(risk_metrics)
+                        self.last_unknown_count = getattr(self.alert_system, 'last_unknown_count', 0)
+                        for _sa in system_alerts or []:
+                            self.alert_queue.put(_sa)
                         if system_alerts:
                             logger.info(f"RiskAlertSystem 检测到 {len(system_alerts)} 个业务风险预警")
                     except Exception as alert_error:
-                        logger.warning(f"RiskAlertSystem 检查失败: {alert_error}")
+                        self.last_monitor_error = f"RiskAlertSystem 检查失败: {alert_error}"
+                        logger.warning(self.last_monitor_error)
 
                 # 智能分析风险
                 analyzed_metrics = self._analyze_risk_metrics(risk_metrics)
@@ -327,6 +333,7 @@ class EnhancedRiskMonitor:
                 time.sleep(self.monitoring_interval)
 
             except Exception as e:
+                self.last_monitor_error = f"风险监控循环出错: {e}"
                 logger.error(f"风险监控循环出错: {e}")
                 time.sleep(self.monitoring_interval)
 
@@ -350,7 +357,6 @@ class EnhancedRiskMonitor:
                         'cpu_usage': round(cpu_percent / 100.0, 4),
                         'memory_usage': round(memory.percent / 100.0, 4),
                         'disk_usage': round(disk.percent / 100.0, 4),
-                        'network_latency': 0
                     }
                 }
             except ImportError:
@@ -362,6 +368,7 @@ class EnhancedRiskMonitor:
             return base_metrics
 
         except Exception as e:
+            self.last_monitor_error = f"收集风险指标失败: {e}"
             logger.error(f"收集风险指标失败: {e}")
             return {}
 
@@ -369,9 +376,10 @@ class EnhancedRiskMonitor:
         """分析风险指标"""
         analyzed_metrics = []
 
-        try:
-            for category, metrics in raw_metrics.items():
-                for metric_name, value in metrics.items():
+        _errors = []
+        for category, metrics in (raw_metrics or {}).items():
+            for metric_name, value in (metrics or {}).items():
+                try:
                     # 获取自适应阈值
                     threshold = self._get_adaptive_threshold(metric_name, value)
 
@@ -395,12 +403,17 @@ class EnhancedRiskMonitor:
                     )
 
                     analyzed_metrics.append(metric)
-
-            return analyzed_metrics
-
-        except Exception as e:
-            logger.error(f"分析风险指标失败: {e}")
-            return []
+                except Exception as e:
+                    _errors.append(f"{category}.{metric_name}: {e}")
+                    logger.error(f"分析风险指标失败(跳过坏指标): {category}.{metric_name}: {e}")
+        if _errors:
+            self.last_monitor_error = "; ".join(_errors)
+        elif not analyzed_metrics:
+            # 采集为空(未启动/psutil失败)同样未评估, 不静默空转
+            self.last_monitor_error = "风险指标全部未评估(采集为空)"
+        else:
+            self.last_monitor_error = None  # 成功轮次清零, 不永久报旧错
+        return analyzed_metrics
 
     def _get_cached_prediction(self, prediction_type: str, cache_key: str):
         """获取缓存的预测结果"""
@@ -464,6 +477,7 @@ class EnhancedRiskMonitor:
 
         except Exception as e:
             logger.error(f"预测风险趋势失败: {e}")
+            self.last_monitor_error = f"预测风险趋势失败(未评估): {e}"
             return predictions
 
     def _detect_risk_anomalies(self, metrics: List[RiskMetric]) -> List[RiskMetric]:
@@ -515,6 +529,7 @@ class EnhancedRiskMonitor:
 
         except Exception as e:
             logger.error(f"检测风险异常失败: {e}")
+            self.last_monitor_error = f"检测风险异常失败(未评估): {e}"
             return []
 
     def _generate_intelligent_alerts(self, metrics: List[RiskMetric],
@@ -551,7 +566,15 @@ class EnhancedRiskMonitor:
 
         except Exception as e:
             logger.error(f"生成智能预警失败: {e}")
-            return []
+            self.last_monitor_error = f"生成智能预警失败: {e}"
+            alerts.append(RiskAlert(
+                id=f"internal_error_{int(datetime.now().timestamp())}",
+                title="风险预警生成失败(未评估)",
+                message=f"智能预警生成异常, 已保留此前告警: {e}",
+                level=RiskLevel.HIGH, priority=AlertPriority.CRITICAL,
+                category=RiskCategory.SYSTEM_RISK if hasattr(RiskCategory, 'SYSTEM_RISK') else list(RiskCategory)[0],
+                metrics=list(metrics or [])))
+            return alerts
 
     def _create_high_risk_alert(self, high_risk_metrics: List[RiskMetric]) -> Optional[RiskAlert]:
         """创建高风险预警"""
@@ -749,7 +772,11 @@ class EnhancedRiskMonitor:
 
     def _calculate_risk_level(self, value: float, threshold: float) -> RiskLevel:
         """计算风险级别"""
-        ratio = value / threshold if threshold != 0 else 0
+        import math as _m
+        if value is None or threshold is None or not _m.isfinite(float(value)) \
+                or not _m.isfinite(float(threshold)) or float(threshold) <= 0:
+            return RiskLevel.EXTREME  # 未知不报极低风险,fail-closed
+        ratio = value / threshold
 
         if ratio >= 2.0:
             return RiskLevel.EXTREME
@@ -769,11 +796,11 @@ class EnhancedRiskMonitor:
         try:
             history = self._get_metric_history(metric_name, limit=5)
             if len(history) < 2:
-                return "stable"
-
-            recent_values = [h['value'] for h in history[-3:]]
+                return "unknown"
+            recent_values = [h['value'] for h in history[-3:]
+                             if h.get('value') is not None]
             if len(recent_values) < 2:
-                return "stable"
+                return "unknown"
 
             # 简单趋势计算
             if recent_values[-1] > recent_values[0] * 1.1:
@@ -785,7 +812,7 @@ class EnhancedRiskMonitor:
 
         except Exception as e:
             logger.error(f"计算趋势失败: {e}")
-            return "stable"
+            return "unknown"
 
     def _calculate_confidence(self, metric_name: str, value: float) -> float:
         """计算置信度"""
@@ -823,7 +850,7 @@ class EnhancedRiskMonitor:
             RiskLevel.EXTREME: 1.0
         }
 
-        return level_scores.get(metric.level, 0.5) * metric.confidence
+        return level_scores.get(metric.level, 1.0) * metric.confidence  # 未知等级按最高
 
 
     def _check_alert_escalation(self, metric_name: str, current_level: RiskLevel) -> RiskLevel:
@@ -972,6 +999,7 @@ class EnhancedRiskMonitor:
 
         except Exception as e:
             logger.error(f"保存风险指标失败: {e}")
+            self.last_monitor_error = f"保存风险指标失败: {e}"
 
     def _save_alerts(self, alerts: List[RiskAlert]):
         """保存风险预警"""
@@ -1005,6 +1033,7 @@ class EnhancedRiskMonitor:
 
         except Exception as e:
             logger.error(f"保存风险预警失败: {e}")
+            self.last_monitor_error = f"保存风险预警失败: {e}"
 
     def get_current_risk_status(self) -> Dict[str, Any]:
         """获取当前风险状态"""
@@ -1040,13 +1069,21 @@ class EnhancedRiskMonitor:
                     'total_metrics': len(recent_metrics),
                     'active_alerts': active_alerts,
                     'risk_distribution': risk_distribution,
-                    'last_update': datetime.now().isoformat(),
+                    # 空表=未评估; last_update 用最近指标时刻, 无则 None
+                    'assessed': len(recent_metrics) > 0,
+                    'last_monitor_error': getattr(self, 'last_monitor_error', None),
+                    'last_unknown_count': getattr(self, 'last_unknown_count', 0),
+                    'last_update': max((str(m[4]) for m in recent_metrics),
+                                       default=None),
                     'adaptive_thresholds_count': len(self.adaptive_thresholds)
                 }
 
         except Exception as e:
             logger.error(f"获取风险状态失败: {e}")
-            return {'error': str(e)}
+            self.last_monitor_error = f"获取风险状态失败: {e}"
+            return {'error': str(e), 'assessed': False,
+                    'last_monitor_error': self.last_monitor_error,
+                    'risk_distribution': {}, 'monitoring_status': 'unknown'}
 
     def get_latest_risk_metrics(self) -> Dict[str, float]:
         """获取最新风险指标数值"""
@@ -1068,7 +1105,8 @@ class EnhancedRiskMonitor:
                 return metrics
         except Exception as e:
             logger.error(f"获取最新风险指标失败: {e}")
-            return {}
+            self.last_monitor_error = f"获取最新风险指标失败: {e}"
+            return None
 
     def get_risk_alerts(self, hours: int = 24, resolved: bool = False) -> List[Dict[str, Any]]:
         """获取风险预警"""
@@ -1093,7 +1131,8 @@ class EnhancedRiskMonitor:
 
         except Exception as e:
             logger.error(f"获取风险预警失败: {e}")
-            return []
+            self.last_monitor_error = f"获取风险预警失败: {e}"
+            return None
 
     def resolve_alert(self, alert_id: str, resolution_action: str = "") -> bool:
         """解决预警"""
@@ -1136,7 +1175,8 @@ class EnhancedRiskMonitor:
 
         except Exception as e:
             logger.error(f"获取风险情景失败: {e}")
-            return []
+            self.last_monitor_error = f"获取风险情景失败: {e}"
+            return None
 
     def assess_portfolio_risk(self, portfolio_data: Dict[str, Any]) -> Dict[str, Any]:
         """
@@ -1149,12 +1189,25 @@ class EnhancedRiskMonitor:
             风险评估结果
         """
         try:
+            # 数据缺失与真空仓必须区分:缺字段=未知,不得判LOW建议加仓
+            if not isinstance(portfolio_data, dict) or 'positions' not in portfolio_data or portfolio_data.get('positions') is None:
+                return {'risk_score': None, 'risk_level': 'UNKNOWN',
+                        'assessed': False, 'error': 'positions缺失,组合风险未评估'}
             portfolio_value = portfolio_data.get('portfolio_value', 0)
             positions = portfolio_data.get('positions', [])
+            if not positions:
+                if not portfolio_value:
+                    return {'risk_score': None, 'risk_level': 'UNKNOWN', 'assessed': False,
+                            'error': '空持仓且总资产未知,无法区分真空仓与数据缺失'}
+                return {'risk_score': 0.0, 'risk_level': 'LOW', 'assessed': True,
+                        'empty_portfolio': True, 'portfolio_value': portfolio_value,
+                        'total_position_value': 0.0, 'concentration_risk': 0.0,
+                        'volatility_risk': 0.0, 'liquidity_risk': 0.0,
+                        'recommendations': ['当前空仓(现金),市场风险为零;是否建仓属投资决策,非风险建议']}
 
             # 计算基本风险指标
             total_position_value = sum(pos['quantity'] * pos['price'] for pos in positions)
-            concentration_risk = self._calculate_concentration_risk(positions)
+            concentration_risk = self._calculate_concentration_risk(positions, total_assets=portfolio_value)
             volatility_risk = self._calculate_volatility_risk(positions)
             liquidity_risk = self._calculate_liquidity_risk(positions)
 
@@ -1176,26 +1229,31 @@ class EnhancedRiskMonitor:
                 'total_position_value': total_position_value,
                 'concentration_risk': concentration_risk,
                 'volatility_risk': volatility_risk,
+                'volatility_basis': ('time_series' if any(
+                    (pos.get('returns_history') or pos.get('daily_returns'))
+                    and len(pos.get('returns_history') or pos.get('daily_returns')) >= 5
+                    for pos in positions) else 'unassessed_max_risk'),
                 'liquidity_risk': liquidity_risk,
-                'recommendations': self._generate_portfolio_recommendations(risk_score, positions)
+                'recommendations': self._generate_portfolio_recommendations(risk_score, positions, assessed=(volatility_risk < 1.0 and liquidity_risk < 1.0))
             }
 
         except Exception as e:
             logger.error(f"投资组合风险评估失败: {e}")
             return {
-                'risk_score': 0.5,
+                'risk_score': None,  # 未知不补中性0.5
                 'risk_level': "UNKNOWN",
                 'error': str(e)
             }
 
-    def _calculate_concentration_risk(self, positions: List[Dict]) -> float:
+    def _calculate_concentration_risk(self, positions: List[Dict],
+                                      total_assets: float = None) -> float:
         """计算集中度风险"""
         if not positions:
             return 0.0
 
         total_value = sum(abs(pos['quantity'] * pos['price']) for pos in positions)
-        # 分母用总资产(含现金); 未知时退持仓市值并明示口径差异
-        denom = self._total_assets if getattr(self, '_total_assets', None) else total_value
+        # 分母只用本次评估总资产:读旧同步状态会跨账户跨时间串用稀释集中度
+        denom = total_assets if total_assets else total_value
         if not denom:
             return 0.0
         max_position_ratio = max(abs(pos['quantity'] * pos['price']) / denom for pos in positions)
@@ -1204,57 +1262,47 @@ class EnhancedRiskMonitor:
         return min(max_position_ratio * 2, 1.0)
 
     def _calculate_volatility_risk(self, positions: List[Dict]) -> float:
-        """计算波动性风险（基于价格收益率）"""
-        if len(positions) <= 1:
-            return 1.0
+        """波动风险:只认单票时序收益历史。
 
-        prices = []
+        此前拿不同股票当日收益/价格水平做截面std冒充时序波动:
+        持仓越分散截面离散越大反而报高波动,同涨同跌报零波动,方向全反。
+        无时序历史=未评估,返回最高风险1.0,不编造。
+        """
+        weighted_vol = 0.0
+        total_weight = 0.0
         for pos in positions:
-            if 'price' in pos and 'daily_return' in pos:
-                prices.append(pos['daily_return'])
-            elif 'price' in pos:
-                prices.append(pos['price'])
-
-        if len(prices) <= 1:
+            hist = pos.get('returns_history') or pos.get('daily_returns')
+            if not hist or len(hist) < 5:
+                continue
+            arr = np.array([float(x) for x in hist if x is not None], dtype=float)
+            arr = arr[np.isfinite(arr)]
+            if len(arr) < 5:
+                continue
+            weight = abs(float(pos.get('quantity', 0) or 0) * float(pos.get('price', 0) or 0))
+            if weight <= 0:
+                continue
+            weighted_vol += float(np.std(arr, ddof=1)) * weight
+            total_weight += weight
+        if total_weight <= 0:
             return 1.0
-
-        if any(isinstance(p, (int, float)) and abs(p) < 0.5 for p in prices):
-            returns = np.array(prices, dtype=float)
-        else:
-            price_arr = np.array(prices, dtype=float)
-            returns = np.diff(price_arr) / (price_arr[:-1] + 1e-10)
-            if len(returns) < 2:
-                return 1.0
-
-        volatility = float(np.std(returns, ddof=1))
-        return min(volatility / 0.02, 1.0)
+        return min((weighted_vol / total_weight) / 0.02, 1.0)
 
     def _calculate_liquidity_risk(self, positions: List[Dict]) -> float:
-        """计算流动性风险
-
-        基于持仓数据的流动性风险评估：
-        - 优先使用 turnover_ratio 等真实流动性指标
-        - 若无真实指标，使用持仓数量作为代理变量（数量越大流动性风险越高）
-        - 限制：此简化方法不能完全替代真实的市场流动性数据
-        """
+        """流动性风险:只认真实换手/成交量;自有持股数量与流动性无关
+        (停牌小仓曾判低风险、大盘大仓判满风险),无真实指标=未评估最高风险。"""
         if not positions:
             return 0.0
-
+        risks = []
         for pos in positions:
-            if 'turnover_ratio' in pos:
-                avg_turnover = np.mean([p.get('turnover_ratio', 0) for p in positions])
-                return max(0.0, min(1.0, 1.0 - avg_turnover))
+            if pos.get('turnover_ratio') is not None:
+                risks.append(max(0.0, min(1.0, 1.0 - float(pos['turnover_ratio']))))
+            elif pos.get('volume'):
+                risks.append(max(0.0, min(1.0, 1.0 - float(pos['volume']) / 1e8)))
+            else:
+                risks.append(1.0)
+        return float(max(risks))
 
-            if 'volume' in pos:
-                avg_volume = np.mean([p.get('volume', 0) for p in positions])
-                if avg_volume > 0:
-                    return max(0.0, min(1.0, 1.0 - avg_volume / 1e8))
-
-        total_quantity = sum(pos['quantity'] for pos in positions)
-        avg_quantity = total_quantity / len(positions)
-        return min(avg_quantity / 10000, 1.0)
-
-    def _generate_portfolio_recommendations(self, risk_score: float, positions: List[Dict]) -> List[str]:
+    def _generate_portfolio_recommendations(self, risk_score: float, positions: List[Dict], assessed: bool = True) -> List[str]:
         """生成投资组合建议"""
         recommendations = []
 
@@ -1264,10 +1312,12 @@ class EnhancedRiskMonitor:
         elif risk_score >= 0.5:
             recommendations.append("风险适中，建议定期监控")
             recommendations.append("可考虑适度分散投资")
-        else:
+        elif assessed:
             recommendations.append("风险较低，可考虑适度增加收益性资产")
+        else:
+            recommendations.append("部分风险未评估,不作加仓类建议")
 
-        if len(positions) < 3:
+        if 0 < len(positions) < 3:
             recommendations.append("建议增加投资品种以分散风险")
 
         return recommendations
@@ -1285,30 +1335,45 @@ class EnhancedRiskMonitor:
         try:
             violations = []
             warnings = []
+            unknown = []
+
+            # 缺失 != 确认空仓/零值: 未传持仓或组合价值时该规则未评估
+            if 'positions' not in data or data.get('positions') is None:
+                unknown.append('positions')
+                positions = []
+            else:
+                positions = data['positions']
+            if data.get('portfolio_value') is None:
+                unknown.append('portfolio_value')
+                portfolio_value = None
+            else:
+                portfolio_value = data['portfolio_value']
 
             # 检查投资组合价值规则
-            portfolio_value = data.get('portfolio_value', 0)
-            if portfolio_value > 10000000:  # 1000万以上高风险
-                violations.append({
-                    'rule': 'portfolio_value_limit',
-                    'message': '投资组合价值过高',
-                    'severity': 'HIGH'
-                })
-            elif portfolio_value > 5000000:  # 500万以上中风险
-                warnings.append({
-                    'rule': 'portfolio_value_warning',
-                    'message': '投资组合价值较高，建议关注',
-                    'severity': 'MEDIUM'
-                })
+            if portfolio_value is not None:
+                if portfolio_value > 10000000:  # 1000万以上高风险
+                    violations.append({
+                        'rule': 'portfolio_value_limit',
+                        'message': '投资组合价值过高',
+                        'severity': 'HIGH'
+                    })
+                elif portfolio_value > 5000000:  # 500万以上中风险
+                    warnings.append({
+                        'rule': 'portfolio_value_warning',
+                        'message': '投资组合价值较高，建议关注',
+                        'severity': 'MEDIUM'
+                    })
 
             # 检查持仓集中度规则
-            positions = data.get('positions', [])
             if positions:
                 from core.quant_rules import risk_limits as _rl
                 _lim = _rl('live')
                 total_value = sum(abs(pos['quantity'] * pos['price']) for pos in positions)
                 denom = data.get('total_assets') or getattr(self, '_total_assets', None) or total_value
-                if denom > 0:
+                if total_value <= 0 or denom <= 0:
+                    # 持仓非空但市值全零/未知: 集中度未评估, 不得PASS
+                    unknown.append('position_market_value')
+                else:
                     max_position_ratio = max(abs(pos['quantity'] * pos['price']) / denom for pos in positions)
                     if max_position_ratio > _lim['max_single_position_ratio']:
                         violations.append({
@@ -1323,31 +1388,37 @@ class EnhancedRiskMonitor:
                             'severity': 'MEDIUM'
                         })
 
-            # 检查持仓数量规则
-            if len(positions) < 3:
+            # 检查持仓数量规则 (仅持仓已确认时)
+            if 'positions' not in unknown and len(positions) < 3:
                 warnings.append({
                     'rule': 'diversification_warning',
                     'message': '持仓品种过少，建议增加分散投资',
                     'severity': 'LOW'
                 })
 
+            assessed = not unknown
             return {
                 'violations': violations,
                 'warnings': warnings,
                 'total_violations': len(violations),
                 'total_warnings': len(warnings),
-                'risk_score': len(violations) * 0.7 + len(warnings) * 0.3,
-                'status': 'VIOLATION' if violations else ('WARNING' if warnings else 'PASS')
+                'risk_score': (min(1.0, len(violations) * 0.7 + len(warnings) * 0.3)
+                               if assessed else None),
+                'assessed': assessed,
+                'unknown': unknown,
+                'status': ('VIOLATION' if violations else
+                           'UNKNOWN' if unknown else
+                           ('WARNING' if warnings else 'PASS'))
             }
 
         except Exception as e:
             logger.error(f"风险规则检查失败: {e}")
             return {
-                'violations': [],
+                'violations': [{'type': 'internal_error', 'message': f'风险规则检查失败: {e}'}],
                 'warnings': [],
-                'total_violations': 0,
+                'total_violations': 1,
                 'total_warnings': 0,
-                'risk_score': 0.0,
+                'risk_score': None,
                 'status': 'ERROR',
                 'error': str(e)
             }

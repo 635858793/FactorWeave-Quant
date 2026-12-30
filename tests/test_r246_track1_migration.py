@@ -348,6 +348,7 @@ def test_import_tdx_formula_regression():
     """PatternCategory 缺失（NameError 被吞）+ category.value（AttributeError 被吞）修复回归"""
     pm = PatternManager()
     unique_name = f"r246_tdx_test_{int(time.time())}"
+    cleanup_errors = []
     try:
         ok = pm.import_tdx_formula(unique_name, "C > O")
         assert ok, "import_tdx_formula 仍失败（PatternCategory/.value 未修复）"
@@ -365,5 +366,8 @@ def test_import_tdx_formula_regression():
             with db.get_connection() as conn:
                 cur = conn.cursor()
                 cur.execute("DELETE FROM pattern_types WHERE english_name = ?", (unique_name,))
-        except Exception:
-            pass
+                cur.execute("SELECT COUNT(*) FROM pattern_types WHERE english_name = ?", (unique_name,))
+                assert cur.fetchone()[0] == 0, "清理后测试数据仍残留"
+        except Exception as e:
+            cleanup_errors.append(repr(e))
+    assert not cleanup_errors, f"测试数据清理失败(污染存量库): {cleanup_errors}"

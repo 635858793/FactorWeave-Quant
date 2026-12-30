@@ -87,9 +87,11 @@ class RouteResult:
     primary_source: DataSource
     fallback_sources: List[DataSource]
     route_reason: str
-    confidence_score: float = 0.0
+    confidence_score: float = None  # 先验不是置信度,恒None;评分见route_score
+    route_score: float = 0.0
+    route_score_source: str = 'prior_unverified'
     estimated_latency_ms: int = None  # None=未实测
-    cache_available: bool = False
+    cache_available: bool = None  # None=未探测未知,不以日期启发式冒充实测
     metadata: Dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> Dict[str, Any]:
@@ -101,8 +103,9 @@ class RouteResult:
             'primary_source': self.primary_source.value,
             'fallback_sources': [s.value for s in self.fallback_sources],
             'route_reason': self.route_reason,
-            'confidence_score': self.confidence_score,
-            'route_score': self.confidence_score,
+            'confidence_score': None,
+            'route_score': self.route_score,
+            'route_score_source': self.route_score_source,
             'route_score_calibrated': False,
             'estimated_latency_ms': self.estimated_latency_ms,
             'cache_available': self.cache_available,
@@ -126,6 +129,14 @@ class DataSourceInfo:
     cost_per_request: float = 0.0
     rate_limit: Optional[int] = None
     metadata: Dict[str, Any] = field(default_factory=dict)
+    prior_success_rate: float = None
+    prior_avg_response_time_ms: int = None
+    prior_quality_score: float = None
+
+    def __post_init__(self):
+        if self.prior_success_rate is None: self.prior_success_rate = self.success_rate
+        if self.prior_avg_response_time_ms is None: self.prior_avg_response_time_ms = self.avg_response_time_ms
+        if self.prior_quality_score is None: self.prior_quality_score = self.quality_score
 
 
 class DataRouter:
@@ -381,9 +392,11 @@ class DataRouter:
                 primary_source=selected_sources[0],
                 fallback_sources=selected_sources[1:] if len(selected_sources) > 1 else [],
                 route_reason=f"策略: {request.strategy.value}, 资产: {asset_type.value}",
-                confidence_score=self._calculate_confidence_score(selected_sources),
+                route_score=self._calculate_confidence_score(selected_sources),
+                route_score_source=self._route_score_source(selected_sources),
                 estimated_latency_ms=self._estimate_latency(selected_sources[0]),
-                cache_available=self._check_cache_availability(request)
+                cache_available=self._check_cache_availability(request),
+                metadata={'created_at': datetime.now().isoformat()}
             )
 
             # 缓存结果
@@ -401,12 +414,15 @@ class DataRouter:
 
     def _generate_cache_key(self, request: DataRequest) -> str:
         """生成缓存键"""
+        # 迭代71: 键含日期/字段/limit,hash()进程随机改确定性拼接
         key_parts = [
             request.symbol,
             request.data_type.value if request.data_type else "none",
             request.frequency,
             request.strategy.value,
-            str(hash(tuple(request.preferred_sources) if request.preferred_sources else ()))
+            str(request.start_date), str(request.end_date),
+            ",".join(request.fields or []), str(request.limit),
+            ",".join(s.value for s in (request.preferred_sources or [])),
         ]
         return "|".join(key_parts)
 
@@ -456,30 +472,27 @@ class DataRouter:
     def _select_fastest_sources(self, candidates: List[DataSource]) -> List[DataSource]:
         """选择最快的数据源"""
         with self._router_lock:
-            sorted_sources = sorted(
-                candidates,
-                key=lambda s: self._data_sources[s].avg_response_time_ms
-            )
+            sorted_sources = sorted(candidates, key=lambda s: (
+                self._data_sources[s].response_samples == 0,
+                self._data_sources[s].avg_response_time_ms if self._data_sources[s].response_samples
+                else self._data_sources[s].prior_avg_response_time_ms))
         return sorted_sources
 
     def _select_most_reliable_sources(self, candidates: List[DataSource]) -> List[DataSource]:
         """选择最可靠的数据源"""
         with self._router_lock:
-            sorted_sources = sorted(
-                candidates,
-                key=lambda s: self._data_sources[s].success_rate,
-                reverse=True
-            )
+            sorted_sources = sorted(candidates, key=lambda s: (
+                self._data_sources[s].health_samples > 0,
+                self._data_sources[s].success_rate if self._data_sources[s].health_samples
+                else self._data_sources[s].prior_success_rate), reverse=True)
         return sorted_sources
 
     def _select_highest_quality_sources(self, candidates: List[DataSource]) -> List[DataSource]:
         """选择质量最高的数据源"""
         with self._router_lock:
-            sorted_sources = sorted(
-                candidates,
-                key=lambda s: self._data_sources[s].quality_score,
-                reverse=True
-            )
+            # quality无实测字段,全为先验排序(结果route_score_source标注prior_unverified)
+            sorted_sources = sorted(candidates,
+                key=lambda s: self._data_sources[s].prior_quality_score, reverse=True)
         return sorted_sources
 
     def _select_load_balanced_sources(self, candidates: List[DataSource]) -> List[DataSource]:
@@ -500,8 +513,15 @@ class DataRouter:
         # 按可靠性排序，作为故障转移序列
         return self._select_most_reliable_sources(candidates)
 
+    def _route_score_source(self, sources) -> str:
+        if sources:
+            info = self._data_sources.get(sources[0])
+            if info is not None and info.health_samples:
+                return 'measured_success_x_prior_quality_uncalibrated'
+        return 'prior_unverified'
+
     def _calculate_confidence_score(self, sources: List[DataSource]) -> float:
-        """路由先验评分(未校准,非置信度概率);零样本仍为先验权重"""
+        """路由评分(未校准,非置信度);success实测优先,quality恒先验"""
         if not sources:
             return 0.0
 
@@ -509,8 +529,8 @@ class DataRouter:
         with self._router_lock:
             if primary_source in self._data_sources:
                 source_info = self._data_sources[primary_source]
-                return (source_info.success_rate * 0.6 +
-                        source_info.quality_score * 0.4)
+                _succ = source_info.success_rate if source_info.health_samples else source_info.prior_success_rate
+                return (_succ * 0.6 + source_info.prior_quality_score * 0.4)
 
         return 0.0  # 未知源不编造中等置信
 
@@ -522,13 +542,12 @@ class DataRouter:
                 return info.avg_response_time_ms
         return None
 
-    def _check_cache_availability(self, request: DataRequest) -> bool:
-        """检查缓存可用性"""
-        # 简单实现：历史数据有缓存，实时数据无缓存
+    def _check_cache_availability(self, request: DataRequest):
+        """缓存可用性(迭代71: 无真实缓存探测通道返None未知;
+        此前按日期启发式报True,从未缓存也宣称可用)"""
         if request.data_type in [DataType.REAL_TIME_QUOTE, DataType.TRADE_TICK]:
             return False
-
-        return request.end_date is None or request.end_date < date.today()
+        return None
 
     def _update_route_stats(self, request: DataRequest, result: RouteResult):
         """更新路由统计"""
@@ -538,7 +557,7 @@ class DataRouter:
             self._route_stats[route_key] = {
                 'total_requests': 0,
                 'source_usage': {},
-                'avg_confidence': 0.0,
+                'avg_route_score': 0.0,
                 'last_updated': datetime.now().isoformat()
             }
 
@@ -553,9 +572,9 @@ class DataRouter:
 
         # 更新平均置信度
         alpha = 0.1
-        stats['avg_confidence'] = (
-            alpha * result.confidence_score +
-            (1 - alpha) * stats['avg_confidence']
+        stats['avg_route_score'] = (
+            alpha * (result.route_score or 0.0) +
+            (1 - alpha) * stats.get('avg_route_score', 0.0)
         )
 
         stats['last_updated'] = datetime.now().isoformat()
@@ -585,14 +604,14 @@ class DataRouter:
                     'is_available': info.is_available if info.last_check_time is not None else None,  # 未探活=未验证
                     'verified': info.last_check_time is not None,
                     'success_rate': info.success_rate if info.health_samples else None,
-                    'prior_success_rate': info.success_rate,
+                    'prior_success_rate': info.prior_success_rate,
                     'success_rate_measured': info.health_samples > 0,
                     'health_samples': info.health_samples,
                     'avg_response_time_ms': info.avg_response_time_ms if info.response_samples else None,
-                    'prior_avg_response_time_ms': info.avg_response_time_ms,
+                    'prior_avg_response_time_ms': info.prior_avg_response_time_ms,
                     'response_samples': info.response_samples,
                     'quality_score': None,
-                    'prior_quality_score': info.quality_score,
+                    'prior_quality_score': info.prior_quality_score,
                     'supported_assets': [at.value for at in info.asset_types],
                     'supported_data_types': [dt.value for dt in info.data_types],
                     'last_check_time': info.last_check_time.isoformat() if info.last_check_time else None
@@ -625,7 +644,8 @@ class DataRouter:
                     primary_source=DataSource.CUSTOM,
                     fallback_sources=[],
                     route_reason=f"路由失败: {str(e)}",
-                    confidence_score=0.0
+                    route_score=0.0,
+                    route_score_source='no_route'
                 )
                 results.append(error_result)
 

@@ -63,8 +63,11 @@ class IntelligentSignalCalculatorOptimized:
             (信号类型, 调整后置信度, 信号原因说明)
         """
         try:
+            import math as _math
+            if confidence is None or not _math.isfinite(float(confidence)):
+                return SignalType.NEUTRAL, None, "置信度未评估,不编造信号"
             if not self._validate_input(kdata, index):
-                return base_signal, confidence, "输入数据无效，使用原始信号"
+                return SignalType.NEUTRAL, None, "输入数据无效,未评估"
             
             if trend_info is None:
                 cache_key = self._get_cache_key(kdata, index)
@@ -85,7 +88,7 @@ class IntelligentSignalCalculatorOptimized:
             return final_signal, adjusted_confidence, reason
             
         except Exception as e:
-            return base_signal, confidence, f"信号计算异常: {str(e)}"
+            return SignalType.NEUTRAL, None, f"信号计算异常未评估: {str(e)}"
     
     def _validate_input(self, kdata: pd.DataFrame, index: int) -> bool:
         """验证输入数据"""
@@ -143,18 +146,18 @@ class IntelligentSignalCalculatorOptimized:
     def _analyze_trend(self, kdata: pd.DataFrame, index: int) -> Dict[str, Any]:
         """分析趋势（优化版）"""
         if index < self.trend_period:
-            return {'trend': 'unknown', 'strength': 0.0, 'direction': 'sideways'}
+            return {'trend': 'unknown', 'strength': None, 'direction': 'unknown'}
         
         try:
             recent_data = kdata.iloc[index-self.trend_period:index+1]
             close = recent_data['close'].values
             
-            if len(close) == 0 or np.any(np.isnan(close)):
-                return {'trend': 'unknown', 'strength': 0.0, 'direction': 'sideways'}
+            if len(close) == 0 or not np.all(np.isfinite(close)):
+                return {'trend': 'unknown', 'strength': None, 'direction': 'unknown'}
             
             sma20 = float(np.mean(close))
             
-            sma60 = sma20
+            sma60 = None
             if index >= 60:
                 sma60_data = kdata['close'].iloc[max(0, index-60):index+1].values
                 if len(sma60_data) > 0 and not np.any(np.isnan(sma60_data)):
@@ -220,7 +223,7 @@ class IntelligentSignalCalculatorOptimized:
     def _analyze_position(self, kdata: pd.DataFrame, index: int) -> Dict[str, Any]:
         """分析形态出现的位置（优化版）"""
         if index < self.support_resistance_period:
-            return {'position': 'unknown', 'near_support': False, 'near_resistance': False}
+            return {'position': 'unknown', 'near_support': None, 'near_resistance': None}
         
         try:
             recent_data = kdata.iloc[index-self.support_resistance_period:index+1]
@@ -229,10 +232,10 @@ class IntelligentSignalCalculatorOptimized:
             close = recent_data['close'].values
             
             if len(high) == 0 or len(low) == 0 or len(close) == 0:
-                return {'position': 'unknown', 'near_support': False, 'near_resistance': False}
+                return {'position': 'unknown', 'near_support': None, 'near_resistance': None}
             
             if np.any(np.isnan(high)) or np.any(np.isnan(low)) or np.any(np.isnan(close)):
-                return {'position': 'unknown', 'near_support': False, 'near_resistance': False}
+                return {'position': 'unknown', 'near_support': None, 'near_resistance': None}
             
             resistance = float(np.max(high))
             support = float(np.min(low))
@@ -265,7 +268,7 @@ class IntelligentSignalCalculatorOptimized:
             }
             
         except Exception as e:
-            return {'position': 'unknown', 'near_support': False, 'near_resistance': False}
+            return {'position': 'unknown', 'near_support': None, 'near_resistance': None}
     
     def _get_pattern_intrinsic_signal(self, pattern_name: str, pattern_category: str) -> SignalType:
         """获取形态的内在信号属性"""
@@ -309,7 +312,7 @@ class IntelligentSignalCalculatorOptimized:
         reasons = []
         adjusted_confidence = confidence
         
-        trend = trend_info.get('trend', 'sideways')
+        trend = trend_info.get('trend', 'unknown')
         trend_strength = trend_info.get('strength', 0.0)
         
         position = position_info.get('position', 'unknown')
@@ -317,7 +320,11 @@ class IntelligentSignalCalculatorOptimized:
         near_resistance = position_info.get('near_resistance', False)
         
         final_signal = pattern_signal
-        
+        if trend not in ('uptrend', 'downtrend', 'sideways'):
+            reasons.append("趋势未评估,不叙述为横盘震荡")
+            adjusted_confidence = adjusted_confidence * 0.7
+            trend = 'unknown'
+
         if pattern_signal == SignalType.SELL:
             if trend == 'uptrend':
                 if near_resistance:
@@ -334,10 +341,10 @@ class IntelligentSignalCalculatorOptimized:
                 reasons.append("顺应趋势，信号增强")
             else:
                 if near_resistance:
-                    reasons.append("看跌形态出现在横盘震荡的阻力位")
+                    reasons.append("看跌形态出现在横盘震荡的阻力位" if trend == 'sideways' else "看跌形态出现在阻力位(趋势未评估)")
                     adjusted_confidence = min(adjusted_confidence * 1.1, 1.0)
                 else:
-                    reasons.append("看跌形态出现在横盘震荡中")
+                    reasons.append("看跌形态出现在横盘震荡中" if trend == 'sideways' else "看跌形态(趋势未评估)")
         
         elif pattern_signal == SignalType.BUY:
             if trend == 'downtrend':
@@ -355,10 +362,10 @@ class IntelligentSignalCalculatorOptimized:
                 reasons.append("顺应趋势，信号增强")
             else:
                 if near_support:
-                    reasons.append("看涨形态出现在横盘震荡的支撑位")
+                    reasons.append("看涨形态出现在横盘震荡的支撑位" if trend == 'sideways' else "看涨形态出现在支撑位(趋势未评估)")
                     adjusted_confidence = min(adjusted_confidence * 1.1, 1.0)
                 else:
-                    reasons.append("看涨形态出现在横盘震荡中")
+                    reasons.append("看涨形态出现在横盘震荡中" if trend == 'sideways' else "看涨形态(趋势未评估)")
         
         else:
             reasons.append("中性形态，需结合其他指标判断")
@@ -371,7 +378,10 @@ class IntelligentSignalCalculatorOptimized:
                 adjusted_confidence = adjusted_confidence * 0.7
                 reasons.append("中性形态在下降趋势阻力位，倾向卖出")
         
-        adjusted_confidence = min(1.0, max(0.1, adjusted_confidence))
+        import math as _math
+        if adjusted_confidence is None or not _math.isfinite(float(adjusted_confidence)):
+            return SignalType.NEUTRAL, None, "置信度未评估"
+        adjusted_confidence = min(1.0, max(0.0, adjusted_confidence))
         
         reason_text = "; ".join(reasons) if reasons else "基于形态特征和上下文综合判断"
         

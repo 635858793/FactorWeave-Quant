@@ -32,13 +32,42 @@ class StockScreener:
         self.data_manager = data_manager
         # log_manager已迁移到Loguru
 
+    @staticmethod
+    def _freshness(kdata, params, as_of=None):
+        """新鲜度门(三腿共用): 无日期/NaT/乱序/未来/超限 fail-closed。
+        返回 (ok, bar_date_str, stale_days)。max_stale_days 钳 [0,30]。"""
+        try:
+            max_stale = int((params or {}).get('max_stale_days', 10))
+        except Exception:
+            max_stale = 10
+        max_stale = max(0, min(30, max_stale))
+        if kdata is None or kdata.empty:
+            return False, None, None
+        if 'date' in kdata.columns:
+            dates = pd.to_datetime(kdata['date'], errors='coerce')
+        elif isinstance(kdata.index, pd.DatetimeIndex):
+            dates = pd.Series(kdata.index)
+        else:
+            return False, None, None
+        dates = dates.reset_index(drop=True)
+        if not len(dates) or dates.isna().any() or not dates.is_monotonic_increasing:
+            return False, None, None
+        last = pd.Timestamp(dates.iloc[-1]).normalize()
+        ref = (pd.Timestamp(as_of).normalize() if as_of is not None
+               else pd.Timestamp.now().normalize())
+        stale = (ref - last).days
+        if stale < 0 or stale > max_stale:
+            return False, str(last.date()), stale
+        return True, str(last.date()), stale
+
     def screen_stocks(self,
                       strategy_type: str,
                       template: str,
                       technical_params: Dict[str, Any],
                       fundamental_params: Dict[str, Any],
-                      capital_params: Dict[str, Any]) -> pd.DataFrame:
-        """筛选股票
+                      capital_params: Dict[str, Any],
+                      as_of=None) -> pd.DataFrame:
+        """筛选股票(as_of 截面日:技术面按日截断,基本面/资金无PIT源拒绝)
 
         Args:
             strategy_type: 策略类型
@@ -51,23 +80,29 @@ class StockScreener:
             筛选结果DataFrame
         """
         try:
-            # 获取股票列表
+            # 获取股票列表:DataFrame须抽code列,迭代列名会静默空结果
             stock_list = self.data_manager.get_stock_list()
+            if hasattr(stock_list, 'columns'):
+                if 'code' not in stock_list.columns:
+                    raise ValueError('股票列表缺code列,契约不符')
+                stock_list = stock_list['code'].astype(str).tolist()
 
             # 根据策略类型选择筛选方法
             if strategy_type == "技术指标筛选":
                 results = self.screen_by_technical(
-                    stock_list, technical_params)
+                    stock_list, technical_params, as_of=as_of)
             elif strategy_type == "基本面筛选":
                 results = self.screen_by_fundamental(
-                    stock_list, fundamental_params)
+                    stock_list, fundamental_params, as_of=as_of)
             elif strategy_type == "资金流向筛选":
-                results = self.screen_by_capital(stock_list, capital_params)
-            else:  # 综合筛选
+                results = self.screen_by_capital(stock_list, capital_params, as_of=as_of)
+            elif strategy_type in ("综合筛选", "综合", None, ""):
                 results = self.screen_by_all(stock_list,
                                              technical_params,
                                              fundamental_params,
-                                             capital_params)
+                                             capital_params, as_of=as_of)
+            else:
+                raise ValueError(f'未知筛选策略: {strategy_type!r}')
 
             # 根据模板进一步筛选
             if template:
@@ -75,11 +110,13 @@ class StockScreener:
 
             return results
 
+        except ValueError:
+            raise  # PIT拒绝不吞成空结果冒充无股票入选
         except Exception as e:
             logger.error(f"筛选股票失败: {str(e)}")
             return pd.DataFrame()
 
-    def screen_by_technical(self, stock_list: List[str], params: Dict[str, Any]) -> pd.DataFrame:
+    def screen_by_technical(self, stock_list: List[str], params: Dict[str, Any], as_of=None) -> pd.DataFrame:
         """技术指标筛选，使用新的指标系统"""
         results = []
 
@@ -111,9 +148,20 @@ class StockScreener:
         for stock in stock_list:
             try:
                 kdata = self.data_manager.get_kdata(stock)
+                if as_of is not None and not kdata.empty:
+                    _cut = pd.Timestamp(as_of)
+                    if 'date' in kdata.columns:
+                        kdata = kdata[pd.to_datetime(kdata['date']) <= _cut]
+                    elif isinstance(kdata.index, pd.DatetimeIndex):
+                        kdata = kdata[kdata.index <= _cut]
+                    else:
+                        continue  # 无日期列无法截断,拒绝冒充截面
                 if kdata.empty or len(kdata) < 30:
                     logger.info(
                         f"股票 {stock} K线数据为空或不足30根，跳过。")
+                    continue
+                _ok, _bar_date, _stale = self._freshness(kdata, params, as_of)
+                if not _ok:
                     continue
 
                 # 计算常用指标
@@ -154,18 +202,15 @@ class StockScreener:
                     if x is None:
                         return None
                     if isinstance(x, pd.Series):
-                        return x.dropna().iloc[-1] if not x.dropna().empty else None
+                        _v = x.iloc[-1] if len(x) else None
+                        return None if _v is None or pd.isna(_v) else _v  # 尾部NaN不取任意旧值
                     if isinstance(x, pd.DataFrame):
                         # 取第一个非空列的最后一个值
-                        for col in x.columns:
-                            col_data = x[col].dropna()
-                            if not col_data.empty:
-                                return col_data.iloc[-1]
-                        return None
+                        _v = x.iloc[-1, 0] if len(x) and len(x.columns) else None
+                        return None if _v is None or pd.isna(_v) else _v
                     if isinstance(x, (list, np.ndarray)):
-                        arr = np.array(x)
-                        arr = arr[~np.isnan(arr)]
-                        return arr[-1] if arr.size > 0 else None
+                        arr = np.array(x, dtype=float)
+                        return arr[-1] if arr.size and not np.isnan(arr[-1]) else None
                     return x
 
                 # 增加日志，便于排查
@@ -194,7 +239,9 @@ class StockScreener:
                                 'pb': info['pb'],
                                 'roe': info['roe'],
                                 'main_force': self.get_main_force(stock),
-                                'north_money': self.get_north_money(stock)
+                                'north_money': self.get_north_money(stock),
+                                'bar_date': _bar_date,
+                                'stale_days': _stale
                             })
                     except Exception as e:
                         logger.warning(
@@ -211,8 +258,8 @@ class StockScreener:
 
     def screen_by_fundamental(self,
                               stock_list: List[str],
-                              params: Dict[str, Any]) -> pd.DataFrame:
-        """基本面筛选
+                              params: Dict[str, Any], as_of=None) -> pd.DataFrame:
+        """基本面筛选(当前快照,无PIT;as_of历史截面拒绝)
 
         Args:
             stock_list: 股票列表
@@ -221,6 +268,8 @@ class StockScreener:
         Returns:
             筛选结果DataFrame
         """
+        if as_of is not None:
+            raise ValueError('基本面筛选无PIT历史源,as_of截面拒绝(防前视)')
         results = []
 
         all_info = self.data_manager.get_stock_list()
@@ -245,8 +294,9 @@ class StockScreener:
         for code in qualified_codes:
             try:
                 kdata = self.data_manager.get_kdata(code)
-                if kdata.empty:
-                    continue
+                _ok, _bar_date, _stale = self._freshness(kdata, params)
+                if not _ok or len(kdata) < 2:
+                    continue  # 旧K线价格不得冒充当前基本面截面
                 info = qualified.loc[code].to_dict()
                 results.append({
                     'code': code,
@@ -258,7 +308,9 @@ class StockScreener:
                     'pb': info['pb'],
                     'roe': info['roe'],
                     'main_force': self.get_main_force(code),
-                    'north_money': self.get_north_money(code)
+                    'north_money': self.get_north_money(code),
+                    'bar_date': _bar_date,
+                    'stale_days': _stale
                 })
 
             except Exception as e:
@@ -270,8 +322,8 @@ class StockScreener:
 
     def screen_by_capital(self,
                           stock_list: List[str],
-                          params: Dict[str, Any]) -> pd.DataFrame:
-        """资金流向筛选
+                          params: Dict[str, Any], as_of=None) -> pd.DataFrame:
+        """资金流向筛选(当前快照,无PIT;as_of历史截面拒绝)
 
         Args:
             stock_list: 股票列表
@@ -280,6 +332,8 @@ class StockScreener:
         Returns:
             筛选结果DataFrame
         """
+        if as_of is not None:
+            raise ValueError('资金流向筛选无PIT历史源,as_of截面拒绝(防前视)')
         results = []
 
         for stock in stock_list:
@@ -288,13 +342,16 @@ class StockScreener:
                     stock, params['main_force_days'])
                 north_money = self.get_north_money(stock, params['north_days'])
 
+                if main_force is None or north_money is None:
+                    continue  # 未知不冒充净流入0参与阈值
                 if (main_force >= params['main_force_amount'] and
                         north_money >= params['north_amount']):
                     info = self.data_manager.get_stock_info(stock)
                     if not info:
                         continue
                     kdata = self.data_manager.get_kdata(stock)
-                    if kdata.empty:
+                    _ok, _bar_date, _stale = self._freshness(kdata, params)
+                    if not _ok or len(kdata) < 2:
                         continue
                     results.append({
                         'code': stock,
@@ -306,7 +363,9 @@ class StockScreener:
                         'pb': info.get('pb'),
                         'roe': info.get('roe'),
                         'main_force': main_force,
-                        'north_money': north_money
+                        'north_money': north_money,
+                        'bar_date': _bar_date,
+                        'stale_days': _stale
                     })
 
             except Exception as e:
@@ -320,8 +379,8 @@ class StockScreener:
                       stock_list: List[str],
                       technical_params: Dict[str, Any],
                       fundamental_params: Dict[str, Any],
-                      capital_params: Dict[str, Any]) -> pd.DataFrame:
-        """综合筛选
+                      capital_params: Dict[str, Any], as_of=None) -> pd.DataFrame:
+        """综合筛选(任一命中并集,非交集;语义待主人确认)
 
         Args:
             stock_list: 股票列表
@@ -334,10 +393,10 @@ class StockScreener:
         """
         # 分别进行筛选
         technical_results = self.screen_by_technical(
-            stock_list, technical_params)
+            stock_list, technical_params, as_of=as_of)
         fundamental_results = self.screen_by_fundamental(
-            stock_list, fundamental_params)
-        capital_results = self.screen_by_capital(stock_list, capital_params)
+            stock_list, fundamental_params, as_of=as_of)
+        capital_results = self.screen_by_capital(stock_list, capital_params, as_of=as_of)
 
         # 合并结果
         results = pd.concat(
@@ -371,6 +430,8 @@ class StockScreener:
         elif template == "动量策略":
             # 筛选连续上涨的股票
             results = results[results['change'] > 0]
+        else:
+            raise ValueError(f"未知筛选模板: {template!r}")
 
         return results
 
@@ -434,7 +495,7 @@ class StockScreener:
         else:  # "<="
             return rsi.iloc[-1] <= value
 
-    def get_main_force(self, stock: str, days: int = 5) -> float:
+    def get_main_force(self, stock: str, days: int = 5):  # None=未知,不编0
         """获取主力资金净流入
 
         Args:
@@ -447,17 +508,17 @@ class StockScreener:
         try:
             # 获取资金流向数据
             capital_flow = self.data_manager.get_capital_flow(stock)
-            if capital_flow.empty:
-                return 0
+            if capital_flow is None or capital_flow.empty:
+                return None
 
             # 计算最近days天的净流入
             return capital_flow['main_force'].tail(days).sum()
 
         except Exception as e:
             logger.warning(f"获取主力资金失败: {str(e)}")
-            return 0
+            return None
 
-    def get_north_money(self, stock: str, days: int = 5) -> float:
+    def get_north_money(self, stock: str, days: int = 5):  # None=未知,不编0
         """获取北向资金净流入
 
         Args:
@@ -470,15 +531,15 @@ class StockScreener:
         try:
             # 获取北向资金数据
             north_money = self.data_manager.get_north_money(stock)
-            if north_money.empty:
-                return 0
+            if north_money is None or north_money.empty:
+                return None
 
             # 计算最近days天的净流入
             return north_money['amount'].tail(days).sum()
 
         except Exception as e:
             logger.warning(f"获取北向资金失败: {str(e)}")
-            return 0
+            return None
 
     def save_strategy(self, strategy_type: str, conditions: dict, template_name: str = None):
         """保存选股策略

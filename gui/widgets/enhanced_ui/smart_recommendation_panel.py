@@ -115,17 +115,17 @@ class RecommendationCard(QFrame):
         header_layout.addStretch()
 
         # 修改：推荐评分字体从14降至11，尺寸从40x25降至35x22
-        score = self.recommendation_data.get('score', 0)
-        self.score_label = QLabel(f"{score:.1f}")
+        score = self.recommendation_data.get('score')
+        self.score_label = QLabel(f"{score:.1f}" if isinstance(score,(int,float)) else "N/A")
         self.score_label.setFont(QFont("Arial", 11, QFont.Bold))
         self.score_label.setAlignment(Qt.AlignCenter)
         self.score_label.setMinimumSize(35, 22)
         self.score_label.setMaximumSize(35, 22)
 
         # 根据评分设置颜色
-        if score >= 8.0:
+        if isinstance(score,(int,float)) and score >= 8.0:
             self.score_label.setStyleSheet("background-color: #27AE60; color: white; border-radius: 12px;")
-        elif score >= 6.0:
+        elif isinstance(score,(int,float)) and score >= 6.0:
             self.score_label.setStyleSheet("background-color: #F39C12; color: white; border-radius: 12px;")
         else:
             self.score_label.setStyleSheet("background-color: #E74C3C; color: white; border-radius: 12px;")
@@ -414,7 +414,7 @@ class SmartRecommendationPanel(QWidget):
         layout = QHBoxLayout(panel)
 
         # 推荐状态
-        self.recommendation_status = QLabel("● 推荐引擎运行中")
+        self.recommendation_status = QLabel("○ 推荐引擎状态未知/未检测")
         self.recommendation_status.setStyleSheet("color: green; font-weight: bold; font-size: 12px;")
         layout.addWidget(self.recommendation_status)
 
@@ -1254,7 +1254,7 @@ class SmartRecommendationPanel(QWidget):
             
             # 创建推荐参数
             params = {
-                'user_id': user_id,
+                'user_ids': [user_id] if user_id else [],
                 'context': context,
                 'stock_codes': []
             }
@@ -1410,7 +1410,7 @@ class SmartRecommendationPanel(QWidget):
                 card_data = {
                     'title': recommendation.get('title', '未知推荐'),
                     'description': recommendation.get('description', ''),
-                    'score': recommendation.get('score', 0.0),
+                    'score': recommendation.get('score'),
                     'type': 'hybrid',
                     'source': recommendation.get('source', 'unknown'),
                     'data': recommendation
@@ -1460,10 +1460,10 @@ class SmartRecommendationPanel(QWidget):
             # 这里可以更新某个状态显示区域，显示当前选中的推荐详情
             # 例如更新状态栏或某个信息面板
             title = recommendation_data.get('title', '未知推荐')
-            score = recommendation_data.get('score', 0)
+            score = recommendation_data.get('score')
             rec_type = recommendation_data.get('type', 'unknown')
-            
-            logger.info(f"当前选中推荐: {title}, 评分: {score:.1f}, 类型: {rec_type}")
+            _ss = f"{score:.1f}" if isinstance(score,(int,float)) else "N/A"
+            logger.info(f"当前选中推荐: {title}, 评分: {_ss}, 类型: {rec_type}")
             
         except Exception as e:
             logger.error(f"更新推荐详情显示失败: {e}")
@@ -1564,7 +1564,7 @@ class SmartRecommendationPanel(QWidget):
             
             # 创建预热参数
             params = {
-                'user_id': user_id,
+                'user_ids': [user_id] if user_id else [],
                 'context': context,
                 'stock_codes': []
             }
@@ -3233,8 +3233,8 @@ class SmartRecommendationPanel(QWidget):
             # 显示推荐类型、评分和未校准评分
             info_label = QLabel(
                 f"类型: {recommendation_data.get('type', 'unknown').upper()} | "
-                f"评分: {recommendation_data.get('score', 0):.1f} | "
-                f"未校准评分: {(recommendation_data.get('agreement_score') or recommendation_data.get('score') or 0):.3f}"
+                f"评分: {recommendation_data.get('score') if recommendation_data.get('score') is not None else 'N/A'} | "
+                f"未校准评分: {recommendation_data.get('agreement_score') if recommendation_data.get('agreement_score') is not None else 'N/A'}"
             )
             info_label.setFont(QFont("Arial", 10))
             layout.addWidget(info_label)

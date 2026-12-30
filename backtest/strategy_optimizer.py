@@ -190,7 +190,18 @@ class StrategyParameterOptimizer:
                 raise ValueError(f"不支持的优化方法: {config.method}")
             
             run.results = results
-            run.status = "completed"
+            total = getattr(run, 'total_iterations', 0) or 0
+            failed = max(0, total - len(results)) if total else (0 if results else 1)
+            run.failed_combinations = failed
+            run.total_combinations = total
+            if not results:
+                run.status = "failed"
+                run.error_message = f"全部 {total} 个参数组合失败/空网格,无可用结果"
+            elif failed:
+                run.status = "partial"
+                run.error_message = f"{failed}/{total} 个参数组合失败,结果为部分集"
+            else:
+                run.status = "completed"
             run.progress = 1.0
             
             if results:
@@ -361,6 +372,7 @@ class StrategyParameterOptimizer:
         """贝叶斯优化：使用统一 BayesianOptimizer 模块（GP+EI+GP重置+最近邻降级）"""
         from core.optimization import BayesianOptimizer, AcquisitionFunction
 
+        run.total_iterations = config.max_iterations
         specs = self._param_grid_to_specs(param_grid)
         if not specs:
             self.logger.warning("贝叶斯优化: 参数网格为空")
@@ -455,7 +467,8 @@ class StrategyParameterOptimizer:
           factory(data, warmup_bars=n)  -- first n rows are warmup prefix,
                                            score only the tail
           factory(data, score_start=idx) -- rows before idx are warmup
-          factory(data, **kwargs)        -- receives both kwargs
+        **kwargs-only factories are NOT trusted: receiving kwargs does
+        not prove tail-only scoring (ignored kwargs score warmup as OOS).
         A plain factory(data) cannot tell warmup from scored bars, so
         feeding it a warmup prefix would silently score in-sample bars
         as OOS; walk_forward_optimization refuses that combination.
@@ -468,9 +481,6 @@ class StrategyParameterOptimizer:
             return "warmup_bars"
         if "score_start" in params:
             return "score_start"
-        if any(p.kind is inspect.Parameter.VAR_KEYWORD
-               for p in params.values()):
-            return "kwargs"
         return None
 
     def _make_objective(self, factory, data_slice, warmup_bars: int,
@@ -479,9 +489,6 @@ class StrategyParameterOptimizer:
             return factory(data_slice, warmup_bars=warmup_bars)
         if mode == "score_start":
             return factory(data_slice, score_start=warmup_bars)
-        if mode == "kwargs":
-            return factory(data_slice, warmup_bars=warmup_bars,
-                           score_start=warmup_bars)
         return factory(data_slice)
 
     @staticmethod
@@ -573,8 +580,17 @@ class StrategyParameterOptimizer:
                 "in-sample warmup prefix as OOS. Update the factory or "
                 "pass warmup_bars=0 for cold-start scoring.")
 
+        # 单序列校验:面板(code-major)行切分会用未来截面选参评过去
+        if hasattr(data, 'columns') and 'code' in data.columns \
+                and data['code'].nunique() > 1:
+            raise ValueError('walk_forward 只接受单标的序列,面板须按日期切分')
+        _idx = getattr(data, 'index', None)
+        if _idx is not None and len(_idx) > 1:
+            if not _idx.is_monotonic_increasing or _idx.has_duplicates:
+                raise ValueError('walk_forward 数据索引须严格递增且唯一')
         results: Dict[str, Any] = {
             "windows": [],
+            "skipped_windows": 0,
             "oos_performance": [],
             "optimized_params": [],
             "aggregate_metrics": {},
@@ -602,6 +618,7 @@ class StrategyParameterOptimizer:
                 "from overlapping window returns")
 
         total_bars = len(data)
+        _oos_positions = set()
         start_idx = 0
         window_index = 0
 
@@ -629,7 +646,12 @@ class StrategyParameterOptimizer:
 
             if train_run.best_result is None:
                 self.logger.warning(f"窗口 {window_index}: 训练段优化未找到有效结果，跳过")
+                results["skipped_windows"] += 1
+                results["warnings"].append(
+                    f"window {window_index} skipped: no valid train result; "
+                    "aggregate ratios exclude it (selection bias disclosed)")
                 start_idx += step_size
+                window_index += 1
                 continue
 
             best_params = train_run.best_result.parameters
@@ -671,6 +693,7 @@ class StrategyParameterOptimizer:
                 daily_returns=daily_returns,
             )
 
+            _oos_positions.update(range(test_start_idx, test_start_idx + test_size))
             results["windows"].append(window)
             results["oos_performance"].append(oos_result)
             results["optimized_params"].append(best_params.copy())
@@ -688,6 +711,16 @@ class StrategyParameterOptimizer:
 
         if results["windows"]:
             results["aggregate_metrics"] = self._calculate_aggregate_metrics(results)
+            results["aggregate_metrics"]["skipped_windows"] = \
+                results["skipped_windows"]
+            # oos_days=唯一OOS日数(重叠窗口不重复计);窗口根数和另报
+            results["aggregate_metrics"]["oos_days"] = len(_oos_positions)
+            results["aggregate_metrics"]["oos_window_bars"] = \
+                test_size * len(results["windows"])
+        else:
+            results["warnings"].append(
+                "no walk-forward windows produced; aggregate_metrics empty "
+                "is NOT a successful OOS evaluation")
 
         return results
 
@@ -770,7 +803,7 @@ class StrategyParameterOptimizer:
             "compounded_oos_return": compounded_oos,
             "overlapping_windows": overlapping,
             "oos_spliced_days": (len(spliced_daily)
-                                 if spliced_daily else 0),
+                                 if spliced_daily else None),  # 无daily=None未评估,不冒充0
             "oos_daily_returns": spliced_daily,
             "avg_max_drawdown": avg_max_dd,
             "worst_max_drawdown": max(max_dd_values) if max_dd_values else 0,

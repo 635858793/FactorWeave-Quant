@@ -68,8 +68,10 @@ class AdjustmentCalculator:
             return kdata
         
         if 'close' not in kdata.columns:
-            logger.warning(f"K线数据缺少close列，无法计算复权")
-            return kdata
+            logger.warning("K线数据缺少close列，无法计算复权")
+            result = kdata.copy()
+            result['adj_type'] = 'none'; result['adj_source'] = 'error_no_close'
+            return result
         
         if adj_type == 'none':
             result = kdata.copy()
@@ -85,7 +87,9 @@ class AdjustmentCalculator:
         
         try:
             events = self._dividend_service.get_dividend_data(symbol)
-            
+            _err = self._dividend_service._symbol_error(symbol) if hasattr(self._dividend_service,'_symbol_error') else None
+            if _err:
+                raise RuntimeError(f"分红失败/不完整: {_err}")
             if not events:
                 logger.debug(f"{symbol} 无分红数据，使用不复权价格")
                 result['adj_close'] = result['close']

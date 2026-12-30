@@ -10,6 +10,7 @@
 """
 
 import asyncio
+import time
 import os
 from typing import Dict, Any, Optional, List
 from datetime import datetime
@@ -72,6 +73,7 @@ class DistributedHTTPBridge:
         self.http_client: Optional[httpx.AsyncClient] = None
         self.available_nodes: Dict[str, Dict[str, Any]] = {}
         self.node_health_cache: Dict[str, NodeHealth] = {}
+        self._health_fetched_at: Dict[str, float] = {}  # 本地monotonic抓取时间,节点自报心跳不作TTL
         self._health_inflight: Dict[str, asyncio.Task] = {}
 
         if HTTP_AVAILABLE:
@@ -306,13 +308,17 @@ class DistributedHTTPBridge:
             headers = self._headers(node)
         except Exception as e:
             raise RemoteNotAcceptedError(str(e)) from e
+        _deadline=time.monotonic()+float(timeout)
         try:
             response = await self.http_client.post(
                 url, json=task_request.dict(), headers=headers,
-                timeout=timeout)
+                timeout=max(0.1,_deadline-time.monotonic()))
             response.raise_for_status()
+            _remain=_deadline-time.monotonic()
+            if _remain<=0:
+                raise TimeoutError(f"任务 {task_id} 执行超时(单一deadline)")
             task_result = await self._wait_for_task_completion(
-                node, task_id, timeout)
+                node, task_id, _remain)
             logger.info(f"任务 {task_id} 在节点 {node['node_id']} 上完成")
             return task_result
         except Exception as e:
@@ -352,13 +358,17 @@ class DistributedHTTPBridge:
             headers = self._headers(node)
         except Exception as e:
             raise RemoteNotAcceptedError(str(e)) from e
+        _deadline=time.monotonic()+float(timeout)
         try:
             response = await self.http_client.post(
                 url, json=task_request.dict(), headers=headers,
-                timeout=timeout)
+                timeout=max(0.1,_deadline-time.monotonic()))
             response.raise_for_status()
+            _remain=_deadline-time.monotonic()
+            if _remain<=0:
+                raise TimeoutError(f"任务 {task_id} 执行超时(单一deadline)")
             task_result = await self._wait_for_task_completion(
-                node, task_id, timeout)
+                node, task_id, _remain)
 
             # data_import 单节点路径同样要落库 (旧实现 kdata 直接丢弃
             # 还报 completed); 未落库降级 failed。
@@ -394,7 +404,7 @@ class DistributedHTTPBridge:
                 result_data = response.json()
                 task_result = TaskResult(**result_data)
 
-                if task_result.status in ["completed", "failed", "cancelled"]:
+                if task_result.status in ["completed", "failed", "cancelled", "timeout_unknown"]:
                     return task_result
 
                 await asyncio.sleep(poll_interval)
@@ -489,9 +499,9 @@ class DistributedHTTPBridge:
 
         # 检查缓存（30秒有效期）
         if node_id in self.node_health_cache:
-            cached_health = self.node_health_cache[node_id]
-            if (datetime.now() - cached_health.last_heartbeat).total_seconds() < 30:
-                return cached_health
+            import time as _time
+            if _time.monotonic() - self._health_fetched_at.get(node_id, 0.0) < 30:
+                return self.node_health_cache[node_id]
 
         # 请求健康状态
         url = f"http://{node['host']}:{node['port']}/api/v1/health"
@@ -507,6 +517,8 @@ class DistributedHTTPBridge:
 
             # 更新缓存
             self.node_health_cache[node_id] = health
+            import time as _time
+            self._health_fetched_at[node_id] = _time.monotonic()
 
             return health
 
@@ -516,6 +528,29 @@ class DistributedHTTPBridge:
             if node_id in self.available_nodes:
                 del self.available_nodes[node_id]
             return None
+
+    async def cancel_task(self, task_id: str, node_id: Optional[str] = None) -> Dict[str, Any]:
+        """向节点发真取消并以回执为准; 无节点/无回执不报已取消。"""
+        nodes = [self.available_nodes[node_id]] if node_id and node_id in self.available_nodes else list(self.available_nodes.values())
+        if not nodes or self.http_client is None:
+            return {"cancelled": False, "status": "unconfirmed", "reason": "no_node_or_client"}
+        last = None
+        for node in nodes:
+            _url = f"http://{node['host']}:{node['port']}/api/v1/task/{task_id}/cancel"
+            try:
+                _assert_node_url_safe(_url)
+                resp = await self.http_client.post(
+                    _url,
+                    headers=self._headers(node), timeout=10.0)
+                if resp.status_code == 404:
+                    last = {"cancelled": False, "status": "not_found"}
+                    continue
+                resp.raise_for_status()
+                data = resp.json()
+                return data.get("data") or {"cancelled": bool(data.get("success")), "status": "unknown"}
+            except Exception as e:
+                last = {"cancelled": False, "status": "unconfirmed", "reason": type(e).__name__}
+        return last or {"cancelled": False, "status": "unconfirmed"}
 
     def add_node(self, node_id: str, host: str, port: int, **kwargs):
         """添加节点"""

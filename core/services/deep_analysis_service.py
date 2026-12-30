@@ -189,7 +189,9 @@ class DeepAnalysisService:
                         'current': current_avg,
                         'next_week': predicted_next_week,
                         'next_month': predicted_next_month,
-                        'trend_rate': trend_rate
+                        'trend_rate': trend_rate,
+                        'sample_count': len(values),
+                        'method': 'linear_extrapolation_unvalidated',
                     }
 
         return trends
@@ -346,6 +348,7 @@ class DeepAnalysisService:
             end_time = now - timedelta(days=i)
             periods.append((start_time, end_time))
 
+        all_metric_names = sorted({m.metric_name for m in self.metrics_history})
         with self._lock:
             # 为每个时间段计算平均值
             for start_time, end_time in periods:
@@ -355,15 +358,53 @@ class DeepAnalysisService:
                     if start_time <= metric.timestamp < end_time:
                         period_metrics[metric.metric_name].append(metric.value)
 
-                # 计算各指标的平均值
-                for metric_name, values in period_metrics.items():
-                    if values:
-                        avg_value = statistics.mean(values)
-                        comparison_data[metric_name].append(avg_value)
-                    else:
-                        comparison_data[metric_name].append(0)
+                # 计算各指标的平均值; 全指标逐时段对齐, 无样本记 None 不编造 0
+                for metric_name in all_metric_names:
+                    values = period_metrics.get(metric_name) or []
+                    comparison_data[metric_name].append(
+                        statistics.mean(values) if values else None)
 
         return dict(comparison_data)
+
+    def get_system_metrics(self) -> Dict[str, Any]:
+        """系统指标汇总: 只聚合已记录样本, 无样本指标不编造默认值。
+
+        此前本方法不存在, import 性能报告调用必 AttributeError 恒 error。
+        返回 assessed=False 表示无任何样本, 消费方不得当健康/正常。
+        """
+        with self._lock:
+            history = list(self.metrics_history)
+            timings = {k: list(v) for k, v in self.operation_timings.items()}
+        by_name: Dict[str, List[PerformanceMetric]] = defaultdict(list)
+        for m in history:
+            by_name[m.metric_name].append(m)
+        metrics: Dict[str, Any] = {}
+        for name, items in by_name.items():
+            values = [i.value for i in items]
+            latest = max(items, key=lambda i: i.timestamp)
+            metrics[name] = {
+                'latest': latest.value,
+                'latest_at': latest.timestamp.isoformat(),
+                'avg': statistics.mean(values),
+                'min': min(values),
+                'max': max(values),
+                'sample_count': len(values),
+                'category': latest.category,
+            }
+        operations = {
+            name: {
+                'avg_duration': statistics.mean(v),
+                'max_duration': max(v),
+                'call_count': len(v),
+            }
+            for name, v in timings.items() if v
+        }
+        return {
+            'assessed': bool(metrics or operations),
+            'sample_count': len(history),
+            'metrics': metrics,
+            'operations': operations,
+        }
 
 # 全局服务实例
 _deep_analysis_service = None

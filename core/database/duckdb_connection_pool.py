@@ -300,12 +300,17 @@ class DuckDBConnectionPool:
                 ).fetchone()
                 elapsed_meta = time.perf_counter() - start
 
+                _tables = table_count[0] if table_count else 0
                 logger.debug(
-                    f"健康检查通过 - version={version[0] if version else 'unknown'}, "
-                    f"tables={table_count[0] if table_count else -1}, "
+                    f"健康检查 - version={version[0] if version else 'unknown'}, "
+                    f"tables={_tables}, "
                     f"version_elapsed={elapsed_version:.3f}s, meta_elapsed={elapsed_meta:.3f}s"
                 )
-                return True
+                self._last_health_detail = {
+                    'table_count': _tables, 'assessed': True,
+                    'empty_database': _tables == 0}
+                # 空库/错路径新建库不报健康
+                return _tables > 0
         except Exception as e:
             logger.warning(f"健康检查失败: {e}")
             return False

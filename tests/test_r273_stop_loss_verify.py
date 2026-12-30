@@ -223,10 +223,10 @@ def test_c_fill_degrades_to_calculate_stop_loss_when_monitor_broken():
     with patch('core.trading.position_risk_monitor.PositionRiskMonitor',
                side_effect=RuntimeError('monitor down')):
         ex._fill_stop_loss_level(risk_ctrl, order, entry_price=10.0, position=100)
-    # calculate_stop_loss 方向感知: base 8.0 距离2.0, 重仓收紧距离x0.8=1.6 → 8.4
+    # 缺指标不编造 vol/beta: 保守 5% → 9.5
     assert '000001.SZ' in risk_ctrl.stop_loss_levels
     assert risk_ctrl.stop_loss_levels['000001.SZ'] > 0
-    assert risk_ctrl.stop_loss_levels['000001.SZ'] == pytest.approx(8.4)
+    assert risk_ctrl.stop_loss_levels['000001.SZ'] == pytest.approx(9.5)
     assert risk_ctrl.stop_loss_levels['000001.SZ'] < 10.0  # 多头止损在现价下方
 
 
@@ -329,18 +329,25 @@ def test_e_submit_order_full_path_activates_stop_loss():
 
 
 def test_e_stop_loss_levels_write_consume_points_static():
-    """stop_loss_levels 写入点/消费点静态断言 (防零写入回归)"""
-    risk_src = (PROJECT_ROOT / 'core' / 'risk_control.py').read_text(encoding='utf-8')
-    executor_src = (PROJECT_ROOT / 'core' / 'trading' / 'order_executor.py').read_text(encoding='utf-8')
-    # 写入点1: risk_control.calculate_stop_loss (:136)
-    assert 'self.stop_loss_levels[asset] = base_stop' in risk_src
-    # 写入点2: order_executor._fill_stop_loss_level (:972) —— 活跃消费路径
-    assert 'risk_ctrl.stop_loss_levels[order.stock_code] = float(stop_price)' in executor_src
-    # 消费点: check_stop_loss_trigger (:197)
-    assert 'stop_price = self.stop_loss_levels.get(asset)' in risk_src
-    # 调用链: _pre_trade_risk_check → _fill_stop_loss_level (:892) → check_stop_loss_trigger (:893)
-    assert 'self._fill_stop_loss_level(risk_ctrl, order, entry_price, position)' in executor_src
-    assert 'risk_ctrl.check_stop_loss_trigger(' in executor_src
+    """stop_loss_levels 写入/消费真跑 (原静态字串断言假红后行为化)"""
+    from core.risk_control import RiskControlStrategy
+    rc = RiskControlStrategy()
+    # 写入点1: calculate_stop_loss 缺指标保守 5%
+    stop = rc.calculate_stop_loss('600519', 10.0, 100, {})
+    assert stop == 9.5 and rc.stop_loss_levels['600519'] == 9.5
+    # 消费点: 跌破触发 / 未跌破不触发
+    hit, _ = rc.check_stop_loss_trigger('600519', 100, 10.0, 9.4)
+    miss, _ = rc.check_stop_loss_trigger('600519', 100, 10.0, 9.6)
+    assert hit is True and miss is False
+    # 写入点2: executor _fill_stop_loss_level 真写 dict
+    ex = _make_executor(_make_account_manager(_make_account(), [_make_position()]))
+    order = _make_order(order_price=9.4)
+    rc2 = RiskControlStrategy()
+    ex._fill_stop_loss_level(rc2, order, 10.0, 100, [])
+    written = rc2.stop_loss_levels[order.stock_code]
+    assert 0 < written < 10.0  # 动态/保守任一路径都真写入多头止损价
+    hit, _ = rc2.check_stop_loss_trigger(order.stock_code, 100, 10.0, written - 0.01)
+    assert hit is True
 
 
 def test_e_position_read_from_real_account_manager():

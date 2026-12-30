@@ -421,7 +421,12 @@ class AIPredictionService(BaseService):
     def _import_ml_libraries(self) -> Optional[Dict[str, Any]]:
         """统一的机器学习库导入方法"""
         if self._ml_libs_cache is not None:
-            return self._ml_libs_cache
+            if self._ml_libs_cache.get('available'):
+                return self._ml_libs_cache
+            import time as _time
+            if _time.time() - self._ml_libs_cache.get('failed_at', 0) < 300:
+                return None  # 负缓存返None,不得以真值dict穿过守卫
+            self._ml_libs_cache = None  # TTL到期允许装库后恢复
 
         try:
             from scipy.optimize import minimize
@@ -441,7 +446,8 @@ class AIPredictionService(BaseService):
             return self._ml_libs_cache
         except ImportError as e:
             logger.warning(f"机器学习库导入失败: {e}")
-            self._ml_libs_cache = {'available': False}
+            import time as _time
+            self._ml_libs_cache = {'available': False, 'failed_at': _time.time()}
             return None
 
     def predict(self, prediction_type: str, data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -648,7 +654,7 @@ class AIPredictionService(BaseService):
 
         except Exception as e:
             logger.error(f"ML参数优化失败: {e}")
-            return None
+            raise  # 上抛让统计回退接管,不得吞成None使回退恒死
 
     def _statistical_parameter_optimization(self, current_config: Dict[str, Any], historical_data: List[Dict]) -> Optional[Dict[str, Any]]:
         """使用统计方法进行参数优化"""
@@ -892,6 +898,9 @@ class AIPredictionService(BaseService):
         if kdata is None or kdata.empty:
             logger.warning("K线数据为空")
             return False
+        if len(kdata) < 20:
+            logger.warning(f"K线样本不足({len(kdata)}<20),不以中性特征编造方向分")
+            return False
 
         # 检查必需列
         missing_columns = [col for col in required_columns if col not in kdata.columns]
@@ -903,10 +912,15 @@ class AIPredictionService(BaseService):
             if not pd.api.types.is_numeric_dtype(kdata[col]):
                 raise TypeError(f"列 {col} 必须是数值类型，当前类型: {kdata[col].dtype}")
 
-        # 检查空值
+        # 检查空值/非有限:必需列NaN/inf直接拒绝,不警告放行
         null_counts = kdata[required_columns].isnull().sum()
         if null_counts.any():
             logger.warning(f"K线数据包含空值: {null_counts[null_counts > 0].to_dict()}")
+            return False
+        import numpy as _np
+        if not _np.isfinite(kdata[required_columns].to_numpy(dtype=float)).all():
+            logger.warning("K线数据包含非有限值")
+            return False
 
         # 检查数据合理性
         invalid_high_low = (kdata['high'] < kdata['low']).sum()
@@ -953,9 +967,10 @@ class AIPredictionService(BaseService):
             # 数据内容摘要
             if len(kdata) > 0:
                 try:
-                    first_row_sum = float(kdata.iloc[0][['open', 'high', 'low', 'close']].sum())
-                    last_row_sum = float(kdata.iloc[-1][['open', 'high', 'low', 'close']].sum())
-                    content_info = f"_{first_row_sum:.2f}_{last_row_sum:.2f}"
+                    # 全量值哈希:中间行变化必须换键,防陈旧预测冒充新鲜
+                    content_info = "_" + hashlib.sha256(
+                        pd.util.hash_pandas_object(kdata, index=True).values.tobytes()
+                    ).hexdigest()[:32]
                 except Exception:
                     content_info = "_default"
             else:
@@ -1038,6 +1053,15 @@ class AIPredictionService(BaseService):
             logger.info("📁 如需使用深度学习模型，请确保 'models/trained/' 目录下有相应的模型文件")
             self._initialize_fallback_models()
 
+    @staticmethod
+    def _metadata_matches_type(metadata, pred_type) -> bool:
+        """metadata声明的model_type与目标类型不符=串用,拒载;
+        未声明类型放行但标注未声明(存量模型兼容)。"""
+        if not metadata:
+            return True
+        declared = metadata.get('model_type') or metadata.get('task_type')
+        return declared is None or str(declared) == str(pred_type)
+
     def _load_or_create_models(self):
         """加载或创建深度学习模型"""
         for pred_type in [PredictionType.PATTERN, PredictionType.TREND,
@@ -1079,13 +1103,14 @@ class AIPredictionService(BaseService):
                 active_path = self._get_active_model_path(pred_type)
                 if active_path.exists():
                     model_obj, metadata = self._load_pickle_model(active_path)
+                    if model_obj and not self._metadata_matches_type(metadata, pred_type):
+                        logger.warning(f" {pred_type}激活模型metadata类型不符,拒载防串用")
+                        model_obj = None
                     if model_obj:
                         self._models[pred_type] = model_obj
+                        # metadata只归本类型:此前同一份写进四类key,
+                        # 最后加载的类型覆盖全部,形态页拿到趋势/价格指标串用
                         self._model_metadata[pred_type] = metadata or {}
-                        self._model_metadata['pattern'] = metadata or {}  # 兼容字符串 key
-                        self._model_metadata['trend'] = metadata or {}    # 兼容字符串 key
-                        self._model_metadata['sentiment'] = metadata or {}  # 兼容字符串 key
-                        self._model_metadata['price'] = metadata or {}    # 兼容字符串 key
                         model_loaded = True
                         logger.info(f" 加载{pred_type}激活模型: {active_path}")
 
@@ -1093,13 +1118,14 @@ class AIPredictionService(BaseService):
                 pickle_path = self._find_latest_pickle_model(pred_type)
                 if pickle_path:
                     model_obj, metadata = self._load_pickle_model(pickle_path)
+                    if model_obj and not self._metadata_matches_type(metadata, pred_type):
+                        logger.warning(f" {pred_type}增量模型metadata类型不符,拒载防串用")
+                        model_obj = None
                     if model_obj:
                         self._models[pred_type] = model_obj
+                        # metadata只归本类型:此前同一份写进四类key,
+                        # 最后加载的类型覆盖全部,形态页拿到趋势/价格指标串用
                         self._model_metadata[pred_type] = metadata or {}
-                        self._model_metadata['pattern'] = metadata or {}  # 兼容字符串 key
-                        self._model_metadata['trend'] = metadata or {}    # 兼容字符串 key
-                        self._model_metadata['sentiment'] = metadata or {}  # 兼容字符串 key
-                        self._model_metadata['price'] = metadata or {}    # 兼容字符串 key
                         model_loaded = True
                         logger.info(f" 加载{pred_type}增量训练模型: {pickle_path.name}")
 
@@ -1174,7 +1200,13 @@ class AIPredictionService(BaseService):
             return None
 
         if 'volume' not in df.columns:
-            df['volume'] = 0.0
+            # 量能整列缺失不填0冒充量能平静,增量模型不可用走fallback
+            logger.warning(f"{prediction_type} 增量特征缺volume列,拒绝构造")
+            return None
+        if len(df) < 21:
+            # warmup不足大半特征为常数填充,拒绝冒充实测特征预测
+            logger.warning(f"{prediction_type} 增量特征历史不足21根({len(df)}),拒绝构造")
+            return None
 
         close = df['close'].astype(float)
         volume = df['volume'].astype(float).replace(0, np.nan)
@@ -1204,9 +1236,7 @@ class AIPredictionService(BaseService):
         ], axis=1)
         feature_frame['avg_true_range'] = true_ranges.max(axis=1).fillna(0)
 
-        horizon = self._get_model_horizon(metadata)
-        if horizon > 0 and len(feature_frame) > horizon:
-            feature_frame = feature_frame.iloc[:-horizon]
+        # 推理不截尾:截尾是训练标签对齐,推理截尾使特征时点静默滞后horizon根
 
         feature_frame = feature_frame.replace([np.inf, -np.inf], 0).fillna(0)
         if feature_frame.empty:
@@ -1270,7 +1300,7 @@ class AIPredictionService(BaseService):
             patterns = valid_patterns
             logger.info(f"形态数据验证完成，有效形态数量: {len(patterns)}/{len(valid_patterns)}")
 
-            cache_key = self._generate_cache_key(kdata, "predict_patterns", patterns=len(patterns))
+            cache_key = self._generate_cache_key(kdata, "predict_patterns", patterns=hashlib.sha256(repr(patterns).encode()).hexdigest()[:16])
             import time
             self._check_cache_expiry_and_limit()
             if cache_key in self._predictions_cache:
@@ -1280,8 +1310,9 @@ class AIPredictionService(BaseService):
 
             self._cache_misses += 1
             prediction = self._generate_pattern_prediction(kdata, patterns)
-            self._predictions_cache[cache_key] = prediction
-            self._cache_timestamps[cache_key] = time.time()
+            if not (isinstance(prediction, dict) and (prediction.get('degraded') or prediction.get('insufficient_data'))):
+                self._predictions_cache[cache_key] = prediction
+                self._cache_timestamps[cache_key] = time.time()
             return prediction
 
         except Exception as e:
@@ -1357,6 +1388,8 @@ class AIPredictionService(BaseService):
             情绪预测结果
         """
         try:
+            if not self._validate_kdata(kdata):
+                raise ValueError("无效的K线数据")
             model = self._models.get(PredictionType.SENTIMENT)
 
             if self._is_incremental_model(model):
@@ -1395,6 +1428,8 @@ class AIPredictionService(BaseService):
             价格预测结果
         """
         try:
+            if not self._validate_kdata(kdata):
+                raise ValueError("无效的K线数据")
             model = self._models.get(PredictionType.PRICE)
 
             if self._is_incremental_model(model):
@@ -1458,7 +1493,7 @@ class AIPredictionService(BaseService):
                 'market_risk': market_risk,
                 'risk_level': self._categorize_risk(overall_risk),
                 'risk_factors': self._identify_risk_factors(kdata),
-                'recommendations': self._get_risk_recommendations(overall_risk)
+                'recommendations': self._get_risk_recommendations(self._categorize_risk(overall_risk), overall_risk)
             }
 
         except Exception as e:
@@ -1542,7 +1577,7 @@ class AIPredictionService(BaseService):
             'total_patterns': len(valid_patterns),
             'bullish_signals': len(buy_signals),
             'bearish_signals': len(sell_signals),
-            'avg_confidence': np.mean([p.get('confidence') or 0.0 for p in valid_patterns])
+            'avg_confidence': (float(np.mean([float(p['confidence']) for p in valid_patterns if isinstance(p.get('confidence'), (int, float)) and np.isfinite(float(p['confidence']))])) if any(isinstance(p.get('confidence'), (int, float)) and np.isfinite(float(p['confidence'])) for p in valid_patterns) else None)
         }
 
         # 根据模型类型进行不同的预测处理
@@ -1681,9 +1716,15 @@ class AIPredictionService(BaseService):
         """命名特征字典 (批次7: _extract_pattern_features 返回
         ndarray, 三个预测方法却按 dict .get 取键, 恒崩/恒默认)。
         由真实 K 线计算动量/量能/波动/zscore/均线信号。"""
+        if kdata is None or len(kdata) == 0 or 'close' not in kdata:
+            raise ValueError('insufficient_data: kdata empty/no close')
         close = kdata['close'].astype(float).values
+        if not np.isfinite(close).all() or (close <= 0).any():
+            raise ValueError('insufficient_data: close non-finite/non-positive')
         volume = (kdata['volume'].astype(float).values
                   if 'volume' in kdata else np.ones(len(close)))
+        if not np.isfinite(volume).all() or (volume < 0).any():
+            raise ValueError('insufficient_data: volume non-finite/negative')
         def _ma(n):
             return float(np.mean(close[-n:])) if len(close) >= n else float(close[-1])
         ma5, ma20 = _ma(5), _ma(20)
@@ -1697,8 +1738,13 @@ class AIPredictionService(BaseService):
             'volume_strength': float(np.clip(
                 volume[-1] / vol_ma / 2 if vol_ma else 0.5, 0, 1)),
             'volatility_signal': float(np.clip(vol * 10, 0, 1)),
-            'pattern_strength': 0.5,
-            'support_resistance': 0.5,
+            # 真算:形态强度=偏离20日均线(以2倍标准差归一),支撑阻力=20日区间位置
+            'pattern_strength': float(np.clip(
+                0.5 + (close[-1] - ma20) / (2 * std20), 0, 1)) if std20 else 0.5,
+            'support_resistance': float(np.clip(
+                (close[-1] - np.min(close[-20:])) /
+                (np.max(close[-20:]) - np.min(close[-20:])), 0, 1))
+            if len(close) and np.max(close[-20:]) > np.min(close[-20:]) else 0.5,
             'ma_signal': float(np.clip((ma5 / ma20 - 1) * 20, -1, 1)) if ma20 else 0.0,
             'price_zscore': float((close[-1] - mean20) / std20) if std20 else 0.0,
             'volume_zscore': float(
@@ -1946,25 +1992,14 @@ class AIPredictionService(BaseService):
                 models = [(dl_result, 1 / 3), (stat_result, 1 / 3),
                           (rule_result, 1 / 3)]
 
-            direction_votes = {'上涨': 0, '下跌': 0, '震荡': 0}
-            total_score = 0
-            total_weight = 0
-            for result, weight in models:
-                direction = result.get('direction', '震荡')
-                score = result.get('score')
-                if score is None:
-                    score = result.get('score', result.get('confidence')) or 0.0
-                direction_votes[direction] += weight * score
-                total_score += weight * score
-                total_weight += weight
-
-            final_direction = max(direction_votes.items(), key=lambda x: x[1])[0]
-            final_score = total_score / total_weight
+            final_direction, final_score, direction_votes, vote_degraded = self._ensemble_vote(models)
 
             result = {
                 'direction': final_direction,
                 'confidence': None,
-                'score': float(final_score),
+                'score': float(final_score) if final_score is not None else None,
+                'degraded': vote_degraded,
+                'insufficient_data': final_direction is None,
                 'confidence_calibrated': False,
                 'real_model_used': dl_real,
                 'model_type': 'ensemble' if dl_real else 'rule_ensemble',
@@ -1977,7 +2012,7 @@ class AIPredictionService(BaseService):
                 'vote_weights': direction_votes
             }
 
-            logger.info(f" 集成预测结果({result['model_type']}): {final_direction}, score: {final_score:.3f} (未校准)")
+            logger.info(f" 集成预测结果({result['model_type']}): {final_direction}, score: {final_score} (未校准)")
             return result
 
         except Exception as e:
@@ -2101,12 +2136,7 @@ class AIPredictionService(BaseService):
         except Exception as e:
             logger.warning(f"深度学习预测失败: {e}")
             # 返回后备预测结果
-            return {
-                'direction': '震荡',
-                'confidence': None, 'confidence_calibrated': False,
-                'model_type': 'dl_model_fallback',
-                'timestamp': datetime.now().isoformat()
-            }
+            return self._unknown_prediction('dl_model_fallback', 'error')
 
     def _predict_with_incremental_model(self, model: 'IncrementalTrainingModel',
                                         features: np.ndarray,
@@ -2140,12 +2170,7 @@ class AIPredictionService(BaseService):
             }
         except Exception as e:
             logger.warning(f"增量模型预测失败: {e}")
-            return {
-                'direction': '震荡',
-                'confidence': None, 'confidence_calibrated': False,
-                'model_type': 'incremental_fallback',
-                'timestamp': datetime.now().isoformat()
-            }
+            return self._unknown_prediction('incremental_fallback', 'error')
 
     def _predict_with_simplified_model(self, model, features, prediction_type):
         """使用简化模型进行预测"""
@@ -2181,8 +2206,8 @@ class AIPredictionService(BaseService):
                 hidden = np.tanh(np.dot(features, layer1_weights))
                 output = np.mean(hidden) + 0.5  # 简化输出
             except Exception:
-                # 如果计算失败，使用简单的特征平均
-                output = np.mean(features) + 0.5 if len(features) > 0 else 0.5
+                # 前向计算失败:不合成中性0.5输出冒充震荡
+                return None
 
             # 生成预测结果
             confidence = min(abs(output - 0.5) * 2, 0.9)  # 未校准评分,无0.3地板
@@ -2209,9 +2234,11 @@ class AIPredictionService(BaseService):
             2: '上涨'
         }
 
+        if predicted_class not in (0, 1, 2) or confidence is None or not np.isfinite(float(confidence)):
+            return self._unknown_prediction('ai_model', 'error')
         class_list = class_names.get(prediction_type, ['下跌', '震荡', '上涨'])
-        predicted_label = class_list[predicted_class] if predicted_class < len(class_list) else class_list[1]
-        direction = direction_map.get(predicted_class, '震荡')
+        predicted_label = class_list[predicted_class]
+        direction = direction_map[predicted_class]
 
         return {
             'direction': direction,
@@ -2224,9 +2251,11 @@ class AIPredictionService(BaseService):
 
     def _predict_with_statistical_model(self, features: np.ndarray, pred_type: str) -> Dict[str, Any]:
         """使用统计模型预测"""
-        # 简单的统计方法
-        feature_mean = np.mean(features)
-        feature_std = np.std(features)
+        arr = np.asarray(features, dtype=float) if features is not None else np.array([])
+        if arr.size == 0 or not np.isfinite(arr).all() or not np.any(arr):
+            return self._unknown_prediction('statistical')
+        feature_mean = np.mean(arr)
+        feature_std = np.std(arr)
 
         if feature_mean > feature_std:
             direction = "上涨" if pred_type == PredictionType.TREND else "乐观"
@@ -2249,22 +2278,14 @@ class AIPredictionService(BaseService):
         """使用规则模型预测"""
         # 如果没有提供kdata，返回默认预测
         if kdata is None or kdata.empty:
-            return {
-                'direction': '震荡',
-                'confidence': None, 'confidence_calibrated': False,
-                'model_type': 'rule_based_fallback'
-            }
+            return self._unknown_prediction('rule_based_fallback')
 
         try:
             close_prices = kdata['close'].values
 
             # 确保有足够的数据
-            if len(close_prices) < 10:
-                return {
-                    'direction': '震荡',
-                    'confidence': None, 'confidence_calibrated': False,
-                    'model_type': 'rule_based_insufficient_data'
-                }
+            if len(close_prices) < 10 or not np.isfinite(close_prices).all():
+                return self._unknown_prediction('rule_based_insufficient_data')
 
             # 简单的技术分析规则
             ma5 = np.mean(close_prices[-5:])
@@ -2289,11 +2310,7 @@ class AIPredictionService(BaseService):
             }
         except Exception as e:
             logger.warning(f"规则预测失败: {e}")
-            return {
-                'direction': '震荡',
-                'confidence': None, 'confidence_calibrated': False,
-                'model_type': 'rule_based_error'
-            }
+            return self._unknown_prediction('rule_based_error', 'error')
 
     def _predict_sentiment_with_rules(self, kdata: pd.DataFrame, market_data: Dict = None) -> Dict[str, Any]:
         """基于规则的情绪预测"""
@@ -2301,6 +2318,13 @@ class AIPredictionService(BaseService):
 
     def _predict_price_with_rules(self, kdata: pd.DataFrame, horizon: int) -> Dict[str, Any]:
         """基于规则的价格预测"""
+        if kdata is None or len(kdata) < 10 or 'close' not in kdata.columns \
+                or not np.isfinite(kdata['close'].to_numpy(dtype=float)).all():
+            result = self._unknown_prediction('rule_based_insufficient_data')
+            result.update({'current_price': None, 'target_low': None,
+                           'target_high': None, 'target_range': 'N/A',
+                           'horizon_days': horizon})
+            return result
         current_price = float(kdata['close'].iloc[-1])
         close_prices = kdata['close'].values
 
@@ -2409,12 +2433,53 @@ class AIPredictionService(BaseService):
         return factors if factors else ["无明显风险因素"]
 
     # 后备预测方法
-    def _get_fallback_pattern_prediction(self) -> Dict[str, Any]:
-        """后备形态预测"""
+    def _unknown_prediction(self, model_type: str, reason: str = 'insufficient_data') -> Dict[str, Any]:
+        """无数据/数据不足/异常:方向未知+降级标注,不编造震荡/中性"""
         return {
-            'direction': '震荡',
+            'direction': None, 'score': None,
             'confidence': None, 'confidence_calibrated': False,
-            'target_price': 0.0,
+            'degraded': True, 'insufficient_data': reason == 'insufficient_data',
+            'status': reason, 'model_type': model_type,
+            'timestamp': datetime.now().isoformat(),
+        }
+
+    def _ensemble_vote(self, models):
+        """只计方向合法且未降级的子模型;无有效票/全零票/平票不编造方向"""
+        votes = {'上涨': 0.0, '下跌': 0.0, '震荡': 0.0}
+        total_score = 0.0; total_weight = 0.0; degraded = False; valid = 0
+        for result, weight in models:
+            if not isinstance(result, dict) or result.get('degraded') or result.get('insufficient_data'):
+                degraded = True; continue
+            direction = result.get('direction')
+            score = result.get('score')
+            if score is None:
+                score = result.get('confidence')
+            if direction not in votes or score is None:
+                degraded = True; continue
+            try:
+                score = float(score)
+            except (TypeError, ValueError):
+                degraded = True; continue
+            if not np.isfinite(score):
+                degraded = True; continue
+            votes[direction] += weight * score
+            total_score += weight * score; total_weight += weight; valid += 1
+        if valid == 0 or total_weight == 0 or max(votes.values()) <= 0:
+            return None, None, votes, True
+        top = max(votes.values())
+        winners = [d for d, v in votes.items() if v == top]
+        if len(winners) != 1:
+            return None, total_score / total_weight, votes, True
+        return winners[0], total_score / total_weight, votes, degraded
+
+    def _get_fallback_pattern_prediction(self) -> Dict[str, Any]:
+        """后备形态预测:样本不足/失败时方向未知,不编造震荡"""
+        return {
+            'direction': None,
+            'insufficient_data': True,
+            'degraded': True,
+            'confidence': None, 'confidence_calibrated': False,
+            'target_price': None,
             'time_horizon': '3-5个交易日',
             'pattern_count': 0,
             'signal_strength': None,
@@ -2423,43 +2488,33 @@ class AIPredictionService(BaseService):
         }
 
     def _get_fallback_trend_prediction(self) -> Dict[str, Any]:
-        """后备趋势预测"""
-        return {
-            'direction': '震荡',
-            'confidence': None, 'confidence_calibrated': False,
-            'model_type': 'fallback'
-        }
+        """后备趋势预测:无数据方向未知,不编造震荡"""
+        return self._unknown_prediction('fallback')
 
     def _get_fallback_sentiment_prediction(self) -> Dict[str, Any]:
-        """后备情绪预测"""
-        return {
-            'direction': '中性',
-            'confidence': None, 'confidence_calibrated': False,
-            'model_type': 'fallback'
-        }
+        """后备情绪预测:无数据方向未知,不编造中性"""
+        return self._unknown_prediction('fallback')
 
     def _get_fallback_price_prediction(self) -> Dict[str, Any]:
         """后备价格预测"""
-        return {
-            'direction': '震荡',
-            'current_price': 0.0,
-            'target_low': 0.0,
-            'target_high': 0.0,
-            'target_range': 'N/A',
-            'horizon_days': 5,
-            'confidence': None, 'confidence_calibrated': False,
-            'model_type': 'fallback'
-        }
+        result = self._unknown_prediction('fallback')
+        result.update({'current_price': None, 'target_low': None,
+                       'target_high': None, 'target_range': 'N/A',
+                       'horizon_days': 5})
+        return result
 
     def _get_fallback_risk_assessment(self) -> Dict[str, Any]:
         """后备风险评估"""
+        # 无数据不判中风险:未知+降级标注,消费方按最高风险/拒绝处理
         return {
-            'overall_risk': 0.5,
-            'volatility_risk': 0.5,
-            'technical_risk': 0.5,
-            'market_risk': 0.5,
-            'risk_level': '中风险',
-            'risk_factors': ['数据不足'],
+            'overall_risk': None,
+            'volatility_risk': None,
+            'technical_risk': None,
+            'market_risk': None,
+            'risk_level': 'unknown',
+            'degraded': True,
+            'data_quality': 'insufficient_data',
+            'risk_factors': ['数据不足,风险未评估'],
             'recommendations': ['谨慎操作', '充分准备']
         }
 
@@ -2536,7 +2591,8 @@ class AIPredictionService(BaseService):
                             failed_count += 1
                 
                 # 计算真实指标
-                avg_confidence = np.mean(confidences) if confidences else 0.0
+                _fin = [c for c in confidences if isinstance(c, (int, float)) and np.isfinite(float(c))]
+                avg_confidence = float(np.mean(_fin)) if _fin else None
                 # 准确率基于置信度阈值（>=0.7视为成功）
                 accuracy = successful_count / total_predictions if total_predictions > 0 else 0.0
                 
@@ -2547,16 +2603,15 @@ class AIPredictionService(BaseService):
                     if total_cache_requests > 0:
                         cache_hit_rate = self._cache_hits / total_cache_requests
             else:
-                # 没有预测数据，返回默认值
-                avg_confidence = 0.0
-                accuracy = 0.0
+                avg_confidence = None
+                accuracy = None
                 successful_count = 0
                 failed_count = 0
-                cache_hit_rate = 0.0
+                cache_hit_rate = None
             
             return {
                 'prediction_accuracy': None,  # 未与真实结果比对, 未知
-                'average_confidence': max(0.0, min(1.0, avg_confidence)),  # 基于真实数据计算
+                'average_confidence': (max(0.0, min(1.0, avg_confidence)) if avg_confidence is not None else None),
                 'response_time_ms': None,
                 'cache_hit_rate': (max(0.0, min(1.0, cache_hit_rate)) if cache_hit_rate is not None else None),
                 'model_uptime': None,
@@ -2568,14 +2623,15 @@ class AIPredictionService(BaseService):
             logger.error(f"获取性能指标失败: {e}")
             # 返回默认值
             return {
-                'prediction_accuracy': 0.0,
-                'average_confidence': 0.0,
-                'response_time_ms': 0,
-                'cache_hit_rate': 0.0,
-                'model_uptime': 0.0,
-                'total_predictions': 0,
-                'successful_predictions': 0,
-                'failed_predictions': 0
+                'prediction_accuracy': None,
+                'average_confidence': None,
+                'response_time_ms': None,
+                'cache_hit_rate': None,
+                'model_uptime': None,
+                'total_predictions': None,
+                'successful_predictions': None,
+                'failed_predictions': None,
+                'degraded': True,
             }
 
     def get_model_info(self) -> Dict[str, Any]:
@@ -2753,22 +2809,13 @@ class AIPredictionService(BaseService):
     def _predict_with_patterns_deep_learning(self, kdata: pd.DataFrame, patterns: List[Dict], pattern_analysis: Dict) -> Dict[str, Any]:
         """深度学习模型的形态预测"""
         logger.info("=== 深度学习形态预测开始 ===")
+        if pattern_analysis.get('avg_confidence') is None or not np.isfinite(float(pattern_analysis['avg_confidence'])) or not pattern_analysis.get('total_patterns'):
+            return self._unknown_prediction('pattern_insufficient_data')
 
         # 提取形态特征
         pattern_features = self._extract_pattern_features_from_patterns(patterns)
         kdata_features = self._pattern_feature_dict(kdata)
 
-        # 确保kdata_features是字典类型
-        if isinstance(kdata_features, np.ndarray):
-            # 如果返回的是numpy数组，转换为默认字典
-            kdata_features = {
-                'price_momentum': 0.5,
-                'volume_strength': 0.5,
-                'volatility_signal': 0.5,
-                'ma_signal': 0,
-                'price_zscore': 0,
-                'volume_zscore': 0
-            }
 
         # 结合形态和K线特征
         combined_strength = (
@@ -2814,6 +2861,8 @@ class AIPredictionService(BaseService):
     def _predict_with_patterns_statistical(self, kdata: pd.DataFrame, patterns: List[Dict], pattern_analysis: Dict) -> Dict[str, Any]:
         """统计模型的形态预测"""
         logger.info("=== 统计模型形态预测开始 ===")
+        if pattern_analysis.get('avg_confidence') is None or not np.isfinite(float(pattern_analysis['avg_confidence'])) or not pattern_analysis.get('total_patterns'):
+            return self._unknown_prediction('pattern_insufficient_data')
 
         # 统计分析方法
         pattern_confidence_std = np.std([p.get('confidence') or 0.0 for p in patterns])
@@ -2866,6 +2915,8 @@ class AIPredictionService(BaseService):
     def _predict_with_patterns_rule_based(self, kdata: pd.DataFrame, patterns: List[Dict], pattern_analysis: Dict) -> Dict[str, Any]:
         """规则模型的形态预测"""
         logger.info("=== 规则模型形态预测开始 ===")
+        if pattern_analysis.get('avg_confidence') is None or not np.isfinite(float(pattern_analysis['avg_confidence'])) or not pattern_analysis.get('total_patterns'):
+            return self._unknown_prediction('pattern_insufficient_data')
 
         rules_score = 0
         rules_applied = []
@@ -2940,26 +2991,14 @@ class AIPredictionService(BaseService):
         models = [(dl_result, 1 / 3), (stat_result, 1 / 3),
                   (rule_result, 1 / 3)]
 
-        direction_votes = {'上涨': 0, '下跌': 0, '震荡': 0}
-        total_score = 0
-        total_weight = 0
-
-        for result, weight in models:
-            direction = result.get('direction', '震荡')
-            score = result.get('score')
-            if score is None:
-                score = result.get('score', result.get('confidence')) or 0.0
-            direction_votes[direction] += weight * score
-            total_score += weight * score
-            total_weight += weight
-
-        final_direction = max(direction_votes.items(), key=lambda x: x[1])[0]
-        final_score = total_score / total_weight
+        final_direction, final_score, direction_votes, vote_degraded = self._ensemble_vote(models)
 
         result = {
             'direction': final_direction,
             'confidence': None,
-            'score': float(final_score),
+            'score': float(final_score) if final_score is not None else None,
+            'degraded': vote_degraded,
+            'insufficient_data': final_direction is None,
             'confidence_calibrated': False,
             'real_model_used': False,
             'model_type': 'rule_ensemble',
@@ -2972,7 +3011,7 @@ class AIPredictionService(BaseService):
             'vote_weights': direction_votes
         }
 
-        logger.info(f" 规则集成形态预测结果: {final_direction}, score: {final_score:.3f} (未校准)")
+        logger.info(f" 规则集成形态预测结果: {final_direction}, score: {final_score} (未校准)")
         return result
 
     def _extract_pattern_features_from_patterns(self, patterns: List[Dict]) -> Dict[str, float]:
@@ -2981,7 +3020,9 @@ class AIPredictionService(BaseService):
             return {}
 
         # 计算形态统计特征
-        confidences = [p.get('confidence') or 0.0 for p in patterns]
+        confidences = [float(p['confidence']) for p in patterns if isinstance(p.get('confidence'), (int, float)) and np.isfinite(float(p['confidence']))]
+        if not confidences:
+            return {}
         signal_types = [p.get('signal_type', 'neutral') for p in patterns]
 
         return {
@@ -2998,6 +3039,11 @@ class AIPredictionService(BaseService):
         """降级后备形态分析"""
         logger.warning("使用后备形态分析")
 
+        if not buy_signals and not sell_signals:
+            return self._unknown_prediction('pattern_analysis_fallback')
+        _avg = pattern_analysis.get('avg_confidence')
+        if _avg is None or not np.isfinite(float(_avg)):
+            return self._unknown_prediction('pattern_analysis_fallback')
         # 基于形态信号强度的简单预测
         if len(buy_signals) > len(sell_signals):
             direction = "上涨"
@@ -3015,6 +3061,7 @@ class AIPredictionService(BaseService):
             'score': float(confidence),
             'confidence_calibrated': False,
             'real_model_used': False,
+            'degraded': True,
             'model_type': 'pattern_analysis_fallback',
             'model_path': 'fallback_pattern_analysis',
             'prediction_type': PredictionType.PATTERN
@@ -3193,7 +3240,7 @@ class AIPredictionService(BaseService):
         except Exception as e:
             logger.error(f"简单执行时间预测失败: {e}")
             return {
-                'predicted_time': 60.0,  # 默认1分钟
+                'predicted_time': None, 'degraded': True, 'status': 'error',
                 'confidence': None, 'score': None, 'confidence_calibrated': False,  # 常数先验未校准,不冒充置信度
                 'model_type': 'fallback',
                 'feature_importance': {},
@@ -3248,10 +3295,11 @@ class AIPredictionService(BaseService):
         except Exception as e:
             logger.error(f"波动率预测失败: {e}")
             return {
-                'predicted_volatility': 0.2,
-                'current_volatility': 0.2,
+                'predicted_volatility': None,
+                'current_volatility': None,
+                'degraded': True, 'status': 'error',
                 'volatility_regime': '未知',
-                'vix_estimate': 20.0,
+                'vix_estimate': None,
                 'horizon_days': horizon,
                 'confidence': None, 'score': None, 'confidence_calibrated': False,  # 常数先验未校准,不冒充置信度
                 'model_type': 'fallback'
@@ -3270,6 +3318,8 @@ class AIPredictionService(BaseService):
             相关性预测结果
         """
         try:
+            if not self._validate_kdata(kdata1) or not self._validate_kdata(kdata2):
+                raise ValueError('无效的K线数据')
             # 计算收益率
             returns1 = kdata1['close'].pct_change().dropna()
             returns2 = kdata2['close'].pct_change().dropna()
@@ -3315,8 +3365,9 @@ class AIPredictionService(BaseService):
         except Exception as e:
             logger.error(f"相关性预测失败: {e}")
             return {
-                'predicted_correlation': 0.0,
-                'current_correlation': 0.0,
+                'predicted_correlation': None,
+                'current_correlation': None,
+                'degraded': True, 'status': 'error',
                 'correlation_strength': '未知',
                 'correlation_stability': '未知',
                 'confidence': None, 'score': None, 'confidence_calibrated': False,  # 常数先验未校准,不冒充置信度
@@ -3335,6 +3386,8 @@ class AIPredictionService(BaseService):
             异常检测结果
         """
         try:
+            if not self._validate_kdata(kdata):
+                raise ValueError('无效的K线数据')
             # 计算收益率
             returns = kdata['close'].pct_change().dropna()
 
@@ -3390,9 +3443,10 @@ class AIPredictionService(BaseService):
         except Exception as e:
             logger.error(f"异常检测失败: {e}")
             return {
-                'anomaly_count': 0,
-                'anomaly_ratio': 0.0,
+                'anomaly_count': None,
+                'anomaly_ratio': None,
                 'anomaly_types': [],
+                'degraded': True, 'status': 'error',
                 'risk_level': '未知',
                 'confidence': None, 'score': None, 'confidence_calibrated': False,  # 常数先验未校准,不冒充置信度
                 'model_type': 'fallback'
@@ -3409,6 +3463,8 @@ class AIPredictionService(BaseService):
             市场状态预测结果
         """
         try:
+            if not self._validate_kdata(kdata):
+                raise ValueError('无效的K线数据')
             # 计算市场指标
             returns = kdata['close'].pct_change().dropna()
             volatility = returns.rolling(window=20).std()
@@ -3479,7 +3535,8 @@ class AIPredictionService(BaseService):
             logger.error(f"市场状态预测失败: {e}")
             return {
                 'current_regime': '未知',
-                'regime_code': 1,
+                'regime_code': None,
+                'degraded': True, 'status': 'error',
                 'regime_stability': '未知',
                 'confidence': None, 'score': None, 'confidence_calibrated': False,  # 常数先验未校准,不冒充置信度
                 'model_type': 'fallback'
@@ -3496,6 +3553,8 @@ class AIPredictionService(BaseService):
             流动性预测结果
         """
         try:
+            if not self._validate_kdata(kdata):
+                raise ValueError('无效的K线数据')
             # 计算流动性指标
 
             # Amihud非流动性比率
@@ -3550,7 +3609,8 @@ class AIPredictionService(BaseService):
             logger.error(f"流动性预测失败: {e}")
             return {
                 'liquidity_level': '未知',
-                'liquidity_score': 3,
+                'liquidity_score': None,
+                'degraded': True, 'status': 'error',
                 'liquidity_risk': '未知',
                 'confidence': None, 'score': None, 'confidence_calibrated': False,  # 常数先验未校准,不冒充置信度
                 'model_type': 'fallback'
@@ -3568,6 +3628,8 @@ class AIPredictionService(BaseService):
             动量预测结果
         """
         try:
+            if not self._validate_kdata(kdata):
+                raise ValueError('无效的K线数据')
             # RSI动量指标
             delta = kdata['close'].diff()
             gain = (delta.where(delta > 0, 0)).rolling(window=period).mean()
@@ -3649,7 +3711,8 @@ class AIPredictionService(BaseService):
             logger.error(f"动量预测失败: {e}")
             return {
                 'momentum_direction': '未知',
-                'momentum_score': 0.0,
+                'momentum_score': None,
+                'degraded': True, 'status': 'error',
                 'momentum_signals': [],
                 'confidence': None, 'score': None, 'confidence_calibrated': False,  # 常数先验未校准,不冒充置信度
                 'model_type': 'fallback'
@@ -3666,6 +3729,8 @@ class AIPredictionService(BaseService):
             反转预测结果
         """
         try:
+            if not self._validate_kdata(kdata):
+                raise ValueError('无效的K线数据')
             # 反转信号检测
             reversal_signals = []
             reversal_score = 0
@@ -3785,6 +3850,8 @@ class AIPredictionService(BaseService):
             支撑阻力位预测结果
         """
         try:
+            if not self._validate_kdata(kdata):
+                raise ValueError('无效的K线数据')
             high_prices = kdata['high'].values
             low_prices = kdata['low'].values
             close_prices = kdata['close'].values
@@ -3882,6 +3949,8 @@ class AIPredictionService(BaseService):
             成交量分布预测结果
         """
         try:
+            if not self._validate_kdata(kdata):
+                raise ValueError('无效的K线数据')
             if 'volume' not in kdata.columns:
                 raise ValueError("缺少成交量数据")
 
@@ -3976,10 +4045,11 @@ class AIPredictionService(BaseService):
         except Exception as e:
             logger.error(f"成交量分布预测失败: {e}")
             return {
-                'poc_price': 0.0,
-                'value_area_high': 0.0,
-                'value_area_low': 0.0,
-                'volume_concentration': 1.0,
+                'poc_price': None,
+                'value_area_high': None,
+                'value_area_low': None,
+                'volume_concentration': None,
+                'degraded': True, 'status': 'error',
                 'current_price_position': '未知',
                 'confidence': None, 'score': None, 'confidence_calibrated': False,  # 常数先验未校准,不冒充置信度
                 'model_type': 'fallback'
@@ -3996,13 +4066,14 @@ class AIPredictionService(BaseService):
             季节性预测结果
         """
         try:
+            if not self._validate_kdata(kdata):
+                raise ValueError('无效的K线数据')
             # 确保有时间索引
             if not isinstance(kdata.index, pd.DatetimeIndex):
                 if 'date' in kdata.columns:
                     kdata = kdata.set_index('date')
                 else:
-                    # 如果没有日期信息，创建一个假的日期索引
-                    kdata.index = pd.date_range(start='2020-01-01', periods=len(kdata), freq='D')
+                    raise ValueError('季节性分析需要真实日期索引,不合成假日历')
 
             # 计算收益率
             returns = kdata['close'].pct_change().dropna()
@@ -4028,7 +4099,7 @@ class AIPredictionService(BaseService):
 
             # 季度效应
             quarterly_returns = returns.groupby(returns.index.quarter).mean()
-            best_quarter = quarterly_returns.idxmax() if len(quarterly_returns) > 0 else 1
+            best_quarter = quarterly_returns.idxmax() if len(quarterly_returns) > 0 else None
             worst_quarter = quarterly_returns.idxmin() if len(quarterly_returns) > 0 else 1
 
             # 年内时间效应（月份）
@@ -4076,7 +4147,7 @@ class AIPredictionService(BaseService):
                 'worst_month': worst_month_name,
                 'best_weekday': best_weekday_name,
                 'worst_weekday': worst_weekday_name,
-                'best_quarter': f'第{best_quarter}季度',
+                'best_quarter': f'第{best_quarter}季度' if best_quarter else None,
                 'worst_quarter': f'第{worst_quarter}季度',
                 'current_month_outlook': float(current_month_return),
                 'current_weekday_outlook': float(current_weekday_return),
@@ -4091,8 +4162,9 @@ class AIPredictionService(BaseService):
             logger.error(f"季节性预测失败: {e}")
             return {
                 'seasonality_outlook': '未知',
-                'seasonality_score': 0.0,
-                'seasonality_strength': 0.0,
+                'seasonality_score': None,
+                'seasonality_strength': None,
+                'degraded': True, 'status': 'error',
                 'best_month': '未知',
                 'worst_month': '未知',
                 'confidence': None, 'score': None, 'confidence_calibrated': False,  # 常数先验未校准,不冒充置信度
@@ -4127,7 +4199,7 @@ class AIPredictionService(BaseService):
                     'status': 'error',
                     'message': '数据不足，需要至少20个数据点',
                     'risk_level': 'unknown',
-                    'risk_score': 0.5,
+                    'risk_score': None,  # 未评估不给中性分
                     'forecast_days': 0
                 }
 
@@ -4195,7 +4267,7 @@ class AIPredictionService(BaseService):
                 'status': 'error',
                 'message': f'预测失败: {str(e)}',
                 'risk_level': 'unknown',
-                'risk_score': 0.5,
+                'risk_score': None,  # 未评估不给中性分
                 'forecast_days': 0
             }
 

@@ -329,15 +329,22 @@ class ServiceContainer:
         success = self._registry.unregister(service_type)
         if success:
             with self._lock:
-                self._instances.pop(service_type, None)
+                _inst = self._instances.pop(service_type, None)
+                if _inst is not None:
+                    self._dispose_instance(_inst)
+                for _scope_instances in self._scoped_instances.values():
+                    _sinst = _scope_instances.pop(service_type, None)
+                    if _sinst is not None and _sinst is not _inst:
+                        self._dispose_instance(_sinst)
             logger.debug(f"Removed service '{name}' ({service_type.__name__})")
         return success
 
     def clear(self) -> None:
         """
-        清空所有服务（兼容旧API）
+        清空所有服务（兼容旧API）:dispose实例+清注册表,防终态后resolve复活
         """
         self.dispose()
+        self._registry.clear()
 
     def get_service_names(self) -> List[str]:
         """

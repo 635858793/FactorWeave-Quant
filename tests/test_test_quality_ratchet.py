@@ -72,12 +72,38 @@ def test_scanner_synthetic(tmp_path):
         "@pytest.mark.skipif(False, reason='x')\n"
         "def test_skipif_cond():\n    print(1)\n"
         "def _run(fn):\n    fn()\n"
-        "def test_helper_as_arg():\n    _run(_check)\n")
+        "def test_helper_as_arg():\n    _run(_check)\n"
+        # extract 型 helper: 读源码 exec 出行为对象, 断言查行为不算 T4
+        "def _extract():\n"
+        "    src = pathlib.Path('x.py').read_text()\n"
+        "    ns = {}\n    exec(compile(src, 'x', 'exec'), ns)\n"
+        "    return ns['f']\n"
+        "def test_extract_behavior():\n"
+        "    f = _extract()\n    assert f(1) == 2\n"
+        # with-open + all_pass 聚合: 隐藏源码-only 须打 T4
+        "def test_all_pass_source():\n"
+        "    with open('x.py') as fh:\n        content = fh.read()\n"
+        "    all_pass = True\n"
+        "    for kw in ('a', 'b'):\n"
+        "        if kw not in content:\n            all_pass = False\n"
+        "    assert all_pass\n"
+        "def _check_src(content):\n    assert 'a' in content\n"
+        "def test_helper_source():\n"
+        "    src = pathlib.Path('x.py').read_text()\n"
+        "    _check_src(src)\n"
+        "def test_except_raise_source():\n"
+        "    src = pathlib.Path('x.py').read_text()\n"
+        "    try:\n        assert 'a' in src\n"
+        "    except AssertionError:\n        raise AssertionError('missing')\n")
     got = scan(tmp_path)
     assert got["T2_no_assert"] == [
         "tests/test_sample.py::test_no_assert",
         "tests/test_sample.py::test_skipif_cond"]
-    assert got["T4_source_only"] == ["tests/test_sample.py::test_source_only"]
+    assert got["T4_source_only"] == [
+        "tests/test_sample.py::test_all_pass_source",
+        "tests/test_sample.py::test_except_raise_source",
+        "tests/test_sample.py::test_helper_source",
+        "tests/test_sample.py::test_source_only"]
     assert "tests/test_sample.py::test_weak" in got["T5_weak_only"]
     assert got["T6_swallow"] == ["tests/test_sample.py::test_swallow"]
     # 口径修正正例: raise AssertionError/is None/失败记录不打标

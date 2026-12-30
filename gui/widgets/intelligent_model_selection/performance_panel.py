@@ -689,7 +689,7 @@ class ModelPerformancePanel(QWidget):
         layout.setContentsMargins(5, 5, 5, 5)
         
         # 总体状态
-        self.overall_status_label = QLabel("🟢 系统正常")
+        self.overall_status_label = QLabel("⚪ 未评估")  # 未测先绿=永久绿灯
         self.overall_status_label.setStyleSheet("""
             QLabel {
                 font-size: 12px;
@@ -1179,7 +1179,12 @@ class ModelPerformancePanel(QWidget):
                         diff_item.setBackground(QColor("#fff3cd"))  # 黄色
     
     def _update_overall_status(self):
-        """更新总体状态"""
+        """更新总体状态: 无真实性能数据/异常来源未接入时未评估, 空表不推导正常"""
+        _has_real = any(m.get('status') == 'running'
+                        for m in getattr(self, 'models_data', {}).values())
+        if not _has_real:
+            self.overall_status_label.setText("⚪ 未评估")
+            return
         # 检查是否有异常
         if self.anomaly_table.rowCount() > 0:
             # 检查最近的异常
@@ -1191,7 +1196,7 @@ class ModelPerformancePanel(QWidget):
                 if time_item:
                     try:
                         anomaly_time = datetime.strptime(time_item.text(), '%H:%M:%S').time()
-                        if (current_time - datetime.combine(datetime.today(), anomaly_time)).seconds < 300:  # 5分钟内
+                        if (current_time - datetime.combine(datetime.today(), anomaly_time)).total_seconds() < 300:  # 5分钟内
                             recent_anomalies.append(row)
                     except Exception:
                         pass
@@ -1223,7 +1228,8 @@ class ModelPerformancePanel(QWidget):
                     }
                 """)
         else:
-            self.overall_status_label.setText("🟢 系统正常")
+            # 异常表为空且异常生成未接入: 不能推导系统正常
+            self.overall_status_label.setText("⚪ 异常未评估")
             self.overall_status_label.setStyleSheet("""
                 QLabel {
                     font-size: 12px;

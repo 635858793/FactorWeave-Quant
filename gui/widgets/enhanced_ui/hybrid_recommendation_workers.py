@@ -39,6 +39,38 @@ def update_api_base_url():
     API_BASE_URL = get_api_base_url()
     logger.info(f"API基础URL已更新为: {API_BASE_URL}")
 
+def normalize_recommendation(rec):
+    """引擎条目(stock_code/reason/metadata.source)映射为卡片字段,缺失不编造"""
+    if not isinstance(rec, dict):
+        return None
+    meta = rec.get('metadata') if isinstance(rec.get('metadata'), dict) else {}
+    code = rec.get('stock_code') or rec.get('title') or rec.get('id')
+    if not code:
+        return None
+    return {**rec, 'id': str(rec.get('id') or code), 'title': str(code),
+            'description': rec.get('reason') or rec.get('description') or '',
+            'source': meta.get('source') or rec.get('source') or 'unknown',
+            'score': rec.get('score')}
+
+def parse_hybrid_response(data):
+    """返回 (recommendations, error_or_None);degraded/partial 带标记不冒充真空"""
+    if not isinstance(data, dict):
+        return [], '响应格式错误'
+    status = data.get('status')
+    inner = data.get('data') if isinstance(data.get('data'), dict) else data
+    if status == 'error' or inner.get('status') == 'error':
+        return [], str(inner.get('errors') or data.get('detail') or '推荐服务错误')
+    recs = inner.get('recommendations')
+    if recs is None:
+        return [], '响应缺少 recommendations'
+    out = [r for r in (normalize_recommendation(x) for x in recs) if r]
+    if status in ('degraded', 'partial') or inner.get('degraded'):
+        for r in out:
+            r['degraded'] = True
+        if not out:
+            return [], f'推荐降级({status or "degraded"}),无可用结果'
+    return out, None
+
 class HybridRecommendationSignals(QObject):
     """混合推荐信号"""
     recommendations_ready = pyqtSignal(list)  # 推荐结果就绪信号
@@ -98,7 +130,11 @@ class HybridRecommendationWorker(QRunnable):
             # 解析响应数据
             try:
                 data = response.json()
-                recommendations = data.get('recommendations', [])
+                recommendations, _err = parse_hybrid_response(data)
+                if _err:
+                    self.signals.error_occurred.emit(_err)
+                    self.signals.finished.emit()
+                    return
                 self.logger.debug(f"获取到 {len(recommendations)} 个推荐结果")
                 
                 # 通过信号传递推荐数据（只在后台线程中准备数据，不更新UI）
@@ -158,13 +194,19 @@ class CacheWarmupWorker(QRunnable):
         """在后台线程中预热缓存"""
         try:
             self.logger.debug("开始预热缓存")
+            if self.is_cancelled:
+                self.signals.finished.emit()
+                return
 
             # 构建API请求
-            url = f"{API_BASE_URL}/api/hybrid/cache/warm"
+            url = f"{get_api_base_url()}/api/hybrid/cache/warm"
             headers = {'Content-Type': 'application/json'}
 
             # 在后台线程中发送请求
-            response = requests.post(url, json=self.params, headers=headers, timeout=API_TIMEOUT)
+            _params = dict(self.params or {})
+            if 'user_ids' not in _params and _params.get('user_id'):
+                _params['user_ids'] = [_params.pop('user_id')]
+            response = requests.post(url, json=_params, headers=headers, timeout=API_TIMEOUT)
 
             # 检查响应状态
             if response.status_code != 200:
@@ -177,9 +219,17 @@ class CacheWarmupWorker(QRunnable):
             # 解析响应数据
             try:
                 data = response.json()
+                warmed = int(data.get('warmed_users') or 0) + int(data.get('warmed_stocks') or 0)
+                failed = int(data.get('failed_users') or 0)
+                if data.get('status') != 'success' or warmed == 0 or failed:
+                    self.signals.error_occurred.emit(
+                        f"缓存预热未完成: warmed={warmed} failed={failed}")
+                    self.signals.finished.emit()
+                    return
                 message = data.get('message', '缓存预热完成')
                 self.logger.info(message)
-                self.signals.success.emit(message)
+                if not self.is_cancelled:
+                    self.signals.success.emit(message)
             except json.JSONDecodeError as e:
                 error_msg = f"解析API响应失败: {str(e)}"
                 self.logger.error(error_msg)
@@ -218,13 +268,16 @@ class CacheClearWorker(QRunnable):
         """在后台线程中清空缓存"""
         try:
             self.logger.debug("开始清空缓存")
+            if self.is_cancelled:
+                self.signals.finished.emit()
+                return
 
             # 构建API请求
-            url = f"{API_BASE_URL}/api/hybrid/cache/clear"
+            url = f"{get_api_base_url()}/api/hybrid/cache"
             headers = {'Content-Type': 'application/json'}
 
             # 在后台线程中发送请求
-            response = requests.post(url, headers=headers, timeout=API_TIMEOUT)
+            response = requests.delete(url, headers=headers, timeout=API_TIMEOUT)
 
             # 检查响应状态
             if response.status_code != 200:
@@ -237,9 +290,14 @@ class CacheClearWorker(QRunnable):
             # 解析响应数据
             try:
                 data = response.json()
+                if data.get('status') != 'success':
+                    self.signals.error_occurred.emit('缓存清空未确认成功')
+                    self.signals.finished.emit()
+                    return
                 message = data.get('message', '缓存清空完成')
                 self.logger.info(message)
-                self.signals.success.emit(message)
+                if not self.is_cancelled:
+                    self.signals.success.emit(message)
             except json.JSONDecodeError as e:
                 error_msg = f"解析API响应失败: {str(e)}"
                 self.logger.error(error_msg)
@@ -279,9 +337,12 @@ class CacheStatsWorker(QRunnable):
         """在后台线程中获取缓存统计信息"""
         try:
             self.logger.debug("开始获取缓存统计信息")
+            if self.is_cancelled:
+                self.signals.finished.emit()
+                return
 
             # 构建API请求
-            url = f"{API_BASE_URL}/api/hybrid/cache/stats"
+            url = f"{get_api_base_url()}/api/hybrid/cache/stats"
             headers = {'Content-Type': 'application/json'}
 
             # 在后台线程中发送请求
@@ -298,10 +359,17 @@ class CacheStatsWorker(QRunnable):
             # 解析响应数据
             try:
                 data = response.json()
-                self.stats_data = data.get('statistics', {})
+                if data.get('status') != 'success':
+                    self.stats_data = None
+                    self.signals.error_occurred.emit(
+                        data.get('message') or '缓存统计不可用(degraded)')
+                    self.signals.finished.emit()
+                    return
+                self.stats_data = data.get('data') or data.get('statistics', {})
                 message = data.get('message', '获取缓存统计成功')
                 self.logger.info(message)
-                self.signals.success.emit(message)
+                if not self.is_cancelled:
+                    self.signals.success.emit(message)
             except json.JSONDecodeError as e:
                 error_msg = f"解析API响应失败: {str(e)}"
                 self.logger.error(error_msg)

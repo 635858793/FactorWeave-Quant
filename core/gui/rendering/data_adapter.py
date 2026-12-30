@@ -418,6 +418,8 @@ class DataAdapter:
                 if completeness < 0.60:
                     warnings.append(f"完整性较低: {completeness:.2%}")
                     
+            if data is None or data.empty:
+                errors.append("数据为空, 未评估不得判有效")
             # 综合判断
             is_valid = len(errors) == 0
             
@@ -462,10 +464,10 @@ class DataAdapter:
             return 0.0
             
     def _calculate_consistency(self, data: pd.DataFrame, schema: DataSchema) -> float:
-        """计算数据一致性"""
+        """计算数据一致性; 空表/无可检列未评估记 0, 不给满分"""
         try:
             if data.empty:
-                return 1.0
+                return 0.0
                 
             consistency_scores = []
             
@@ -490,17 +492,17 @@ class DataAdapter:
                         except Exception:
                             consistency_scores.append(0.0)
                             
-            return np.mean(consistency_scores) if consistency_scores else 1.0
+            return np.mean(consistency_scores) if consistency_scores else 0.0
             
         except Exception as e:
             logger.error(f"计算一致性失败: {e}")
             return 0.0
             
     def _calculate_accuracy(self, data: pd.DataFrame, schema: DataSchema) -> float:
-        """计算数据准确性"""
+        """计算数据准确性; 空表/无可检项未评估记 0, 不给满分"""
         try:
             if data.empty:
-                return 1.0
+                return 0.0
                 
             accuracy_scores = []
             
@@ -531,7 +533,7 @@ class DataAdapter:
                         inf_score = 1.0 - (inf_count / len(data))
                         accuracy_scores.append(inf_score)
                         
-            return np.mean(accuracy_scores) if accuracy_scores else 1.0
+            return np.mean(accuracy_scores) if accuracy_scores else 0.0
             
         except Exception as e:
             logger.error(f"计算准确性失败: {e}")
@@ -550,8 +552,8 @@ class DataAdapter:
                     break
                     
             if time_col is None:
-                # 没有时间戳，假设数据是当前的
-                return 1.0
+                # 无时间戳未评估记0,不假设数据是当前的
+                return 0.0
                 
             try:
                 if data[time_col].dtype == 'object':
@@ -561,7 +563,7 @@ class DataAdapter:
                     time_data = data[time_col]
                     
                 if time_data.empty or time_data.isna().all():
-                    return 0.5  # 时间戳无效
+                    return 0.0  # 时间戳无效未评估
                     
                 # 计算数据的新鲜程度
                 latest_time = time_data.max()
@@ -570,7 +572,9 @@ class DataAdapter:
                 # 时间差（小时）
                 time_diff_hours = (current_time - latest_time).total_seconds() / 3600
                 
-                # 根据时间差计算时效性分数
+                # 未来时间戳不判满分新鲜
+                if time_diff_hours < -1:
+                    return 0.0
                 if time_diff_hours <= 1:
                     timeliness = 1.0
                 elif time_diff_hours <= 24:
@@ -578,16 +582,16 @@ class DataAdapter:
                 elif time_diff_hours <= 168:  # 一周
                     timeliness = 0.7
                 else:
-                    timeliness = 0.5
+                    timeliness = 0.0
                     
                 return timeliness
                 
             except Exception:
-                return 0.5
+                return 0.0
                 
         except Exception as e:
             logger.error(f"计算时效性失败: {e}")
-            return 0.5
+            return 0.0
             
     def _validate_field_rules(self, data: pd.DataFrame, schema: DataSchema) -> tuple[list[str], list[str]]:
         """验证字段级别的验证规则"""

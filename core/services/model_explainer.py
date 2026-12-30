@@ -27,7 +27,7 @@ class ExplainabilityMethod(Enum):
 class FeatureExplanation:
     """特征解释"""
     feature_name: str
-    feature_value: float
+    feature_value: Optional[float]
     importance: float
     direction: str  # "positive" 或 "negative"
     contribution: float  # 对预测的贡献
@@ -38,8 +38,8 @@ class FeatureExplanation:
 class ModelExplanation:
     """模型解释结果"""
     method: str
-    prediction: float
-    base_value: float
+    prediction: Optional[float]
+    base_value: Optional[float]
     feature_explanations: List[FeatureExplanation]
     top_features: List[str]
     summary: str
@@ -95,6 +95,22 @@ class ModelExplainer:
             logger.warning("LIME 库未安装，LIME 解释功能不可用")
             return False
     
+    @staticmethod
+    def _fv(X, name):
+        try:
+            if X is not None and name in X.columns and len(X):
+                v = float(X[name].iloc[0])
+                return v if np.isfinite(v) else None
+        except Exception:
+            pass
+        return None
+
+    @staticmethod
+    def _dir(v):
+        if v is None or not np.isfinite(float(v)) or float(v) == 0:
+            return 'none'
+        return 'positive' if float(v) > 0 else 'negative'
+
     def explain_with_feature_importance(
         self,
         X: pd.DataFrame,
@@ -111,12 +127,14 @@ class ModelExplainer:
         """
         try:
             feature_importance = None
+            signed_coef = None
             
             # 从模型中提取特征重要性
             if hasattr(self._model, 'feature_importances_'):
                 feature_importance = self._model.feature_importances_
             elif hasattr(self._model, 'coef_'):
-                feature_importance = np.abs(self._model.coef_).flatten()
+                signed_coef = np.asarray(self._model.coef_, dtype=float).flatten()
+                feature_importance = np.abs(signed_coef)
             elif hasattr(self._model, 'get_feature_importance'):
                 feature_importance = self._model.get_feature_importance()
             
@@ -124,23 +142,25 @@ class ModelExplainer:
                 logger.warning("无法从模型中提取特征重要性")
                 return ModelExplanation(
                     method=ExplainabilityMethod.FEATURE_IMPORTANCE.value,
-                    prediction=0.0,
-                    base_value=0.0,
+                    prediction=None,
+                    base_value=None,
                     feature_explanations=[],
                     top_features=[],
-                    summary="无法提取特征重要性"
+                    summary="无法提取特征重要性",
+                    metadata={"status": "degraded", "reason": "no_importance"}
                 )
             
             # 创建特征解释
             feature_explanations = []
             for i, (name, importance) in enumerate(zip(self._feature_names, feature_importance)):
-                direction = "positive" if importance > 0 else "negative"
+                _signed = float(signed_coef[i]) if signed_coef is not None and i < len(signed_coef) else None
+                direction = self._dir(_signed) if _signed is not None else ('none' if float(importance) == 0 else 'unknown')
                 feature_explanations.append(FeatureExplanation(
                     feature_name=name,
-                    feature_value=0.0,
+                    feature_value=self._fv(X, name),
                     importance=float(importance),
                     direction=direction,
-                    contribution=float(importance),
+                    contribution=_signed,
                     description=f"特征重要性: {importance:.4f}"
                 ))
             
@@ -153,8 +173,8 @@ class ModelExplainer:
             
             return ModelExplanation(
                 method=ExplainabilityMethod.FEATURE_IMPORTANCE.value,
-                prediction=0.0,
-                base_value=0.0,
+                prediction=None,
+                base_value=None,
                 feature_explanations=feature_explanations,
                 top_features=top_features,
                 summary=summary,
@@ -165,8 +185,8 @@ class ModelExplainer:
             logger.error(f"特征重要性解释失败: {e}")
             return ModelExplanation(
                 method=ExplainabilityMethod.FEATURE_IMPORTANCE.value,
-                prediction=0.0,
-                base_value=0.0,
+                prediction=None,
+                base_value=None,
                 feature_explanations=[],
                 top_features=[],
                 summary=f"解释失败: {str(e)}"
@@ -220,17 +240,19 @@ class ModelExplainer:
             
             # 计算平均 SHAP 值
             mean_shap_values = np.mean(np.abs(shap_values), axis=0)
+            signed_shap_values = np.mean(shap_values, axis=0)
             
             # 创建特征解释
             feature_explanations = []
             for i, (name, shap_value) in enumerate(zip(self._feature_names, mean_shap_values)):
-                direction = "positive" if shap_value > 0 else "negative"
+                _signed = float(signed_shap_values[i])
+                direction = self._dir(_signed)
                 feature_explanations.append(FeatureExplanation(
                     feature_name=name,
-                    feature_value=0.0,
+                    feature_value=self._fv(X, name),
                     importance=float(shap_value),
                     direction=direction,
-                    contribution=float(shap_value),
+                    contribution=_signed,
                     description=f"SHAP 值: {shap_value:.4f}"
                 ))
             
@@ -243,8 +265,8 @@ class ModelExplainer:
             
             return ModelExplanation(
                 method=ExplainabilityMethod.SHAP.value,
-                prediction=0.0,
-                base_value=0.0,
+                prediction=None,
+                base_value=None,
                 feature_explanations=feature_explanations,
                 top_features=top_features,
                 summary=summary,
@@ -305,10 +327,10 @@ class ModelExplainer:
             # 创建特征解释
             feature_explanations = []
             for feature, importance in exp.as_list():
-                direction = "positive" if importance > 0 else "negative"
+                direction = self._dir(importance)
                 feature_explanations.append(FeatureExplanation(
                     feature_name=feature,
-                    feature_value=0.0,
+                    feature_value=self._fv(X, feature),
                     importance=float(importance),
                     direction=direction,
                     contribution=float(importance),
@@ -324,8 +346,8 @@ class ModelExplainer:
             
             return ModelExplanation(
                 method=ExplainabilityMethod.LIME.value,
-                prediction=0.0,
-                base_value=0.0,
+                prediction=None,
+                base_value=None,
                 feature_explanations=feature_explanations,
                 top_features=top_features,
                 summary=summary,
@@ -367,10 +389,10 @@ class ModelExplainer:
             for i, name in enumerate(self._feature_names):
                 importance = result.importances_mean[i]
                 std = result.importances_std[i]
-                direction = "positive" if importance > 0 else "negative"
+                direction = self._dir(importance)
                 feature_explanations.append(FeatureExplanation(
                     feature_name=name,
-                    feature_value=0.0,
+                    feature_value=self._fv(X, name),
                     importance=float(importance),
                     direction=direction,
                     contribution=float(importance),
@@ -386,8 +408,8 @@ class ModelExplainer:
             
             return ModelExplanation(
                 method=ExplainabilityMethod.PERMUTATION.value,
-                prediction=0.0,
-                base_value=0.0,
+                prediction=None,
+                base_value=None,
                 feature_explanations=feature_explanations,
                 top_features=top_features,
                 summary=summary,
@@ -434,8 +456,8 @@ class ModelExplainer:
             logger.error(f"实例解释失败: {e}")
             return ModelExplanation(
                 method=method,
-                prediction=0.0,
-                base_value=0.0,
+                prediction=None,
+                base_value=None,
                 feature_explanations=[],
                 top_features=[],
                 summary=f"解释失败: {str(e)}"

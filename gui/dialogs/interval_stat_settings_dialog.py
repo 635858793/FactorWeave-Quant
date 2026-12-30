@@ -48,10 +48,17 @@ def load_settings():
             return DEFAULT_SETTINGS.copy()
     return DEFAULT_SETTINGS.copy()
 
-def save_settings(settings):
-    os.makedirs(os.path.dirname(SETTINGS_FILE), exist_ok=True)
-    with open(SETTINGS_FILE, 'w', encoding='utf-8') as f:
-        json.dump(settings, f, ensure_ascii=False, indent=2)
+def save_settings(settings) -> bool:
+    try:
+        os.makedirs(os.path.dirname(SETTINGS_FILE), exist_ok=True)
+        tmp = SETTINGS_FILE + '.tmp'
+        with open(tmp, 'w', encoding='utf-8') as f:
+            json.dump(settings, f, ensure_ascii=False, indent=2)
+            f.flush(); os.fsync(f.fileno())
+        os.replace(tmp, SETTINGS_FILE)
+        return True
+    except Exception:
+        return False
 
 class IntervalStatSettingsDialog(BaseDialog):
     def __init__(self, parent=None):
@@ -280,8 +287,12 @@ class IntervalStatSettingsDialog(BaseDialog):
             try:
                 with open(file_path, 'r', encoding='utf-8') as f:
                     s = json.load(f)
-                self.settings = s
-                # 重建UI
+                if not isinstance(s, dict) or not s:
+                    raise ValueError("导入文件为空或格式错误")
+                merged = dict(DEFAULT_SETTINGS); merged.update(s)
+                if not save_settings(merged):
+                    raise IOError("导入设置落盘失败")
+                self.settings = merged
                 self.close()
                 dlg = IntervalStatSettingsDialog(self.parent())
                 dlg.exec_()
@@ -293,7 +304,7 @@ class IntervalStatSettingsDialog(BaseDialog):
             self, "导出规则", "interval_stat_settings.json", "JSON Files (*.json)")
         if file_path:
             try:
-                save_settings(self.settings)
+                # 导出只写目标文件,不回写覆盖当前设置文件
                 with open(file_path, 'w', encoding='utf-8') as f:
                     json.dump(self.settings, f, ensure_ascii=False, indent=2)
                 QMessageBox.information(self, "导出成功", f"规则已导出到: {file_path}")
@@ -312,11 +323,18 @@ class IntervalStatSettingsDialog(BaseDialog):
             i).text()) for i in range(self.period_list.count())]
         self.settings['score_weights'] = {
             k: self.weight_sliders[k].value()/100 for k in self.weight_sliders}
-        save_settings(self.settings)
+        if not save_settings(self.settings):
+            QMessageBox.warning(self, "保存失败", "设置落盘失败，未保存")
+            return
         self.accept()
 
     def restore_defaults(self):
-        self.settings = DEFAULT_SETTINGS.copy()
+        import copy as _copy
+        defaults = _copy.deepcopy(DEFAULT_SETTINGS)
+        if not save_settings(defaults):
+            QMessageBox.warning(self, "恢复失败", "默认设置落盘失败")
+            return
+        self.settings = defaults
         self.close()
         dlg = IntervalStatSettingsDialog(self.parent())
         dlg.exec_()

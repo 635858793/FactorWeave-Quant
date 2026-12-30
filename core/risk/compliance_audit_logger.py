@@ -480,48 +480,54 @@ class ComplianceAuditLogger:
         )
         self._log_record(record)
 
-    def _on_risk_reduce_position(self, event):
+    def _on_risk_reduce_position(self, event, success=False, detail=None):
+        # success 必须由动作回执派生,无回执默认未执行/失败,不得账面恒成功
         record = AuditRecord(
             event_id="",
             timestamp=datetime.now(),
             event_type=EventType.RISK_REDUCE_POSITION,
             resource_type="risk_alert",
             operation="reduce_position",
-            success=True,
+            success=bool(success),
             context={
                 'alert': getattr(event, 'alert', {}),
                 'reduce_ratio': getattr(event, 'reduce_ratio', 0.5),
+                'detail': detail,
                 'timestamp': str(getattr(event, 'timestamp', ''))
             }
         )
         self._log_record(record)
 
-    def _on_risk_stop_trading(self, event):
+    def _on_risk_stop_trading(self, event, success=False, detail=None):
+        # success 必须由动作回执派生,无回执默认未执行/失败,不得账面恒成功
         record = AuditRecord(
             event_id="",
             timestamp=datetime.now(),
             event_type=EventType.RISK_STOP_TRADING,
             resource_type="risk_alert",
             operation="stop_trading",
-            success=True,
+            success=bool(success),
             context={
                 'alert': getattr(event, 'alert', {}),
                 'duration_minutes': getattr(event, 'duration_minutes', 30),
+                'detail': detail,
                 'timestamp': str(getattr(event, 'timestamp', ''))
             }
         )
         self._log_record(record)
 
-    def _on_risk_emergency_liquidation(self, event):
+    def _on_risk_emergency_liquidation(self, event, success=False, detail=None):
+        # success 必须由动作回执派生,无回执默认未执行/失败,不得账面恒成功
         record = AuditRecord(
             event_id="",
             timestamp=datetime.now(),
             event_type=EventType.RISK_EMERGENCY_LIQUIDATION,
             resource_type="risk_alert",
             operation="emergency_liquidation",
-            success=True,
+            success=bool(success),
             context={
                 'alert': getattr(event, 'alert', {}),
+                'detail': detail,
                 'timestamp': str(getattr(event, 'timestamp', ''))
             }
         )
@@ -1259,10 +1265,8 @@ class ComplianceAuditLogger:
             # 检查校验和
             cursor.execute("SELECT event_id, checksum FROM audit_records")
             
-            for event_id, stored_checksum in cursor.fetchall():
-                # 重新计算校验和并比较
-                # 这里简化实现，实际应该重新加载记录并计算
-                pass  # 实际实现中会进行校验和验证
+            _rows = cursor.fetchall()
+            _checksum_verified = False  # checksum 重算未实现, 不得报 passed
             
             # 检查孤儿记录
             cursor.execute("""
@@ -1278,7 +1282,9 @@ class ComplianceAuditLogger:
         return {
             "integrity_check_time": datetime.now().isoformat(),
             "issues": integrity_issues,
-            "status": "passed" if not integrity_issues else "failed"
+            "checksum_verified": False,
+            "records_checked": len(_rows),
+            "status": "failed" if integrity_issues else "unverified"
         }
     
     def close(self) -> None:

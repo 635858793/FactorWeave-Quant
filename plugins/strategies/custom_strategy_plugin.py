@@ -469,6 +469,7 @@ class CustomStrategyPlugin(IStrategyPlugin):
 
         except Exception as e:
             logger.error(f"自定义策略信号生成失败: {e}")
+            self.last_signal_error = str(e)
             return []
 
     def execute_trade(self, signal: Signal, context: StrategyContext) -> TradeResult:

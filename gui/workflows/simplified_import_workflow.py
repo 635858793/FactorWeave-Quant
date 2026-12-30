@@ -897,11 +897,16 @@ class WorkflowManager(QObject):
         """工作流完成处理"""
         try:
             # 记录历史
+            _r = result if isinstance(result, dict) else {}
+            _failed = _r.get('failed_records') or _r.get('error_count') or 0
+            _success = _r.get('success')
+            if _success is None:
+                _success = not _failed and not _r.get('error')
             self.workflow_history.append({
                 'type': 'import',
                 'result': result,
                 'completed_at': datetime.now(),
-                'success': True
+                'success': bool(_success) and not _failed
             })
 
             # 清理活跃工作流

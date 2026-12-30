@@ -17,7 +17,8 @@ from ..data.repository import QueryParams
 
 
 class FundingRateAnalysisService(BaseService):
-    """资金费率分析服务"""
+    """资金费率分析服务。无真实资金费率源:诚实降级,禁止以K线收盘价冒充。"""
+    _not_implemented=True
 
     def __init__(self, service_container: ServiceContainer, event_bus: Optional[EventBus] = None):
         """
@@ -69,7 +70,9 @@ class FundingRateAnalysisService(BaseService):
         try:
             self._ensure_initialized()
             self.increment_operation_count()
-
+            self._metrics['last_error']='funding_rate_not_implemented'
+            df=pd.DataFrame(); df.attrs.update(error='funding_rate_not_implemented',degraded=True,not_implemented=True)
+            return df
             cache_key = f"{symbol}_{interval}_{count}"
             cached_data = (self._unified_cache.get(cache_key, namespace=self._cache_namespace)
                            if self._unified_cache is not None else None)
@@ -122,9 +125,11 @@ class FundingRateAnalysisService(BaseService):
                 return {
                     'symbol': symbol,
                     'trend': 'unknown',
-                    'value': 0,
-                    'change': 0,
-                    'timestamp': datetime.now().isoformat()
+                    'value': None,
+                    'change': None,
+                    'timestamp': None,
+                    'stale': True,
+                    'error': self._metrics.get('last_error') or 'no_data',
                 }
 
             recent_values = df.tail(period)
@@ -132,9 +137,9 @@ class FundingRateAnalysisService(BaseService):
                 return {
                     'symbol': symbol,
                     'trend': 'insufficient_data',
-                    'value': recent_values.iloc[-1]['close'] if not recent_values.empty else 0,
-                    'change': 0,
-                    'timestamp': datetime.now().isoformat()
+                    'value': float(recent_values.iloc[-1]['close']) if not recent_values.empty else None,
+                    'change': None,
+                    'timestamp': str(recent_values.index[-1]) if not recent_values.empty else None
                 }
 
             first_value = recent_values.iloc[0]['close']
@@ -155,7 +160,8 @@ class FundingRateAnalysisService(BaseService):
                 'change': float(change),
                 'change_percent': float(change / first_value * 100) if first_value != 0 else 0,
                 'period': period,
-                'timestamp': datetime.now().isoformat()
+                'timestamp': str(recent_values.index[-1]),
+                'stale': bool(df.attrs.get('stale')) if hasattr(df, 'attrs') else False,
             }
 
             self._event_bus.publish(
@@ -172,8 +178,8 @@ class FundingRateAnalysisService(BaseService):
             return {
                 'symbol': symbol,
                 'trend': 'error',
-                'value': 0,
-                'change': 0,
+                'value': None,
+                'change': None,
                 'error': str(e),
                 'timestamp': datetime.now().isoformat()
             }
@@ -198,9 +204,9 @@ class FundingRateAnalysisService(BaseService):
             if df.empty:
                 return {
                     'symbol': symbol,
-                    'alert': False,
+                    'alert': None,
                     'reason': 'no_data',
-                    'timestamp': datetime.now().isoformat()
+                    'timestamp': None,
                 }
 
             current_value = df.iloc[-1]['close']
@@ -211,7 +217,8 @@ class FundingRateAnalysisService(BaseService):
                 'alert': alert,
                 'value': float(current_value),
                 'threshold': threshold,
-                'timestamp': datetime.now().isoformat()
+                'timestamp': str(df.index[-1]),
+                'stale': bool(df.attrs.get('stale')) if hasattr(df, 'attrs') else False,
             }
 
             if alert:
@@ -232,7 +239,7 @@ class FundingRateAnalysisService(BaseService):
             self._metrics['last_error'] = str(e)
             return {
                 'symbol': symbol,
-                'alert': False,
+                'alert': None,
                 'reason': 'error',
                 'error': str(e),
                 'timestamp': datetime.now().isoformat()

@@ -887,6 +887,7 @@ class DynamicTableManager:
 
         # 表名缓存
         self._table_cache: Dict[str, bool] = {}
+        self._table_cache_ts: Dict[str, float] = {}  # 负缓存30s/正缓存300s,外部建删表不永久毒化
 
         logger.info("动态表管理器初始化完成")
 
@@ -966,7 +967,7 @@ class DynamicTableManager:
                 base_name = f"{base_name}_{clean_period}"
             return base_name
 
-    def table_exists(self, database_path: str, table_name: str) -> bool:
+    def table_exists(self, database_path: str, table_name: str, raise_on_error: bool = False) -> bool:
         """
         检查表是否存在
 
@@ -979,9 +980,22 @@ class DynamicTableManager:
         """
         cache_key = f"{database_path}:{table_name}"
 
-        # 检查缓存
+        # 检查缓存(带TTL:负30s/正300s)
         if cache_key in self._table_cache:
-            return self._table_cache[cache_key]
+            import time as _time
+            _age = _time.time() - self._table_cache_ts.get(cache_key, 0)
+            _ttl = 300 if self._table_cache[cache_key] else 30
+            if _age < _ttl:
+                return self._table_cache[cache_key]
+            self._table_cache.pop(cache_key, None)
+
+        # 库文件不存在时表必然不存在: 不得为探活建连创建空 .duckdb
+        # (drop 打错路径此前会留空库文件并报成功, 掩盖路径错误)
+        _p = str(database_path)
+        if _p != ":memory:" and not Path(_p).exists():
+            self._table_cache[cache_key] = False
+            import time as _time; self._table_cache_ts[cache_key] = _time.time()
+            return False
 
         try:
             with self.connection_manager.get_connection(database_path) as conn:
@@ -993,10 +1007,13 @@ class DynamicTableManager:
 
                 exists = result[0] > 0
                 self._table_cache[cache_key] = exists
+                import time as _time; self._table_cache_ts[cache_key] = _time.time()
                 return exists
 
         except Exception as e:
             logger.error(f"检查表存在性失败 {table_name}: {e}")
+            if raise_on_error:
+                raise
             return False
 
     def ensure_table_exists(self, database_path: str, table_type: TableType,
@@ -1162,18 +1179,23 @@ CREATE TABLE {table_name} (
             table_name = validate_sql_identifier(
                 self.generate_table_name(table_type, plugin_name, period))
 
-            if not self.table_exists(database_path, table_name):
+            # 存在性查询故障不得当表不存在报删表成功; 缓存可能陈旧, 绕过缓存实查
+            cache_key = f"{database_path}:{table_name}"
+            self._table_cache.pop(cache_key, None)
+            if not self.table_exists(database_path, table_name, raise_on_error=True):
                 logger.info(f"表不存在: {table_name}")
                 return True
 
             with self.connection_manager.get_connection(database_path) as conn:
                 conn.execute(f"DROP TABLE {table_name}")
-                logger.info(f"表删除成功: {table_name}")
 
-            # 更新缓存
-            cache_key = f"{database_path}:{table_name}"
+            # 删后回读验证, 仍存在不报成功
+            self._table_cache.pop(cache_key, None)
+            if self.table_exists(database_path, table_name, raise_on_error=True):
+                logger.error(f"删表后回读仍存在: {table_name}")
+                return False
+            logger.info(f"表删除成功: {table_name}")
             self._table_cache[cache_key] = False
-
             return True
 
         except Exception as e:
@@ -1316,6 +1338,7 @@ CREATE TABLE {table_name} (
     def clear_table_cache(self):
         """清理表缓存"""
         self._table_cache.clear()
+        self._table_cache_ts.clear()
         logger.info("表缓存已清理")
 
     def get_table_statistics(self, database_path: str) -> Dict[str, Any]:

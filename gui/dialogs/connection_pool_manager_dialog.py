@@ -625,7 +625,8 @@ class ConnectionPoolHistoryWidget(QWidget):
             self.history_table.setRowCount(0)
     
     def _export_csv(self):
-        """导出CSV"""
+        if not self.history_data:
+            QMessageBox.warning(self, "无数据", "历史记录为空,不导出空文件报成功"); return
         try:
             import csv
             
@@ -651,7 +652,8 @@ class ConnectionPoolHistoryWidget(QWidget):
             show_user_error(self, "导出失败", e, context='导出CSV失败:', level='critical')
     
     def _export_json(self):
-        """导出JSON"""
+        if not self.history_data:
+            QMessageBox.warning(self, "无数据", "历史记录为空,不导出空文件报成功"); return
         try:
             import json
             

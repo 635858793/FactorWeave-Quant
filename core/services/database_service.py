@@ -333,9 +333,9 @@ class DuckDBCursorWrapper:
             raise
 
     def fetchall(self):
-        """获取所有结果"""
+        """获取所有结果; 未执行/转换故障上抛, 不冒充零行无数据"""
         if self._last_result is None:
-            return []
+            raise RuntimeError('fetchall 前未执行查询或执行已失败')
         
         try:
             # 尝试转换为字典列表
@@ -346,15 +346,15 @@ class DuckDBCursorWrapper:
                 # 如果是可迭代对象，转换为列表
                 return list(self._last_result)
             else:
-                return []
+                raise TypeError(f'不支持的结果类型: {type(self._last_result)}')
         except Exception as e:
             logger.error(f"DuckDB fetchall failed: {e}")
-            return []
+            raise
 
     def fetchone(self):
-        """获取单个结果"""
+        """获取单个结果; 未执行/转换故障上抛, 不冒充无行"""
         if self._last_result is None:
-            return None
+            raise RuntimeError('fetchone 前未执行查询或执行已失败')
         
         try:
             # 尝试获取第一行
@@ -370,10 +370,10 @@ class DuckDBCursorWrapper:
                     return result_list[0]
                 return None
             else:
-                return None
+                raise TypeError(f'不支持的结果类型: {type(self._last_result)}')
         except Exception as e:
             logger.error(f"DuckDB fetchone failed: {e}")
-            return None
+            raise
 
     def commit(self):
         """提交事务（DuckDB自动提交）"""
@@ -541,8 +541,8 @@ class DatabaseService(BaseService):
 
         # 监控和统计
         self._start_time = datetime.now()
-        self._last_checkpoint = datetime.now()
-        self._last_backup = datetime.now()
+        self._last_checkpoint = None
+        self._last_backup = None
 
         logger.info("DatabaseService initialized for architecture simplification")
 
@@ -1106,7 +1106,7 @@ class DatabaseService(BaseService):
                 return list(result)
         except Exception as e:
             logger.error(f"Failed to convert query result: {e}, result type: {type(result)}")
-            return []
+            raise  # 转换故障上抛, 不冒充查询零行
 
     def fetch_one(self, sql: str, parameters: Optional[Union[Dict[str, Any], List[Any]]] = None,
                   pool_name: str = "analytics_duckdb") -> Optional[Dict[str, Any]]:
@@ -1300,7 +1300,7 @@ class DatabaseService(BaseService):
         """检查点循环"""
         while not self._shutdown_event.is_set():
             try:
-                return self._perform_checkpoint()
+                self._last_checkpoint_result = self._perform_checkpoint()
                 self._shutdown_event.wait(self._config["checkpoint_interval"])
             except Exception as e:
                 logger.error(f"Error in checkpoint loop: {e}")
@@ -1310,7 +1310,7 @@ class DatabaseService(BaseService):
         """备份循环"""
         while not self._shutdown_event.is_set():
             try:
-                return self._perform_backup()
+                self._last_backup_result = self._perform_backup()
                 self._shutdown_event.wait(self._config["backup_interval"])
             except Exception as e:
                 logger.error(f"Error in backup loop: {e}")
@@ -1340,13 +1340,14 @@ class DatabaseService(BaseService):
             except Exception as e:
                 result["failed"] += 1
                 logger.warning(f"Checkpoint failed for pool {pool_name}: {e}")
-        if result["ok"]:
+        if result["ok"] and not result["failed"]:
             self._last_checkpoint = datetime.now()
         return result
 
     def _perform_backup(self) -> dict:
-        """执行备份,返回 {ok, failed, missing} 池计数"""
-        result = {"ok": 0, "failed": 0, "missing": 0}
+        """执行备份,返回 {ok, failed, missing, details}。SQLite用backup API
+        (含WAL已提交事务),DuckDB先CHECKPOINT再拷贝主文件+wal,逐池校验可打开。"""
+        result = {"ok": 0, "failed": 0, "missing": 0, "details": {}}
         backup_dir = Path("backups") / datetime.now().strftime("%Y%m%d_%H%M%S")
         backup_dir.mkdir(parents=True, exist_ok=True)
         for pool_name, config in self._pool_configs.items():
@@ -1354,14 +1355,55 @@ class DatabaseService(BaseService):
                 source_path = Path(config.db_path)
                 if not source_path.exists():
                     result["missing"] += 1
+                    result["details"][pool_name] = "source_missing"
                     continue
-                import shutil
-                shutil.copy2(source_path, backup_dir / f"{pool_name}_{source_path.name}")
+                dest = backup_dir / f"{pool_name}_{source_path.name}"
+                if config.db_type == DatabaseType.SQLITE:
+                    import sqlite3
+                    src = sqlite3.connect(f"file:{source_path}?mode=ro", uri=True)
+                    try:
+                        dst = sqlite3.connect(str(dest))
+                        try:
+                            src.backup(dst)
+                        finally:
+                            dst.close()
+                    finally:
+                        src.close()
+                    chk = sqlite3.connect(f"file:{dest}?mode=ro", uri=True)
+                    try:
+                        row = chk.execute("PRAGMA integrity_check").fetchone()
+                    finally:
+                        chk.close()
+                    if not row or row[0] != "ok":
+                        raise IOError(f"备份完整性校验失败: {row}")
+                elif config.db_type == DatabaseType.DUCKDB:
+                    try:
+                        with self.get_connection(pool_name) as conn:
+                            conn.execute("CHECKPOINT")
+                    except Exception as e:
+                        logger.warning(f"DuckDB CHECKPOINT失败 {pool_name}: {e}")
+                    import shutil
+                    shutil.copy2(source_path, dest)
+                    wal = Path(str(source_path) + ".wal")
+                    if wal.exists():
+                        shutil.copy2(wal, Path(str(dest) + ".wal"))
+                    import duckdb
+                    chk = duckdb.connect(str(dest), read_only=True)
+                    try:
+                        chk.execute("SELECT 1").fetchone()
+                    finally:
+                        chk.close()
+                else:
+                    import shutil
+                    shutil.copy2(source_path, dest)
                 result["ok"] += 1
+                result["details"][pool_name] = str(dest)
             except Exception as e:
                 result["failed"] += 1
+                result["details"][pool_name] = f"failed: {e}"
                 logger.warning(f"Backup failed for pool {pool_name}: {e}")
-        if result["ok"]:
+        result["partial"] = bool(result["ok"] and (result["failed"] or result["missing"]))
+        if result["ok"] and not result["failed"] and not result["missing"]:
             self._last_backup = datetime.now()
         return result
 
@@ -1552,7 +1594,7 @@ class DatabaseService(BaseService):
                 "avg_query_time": self._metrics.avg_query_time,
                 "total_queries": self._metrics.total_queries,
                 "success_rate": (
-                    self._metrics.successful_queries / max(1, self._metrics.total_queries) * 100
+                    self._metrics.successful_queries / self._metrics.total_queries * 100 if self._metrics.total_queries else None
                 )
             }
 
@@ -3910,7 +3952,7 @@ class DatabaseService(BaseService):
             logger.error(f"获取策略信息失败: {e}")
             return None
 
-    def list_strategies(self, strategy_type: Optional[str] = None, is_active: Optional[bool] = None) -> List[Dict[str, Any]]:
+    def list_strategies(self, strategy_type: Optional[str] = None, is_active: Optional[bool] = None) -> Optional[List[Dict[str, Any]]]:
         """
         列出策略
 
@@ -3960,11 +4002,14 @@ class DatabaseService(BaseService):
                     'class_path': result_dict['class_path']
                 })
 
+            self.last_list_strategies_error = None
             return strategies
 
         except Exception as e:
+            # 故障返None与真无策略[]区分, 不冒充空列表
             logger.error(f"列出策略失败: {e}")
-            return []
+            self.last_list_strategies_error = str(e)
+            return None
 
     def save_strategy_parameters(self, strategy_id: int, parameters: Dict[str, Any]) -> bool:
         """
@@ -4029,7 +4074,7 @@ class DatabaseService(BaseService):
 
         except Exception as e:
             logger.error(f"获取策略参数失败: {e}")
-            return {}
+            return None  # 失败与真无参数区分,调用方不得以默认参数冒充
 
     def delete_strategy_parameters(self, strategy_id: int, param_names: Optional[List[str]] = None) -> bool:
         """
@@ -4042,6 +4087,11 @@ class DatabaseService(BaseService):
         Returns:
             是否删除成功
         """
+        if param_names is not None:
+            if isinstance(param_names, str) or not param_names:
+                logger.warning("delete_strategy_parameters: param_names为空/非法, 拒绝误删全部")
+                return False
+            param_names = list(dict.fromkeys(param_names))
         try:
             with self.get_connection("strategy_sqlite") as conn:
                 cursor = conn.cursor()
@@ -4054,8 +4104,16 @@ class DatabaseService(BaseService):
                     sql = "DELETE FROM strategy_parameters WHERE strategy_id = ?"
                     cursor.execute(sql, (strategy_id,))
 
+                deleted = cursor.rowcount
+                if param_names and deleted != len(param_names):
+                    conn.rollback()
+                    logger.warning(f"策略参数删除部分命中({deleted}/{len(param_names)}), 回滚")
+                    return False
                 conn.commit()
-                logger.info(f"策略参数删除成功: strategy_id={strategy_id}")
+                if not deleted:
+                    logger.warning(f"策略参数删除零行: strategy_id={strategy_id}")
+                    return False
+                logger.info(f"策略参数删除成功: strategy_id={strategy_id}, 删除{deleted}行")
                 return True
 
         except Exception as e:
@@ -4138,11 +4196,13 @@ class DatabaseService(BaseService):
                     'performance_metrics': json.loads(result[8]) if result[8] else {}
                 })
 
+            self.last_execution_history_error = None
             return executions
 
         except Exception as e:
             logger.error(f"获取执行历史失败: {e}")
-            return []
+            self.last_execution_history_error = str(e)
+            return None
 
     def delete_strategy(self, strategy_id: int) -> bool:
         """

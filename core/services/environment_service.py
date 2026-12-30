@@ -736,8 +736,9 @@ class EnvironmentService(BaseService):
                 os.environ[name] = value
 
             if persist:
-                # 实际应用中可以写入配置文件
-                logger.info(f"Environment variable {name} set (persist={persist})")
+                # 持久化未实现:不假报已落盘
+                logger.warning(f"Environment variable {name} persist requested but not implemented")
+                return False
 
             return True
         except Exception as e:

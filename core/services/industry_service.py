@@ -45,6 +45,7 @@ class IndustryService(CacheableService, ConfigurableService):
         self._industry_manager = None
         self._industries_cache = {}
         self._last_update_time = None
+        self.last_query_error = None  # 查询失败标记, 与真空结果区分
 
     def _do_initialize(self) -> None:
         """初始化行业服务。真管理器不可用时保持 None，查询返回空并报错，
@@ -112,14 +113,16 @@ class IndustryService(CacheableService, ConfigurableService):
         cache_key = f"industry_list_{source}"
         cached_result = self.get_from_cache(cache_key)
         if cached_result is not None:
+            self.last_query_error = None
             return cached_result
 
         try:
             if self._industry_manager:
                 industries = self._industry_manager.get_industry_list(source)
 
-                # 缓存结果
-                self.put_to_cache(cache_key, industries)
+                if industries:  # 空结果不入缓存, 防负缓存毒化
+                    self.put_to_cache(cache_key, industries)
+                self.last_query_error = getattr(self._industry_manager,'last_fetch_error',None) or (None if industries else 'empty_result')
 
                 # 发布数据更新事件
                 event = DataUpdateEvent(
@@ -134,10 +137,12 @@ class IndustryService(CacheableService, ConfigurableService):
                 return industries if industries else []
             else:
                 logger.error(f"行业管理器不可用: {getattr(self, '_manager_error', None)}")
+                self.last_query_error = f"manager_unavailable:{getattr(self, '_manager_error', None)}"
                 return []
 
         except Exception as e:
             logger.error(f"Failed to get industry list from {source}: {e}")
+            self.last_query_error = str(e)
             return []
 
     def get_industry_stocks(self, industry_code: str, source: str = "eastmoney") -> List[Dict[str, Any]]:
@@ -156,6 +161,7 @@ class IndustryService(CacheableService, ConfigurableService):
         cache_key = f"industry_stocks_{industry_code}_{source}"
         cached_result = self.get_from_cache(cache_key)
         if cached_result is not None:
+            self.last_query_error = None
             return cached_result
 
         try:
@@ -163,17 +169,20 @@ class IndustryService(CacheableService, ConfigurableService):
                 stocks = self._industry_manager.get_industry_stocks(
                     industry_code, source)
 
-                # 缓存结果
-                self.put_to_cache(cache_key, stocks)
+                if stocks:
+                    self.put_to_cache(cache_key, stocks)
+                self.last_query_error = getattr(self._industry_manager,'last_fetch_error',None) or (None if stocks else 'empty_result')
 
                 return stocks if stocks else []
             else:
                 logger.error(f"行业管理器不可用: {getattr(self, '_manager_error', None)}")
+                self.last_query_error = f"manager_unavailable:{getattr(self, '_manager_error', None)}"
                 return []
 
         except Exception as e:
             logger.error(
                 f"Failed to get industry stocks for {industry_code} from {source}: {e}")
+            self.last_query_error = str(e)
             return []
 
     def get_industry_stocks_batch(self, industry_codes: List[str], source: str = "eastmoney") -> Dict[str, List[Dict[str, Any]]]:
@@ -213,17 +222,21 @@ class IndustryService(CacheableService, ConfigurableService):
                 # 缓存结果
                 for industry_code, stocks in batch_result.items():
                     cache_key = f"industry_stocks_{industry_code}_{source}"
-                    self.put_to_cache(cache_key, stocks)
+                    if stocks:
+                        self.put_to_cache(cache_key, stocks)
                     result[industry_code] = stocks
+                self.last_query_error = getattr(self._industry_manager,'last_fetch_error',None) or (None if any(batch_result.values()) else 'empty_result')
 
                 return result
             else:
                 logger.error(f"行业管理器不可用: {getattr(self, '_manager_error', None)}")
+                self.last_query_error = f"manager_unavailable:{getattr(self, '_manager_error', None)}"
                 return {industry_code: [] for industry_code in industry_codes}
 
         except Exception as e:
             logger.error(
                 f"Failed to get industry stocks batch from {source}: {e}")
+            self.last_query_error = str(e)
             return {industry_code: [] for industry_code in industry_codes}
 
     def update_industry_data(self, source: str = "eastmoney") -> bool:
@@ -240,7 +253,7 @@ class IndustryService(CacheableService, ConfigurableService):
 
         try:
             if self._industry_manager:
-                success = self._industry_manager.update_industry_data(source)
+                success = self._industry_manager.update_industry_data(force=False)
 
                 if success:
                     # 清除缓存
@@ -259,13 +272,17 @@ class IndustryService(CacheableService, ConfigurableService):
                     logger.info(
                         f"Industry data updated successfully from {source}")
 
+                if not success:
+                    self.last_query_error = getattr(self._industry_manager,'last_fetch_error',None) or 'update_failed'
                 return success
             else:
                 logger.error(f"行业管理器不可用: {getattr(self, '_manager_error', None)}")
+                self.last_query_error = f"manager_unavailable:{getattr(self, '_manager_error', None)}"
                 return False
 
         except Exception as e:
             logger.error(f"Failed to update industry data from {source}: {e}")
+            self.last_query_error = str(e)
             return False
 
     def get_supported_sources(self) -> List[str]:
@@ -285,6 +302,7 @@ class IndustryService(CacheableService, ConfigurableService):
 
         except Exception as e:
             logger.error(f"Failed to get supported sources: {e}")
+            self.last_query_error = str(e)
             return []
 
     def search_industries(self, keyword: str) -> List[Dict[str, Any]]:
@@ -317,6 +335,7 @@ class IndustryService(CacheableService, ConfigurableService):
         except Exception as e:
             logger.error(
                 f"Failed to search industries with keyword '{keyword}': {e}")
+            self.last_query_error = str(e)
             return []
 
     def get_industry_info(self, industry_code: str, source: str = "eastmoney") -> Optional[Dict[str, Any]]:
@@ -344,6 +363,7 @@ class IndustryService(CacheableService, ConfigurableService):
         except Exception as e:
             logger.error(
                 f"Failed to get industry info for {industry_code}: {e}")
+            self.last_query_error = str(e)
             return None
 
     def refresh_data(self) -> bool:
@@ -369,6 +389,7 @@ class IndustryService(CacheableService, ConfigurableService):
 
         except Exception as e:
             logger.error(f"Failed to refresh industry data: {e}")
+            self.last_query_error = str(e)
             return False
 
     def _do_dispose(self) -> None:

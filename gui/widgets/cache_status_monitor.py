@@ -826,7 +826,7 @@ class CacheStatusMonitor(QWidget):
         # 状态栏
         status_layout = QHBoxLayout()
 
-        self.cache_status_label = QLabel("🟢 缓存系统运行正常")
+        self.cache_status_label = QLabel("⚪ 缓存状态未知/未检测")
         self.cache_status_label.setStyleSheet("""
             QLabel {
                 background-color: #d4edda;
@@ -887,7 +887,7 @@ class CacheStatusMonitor(QWidget):
         stats_layout.addWidget(self.total_items_label, 0, 1)
 
         # 今日命中次数
-        stats_layout.addWidget(QLabel("今日命中:"), 0, 2)
+        stats_layout.addWidget(QLabel("累计命中:"), 0, 2)
         self.daily_hits_label = QLabel("0")
         self.daily_hits_label.setStyleSheet("font-weight: bold; color: #27ae60;")
         stats_layout.addWidget(self.daily_hits_label, 0, 3)
@@ -898,7 +898,7 @@ class CacheStatusMonitor(QWidget):
         stats_layout.addWidget(self.cache_size_label, 1, 1)
 
         # 淘汰次数
-        stats_layout.addWidget(QLabel("今日淘汰:"), 1, 2)
+        stats_layout.addWidget(QLabel("累计淘汰:"), 1, 2)
         self.daily_evictions_label = QLabel("0")
         self.daily_evictions_label.setStyleSheet("font-weight: bold; color: #e74c3c;")
         stats_layout.addWidget(self.daily_evictions_label, 1, 3)
@@ -1111,9 +1111,12 @@ class CacheStatusMonitor(QWidget):
         entries = sum(l.get("entry_count", 0) for l in levels)
         size = sum(l.get("total_size", 0) for l in levels)
         evictions = sum(l.get("evictions", 0) for l in levels)
-        hit_rate = hits / (hits + misses) * 100 if (hits + misses) else 0.0
-        self.hit_rate_gauge.set_value(hit_rate)
-        self.last_update_label.setText(f"最后更新: {datetime.now().strftime('%H:%M:%S')}")
+        if hits + misses:
+            self.hit_rate_gauge.set_value(hits / (hits + misses) * 100)
+        # 零请求命中率未知,不报0%;缺层标partial
+        _partial = " (partial:仅%d层)" % len(levels) if len(levels) < 2 else "" 
+        self.last_update_label.setText(
+            f"最后更新: {datetime.now().strftime('%H:%M:%S')}{_partial}")
         self.total_items_label.setText(f"{entries:,}")
         self.cache_size_label.setText(self._format_bytes(size))
         self.daily_hits_label.setText(f"{hits:,}")

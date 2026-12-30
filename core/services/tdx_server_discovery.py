@@ -83,9 +83,10 @@ class TdxServerDiscoveryService:
 
         # 1. 收集服务器列表
         all_servers = set(self.builtin_servers)
-
+        self._online_server_set = set()
         if include_online:
             online_servers = await self._fetch_online_servers()
+            self._online_server_set = set(online_servers) - set(self.builtin_servers)
             all_servers.update(online_servers)
 
         logger.info(f"收集到 {len(all_servers)} 个服务器地址")
@@ -101,10 +102,11 @@ class TdxServerDiscoveryService:
                     'host': host,
                     'port': port,
                     'status': 'unknown',
+                    'verified': False, 'probe': 'none',
                     'response_time': None,
-                    'last_tested': datetime.now().isoformat(),
+                    'last_tested': None,
                     'location': self._guess_location(host),
-                    'source': 'builtin'
+                    'source': 'online' if (host, port) in getattr(self, '_online_server_set', set()) else 'builtin'
                 })
 
         # 3. 排序（可用的在前，响应时间短的在前）
@@ -247,10 +249,11 @@ class TdxServerDiscoveryService:
                         'host': host,
                         'port': port,
                         'status': 'error',
+                        'verified': False, 'probe': 'tcp_only',
                         'response_time': None,
                         'last_tested': datetime.now().isoformat(),
                         'location': self._guess_location(host),
-                        'source': 'builtin',
+                        'source': 'online' if (host, port) in getattr(self, '_online_server_set', set()) else 'builtin',
                         'error': str(e)
                     })
 
@@ -271,10 +274,11 @@ class TdxServerDiscoveryService:
             response_time = (time.time() - start_time) * 1000  # 转换为毫秒
 
             if result == 0:
-                status = 'available'
-                logger.debug(f"服务器可用: {host}:{port} ({response_time:.1f}ms)")
+                status = 'available'  # 仅TCP开端口,未做TDX协议握手
+                logger.debug(f"服务器TCP可达(未验证协议): {host}:{port} ({response_time:.1f}ms)")
             else:
                 status = 'unavailable'
+                response_time = None
                 logger.debug(f"服务器不可用: {host}:{port}")
 
         except Exception as e:
@@ -286,10 +290,11 @@ class TdxServerDiscoveryService:
             'host': host,
             'port': port,
             'status': status,
+            'verified': False, 'probe': 'tcp_only',
             'response_time': response_time,
             'last_tested': datetime.now().isoformat(),
             'location': self._guess_location(host),
-            'source': 'builtin'
+            'source': 'online' if (host, port) in getattr(self, '_online_server_set', set()) else 'builtin'
         }
 
     def _guess_location(self, ip: str) -> str:

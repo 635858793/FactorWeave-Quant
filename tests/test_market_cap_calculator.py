@@ -85,7 +85,9 @@ class TestStockMarketCapCalculator:
         
         result = calculator.calculate(price, additional_data)
         
-        assert result.market_cap == 10000000000.0
+        assert result.market_cap is None  # 流通口径不冒充总市值
+        assert result.alternative_metric == 'circulating_market_cap'
+        assert result.alternative_value == 10000000000.0
         assert result.unit == "CNY"
     
     def test_calculate_with_both_shares(self):
@@ -163,7 +165,9 @@ class TestCryptoMarketCapCalculator:
         
         result = calculator.calculate(price, additional_data)
         
-        assert result.market_cap == 300000000000.0
+        assert result.market_cap is None
+        assert result.alternative_metric == 'circulating_market_cap'
+        assert result.alternative_value == 300000000000.0
         assert result.unit == "USD"
     
     def test_calculate_without_supply(self):
@@ -240,7 +244,7 @@ class TestFuturesMarketCapCalculator:
         
         result = calculator.calculate(price, additional_data)
         
-        assert result.alternative_value == 0
+        assert result.alternative_value is None  # 缺失不编造0
     
     def test_supports_asset_type(self):
         """测试支持的资产类型"""
@@ -276,7 +280,7 @@ class TestForexMarketCapCalculator:
         
         result = calculator.calculate(price, additional_data)
         
-        assert result.alternative_value == 0
+        assert result.alternative_value is None  # 缺失不编造0
     
     def test_supports_asset_type(self):
         """测试支持的资产类型"""
@@ -364,6 +368,10 @@ class TestMarketCapCalculatorFactory:
         
         calculator = factory.get_calculator(AssetType.CRYPTO)
         assert isinstance(calculator, CryptoMarketCapCalculator)
+        assert calculator.calculate(10.0, {'circulating_supply': 1000}).alternative_value == 10000
+        assert calculator.calculate(10.0, {}).market_cap is None
+        assert calculator.supports_asset_type(AssetType.CRYPTO) is True
+        assert calculator.supports_asset_type(AssetType.STOCK_A) is False
     
     def test_get_fund_calculator(self):
         """测试获取基金计算器"""
@@ -371,6 +379,9 @@ class TestMarketCapCalculatorFactory:
         
         calculator = factory.get_calculator(AssetType.FUND)
         assert isinstance(calculator, FundMarketCapCalculator)
+        assert calculator.calculate(10.0, {'total_units': 1000}).market_cap == 10000
+        assert calculator.calculate(10.0, {}).market_cap is None
+        assert calculator.supports_asset_type(AssetType.FUND) is True
     
     def test_get_futures_calculator(self):
         """测试获取期货计算器"""
@@ -378,9 +389,14 @@ class TestMarketCapCalculatorFactory:
         
         calculator = factory.get_calculator(AssetType.FUTURES)
         assert isinstance(calculator, FuturesMarketCapCalculator)
-        
+        r = calculator.calculate(10.0, {'open_interest': 123})
+        assert r.market_cap is None and r.alternative_metric == 'open_interest'
+        assert r.alternative_value == 123
+        assert calculator.calculate(10.0, {}).alternative_value is None
+
         calculator = factory.get_calculator(AssetType.OPTION)
         assert isinstance(calculator, FuturesMarketCapCalculator)
+        assert calculator.supports_asset_type(AssetType.OPTION) is True
     
     def test_get_forex_calculator(self):
         """测试获取外汇计算器"""
@@ -388,6 +404,10 @@ class TestMarketCapCalculatorFactory:
         
         calculator = factory.get_calculator(AssetType.FOREX)
         assert isinstance(calculator, ForexMarketCapCalculator)
+        r = calculator.calculate(7.2, {'volume': 456})
+        assert r.market_cap is None and r.alternative_metric == 'volume'
+        assert r.alternative_value == 456
+        assert calculator.calculate(7.2, {}).alternative_value is None
     
     def test_get_index_calculator(self):
         """测试获取指数计算器"""
@@ -395,6 +415,9 @@ class TestMarketCapCalculatorFactory:
         
         calculator = factory.get_calculator(AssetType.INDEX)
         assert isinstance(calculator, IndexMarketCapCalculator)
+        assert calculator.calculate(3000.0, {'total_market_cap': 5e13}).market_cap == 5e13
+        assert calculator.calculate(3000.0, {}).market_cap is None
+        assert calculator.calculate(3000.0, {'total_market_cap': 0}).market_cap is None
     
     def test_get_default_calculator(self):
         """测试获取默认计算器"""
@@ -402,6 +425,9 @@ class TestMarketCapCalculatorFactory:
         
         calculator = factory.get_calculator(AssetType.BOND)
         assert isinstance(calculator, DefaultMarketCapCalculator)
+        r = calculator.calculate(100.0, {'total_shares': 1000})
+        assert r.market_cap is None and r.alternative_value is None
+        assert calculator.get_required_fields() == []
     
     def test_register_custom_calculator(self):
         """测试注册自定义计算器"""

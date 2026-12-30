@@ -49,6 +49,8 @@ class StrategyRegistry:
         self._strategies: Dict[str, Type[BaseStrategy]] = {}
         self._metadata: Dict[str, Dict[str, Any]] = {}
         self._listeners: List[Callable] = []
+        self._tombstones = set()  # 注销墓碑:DB回载不得复活
+        self.last_register_degraded = False
         self._lock = threading.RLock()
 
         self.logger.info("策略注册器初始化完成")
@@ -105,21 +107,35 @@ class StrategyRegistry:
                 metadata.setdefault(
                     'registered_at', datetime.now().isoformat())
 
-                # 注册到内存
+                prev_class = self._strategies.get(strategy_name)
+                prev_meta = self._metadata.get(strategy_name)
                 self._strategies[strategy_name] = strategy_class
                 self._metadata[strategy_name] = metadata
-
-                # 注册到数据库
+                self._tombstones.discard(strategy_name)
                 try:
                     self._ensure_database_service()
                     if self.database_service:
                         strategy_id = self.database_service.register_strategy(
                             strategy_class, metadata)
+                        if not strategy_id:
+                            raise IOError("数据库注册未返回ID")
                         metadata['database_id'] = strategy_id
+                        metadata['persisted'] = True
+                        self.last_register_degraded = False
                     else:
-                        self.logger.warning("DatabaseService不可用，仅注册到内存")
+                        metadata['persisted'] = False
+                        self.last_register_degraded = True
+                        self.logger.warning("DatabaseService不可用，仅注册到内存(未持久化)")
                 except Exception as e:
-                    self.logger.warning(f"数据库注册失败，仅注册到内存: {e}")
+                    # DB可用但注册失败:回滚内存不假成功
+                    if prev_class is None:
+                        self._strategies.pop(strategy_name, None)
+                        self._metadata.pop(strategy_name, None)
+                    else:
+                        self._strategies[strategy_name] = prev_class
+                        self._metadata[strategy_name] = prev_meta
+                    self.logger.error(f"数据库注册失败已回滚: {e}")
+                    return False
 
                 # 通知监听器
                 self._notify_listeners('register', strategy_name, metadata)
@@ -147,22 +163,29 @@ class StrategyRegistry:
                     self.logger.warning(f"策略不存在: {strategy_name}")
                     return False
 
-                # 从内存中移除
                 strategy_class = self._strategies.pop(strategy_name)
                 metadata = self._metadata.pop(strategy_name)
-
-                # 从数据库中软删除
+                self._tombstones.add(strategy_name)
                 try:
                     self._ensure_database_service()
+                    database_id = metadata.get('database_id')
                     if self.database_service:
-                        # 使用database_id进行删除
-                        database_id = metadata.get('database_id')
+                        if not database_id:
+                            # 无id时按名查DB,防删后从DB复活
+                            for info in (self.database_service.list_strategies() or []):
+                                if info.get('name') == strategy_name:
+                                    database_id = info.get('id'); break
                         if database_id:
-                            self.database_service.delete_strategy(database_id)
-                    else:
-                        self.logger.warning("DatabaseService不可用，无法从数据库删除")
+                            if not self.database_service.delete_strategy(database_id):
+                                raise IOError("数据库删除返回失败")
+                    elif database_id or metadata.get('persisted'):
+                        raise IOError("DatabaseService不可用，无法从数据库删除")
                 except Exception as e:
-                    self.logger.warning(f"数据库删除失败: {e}")
+                    # 删除未确认:恢复内存+保留墓碑防DB回载,报失败
+                    self._strategies[strategy_name] = strategy_class
+                    self._metadata[strategy_name] = metadata
+                    self.logger.error(f"数据库删除失败,注销未完成: {e}")
+                    return False
 
                 # 通知监听器
                 self._notify_listeners('unregister', strategy_name, metadata)
@@ -185,8 +208,9 @@ class StrategyRegistry:
             策略类或None
         """
         with self._lock:
+            if strategy_name in self._tombstones and strategy_name not in self._strategies:
+                return None
             strategy_class = self._strategies.get(strategy_name)
-
             if strategy_class is None:
                 # 尝试从数据库加载
                 strategy_class = self._load_strategy_from_database(
@@ -213,6 +237,10 @@ class StrategyRegistry:
                 if self.database_service:
                     # 先从数据库获取策略信息
                     all_strategies = self.database_service.list_strategies()
+                    if all_strategies is None:
+                        self.last_db_error = getattr(
+                            self.database_service, 'last_list_strategies_error', 'db_error')
+                        return None
                     # 查找匹配的策略
                     for strategy_info in all_strategies:
                         if strategy_info['name'] == strategy_name:
@@ -253,7 +281,14 @@ class StrategyRegistry:
                 self._ensure_database_service()
                 if self.database_service:
                     db_strategies = self.database_service.list_strategies()
-                    all_strategies.update(s['name'] for s in db_strategies)
+                    if db_strategies is None:
+                        # DB故障: 列表仅内存部分, 标degraded不冒充完整
+                        self.last_list_degraded = True
+                        self.last_db_error = getattr(
+                            self.database_service, 'last_list_strategies_error', 'db_error')
+                    else:
+                        self.last_list_degraded = False
+                        all_strategies.update(s['name'] for s in db_strategies if s['name'] not in self._tombstones or s['name'] in self._strategies)
                 else:
                     self.logger.warning("DatabaseService不可用，无法从数据库获取策略列表")
             except Exception as e:
@@ -491,6 +526,9 @@ class StrategyRegistry:
                     'name': strategy_name,
                     'reloaded_at': datetime.now().isoformat()
                 })
+                if old_metadata.get('database_id'):
+                    new_metadata['database_id'] = old_metadata['database_id']
+                new_metadata['persisted'] = old_metadata.get('persisted', False)
 
                 self._strategies[strategy_name] = new_class
                 self._metadata[strategy_name] = new_metadata
@@ -499,11 +537,18 @@ class StrategyRegistry:
                 try:
                     self._ensure_database_service()
                     if self.database_service:
-                        self.database_service.register_strategy(new_class, new_metadata)
-                    else:
-                        self.logger.warning("DatabaseService不可用，无法更新数据库")
+                        sid = self.database_service.register_strategy(new_class, new_metadata)
+                        if not sid:
+                            raise IOError("数据库更新未返回ID")
+                        new_metadata['database_id'] = sid
+                        new_metadata['persisted'] = True
+                    elif old_metadata.get('database_id'):
+                        raise IOError("DatabaseService不可用，无法更新数据库")
                 except Exception as e:
-                    self.logger.warning(f"数据库更新失败: {e}")
+                    self._strategies[strategy_name] = old_class
+                    self._metadata[strategy_name] = old_metadata
+                    self.logger.error(f"数据库更新失败已回滚reload: {e}")
+                    return False
 
                 # 通知监听器
                 self._notify_listeners('reload', strategy_name, new_metadata)
@@ -588,6 +633,10 @@ class StrategyRegistry:
 
             # 先从数据库查找策略
             all_strategies = self.database_service.list_strategies()
+            if all_strategies is None:
+                self.last_db_error = getattr(
+                    self.database_service, 'last_list_strategies_error', 'db_error')
+                return None
             db_info = None
             for strategy_info in all_strategies:
                 if strategy_info['name'] == strategy_name:
@@ -675,7 +724,8 @@ def register_strategy(strategy_name: str, metadata: Optional[Dict[str, Any]] = N
             container = get_service_container()
             if container.is_registered(StrategyRegistry):
                 registry = container.resolve(StrategyRegistry)
-                registry.register(strategy_name, strategy_class, final_metadata)
+                if not registry.register(strategy_name, strategy_class, final_metadata):
+                    raise Exception("StrategyRegistry register failed")
             else:
                 raise Exception("StrategyRegistry not registered")
         except Exception:
@@ -704,17 +754,21 @@ def process_pending_registrations():
             container = get_service_container()
             registry = container.resolve(StrategyRegistry)
 
+            remaining = []
+            done = 0
             for registration in _pending_registrations:
                 try:
-                    registry.register(
+                    if registry.register(
                         registration['strategy_name'],
                         registration['strategy_class'],
-                        registration['metadata']
-                    )
+                        registration['metadata']):
+                        done += 1
+                    else:
+                        remaining.append(registration)
                 except Exception as e:
                     logger.error(f"注册策略失败 {registration['strategy_name']}: {e}")
-
-            logger.info(f"成功处理 {len(_pending_registrations)} 个待注册策略")
-            _pending_registrations.clear()
+                    remaining.append(registration)
+            logger.info(f"待注册策略处理: 成功{done} 保留失败{len(remaining)}")
+            _pending_registrations[:] = remaining
         except Exception as e:
             logger.error(f"处理待注册策略失败: {e}")

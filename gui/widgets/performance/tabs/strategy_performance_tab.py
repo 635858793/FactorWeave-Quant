@@ -664,21 +664,23 @@ class ModernStrategyPerformanceTab(QWidget):
                         valid_codes = self._filter_valid_stock_codes(all_codes)
                         total_stocks = len(valid_codes)
                         stock_limit = getattr(self, 'strategy_stock_limit', 10)
-                        stock_codes = valid_codes[:stock_limit] if valid_codes else ["sz000001", "sz000002", "sh600000", "sh600036"]
+                        stock_codes = valid_codes[:stock_limit]  # 空不回退内置样本冒充全池
                         logger.info(f"从系统获取有效股票: {len(valid_codes)}只，使用{len(stock_codes)}只")
                     else:
-                        stock_codes = ["sz000001", "sz000002", "sh600000", "sh600036"]
-                        total_stocks = len(stock_codes)
-                        logger.warning("使用备用股票代码")
+                        stock_codes = []; total_stocks = 0
+                        logger.warning("股票池获取失败/为空,不使用内置样本冒充")
 
                 if hasattr(self, 'stocks_value'):
                     self._update_stock_pool_display(stock_codes, total_stocks)
 
             except Exception as e:
-                stock_codes = ["sz000001", "sz000002", "sh600000", "sh600036"]
-                total_stocks = len(stock_codes)
-                logger.warning(f"获取股票列表失败: {e}，使用备用代码")
+                stock_codes = []; total_stocks = 0
+                logger.warning(f"获取股票列表失败: {e},不使用内置样本冒充全池")
+                if hasattr(self, 'stocks_value'):
+                    self._update_stock_pool_display([], 0)
 
+            if not stock_codes:
+                return None
             # 计算日期范围（近3个月）
             end_date = datetime.datetime.now()
             start_date = end_date - datetime.timedelta(days=90)
@@ -836,54 +838,54 @@ class ModernStrategyPerformanceTab(QWidget):
 
             if strategy_stats:
                 # 收益指标 (百分比) - 确保计算正确性
-                total_return = strategy_stats.get('total_return', 0.0)
-                annual_return = strategy_stats.get('annual_return', 0.0)
-                metrics_data["总收益率"] = f"{total_return * 100:.1f}" if isinstance(total_return, (int, float)) else "0.0"
-                metrics_data["年化收益率"] = f"{annual_return * 100:.1f}" if isinstance(annual_return, (int, float)) else "0.0"
+                total_return = strategy_stats.get('total_return')
+                annual_return = strategy_stats.get('annual_return')
+                metrics_data["总收益率"] = f"{total_return * 100:.1f}" if isinstance(total_return, (int, float)) else "--"
+                metrics_data["年化收益率"] = f"{annual_return * 100:.1f}" if isinstance(annual_return, (int, float)) else "--"
 
                 # 风险调整收益比率 - 验证计算逻辑
-                sharpe_ratio = strategy_stats.get('sharpe_ratio', 0.0)
-                sortino_ratio = strategy_stats.get('sortino_ratio', 0.0)
-                information_ratio = strategy_stats.get('information_ratio', 0.0)
-                alpha = strategy_stats.get('alpha', 0.0)
+                sharpe_ratio = strategy_stats.get('sharpe_ratio')
+                sortino_ratio = strategy_stats.get('sortino_ratio')
+                information_ratio = strategy_stats.get('information_ratio')
+                alpha = strategy_stats.get('alpha')
 
-                metrics_data["夏普比率"] = f"{sharpe_ratio:.2f}" if isinstance(sharpe_ratio, (int, float)) else "0.00"
-                metrics_data["索提诺比率"] = f"{sortino_ratio:.2f}" if isinstance(sortino_ratio, (int, float)) else "0.00"
-                metrics_data["信息比率"] = f"{information_ratio:.2f}" if isinstance(information_ratio, (int, float)) else "0.00"
-                metrics_data["Alpha"] = f"{alpha * 100:.2f}" if isinstance(alpha, (int, float)) else "0.00"
+                metrics_data["夏普比率"] = f"{sharpe_ratio:.2f}" if isinstance(sharpe_ratio, (int, float)) else "--"
+                metrics_data["索提诺比率"] = f"{sortino_ratio:.2f}" if isinstance(sortino_ratio, (int, float)) else "--"
+                metrics_data["信息比率"] = f"{information_ratio:.2f}" if isinstance(information_ratio, (int, float)) else "--"
+                metrics_data["Alpha"] = f"{alpha * 100:.2f}" if isinstance(alpha, (int, float)) else "--"
 
                 # 风险指标 (百分比) - 确保合理范围
-                max_drawdown = strategy_stats.get('max_drawdown', 0.0)
-                var_95 = strategy_stats.get('var_95', 0.0)
-                volatility = strategy_stats.get('volatility', 0.0)
-                tracking_error = strategy_stats.get('tracking_error', 0.0)
+                max_drawdown = strategy_stats.get('max_drawdown')
+                var_95 = strategy_stats.get('var_95')
+                volatility = strategy_stats.get('volatility')
+                tracking_error = strategy_stats.get('tracking_error')
 
-                metrics_data["最大回撤"] = f"{abs(max_drawdown) * 100:.1f}" if isinstance(max_drawdown, (int, float)) else "0.0"
-                metrics_data["VaR(95%)"] = f"{abs(var_95) * 100:.1f}" if isinstance(var_95, (int, float)) else "0.0"
-                metrics_data["波动率"] = f"{volatility * 100:.1f}" if isinstance(volatility, (int, float)) else "0.0"
-                metrics_data["追踪误差"] = f"{tracking_error * 100:.1f}" if isinstance(tracking_error, (int, float)) else "0.0"
+                metrics_data["最大回撤"] = f"{abs(max_drawdown) * 100:.1f}" if isinstance(max_drawdown, (int, float)) else "--"
+                metrics_data["VaR(95%)"] = f"{abs(var_95) * 100:.1f}" if isinstance(var_95, (int, float)) else "--"
+                metrics_data["波动率"] = f"{volatility * 100:.1f}" if isinstance(volatility, (int, float)) else "--"
+                metrics_data["追踪误差"] = f"{tracking_error * 100:.1f}" if isinstance(tracking_error, (int, float)) else "--"
 
                 # 市场相关指标 - 验证合理性
-                beta = strategy_stats.get('beta', 1.0)
-                calmar_ratio = strategy_stats.get('calmar_ratio', 0.0)
+                beta = strategy_stats.get('beta')
+                calmar_ratio = strategy_stats.get('calmar_ratio')
 
-                metrics_data["Beta系数"] = f"{beta:.2f}" if isinstance(beta, (int, float)) else "1.00"
-                metrics_data["卡玛比率"] = f"{calmar_ratio:.2f}" if isinstance(calmar_ratio, (int, float)) else "0.00"
+                metrics_data["Beta系数"] = f"{beta:.2f}" if isinstance(beta, (int, float)) else "--"
+                metrics_data["卡玛比率"] = f"{calmar_ratio:.2f}" if isinstance(calmar_ratio, (int, float)) else "--"
 
                 # 交易效率指标 - 确保逻辑正确
-                win_rate = strategy_stats.get('win_rate', 0.0)
-                profit_factor = strategy_stats.get('profit_factor', 1.0)
-                recovery_factor = strategy_stats.get('recovery_factor', 0.0)
-                kelly_ratio = strategy_stats.get('kelly_ratio', 0.0)
-                return_stability = strategy_stats.get('return_stability', 1.0)
-                max_consecutive_wins = strategy_stats.get('max_consecutive_wins', 0)
+                win_rate = strategy_stats.get('win_rate')
+                profit_factor = strategy_stats.get('profit_factor')
+                recovery_factor = strategy_stats.get('recovery_factor')
+                kelly_ratio = strategy_stats.get('kelly_ratio')
+                return_stability = strategy_stats.get('return_stability')
+                max_consecutive_wins = strategy_stats.get('max_consecutive_wins')
 
-                metrics_data["胜率"] = f"{win_rate * 100:.1f}" if isinstance(win_rate, (int, float)) else "0.0"
-                metrics_data["盈利因子"] = f"{profit_factor:.2f}" if isinstance(profit_factor, (int, float)) else "1.00"
-                metrics_data["恢复因子"] = f"{recovery_factor:.2f}" if isinstance(recovery_factor, (int, float)) else "0.00"
-                metrics_data["凯利比率"] = f"{kelly_ratio:.3f}" if isinstance(kelly_ratio, (int, float)) else "0.000"
-                metrics_data["收益稳定性"] = f"{return_stability:.1f}" if isinstance(return_stability, (int, float)) else "1.0"
-                metrics_data["连续获利"] = f"{max_consecutive_wins}" if isinstance(max_consecutive_wins, int) else "0"
+                metrics_data["胜率"] = f"{win_rate * 100:.1f}" if isinstance(win_rate, (int, float)) else "--"
+                metrics_data["盈利因子"] = f"{profit_factor:.2f}" if isinstance(profit_factor, (int, float)) else "--"
+                metrics_data["恢复因子"] = f"{recovery_factor:.2f}" if isinstance(recovery_factor, (int, float)) else "--"
+                metrics_data["凯利比率"] = f"{kelly_ratio:.3f}" if isinstance(kelly_ratio, (int, float)) else "--"
+                metrics_data["收益稳定性"] = f"{return_stability:.1f}" if isinstance(return_stability, (int, float)) else "--"
+                metrics_data["连续获利"] = f"{max_consecutive_wins}" if isinstance(max_consecutive_wins, int) else "--"
             else:
                 # 如果没有真实策略数据，显示无数据状态
                 logger.info("无真实策略数据，显示无数据状态")
@@ -1054,24 +1056,24 @@ class ModernStrategyPerformanceTab(QWidget):
         try:
             # 专业交易统计数据 - 增加新的专业指标
             stats_data = [
-                ("总交易次数", trade_data.get('total_trades', 0), "次", "执行的总交易数量"),
-                ("获利交易", trade_data.get('winning_trades', 0), "次", "盈利的交易次数"),
-                ("亏损交易", trade_data.get('losing_trades', 0), "次", "亏损的交易次数"),
-                ("平均收益", trade_data.get('avg_return', 0.0), "%", "每笔交易的平均收益率"),
-                ("平均盈利", trade_data.get('avg_win', 0.0), "%", "盈利交易的平均收益"),
-                ("平均亏损", trade_data.get('avg_loss', 0.0), "%", "亏损交易的平均损失"),
-                ("最大单笔盈利", trade_data.get('max_win', 0.0), "%", "单笔交易最大盈利"),
-                ("最大单笔亏损", trade_data.get('max_loss', 0.0), "%", "单笔交易最大亏损"),
-                ("连续获利最多", trade_data.get('max_consecutive_wins', 0), "次", "最长连续盈利次数"),
-                ("连续亏损最多", trade_data.get('max_consecutive_losses', 0), "次", "最长连续亏损次数"),
-                ("平均持仓天数", trade_data.get('avg_holding_days', 0), "天", "每笔交易平均持仓时间"),
-                ("收益标准差", trade_data.get('return_std', 0.0), "%", "收益率的标准差"),
+                ("总交易次数", trade_data.get('total_trades'), "次", "执行的总交易数量"),
+                ("获利交易", trade_data.get('winning_trades'), "次", "盈利的交易次数"),
+                ("亏损交易", trade_data.get('losing_trades'), "次", "亏损的交易次数"),
+                ("平均收益", trade_data.get('avg_return'), "%", "每笔交易的平均收益率"),
+                ("平均盈利", trade_data.get('avg_win'), "%", "盈利交易的平均收益"),
+                ("平均亏损", trade_data.get('avg_loss'), "%", "亏损交易的平均损失"),
+                ("最大单笔盈利", trade_data.get('max_win'), "%", "单笔交易最大盈利"),
+                ("最大单笔亏损", trade_data.get('max_loss'), "%", "单笔交易最大亏损"),
+                ("连续获利最多", trade_data.get('max_consecutive_wins'), "次", "最长连续盈利次数"),
+                ("连续亏损最多", trade_data.get('max_consecutive_losses'), "次", "最长连续亏损次数"),
+                ("平均持仓天数", trade_data.get('avg_holding_days'), "天", "每笔交易平均持仓时间"),
+                ("收益标准差", trade_data.get('return_std'), "%", "收益率的标准差"),
                 # 新增专业风险指标
-                ("VaR(99%)", trade_data.get('var_99', 0.0)*100, "%", "99%置信度的日风险价值"),
-                ("月度VaR(95%)", trade_data.get('var_95_monthly', 0.0)*100, "%", "95%置信度的月度风险价值"),
-                ("条件VaR", trade_data.get('cvar_95', 0.0)*100, "%", "期望短缺值(CVaR)"),
-                ("盈利因子(几何)", trade_data.get('profit_factor_geometric', 1.0), "比率", "几何平均盈利因子"),
-                ("样本充足度评分(未校准)", trade_data.get('pf_confidence_score', 0), "分", "样本充足度评分,非概率"),
+                ("VaR(99%)", (trade_data.get('var_99')*100 if trade_data.get('var_99') is not None else None), "%", "99%置信度的日风险价值"),
+                ("月度VaR(95%)", (trade_data.get('var_95_monthly')*100 if trade_data.get('var_95_monthly') is not None else None), "%", "95%置信度的月度风险价值"),
+                ("条件VaR", (trade_data.get('cvar_95')*100 if trade_data.get('cvar_95') is not None else None), "%", "期望短缺值(CVaR)"),
+                ("盈利因子(几何)", trade_data.get('profit_factor_geometric'), "比率", "几何平均盈利因子"),
+                ("样本充足度评分(未校准)", trade_data.get('pf_confidence_score'), "分", "样本充足度评分,非概率"),
             ]
 
             self.trade_table.setRowCount(len(stats_data))
@@ -1083,11 +1085,10 @@ class ModernStrategyPerformanceTab(QWidget):
                 self.trade_table.setItem(row, 0, name_item)
 
                 # 数值，根据类型格式化
-                if isinstance(value, float):
-                    if "%" in unit:
-                        value_text = f"{value:.2f}"
-                    else:
-                        value_text = f"{value:.1f}"
+                if value is None:
+                    value_text = "--"
+                elif isinstance(value, float):
+                    value_text = f"{value:.2f}" if "%" in unit else f"{value:.1f}"
                 else:
                     value_text = str(value)
 

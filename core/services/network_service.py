@@ -527,7 +527,7 @@ class NetworkService(BaseService):
 
             # 检查缓存
             if self._config["enable_cache"] and method == RequestMethod.GET:
-                cached_response = self._get_from_cache(url)
+                cached_response = self._get_from_cache(self._cache_key(request))
                 if cached_response:
                     self._network_metrics.cached_requests += 1
                     return cached_response
@@ -573,7 +573,7 @@ class NetworkService(BaseService):
             # 更新缓存
             if (self._config["enable_cache"] and method == RequestMethod.GET and
                     response and not response.error):
-                self._update_cache(url, response)
+                self._update_cache(self._cache_key(request), response)
 
             # 更新统计
             execution_time = time.time() - start_time
@@ -684,6 +684,15 @@ class NetworkService(BaseService):
             self._circuit_breakers[host] = CircuitBreaker(self._circuit_breaker_config)
         return self._circuit_breakers[host]
 
+    @staticmethod
+    def _cache_key(request) -> str:
+        import hashlib, json as _json
+        def norm(v):
+            try: return _json.dumps(v,sort_keys=True,default=str)
+            except Exception: return repr(v)
+        headers={str(k).lower():hashlib.sha256(str(v).encode()).hexdigest() for k,v in (request.headers or {}).items()}
+        raw='|'.join([str(request.method),request.url,norm(request.params),norm(headers),norm(request.data),norm(request.json_data)])
+        return hashlib.sha256(raw.encode()).hexdigest()
     def _get_from_cache(self, url: str) -> Optional[NetworkResponse]:
         """从缓存获取响应 - 使用统一缓存服务"""
         try:
@@ -694,8 +703,7 @@ class NetworkService(BaseService):
             if cached_entry is not None:
                 response, timestamp = cached_entry
                 if datetime.now() - timestamp < self._cache_ttl:
-                    response.is_from_cache = True
-                    return response
+                    import copy as _copy; response=_copy.deepcopy(response); response.is_from_cache=True; return response
 
             return None
 
@@ -872,7 +880,7 @@ class NetworkService(BaseService):
                 "open_circuits": open_circuits,
                 "total_requests": self._metrics.total_requests,
                 "success_rate": (
-                    self._metrics.successful_requests / max(1, self._metrics.total_requests) * 100
+                    self._metrics.successful_requests / self._metrics.total_requests * 100 if self._metrics.total_requests else None
                 ),
                 "avg_response_time": self._metrics.avg_response_time,
                 "uptime_seconds": (datetime.now() - self._start_time).total_seconds()

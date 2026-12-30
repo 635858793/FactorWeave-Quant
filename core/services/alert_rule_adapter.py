@@ -77,22 +77,28 @@ def reload_engine_from_db(db=None, engine=None) -> int:
     return len(rules)
 
 
-def save_rule_dict(data: Dict[str, Any], db_path: Optional[str] = None,
-                   engine=None, reload_engine: bool = True) -> Optional[int]:
-    """保存一条规则 dict：适配 -> 落库 -> 热加载引擎。失败返回 None。"""
+def save_rule_dict_status(data: Dict[str, Any], db_path: Optional[str] = None,
+                          engine=None, reload_engine: bool = True) -> Dict[str, Any]:
+    """保存规则并区分落库/热加载生效;热加载失败applied=False不报生效"""
     db = _get_db(db_path)
     rule = dict_to_db_rule(data)
     rule_id = db.save_alert_rule(rule)
     if rule_id is None:
         logger.error(f"告警规则落库失败: {rule.name}")
-        return None
+        return {"id": None, "saved": False, "applied": False, "error": "落库失败"}
     if reload_engine:
         try:
             reload_engine_from_db(db, engine)
         except Exception as e:
             logger.error(f"告警规则已落库但引擎热加载失败: {e}")
+            return {"id": rule_id, "saved": True, "applied": False, "error": str(e)}
     logger.info(f"告警规则已保存并生效: {rule.name} (id={rule_id})")
-    return rule_id
+    return {"id": rule_id, "saved": True, "applied": True, "error": None}
+
+
+def save_rule_dict(data: Dict[str, Any], db_path: Optional[str] = None,
+                   engine=None, reload_engine: bool = True) -> Optional[int]:
+    return save_rule_dict_status(data, db_path, engine, reload_engine)["id"]
 
 
 def list_rule_dicts(db_path: Optional[str] = None) -> List[Dict[str, Any]]:
@@ -100,12 +106,20 @@ def list_rule_dicts(db_path: Optional[str] = None) -> List[Dict[str, Any]]:
     return [db_rule_to_dict(r) for r in db.load_alert_rules()]
 
 
-def delete_rule(rule_id: int, db_path: Optional[str] = None, engine=None) -> bool:
+def delete_rule_status(rule_id: int, db_path: Optional[str] = None, engine=None) -> Dict[str, Any]:
+    """删除规则;热加载失败时引擎仍可能触发,applied=False明示"""
     db = _get_db(db_path)
     ok = db.delete_alert_rule(int(rule_id))
-    if ok:
-        try:
-            reload_engine_from_db(db, engine)
-        except Exception as e:
-            logger.error(f"告警规则已删除但引擎热加载失败: {e}")
-    return ok
+    if not ok:
+        return {"deleted": False, "applied": False, "error": "删除失败"}
+    try:
+        reload_engine_from_db(db, engine)
+    except Exception as e:
+        logger.error(f"告警规则已删除但引擎热加载失败,引擎可能继续触发: {e}")
+        return {"deleted": True, "applied": False, "error": str(e)}
+    return {"deleted": True, "applied": True, "error": None}
+
+
+def delete_rule(rule_id: int, db_path: Optional[str] = None, engine=None) -> bool:
+    st = delete_rule_status(rule_id, db_path, engine)
+    return bool(st["deleted"] and st["applied"])

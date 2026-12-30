@@ -2433,19 +2433,19 @@ class EnhancedDataImportWidget(QWidget):
         quality_layout = QGridLayout(quality_group)
 
         quality_layout.addWidget(QLabel("整体评分:"), 0, 0)
-        self.overall_quality_label = QLabel("0.0")
+        self.overall_quality_label = QLabel("未知")
         quality_layout.addWidget(self.overall_quality_label, 0, 1)
 
         quality_layout.addWidget(QLabel("完整性化"), 1, 0)
-        self.completeness_label = QLabel("0")
+        self.completeness_label = QLabel("未知")
         quality_layout.addWidget(self.completeness_label, 1, 1)
 
         quality_layout.addWidget(QLabel("准确性化"), 2, 0)
-        self.accuracy_quality_label = QLabel("0")
+        self.accuracy_quality_label = QLabel("未知")
         quality_layout.addWidget(self.accuracy_quality_label, 2, 1)
 
         quality_layout.addWidget(QLabel("一致性化"), 3, 0)
-        self.consistency_label = QLabel("0")
+        self.consistency_label = QLabel("未知")
         quality_layout.addWidget(self.consistency_label, 3, 1)
 
         layout.addWidget(quality_group)
@@ -2714,6 +2714,9 @@ class EnhancedDataImportWidget(QWidget):
                     elif (end_date - latest_date).days > 7:
                         status = "需更新"
                         pending_count += 1
+                    elif completeness_percentage is None:
+                        status = "完整性未知"
+                        pending_count += 1
                     elif completeness_percentage < 95:
                         status = "有缺口"
                         gaps_count += 1
@@ -2734,7 +2737,8 @@ class EnhancedDataImportWidget(QWidget):
                     self.data_status_table.setItem(row, 2, QTableWidgetItem(latest_date_str))
 
                     # 完整性百分比
-                    completeness_str = f"{completeness_percentage:.1f}%"
+                    completeness_str = (f"{completeness_percentage:.1f}%"
+                                        if completeness_percentage is not None else "未知")
                     self.data_status_table.setItem(row, 3, QTableWidgetItem(completeness_str))
 
                     # 状态
@@ -2752,8 +2756,10 @@ class EnhancedDataImportWidget(QWidget):
                     self.data_status_table.setItem(row, 4, status_item)
 
                     # 缺口数 (简化计算)
-                    missing_count = max(0, int(30 * (1 - completeness_percentage / 100)))
-                    self.data_status_table.setItem(row, 5, QTableWidgetItem(str(missing_count)))
+                    missing_count = (max(0, int(30 * (1 - completeness_percentage / 100)))
+                                     if completeness_percentage is not None else None)
+                    self.data_status_table.setItem(row, 5, QTableWidgetItem(
+                        str(missing_count) if missing_count is not None else "未知"))
 
                     # 操作按钮
                     action_widget = QWidget()
@@ -2849,7 +2855,7 @@ class EnhancedDataImportWidget(QWidget):
             logger.debug(f"获取{symbol}最新日期异常: {e}")
             return None
 
-    def _calculate_completeness(self, symbol: str, asset_type: str, start_date, end_date) -> float:
+    def _calculate_completeness(self, symbol: str, asset_type: str, start_date, end_date):
         """
         计算数据完整性百分比
 
@@ -2860,7 +2866,7 @@ class EnhancedDataImportWidget(QWidget):
             end_date: 结束日期
 
         Returns:
-            完整性百分比 (0-100)
+            完整性百分比 (0-100);查询失败/无连接=None未知,不以0冒充有缺口
         """
         try:
             table_mappings = {
@@ -2882,29 +2888,41 @@ class EnhancedDataImportWidget(QWidget):
                 conn = conn_manager.get_connection()
                 try:
                     # 计算指定日期范围内的数据记录数
-                    result = conn.execute(
-                        f"SELECT COUNT(*) as count FROM {table_name} "
-                        "WHERE symbol = ? AND timestamp >= ? AND timestamp <= ?",
-                        [symbol, start_date.strftime('%Y-%m-%d'), end_date.strftime('%Y-%m-%d')]
-                    ).fetchall()
+                    # 按日线频率+不复权过滤计数,分钟/多复权行不得撑满完整率;
+                    # 列不存在时退回全量但明示日志
+                    try:
+                        result = conn.execute(
+                            f"SELECT COUNT(DISTINCT CAST(timestamp AS DATE)) FROM {table_name} "
+                            "WHERE symbol = ? AND timestamp >= ? AND timestamp <= ? "
+                            "AND frequency IN ('1d','D','daily') AND adj_type IN ('none','raw','')",
+                            [symbol, start_date.strftime('%Y-%m-%d'), end_date.strftime('%Y-%m-%d')]
+                        ).fetchall()
+                    except Exception:
+                        result = conn.execute(
+                            f"SELECT COUNT(DISTINCT CAST(timestamp AS DATE)) FROM {table_name} "
+                            "WHERE symbol = ? AND timestamp >= ? AND timestamp <= ?",
+                            [symbol, start_date.strftime('%Y-%m-%d'), end_date.strftime('%Y-%m-%d')]
+                        ).fetchall()
 
                     if result:
                         actual_records = result[0][0]
                         # 估算的交易天数 (假设每个月20个交易日)
                         days_diff = (end_date - start_date).days
-                        expected_records = max(1, int(days_diff * 0.67))  # 约67%的天数是交易日
+                        import numpy as _np
+                        expected_records = int(_np.busday_count(start_date.date(), end_date.date())) + 1  # 工作日近似,同日区间期望1
 
-                        completeness = min(100, (actual_records / expected_records) * 100) if expected_records > 0 else 0
-                        return completeness
-                    return 0
+                        if expected_records <= 0:
+                            return None
+                        return min(100, (actual_records / expected_records) * 100)
+                    return None
                 except Exception as e:
                     logger.debug(f"计算{symbol}完整性失败: {e}")
-                    return 0
-            return 0
+                    return None
+            return None
 
         except Exception as e:
             logger.debug(f"计算完整性异常: {e}")
-            return 0
+            return None
 
     def get_all_symbols(self, asset_type: str = "股票") -> List[str]:
         """
@@ -3093,17 +3111,21 @@ class EnhancedDataImportWidget(QWidget):
             start_date = end_date - timedelta(days=90)
 
             # 分析缺口
-            gap_count = 0
+            gap_count = 0; unknown_count = 0
             for symbol in symbols:
                 try:
                     completeness = self._calculate_completeness(symbol, asset_type, start_date, end_date)
-                    if completeness < 95:
+                    if completeness is None:
+                        unknown_count += 1
+                        self.data_status_info.append(f"{symbol}: 完整性 未知(未评估)")
+                    elif completeness < 95:
                         gap_count += 1
                         self.data_status_info.append(f"{symbol}: 完整性 {completeness:.1f}%")
                 except Exception as e:
+                    unknown_count += 1
                     logger.debug(f"分析{symbol}缺口失败: {e}")
 
-            self.data_status_info.append(f"\n分析完成：共发现 {gap_count} 个资产存在数据缺口")
+            self.data_status_info.append(f"\n分析完成：共发现 {gap_count} 个资产存在数据缺口，{unknown_count} 个完整性未知")
 
         except Exception as e:
             logger.error(f"分析数据缺口失败: {e}")
@@ -3177,7 +3199,7 @@ class EnhancedDataImportWidget(QWidget):
             details = f"\n资产 {symbol} 数据详情:\n"
             details += f"资产类型: {asset_type}\n"
             details += f"最新日期: {latest_date.strftime('%Y-%m-%d') if latest_date else '无'}\n"
-            details += f"完整性: {completeness:.1f}%\n"
+            details += f"完整性: {completeness:.1f}%\n" if completeness is not None else "完整性: 未知(未评估)\n"
             details += f"查询区间: {start_date.strftime('%Y-%m-%d')} 至 {end_date.strftime('%Y-%m-%d')}\n"
 
             self.data_status_info.append(details)
@@ -4077,10 +4099,13 @@ class EnhancedDataImportWidget(QWidget):
                 self._set_start_buttons_enabled(True)
 
     def stop_import(self):
-        """停止导入"""
-        if self.import_engine:
-            # 这里可以添加停止逻辑
-            self.log_message("停止导入请求已发送")
+        """停止导入: 真接引擎 stop_task, 未确认不报已停"""
+        task_id = getattr(self, 'current_task_id', None) or getattr(self, '_import_running_task_id', None)
+        if self.import_engine and task_id:
+            ok = self.import_engine.stop_task(task_id)
+            self.log_message("已请求停止导入（将在检查点退出）" if ok else "停止失败：任务未运行")
+        else:
+            self.log_message("没有运行中的导入任务")
 
     def on_task_started(self, task_id: str):
         """任务开始回调"""
@@ -6435,15 +6460,32 @@ class EnhancedDataImportWidget(QWidget):
         except Exception as e:
             logger.error(f"处理同步失败失败: {e}") if logger else None
 
+    @staticmethod
+    def _stale_suffix(model) -> str:
+        return " (陈旧·抓取失败)" if getattr(model, 'stale', False) else ""
+
+    def _show_stale_status(self, label, model):
+        if getattr(model, 'stale', False):
+            msg = f"{label}数据陈旧: {getattr(model, 'fetch_error', '') or '抓取失败,显示旧数据'}"
+            logger.warning(msg) if logger else None
+            if hasattr(self, 'status_bar') and self.status_bar:
+                self.status_bar.showMessage(msg, 5000)
+
     def _update_task_in_table(self, task_model: TaskStatusUIModel):
         """更新任务表格中的任务"""
         try:
+            if not task_model.task_id and task_model.status == '无任务':
+                self.task_table.setRowCount(0)
+                return
             # 查找对应的任务行
             for row in range(self.task_table.rowCount()):
                 task_id_item = self.task_table.item(row, 0)
                 if task_id_item and task_model.task_id in task_id_item.text():
-                    # 更新状态列
-                    status_item = QTableWidgetItem(task_model.status)
+                    # 更新状态列(陈旧必须显式标注,不得冒充实时)
+                    status_item = QTableWidgetItem(task_model.status + self._stale_suffix(task_model))
+                    if getattr(task_model, 'stale', False):
+                        status_item.setToolTip(f"数据陈旧: {getattr(task_model, 'fetch_error', '') or '抓取失败'}")
+                        status_item.setBackground(QColor(255, 224, 178))
                     self.task_table.setItem(row, 1, status_item)
 
                     # 更新进度化
@@ -6454,16 +6496,25 @@ class EnhancedDataImportWidget(QWidget):
             logger.error(f"更新任务表格失败: {e}") if logger else None
 
     def _update_ai_status_display(self, ai_model: AIStatusUIModel):
-        """更新AI状态显化"""
-        pass
+        """更新AI状态显示(陈旧告警;数值面板未接入不冒充已展示)"""
+        self._show_stale_status("AI状态", ai_model)
 
     def _update_performance_display(self, perf_model: PerformanceUIModel):
-        """更新性能指标显示"""
-        pass
+        """更新性能指标显示(陈旧告警)"""
+        self._show_stale_status("性能指标", perf_model)
 
     def _update_quality_display(self, quality_model: QualityUIModel):
-        """更新质量指标显示"""
-        pass
+        """更新质量指标显示(陈旧告警+五维真消费,None显未知不压0)"""
+        self._show_stale_status("质量指标", quality_model)
+        def _fmt(v):
+            return "未知" if v is None else f"{float(v):.3f}"
+        for attr, val in (('overall_quality_label', getattr(quality_model, 'overall_score', None)),
+                          ('completeness_label', getattr(quality_model, 'completeness', None)),
+                          ('accuracy_quality_label', getattr(quality_model, 'accuracy', None)),
+                          ('consistency_label', getattr(quality_model, 'consistency', None))):
+            label = getattr(self, attr, None)
+            if label is not None:
+                label.setText(_fmt(val))
 
     def _create_resource_quota_panel(self) -> QWidget:
         """创建资源配额配置面板"""

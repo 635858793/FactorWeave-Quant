@@ -776,25 +776,24 @@ class EnhancedConfigManagementDialog(BaseDialog):
                     config_data = json.load(f)
 
                 # 加载各个配置
+                if not isinstance(config_data, dict) or not config_data:
+                    return False
+                # 先全部构造校验,后段失败不半装界面
+                _new = {}
                 if 'risk_control' in config_data:
-                    risk_config = RiskControlConfig(**config_data['risk_control'])
-                    self.risk_config_widget.config = risk_config
-                    self.risk_config_widget._load_config()
-
+                    _new['risk'] = RiskControlConfig(**config_data['risk_control'])
                 if 'trading_interface' in config_data:
-                    trading_config = TradingInterfaceConfig(**config_data['trading_interface'])
-                    self.trading_config_widget.config = trading_config
-                    self.trading_config_widget._load_config()
-
+                    _new['trading'] = TradingInterfaceConfig(**config_data['trading_interface'])
                 if 'monitoring' in config_data:
-                    monitoring_config = MonitoringConfig(**config_data['monitoring'])
-                    self.monitoring_config_widget.config = monitoring_config
-                    self.monitoring_config_widget._load_config()
-
+                    _new['monitoring'] = MonitoringConfig(**config_data['monitoring'])
                 if 'system' in config_data:
-                    system_config = SystemConfig(**config_data['system'])
-                    self.system_config_widget.config = system_config
-                    self.system_config_widget._load_config()
+                    _new['system'] = SystemConfig(**config_data['system'])
+                if not _new:
+                    return False
+                for _k, _w in (('risk', self.risk_config_widget), ('trading', self.trading_config_widget),
+                               ('monitoring', self.monitoring_config_widget), ('system', self.system_config_widget)):
+                    if _k in _new:
+                        _w.config = _new[_k]; _w._load_config()
                 return True
             return False
         except Exception as e:
@@ -813,8 +812,11 @@ class EnhancedConfigManagementDialog(BaseDialog):
                 'last_updated': datetime.now().isoformat()
             }
 
-            with open(self.config_file, 'w', encoding='utf-8') as f:
+            _tmp = str(self.config_file) + '.tmp'
+            with open(_tmp, 'w', encoding='utf-8') as f:
                 json.dump(config_data, f, ensure_ascii=False, indent=2)
+                f.flush(); os.fsync(f.fileno())
+            os.replace(_tmp, self.config_file)
 
             logger.info("配置保存成功")
             return True
@@ -824,12 +826,11 @@ class EnhancedConfigManagementDialog(BaseDialog):
             show_user_error(self, "错误", e, context='保存配置失败:', level='critical')
             return False
 
-    def _apply_config(self):
-        """应用配置"""
+    def _apply_config(self) -> bool:
+        """应用配置,返回是否保存成功"""
         try:
-            # 保存配置
             if not self._save_all_configs():
-                return
+                return False
 
             # 获取各个配置
             risk_config = self.risk_config_widget.get_config()
@@ -848,10 +849,11 @@ class EnhancedConfigManagementDialog(BaseDialog):
 
             detail = "、".join(applied) if applied else "无服务注入，仅已写文件"
             QMessageBox.information(self, "成功", f"配置已保存；服务应用: {detail}（监控配置未应用到服务）")
-
+            return True
         except Exception as e:
             logger.error(f"应用配置失败: {e}")
             show_user_error(self, "错误", e, context='应用配置失败:', level='critical')
+            return False
 
     def _apply_to_services(self, risk_config, trading_config, monitoring_config, system_config):
         """应用配置到服务; 返回实际应用的服务名列表。"""
@@ -889,9 +891,9 @@ class EnhancedConfigManagementDialog(BaseDialog):
         return applied
 
     def _ok_clicked(self):
-        """确定按钮点击"""
-        self._apply_config()
-        self.accept()
+        """确定按钮:保存失败不关窗假成功"""
+        if self._apply_config():
+            self.accept()
 
     def _import_config(self):
         """导入配置"""
@@ -910,10 +912,15 @@ class EnhancedConfigManagementDialog(BaseDialog):
                     QMessageBox.warning(self, "错误", "配置文件格式不正确")
                     return
 
-                # 加载配置 (仅装入界面, 未保存未应用; 后续保存将写回该文件)
+                # 导入只装界面,不改保存目标(防覆盖导入源文件)
+                _orig = self.config_file
                 self.config_file = file_path
-                if self._load_all_configs():
-                    QMessageBox.information(self, "成功", "配置已导入界面（尚未保存/应用，保存时将写回导入文件）")
+                try:
+                    _ok = self._load_all_configs()
+                finally:
+                    self.config_file = _orig
+                if _ok:
+                    QMessageBox.information(self, "成功", "配置已导入界面（尚未保存/应用，保存将写入原配置）")
                 else:
                     QMessageBox.warning(self, "导入失败", "配置未能装入界面")
 

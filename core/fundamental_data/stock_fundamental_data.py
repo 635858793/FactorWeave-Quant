@@ -73,8 +73,8 @@ class StockFundamentalData(FundamentalDataBase):
         """计算估值指标"""
         try:
             # 市盈率 (PE)
-            pe_ratio = float(self.raw_data.get('pe_ratio', 0))
-            if pe_ratio > 0:
+            pe_ratio = float(self.raw_data.get('pe_ratio', 0) or 0)
+            if 'pe_ratio' in self.raw_data and self.raw_data.get('pe_ratio') is not None and pe_ratio == pe_ratio:  # 负估值倍数=困境,显式最差不剔除
                 self.add_indicator(FundamentalIndicator(
                     name="PE_RATIO",
                     value=pe_ratio,
@@ -83,12 +83,13 @@ class StockFundamentalData(FundamentalDataBase):
                     max_value=50.0,
                     description="市盈率：衡量股票估值水平，数值越低估值越合理",
                     is_reverse=True,
-                    normalization_type="logarithmic"
+                    normalization_type="logarithmic",
+                    normalized_override=(0.0 if pe_ratio <= 0 else None)
                 ))
 
             # 市净率 (PB)
-            pb_ratio = float(self.raw_data.get('pb_ratio', 0))
-            if pb_ratio > 0:
+            pb_ratio = float(self.raw_data.get('pb_ratio', 0) or 0)
+            if 'pb_ratio' in self.raw_data and self.raw_data.get('pb_ratio') is not None and pb_ratio == pb_ratio:  # 负估值倍数=困境,显式最差不剔除
                 self.add_indicator(FundamentalIndicator(
                     name="PB_RATIO",
                     value=pb_ratio,
@@ -97,12 +98,13 @@ class StockFundamentalData(FundamentalDataBase):
                     max_value=10.0,
                     description="市净率：衡量股票相对于净资产的估值水平",
                     is_reverse=True,
-                    normalization_type="logarithmic"
+                    normalization_type="logarithmic",
+                    normalized_override=(0.0 if pb_ratio <= 0 else None)
                 ))
 
             # 市销率 (PS)
-            ps_ratio = float(self.raw_data.get('ps_ratio', 0))
-            if ps_ratio > 0:
+            ps_ratio = float(self.raw_data.get('ps_ratio', 0) or 0)
+            if 'ps_ratio' in self.raw_data and self.raw_data.get('ps_ratio') is not None and ps_ratio == ps_ratio:  # 负估值倍数=困境,显式最差不剔除
                 self.add_indicator(FundamentalIndicator(
                     name="PS_RATIO",
                     value=ps_ratio,
@@ -111,7 +113,8 @@ class StockFundamentalData(FundamentalDataBase):
                     max_value=20.0,
                     description="市销率：衡量股票相对于销售额的估值水平",
                     is_reverse=True,
-                    normalization_type="logarithmic"
+                    normalization_type="logarithmic",
+                    normalized_override=(0.0 if ps_ratio <= 0 else None)
                 ))
 
         except Exception as e:
@@ -121,8 +124,8 @@ class StockFundamentalData(FundamentalDataBase):
         """计算盈利能力指标"""
         try:
             # 净资产收益率 (ROE)
-            roe = float(self.raw_data.get('roe', 0))
-            if roe > 0:
+            roe = float(self.raw_data.get('roe', 0) or 0)
+            if 'roe' in self.raw_data and self.raw_data.get('roe') is not None and roe == roe:  # 负盈利是真实最差,入选计0分不剔除抬分
                 self.add_indicator(FundamentalIndicator(
                     name="ROE",
                     value=roe,
@@ -134,8 +137,8 @@ class StockFundamentalData(FundamentalDataBase):
                 ))
 
             # 总资产收益率 (ROA)
-            roa = float(self.raw_data.get('roa', 0))
-            if roa > 0:
+            roa = float(self.raw_data.get('roa', 0) or 0)
+            if 'roa' in self.raw_data and self.raw_data.get('roa') is not None and roa == roa:  # 负盈利是真实最差,入选计0分不剔除抬分
                 self.add_indicator(FundamentalIndicator(
                     name="ROA",
                     value=roa,
@@ -147,8 +150,8 @@ class StockFundamentalData(FundamentalDataBase):
                 ))
 
             # 毛利率
-            gross_margin = float(self.raw_data.get('gross_margin', 0))
-            if gross_margin > 0:
+            gross_margin = float(self.raw_data.get('gross_margin', 0) or 0)
+            if 'gross_margin' in self.raw_data and self.raw_data.get('gross_margin') is not None and gross_margin == gross_margin:  # 负盈利是真实最差,入选计0分不剔除抬分
                 self.add_indicator(FundamentalIndicator(
                     name="GROSS_MARGIN",
                     value=gross_margin,
@@ -160,8 +163,8 @@ class StockFundamentalData(FundamentalDataBase):
                 ))
 
             # 净利率
-            net_margin = float(self.raw_data.get('net_margin', 0))
-            if net_margin > 0:
+            net_margin = float(self.raw_data.get('net_margin', 0) or 0)
+            if 'net_margin' in self.raw_data and self.raw_data.get('net_margin') is not None and net_margin == net_margin:  # 负盈利是真实最差,入选计0分不剔除抬分
                 self.add_indicator(FundamentalIndicator(
                     name="NET_MARGIN",
                     value=net_margin,
@@ -171,8 +174,8 @@ class StockFundamentalData(FundamentalDataBase):
                     description="净利率：衡量公司整体盈利能力"
                 ))
 
-            revenue_growth = float(self.raw_data.get('revenue_growth', 0))
-            if revenue_growth != 0:
+            revenue_growth = float(self.raw_data.get('revenue_growth', 0) or 0)
+            if 'revenue_growth' in self.raw_data and self.raw_data.get('revenue_growth') is not None and revenue_growth == revenue_growth:  # 缺失不入选(空数据不得满分),真零入选
                 self.add_indicator(FundamentalIndicator(
                     name="REVENUE_GROWTH",
                     value=revenue_growth,
@@ -182,8 +185,8 @@ class StockFundamentalData(FundamentalDataBase):
                     description="营收增长率：衡量公司成长性"
                 ))
 
-            profit_growth = float(self.raw_data.get('profit_growth', 0))
-            if profit_growth != 0:
+            profit_growth = float(self.raw_data.get('profit_growth', 0) or 0)
+            if 'profit_growth' in self.raw_data and self.raw_data.get('profit_growth') is not None and profit_growth == profit_growth:  # 缺失不入选(空数据不得满分),真零入选
                 self.add_indicator(FundamentalIndicator(
                     name="PROFIT_GROWTH",
                     value=profit_growth,
@@ -200,8 +203,8 @@ class StockFundamentalData(FundamentalDataBase):
         """计算成长性指标"""
         try:
             # 营收增长率
-            revenue_growth = float(self.raw_data.get('revenue_growth', 0))
-            if revenue_growth != 0:
+            revenue_growth = float(self.raw_data.get('revenue_growth', 0) or 0)
+            if 'revenue_growth' in self.raw_data and self.raw_data.get('revenue_growth') is not None and revenue_growth == revenue_growth:  # 缺失不入选(空数据不得满分),真零入选
                 self.add_indicator(FundamentalIndicator(
                     name="REVENUE_GROWTH",
                     value=revenue_growth,
@@ -213,8 +216,8 @@ class StockFundamentalData(FundamentalDataBase):
                 ))
 
             # 利润增长率
-            profit_growth = float(self.raw_data.get('profit_growth', 0))
-            if profit_growth != 0:
+            profit_growth = float(self.raw_data.get('profit_growth', 0) or 0)
+            if 'profit_growth' in self.raw_data and self.raw_data.get('profit_growth') is not None and profit_growth == profit_growth:  # 缺失不入选(空数据不得满分),真零入选
                 self.add_indicator(FundamentalIndicator(
                     name="PROFIT_GROWTH",
                     value=profit_growth,
@@ -232,8 +235,8 @@ class StockFundamentalData(FundamentalDataBase):
         """计算财务健康指标"""
         try:
             # 资产负债率
-            debt_ratio = float(self.raw_data.get('debt_ratio', 0))
-            if debt_ratio >= 0:
+            debt_ratio = float(self.raw_data.get('debt_ratio', 0) or 0)
+            if 'debt_ratio' in self.raw_data and self.raw_data.get('debt_ratio') is not None and debt_ratio >= 0:  # 缺失不入选(空数据不得满分),真零入选
                 self.add_indicator(FundamentalIndicator(
                     name="DEBT_RATIO",
                     value=debt_ratio,
@@ -246,8 +249,8 @@ class StockFundamentalData(FundamentalDataBase):
                 ))
 
             # 流动比率
-            current_ratio = float(self.raw_data.get('current_ratio', 0))
-            if current_ratio > 0:
+            current_ratio = float(self.raw_data.get('current_ratio', 0) or 0)
+            if 'current_ratio' in self.raw_data and self.raw_data.get('current_ratio') is not None and current_ratio >= 0:  # 缺失不入选(空数据不得满分),真零入选
                 self.add_indicator(FundamentalIndicator(
                     name="CURRENT_RATIO",
                     value=current_ratio,
@@ -259,8 +262,8 @@ class StockFundamentalData(FundamentalDataBase):
                 ))
 
             # 速动比率
-            quick_ratio = float(self.raw_data.get('quick_ratio', 0))
-            if quick_ratio > 0:
+            quick_ratio = float(self.raw_data.get('quick_ratio', 0) or 0)
+            if 'quick_ratio' in self.raw_data and self.raw_data.get('quick_ratio') is not None and quick_ratio >= 0:  # 缺失不入选(空数据不得满分),真零入选
                 self.add_indicator(FundamentalIndicator(
                     name="QUICK_RATIO",
                     value=quick_ratio,
@@ -278,8 +281,8 @@ class StockFundamentalData(FundamentalDataBase):
         """计算市值指标"""
         try:
             # 市值
-            market_cap = float(self.raw_data.get('market_cap', 0))
-            if market_cap > 0:
+            market_cap = float(self.raw_data.get('market_cap', 0) or 0)
+            if 'market_cap' in self.raw_data and self.raw_data.get('market_cap') is not None and market_cap >= 0:  # 缺失不入选(空数据不得满分),真零入选
                 self.add_indicator(FundamentalIndicator(
                     name="MARKET_CAP",
                     value=market_cap,
@@ -299,8 +302,7 @@ class StockFundamentalData(FundamentalDataBase):
             return self._score
 
         if not self._indicators:
-            self._score = 0.0
-            return self._score
+            return None  # 无指标未评估,不报0分极差
 
         # 计算加权平均分
         total_weight = 0.0
@@ -308,20 +310,23 @@ class StockFundamentalData(FundamentalDataBase):
 
         for indicator in self._indicators.values():
             normalized_value = indicator.get_normalized_value()
+            if normalized_value is None or not (indicator.weight and indicator.weight > 0):
+                continue  # 未评估指标不以0分参与评分
             weighted_score += normalized_value * indicator.weight
             total_weight += indicator.weight
 
         if total_weight > 0:
             self._score = weighted_score / total_weight * 100
         else:
-            self._score = 0.0
+            return None  # 无有效指标未评估
 
         return self._score
 
     def get_score_level(self) -> FundamentalScoreLevel:
         """获取基本面评分等级"""
         score = self.get_score()
-
+        if score is None:
+            return FundamentalScoreLevel.UNKNOWN
         if score >= 80:
             return FundamentalScoreLevel.EXCELLENT
         elif score >= 60:
@@ -344,7 +349,7 @@ class StockFundamentalData(FundamentalDataBase):
 
         indicator_names = category_indicators.get(category, [])
         if not indicator_names:
-            return 0.0
+            return None
 
         total_weight = 0.0
         weighted_score = 0.0
@@ -353,13 +358,15 @@ class StockFundamentalData(FundamentalDataBase):
             if name in self._indicators:
                 indicator = self._indicators[name]
                 normalized_value = indicator.get_normalized_value()
+                if normalized_value is None or not (indicator.weight and indicator.weight > 0):
+                    continue  # 未评估指标不以0分参与评分
                 weighted_score += normalized_value * indicator.weight
                 total_weight += indicator.weight
 
         if total_weight > 0:
             return weighted_score / total_weight * 100
         else:
-            return 0.0
+            return None  # 类别无有效指标未评估
 
     def get_valuation_score(self) -> float:
         """获取估值评分（基于PE和PB）"""
@@ -415,7 +422,7 @@ class StockFundamentalData(FundamentalDataBase):
 
     def __str__(self) -> str:
         """字符串表示"""
-        return f"StockFundamentalData(code={self.stock_code}, name={self.company_name}, score={self.get_score():.2f})"
+        return f"StockFundamentalData(code={self.stock_code}, name={self.company_name}, score={self.get_score()})"
 
     def __repr__(self) -> str:
         """对象表示"""

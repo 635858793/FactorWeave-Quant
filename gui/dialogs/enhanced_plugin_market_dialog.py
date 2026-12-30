@@ -474,7 +474,7 @@ class EnhancedPluginMarketDialog(BaseDialog):
                 child.setParent(None)
 
         # 获取已安装插件列表
-        installed_plugins = set(self.plugin_manager.get_all_plugins().keys())
+        installed_plugins = set(self.plugin_manager.get_all_plugins(include_disabled=True).keys())
 
         # 创建插件卡片
         for plugin in plugins:
@@ -524,7 +524,7 @@ class EnhancedPluginMarketDialog(BaseDialog):
             from utils.plugin_utils import PluginDisplayUtils
 
             # 获取已安装插件
-            plugins = self.plugin_manager.get_all_plugins()
+            plugins = self.plugin_manager.get_all_plugins(include_disabled=True)
 
             self.installed_table.setRowCount(len(plugins))
 

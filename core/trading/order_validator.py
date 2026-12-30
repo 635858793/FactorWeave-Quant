@@ -314,7 +314,8 @@ class OrderValidator:
                 continue
             avail = getattr(pos, 'available_quantity', None)
             if avail is None:
-                avail = getattr(pos, 'quantity', 0)
+                # 可用量未知:live 不假设全可卖(fail-closed),paper 保留旧口径
+                avail = 0 if self._is_live(request) else getattr(pos, 'quantity', 0)
             return request.order_quantity <= int(avail or 0)
         return False
 

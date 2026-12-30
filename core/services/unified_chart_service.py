@@ -71,6 +71,9 @@ class ChartDataLoader(QThread):
 
             if self._should_stop:
                 return
+            if kline_data is None or (hasattr(kline_data,'empty') and kline_data.empty) or getattr(kline_data,'attrs',{}).get('error'):
+                self.error_occurred.emit(f"无K线数据: {getattr(kline_data,'attrs',{}).get('error') or 'empty'}")
+                return
 
             self.progress_updated.emit(50, "正在计算技术指标...")
 
@@ -85,6 +88,7 @@ class ChartDataLoader(QThread):
                     indicators_data[indicator] = indicator_data
                 except Exception as e:
                     logger.warning(f"计算指标 {indicator} 失败: {e}")
+                    indicators_data.setdefault('_failed',[]).append(indicator)
 
             self.progress_updated.emit(90, "正在准备图表数据...")
 
@@ -554,7 +558,8 @@ class UnifiedChartService(QObject):
                         indicator_data, '__len__') else 0
                     logger.debug(f"指标 {indicator_name} 数据长度: {data_len}")
 
-            if cache_key and self.cache:
+            _kd = data.get('kline_data')
+            if cache_key and self.cache and _kd is not None and not (hasattr(_kd,'empty') and _kd.empty) and not getattr(_kd,'attrs',{}).get('error'):
                 from datetime import timedelta
                 self.cache.set(cache_key, data, namespace="chart_service", ttl=timedelta(minutes=30))
 

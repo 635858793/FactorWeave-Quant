@@ -132,7 +132,7 @@ def optimize_signal_generation(df):
         # 计算波动率百分位数
         vol_percentile = result_df['volatility_20d'].rolling(window=60).apply(
             lambda x: pd.Series(x).rank(pct=True).iloc[-1]
-        ).fillna(0.5)
+        )  # warmup阈值NaN,下方信号比较恒False不产生信号
 
         # 高波动率时提高阈值
         base_buy_threshold = 0.55

@@ -888,7 +888,7 @@ class TongdaxinStockPlugin(IDataSourcePlugin):
                 DataType.TRADE_TICK
             ],
             capabilities={
-                "markets": ["SH", "SZ"],
+                "markets": ["SH", "SZ", "BJ"],
                 "frequencies": ["1m", "5m", "15m", "30m", "60m", "D", "W", "M"],
                 "real_time_support": True,
                 "historical_data": True
@@ -1845,16 +1845,18 @@ class TongdaxinStockPlugin(IDataSourcePlugin):
     def _convert_symbol_to_tdx_format(self, symbol: str) -> tuple:
         """股票代码 -> (tdx market, code)。市场判定单源 infer_market:
         旧手写前缀把 900 沪市B股判深市、18 深市基金判沪市、未知
-        代码默认深市, 拉错市场数据还不报错。北交所/未知 fail-closed。"""
+        代码默认深市, 拉错市场数据还不报错。未知 fail-closed。
+        北交所 market=2: 2026-12-30 实测 920799 用 market=2 日线
+        800/800, market 0/1 均空 (py-tdxlocal 隔离对拍报告)。
+        名单接口 get_security_list(market=2) 返回空, 名单另路获取,
+        本映射只解决已知代码的 K 线/行情拉取。"""
         from core.quant_rules import infer_market
         raw = str(symbol or '').strip()
         mkt = infer_market(raw)
-        if mkt == 'BJ':
-            raise ValueError(f"北交所代码通达信插件不支持: {symbol}")
         if mkt is None:
             raise ValueError(f"无法判定市场, 拒绝猜测: {symbol}")
         digits = ''.join(ch for ch in raw if ch.isdigit())[-6:]
-        return (1 if mkt == 'SH' else 0, digits)
+        return ({'SH': 1, 'SZ': 0, 'BJ': 2}[mkt], digits)
 
     def get_stock_list(self) -> pd.DataFrame:
         """获取股票列表 - 只返回A股股票"""
@@ -1864,7 +1866,7 @@ class TongdaxinStockPlugin(IDataSourcePlugin):
             if (self._stock_list_cache is not None and
                 self._cache_timestamp and
                     current_time - self._cache_timestamp < self._cache_duration):
-                return self._stock_list_cache
+                return self._stock_list_cache.copy(deep=True)
 
             if not self._ensure_connection():
                 logger.error("无法连接到通达信服务器")
@@ -1884,16 +1886,22 @@ class TongdaxinStockPlugin(IDataSourcePlugin):
             sh_filtered_prefix_stats = {}
             sz_filtered_prefix_stats = {}
 
+            _market_errors = []
             with self.connection_lock:
                 # 获取上海市场股票
                 try:
                     sh_count = self.api_client.get_security_count(1)
                     logger.info(f"上海市场证券总数: {sh_count}")
-
+                    if not sh_count or sh_count <= 0:
+                        _market_errors.append(f'SH证券总数不可用:{sh_count}')
                     if sh_count and sh_count > 0:
                         # 移除10000限制，支持获取所有数据
                         for start in range(0, sh_count, 1000):
                             sh_stocks = self.api_client.get_security_list(1, start)
+                            if not sh_stocks:
+                                _market_errors.append(f'SH分页空页 start={start}')
+                            elif len(sh_stocks) < min(1000, sh_count - start):
+                                _market_errors.append(f'SH分页短页 start={start} got={len(sh_stocks)}')
                             if sh_stocks:
                                 for stock in sh_stocks:
                                     total_sh_count += 1
@@ -1922,17 +1930,23 @@ class TongdaxinStockPlugin(IDataSourcePlugin):
                                         if len(sh_code_samples) < 20:
                                             sh_code_samples.append(f"{code}:{stock['name']}")
                 except Exception as e:
+                    _market_errors.append(f'SH:{e}')
                     logger.error(f"获取上海市场数据失败: {e}")
 
                 # 获取深圳市场股票
                 try:
                     sz_count = self.api_client.get_security_count(0)
                     logger.info(f"深圳市场证券总数: {sz_count}")
-
+                    if not sz_count or sz_count <= 0:
+                        _market_errors.append(f'SZ证券总数不可用:{sz_count}')
                     if sz_count and sz_count > 0:
                         # 移除10000限制，支持获取所有数据
                         for start in range(0, sz_count, 1000):
                             sz_stocks = self.api_client.get_security_list(0, start)
+                            if not sz_stocks:
+                                _market_errors.append(f'SZ分页空页 start={start}')
+                            elif len(sz_stocks) < min(1000, sz_count - start):
+                                _market_errors.append(f'SZ分页短页 start={start} got={len(sz_stocks)}')
                             if sz_stocks:
                                 for stock in sz_stocks:
                                     total_sz_count += 1
@@ -1961,6 +1975,7 @@ class TongdaxinStockPlugin(IDataSourcePlugin):
                                         if len(sz_code_samples) < 20:
                                             sz_code_samples.append(f"{code}:{stock['name']}")
                 except Exception as e:
+                    _market_errors.append(f'SZ:{e}')
                     logger.error(f"获取深圳市场数据失败: {e}")
 
                 self.api_client.disconnect()
@@ -1997,6 +2012,11 @@ class TongdaxinStockPlugin(IDataSourcePlugin):
             if sz_filtered_out:
                 logger.info(f"SZ被过滤的代码段: {sz_filtered_out}")
 
+            if _market_errors:
+                # 半池不得缓存冒充全量:整单失败触发failover
+                self.last_error = '股票列表不完整:' + ';'.join(_market_errors)
+                logger.error(self.last_error)
+                return pd.DataFrame()
             if stock_list:
                 df = pd.DataFrame(stock_list)
                 # 去重处理
@@ -2007,7 +2027,7 @@ class TongdaxinStockPlugin(IDataSourcePlugin):
                 self._cache_timestamp = current_time
                 self.request_count += 1
                 logger.info(f"获取A股股票列表成功，共 {len(df)} 只股票")
-                return df
+                return df.copy(deep=True)
             else:
                 logger.warning("获取股票列表为空")
                 return pd.DataFrame()
@@ -2046,6 +2066,10 @@ class TongdaxinStockPlugin(IDataSourcePlugin):
             # 扩展：001xxx(主板), 004xxx(主板), 301xxx(创业板, 2026-12-27
             # 全量复测发现漏过滤: 原始列表 301 共 476 只被全部排除)
             return prefix in ('000', '001', '002', '003', '004', '300', '301')
+        elif market == 'BJ':
+            # 北交所: 920 新代码段 + 43/83/87/88 旧段 (infer_market 同口径);
+            # 名单接口 market=2 当前返回空, 此分支供名单另路接入后过滤
+            return prefix.startswith(('920', '43', '83', '87', '88')) or code[0] in '48'
 
         return False
 
@@ -2437,14 +2461,28 @@ class TongdaxinStockPlugin(IDataSourcePlugin):
             # 合并所有数据
             all_data = []
             total_fetched = 0
+            _partial = False
             for batch_num, batch_data, actual_count in batch_results:
+                _expected = min(MAX_COUNT_PER_REQUEST, total_count - (batch_num - 1) * MAX_COUNT_PER_REQUEST)
                 if batch_data and actual_count > 0:
+                    if actual_count < _expected and any(bd for _, bd, _ in batch_results[batch_num:]):
+                        self.last_error = f"{symbol} 第{batch_num}批短页({actual_count}/{_expected})缺段整单失败"
+                        logger.error(f"[并发分批] {self.last_error}")
+                        _empty = pd.DataFrame(); _empty.attrs['complete'] = False
+                        _empty.attrs['error'] = self.last_error
+                        return _empty
+                    if actual_count < _expected:
+                        _partial = True  # 尾批短页:可能到历史边界,也可能截断,如实标注
                     all_data.extend(batch_data)
                     total_fetched += actual_count
                 elif batch_num > 0:
                     if any(bd for _,bd,_ in batch_results[batch_num:]):
-                        logger.error(f"[并发分批] {symbol} 第{batch_num}批失败但后续有数据，整单失败避免静默缺段")
-                        return pd.DataFrame()
+                        self.last_error = f"{symbol} 第{batch_num}批失败缺段整单失败"
+                        logger.error(f"[并发分批] {self.last_error}")
+                        _empty = pd.DataFrame(); _empty.attrs['complete'] = False
+                        _empty.attrs['error'] = self.last_error
+                        return _empty
+                    _partial = True  # 尾批失败:部分数据不得冒充完整
                     break
 
             logger.info(f"[并发分批] {symbol} 并发获取完成，共{total_fetched}条记录（{len(batch_results)}批）")
@@ -2461,6 +2499,12 @@ class TongdaxinStockPlugin(IDataSourcePlugin):
                         df = self._smart_filter_by_date_range(df, start_date, end_date, symbol)
 
                     df['adj_type']='none'; df['adj_source']='none'
+                    df.attrs['complete'] = not _partial
+                    df.attrs['requested_count'] = total_count
+                    df.attrs['fetched_count'] = total_fetched
+                    if _partial:
+                        df.attrs['partial_reason'] = 'tail_batch_incomplete'
+                        self.last_error = f'{symbol}分批尾批不完整:{total_fetched}/{total_count}'
                     self.request_count += len(batch_results)
                     logger.info(f"[并发分批] {symbol} 处理后共{len(df)}条有效记录")
                     return df
@@ -2504,6 +2548,7 @@ class TongdaxinStockPlugin(IDataSourcePlugin):
         all_data = []
         fetched_count = 0
         batch_num = 0
+        _partial = False
 
         logger.info(f"[串行分批] {symbol} 开始串行分批获取K线数据，目标总数: {total_count}")
 
@@ -2528,6 +2573,7 @@ class TongdaxinStockPlugin(IDataSourcePlugin):
                 else:
                     if not self._ensure_connection():
                         logger.error(f"[串行分批] {symbol} 第{batch_num}批连接失败")
+                        _partial = True
                         break
 
                     with self.connection_lock:
@@ -2573,6 +2619,12 @@ class TongdaxinStockPlugin(IDataSourcePlugin):
                         df = self._smart_filter_by_date_range(df, start_date, end_date, symbol)
 
                     df['adj_type']='none'; df['adj_source']='none'
+                    df.attrs['complete'] = not _partial
+                    df.attrs['requested_count'] = total_count
+                    df.attrs['fetched_count'] = fetched_count
+                    if _partial:
+                        df.attrs['partial_reason'] = 'connection_failed_mid_batch'
+                        self.last_error = f'{symbol}串行分批中断:{fetched_count}/{total_count}'
                     self.request_count += batch_num
                     logger.info(f"[分批获取] {symbol} 处理后共{len(df)}条有效记录")
                     return df
@@ -2904,11 +2956,12 @@ class TongdaxinStockPlugin(IDataSourcePlugin):
                     else:
                         return pd.to_datetime(date_str)
                 except Exception as e:
-                    logger.warning(f"日期解析失败: {date_str}, 错误: {e}")
-                    return None
+                    raise ValueError(f"日期解析失败: {date_str}: {e}") from e
 
             start_dt = parse_date(start_date)
             end_dt = parse_date(end_date)
+            if start_dt is not None and end_dt is not None and start_dt > end_dt:
+                raise ValueError(f"start_date晚于end_date: {start_date}>{end_date}")
 
             # 关键修复：智能处理end_date
             # 如果end_date是今天或未来，将其调整为None（不过滤），因为pytdx只返回历史数据
@@ -2955,8 +3008,10 @@ class TongdaxinStockPlugin(IDataSourcePlugin):
             return df
 
         except Exception as e:
+            # 过滤失败不得交付未过滤数据冒充区间结果
             logger.error(f"智能日期过滤失败: {e}")
-            return df
+            self.last_error = f'日期过滤失败:{e}'
+            return pd.DataFrame()
 
     def _filter_by_date_range(self, df: pd.DataFrame, start_date: str = None, end_date: str = None, symbol: str = "") -> pd.DataFrame:
         """
@@ -3752,7 +3807,7 @@ class TongdaxinStockPlugin(IDataSourcePlugin):
 
         except Exception as e:
             logger.error(f"质量评分计算失败: {e}")
-            return 0.5  # 默认中等质量
+            return 0.0  # 评估失败不给中等质量分
 
     def _start_background_server_init(self):
         """后台异步初始化服务器列表（不阻塞UI）"""

@@ -740,6 +740,9 @@ class TradingWidget(QWidget):
             # 获取待撤销的订单列表
             pending_orders = self._get_pending_orders()
 
+            if pending_orders is None:
+                QMessageBox.warning(self, "撤单", "待撤销订单查询失败/服务不可用,状态未知")
+                return
             if not pending_orders:
                 QMessageBox.information(self, "撤单", "没有待撤销的订单")
                 return
@@ -1273,7 +1276,7 @@ class TradingWidget(QWidget):
                     strategy=strategy_name
                 )
             else:
-                signals = []
+                return {"error": "交易服务不可用,信号未生成"}
 
             if signals is None:
                 logger.error(f"策略 {strategy_name} 未能生成信号。")
@@ -1284,7 +1287,7 @@ class TradingWidget(QWidget):
             # 更新UI —— 通过QTimer.singleShot调度回主线程执行
             QTimer.singleShot(0, self, lambda s=signals: self.update_signals(s))
 
-            return {"signals": signals}
+            return {"signals": signals, "empty": len(signals) == 0}
         except Exception as e:
             error_msg = f"计算信号时出错: {e}"
             logger.error(error_msg, exc_info=True)
@@ -1378,7 +1381,7 @@ class TradingWidget(QWidget):
             if not self.current_stock or not isinstance(self.current_stock, str) or not self.current_stock.strip():
                 logger.warning("请先选择股票")
                 QTimer.singleShot(0, self, lambda: QMessageBox.warning(self, "回测错误", "未选择有效的股票代码，请先选择股票！"))
-                return
+                return False
             strategy = self.strategy_combo.currentText()
             params = {}
             for k, v in self.param_controls.items():
@@ -1477,11 +1480,13 @@ class TradingWidget(QWidget):
 
             QTimer.singleShot(0, self, lambda m=metrics: self.update_backtest_results(m))
             logger.info("回测完成")
+            return True
         except Exception as e:
             error_msg = f"回测失败: {str(e)}"
             logger.error(error_msg)
             logger.error(traceback.format_exc())
             self.error_occurred.emit(error_msg)
+            return False
 
     def on_analyze(self):
         """
@@ -1528,21 +1533,31 @@ class TradingWidget(QWidget):
                 self.analysis_progress.emit(
                     {'step_id': 'data_load', 'status': 'failed', 'msg': '数据加载失败'})
                 return {'error': '无法获取股票数据'}
+            _stale = bool(getattr(kdata, 'attrs', {}).get('stale', False))
             self.process_manager.finish_step('data_load', success=True)
             self.analysis_progress.emit(
-                {'step_id': 'data_load', 'status': 'success', 'msg': f'数据加载完成: {len(kdata)} 条'})
+                {'step_id': 'data_load', 'status': 'success',
+                 'msg': f'数据加载完成: {len(kdata)} 条' + ('(陈旧数据!)' if _stale else ''),
+                 'data_stale': _stale,
+                 'data_as_of': getattr(kdata, 'attrs', {}).get('as_of')})
 
             self.process_manager.start_step('signal_gen')
             try:
                 signals_result = self._calculate_signals_impl()
-                if signals_result and signals_result.get('error'):
+                if not signals_result:
+                    self.process_manager.finish_step('signal_gen', success=False, error='信号未生成')
+                    self.analysis_progress.emit(
+                        {'step_id': 'signal_gen', 'status': 'failed', 'msg': '信号未生成'})
+                    return {'error': '信号未生成'}
+                if signals_result.get('error'):
                     self.process_manager.finish_step('signal_gen', success=False, error=signals_result['error'])
                     self.analysis_progress.emit(
                         {'step_id': 'signal_gen', 'status': 'failed', 'msg': signals_result['error']})
                     return {'error': signals_result['error']}
                 self.process_manager.finish_step('signal_gen', success=True)
                 self.analysis_progress.emit(
-                    {'step_id': 'signal_gen', 'status': 'success', 'msg': '信号生成完成'})
+                    {'step_id': 'signal_gen', 'status': 'success',
+                     'msg': '无信号(真空)' if signals_result.get('empty') else '信号生成完成'})
             except Exception as e:
                 self.process_manager.finish_step('signal_gen', success=False, error=str(e))
                 self.analysis_progress.emit(
@@ -1551,7 +1566,11 @@ class TradingWidget(QWidget):
 
             self.process_manager.start_step('performance')
             try:
-                self._run_backtest_impl()
+                if not self._run_backtest_impl():
+                    self.process_manager.finish_step('performance', success=False, error='回测失败')
+                    self.analysis_progress.emit(
+                        {'step_id': 'performance', 'status': 'failed', 'msg': '绩效计算失败: 回测未成功'})
+                    return {'error': '回测失败'}
                 self.process_manager.finish_step('performance', success=True)
                 self.analysis_progress.emit(
                     {'step_id': 'performance', 'status': 'success', 'msg': '绩效计算完成'})
@@ -2334,7 +2353,8 @@ class TradingWidget(QWidget):
         except Exception as e:
             logger.error(f"更新持仓表格失败: {str(e)}")
 
-    def _get_pending_orders(self) -> List[Dict[str, Any]]:
+    def _get_pending_orders(self):
+        """None=查询失败/服务不可用(未知),[]=确认无待撤订单"""
         try:
             if self._trading_service:
                 active_orders = self._trading_service.get_active_orders()
@@ -2349,11 +2369,11 @@ class TradingWidget(QWidget):
                     }
                     for o in active_orders
                 ]
-            return []
+            return None
 
         except Exception as e:
             logger.error(f"获取待处理订单失败: {str(e)}")
-            return []
+            return None
 
     def _cancel_order(self, order_id: str):
         max_retries = 2

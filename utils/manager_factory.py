@@ -257,20 +257,17 @@ class ManagerFactory:
 
                 def get_system_metrics(self):
                     """获取系统指标"""
-                    return {
-                        'cpu_usage': 0.0,
-                        'memory_usage': 0.0,
-                        'disk_usage': 0.0,
-                        'network_latency': 0.0
-                    }
+                    # 降级监控器无实测, 不编造全 0 指标冒充系统空闲健康
+                    return {'assessed': False, 'degraded': True,
+                            'cpu_usage': None, 'memory_usage': None,
+                            'disk_usage': None, 'network_latency': None}
 
                 def start_monitoring(self):
-                    """开始监控"""
-                    return True
+                    """降级监控器未真正监控, 不报启动成功"""
+                    return False
 
                 def stop_monitoring(self):
-                    """停止监控"""
-                    return True
+                    return False
 
                 def reset_stats(self):
                     """重置统计"""

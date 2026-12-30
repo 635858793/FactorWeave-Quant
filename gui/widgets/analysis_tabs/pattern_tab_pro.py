@@ -520,8 +520,13 @@ class AnalysisThread(QThread):
                 )
 
                 # 合并预测结果
+                _subs = [pattern_prediction, trend_prediction, price_prediction]
+                _degraded = any(isinstance(x, dict) and (x.get('degraded') or x.get('insufficient_data')) for x in _subs)
                 predictions = {
-                    'direction': pattern_prediction.get('direction', 'N/A'),
+                    'direction': pattern_prediction.get('direction'),
+                    'degraded': _degraded,
+                    'insufficient_data': any(isinstance(x, dict) and x.get('insufficient_data') for x in _subs),
+                    'fallback_reason': '子预测降级/数据不足,方向与目标价未知' if _degraded else '',
                     'confidence': None, 'score': _pattern_score(pattern_prediction),
                     'model_type': pattern_prediction.get('model_type', 'N/A'),
                     'model_path': pattern_prediction.get('model_path', 'N/A'),
@@ -564,8 +569,8 @@ class AnalysisThread(QThread):
             # 简单的基于形态的预测
             if not patterns:
                 return {
-                    'direction': '震荡',
-                    'confidence': None, 'score': 0.0, 'confidence_calibrated': False,
+                    'direction': None, 'degraded': True, 'insufficient_data': True,
+                    'confidence': None, 'score': None, 'confidence_calibrated': False,
                     'model_type': 'fallback',
                     'model_display_name': '后备模型',
                     'ai_model_used': False,
@@ -583,6 +588,16 @@ class AnalysisThread(QThread):
             elif bearish_count > bullish_count:
                 direction = '下跌'
                 confidence = min(0.6 + (bearish_count / total_count) * 0.3, 0.85)
+            elif bullish_count == 0 and bearish_count == 0:
+                return {
+                    'direction': None, 'degraded': True, 'insufficient_data': True,
+                    'confidence': None, 'score': None, 'confidence_calibrated': False,
+                    'model_type': 'pattern_analysis',
+                    'model_display_name': '形态分析',
+                    'ai_model_used': False,
+                    'pattern_count': total_count,
+                    'fallback_reason': '无方向性形态证据'
+                }
             else:
                 direction = '震荡'
                 confidence = 0.55
@@ -2537,6 +2552,16 @@ class PatternAnalysisTabPro(BaseAnalysisTab):
         self.progress_bar.setValue(value)
         self.status_label.setText(message)
 
+    def _clear_patterns_table_placeholder(self, text):
+        # 失败/无结果时清旧表, 禁止上一轮形态冒充本次结果
+        if hasattr(self, 'patterns_table'):
+            self.patterns_table.setRowCount(1)
+            _ph = QTableWidgetItem(text)
+            _ph.setData(Qt.UserRole, {'placeholder': True})
+            self.patterns_table.setItem(0, 0, _ph)
+            for col in range(1, self.patterns_table.columnCount()):
+                self.patterns_table.setItem(0, col, QTableWidgetItem(""))
+
     def on_analysis_completed(self, results):
         if not self._is_current_generation():
             logger.info("丢弃旧代分析结果")
@@ -2559,6 +2584,7 @@ class PatternAnalysisTabPro(BaseAnalysisTab):
                 self.progress_bar.setVisible(False)
             # 如果有错误，显示错误信息(先查error,不先报完成)
             if isinstance(results, dict) and results.get('error'):
+                self._clear_patterns_table_placeholder("分析失败，无结果")
                 if hasattr(self, 'status_label'):
                     self.status_label.setText("分析失败")
                 logger.error(f" 分析错误: {results['error']}")
@@ -2603,6 +2629,7 @@ class PatternAnalysisTabPro(BaseAnalysisTab):
     def on_analysis_error(self, error_message):
         if not self._is_current_generation():
             return
+        self._clear_patterns_table_placeholder("分析失败，无结果")
         self.progress_bar.setVisible(False)
         self.status_label.setText("分析失败")
         QMessageBox.critical(self, "分析错误", error_message)
@@ -2813,8 +2840,13 @@ class PatternAnalysisTabPro(BaseAnalysisTab):
                 logger.info(f" 价格预测结果: {price_prediction}")
 
                 # 合并预测结果
+                _subs = [pattern_prediction, trend_prediction, price_prediction]
+                _degraded = any(isinstance(x, dict) and (x.get('degraded') or x.get('insufficient_data')) for x in _subs)
                 predictions = {
-                    'direction': pattern_prediction.get('direction', 'N/A'),
+                    'direction': pattern_prediction.get('direction'),
+                    'degraded': _degraded,
+                    'insufficient_data': any(isinstance(x, dict) and x.get('insufficient_data') for x in _subs),
+                    'fallback_reason': '子预测降级/数据不足,方向与目标价未知' if _degraded else '',
                     'confidence': None, 'score': _pattern_score(pattern_prediction),
                     'model_type': pattern_prediction.get('model_type', 'N/A'),
                     'model_path': pattern_prediction.get('model_path', 'N/A'),
@@ -2896,15 +2928,18 @@ class PatternAnalysisTabPro(BaseAnalysisTab):
         try:
             # 基于简单技术分析的后备预测
             if self.current_kdata is None or len(self.current_kdata) < 10:
+                _unk = {'direction': None, 'degraded': True, 'insufficient_data': True,
+                        'confidence': None, 'score': None}
                 return {
                     'model_type': '规则模型',
                     'prediction_horizon': self.prediction_days.value() if hasattr(self, 'prediction_days') else 5,
-                    'confidence': None, 'score': 0.0, 'confidence_calibrated': False,
-                    'direction': '震荡',
-                    'target_range': {'low': 0, 'high': 0},
-                    'pattern_prediction': {'direction': '震荡', 'confidence': None, 'score': 0.0},
-                    'trend_prediction': {'direction': '震荡', 'confidence': None, 'score': 0.0},
-                    'price_prediction': {'direction': '震荡', 'confidence': None, 'score': 0.0, 'current_price': 0},
+                    'confidence': None, 'score': None, 'confidence_calibrated': False,
+                    'direction': None, 'degraded': True, 'insufficient_data': True,
+                    'target_range': {'low': None, 'high': None},
+                    'pattern_prediction': dict(_unk),
+                    'trend_prediction': dict(_unk),
+                    'price_prediction': {**_unk, 'current_price': None,
+                                         'target_low': None, 'target_high': None},
                     'ai_model_used': False,
                     'fallback_reason': 'K线数据不足'
                 }
@@ -2956,7 +2991,8 @@ class PatternAnalysisTabPro(BaseAnalysisTab):
                 },
                 'price_prediction': {
                     'direction': direction,
-                    'confidence': confidence,
+                    'confidence': None, 'score': float(confidence),
+                    'confidence_calibrated': False,
                     'current_price': current_price,
                     'target_low': target_low,
                     'target_high': target_high,
@@ -2966,21 +3002,23 @@ class PatternAnalysisTabPro(BaseAnalysisTab):
                 'fallback_reason': 'AI服务不可用，使用技术分析规则'
             }
 
-            logger.info(f"后备预测完成: {direction}, 置信度: {confidence:.2f}")
+            logger.info(f"后备预测完成: {direction}, 未校准评分: {confidence:.2f}")
             return predictions
 
         except Exception as e:
             logger.error(f"后备预测失败: {e}")
             # 最基本的后备结果
+            _unk = {'direction': None, 'degraded': True, 'insufficient_data': True,
+                    'confidence': None, 'score': None}
             return {
                 'model_type': '基础模型',
                 'prediction_horizon': 5,
-                'confidence': None, 'score': 0.0, 'confidence_calibrated': False,
-                'direction': '震荡',
-                'target_range': {'low': 0, 'high': 0},
-                'pattern_prediction': {'direction': '震荡', 'confidence': None, 'score': 0.0},
-                'trend_prediction': {'direction': '震荡', 'confidence': None, 'score': 0.0},
-                'price_prediction': {'direction': '震荡', 'confidence': None, 'score': 0.0},
+                'confidence': None, 'score': None, 'confidence_calibrated': False,
+                'direction': None, 'degraded': True, 'insufficient_data': True,
+                'target_range': {'low': None, 'high': None},
+                'pattern_prediction': dict(_unk),
+                'trend_prediction': dict(_unk),
+                'price_prediction': {**_unk, 'target_low': None, 'target_high': None},
                 'ai_model_used': False,
                 'fallback_reason': '预测生成失败'
             }
@@ -3723,7 +3761,9 @@ class PatternAnalysisTabPro(BaseAnalysisTab):
     def _update_results_display(self, results):
         """更新结果显示 - 安全版"""
         try:
-            # 更新形态表格
+            # 更新形态表格 (缺patterns键=无结果, 清旧表不冒充)
+            if 'patterns' not in results:
+                self._clear_patterns_table_placeholder("无分析结果")
             if 'patterns' in results:
                 if hasattr(self, '_update_patterns_table'):
                     self._update_patterns_table(results['patterns'])
@@ -4121,7 +4161,9 @@ class PatternAnalysisTabPro(BaseAnalysisTab):
                 # 兼容之前的修改，如果表格不存在则不操作
                 if hasattr(self, 'patterns_table'):
                     self.patterns_table.setRowCount(1)
-                    self.patterns_table.setItem(0, 0, QTableWidgetItem("未检测到符合条件的形态"))
+                    _ph = QTableWidgetItem("未检测到符合条件的形态")
+                    _ph.setData(Qt.UserRole, {'placeholder': True})
+                    self.patterns_table.setItem(0, 0, _ph)
                     # 填充其他单元格
                     for col in range(1, self.patterns_table.columnCount()):
                         self.patterns_table.setItem(0, col, QTableWidgetItem(""))
@@ -4453,7 +4495,7 @@ class PatternAnalysisTabPro(BaseAnalysisTab):
             # 格式化统计信息
             stats_text = f"""
 统计信息: 
-总形态数: {total_patterns} | 平均未校准评分: {avg_confidence:.2%} | 高评分: {high_confidence_count}
+总形态数: {total_patterns} | 平均未校准评分: {avg_confidence:.2f} | 高评分: {high_confidence_count}
 """
 
             if pattern_types:
@@ -4649,35 +4691,33 @@ class PatternAnalysisTabPro(BaseAnalysisTab):
             trend_pred = predictions.get('trend_prediction', {})
             price_pred = predictions.get('price_prediction', {})
 
-            # 计算目标价位 - 修复价格显示
-            current_price = price_pred.get('current_price', 0)
-            target_low = price_pred.get('target_low', 0)
-            target_high = price_pred.get('target_high', 0)
-
-            # 如果价格为0，尝试从K线数据获取当前价格
-            if current_price == 0 and hasattr(self, 'current_kdata') and self.current_kdata is not None:
+            # 目标价只用预测真实输出;缺失/降级显示未知,禁止按方向合成
+            current_price = price_pred.get('current_price')
+            target_low = price_pred.get('target_low')
+            target_high = price_pred.get('target_high')
+            _degraded = bool(predictions.get('degraded') or predictions.get('insufficient_data')
+                             or any(isinstance(x, dict) and (x.get('degraded') or x.get('insufficient_data'))
+                                    for x in (pattern_pred, trend_pred, price_pred)))
+            if _degraded:
+                target_low = target_high = None
+            if not current_price and hasattr(self, 'current_kdata') and self.current_kdata is not None:
                 try:
                     current_price = float(self.current_kdata['close'].iloc[-1])
-                    if target_low == 0 or target_high == 0:
-                        # 基于方向计算目标价位
-                        if direction in ['上涨', '上升']:
-                            target_low = current_price * 1.02
-                            target_high = current_price * 1.08
-                        elif direction in ['下跌', '下降']:
-                            target_low = current_price * 0.92
-                            target_high = current_price * 0.98
-                        else:
-                            target_low = current_price * 0.97
-                            target_high = current_price * 1.03
                 except Exception:
-                    current_price = 0
+                    current_price = None
+            def _fmt_price(v):
+                return f"{v:.2f}" if isinstance(v, (int, float)) and v else "未知/数据不足"
+            direction = direction or '未知/数据不足'
 
             # 获取风险等级
             ai_model_used = predictions.get('ai_model_used', False)
             fallback_reason = predictions.get('fallback_reason', '')
 
-            # 计算风险等级
-            if confidence > 0.8:
+            # 计算风险等级(降级/未评估不判风险等级)
+            if _degraded:
+                risk_level = "未评估"
+                risk_color = ""
+            elif confidence > 0.8:
                 risk_level = "低风险"
                 risk_color = ""
             elif confidence > 0.6:
@@ -4736,18 +4776,18 @@ class PatternAnalysisTabPro(BaseAnalysisTab):
 
  价格分析
 ┌─────────────────────────────────────────────┐
-│  当前价格: {current_price:.2f}                 
-│  目标区间: {target_low:.2f} - {target_high:.2f}  
-│  支撑位:   {target_low:.2f}  (下跌支撑)   
-│  阻力位:   {target_high:.2f}  (上涨阻力)  
-│  价格幅度: {((target_high-target_low)/current_price*100) if current_price > 0 else 0:.1f}%  
+│  当前价格: {_fmt_price(current_price)}
+│  目标区间: {_fmt_price(target_low)} - {_fmt_price(target_high)}
+│  支撑位:   {_fmt_price(target_low)}  (下跌支撑)
+│  阻力位:   {_fmt_price(target_high)}  (上涨阻力)
+│  价格幅度: {f"{(target_high-target_low)/current_price*100:.1f}%" if target_low and target_high and current_price else "未知"}
 └─────────────────────────────────────────────┘
 
  详细分析
 ┌─────────────────────────────────────────────┐
-│  形态信号: {pattern_pred.get('direction', 'N/A'):<8} 置信度: {pattern_pred.get('confidence') if pattern_pred.get('confidence') is not None else '未校准'} 
-│  趋势信号: {trend_pred.get('direction', 'N/A'):<8} 置信度: {trend_pred.get('confidence') if trend_pred.get('confidence') is not None else '未校准'} 
-│  价格信号: {price_pred.get('direction', 'N/A'):<8} 置信度: {price_pred.get('confidence') if price_pred.get('confidence') is not None else '未校准'} 
+│  形态信号: {(pattern_pred.get('direction') or '未知'):<8} 置信度: {pattern_pred.get('confidence') if pattern_pred.get('confidence') is not None else '未校准'} 
+│  趋势信号: {(trend_pred.get('direction') or '未知'):<8} 置信度: {trend_pred.get('confidence') if trend_pred.get('confidence') is not None else '未校准'} 
+│  价格信号: {(price_pred.get('direction') or '未知'):<8} 置信度: {price_pred.get('confidence') if price_pred.get('confidence') is not None else '未校准'} 
 └─────────────────────────────────────────────┘
 
  模型绩效{model_missing_hint}
@@ -4759,14 +4799,14 @@ class PatternAnalysisTabPro(BaseAnalysisTab):
 
  操作建议
 ┌─────────────────────────────────────────────┐
-{self._get_trading_advice(direction, confidence, risk_level)}
+{'数据不足/预测降级,无交易建议' if _degraded else self._get_trading_advice(direction, confidence, risk_level)}
 └─────────────────────────────────────────────┘
 
  技术信息
 ┌─────────────────────────────────────────────┐
 │  AI模型状态: {' 正常运行' if ai_model_used else ' 降级模式'}                   
 │  数据来源:   {'AI深度学习模型' if ai_model_used else '技术分析规则'}                 
-│  {f'备注: {fallback_reason}' if fallback_reason else '系统运行正常'}                       
+│  {f'备注: {fallback_reason}' if fallback_reason else ('子预测降级/数据不足' if _degraded else '系统运行正常')}                       
 └─────────────────────────────────────────────┘
 
  生成时间: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}

@@ -1,4 +1,5 @@
 import asyncio
+import math
 import numpy as np
 import pandas as pd
 from typing import Dict, List, Optional, Tuple, Any, Union, Callable
@@ -59,7 +60,7 @@ class AdjustmentHistory:
     before_params: Dict[str, float]
     after_params: Dict[str, float]
     market_conditions: Dict[str, Any]
-    performance_impact: float
+    performance_impact: Optional[float]
     success: bool
     notes: str = ""
 
@@ -118,6 +119,8 @@ class DynamicRiskAdjustmentEngine:
         
         # 冷却管理
         self.cooldown_tracker = {}
+        # 最近一次评估出处: 缺字段/异常时 assessed=False, 不与已评估低风险混同
+        self.last_evaluation = {'assessed': False, 'missing_fields': [], 'error': None}
         
         # 初始化默认规则
         self._initialize_default_rules()
@@ -130,8 +133,10 @@ class DynamicRiskAdjustmentEngine:
         
         # 规则1: 高风险时降低风险预算
         def high_risk_rule(market_conditions):
-            risk_score = market_conditions.get('risk_score', 0)
-            return risk_score > 0.8
+            # 缺失/非有限不默认 0 低风险: 未评估不触发也不冒充安全
+            risk_score = market_conditions.get('risk_score')
+            return (isinstance(risk_score, (int, float)) and math.isfinite(risk_score)
+                    and risk_score > 0.8)
         
         def high_risk_action(market_conditions):
             return {
@@ -151,9 +156,12 @@ class DynamicRiskAdjustmentEngine:
         
         # 规则2: 波动率激增时调整
         def volatility_spike_rule(market_conditions):
-            current_vol = market_conditions.get('volatility', 0)
-            historical_vol = market_conditions.get('historical_volatility', 0.2)
-            return current_vol > historical_vol * 1.5
+            current_vol = market_conditions.get('volatility')
+            historical_vol = market_conditions.get('historical_volatility')
+            if not all(isinstance(v, (int, float)) and math.isfinite(v)
+                       for v in (current_vol, historical_vol)):
+                return False  # 缺字段未评估, 不以 0/0.2 先验判定无激增
+            return historical_vol > 0 and current_vol > historical_vol * 1.5
         
         def volatility_spike_action(market_conditions):
             return {
@@ -174,7 +182,8 @@ class DynamicRiskAdjustmentEngine:
         def regime_change_rule(market_conditions):
             current_regime = market_conditions.get('market_regime')
             previous_regime = market_conditions.get('previous_market_regime')
-            return current_regime != previous_regime and previous_regime is not None
+            return (current_regime is not None and previous_regime is not None
+                    and current_regime != previous_regime)
         
         def regime_change_action(market_conditions):
             regime = market_conditions.get('market_regime')
@@ -269,9 +278,15 @@ class DynamicRiskAdjustmentEngine:
         except Exception as e:
             logger.error(f"初始化机器学习模型失败: {e}")
     
-    def evaluate_adjustment_need(self, market_conditions: Dict[str, Any], 
+    def evaluate_adjustment_need(self, market_conditions: Dict[str, Any],
                                performance_metrics: Optional[PerformanceMetrics] = None) -> Tuple[bool, List[AdjustmentRule]]:
-        """评估是否需要调整参数"""
+        """评估是否需要调整参数; 缺关键字段/异常时 last_evaluation.assessed=False,
+        返回 (False, []) 只表示未触发, 不得解读为已评估低风险"""
+        _required = ('risk_score', 'volatility', 'historical_volatility')
+        _missing = [k for k in _required
+                    if not (isinstance(market_conditions.get(k), (int, float))
+                            and math.isfinite(market_conditions.get(k)))]
+        self.last_evaluation = {'assessed': not _missing, 'missing_fields': _missing, 'error': None}
         try:
             triggered_rules = []
             current_time = datetime.now()
@@ -305,9 +320,10 @@ class DynamicRiskAdjustmentEngine:
                 triggered_rules.append(time_rule)
             
             return len(triggered_rules) > 0, triggered_rules
-            
+
         except Exception as e:
             logger.error(f"评估调整需求失败: {e}")
+            self.last_evaluation = {'assessed': False, 'missing_fields': _missing, 'error': str(e)}
             return False, []
     
     def _should_time_based_adjust(self, market_conditions: Dict[str, Any]) -> bool:
@@ -374,11 +390,17 @@ class DynamicRiskAdjustmentEngine:
                 try:
                     # 执行调整动作
                     rule_adjustments = rule.action(market_conditions)
+                    if not rule_adjustments:
+                        continue  # 空调整不计成功不报假完成
                     
-                    # 应用调整
+                    # 应用调整: action 返回的是绝对目标值(基于 current 计算),
+                    # 直接赋值; 原 *= 使 stop_loss_adjustment(初值0)恒不生效、
+                    # 乘数类二次相乘过冲。非有限值拒绝应用不污染参数。
                     for param, value in rule_adjustments.items():
                         if param in self.current_params:
-                            self.current_params[param] *= value if isinstance(value, (int, float)) and value != 1 else value
+                            if not (isinstance(value, (int, float)) and math.isfinite(value)):
+                                raise ValueError(f"调整值非有限: {param}={value!r}")
+                            self.current_params[param] = float(value)
                     
                     total_adjustments.update(rule_adjustments)
                     
@@ -420,20 +442,23 @@ class DynamicRiskAdjustmentEngine:
             logger.error(f"执行参数调整失败: {e}")
             return False
     
-    def _calculate_performance_impact(self, performance_metrics: Optional[PerformanceMetrics]) -> float:
+    def _calculate_performance_impact(self, performance_metrics: Optional[PerformanceMetrics]) -> Optional[float]:
         """计算调整的性能影响"""
         try:
             if not performance_metrics or len(self.performance_history) < 2:
-                return 0.0
+                return None  # 未评估不编造零影响
             
             # 计算最近的性能变化
             recent_metrics = list(self.performance_history)[-5:]
             if len(recent_metrics) < 2:
-                return 0.0
+                return None  # 未评估不编造零影响
             
             # 简单的影响评估：基于夏普比率变化
             current_sharpe = performance_metrics.sharpe_ratio
             previous_sharpe = recent_metrics[-2].sharpe_ratio
+            import math as _m
+            if current_sharpe is None or previous_sharpe is None or not _m.isfinite(float(current_sharpe)) or not _m.isfinite(float(previous_sharpe)):
+                return None
             
             impact = (current_sharpe - previous_sharpe) / abs(previous_sharpe) if previous_sharpe != 0 else 0
             
@@ -441,12 +466,14 @@ class DynamicRiskAdjustmentEngine:
             
         except Exception as e:
             logger.error(f"计算性能影响失败: {e}")
-            return 0.0
+            return None  # 未评估不编造零影响
     
     def _feedback_learning(self, adjustment_record: AdjustmentHistory):
         """反馈学习机制"""
         try:
             # 基于调整结果调整学习参数
+            if adjustment_record.performance_impact is None:
+                return  # 未评估不学习
             if adjustment_record.performance_impact > 0.1:  # 调整效果良好
                 self.learning_rate = min(0.05, self.learning_rate * 1.1)
             elif adjustment_record.performance_impact < -0.1:  # 调整效果较差
@@ -500,12 +527,17 @@ class DynamicRiskAdjustmentEngine:
     def _prepare_ml_features(self, market_conditions: Dict[str, Any]) -> List[float]:
         """准备机器学习特征"""
         try:
+            _keys = ('risk_score', 'volatility', 'drawdown',
+                     'correlation_breakdown', 'liquidity_risk')
+            if any(not (isinstance(market_conditions.get(k), (int, float))
+                        and math.isfinite(market_conditions.get(k))) for k in _keys):
+                return []  # 缺字段不以 0/0.2 先验喂模型冒充实测特征
             features = [
-                market_conditions.get('risk_score', 0),
-                market_conditions.get('volatility', 0.2),
-                market_conditions.get('drawdown', 0),
-                market_conditions.get('correlation_breakdown', 0),
-                market_conditions.get('liquidity_risk', 0),
+                market_conditions['risk_score'],
+                market_conditions['volatility'],
+                market_conditions['drawdown'],
+                market_conditions['correlation_breakdown'],
+                market_conditions['liquidity_risk'],
                 len(self.performance_history),
                 statistics.mean([p.return_rate for p in list(self.performance_history)[-10:]]) if self.performance_history else 0,
                 statistics.stdev([p.return_rate for p in list(self.performance_history)[-10:]]) if len(self.performance_history) >= 2 else 0,
@@ -547,7 +579,8 @@ class DynamicRiskAdjustmentEngine:
             # 统计信息
             total_adjustments = len(recent_adjustments)
             successful_adjustments = len([adj for adj in recent_adjustments if adj.success])
-            avg_impact = statistics.mean([adj.performance_impact for adj in recent_adjustments])
+            _impacts = [adj.performance_impact for adj in recent_adjustments if adj.performance_impact is not None]
+            avg_impact = statistics.mean(_impacts) if _impacts else None
             
             # 触发原因统计
             trigger_counts = {}

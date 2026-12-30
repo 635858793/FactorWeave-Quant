@@ -480,25 +480,29 @@ class CryptoUniversalPlugin(HTTPAPIPluginTemplate):
             self.logger.info(f"从 {selected_exchange} 获取实时价格")
 
             prices_data = []
+            _ok = 0
             for symbol in symbols:
                 try:
                     price = self._fetch_price_from_exchange(selected_exchange, symbol)
+                    if price is None:
+                        raise ValueError('no price')
+                    _ok += 1
                     prices_data.append({
-                        'symbol': symbol,
-                        'price': price if price is not None else 0.0,
+                        'symbol': symbol, 'price': price,
                         'exchange': selected_exchange,
-                        'timestamp': datetime.now()
+                        'timestamp': None, 'fetched_at': datetime.now(),
+                        'error': None,
                     })
                 except Exception as e:
                     self.logger.warning(f"从 {selected_exchange} 获取 {symbol} 实时价格失败: {e}")
                     prices_data.append({
-                        'symbol': symbol,
-                        'price': 0.0,
+                        'symbol': symbol, 'price': None,
                         'exchange': selected_exchange,
-                        'timestamp': datetime.now()
+                        'timestamp': None, 'fetched_at': datetime.now(),
+                        'error': type(e).__name__,
                     })
-
-            self._update_exchange_health(selected_exchange, success=True)
+            # 健康按成功记: 零成功记 failure, 不全军覆没刷健康
+            self._update_exchange_health(selected_exchange, success=_ok > 0)
 
             df = pd.DataFrame(prices_data)
             return df

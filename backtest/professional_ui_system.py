@@ -1126,7 +1126,7 @@ class ProfessionalUISystem:
                     'execution_time': perf_metrics.execution_time,
                     'memory_usage': perf_metrics.memory_usage,
                     'cpu_usage': perf_metrics.cpu_utilization,
-                    'vectorization_ratio': perf_metrics.parallel_efficiency
+                    'vectorization_ratio': None, 'parallel_efficiency_estimated': perf_metrics.parallel_efficiency
                 }
             except Exception as e:
                 logger.warning(f"UltraPerformanceOptimizer执行失败，使用直接测量: {e}")
@@ -1135,7 +1135,7 @@ class ProfessionalUISystem:
                     'execution_time': execution_time,
                     'memory_usage': psutil.virtual_memory().percent,
                     'cpu_usage': psutil.cpu_percent(interval=None),
-                    'vectorization_ratio': 1.0
+                    'vectorization_ratio': None  # 异常未测,不编造满分
                 }
 
             trade_stats = {

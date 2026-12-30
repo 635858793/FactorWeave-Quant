@@ -65,6 +65,10 @@ class TaskExecutor:
         # 排队任务原件: loop 更换 (如 TestClient 每请求新 loop / 服务重启
         # 同进程复用 executor) 时据此重建队列, 任务不丢不假 pending。
         self._pending_items: Dict[str, tuple] = {}
+        self._child_tasks=set()
+        self._child_by_id={}
+        self._cancel_requested=set()
+        self._stopping=False
         
         # 统计信息
         self.total_executed = 0
@@ -117,10 +121,22 @@ class TaskExecutor:
             logger.info("优先级任务调度器已启动")
     
     def stop_scheduler(self):
-        """停止优先级调度器"""
+        """停止调度器: 取消子任务/排队等待者, 不假报已停(子任务终态由其回调落)"""
+        self._stopping=True
+        for _t in list(self._child_tasks):
+            _t.cancel()
+        for _tid,_item in list(self._pending_items.items()):
+            _fut=_item[6]
+            if _fut is not None and not _fut.done():
+                _fut.set_result(TaskResult(task_id=_tid,status=TaskStatus.CANCELLED,
+                    error="scheduler stopped",completed_at=datetime.now()))
+            self._cancel_requested.add(_tid)
+            self.completed_tasks.setdefault(_tid,TaskResult(task_id=_tid,status=TaskStatus.CANCELLED,
+                error="scheduler stopped",completed_at=datetime.now()))
+            self.queued_tasks.pop(_tid,None); self._pending_items.pop(_tid,None)
         if self._scheduler_task and not self._scheduler_task.done():
             self._scheduler_task.cancel()
-            logger.info("优先级任务调度器已停止")
+        logger.info("优先级任务调度器停止已请求(子任务取消中)")
 
     def enqueue_task(self, task_id: str, task_type: TaskType,
                      task_data: Dict[str, Any], priority: int = 5,
@@ -141,6 +157,8 @@ class TaskExecutor:
         if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) \
                 or not (1 <= float(timeout) <= MAX_TIMEOUT_SECONDS):
             raise ValueError(f"timeout 1-{MAX_TIMEOUT_SECONDS}")
+        if self._stopping:
+            raise RuntimeError('scheduler stopping, 不接受新任务')
         validate_task_data_caps(task_data)
         if len(self.queued_tasks) >= MAX_QUEUED_TASKS:
             raise TaskQueueFullError("task queue full")
@@ -161,6 +179,7 @@ class TaskExecutor:
             "queued_at": datetime.now(),
             "priority": priority,
             "timeout": timeout,
+            "deadline": time.monotonic() + float(timeout),
         }
 
     async def submit_task(self, task_id: str, task_type: TaskType,
@@ -177,13 +196,41 @@ class TaskExecutor:
         while True:
             try:
                 priority, _seq, task_id, task_type, task_data, timeout, future = await self._task_queue.get()
-                
-                async def _execute_with_semaphore(task_id=task_id,task_type=task_type,task_data=task_data,timeout=timeout,future=future):
+                # 取消 tombstone:排队取消后item仍在队列,调度器不得再执行
+                if task_id in self._cancel_requested or task_id in self.completed_tasks \
+                        or task_id not in self._pending_items:
+                    _res = self.completed_tasks.get(task_id) or TaskResult(
+                        task_id=task_id, status=TaskStatus.CANCELLED,
+                        error='cancelled while queued', completed_at=datetime.now())
+                    self.completed_tasks.setdefault(task_id, _res)
+                    if future is not None and not future.done():
+                        future.set_result(_res)
+                    continue
+
+                _deadline=(self.queued_tasks.get(task_id) or {}).get('deadline')
+                async def _execute_with_semaphore(task_id=task_id,task_type=task_type,task_data=task_data,timeout=timeout,future=future,_deadline=_deadline):
                     try:
                         async with self._semaphore:
-                            result = await self._execute_task_internal(
-                                task_id, task_type, task_data, timeout
-                            )
+                            _remain=timeout if _deadline is None else _deadline-time.monotonic()
+                            if _remain<=0:
+                                self.queued_tasks.pop(task_id,None); self._pending_items.pop(task_id,None)
+                                result=TaskResult(task_id=task_id,status=TaskStatus.CANCELLED,
+                                    error='queue deadline expired',completed_at=datetime.now())
+                                self.completed_tasks[task_id]=result; self.total_failed+=1
+                            else:
+                                result = await self._execute_task_internal(
+                                    task_id, task_type, task_data, _remain
+                                )
+                    except asyncio.CancelledError:
+                        self.queued_tasks.pop(task_id,None); self._pending_items.pop(task_id,None)
+                        self.running_tasks.pop(task_id,None)
+                        result=self.completed_tasks.get(task_id) or TaskResult(
+                            task_id=task_id,status=TaskStatus.CANCELLED,
+                            error='cancelled',completed_at=datetime.now())
+                        self.completed_tasks[task_id]=result
+                        if future is not None and not future.done():
+                            future.set_result(result)
+                        raise
                     except Exception as e:  # internal 本应自兜底; 这里防 future 悬挂/状态消失
                         logger.exception("queued task crashed outside internal handler")
                         self.queued_tasks.pop(task_id, None)
@@ -198,7 +245,14 @@ class TaskExecutor:
                     if future is not None and not future.done():
                         future.set_result(result)
                 
-                asyncio.create_task(_execute_with_semaphore())
+                _child=asyncio.create_task(_execute_with_semaphore())
+                self._child_tasks.add(_child)
+                self._child_by_id[task_id]=_child
+                def _child_done(_t,_tid=task_id):
+                    self._child_tasks.discard(_t)
+                    if self._child_by_id.get(_tid) is _t:
+                        self._child_by_id.pop(_tid,None)
+                _child.add_done_callback(_child_done)
                 
             except asyncio.CancelledError:
                 logger.info("优先级调度器已取消")
@@ -238,7 +292,33 @@ class TaskExecutor:
                 else:
                     raise ValueError(f"不支持的任务类型: {task_type}")
             
-            result = await asyncio.wait_for(_run_task(), timeout=timeout)
+            _inner=asyncio.create_task(_run_task())
+            try:
+                result = await asyncio.wait_for(asyncio.shield(_inner), timeout=timeout)
+            except asyncio.CancelledError:
+                # 取消对齐超时: shield内层继续产生副作用,持有信号量等真结束再落终态
+                if task_id in self.running_tasks:
+                    self.running_tasks[task_id]['status']='cancelling'
+                while not _inner.done():
+                    try: await asyncio.shield(_inner)
+                    except asyncio.CancelledError: continue
+                    except Exception: break
+                raise
+            except asyncio.TimeoutError:
+                if not _inner.done():
+                    # 底层线程不可强杀: 标记僵尸占位, 信号量由外层持有至真结束
+                    self.running_tasks[task_id]={'task_type':task_type,'started_at':started_at,
+                        'timeout':timeout,'zombie':True,'status':'timeout_unknown'}
+                    def _zombie_done(_t,_tid=task_id):
+                        self.running_tasks.pop(_tid,None)
+                        logger.warning(f"僵尸任务真结束: {_tid}")
+                    _inner.add_done_callback(_zombie_done)
+                    # 等真结束再释放信号量/落终态, 不假终止
+                    try:
+                        await _inner
+                    except Exception:
+                        pass
+                raise
 
             completed_at = datetime.now()
             execution_time = (completed_at - started_at).total_seconds()
@@ -286,15 +366,13 @@ class TaskExecutor:
             
             task_result = TaskResult(
                 task_id=task_id,
-                status=TaskStatus.FAILED,
-                error=error_msg,
+                status=TaskStatus.TIMEOUT_UNKNOWN,
+                error=error_msg+"(底层已结束,结果未知禁止自动重跑)",
                 started_at=started_at,
                 completed_at=completed_at,
                 execution_time=execution_time
             )
-            
             self.total_failed += 1
-            
         except Exception as e:
             completed_at = datetime.now()
             execution_time = (completed_at - started_at).total_seconds()
@@ -327,8 +405,11 @@ class TaskExecutor:
                     completed_at=datetime.now(),
                     execution_time=(datetime.now() - started_at).total_seconds())
             
-            # 保存已完成的任务（限制数量）
-            self.completed_tasks[task_id] = task_result
+            # 终态CAS:已有终态(如排队取消)不被执行结果覆盖
+            if task_id in self.completed_tasks:
+                task_result = self.completed_tasks[task_id]
+            else:
+                self.completed_tasks[task_id] = task_result
             if len(self.completed_tasks) > 100:
                 oldest_key = next(iter(self.completed_tasks))
                 del self.completed_tasks[oldest_key]
@@ -562,15 +643,39 @@ class TaskExecutor:
             }
     
     async def _execute_custom(self, task_id: str, task_data: Dict[str, Any]) -> Dict[str, Any]:
-        """执行自定义任务"""
-        import asyncio
-        await asyncio.sleep(1)
+        """执行自定义任务: 未集成执行器, 诚实 degraded 不假完成"""
         return {
             "task_type": "custom",
-            "custom_data": task_data,
-            "status": "completed"
+            "status": "degraded",
+            "message": "custom executor not integrated",
+            "is_mock": False
         }
     
+    def cancel_task(self, task_id: str) -> dict:
+        """真取消: 排队移除落 cancelled; 运行中取消子任务标 cancelling,
+        终态由执行路径落; 已终态/不存在如实返回不报成功。"""
+        if task_id in self.completed_tasks:
+            return {"cancelled": False, "status": str(self.completed_tasks[task_id].status.value if hasattr(self.completed_tasks[task_id].status,'value') else self.completed_tasks[task_id].status), "reason": "already_terminal"}
+        child=self._child_by_id.get(task_id)
+        if task_id in self.running_tasks or (child is not None and not child.done()):
+            self._cancel_requested.add(task_id)
+            if task_id in self.running_tasks:
+                self.running_tasks[task_id]['status']='cancelling'
+            if child is not None and not child.done():
+                child.cancel()
+            return {"cancelled": True, "status": "cancelling", "confirmed": False}
+        if task_id in self.queued_tasks or task_id in self._pending_items:
+            self._cancel_requested.add(task_id)
+            item=self._pending_items.pop(task_id,None)
+            self.queued_tasks.pop(task_id,None)
+            result=TaskResult(task_id=task_id,status=TaskStatus.CANCELLED,
+                error='cancelled while queued',completed_at=datetime.now())
+            self.completed_tasks[task_id]=result
+            if item is not None and item[6] is not None and not item[6].done():
+                item[6].set_result(result)
+            return {"cancelled": True, "status": "cancelled", "confirmed": True}
+        return {"cancelled": False, "status": "not_found", "reason": "unknown_task"}
+
     def get_task_status(self, task_id: str) -> Optional[TaskResult]:
         """获取任务状态"""
         if task_id in self.running_tasks:
@@ -602,9 +707,9 @@ class TaskExecutor:
             "total_executed": self.total_executed,
             "total_failed": self.total_failed,
             "success_rate": self.total_executed / (self.total_executed + self.total_failed)
-                          if (self.total_executed + self.total_failed) > 0 else 0.0,
+                          if (self.total_executed + self.total_failed) > 0 else None,
             "average_time": self.total_time / self.total_executed
-                          if self.total_executed > 0 else 0.0,
+                          if self.total_executed > 0 else None,
             "active_tasks": len(self.running_tasks),
             "queued_tasks": len(self.queued_tasks),
             "pending_tasks": len(self.queued_tasks),

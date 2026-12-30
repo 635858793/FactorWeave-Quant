@@ -62,6 +62,9 @@ class ConfigRecommendation:
     alternative_configs: List[Dict[str, Any]] = field(default_factory=list)
     risk_assessment: Dict[str, float] = field(default_factory=dict)
     created_at: str = field(default_factory=lambda: datetime.now().isoformat())
+    degraded: bool = False
+    source: str = 'model'
+    cached: bool = False
 
 @dataclass
 class PerformanceFeatures:
@@ -109,6 +112,7 @@ class ConfigRecommendationEngine:
         self.feature_importance: Dict[str, Dict[str, float]] = {}
         
         self.recommendation_cache: Dict[str, ConfigRecommendation] = {}
+        self.trained_targets = set()
         self.cache_ttl: int = 3600
         
         self._model_lock = threading.Lock()
@@ -254,14 +258,16 @@ class ConfigRecommendationEngine:
             # 数值特征
             numeric_features = ['max_workers', 'batch_size', 'symbols_count']
             for feature in numeric_features:
-                if feature in data.columns:
-                    features.append(data[feature].fillna(0).values.reshape(-1, 1))
-                    feature_names.append(feature)
+                _col = data[feature] if feature in data.columns else pd.Series([0]*len(data))
+                features.append(pd.to_numeric(_col, errors='coerce').fillna(0).values.reshape(-1, 1))
+                feature_names.append(feature)
             
             # 分类特征编码
             categorical_features = ['data_source', 'asset_type', 'frequency']
             for feature in categorical_features:
-                if feature in data.columns:
+                if True:
+                    if feature not in data.columns:
+                        data = data.assign(**{feature: 'unknown'})
                     if feature not in self.label_encoders:
                         self.label_encoders[feature] = LabelEncoder()
                     
@@ -279,9 +285,10 @@ class ConfigRecommendationEngine:
                     features.append(encoded_values.reshape(-1, 1))
                     feature_names.append(feature)
             
-            # 时间特征
-            if 'created_at' in data.columns:
-                timestamps = pd.to_datetime(data['created_at'])
+            # 时间特征(固定schema:候选无created_at用当前时间,维度与训练一致)
+            if True:
+                _ts = data['created_at'] if 'created_at' in data.columns else pd.Series([datetime.now()]*len(data))
+                timestamps = pd.to_datetime(_ts)
                 hour_of_day = timestamps.dt.hour.values.reshape(-1, 1)
                 day_of_week = timestamps.dt.dayofweek.values.reshape(-1, 1)
                 is_business_hours = ((timestamps.dt.hour >= 9) & (timestamps.dt.hour <= 17)).astype(int).values.reshape(-1, 1)
@@ -363,6 +370,7 @@ class ConfigRecommendationEngine:
                         if target in self.models:
                             if self.models[target] is not None:
                                 self.models[target].fit(X_scaled, y_valid)
+                                self.trained_targets.add(target)
                             else:
                                 logger.warning(f"模型 {target} 未初始化，跳过训练")
                             
@@ -469,8 +477,9 @@ class ConfigRecommendationEngine:
                 if cache_key in self.recommendation_cache:
                     cached_rec = self.recommendation_cache[cache_key]
                     cache_time = datetime.fromisoformat(cached_rec.created_at)
-                    if (datetime.now() - cache_time).seconds < self.cache_ttl:
+                    if (datetime.now() - cache_time).total_seconds() < self.cache_ttl:
                         logger.info("返回缓存的配置推荐")
+                        cached_rec.cached = True
                         return cached_rec
             
             # 生成推荐
@@ -645,7 +654,10 @@ class ConfigRecommendationEngine:
             
             predictions = {}
             
+            _missing = []
             for target, model in self.models.items():
+                if target not in self.trained_targets:
+                    predictions[target] = None; _missing.append(target); continue
                 try:
                     if target in self.scalers and hasattr(model, 'predict') and model is not None:
                         X_scaled = self.scalers[target].transform(X)
@@ -664,19 +676,15 @@ class ConfigRecommendationEngine:
                         predictions[target] = float(pred)
                 except Exception as e:
                     logger.warning(f"预测 {target} 失败: {e}")
-                    # 使用默认值
-                    default_values = {
-                        'execution_time': 60.0,
-                        'success_rate': 0.9,
-                        'error_rate': 0.1,
-                        'throughput': 1000.0,
-                        'cpu_utilization': 0.5,
-                        'memory_utilization': 0.4
-                    }
-                    predictions[target] = default_values.get(target, 0.5)
+                    predictions[target] = None; _missing.append(target)
                     predictions['is_default'] = True
                     predictions['source'] = 'default_model_failed'
             
+            if _missing:
+                predictions['missing'] = _missing
+                if all(predictions.get(t) is None for t in self.models):
+                    predictions['is_default'] = True
+                    predictions.setdefault('source', 'default_no_trained_model')
             if not predictions:
                 predictions = {'is_default': True, 'source': 'default_no_model'}
             return predictions
@@ -706,13 +714,13 @@ class ConfigRecommendationEngine:
         
         for i, (config, perf) in enumerate(zip(candidate_configs, performance_predictions)):
             if objective == OptimizationObjective.MINIMIZE_TIME:
-                score = -perf.get('execution_time', 60.0)  # 负值，越小越好
+                score = -(perf.get('execution_time') if perf.get('execution_time') is not None else 1e18)
             elif objective == OptimizationObjective.MAXIMIZE_THROUGHPUT:
-                score = perf.get('throughput', 0.0)
+                score = perf.get('throughput') if perf.get('throughput') is not None else -1e18
             elif objective == OptimizationObjective.MINIMIZE_ERROR_RATE:
-                score = -perf.get('error_rate', 0.1)
+                score = -(perf.get('error_rate') if perf.get('error_rate') is not None else 1e18)
             elif objective == OptimizationObjective.MAXIMIZE_SUCCESS_RATE:
-                score = perf.get('success_rate', 0.0)
+                score = perf.get('success_rate') if perf.get('success_rate') is not None else -1e18
             elif objective == OptimizationObjective.MINIMIZE_RESOURCE_USAGE:
                 cpu_util = perf.get('cpu_utilization', 0.5)
                 mem_util = perf.get('memory_utilization', 0.4)
@@ -802,7 +810,7 @@ class ConfigRecommendationEngine:
             
         except Exception as e:
             logger.error(f"评估配置合理性失败: {e}")
-            return 0.5
+            return 0.0  # 评估失败不补中性合理分
 
     def _assess_prediction_reasonableness(self, performance: Dict[str, float]) -> float:
         """评估预测结果合理性"""
@@ -834,7 +842,7 @@ class ConfigRecommendationEngine:
             
         except Exception as e:
             logger.error(f"评估预测合理性失败: {e}")
-            return 0.5
+            return 0.0  # 评估失败不补中性合理分
 
     def _generate_rationale(self,
                            base_config: ImportTaskConfig,
@@ -1032,7 +1040,7 @@ class ConfigRecommendationEngine:
                 expected_performance=expected_performance,
                 optimization_rationale="基于经验规则的配置推荐，建议收集更多历史数据以提高推荐准确性。",
                 alternative_configs=[],
-                risk_assessment={'data_insufficient': 0.5}
+                risk_assessment={'data_insufficient': 0.5}, degraded=True, source='fallback_heuristic'
             )
             
         except Exception as e:
@@ -1053,7 +1061,7 @@ class ConfigRecommendationEngine:
                 },
                 optimization_rationale="默认配置推荐。",
                 alternative_configs=[],
-                risk_assessment={'unknown': 0.7}
+                risk_assessment={'unknown': 0.7}, degraded=True, source='fallback_default'
             )
 
     def _generate_cache_key(self,
@@ -1069,6 +1077,11 @@ class ConfigRecommendationEngine:
             'asset_type': base_config.asset_type,
             'frequency': base_config.frequency.value,
             'symbols_count': len(base_config.symbols),
+            'symbols_hash': hashlib.md5('|'.join(sorted(map(str, base_config.symbols))).encode(), usedforsecurity=False).hexdigest(),
+            'max_workers': getattr(base_config, 'max_workers', None),
+            'batch_size': getattr(base_config, 'batch_size', None),
+            'history_rows': 0 if self.historical_data is None else len(self.historical_data),
+            'trained_targets': sorted(self.trained_targets),
             'strategy': strategy.value,
             'objective': objective.value,
             'constraints': constraints or {}
@@ -1088,8 +1101,9 @@ class ConfigRecommendationEngine:
         if self.historical_data is not None and not self.historical_data.empty:
             try:
                 X, _ = self._prepare_features(self.historical_data)
-                
                 for target, model in self.models.items():
+                    if target not in self.trained_targets:
+                        continue
                     if target not in self.historical_data.columns:
                         continue
                     

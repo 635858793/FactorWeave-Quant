@@ -482,7 +482,7 @@ class LLMConfigService(ConfigurableService):
         """健康检查"""
         return {
             'service': 'LLMConfigService',
-            'status': 'healthy' if self._configs and self._current_provider else 'degraded',  # 无配置不报healthy
+            'status': 'unverified' if self._configs and self._current_provider else 'degraded', 'verified': False,  # 有配置!=连接健康,health不发真请求
             'current_provider': self._current_provider.value if self._current_provider else None,
             'configured_providers': len(self._configs),
             'providers': [p.value for p in self._configs.keys()]

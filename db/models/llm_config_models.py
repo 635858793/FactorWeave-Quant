@@ -625,15 +625,21 @@ class LLMConfigManager:
             with open(file_path, 'r', encoding='utf-8') as f:
                 import_data = json.load(f)
 
-            # 导入提供商配置
-            if 'providers' in import_data:
-                for provider, config in import_data['providers'].items():
-                    self.save_config(config, changed_by)
-
-            # 设置当前提供商
-            if 'current_provider' in import_data:
-                self.set_current_provider(import_data['current_provider'])
-
+            providers = import_data.get('providers') if isinstance(import_data, dict) else None
+            if not isinstance(providers, dict) or not providers:
+                logger.error("LLM导入失败:无providers,拒绝零行报成功")
+                return False
+            failed = []
+            for provider, config in providers.items():
+                if not self.save_config(config, changed_by):
+                    failed.append(provider)
+            if failed:
+                logger.error(f"LLM导入部分失败: {failed}")
+                return False
+            if import_data.get('current_provider'):
+                if not self.set_current_provider(import_data['current_provider']):
+                    logger.error("LLM导入:当前提供商设置失败")
+                    return False
             logger.info(f"LLM配置已从 {file_path} 导入")
             return True
 

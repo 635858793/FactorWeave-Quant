@@ -67,6 +67,16 @@ class ExecutionResult:
             self.error_code = self.error_code or "NO_EXCHANGE_ORDER_ID"
             self.message = (self.message + "（无券商单号, 结果未知, "
                             "禁止按成功处理/重复报单）").strip()
+        # 撤单请求受理 != 撤单确认: 无券商已撤回报/查单确认不得 SUCCESS,
+        # 否则执行器落 CANCELLED+解冻, 拒撤时双倍仓位风险
+        if (self.status == ExecutionStatus.SUCCESS
+                and self.details.get("operation") == "cancel"
+                and self.details.get("cancel_confirmed") is not True
+                and not self.simulated):
+            self.status = ExecutionStatus.PENDING
+            self.details["cancel_confirmed"] = False
+            self.message = (self.message + "（撤单请求已受理, 未确认, "
+                            "禁止按已撤处理/解冻资金）").strip()
 
 
 class TradingInterface:

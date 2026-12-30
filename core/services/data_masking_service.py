@@ -86,10 +86,15 @@ class DataMaskingService(ConfigurableService):
             return masked_data
 
         except Exception as e:
-            logger.error(f"数据脱敏失败: {e}")
+            logger.error(f"数据脱敏失败(fail-closed全遮): {e}")
             self._metrics['error_count'] += 1
             self._metrics['last_error'] = str(e)
-            return data
+            masked_data = dict(data)
+            for field in fields:
+                if masked_data.get(field) is not None:
+                    masked_data[field] = '***'
+            masked_data['_masking_degraded'] = True
+            return masked_data
 
     def mask_value(self, value: Any, rule_name: str) -> Any:
         """
@@ -112,14 +117,14 @@ class DataMaskingService(ConfigurableService):
             if rule_name in self._masking_rules:
                 return self._masking_rules[rule_name](value)
             
-            logger.warning(f"未找到脱敏规则: {rule_name}")
-            return value
+            logger.warning(f"未找到脱敏规则(fail-closed全遮): {rule_name}")
+            return '***' if value is not None else value
 
         except Exception as e:
-            logger.error(f"脱敏值失败: {e}")
+            logger.error(f"脱敏值失败(fail-closed全遮): {e}")
             self._metrics['error_count'] += 1
             self._metrics['last_error'] = str(e)
-            return value
+            return '***' if value is not None else value
 
     def _apply_masking_rule(self, field_name: str, value: Any) -> Any:
         """
@@ -141,19 +146,24 @@ class DataMaskingService(ConfigurableService):
         for rule_name, rule_func in self._masking_rules.items():
             if rule_name in field_lower:
                 return rule_func(value)
-        
-        return value
+
+        logger.warning(f"字段无匹配脱敏规则(fail-closed全遮): {field_name}")
+        return '***' if value is not None else value
 
     def _mask_phone(self, phone: str) -> str:
         """脱敏手机号"""
-        if not phone or len(phone) < 7:
+        if not phone:
             return phone
+        if len(phone) < 7:
+            return '***'
         return phone[:3] + '****' + phone[-4:]
 
     def _mask_email(self, email: str) -> str:
         """脱敏邮箱"""
-        if not email or '@' not in email:
+        if not email:
             return email
+        if '@' not in email:
+            return '***'
         local, domain = email.split('@')
         if len(local) > 2:
             local = local[:2] + '***'
@@ -161,34 +171,44 @@ class DataMaskingService(ConfigurableService):
 
     def _mask_id_card(self, id_card: str) -> str:
         """脱敏身份证号"""
-        if not id_card or len(id_card) < 10:
+        if not id_card:
             return id_card
+        if len(id_card) < 10:
+            return '***'
         return id_card[:6] + '********' + id_card[-4:]
 
     def _mask_bank_account(self, account: str) -> str:
         """脱敏银行账号"""
-        if not account or len(account) < 8:
+        if not account:
             return account
+        if len(account) < 8:
+            return '***'
         return account[:4] + '****' + account[-4:]
 
     def _mask_name(self, name: str) -> str:
         """脱敏姓名"""
-        if not name or len(name) < 2:
+        if not name:
             return name
+        if len(name) < 2:
+            return '*'
         if len(name) == 2:
             return name[0] + '*'
         return name[0] + '*' * (len(name) - 2) + name[-1]
 
     def _mask_address(self, address: str) -> str:
         """脱敏地址"""
-        if not address or len(address) < 10:
+        if not address:
             return address
+        if len(address) < 10:
+            return '***'
         return address[:6] + '***' + address[-4:]
 
     def _mask_credit_card(self, card: str) -> str:
         """脱敏信用卡号"""
-        if not card or len(card) < 12:
+        if not card:
             return card
+        if len(card) < 12:
+            return '***'
         return card[:4] + '********' + card[-4:]
 
     def _mask_password(self, password: str) -> str:

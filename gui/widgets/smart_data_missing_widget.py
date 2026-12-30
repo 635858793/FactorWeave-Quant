@@ -499,7 +499,7 @@ class SmartDataMissingIntegration(QWidget):
     def check_data_availability(self, symbol: str, data_type: DataType = None) -> bool:
         """检查数据可用性"""
         if not CORE_AVAILABLE:
-            return True  # 假设可用
+            return False  # 核心缺失不假设可用
 
         try:
             # 使用数据缺失管理器检查

@@ -82,31 +82,66 @@ _DIALOG = PROJECT_ROOT / 'gui' / 'dialogs' / 'order_management_dialog.py'
 
 
 class TestRepositoryErrorCodeColumn:
-    def _source(self):
-        return _REPO.read_text(encoding='utf-8')
+    """行为化: sqlite真库四路径(save/batch/update/batch-update)回读error_code,
+    update零行不报成功。"""
+    def _repo(self, tmp_path):
+        import sqlite3
+        from unittest.mock import MagicMock as _MM
+        from core.trading.order_repository import OrderRepository
+        conn = sqlite3.connect(str(tmp_path / 'orders.db'))
+        cols = ('order_id,strategy_id,asset_type,stock_code,order_type,order_category,'
+                'order_price,order_quantity,order_status,create_time,update_time,'
+                'execute_time,filled_quantity,filled_price,commission,error_message,'
+                'error_code,stop_price,user_id,account_id,tags,metadata,'
+                'contract_multiplier,margin_ratio,strike_price,expiry_date,option_type')
+        conn.execute(f"CREATE TABLE orders ({','.join(c+' TEXT' for c in cols.split(','))}, PRIMARY KEY(order_id))")
+        conn.commit()
+        class _DB:
+            def execute_query(self, sql, params=None, pool_name=None):
+                cur = conn.execute(sql, params or [])
+                conn.commit()
+                return cur
+        repo = OrderRepository.__new__(OrderRepository)
+        repo.service_container = _MM()
+        repo.service_container.resolve.return_value = _DB()
+        repo.event_bus = _MM()
+        repo.cache = _MM()
+        return repo, conn
 
-    def test_save_order_insert_has_error_code(self):
-        """save_order INSERT 列含 error_code (order_repository.py:79)"""
-        src = self._source()
-        assert 'error_code' in src.split('def save_order')[1].split('def save_orders_batch')[0]
-        assert "error_code" in src
+    def _code(self, conn, oid):
+        row = conn.execute("SELECT error_code FROM orders WHERE order_id=?", (oid,)).fetchone()
+        return None if row is None else row[0]
 
-    def test_save_orders_batch_insert_has_error_code(self):
-        """save_orders_batch INSERT 列含 error_code (order_repository.py:202)"""
-        src = self._source()
-        assert 'error_code' in src.split('def save_orders_batch')[1].split('def update_order')[0]
+    def test_save_order_insert_has_error_code(self, tmp_path):
+        repo, conn = self._repo(tmp_path)
+        assert repo.save_order(_make_order(error_code='RISK_HALTED')) is True
+        assert self._code(conn, 'O-r271') == 'RISK_HALTED'
 
-    def test_update_order_set_has_error_code(self):
-        """update_order SET 子句含 error_code (order_repository.py:296)"""
-        src = self._source()
-        seg = src.split('def update_order')[1].split('def update_orders_batch')[0]
-        assert 'error_code = ?' in seg
+    def test_save_orders_batch_insert_has_error_code(self, tmp_path):
+        repo, conn = self._repo(tmp_path)
+        o1 = _make_order(error_code='RISK_HALTED')
+        o2 = _make_order(error_code='DAILY_LOSS_LIMIT_EXCEEDED'); o2.order_id = 'O-r271-b'
+        res = repo.save_orders_batch([o1, o2])
+        assert res == {'O-r271': True, 'O-r271-b': True}
+        assert self._code(conn, 'O-r271') == 'RISK_HALTED'
+        assert self._code(conn, 'O-r271-b') == 'DAILY_LOSS_LIMIT_EXCEEDED'
 
-    def test_update_orders_batch_set_has_error_code(self):
-        """update_orders_batch SET 子句含 error_code (order_repository.py:402)"""
-        src = self._source()
-        seg = src.split('def update_orders_batch')[1]
-        assert 'error_code = ?' in seg
+    def test_update_order_set_has_error_code(self, tmp_path):
+        repo, conn = self._repo(tmp_path)
+        assert repo.save_order(_make_order()) is True
+        assert self._code(conn, 'O-r271') is None
+        assert repo.update_order(_make_order(error_code='RISK_HALTED')) is True
+        assert self._code(conn, 'O-r271') == 'RISK_HALTED'
+        ghost = _make_order(error_code='X'); ghost.order_id = 'O-ghost'
+        assert repo.update_order(ghost) is False  # 零行不报成功
+
+    def test_update_orders_batch_set_has_error_code(self, tmp_path):
+        repo, conn = self._repo(tmp_path)
+        assert repo.save_order(_make_order()) is True
+        ghost = _make_order(error_code='X'); ghost.order_id = 'O-ghost'
+        res = repo.update_orders_batch([_make_order(error_code='RISK_HALTED'), ghost])
+        assert res == {'O-r271': True, 'O-ghost': False}
+        assert self._code(conn, 'O-r271') == 'RISK_HALTED'
 
 
 # ==================== 3. order_service 错误码落盘 + 事件载荷 ====================

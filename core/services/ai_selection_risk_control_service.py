@@ -136,9 +136,9 @@ class ComplianceCheckResult:
     check_duration_ms: float = 0.0
     
     # 检查结果
-    passed: bool = True
-    compliance_score: float = 1.0  # 合规评分 (0-1)
-    compliance_level: ComplianceLevel = ComplianceLevel.LOW
+    passed: bool = False  # 未检查不通过(fail-closed),不得默认满分合规
+    compliance_score: float = 0.0  # 合规评分 (0-1),未检查=0
+    compliance_level: ComplianceLevel = ComplianceLevel.CRITICAL
     
     # 检查详情
     checks_performed: List[str] = field(default_factory=list)
@@ -226,7 +226,7 @@ class RiskControlReport:
     
     # 合规检查结果
     compliance_results: List[ComplianceCheckResult] = field(default_factory=list)
-    overall_compliance_score: float = 1.0
+    overall_compliance_score: float = 0.0  # 未评估不报满分合规
     
     # 预警信息
     alerts: List[RiskAlert] = field(default_factory=list)
@@ -538,16 +538,34 @@ class AISelectionRiskControlService:
             return AIStockRiskMetrics(overall_risk_score=1.0, risk_level="CRITICAL")
     
     def _calculate_overall_risk_score(self, m) -> float:
-        scores = [getattr(m, f, 0.0) or 0.0 for f in (
-            'market_risk_score', 'liquidity_risk_score', 'concentration_risk_score',
-            'model_risk_score', 'overfitting_risk_score', 'bias_risk_score',
-            'data_quality_risk_score', 'correlation_risk')]
+        import math as _m
+        scores = []
+        for f in ('market_risk_score', 'liquidity_risk_score', 'concentration_risk_score',
+                  'model_risk_score', 'overfitting_risk_score', 'bias_risk_score',
+                  'data_quality_risk_score', 'correlation_risk'):
+            v = getattr(m, f, None)
+            # 缺失/非有限=未评估按最高风险,不以0掩盖
+            scores.append(float(v) if isinstance(v, (int, float)) and _m.isfinite(float(v)) else 1.0)
         return max(scores) if scores else 1.0
 
     def _determine_risk_level(self, score: float) -> str:
+        import math as _m
+        if score is None or not _m.isfinite(float(score)):
+            return 'CRITICAL'
         return ('CRITICAL' if score >= 0.8 else 'HIGH' if score >= 0.6
                 else 'MEDIUM' if score >= 0.35 else 'LOW')
 
+    @staticmethod
+    def _is_stale(rows, max_age_days=5):
+        from datetime import datetime as _dt, date as _date
+        for r in rows:
+            d=r.get('date')
+            if d is None: return True
+            try:
+                dd=d.date() if hasattr(d,'date') else _dt.fromisoformat(str(d)[:10]).date()
+            except Exception: return True
+            if (_date.today()-dd).days>max_age_days or dd>_date.today(): return True
+        return False
     def _assess_market_risk(self, selected_stocks: List[str], 
                             selection_criteria: StockSelectionCriteria) -> float:
         """评估市场风险"""
@@ -557,7 +575,10 @@ class AISelectionRiskControlService:
             
             # 获取市场风险数据
             market_data = self._get_market_risk_data(selected_stocks)
-            
+            if not market_data or len({d.get('symbol') for d in market_data}) < len(set(selected_stocks)):
+                return 1.0  # 覆盖不全最高风险,样本不冒充全池
+            if self._is_stale(market_data): return 1.0
+
             # 计算市场风险指标
             volatility_risk = 0.0
             beta_risk = 0.0
@@ -565,14 +586,18 @@ class AISelectionRiskControlService:
             
             if market_data:
                 # 波动率风险
-                volatilities = [data.get('volatility', 0) for data in market_data]
-                if volatilities:
+                volatilities = [data['volatility'] for data in market_data if data.get('volatility') is not None]
+                if not volatilities:
+                    volatility_risk = 1.0  # 缺失按最高, 不编造0.2
+                else:
                     avg_volatility = np.mean(volatilities)
                     volatility_risk = min(1.0, avg_volatility / 0.3)  # 标准化到0-1
                 
                 # Beta风险
-                betas = [data.get('beta', 1.0) for data in market_data]
-                if betas:
+                betas = [data['beta'] for data in market_data if data.get('beta') is not None]
+                if not betas:
+                    beta_risk = 1.0
+                else:
                     avg_beta = np.mean(betas)
                     beta_risk = min(1.0, abs(avg_beta - 1.0) / 0.5)  # 标准化到0-1
                 
@@ -600,7 +625,7 @@ class AISelectionRiskControlService:
             # 获取股票市场数据
             placeholders = ','.join(['?' for _ in selected_stocks])
             query = f"""
-            SELECT symbol, volatility, beta, market_cap
+            SELECT symbol, volatility, beta, market_cap, date
             FROM stock_market_data
             WHERE symbol IN ({placeholders})
             AND date = (SELECT MAX(date) FROM stock_market_data WHERE symbol IN ({placeholders}))
@@ -611,9 +636,9 @@ class AISelectionRiskControlService:
             return [
                 {
                     'symbol': row[0],
-                    'volatility': row[1] if row[1] else 0.2,
-                    'beta': row[2] if row[2] else 1.0,
-                    'market_cap': row[3] if row[3] else 0
+                    'volatility': row[1],
+                    'beta': row[2],
+                    'market_cap': row[3] if row[3] else 0, 'date': row[4] if len(row)>4 else None
                 }
                 for row in results
             ] if results else []
@@ -631,7 +656,9 @@ class AISelectionRiskControlService:
             
             # 获取流动性数据
             liquidity_data = self._get_liquidity_data(selected_stocks)
-            
+            if not liquidity_data or len({d.get('symbol') for d in liquidity_data}) < len(set(selected_stocks)) or self._is_stale(liquidity_data):
+                return 1.0
+
             # 计算流动性风险指标
             avg_daily_volume_risk = 0.0
             bid_ask_spread_risk = 0.0
@@ -644,15 +671,19 @@ class AISelectionRiskControlService:
                     min_volume = min(volumes)
                     avg_volume = np.mean(volumes)
                     volume_ratio = min_volume / avg_volume if avg_volume > 0 else 0
-                    avg_daily_volume_risk = 1.0 - volume_ratio  # 成交量差异越大，流动性风险越高
+                    # 绝对量级:均匀极小量同样高风险(1e6股/日为低风险锚)
+                    abs_risk = 1.0 if min_volume<=0 else max(0.0,1.0-min_volume/1e6)
+                    avg_daily_volume_risk = max(1.0-volume_ratio, abs_risk)
                 
                 # 买卖价差风险
                 spreads = [data.get('bid_ask_spread', 0) for data in liquidity_data]
                 if spreads:
                     max_spread = max(spreads)
                     avg_spread = np.mean(spreads)
-                    spread_ratio = max_spread / avg_spread if avg_spread > 0 else 1.0
-                    bid_ask_spread_risk = min(1.0, spread_ratio - 1.0)
+                    if any(s is None for s in spreads): bid_ask_spread_risk=1.0
+                    else:
+                        spread_ratio = max_spread / avg_spread if avg_spread > 0 else 1.0
+                        bid_ask_spread_risk = max(min(1.0, spread_ratio - 1.0), min(1.0, max_spread/0.02))
                 
                 # 市场冲击风险
                 # 基于股票数量和平均成交量估算市场冲击风险
@@ -676,19 +707,18 @@ class AISelectionRiskControlService:
             # 获取股票流动性数据
             placeholders = ','.join(['?' for _ in selected_stocks])
             query = f"""
-            SELECT symbol, avg_daily_volume, bid_ask_spread
+            SELECT symbol, avg_daily_volume, bid_ask_spread, date
             FROM stock_liquidity_data
             WHERE symbol IN ({placeholders})
             AND date = (SELECT MAX(date) FROM stock_liquidity_data WHERE symbol IN ({placeholders}))
             """
             
-            results = self._database_service.execute_query(query, selected_stocks)
-            
+            results = self._database_service.execute_query(query, selected_stocks + selected_stocks)
             return [
                 {
                     'symbol': row[0],
                     'avg_daily_volume': row[1] if row[1] else 0,
-                    'bid_ask_spread': row[2] if row[2] else 0.001
+                    'bid_ask_spread': row[2], 'date': row[3] if len(row)>3 else None
                 }
                 for row in results
             ] if results else []
@@ -729,8 +759,8 @@ class AISelectionRiskControlService:
                                       + single_stock_concentration * 0.3)
             else:
                 # 行业数据缺失: 只按单股集中度并放大到同量纲, 明示未核验
-                logger.warning("行业数据缺失, 集中度仅按单股权重估算")
-                concentration_risk = single_stock_concentration
+                logger.warning("行业数据缺失, 集中度按最高风险")
+                return 1.0
             
             return min(1.0, concentration_risk)
             
@@ -755,10 +785,13 @@ class AISelectionRiskControlService:
             results = self._database_service.execute_query(query, selected_stocks)
             
             # 按行业汇总权重
-            sector_weights = {}
-            for row in results:
+            sector_weights = {}; _seen=set()
+            for row in results or []:
                 symbol, sector, weight = row[0], row[1], row[2] if row[2] else 0
+                if symbol in _seen: continue
+                _seen.add(symbol)
                 sector_weights[sector] = sector_weights.get(sector, 0) + weight
+            if len(_seen) < len(set(selected_stocks)): return []  # 覆盖不全不冒充全池
             
             # 转换为列表格式
             total_weight = sum(sector_weights.values())
@@ -882,6 +915,7 @@ class AISelectionRiskControlService:
                 sector_bias = max(0, max_sector_weight - 0.3)  # 超过30%认为是偏见
                 bias_indicators.append(sector_bias)
             
+            else: bias_indicators.append(1.0)
             # 2. 市值偏见
             market_cap_data = self._get_market_cap_data(selected_stocks)
             if market_cap_data:
@@ -893,6 +927,7 @@ class AISelectionRiskControlService:
                 market_cap_bias = abs(small_cap_ratio - large_cap_ratio)
                 bias_indicators.append(market_cap_bias)
             
+            else: bias_indicators.append(1.0)
             # 3. 个性化偏见（如果有用户画像）
             if user_profile:
                 preference_bias = self._assess_preference_bias(selected_stocks, user_profile)
@@ -902,7 +937,7 @@ class AISelectionRiskControlService:
             if bias_indicators:
                 bias_risk = np.mean(bias_indicators)
             else:
-                bias_risk = 0.5
+                bias_risk = 1.0  # 无指标未评估按最高偏见风险,不冒充中性进总体max
             
             return min(1.0, bias_risk)
             
@@ -986,7 +1021,7 @@ class AISelectionRiskControlService:
             
             # 计算风格匹配度
             style_matches = sum(1 for row in results if row[1] == investment_style)
-            style_match_ratio = style_matches / len(results)
+            style_match_ratio = style_matches / max(1, len(selected_stocks))  # 分母=选中数,缺失不冒充全池
             
             # 如果风格匹配度太高，可能存在偏见
             bias = min(1.0, style_match_ratio)
@@ -1027,7 +1062,7 @@ class AISelectionRiskControlService:
             # 计算风险匹配度
             matches = sum(1 for row in results 
                          if row[1] <= profile['max_volatility'] and row[2] <= profile['max_beta'])
-            match_ratio = matches / len(results)
+            match_ratio = matches / max(1, len(selected_stocks))  # 分母=选中数
             
             # 如果风险匹配度太高，可能存在偏见
             bias = min(1.0, match_ratio)
@@ -1060,7 +1095,7 @@ class AISelectionRiskControlService:
             
             # 计算偏好行业匹配度
             sector_matches = sum(1 for row in results if row[1] in preferred_sectors)
-            sector_match_ratio = sector_matches / len(results)
+            sector_match_ratio = sector_matches / max(1, len(selected_stocks))  # 分母=选中数
             
             # 如果偏好行业匹配度太高，可能存在偏见
             bias = min(1.0, sector_match_ratio)
@@ -1118,7 +1153,7 @@ class AISelectionRiskControlService:
         """检查价格数据完整性"""
         try:
             if not self._database_service or not selected_stocks:
-                return 1.0  # fail-closed (批次7: 旧版0.5中等风险可过阈值)
+                return 0.0  # 完整度/时效越高越好,无数据返0满风险(fail-closed,非满分)
             
             # 检查最近30天价格数据完整性
             end_date = datetime.now()
@@ -1139,28 +1174,24 @@ class AISelectionRiskControlService:
             )
             
             if not results:
-                return 0.3  # 没有数据，低完整度
+                return 0.0  # 无数据完整度0,不赠送0.3
             
-            # 计算完整度
-            expected_data_points = 30  # 期望30天的数据
-            completeness_scores = []
-            
-            for row in results:
-                symbol, data_points = row[0], row[1]
-                completeness = min(1.0, data_points / expected_data_points)
-                completeness_scores.append(completeness)
-            
-            return np.mean(completeness_scores)
+            # 分母=全部选中股票:缺失股票记0,不得只平均查到的
+            expected_data_points = 30
+            by_symbol = {row[0]: row[1] for row in results}
+            return float(np.mean([
+                min(1.0, by_symbol.get(sym, 0) / expected_data_points)
+                for sym in selected_stocks]))
             
         except Exception as e:
             logger.error(f"检查价格数据完整性失败: {e}")
-            return 1.0  # fail-closed (批次7: 旧版0.5中等风险可过阈值)
+            return 0.0  # 完整度/时效越高越好,无数据返0满风险(fail-closed,非满分)
     
     def _check_fundamental_data_completeness(self, selected_stocks: List[str]) -> float:
         """检查基本面数据完整性"""
         try:
             if not self._database_service or not selected_stocks:
-                return 1.0  # fail-closed (批次7: 旧版0.5中等风险可过阈值)
+                return 0.0  # 完整度/时效越高越好,无数据返0满风险(fail-closed,非满分)
             
             # 检查关键基本面指标
             key_indicators = ['pe_ratio', 'pb_ratio', 'roe', 'debt_to_equity', 'revenue_growth']
@@ -1175,14 +1206,14 @@ class AISelectionRiskControlService:
                    SUM(CASE WHEN revenue_growth IS NOT NULL THEN 1 ELSE 0 END) as revenue_count
             FROM fundamental_data
             WHERE symbol IN ({placeholders})
-            AND date = (SELECT MAX(date) FROM fundamental_data WHERE symbol IN ({placeholders}))
+            AND date = (SELECT MAX(date) FROM fundamental_data f2 WHERE f2.symbol = fundamental_data.symbol)
             GROUP BY symbol
             """
             
             results = self._database_service.execute_query(query, selected_stocks)
             
             if not results:
-                return 0.3  # 没有数据，低完整度
+                return 0.0  # 无数据完整度0,不赠送0.3
             
             # 计算完整度
             completeness_scores = []
@@ -1198,13 +1229,13 @@ class AISelectionRiskControlService:
             
         except Exception as e:
             logger.error(f"检查基本面数据完整性失败: {e}")
-            return 1.0  # fail-closed (批次7: 旧版0.5中等风险可过阈值)
+            return 0.0  # 完整度/时效越高越好,无数据返0满风险(fail-closed,非满分)
     
     def _check_technical_data_completeness(self, selected_stocks: List[str]) -> float:
         """检查技术指标数据完整性"""
         try:
             if not self._database_service or not selected_stocks:
-                return 1.0  # fail-closed (批次7: 旧版0.5中等风险可过阈值)
+                return 0.0  # 完整度/时效越高越好,无数据返0满风险(fail-closed,非满分)
             
             # 检查关键技术指标
             key_indicators = ['rsi', 'macd', 'bollinger_upper', 'bollinger_lower', 'moving_avg_20']
@@ -1219,14 +1250,14 @@ class AISelectionRiskControlService:
                    SUM(CASE WHEN moving_avg_20 IS NOT NULL THEN 1 ELSE 0 END) as ma_count
             FROM technical_indicators_data
             WHERE symbol IN ({placeholders})
-            AND date = (SELECT MAX(date) FROM technical_indicators_data WHERE symbol IN ({placeholders}))
+            AND date = (SELECT MAX(date) FROM technical_indicators_data f2 WHERE f2.symbol = technical_indicators_data.symbol)
             GROUP BY symbol
             """
             
             results = self._database_service.execute_query(query, selected_stocks)
             
             if not results:
-                return 0.3  # 没有数据，低完整度
+                return 0.0  # 无数据完整度0,不赠送0.3
             
             # 计算完整度
             completeness_scores = []
@@ -1242,13 +1273,13 @@ class AISelectionRiskControlService:
             
         except Exception as e:
             logger.error(f"检查技术指标数据完整性失败: {e}")
-            return 1.0  # fail-closed (批次7: 旧版0.5中等风险可过阈值)
+            return 0.0  # 完整度/时效越高越好,无数据返0满风险(fail-closed,非满分)
     
     def _check_data_timeliness(self, selected_stocks: List[str]) -> float:
         """检查数据时效性"""
         try:
             if not self._database_service or not selected_stocks:
-                return 1.0  # fail-closed (批次7: 旧版0.5中等风险可过阈值)
+                return 0.0  # 完整度/时效越高越好,无数据返0满风险(fail-closed,非满分)
             
             # 检查数据最新更新日期
             placeholders = ','.join(['?' for _ in selected_stocks])
@@ -1262,26 +1293,27 @@ class AISelectionRiskControlService:
             results = self._database_service.execute_query(query, selected_stocks)
             
             if not results:
-                return 0.3  # 没有数据，低时效性
+                return 0.0  # 无数据时效0,不赠送0.3
             
             # 计算时效性
             current_date = datetime.now().date()
-            timeliness_scores = []
-            
+            by_symbol = {}
             for row in results:
                 symbol, latest_date = row[0], row[1]
                 if latest_date:
-                    latest_date = datetime.strptime(latest_date, '%Y-%m-%d').date()
+                    if isinstance(latest_date, str):
+                        latest_date = datetime.strptime(latest_date[:10], '%Y-%m-%d').date()
+                    elif hasattr(latest_date, 'date'):
+                        latest_date = latest_date.date()
                     days_diff = (current_date - latest_date).days
-                    # 超过5天的数据认为不够及时
-                    timeliness = max(0, 1.0 - (days_diff / 5.0))
-                    timeliness_scores.append(timeliness)
-            
-            return np.mean(timeliness_scores) if timeliness_scores else 0.5
+                    # 未来日期=数据错误记0;缺失股票分母补0
+                    by_symbol[symbol] = 0.0 if days_diff < 0 else max(0.0, 1.0 - days_diff / 5.0)
+            return float(np.mean([by_symbol.get(sym, 0.0)
+                                   for sym in selected_stocks]))
             
         except Exception as e:
             logger.error(f"检查数据时效性失败: {e}")
-            return 1.0  # fail-closed (批次7: 旧版0.5中等风险可过阈值)
+            return 0.0  # 完整度/时效越高越好,无数据返0满风险(fail-closed,非满分)
     
     def _aligned_price_frame(self, selected_stocks: List[str],
                              days: int = 252):
@@ -1422,7 +1454,7 @@ class AISelectionRiskControlService:
         """评估个性化适当性"""
         try:
             if not user_profile or not selected_stocks:
-                return 1.0  # fail-closed (批次7: 旧版0.5中等风险可过阈值)
+                return 0.0  # 未评估记0:适当性高=适当,返1.0是满分放行非fail-closed
             
             # 1. 风格适当性
             style_appropriateness = self._assess_style_appropriateness(user_profile, selected_stocks)
@@ -1448,14 +1480,14 @@ class AISelectionRiskControlService:
             
         except Exception as e:
             logger.error(f"评估个性化适当性失败: {e}")
-            return 1.0  # fail-closed (批次7: 旧版0.5中等风险可过阈值)  # 返回默认中等适当性
+            return 0.0  # 未评估记0:适当性高=适当,返1.0是满分放行非fail-closed  # 返回默认中等适当性
     
     def _assess_style_appropriateness(self, user_profile: InvestmentProfile, 
                                      selected_stocks: List[str]) -> float:
         """评估风格适当性"""
         try:
             if not user_profile.investment_style:
-                return 1.0  # fail-closed (批次7: 旧版0.5中等风险可过阈值)
+                return 0.0  # 未评估记0:适当性高=适当,返1.0是满分放行非fail-closed
             
             # 获取股票风格数据
             placeholders = ','.join(['?' for _ in selected_stocks])
@@ -1468,11 +1500,11 @@ class AISelectionRiskControlService:
             results = self._database_service.execute_query(query, selected_stocks)
             
             if not results:
-                return 1.0  # fail-closed (批次7: 旧版0.5中等风险可过阈值)
+                return 0.0  # 未评估记0:适当性高=适当,返1.0是满分放行非fail-closed
             
             # 计算风格匹配度
             style_matches = sum(1 for row in results if row[1] == user_profile.investment_style)
-            style_match_ratio = style_matches / len(results)
+            style_match_ratio = style_matches / max(1, len(selected_stocks))  # 分母=选中数,缺失不冒充全池
             
             # 适当的匹配度应该在0.6-0.8之间
             if 0.6 <= style_match_ratio <= 0.8:
@@ -1480,20 +1512,25 @@ class AISelectionRiskControlService:
             elif style_match_ratio < 0.3:
                 return 0.3  # 匹配度过低
             elif style_match_ratio > 0.9:
-                return 1.0  # fail-closed (批次7: 旧版0.5中等风险可过阈值)  # 匹配度过高，可能存在偏见
+                return 0.5  # 匹配度过高可能存在偏见,与行业口径一致
             else:
                 return style_match_ratio
             
         except Exception as e:
             logger.error(f"评估风格适当性失败: {e}")
-            return 1.0  # fail-closed (批次7: 旧版0.5中等风险可过阈值)
+            return 0.0  # 未评估记0:适当性高=适当,返1.0是满分放行非fail-closed
     
     def _assess_risk_appropriateness(self, user_profile: InvestmentProfile, 
                                     selected_stocks: List[str]) -> float:
         """评估风险适当性"""
         try:
-            if not user_profile.risk_tolerance:
-                return 1.0  # fail-closed (批次7: 旧版0.5中等风险可过阈值)
+            _rt = getattr(user_profile, 'risk_tolerance', None)
+            if _rt is None:
+                _score = getattr(user_profile, 'risk_tolerance_score', None)
+                if _score is None:
+                    return 0.0  # 未评估记0,不冒充适当
+                _rt = ('CONSERVATIVE' if _score < 0.34 else
+                       'MODERATE' if _score < 0.67 else 'AGGRESSIVE')
             
             # 获取股票风险数据
             placeholders = ','.join(['?' for _ in selected_stocks])
@@ -1504,10 +1541,10 @@ class AISelectionRiskControlService:
             AND date = (SELECT MAX(date) FROM stock_market_data WHERE symbol IN ({placeholders}))
             """
             
-            results = self._database_service.execute_query(query, selected_stocks)
+            results = self._database_service.execute_query(query, selected_stocks + selected_stocks)
             
             if not results:
-                return 1.0  # fail-closed (批次7: 旧版0.5中等风险可过阈值)
+                return 0.0  # 未评估记0:适当性高=适当,返1.0是满分放行非fail-closed
             
             # 定义风险偏好对应的风险参数
             risk_profiles = {
@@ -1516,25 +1553,27 @@ class AISelectionRiskControlService:
                 'AGGRESSIVE': {'max_volatility': 0.5, 'max_beta': 1.5}
             }
             
-            profile = risk_profiles.get(user_profile.risk_tolerance, risk_profiles['MODERATE'])
+            profile = risk_profiles.get(_rt, risk_profiles['MODERATE'])
             
             # 计算风险适当性
             appropriate_stocks = sum(1 for row in results 
                                    if row[1] <= profile['max_volatility'] and row[2] <= profile['max_beta'])
-            appropriateness = appropriate_stocks / len(results)
+            appropriateness = appropriate_stocks / max(1, len(selected_stocks))  # 分母=选中数
             
             return appropriateness
             
         except Exception as e:
             logger.error(f"评估风险适当性失败: {e}")
-            return 0.5
+            return 0.0  # 未评估/异常记0,不冒充中等适当
     
     def _assess_sector_appropriateness(self, user_profile: InvestmentProfile, 
                                       selected_stocks: List[str]) -> float:
         """评估行业适当性"""
         try:
-            if not user_profile.preferred_sectors:
-                return 0.5
+            _sectors = (getattr(user_profile, 'preferred_sectors', None)
+                        or getattr(user_profile, 'preferred_industries', None))
+            if not _sectors:
+                return 0.0  # 无偏好记录未评估记0,不冒充中等适当
             
             # 获取股票行业数据
             placeholders = ','.join(['?' for _ in selected_stocks])
@@ -1547,11 +1586,11 @@ class AISelectionRiskControlService:
             results = self._database_service.execute_query(query, selected_stocks)
             
             if not results:
-                return 0.5
+                return 0.0  # 未评估/异常记0,不冒充中等适当
             
             # 计算行业匹配度
-            sector_matches = sum(1 for row in results if row[1] in user_profile.preferred_sectors)
-            sector_match_ratio = sector_matches / len(results)
+            sector_matches = sum(1 for row in results if row[1] in _sectors)
+            sector_match_ratio = sector_matches / max(1, len(selected_stocks))  # 分母=选中数
             
             # 适当的匹配度应该在0.4-0.7之间
             if 0.4 <= sector_match_ratio <= 0.7:
@@ -1565,7 +1604,7 @@ class AISelectionRiskControlService:
                 
         except Exception as e:
             logger.error(f"评估行业适当性失败: {e}")
-            return 0.5
+            return 0.0  # 未评估/异常记0,不冒充中等适当
     
     def _assess_market_cap_appropriateness(self, user_profile: InvestmentProfile, 
                                           selected_stocks: List[str]) -> float:
@@ -1580,17 +1619,17 @@ class AISelectionRiskControlService:
             AND date = (SELECT MAX(date) FROM stock_market_data WHERE symbol IN ({placeholders}))
             """
             
-            results = self._database_service.execute_query(query, selected_stocks)
+            results = self._database_service.execute_query(query, selected_stocks + selected_stocks)
             
             if not results:
-                return 0.5
+                return 0.0  # 未评估/异常记0,不冒充中等适当
             
             # 分类股票
             large_cap = sum(1 for row in results if row[1] and row[1] > 1e11)
             mid_cap = sum(1 for row in results if row[1] and 1e10 <= row[1] <= 1e11)
             small_cap = sum(1 for row in results if row[1] and row[1] < 1e10)
             
-            total_stocks = len(results)
+            total_stocks = max(1, len(selected_stocks))  # 分母=选中数,缺失未分类不缩水
             large_cap_ratio = large_cap / total_stocks
             mid_cap_ratio = mid_cap / total_stocks
             small_cap_ratio = small_cap / total_stocks
@@ -1613,7 +1652,7 @@ class AISelectionRiskControlService:
             
         except Exception as e:
             logger.error(f"评估市值适当性失败: {e}")
-            return 0.5
+            return 0.0  # 未评估/异常记0,不冒充中等适当
     
     def _assess_suitability(self, user_profile: InvestmentProfile, 
                            selection_criteria: StockSelectionCriteria,
@@ -1621,7 +1660,7 @@ class AISelectionRiskControlService:
         """评估适当性"""
         try:
             if not user_profile:
-                return 0.5
+                return 0.0  # 未评估/异常记0,不冒充中等适当
             
             suitability_factors = []
             
@@ -1644,7 +1683,7 @@ class AISelectionRiskControlService:
             
         except Exception as e:
             logger.error(f"评估适当性失败: {e}")
-            return 0.5  # 返回默认中等适当性
+            return 0.0  # 未评估/异常记0,不冒充中等适当
     
     def _check_risk_tolerance_match(self, user_profile: InvestmentProfile, 
                                    strategy: SelectionStrategy) -> float:
@@ -1670,7 +1709,15 @@ class AISelectionRiskControlService:
                 'AGGRESSIVE': 0.7
             }
             
-            user_risk = risk_tolerance_values.get(user_profile.risk_tolerance, 0.5)
+            _rt = getattr(user_profile, 'risk_tolerance', None)
+            if _rt is not None:
+                user_risk = risk_tolerance_values.get(_rt)
+                if user_risk is None:
+                    return 0.0  # 未知风险档未评估记0
+            else:
+                user_risk = getattr(user_profile, 'risk_tolerance_score', None)
+                if user_risk is None:
+                    return 0.0  # 无风险承受记录未评估记0
             
             # 计算匹配度
             risk_diff = abs(strategy_risk - user_risk)
@@ -1680,14 +1727,14 @@ class AISelectionRiskControlService:
             
         except Exception as e:
             logger.error(f"检查风险承受力与策略匹配失败: {e}")
-            return 0.5
+            return 0.0  # 未评估/异常记0,不冒充中等适当
     
     def _check_experience_match(self, user_profile: InvestmentProfile, 
                                strategy: SelectionStrategy) -> float:
         """检查投资经验与策略复杂度匹配"""
         try:
             if not user_profile.investment_experience:
-                return 0.5
+                return 0.0  # 未评估/异常记0,不冒充中等适当
             
             # 定义策略复杂度等级
             strategy_complexity_levels = {
@@ -1707,7 +1754,7 @@ class AISelectionRiskControlService:
                 InvestmentExperience.BEGINNER: 0.2,
                 InvestmentExperience.INTERMEDIATE: 0.5,
                 InvestmentExperience.ADVANCED: 0.8,
-                InvestmentExperience.EXPERT: 1.0
+                InvestmentExperience.PROFESSIONAL: 1.0
             }
             
             user_experience = experience_levels.get(user_profile.investment_experience, 0.5)
@@ -1723,14 +1770,16 @@ class AISelectionRiskControlService:
             
         except Exception as e:
             logger.error(f"检查投资经验与策略复杂度匹配失败: {e}")
-            return 0.5
+            return 0.0  # 未评估/异常记0,不冒充中等适当
     
     def _check_investment_goal_match(self, user_profile: InvestmentProfile, 
                                     selection_criteria: StockSelectionCriteria) -> float:
         """检查投资目标与选股标准匹配"""
         try:
-            if not user_profile.investment_goals:
-                return 0.5
+            _goals = getattr(user_profile, 'investment_goals', None)
+            if not _goals:
+                return 0.0  # 画像无目标字段未评估记0(原引用未定义user_goal恒异常返0.5)
+            user_goal = _goals[0] if isinstance(_goals, (list, tuple)) else _goals
             
             # 这里简化处理，假设选股标准的目标是增长
             criteria_goal = 'GROWTH'  # 默认目标
@@ -1764,13 +1813,12 @@ class AISelectionRiskControlService:
             if criteria_goal in goal_compatibility and user_goal in goal_compatibility[criteria_goal]:
                 match_score = goal_compatibility[criteria_goal][user_goal]
             else:
-                match_score = 0.5
-                
+                match_score = 0.0  # 目标不在兼容表未评估记0
             return match_score
             
         except Exception as e:
             logger.error(f"检查投资目标与选股标准匹配失败: {e}")
-            return 0.5
+            return 0.0  # 未评估/异常记0,不冒充中等适当
     
     def check_compliance(self,
                         selected_stocks: List[str],
@@ -1848,10 +1896,22 @@ class AISelectionRiskControlService:
             if total_checks > 0:
                 compliance_score = passed_checks / total_checks
             else:
-                compliance_score = 1.0
-            
+                # 零检查=未验证,不得满分通过
+                compliance_score = 0.0
+                compliance_result.issues_found.append({
+                    'check_name': 'no_checks_performed',
+                    'issue': '无合规检查被执行(全部禁用或未配置),未验证',
+                    'severity': 'critical',
+                    'affected_stocks': list(selected_stocks or []),
+                })
+
             compliance_result.compliance_score = compliance_score
-            compliance_result.passed = compliance_score >= type_config.get('min_compliance_score', 0.8)
+            _min_score = 0.8
+            try:
+                _min_score = type_config.get('min_compliance_score', 0.8)
+            except Exception:
+                pass
+            compliance_result.passed = total_checks > 0 and compliance_score >= _min_score
             
             # 确定合规等级
             if compliance_score >= 0.95:
@@ -2000,6 +2060,10 @@ class AISelectionRiskControlService:
             if correlation_anomalies['detected']:
                 issues.append(f"检测到异常相关性模式: {correlation_anomalies['details']}")
             
+            _unassessed = [x for x in (volume_anomalies, price_anomalies, correlation_anomalies)
+                           if x.get('detected') is None]
+            if _unassessed:
+                issues.append(f"市场操纵检测未评估({len(_unassessed)}/3项数据不可用),不得判passed")
             passed = len(issues) == 0
             severity = 'high' if len(issues) > 2 else 'medium' if len(issues) > 0 else 'low'
             
@@ -2023,7 +2087,7 @@ class AISelectionRiskControlService:
         """检测异常交易量"""
         try:
             if not self._database_service or not selected_stocks:
-                return {'detected': False, 'stocks': [], 'details': ''}
+                return {'detected': None, 'assessed': False, 'stocks': [], 'details': '未评估:数据不可用/异常'}
             
             # 获取近期交易量数据
             placeholders = ','.join(['?' for _ in selected_stocks])
@@ -2062,20 +2126,20 @@ class AISelectionRiskControlService:
                             anomaly_stocks.append(symbol)
             
             return {
-                'detected': len(anomalies) > 0,
+                'detected': len(anomalies) > 0, 'assessed': True,
                 'stocks': anomaly_stocks,
                 'details': '; '.join(anomalies)
             }
             
         except Exception as e:
             logger.error(f"检测异常交易量失败: {e}")
-            return {'detected': False, 'stocks': [], 'details': ''}
+            return {'detected': None, 'assessed': False, 'stocks': [], 'details': '未评估:数据不可用/异常'}
     
     def _detect_price_anomalies(self, selected_stocks: List[str]) -> Dict[str, Any]:
         """检测异常价格波动"""
         try:
             if not self._database_service or not selected_stocks:
-                return {'detected': False, 'stocks': [], 'details': ''}
+                return {'detected': None, 'assessed': False, 'stocks': [], 'details': '未评估:数据不可用/异常'}
             
             # 检查日收益率异常
             placeholders = ','.join(['?' for _ in selected_stocks])
@@ -2114,26 +2178,26 @@ class AISelectionRiskControlService:
                         anomaly_stocks.append(symbol)
             
             return {
-                'detected': len(anomalies) > 0,
+                'detected': len(anomalies) > 0, 'assessed': True,
                 'stocks': anomaly_stocks,
                 'details': '; '.join(anomalies)
             }
             
         except Exception as e:
             logger.error(f"检测异常价格波动失败: {e}")
-            return {'detected': False, 'stocks': [], 'details': ''}
+            return {'detected': None, 'assessed': False, 'stocks': [], 'details': '未评估:数据不可用/异常'}
     
     def _detect_correlation_anomalies(self, selected_stocks: List[str]) -> Dict[str, Any]:
         """检测关联账户交易模式"""
         try:
             if len(selected_stocks) < 2:
-                return {'detected': False, 'stocks': [], 'details': ''}
+                return {'detected': None, 'assessed': False, 'stocks': [], 'details': '未评估:数据不可用/异常'}
             
             # 检查股票间的异常相关性
             returns_data = self._get_historical_returns(selected_stocks, days=30)
             
             if not returns_data or len(returns_data) < 2:
-                return {'detected': False, 'stocks': [], 'details': ''}
+                return {'detected': None, 'assessed': False, 'stocks': [], 'details': '未评估:数据不可用/异常'}
             
             returns_df = pd.DataFrame(returns_data)
             correlation_matrix = returns_df.corr()
@@ -2153,14 +2217,14 @@ class AISelectionRiskControlService:
             detected = len(high_correlations) > len(selected_stocks) * 0.3  # 超过30%的股票对有高相关性
             
             return {
-                'detected': detected,
+                'detected': detected, 'assessed': True,
                 'stocks': selected_stocks if detected else [],
                 'details': '; '.join(high_correlations) if high_correlations else ''
             }
             
         except Exception as e:
             logger.error(f"检测关联账户交易模式失败: {e}")
-            return {'detected': False, 'stocks': [], 'details': ''}
+            return {'detected': None, 'assessed': False, 'stocks': [], 'details': '未评估:数据不可用/异常'}
 
     def generate_risk_mitigation_recommendations(self,
                                                risk_metrics: AIStockRiskMetrics,
@@ -2452,9 +2516,9 @@ class AISelectionRiskControlService:
 
             if not recommendations:
                 return {
-                    'success': True,
+                    'success': True, 'status': 'no_op',
                     'executed_actions': [],
-                    'total_risk_reduction': 0.0,
+                    'total_risk_reduction': None,
                     'execution_summary': '无风险缓解建议需要执行'
                 }
 
@@ -2491,7 +2555,7 @@ class AISelectionRiskControlService:
 
                     if execution_result['success']:
                         executed_actions.append(execution_result['action'])
-                        total_risk_reduction += expected_risk_reduction
+                        total_risk_reduction += expected_risk_reduction  # 仅预期,非实测
                         logger.info(f"成功执行风险缓解措施: {recommendation['title']}")
                     else:
                         execution_errors.append({
@@ -2524,9 +2588,12 @@ class AISelectionRiskControlService:
             execution_time_ms = (end_time - start_time).total_seconds() * 1000
 
             result = {
-                'success': len(executed_actions) > 0,
+                'success': len(executed_actions) > 0 and not execution_errors,
+                'partial': len(executed_actions) > 0 and bool(execution_errors),
                 'executed_actions': executed_actions,
-                'total_risk_reduction': total_risk_reduction,
+                # 未做执行后风险重算,实测降幅未知;预期单独披露不冒充实测
+                'total_risk_reduction': None,
+                'expected_risk_reduction': total_risk_reduction,
                 'execution_errors': execution_errors,
                 'execution_summary': execution_summary,
                 'execution_time_ms': execution_time_ms,
@@ -2545,7 +2612,7 @@ class AISelectionRiskControlService:
             return {
                 'success': False,
                 'executed_actions': [],
-                'total_risk_reduction': 0.0,
+                'total_risk_reduction': None,
                 'execution_errors': [{'recommendation': 'system_error', 'error': str(e)}],
                 'execution_summary': '系统错误，无法执行风险缓解措施'
             }
@@ -2570,40 +2637,20 @@ class AISelectionRiskControlService:
             action_title = recommendation['title']
             actions = recommendation['actions']
 
-            # 根据不同类别执行不同的缓解措施
-            if category == 'overall_risk':
-                return self._mitigate_overall_risk(actions, current_portfolio, execution_constraints)
-            elif category == 'market_risk':
-                return self._mitigate_market_risk(actions, current_portfolio, execution_constraints)
-            elif category == 'liquidity_risk':
-                return self._mitigate_liquidity_risk(actions, current_portfolio, execution_constraints)
-            elif category == 'concentration_risk':
-                return self._mitigate_concentration_risk(actions, current_portfolio, execution_constraints)
-            elif category == 'model_risk':
-                return self._mitigate_model_risk(actions, execution_constraints)
-            elif category == 'overfitting_risk':
-                return self._mitigate_overfitting_risk(actions, execution_constraints)
-            elif category == 'data_quality_risk':
-                return self._mitigate_data_quality_risk(actions, execution_constraints)
-            elif category == 'personalization':
-                return self._mitigate_personalization_risk(actions, execution_constraints)
-            elif category == 'risk_tolerance':
-                return self._mitigate_risk_tolerance_mismatch(actions, current_portfolio, execution_constraints)
-            elif category == 'criteria_complexity':
-                return self._mitigate_criteria_complexity(actions, execution_constraints)
-            elif category == 'var_risk':
-                return self._mitigate_var_risk(actions, current_portfolio, execution_constraints)
-            elif category == 'drawdown_risk':
-                return self._mitigate_drawdown_risk(actions, execution_constraints)
-            elif category == 'correlation_risk':
-                return self._mitigate_correlation_risk(actions, current_portfolio, execution_constraints)
-            else:
-                return {
-                    'success': False,
-                    'action': {'category': category, 'title': action_title},
-                    'error': f'未知的风险缓解类别: {category}'
-                }
-
+            # 无真实执行引擎(调仓/交易/配置/重训均未接线):一律诚实失败,
+            # 只回计划清单,不拼完成式描述冒充已执行。真执行待主人决策接线。
+            _known={'overall_risk','market_risk','liquidity_risk','concentration_risk',
+                    'model_risk','overfitting_risk','data_quality_risk','personalization',
+                    'risk_tolerance','criteria_complexity','var_risk','drawdown_risk',
+                    'correlation_risk'}
+            if category not in _known:
+                return {'success': False,
+                        'action': {'category': category, 'title': action_title},
+                        'error': f'未知的风险缓解类别: {category}'}
+            return {'success': False, 'not_implemented': True,
+                    'action': {'category': category, 'title': action_title,
+                               'planned_actions': list(actions), 'executed_actions': []},
+                    'error': '风险缓解真实执行未接线(not_implemented),未做任何调仓/配置变更'}
         except Exception as e:
             return {
                 'success': False,

@@ -105,7 +105,7 @@ class FeatureControlService:
                 name="advanced_charts",
                 description="高级图表分析功能",
                 level=FeatureLevel.ADVANCED,
-                status=FeatureStatus.ENABLED,
+                status=FeatureStatus.DISABLED,
                 dependencies=["chart_engine"],
                 config={
                     "enable_3d_charts": True,
@@ -150,7 +150,7 @@ class FeatureControlService:
                 name="portfolio_optimization",
                 description="投资组合优化",
                 level=FeatureLevel.ADVANCED,
-                status=FeatureStatus.ENABLED,
+                status=FeatureStatus.DISABLED,
                 dependencies=["optimization_engine"],
                 config={
                     "optimization_algorithm": "markowitz",
@@ -184,8 +184,13 @@ class FeatureControlService:
                         self.features[feature_name] = default_config
                         
             except Exception as e:
+                # 配置损坏 fail-closed:非核心功能禁用,不让禁用状态复活
                 self.logger.error(f"Failed to load feature config: {e}")
+                self.config_load_error = str(e)
                 self.features = default_features
+                for _f in self.features.values():
+                    if _f.level != FeatureLevel.CORE:
+                        _f.status = FeatureStatus.DISABLED
         else:
             self.features = default_features
         
@@ -210,6 +215,8 @@ class FeatureControlService:
     def _check_feature_availability(self):
         """检查功能可用性"""
         for name, feature in self.features.items():
+            if feature.status == FeatureStatus.DISABLED:
+                continue  # 用户禁用意图不被可用性覆盖
             if not self._check_dependencies(feature.dependencies):
                 feature.status = FeatureStatus.UNAVAILABLE
                 self.logger.info(f"Feature {name} marked as unavailable due to missing dependencies")
@@ -266,13 +273,13 @@ class FeatureControlService:
             return False
         
         old_status = feature.status
+        _old_ts = feature.last_updated
         feature.status = FeatureStatus.ENABLED
         feature.last_updated = time.time()
-        
-        # 保存配置
-        return self._save_feature_configs()
-        
-        # 通知状态变更
+        if not self._save_feature_configs():
+            feature.status = old_status
+            feature.last_updated = _old_ts
+            return False
         self._notify_status_change(feature_name, old_status, feature.status, user_id)
         
         self.logger.info(f"Feature {feature_name} enabled by {user_id or 'system'}")
@@ -292,13 +299,13 @@ class FeatureControlService:
             return False
         
         old_status = feature.status
+        _old_ts = feature.last_updated
         feature.status = FeatureStatus.DISABLED
         feature.last_updated = time.time()
-        
-        # 保存配置
-        return self._save_feature_configs()
-        
-        # 通知状态变更
+        if not self._save_feature_configs():
+            feature.status = old_status
+            feature.last_updated = _old_ts
+            return False
         self._notify_status_change(feature_name, old_status, feature.status, user_id)
         
         self.logger.info(f"Feature {feature_name} disabled by {user_id or 'system'}")

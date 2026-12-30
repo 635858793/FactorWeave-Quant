@@ -74,7 +74,12 @@ def test_walk_forward_purge_and_warmup_carry():
     assert res["purge_bars"] == 5
     for r in res["all_results"]:
         assert r["selection_basis"] == "train_union_segment"
-        assert len(r["test_fold_scores"]) == 3
+        # 只评最后一折 holdout(前折在选参段内冒充 OOS 已改),
+        # 单折 score_std 未评估为 None 不编造 0 稳定
+        assert len(r["test_fold_scores"]) == 1
+        assert r["score_std"] is None
+        assert r["oos_available"] is True
+        assert r["strategy_saw_full_sample"] is True
     # winning strategy on a rising series: win_rate must be > 0 for
     # at least the best combo (was identically 0.0 before)
     assert res["best_score"] > 0
@@ -171,7 +176,8 @@ def test_unified_stop_label_and_limit_cross():
     triggered, reason = eng._check_exit_conditions(
         state, 9.0, stop_loss_pct=0.05, take_profit_pct=None,
         max_holding_periods=None)
-    assert triggered and "close" in reason
+    # B7 口径:收盘触损次 bar 成交,标签明示 next-bar 不冒充同 bar
+    assert triggered and "next-bar" in reason
     df = pd.DataFrame({
         "date": pd.to_datetime(["2024-01-02", "2024-01-03"]),
         "close": [10.0, 10.995], "volume": [1e6, 1e6],
