@@ -29,6 +29,10 @@ def node_client():
                      api_key="t" * 32, max_workers=1, capabilities=[])  # 批次4 强 key
     set_node_config(cfg)
     executor = TaskExecutor(cfg)
+    async def _slow_custom(task_id, task_data):
+        await asyncio.sleep(1)
+        return {'status': 'completed'}
+    executor._execute_custom = _slow_custom
     routes._task_executor = executor
     with TestClient(routes.app, raise_server_exceptions=False) as client:
         yield client, executor
@@ -119,7 +123,8 @@ def test_executor_degraded_propagates_not_success():
         assert r.result["status"] == "degraded"
         assert ex.total_executed == 0 and ex.total_failed == 1
         r2 = await ex.execute_task("a2", TaskType.CUSTOM, {}, timeout=10)
-        assert r2.status == TaskStatus.COMPLETED and ex.total_executed == 1
+        # custom 未集成 degraded, 不得假完成计成功
+        assert r2.status == TaskStatus.FAILED and ex.total_executed == 0
         ex.stop_scheduler()
     asyncio.run(run())
 
@@ -127,6 +132,10 @@ def test_executor_degraded_propagates_not_success():
 def test_executor_queued_status_queryable():
     async def run():
         ex = _executor(workers=1)
+        async def _slow(task_id, task_data):
+            await asyncio.sleep(0.5)
+            return {'status': 'completed'}
+        ex._execute_custom = _slow
         t1 = asyncio.create_task(ex.execute_task("q1", TaskType.CUSTOM, {}, timeout=10))
         t2 = asyncio.create_task(ex.execute_task("q2", TaskType.CUSTOM, {}, timeout=10))
         await asyncio.sleep(0.05)

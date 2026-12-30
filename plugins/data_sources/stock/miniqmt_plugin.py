@@ -62,6 +62,16 @@ def _ensure_xtdata_loaded():
 
 
 @dataclass
+
+def _pos(v):
+    """正价或None:缺失/零价是填充,不得以0.000冒充真实报价。"""
+    try:
+        v = float(v)
+    except (TypeError, ValueError):
+        return None
+    import math as _m
+    return v if _m.isfinite(v) and v > 0 else None
+
 class MiniQMTConfig(PluginConfig):
     """miniQMT插件配置"""
 
@@ -156,10 +166,11 @@ class MiniQMTPlugin(StandardDataSourcePlugin):
         self._subscriptions: Dict[str, List[str]] = {}
         self._callbacks: Dict[str, List[Callable]] = {}
 
-        # 数据缓存
-        self._quote_cache: Dict[str, Dict] = {}
+        # 数据缓存: 条目=(fetched_at, value), 读时判TTL, 陈旧不冒充新鲜
+        self._quote_cache: Dict[str, Any] = {}
         self._tick_cache: Dict[str, List[Dict]] = {}
-        self._kline_cache: Dict[str, pd.DataFrame] = {}
+        self._kline_cache: Dict[str, Any] = {}
+        self.last_error = None
 
         # 实时数据推送线程
         self._push_thread = None
@@ -243,11 +254,15 @@ class MiniQMTPlugin(StandardDataSourcePlugin):
         """获取实时行情"""
         try:
             if not self._xtdata:
+                self.last_error = "miniQMT未连接"
                 return None
 
-            # 从缓存获取
-            if symbol in self._quote_cache:
-                return self._quote_cache[symbol]
+            # 从缓存获取(读时判TTL, 过期回源)
+            if self.config.enable_cache and symbol in self._quote_cache:
+                _fetched, _val = self._quote_cache[symbol]
+                if _val and (datetime.now() - _fetched).total_seconds() <= self.config.cache_ttl:
+                    return dict(_val)
+                del self._quote_cache[symbol]
 
             # 从miniQMT获取
             quote_data = self._xtdata.get_market_data(
@@ -256,14 +271,20 @@ class MiniQMTPlugin(StandardDataSourcePlugin):
                 count=1
             )
 
-            if quote_data and not quote_data.empty:
-                quote_dict = self._convert_quote_to_dict(quote_data, symbol)
-                self._quote_cache[symbol] = quote_dict
-                return quote_dict
-
+            _empty = quote_data is None or (hasattr(quote_data, 'empty') and quote_data.empty) or (isinstance(quote_data, dict) and not quote_data)
+            if not _empty:
+                _src = quote_data.get(symbol, quote_data) if isinstance(quote_data, dict) else quote_data
+                quote_dict = self._convert_quote_to_dict(_src, symbol)
+                if quote_dict:
+                    if self.config.enable_cache:
+                        self._quote_cache[symbol] = (datetime.now(), quote_dict)
+                    self.last_error = None
+                    return dict(quote_dict)
+            self.last_error = f"miniQMT无行情数据: {symbol}"
             return None
 
         except Exception as e:
+            self.last_error = str(e)
             self.logger.error(f"获取实时行情失败: {symbol}, {e}")
             return None
 
@@ -289,7 +310,8 @@ class MiniQMTPlugin(StandardDataSourcePlugin):
                     if start_time <= tick['timestamp'] <= end_time
                 ]
 
-                if filtered_ticks:
+                # 部分缓存不冒充全区间: 须覆盖区间起点才可 served
+                if filtered_ticks and tick_list and min(t['timestamp'] for t in tick_list) <= start_time:
                     return pd.DataFrame(filtered_ticks)
 
             # 从miniQMT获取
@@ -322,12 +344,14 @@ class MiniQMTPlugin(StandardDataSourcePlugin):
             # R251 修复: 系统频率 -> xtquant period 转换（xtdata 不识别 'D'/'W'/'M' 等）
             period = self._FREQ_MAP.get(period, period)
 
-            # 从缓存获取
-            cache_key = f"{symbol}_{period}"
-            if cache_key in self._kline_cache:
-                return self._kline_cache[cache_key]
+            # 缓存键含全参数, 读时判TTL, 返回副本防毒化
+            cache_key = f"{symbol}_{period}_{start_time}_{end_time}_{count}"
+            if self.config.enable_cache and cache_key in self._kline_cache:
+                _fetched, _val = self._kline_cache[cache_key]
+                if (datetime.now() - _fetched).total_seconds() <= self.config.cache_ttl:
+                    return _val.copy()
+                del self._kline_cache[cache_key]
 
-            # 从miniQMT获取
             kline_data = self._xtdata.get_market_data(
                 stock_list=[symbol],
                 period=period,
@@ -335,15 +359,20 @@ class MiniQMTPlugin(StandardDataSourcePlugin):
                 end_time=end_time,
                 count=count
             )
-
-            if kline_data is not None and not kline_data.empty:
-                self._kline_cache[cache_key] = kline_data
-
-            return kline_data if kline_data is not None else pd.DataFrame()
+            if isinstance(kline_data, dict):
+                kline_data = kline_data.get(symbol)
+            if kline_data is not None and hasattr(kline_data, 'empty') and not kline_data.empty:
+                if self.config.enable_cache:
+                    self._kline_cache[cache_key] = (datetime.now(), kline_data.copy())
+                self.last_error = None
+                return kline_data.copy()
+            self.last_error = f"miniQMT无K线数据: {symbol}"
+            return pd.DataFrame()
 
         except Exception as e:
+            self.last_error = str(e)
             self.logger.error(f"获取K线数据失败: {symbol}, {e}")
-            return pd.DataFrame()
+            _df = pd.DataFrame(); _df.attrs['error'] = str(e); return _df
 
     def get_level2_data(self, symbol: str) -> Optional[Dict]:
         """获取Level-2数据"""
@@ -375,7 +404,10 @@ class MiniQMTPlugin(StandardDataSourcePlugin):
         try:
             for symbol in data:
                 quote_dict = self._convert_quote_to_dict(data[symbol], symbol)
-                self._quote_cache[symbol] = quote_dict
+                if not quote_dict:
+                    continue  # 空转换不入缓存毒化
+                if self.config.enable_cache:
+                    self._quote_cache[symbol] = (datetime.now(), quote_dict)
 
                 # 触发回调
                 if symbol in self._callbacks:
@@ -416,33 +448,33 @@ class MiniQMTPlugin(StandardDataSourcePlugin):
                     row = quote_data.iloc[-1]
                     return {
                         'symbol': symbol,
-                        'last_price': float(row.get('lastPrice', 0)),
+                        'last_price': _pos(row.get('lastPrice')),
                         'volume': float(row.get('volume', 0)),
                         'amount': float(row.get('amount', 0)),
-                        'bid_price': float(row.get('bidPrice', 0)),
-                        'ask_price': float(row.get('askPrice', 0)),
+                        'bid_price': _pos(row.get('bidPrice')),
+                        'ask_price': _pos(row.get('askPrice')),
                         'bid_volume': float(row.get('bidVol', 0)),
                         'ask_volume': float(row.get('askVol', 0)),
-                        'open': float(row.get('open', 0)),
-                        'high': float(row.get('high', 0)),
-                        'low': float(row.get('low', 0)),
-                        'pre_close': float(row.get('preClose', 0)),
+                        'open': _pos(row.get('open')),
+                        'high': _pos(row.get('high')),
+                        'low': _pos(row.get('low')),
+                        'pre_close': _pos(row.get('preClose')),
                         'timestamp': datetime.now()
                     }
             elif isinstance(quote_data, dict):
                 return {
                     'symbol': symbol,
-                    'last_price': float(quote_data.get('lastPrice', 0)),
+                    'last_price': _pos(quote_data.get('lastPrice')),
                     'volume': float(quote_data.get('volume', 0)),
                     'amount': float(quote_data.get('amount', 0)),
-                    'bid_price': float(quote_data.get('bidPrice', 0)),
-                    'ask_price': float(quote_data.get('askPrice', 0)),
+                    'bid_price': _pos(quote_data.get('bidPrice')),
+                    'ask_price': _pos(quote_data.get('askPrice')),
                     'bid_volume': float(quote_data.get('bidVol', 0)),
                     'ask_volume': float(quote_data.get('askVol', 0)),
-                    'open': float(quote_data.get('open', 0)),
-                    'high': float(quote_data.get('high', 0)),
-                    'low': float(quote_data.get('low', 0)),
-                    'pre_close': float(quote_data.get('preClose', 0)),
+                    'open': _pos(quote_data.get('open')),
+                    'high': _pos(quote_data.get('high')),
+                    'low': _pos(quote_data.get('low')),
+                    'pre_close': _pos(quote_data.get('preClose')),
                     'timestamp': datetime.now()
                 }
 
@@ -461,12 +493,12 @@ class MiniQMTPlugin(StandardDataSourcePlugin):
                     return {
                         'symbol': symbol,
                         'bids': [
-                            {'price': float(row.get(f'bidPrice{i}', 0)), 'volume': float(row.get(f'bidVol{i}', 0))}
-                            for i in range(1, 6)
+                            {'price': _pos(row.get(f'bidPrice{i}')), 'volume': float(row.get(f'bidVol{i}', 0) or 0)}
+                            for i in range(1, 6) if _pos(row.get(f'bidPrice{i}')) is not None
                         ],
                         'asks': [
-                            {'price': float(row.get(f'askPrice{i}', 0)), 'volume': float(row.get(f'askVol{i}', 0))}
-                            for i in range(1, 6)
+                            {'price': _pos(row.get(f'askPrice{i}')), 'volume': float(row.get(f'askVol{i}', 0) or 0)}
+                            for i in range(1, 6) if _pos(row.get(f'askPrice{i}')) is not None
                         ],
                         'timestamp': datetime.now()
                     }
@@ -505,19 +537,15 @@ class MiniQMTPlugin(StandardDataSourcePlugin):
             now = datetime.now()
             ttl = timedelta(seconds=self.config.cache_ttl)
 
-            # 清理行情缓存
-            expired_quotes = [
-                symbol for symbol, data in self._quote_cache.items()
-                if now - data.get('timestamp', now) > ttl
-            ]
-            for symbol in expired_quotes:
-                del self._quote_cache[symbol]
-
-            # 清理tick缓存
+            # 清理行情/K线缓存(缺时间戳视为过期)
+            for _cache in (self._quote_cache, self._kline_cache):
+                for _k in [k for k, v in _cache.items()
+                           if not isinstance(v, tuple) or now - v[0] > ttl]:
+                    del _cache[_k]
             for symbol in self._tick_cache:
                 self._tick_cache[symbol] = [
                     tick for tick in self._tick_cache[symbol]
-                    if now - tick.get('timestamp', now) <= ttl
+                    if tick.get('timestamp') and now - tick['timestamp'] <= ttl
                 ]
 
         except Exception as e:
@@ -624,6 +652,7 @@ class MiniQMTPlugin(StandardDataSourcePlugin):
             # 检查连接状态
             if self._xtdata:
                 test_symbol = "000001.SZ"  # 平安银行
+                self._quote_cache.pop(test_symbol, None)  # 探活绕缓存, 陈旧不证健康
                 quote = self.get_realtime_quote(test_symbol)
 
                 if quote:
@@ -739,6 +768,7 @@ class MiniQMTPlugin(StandardDataSourcePlugin):
 
             self._connected = False
             self._is_connected = False
+            self._quote_cache.clear(); self._tick_cache.clear(); self._kline_cache.clear()
             self.logger.info("miniQMT已断开连接")
             return True
 
@@ -773,6 +803,7 @@ class MiniQMTPlugin(StandardDataSourcePlugin):
             return []
 
         except Exception as e:
+            self.last_error = str(e)
             self.logger.error(f"获取资产列表失败: {asset_type}, {market}, {e}")
             return []
 
@@ -787,26 +818,28 @@ class MiniQMTPlugin(StandardDataSourcePlugin):
             # R251 修复: 系统频率 -> xtquant period 转换（xtdata 不识别 'D'/'W'/'M' 等）
             period = self._FREQ_MAP.get(freq, freq)
 
-            cache_key = f"{symbol}_{period}"
-            if cache_key in self._kline_cache:
-                return self._kline_cache[cache_key]
-
+            cache_key = f"{symbol}_{period}_{start_date}_{end_date}_{count}"
+            if self.config.enable_cache and cache_key in self._kline_cache:
+                _fetched, _val = self._kline_cache[cache_key]
+                if (datetime.now() - _fetched).total_seconds() <= self.config.cache_ttl:
+                    return _val.copy()
+                del self._kline_cache[cache_key]
             kline_data = self._xtdata.get_market_data(
-                stock_list=[symbol],
-                period=period,
-                start_time=start_date,
-                end_time=end_date,
-                count=count
-            )
-
-            if kline_data is not None and not kline_data.empty:
-                self._kline_cache[cache_key] = kline_data
-
-            return kline_data if kline_data is not None else pd.DataFrame()
-
-        except Exception as e:
-            self.logger.error(f"获取K线数据失败: {symbol}, {e}")
+                stock_list=[symbol], period=period,
+                start_time=start_date, end_time=end_date, count=count)
+            if isinstance(kline_data, dict):
+                kline_data = kline_data.get(symbol)
+            if kline_data is not None and hasattr(kline_data, 'empty') and not kline_data.empty:
+                if self.config.enable_cache:
+                    self._kline_cache[cache_key] = (datetime.now(), kline_data.copy())
+                self.last_error = None
+                return kline_data.copy()
+            self.last_error = f"miniQMT无K线数据: {symbol}"
             return pd.DataFrame()
+        except Exception as e:
+            self.last_error = str(e)
+            self.logger.error(f"获取K线数据失败: {symbol}, {e}")
+            _df = pd.DataFrame(); _df.attrs['error'] = str(e); return _df
 
     def _internal_get_real_time_quotes(self, symbols: List[str]) -> List[Dict[str, Any]]:
         """内部获取实时行情实现"""
@@ -823,5 +856,6 @@ class MiniQMTPlugin(StandardDataSourcePlugin):
             return quotes
 
         except Exception as e:
+            self.last_error = str(e)
             self.logger.error(f"获取实时行情失败: {e}")
             return []

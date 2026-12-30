@@ -337,10 +337,17 @@ class TencentStockPlugin(IDataSourcePlugin):
                                 params={"code": "sh600519"},
                                 timeout=_REQUEST_TIMEOUT)
             ok = resp.status_code == 200
+            if ok:
+                try:
+                    _payload = resp.json()
+                    _data = _payload.get('data') if isinstance(_payload, dict) else None
+                    ok = bool(_data)
+                except Exception:
+                    ok = False
             self._last_health_ok = ok; self._last_health_time = datetime.now()
             return HealthCheckResult(
                 is_healthy=ok,
-                message="腾讯行情接口可达" if ok else f"腾讯行情接口 HTTP {resp.status_code}",
+                message="腾讯行情接口可达且有数据" if ok else f"腾讯行情接口异常 HTTP {resp.status_code}/空数据",
             )
         except Exception as e:
             self._last_health_ok = False; self._last_health_time = datetime.now()

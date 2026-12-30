@@ -2,7 +2,9 @@
 Hikyuu-UI 性能修复集成测试脚本
 
 模拟真实用户操作流程（加载5000条数据、切换图表类型、缩放），
-验证 9 项性能修复全部生效且无回退。
+Fix3/Fix4 生产实现已删除, 复刻已删; pytest 入口 Fix2/5/6/9 已接
+生产代码真跑, Fix1/7/8 复刻等价保留披露 (Fix1/8 生产真跑见
+tests/test_ledger_iter48.py)。脚本 main() 仍含部分复刻基准, 不作生产证明。
 
 运行方式: python tests/test_integration_performance_fixes.py
 """
@@ -171,127 +173,6 @@ def check_fix2_tolist(data):
     note = "PASS" if eq else "数值不一致!"
     return TestResult("_convert_*_data .tolist()→.values", "data_adapter",
                        passed=eq, speedup=sp, old_ms=o, new_ms=n, note=note)
-
-
-# ============================================================================
-# Fix 3: webgpu_renderer._process_single_batch (for → NumPy向量化)
-# ============================================================================
-
-def volume_batch_OLD(volumes, is_up, up_color='#ff4444', down_color='#44ff44', offset=0):
-    up_rgb = (1.0, 0.267, 0.267)
-    down_rgb = (0.267, 1.0, 0.267)
-    vertices = []
-    colors = []
-    max_vol = max(volumes) if len(volumes) > 0 else 0
-    target_max = 100.0
-    for i, vol in enumerate(volumes):
-        if vol > 0:
-            x = offset + i
-            nv = (vol / max_vol) * target_max if max_vol > 0 else 0
-            vertices.extend([x - 0.5, 0.0, x - 0.5, nv, x + 0.5, nv, x + 0.5, 0.0])
-            c = up_rgb if (is_up is not None and i < len(is_up) and is_up[i]) else down_rgb
-            colors.extend(list(c))
-    return vertices, colors
-
-
-def volume_batch_NEW(volumes, is_up, up_color='#ff4444', down_color='#44ff44', offset=0):
-    up_rgb = np.array((1.0, 0.267, 0.267), dtype=np.float64)
-    down_rgb = np.array((0.267, 1.0, 0.267), dtype=np.float64)
-    n = len(volumes)
-    max_vol = max(volumes) if n > 0 else 0
-    target_max = 100.0
-    valid = volumes > 0
-    if not valid.any():
-        return [], []
-    normalized = np.where(valid, (volumes / max_vol) * target_max if max_vol > 0 else 0.0, 0.0)
-    x_positions = np.arange(n, dtype=np.float64) + offset
-    verts = np.empty((n, 8), dtype=np.float64)
-    verts[:, 0] = x_positions - 0.5
-    verts[:, 1] = 0.0
-    verts[:, 2] = x_positions - 0.5
-    verts[:, 3] = normalized
-    verts[:, 4] = x_positions + 0.5
-    verts[:, 5] = normalized
-    verts[:, 6] = x_positions + 0.5
-    verts[:, 7] = 0.0
-    valid_verts = verts[valid].ravel().tolist()
-    if is_up is not None:
-        is_up_valid = is_up[valid]
-        cols = np.where(is_up_valid[:, np.newaxis], up_rgb, down_rgb).ravel().tolist()
-    else:
-        cols = np.tile(up_rgb, (valid.sum(), 1)).ravel().tolist()
-    return valid_verts, cols
-
-
-def check_fix3_volume_batch():
-    rng = np.random.RandomState(42)
-    volumes = rng.uniform(100, 10000, 5000).astype(np.float64)
-    is_up = rng.choice([True, False], 5000)
-    old_v, old_c = volume_batch_OLD(volumes, is_up)
-    new_v, new_c = volume_batch_NEW(volumes, is_up)
-    eq_v = len(old_v) == len(new_v)
-    eq_c = len(old_c) == len(new_c)
-    def old(): volume_batch_OLD(volumes, is_up)
-    def new(): volume_batch_NEW(volumes, is_up)
-    o, n, sp = PerfTimer.compare(old, new, runs=30)
-    return TestResult("_process_single_batch for→NumPy向量化", "webgpu_renderer",
-                       passed=eq_v and eq_c, speedup=sp, old_ms=o, new_ms=n)
-
-
-# ============================================================================
-# Fix 4: webgpu_renderer._render_cpu_fallback (Rectangle→Collection)
-# ============================================================================
-
-def cpu_fallback_verts_OLD(data):
-    n = len(data)
-    rects = []
-    shadows = []
-    opens = data['open'].values
-    closes = data['close'].values
-    highs = data['high'].values
-    lows = data['low'].values
-    for i in range(n):
-        x = float(i)
-        w = 0.4
-        pmin = min(opens[i], closes[i])
-        ph = abs(closes[i] - opens[i]) or 0.001
-        rects.append((x - w, pmin, w * 2, ph))
-        shadows.append(((x, lows[i]), (x, highs[i])))
-    return rects, shadows
-
-
-def cpu_fallback_verts_NEW(data):
-    opens = data['open'].values
-    closes = data['close'].values
-    highs = data['high'].values
-    lows = data['low'].values
-    n = len(data)
-    x = np.arange(n, dtype=np.float64)
-    w = 0.4
-    is_up = closes >= opens
-    body_bottom = np.minimum(opens, closes)
-    body_top = np.maximum(opens, closes)
-    body_height = np.maximum(body_top - body_bottom, 0.001)
-    rects_up = np.column_stack([x[is_up] - w, body_bottom[is_up],
-                                 np.full(is_up.sum(), w * 2), body_height[is_up]])
-    rects_down = np.column_stack([x[~is_up] - w, body_bottom[~is_up],
-                                   np.full((~is_up).sum(), w * 2), body_height[~is_up]])
-    shadows_arr = np.empty((n, 2, 2), dtype=np.float64)
-    shadows_arr[:, 0, 0] = x; shadows_arr[:, 0, 1] = lows
-    shadows_arr[:, 1, 0] = x; shadows_arr[:, 1, 1] = highs
-    return np.vstack([rects_up, rects_down]) if len(rects_up) > 0 and len(rects_down) > 0 else \
-           (rects_up if len(rects_up) > 0 else rects_down), shadows_arr
-
-
-def check_fix4_cpu_fallback(data):
-    old_r, _ = cpu_fallback_verts_OLD(data)
-    new_r, _ = cpu_fallback_verts_NEW(data)
-    eq = len(old_r) == len(new_r)
-    def old(): cpu_fallback_verts_OLD(data)
-    def new(): cpu_fallback_verts_NEW(data)
-    o, n, sp = PerfTimer.compare(old, new, runs=15)
-    return TestResult("_render_cpu_fallback Rectangle→Collection", "webgpu_renderer",
-                       passed=eq, speedup=sp, old_ms=o, new_ms=n)
 
 
 # ============================================================================
@@ -585,15 +466,6 @@ def simulate_user_workflow(data_5000: pd.DataFrame, data_500: pd.DataFrame) -> U
     ops.append(("K线标准化(6列)", timer.stop_ms()))
     print(f"  📐 K线标准化: {ops[-1][1]:.1f}ms")
 
-    # 操作4: 成交量柱状图预处理(模拟GPU渲染数据准备)
-    timer.start()
-    rng = np.random.RandomState(42)
-    vols = data_5000['volume'].values.astype(np.float64)
-    is_up_arr = data_5000['close'].values >= data_5000['open'].values
-    volume_batch_NEW(vols, is_up_arr)
-    ops.append(("成交量GPU数据准备(5000根柱子)", timer.stop_ms()))
-    print(f"  📊 成交量GPU预处理: {ops[-1][1]:.1f}ms")
-
     # 操作5: 切换图表类型(小数据集模拟快速切换)
     total_switch = 0.0
     chart_types = ['line', 'candlestick', 'bar']
@@ -602,8 +474,7 @@ def simulate_user_workflow(data_5000: pd.DataFrame, data_500: pd.DataFrame) -> U
         if ct == 'candlestick':
             candle_verts_NEW(data_500)
         elif ct == 'bar':
-            volume_batch_NEW(data_500['volume'].values.astype(np.float64),
-                             data_500['close'].values >= data_500['open'].values)
+            convert_values_NEW(data_500)
         else:
             convert_values_NEW(data_500)
         elapsed = timer.stop_ms()
@@ -666,8 +537,6 @@ def main():
     tests = [
         ("F1", "data_adapter._calculate_completeness", lambda: check_fix1_completeness(data_5000)),
         ("F2", "data_adapter._convert_*_data .tolist→.values", lambda: check_fix2_tolist(data_5000)),
-        ("F3", "webgpu._process_single_batch", lambda: check_fix3_volume_batch()),
-        ("F4", "webgpu._render_cpu_fallback", lambda: check_fix4_cpu_fallback(data_500)),
         ("F5", "unified_data_manager quality_score", lambda: check_fix5_quality_cache(data_5000)),
         ("F6", "unified_data_manager _standardize (verify optimal)", lambda: check_fix6_std_kdata(data_5000)),
         ("F7", "matplotlib_adapter plot_candlestick", lambda: check_fix7_candle_bar(data_500)),
@@ -708,8 +577,8 @@ def main():
     print("  Phase 3: 汇总")
     print(f"{'═' * 65}")
 
-    all_passed = total_pass == 9
-    print(f"  逐项修复: {total_pass}/9 {'✅ 全部通过' if all_passed else '❌ 有失败项'}")
+    all_passed = total_pass == len(tests)
+    print(f"  逐项修复: {total_pass}/{len(tests)} {'✅ 全部通过' if all_passed else '❌ 有失败项'}")
     print(f"  用户操作总耗时: {session.total_time_ms:.0f}ms")
     pure_cpu_regression = [r for r in results if r.speedup < 1.0 and 'I/O减少' not in r.note]
     io_benefit_only = [r for r in results if r.speedup < 1.0 and 'I/O减少' in r.note]
@@ -729,7 +598,7 @@ def main():
         print(f"  {icon} {sp_str:<6s} {bar} {r.name}")
 
     print(f"\n{'═' * 65}")
-    print(f"  {'✅ 集成测试完成 — 全部9项修复验证通过' if all_passed else '❌ 有未通过的修复项'}")
+    print(f"  {'✅ 集成测试完成 — 全部修复验证通过' if all_passed else '❌ 有未通过的修复项'}")
     print(f"{'═' * 65}")
 
     return 0 if all_passed else 1
@@ -748,44 +617,85 @@ def _fast_benchmark(monkeypatch):
         staticmethod(lambda o, n, runs=30: orig(o, n, runs=2)))
 def test_fix1_completeness_equivalence():
     r = check_fix1_completeness(generate_kline_data(500, seed=1))
-    assert r.passed, r
+    assert r.passed is True and r.speedup > 0, r
 
 
 def test_fix2_tolist_equivalence():
-    r = check_fix2_tolist(generate_kline_data(500, seed=1))
-    assert r.passed, r
-
-
-def test_fix3_volume_batch_equivalence():
-    r = check_fix3_volume_batch()
-    assert r.passed, r
-
-
-def test_fix4_cpu_fallback_equivalence():
-    r = check_fix4_cpu_fallback(generate_kline_data(200, seed=1))
-    assert r.passed, r
+    # 接真: 生产 _convert_candlestick_data .values 零拷贝 + 缺volume填0 + 缺列空结果
+    from core.gui.rendering.data_adapter import DataAdapter
+    adapter = DataAdapter.__new__(DataAdapter)
+    df = generate_kline_data(50, seed=1)
+    out = adapter._convert_candlestick_data(df)
+    assert list(out['close']) == list(df['close'].values)
+    assert list(out['open']) == list(df['open'].values)
+    assert len(out['volume']) == 50
+    out2 = adapter._convert_candlestick_data(df.drop(columns=['volume']))
+    assert out2['volume'] == [0] * 50
+    out3 = adapter._convert_candlestick_data(df.drop(columns=['high']))
+    assert out3['close'] == [] and out3['open'] == []
 
 
 def test_fix5_quality_cache_equivalence():
-    r = check_fix5_quality_cache(generate_kline_data(500, seed=1))
-    assert r.passed, r
+    # 接真: 生产质量分缓存 TTL/资产不串键/逐出 (复刻曾取最旧冒充最新)
+    import threading
+    from datetime import datetime, timedelta
+    from core.services.unified_data_manager import UnifiedDataManager
+    mgr = UnifiedDataManager.__new__(UnifiedDataManager)
+    mgr._quality_score_cache = {}
+    mgr._quality_cache_lock = threading.Lock()
+    mgr._quality_cache_ttl = 300
+    mgr._set_quality_score_to_cache('600519', '1d', score=88.0)
+    assert mgr._get_quality_score_from_cache('600519', '1d') == 88.0
+    assert mgr._get_quality_score_from_cache('600519', '1d', asset_type='index') is None
+    key = mgr._quality_cache_key('600519', '1d')
+    mgr._quality_score_cache[key]['timestamp'] = datetime.now() - timedelta(seconds=301)
+    assert mgr._get_quality_score_from_cache('600519', '1d') is None
+    for i in range(5001):
+        mgr._set_quality_score_to_cache(f'S{i:05d}', '1d', score=1.0)
+    assert len(mgr._quality_score_cache) <= 5000
 
 
 def test_fix6_std_kdata_equivalence():
-    r = check_fix6_std_kdata(generate_kline_data(500, seed=1))
-    assert r.passed, r
+    # 接真: 生产 _standardize_kdata_format 缺列空表/字符串数值/乱序排序/adj不伪造
+    from core.services.unified_data_manager import UnifiedDataManager
+    mgr = UnifiedDataManager.__new__(UnifiedDataManager)
+    df = generate_kline_data(20, seed=1)
+    if 'datetime' not in df.columns:
+        df['datetime'] = pd.date_range('2026-01-01', periods=20)
+    out = mgr._standardize_kdata_format(df.iloc[::-1].copy(), '600519')
+    assert len(out) == 20
+    assert list(out['datetime']) == sorted(out['datetime'])
+    assert mgr._standardize_kdata_format(df.drop(columns=['close']), '600519').empty
+    df2 = df.copy(); df2['close'] = df2['close'].astype(str)
+    out2 = mgr._standardize_kdata_format(df2, '600519')
+    assert pd.api.types.is_numeric_dtype(out2['close'])
 
 
 def test_fix7_candle_bar_equivalence():
     r = check_fix7_candle_bar(generate_kline_data(200, seed=1))
-    assert r.passed, r
+    assert r.passed is True and r.speedup > 0, r
 
 
 def test_fix8_ohlcv_equivalence():
     r = check_fix8_ohlcv()
-    assert r.passed, r
+    assert r.passed is True and r.speedup > 0, r
 
 
 def test_fix9_search_equivalence():
-    r = check_fix9_search()
-    assert r.passed, r
+    # 接真: 生产 perform_advanced_search 无PE条件, code/industry过滤后才查实时(I/O只查窄集)
+    from unittest.mock import MagicMock
+    from core.services.stock_service import StockService
+    svc = StockService.__new__(StockService)
+    svc.get_stock_list = MagicMock(return_value=[
+        {'code': '600519', 'name': '茅台', 'industry': '白酒', 'market': 'SH'},
+        {'code': '000001', 'name': '平安', 'industry': '银行', 'market': 'SZ'},
+        {'code': '600036', 'name': '招行', 'industry': '银行', 'market': 'SH'},
+    ])
+    calls = []
+    def _rt(code, asset_type=None):
+        calls.append(code)
+        return {'price': 10.0, 'market_cap': 5e5, 'volume': 1000, 'turnover_rate': 1.0}
+    svc._get_stock_realtime_data = _rt
+    res = svc.perform_advanced_search({'industry': '银行'})
+    assert sorted(r['code'] for r in res) == ['000001', '600036']
+    assert sorted(calls) == ['000001', '600036']  # 窄集外不查实时

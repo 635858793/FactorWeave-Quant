@@ -743,7 +743,8 @@ class TradingPanel(QWidget):
         try:
             monitor = self._resolve_position_risk_monitor()
             if monitor is None:
-                return {'long': 0.0, 'short': 0.0, 'net': 0.0}
+                return {'long': None, 'short': None, 'net': None,
+                        'assessed': False, 'error': 'monitor_unavailable'}
 
             from core.trading_engine import PositionType
 
@@ -767,6 +768,7 @@ class TradingPanel(QWidget):
                             account_positions = account_manager.get_account_positions(account_id)
                     except Exception as e:
                         logger.warning(f"AccountManager 持仓查询失败, 回退内存持仓: {e}")
+                        self._exposure_query_error = str(e)
 
             if account_positions:
                 for p in account_positions:
@@ -785,25 +787,33 @@ class TradingPanel(QWidget):
                         position_type=PositionType.LONG))
 
             if not positions:
-                return {'long': 0.0, 'short': 0.0, 'net': 0.0}
+                if getattr(self, '_exposure_query_error', None):
+                    return {'long': None, 'short': None, 'net': None,
+                            'assessed': False, 'error': self._exposure_query_error}
+                return {'long': 0.0, 'short': 0.0, 'net': 0.0, 'assessed': True}
 
+            self._exposure_query_error = None
             return monitor.calculate_exposure(positions)
         except Exception as e:
             logger.warning(f"敞口计算失败: {e}")
-            return {'long': 0.0, 'short': 0.0, 'net': 0.0}
+            return {'long': None, 'short': None, 'net': None,
+                    'assessed': False, 'error': str(e)}
 
     def _compute_exposure_display(self) -> str:
         """R271: 资金管理生产消费点 — calculate_exposure 多空敞口市值展示 (文本格式保持 R271)。"""
         result = self._compute_exposure()
+        if result.get('assessed') is False or result.get('net') is None:
+            return "多: 未知 / 空: 未知 / 净: 未知(敞口未评估)"
         if not (result.get('long') or result.get('short') or result.get('net')):
             return "多: -- / 空: -- / 净: --"
         return (f"多: ¥{result.get('long', 0.0):,.0f} / "
                 f"空: ¥{result.get('short', 0.0):,.0f} / "
                 f"净: ¥{result.get('net', 0.0):,.0f}")
 
-    def _compute_net_exposure(self) -> float:
-        """R272: 净敞口市值 (供敞口预警: 净敞口/总资产比例判断)。"""
-        return float(self._compute_exposure().get('net', 0.0) or 0.0)
+    def _compute_net_exposure(self):
+        """净敞口市值;未评估返 None,预警层不得按0放行。"""
+        _net = self._compute_exposure().get('net')
+        return None if _net is None else float(_net)
 
     @pyqtSlot()
     def _on_suggest_sell_quantity_clicked(self) -> None:
@@ -1360,7 +1370,10 @@ class TradingPanel(QWidget):
                 total_assets = getattr(self._portfolio, 'available_cash', None) or 0
             total_assets = float(total_assets)
             net_exposure = self._compute_net_exposure()
-            if total_assets > 0 and abs(net_exposure) / total_assets > _EXPOSURE_WARN_RATIO:
+            if net_exposure is None:
+                self.exposure_label.setStyleSheet("color: #e67e22; font-weight: bold;")
+                self.exposure_label.setToolTip("敞口未评估(持仓查询/计算失败),不得按无敞口放行")
+            elif total_assets > 0 and abs(net_exposure) / total_assets > _EXPOSURE_WARN_RATIO:
                 self.exposure_label.setStyleSheet("color: #e74c3c; font-weight: bold;")
                 self.exposure_label.setToolTip(
                     f"净敞口 ¥{net_exposure:,.0f} 占总资产比例 "
@@ -1471,6 +1484,7 @@ class TradingPanel(QWidget):
                                 positions = [_position_to_render_row(p) for p in am_positions]
                     except Exception as e:
                         logger.warning(f"AccountManager 持仓查询失败, 回退内存持仓: {e}")
+                        self._positions_query_error = str(e)
                         positions = None
 
             # 数据源2 (回退): TradingService 内存持仓
@@ -1591,6 +1605,7 @@ class TradingPanel(QWidget):
         """
         try:
             core_orders = None
+            order_service = None
             if hasattr(self, '_service_container') and self._service_container is not None:
                 try:
                     from core.trading.order_service import OrderService
@@ -1616,6 +1631,9 @@ class TradingPanel(QWidget):
                     logger.warning(f"解析 OrderService 失败, 回退内存成交历史路径: {e}")
                     core_orders = None
 
+            if core_orders is not None and getattr(order_service, 'last_query_error', None) if order_service is not None else None:
+                logger.warning(f"OrderService 查询异常, 不以空结果冒充无成交: {order_service.last_query_error}")
+                core_orders = None
             if core_orders is not None and len(core_orders) > 0:
                 self._render_core_history(core_orders)
                 return

@@ -12,7 +12,7 @@ from optimization.version_manager import VersionManager
 from optimization.algorithm_optimizer import AlgorithmOptimizer, OptimizationConfig, PerformanceEvaluator
 import time
 import threading
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor, as_completed, wait, FIRST_COMPLETED
 from typing import Dict, List, Any, Optional, Callable
 from datetime import datetime, timedelta
 from dataclasses import dataclass
@@ -130,7 +130,11 @@ class AlgorithmAutoTuner:
 
         # 评估所有形态的当前性能
         pattern_names = self._get_all_pattern_names()
+        if not pattern_names:
+            return {"status": "unknown", "message": "形态列表为空/获取失败,未评估不得报达标",
+                    "performance_scores": {}, "error": getattr(self, 'last_pattern_list_error', None)}
         performance_scores = {}
+        _eval_errors = {}
 
         logger.info("评估当前性能...")
         for pattern_name in pattern_names:
@@ -139,15 +143,16 @@ class AlgorithmAutoTuner:
                     pattern_name, count=3)
                 metrics = self.evaluator.evaluate_algorithm(
                     pattern_name, test_datasets)
+                if (getattr(metrics, 'metadata', None) or {}).get('source') == 'no_data':
+                    _eval_errors[pattern_name] = 'no_data'
+                    continue  # 未评估不以0分参与最差排序
                 performance_scores[pattern_name] = metrics.overall_score
 
                 if self.debug_mode:
                     logger.info(f"  {pattern_name}: {metrics.overall_score:.3f}")
 
             except Exception as e:
-                if self.debug_mode:
-                    logger.info(f"  {pattern_name}: 评估失败 - {e}")
-                performance_scores[pattern_name] = 0.0
+                _eval_errors[pattern_name] = str(e)
 
         # 识别需要优化的形态
         patterns_to_optimize = [
@@ -158,11 +163,12 @@ class AlgorithmAutoTuner:
         logger.info(f"识别到 {len(patterns_to_optimize)} 个需要优化的形态")
 
         if not patterns_to_optimize:
-            return {
-                "status": "no_optimization_needed",
-                "message": "所有形态性能都达到阈值要求",
-                "performance_scores": performance_scores
-            }
+            if _eval_errors or not performance_scores:
+                return {"status": "unknown", "message": "部分/全部形态未评估,不得报达标",
+                        "performance_scores": performance_scores, "eval_errors": _eval_errors}
+            return {"status": "no_optimization_needed",
+                    "message": "所有形态性能都达到阈值要求",
+                    "performance_scores": performance_scores}
 
         # 按性能分数排序，优先优化性能最差的
         patterns_to_optimize.sort(key=lambda x: performance_scores[x])
@@ -208,67 +214,58 @@ class AlgorithmAutoTuner:
         self.is_running = True
         results = []
 
+        total_tasks = len(self.task_queue)
+        failed_count = 0
         try:
-            # 提交任务到线程池
+            # 动态补位:as_completed 是快照语义,迭代中塞新 future
+            # 不会被等待,第二波任务此前被静默丢弃却报完成
+            pending = list(self.task_queue)
             future_to_task = {}
 
-            for task in self.task_queue[:self.max_workers]:  # 限制并发数
+            def _submit(task):
                 future = self.executor.submit(self._run_single_task, task)
                 future_to_task[future] = task
                 task.status = "running"
                 task.start_time = datetime.now()
                 self.running_tasks[task.pattern_name] = task
 
-            # 等待任务完成
-            for future in as_completed(future_to_task):
-                task = future_to_task[future]
+            while pending and len(future_to_task) < self.max_workers:
+                _submit(pending.pop(0))
 
-                try:
-                    result = future.result()
-                    task.result = result
-                    task.status = "completed"
-                    task.end_time = datetime.now()
-                    results.append(result)
-
-                    if self.debug_mode:
-                        logger.info(f" 任务完成: {task.pattern_name}")
-
-                    # 调用完成回调
-                    if self.completion_callback:
-                        self.completion_callback(task)
-
-                except Exception as e:
-                    task.error_message = str(e)
-                    task.status = "failed"
-                    task.end_time = datetime.now()
-
-                    if self.debug_mode:
+            while future_to_task:
+                done, _ = wait(list(future_to_task), return_when=FIRST_COMPLETED)
+                for future in done:
+                    task = future_to_task.pop(future)
+                    try:
+                        result = future.result()
+                        task.result = result
+                        task.status = "completed"
+                        task.end_time = datetime.now()
+                        results.append(result)
+                        if self.completion_callback:
+                            self.completion_callback(task)
+                    except Exception as e:
+                        failed_count += 1
+                        task.error_message = str(e)
+                        task.status = "failed"
+                        task.end_time = datetime.now()
                         logger.info(f" 任务失败: {task.pattern_name} - {e}")
-
-                # 移除运行中的任务
-                if task.pattern_name in self.running_tasks:
-                    del self.running_tasks[task.pattern_name]
-
-                # 添加到完成列表
-                self.completed_tasks.append(task)
-
-                # 启动下一个任务（如果有）
-                remaining_tasks = [
-                    t for t in self.task_queue if t.status == "pending"]
-                if remaining_tasks and len(self.running_tasks) < self.max_workers:
-                    next_task = remaining_tasks[0]
-                    future = self.executor.submit(
-                        self._run_single_task, next_task)
-                    future_to_task[future] = next_task
-                    next_task.status = "running"
-                    next_task.start_time = datetime.now()
-                    self.running_tasks[next_task.pattern_name] = next_task
+                    self.running_tasks.pop(task.pattern_name, None)
+                    self.completed_tasks.append(task)
+                while pending and len(future_to_task) < self.max_workers:
+                    _submit(pending.pop(0))
 
         finally:
             self.is_running = False
             self.task_queue.clear()
+            self.last_batch_summary = {
+                'total': total_tasks, 'completed': len(results),
+                'failed': failed_count,
+                'dropped': total_tasks - len(results) - failed_count,
+                'partial': len(results) < total_tasks,
+            }
 
-        logger.info(f" 批量优化完成，成功 {len(results)} 个任务")
+        logger.info(f" 批量优化完成，成功 {len(results)}/{total_tasks} 个任务, 失败 {failed_count}")
         return results
 
     def _run_single_task(self, task: TuningTask) -> Dict[str, Any]:
@@ -303,12 +300,9 @@ class AlgorithmAutoTuner:
         if schedule_time <= datetime.now():
             raise ValueError("调度时间必须在未来")
 
-        # 保存到数据库
-        conn = self.db_manager.db_path
-        # 这里可以实现定时任务的数据库存储
-
-        logger.info(f"[TIME] 已调度优化任务: {pattern_name} 在 {schedule_time}")
-        return True
+        logger.error("schedule_optimization未实现落库/定时,拒绝假调度")
+        self.last_schedule_error = 'not_implemented'
+        return False
 
     def get_optimization_status(self) -> Dict[str, Any]:
         """获取优化状态"""
@@ -324,7 +318,8 @@ class AlgorithmAutoTuner:
                 active_count = len(
                     [f for f in self.optimization_futures if not f.done()])
                 completed_count = len(
-                    [f for f in self.optimization_futures if f.done() and not f.exception()])
+                    [f for f in self.optimization_futures if f.done() and not f.exception()
+                     and not (isinstance(f.result(), dict) and f.result().get('status') in ('failed','error','unknown'))])
                 failed_count = len(
                     [f for f in self.optimization_futures if f.done() and f.exception()])
 
@@ -396,8 +391,8 @@ class AlgorithmAutoTuner:
             patterns = self.pattern_manager.get_all_patterns()
             return [p.english_name for p in patterns if p.is_active]
         except Exception as e:
-            if self.debug_mode:
-                logger.info(f"获取形态列表失败: {e}")
+            self.last_pattern_list_error = str(e)
+            logger.error(f"获取形态列表失败: {e}")
             return []
 
     def _create_smart_configs(self, patterns: List[str],

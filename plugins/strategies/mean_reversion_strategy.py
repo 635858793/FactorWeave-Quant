@@ -155,6 +155,7 @@ class MeanReversionStrategyPlugin(IStrategyPlugin):
     
     def generate_signals(self, market_data, context: StrategyContext) -> List[Signal]:
         if not self._initialized or self._config is None:
+            self.last_signal_error = 'strategy_not_initialized'
             return []
         
         try:
@@ -166,14 +167,16 @@ class MeanReversionStrategyPlugin(IStrategyPlugin):
             
             if len(df) < self._config.min_periods:
                 self.logger.warning(f"数据不足，需要至少 {self._config.min_periods} 个周期")
+                self.last_signal_error = 'insufficient_data'
                 return []
             
             signals = self._generate_signals_vectorized(df, market_data)
-            
+            self.last_signal_error = None
             return signals
             
         except Exception as e:
             self.logger.error(f"均值回归策略信号生成失败: {e}")
+            self.last_signal_error = str(e)
             return []
 
     def _generate_signals_vectorized(

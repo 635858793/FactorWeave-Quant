@@ -877,16 +877,25 @@ class TaskSchedulerControl(QWidget):
         self.queue_length_label.setText(str(pending_tasks))
 
         try:
-            import psutil
+            import psutil, time as _t
             self.cpu_progress.setValue(int(psutil.cpu_percent(interval=0)))
+            self.cpu_progress.setFormat("%p%")
             self.memory_progress.setValue(int(psutil.virtual_memory().percent))
+            self.memory_progress.setFormat("%p%")
             net_io = psutil.net_io_counters()
-            self.network_progress.setValue(min(100, int((net_io.bytes_sent + net_io.bytes_recv) / (1024 * 1024))))
+            _now = _t.time(); _total = net_io.bytes_sent + net_io.bytes_recv
+            _prev = getattr(self, '_net_prev', None)
+            self._net_prev = (_now, _total)
+            if _prev and _now > _prev[0]:
+                _mbps = max(0.0, (_total - _prev[1]) / (_now - _prev[0]) / (1024 * 1024))
+                self.network_progress.setValue(min(100, int(_mbps)))
+                self.network_progress.setFormat(f"{_mbps:.2f} MB/s")
+            else:
+                self.network_progress.setValue(0); self.network_progress.setFormat("采样中")
         except Exception:
             logger.warning("psutil不可用，资源使用情况无法获取")
-            self.cpu_progress.setValue(0)
-            self.memory_progress.setValue(0)
-            self.network_progress.setValue(0)
+            for _bar in (self.cpu_progress, self.memory_progress, self.network_progress):
+                _bar.setValue(0); _bar.setFormat("不可用")
 
 
 if __name__ == "__main__":

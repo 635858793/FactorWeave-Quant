@@ -285,10 +285,17 @@ def test_account_models():
 
 
 def test_order_executor():
-    # N4: 数据返回值改断言(原函数改 _check_* 供脚本调用)
+    # 真强化:无注册账号时任何 account_id 解析必须 fail-closed 返回 None,
+    # 不得落到他人/默认账户(串户);原弱断言 len(result) 被 TypeError 吞掉恒绿。
     result = _check_order_executor()
-    assert result is not None
-    try:
-        assert len(result) > 0
-    except TypeError:
-        pass
+    assert isinstance(result, OrderExecutor)
+    for aid in ("STOCK_001", "default", "NOPE_999", None):
+        order = Order(
+            order_id="ORDER_T", strategy_id="manual",
+            asset_type=AssetType.STOCK_A, stock_code="000001",
+            order_type=OrderType.BUY, order_category=OrderCategory.LIMIT,
+            order_price=10.0, order_quantity=100,
+            order_status=OrderStatus.PENDING,
+            create_time=datetime.now(), update_time=datetime.now(),
+            account_id=aid)
+        assert result._resolve_account_for_order(order) is None

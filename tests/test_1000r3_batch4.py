@@ -18,12 +18,27 @@ def test_per_bar_data_source_preserved():
 
 
 def test_specified_source_no_exact_match_fails_closed():
-    # 子串/显示名猜测必须失败, 禁止静默换源
-    import inspect
-    from core.services import uni_plugin_data_manager as m
-    src = inspect.getsource(m.UniPluginDataManager._execute_data_request)
-    assert "拒绝静默换源" in src
-    assert "data_source_lower in plugin_name" not in src
+    # 子串猜测必须失败,禁止静默换源:真跑_execute_data_request
+    from types import SimpleNamespace
+    from core.plugin_types import AssetType, DataType
+    from core.services.uni_plugin_data_manager import (
+        RequestContext, UniPluginDataManager)
+    mgr = UniPluginDataManager.__new__(UniPluginDataManager)
+    mgr.stats = {"total_requests": 0, "cache_hits": 0, "failed_requests": 0, "successful_requests": 0}
+    mgr._update_avg_response_time = lambda t: None
+    mgr._generate_cache_key = lambda *a, **k: "k"
+    mgr._get_from_cache = lambda k: None
+    plugin = SimpleNamespace(
+        plugin_info=SimpleNamespace(name="sina_plugin", chinese_name="新浪"),
+        name="sina_plugin")
+    mgr.plugin_center = SimpleNamespace(
+        data_source_plugins={"sina_plugin": plugin},
+        get_available_plugins=lambda *a: ["sina_plugin"],
+        get_plugin=lambda pid: plugin)
+    ctx = RequestContext(asset_type=AssetType.STOCK_A,
+                         data_type=DataType.HISTORICAL_KLINE, symbol="600519")
+    with pytest.raises(RuntimeError, match="拒绝静默换源"):
+        mgr._execute_data_request(ctx, "get_kline_data", data_source="sina")
 
 
 def test_import_task_config_plugin_id_field():

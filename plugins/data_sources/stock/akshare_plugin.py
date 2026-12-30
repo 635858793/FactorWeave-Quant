@@ -342,17 +342,17 @@ class AKSharePlugin(IDataSourcePlugin):
                 lambda row: {
                     'sector_code': f'AK_{int(row.name) + 1:03d}',
                     'sector_name': str(row.get('名称', '')),
-                    'change_percent': self._safe_float(row.get('今日涨跌幅', 0)),
-                    'main_net_inflow': self._safe_float(row.get('今日主力净流入-净额', 0)),
-                    'main_net_inflow_pct': self._safe_float(row.get('今日主力净流入-净占比', 0)),
-                    'super_large_net_inflow': self._safe_float(row.get('今日超大单净流入-净额', 0)),
-                    'super_large_net_inflow_pct': self._safe_float(row.get('今日超大单净流入-净占比', 0)),
-                    'large_net_inflow': self._safe_float(row.get('今日大单净流入-净额', 0)),
-                    'large_net_inflow_pct': self._safe_float(row.get('今日大单净流入-净占比', 0)),
-                    'medium_net_inflow': self._safe_float(row.get('今日中单净流入-净额', 0)),
-                    'medium_net_inflow_pct': self._safe_float(row.get('今日中单净流入-净占比', 0)),
-                    'small_net_inflow': self._safe_float(row.get('今日小单净流入-净额', 0)),
-                    'small_net_inflow_pct': self._safe_float(row.get('今日小单净流入-净占比', 0)),
+                    'change_percent': self._safe_float(row.get('今日涨跌幅')),
+                    'main_net_inflow': self._safe_float(row.get('今日主力净流入-净额')),
+                    'main_net_inflow_pct': self._safe_float(row.get('今日主力净流入-净占比')),
+                    'super_large_net_inflow': self._safe_float(row.get('今日超大单净流入-净额')),
+                    'super_large_net_inflow_pct': self._safe_float(row.get('今日超大单净流入-净占比')),
+                    'large_net_inflow': self._safe_float(row.get('今日大单净流入-净额')),
+                    'large_net_inflow_pct': self._safe_float(row.get('今日大单净流入-净占比')),
+                    'medium_net_inflow': self._safe_float(row.get('今日中单净流入-净额')),
+                    'medium_net_inflow_pct': self._safe_float(row.get('今日中单净流入-净占比')),
+                    'small_net_inflow': self._safe_float(row.get('今日小单净流入-净额')),
+                    'small_net_inflow_pct': self._safe_float(row.get('今日小单净流入-净占比')),
                     'top_stock': str(row.get('今日主力净流入最大股', '')),
                     'timestamp': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
                     'data_source': 'akshare'
@@ -383,19 +383,17 @@ class AKSharePlugin(IDataSourcePlugin):
                 raise PluginConnectionError(f"数据源连接失败: {e}") from e
             return pd.DataFrame()
 
-    def _safe_float(self, value) -> float:
-        """安全转换为浮点数"""
+    def _safe_float(self, value):
+        """安全转换为浮点数;缺失/不可解析=NaN不编造0中性资金流"""
         try:
             if value is None or value == '':
-                return 0.0
-
-            # 处理百分号
+                return float('nan')
             if isinstance(value, str) and '%' in value:
                 value = value.replace('%', '')
-
-            return float(value)
+            v = float(value)
+            return v if v == v and abs(v) != float('inf') else float('nan')
         except (ValueError, TypeError):
-            return 0.0
+            return float('nan')
 
     def _is_cache_valid(self) -> bool:
         """检查缓存是否有效"""
@@ -698,10 +696,10 @@ class AKSharePlugin(IDataSourcePlugin):
 
             # 检查缓存
             cache_key = f"fundamental_{symbol}"
-            if self._is_cache_valid() and hasattr(self, 'cached_fundamental_data'):
-                if cache_key in self.cached_fundamental_data:
-                    self.logger.debug(f"使用缓存的基本面数据: {symbol}")
-                    return self.cached_fundamental_data[cache_key]
+            if hasattr(self, 'cached_fundamental_data') and cache_key in self.cached_fundamental_data:
+                _data, _ts = self.cached_fundamental_data[cache_key]
+                if (datetime.now() - _ts).total_seconds() < getattr(self, 'cache_duration', 3600):
+                    return _data
 
             self.logger.info(f"从AKShare获取股票 {symbol} 的基本面数据...")
 
@@ -727,7 +725,7 @@ class AKSharePlugin(IDataSourcePlugin):
                             fundamental_data['total_shares'] = float(info_dict['总股本'])
                         except (ValueError, TypeError):
                             self.logger.warning(f"无法解析总股本: {info_dict['总股本']}")
-                            fundamental_data['total_shares'] = 0.0
+                            fundamental_data['total_shares'] = None
 
                     # 提取流通股本
                     if '流通股' in info_dict:
@@ -735,21 +733,21 @@ class AKSharePlugin(IDataSourcePlugin):
                             fundamental_data['circulating_shares'] = float(info_dict['流通股'])
                         except (ValueError, TypeError):
                             self.logger.warning(f"无法解析流通股: {info_dict['流通股']}")
-                            fundamental_data['circulating_shares'] = 0.0
+                            fundamental_data['circulating_shares'] = None
 
                     # 提取总市值
                     if '总市值' in info_dict:
                         try:
                             fundamental_data['total_market_cap'] = float(info_dict['总市值'])
                         except (ValueError, TypeError):
-                            fundamental_data['total_market_cap'] = 0.0
+                            fundamental_data['total_market_cap'] = None
 
                     # 提取流通市值
                     if '流通市值' in info_dict:
                         try:
                             fundamental_data['circulating_market_cap'] = float(info_dict['流通市值'])
                         except (ValueError, TypeError):
-                            fundamental_data['circulating_market_cap'] = 0.0
+                            fundamental_data['circulating_market_cap'] = None
 
                     # 提取行业信息
                     if '行业' in info_dict:
@@ -778,7 +776,7 @@ class AKSharePlugin(IDataSourcePlugin):
                     
                     if not roe_row.empty:
                         try:
-                            roe_value = roe_row.iloc[0]['20250930']
+                            roe_value = roe_row.iloc[0][max([c for c in roe_row.columns if str(c).isdigit()], default='20250930')]
                             if pd.notna(roe_value) and roe_value != '-':
                                 fundamental_data['roe'] = float(roe_value) / 100  # 转换为小数
                                 self.logger.debug(f"成功获取净资产收益率: {roe_value}")
@@ -804,7 +802,7 @@ class AKSharePlugin(IDataSourcePlugin):
                     debt_ratio_row = financial_abstract_df[financial_abstract_df['指标'].str.contains('资产负债率', na=False)]
                     if not debt_ratio_row.empty:
                         try:
-                            debt_ratio_value = debt_ratio_row.iloc[0]['20250930']
+                            debt_ratio_value = debt_ratio_row.iloc[0][max([c for c in debt_ratio_row.columns if str(c).isdigit()], default='20250930')]
                             if pd.notna(debt_ratio_value) and debt_ratio_value != '-':
                                 fundamental_data['debt_ratio'] = float(debt_ratio_value) / 100  # 转换为小数
                                 self.logger.debug(f"成功获取资产负债率: {debt_ratio_value}")
@@ -849,16 +847,18 @@ class AKSharePlugin(IDataSourcePlugin):
             # 注意：PE、PB等估值指标需要实时行情数据，不在此处获取
             # 这些指标通常由实时行情数据源提供
 
-            # 添加数据源标识
+            _core = [k for k in ('total_shares','total_market_cap','industry','roe','pe_ratio')
+                     if fundamental_data.get(k) is not None]
+            if not _core:
+                self.logger.warning(f"基本面全段失败,不缓存不报成功: {symbol}")
+                return {}
             fundamental_data['data_source'] = 'akshare'
             fundamental_data['timestamp'] = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-
-            # 缓存结果
+            if len(_core) < 3:
+                fundamental_data['degraded'] = 'partial_fundamental'
             if not hasattr(self, 'cached_fundamental_data'):
                 self.cached_fundamental_data = {}
-            self.cached_fundamental_data[cache_key] = fundamental_data
-
-            self.logger.info(f"成功获取股票 {symbol} 的基本面数据: {len(fundamental_data)} 个字段")
+            self.cached_fundamental_data[cache_key] = (fundamental_data, datetime.now())
             return fundamental_data
 
         except Exception as e:

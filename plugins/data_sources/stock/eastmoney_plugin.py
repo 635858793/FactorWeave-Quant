@@ -267,7 +267,7 @@ class EastMoneyStockPlugin(IDataSourcePlugin):
 
             if response.status_code == 200:
                 data = response.json()
-                if data and 'data' in data:
+                if data and data.get('data'):
                     return HealthCheckResult(
                         is_healthy=True,
                         response_time=response_time,
@@ -776,8 +776,9 @@ class EastMoneyStockPlugin(IDataSourcePlugin):
             # 检查缓存
             cache_key = f"fundamental_{symbol}"
             if hasattr(self, 'cached_fundamental_data') and cache_key in self.cached_fundamental_data:
-                self.logger.debug(f"使用缓存的基本面数据: {symbol}")
-                return self.cached_fundamental_data[cache_key]
+                _data, _ts = self.cached_fundamental_data[cache_key]
+                if (datetime.now() - _ts).total_seconds() < 3600:
+                    return _data
 
             self.logger.info(f"从东方财富获取股票 {symbol} 的基本面数据...")
 
@@ -816,28 +817,28 @@ class EastMoneyStockPlugin(IDataSourcePlugin):
                             try:
                                 fundamental_data['total_shares'] = float(item['TOTAL_SHARES'])
                             except (ValueError, TypeError):
-                                fundamental_data['total_shares'] = 0.0
+                                fundamental_data['total_shares'] = None
 
                         # 提取流通股本
                         if 'FLOAT_SHARES' in item:
                             try:
                                 fundamental_data['circulating_shares'] = float(item['FLOAT_SHARES'])
                             except (ValueError, TypeError):
-                                fundamental_data['circulating_shares'] = 0.0
+                                fundamental_data['circulating_shares'] = None
 
                         # 提取总市值
                         if 'TOTAL_MARKET_CAP' in item:
                             try:
                                 fundamental_data['total_market_cap'] = float(item['TOTAL_MARKET_CAP'])
                             except (ValueError, TypeError):
-                                fundamental_data['total_market_cap'] = 0.0
+                                fundamental_data['total_market_cap'] = None
 
                         # 提取流通市值
                         if 'FLOAT_MARKET_CAP' in item:
                             try:
                                 fundamental_data['circulating_market_cap'] = float(item['FLOAT_MARKET_CAP'])
                             except (ValueError, TypeError):
-                                fundamental_data['circulating_market_cap'] = 0.0
+                                fundamental_data['circulating_market_cap'] = None
 
                         # 提取行业信息
                         if 'INDUSTRY' in item:
@@ -942,16 +943,18 @@ class EastMoneyStockPlugin(IDataSourcePlugin):
             except Exception as e:
                 self.logger.warning(f"获取估值指标数据失败: {e}")
 
-            # 添加数据源标识
+            _core = [k for k in ('total_shares','total_market_cap','industry','roe','pe_ratio')
+                     if fundamental_data.get(k) is not None]
+            if not _core:
+                self.logger.warning(f"基本面全段失败,不缓存不报成功: {symbol}")
+                return {}
             fundamental_data['data_source'] = 'eastmoney'
             fundamental_data['timestamp'] = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-
-            # 缓存结果
+            if len(_core) < 3:
+                fundamental_data['degraded'] = 'partial_fundamental'
             if not hasattr(self, 'cached_fundamental_data'):
                 self.cached_fundamental_data = {}
-            self.cached_fundamental_data[cache_key] = fundamental_data
-
-            self.logger.info(f"成功获取股票 {symbol} 的基本面数据: {len(fundamental_data)} 个字段")
+            self.cached_fundamental_data[cache_key] = (fundamental_data, datetime.now())
             return fundamental_data
 
         except Exception as e:

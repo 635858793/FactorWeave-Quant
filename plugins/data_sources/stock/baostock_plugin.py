@@ -525,10 +525,12 @@ class BaostockPlugin(IDataSourcePlugin):
                     'trade_status': trade_status,
                 })
 
+            self.last_error = None
             self.logger.info(f"Baostock获取资产列表成功: {len(asset_list)} 个股票")
             return asset_list
 
         except Exception as e:
+            self.last_error = str(e)
             self.logger.error(f"Baostock获取资产列表失败: {e}")
             return []
 

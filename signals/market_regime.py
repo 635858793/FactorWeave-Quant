@@ -43,11 +43,14 @@ def detect_market_regime(df, price_col='close', window=200, threshold=0.1, regim
         return series.rolling(window).apply(_slope, raw=True)
 
     result_df['slope_raw'] = _rolling_slope(result_df['ma_long'], 20)
-    result_df['slope'] = (result_df['slope_raw'] / result_df['ma_long']).fillna(0)
+    result_df['slope'] = (result_df['slope_raw'] / result_df['ma_long'])  # warmup保持NaN未知,不填0冒充无趋势
 
     # 确定原始市场状态
-    # 1: 牛市, -1: 熊市, 0: 震荡市
-    result_df['raw_market_state'] = 0
+    # 1: 牛市, -1: 熊市, 0: 震荡市, NaN: warmup/数据不足未知(不判横盘)
+    _known = (result_df['ma_long'].notna() & result_df['price_dev'].notna()
+              & result_df['slope'].notna()
+              & np.isfinite(result_df[price_col].astype(float)))
+    result_df['raw_market_state'] = np.where(_known, 0.0, np.nan)
 
     # 牛市条件：价格高于长期均线且斜率为正
     bull_condition = (result_df['price_dev'] > threshold) & (
@@ -65,9 +68,10 @@ def detect_market_regime(df, price_col='close', window=200, threshold=0.1, regim
     # 平滑市场状态，避免频繁切换
     # fillna BEFORE astype(int): warmup NaNs made this raise
     # IntCastingNaNError on every call.
+    # 平滑窗口未满/含未知保持NaN未知,不fillna(0)冒充震荡市
     result_df['market_state'] = result_df['raw_market_state'].rolling(
         window=regime_window
-    ).mean().round(0).fillna(0).astype(int)
+    ).mean().round(0)
 
     return result_df
 
@@ -103,11 +107,13 @@ def detect_market_volatility(df, price_col='close', window=20, high_vol_percenti
     result_df['vol_percentile'] = result_df['volatility'].expanding(
         min_periods=20).apply(
         lambda x: pd.Series(x).rank(pct=True).iloc[-1]
-    ).fillna(0.5)
+    )  # warmup保持NaN未知,不填0.5冒充中性
 
     # 确定波动率状态
-    # 1: 高波动率, 0: 正常波动率
-    result_df['high_volatility'] = 0
+    # 1: 高波动率, 0: 正常波动率, -1: warmup未知(样本不足不判低风险)
+    result_df['high_volatility'] = -1
+    known = result_df['vol_percentile'].notna()
+    result_df.loc[known, 'high_volatility'] = 0
     result_df.loc[result_df['vol_percentile'] >
                   high_vol_percentile, 'high_volatility'] = 1
 

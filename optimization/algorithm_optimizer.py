@@ -298,11 +298,11 @@ class PerformanceEvaluator:
                 max_drawdown=0.0,
                 win_rate=0.0,
                 profit_factor=0.0,
-                total_trades=len(all_results),
-                winning_trades=signal_counts.get('buy', 0),
-                losing_trades=signal_counts.get('sell', 0),
-                avg_win=avg_confidence,
-                avg_loss=std_confidence,
+                total_trades=0,  # 置信度评估非交易,不得编造胜负/均盈
+                winning_trades=0,
+                losing_trades=0,
+                avg_win=0.0,
+                avg_loss=0.0,
                 start_date=datetime.now(),
                 end_date=datetime.now(),
                 equity_curve=None,
@@ -315,7 +315,7 @@ class PerformanceEvaluator:
                     'max_confidence': max_confidence,
                     'signal_counts': signal_counts,
                     'test_datasets_count': len(test_datasets),
-                    'total_patterns': len(all_results)
+                    'total_patterns': len(all_results), 'source': 'confidence_only_not_trading'
                 },
                 overall_score=overall_score
             )
@@ -1120,9 +1120,11 @@ class AlgorithmOptimizer:
         try:
             temp_config = self._create_temp_config(pattern_config, parameters)
             metrics = self._evaluate_individual(temp_config, test_datasets)
-            return getattr(metrics, target_metric, 0)
+            v = getattr(metrics, target_metric, None)
+            import math as _m
+            return float(v) if isinstance(v, (int, float)) and _m.isfinite(float(v)) else float('-inf')
         except Exception:
-            return 0.0
+            return float('-inf')  # 评估失败不得以0分胜过负分参数
 
     def _evolve_population(self, population: List[Dict[str, Any]],
                            fitness_scores: List[float],

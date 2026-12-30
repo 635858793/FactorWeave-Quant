@@ -126,9 +126,10 @@ class AdaptivePandasStrategy(BaseStrategy):
         完全基于 pandas 实现的自适应策略信号生成
         """
         signals = []
-        
+        self.last_signal_error = None
         if data is None or len(data) < 50:
             logger.warning("数据量不足，需要至少 50 条记录，返回空信号")
+            self.last_signal_error = 'insufficient_data'
             return signals
         
         try:
@@ -195,7 +196,8 @@ class AdaptivePandasStrategy(BaseStrategy):
             
         except Exception as e:
             logger.error(f"pandas 自适应策略信号生成失败：{e}", exc_info=True)
-            
+            self.last_signal_error = str(e)
+            return []
         return signals
 
     def _calculate_technical_indicators(self, data: pd.DataFrame) -> pd.DataFrame:
@@ -577,6 +579,7 @@ class AdaptivePandasStrategy(BaseStrategy):
             
         except Exception as e:
             logger.error(f"向量化信号生成失败：{e}", exc_info=True)
+            self.last_signal_error = str(e)
             return []
     
     def _loop_generate_signals(
@@ -686,13 +689,14 @@ class AdaptivePandasStrategy(BaseStrategy):
             
         except Exception as e:
             logger.error(f"循环信号生成失败：{e}", exc_info=True)
+            self.last_signal_error = str(e)
             return []
     
     def calculate_confidence(self, data: pd.DataFrame, signal_index: int) -> float:
         """计算信号置信度"""
         try:
             if len(data) < 20 or signal_index < 0 or signal_index >= len(data):
-                return 0.5
+                return 0.0  # 数据不足未评估,不给中性置信
                 
             indicators = self._calculate_technical_indicators(data)
             conditions = self._evaluate_signal_conditions(data, indicators, signal_index)
@@ -700,7 +704,7 @@ class AdaptivePandasStrategy(BaseStrategy):
             
         except Exception as e:
             logger.error(f"置信度计算失败：{e}")
-            return 0.5
+            return 0.0
 
     def get_required_columns(self) -> List[str]:
         return ['open', 'high', 'low', 'close', 'volume']

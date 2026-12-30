@@ -33,6 +33,16 @@ from core.data_source_extensions import PluginInfo, HealthCheckResult
 
 
 @dataclass
+
+def _pos(v):
+    """正价或None:缺失/零价是填充,不得以0.000冒充真实报价。"""
+    try:
+        v = float(v)
+    except (TypeError, ValueError):
+        return None
+    import math as _m
+    return v if _m.isfinite(v) and v > 0 else None
+
 class Level2Config(PluginConfig):
     """Level-2插件配置"""
 
@@ -382,9 +392,9 @@ class Level2RealtimePlugin(StandardDataSourcePlugin):
                 self._quote_cache[symbol] = {
                     'symbol': symbol,
                     'timestamp': datetime.now(),
-                    'last_price': float(data.get('price', 0)),
-                    'bid_price': float(data.get('bid1', 0)),
-                    'ask_price': float(data.get('ask1', 0)),
+                    'last_price': _pos(data.get('price')),
+                    'bid_price': _pos(data.get('bid1')),
+                    'ask_price': _pos(data.get('ask1')),
                     'volume': int(data.get('volume', 0)),
                     'turnover': float(data.get('amount', 0))
                 }
@@ -394,7 +404,7 @@ class Level2RealtimePlugin(StandardDataSourcePlugin):
                     tick_data = {
                         'symbol': symbol,
                         'timestamp': datetime.now(),
-                        'price': float(data.get('price', 0)),
+                        'price': _pos(data.get('price')),
                         'volume': int(data.get('trade_volume', 0)),
                         'direction': data.get('direction', 'N')
                     }
@@ -425,9 +435,9 @@ class Level2RealtimePlugin(StandardDataSourcePlugin):
                         self._quote_cache[symbol] = {
                             'symbol': symbol,
                             'timestamp': datetime.now(),
-                            'last_price': float(item.get('f2', 0)),  # 最新价
-                            'bid_price': float(item.get('f31', 0)),  # 买一价
-                            'ask_price': float(item.get('f32', 0)),  # 卖一价
+                            'last_price': _pos(item.get('f2')),  # 最新价
+                            'bid_price': _pos(item.get('f31')),  # 买一价
+                            'ask_price': _pos(item.get('f32')),  # 卖一价
                             'volume': int(item.get('f5', 0)),        # 成交量
                             'turnover': float(item.get('f6', 0))     # 成交额
                         }
@@ -446,9 +456,9 @@ class Level2RealtimePlugin(StandardDataSourcePlugin):
                     self._quote_cache[symbol] = {
                         'symbol': symbol,
                         'timestamp': datetime.now(),
-                        'last_price': float(quote_data.get('3', 0)),   # 最新价
-                        'bid_price': float(quote_data.get('10', 0)),   # 买一价
-                        'ask_price': float(quote_data.get('20', 0)),   # 卖一价
+                        'last_price': _pos(quote_data.get('3')),   # 最新价
+                        'bid_price': _pos(quote_data.get('10')),   # 买一价
+                        'ask_price': _pos(quote_data.get('20')),   # 卖一价
                         'volume': int(quote_data.get('6', 0)),         # 成交量
                         'turnover': float(quote_data.get('37', 0))     # 成交额
                     }

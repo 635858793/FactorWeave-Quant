@@ -147,11 +147,13 @@ class ChartRenderer(QObject):
         if not self.is_running:
             return
 
+        try:
+            self.render_queue.join()
+        except Exception:
+            pass
         self.is_running = False
-
-        # 等待队列清空
-        while not self.render_queue.empty():
-            time.sleep(0.1)
+        if self.worker_thread is not None:
+            self.worker_thread.join(timeout=2.0)
 
         # 取消所有正在进行的任务
         with self.tasks_lock:
@@ -267,10 +269,21 @@ class ChartRenderer(QObject):
         self._render_stats['priority_breakdown'][priority.name] += 1
 
     def cancel_low_priority_tasks(self):
-        """取消低优先级任务"""
+        """取消低优先级任务(真实队列)"""
         with QMutexLocker(self._render_lock):
             self._render_queue = [t for t in self._render_queue
                                   if t.priority.value <= RenderPriority.HIGH.value]
+        kept = []
+        while True:
+            try:
+                t = self.render_queue.get_nowait()
+            except Empty:
+                break
+            if t.priority.value <= RenderPriority.HIGH.value:
+                kept.append(t)
+            self.render_queue.task_done()
+        for t in kept:
+            self.render_queue.put(t)
 
     def render_candlesticks(self, ax, data: pd.DataFrame, style: Dict[str, Any] = None, x: np.ndarray = None, use_datetime_axis: bool = True):
         """高性能K线绘制，支持datetime X轴和等距序号X轴

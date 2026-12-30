@@ -20,6 +20,10 @@ def test_log_diagnose_off():
               "core/loguru_manager.py"):
         src = (ROOT / f).read_text(encoding="utf-8")
         assert "diagnose=True" not in src and '"diagnose": True' not in src
+    # 行为: loguru 现行 handler 均未开 diagnose(防密钥进日志)
+    from loguru import logger
+    handlers = logger._core.handlers.values()
+    assert all(not getattr(h, '_diagnose', False) for h in handlers)
 
 
 def test_scheduler_advances_next_run_on_submit():
@@ -27,3 +31,23 @@ def test_scheduler_advances_next_run_on_submit():
         encoding="utf-8")
     assert "提交前先推进 next_run" in src
     assert "_shutdown" in src
+    # 行为: 提交前 next_run 已推进(执行线程未跑完也不重复提交)
+    import threading
+    from datetime import datetime, timedelta
+    from types import SimpleNamespace
+    from core.services.incremental_update_scheduler import (
+        IncrementalUpdateScheduler, ScheduledTask, ScheduleType)
+    task = ScheduledTask(task_id="t1", name="n", symbols=["600519"],
+        data_type="kline", frequency="daily", schedule_time="09:00",
+        schedule_days=["Mon"], schedule_type=ScheduleType.WEEKLY,
+        next_run=datetime.now() - timedelta(minutes=1))
+    submitted = []
+    fake = SimpleNamespace(tasks={"t1": task}, _lock=threading.RLock(),
+        task_started=SimpleNamespace(emit=lambda *a: None),
+        task_failed=SimpleNamespace(emit=lambda *a: None),
+        executor=SimpleNamespace(submit=lambda fn, t: submitted.append(t.task_id)),
+        _execute_task_in_thread=lambda t: None,
+        _calculate_next_run_time=lambda t: datetime.now() + timedelta(days=7))
+    IncrementalUpdateScheduler._execute_scheduled_task(fake, "t1")
+    assert submitted == ["t1"]
+    assert task.next_run > datetime.now() + timedelta(days=6)

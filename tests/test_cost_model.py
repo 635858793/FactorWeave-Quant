@@ -107,27 +107,33 @@ def test_quant_rules_reexports_same_model():
     assert QRModel is CostModel and QRDefault is CM
 
 
-# ---------- engines share the same defaults (source level) ----------
+# ---------- engines share the same defaults (behavioural) ----------
 def test_engines_share_defaults_no_stale_literals():
+    import importlib
     for rel in ENGINES:
-        src = (ROOT / rel).read_text(encoding="utf-8", errors="ignore")
-        assert "core.cost_model" in src, rel
-        assert "DEFAULT_COST_MODEL" in src or "resolve_cost_model" in src, rel
-        # no hard-coded fee defaults left (old 0.1% commission / 0.1% stamp)
-        assert not re.search(
-            r"(commission_pct|stamp_tax_pct|slippage_pct|min_commission)"
-            r"\s*:\s*float\s*=\s*0\.", src), rel
-        assert "stamp_tax_pct: float = 0.001" not in src, rel
-        assert "kwargs.get('commission_pct', 0.001)" not in src, rel
+        mod = importlib.import_module(rel[:-3].replace("/", "."))
+        assert mod.DEFAULT_COST_MODEL is CM, rel
+        assert CM.commission_pct == 0.00025 and CM.stamp_tax_pct == 0.0005
 
 
 def test_unified_vectorized_path_receives_cost_model():
-    # root cause of the stamp-tax=0 bug: vectorized path got no stamp/min
-    src = (ROOT / ENGINES[0]).read_text(encoding="utf-8", errors="ignore")
-    assert "cost_model=cm" in src
-    assert "cm.can_open" in src          # short-opening gate wired
-    assert "cm.fees(" in src             # open/close/reconstruction fees
-    assert "'cost_model': cm.to_dict()" in src
+    # 真跑统一引擎: 结果透传 cost_model 且卖出印花税 > 0 (旧 bug 为 0)
+    import numpy as np
+    import pandas as pd
+    from backtest.unified_backtest_engine import UnifiedBacktestEngine
+    n = 30
+    close = np.linspace(10, 11, n)
+    df = pd.DataFrame({
+        "date": pd.date_range("2024-01-01", periods=n, freq="B"),
+        "open": close, "high": close * 1.01, "low": close * 0.99,
+        "close": close, "volume": 1000000,
+        "signal": [1] + [0] * 14 + [-1] + [0] * 14, "code": "600519"})
+    r = UnifiedBacktestEngine().run_backtest(df, initial_capital=100000)
+    assert r["cost_model"]["stamp_tax_pct"] == CM.stamp_tax_pct
+    assert r["cost_model"]["min_commission"] == CM.min_commission
+    assert r["trades"], "expected a closed trade"
+    assert any((t.get("stamp_tax") or 0) > 0 or
+               (t.get("exit_stamp_tax") or 0) > 0 for t in r["trades"]), r["trades"]
 
 
 # ---------- njit cores exercised for real (numba-free extraction) ----------

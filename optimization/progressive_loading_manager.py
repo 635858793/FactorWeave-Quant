@@ -77,6 +77,7 @@ class ProgressiveLoadingManager:
         self.worker_threads = []
         self.active_tasks = {}
         self.active_tasks_lock = threading.Lock()
+        self._cancelled_ids=set(); self._executor_shutdown=False
 
         # 阶段延迟配置（毫秒）
         self.stage_delays = {
@@ -150,8 +151,10 @@ class ProgressiveLoadingManager:
         if self.is_running:
             return
 
-        self.is_running = True
-
+        if getattr(self,'_executor_shutdown',False):
+            self.executor=ThreadPoolExecutor(max_workers=self.max_workers,thread_name_prefix="ProgressiveLoader")
+            self._executor_shutdown=False
+        self.shutdown_event.clear(); self.is_running = True
         # 启动工作线程
         for i in range(self.max_workers):
             thread = threading.Thread(
@@ -201,8 +204,8 @@ class ProgressiveLoadingManager:
         
         self.worker_threads.clear()
 
-        # 关闭线程池
-        self.executor.shutdown(wait=False)
+        self.clear_stage_queue()
+        self.executor.shutdown(wait=False); self._executor_shutdown=True
         
         # 清理信号
         self.task_available.clear()
@@ -248,7 +251,8 @@ class ProgressiveLoadingManager:
                     if delay > 0:
                         time.sleep(delay / 1000.0)
 
-                # 处理任务
+                if task.id in self._cancelled_ids:
+                    self.task_queue.task_done(); continue
                 self._process_loading_task(task)
 
                 self.task_queue.task_done()
@@ -291,7 +295,7 @@ class ProgressiveLoadingManager:
                 # 否则作为位置参数传递
                 result = task.loader_func(task.data_params)
 
-            # 调用回调函数
+            if task.id in self._cancelled_ids: return None  # 取消后抑制回调
             if task.callback:
                 try:
                     task.callback(result)
@@ -611,7 +615,7 @@ class ProgressiveLoadingManager:
         Returns:
             是否成功取消
         """
-        # 检查是否在活动任务中
+        self._cancelled_ids.add(task_id)
         with self.active_tasks_lock:
             if task_id in self.active_tasks:
                 future = self.active_tasks[task_id]
@@ -750,13 +754,12 @@ class ProgressiveLoadingManager:
 
         # 取消所有活动任务
         with self.active_tasks_lock:
+            _true=0
             for task_id, future in list(self.active_tasks.items()):
-                if future and not future.done():
-                    future.cancel()
-
-            # 更新统计
+                self._cancelled_ids.add(task_id)
+                if future and not future.done() and future.cancel(): _true+=1
             with self.stats_lock:
-                self.stats['cancelled_tasks'] += len(self.active_tasks)
+                self.stats['cancelled_tasks'] += _true
 
             # 清空活动任务
             self.active_tasks.clear()

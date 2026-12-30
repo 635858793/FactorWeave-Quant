@@ -79,10 +79,11 @@ def test_success_without_exchange_id_downgraded_unknown():
     assert r.status == ExecutionStatus.UNKNOWN
     assert r.exchange_order_id is None
     assert r.error_code == "NO_EXCHANGE_ORDER_ID"
-    # 撤单 SUCCESS 无单号合法, 不误伤
+    # 撤单 SUCCESS 未确认降级PENDING,禁止按已撤解冻(N43)
     c = ExecutionResult(order_id="o1", status=ExecutionStatus.SUCCESS,
                         details={"operation": "cancel"})
-    assert c.status == ExecutionStatus.SUCCESS
+    assert c.status == ExecutionStatus.PENDING
+    assert c.details.get("cancel_confirmed") is False
 
 
 def test_miniqmt_zero_order_id_rejected():

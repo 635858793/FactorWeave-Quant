@@ -1020,7 +1020,8 @@ class RealtimeWriteMonitoringWidget(QWidget):
                 )
             else:
                 from PyQt5.QtWidgets import QMessageBox
-                QMessageBox.warning(None, "配置失败", f"连接池大小超出范围 (5-100)")
+                QMessageBox.warning(None, "配置失败",
+                    getattr(manager, 'last_pool_update_error', None) or "连接池大小超出范围 (5-100)")
         except Exception as e:
             from loguru import logger
             logger.error(f"应用数据库连接池配置失败: {e}")
