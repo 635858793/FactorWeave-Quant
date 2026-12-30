@@ -453,7 +453,7 @@ class CryptoSentimentPlugin(BaseSentimentPlugin, ConfigurablePlugin):
 
             for data in sentiment_data:
                 weight = 1.0
-                confidence = data.confidence or 0.7
+                confidence = (data.confidence or 0.0)
 
                 # 根据指标类型调整权重
                 if "Fear&Greed" in data.indicator_name:

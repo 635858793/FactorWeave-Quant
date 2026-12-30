@@ -2872,11 +2872,8 @@ class DataQualityMonitorTab(QWidget):
             # 获取所有数据源
             sources = self.real_data_provider.get_data_sources_quality()
 
-            for source in sources:
-                name = source.get('name', '')
-                self._test_single_connection(name)
-
-            QMessageBox.information(self, "提示", "所有数据源连接测试完成")
+            QMessageBox.information(self, "提示",
+                f"连接测试未接入：共 {len(sources)} 个数据源均未实际测试")
 
         except Exception as e:
             logger.error(f"测试连接失败: {e}")
@@ -3094,7 +3091,7 @@ class DataQualityMonitorTab(QWidget):
                 new_rule['id'] = f"R{len(self.quality_rules) + 1:03d}"
                 self.quality_rules.append(new_rule)
                 self._update_rules_table()
-                QMessageBox.information(self, "添加成功", f"质量规则 '{new_rule['name']}' 已添加")
+                QMessageBox.information(self, "添加成功", f"质量规则 '{new_rule['name']}' 已添加（仅本次运行，未持久化、未接入规则引擎）")
         except Exception as e:
             logger.error(f"添加质量规则失败: {e}")
             show_user_error(self, "错误", e, context='添加质量规则失败:', level='warning')
@@ -3111,7 +3108,7 @@ class DataQualityMonitorTab(QWidget):
                     updated_rule['id'] = rule['id']
                     self.quality_rules[current_row] = updated_rule
                     self._update_rules_table()
-                    QMessageBox.information(self, "更新成功", f"质量规则 '{updated_rule['name']}' 已更新")
+                    QMessageBox.information(self, "更新成功", f"质量规则 '{updated_rule['name']}' 已更新（仅本次运行，未持久化）")
             else:
                 QMessageBox.warning(self, "未选择规则", "请选择要编辑的规则")
         except Exception as e:
@@ -3132,7 +3129,7 @@ class DataQualityMonitorTab(QWidget):
                 if reply == QMessageBox.Yes:
                     self.quality_rules.pop(current_row)
                     self._update_rules_table()
-                    QMessageBox.information(self, "删除成功", f"质量规则 '{rule['name']}' 已删除")
+                    QMessageBox.information(self, "删除成功", f"质量规则 '{rule['name']}' 已删除（仅本次运行列表）")
             else:
                 QMessageBox.warning(self, "未选择规则", "请选择要删除的规则")
         except Exception as e:

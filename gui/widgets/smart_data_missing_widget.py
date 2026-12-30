@@ -440,20 +440,22 @@ class SmartDataMissingPrompt(QWidget):
         # 发送下载请求信号
         self.download_requested.emit(self.current_missing_info.symbol, source, config)
 
-        # 模拟下载过程
-        QTimer.singleShot(2000, self.download_completed)
+        # 不假完成: 等外部下载链路回调用 download_completed(success) 再报结果
+        self._download_pending = True
 
-    def download_completed(self):
-        """下载完成"""
+    def download_completed(self, success: bool = False, message: str = ""):
+        """外部下载链路回调; 无回调不报完成, success=False 不报成功。"""
         self.progress_bar.setVisible(False)
-
-        # 显示成功消息
-        QMessageBox.information(
-            self, "下载完成",
-            f"数据下载已完成！\n股票: {self.current_missing_info.symbol}"
-        )
-
-        self.close_prompt()
+        self._download_pending = False
+        if success:
+            QMessageBox.information(
+                self, "下载完成",
+                message or f"数据下载已完成！\n股票: {self.current_missing_info.symbol}")
+            self.close_prompt()
+        else:
+            QMessageBox.warning(
+                self, "下载未完成",
+                message or "下载未确认完成, 请查看下载任务状态")
 
     def close_prompt(self):
         """关闭提示"""

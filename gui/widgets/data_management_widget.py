@@ -514,14 +514,7 @@ class DownloadTaskWidget(QWidget):
             self.tasks_table.setItem(row, 6, eta_item)
 
     def update_task_progress(self):
-        """更新任务进度"""
-        for task_id, task in self.tasks.items():
-            if task['status'] == 'running':
-                # 模拟进度更新
-                task['progress'] = min(task['progress'] + 0.5, 100.0)
-                if task['progress'] >= 100.0:
-                    task['status'] = 'completed'
-
+        """刷新任务表; 进度只来自外部任务状态, 不本地编造递增/完成。"""
         self.update_tasks_table()
 
     def start_selected_task(self):

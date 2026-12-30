@@ -480,9 +480,12 @@ class IncrementalSchedulerConfigWidget(QWidget):
         """启动调度器"""
         if self.scheduler:
             try:
-                self.scheduler.start_scheduler()
+                started = self.scheduler.start_scheduler()
                 self._update_status()
-                QMessageBox.information(self, "成功", "增量更新调度器已启动")
+                if started:
+                    QMessageBox.information(self, "成功", "增量更新调度器已启动")
+                else:
+                    QMessageBox.warning(self, "启动失败", "增量更新调度器未启动，请查看日志")
             except Exception as e:
                 logger.error(f"启动调度器失败: {e}")
                 show_user_error(self, "错误", e, context='启动调度器失败:', level='critical')
@@ -491,9 +494,12 @@ class IncrementalSchedulerConfigWidget(QWidget):
         """停止调度器"""
         if self.scheduler:
             try:
-                self.scheduler.stop_scheduler()
+                stopped = self.scheduler.stop_scheduler()
                 self._update_status()
-                QMessageBox.information(self, "成功", "增量更新调度器已停止")
+                if stopped:
+                    QMessageBox.information(self, "成功", "增量更新调度器已停止")
+                else:
+                    QMessageBox.warning(self, "停止失败", "增量更新调度器未确认停止，请查看日志")
             except Exception as e:
                 logger.error(f"停止调度器失败: {e}")
                 show_user_error(self, "错误", e, context='停止调度器失败:', level='critical')
@@ -558,7 +564,9 @@ class IncrementalSchedulerConfigWidget(QWidget):
             if reply == QMessageBox.Yes:
                 if self.scheduler:
                     try:
-                        self.scheduler.remove_task(task_id)
+                        if not self.scheduler.remove_task(task_id):
+                            QMessageBox.warning(self, "失败", "任务删除失败(任务不存在或删除失败)")
+                            return
                         self._refresh_task_list()
                         self.task_deleted.emit(task_id)
                         QMessageBox.information(self, "成功", "任务已删除")
@@ -597,11 +605,15 @@ class IncrementalSchedulerConfigWidget(QWidget):
                 current_enabled = task.get('enabled', False)
                 
                 if current_enabled:
-                    self.scheduler.disable_task(task_id)
-                    QMessageBox.information(self, "成功", f"任务 '{task_name}' 已禁用")
+                    ok = self.scheduler.disable_task(task_id)
+                    action = "禁用"
                 else:
-                    self.scheduler.enable_task(task_id)
-                    QMessageBox.information(self, "成功", f"任务 '{task_name}' 已启用")
+                    ok = self.scheduler.enable_task(task_id)
+                    action = "启用"
+                if ok:
+                    QMessageBox.information(self, "成功", f"任务 '{task_name}' 已{action}")
+                else:
+                    QMessageBox.warning(self, "失败", f"任务 '{task_name}' {action}失败，请查看日志")
                 
                 self._refresh_task_list()
                 

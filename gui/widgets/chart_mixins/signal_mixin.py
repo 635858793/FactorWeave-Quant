@@ -1641,7 +1641,7 @@ class SignalMixin:
                 idx = pat.get('index', 0)
                 pattern_name = pat.get('pattern', 'unknown')
                 signal = pat.get('signal', 'neutral')
-                confidence = pat.get('confidence', 0.5)
+                confidence = pat.get('confidence') or 0.0
 
                 # 验证索引有效性
                 if idx < 0 or idx >= len(kdata):

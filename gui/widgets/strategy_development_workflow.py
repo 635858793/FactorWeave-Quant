@@ -1019,9 +1019,10 @@ class StrategyDevelopmentWorkflow(QWidget):
             'description': self.strategy_desc_edit.toPlainText(),
             'indicator': self.indicator_combo.currentText(),
             'code': self.code_preview.toPlainText(),
+            'saved': False,
         }
         self.workflow_completed.emit(self.workflow_data)
-        QMessageBox.information(self, "完成", "策略开发工作流已完成！")
+        QMessageBox.information(self, "完成", "策略开发工作流已完成（尚未保存到文件，如需落盘请用保存按钮）")
 
     def _open_code_editor(self):
         try:
@@ -1121,22 +1122,15 @@ class StrategyDevelopmentWorkflow(QWidget):
             with open(save_path, 'w', encoding='utf-8') as f:
                 f.write(code)
             
+            # 注册需策略类对象, 本页只有代码文本, 未真正注册不冒充
+            registered = False
             if self.register_check.isChecked():
-                try:
-                    from core.strategy.strategy_registry import StrategyRegistry
-                    from core.containers import get_service_container
-                    
-                    container = get_service_container()
-                    registry = container.resolve(StrategyRegistry)
-                    
-                    strategy_name = self.strategy_name_edit.text()
-                    if strategy_name:
-                        logger.info(f"策略已注册: {strategy_name}")
-                
-                except Exception as e:
-                    logger.warning(f"注册策略失败: {e}")
+                logger.warning("策略注册未接入: 仅保存代码文件, 未注册到策略注册表")
             
-            QMessageBox.information(self, "成功", f"策略已保存到: {save_path}")
+            _extra = "(未注册/未发布,仅保存文件)" if (
+                self.register_check.isChecked()
+                or self.publish_check.isChecked()) else ""
+            QMessageBox.information(self, "成功", f"策略已保存到: {save_path}{_extra}")
             
             self.workflow_data = {
                 'name': self.strategy_name_edit.text(),
@@ -1144,8 +1138,9 @@ class StrategyDevelopmentWorkflow(QWidget):
                 'indicator': self.indicator_combo.currentText(),
                 'code': code,
                 'save_path': save_path,
-                'registered': self.register_check.isChecked(),
-                'published': self.publish_check.isChecked()
+                'saved': True,
+                'registered': registered,
+                'published': False
             }
             
             self.workflow_completed.emit(self.workflow_data)

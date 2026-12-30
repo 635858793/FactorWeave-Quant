@@ -1,3 +1,8 @@
+# Windows 独立层: 与 requirements-base 区间互斥(pandas/duckdb等), 不可叠加安装, 无lock
+# lock 生成前置 (2026-12-30 审计): 区间与现行栈冲突(pandas<2/numpy<2/duckdb<1/psutil<7/
+# black<24/PyQt5-Qt5==5.15.2), 无 Windows 实测 freeze 作约束, Linux 生成会漏 win32 标记包;
+# 须先修区间, 再在目标 Windows 机以实测 freeze 为约束 pip-compile --generate-hashes 并真装验证,
+# 禁止在 Linux 硬生成假 lock。TF/torch CUDA 变体目前仅注释, 实际锁的只是 CPU 版。
 # Windows 11 GPU加速依赖配置
 # 专为Windows 11环境优化的TensorFlow GPU支持
 

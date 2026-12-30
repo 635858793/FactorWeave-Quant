@@ -4755,8 +4755,9 @@ class EnhancedDataImportWidget(QWidget):
 
             # 添加任务到配置管理器
             if self.config_manager:
-                self.config_manager.add_import_task(task_config)
-                logger.info(f"创建新任务 {task_config.name}") if logger else None
+                if not self.config_manager.add_import_task(task_config):
+                    QMessageBox.warning(self, "错误", f"任务 '{task_config.name}' 创建失败(保存失败)") if show_success_message else None
+                    return
                 self.refresh_task_list()
                 QMessageBox.information(self, "成功", f"任务 '{task_config.name}' 创建成功") if show_success_message else None
             else:
@@ -6664,7 +6665,7 @@ class EnhancedDataImportWidget(QWidget):
                 if hasattr(self, 'quality_monitoring_cb'):
                     self.quality_monitoring_cb.setChecked(True)
 
-                QMessageBox.information(self, "重置成功", "配置已重置到默认值")
+                QMessageBox.information(self, "重置成功", "配置已重置到默认值（仅界面，未保存/未应用到任务）")
 
         except Exception as e:
             show_user_error(self, "重置失败", e, context='重置配置时发生错误:', level='critical')

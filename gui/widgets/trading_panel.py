@@ -1978,7 +1978,7 @@ class TradingPanel(QWidget):
             reply = QMessageBox.question(
                 self, 
                 "清空持仓",
-                f"确定要清空以下持仓吗？此操作不可撤销！\n\n{positions_text}",
+                f"确定要清空以下本地持仓记录吗？仅清本地记录，不下卖单、不是真实平仓。此操作不可撤销！\n\n{positions_text}",
                 QMessageBox.Yes | QMessageBox.No,
                 QMessageBox.No
             )

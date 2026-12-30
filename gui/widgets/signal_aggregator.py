@@ -47,11 +47,13 @@ class TradingSignal:
     signal_type: SignalSourceType
     direction: str  # "buy", "sell", "hold"
     strength: SignalStrength
-    confidence: float  # 0-1
+    confidence: float  # 规则先验评分 0-1，未校准非概率
     message: str
     details: Dict[str, Any]
     timestamp: datetime
     source_data: Dict[str, Any]
+    confidence_source: str = 'rule_prior_unvalidated'
+    confidence_calibrated: bool = False
 
 @dataclass
 class AggregatedAlert:
@@ -61,10 +63,12 @@ class AggregatedAlert:
     title: str
     message: str
     signals: List[TradingSignal]
-    overall_confidence: float
+    overall_score: float  # 未校准规则评分，非概率
     recommended_action: str
     timestamp: datetime
     expires_at: Optional[datetime] = None
+    score_source: str = 'rule_prior_unvalidated'
+    score_calibrated: bool = False
 
 class TechnicalSignalDetector:
     """技术信号检测器"""
@@ -569,17 +573,17 @@ class SignalAggregator(QObject):
             total_weight += weight
 
         if total_weight > 0:
-            overall_confidence = weighted_confidence / total_weight
+            overall_score = weighted_confidence / total_weight
         else:
-            overall_confidence = 0.5
+            overall_score = 0.0  # 无信号不编造
 
         # 根据综合置信度划分警报级别
         # confidence >= 0.8: 高置信度 → SUCCESS(buy) / DANGER(sell)
         # confidence >= 0.6: 中等置信度 → WARNING
         # confidence < 0.6: 低置信度 → INFO
-        if overall_confidence >= 0.8:
+        if overall_score >= 0.8:
             level = AlertLevel.SUCCESS if direction == "buy" else AlertLevel.DANGER
-        elif overall_confidence >= 0.6:
+        elif overall_score >= 0.6:
             level = AlertLevel.WARNING
         else:
             level = AlertLevel.INFO
@@ -595,7 +599,7 @@ class SignalAggregator(QObject):
             title=title,
             message=message,
             signals=signals,
-            overall_confidence=overall_confidence,
+            overall_score=overall_score,
             recommended_action=f"建议{direction}",
             timestamp=timestamp
         )
@@ -635,8 +639,8 @@ class SignalAggregator(QObject):
                 title=" 强烈卖出信号",
                 message="技术面超买 + 市场极度贪婪，建议谨慎或减仓",
                 signals=relevant_signals,
-                overall_confidence=0.9,
-                recommended_action="强烈建议卖出或减仓",
+                overall_score=sum(s.confidence for s in relevant_signals) / len(relevant_signals),
+                recommended_action="强烈建议卖出或减仓（未校准规则评分）",
                 timestamp=timestamp
             )
             alerts.append(alert)
@@ -666,8 +670,8 @@ class SignalAggregator(QObject):
                 title=" 谨慎乐观信号",
                 message="技术面突破 + 市场恐惧，可能存在逆向投资机会",
                 signals=relevant_signals,
-                overall_confidence=0.7,
-                recommended_action="谨慎买入，密切关注",
+                overall_score=sum(s.confidence for s in relevant_signals) / len(relevant_signals),
+                recommended_action="谨慎买入，密切关注（未校准规则评分）",
                 timestamp=timestamp
             )
             alerts.append(alert)
@@ -684,6 +688,6 @@ class SignalAggregator(QObject):
             "recent_signals": len(recent_signals),
             "buy_signals": len([s for s in recent_signals if s.direction == "buy"]),
             "sell_signals": len([s for s in recent_signals if s.direction == "sell"]),
-            "average_confidence": np.mean([s.confidence for s in recent_signals]) if recent_signals else 0,
+            "average_score": np.mean([s.confidence for s in recent_signals]) if recent_signals else 0,
             "signal_types": list(set(s.signal_type.value for s in recent_signals))
         }

@@ -773,7 +773,7 @@ class PluginMarket:
             缓存键
         """
         key_data = f"{operation}:{json.dumps(params, sort_keys=True)}"
-        return hashlib.md5(key_data.encode()).hexdigest()
+        return hashlib.md5(key_data.encode(), usedforsecurity=False).hexdigest()
 
     def _is_cache_valid(self, timestamp: datetime, max_age: int = 300) -> bool:
         """

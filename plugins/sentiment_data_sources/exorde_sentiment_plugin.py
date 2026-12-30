@@ -488,7 +488,7 @@ class ExordeSentimentPlugin(BaseSentimentPlugin, ConfigurablePlugin):
 
         for data in sentiment_data:
             weight = 1.0
-            confidence = data.confidence or 0.7
+            confidence = (data.confidence or 0.0)
 
             # 根据策略调整权重
             if strategy == "positive_focused" and "乐观" in data.status:

@@ -1135,15 +1135,30 @@ class TradingWidget(QWidget):
                           for i in range(self.trade_table.rowCount())]
             pos_data = [[self.position_table.item(i, j).text() for j in range(self.position_table.columnCount())]
                         for i in range(self.position_table.rowCount())]
-            with pd.ExcelWriter(file_path) as writer:
-                pd.DataFrame(perf_data, columns=["指标", "数值"]).to_excel(
-                    writer, sheet_name="绩效指标", index=False)
-                pd.DataFrame(risk_data, columns=["风险指标", "数值"]).to_excel(
-                    writer, sheet_name="风险指标", index=False)
-                pd.DataFrame(trade_data).to_excel(
-                    writer, sheet_name="交易明细", index=False)
-                pd.DataFrame(pos_data).to_excel(
-                    writer, sheet_name="持仓明细", index=False)
+            if file_path.lower().endswith('.csv'):
+                frames = []
+                for sheet, data, cols in [
+                        ("绩效指标", perf_data, ["指标", "数值"]),
+                        ("风险指标", risk_data, ["风险指标", "数值"]),
+                        ("交易明细", trade_data, None),
+                        ("持仓明细", pos_data, None)]:
+                    frame = pd.DataFrame(data, columns=cols)
+                    frame.insert(0, "表", sheet)
+                    frames.append(frame)
+                pd.concat(frames, ignore_index=True).to_csv(
+                    file_path, index=False, encoding='utf-8-sig')
+            else:
+                if not file_path.lower().endswith('.xlsx'):
+                    file_path += '.xlsx'
+                with pd.ExcelWriter(file_path) as writer:
+                    pd.DataFrame(perf_data, columns=["指标", "数值"]).to_excel(
+                        writer, sheet_name="绩效指标", index=False)
+                    pd.DataFrame(risk_data, columns=["风险指标", "数值"]).to_excel(
+                        writer, sheet_name="风险指标", index=False)
+                    pd.DataFrame(trade_data).to_excel(
+                        writer, sheet_name="交易明细", index=False)
+                    pd.DataFrame(pos_data).to_excel(
+                        writer, sheet_name="持仓明细", index=False)
             QMessageBox.information(self, "导出成功", "回测结果已导出")
         except Exception as e:
             show_user_error(self, "导出失败", e, context='导出回测结果失败:', level='critical')
@@ -1167,9 +1182,17 @@ class TradingWidget(QWidget):
         original_text = button.text()
         button.setText("取消")
         button._interrupted = False
+        # 代次号:取消后新启动一轮时,旧轮on_done不得冲掉新轮连接
+        gen = getattr(button, '_run_gen', 0) + 1
+        button._run_gen = gen
+        state = {'future': None}
 
         def on_cancel():
             button._interrupted = True
+            button._run_gen = gen + 1  # 使本轮on_done失效
+            fut = state.get('future')
+            if fut is not None:
+                fut.cancel()  # 未启动可真取消;运行中靠_interrupted协作检查
             button.setText(original_text)
             button.setEnabled(True)
             try:
@@ -1187,9 +1210,15 @@ class TradingWidget(QWidget):
         def task():
             if getattr(button, '_interrupted', False):
                 return {'error': '已取消'}
-            return analysis_func(*args, progress_callback=progress_callback, **kwargs)
+            # impl不接受progress_callback时不透传,防潜伏TypeError
+            import inspect as _ins
+            if progress_callback is not None and 'progress_callback' in _ins.signature(analysis_func).parameters:
+                return analysis_func(*args, progress_callback=progress_callback, **kwargs)
+            return analysis_func(*args, **kwargs)
 
         def on_done(future):
+            if getattr(button, '_run_gen', gen) != gen:
+                return  # 已取消/新轮已启动,旧结果不更新UI
             # R6: surface worker failure instead of fake completion.
             try:
                 result = future.result()
@@ -1207,18 +1236,21 @@ class TradingWidget(QWidget):
                 pass
             button.clicked.connect(lambda: self._run_analysis_async(
                 button, analysis_func, *args, progress_callback=progress_callback, **kwargs))
+            if progress_callback:
+                progress_callback(1, 1)
         import os
         from concurrent.futures import ThreadPoolExecutor
         if not hasattr(self, '_thread_pool'):
             self._thread_pool = ThreadPoolExecutor(os.cpu_count() * 2)
         future = self._thread_pool.submit(task)
+        state['future'] = future
         _poll = QTimer(self); _poll.setInterval(100)
         def _check():
             if future.done(): _poll.stop(); on_done(future)
         _poll.timeout.connect(_check); _poll.start()
         # 支持进度回调
         if progress_callback:
-            progress_callback(0, 1)  # 单任务时直接回调100%
+            progress_callback(0, 1)  # 起始0,完成时on_done回调(1,1)
 
     def calculate_signals(self):
         self._run_analysis_async(self.signal_btn, self._calculate_signals_impl)
@@ -1837,7 +1869,7 @@ class TradingWidget(QWidget):
 
     def run_batch_analysis(self, stock_list, strategy_list, param_grid, progress_callback=None, distributed_backend=None, remote_nodes=None):
         """
-        批量分析/回测，支持本地/分布式执行。distributed_backend可选'dask'/'celery'/'ray'，remote_nodes为远程节点列表。
+        批量分析/回测，支持本地/dask/ray执行（celery未接入,明示报错）。progress_callback(done,total)中done为成功数,满格才代表全成功;明细见self.last_batch_summary。
         Args:
             stock_list: 股票代码列表
             strategy_list: 策略名称列表
@@ -1850,6 +1882,20 @@ class TradingWidget(QWidget):
         """
         results = []
         total = len(stock_list) * len(strategy_list) * len(param_grid)
+        if total == 0:
+            raise ValueError("批量分析任务为空: stock/strategy/param_grid 至少一项为空")
+        if distributed_backend not in (None, 'local', 'dask', 'ray'):
+            # 未知后端/celery不静默降级本地冒充分布式
+            raise ValueError(f"不支持的分布式后端: {distributed_backend!r}（支持 local/dask/ray）")
+        def _finish(res_list):
+            ok = sum(1 for r in res_list if isinstance(r, dict)
+                     and not r.get('error')
+                     and not (isinstance(r.get('result'), dict) and r['result'].get('error')))
+            self.last_batch_summary = {'total': total, 'succeeded': ok,
+                                       'failed': total - ok}
+            if progress_callback:
+                progress_callback(ok, total)
+            return res_list
         if distributed_backend == 'dask':
             try:
                 from dask.distributed import Client
@@ -1894,9 +1940,7 @@ class TradingWidget(QWidget):
                          for code in stock_list for strategy in strategy_list for params in param_grid]
                 futures = dask.persist(*tasks)
                 results = client.gather(futures)
-                if progress_callback:
-                    progress_callback(total, total)
-                return results
+                return _finish(results)
             except Exception as e:
                 if progress_callback:
                     progress_callback(0, total)
@@ -1944,61 +1988,11 @@ class TradingWidget(QWidget):
                 tasks = [single_task.remote(
                     code, strategy, params) for code in stock_list for strategy in strategy_list for params in param_grid]
                 results = ray.get(tasks)
-                if progress_callback:
-                    progress_callback(total, total)
-                return results
+                return _finish(results)
             except Exception as e:
                 if progress_callback:
                     progress_callback(0, total)
                 return [{'error': f'ray分布式执行失败: {str(e)}'}]
-        elif distributed_backend == 'celery':
-            try:
-                from celery import group
-                # 需预先配置celery worker和broker
-
-                def single_task(code, strategy, params):
-                    # 使用服务容器获取交易服务
-                    from core.containers import get_service_container
-                    from core.services.trading_service import TradingService
-                    service_container = get_service_container()
-                    ts = service_container.resolve(TradingService)
-                    if not ts:
-                        return {'code': code, 'strategy': strategy, 'params': params, 'error': '交易服务不可用'}
-                    if ts and hasattr(ts, 'set_current_stock'):
-                        ts.set_current_stock(code)
-                    if ts and hasattr(ts, 'get_kdata'):
-                        kdata = ts.get_kdata(code)
-                    p = dict(params)
-                    p['strategy'] = strategy
-                    # 使用直接调用 UnifiedBacktestEngine 的方式
-                    try:
-                        from backtest.unified_backtest_engine import UnifiedBacktestEngine, BacktestLevel
-                        if kdata is not None and not kdata.empty:
-                            signal_data = kdata.copy()
-                            signal_data['signal'] = 0
-                            engine = UnifiedBacktestEngine(backtest_level=BacktestLevel.PROFESSIONAL)
-                            result = engine.run_backtest(
-                                data=signal_data,
-                                initial_capital=p.get('initial_cash', 100000),
-                                commission_pct=p.get('commission_rate', 0.00025),
-                                slippage_pct=p.get('slippage', 0.001)
-                            )
-                            res = result.to_dict() if hasattr(result, 'to_dict') else result
-                        else:
-                            res = {'error': '无法获取股票数据'}
-                    except Exception as e:
-                        res = {'error': f'回测执行失败: {str(e)}'}
-                    return {'code': code, 'strategy': strategy, 'params': p, 'result': res}
-                tasks = [group(single_task.s(code, strategy, params)
-                               for code in stock_list for strategy in strategy_list for params in param_grid)]
-                results = tasks.apply_async().get()
-                if progress_callback:
-                    progress_callback(total, total)
-                return results
-            except Exception as e:
-                if progress_callback:
-                    progress_callback(0, total)
-                return [{'error': f'celery分布式执行失败: {str(e)}'}]
         else:
             # 本地多线程 - 使用ThreadPoolExecutor确保结果可靠返回
             futures = []
@@ -2045,16 +2039,9 @@ class TradingWidget(QWidget):
 
                             futures.append(executor.submit(task))
 
-                import os
-                done = 0
                 for future in as_completed(futures):
-                    result = future.result()
-                    results.append(result)
-                    done += 1
-                    if progress_callback:
-                        progress_callback(done, total)
-
-            return results
+                    results.append(future.result())
+            return _finish(results)
 
     def register_custom_indicator(self, name: str, func):
         """

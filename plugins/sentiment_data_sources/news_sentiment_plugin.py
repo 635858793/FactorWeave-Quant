@@ -367,7 +367,7 @@ class NewsSentimentPlugin(BaseSentimentPlugin, ConfigurablePlugin):
                 source_name = data.source.replace("新闻-", "").replace("趋势分析", "")
                 weight = source_weights.get(source_name, 0.1)
 
-                confidence = data.confidence or 0.7
+                confidence = (data.confidence or 0.0)
                 adjusted_weight = weight * confidence
 
                 total_score += data.value * adjusted_weight

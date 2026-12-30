@@ -614,11 +614,12 @@ class TdxServerManagerWidget(QWidget):
                 available_count = sum(1 for s in discovered_servers if s.get('status') == 'available')
 
                 # 更新插件的服务器列表
+                added_count = 0
                 if self.plugin:
-                    # 添加发现的服务器到插件
                     for server in discovered_servers:
                         if server.get('status') == 'available':
-                            self.plugin.add_server(server['host'], server['port'])
+                            if self.plugin.add_server(server['host'], server['port']):
+                                added_count += 1
 
                 # 刷新界面
                 self.refresh_server_status()
@@ -628,7 +629,7 @@ class TdxServerManagerWidget(QWidget):
                     self,
                     "服务器获取完成",
                     f"成功发现 {total_count} 个服务器，其中 {available_count} 个可用。\n"
-                    f"可用服务器已自动添加到列表中。"
+                    + (f"已添加 {added_count} 个可用服务器到列表中。" if self.plugin else "插件未接入，未添加任何服务器。")
                 )
 
                 self.status_label.setText(f"发现完成: {available_count}/{total_count} 个服务器可用")
