@@ -84,15 +84,18 @@ data_manager = _LazyDataManager()
 #      原查询 'hybrid_recommendation_engine' (snake_case) → get_service_info_by_name 字典直查
 #      永不命中 → HTTP API 永久 503 (R241-D 子智能体 + 主智能体验证)
 _bootstrapped=False
+_bootstrap_lock=threading.Lock()
 def _ensure_bootstrapped():
     global _bootstrapped
     if _bootstrapped: return
-    _bootstrapped=True
-    try:
-        from core.services.service_bootstrap import bootstrap_services
-        bootstrap_services()
-    except Exception as e:
-        logger.warning(f"service bootstrap failed (degraded): {type(e).__name__}")
+    with _bootstrap_lock:
+        if _bootstrapped: return
+        try:
+            from core.services.service_bootstrap import bootstrap_services
+            bootstrap_services()
+            _bootstrapped=True  # 成功后才置位, 失败可重试
+        except Exception as e:
+            logger.warning(f"service bootstrap failed (degraded): {type(e).__name__}")
 
 async def get_hybrid_engine():
     """获取混合推荐引擎实例"""
@@ -111,6 +114,11 @@ async def get_hybrid_engine():
         return None
 
 # 获取策略服务实例 (HVD-241-P2-C: 同上, 查询名 'strategy_service' → 注册名 'StrategyService')
+def _paginate(result, limit, offset):
+    """列表分页: 返回 (page, total); limit 已由 Query 约束 <=100。"""
+    total = len(result)
+    return result[offset:offset + limit], total
+
 def _owner_id(request: Request):
     """租户 owner 隔离键: 只有显式 admin 才是本地/全量可见(None)。
 
@@ -557,6 +565,9 @@ def run_analysis(params: Dict[str, Any], request: Request = None):
             raise HTTPException(status_code=400, detail="股票代码不能为空")
 
         analysis_type = params.get('analysis_type', 'comprehensive')
+        if analysis_type not in ('comprehensive', 'technical'):
+            # fundamental 未实现, 不卖空气: 明示不支持且不计量计算
+            raise HTTPException(status_code=400, detail=f"analysis_type {analysis_type} 未实现")
         kline_data = params.get('kline_data', [])
         if kline_data and _rows_exceeds(kline_data):
             raise HTTPException(status_code=413, detail="kline_data rows > 200000")
@@ -569,7 +580,8 @@ def run_analysis(params: Dict[str, Any], request: Request = None):
             if container:
                 analysis_service = container.get_service('AnalysisService')
                 if analysis_service:
-                    _mark_compute_started(request)
+                    if kline_data:
+                        _mark_compute_started(request)
                     return await analysis_service.analyze_stock(
                         stock_code=stock_code,
                         analysis_type=analysis_type,
@@ -1247,7 +1259,9 @@ def get_strategy_health_status():
 def get_strategy_templates(
     request: Request,
     category: Optional[str] = Query(default=None, description="模板分类"),
-    tags: Optional[str] = Query(default=None, description="标签，多个标签用逗号分隔")
+    tags: Optional[str] = Query(default=None, description="标签，多个标签用逗号分隔"),
+    limit: int = Query(default=100, ge=1, le=100, description="每页数量上限100"),
+    offset: int = Query(default=0, ge=0, description="偏移量")
 ):
     """
     获取策略模板列表
@@ -1295,10 +1309,12 @@ def get_strategy_templates(
                 'updated_at': template.updated_at.isoformat()
             })
         
+        result, total = _paginate(result, limit, offset)
         return {
             'status': 'success',
             'data': result,
-            'count': len(result)
+            'count': len(result),
+            'total': total
         }
     except HTTPException:
         raise
@@ -1601,7 +1617,7 @@ def apply_strategy_template(template_id: str, params: Dict[str, Any], request: R
 # ===========================================
 
 @app.get("/api/strategy/groups")
-def get_strategy_groups(request: Request):
+def get_strategy_groups(request: Request, limit: int = Query(default=100, ge=1, le=100), offset: int = Query(default=0, ge=0)):
     """
     获取所有策略分组
     
@@ -1630,10 +1646,12 @@ def get_strategy_groups(request: Request):
                 'created_at': group.created_at.isoformat()
             })
         
+        result, total = _paginate(result, limit, offset)
         return {
             'status': 'success',
             'data': result,
-            'count': len(result)
+            'count': len(result),
+            'total': total
         }
     except HTTPException:
         raise
@@ -1689,7 +1707,7 @@ def get_strategy_group(group_id: str, request: Request):
 
 
 @app.get("/api/strategy/groups/{group_id}/strategies")
-def get_strategies_by_group(group_id: str, request: Request):
+def get_strategies_by_group(group_id: str, request: Request, limit: int = Query(default=100, ge=1, le=100), offset: int = Query(default=0, ge=0)):
     """
     获取指定分组下的所有策略
     
@@ -1722,10 +1740,12 @@ def get_strategies_by_group(group_id: str, request: Request):
                 'updated_at': strategy.updated_at.isoformat()
             })
         
+        result, total = _paginate(result, limit, offset)
         return {
             'status': 'success',
             'data': result,
-            'count': len(result)
+            'count': len(result),
+            'total': total
         }
     except HTTPException:
         raise
@@ -2006,7 +2026,9 @@ def get_tag_statistics(request: Request):
 def get_strategies_by_tags(
     request: Request,
     tags: str = Query(description="标签，多个标签用逗号分隔"),
-    match_all: bool = Query(default=False, description="是否匹配所有标签")
+    match_all: bool = Query(default=False, description="是否匹配所有标签"),
+    limit: int = Query(default=100, ge=1, le=100, description="每页数量上限100"),
+    offset: int = Query(default=0, ge=0, description="偏移量")
 ):
     """
     按标签获取策略
@@ -2043,10 +2065,12 @@ def get_strategies_by_tags(
                 'updated_at': strategy.updated_at.isoformat()
             })
         
+        result, total = _paginate(result, limit, offset)
         return {
             'status': 'success',
             'data': result,
-            'count': len(result)
+            'count': len(result),
+            'total': total
         }
     except HTTPException:
         raise

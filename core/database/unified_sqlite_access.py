@@ -119,8 +119,12 @@ class UnifiedSQLiteAccess:
             raise
     
     @contextmanager
-    def get_connection(self) -> Generator[sqlite3.Connection, None, None]:
-        """获取数据库连接（自动管理事务、线程安全、连接复用）"""
+    def get_connection(self, read_only: bool = False) -> Generator[sqlite3.Connection, None, None]:
+        """获取数据库连接（自动管理事务、线程安全、连接复用）。
+
+        read_only=True 用 deferred BEGIN, 不持 RESERVED 写锁阻塞写者;
+        同线程嵌套重入只增深度, 最外层才 commit/rollback。
+        """
         if not hasattr(self._local, 'conn') or self._local.conn is None:
             conn = sqlite3.connect(
                 self.db_path,
@@ -132,18 +136,29 @@ class UnifiedSQLiteAccess:
         else:
             conn = self._local.conn
         
+        depth = getattr(self._local, 'txn_depth', 0)
+        if depth > 0:  # 嵌套重入: 复用外层事务
+            self._local.txn_depth = depth + 1
+            try:
+                yield conn
+            finally:
+                self._local.txn_depth = depth
+            return
         try:
-            conn.execute("BEGIN IMMEDIATE")
+            conn.execute("BEGIN" if read_only else "BEGIN IMMEDIATE")
+            self._local.txn_depth = 1
             yield conn
             conn.commit()
         except Exception as e:
             conn.rollback()
             logger.error(f"数据库事务执行失败: {self.db_path} - {e}")
             raise
+        finally:
+            self._local.txn_depth = 0
     
     def execute(self, sql: str, params: tuple = ()) -> List[sqlite3.Row]:
         """执行查询（只读操作）"""
-        with self.get_connection() as conn:
+        with self.get_connection(read_only=True) as conn:
             cursor = conn.cursor()
             cursor.execute(sql, params)
             return cursor.fetchall()

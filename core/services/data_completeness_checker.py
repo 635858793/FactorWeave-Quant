@@ -287,6 +287,15 @@ class DataCompletenessChecker:
             return v if isinstance(v, datetime) else datetime.fromisoformat(str(v))
         return None
 
+    async def get_earliest_date(self, symbol: str, frequency: str = '1d') -> Optional[datetime]:
+        rows = self._query_dates(
+            "SELECT MIN(timestamp) FROM historical_kline_data "
+            "WHERE symbol = ? AND frequency = ?", (symbol, frequency))
+        if rows and rows[0][0] is not None:
+            v = rows[0][0]
+            return v if isinstance(v, datetime) else datetime.fromisoformat(str(v))
+        return None
+
     async def _get_existing_data_dates(self, symbol: str, start_date: datetime, end_date: datetime,
                                        frequency: str = '1d') -> Set[datetime]:
         """已有 bar 日期 (日期粒度归一到零点; 真表 historical_kline_data,

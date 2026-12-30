@@ -378,7 +378,9 @@ class AutoTrainingPipeline:
         evaluation_result: Dict[str, float],
         config: AutoTrainingConfig
     ) -> bool:
-        """判断是否应该部署模型"""
+        """判断是否应该部署模型: 指标缺失/评估失败一律不部署"""
+        if 'test_accuracy' not in evaluation_result or 'test_f1' not in evaluation_result:
+            return False
         # 检查准确率
         if 'test_accuracy' in evaluation_result:
             if evaluation_result['test_accuracy'] < config.min_accuracy:

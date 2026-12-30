@@ -534,9 +534,20 @@ class AISelectionRiskControlService:
         except Exception as e:
             logger.error(f"风险评估失败: {e}")
             logger.error(traceback.format_exc())
-            # 返回默认风险指标
-            return AIStockRiskMetrics()
+            # fail-closed: 评估失败=最高风险, 禁止零风险全放行
+            return AIStockRiskMetrics(overall_risk_score=1.0, risk_level="CRITICAL")
     
+    def _calculate_overall_risk_score(self, m) -> float:
+        scores = [getattr(m, f, 0.0) or 0.0 for f in (
+            'market_risk_score', 'liquidity_risk_score', 'concentration_risk_score',
+            'model_risk_score', 'overfitting_risk_score', 'bias_risk_score',
+            'data_quality_risk_score', 'correlation_risk')]
+        return max(scores) if scores else 1.0
+
+    def _determine_risk_level(self, score: float) -> str:
+        return ('CRITICAL' if score >= 0.8 else 'HIGH' if score >= 0.6
+                else 'MEDIUM' if score >= 0.35 else 'LOW')
+
     def _assess_market_risk(self, selected_stocks: List[str], 
                             selection_criteria: StockSelectionCriteria) -> float:
         """评估市场风险"""
@@ -1943,12 +1954,11 @@ class AISelectionRiskControlService:
             elif check_name == 'stakeholder_interest_check':
                 return self._check_stakeholder_interest(selected_stocks)
             else:
-                # 未知的检查，默认通过
                 return {
-                    'passed': True,
-                    'issue': None,
-                    'severity': 'low',
-                    'affected_stocks': []
+                    'passed': False,
+                    'issue': f'未知合规检查 {check_name} 未实现',
+                    'severity': 'high',
+                    'affected_stocks': selected_stocks
                 }
                 
         except Exception as e:

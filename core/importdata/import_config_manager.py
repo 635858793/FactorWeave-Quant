@@ -119,12 +119,13 @@ class ImportTaskConfig:
     """导入任务配置"""
     task_id: str                                # 任务ID
     name: str                                   # 任务名称
-    data_source: str                            # 数据源名称
+    data_source: str                            # 数据源 plugin_id(旧任务为显示名, 读时精确迁移)
     asset_type: str                             # 资产类型
     data_type: str                              # 数据类型
     symbols: List[str]                          # 股票代码列表
     frequency: DataFrequency                    # 数据频率
     mode: ImportMode                            # 导入模式
+    plugin_id: Optional[str] = None             # 数据源 plugin_id(权威标识)
     description: Optional[str] = None           # 任务描述
     data_usage: str = "general"                 # 数据用途
     start_date: Optional[str] = None            # 开始日期
