@@ -102,10 +102,11 @@ class TestStoreStandardizedData:
         mgr.duckdb_manager = MagicMock()
         mgr._ensure_database_exists = MagicMock(return_value=':memory:')
         mgr._generate_table_name = MagicMock(return_value='historical_kline_data')
-        mgr._evaluate_and_record_quality = MagicMock(return_value=None)
+        mgr._evaluate_quality_per_symbol = MagicMock(return_value=[{'symbol': '300750', 'score': 90.0}])
+        mgr._record_quality_scores = MagicMock()
         mgr._reject_low_quality_kline_enabled = MagicMock(return_value=False)
         mgr._ensure_table_exists = MagicMock()
-        mgr._upsert_data = MagicMock(return_value=0)
+        mgr._upsert_data = MagicMock(return_value=2)  # 真实行数,0行store不报成功
         return mgr
 
     def test_unnamed_index_persisted_with_timestamp(self):

@@ -1,0 +1,818 @@
+{
+ "schema": 1,
+ "baseline_ref": "tests/test_quality_baseline.json#T4_source_only",
+ "cap": 90,
+ "note": "登记是标注不是变强;条目仍在T4基线,头条永远报T4_total",
+ "entries": [
+  {
+   "nodeid": "tests/test_1000r2_batch2.py::test_gitignore_credential_gaps",
+   "class": "S",
+   "invariant": "文本/配置/缺失性不变量,静态全扫强于行为抽样",
+   "why_static": "配置文本或符号不存在性,单点行为测试无法覆盖全仓/未触发分支",
+   "owner": "audit",
+   "registered": "2026-12-30",
+   "review_by": "2027-03-31"
+  },
+  {
+   "nodeid": "tests/test_1000r2_batch2.py::test_level2_wenhua_not_connected_honest",
+   "class": "S",
+   "invariant": "文本/配置/缺失性不变量,静态全扫强于行为抽样",
+   "why_static": "配置文本或符号不存在性,单点行为测试无法覆盖全仓/未触发分支",
+   "owner": "audit",
+   "registered": "2026-12-30",
+   "review_by": "2027-03-31"
+  },
+  {
+   "nodeid": "tests/test_1000r4_batch1.py::test_gui_no_dead_setter",
+   "class": "S",
+   "invariant": "文本/配置/缺失性不变量,静态全扫强于行为抽样",
+   "why_static": "配置文本或符号不存在性,单点行为测试无法覆盖全仓/未触发分支",
+   "owner": "audit",
+   "registered": "2026-12-30",
+   "review_by": "2027-03-31"
+  },
+  {
+   "nodeid": "tests/test_1000r4_batch1.py::test_no_dead_file_orphan_refs_in_component_state",
+   "class": "S",
+   "invariant": "文本/配置/缺失性不变量,静态全扫强于行为抽样",
+   "why_static": "配置文本或符号不存在性,单点行为测试无法覆盖全仓/未触发分支",
+   "owner": "audit",
+   "registered": "2026-12-30",
+   "review_by": "2027-03-31"
+  },
+  {
+   "nodeid": "tests/test_1000r4_batch2.py::test_performance_panel_no_fabricated",
+   "class": "S",
+   "invariant": "文本/配置/缺失性不变量,静态全扫强于行为抽样",
+   "why_static": "配置文本或符号不存在性,单点行为测试无法覆盖全仓/未触发分支",
+   "owner": "audit",
+   "registered": "2026-12-30",
+   "review_by": "2027-03-31"
+  },
+  {
+   "nodeid": "tests/test_1000r4_batch2.py::test_unified_quality_no_fabricated",
+   "class": "S",
+   "invariant": "文本/配置/缺失性不变量,静态全扫强于行为抽样",
+   "why_static": "配置文本或符号不存在性,单点行为测试无法覆盖全仓/未触发分支",
+   "owner": "audit",
+   "registered": "2026-12-30",
+   "review_by": "2027-03-31"
+  },
+  {
+   "nodeid": "tests/test_1000r4_batch6.py::test_no_fabricated_accuracy_in_results_panel",
+   "class": "S",
+   "invariant": "文本/配置/缺失性不变量,静态全扫强于行为抽样",
+   "why_static": "配置文本或符号不存在性,单点行为测试无法覆盖全仓/未触发分支",
+   "owner": "audit",
+   "registered": "2026-12-30",
+   "review_by": "2027-03-31"
+  },
+  {
+   "nodeid": "tests/test_batch10_honesty.py::test_kline_repository_fallback_is_not_connected",
+   "class": "S",
+   "invariant": "文本/配置/缺失性不变量,静态全扫强于行为抽样",
+   "why_static": "配置文本或符号不存在性,单点行为测试无法覆盖全仓/未触发分支",
+   "owner": "audit",
+   "registered": "2026-12-30",
+   "review_by": "2027-03-31"
+  },
+  {
+   "nodeid": "tests/test_batch5_ui_blocking_oldtests_regression.py::test_old_test_placeholders_are_explicit",
+   "class": "S",
+   "invariant": "文本/配置/缺失性不变量,静态全扫强于行为抽样",
+   "why_static": "配置文本或符号不存在性,单点行为测试无法覆盖全仓/未触发分支",
+   "owner": "audit",
+   "registered": "2026-12-30",
+   "review_by": "2027-03-31"
+  },
+  {
+   "nodeid": "tests/test_batch5_ui_blocking_oldtests_regression.py::test_return_type_subset_has_real_asserts",
+   "class": "S",
+   "invariant": "文本/配置/缺失性不变量,静态全扫强于行为抽样",
+   "why_static": "配置文本或符号不存在性,单点行为测试无法覆盖全仓/未触发分支",
+   "owner": "audit",
+   "registered": "2026-12-30",
+   "review_by": "2027-03-31"
+  },
+  {
+   "nodeid": "tests/test_batch5_ui_fake_regression.py::test_dead_buttons_disabled",
+   "class": "S",
+   "invariant": "文本/配置/缺失性不变量,静态全扫强于行为抽样",
+   "why_static": "配置文本或符号不存在性,单点行为测试无法覆盖全仓/未触发分支",
+   "owner": "audit",
+   "registered": "2026-12-30",
+   "review_by": "2027-03-31"
+  },
+  {
+   "nodeid": "tests/test_batch5_ui_fake_regression.py::test_index_constituents_labelled_example",
+   "class": "S",
+   "invariant": "文本/配置/缺失性不变量,静态全扫强于行为抽样",
+   "why_static": "配置文本或符号不存在性,单点行为测试无法覆盖全仓/未触发分支",
+   "owner": "audit",
+   "registered": "2026-12-30",
+   "review_by": "2027-03-31"
+  },
+  {
+   "nodeid": "tests/test_batch8_api.py::test_start_production_default_env",
+   "class": "S",
+   "invariant": "文本/配置/缺失性不变量,静态全扫强于行为抽样",
+   "why_static": "配置文本或符号不存在性,单点行为测试无法覆盖全仓/未触发分支",
+   "owner": "audit",
+   "registered": "2026-12-30",
+   "review_by": "2027-03-31"
+  },
+  {
+   "nodeid": "tests/test_engineering_residuals.py::TestDanglingImports::test_xtp_uses_real_container",
+   "class": "S",
+   "invariant": "文本/配置/缺失性不变量,静态全扫强于行为抽样",
+   "why_static": "配置文本或符号不存在性,单点行为测试无法覆盖全仓/未触发分支",
+   "owner": "audit",
+   "registered": "2026-12-30",
+   "review_by": "2027-03-31"
+  },
+  {
+   "nodeid": "tests/test_engineering_residuals.py::TestDataPaths::test_main_anchors_before_core_imports",
+   "class": "S",
+   "invariant": "文本/配置/缺失性不变量,静态全扫强于行为抽样",
+   "why_static": "配置文本或符号不存在性,单点行为测试无法覆盖全仓/未触发分支",
+   "owner": "audit",
+   "registered": "2026-12-30",
+   "review_by": "2027-03-31"
+  },
+  {
+   "nodeid": "tests/test_engineering_residuals.py::TestRequirements::test_packaging_declared_in_base",
+   "class": "S",
+   "invariant": "文本/配置/缺失性不变量,静态全扫强于行为抽样",
+   "why_static": "配置文本或符号不存在性,单点行为测试无法覆盖全仓/未触发分支",
+   "owner": "audit",
+   "registered": "2026-12-30",
+   "review_by": "2027-03-31"
+  },
+  {
+   "nodeid": "tests/test_engineering_residuals.py::TestRequirements::test_yfinance_missing_gives_clear_error",
+   "class": "S",
+   "invariant": "文本/配置/缺失性不变量,静态全扫强于行为抽样",
+   "why_static": "配置文本或符号不存在性,单点行为测试无法覆盖全仓/未触发分支",
+   "owner": "audit",
+   "registered": "2026-12-30",
+   "review_by": "2027-03-31"
+  },
+  {
+   "nodeid": "tests/test_fake_data_verification.py::test_data_quality_control_center_clean",
+   "class": "S",
+   "invariant": "文本/配置/缺失性不变量,静态全扫强于行为抽样",
+   "why_static": "配置文本或符号不存在性,单点行为测试无法覆盖全仓/未触发分支",
+   "owner": "audit",
+   "registered": "2026-12-30",
+   "review_by": "2027-03-31"
+  },
+  {
+   "nodeid": "tests/test_fake_data_verification.py::test_data_quality_monitor_tab_clean",
+   "class": "S",
+   "invariant": "文本/配置/缺失性不变量,静态全扫强于行为抽样",
+   "why_static": "配置文本或符号不存在性,单点行为测试无法覆盖全仓/未触发分支",
+   "owner": "audit",
+   "registered": "2026-12-30",
+   "review_by": "2027-03-31"
+  },
+  {
+   "nodeid": "tests/test_fake_data_verification.py::test_fund_flow_clean",
+   "class": "S",
+   "invariant": "文本/配置/缺失性不变量,静态全扫强于行为抽样",
+   "why_static": "配置文本或符号不存在性,单点行为测试无法覆盖全仓/未触发分支",
+   "owner": "audit",
+   "registered": "2026-12-30",
+   "review_by": "2027-03-31"
+  },
+  {
+   "nodeid": "tests/test_fake_data_verification.py::test_indicator_selection_dialog_clean",
+   "class": "S",
+   "invariant": "文本/配置/缺失性不变量,静态全扫强于行为抽样",
+   "why_static": "配置文本或符号不存在性,单点行为测试无法覆盖全仓/未触发分支",
+   "owner": "audit",
+   "registered": "2026-12-30",
+   "review_by": "2027-03-31"
+  },
+  {
+   "nodeid": "tests/test_fake_data_verification.py::test_plugin_manager_dialog_clean",
+   "class": "S",
+   "invariant": "文本/配置/缺失性不变量,静态全扫强于行为抽样",
+   "why_static": "配置文本或符号不存在性,单点行为测试无法覆盖全仓/未触发分支",
+   "owner": "audit",
+   "registered": "2026-12-30",
+   "review_by": "2027-03-31"
+  },
+  {
+   "nodeid": "tests/test_fake_data_verification.py::test_sentiment_agent_no_random",
+   "class": "S",
+   "invariant": "文本/配置/缺失性不变量,静态全扫强于行为抽样",
+   "why_static": "配置文本或符号不存在性,单点行为测试无法覆盖全仓/未触发分支",
+   "owner": "audit",
+   "registered": "2026-12-30",
+   "review_by": "2027-03-31"
+  },
+  {
+   "nodeid": "tests/test_fake_data_verification.py::test_sentiment_selector_no_random_sample",
+   "class": "S",
+   "invariant": "文本/配置/缺失性不变量,静态全扫强于行为抽样",
+   "why_static": "配置文本或符号不存在性,单点行为测试无法覆盖全仓/未触发分支",
+   "owner": "audit",
+   "registered": "2026-12-30",
+   "review_by": "2027-03-31"
+  },
+  {
+   "nodeid": "tests/test_fake_success_regression.py::test_no_dangling_imports",
+   "class": "S",
+   "invariant": "文本/配置/缺失性不变量,静态全扫强于行为抽样",
+   "why_static": "配置文本或符号不存在性,单点行为测试无法覆盖全仓/未触发分支",
+   "owner": "audit",
+   "registered": "2026-12-30",
+   "review_by": "2027-03-31"
+  },
+  {
+   "nodeid": "tests/test_fake_success_regression.py::test_no_hardcoded_industry_fallback_in_source",
+   "class": "S",
+   "invariant": "文本/配置/缺失性不变量,静态全扫强于行为抽样",
+   "why_static": "配置文本或符号不存在性,单点行为测试无法覆盖全仓/未触发分支",
+   "owner": "audit",
+   "registered": "2026-12-30",
+   "review_by": "2027-03-31"
+  },
+  {
+   "nodeid": "tests/test_fake_success_regression.py::test_sentiment_selector_no_hardcoded_fallback",
+   "class": "S",
+   "invariant": "文本/配置/缺失性不变量,静态全扫强于行为抽样",
+   "why_static": "配置文本或符号不存在性,单点行为测试无法覆盖全仓/未触发分支",
+   "owner": "audit",
+   "registered": "2026-12-30",
+   "review_by": "2027-03-31"
+  },
+  {
+   "nodeid": "tests/test_ledger_iter9.py::test_no_redirect_follow_remote_head",
+   "class": "S",
+   "invariant": "文本/配置/缺失性不变量,静态全扫强于行为抽样",
+   "why_static": "配置文本或符号不存在性,单点行为测试无法覆盖全仓/未触发分支",
+   "owner": "audit",
+   "registered": "2026-12-30",
+   "review_by": "2027-03-31"
+  },
+  {
+   "nodeid": "tests/test_ledger_iter9.py::test_no_timer_fake_network_test",
+   "class": "S",
+   "invariant": "文本/配置/缺失性不变量,静态全扫强于行为抽样",
+   "why_static": "配置文本或符号不存在性,单点行为测试无法覆盖全仓/未触发分支",
+   "owner": "audit",
+   "registered": "2026-12-30",
+   "review_by": "2027-03-31"
+  },
+  {
+   "nodeid": "tests/test_r237_b_rplus1_cross_validation.py::TestR237B003CrossValidation::test_environment_changed_orphan",
+   "class": "S",
+   "invariant": "文本/配置/缺失性不变量,静态全扫强于行为抽样",
+   "why_static": "配置文本或符号不存在性,单点行为测试无法覆盖全仓/未触发分支",
+   "owner": "audit",
+   "registered": "2026-12-30",
+   "review_by": "2027-03-31"
+  },
+  {
+   "nodeid": "tests/test_r237_d_18p2_orphan_governance.py::TestP25IronLawsCompliance::test_d1_no_publish_in_handlers",
+   "class": "S",
+   "invariant": "文本/配置/缺失性不变量,静态全扫强于行为抽样",
+   "why_static": "配置文本或符号不存在性,单点行为测试无法覆盖全仓/未触发分支",
+   "owner": "audit",
+   "registered": "2026-12-30",
+   "review_by": "2027-03-31"
+  },
+  {
+   "nodeid": "tests/test_r237_d_18p2_orphan_governance.py::TestP25IronLawsCompliance::test_d4_handler_signature_uniform",
+   "class": "S",
+   "invariant": "文本/配置/缺失性不变量,静态全扫强于行为抽样",
+   "why_static": "配置文本或符号不存在性,单点行为测试无法覆盖全仓/未触发分支",
+   "owner": "audit",
+   "registered": "2026-12-30",
+   "review_by": "2027-03-31"
+  },
+  {
+   "nodeid": "tests/test_r237_d_18p2_orphan_governance.py::TestP25IronLawsCompliance::test_d5_r222_three_layer_architecture",
+   "class": "S",
+   "invariant": "文本/配置/缺失性不变量,静态全扫强于行为抽样",
+   "why_static": "配置文本或符号不存在性,单点行为测试无法覆盖全仓/未触发分支",
+   "owner": "audit",
+   "registered": "2026-12-30",
+   "review_by": "2027-03-31"
+  },
+  {
+   "nodeid": "tests/test_r237_d_18p2_orphan_governance.py::TestP25IronLawsCompliance::test_d6_no_legacy_api_usage",
+   "class": "S",
+   "invariant": "文本/配置/缺失性不变量,静态全扫强于行为抽样",
+   "why_static": "配置文本或符号不存在性,单点行为测试无法覆盖全仓/未触发分支",
+   "owner": "audit",
+   "registered": "2026-12-30",
+   "review_by": "2027-03-31"
+  },
+  {
+   "nodeid": "tests/test_r237_d_18p2_orphan_governance.py::TestP2ImplementationBaseline::test_e2_publish_endpoints_unchanged",
+   "class": "S",
+   "invariant": "文本/配置/缺失性不变量,静态全扫强于行为抽样",
+   "why_static": "配置文本或符号不存在性,单点行为测试无法覆盖全仓/未触发分支",
+   "owner": "audit",
+   "registered": "2026-12-30",
+   "review_by": "2027-03-31"
+  },
+  {
+   "nodeid": "tests/test_r237_d_2p3_physically_removed.py::TestP3RetentionCounterexamples::test_c1_确认_2_Prediction_事件_全删",
+   "class": "S",
+   "invariant": "文本/配置/缺失性不变量,静态全扫强于行为抽样",
+   "why_static": "配置文本或符号不存在性,单点行为测试无法覆盖全仓/未触发分支",
+   "owner": "audit",
+   "registered": "2026-12-30",
+   "review_by": "2027-03-31"
+  },
+  {
+   "nodeid": "tests/test_r237_d_2p3_physically_removed.py::TestP3RetentionCounterexamples::test_c2_保留_其他事件_不_被误删",
+   "class": "S",
+   "invariant": "文本/配置/缺失性不变量,静态全扫强于行为抽样",
+   "why_static": "配置文本或符号不存在性,单点行为测试无法覆盖全仓/未触发分支",
+   "owner": "audit",
+   "registered": "2026-12-30",
+   "review_by": "2027-03-31"
+  },
+  {
+   "nodeid": "tests/test_r237_d_2p3_physically_removed.py::TestP3RetentionCounterexamples::test_c3_保留_init_导出_不_被误删",
+   "class": "S",
+   "invariant": "文本/配置/缺失性不变量,静态全扫强于行为抽样",
+   "why_static": "配置文本或符号不存在性,单点行为测试无法覆盖全仓/未触发分支",
+   "owner": "audit",
+   "registered": "2026-12-30",
+   "review_by": "2027-03-31"
+  },
+  {
+   "nodeid": "tests/test_r238_p0_r237_iron_laws_rotation.py::TestR238P0IronLaws::test_p0_2_chapter_15_exists",
+   "class": "S",
+   "invariant": "文本/配置/缺失性不变量,静态全扫强于行为抽样",
+   "why_static": "配置文本或符号不存在性,单点行为测试无法覆盖全仓/未触发分支",
+   "owner": "audit",
+   "registered": "2026-12-30",
+   "review_by": "2027-03-31"
+  },
+  {
+   "nodeid": "tests/test_r238_p0_r237_iron_laws_rotation.py::TestR238P0IronLaws::test_p0_3_iron_law_1_physical_verification",
+   "class": "S",
+   "invariant": "文本/配置/缺失性不变量,静态全扫强于行为抽样",
+   "why_static": "配置文本或符号不存在性,单点行为测试无法覆盖全仓/未触发分支",
+   "owner": "audit",
+   "registered": "2026-12-30",
+   "review_by": "2027-03-31"
+  },
+  {
+   "nodeid": "tests/test_r238_p0_r237_iron_laws_rotation.py::TestR238P0IronLaws::test_p0_4_iron_law_2_report_bidirectional_sync",
+   "class": "S",
+   "invariant": "文本/配置/缺失性不变量,静态全扫强于行为抽样",
+   "why_static": "配置文本或符号不存在性,单点行为测试无法覆盖全仓/未触发分支",
+   "owner": "audit",
+   "registered": "2026-12-30",
+   "review_by": "2027-03-31"
+  },
+  {
+   "nodeid": "tests/test_r238_p0_r237_iron_laws_rotation.py::TestR238P0IronLaws::test_p0_5_iron_law_3_cross_round_4step",
+   "class": "S",
+   "invariant": "文本/配置/缺失性不变量,静态全扫强于行为抽样",
+   "why_static": "配置文本或符号不存在性,单点行为测试无法覆盖全仓/未触发分支",
+   "owner": "audit",
+   "registered": "2026-12-30",
+   "review_by": "2027-03-31"
+  },
+  {
+   "nodeid": "tests/test_r238_p0_r237_iron_laws_rotation.py::TestR238P0IronLaws::test_p0_6_iron_law_1_has_4_subrules",
+   "class": "S",
+   "invariant": "文本/配置/缺失性不变量,静态全扫强于行为抽样",
+   "why_static": "配置文本或符号不存在性,单点行为测试无法覆盖全仓/未触发分支",
+   "owner": "audit",
+   "registered": "2026-12-30",
+   "review_by": "2027-03-31"
+  },
+  {
+   "nodeid": "tests/test_r238_p0_r237_iron_laws_rotation.py::TestR238P0IronLaws::test_p0_7_iron_law_3_has_4_steps",
+   "class": "S",
+   "invariant": "文本/配置/缺失性不变量,静态全扫强于行为抽样",
+   "why_static": "配置文本或符号不存在性,单点行为测试无法覆盖全仓/未触发分支",
+   "owner": "audit",
+   "registered": "2026-12-30",
+   "review_by": "2027-03-31"
+  },
+  {
+   "nodeid": "tests/test_r238_p0_r237_iron_laws_rotation.py::TestR238P0IronLaws::test_p0_8_has_pr_checklist",
+   "class": "S",
+   "invariant": "文本/配置/缺失性不变量,静态全扫强于行为抽样",
+   "why_static": "配置文本或符号不存在性,单点行为测试无法覆盖全仓/未触发分支",
+   "owner": "audit",
+   "registered": "2026-12-30",
+   "review_by": "2027-03-31"
+  },
+  {
+   "nodeid": "tests/test_r238_p0_r237_iron_laws_rotation.py::TestR238P0IronLaws::test_p0_9_has_historical_accidents",
+   "class": "S",
+   "invariant": "文本/配置/缺失性不变量,静态全扫强于行为抽样",
+   "why_static": "配置文本或符号不存在性,单点行为测试无法覆盖全仓/未触发分支",
+   "owner": "audit",
+   "registered": "2026-12-30",
+   "review_by": "2027-03-31"
+  },
+  {
+   "nodeid": "tests/test_r238_p1_2_event_bus_stats_lock.py::TestR238P12GetStatsNoNestedLock::test_p12_3_get_stats_source_no_nested_futures_lock",
+   "class": "S",
+   "invariant": "文本/配置/缺失性不变量,静态全扫强于行为抽样",
+   "why_static": "配置文本或符号不存在性,单点行为测试无法覆盖全仓/未触发分支",
+   "owner": "audit",
+   "registered": "2026-12-30",
+   "review_by": "2027-03-31"
+  },
+  {
+   "nodeid": "tests/test_r240_hybrid_async_and_account_orphan.py::TestHybridInitializeFixes::test_T01_no_await_on_sync_perf_monitor",
+   "class": "S",
+   "invariant": "文本/配置/缺失性不变量,静态全扫强于行为抽样",
+   "why_static": "配置文本或符号不存在性,单点行为测试无法覆盖全仓/未触发分支",
+   "owner": "audit",
+   "registered": "2026-12-30",
+   "review_by": "2027-03-31"
+  },
+  {
+   "nodeid": "tests/test_r240_p1_fixes.py::TestDataServiceDeadLock::test_no_service_lock_defined",
+   "class": "S",
+   "invariant": "文本/配置/缺失性不变量,静态全扫强于行为抽样",
+   "why_static": "配置文本或符号不存在性,单点行为测试无法覆盖全仓/未触发分支",
+   "owner": "audit",
+   "registered": "2026-12-30",
+   "review_by": "2027-03-31"
+  },
+  {
+   "nodeid": "tests/test_r252_batch_hotspot.py::TestH6HotspotNoFakeData::test_start_monitor_no_fake_5min_promise",
+   "class": "S",
+   "invariant": "文本/配置/缺失性不变量,静态全扫强于行为抽样",
+   "why_static": "配置文本或符号不存在性,单点行为测试无法覆盖全仓/未触发分支",
+   "owner": "audit",
+   "registered": "2026-12-30",
+   "review_by": "2027-03-31"
+  },
+  {
+   "nodeid": "tests/test_r253_hotspot_cleanup.py::TestRightPanelDeadCodeRemoved::test_no_ai_dead_code_definitions",
+   "class": "S",
+   "invariant": "文本/配置/缺失性不变量,静态全扫强于行为抽样",
+   "why_static": "配置文本或符号不存在性,单点行为测试无法覆盖全仓/未触发分支",
+   "owner": "audit",
+   "registered": "2026-12-30",
+   "review_by": "2027-03-31"
+  },
+  {
+   "nodeid": "tests/test_r253_hotspot_cleanup.py::TestRightPanelDeadCodeRemoved::test_no_ai_old_button_connections",
+   "class": "S",
+   "invariant": "文本/配置/缺失性不变量,静态全扫强于行为抽样",
+   "why_static": "配置文本或符号不存在性,单点行为测试无法覆盖全仓/未触发分支",
+   "owner": "audit",
+   "registered": "2026-12-30",
+   "review_by": "2027-03-31"
+  },
+  {
+   "nodeid": "tests/test_r257_dead_mode_controls.py::TestHybridModeOptionRemoved::test_no_hybrid_mode_string",
+   "class": "S",
+   "invariant": "文本/配置/缺失性不变量,静态全扫强于行为抽样",
+   "why_static": "配置文本或符号不存在性,单点行为测试无法覆盖全仓/未触发分支",
+   "owner": "audit",
+   "registered": "2026-12-30",
+   "review_by": "2027-03-31"
+  },
+  {
+   "nodeid": "tests/test_r257_dead_mode_controls.py::TestRegressionProtection::test_trading_mode_import_kept",
+   "class": "S",
+   "invariant": "文本/配置/缺失性不变量,静态全扫强于行为抽样",
+   "why_static": "配置文本或符号不存在性,单点行为测试无法覆盖全仓/未触发分支",
+   "owner": "audit",
+   "registered": "2026-12-30",
+   "review_by": "2027-03-31"
+  },
+  {
+   "nodeid": "tests/test_r260_analysis_widget_mount.py::TestOnAnalyzeMountSource::test_on_analyze_no_degraded_dialog",
+   "class": "S",
+   "invariant": "文本/配置/缺失性不变量,静态全扫强于行为抽样",
+   "why_static": "配置文本或符号不存在性,单点行为测试无法覆盖全仓/未触发分支",
+   "owner": "audit",
+   "registered": "2026-12-30",
+   "review_by": "2027-03-31"
+  },
+  {
+   "nodeid": "tests/test_r267_risk_canvas_cleanup.py::test_alerts_panel_class_kept",
+   "class": "S",
+   "invariant": "文本/配置/缺失性不变量,静态全扫强于行为抽样",
+   "why_static": "配置文本或符号不存在性,单点行为测试无法覆盖全仓/未触发分支",
+   "owner": "audit",
+   "registered": "2026-12-30",
+   "review_by": "2027-03-31"
+  },
+  {
+   "nodeid": "tests/test_r267_risk_canvas_cleanup.py::test_dead_symbols_fully_removed",
+   "class": "S",
+   "invariant": "文本/配置/缺失性不变量,静态全扫强于行为抽样",
+   "why_static": "配置文本或符号不存在性,单点行为测试无法覆盖全仓/未触发分支",
+   "owner": "audit",
+   "registered": "2026-12-30",
+   "review_by": "2027-03-31"
+  },
+  {
+   "nodeid": "tests/test_r267_risk_canvas_cleanup.py::test_no_risk_chart_call_in_metrics_pipeline",
+   "class": "S",
+   "invariant": "文本/配置/缺失性不变量,静态全扫强于行为抽样",
+   "why_static": "配置文本或符号不存在性,单点行为测试无法覆盖全仓/未触发分支",
+   "owner": "audit",
+   "registered": "2026-12-30",
+   "review_by": "2027-03-31"
+  },
+  {
+   "nodeid": "tests/test_r267_risk_canvas_cleanup.py::test_update_risk_metrics_no_chart_reference",
+   "class": "S",
+   "invariant": "文本/配置/缺失性不变量,静态全扫强于行为抽样",
+   "why_static": "配置文本或符号不存在性,单点行为测试无法覆盖全仓/未触发分支",
+   "owner": "audit",
+   "registered": "2026-12-30",
+   "review_by": "2027-03-31"
+  },
+  {
+   "nodeid": "tests/test_r267_tick_incremental.py::TestNoLegacyBlitInMixins::test_no_direct_copy_from_bbox_in_widgets",
+   "class": "S",
+   "invariant": "文本/配置/缺失性不变量,静态全扫强于行为抽样",
+   "why_static": "配置文本或符号不存在性,单点行为测试无法覆盖全仓/未触发分支",
+   "owner": "audit",
+   "registered": "2026-12-30",
+   "review_by": "2027-03-31"
+  },
+  {
+   "nodeid": "tests/test_r267c_backtest_e2e.py::test_no_dead_code_in_completion_chain",
+   "class": "S",
+   "invariant": "文本/配置/缺失性不变量,静态全扫强于行为抽样",
+   "why_static": "配置文本或符号不存在性,单点行为测试无法覆盖全仓/未触发分支",
+   "owner": "audit",
+   "registered": "2026-12-30",
+   "review_by": "2027-03-31"
+  },
+  {
+   "nodeid": "tests/test_r268_risk_control_activation.py::TestF2F3_DeadCodeRemoved::test_f3_dead_bridge_removed",
+   "class": "S",
+   "invariant": "文本/配置/缺失性不变量,静态全扫强于行为抽样",
+   "why_static": "配置文本或符号不存在性,单点行为测试无法覆盖全仓/未触发分支",
+   "owner": "audit",
+   "registered": "2026-12-30",
+   "review_by": "2027-03-31"
+  },
+  {
+   "nodeid": "tests/test_r269_risk_functions.py::test_d3_trade_orchestrator_removed",
+   "class": "S",
+   "invariant": "文本/配置/缺失性不变量,静态全扫强于行为抽样",
+   "why_static": "配置文本或符号不存在性,单点行为测试无法覆盖全仓/未触发分支",
+   "owner": "audit",
+   "registered": "2026-12-30",
+   "review_by": "2027-03-31"
+  },
+  {
+   "nodeid": "tests/test_r272_money_extend.py::TestExposureWarning::test_module_warn_ratio_constant",
+   "class": "S",
+   "invariant": "文本/配置/缺失性不变量,静态全扫强于行为抽样",
+   "why_static": "配置文本或符号不存在性,单点行为测试无法覆盖全仓/未触发分支",
+   "owner": "audit",
+   "registered": "2026-12-30",
+   "review_by": "2027-03-31"
+  },
+  {
+   "nodeid": "tests/test_r289_perf_cleanup.py::TestFundFlowImportFixed::test_fund_flow_dead_import_removed",
+   "class": "S",
+   "invariant": "文本/配置/缺失性不变量,静态全扫强于行为抽样",
+   "why_static": "配置文本或符号不存在性,单点行为测试无法覆盖全仓/未触发分支",
+   "owner": "audit",
+   "registered": "2026-12-30",
+   "review_by": "2027-03-31"
+  },
+  {
+   "nodeid": "tests/test_r289_perf_cleanup.py::TestOptimizerDeadCodeRemoved::test_class_body_retained",
+   "class": "S",
+   "invariant": "文本/配置/缺失性不变量,静态全扫强于行为抽样",
+   "why_static": "配置文本或符号不存在性,单点行为测试无法覆盖全仓/未触发分支",
+   "owner": "audit",
+   "registered": "2026-12-30",
+   "review_by": "2027-03-31"
+  },
+  {
+   "nodeid": "tests/test_r289_perf_cleanup.py::TestOptimizerDeadCodeRemoved::test_database_service_no_optimizer_residue",
+   "class": "S",
+   "invariant": "文本/配置/缺失性不变量,静态全扫强于行为抽样",
+   "why_static": "配置文本或符号不存在性,单点行为测试无法覆盖全仓/未触发分支",
+   "owner": "audit",
+   "registered": "2026-12-30",
+   "review_by": "2027-03-31"
+  },
+  {
+   "nodeid": "tests/test_r289_perf_cleanup.py::TestOptimizerDeadCodeRemoved::test_gui_dialog_imports_optimizer_class_only",
+   "class": "S",
+   "invariant": "文本/配置/缺失性不变量,静态全扫强于行为抽样",
+   "why_static": "配置文本或符号不存在性,单点行为测试无法覆盖全仓/未触发分支",
+   "owner": "audit",
+   "registered": "2026-12-30",
+   "review_by": "2027-03-31"
+  },
+  {
+   "nodeid": "tests/test_r289_perf_cleanup.py::TestOptimizerDeadCodeRemoved::test_module_dead_functions_removed",
+   "class": "S",
+   "invariant": "文本/配置/缺失性不变量,静态全扫强于行为抽样",
+   "why_static": "配置文本或符号不存在性,单点行为测试无法覆盖全仓/未触发分支",
+   "owner": "audit",
+   "registered": "2026-12-30",
+   "review_by": "2027-03-31"
+  },
+  {
+   "nodeid": "tests/test_r293_kwargs_fix.py::TestWidgetCallSiteClean::test_widget_source_has_no_skip_kwargs",
+   "class": "S",
+   "invariant": "文本/配置/缺失性不变量,静态全扫强于行为抽样",
+   "why_static": "配置文本或符号不存在性,单点行为测试无法覆盖全仓/未触发分支",
+   "owner": "audit",
+   "registered": "2026-12-30",
+   "review_by": "2027-03-31"
+  },
+  {
+   "nodeid": "tests/test_r294_menu_and_minute_fixes.py::TestR294StaticFixes::test_duplicate_quality_import_removed",
+   "class": "S",
+   "invariant": "文本/配置/缺失性不变量,静态全扫强于行为抽样",
+   "why_static": "配置文本或符号不存在性,单点行为测试无法覆盖全仓/未触发分支",
+   "owner": "audit",
+   "registered": "2026-12-30",
+   "review_by": "2027-03-31"
+  },
+  {
+   "nodeid": "tests/test_r8_residual_fixes.py::test_simulated_data_generators_removed",
+   "class": "S",
+   "invariant": "文本/配置/缺失性不变量,静态全扫强于行为抽样",
+   "why_static": "配置文本或符号不存在性,单点行为测试无法覆盖全仓/未触发分支",
+   "owner": "audit",
+   "registered": "2026-12-30",
+   "review_by": "2027-03-31"
+  },
+  {
+   "nodeid": "tests/test_rounds100_r2.py::test_ci_causal_gate_installs_declared_test_deps",
+   "class": "S",
+   "invariant": "文本/配置/缺失性不变量,静态全扫强于行为抽样",
+   "why_static": "配置文本或符号不存在性,单点行为测试无法覆盖全仓/未触发分支",
+   "owner": "audit",
+   "registered": "2026-12-30",
+   "review_by": "2027-03-31"
+  },
+  {
+   "nodeid": "tests/test_rounds100_r2.py::test_ci_gates_decoupled_and_no_duplicate_if",
+   "class": "S",
+   "invariant": "文本/配置/缺失性不变量,静态全扫强于行为抽样",
+   "why_static": "配置文本或符号不存在性,单点行为测试无法覆盖全仓/未触发分支",
+   "owner": "audit",
+   "registered": "2026-12-30",
+   "review_by": "2027-03-31"
+  },
+  {
+   "nodeid": "tests/test_rounds100_r2.py::test_compose_and_readme_quickstart_consistent",
+   "class": "S",
+   "invariant": "文本/配置/缺失性不变量,静态全扫强于行为抽样",
+   "why_static": "配置文本或符号不存在性,单点行为测试无法覆盖全仓/未触发分支",
+   "owner": "audit",
+   "registered": "2026-12-30",
+   "review_by": "2027-03-31"
+  },
+  {
+   "nodeid": "tests/test_rounds100_r2.py::test_r67_pyproject",
+   "class": "S",
+   "invariant": "文本/配置/缺失性不变量,静态全扫强于行为抽样",
+   "why_static": "配置文本或符号不存在性,单点行为测试无法覆盖全仓/未触发分支",
+   "owner": "audit",
+   "registered": "2026-12-30",
+   "review_by": "2027-03-31"
+  },
+  {
+   "nodeid": "tests/test_rounds100_r2.py::test_r71_ci_permissions",
+   "class": "S",
+   "invariant": "文本/配置/缺失性不变量,静态全扫强于行为抽样",
+   "why_static": "配置文本或符号不存在性,单点行为测试无法覆盖全仓/未触发分支",
+   "owner": "audit",
+   "registered": "2026-12-30",
+   "review_by": "2027-03-31"
+  },
+  {
+   "nodeid": "tests/test_rounds100_r2.py::test_r72_compose_hardening",
+   "class": "S",
+   "invariant": "文本/配置/缺失性不变量,静态全扫强于行为抽样",
+   "why_static": "配置文本或符号不存在性,单点行为测试无法覆盖全仓/未触发分支",
+   "owner": "audit",
+   "registered": "2026-12-30",
+   "review_by": "2027-03-31"
+  },
+  {
+   "nodeid": "tests/test_rounds100_r2.py::test_r84_interp_fake_success",
+   "class": "S",
+   "invariant": "文本/配置/缺失性不变量,静态全扫强于行为抽样",
+   "why_static": "配置文本或符号不存在性,单点行为测试无法覆盖全仓/未触发分支",
+   "owner": "audit",
+   "registered": "2026-12-30",
+   "review_by": "2027-03-31"
+  },
+  {
+   "nodeid": "tests/test_rounds100_r2.py::test_runtime_imports_declared_in_requirements",
+   "class": "S",
+   "invariant": "文本/配置/缺失性不变量,静态全扫强于行为抽样",
+   "why_static": "配置文本或符号不存在性,单点行为测试无法覆盖全仓/未触发分支",
+   "owner": "audit",
+   "registered": "2026-12-30",
+   "review_by": "2027-03-31"
+  },
+  {
+   "nodeid": "tests/test_rounds100_r2.py::test_sector_fund_flow_no_mock_source",
+   "class": "S",
+   "invariant": "文本/配置/缺失性不变量,静态全扫强于行为抽样",
+   "why_static": "配置文本或符号不存在性,单点行为测试无法覆盖全仓/未触发分支",
+   "owner": "audit",
+   "registered": "2026-12-30",
+   "review_by": "2027-03-31"
+  },
+  {
+   "nodeid": "tests/test_rounds100_r3.py::test_r3_02_conftest_no_gui_widgets_package_mock",
+   "class": "S",
+   "invariant": "文本/配置/缺失性不变量,静态全扫强于行为抽样",
+   "why_static": "配置文本或符号不存在性,单点行为测试无法覆盖全仓/未触发分支",
+   "owner": "audit",
+   "registered": "2026-12-30",
+   "review_by": "2027-03-31"
+  },
+  {
+   "nodeid": "tests/test_rounds100_r4.py::test_r4_api_no_raw_error",
+   "class": "S",
+   "invariant": "文本/配置/缺失性不变量,静态全扫强于行为抽样",
+   "why_static": "配置文本或符号不存在性,单点行为测试无法覆盖全仓/未触发分支",
+   "owner": "audit",
+   "registered": "2026-12-30",
+   "review_by": "2027-03-31"
+  },
+  {
+   "nodeid": "tests/test_rounds100_r4.py::test_r4_conftest_no_mpl_mock",
+   "class": "S",
+   "invariant": "文本/配置/缺失性不变量,静态全扫强于行为抽样",
+   "why_static": "配置文本或符号不存在性,单点行为测试无法覆盖全仓/未触发分支",
+   "owner": "audit",
+   "registered": "2026-12-30",
+   "review_by": "2027-03-31"
+  },
+  {
+   "nodeid": "tests/test_rounds100_r4.py::test_r4_dead_code_ledger",
+   "class": "S",
+   "invariant": "文本/配置/缺失性不变量,静态全扫强于行为抽样",
+   "why_static": "配置文本或符号不存在性,单点行为测试无法覆盖全仓/未触发分支",
+   "owner": "audit",
+   "registered": "2026-12-30",
+   "review_by": "2027-03-31"
+  },
+  {
+   "nodeid": "tests/test_rounds100_r4.py::test_r4_docker_static",
+   "class": "S",
+   "invariant": "文本/配置/缺失性不变量,静态全扫强于行为抽样",
+   "why_static": "配置文本或符号不存在性,单点行为测试无法覆盖全仓/未触发分支",
+   "owner": "audit",
+   "registered": "2026-12-30",
+   "review_by": "2027-03-31"
+  },
+  {
+   "nodeid": "tests/test_rounds100_r4.py::test_r4_level2_slow_marks",
+   "class": "S",
+   "invariant": "文本/配置/缺失性不变量,静态全扫强于行为抽样",
+   "why_static": "配置文本或符号不存在性,单点行为测试无法覆盖全仓/未触发分支",
+   "owner": "audit",
+   "registered": "2026-12-30",
+   "review_by": "2027-03-31"
+  },
+  {
+   "nodeid": "tests/test_rounds100_ui.py::test_u3_llm_no_cross_provider_key",
+   "class": "S",
+   "invariant": "文本/配置/缺失性不变量,静态全扫强于行为抽样",
+   "why_static": "配置文本或符号不存在性,单点行为测试无法覆盖全仓/未触发分支",
+   "owner": "audit",
+   "registered": "2026-12-30",
+   "review_by": "2027-03-31"
+  },
+  {
+   "nodeid": "tests/test_ui_chains_audit.py::test_no_stale_commission_defaults_in_gui",
+   "class": "S",
+   "invariant": "文本/配置/缺失性不变量,静态全扫强于行为抽样",
+   "why_static": "配置文本或符号不存在性,单点行为测试无法覆盖全仓/未触发分支",
+   "owner": "audit",
+   "registered": "2026-12-30",
+   "review_by": "2027-03-31"
+  },
+  {
+   "nodeid": "tests/test_ui_widgets_functionality.py::test_coordinator_no_deleted_widget_refs",
+   "class": "S",
+   "invariant": "文本/配置/缺失性不变量,静态全扫强于行为抽样",
+   "why_static": "配置文本或符号不存在性,单点行为测试无法覆盖全仓/未触发分支",
+   "owner": "audit",
+   "registered": "2026-12-30",
+   "review_by": "2027-03-31"
+  }
+ ]
+}

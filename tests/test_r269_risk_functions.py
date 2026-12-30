@@ -668,8 +668,8 @@ def test_d4_default_risk_assessment_keys(bettafish_agent):
     }
     assert expected_keys.issubset(risk.keys())
     assert risk['overall_risk'] == 0
-    # 无缓存时 breakdown 均分兜底 (100/5)
-    assert risk['market_risk_pct'] == pytest.approx(20.0)
+    # 无缓存时 breakdown 不编造均分 (迭代38清零), 占比为 0 未评估
+    assert risk['market_risk_pct'] == pytest.approx(0.0)
 
 
 def test_d4_risk_assessment_from_cache(bettafish_agent):

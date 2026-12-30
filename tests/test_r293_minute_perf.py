@@ -240,6 +240,8 @@ class TestR293MinutePerf(unittest.TestCase):
                 plan_text = '\n'.join(str(row[1]) for row in plan_rows if len(row) > 1)
             except Exception as e:
                 plan_text = f"EXPLAIN 失败: {e}"
+        self.assertTrue(plan_text, "EXPLAIN 无执行计划文本")
+        self.assertNotIn("EXPLAIN 失败", plan_text)
 
         print("\n[R293 查询实测] 按 (symbol, frequency) 业务等价 SQL (3 次取中位)")
         print(f"  {'频率':<8}{'limit':>8}{'返回行':>8}{'中位耗时(ms)':>14}")
