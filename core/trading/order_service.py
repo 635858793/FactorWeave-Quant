@@ -165,7 +165,7 @@ class OrderService:
                         return existing
                 try:
                     for prev in self.repository.query_orders(
-                            OrderQuery(account_id=account_id, limit=1000)) or []:
+                            OrderQuery(account_id=account_id, limit=1000), raise_on_error=True) or []:
                         prev_client = (getattr(prev, 'client_order_id', None)
                                        or (prev.metadata or {}).get('client_order_id'))
                         if prev_client == client_order_id:

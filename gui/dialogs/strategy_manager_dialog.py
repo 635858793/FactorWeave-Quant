@@ -2093,10 +2093,10 @@ class StrategyManagerDialog(BaseDialog):
 
     def _update_backtest_metrics(self, results: Dict[str, Any]):
         try:
-            self._update_metric_card(self.total_return_card, f"{results.get('total_return', 0):.2f}%")
+            self._update_metric_card(self.total_return_card, f"{results.get('total_return', 0):.2%}")
             self._update_metric_card(self.sharpe_ratio_card, f"{results.get('sharpe_ratio', 0):.2f}")
-            self._update_metric_card(self.max_drawdown_card, f"{results.get('max_drawdown', 0):.2f}%")
-            self._update_metric_card(self.win_rate_card, f"{results.get('win_rate', 0):.2f}%")
+            self._update_metric_card(self.max_drawdown_card, f"{results.get('max_drawdown', 0):.2%}")
+            self._update_metric_card(self.win_rate_card, f"{results.get('win_rate', 0):.2%}")
         except Exception as e: logger.error(f"更新回测指标失败: {e}")
 
     def _update_metric_card(self, card: QWidget, value: str):

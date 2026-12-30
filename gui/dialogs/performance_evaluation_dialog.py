@@ -352,12 +352,12 @@ class PerformanceEvaluationDialog(BaseDialog):
 
             # 指标卡片数据
             metrics = [
-                ("总体准确率", "accuracy", "0.00%", "#4CAF50"),
-                ("平均响应时间", "response_time", "0ms", "#2196F3"),
-                ("内存使用", "memory_usage", "0MB", "#FF9800"),
-                ("CPU使用率", "cpu_usage", "0%", "#9C27B0"),
-                ("成功率", "success_rate", "0.00%", "#4CAF50"),
-                ("错误率", "error_rate", "0.00%", "#F44336")
+                ("总体准确率", "accuracy", "N/A", "#4CAF50"),
+                ("平均响应时间", "response_time", "N/A", "#2196F3"),
+                ("内存使用", "memory_usage", "N/A", "#FF9800"),
+                ("CPU使用率", "cpu_usage", "N/A", "#9C27B0"),
+                ("成功率", "success_rate", "N/A", "#4CAF50"),
+                ("错误率", "error_rate", "N/A", "#F44336")
             ]
 
             self.metric_labels = {}
@@ -403,7 +403,7 @@ class PerformanceEvaluationDialog(BaseDialog):
             self.detailed_table = QTableWidget()
             self.detailed_table.setColumnCount(8)
             self.detailed_table.setHorizontalHeaderLabels([
-                '股票代码', '股票名称', '形态数量', '识别准确率', '响应时间', '内存使用', '状态', '备注'
+                '股票代码', '股票名称', '交易次数', '回测胜率', '响应时间', '内存使用', '状态', '备注'
             ])
 
             header = self.detailed_table.horizontalHeader()
@@ -641,6 +641,8 @@ class PerformanceEvaluationDialog(BaseDialog):
                         kdata = data_manager.get_kdata(code, 'day', 250)
                         if kdata is not None and not kdata.empty and 'close' in kdata.columns:
                             kdata['signal'] = 0
+                            import time as _t, resource as _res
+                            _t0 = _t.perf_counter()
                             result = engine.run_backtest(
                                 data=kdata,
                                 signal_col='signal',
@@ -656,9 +658,11 @@ class PerformanceEvaluationDialog(BaseDialog):
                                 win_rate = getattr(metrics, 'win_rate', 0.0) * 100
                                 pattern_count = len(engine.trades) if hasattr(engine, 'trades') else 0
                                 status = '正常' if total_return > -20 else '异常'
+                                _ms = (_t.perf_counter() - _t0) * 1000
+                                _mb = _res.getrusage(_res.RUSAGE_SELF).ru_maxrss / 1024
                                 detailed_data.append([
                                     code, code, pattern_count, win_rate,
-                                    120, 256, status, ''
+                                    round(_ms), round(_mb), status, ''
                                 ])
                             else:
                                 detailed_data.append([code, code, 0, 0.0, 0, 0, '无数据', ''])
@@ -735,30 +739,8 @@ class PerformanceEvaluationDialog(BaseDialog):
             self.logger.error(f"更新建议失败: {e}")
 
     def update_chart(self, chart_type):
-        """更新图表"""
-        try:
-            if chart_type == "准确率趋势":
-                chart_text = "准确率趋势图表数据:\n\n"
-                chart_text += "时间\t\t准确率\n"
-                chart_text += "10:00\t\t85.2%\n"
-                chart_text += "10:30\t\t86.1%\n"
-                chart_text += "11:00\t\t84.8%\n"
-                chart_text += "11:30\t\t87.3%\n"
-                chart_text += "12:00\t\t85.9%\n"
-            elif chart_type == "响应时间分布":
-                chart_text = "响应时间分布数据:\n\n"
-                chart_text += "时间范围\t\t数量\n"
-                chart_text += "0-100ms\t\t245\n"
-                chart_text += "100-200ms\t\t678\n"
-                chart_text += "200-300ms\t\t123\n"
-                chart_text += "300ms+\t\t34\n"
-            else:
-                chart_text = f"{chart_type}图表数据将在此显示..."
-
-            self.chart_text.setPlainText(chart_text)
-
-        except Exception as e:
-            self.logger.error(f"更新图表失败: {e}")
+        """更新图表:无评估引擎数据源,不编造趋势/分布"""
+        self.chart_text.setPlainText(f"{chart_type}: 评估引擎未接入,无数据")
 
     def stop_evaluation(self):
         """停止评估"""
@@ -781,14 +763,7 @@ class PerformanceEvaluationDialog(BaseDialog):
         try:
             # 重置指标卡片
             for key, label in self.metric_labels.items():
-                if key in ['accuracy', 'success_rate', 'error_rate']:
-                    label.setText("0.00%")
-                elif key == 'response_time':
-                    label.setText("0ms")
-                elif key == 'memory_usage':
-                    label.setText("0MB")
-                else:
-                    label.setText("0%")
+                label.setText("N/A")
 
             # 清空详细结果
             self.detailed_table.setRowCount(0)

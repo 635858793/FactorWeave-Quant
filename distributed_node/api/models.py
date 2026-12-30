@@ -135,14 +135,14 @@ class NodeHealth(BaseModel):
     """节点健康状态"""
     node_id: str
     node_name: str
-    status: str = "healthy"  # healthy, busy, overloaded, error
+    status: str = "unknown"  # 缺失不补健康
     cpu_percent: float = 0.0
     memory_percent: float = 0.0
     active_tasks: int = 0
     completed_tasks: int = 0
     failed_tasks: int = 0
     uptime_seconds: float = 0.0
-    last_heartbeat: datetime = Field(default_factory=datetime.now)
+    last_heartbeat: datetime = None  # 缺失不补刚刚心跳
     capabilities: List[str] = Field(default_factory=list)
 
     class Config:

@@ -614,7 +614,10 @@ class UniPluginDataManager:
                     return db_kline
 
             # 3. 新增：对于基本面数据，先尝试从数据库读取（三级缓存策略）
-            if context.data_type == DataType.FUNDAMENTAL and method_name == 'get_fundamental_data':
+            if (context.data_type == DataType.FUNDAMENTAL
+                    and method_name == 'get_fundamental_data'
+                    and not params.get('data_source')):
+                # 指定源时禁止DB优先截胡(与K线分支对称)
                 symbol = params.get('symbol')
                 if symbol:
                     logger.info(f"[DATABASE-QUERY] 开始查询基本面数据: {symbol}, asset_type={context.asset_type.value}")
@@ -1151,12 +1154,15 @@ class UniPluginDataManager:
                 return plugin.connection_status
             else:
                 # 如果没有连接状态方法，尝试调用一个轻量级方法来测试
-                if hasattr(plugin, 'get_plugin_info'):
-                    plugin.get_plugin_info()
-                    return True
-                elif hasattr(plugin, 'health_check'):
+                if hasattr(plugin, 'health_check'):
                     result = plugin.health_check()
-                    return getattr(result, 'is_healthy', True)
+                    if isinstance(result, dict):
+                        if 'is_healthy' in result:
+                            return bool(result['is_healthy'])
+                        if 'healthy' in result:
+                            return bool(result['healthy'])
+                        return str(result.get('status', '')).lower() in ('healthy', 'ok', 'connected')
+                    return bool(getattr(result, 'is_healthy', False))
                 else:
                     # R248: 原实现默认认为插件可用（恒 True），是无连接状态检查能力插件的
                     # 隐性"恒已连接"通道。改为判定未连接（宁缺毋滥，宁可触发重连也不误判可用）。
@@ -1200,13 +1206,19 @@ class UniPluginDataManager:
                     logger.warning(f"插件 {plugin_id} 连接失败")
                     return False
             elif hasattr(plugin, 'initialize'):
-                plugin.initialize()
+                result = plugin.initialize()
+                if result is False:
+                    logger.warning(f"插件 {plugin_id} 初始化返回失败")
+                    return False
+                if result is None and not self._check_plugin_connection(plugin, plugin_id):
+                    logger.warning(f"插件 {plugin_id} 初始化无返回值且连接未验证")
+                    return False
                 logger.info(f"插件 {plugin_id} 初始化成功")
                 return True
             else:
-                # 没有连接方法，假设插件可用
-                logger.debug(f"插件 {plugin_id} 没有连接方法，假设可用")
-                return True
+                # 没有连接方法: 未验证, 不假设可用 (与 _check_plugin_connection R248 一致)
+                logger.debug(f"插件 {plugin_id} 没有连接方法，判定未连接")
+                return False
 
         except Exception as e:
             logger.error(f"插件连接尝试失败 {plugin_id}: {e}")

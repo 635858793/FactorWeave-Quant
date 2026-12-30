@@ -1491,7 +1491,7 @@ class UIBusinessLogicAdapter(QObject):
                     'active_nodes': status.get('active_nodes', 3),
                     'load_distribution': status.get('load_distribution',
                                                     {'node1': 0.6, 'node2': 0.7, 'node3': 0.5}),
-                    'fault_status': status.get('fault_status', 'healthy'),
+                    'fault_status': status.get('fault_status', 'unknown'),
                     'resource_utilization': status.get('resource_utilization', 0.65)
                 }
             else:

@@ -58,13 +58,14 @@ class StrategySignal:
     timestamp: datetime
     signal_type: SignalType
     price: float
-    confidence: float
+    confidence: float  # 历史字段名:实为未校准规则评分,非概率
     strategy_name: str
     reason: str
     metadata: Dict[str, Any] = field(default_factory=dict)
     stop_loss: Optional[float] = None
     take_profit: Optional[float] = None
     position_size: Optional[float] = None
+    confidence_calibrated: bool = False  # 全仓无概率校准,恒False除非真校准接入
 
     def to_dict(self) -> Dict[str, Any]:
         """转换为字典格式"""
@@ -73,6 +74,8 @@ class StrategySignal:
             'signal_type': self.signal_type.value if isinstance(self.signal_type, SignalType) else str(self.signal_type),
             'price': float(self.price),
             'confidence': float(self.confidence),
+            'score': float(self.confidence),
+            'confidence_calibrated': bool(self.confidence_calibrated),
             'strategy_name': str(self.strategy_name),
             'reason': str(self.reason),
             'metadata': self.metadata,
@@ -333,7 +336,7 @@ class BaseStrategy(ABC, ModeAwareMixin):
         return len(errors) == 0, errors
 
     def calculate_confidence(self, data: pd.DataFrame, signal_index: int) -> float:
-        """计算信号置信度 - 可被子类重写"""
+        """未校准规则评分 - 可被子类重写(非概率)"""
         return 0.0  # 未实现评分不得编造中等置信，子类应重写
 
     def preprocess_data(self, data: pd.DataFrame) -> pd.DataFrame:

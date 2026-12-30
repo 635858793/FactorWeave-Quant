@@ -530,7 +530,7 @@ class OrderRepository:
             logger.error(f"获取订单失败: {order_id} - {e}")
             return None
 
-    def query_orders(self, query: OrderQuery) -> List[Order]:
+    def query_orders(self, query: OrderQuery, raise_on_error: bool = False) -> List[Order]:
         """查询订单（支持跨资产类型）"""
         try:
             from core.services.database_service import DatabaseService
@@ -616,6 +616,8 @@ class OrderRepository:
 
         except Exception as e:
             logger.error(f"查询订单失败: {e}")
+            if raise_on_error:
+                raise  # 风控/幂等路径不得把DB故障冒充无订单(fail-open)
             return []
 
     def get_active_orders(self, account_id: Optional[str] = None) -> List[Order]:

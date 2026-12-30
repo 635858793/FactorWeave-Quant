@@ -14,6 +14,18 @@ from .pattern_tab_pro import PatternAnalysisTabPro
 from core.utils.user_error import show_user_error
 
 
+
+def _pattern_score(d):
+    """形态未校准评分: score优先,旧confidence数值次之,None/缺失按0不崩。"""
+    if not isinstance(d, dict):
+        v = getattr(d, 'score', None)
+        return float(v) if isinstance(v, (int, float)) else 0.0
+    for k in ('score', 'confidence'):
+        v = d.get(k)
+        if isinstance(v, (int, float)):
+            return float(v)
+    return 0.0
+
 class PatternAnalysisTab(PatternAnalysisTabPro):
     """形态分析标签页 - 继承专业版功能，保持向后兼容"""
 
@@ -657,7 +669,7 @@ class PatternAnalysisTab(PatternAnalysisTabPro):
                 try:
                     # 获取形态信息
                     signal_type = pattern.get('signal_type', 'neutral')
-                    confidence = pattern.get('confidence', 0.0)
+                    confidence = _pattern_score(pattern)
                     pattern_index = pattern.get('index', 0)
 
                     # 转换信号类型
@@ -716,7 +728,7 @@ class PatternAnalysisTab(PatternAnalysisTabPro):
             for pattern in patterns:
                 pattern_type = pattern.get('pattern_type', pattern.get('name', 'unknown'))
                 signal_type = pattern.get('signal_type', 'neutral')
-                confidence = pattern.get('confidence', 0.0)
+                confidence = _pattern_score(pattern)
                 pattern_index = pattern.get('index', 0)
 
                 if signal_type.lower() == 'neutral':

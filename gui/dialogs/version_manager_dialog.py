@@ -317,7 +317,7 @@ class VersionManagerDialog(BaseDialog):
             self.patterns_table = QTableWidget()
             self.patterns_table.setColumnCount(4)
             self.patterns_table.setHorizontalHeaderLabels(
-                ['形态名称', '算法版本', '准确率', '状态'])
+                ['形态名称', '算法版本', '综合评分(未校准)', '状态'])
 
             header = self.patterns_table.horizontalHeader()
             header.setSectionResizeMode(QHeaderView.Stretch)
@@ -457,7 +457,7 @@ class VersionManagerDialog(BaseDialog):
                                 'pattern_count': 1,
                                 'description': version.description,
                                 'algorithm_version': f"v{version.version_number}",
-                                'accuracy': version.performance_metrics.overall_score if version.performance_metrics else 0.0,
+                                'overall_score': version.performance_metrics.overall_score if version.performance_metrics else None,
                                 'version_obj': version  # 保存原始版本对象
                             }
                             self.versions.append(version_data)
@@ -616,8 +616,9 @@ class VersionManagerDialog(BaseDialog):
                         i, 0, QTableWidgetItem(pattern.get('name', '')))
                     self.patterns_table.setItem(i, 1, QTableWidgetItem(
                         pattern.get('algorithm_version', '')))
+                    _sc = pattern.get('overall_score', pattern.get('accuracy'))
                     self.patterns_table.setItem(i, 2, QTableWidgetItem(
-                        f"{pattern.get('accuracy', 0):.2%}"))
+                        f"{_sc:.3f}" if isinstance(_sc, (int, float)) else "N/A"))
                     self.patterns_table.setItem(
                         i, 3, QTableWidgetItem(pattern.get('status', '')))
 
@@ -635,23 +636,15 @@ class VersionManagerDialog(BaseDialog):
             # 检查并更新变更记录
             if hasattr(self, 'changes_table') and hasattr(self.changes_table, 'setRowCount'):
                 # 这里应该调用实际的变更记录加载逻辑
-                changes = [
-                    {
-                        'time': '2023-12-01 10:00:00',
+                changes = []
+                if version_data.get('create_time'):
+                    changes.append({
+                        'time': str(version_data['create_time']),
                         'type': '创建版本',
-                        'pattern': '全部',
-                        'content': '创建新版本',
+                        'pattern': version_data.get('pattern_name', ''),
+                        'content': version_data.get('description', '') or '创建新版本',
                         'operator': version_data.get('creator', 'unknown')
-                    },
-                    {
-                        'time': '2023-11-30 16:30:00',
-                        'type': '算法优化',
-                        'pattern': '头肩顶',
-                        'content': '优化识别算法，提升准确率',
-                        'operator': 'developer'
-                    }
-                ]
-
+                    })
                 self.changes_table.setRowCount(len(changes))
 
                 for i, change in enumerate(changes):
@@ -915,10 +908,10 @@ class VersionManagerDialog(BaseDialog):
 
                             performance_data = [
                                 {
-                                    'metric': '整体准确率',
-                                    'current': f"{base_metrics.overall_score:.2%}",
-                                    'compare': f"{comp_metrics.overall_score:.2%}",
-                                    'diff': f"{(base_metrics.overall_score - comp_metrics.overall_score):+.2%}"
+                                    'metric': '综合评分(未校准)',
+                                    'current': f"{base_metrics.overall_score:.3f}",
+                                    'compare': f"{comp_metrics.overall_score:.3f}",
+                                    'diff': f"{(base_metrics.overall_score - comp_metrics.overall_score):+.3f}"
                                 },
                                 {
                                     'metric': '信号质量',
@@ -945,10 +938,10 @@ class VersionManagerDialog(BaseDialog):
                                     'diff': f"{(base_metrics.patterns_found - comp_metrics.patterns_found):+d}"
                                 },
                                 {
-                                    'metric': '平均置信度',
-                                    'current': f"{base_metrics.confidence_avg:.2%}",
-                                    'compare': f"{comp_metrics.confidence_avg:.2%}",
-                                    'diff': f"{(base_metrics.confidence_avg - comp_metrics.confidence_avg):+.2%}"
+                                    'metric': '平均未校准评分',
+                                    'current': f"{base_metrics.confidence_avg:.3f}",
+                                    'compare': f"{comp_metrics.confidence_avg:.3f}",
+                                    'diff': f"{(base_metrics.confidence_avg - comp_metrics.confidence_avg):+.3f}"
                                 }
                             ]
                         else:

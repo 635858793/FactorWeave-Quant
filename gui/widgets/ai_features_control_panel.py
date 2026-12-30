@@ -145,7 +145,7 @@ class PredictionResult:
     model_name: str
     prediction_type: str
     result: Any
-    confidence: float
+    confidence: object = None  # 未校准评分,None=不适用不编造
     timestamp: datetime = field(default_factory=datetime.now)
     input_data: Dict[str, Any] = field(default_factory=dict)
     execution_time_ms: float = 0.0
@@ -564,7 +564,7 @@ class PredictionDisplayWidget(QWidget):
         control_layout.addWidget(self.prediction_type_combo)
 
         # 置信度阈值
-        control_layout.addWidget(QLabel("置信度阈值:"))
+        control_layout.addWidget(QLabel("未校准评分阈值:"))
         self.confidence_slider = QSlider(Qt.Horizontal)
         self.confidence_slider.setRange(50, 99)
         self.confidence_slider.setValue(80)
@@ -592,7 +592,7 @@ class PredictionDisplayWidget(QWidget):
         self.results_table.setSelectionBehavior(QTableWidget.SelectRows)
 
         # 设置表格列
-        columns = ["时间", "预测类型", "结果", "置信度", "执行时间", "状态"]
+        columns = ["时间", "预测类型", "结果", "未校准评分", "执行时间", "状态"]
         self.results_table.setColumnCount(len(columns))
         self.results_table.setHorizontalHeaderLabels(columns)
 
@@ -714,15 +714,12 @@ class PredictionDisplayWidget(QWidget):
                     prediction_result = {}
 
                 result_value = prediction_result.get('prediction') or prediction_result.get('result', 'N/A')
-                confidence = prediction_result.get('score', prediction_result.get('confidence')) or 0.0  # 未校准评分
-                # 确保confidence是数值类型
-                if not isinstance(confidence, (int, float)):
+                confidence = prediction_result.get('score', prediction_result.get('confidence'))
+                if confidence is not None:
                     try:
-                        confidence = float(confidence) if confidence else 0.0
+                        confidence = max(0.0, min(1.0, float(confidence)))
                     except (ValueError, TypeError):
-                        confidence = 0.0
-                # 限制confidence范围在0-1之间
-                confidence = max(0.0, min(1.0, float(confidence)))
+                        confidence = None  # 非数值不编造0分
 
                 # 格式化结果
                 if prediction_type == PredictionType.EXECUTION_TIME:
@@ -748,19 +745,20 @@ class PredictionDisplayWidget(QWidget):
                     input_data=prediction_data
                 )
 
-                if confidence >= confidence_threshold:
+                if confidence is None or confidence >= confidence_threshold:
                     self.add_prediction_result(prediction)
                     QMessageBox.information(
                         self, "预测完成",
                         f"预测类型: {prediction_type_text}\n"
                         f"结果: {result_str}\n"
-                        f"置信度: {confidence:.1%}\n"
+                        f"未校准评分: {confidence:.3f}\n" if confidence is not None else
+                        f"预测类型: {prediction_type_text}\n结果: {result_str}\n未校准评分: 不适用\n"
                         f"执行时间: {execution_time:.1f}ms"
                     )
                 else:
                     QMessageBox.warning(
-                        self, "置信度不足",
-                        f"预测置信度 ({confidence:.1%}) 低于阈值 ({confidence_threshold:.1%})"
+                        self, "评分不足",
+                        f"未校准评分 ({confidence:.3f}) 低于阈值 ({confidence_threshold:.3f})"
                     )
             else:
                 QMessageBox.warning(self, "预测失败", "无法获取预测结果，请检查服务状态")
@@ -802,9 +800,11 @@ class PredictionDisplayWidget(QWidget):
             self.results_table.setItem(row, 2, result_item)
 
             # 置信度
-            confidence_item = QTableWidgetItem(f"{prediction.confidence:.1%}")
-            # 根据置信度设置颜色
-            if prediction.confidence >= 0.9:
+            confidence_item = QTableWidgetItem(
+                f"{prediction.confidence:.3f}" if prediction.confidence is not None else "未校准/不适用")
+            if prediction.confidence is None:
+                pass
+            elif prediction.confidence >= 0.9:
                 confidence_item.setBackground(QColor("#d4edda"))
             elif prediction.confidence >= 0.7:
                 confidence_item.setBackground(QColor("#fff3cd"))
@@ -817,7 +817,7 @@ class PredictionDisplayWidget(QWidget):
             self.results_table.setItem(row, 4, time_item)
 
             # 状态
-            status = "成功" if prediction.confidence >= 0.7 else "低置信度"
+            status = "未校准" if prediction.confidence is None else ("高分" if prediction.confidence >= 0.7 else "低分")
             status_item = QTableWidgetItem(status)
             self.results_table.setItem(row, 5, status_item)
 
@@ -834,17 +834,15 @@ class PredictionDisplayWidget(QWidget):
         daily_count = sum(1 for p in self.predictions if p.timestamp.date() == today)
         self.daily_predictions_label.setText(str(daily_count))
 
-        # 修复：平均置信度（安全的除法操作）
-        if len(self.predictions) > 0:
-            avg_confidence = sum(p.confidence for p in self.predictions) / len(self.predictions)
-            avg_confidence = max(0.0, min(1.0, avg_confidence))  # 限制在0-1之间
+        _scored = [p.confidence for p in self.predictions if p.confidence is not None]
+        if _scored:
+            avg_confidence = max(0.0, min(1.0, sum(_scored) / len(_scored)))
+            self.avg_confidence_label.setText(f"{avg_confidence:.3f}")
         else:
-            avg_confidence = 0.0
-        self.avg_confidence_label.setText(f"{avg_confidence:.3f}")
+            self.avg_confidence_label.setText("不适用")
 
-        # 修复：成功率（置信度 >= 70%）（安全的除法操作）
-        success_count = sum(1 for p in self.predictions if p.confidence >= 0.7)
-        success_rate = (success_count / len(self.predictions)) if len(self.predictions) > 0 else 0.0
+        success_count = sum(1 for c in _scored if c >= 0.7)
+        success_rate = (success_count / len(_scored)) if _scored else 0.0
         success_rate = max(0.0, min(1.0, success_rate))  # 限制在0-1之间
         self.success_rate_label.setText(f"{success_rate:.1%}")
 
@@ -1857,7 +1855,7 @@ class AIFeaturesControlPanel(QWidget):
 
                 # 添加：检查推荐是否基于真实数据（基于置信度判断）
                 if confidence < 0.3:
-                    result_lines.append("⚠️ 注意：此推荐基于有限的历史数据，置信度较低。建议在测试环境验证后再应用。\n")
+                    result_lines.append("⚠️ 注意：此推荐基于有限的历史数据，未校准评分较低。建议在测试环境验证后再应用。\n")
 
                 changes_count = 0
 
@@ -1868,7 +1866,7 @@ class AIFeaturesControlPanel(QWidget):
                     result_lines.append(f"   • 建议值: {_cfg('batch_size')} (当前: {task_config.batch_size})")
                     if expected_perf and 'throughput' in expected_perf:
                         result_lines.append(f"   • 预期吞吐量: {expected_perf.get('throughput', 0):.2f}")
-                    result_lines.append(f"   • 置信度: {confidence:.1%}\n")
+                    result_lines.append(f"   • 未校准评分: {confidence:.3f}\n")
 
                 # 工作线程数推荐
                 if _cfg('max_workers') != task_config.max_workers:
@@ -1878,14 +1876,14 @@ class AIFeaturesControlPanel(QWidget):
                     if expected_perf and 'execution_time' in expected_perf:
                         exec_time = expected_perf.get('execution_time', 0)
                         result_lines.append(f"   • 预期执行时间: {exec_time:.2f}秒")
-                    result_lines.append(f"   • 置信度: {confidence:.1%}\n")
+                    result_lines.append(f"   • 未校准评分: {confidence:.3f}\n")
 
                 # 数据源推荐
                 if _cfg('data_source') != task_config.data_source:
                     changes_count += 1
                     result_lines.append(f"{changes_count}. 数据源选择")
                     result_lines.append(f"   • 推荐: {_cfg('data_source')} (当前: {task_config.data_source})")
-                    result_lines.append(f"   • 置信度: {confidence:.1%}\n")
+                    result_lines.append(f"   • 未校准评分: {confidence:.3f}\n")
 
                 # 成功率预测
                 if expected_perf and 'success_rate' in expected_perf:

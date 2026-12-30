@@ -68,11 +68,11 @@ class DataSourceInfo:
     """数据源信息"""
     name: str
     priority: DataSourcePriority
-    reliability_score: float = 0.9
-    latency_ms: float = 100.0
+    reliability_score: float = 0.9  # 路由先验权重,非实测
+    latency_ms: float = 100.0  # 先验延迟,实测见avg_response_time
     cost_score: float = 0.5  # 0-1，越低越便宜
-    quality_score: float = 0.9
-    success_rate: float = 0.95
+    quality_score: float = 0.9  # 先验权重,非实测质量,不得判质量等级
+    success_rate: float = 0.95  # 先验,实测见failure/total
     last_used: Optional[datetime] = None
     failure_count: int = 0
     total_requests: int = 0
@@ -309,7 +309,8 @@ class SmartDataIntegration(QObject if PYQT5_AVAILABLE else object):
                 
                 # 计算各项得分（归一化到0-1）
                 reliability_score = source.reliability_score
-                latency_score = max(0, 1 - source.latency_ms / 1000)  # 延迟越低得分越高
+                _lat = source.avg_response_time if source.total_requests else source.latency_ms
+                latency_score = max(0, 1 - _lat / 1000)
                 cost_score = 1 - source.cost_score  # 成本越低得分越高
                 quality_score = source.quality_score
                 success_rate_score = source.success_rate
@@ -823,18 +824,7 @@ class SmartDataIntegration(QObject if PYQT5_AVAILABLE else object):
             else:
                 base_quality = DataQuality.POOR
             
-            # 基于数据源质量调整
-            if data_source and data_source.quality_score > 0.9:
-                if base_quality == DataQuality.GOOD:
-                    return DataQuality.EXCELLENT
-                elif base_quality == DataQuality.FAIR:
-                    return DataQuality.GOOD
-            elif data_source and data_source.quality_score < 0.7:
-                if base_quality == DataQuality.GOOD:
-                    return DataQuality.FAIR
-                elif base_quality == DataQuality.FAIR:
-                    return DataQuality.POOR
-            
+            # quality_score为先验权重非实测,不参与质量等级判定
             return base_quality
             
         except Exception as e:

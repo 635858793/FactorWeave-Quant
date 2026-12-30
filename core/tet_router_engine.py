@@ -75,7 +75,7 @@ class TETRouterEngine:
         # 自适应策略权重调整
         self.adaptive_weights_enabled = True
         self.strategy_performance: Dict[RoutingStrategy, Dict[str, float]] = {
-            strategy: {'success_rate': 1.0, 'avg_response_time': 1.0, 'usage_count': 0}
+            strategy: {'success_rate': None, 'avg_response_time': None, 'usage_count': 0}
             for strategy in RoutingStrategy
         }
 
@@ -123,8 +123,8 @@ class TETRouterEngine:
 
                 # 初始化插件健康状态
                 self.plugin_health[plugin_id] = {
-                    'status': 'healthy',
-                    'last_check': datetime.now(),
+                    'status': 'unknown',  # 注册未探针,不假设健康
+                    'last_check': None,
                     'error_count': 0,
                     'total_requests': 0,
                     'success_requests': 0,
@@ -389,7 +389,7 @@ class TETRouterEngine:
             with self._lock:
                 if plugin_id not in self.plugin_health:
                     self.plugin_health[plugin_id] = {
-                        'status': 'healthy',
+                        'status': 'unknown',
                         'last_check': datetime.now(),
                         'error_count': 0,
                         'total_requests': 0,
@@ -404,9 +404,11 @@ class TETRouterEngine:
 
                 if success:
                     health['success_requests'] += 1
-                    health['error_count'] = max(0, health['error_count'] - 1)  # 成功时减少错误计数
+                    health['error_count'] = max(0, health['error_count'] - 1)
+                    health['status'] = 'healthy'
                 else:
                     health['error_count'] += 1
+                    health['status'] = 'degraded'
 
                 # 更新平均响应时间
                 if response_time > 0:
@@ -711,7 +713,7 @@ class TETRouterEngine:
         """记录策略使用情况"""
         if strategy not in self.strategy_performance:
             self.strategy_performance[strategy] = {
-                'success_rate': 1.0, 'avg_response_time': 1.0, 'usage_count': 0
+                'success_rate': None, 'avg_response_time': None, 'usage_count': 0
             }
 
         perf = self.strategy_performance[strategy]
@@ -720,7 +722,8 @@ class TETRouterEngine:
         # 使用指数移动平均更新成功率
         alpha = 0.1
         current_success = 1.0 if success else 0.0
-        perf['success_rate'] = alpha * current_success + (1 - alpha) * perf['success_rate']
+        perf['success_rate'] = (current_success if perf['success_rate'] is None
+                                else alpha * current_success + (1 - alpha) * perf['success_rate'])
 
     def record_plugin_performance(self, plugin_id: str, success: bool,
                                   response_time: float, context=None) -> None:
