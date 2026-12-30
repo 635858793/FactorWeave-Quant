@@ -17,7 +17,7 @@ from PyQt5.QtCore import QObject, pyqtSignal, QTimer
 from loguru import logger
 from concurrent.futures import ThreadPoolExecutor
 
-from core.services.incremental_data_analyzer import IncrementalDataAnalyzer
+from core.services.incremental_data_analyzer import IncrementalDataAnalyzer, DownloadStrategy
 from core.services.enhanced_duckdb_data_downloader import EnhancedDuckDBDataDownloader
 from core.services.incremental_update_recorder import IncrementalUpdateRecorder
 from ..events import EventBus
@@ -237,10 +237,13 @@ class IncrementalUpdateScheduler(QObject):
             frequency = period_to_data_freq.get(period_value, DataFrequency.DAILY)
             end_date = datetime.now()
 
+            # 任务 gap_threshold 接线到分析器 (此前只存不用)
+            if hasattr(self.analyzer, 'set_gap_fill_threshold'):
+                self.analyzer.set_gap_fill_threshold(task.gap_threshold)
             download_plan = await self.analyzer.analyze_incremental_requirements(
                 task.symbols,
                 end_date,
-                strategy='latest_only',
+                strategy=DownloadStrategy.LATEST_ONLY,
                 skip_weekends=True,
                 skip_holidays=True
             )
@@ -253,8 +256,12 @@ class IncrementalUpdateScheduler(QObject):
                 strategy='latest_only'
             )
 
-            success_stats = await self.downloader.download_incremental_update_all_data(
-                days=task.incremental_days
+            # 只下任务标的/频率, 不忽略 task.symbols/frequency 全库下载
+            success_stats = await self.downloader.download_incremental_data(
+                symbols=download_plan.symbols_to_download or task.symbols,
+                end_date=end_date,
+                strategy=DownloadStrategy.LATEST_ONLY,
+                period=period_value,
             )
 
             execution_time = 0.0

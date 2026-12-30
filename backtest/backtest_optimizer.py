@@ -811,7 +811,8 @@ class ParallelBacktestEngine:
                 if len(train_seg) >= 2:
                     train_score = self._calculate_optimization_metric(
                         train_seg, optimization_metric)
-                for fold in range(1, cv_folds + 1):
+                # 只评最后一折 holdout: 前折落在选参段内冒充OOS
+                for fold in range(cv_folds, cv_folds + 1):
                     test_start = fold * fold_size
                     test_end = min(test_start + fold_size, len(data))
                     if test_end <= test_start:
@@ -836,6 +837,7 @@ class ParallelBacktestEngine:
                         'test_fold_scores': test_scores,
                         'purge_bars': purge_bars,
                         'selection_basis': 'train_union_segment',
+                        'test_basis': 'last_fold_holdout',
                     })
             optimization_results.sort(key=lambda x: x['score'], reverse=True)
             best_result = optimization_results[0] if optimization_results else None

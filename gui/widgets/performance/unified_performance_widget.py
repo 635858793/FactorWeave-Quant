@@ -995,10 +995,10 @@ class ModernUnifiedPerformanceWidget(QWidget):
 
                         if available_sources:
                             total_sources = len(available_sources)
-                            connected_sources = total_sources
+                            connected_sources = 0  # 无真实连接计数不写死全连接
                             logger.info(f"已连接数据源: {connected_sources}/{total_sources}")
                             if total_sources > 0:
-                                quality_metrics['consistency'] = (connected_sources / total_sources) * 0.95
+                                pass  # 一致性无实测源不编造
                         else:
                             logger.warning("没有可用数据源")
 
@@ -1007,7 +1007,7 @@ class ModernUnifiedPerformanceWidget(QWidget):
                             logger.info(f"缓存统计信息: {cache_stats}")
                             if cache_stats:
                                 utilization = cache_stats.get('utilization', 0)
-                                quality_metrics['uniqueness'] = utilization
+                                pass  # 缓存利用率不是唯一性
                         else:
                             try:
                                 from core.containers import get_service_container
@@ -1017,11 +1017,11 @@ class ModernUnifiedPerformanceWidget(QWidget):
                                     cache_service = container.resolve(CacheService)
                                     if cache_service:
                                         stats = cache_service.get_statistics()
-                                        quality_metrics['uniqueness'] = stats.get('utilization', 0.95)
+                                        pass
                                         logger.info(f"从CacheService获取缓存统计: {stats}")
                             except Exception as cs_err:
                                 logger.warning(f"获取CacheService失败: {cs_err}")
-                                quality_metrics['uniqueness'] = 0.95
+                                pass
 
                     except Exception as e:
                         logger.error(f"统一数据管理器质量数据获取失败: {e}")
@@ -1056,9 +1056,7 @@ class ModernUnifiedPerformanceWidget(QWidget):
                                     total_count = total_plugins
                                     logger.info(f"健康插件数: {healthy_count}/{total_count}")
                                     if total_count > 0:
-                                        quality_metrics['completeness'] = (healthy_count / total_count) * 0.95
-                                        quality_metrics['accuracy'] = (healthy_count / total_count) * 0.97
-                                        quality_metrics['timeliness'] = (healthy_count / total_count) * 0.90
+                                        pass  # 插件健康率不是数据质量六维
                                 else:
                                     logger.warning("没有插件状态数据")
                             else:

@@ -1262,7 +1262,7 @@ class ServiceBootstrap:
             completeness_checker = DataCompletenessChecker(
                 db_manager=unified_data_manager.duckdb_manager,
                 event_bus=event_bus,
-                db_path=str(resolve_data_path("data/factorweave_analytics.duckdb"))  # 2026-12-26修复: DuckDB不得指向SQLite文件
+                db_path=str(resolve_data_path("data/databases/stock_a/stock_a_data.duckdb"))  # 与落库资产库同库
             )
             self.service_container.register_instance(
                 DataCompletenessChecker,
@@ -1290,7 +1290,7 @@ class ServiceBootstrap:
             update_recorder = IncrementalUpdateRecorder(
                 db_manager=unified_data_manager.duckdb_manager,
                 event_bus=event_bus,
-                db_path=str(resolve_data_path("data/factorweave_analytics.duckdb"))  # 2026-12-26修复: DuckDB不得指向SQLite文件
+                db_path=str(resolve_data_path("data/databases/stock_a/stock_a_data.duckdb"))  # 与落库资产库同库
             )
             self.service_container.register_instance(
                 IncrementalUpdateRecorder,

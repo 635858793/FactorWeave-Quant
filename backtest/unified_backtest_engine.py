@@ -755,14 +755,14 @@ class UnifiedBacktestEngine:
                 )
                 if hasattr(validation_result, 'is_valid'):
                     if not validation_result.is_valid:
-                        self.logger.warning(f"数据验证发现问题: {validation_result.errors}")
-                        # 可以选择继续或抛出异常
-                        if hasattr(validation_result, 'severity') and validation_result.severity == 'critical':
-                            raise ValueError(f"数据验证失败: {validation_result.errors}")
+                        # fail-closed: is_valid=False 拒绝回测, 不产脏净值
+                        raise ValueError(f"数据验证失败: {validation_result.errors}")
                     else:
                         self.logger.info("数据验证通过")
                 else:
                     self.logger.info("数据验证完成")
+            except ValueError:
+                raise
             except Exception as e:
                 self.logger.warning(f"数据验证器执行失败: {e}")
 

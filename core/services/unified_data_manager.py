@@ -2066,9 +2066,9 @@ class UnifiedDataManager:
                         -- 数据源优先级：有质量评分的优先，其次按数据源名称稳定排序
                         CASE 
                             WHEN dqm.quality_score IS NOT NULL THEN dqm.quality_score
-                            WHEN hkd.data_source = 'tongdaxin' THEN 60.0
-                            WHEN hkd.data_source = 'akshare' THEN 55.0
-                            WHEN hkd.data_source = 'tushare' THEN 65.0
+                            WHEN hkd.data_source IN ('tongdaxin','通达信','data_sources.stock.tongdaxin_plugin') THEN 60.0
+                            WHEN hkd.data_source IN ('akshare','data_sources.stock.akshare_plugin') THEN 55.0
+                            WHEN hkd.data_source IN ('tushare','data_sources.stock.tushare_plugin') THEN 65.0
                             ELSE 50.0
                         END as effective_quality_score,
                         ROW_NUMBER() OVER (
@@ -2077,9 +2077,9 @@ class UnifiedDataManager:
                                 -- 首先按有效质量分数排序（降序）
                                 CASE 
                                     WHEN dqm.quality_score IS NOT NULL THEN dqm.quality_score
-                                    WHEN hkd.data_source = 'tongdaxin' THEN 60.0
-                                    WHEN hkd.data_source = 'akshare' THEN 55.0
-                                    WHEN hkd.data_source = 'tushare' THEN 65.0
+                                    WHEN hkd.data_source IN ('tongdaxin','通达信','data_sources.stock.tongdaxin_plugin') THEN 60.0
+                                    WHEN hkd.data_source IN ('akshare','data_sources.stock.akshare_plugin') THEN 55.0
+                                    WHEN hkd.data_source IN ('tushare','data_sources.stock.tushare_plugin') THEN 65.0
                                     ELSE 50.0
                                 END DESC,
                                 -- 其次按更新时间排序（降序，最新的优先）
@@ -4333,10 +4333,9 @@ class UnifiedDataManager:
                                 dqm.quality_score
                             FROM historical_kline_data hkd
                             INNER JOIN {temp_table_name} temp ON hkd.symbol = temp.symbol
-                            LEFT JOIN data_quality_monitor dqm ON (
-                                hkd.symbol = dqm.symbol 
-                                AND hkd.data_source = dqm.data_source 
-                                AND CAST(hkd.timestamp AS DATE) = dqm.check_date
+                            LEFT JOIN monitor_latest dqm ON (
+                                hkd.symbol = dqm.symbol
+                                AND hkd.data_source = dqm.data_source
                                 AND hkd.frequency = dqm.frequency
                             )
                             WHERE hkd.frequency = ?
@@ -4347,9 +4346,9 @@ class UnifiedDataManager:
                                     CASE COALESCE(hkd.adj_type,'none') WHEN 'none' THEN 0 WHEN 'qfq' THEN 1 ELSE 2 END,
                                     CASE 
                                         WHEN dqm.quality_score IS NOT NULL THEN dqm.quality_score
-                                        WHEN hkd.data_source = 'tongdaxin' THEN 60.0
-                                        WHEN hkd.data_source = 'akshare' THEN 55.0
-                                        WHEN hkd.data_source = 'tushare' THEN 65.0
+                                        WHEN hkd.data_source IN ('tongdaxin','通达信','data_sources.stock.tongdaxin_plugin') THEN 60.0
+                                        WHEN hkd.data_source IN ('akshare','data_sources.stock.akshare_plugin') THEN 55.0
+                                        WHEN hkd.data_source IN ('tushare','data_sources.stock.tushare_plugin') THEN 65.0
                                         ELSE 50.0
                                     END DESC,
                                     hkd.updated_at DESC

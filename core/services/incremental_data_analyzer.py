@@ -406,7 +406,16 @@ class IncrementalDataAnalyzer:
             )
 
         gap_info = missing_report[symbol]
-        gap_periods = gap_info['missing_periods']
+        # gap_fill_threshold 接线: 单段最大填充天数, 超长洞分段逐段补
+        # (此前配置只写不读, UI/调度改阈值无任何效果)
+        gap_periods = []
+        _cap = max(1, int(self.gap_fill_threshold or 30))
+        for _g in gap_info['missing_periods']:
+            _start, _end = _g['start'], _g['end']
+            while _start <= _end:
+                _chunk_end = min(_end, _start + timedelta(days=_cap - 1))
+                gap_periods.append({**_g, 'start': _start, 'end': _chunk_end})
+                _start = _chunk_end + timedelta(days=1)
 
         # Prioritize recent gaps
         priority = 1 if end_date - max(g['end'] for g in gap_periods) < timedelta(days=30) else 2
@@ -543,7 +552,7 @@ class IncrementalDataAnalyzer:
 
     def set_gap_fill_threshold(self, days: int):
         """Set the maximum days to fill in one gap"""
-        self.gap_fill_threshold = days
+        self.gap_fill_threshold = max(1, int(days))
         logger.info(f"Gap fill threshold set to: {days}")
 
     def set_min_records_threshold(self, threshold: int):

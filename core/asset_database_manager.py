@@ -324,9 +324,9 @@ class AssetSeparatedDatabaseManager:
                         -- 数据源优先级：有质量评分的优先，其次按数据源名称稳定排序
                         CASE 
                             WHEN dqm.quality_score IS NOT NULL THEN dqm.quality_score
-                            WHEN hkd.data_source = 'tongdaxin' THEN 60.0
-                            WHEN hkd.data_source = 'akshare' THEN 55.0
-                            WHEN hkd.data_source = 'tushare' THEN 65.0
+                            WHEN hkd.data_source IN ('tongdaxin','通达信','data_sources.stock.tongdaxin_plugin') THEN 60.0
+                            WHEN hkd.data_source IN ('akshare','data_sources.stock.akshare_plugin') THEN 55.0
+                            WHEN hkd.data_source IN ('tushare','data_sources.stock.tushare_plugin') THEN 65.0
                             ELSE 50.0
                         END as effective_quality_score,
                         ROW_NUMBER() OVER (
@@ -335,9 +335,9 @@ class AssetSeparatedDatabaseManager:
                                 -- 首先按有效质量分数排序（降序）
                                 CASE 
                                     WHEN dqm.quality_score IS NOT NULL THEN dqm.quality_score
-                                    WHEN hkd.data_source = 'tongdaxin' THEN 60.0
-                                    WHEN hkd.data_source = 'akshare' THEN 55.0
-                                    WHEN hkd.data_source = 'tushare' THEN 65.0
+                                    WHEN hkd.data_source IN ('tongdaxin','通达信','data_sources.stock.tongdaxin_plugin') THEN 60.0
+                                    WHEN hkd.data_source IN ('akshare','data_sources.stock.akshare_plugin') THEN 55.0
+                                    WHEN hkd.data_source IN ('tushare','data_sources.stock.tushare_plugin') THEN 65.0
                                     ELSE 50.0
                                 END DESC,
                                 -- 其次按更新时间排序（降序，最新的优先）
@@ -985,6 +985,10 @@ class AssetSeparatedDatabaseManager:
                 # 预填放后台线程执行——初始化运行在 Qt 主线程、事件循环启动前，
                 # data_quality_monitor 数十万行时全表聚合可阻塞主线程数秒~十几秒。
                 try:
+                    self._merge_legacy_source_rows(conn)
+                except Exception as e:
+                    logger.warning(f"存量短名行合并迁移失败: {e}")
+                try:
                     existing = conn.execute(
                         "SELECT COUNT(*) FROM monitor_latest"
                     ).fetchone()[0]
@@ -1041,6 +1045,82 @@ class AssetSeparatedDatabaseManager:
             import traceback
             logger.error(traceback.format_exc())
             raise
+
+
+    def _merge_legacy_source_rows(self, conn) -> int:
+        """存量短名行合并迁移: 短名/显示名行归一 plugin_id。
+
+        historical_kline_data 主键含 data_source, 短名行与全 id 行同键并存
+        会双行; 同键保留全 id 行删短名行, 无冲突短名行改名。monitor_latest
+        同键保留 check_date 最新。幂等, 无短名行零开销返回 0。
+        """
+        from core.data.source_canonical import _ALIASES
+        tables = {r[0] for r in conn.execute(
+            "SELECT table_name FROM duckdb_tables()").fetchall()}
+        merged = 0
+        for alias, canon in _ALIASES.items():
+            if alias == canon:
+                continue
+            if 'historical_kline_data' in tables:
+                n = conn.execute(
+                    "SELECT COUNT(*) FROM historical_kline_data WHERE data_source=?",
+                    [alias]).fetchone()[0]
+                if n:
+                    # 分组保留最新: 短名较新时删旧全id行, 否则删短名行
+                    conn.execute("""
+                        DELETE FROM historical_kline_data WHERE data_source=?
+                        AND EXISTS (SELECT 1 FROM historical_kline_data s
+                          WHERE s.data_source=? AND s.symbol=historical_kline_data.symbol
+                          AND s.timestamp=historical_kline_data.timestamp
+                          AND s.frequency=historical_kline_data.frequency
+                          AND s.adj_type=historical_kline_data.adj_type
+                          AND COALESCE(s.updated_at, s.created_at) >
+                              COALESCE(historical_kline_data.updated_at,
+                                       historical_kline_data.created_at))""",
+                        [canon, alias])
+                    conn.execute("""
+                        DELETE FROM historical_kline_data WHERE data_source=?
+                        AND EXISTS (SELECT 1 FROM historical_kline_data c
+                          WHERE c.data_source=? AND c.symbol=historical_kline_data.symbol
+                          AND c.timestamp=historical_kline_data.timestamp
+                          AND c.frequency=historical_kline_data.frequency
+                          AND c.adj_type=historical_kline_data.adj_type)""",
+                        [alias, canon])
+                    conn.execute(
+                        "UPDATE historical_kline_data SET data_source=? WHERE data_source=?",
+                        [canon, alias])
+                    merged += n
+            if 'monitor_latest' in tables:
+                n = conn.execute(
+                    "SELECT COUNT(*) FROM monitor_latest WHERE data_source=?",
+                    [alias]).fetchone()[0]
+                if n:
+                    # 短名评估更新时删旧全 id 行, 否则删短名行
+                    conn.execute("""
+                        DELETE FROM monitor_latest WHERE data_source=?
+                        AND EXISTS (SELECT 1 FROM monitor_latest s
+                          WHERE s.data_source=? AND s.symbol=monitor_latest.symbol
+                          AND s.frequency=monitor_latest.frequency
+                          AND s.check_date > monitor_latest.check_date)""",
+                        [canon, alias])
+                    conn.execute("""
+                        DELETE FROM monitor_latest WHERE data_source=?
+                        AND EXISTS (SELECT 1 FROM monitor_latest c
+                          WHERE c.data_source=? AND c.symbol=monitor_latest.symbol
+                          AND c.frequency=monitor_latest.frequency)""",
+                        [alias, canon])
+                    conn.execute(
+                        "UPDATE monitor_latest SET data_source=? WHERE data_source=?",
+                        [canon, alias])
+                    merged += n
+            for tbl in ('data_quality_monitor', 'data_source_records'):
+                if tbl in tables:
+                    conn.execute(
+                        f"UPDATE {tbl} SET data_source=? WHERE data_source=?",
+                        [canon, alias])
+        if merged:
+            logger.info(f"存量短名行合并迁移完成: {merged} 行归一")
+        return merged
 
     def _create_orders_table_indexes(self, conn):
         """
@@ -1571,6 +1651,11 @@ class AssetSeparatedDatabaseManager:
                 # R285 修复2：落库质量准入——捕获质量分，开启配置
                 # data.reject_low_quality_kline 后，低质量 K 线（<60 分）拒绝落库；
                 # 默认 False 保持"只记录不拦截"兼容行为，坏数据至少写入 monitor 可追溯。
+                # canonical 必须在质量评估前: 否则质量行短名与K线全id JOIN不上
+                if 'data_source' in data.columns:
+                    from core.data.source_canonical import canonical_source as _canon
+                    data = data.copy()
+                    data['data_source'] = data['data_source'].map(_canon)
                 try:
                     quality_score = self._evaluate_and_record_quality(data, asset_type)
                     if (quality_score is not None
@@ -1582,6 +1667,13 @@ class AssetSeparatedDatabaseManager:
                         return False
                 except Exception as quality_error:
                     logger.debug(f"落库质量评估/记录失败: {quality_error}")
+
+            # 溯源 canonical 收敛到中央落库入口: 短名/显示名归一 plugin_id,
+            # 防同股同日短名行与全 id 行双行 (data_source 在主键内)
+            if 'data_source' in data.columns:
+                from core.data.source_canonical import canonical_source
+                data = data.copy()
+                data['data_source'] = data['data_source'].map(canonical_source)
 
             # 确保数据库存在
             db_path = self._ensure_database_exists(asset_type)
@@ -2378,6 +2470,8 @@ class AssetSeparatedDatabaseManager:
                         _upd=[c for c in insert_fields if c not in _pk]
                         _conf=', '.join(f'"{c}"' for c in _pk if c in insert_fields)
                         _set=', '.join(f'"{c}"=excluded."{c}"' for c in _upd)
+                        if table_has_updated_at:
+                            _set = (_set + ', ' if _set else '') + '"updated_at"=CURRENT_TIMESTAMP'
                         sql = f"""
                             INSERT INTO {table_name} ({', '.join(f'"{col}"' for col in insert_fields)})
                             SELECT {', '.join(f'"{col}"' for col in insert_fields)} FROM {temp_table}
