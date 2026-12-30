@@ -2538,7 +2538,7 @@ class AIPredictionService(BaseService):
                 accuracy = successful_count / total_predictions if total_predictions > 0 else 0.0
                 
                 # 计算缓存命中率（如果有缓存统计）
-                cache_hit_rate = 0.85  # 默认值，实际应该从缓存系统获取
+                cache_hit_rate = None  # 无统计=未知, 不编造
                 if hasattr(self, '_cache_hits') and hasattr(self, '_cache_misses'):
                     total_cache_requests = self._cache_hits + self._cache_misses
                     if total_cache_requests > 0:
@@ -2552,14 +2552,14 @@ class AIPredictionService(BaseService):
                 cache_hit_rate = 0.0
             
             return {
-                'prediction_accuracy': max(0.0, min(1.0, accuracy)),  # 基于真实数据计算
+                'prediction_accuracy': None,  # 未与真实结果比对, 未知
                 'average_confidence': max(0.0, min(1.0, avg_confidence)),  # 基于真实数据计算
-                'response_time_ms': 150,  # 估算值，实际应该从性能监控获取
-                'cache_hit_rate': max(0.0, min(1.0, cache_hit_rate)),
-                'model_uptime': 0.99,  # 估算值，实际应该从服务监控获取
+                'response_time_ms': None,
+                'cache_hit_rate': (max(0.0, min(1.0, cache_hit_rate)) if cache_hit_rate is not None else None),
+                'model_uptime': None,
                 'total_predictions': total_predictions,  # 真实数据
-                'successful_predictions': successful_count,  # 基于真实数据计算
-                'failed_predictions': failed_count  # 基于真实数据计算
+                'successful_predictions': None,  # 置信度占比不是成功数
+                'failed_predictions': None
             }
         except Exception as e:
             logger.error(f"获取性能指标失败: {e}")

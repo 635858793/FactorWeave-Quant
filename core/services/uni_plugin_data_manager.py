@@ -405,7 +405,19 @@ class UniPluginDataManager:
             **params
         }
 
-        return self._execute_data_request(context, 'get_kline_data', **kline_params)
+        result = self._execute_data_request(context, 'get_kline_data', **kline_params)
+        try:
+            if result is not None and hasattr(result, 'attrs'):
+                actual = getattr(context, 'actual_plugin_id', None)
+                if actual:
+                    result.attrs['actual_source'] = actual
+                    result.attrs['requested_source'] = params.get('data_source')
+                    result.attrs['is_degraded'] = bool(
+                        params.get('data_source')
+                        and actual != params.get('data_source'))
+        except Exception:
+            pass
+        return result
 
     def get_real_time_data(self, symbols: List[str], asset_type: AssetType,
                            **params) -> pd.DataFrame:
@@ -631,54 +643,30 @@ class UniPluginDataManager:
 
             # 如果指定了数据源，优先使用指定的数据源（即使不在能力列表中）
             if specified_data_source:
-                # 尝试匹配插件名称（支持中文名称和英文名称）
+                # 指定源只接受精确 plugin_id 或精确插件名/中文名,
+                # 禁止子串匹配与无匹配静默换源冒充所选源成功。
                 filtered_plugins = []
-                data_source_lower = specified_data_source.lower()
-
-                # 从所有注册的插件中查找匹配的数据源
                 all_registered_plugins = list(self.plugin_center.data_source_plugins.keys())
-                logger.debug(f"[DATA_SOURCE] 从 {len(all_registered_plugins)} 个已注册插件中查找 '{specified_data_source}'")
-
                 for plugin_id in all_registered_plugins:
+                    if specified_data_source == plugin_id:
+                        filtered_plugins.append(plugin_id)
+                        continue
                     plugin = self.plugin_center.get_plugin(plugin_id)
-                    if plugin:
-                        # 获取插件信息
-                        plugin_info = getattr(plugin, 'plugin_info', None)
-                        if plugin_info:
-                            # 安全地获取属性值，处理 None 的情况
-                            plugin_name_raw = getattr(plugin_info, 'name', '')
-                            plugin_name = (plugin_name_raw.lower() if plugin_name_raw else '')
-
-                            plugin_chinese_raw = getattr(plugin_info, 'chinese_name', '')
-                            plugin_chinese_name = (plugin_chinese_raw.lower() if plugin_chinese_raw else '')
-
-                            # 检查是否匹配（支持多种匹配方式）
-                            if (data_source_lower in plugin_name or
-                                data_source_lower in plugin_chinese_name or
-                                data_source_lower in plugin_id.lower() or
-                                specified_data_source in plugin_name or
-                                    specified_data_source in plugin_chinese_name):
-                                filtered_plugins.append(plugin_id)
-                                logger.info(f"[DATA_SOURCE] 匹配到指定数据源插件: {plugin_id} (名称: {plugin_name}/{plugin_chinese_name})")
-                        else:
-                            # 如果没有plugin_info，尝试从name属性匹配
-                            plugin_name_attr_raw = getattr(plugin, 'name', '')
-                            plugin_name_attr = (plugin_name_attr_raw.lower() if plugin_name_attr_raw else '')
-                            if (data_source_lower in plugin_name_attr or
-                                specified_data_source in plugin_name_attr or
-                                data_source_lower in plugin_id.lower() or
-                                    specified_data_source in plugin_id.lower()):
-                                filtered_plugins.append(plugin_id)
-                                logger.info(f"[DATA_SOURCE] 匹配到指定数据源插件: {plugin_id} (通过name属性: {plugin_name_attr})")
-
+                    info = getattr(plugin, 'plugin_info', None) if plugin else None
+                    names = {getattr(info, 'name', None),
+                             getattr(info, 'chinese_name', None),
+                             getattr(plugin, 'name', None) if plugin else None}
+                    if specified_data_source in names:
+                        filtered_plugins.append(plugin_id)
                 if filtered_plugins:
                     available_plugins = filtered_plugins
-                    logger.info(f"[DATA_SOURCE] 根据指定数据源 '{specified_data_source}' 优先使用: {available_plugins}")
+                    logger.info(f"[DATA_SOURCE] 指定数据源精确匹配: {available_plugins}")
                 else:
-                    logger.warning(f"[DATA_SOURCE] 未在已注册插件中找到数据源 '{specified_data_source}'，尝试使用能力匹配的插件。已注册插件: {all_registered_plugins}")
+                    raise RuntimeError(
+                        f"指定数据源 '{specified_data_source}' 无精确匹配插件, "
+                        f"拒绝静默换源。已注册: {all_registered_plugins}")
 
-                    # 如果能力列表为空，使用所有已注册插件作为备选
-                    if not available_plugins:
+            if not available_plugins:
                         available_plugins = all_registered_plugins
                         logger.warning(f"[DATA_SOURCE] 能力匹配为空，使用所有已注册插件作为备选: {available_plugins}")
 

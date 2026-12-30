@@ -4650,7 +4650,8 @@ class EnhancedDataImportWidget(QWidget):
                 'asset_type': self._get_asset_type_value() if hasattr(self, '_get_asset_type_value') else (self.asset_type_combo.currentText() if hasattr(self, 'asset_type_combo') else "股票"),
                 'data_type': self.data_type_combo.currentText() if hasattr(self, 'data_type_combo') else "K线数据",
                 'frequency': freq_map.get(self.frequency_combo.currentText() if hasattr(self, 'frequency_combo') else "日线", "1d"),
-                'data_source': self.data_source_combo.currentText() if hasattr(self, 'data_source_combo') else "通达信",
+                'data_source': (self.data_source_combo.currentData() or self.data_source_mapping.get(self.data_source_combo.currentText(), self.data_source_combo.currentText())) if hasattr(self, 'data_source_combo') else "data_sources.stock.tongdaxin_plugin",
+                'plugin_id': (self.data_source_combo.currentData() or self.data_source_mapping.get(self.data_source_combo.currentText())) if hasattr(self, 'data_source_combo') else "data_sources.stock.tongdaxin_plugin",
 
                 # 从合并的配置tab中读取高级配置
                 'batch_size': self.batch_size_spin.value() if hasattr(self, 'batch_size_spin') else 1000,
@@ -6100,7 +6101,7 @@ class EnhancedDataImportWidget(QWidget):
             data_source_combo = QComboBox()
             if hasattr(self, 'data_source_combo') and self.data_source_combo:
                 for i in range(self.data_source_combo.count()):
-                    data_source_combo.addItem(self.data_source_combo.itemText(i))
+                    data_source_combo.addItem(self.data_source_combo.itemText(i), self.data_source_combo.itemData(i))
                 # 设置当前值
                 index = data_source_combo.findText(task.data_source)
                 if index >= 0:
@@ -6230,7 +6231,8 @@ class EnhancedDataImportWidget(QWidget):
 
                     # 更新任务配置
                     task.name = final_task_name  # 使用带标记的任务名
-                    task.data_source = data_source_combo.currentText()
+                    task.data_source = data_source_combo.currentData() or data_source_combo.currentText()
+                    task.plugin_id = data_source_combo.currentData()
                     task.asset_type = asset_type_combo.currentText()
                     task.data_type = data_type_combo.currentText()
 
@@ -6989,7 +6991,7 @@ class EnhancedDataImportWidget(QWidget):
                     self.data_source_mapping = {}  # 映射：display_name -> plugin_name
 
                     for plugin in data_source_plugins:
-                        self.data_source_combo.addItem(plugin['display_name'])
+                        self.data_source_combo.addItem(plugin['display_name'], plugin['name'])
                         self.data_source_mapping[plugin['display_name']] = plugin['name']
 
                     logger.info(f"成功加载 {len(data_source_plugins)} 个数据源插件到UI") if logger else None
@@ -7032,8 +7034,8 @@ class EnhancedDataImportWidget(QWidget):
         self.data_source_combo.clear()
         self.data_source_mapping = default_sources
 
-        for display_name in default_sources.keys():
-            self.data_source_combo.addItem(display_name)
+        for display_name, plugin_id in default_sources.items():
+            self.data_source_combo.addItem(display_name, plugin_id)
 
         logger.info(f"使用默认数据源列表: {len(default_sources)} 个") if logger else None
 

@@ -44,6 +44,8 @@ def test_0_4_unified_container():
         print('OK get_service_container()返回UnifiedServiceContainer')
         print()
         return True
+    except AssertionError:
+        raise
     except Exception as e:
         print(f'FAIL: {e}')
         print()
@@ -81,6 +83,8 @@ def test_0_1_bettafish_monitoring_registration():
         print('OK 单例模式验证通过')
         print()
         return True
+    except AssertionError:
+        raise
     except Exception as e:
         print(f'FAIL: {e}')
         print()
@@ -114,6 +118,8 @@ def test_0_2_indicator_service_registration():
         print('OK 容器解析返回正确类型')
         print()
         return True
+    except AssertionError:
+        raise
     except Exception as e:
         print(f'FAIL: {e}')
         print()
@@ -149,6 +155,8 @@ def test_0_3_monitoring_services_registration():
             assert container.is_registered(ServiceClass), f'{service_name}应已注册'
             print(f'OK {service_name}注册成功')
             results.append(True)
+        except AssertionError:
+            raise
         except Exception as e:
             print(f'FAIL {service_name}: {e}')
             results.append(False)

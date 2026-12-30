@@ -129,6 +129,8 @@ class BacktestResultManagerTester:
                 status = "PASS" if result == expected else "FAIL"
                 self.log_test(f"转换 '{input_val}'", status,
                               f"输入={input_val!r}, 输出={result}, 期望={expected}")
+        except AssertionError:
+            raise
         except Exception as e:
             self.log_test("过滤条件安全转换", "FAIL", str(e))
             logger.error(traceback.format_exc())

@@ -1150,8 +1150,10 @@ class FactorWeaveQuantLauncher:
             if not QApplication.instance():
                 app = QApplication([])
 
+            from gui.dialogs import DataExportDialog
             dialog = DataExportDialog(None)
-            dialog.switch_to_backup_mode()
+            if hasattr(dialog, 'switch_to_backup_mode'):
+                dialog.switch_to_backup_mode()
             dialog.exec_()
 
         except Exception as e:
@@ -1166,6 +1168,7 @@ class FactorWeaveQuantLauncher:
             if not QApplication.instance():
                 app = QApplication([])
 
+            from gui.dialogs.data_quality_dialog import DataQualityDialog
             dialog = DataQualityDialog(None)
             dialog.show_statistics()
             dialog.exec_()

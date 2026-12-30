@@ -828,6 +828,8 @@ class TestUnifiedDataManagerEdgeCases:
                                     )
                                     # 如果创建成功，检查conn是否为None
                                     assert manager.conn is None or manager.conn is not None
+                                except AssertionError:
+                                    raise
                                 except Exception:
                                     pass
 

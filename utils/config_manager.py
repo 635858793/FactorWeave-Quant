@@ -49,8 +49,9 @@ class ConfigManager(QObject):
 
     def _ensure_config_service(self):
         """确保ConfigService可用，延迟导入避免循环依赖"""
-        if self._config_service is None and not self._container_checked:
-            self._container_checked = True
+        if self._config_service is None:
+            # 失败不粘性: 容器后就绪时仍可切回 ConfigService,
+            # 否则 fallback 与 app_config 永久分叉。
             try:
                 from core.containers import get_service_container
                 from core.services.config_service import ConfigService
@@ -58,6 +59,7 @@ class ConfigManager(QObject):
                 if container:
                     self._config_service = container.resolve(ConfigService)
                     if self._config_service:
+                        self._container_checked = True
                         logger.info("ConfigManager成功获取ConfigService")
                         return
             except Exception as e:
@@ -79,8 +81,20 @@ class ConfigManager(QObject):
         if self.db:
             with self.db.get_connection() as conn:
                 cursor = conn.cursor()
+                # 与 ConfigService 同表 app_config, 禁止双表分叉;
+                # 存量 config 表一次性迁移(不覆盖 app_config 已有键)。
                 cursor.execute(
-                    '''CREATE TABLE IF NOT EXISTS config (key TEXT PRIMARY KEY, value TEXT)''')
+                    '''CREATE TABLE IF NOT EXISTS app_config (
+                        key TEXT PRIMARY KEY, value TEXT NOT NULL,
+                        type TEXT DEFAULT 'str',
+                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)''')
+                cursor.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name='config'")
+                if cursor.fetchone():
+                    cursor.execute(
+                        "INSERT OR IGNORE INTO app_config (key, value) "
+                        "SELECT key, value FROM config")
 
     def get(self, key: str, default=None):
         """获取配置值"""
@@ -92,7 +106,7 @@ class ConfigManager(QObject):
             # SQLite备用模式
             with self.db.get_connection() as conn:
                 cursor = conn.cursor()
-                cursor.execute('SELECT value FROM config WHERE key=?', (key,))
+                cursor.execute('SELECT value FROM app_config WHERE key=?', (key,))
                 row = cursor.fetchone()
                 if row:
                     try:
@@ -115,7 +129,7 @@ class ConfigManager(QObject):
             with self.db.get_connection() as conn:
                 cursor = conn.cursor()
                 cursor.execute(
-                    'REPLACE INTO config (key, value) VALUES (?, ?)', (key, value_str))
+                    'REPLACE INTO app_config (key, value) VALUES (?, ?)', (key, value_str))
             return True
         else:
             return False
@@ -130,7 +144,7 @@ class ConfigManager(QObject):
             # SQLite备用模式
             with self.db.get_connection() as conn:
                 cursor = conn.cursor()
-                cursor.execute('SELECT key, value FROM config')
+                cursor.execute('SELECT key, value FROM app_config')
                 rows = cursor.fetchall()
                 result = {}
                 for k, v in rows:
@@ -152,7 +166,7 @@ class ConfigManager(QObject):
             # SQLite备用模式
             with self.db.get_connection() as conn:
                 cursor = conn.cursor()
-                cursor.execute('DELETE FROM config WHERE key=?', (key,))
+                cursor.execute('DELETE FROM app_config WHERE key=?', (key,))
                 return cursor.rowcount > 0
         else:
             return False

@@ -140,6 +140,8 @@ class Phase3FunctionalVerification:
 
             return True
 
+        except AssertionError:
+            raise
         except Exception as e:
             import traceback
             print(f"网络服务基础功能测试失败: {e}")
@@ -177,6 +179,8 @@ class Phase3FunctionalVerification:
 
             return True
 
+        except AssertionError:
+            raise
         except Exception as e:
             import traceback
             print(f"安全服务基础功能测试失败: {e}")
@@ -223,6 +227,8 @@ class Phase3FunctionalVerification:
 
             return True
 
+        except AssertionError:
+            raise
         except Exception as e:
             print(f"网络请求测试失败: {e}")
             return False
@@ -290,6 +296,8 @@ class Phase3FunctionalVerification:
 
             return True
 
+        except AssertionError:
+            raise
         except Exception as e:
             print(f"认证授权测试失败: {e}")
             return False
@@ -345,6 +353,8 @@ class Phase3FunctionalVerification:
 
             return True
 
+        except AssertionError:
+            raise
         except Exception as e:
             print(f"网络安全集成测试失败: {e}")
             return False
@@ -428,6 +438,8 @@ class Phase3FunctionalVerification:
 
             return True
 
+        except AssertionError:
+            raise
         except Exception as e:
             print(f"加密解密测试失败: {e}")
             return False
@@ -490,6 +502,8 @@ class Phase3FunctionalVerification:
 
             return True
 
+        except AssertionError:
+            raise
         except Exception as e:
             print(f"威胁检测测试失败: {e}")
             return False
@@ -697,6 +711,8 @@ class Phase3FunctionalVerification:
             print("真实世界场景测试完成！")
             return True
 
+        except AssertionError:
+            raise
         except Exception as e:
             print(f"真实世界场景测试失败: {e}")
             return False

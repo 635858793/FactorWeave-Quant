@@ -301,23 +301,19 @@ class TestP3NoFalseFix:
     def test_e1_正则_检查_字符串_prediction(self):
         """E1: 正则检查 - 防止误报 (允许 'Prediction' 出现在 docstring/comment)"""
         # 但要确保 PredictionRecordedEvent / PredictionAccuracyUpdatedEvent 不在业务代码
-        # 由 test_d4 覆盖
-        pass
+        pytest.skip('由 test_d4 覆盖, 本项无独立断言')
 
     def test_e2_范围_检查_排除测试自身(self):
         """E2: 搜索范围 - 排除 test_r237_d_2p3_physically_removed.py 自身 + tools/"""
-        # 由 test_d4 覆盖
-        pass
+        pytest.skip('由 test_d4 覆盖, 本项无独立断言')
 
     def test_e3_降级_路径_检查(self):
         """E3: 合法降级路径 - 删除后 core.events 仍可用 + STRING 事件 publish 不受影响"""
-        # 由 test_b1, b3 覆盖
-        pass
+        pytest.skip('由 test_b1/b3 覆盖, 本项无独立断言')
 
     def test_e4_类_限定_检查(self):
         """E4: 类限定 - 只删 Prediction* 系列, 不影响其他"""
-        # 由 test_c2, c3 覆盖
-        pass
+        pytest.skip('由 test_c2/c3 覆盖, 本项无独立断言')
 
 
 # ==============================================================================

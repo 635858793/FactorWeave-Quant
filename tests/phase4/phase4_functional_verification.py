@@ -149,6 +149,8 @@ class Phase4FunctionalVerification:
 
             return True
 
+        except AssertionError:
+            raise
         except Exception as e:
             print(f"交易服务基础功能测试失败: {e}")
             import traceback
@@ -185,6 +187,8 @@ class Phase4FunctionalVerification:
 
             return True
 
+        except AssertionError:
+            raise
         except Exception as e:
             print(f"分析服务基础功能测试失败: {e}")
             import traceback
@@ -231,6 +235,8 @@ class Phase4FunctionalVerification:
 
             return True
 
+        except AssertionError:
+            raise
         except Exception as e:
             print(f"市场服务基础功能测试失败: {e}")
             import traceback
@@ -271,6 +277,8 @@ class Phase4FunctionalVerification:
 
             return True
 
+        except AssertionError:
+            raise
         except Exception as e:
             print(f"通知服务基础功能测试失败: {e}")
             import traceback
@@ -338,6 +346,8 @@ class Phase4FunctionalVerification:
 
             return True
 
+        except AssertionError:
+            raise
         except Exception as e:
             print(f"订单交易流程测试失败: {e}")
             return False
@@ -454,6 +464,8 @@ class Phase4FunctionalVerification:
 
             return True
 
+        except AssertionError:
+            raise
         except Exception as e:
             print(f"市场数据和行情测试失败: {e}")
             return False
@@ -514,6 +526,8 @@ class Phase4FunctionalVerification:
 
             return True
 
+        except AssertionError:
+            raise
         except Exception as e:
             print(f"通知警报规则测试失败: {e}")
             return False
@@ -580,6 +594,8 @@ class Phase4FunctionalVerification:
 
             return True
 
+        except AssertionError:
+            raise
         except Exception as e:
             print(f"服务集成交互测试失败: {e}")
             return False
@@ -726,6 +742,8 @@ class Phase4FunctionalVerification:
             print("真实业务场景测试完成！")
             return True
 
+        except AssertionError:
+            raise
         except Exception as e:
             print(f"真实业务场景测试失败: {e}")
             import traceback

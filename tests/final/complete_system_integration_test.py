@@ -168,6 +168,8 @@ class CompleteSystemIntegrationTest:
             print("[OK] 服务容器和事件总线初始化成功")
             return True
 
+        except AssertionError:
+            raise
         except Exception as e:
             print(f"服务容器初始化测试失败: {e}")
             return False
@@ -233,6 +235,8 @@ class CompleteSystemIntegrationTest:
 
             return True
 
+        except AssertionError:
+            raise
         except Exception as e:
             print(f"服务注册和启动测试失败: {e}")
             return False
@@ -275,6 +279,8 @@ class CompleteSystemIntegrationTest:
 
             return True
 
+        except AssertionError:
+            raise
         except Exception as e:
             print(f"服务健康状态检查失败: {e}")
             return False
@@ -375,6 +381,8 @@ class CompleteSystemIntegrationTest:
 
             return True
 
+        except AssertionError:
+            raise
         except Exception as e:
             print(f"事件总线集成测试失败: {e}")
             return False
@@ -605,6 +613,8 @@ class CompleteSystemIntegrationTest:
 
             return True
 
+        except AssertionError:
+            raise
         except Exception as e:
             print(f"并发操作压力测试失败: {e}")
             return False

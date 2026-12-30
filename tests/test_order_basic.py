@@ -89,6 +89,8 @@ def test_basic_order_creation():
             logger.error("订单创建失败")
             assert False, "旧测试 return False 假通过(批次10改真失败)"
 
+    except AssertionError:
+        raise
     except Exception as e:
         logger.error(f"测试失败: {e}")
         import traceback

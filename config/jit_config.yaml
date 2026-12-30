@@ -31,7 +31,7 @@ functions:
     fastmath: true
     parallel: true
 
-  - name: calculate_ema
+  - name: calculate_ema_jit
     module: core.indicators.jit_indicators
     enabled: true
     category: "技术指标"

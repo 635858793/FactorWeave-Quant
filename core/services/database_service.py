@@ -7,6 +7,7 @@
 """
 import asyncio
 import threading
+from concurrent.futures import ThreadPoolExecutor
 import time
 import contextlib
 import json
@@ -692,7 +693,9 @@ class DatabaseService(BaseService):
         """启动后台任务"""
         try:
             # 启动检查点任务
-            if hasattr(self, '_data_executor'):
+            if not hasattr(self, '_data_executor') or self._data_executor is None:
+                self._data_executor = ThreadPoolExecutor(max_workers=3, thread_name_prefix='SvcBg')
+            if True:
                 self._data_executor.submit(self._checkpoint_loop)
 
                 # 启动备份任务

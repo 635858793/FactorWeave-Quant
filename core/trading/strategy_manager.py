@@ -9,6 +9,7 @@
 
 from typing import Optional, Dict, Any
 from dataclasses import dataclass
+import threading
 from loguru import logger
 
 
@@ -53,6 +54,7 @@ class StrategyManager:
         self.service_container = service_container
         self._strategy_service = None
         self._strategy_cache: Dict[str, Strategy] = {}
+        self._cache_lock = threading.RLock()
 
         logger.info("策略管理器初始化完成")
 
@@ -92,9 +94,9 @@ class StrategyManager:
         Returns:
             Strategy: 策略对象，如果不存在则返回 None
         """
-        # 检查缓存
-        if strategy_id in self._strategy_cache:
-            return self._strategy_cache[strategy_id]
+        with self._cache_lock:
+            if strategy_id in self._strategy_cache:
+                return self._strategy_cache[strategy_id]
 
         strategy_service = self._get_strategy_service()
         if not strategy_service:
@@ -118,8 +120,8 @@ class StrategyManager:
                 metadata=strategy_config.metadata
             )
 
-            # 缓存策略信息
-            self._strategy_cache[strategy_id] = strategy
+            with self._cache_lock:
+                self._strategy_cache[strategy_id] = strategy
 
             logger.debug(f"成功获取策略: {strategy_id}, 默认账号: {strategy.default_account_id}")
             return strategy
@@ -130,7 +132,8 @@ class StrategyManager:
 
     def clear_cache(self):
         """清除策略缓存"""
-        self._strategy_cache.clear()
+        with self._cache_lock:
+            self._strategy_cache.clear()
         logger.debug("策略缓存已清除")
 
     def get_all_strategies(self) -> Dict[str, Strategy]:

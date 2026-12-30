@@ -54,6 +54,8 @@ def test_process_single_batch_call_chain():
         print("\n✅ 成交量渲染调用链测试通过！\n")
         return True
 
+    except AssertionError:
+        raise
     except Exception as e:
         print(f"\n❌ 成交量渲染调用链测试失败：{e}\n")
         import traceback
@@ -88,6 +90,8 @@ def test_render_moderngl_call_chain():
         print("\n✅ _render_moderngl 调用链测试通过！\n")
         return True
 
+    except AssertionError:
+        raise
     except Exception as e:
         print(f"\n❌ _render_moderngl 调用链测试失败：{e}\n")
         import traceback
@@ -165,6 +169,8 @@ def test_gradient_color_call_chain():
         print("\n✅ 成交量颜色调用链测试通过！\n")
         return True
 
+    except AssertionError:
+        raise
     except Exception as e:
         print(f"\n❌ 成交量颜色调用链测试失败：{e}\n")
         import traceback

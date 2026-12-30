@@ -1,0 +1,33 @@
+"""数据源溯源 canonical 归一：同一源短名/显示名/plugin_id 统一为 plugin_id。
+
+存量 DB 短名行与全 id 行并存会因 data_source 在主键内产生重复行；
+新写入与降级判定必须先归一。未知源原样返回（不编造映射）。
+"""
+_ALIASES = {
+    "tongdaxin": "data_sources.stock.tongdaxin_plugin",
+    "通达信": "data_sources.stock.tongdaxin_plugin",
+    "通达信股票数据源": "data_sources.stock.tongdaxin_plugin",
+    "akshare": "data_sources.stock.akshare_plugin",
+    "eastmoney": "data_sources.stock.eastmoney_plugin",
+    "东方财富": "data_sources.stock.eastmoney_plugin",
+    "sina": "data_sources.stock.sina_plugin",
+    "新浪": "data_sources.stock.sina_plugin",
+    "baostock": "data_sources.stock.baostock_plugin",
+    "yahoo": "data_sources.stock.yahoo_plugin",
+    "Yahoo Finance": "data_sources.stock.yahoo_plugin",
+    "level2": "data_sources.stock.level2_plugin",
+    "huobi": "data_sources.crypto.huobi_plugin",
+    "binance": "data_sources.crypto.binance_plugin",
+    "okx": "data_sources.crypto.okx_plugin",
+}
+
+
+def canonical_source(name):
+    if not name:
+        return name
+    s = str(name).strip()
+    return _ALIASES.get(s, s)
+
+
+def same_source(a, b):
+    return bool(a and b) and canonical_source(a) == canonical_source(b)

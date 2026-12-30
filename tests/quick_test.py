@@ -33,6 +33,8 @@ try:
     p = Position('000001.SZ', 'test', 1000, Decimal('15.50'))
     assert p.avg_cost == 15.5
     results.add("Position.avg_cost", True, str(p.avg_cost))
+except AssertionError:
+    raise
 except Exception as e:
     results.add("Position.avg_cost", False, str(e))
 
@@ -42,6 +44,8 @@ try:
     p = Position('000001.SZ', 'test', 1000, Decimal('15.50'))
     assert p.profit_loss_pct == 0.0
     results.add("Position.profit_loss_pct", True, str(p.profit_loss_pct))
+except AssertionError:
+    raise
 except Exception as e:
     results.add("Position.profit_loss_pct", False, str(e))
 
@@ -50,6 +54,8 @@ try:
     pf = Portfolio('test', 'test', cash=Decimal('100000'), total_market_value=Decimal('39800'))
     assert pf.total_assets == 139800
     results.add("Portfolio.total_assets", True, str(pf.total_assets))
+except AssertionError:
+    raise
 except Exception as e:
     results.add("Portfolio.total_assets", False, str(e))
 

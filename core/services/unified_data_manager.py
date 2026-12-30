@@ -1081,6 +1081,9 @@ class UnifiedDataManager:
             persist_df['data_source'] = persist_df['data_source'].fillna(data_source or 'tet_plugin')
         else:
             persist_df['data_source'] = data_source or 'tet_plugin'
+        # 溯源 canonical: 短名/显示名归一 plugin_id, 防同股同日双行
+        from core.data.source_canonical import canonical_source
+        persist_df['data_source'] = persist_df['data_source'].map(canonical_source)
         # R289: 落库关键节点计时（对齐 asset_database_manager._upsert_data 的
         # write_duration/write_speed 模式），用于排查"获取快/落库慢"的性能瓶颈。
         persist_start = time.time()
@@ -1650,7 +1653,10 @@ class UnifiedDataManager:
                         # 缓存数据
                         self._cache_data(cache_key, df)
 
-                        df.attrs.update(requested_source=data_source, actual_source=data_source, is_degraded=False)
+                        _actual = df.attrs.get('actual_source') or data_source
+                        from core.data.source_canonical import same_source
+                        df.attrs.update(requested_source=data_source, actual_source=_actual,
+                                        is_degraded=bool(data_source and not same_source(_actual, data_source)))
                         logger.info(f"[数据获取] 从数据源 {data_source} 获取K线数据成功: {stock_code}, 最终数据量: {len(df)}, 时间跨度: {df['datetime'].min() if 'datetime' in df.columns else 'N/A'} ~ {df['datetime'].max() if 'datetime' in df.columns else 'N/A'}")
                         return df
                     else:

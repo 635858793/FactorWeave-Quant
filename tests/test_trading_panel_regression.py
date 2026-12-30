@@ -100,6 +100,8 @@ class TestTradingPanelRegression:
             logger.info(f"成功获取{test_symbol}的实时价格: {price}")
             return True
 
+        except AssertionError:
+            raise
         except Exception as e:
             logger.error(f"测试P0-1失败: {e}")
             assert False, "旧测试 return False 假通过(批次10改真失败)"
@@ -143,6 +145,8 @@ class TestTradingPanelRegression:
             logger.info("交易确认和资金验证功能正常")
             return True
 
+        except AssertionError:
+            raise
         except Exception as e:
             logger.error(f"测试P0-2失败: {e}")
             assert False, "旧测试 return False 假通过(批次10改真失败)"
@@ -173,6 +177,8 @@ class TestTradingPanelRegression:
             logger.info(f"成功获取{test_symbol}的行情: {quote}")
             return True
 
+        except AssertionError:
+            raise
         except Exception as e:
             logger.error(f"测试P0-3失败: {e}")
             assert False, "旧测试 return False 假通过(批次10改真失败)"
@@ -216,6 +222,8 @@ class TestTradingPanelRegression:
             logger.info("价格输入和订单类型选择功能正常")
             return True
 
+        except AssertionError:
+            raise
         except Exception as e:
             logger.error(f"测试P1-1失败: {e}")
             assert False, "旧测试 return False 假通过(批次10改真失败)"
@@ -258,6 +266,8 @@ class TestTradingPanelRegression:
             logger.info("事件驱动刷新机制正常")
             return True
 
+        except AssertionError:
+            raise
         except Exception as e:
             logger.error(f"测试P1-2失败: {e}")
             assert False, "旧测试 return False 假通过(批次10改真失败)"
@@ -286,6 +296,8 @@ class TestTradingPanelRegression:
             logger.info("清空持仓功能正常")
             return True
 
+        except AssertionError:
+            raise
         except Exception as e:
             logger.error(f"测试P1-3失败: {e}")
             assert False, "旧测试 return False 假通过(批次10改真失败)"
@@ -318,6 +330,8 @@ class TestTradingPanelRegression:
             logger.info("订单状态跟踪功能正常")
             return True
 
+        except AssertionError:
+            raise
         except Exception as e:
             logger.error(f"测试P2-1失败: {e}")
             assert False, "旧测试 return False 假通过(批次10改真失败)"
@@ -347,6 +361,8 @@ class TestTradingPanelRegression:
             logger.info("交易撤销功能正常")
             return True
 
+        except AssertionError:
+            raise
         except Exception as e:
             logger.error(f"测试P2-2失败: {e}")
             assert False, "旧测试 return False 假通过(批次10改真失败)"
@@ -376,6 +392,8 @@ class TestTradingPanelRegression:
             logger.info("用户体验细节功能正常")
             return True
 
+        except AssertionError:
+            raise
         except Exception as e:
             logger.error(f"测试P2-3失败: {e}")
             assert False, "旧测试 return False 假通过(批次10改真失败)"
@@ -401,6 +419,8 @@ class TestTradingPanelRegression:
             logger.info("未发现模拟数据")
             return True
 
+        except AssertionError:
+            raise
         except Exception as e:
             logger.error(f"检查模拟数据失败: {e}")
             assert False, "旧测试 return False 假通过(批次10改真失败)"

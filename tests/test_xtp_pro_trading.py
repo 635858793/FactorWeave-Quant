@@ -117,6 +117,8 @@ def _check_xtp_pro_interface():
         logger.info("XTP Pro交易接口测试全部通过")
         return True
 
+    except AssertionError:
+        raise
     except Exception as e:
         logger.error(f"测试XTP Pro交易接口失败: {e}")
         import traceback

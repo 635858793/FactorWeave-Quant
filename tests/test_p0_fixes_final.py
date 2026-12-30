@@ -56,6 +56,8 @@ def test_p0_1_position_sync():
         print('OK 节流机制已实现')
         print()
         return True
+    except AssertionError:
+        raise
     except Exception as e:
         print(f'P0-1测试异常（可能是循环导入）: {e}')
         print('检查代码实现...')

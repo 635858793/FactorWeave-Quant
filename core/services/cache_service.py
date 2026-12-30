@@ -10,6 +10,7 @@ from .metrics_base import add_dict_interface
 import asyncio
 import sys
 import threading
+from concurrent.futures import ThreadPoolExecutor
 import time
 import hashlib
 import pickle
@@ -725,7 +726,9 @@ class CacheService(BaseService):
         """启动后台任务"""
         try:
             # 启动清理任务
-            if hasattr(self, '_data_executor'):
+            if not hasattr(self, '_data_executor') or self._data_executor is None:
+                self._data_executor = ThreadPoolExecutor(max_workers=3, thread_name_prefix='SvcBg')
+            if True:
                 self._data_executor.submit(self._cleanup_loop)
 
                 # 启动模式分析任务
