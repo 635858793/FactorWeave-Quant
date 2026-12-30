@@ -1253,7 +1253,8 @@ class NotificationService(BaseService):
                 method='POST'
             )
             
-            with urllib.request.urlopen(req, timeout=10) as response:
+            from core.security.url_validator import safe_urlopen
+            with safe_urlopen(req, timeout=10) as response:
                 response_code = response.getcode()
                 if 200 <= response_code < 300:
                     # R238-NEW-P1-CWE-201 修复 (2026-08-01): 脱敏 webhook_url
@@ -1337,7 +1338,8 @@ class NotificationService(BaseService):
                 method='POST'
             )
             
-            with urllib.request.urlopen(req, timeout=10) as response:
+            from core.security.url_validator import safe_urlopen
+            with safe_urlopen(req, timeout=10) as response:
                 response_code = response.getcode()
                 response_data = response.read().decode('utf-8')
                 

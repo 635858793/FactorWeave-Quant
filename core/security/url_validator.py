@@ -77,6 +77,9 @@ def _is_blocked_ip(ip: ipaddress._BaseAddress, mode: str = "strict") -> bool:
         return True
     if ip.is_reserved or ip.is_unspecified:
         return True
+    # fec0::/10 站点本地 (已废弃): is_private/is_reserved 均为 False 曾放行
+    if isinstance(ip, ipaddress.IPv6Address) and ip in ipaddress.ip_network("fec0::/10"):
+        return True
     if mode == "lan_ok":
         return False
     if ip.is_private:
@@ -276,5 +279,22 @@ def assert_safe_url(url: str, *, dns_resolve: bool = True, mode: str = "strict")
     return url
 
 
-__all__ = ["SSRFBlockedError", "validate_url", "assert_safe_url",
+def safe_urlopen(req, timeout=10, mode="lan_ok"):
+    """校验 URL 后禁重定向打开。webhook 用户配置允许 RFC1918 内网
+    (lan_ok), 但拦回环/链路本地(含云元数据)/组播/保留; 重定向
+    一律不跟随, 防 302 跳内网。校验失败抛 SSRFBlockedError。"""
+    import urllib.request
+    url = req.full_url if hasattr(req, "full_url") else str(req)
+    ok, reason = validate_url(url, mode=mode)
+    if not ok:
+        raise SSRFBlockedError(reason)
+
+    class _NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, *a, **k):
+            return None
+
+    return urllib.request.build_opener(_NoRedirect).open(req, timeout=timeout)
+
+
+__all__ = ["SSRFBlockedError", "validate_url", "assert_safe_url", "safe_urlopen",
            "parse_ip_literal", "validate_redirect", "strip_sensitive_headers"]

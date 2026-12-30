@@ -348,44 +348,49 @@ class BacktestResultManager:
         with self._lock:
             return list(self._results.get(stock_code, []))
     
-    def clear_results(self, stock_code: Optional[str] = None) -> None:
+    def clear_results(self, stock_code: Optional[str] = None) -> bool:
         """清空回测结果
         
         Args:
             stock_code: 股票代码，如果为None则清空所有结果
         """
+        ok = True
         with self._lock:
             if stock_code:
                 if stock_code in self._results:
                     del self._results[stock_code]
-                    self._delete_from_db(stock_code)
-                    self._delete_persistence_file(stock_code)
+                ok = self._delete_from_db(stock_code) and ok
+                ok = self._delete_persistence_file(stock_code) and ok
             else:
                 self._results.clear()
-                self._delete_all_from_db()
-                self._delete_all_persistence_files()
-        
-        logger.info(f"清空回测结果: {stock_code if stock_code else '所有'}")
+                ok = self._delete_all_from_db() and ok
+                ok = self._delete_all_persistence_files() and ok
+        logger.info(f"清空回测结果: {stock_code if stock_code else '所有'} ok={ok}")
+        return ok
     
-    def _delete_from_db(self, stock_code: str) -> None:
-        """从 DuckDB 删除指定股票的结果"""
+    def _delete_from_db(self, stock_code: str) -> bool:
+        """从 DuckDB 删除指定股票的结果; 失败返回 False 不吞"""
         if not self._duckdb_available:
-            return
+            return True
         try:
             delete_sql = f"DELETE FROM {self._TABLE_NAME} WHERE stock_code = ?"
             self._execute_sql(delete_sql, [stock_code])
+            return True
         except Exception as e:
             logger.warning(f"从 DuckDB 删除失败: {e}")
+            return False
     
-    def _delete_all_from_db(self) -> None:
-        """从 DuckDB 删除所有结果"""
+    def _delete_all_from_db(self) -> bool:
+        """从 DuckDB 清空结果; 失败返回 False 不吞"""
         if not self._duckdb_available:
-            return
+            return True
         try:
             delete_sql = f"DELETE FROM {self._TABLE_NAME}"
             self._execute_sql(delete_sql)
+            return True
         except Exception as e:
             logger.warning(f"从 DuckDB 清空失败: {e}")
+            return False
     
     def delete_result(self, stock_code: str, result_index: int) -> bool:
         """删除指定股票的指定回测结果
@@ -699,7 +704,7 @@ class BacktestResultManager:
         except Exception as e:
             logger.error(f"加载回测结果失败: {e}")
     
-    def _delete_persistence_file(self, stock_code: str) -> None:
+    def _delete_persistence_file(self, stock_code: str) -> bool:
         """删除指定股票的持久化文件"""
         try:
             file_path = os.path.join(self._persistence_dir, f"{stock_code}.json")
@@ -709,10 +714,12 @@ class BacktestResultManager:
                 lock_path = file_path + ".lock"
                 if os.path.exists(lock_path):
                     os.remove(lock_path)
+            return True
         except Exception as e:
             logger.error(f"删除回测结果文件失败: {e}")
+            return False
     
-    def _delete_all_persistence_files(self) -> None:
+    def _delete_all_persistence_files(self) -> bool:
         """删除所有持久化文件"""
         try:
             for filename in os.listdir(self._persistence_dir):
@@ -723,5 +730,7 @@ class BacktestResultManager:
                     if os.path.exists(lock_path):
                         os.remove(lock_path)
             logger.debug("删除所有回测结果文件")
+            return True
         except Exception as e:
             logger.error(f"删除所有回测结果文件失败: {e}")
+            return False

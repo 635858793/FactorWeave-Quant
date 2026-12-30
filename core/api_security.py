@@ -61,6 +61,14 @@ class SecurityMiddleware:
             else:
                 self._inflight[tenant.tenant_id] = cur - 1
 
+    def _release_id(self, tenant_id):
+        with self._inflight_lock:
+            cur = self._inflight.get(tenant_id, 0)
+            if cur <= 1:
+                self._inflight.pop(tenant_id, None)
+            else:
+                self._inflight[tenant_id] = cur - 1
+
     @staticmethod
     def _header(scope, name: bytes):
         for k, v in scope.get("headers", []):
@@ -93,12 +101,14 @@ class SecurityMiddleware:
 
     MAX_OPTIMIZE_ROWS = 200000
     BODY_RECEIVE_TIMEOUT = 30  # 秒, 防慢速连接长期占缓冲
+    COMPUTE_TIMEOUT = 120  # 秒, 贵计算超时回 504 (线程无法强杀, 见 __call__)
 
     @classmethod
     def _data_rows(cls, data) -> int:
+        # 列式 dict {close:[...],open:[...]} 递归取最长列; 此前只认
+        # 直接 list 值, portfolio 列式 100 万行只扣 1 单位可绕计量
         if isinstance(data, dict):
-            return max((len(v) for v in data.values()
-                        if isinstance(v, (list, tuple))), default=0)
+            return max((cls._data_rows(v) for v in data.values()), default=0)
         if isinstance(data, (list, tuple)):
             return len(data)
         return 0
@@ -123,7 +133,7 @@ class SecurityMiddleware:
                     pd_ = data.get("portfolio_data")
                     if isinstance(pd_, dict):
                         rows = max(rows, sum(cls._data_rows(
-                            v.get("data") if isinstance(v, dict) else v)
+                            v.get("data", v) if isinstance(v, dict) else v)
                             for v in pd_.values()))
                     if rows > 1000000:  # 组合上限1M,此前>200k回1致越大越便宜
                         return 1
@@ -213,19 +223,55 @@ class SecurityMiddleware:
         if not self._acquire(tenant, _norm):
             await self._send_json(send, 429, {"detail": "Too many concurrent expensive requests for tenant"})
             return
+        # 计数身份在 acquire 时刻冻结: authenticate 原地改共享 Tenant,
+        # 请求中途 is_admin 翻转会让 _release 提前返回致计数永泄漏
+        _counted = _norm in self.EXPENSIVE and not getattr(tenant, 'is_admin', False)
+        _tid = tenant.tenant_id
+        if _norm not in self.EXPENSIVE:
+            try:
+                await self._buffer_and_dispatch(scope, receive, send, tenant, _norm)
+            finally:
+                if _counted:
+                    self._release_id(_tid)
+            return
+        # 贵计算超时: 同步 handler 在线程池无法强杀。超时先回 504 并
+        # 抑制迟到响应, 但并发槽持有到任务真结束才释放, 防超时后
+        # 立刻再占满 worker 绕过并发上限。配额不退 (计算已消耗)。
+        timed_out = {"v": False}
+
+        async def guarded_send(message):
+            if not timed_out["v"]:
+                await send(message)
+
+        task = asyncio.ensure_future(
+            self._buffer_and_dispatch(scope, receive, guarded_send, tenant, _norm))
         try:
-            await self._buffer_and_dispatch(scope, receive, send, tenant, _norm)
-        finally:
-            self._release(tenant, _norm)
+            await asyncio.wait_for(asyncio.shield(task), timeout=self.COMPUTE_TIMEOUT)
+        except asyncio.TimeoutError:
+            timed_out["v"] = True
+            task.add_done_callback(lambda _t: _counted and self._release_id(_tid))
+            await self._send_json(send, 504, {
+                "detail": f"Expensive request timed out after {self.COMPUTE_TIMEOUT}s"})
+            return
+        except BaseException:
+            if _counted:
+                self._release_id(_tid)
+            raise
+        if _counted:
+            self._release_id(_tid)
 
     async def _buffer_and_dispatch(self, scope, receive, send, tenant, _norm):
         # Buffer/count the request body (chunked-safe) and replay it.
         body_parts = []
         body_size = 0
+        # 总时限而非每 chunk: 滴漏发送此前可无限期占并发槽+缓冲
+        _deadline = asyncio.get_event_loop().time() + self.BODY_RECEIVE_TIMEOUT
         while True:
             try:
-                message = await asyncio.wait_for(
-                    receive(), timeout=self.BODY_RECEIVE_TIMEOUT)
+                _remain = _deadline - asyncio.get_event_loop().time()
+                if _remain <= 0:
+                    raise asyncio.TimeoutError()
+                message = await asyncio.wait_for(receive(), timeout=_remain)
             except asyncio.TimeoutError:
                 await self._send_json(send, 408, {"detail": "Request body receive timeout"})
                 return

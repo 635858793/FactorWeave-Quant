@@ -282,12 +282,13 @@ class RightPanel(BasePanel):
             
             if reply == QMessageBox.Yes:
                 # 清空当前股票的回测结果
-                self._backtest_result_manager.clear_results(self._current_stock_code)
-                # 更新回测结果列表
+                _ok = self._backtest_result_manager.clear_results(self._current_stock_code)
                 self._refresh_results_table()
-                # 清空回测结果显示
                 self._clear_backtest_results()
-                QMessageBox.information(self, "成功", "当前股票的回测结果已清空")
+                if _ok:
+                    QMessageBox.information(self, "成功", "当前股票的回测结果已清空")
+                else:
+                    QMessageBox.warning(self, "部分失败", "内存已清, 持久层删除失败, 重启后可能残留")
             
         except Exception as e:
             logger.error(f"处理清空当前股票按钮点击事件失败: {e}")
@@ -309,12 +310,13 @@ class RightPanel(BasePanel):
             
             if reply == QMessageBox.Yes:
                 # 清空所有回测结果
-                self._backtest_result_manager.clear_results()
-                # 更新回测结果列表
+                _ok = self._backtest_result_manager.clear_results()
                 self._refresh_results_table()
-                # 清空回测结果显示
                 self._clear_backtest_results()
-                QMessageBox.information(self, "成功", "所有回测结果已清空")
+                if _ok:
+                    QMessageBox.information(self, "成功", "所有回测结果已清空")
+                else:
+                    QMessageBox.warning(self, "部分失败", "内存已清, 持久层删除失败, 重启后可能残留")
             
         except Exception as e:
             logger.error(f"处理清空全部按钮点击事件失败: {e}")

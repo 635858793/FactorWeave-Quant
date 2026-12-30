@@ -462,9 +462,16 @@ class EnhancedDuckDBDataDownloader:
             for i in range(0, len(download_plan.symbols_to_download), self.config['batch_size']):
                 batch = download_plan.symbols_to_download[i:i + self.config['batch_size']]
 
-                batch_results = await self._download_symbol_batch(
-                    batch, download_plan.download_ranges, strategy, period, asset_type
-                )
+                _segs = getattr(download_plan, 'download_segments', None)
+                _miss = getattr(download_plan, 'missing_dates_by_symbol', None)
+                if _segs:
+                    batch_results = await self._download_symbol_batch(
+                        batch, download_plan.download_ranges, strategy, period, asset_type,
+                        download_segments=_segs, missing_dates_by_symbol=_miss)
+                else:
+                    batch_results = await self._download_symbol_batch(
+                        batch, download_plan.download_ranges, strategy, period, asset_type
+                    )
 
                 # 更新统计信息
                 success_count += batch_results['success_count']
@@ -577,7 +584,9 @@ class EnhancedDuckDBDataDownloader:
         download_ranges: Dict[str, Tuple[datetime, datetime]],
         strategy: DownloadStrategy,
         period: str = "D",
-        asset_type: AssetType = AssetType.STOCK_A
+        asset_type: AssetType = AssetType.STOCK_A,
+        download_segments=None,
+        missing_dates_by_symbol=None
     ) -> Dict[str, int]:
         """
         下载一批符号数据
@@ -601,10 +610,10 @@ class EnhancedDuckDBDataDownloader:
         # 创建下载任务
         tasks = []
         for symbol in symbols:
-            task = self._download_single_symbol(
-                symbol, download_ranges[symbol], strategy, period, asset_type
-            )
-            tasks.append(task)
+            segs = (download_segments or {}).get(symbol) or [download_ranges[symbol]]
+            miss = (missing_dates_by_symbol or {}).get(symbol)
+            tasks.append(self._download_symbol_segments(
+                symbol, segs, strategy, period, asset_type, miss))
 
         # 并发执行任务
         results = await asyncio.gather(*tasks, return_exceptions=True)
@@ -617,6 +626,11 @@ class EnhancedDuckDBDataDownloader:
                 error_messages[symbol] = str(result)
             elif result.get('status') == 'skipped':
                 skipped_count += 1
+            elif result.get('status') == 'failed':
+                # 部分段成功/补后仍缺: 记录数计入但标的计失败, 不冒充成功
+                failed_count += 1
+                total_records += result.get('records_count', 0)
+                error_messages[symbol] = result.get('error') or '下载失败'
             elif result.get('records_count', 0) > 0:
                 success_count += 1
                 total_records += result['records_count']
@@ -637,6 +651,32 @@ class EnhancedDuckDBDataDownloader:
             'skipped_count': skipped_count,
             'total_records': total_records
         }
+
+    async def _download_symbol_segments(self, symbol, segments, strategy,
+                                        period, asset_type, missing_dates=None):
+        """逐段下载中间洞 + 补后复验。此前计划分段被压成单区间整段重下,
+        且下完不复查缺失是否真补上就报成功。任一段失败即失败;
+        复验仍缺原缺失日 -> 失败并报剩余天数 (停牌等无 bar 日如实暴露,
+        不冒充补全)。单段无缺失清单时行为与旧单区间一致。"""
+        total = 0
+        for seg in segments:
+            r = await self._download_single_symbol(symbol, seg, strategy, period, asset_type)
+            if r.get('status') == 'skipped':
+                return r
+            if r.get('records_count', 0) <= 0:
+                return {'records_count': total, 'status': 'failed',
+                        'error': r.get('error') or f"{symbol} 段{seg}未获取到数据"}
+            total += r['records_count']
+        if missing_dates and self.completeness_checker is not None:
+            lo, hi = min(missing_dates), max(missing_dates)
+            chk = await self.completeness_checker.check_completeness(symbol, lo, hi)
+            still = {datetime(d.year, d.month, d.day) for d in (chk.missing_dates or set())} & \
+                    {datetime(d.year, d.month, d.day) for d in missing_dates}
+            if still:
+                return {'records_count': total, 'status': 'failed',
+                        'error': f"{symbol} 补后复验仍缺{len(still)}日: "
+                                 f"{sorted(d.date().isoformat() for d in still)[:5]}"}
+        return {'records_count': total}
 
     async def _download_single_symbol(
         self,

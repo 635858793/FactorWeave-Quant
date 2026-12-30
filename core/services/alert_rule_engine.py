@@ -258,7 +258,8 @@ class RuleAction:
             req = urllib.request.Request(
                 self.target, data=payload,
                 headers={"Content-Type": "application/json"}, method="POST")
-            with urllib.request.urlopen(req, timeout=5) as resp:
+            from core.security.url_validator import safe_urlopen
+            with safe_urlopen(req, timeout=5) as resp:
                 return resp.status < 400
 
         try:

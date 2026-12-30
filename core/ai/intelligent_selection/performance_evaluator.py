@@ -87,63 +87,38 @@ class AccuracyCalculator:
                         if error_rate <= 0.05:  # 5%误差阈值
                             correct += 1
             
-            return correct / total if total > 0 else 0.0
+            denom = total - 1 if total > 1 else total  # i=0 不计方向
+            return correct / denom if denom > 0 else 0.0
             
         except Exception as e:
             logger.error(f"准确率计算失败: {e}")
             return 0.0
 
 
+def _direction_counts(predictions, actuals):
+    """方向分类计数: 正类=实际上涨, 预测正类=预测上涨。"""
+    tp = fp = fn = 0
+    for i in range(1, min(len(predictions), len(actuals))):
+        pred_up = predictions[i].get('value', 0) > predictions[i-1].get('value', 0)
+        act_up = actuals[i].get('value', 0) > actuals[i-1].get('value', 0)
+        if pred_up and act_up: tp += 1
+        elif pred_up and not act_up: fp += 1
+        elif act_up and not pred_up: fn += 1
+    return tp, fp, fn
+
+
 class PrecisionCalculator:
-    """精确率计算器"""
-    
-    def calculate(self, predictions: List[Dict[str, Any]], 
-                  actuals: List[Dict[str, Any]]) -> float:
-        """计算精确率"""
-        try:
-            if len(predictions) != len(actuals) or len(predictions) == 0:
-                return 0.0
-            
-            # 假设这是一个回归问题，使用预测误差的倒数来模拟精确率
-            errors = [
-                abs(pred.get('value', 0) - actual.get('value', 0)) / abs(actual.get('value', 0))
-                for pred, actual in zip(predictions, actuals)
-                if actual.get('value', 0) != 0
-            ]
-            
-            if not errors:
-                return 0.0
-            
-            # 精确率 = 1 - 平均误差
-            avg_error = np.mean(errors)
-            precision = max(0, 1 - avg_error)
-            
-            return precision
-            
-        except Exception as e:
-            logger.error(f"精确率计算失败: {e}")
-            return 0.0
+    """方向精确率 TP/(TP+FP) (此前 1-平均误差冒充)"""
+    def calculate(self, predictions, actuals) -> float:
+        tp, fp, _ = _direction_counts(predictions, actuals)
+        return tp / (tp + fp) if (tp + fp) else 0.0
 
 
 class RecallCalculator:
-    """召回率计算器"""
-    
-    def calculate(self, predictions: List[Dict[str, Any]], 
-                  actuals: List[Dict[str, Any]]) -> float:
-        """计算召回率"""
-        try:
-            # 对于回归问题，召回率可以用预测覆盖度来模拟
-            if len(predictions) == 0:
-                return 0.0
-            
-            # 检查预测是否覆盖了重要的市场变化点
-            coverage = min(len(predictions) / 100, 1.0)  # 假设理想情况下需要100个预测点
-            
-            return coverage
-            
-        except Exception as e:
-            logger.error(f"召回率计算失败: {e}")
-            return 0.0
+    """方向召回率 TP/(TP+FN) (此前样本数/100 冒充)"""
+    def calculate(self, predictions, actuals) -> float:
+        tp, _, fn = _direction_counts(predictions, actuals)
+        return tp / (tp + fn) if (tp + fn) else 0.0
 
 
 class F1ScoreCalculator:
@@ -227,7 +202,8 @@ class SharpeRatioCalculator:
                     actual_return = (actual_value - prev_actual_value) / prev_actual_value
                     
                     # 计算预测收益与实际收益的匹配度
-                    returns.append(abs(pred_return - actual_return))
+                    # 策略收益: 按预测方向持有实际收益 (此前误差绝对值恒正假Sharpe)
+                    returns.append((1 if pred_return > 0 else -1 if pred_return < 0 else 0) * actual_return)
             
             if not returns:
                 return 0.0
@@ -240,7 +216,7 @@ class SharpeRatioCalculator:
                 return 0.0
             
             sharpe_ratio = mean_return / std_return
-            return max(-2.0, min(2.0, sharpe_ratio))  # 限制在合理范围内
+            return sharpe_ratio  # 单期口径, 不钳制不年化冒充
             
         except Exception as e:
             logger.error(f"夏普比率计算失败: {e}")
@@ -551,11 +527,11 @@ class ModelPerformanceEvaluator:
     def _get_default_performance(self, model_type: str) -> ModelPerformance:
         """获取默认性能数据"""
         default_metrics = ModelMetrics(
-            accuracy=0.6,
-            precision=0.6,
-            recall=0.6,
-            f1_score=0.6,
-            mape=0.4,
+            accuracy=0.0,
+            precision=0.0,
+            recall=0.0,
+            f1_score=0.0,
+            mape=1.0,
             sharpe_ratio=0.0,
             timestamp=datetime.now()
         )
@@ -563,8 +539,8 @@ class ModelPerformanceEvaluator:
         return ModelPerformance(
             model_type=model_type,
             metrics=default_metrics,
-            composite_score=0.6,
-            reliability_score=0.5,
+            composite_score=0.0,
+            reliability_score=0.0,
             sample_size=0,
             evaluation_timestamp=datetime.now()
         )

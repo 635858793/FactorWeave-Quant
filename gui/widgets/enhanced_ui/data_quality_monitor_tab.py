@@ -3165,9 +3165,23 @@ class DataQualityMonitorTab(QWidget):
             show_user_error(self, "错误", e, context='解决问题失败:', level='warning')
 
     def _export_issues(self):
-        """导出质量问题"""
+        """导出质量问题到 CSV (真写文件; 此前只弹窗假成功)"""
         try:
-            QMessageBox.information(self, "导出完成", "质量问题已导出到 quality_issues.xlsx")
+            rows = self.issues_table.rowCount() if hasattr(self, 'issues_table') else 0
+            if not rows:
+                QMessageBox.warning(self, "无数据", "当前无质量问题可导出")
+                return
+            import csv
+            headers = [self.issues_table.horizontalHeaderItem(c).text()
+                       if self.issues_table.horizontalHeaderItem(c) else str(c)
+                       for c in range(self.issues_table.columnCount())]
+            with open("quality_issues.csv", "w", newline="", encoding="utf-8-sig") as f:
+                w = csv.writer(f); w.writerow(headers)
+                for r in range(rows):
+                    w.writerow([self.issues_table.item(r, c).text()
+                                if self.issues_table.item(r, c) else ""
+                                for c in range(self.issues_table.columnCount())])
+            QMessageBox.information(self, "导出完成", f"{rows} 条质量问题已导出到 quality_issues.csv")
             logger.info("用户导出了质量问题报告")
         except Exception as e:
             logger.error(f"导出质量问题失败: {e}")
@@ -3304,10 +3318,10 @@ class DataQualityMonitorTab(QWidget):
 
         # 质量指标卡片
         self.quality_overview_cards = {}
-        self._create_quality_overview_card(overview_layout, "数据完整性", "95.2%", QColor(144, 238, 144), 0, 0)
-        self._create_quality_overview_card(overview_layout, "数据准确性", "98.7%", QColor(144, 238, 144), 0, 1)
-        self._create_quality_overview_card(overview_layout, "数据及时性", "92.1%", QColor(255, 255, 0), 0, 2)
-        self._create_quality_overview_card(overview_layout, "数据一致性", "89.5%", QColor(255, 182, 193), 0, 3)
+        self._create_quality_overview_card(overview_layout, "数据完整性", "未接入", QColor(144, 238, 144), 0, 0)
+        self._create_quality_overview_card(overview_layout, "数据准确性", "未接入", QColor(144, 238, 144), 0, 1)
+        self._create_quality_overview_card(overview_layout, "数据及时性", "未接入", QColor(255, 255, 0), 0, 2)
+        self._create_quality_overview_card(overview_layout, "数据一致性", "未接入", QColor(255, 182, 193), 0, 3)
 
         layout.addWidget(overview_group)
 
