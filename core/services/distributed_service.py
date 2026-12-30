@@ -265,33 +265,43 @@ class NodeDiscovery:
             logger.error(f"监听发现响应失败: {e}")
 
     def _process_node_info(self, message: Dict[str, Any], ip_address: str):
-        """处理节点信息"""
+        """处理节点信息: UDP 未鉴权, 仅登记为 discovered 候选。
+
+        发现报文可伪造, 绝不直接置 active/入调度表, 否则主控会带
+        共享 key 向攻击者探活并派发任务。节点须经带 key 的注册
+        端点 register_node 完成鉴权后才 active。"""
         try:
+            port = message.get('port', 8889)
+            if not isinstance(port, int) or isinstance(port, bool) \
+                    or not (1 <= port <= 65535):
+                logger.warning(f"丢弃非法发现报文 port={port!r}")
+                return
+            caps = message.get('capabilities', ["analysis", "backtest"])
+            if not isinstance(caps, list) or len(caps) > 32 or not all(
+                    isinstance(c, str) and len(c) <= 64 for c in caps):
+                logger.warning("丢弃非法发现报文 capabilities")
+                return
+            node_id = str(message.get('node_id') or uuid.uuid4())[:128]
+            if node_id not in self.discovered_nodes \
+                    and len(self.discovered_nodes) >= 128:
+                logger.warning("发现候选已达上限128, 丢弃新报文")
+                return
             node_info = NodeInfo(
-                node_id=message.get('node_id', str(uuid.uuid4())),
+                node_id=node_id,
                 ip_address=ip_address,
-                port=message.get('port', 8889),
-                status="active",
-                node_type=message.get('node_type', 'worker'),
+                port=port,
+                status="discovered",
+                node_type=str(message.get('node_type', 'worker'))[:32],
                 cpu_count=message.get('cpu_count', 0),
                 memory_total=message.get('memory_total', 0),
                 cpu_usage=message.get('cpu_usage', 0.0),
                 memory_usage=message.get('memory_usage', 0.0),
                 task_count=message.get('task_count', 0),
                 last_heartbeat=datetime.now(),
-                capabilities=message.get(
-                    'capabilities', ["analysis", "backtest"])
+                capabilities=list(caps)
             )
-
             self.discovered_nodes[node_info.node_id] = node_info
-
-            # 触发回调
-            for callback in self.callbacks:
-                try:
-                    callback(node_info)
-                except Exception as e:
-                    logger.error(f"节点发现回调失败: {e}")
-
+            # 不触发入调度回调: 未鉴权候选只供 UI 展示/人工确认
         except Exception as e:
             logger.error(f"处理节点信息失败: {e}")
 
@@ -400,9 +410,11 @@ class DistributedTaskScheduler:
         if not node_id or not host or not isinstance(port, int) \
                 or not (1 <= port <= 65535):
             raise ValueError('node_id/host/port invalid')
+        if any(ch in host for ch in '/@:?#[] \\') or len(host) > 253:
+            raise ValueError('host invalid')
         caps = payload.get('capabilities') or []
-        if not isinstance(caps, list) or not all(
-                isinstance(c, str) for c in caps):
+        if not isinstance(caps, list) or len(caps) > 32 or not all(
+                isinstance(c, str) and len(c) <= 64 for c in caps):
             raise ValueError('capabilities must be list[str]')
         with self._lock:
             node = self.nodes.get(node_id)
@@ -425,12 +437,18 @@ class DistributedTaskScheduler:
             node = self.nodes.get(node_id)
             if node is None:
                 return False
-            if payload.get('host'):
-                node.ip_address = str(payload['host'])
-            if isinstance(payload.get('port'), int):
-                node.port = payload['port']
-            if isinstance(payload.get('capabilities'), list):
-                node.capabilities = list(payload['capabilities'])
+            host = str(payload.get('host') or '').strip()
+            if host and not any(ch in host for ch in '/@:?#[] \\') \
+                    and len(host) <= 253:
+                node.ip_address = host
+            port = payload.get('port')
+            if isinstance(port, int) and not isinstance(port, bool) \
+                    and 1 <= port <= 65535:
+                node.port = port
+            caps = payload.get('capabilities')
+            if isinstance(caps, list) and len(caps) <= 32 and all(
+                    isinstance(c, str) and len(c) <= 64 for c in caps):
+                node.capabilities = list(caps)
             node.status = 'active'
             node.last_heartbeat = datetime.now()
             return True
@@ -524,6 +542,8 @@ class DistributedTaskScheduler:
         if node_id not in self.nodes:
             return
         node = self.nodes[node_id]
+        if node.status == "discovered":
+            return  # 未鉴权候选: 不探活, 更不带 key
         try:
             import requests
             url = f"http://{node.ip_address}:{node.port}/api/v1/health"
@@ -1310,8 +1330,9 @@ class DistributedService:
                         presented, service._master_api_key):
                     return self._reply(401, {'error': 'unauthorized'})
                 try:
-                    length = min(int(self.headers.get(
-                        'Content-Length', 0)), 65536)
+                    length = int(self.headers.get('Content-Length', 0))
+                    if length < 0 or length > 65536:
+                        return self._reply(413, {'error': 'body too large'})
                     payload = json.loads(
                         self.rfile.read(length) or b'{}')
                 except Exception:

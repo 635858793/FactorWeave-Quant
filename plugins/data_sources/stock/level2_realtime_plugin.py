@@ -157,11 +157,13 @@ class Level2RealtimePlugin(StandardDataSourcePlugin):
     def get_capabilities(self) -> Dict[str, Any]:
         """获取插件能力（兼容 EnhancedRealtimeDataManager 的能力匹配格式）"""
         base_capabilities = self.plugin_info.capabilities.copy() if self.plugin_info.capabilities else {}
+        # 1000轮2批次2: 未接入真源, 能力声明与状态对齐, 禁止冒充可用
         base_capabilities.update({
-            'tick': True,
-            'level2': True,
-            'order_book': True,
-            'realtime': True,
+            'tick': False,
+            'level2': False,
+            'order_book': False,
+            'realtime': False,
+            'not_connected': True,
         })
         return base_capabilities
 

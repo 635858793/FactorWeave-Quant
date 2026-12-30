@@ -305,21 +305,11 @@ class RealDataProvider:
             return status
 
     def _get_plugin_adjustment_types(self, data_source: str = None) -> List[str]:
-        """获取插件支持的复权类型"""
-        try:
-            data_manager = self._get_pooled_data_manager(data_source)
-            
-            if hasattr(data_manager, '_uni_plugin_manager') and data_manager._uni_plugin_manager:
-                plugin = data_manager._uni_plugin_manager._get_plugin_for_asset(
-                    data_source or '通达信'
-                )
-                if plugin and hasattr(plugin, 'get_supported_adjustment_types'):
-                    return plugin.get_supported_adjustment_types()
-            
-            return ['none']
-        except Exception as e:
-            self.logger.debug(f"获取插件复权类型失败: {e}")
-            return ['none']
+        """可生成的复权类型: qfq/hfq 由本地计算生成, 不受插件门控。
+
+        旧实现调不存在的 _get_plugin_for_asset, 异常被吞恒 ['none'],
+        导致主源复权行从不生成。用插件支持门控本地计算本身错误。"""
+        return ['none', 'qfq', 'hfq']
 
     def check_data_exists(self, code: str, freq: str = 'D',
                           start_date: Optional[str] = None,

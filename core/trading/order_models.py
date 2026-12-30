@@ -236,6 +236,8 @@ class OrderRequest:
 
     def validate(self) -> bool:
         """验证订单请求"""
+        if not (self.stock_code or '').strip():
+            return False
         if self.order_quantity <= 0:
             return False
         if self.order_price <= 0:

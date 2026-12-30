@@ -218,7 +218,7 @@ class EastMoneyStockPlugin(IDataSourcePlugin):
                 'fltt': '2',
                 'invt': '2',
                 'fid': 'f3',
-                'fs': 'm:0+t:6,m:0+t:80,m:1+t:2,m:1+t:23',
+                'fs': 'm:0+t:6,m:0+t:80,m:1+t:2,m:1+t:23,m:0+t:81',  # +北交所段
                 'fields': 'f12,f14,f2,f3,f4,f5,f6,f7,f8,f9,f10,f11'
             }
 
@@ -443,7 +443,7 @@ class EastMoneyStockPlugin(IDataSourcePlugin):
                     'pn': str(page), 'pz': str(page_size),
                     'po': '1', 'np': '1', 'fltt': '2', 'invt': '2',
                     'fid': 'f3',
-                    'fs': 'm:0+t:6,m:0+t:80,m:1+t:2,m:1+t:23',
+                    'fs': 'm:0+t:6,m:0+t:80,m:1+t:2,m:1+t:23,m:0+t:81',  # +北交所段
                     'fields': 'f12,f14,f2,f3,f4,f5,f6,f7,f8,f9,f10,f11,f15,f16,f17,f18,f23'
                 }
                 response = self.session.get(url, params=params, timeout=self.timeout)

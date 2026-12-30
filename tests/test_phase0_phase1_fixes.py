@@ -202,7 +202,7 @@ def test_1_2_core_no_direct_instantiation():
 
     files_to_check = [
         ('core/importdata/import_execution_engine.py', ['AIPredictionService()']),
-        ('core/importdata/unified_data_import_engine.py', ['AIPredictionService()']),
+        # unified_data_import_engine.py 已随死代码清理删除
         ('core/risk_monitoring/enhanced_risk_monitor.py', ['AIPredictionService()']),
         ('core/performance/unified_performance_coordinator.py', ['AIPredictionService()']),
         ('core/performance/adaptive_cache_strategy.py', ['AIPredictionService()']),

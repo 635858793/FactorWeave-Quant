@@ -38,3 +38,11 @@ deployment/current_config.json
 config/*.env
 config/production.json
 charts/
+**/*.pem
+**/*.p12
+id_rsa*
+credentials*.json
+backups/
+exports/
+config/external_alerts/
+config/sentiment_plugins/

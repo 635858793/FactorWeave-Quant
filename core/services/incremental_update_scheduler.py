@@ -172,10 +172,13 @@ class IncrementalUpdateScheduler(QObject):
                 logger.info(f"任务已禁用，跳过执行: {task_id}")
                 return
 
+            # 提交前先推进 next_run: 任务跑>60s 时每分钟检查不再重复提交;
+            # 失败路径同样已推进, 不再无限重试风暴
+            with self._lock:
+                task.last_run = datetime.now()
+                task.next_run = self._calculate_next_run_time(task)
             self.task_started.emit(task_id)
             logger.info(f"开始执行定时任务: {task.name}")
-
-            # 在线程池中执行异步任务
             self.executor.submit(self._execute_task_in_thread, task)
 
         except Exception as e:
@@ -471,6 +474,9 @@ class IncrementalUpdateScheduler(QObject):
         try:
             if not self.running:
                 self.running = True
+                if getattr(self.executor, '_shutdown', False):
+                    self.executor = ThreadPoolExecutor(
+                        max_workers=4, thread_name_prefix="IncrementalScheduler")
                 self._ensure_check_timer()
                 logger.info("增量更新调度器已启动")
         except Exception as e:

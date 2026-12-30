@@ -25,8 +25,8 @@ def test_ctpbee_import():
         logger.info(f"  Offset: {Offset}")
         return True
     except ImportError as e:
-        logger.error(f"✗ ctpbee导入失败: {e}")
-        return False
+        import pytest
+        pytest.skip(f"ctpbee 未安装(可选依赖): {e}")
 
 
 def test_ctp_market_interface_import():

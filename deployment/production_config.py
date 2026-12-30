@@ -391,7 +391,8 @@ class ProductionConfig:
         def _redact(d):
             out = {}
             for k, v in dict(d).items():
-                if any(t in k.lower() for t in ('key', 'secret', 'password', 'token')) and v:
+                if any(t in k.lower() for t in ('key', 'secret', 'password', 'token', 'webhook', 'credential',
+                      'passphrase', 'auth_code', 'authorization', 'cookie')) and v:
                     out[k] = '***REDACTED***'
                 elif isinstance(v, dict):
                     out[k] = _redact(v)
@@ -400,7 +401,7 @@ class ProductionConfig:
             return out
         return {
             'environment': self.environment.value,
-            'database': self.database.__dict__,
+            'database': _redact(self.database.__dict__),
             'cache': _redact(self.cache.get_cache_config()),
             'logging': {
                 'level': self.logging.level,
@@ -408,10 +409,10 @@ class ProductionConfig:
                 'performance_enabled': self.logging.performance_enabled,
                 'slow_query_threshold': self.logging.slow_query_threshold
             },
-            'performance': self.performance.__dict__,
+            'performance': _redact(self.performance.__dict__),
             'security': _redact(self.security.__dict__),
-            'monitoring': self.monitoring.__dict__,
-            'ui': self.ui.__dict__,
+            'monitoring': _redact(self.monitoring.__dict__),
+            'ui': _redact(self.ui.__dict__),
             'plugin': self.plugin.__dict__
         }
 

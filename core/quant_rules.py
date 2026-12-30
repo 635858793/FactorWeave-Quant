@@ -13,6 +13,14 @@ import re
 import threading
 from dataclasses import dataclass, field
 from datetime import date, datetime
+from zoneinfo import ZoneInfo
+
+MARKET_TZ = ZoneInfo('Asia/Shanghai')
+
+
+def market_now() -> datetime:
+    """A股市场当前时间 (上海时区, 与本机时区无关)。"""
+    return datetime.now(MARKET_TZ)
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from core.cost_model import (  # noqa: F401  (single cost source, re-exported)
@@ -142,10 +150,12 @@ def limit_prices(prev_close: float, code: str, is_st: bool = False) -> Tuple[Opt
     # A-share tick rounding to 0.01, half-up (exchange rule); Python
     # round() is banker's rounding and misprices exact .005 cases.
     from decimal import Decimal, ROUND_HALF_UP
-    def _tick(v: float) -> float:
-        return float(Decimal(str(v)).quantize(
-            Decimal("0.01"), rounding=ROUND_HALF_UP))
-    return _tick(prev_close * (1 + pct)), _tick(prev_close * (1 - pct))
+    # 全程十进制: float 先乘丢精度约0.9%组合错一分 (1.15*1.3=1.49)
+    base = Decimal(str(prev_close))
+    rate = Decimal(str(pct))
+    def _tick(v) -> float:
+        return float(v.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+    return _tick(base * (1 + rate)), _tick(base * (1 - rate))
 
 
 def is_suspended(volume: Optional[float] = None, tradestatus: Any = None) -> bool:

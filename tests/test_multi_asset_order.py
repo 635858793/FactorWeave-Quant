@@ -179,7 +179,7 @@ def test_multi_asset_order_validation():
             elif asset_type == AssetType.OPTION:
                 if should_pass:
                     order.strike_price = 2.8
-                    order.expiry_date = datetime(2026, 2, 28)
+                    order.expiry_date = datetime.now().replace(year=datetime.now().year + 1)
                     order.option_type = "CALL"
                 else:
                     order.strike_price = 0.0
@@ -187,14 +187,18 @@ def test_multi_asset_order_validation():
             # 验证订单
             result = validator.validate_order(order)
             
+            assert result.passed is should_pass, \
+                f"{test_name}: 期望 passed={should_pass} 实际 {result.passed} {result.message}"
             if result.passed:
                 logger.success(f"验证通过: {test_name}")
             else:
                 logger.warning(f"⚠️ 验证失败: {test_name}")
                 logger.info(f"   错误信息: {result.message}")
                 
+        except AssertionError:
+            raise
         except Exception as e:
-            logger.error(f"❌ 验证异常: {test_name} - {e}")
+            raise AssertionError(f"验证异常: {test_name} - {e}") from e
     
     logger.info("\n" + "=" * 80)
 

@@ -127,8 +127,8 @@ class AdaptivePandasStrategy(BaseStrategy):
         """
         signals = []
         
-        if len(data) < 50:
-            logger.warning(f"数据量不足（{len(data)}条），需要至少 50 条记录，返回空信号")
+        if data is None or len(data) < 50:
+            logger.warning("数据量不足，需要至少 50 条记录，返回空信号")
             return signals
         
         try:

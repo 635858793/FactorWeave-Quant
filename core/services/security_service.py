@@ -308,7 +308,7 @@ class SecurityService(BaseService):
             logger.info("✓ Encryption system initialized")
 
         except Exception as e:
-            logger.critical(f"❌ FAIL-OPEN: 加密系统初始化失败，敏感数据将以明文传输！错误: {e}")
+            logger.critical(f"加密系统初始化失败, 加解密将 fail-closed 拒绝: {e}")
             logger.critical("请立即配置 HIKYUU_ENCRYPTION_KEY 和 HIKYUU_ENCRYPTION_SALT 环境变量")
             self._cipher_suite = None
             self._encryption_failure_reason = str(e)
@@ -759,15 +759,14 @@ class SecurityService(BaseService):
             data: 要加密的数据
 
         Returns:
-            加密后的数据（Base64编码），若加密未初始化则返回明文
+            加密后的数据（Base64编码），加密未初始化返回 None
         """
         try:
             if self._cipher_suite is None:
-                logger.critical("FAIL-OPEN: 加密密钥未配置，敏感数据以明文通过！"
+                # 1000轮2批次2: fail-closed, 禁止明文透传
+                logger.critical("加密密钥未配置, 拒绝明文透传; "
                                 "请设置 HIKYUU_ENCRYPTION_KEY 环境变量")
-                if isinstance(data, bytes):
-                    return data.decode('utf-8', errors='replace')
-                return data
+                return None
 
             if isinstance(data, str):
                 data = data.encode('utf-8')
@@ -787,13 +786,13 @@ class SecurityService(BaseService):
             encrypted_data: 加密的数据（Base64编码）
 
         Returns:
-            解密后的数据，若加密未初始化则返回原数据
+            解密后的数据，加密未初始化返回 None
         """
         try:
             if self._cipher_suite is None:
-                logger.critical("FAIL-OPEN: 加密密钥未配置，解密操作以明文通过！"
+                logger.critical("加密密钥未配置, 拒绝明文透传; "
                                 "请设置 HIKYUU_ENCRYPTION_KEY 环境变量")
-                return encrypted_data
+                return None
 
             encrypted_bytes = base64.b64decode(encrypted_data.encode('utf-8'))
             decrypted_data = self._cipher_suite.decrypt(encrypted_bytes)

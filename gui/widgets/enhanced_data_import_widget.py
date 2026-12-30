@@ -6951,7 +6951,8 @@ class EnhancedDataImportWidget(QWidget):
                                 for plugin_name, plugin_instance in all_plugins.items():
                                     # 筛选数据源插件 - 只匹配plugins/data_sources/目录下的插件
                                     if (plugin_name.startswith('data_sources.') and
-                                            'sentiment' not in plugin_name.lower()):
+                                            'sentiment' not in plugin_name.lower() and
+                                            not self._source_not_connected(plugin_name, plugin_instance)):
                                         display_name = getattr(plugin_instance, 'name', plugin_name)
 
                                         data_source_plugins.append({
@@ -6968,7 +6969,8 @@ class EnhancedDataImportWidget(QWidget):
                     for plugin_name, plugin_info in enhanced_plugins.items():
                         # 筛选数据源插件 - 只匹配plugins/data_sources/目录下的插件
                         if (plugin_name.startswith('data_sources.') and
-                                'sentiment' not in plugin_name.lower()):
+                                'sentiment' not in plugin_name.lower() and
+                                not self._source_not_connected(plugin_name, plugin_info)):
                             display_name = plugin_info.name if hasattr(plugin_info, 'name') else plugin_name
 
                             data_source_plugins.append({
@@ -7005,6 +7007,17 @@ class EnhancedDataImportWidget(QWidget):
         except Exception as e:
             logger.error(f"❌ 加载数据源失败: {e}", exc_info=True) if logger else None
             self._load_default_data_sources()
+            return False
+
+    @staticmethod
+    def _source_not_connected(plugin_name, info=None):
+        low = str(plugin_name).lower()
+        if 'level2' in low or 'wenhua' in low:
+            return True  # 未接入真源, 禁止出现在下载源
+        try:
+            caps = info.get_capabilities() if info is not None and hasattr(info, 'get_capabilities') else {}
+            return bool(isinstance(caps, dict) and caps.get('not_connected'))
+        except Exception:
             return False
 
     def _load_default_data_sources(self):

@@ -38,7 +38,8 @@ def test_enums():
         logger.info(f"  - {interface_type.name}: {interface_type.value}")
     
     logger.info("\n✓ 枚举类型测试通过\n")
-    assert True  # reached without exception
+    assert len(list(InstitutionType)) >= 2
+    assert len(list(TradingInterfaceType)) >= 2
 
 
 def test_account_model():
@@ -96,8 +97,10 @@ def test_account_model():
         logger.info(f"  机构类型一致: {account.institution_type == account_restored.institution_type}")
         logger.info(f"  交易接口类型一致: {account.trading_interface_type == account_restored.trading_interface_type}")
         
-        logger.info("\n✓ Account 模型测试通过\n")
-        assert True  # reached without exception
+        assert account_restored.institution_name == account.institution_name
+        assert account_restored.institution_type == account.institution_type
+        assert account_restored.trading_interface_type == account.trading_interface_type
+        assert account_restored.account_id == account.account_id
         
     except Exception as e:
         logger.error(f"✗ Account 模型测试失败: {e}")
@@ -199,8 +202,7 @@ def test_different_interface_types():
             logger.error(f"  ✗ 账户创建失败: {e}")
             raise
     
-    logger.info("\n✓ 不同交易接口类型测试通过\n")
-    assert True  # reached without exception
+    assert account.trading_interface_type == test_cases[-1]['trading_interface_type']
 
 
 def test_account_manager_integration(tmp_path=None, monkeypatch=None):
@@ -275,8 +277,10 @@ def test_account_manager_integration(tmp_path=None, monkeypatch=None):
         for acc in all_accounts:
             logger.info(f"    - {acc.account_id}: {acc.account_name} ({acc.institution_name})")
         
-        logger.info("\n✓ AccountManager 集成测试通过\n")
-        assert True  # reached without exception
+        assert retrieved_account.account_id == "MGR_TEST_001"
+        assert any(a.account_id == "MGR_TEST_001" for a in all_accounts)
+        summary = account_manager.get_account_summary("MGR_TEST_001")
+        assert summary and summary['account']['xtp_password'] == '***'
         
     except Exception as e:
         logger.error(f"✗ AccountManager 集成测试失败: {e}")

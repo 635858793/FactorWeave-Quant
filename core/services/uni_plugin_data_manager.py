@@ -591,7 +591,9 @@ class UniPluginDataManager:
             # 2. 新增：K线数据 DB 优先（三级缓存策略，避免直调插件走网络）
             # R254 修复：此前仅 FUNDAMENTAL 有 DB 优先分支，K 线请求直调插件方重启后走网络
             if (context.data_type == DataType.HISTORICAL_KLINE
-                    and method_name in ('get_kline_data', 'get_kdata')):
+                    and method_name in ('get_kline_data', 'get_kdata')
+                    and not params.get('data_source')):
+                # 指定源时禁止 DB 优先截胡: 库里任意源/复权行冒充所选源
                 db_kline = self._load_kline_from_database(context, params)
                 if db_kline is not None and not db_kline.empty:
                     self._cache_result(cache_key, db_kline)

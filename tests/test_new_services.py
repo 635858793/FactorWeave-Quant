@@ -275,7 +275,7 @@ def test_unified_data_manager():
                 results.append((f"UnifiedDataManager.{at}", True))
             except Exception as e:
                 print(f"  注意: get_asset_list('{at}') 可能需要数据源: {e}")
-                results.append((f"UnifiedDataManager.{at}", True))
+                results.append((f"UnifiedDataManager.{at}", False))
         
     except Exception as e:
         print(f"✗ UnifiedDataManager 测试失败: {e}")

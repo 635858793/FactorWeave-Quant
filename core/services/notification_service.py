@@ -1238,7 +1238,7 @@ class NotificationService(BaseService):
                 'title': message.title,
                 'content': message.content,
                 'timestamp': message.created_time.isoformat(),
-                'metadata': message.metadata
+                'metadata': {k: v for k, v in (message.metadata or {}).items() if k not in ('webhook_url','dingtalk_webhook_url','email_recipients','sms_recipients','secret','password','api_key')}
             }
             
             # 发送HTTP POST请求

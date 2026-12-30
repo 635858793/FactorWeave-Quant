@@ -342,7 +342,6 @@ def run_backtest(params: Dict[str, Any], request: Request = None):
             set(stock_data[0].keys()) if stock_data and isinstance(stock_data[0], dict) else set())
         if 'close' not in _raw_keys:
             raise HTTPException(status_code=400, detail="缺少必需列: ['close']")
-        _mark_compute_started(request)  # 校验通过后才标记, 校验失败可退款
         df = pd.DataFrame(stock_data)
 
         signal_col = params.get('signal_col', 'signal')
@@ -583,6 +582,8 @@ def run_analysis(params: Dict[str, Any], request: Request = None):
         if result is None:
             raise HTTPException(status_code=503, detail="分析服务返回为空")
 
+        if isinstance(result, dict) and (result.get("data_available") is False or result.get("error")):
+            return {"result": "degraded", "degraded": True, "analysis": result}
         return {"result": "success", "analysis": result}
 
     except HTTPException:
@@ -2298,7 +2299,7 @@ def get_sector_fund_flow_ranking(
 @app.get("/api/sector/fund-flow/trend/{sector_id}")
 def get_sector_historical_trend(
     sector_id: str,
-    period: int = Query(default=30, description="历史天数，默认30天")
+    period: int = Query(default=30, ge=1, le=3650, description="历史天数，默认30天")
 ):
     """
     获取单板块历史趋势数据

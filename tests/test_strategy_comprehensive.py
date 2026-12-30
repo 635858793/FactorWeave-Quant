@@ -136,7 +136,7 @@ class TestAdaptivePandasStrategy(unittest.TestCase):
             self.assertIsInstance(signals, list)
             print(f"✅ AdaptivePandasStrategy 返回类型正确: {type(signals)}")
         except Exception as e:
-            print(f"⚠️ AdaptivePandasStrategy 信号生成: {e}")
+            self.fail(f"AdaptivePandasStrategy 信号生成: {e}")
 
     def test_generate_signals_with_insufficient_data(self):
         """测试数据不足时的处理"""
@@ -151,7 +151,7 @@ class TestAdaptivePandasStrategy(unittest.TestCase):
             self.assertEqual(len(signals), 0)
             print("✅ AdaptivePandasStrategy 数据不足处理正确")
         except Exception as e:
-            print(f"⚠️ AdaptivePandasStrategy 数据不足处理: {e}")
+            self.fail(f"AdaptivePandasStrategy 数据不足处理: {e}")
 
 
 class TestMovingAverageStrategy(unittest.TestCase):
@@ -179,8 +179,8 @@ class TestMovingAverageStrategy(unittest.TestCase):
             from core.strategy_extensions import StrategyContext
             
             plugin = MovingAverageStrategyPlugin()
-            plugin.initialize({}, {})
-            
+            context = Mock()
+            plugin.initialize_strategy(context, {})
             context = Mock()
             context.symbol = "000001"
             
@@ -189,7 +189,7 @@ class TestMovingAverageStrategy(unittest.TestCase):
             self.assertIsInstance(signals, list)
             print(f"✅ MovingAverageStrategyPlugin 信号生成成功: {len(signals)} 个信号")
         except Exception as e:
-            print(f"⚠️ MovingAverageStrategyPlugin 信号生成: {e}")
+            self.fail(f"MovingAverageStrategyPlugin 信号生成: {e}")
 
 
 class TestMeanReversionStrategy(unittest.TestCase):
@@ -225,7 +225,6 @@ class TestMeanReversionStrategy(unittest.TestCase):
             config.stop_loss_pct = 0.02
             config.take_profit_pct = 0.05
             
-            plugin.initialize({}, config)
             
             context = Mock()
             context.symbol = "000001"
@@ -235,7 +234,7 @@ class TestMeanReversionStrategy(unittest.TestCase):
             self.assertIsInstance(signals, list)
             print(f"✅ MeanReversionStrategyPlugin 信号生成成功: {len(signals)} 个信号")
         except Exception as e:
-            print(f"⚠️ MeanReversionStrategyPlugin 信号生成: {e}")
+            self.fail(f"MeanReversionStrategyPlugin 信号生成: {e}")
 
 
 class TestVWAPReversionStrategy(unittest.TestCase):
@@ -271,7 +270,7 @@ class TestVWAPReversionStrategy(unittest.TestCase):
             self.assertIsInstance(signals, list)
             print(f"✅ VWAPReversionPlugin 信号生成成功: {len(signals)} 个信号")
         except Exception as e:
-            print(f"⚠️ VWAPReversionPlugin 信号生成: {e}")
+            self.fail(f"VWAPReversionPlugin 信号生成: {e}")
 
 
 class TestAdjMomentumStrategy(unittest.TestCase):
@@ -304,7 +303,7 @@ class TestAdjMomentumStrategy(unittest.TestCase):
             self.assertIsInstance(signals, list)
             print(f"✅ AdjMomentumPlugin 信号生成成功: {len(signals)} 个信号")
         except Exception as e:
-            print(f"⚠️ AdjMomentumPlugin 信号生成: {e}")
+            self.fail(f"AdjMomentumPlugin 信号生成: {e}")
 
 
 class TestTrendFollowingStrategies(unittest.TestCase):
@@ -319,73 +318,56 @@ class TestTrendFollowingStrategies(unittest.TestCase):
         try:
             from plugins.strategies.trend_following import MovingAverageTrendStrategy
             
-            strategy = MovingAverageTrendStrategy(
-                fast_period=10,
-                slow_period=20,
-                stop_loss_pct=0.02,
-                take_profit_pct=0.05
-            )
+            strategy = MovingAverageTrendStrategy()
             
             signals = strategy.generate_signals(self.mock_data)
             
             self.assertIsInstance(signals, list)
             print(f"✅ MovingAverageTrendStrategy 信号生成成功: {len(signals)} 个信号")
         except Exception as e:
-            print(f"⚠️ MovingAverageTrendStrategy 信号生成: {e}")
+            self.fail(f"MovingAverageTrendStrategy 信号生成: {e}")
 
     def test_breakout_strategy(self):
         """测试突破策略"""
         try:
             from plugins.strategies.trend_following import BreakoutStrategy
             
-            strategy = BreakoutStrategy(
-                lookback_period=20,
-                volume_threshold=1.5,
-                min_breakout_pct=0.02
-            )
+            strategy = BreakoutStrategy()
             
             signals = strategy.generate_signals(self.mock_data)
             
             self.assertIsInstance(signals, list)
             print(f"✅ BreakoutStrategy 信号生成成功: {len(signals)} 个信号")
         except Exception as e:
-            print(f"⚠️ BreakoutStrategy 信号生成: {e}")
+            self.fail(f"BreakoutStrategy 信号生成: {e}")
 
     def test_momentum_strategy(self):
         """测试动量策略"""
         try:
             from plugins.strategies.trend_following import MomentumStrategy
             
-            strategy = MomentumStrategy(
-                momentum_period=12,
-                rsi_period=14,
-                rsi_oversold=30,
-                rsi_overbought=70
-            )
+            strategy = MomentumStrategy()
             
             signals = strategy.generate_signals(self.mock_data)
             
             self.assertIsInstance(signals, list)
             print(f"✅ MomentumStrategy 信号生成成功: {len(signals)} 个信号")
         except Exception as e:
-            print(f"⚠️ MomentumStrategy 信号生成: {e}")
+            self.fail(f"MomentumStrategy 信号生成: {e}")
 
     def test_adaptive_trend_strategy(self):
         """测试自适应趋势策略"""
         try:
             from plugins.strategies.trend_following import AdaptiveTrendStrategy
             
-            strategy = AdaptiveTrendStrategy(
-                volatility_period=20,
-                trend_strength_period=14
-            )
+            strategy = AdaptiveTrendStrategy()
             
             signals = strategy.generate_signals(self.mock_data)
             
             self.assertIsInstance(signals, list)
             print(f"✅ AdaptiveTrendStrategy 信号生成成功: {len(signals)} 个信号")
         except Exception as e:
-            print(f"⚠️ AdaptiveTrendStrategy 信号生成: {e}")
+            self.fail(f"AdaptiveTrendStrategy 信号生成: {e}")
 
 
 class TestStrategyIntegration(unittest.TestCase):
@@ -400,7 +382,7 @@ class TestStrategyIntegration(unittest.TestCase):
             self.assertIsNotNone(registry)
             print("✅ 策略注册表获取成功")
         except Exception as e:
-            print(f"⚠️ 策略注册表: {e}")
+            self.fail(f"策略注册表: {e}")
 
     def test_strategy_factory(self):
         """测试策略工厂"""
@@ -411,7 +393,7 @@ class TestStrategyIntegration(unittest.TestCase):
             self.assertIsNotNone(factory)
             print("✅ 策略工厂获取成功")
         except Exception as e:
-            print(f"⚠️ 策略工厂: {e}")
+            self.fail(f"策略工厂: {e}")
 
     def test_strategy_engine(self):
         """测试策略引擎"""
@@ -422,18 +404,17 @@ class TestStrategyIntegration(unittest.TestCase):
             self.assertIsNotNone(engine)
             print("✅ 策略引擎获取成功")
         except Exception as e:
-            print(f"⚠️ 策略引擎: {e}")
+            self.fail(f"策略引擎: {e}")
 
     def test_strategy_service(self):
         """测试策略服务"""
         try:
-            from core.services import get_strategy_service
-            
-            service = get_strategy_service()
+            from core.services.strategy_service import StrategyService
+            service = StrategyService()
             self.assertIsNotNone(service)
             print("✅ 策略服务获取成功")
         except Exception as e:
-            print(f"⚠️ 策略服务: {e}")
+            self.fail(f"策略服务: {e}")
 
     def test_strategy_service_call_method(self):
         """测试策略服务调用方法"""
@@ -453,7 +434,7 @@ class TestStrategyIntegration(unittest.TestCase):
             self.assertIsInstance(result, list)
             print("✅ 策略服务调用方法正常工作")
         except Exception as e:
-            print(f"⚠️ 策略服务调用方法: {e}")
+            self.fail(f"策略服务调用方法: {e}")
 
 
 class TestStrategySignatures(unittest.TestCase):
@@ -471,7 +452,7 @@ class TestStrategySignatures(unittest.TestCase):
             self.assertIn('data', params)
             print(f"✅ AdaptivePandasStrategy 签名正确: {params}")
         except Exception as e:
-            print(f"⚠️ AdaptivePandasStrategy 签名: {e}")
+            self.fail(f"AdaptivePandasStrategy 签名: {e}")
 
     def test_moving_average_strategy_signature(self):
         """测试均线策略签名"""
@@ -486,7 +467,7 @@ class TestStrategySignatures(unittest.TestCase):
             self.assertIn('context', params)
             print(f"✅ MovingAverageStrategyPlugin 签名正确: {params}")
         except Exception as e:
-            print(f"⚠️ MovingAverageStrategyPlugin 签名: {e}")
+            self.fail(f"MovingAverageStrategyPlugin 签名: {e}")
 
     def test_vwap_strategy_signature(self):
         """测试VWAP策略签名"""
@@ -501,7 +482,7 @@ class TestStrategySignatures(unittest.TestCase):
             self.assertIn('context', params)
             print(f"✅ VWAPReversionPlugin 签名正确: {params}")
         except Exception as e:
-            print(f"⚠️ VWAPReversionPlugin 签名: {e}")
+            self.fail(f"VWAPReversionPlugin 签名: {e}")
 
 
 class TestErrorHandling(unittest.TestCase):
@@ -519,7 +500,7 @@ class TestErrorHandling(unittest.TestCase):
             self.assertEqual(len(signals), 0)
             print("✅ 空数据处理正确")
         except Exception as e:
-            print(f"⚠️ 空数据处理: {e}")
+            self.fail(f"空数据处理: {e}")
 
     def test_empty_dataframe_handling(self):
         """测试空DataFrame处理"""
@@ -534,7 +515,7 @@ class TestErrorHandling(unittest.TestCase):
             self.assertEqual(len(signals), 0)
             print("✅ 空DataFrame处理正确")
         except Exception as e:
-            print(f"⚠️ 空DataFrame处理: {e}")
+            self.fail(f"空DataFrame处理: {e}")
 
     def test_missing_columns_handling(self):
         """测试缺失列处理"""
@@ -552,7 +533,7 @@ class TestErrorHandling(unittest.TestCase):
             self.assertIsInstance(signals, list)
             print("✅ 缺失列处理正确")
         except Exception as e:
-            print(f"⚠️ 缺失列处理: {e}")
+            self.fail(f"缺失列处理: {e}")
 
 
 def run_tests():

@@ -245,7 +245,7 @@ class RuleAction:
         import urllib.request
         from urllib.parse import urlparse
         if urlparse(self.target).scheme not in ("http", "https"):
-            logger.warning(f"Webhook URL 非 http/https，拒绝发送: {self.target}")
+            logger.warning("Webhook URL 非 http/https，拒绝发送")
             return False
         payload = _json.dumps(
             {"message": self._format_message(alert_context),
@@ -264,10 +264,10 @@ class RuleAction:
         try:
             ok = await _asyncio.to_thread(_post)
             if not ok:
-                logger.warning(f"Webhook 告警返回非成功状态: {self.target}")
+                logger.warning("Webhook 告警返回非成功状态")
             return ok
         except Exception as e:
-            logger.error(f"Webhook 告警发送失败 {self.target}: {e}")
+            logger.error(f"Webhook 告警发送失败: {type(e).__name__}")
             return False
 
     def _execute_callback(self, alert_context: Dict[str, Any]) -> bool:

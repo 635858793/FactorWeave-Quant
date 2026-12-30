@@ -140,7 +140,9 @@ def test_new_fields():
     print("✓ 所有测试通过！")
     print("=" * 60)
     
-    assert True  # reached without exception
+    assert restored_account.institution_name == xtp_pro_account.institution_name
+    assert restored_account.institution_type == xtp_pro_account.institution_type
+    assert restored_account.trading_interface_type == xtp_pro_account.trading_interface_type
 
 
 if __name__ == "__main__":
