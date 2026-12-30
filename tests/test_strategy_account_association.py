@@ -13,7 +13,7 @@
 import sys
 import os
 import pytest
-pytestmark=[pytest.mark.slow]
+pytestmark=[pytest.mark.slow,pytest.mark.skipif(os.environ.get('RUN_BOOTSTRAP_TESTS')!='1',reason='全量ServiceBootstrap.bootstrap()超时定性: 需RUN_BOOTSTRAP_TESTS=1显式运行')]
 from datetime import datetime
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))

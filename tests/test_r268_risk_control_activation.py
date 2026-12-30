@@ -105,7 +105,7 @@ class TestF1_EnhancedRiskMonitorActivation:
         assert result['passed'] is True
         executor._mock_monitor.update_portfolio_positions.assert_called_once()
         args = executor._mock_monitor.update_portfolio_positions.call_args[0][0]
-        assert args == [{'stock_code': '000001', 'quantity': 100, 'price': 10.0}]
+        assert args == [{'stock_code': '000001', 'quantity': 100, 'price': 10.0, 'side': 'long'}]
 
     def test_f1_concentration_limit_rejects(self, executor):
         """集中度限制激活: 单一持仓 > max_concentration → 拒绝订单"""

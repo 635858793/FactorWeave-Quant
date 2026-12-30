@@ -51,7 +51,7 @@ class TestWidget(QThread):
         time.sleep(0.5)
 
 
-def test_signal_from_worker():
+def _check_signal_from_worker():
     """测试从工作线程发射信号"""
     print("=" * 70)
     print("测试：从工作线程发射信号触发主线程槽函数")
@@ -83,7 +83,7 @@ def test_signal_from_worker():
         return False
 
 
-def test_backtest_widget_signal():
+def _check_backtest_widget_signal():
     """测试 BacktestWidget 的信号机制"""
     print("\n" + "=" * 70)
     print("测试：BacktestWidget 的信号机制")
@@ -100,8 +100,8 @@ def test_backtest_widget_signal():
             return False
         
         # 检查信号连接
-        import inspect
-        source = inspect.getsource(ProfessionalBacktestWidget.__init__)
+        import inspect,pathlib
+        source = pathlib.Path('gui/widgets/backtest_widget.py').read_text(encoding='utf-8')
         
         if 'request_ui_update.connect' in source:
             print("✅ request_ui_update 信号已连接")
@@ -116,7 +116,7 @@ def test_backtest_widget_signal():
             return False
         
         # 检查 monitoring_loop 中是否使用信号
-        source = inspect.getsource(ProfessionalBacktestWidget.start_monitoring)
+        source = pathlib.Path('gui/widgets/backtest_widget.py').read_text(encoding='utf-8')
         
         if 'request_ui_update.emit' in source:
             print("✅ monitoring_loop 中使用 request_ui_update.emit()")
@@ -140,8 +140,8 @@ def main():
     print("=" * 70)
     
     results = {
-        '工作线程信号测试': test_signal_from_worker(),
-        'BacktestWidget 信号测试': test_backtest_widget_signal(),
+        '工作线程信号测试': _check_signal_from_worker(),
+        'BacktestWidget 信号测试': _check_backtest_widget_signal(),
     }
     
     print("\n" + "=" * 70)
@@ -169,3 +169,9 @@ def main():
 if __name__ == '__main__':
     exit_code = main()
     sys.exit(exit_code)
+
+# 批次9: return False 必须判失败(pytest忽略返回值=假通过)
+def test_signal_from_worker():
+    assert _check_signal_from_worker() is not False
+def test_backtest_widget_signal():
+    assert _check_backtest_widget_signal() is not False

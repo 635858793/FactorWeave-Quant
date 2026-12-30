@@ -30,11 +30,11 @@ def test_stock_screener():
     file_path = "components/stock_screener.py"
     if not os.path.exists(file_path):
         print(f"✗ 文件不存在: {file_path}")
-        return False
+        assert False, "旧测试 return False 假通过(批次10改真失败)"
     
     tree, content = analyze_file(file_path)
     if tree is None:
-        return False
+        assert False, "旧测试 return False 假通过(批次10改真失败)"
     
     # 检查类和方法
     classes = [node.name for node in ast.walk(tree) if isinstance(node, ast.ClassDef)]
@@ -53,7 +53,7 @@ def test_stock_screener():
     
     if missing:
         print(f"✗ 缺少方法: {missing}")
-        return False
+        assert False, "旧测试 return False 假通过(批次10改真失败)"
     
     # 检查方法是否有TODO
     has_implementation = []
@@ -73,7 +73,7 @@ def test_stock_screener():
         print(f"✓ 所有参数获取方法已正确实现")
         return True
     else:
-        return False
+        assert False, "旧测试 return False 假通过(批次10改真失败)"
 
 
 def test_sentiment_stock_selector():
@@ -85,11 +85,11 @@ def test_sentiment_stock_selector():
     file_path = "components/sentiment_stock_selector.py"
     if not os.path.exists(file_path):
         print(f"✗ 文件不存在: {file_path}")
-        return False
+        assert False, "旧测试 return False 假通过(批次10改真失败)"
     
     tree, content = analyze_file(file_path)
     if tree is None:
-        return False
+        assert False, "旧测试 return False 假通过(批次10改真失败)"
     
     # 检查 select_stocks 方法
     pattern = r'def select_stocks\(self.*?\):(.*?)(?=\n    def |\nclass |\Z)'
@@ -104,10 +104,10 @@ def test_sentiment_stock_selector():
             return True
         else:
             print(f"  ✗ select_stocks 仍有TODO")
-            return False
+            assert False, "旧测试 return False 假通过(批次10改真失败)"
     
     print(f"  ✗ 未找到 select_stocks 方法")
-    return False
+    assert False, "旧测试 return False 假通过(批次10改真失败)"
 
 
 def test_ai_alert():
@@ -119,11 +119,11 @@ def test_ai_alert():
     file_path = "components/ai_alert.py"
     if not os.path.exists(file_path):
         print(f"✗ 文件不存在: {file_path}")
-        return False
+        assert False, "旧测试 return False 假通过(批次10改真失败)"
     
     tree, content = analyze_file(file_path)
     if tree is None:
-        return False
+        assert False, "旧测试 return False 假通过(批次10改真失败)"
     
     # 检查 _check_condition 方法
     if '_check_condition' in content:
@@ -135,10 +135,10 @@ def test_ai_alert():
             return True
         else:
             print(f"  ✗ 缺少条件检查逻辑")
-            return False
+            assert False, "旧测试 return False 假通过(批次10改真失败)"
     else:
         print(f"  ✗ 缺少 _check_condition 方法")
-        return False
+        assert False, "旧测试 return False 假通过(批次10改真失败)"
 
 
 
@@ -151,11 +151,11 @@ def test_plugin_yahoo_finance():
     file_path = "plugins/data_sources/stock_international/yahoo_finance_plugin.py"
     if not os.path.exists(file_path):
         print(f"✗ 文件不存在: {file_path}")
-        return False
+        assert False, "旧测试 return False 假通过(批次10改真失败)"
     
     tree, content = analyze_file(file_path)
     if tree is None:
-        return False
+        assert False, "旧测试 return False 假通过(批次10改真失败)"
     
     # 检查关键方法是否存在
     methods = ['connect', 'disconnect', 'is_connected', 'get_asset_list', 'get_kdata', 'get_real_time_quotes']
@@ -182,7 +182,7 @@ def test_plugin_yahoo_finance():
         print(f"  ✓ 插件核心方法已实现")
         return True
     else:
-        return False
+        assert False, "旧测试 return False 假通过(批次10改真失败)"
 
 
 def test_eastmoney_plugin():
@@ -194,11 +194,11 @@ def test_eastmoney_plugin():
     file_path = "plugins/data_sources/stock/eastmoney_plugin.py"
     if not os.path.exists(file_path):
         print(f"✗ 文件不存在: {file_path}")
-        return False
+        assert False, "旧测试 return False 假通过(批次10改真失败)"
     
     tree, content = analyze_file(file_path)
     if tree is None:
-        return False
+        assert False, "旧测试 return False 假通过(批次10改真失败)"
     
     # 检查 get_real_time_quotes
     pattern = r'def get_real_time_quotes\(.*?\):(.*?)(?=\n    def |\nclass |\Z)'
@@ -210,10 +210,10 @@ def test_eastmoney_plugin():
             return True
         else:
             print(f"  ✗ get_real_time_quotes 仍有TODO")
-            return False
+            assert False, "旧测试 return False 假通过(批次10改真失败)"
     
     print(f"  ✗ 未找到 get_real_time_quotes")
-    return False
+    assert False, "旧测试 return False 假通过(批次10改真失败)"
 
 
 def test_ui_sentiment_monitor():
@@ -225,11 +225,11 @@ def test_ui_sentiment_monitor():
     file_path = "gui/widgets/bettafish_dashboard/sentiment_monitor_panel.py"
     if not os.path.exists(file_path):
         print(f"✗ 文件不存在: {file_path}")
-        return False
+        assert False, "旧测试 return False 假通过(批次10改真失败)"
     
     tree, content = analyze_file(file_path)
     if tree is None:
-        return False
+        assert False, "旧测试 return False 假通过(批次10改真失败)"
     
     # 检查 _update_alert_threshold
     pattern = r'def _update_alert_threshold\(.*?\):(.*?)(?=\n    def |\nclass |\Z)'
@@ -241,10 +241,10 @@ def test_ui_sentiment_monitor():
             return True
         else:
             print(f"  ✗ _update_alert_threshold 仍有TODO")
-            return False
+            assert False, "旧测试 return False 假通过(批次10改真失败)"
     
     print(f"  ✗ 未找到 _update_alert_threshold")
-    return False
+    assert False, "旧测试 return False 假通过(批次10改真失败)"
 
 
 def test_ui_multi_agent():
@@ -256,11 +256,11 @@ def test_ui_multi_agent():
     file_path = "gui/widgets/bettafish_dashboard/multi_agent_status_panel.py"
     if not os.path.exists(file_path):
         print(f"✗ 文件不存在: {file_path}")
-        return False
+        assert False, "旧测试 return False 假通过(批次10改真失败)"
     
     tree, content = analyze_file(file_path)
     if tree is None:
-        return False
+        assert False, "旧测试 return False 假通过(批次10改真失败)"
     
     # 检查日志相关方法
     methods = ['_filter_logs', '_clear_logs']
@@ -282,7 +282,7 @@ def test_ui_multi_agent():
         print(f"  ✓ 所有日志方法已实现")
         return True
     else:
-        return False
+        assert False, "旧测试 return False 假通过(批次10改真失败)"
 
 
 def test_system_monitor():
@@ -317,7 +317,7 @@ def test_system_monitor():
         return True
     else:
         print(f"  ✗ 缺少实现")
-        return False
+        assert False, "旧测试 return False 假通过(批次10改真失败)"
 
 
 def test_main_window_coordinator():
@@ -329,11 +329,11 @@ def test_main_window_coordinator():
     file_path = "core/coordinators/main_window_coordinator.py"
     if not os.path.exists(file_path):
         print(f"✗ 文件不存在: {file_path}")
-        return False
+        assert False, "旧测试 return False 假通过(批次10改真失败)"
     
     tree, content = analyze_file(file_path)
     if tree is None:
-        return False
+        assert False, "旧测试 return False 假通过(批次10改真失败)"
     
     # 检查导入导出方法
     methods = ['_on_import_strategy', '_on_export_strategy', '_on_import_data']
@@ -354,7 +354,7 @@ def test_main_window_coordinator():
         return True
     else:
         print(f"  ✗ 缺少实现")
-        return False
+        assert False, "旧测试 return False 假通过(批次10改真失败)"
 
 
 def main():

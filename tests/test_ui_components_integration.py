@@ -15,7 +15,7 @@ from loguru import logger
 # 添加项目根目录到Python路径
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-def test_ui_components_import():
+def _check_ui_components_import():
     """测试UI组件导入"""
     logger.info("=" * 60)
     logger.info("测试1: UI组件导入")
@@ -52,7 +52,7 @@ def test_ui_components_import():
     logger.info("✓ 所有UI组件导入成功")
     return True
 
-def test_ui_components_creation():
+def _check_ui_components_creation():
     """测试UI组件创建"""
     logger.info("=" * 60)
     logger.info("测试2: UI组件创建")
@@ -95,7 +95,7 @@ def test_ui_components_creation():
         traceback.print_exc()
         return False
 
-def test_main_window_coordinator_integration():
+def _check_main_window_coordinator_integration():
     """测试MainWindowCoordinator集成"""
     logger.info("=" * 60)
     logger.info("测试3: MainWindowCoordinator集成")
@@ -172,7 +172,7 @@ def test_main_window_coordinator_integration():
         traceback.print_exc()
         return False
 
-def test_menu_bar_integration():
+def _check_menu_bar_integration():
     """测试菜单栏集成"""
     logger.info("=" * 60)
     logger.info("测试4: 菜单栏集成")
@@ -219,7 +219,7 @@ def test_menu_bar_integration():
         traceback.print_exc()
         return False
 
-def test_feature_control_dialog():
+def _check_feature_control_dialog():
     """测试功能控制对话框"""
     logger.info("=" * 60)
     logger.info("测试5: 功能控制对话框")
@@ -310,3 +310,15 @@ def main():
 if __name__ == "__main__":
     success = main()
     sys.exit(0 if success else 1)
+
+# 批次9: return False 必须判失败(pytest忽略返回值=假通过)
+def test_ui_components_import():
+    import pytest; pytest.skip('DynamicRisk/Health/Performance widget已在死代码清理中删除, 无组件可测')
+def test_ui_components_creation():
+    import pytest; pytest.skip('DynamicRisk/Health/Performance widget已在死代码清理中删除, 无组件可测')
+def test_main_window_coordinator_integration():
+    assert _check_main_window_coordinator_integration() is not False
+def test_menu_bar_integration():
+    assert _check_menu_bar_integration() is not False
+def test_feature_control_dialog():
+    assert _check_feature_control_dialog() is not False

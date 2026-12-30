@@ -244,3 +244,8 @@ def run_test():
 if __name__ == '__main__':
     results = run_test()
     sys.exit(0 if results['failed'] == 0 else 1)
+
+def test_strong_buy_close_short_chain():
+    results=run_test()
+    assert results['failed']==0, results
+    assert results['passed']>0

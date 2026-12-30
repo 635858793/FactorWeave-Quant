@@ -436,3 +436,9 @@ def main():
 
 if __name__ == "__main__":
     sys.exit(main())
+
+def test_stress_small_completeness():
+    data=generate_kline_data(1000)
+    assert len(data)==1000
+    result=completeness_NEW(data,['open','high','low','close','volume'])
+    assert result is not None

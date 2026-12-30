@@ -57,13 +57,14 @@ def test_tenant_key_hash_collision_rejected():
 
 
 def _run_middleware(path, body_chunks, response_body=b'{"ok": true}', status=200,
-                    tenant_id="t1", max_body=None):
+                    tenant_id="t1", max_body=None, is_admin=False):
     from core.api_security import SecurityMiddleware
     from core.api_tenancy import TenantStore, hash_key
 
     store = TenantStore()
     tenant = store.register_hash(tenant_id, "free", hash_key("k" * 20),
-                                 allow_reserved=(tenant_id == "legacy"))
+                                 allow_reserved=(tenant_id == "legacy"),
+                                 is_admin=is_admin)
     seen = {}
 
     async def app(scope, receive, send):
@@ -99,8 +100,13 @@ def _run_middleware(path, body_chunks, response_body=b'{"ok": true}', status=200
 def test_api_admin_scope_covers_cache_warm():
     _, _, seen, status, _ = _run_middleware("/api/hybrid/cache/warm", [b"{}"])
     assert status == 403 and "body" not in seen
+    # legacy 默认非管理员(须显式 is_admin 授予): 默认 legacy 同样 403
     _, _, seen, status, _ = _run_middleware(
         "/api/hybrid/cache/warm", [b"{}"], tenant_id="legacy")
+    assert status == 403 and "body" not in seen
+    # 显式授予 admin 后原 admin 预期不变: 放行
+    _, _, seen, status, _ = _run_middleware(
+        "/api/hybrid/cache/warm", [b"{}"], tenant_id="legacy", is_admin=True)
     assert status == 200 and seen["body"] == b"{}"
 
 
@@ -298,7 +304,9 @@ def test_r21_tenant_template_group_isolation():
     assert "existing.owner_id != owner_id" in svc and "template.owner_id != owner_id" in svc
     assert "_config_visible" in svc and "metadata.get('owner_id')" in svc
     assert api.count('_owner_id(request)')>=20
-    assert 'return None if tid in (None, "legacy") else tid' in api
+    # legacy 默认非 admin: 只有显式 is_admin 才全量可见(None)
+    assert 'getattr(tenant, "is_admin", False) is True' in api
+    assert 'return None if tid in (None, "legacy") else tid' not in api
 
 def test_r22_template_group_persistence():
     svc=(ROOT/'core/services/strategy_service.py').read_text()
@@ -340,7 +348,10 @@ def test_r27_adj_type_segment():
 def test_r28_walkforward_drawdown():
     src=(ROOT/'backtest/strategy_optimizer.py').read_text()
     assert 'maximize=True' in src and 'reverse=not minimize' not in src
-    assert 'test_data = data.iloc[start_idx + train_size:start_idx + train_size + test_size]' in src
+    # warmup 前缀 + purge: test 段含 warmup, 评分只取 tail
+    assert 'test_start_idx = start_idx + train_size' in src
+    assert 'actual_warmup = min(warmup_bars, test_start_idx)' in src
+    assert 'train_end = start_idx + train_size - purge_bars' in src
 
 def test_r29_tradeability_columns_bardays():
     src=(ROOT/'backtest/backtest_optimizer.py').read_text()
@@ -351,7 +362,7 @@ def test_r29_tradeability_columns_bardays():
 def test_r30_position_column_risk_sync():
     src=(ROOT/'backtest/unified_backtest_engine.py').read_text(); rm=(ROOT/'core/risk_manager.py').read_text()
     assert 'position_array[i] = trade_state' in src and "results['position'] = position_array" in src
-    assert 'current_positions' in src and 'amount=_amt' in src  # R3 risk cap and 'amount: float = None' in rm
+    assert 'current_positions' in src and 'amount=amount' in src  # 送检=实际开仓金额 and 'amount: float = None' in rm
 
 def test_r31_order_idempotency_paper():
     src=(ROOT/'core/services/trading_service.py').read_text()
@@ -397,7 +408,7 @@ def test_r37_tdx_window_adj_bj():
 
 def test_r38_incremental_adj_merge():
     src=(ROOT/'core/services/unified_data_manager.py').read_text()
-    assert 'adj口径不一致' in src and 'corrected existing dates' in src
+    assert 'adj口径不一致' in src and '_corrected_existing_rows' in src
     assert "_df['data_source']=_pid" in src
 
 def test_r39_ui_fake_sample_removed():

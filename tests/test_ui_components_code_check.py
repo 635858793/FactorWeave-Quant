@@ -339,3 +339,11 @@ def main():
 if __name__ == "__main__":
     success = main()
     sys.exit(0 if success else 1)
+
+
+def test_main_window_coordinator_code():
+    assert check_main_window_coordinator_code()
+def test_menu_bar_code():
+    assert check_menu_bar_code()
+def test_ui_widget_files():
+    assert check_ui_widget_files()

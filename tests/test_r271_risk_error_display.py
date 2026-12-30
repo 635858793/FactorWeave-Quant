@@ -46,8 +46,9 @@ def _make_order(error_code=None, error_message=None):
     return Order(
         order_id='O-r271', strategy_id='default', asset_type=AssetType.STOCK_A,
         stock_code='000001', order_type=OrderType.BUY, order_category=OrderCategory.MARKET,
-        order_price=10.0, order_quantity=100, order_status=OrderStatus.SUBMITTED,
+        order_price=10.0, order_quantity=100, order_status=OrderStatus.PENDING,  # SUBMITTED 会被幂等闸门先拒
         create_time=now, update_time=now, error_code=error_code, error_message=error_message,
+        account_id='acc_r271',
     )
 
 

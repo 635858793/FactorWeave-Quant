@@ -16,11 +16,10 @@ sys.path.insert(0, str(project_root))
 from loguru import logger
 
 
-class SimNowIntegrationTest:
+class TestSimNowIntegration:
     """SimNow集成测试"""
     
-    def __init__(self):
-        self.test_results = []
+    test_results = []
     
     def run_all_tests(self):
         """运行所有测试"""
@@ -79,7 +78,7 @@ class SimNowIntegrationTest:
             return True
         except Exception as e:
             logger.error(f"✗ SimNow配置模块导入失败: {e}")
-            return False
+            raise AssertionError("check failed")
     
     def test_simnow_environment(self):
         """测试SimNow环境枚举"""
@@ -96,7 +95,7 @@ class SimNowIntegrationTest:
             return True
         except Exception as e:
             logger.error(f"✗ SimNow环境枚举测试失败: {e}")
-            return False
+            raise AssertionError("check failed")
     
     def test_simnow_config_class(self):
         """测试SimNow配置类"""
@@ -127,7 +126,7 @@ class SimNowIntegrationTest:
             return True
         except Exception as e:
             logger.error(f"✗ SimNow配置类测试失败: {e}")
-            return False
+            raise AssertionError("check failed")
     
     def test_simnow_account_creator(self):
         """测试SimNow账户创建工具"""
@@ -157,7 +156,7 @@ class SimNowIntegrationTest:
             return True
         except Exception as e:
             logger.error(f"✗ SimNow账户创建工具测试失败: {e}")
-            return False
+            raise AssertionError("check failed")
     
     def test_simnow_environment_info(self):
         """测试SimNow环境信息"""
@@ -181,7 +180,7 @@ class SimNowIntegrationTest:
             return True
         except Exception as e:
             logger.error(f"✗ SimNow环境信息测试失败: {e}")
-            return False
+            raise AssertionError("check failed")
     
     def test_ctp_market_interface_import(self):
         """测试CTP行情接口导入"""
@@ -194,7 +193,7 @@ class SimNowIntegrationTest:
             return True
         except Exception as e:
             logger.error(f"✗ CTP行情接口导入失败: {e}")
-            return False
+            raise AssertionError("check failed")
     
     def test_ctp_market_interface_init(self):
         """测试CTP行情接口初始化"""
@@ -229,7 +228,7 @@ class SimNowIntegrationTest:
             return True
         except Exception as e:
             logger.error(f"✗ CTP行情接口初始化测试失败: {e}")
-            return False
+            raise AssertionError("check failed")
     
     def test_trading_service_ctp_support(self):
         """测试TradingService CTP支持"""
@@ -255,7 +254,7 @@ class SimNowIntegrationTest:
             return True
         except Exception as e:
             logger.error(f"✗ TradingService CTP支持测试失败: {e}")
-            return False
+            raise AssertionError("check failed")
 
 
 def main():

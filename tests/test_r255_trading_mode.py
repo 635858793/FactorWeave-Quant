@@ -144,7 +144,10 @@ def _get_app():
 # 测试桩: 类名含 CTP/XTP 的真实接口替身 (与闸门 type 名判定逻辑一致)
 # ===========================================================================
 class _FakeCTPInterface:
-    """类名含 CTP 的桩接口: 模拟真实 CTP 交易接口"""
+    """真实接口桩 (批次4: 身份契约 is_real_broker, 不靠类名)"""
+
+    is_real_broker = True
+    is_simulated = False
 
     def __init__(self):
         self.submit_called = False
@@ -161,7 +164,10 @@ class _FakeCTPInterface:
 
 
 class _FakeXTPInterface:
-    """类名含 XTP 的桩接口: 模拟真实 XTP 交易接口"""
+    """真实接口桩 (批次4: 身份契约 is_real_broker, 不靠类名)"""
+
+    is_real_broker = True
+    is_simulated = False
 
     def __init__(self):
         self.submit_called = False
@@ -247,7 +253,8 @@ class TestModeGateBlocksRealInterface(unittest.TestCase):
 
         result = executor.submit_order(_make_core_order())
 
-        self.assertEqual(result.status, ExecutionStatus.SUCCESS)
+        # 批次4: 模拟成交显式 SIMULATED, 不冒充 SUCCESS
+        self.assertEqual(result.status, ExecutionStatus.SIMULATED)
         self.assertNotEqual(result.error_code, 'MODE_BLOCKED')
 
     def test_live_mode_allows_real_interface_submit(self):
@@ -667,12 +674,14 @@ class TestSetModeSyncsOrderExecutor(unittest.TestCase):
         executor.set_trading_mode.assert_called_once_with('backtest', enable_risk_control=False)
 
     def test_order_executor_unavailable_degrades_gracefully(self):
-        """OrderExecutor 不可解析 → set_mode 不抛异常 (try_resolve 降级 warning)"""
+        """批次4: OrderExecutor 不可解析 → set_mode 抛错回退, 不假装实盘"""
         container = MagicMock()
         container.try_resolve.return_value = None
         ts = self._make_service(container)
 
-        ts.set_mode(TradingMode.LIVE)  # 不应抛异常
+        with self.assertRaises(RuntimeError):
+            ts.set_mode(TradingMode.LIVE)
+        self.assertIsNone(ts._current_mode_context)
 
         container.try_resolve.assert_called_once()
 

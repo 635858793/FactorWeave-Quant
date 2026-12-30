@@ -67,7 +67,7 @@ def test_color_conversion():
         print(f"\n❌ 颜色值转换测试失败：{e}\n")
         import traceback
         traceback.print_exc()
-        return False
+        assert False, "旧测试 return False 假通过(批次10改真失败)"
 
 
 def test_array_boolean_check():
@@ -122,7 +122,7 @@ def test_array_boolean_check():
         print(f"\n❌ 数组布尔值判断测试失败：{e}\n")
         import traceback
         traceback.print_exc()
-        return False
+        assert False, "旧测试 return False 假通过(批次10改真失败)"
 
 
 def test_volume_data_processing():
@@ -138,9 +138,8 @@ def test_volume_data_processing():
         import matplotlib.pyplot as plt
         
         # 创建渲染器（__new__ 绕过 __init__，手动补齐初始化状态）
-        renderer = MatplotlibRenderer.__new__(MatplotlibRenderer)
-        renderer._initialized = True
-        renderer._update_performance_stats = lambda *a, **k: None
+        renderer = MatplotlibRenderer()
+        assert renderer.initialize() is True
         
         # 创建测试数据
         test_data = pd.DataFrame({
@@ -181,7 +180,7 @@ def test_volume_data_processing():
         print(f"\n❌ 成交量渲染测试失败：{e}\n")
         import traceback
         traceback.print_exc()
-        return False
+        assert False, "旧测试 return False 假通过(批次10改真失败)"
 
 
 def test_matplotlib_conversion():
@@ -197,9 +196,8 @@ def test_matplotlib_conversion():
         import matplotlib.pyplot as plt
         
         # 创建渲染器（__new__ 绕过 __init__，手动补齐初始化状态）
-        renderer = MatplotlibRenderer.__new__(MatplotlibRenderer)
-        renderer._initialized = True
-        renderer._update_performance_stats = lambda *a, **k: None
+        renderer = MatplotlibRenderer()
+        assert renderer.initialize() is True
         
         # 创建测试图表
         fig, ax = plt.subplots()
@@ -243,7 +241,7 @@ def test_matplotlib_conversion():
         print(f"\n❌ matplotlib 渲染测试失败：{e}\n")
         import traceback
         traceback.print_exc()
-        return False
+        assert False, "旧测试 return False 假通过(批次10改真失败)"
 
 
 def main():

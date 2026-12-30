@@ -25,6 +25,12 @@ SAFE_GLOBALS: Dict[str, Set[str]] = {
     'dateutil.tz': {'tzutc', 'tzfile', 'tzrange', 'tzstr'},
     'dateutil.tz.tz': {'tzutc', 'tzfile', 'tzrange', 'tzstr'},
     'pytz': {'UTC', '_UTCclass', 'FixedOffset'},
+    # pandas ArrowDtype DataFrame pickle 恢复 (逐名放行, 非前缀)
+    'pyarrow.lib': {'_restore_array', '_restore_table', '_restore_record_batch',
+                    '_restore_chunked_array', 'Array', 'Table', 'RecordBatch',
+                    'ChunkedArray', 'Schema', 'Field', 'type_for_alias', 'py_buffer'},
+    'pyarrow': {'Array', 'Table', 'RecordBatch', 'ChunkedArray', 'Schema',
+                'Field', 'DataType'},
 }
 
 # Module-prefix allowlist for data containers only (ndarray/DataFrame).
@@ -40,7 +46,8 @@ class SafeUnpickler(pickle.Unpickler):
         if name in BLOCKED_NAMES:
             raise pickle.UnpicklingError(
                 f"禁止反序列化: module={module}, name={name}")
-        if name.startswith('_') and not module.startswith(('numpy', 'pandas')):
+        if name.startswith('_') and not module.startswith(('numpy', 'pandas')) \
+                and module not in SAFE_GLOBALS:
             raise pickle.UnpicklingError(
                 f"禁止反序列化: module={module}, name={name}")
         allowed = SAFE_GLOBALS.get(module)

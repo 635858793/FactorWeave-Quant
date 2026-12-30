@@ -95,9 +95,11 @@ def _filled_order(order_type, filled_price, filled_quantity, commission=0.0):
     from core.trading.order_models import OrderType
     return SimpleNamespace(
         order_type=order_type,
+        stock_code='000001',
         filled_price=filled_price,
         filled_quantity=filled_quantity,
         commission=commission,
+        create_time=datetime.now(),
     )
 
 
@@ -167,11 +169,12 @@ def test_d1_commission_included(validator):
 
 
 def test_d1_short_cover_directions(validator):
-    """SHORT 视为开仓(减), COVER 视为平仓(加)"""
+    """开空9.0平空9.7: 已实现=(9-9.7)*10000=-7000 超阈值拒绝
+    (旧口径把开空记-全额/平空记+全额, 方向算反, 批次7已纠正)"""
     from core.trading.order_models import OrderType
     _mock_daily_loss_env(validator, account_balance=100000.0, market_value=0.0, filled_orders=[
-        _filled_order(OrderType.SHORT, 9.0, 10000, commission=0.0),  # -90000
-        _filled_order(OrderType.COVER, 8.3, 10000, commission=0.0),  # +83000
+        _filled_order(OrderType.SHORT, 9.0, 10000, commission=0.0),
+        _filled_order(OrderType.COVER, 9.7, 10000, commission=0.0),
     ])
     result = validator._validate_daily_loss_limit(_make_request())
     assert result.passed is False

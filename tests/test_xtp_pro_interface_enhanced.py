@@ -100,10 +100,10 @@ class TestXTPProTradingInterface:
         
         result = xtp_interface.submit_order(sample_order)
         
-        assert result.status == ExecutionStatus.SUCCESS
+        assert result.status == ExecutionStatus.SIMULATED  # 批次4 模拟显式标记
         assert result.order_id == "TEST001"
         assert result.exchange_order_id is not None
-        assert "XTPPRO" in result.exchange_order_id
+        assert result.exchange_order_id.startswith("SIM-XTPPRO")
         assert sample_order.order_id in xtp_interface._orders
         assert result.exchange_order_id in xtp_interface._exchange_order_map
         logger.info(f"✓ 提交订单测试（模拟模式）通过: {result.exchange_order_id}")
@@ -115,13 +115,13 @@ class TestXTPProTradingInterface:
         
         # 先提交订单
         submit_result = xtp_interface.submit_order(sample_order)
-        assert submit_result.status == ExecutionStatus.SUCCESS
+        assert submit_result.status == ExecutionStatus.SIMULATED  # 批次4 模拟显式标记
         
         # 取消订单
         cancel_result = xtp_interface.cancel_order("TEST001")
         
-        assert cancel_result.status == ExecutionStatus.SUCCESS
-        assert cancel_result.message == "订单取消成功（模拟模式）"
+        assert cancel_result.status == ExecutionStatus.SIMULATED  # 批次4 模拟显式标记
+        assert "模拟撤单" in cancel_result.message
         logger.info("✓ 取消订单测试（模拟模式）通过")
     
     def test_query_order_status(self, xtp_interface, sample_order):
@@ -135,8 +135,8 @@ class TestXTPProTradingInterface:
         # 查询订单状态
         result = xtp_interface.query_order_status("TEST001")
         
-        assert result.status == ExecutionStatus.SUCCESS
-        assert result.message == "订单状态查询成功"
+        assert result.status == ExecutionStatus.SIMULATED  # 批次4 模拟显式标记
+        assert "模拟查询" in result.message
         assert "order_status" in result.details
         assert "filled_quantity" in result.details
         assert "remaining_quantity" in result.details

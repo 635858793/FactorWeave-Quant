@@ -83,7 +83,7 @@ class TestEnhancedWriteUsesUnifiedPlugin(unittest.TestCase):
         dl.asset_db_manager.get_database_path = MagicMock(return_value="/tmp/fundamental.db")
         dl.table_manager = MagicMock()
         dl.duckdb_operations = MagicMock()
-        dl.duckdb_operations.insert_dataframe = MagicMock(return_value=MagicMock(success=True))
+        dl.duckdb_operations.insert_dataframe = MagicMock(return_value=MagicMock(success=True, rows_inserted=1, error_message=None))
         return dl
 
     def test_store_financial_ensures_unified_table(self):
@@ -127,7 +127,7 @@ class TestCrossComponentSameTableName(unittest.TestCase):
         udm = object.__new__(UnifiedDataManager)
         udm.duckdb_available = True
         udm.duckdb_operations = MagicMock()
-        udm.duckdb_operations.insert_dataframe = MagicMock(return_value=MagicMock(success=True))
+        udm.duckdb_operations.insert_dataframe = MagicMock(return_value=MagicMock(success=True, rows_inserted=1, error_message=None))
         udm.duckdb_operations.execute_query = MagicMock(
             return_value=MagicMock(success=True, data=[]))
         udm.table_manager = fake_tm
@@ -145,7 +145,7 @@ class TestCrossComponentSameTableName(unittest.TestCase):
         dl.asset_db_manager.get_database_path = MagicMock(return_value="/tmp/f.db")
         dl.table_manager = fake_tm
         dl.duckdb_operations = MagicMock()
-        dl.duckdb_operations.insert_dataframe = MagicMock(return_value=MagicMock(success=True))
+        dl.duckdb_operations.insert_dataframe = MagicMock(return_value=MagicMock(success=True, rows_inserted=1, error_message=None))
         asyncio.run(dl._store_fundamental_data_to_duckdb(
             {"symbol": "000001", "report_date": "2024-01-01"}, "000001", "financial_statement"))
         dl_insert = dl.duckdb_operations.insert_dataframe.call_args.kwargs["table_name"]
@@ -170,7 +170,7 @@ class TestLegacyMigration(unittest.TestCase):
         # 存在性检测：所有旧表都检测到（cnt=legacy_rows）
         mgr.duckdb_operations.execute_query = MagicMock(
             return_value=MagicMock(success=True, data=[{"cnt": legacy_rows}]))
-        mgr.duckdb_operations.execute_sql = MagicMock(return_value=MagicMock(success=True))
+        mgr.duckdb_operations.execute_sql = MagicMock(return_value=MagicMock(success=True, rows_inserted=1, error_message=None))
         mgr.table_manager = MagicMock()
         mgr.table_manager.generate_table_name = MagicMock(return_value=UNIFIED_FINANCIAL_TABLE)
         mgr.table_manager.ensure_table_exists = MagicMock(return_value=UNIFIED_FINANCIAL_TABLE)
@@ -231,7 +231,7 @@ class TestMigrationIdempotent(unittest.TestCase):
         mgr.duckdb_operations = MagicMock()
         mgr.duckdb_operations.execute_query = MagicMock(
             return_value=MagicMock(success=True, data=[{"cnt": 1}]))
-        mgr.duckdb_operations.execute_sql = MagicMock(return_value=MagicMock(success=True))
+        mgr.duckdb_operations.execute_sql = MagicMock(return_value=MagicMock(success=True, rows_inserted=1, error_message=None))
         mgr.table_manager = MagicMock()
         mgr.table_manager.generate_table_name = MagicMock(return_value=UNIFIED_FINANCIAL_TABLE)
         mgr.table_manager.ensure_table_exists = MagicMock(return_value=UNIFIED_FINANCIAL_TABLE)

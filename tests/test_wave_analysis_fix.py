@@ -6,7 +6,7 @@ from datetime import datetime, timedelta
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-def test_wave_analysis():
+def _check_wave_analysis():
     print("=" * 60)
     print("波浪分析功能测试")
     print("=" * 60)
@@ -140,3 +140,7 @@ def create_sample_kdata(n=200):
 if __name__ == '__main__':
     success = test_wave_analysis()
     sys.exit(0 if success else 1)
+
+# 批次9: return False 必须判失败(pytest忽略返回值=假通过)
+def test_wave_analysis():
+    assert _check_wave_analysis() is not False

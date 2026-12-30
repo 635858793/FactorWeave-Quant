@@ -214,8 +214,14 @@ def test_c_error_code_halted_preserved_single():
     inst._validate_order_integrity = MagicMock(return_value=None)
     inst._pre_trade_risk_check = MagicMock(return_value={
         'passed': False, 'reason': '风控熔断中, 已暂停新订单受理', 'error_code': 'RISK_HALTED'})
-
-    order = SimpleNamespace(order_id='O1', asset_type=SimpleNamespace(value='STOCK'))
+    inst._resolve_account_for_order = MagicMock(
+        return_value=SimpleNamespace(account_id='acc_001'))
+    inst.repository = MagicMock(); inst.event_bus = MagicMock()
+    from core.trading.order_models import OrderStatus
+    order = SimpleNamespace(order_id='O1', asset_type=SimpleNamespace(value='STOCK'),
+                            order_status=OrderStatus.PENDING, account_id='acc_001',
+                            strategy_id='s1', stock_code='000001', metadata={},
+                            client_order_id=None, error_message=None, error_code=None)
     result = inst.submit_order(order)
     assert isinstance(result, ExecutionResult)
     assert result.status == ExecutionStatus.FAILED
@@ -235,11 +241,16 @@ def test_c_error_code_daily_loss_preserved_batch():
     # 批量方法结尾调用 repository.update_orders_batch (:1440) 与 event_bus.publish (:1447)
     inst.repository = MagicMock()
     inst.event_bus = MagicMock()
+    inst._resolve_account_for_order = MagicMock(
+        return_value=SimpleNamespace(account_id='acc_001'))
 
+    from core.trading.order_models import OrderStatus
     asset_type = AssetType.STOCK_A
     order = SimpleNamespace(
-        order_id='O2', asset_type=asset_type,
-        order_status=None, update_time=None, error_message=None)
+        order_id='O2', asset_type=asset_type, account_id='acc_001',
+        strategy_id='s1', stock_code='000001', metadata={},
+        client_order_id=None, error_code=None,
+        order_status=OrderStatus.PENDING, update_time=None, error_message=None)
     results = inst.submit_orders_batch([order])
     assert len(results) == 1
     assert results[0].status == ExecutionStatus.FAILED
@@ -316,19 +327,21 @@ def test_e_take_profit_fill_fallback():
 
 
 def test_e_calculate_take_profit_conservative():
-    """calculate_take_profit 保守计算 (risk_control.py:144-175):
-    vol=0.2, beta=1.0 → 10*1.2=12.0; position_ratio>0.8 → *1.05=12.6"""
+    """calculate_take_profit 方向感知: vol=0.2,beta=1.0 中性 regime
+    多头 10*1.2=12.0 (顺势才放宽距离 x1.05, 中性不放宽)"""
     rc = RiskControlStrategy()
     tp = rc.calculate_take_profit(
         asset='000001', price=10.0, position=100,
         risk_metrics={'market_risk': {'volatility': 0.2, 'beta': 1.0}})
-    assert tp == pytest.approx(12.6)
-    assert rc.take_profit_levels.get('000001') == pytest.approx(12.6)
-    # 空头: max(10*0.8, 10*0.8)=8.0 → *1.05=8.4
+    assert tp == pytest.approx(12.0)
+    assert rc.take_profit_levels.get('000001') == pytest.approx(12.0)
+    assert tp > 10.0  # 多头止盈在现价上方
+    # 空头: max(10*0.8, 10*0.8)=8.0, 中性不放宽
     tp_short = rc.calculate_take_profit(
         asset='000002', price=10.0, position=-100,
         risk_metrics={'market_risk': {'volatility': 0.2, 'beta': 1.0}})
-    assert tp_short == pytest.approx(8.4)
+    assert tp_short == pytest.approx(8.0)
+    assert tp_short < 10.0  # 空头止盈在现价下方
 
 
 def test_e_take_profit_trigger_direction():

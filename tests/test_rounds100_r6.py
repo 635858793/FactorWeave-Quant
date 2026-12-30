@@ -22,6 +22,36 @@ def _svc():
     svc._plugin_factories = {'factorweave': object}
     svc._backtest_tasks = {}
     svc._optimization_tasks = {}
+    # R8: 配置持久化失败不再假成功, 裸 svc 须注入真 sqlite 替身 DB
+    # (此前靠 DB 失败被吞才通过)。表首列 owner_id 与现行 schema 一致。
+    import sqlite3
+    from contextlib import contextmanager
+    _raw = sqlite3.connect(":memory:")
+    _raw.execute(
+        "CREATE TABLE strategy_configs (owner_id TEXT NOT NULL DEFAULT '',"
+        "strategy_id TEXT NOT NULL, plugin_type TEXT NOT NULL,"
+        "parameters TEXT NOT NULL, enabled BOOLEAN DEFAULT TRUE,"
+        "created_at TEXT, updated_at TEXT, metadata TEXT DEFAULT '{}',"
+        "PRIMARY KEY (owner_id, strategy_id))")
+    _raw.execute(
+        "CREATE TABLE strategies (id TEXT, name TEXT, strategy_type TEXT,"
+        "version TEXT, author TEXT, description TEXT, category TEXT,"
+        "created_at TEXT, updated_at TEXT, is_active INTEGER,"
+        "metadata TEXT, class_path TEXT)")
+
+    class _Conn:
+        def execute(self, sql, params=None):
+            cur = _raw.execute(sql, params or ())
+            return cur.fetchall() if sql.strip().upper().startswith("SELECT") else None
+        def commit(self): _raw.commit()
+        def rollback(self): _raw.rollback()
+
+    class _DB:
+        @contextmanager
+        def get_connection(self, pool_name="strategy_sqlite"):
+            yield _Conn()
+
+    svc._database_service = _DB()
     return svc
 
 
@@ -112,6 +142,7 @@ def test_r6_tenancy_reserved_refund_identity():
 
 
 def test_r6_security_error_shapes_and_legacy_exempt():
+    # 注: legacy 默认非 admin/正常计量已改, 见 test_api_tenant_r8; 此处只验错误形状
     from core.api_security import SecurityMiddleware as SM
     assert SM._is_error_payload(b'{"error": "boom"}')
     assert SM._is_error_payload(b'{"status": "degraded"}')

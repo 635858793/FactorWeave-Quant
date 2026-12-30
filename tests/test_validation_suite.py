@@ -537,7 +537,7 @@ class TestOrderExecutorInitialization(ValidationTestFixture):
         result = mock_interface.submit_order(order)
 
         assert result is not None, "订单提交结果为空"
-        assert result.status.value == 'success', f"订单提交状态错误: {result.status}"
+        assert result.status.value == 'simulated', f"模拟接口须明示simulated而非success: {result.status}"
         assert result.exchange_order_id is not None, "交易所订单 ID 为空"
 
         logger.info(f"✓ MockTradingInterface 提交订单成功: {result.exchange_order_id}")
