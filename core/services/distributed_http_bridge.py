@@ -36,7 +36,29 @@ def _assert_node_url_safe(url: str) -> bool:
     _uv_assert(url, dns_resolve=False, mode="lan_ok")
     return True
 
-from distributed_node.api.models import TaskType, TaskRequest, TaskResult, NodeHealth
+from distributed_node.api.models import (
+    TaskType, TaskRequest, TaskResult, NodeHealth, TaskStatus)
+
+
+def _downgrade_if_not_saved(result: TaskResult) -> TaskResult:
+    """saved_to_db=False 不得报 completed (R8): 数据没落库就是没完成。
+    内层 status 同步改 failed, 保留其余结果供排查。"""
+    if isinstance(result.result, dict) and result.result.get("saved_to_db") is False \
+            and result.status == TaskStatus.COMPLETED:
+        result.status = TaskStatus.FAILED
+        result.error = result.error or "saved_to_db=False: data not persisted"
+        result.result["status"] = "failed"
+        result.result["error"] = result.result.get("error") or result.error
+    return result
+
+
+class RemoteNotAcceptedError(RuntimeError):
+    """远程未接单 (无节点/配置错误/选节点失败): 可安全本地执行。"""
+
+
+class RemoteResultUnknownError(RuntimeError):
+    """已向节点发出执行请求但结果未知 (超时/断连/轮询失败):
+    节点可能已接单执行, 本地重跑会双跑, 必须如实报失败待核。"""
 
 
 class DistributedHTTPBridge:
@@ -50,9 +72,10 @@ class DistributedHTTPBridge:
         self.http_client: Optional[httpx.AsyncClient] = None
         self.available_nodes: Dict[str, Dict[str, Any]] = {}
         self.node_health_cache: Dict[str, NodeHealth] = {}
+        self._health_inflight: Dict[str, asyncio.Task] = {}
 
         if HTTP_AVAILABLE:
-            self.http_client = httpx.AsyncClient(timeout=300.0)
+            self.http_client = httpx.AsyncClient(timeout=300.0, follow_redirects=False)
             logger.info("HTTP桥接器初始化成功")
         else:
             logger.warning("HTTP桥接器以本地模式运行")
@@ -91,8 +114,16 @@ class DistributedHTTPBridge:
                 return await self._execute_distributed(
                     task_id, task_type, task_data, priority, timeout
                 )
+            except RemoteResultUnknownError as e:
+                # 已接单/结果未知: 不本地重跑 (双跑), 如实失败
+                logger.error(f"远程结果未知, 不本地重跑: {e}")
+                return TaskResult(
+                    task_id=task_id, status=TaskStatus.FAILED,
+                    result={'status': 'failed', 'result_unknown': True},
+                    error=f"remote result unknown: {e}",
+                    started_at=datetime.now(), completed_at=datetime.now())
             except Exception as e:
-                logger.warning(f"分布式执行失败，切换到本地执行: {e}")
+                logger.warning(f"分布式未接单 ({e})，切换到本地执行")
                 return await self._execute_locally(task_id, task_type, task_data, timeout)
         else:
             logger.info("无可用节点，使用本地执行")
@@ -128,6 +159,29 @@ class DistributedHTTPBridge:
         return await self._execute_on_single_node(
             task_id, task_type, task_data, priority, timeout
         )
+
+    def _save_kdata_to_db(self, kdata: list, symbols: list) -> bool:
+        """主系统统一保存节点返回的 kdata; 无数据/保存失败/异常一律 False。"""
+        if not kdata:
+            return False
+        try:
+            from core.asset_database_manager import (
+                get_asset_separated_database_manager, AssetType, DataType)
+            import pandas as pd
+            combined_data = pd.DataFrame(kdata)
+            asset_manager = get_asset_separated_database_manager()
+            success = asset_manager.store_standardized_data(
+                data=combined_data,
+                asset_type=AssetType.STOCK_A,
+                data_type=DataType.HISTORICAL_KLINE)
+            if success:
+                logger.info(f"主系统已保存数据: {len(combined_data)}条记录")
+            else:
+                logger.error("主系统数据保存失败")
+            return bool(success)
+        except Exception as e:
+            logger.error(f"主系统保存数据异常: {e}")
+            return False
 
     async def _execute_split_task(self,
                                   task_id: str,
@@ -180,55 +234,27 @@ class DistributedHTTPBridge:
             if isinstance(result, Exception):
                 logger.error(f"子任务 {i} 失败: {result}")
                 failed_nodes.append(i)
-            elif result.status == "completed":
+            else:
+                if result.status != "completed":
+                    failed_nodes.append(i)
                 if result.result:
                     total_imported += result.result.get("imported_count", 0)
                     total_records += result.result.get("total_records", 0)
-
-                    # 收集节点返回的数据
+                    # 部分失败 (degraded->failed) 也保存已到手数据, 不因
+                    # 外层失败把 kdata 一起丢掉; 总状态仍如实报 failed。
                     node_kdata = result.result.get("kdata", [])
                     if node_kdata:
                         all_kdata.extend(node_kdata)
-            else:
-                failed_nodes.append(i)
 
         # 关键：主系统统一保存所有节点返回的数据
-        saved_to_db = False
-        if all_kdata:
-            try:
-                logger.info(f"主系统开始保存{len(all_kdata)}条记录到数据库...")
+        saved_to_db = self._save_kdata_to_db(all_kdata, symbols)
 
-                from core.asset_database_manager import get_asset_separated_database_manager, AssetType, DataType
-                import pandas as pd
-
-                # 转换为DataFrame
-                combined_data = pd.DataFrame(all_kdata)
-
-                # 确定资产类型
-                first_symbol = symbols[0]
-                asset_type = AssetType.STOCK_A if str(first_symbol).endswith(('.SZ', '.SH')) else AssetType.STOCK_A
-
-                # 保存到主系统数据库
-                asset_manager = get_asset_separated_database_manager()
-                success = asset_manager.store_standardized_data(
-                    data=combined_data,
-                    asset_type=asset_type,
-                    data_type=DataType.HISTORICAL_KLINE
-                )
-
-                if success:
-                    saved_to_db = True
-                    logger.info(f"主系统已保存数据: {asset_type.value}, {len(combined_data)}条记录")
-                else:
-                    logger.error(f"❌ 主系统数据保存失败")
-
-            except Exception as e:
-                logger.error(f"❌ 主系统保存数据异常: {e}")
-
-        # 构建合并结果
+        # 任一节点失败或数据未落库 => failed, 不报 completed
+        # (旧 "partial_completed" 不在 TaskStatus 枚举内, 构造即抛错)。
+        overall_ok = not failed_nodes and saved_to_db
         merged_result = TaskResult(
             task_id=task_id,
-            status="completed" if not failed_nodes else "partial_completed",
+            status=TaskStatus.COMPLETED if overall_ok else TaskStatus.FAILED,
             result={
                 "task_type": "data_import",
                 "symbols_count": len(symbols),
@@ -238,9 +264,11 @@ class DistributedHTTPBridge:
                 "distributed": True,
                 "nodes_used": len(sub_tasks),
                 "failed_nodes": len(failed_nodes),
-                "saved_to_db": saved_to_db,  # 标记数据是否已保存
-                "status": "completed"
+                "saved_to_db": saved_to_db,
+                "status": "completed" if overall_ok else "failed",
             },
+            error=None if overall_ok else (
+                f"failed_nodes={len(failed_nodes)} saved_to_db={saved_to_db}"),
             started_at=datetime.now(),
             completed_at=datetime.now(),
             execution_time=0.0
@@ -275,25 +303,22 @@ class DistributedHTTPBridge:
 
         try:
             _assert_node_url_safe(url)
+            headers = self._headers(node)
+        except Exception as e:
+            raise RemoteNotAcceptedError(str(e)) from e
+        try:
             response = await self.http_client.post(
-                url,
-                json=task_request.dict(),
-                headers=self._headers(node),
-                timeout=timeout
-            )
+                url, json=task_request.dict(), headers=headers,
+                timeout=timeout)
             response.raise_for_status()
-
-            # 等待任务完成
             task_result = await self._wait_for_task_completion(
-                node, task_id, timeout
-            )
-
+                node, task_id, timeout)
             logger.info(f"任务 {task_id} 在节点 {node['node_id']} 上完成")
             return task_result
-
         except Exception as e:
-            logger.error(f"节点 {node['node_id']} 执行失败: {e}")
-            raise
+            # POST 已发出: 节点可能已接单, 结果未知
+            raise RemoteResultUnknownError(
+                f"node {node['node_id']}: {e}") from e
 
     async def _execute_on_single_node(self,
                                       task_id: str,
@@ -306,7 +331,7 @@ class DistributedHTTPBridge:
         node = await self._select_best_node()
 
         if not node:
-            raise Exception("没有可用节点")
+            raise RemoteNotAcceptedError("没有可用节点")
 
         logger.info(f"选择节点 {node['node_id']} 执行任务 {task_id}")
 
@@ -324,25 +349,31 @@ class DistributedHTTPBridge:
 
         try:
             _assert_node_url_safe(url)
+            headers = self._headers(node)
+        except Exception as e:
+            raise RemoteNotAcceptedError(str(e)) from e
+        try:
             response = await self.http_client.post(
-                url,
-                json=task_request.dict(),
-                headers=self._headers(node),
-                timeout=timeout
-            )
+                url, json=task_request.dict(), headers=headers,
+                timeout=timeout)
             response.raise_for_status()
-
-            # 等待任务完成
             task_result = await self._wait_for_task_completion(
-                node, task_id, timeout
-            )
+                node, task_id, timeout)
 
-            logger.info(f"任务 {task_id} 在节点 {node['node_id']} 上完成")
+            # data_import 单节点路径同样要落库 (旧实现 kdata 直接丢弃
+            # 还报 completed); 未落库降级 failed。
+            if task_type == "data_import" and isinstance(task_result.result, dict):
+                kdata = task_result.result.get("kdata", [])
+                task_result.result["saved_to_db"] = self._save_kdata_to_db(
+                    kdata, task_data.get("symbols", []))
+                _downgrade_if_not_saved(task_result)
+
+            logger.info(f"任务 {task_id} 在节点 {node['node_id']} 上完成: {task_result.status}")
             return task_result
 
         except Exception as e:
-            logger.error(f"HTTP调用失败: {e}")
-            raise
+            logger.error(f"HTTP调用失败 (结果未知): {e}")
+            raise RemoteResultUnknownError(str(e)) from e
 
     async def _wait_for_task_completion(self,
                                         node: Dict[str, Any],
@@ -400,38 +431,11 @@ class DistributedHTTPBridge:
                 result.result['distributed'] = False  # R5: 本地降级标注
                 result.result['degraded'] = True
             # 本地执行时也需要保存数据到主系统数据库
-            if task_type == "data_import" and result.result:
+            if task_type == "data_import" and isinstance(result.result, dict):
                 kdata = result.result.get("kdata", [])
-                if kdata:
-                    try:
-                        logger.info(f"本地执行：保存{len(kdata)}条记录到数据库...")
-
-                        from core.asset_database_manager import get_asset_separated_database_manager, AssetType, DataType
-                        import pandas as pd
-
-                        combined_data = pd.DataFrame(kdata)
-
-                        symbols = task_data.get("symbols", [])
-                        if symbols:
-                            first_symbol = symbols[0]
-                            asset_type = AssetType.STOCK_A if str(first_symbol).endswith(('.SZ', '.SH')) else AssetType.STOCK_A
-
-                            asset_manager = get_asset_separated_database_manager()
-                            success = asset_manager.store_standardized_data(
-                                data=combined_data,
-                                asset_type=asset_type,
-                                data_type=DataType.HISTORICAL_KLINE
-                            )
-
-                            if success:
-                                result.result["saved_to_db"] = True
-                                logger.info(f"本地执行：数据已保存: {len(combined_data)}条记录")
-                            else:
-                                result.result["saved_to_db"] = False
-                                logger.error(f"❌ 本地执行：数据保存失败")
-                    except Exception as e:
-                        logger.error(f"❌ 本地执行保存数据异常: {e}")
-                        result.result["saved_to_db"] = False
+                result.result["saved_to_db"] = self._save_kdata_to_db(
+                    kdata, task_data.get("symbols", []))
+                _downgrade_if_not_saved(result)
 
             logger.info(f"本地任务完成: {task_id}")
             return result
@@ -447,7 +451,9 @@ class DistributedHTTPBridge:
         best_node = None
         best_score = -1
 
-        for node_id, node in self.available_nodes.items():
+        # 快照迭代: _get_node_health 失败会删 available_nodes,
+        # 旧实现迭代中删字典抛 RuntimeError
+        for node_id, node in list(self.available_nodes.items()):
             # 获取节点健康状态
             health = await self._get_node_health(node)
 
@@ -465,7 +471,20 @@ class DistributedHTTPBridge:
         return best_node
 
     async def _get_node_health(self, node: Dict[str, Any]) -> Optional[NodeHealth]:
-        """获取节点健康状态"""
+        """获取节点健康状态 (同节点并发探测单飞合并)。"""
+        node_id = node['node_id']
+        inflight = self._health_inflight.get(node_id)
+        if inflight is not None and not inflight.done():
+            return await inflight
+        task = asyncio.ensure_future(self._probe_node_health(node))
+        self._health_inflight[node_id] = task
+        try:
+            return await task
+        finally:
+            if self._health_inflight.get(node_id) is task:
+                del self._health_inflight[node_id]
+
+    async def _probe_node_health(self, node: Dict[str, Any]) -> Optional[NodeHealth]:
         node_id = node['node_id']
 
         # 检查缓存（30秒有效期）

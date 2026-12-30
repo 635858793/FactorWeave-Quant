@@ -337,8 +337,8 @@ class AISelectionRiskControlService:
                 'overfitting_risk_score': 0.7,
                 'bias_risk_score': 0.7,
                 'data_quality_risk_score': 0.6,
-                'portfolio_var': -0.1,
-                'portfolio_cvar': -0.15,
+                'portfolio_var': 0.10,
+                'portfolio_cvar': 0.15,
                 'maximum_drawdown': 0.2
             }
         elif self._risk_control_level == RiskControlLevel.STANDARD:
@@ -351,8 +351,8 @@ class AISelectionRiskControlService:
                 'overfitting_risk_score': 0.6,
                 'bias_risk_score': 0.6,
                 'data_quality_risk_score': 0.5,
-                'portfolio_var': -0.08,
-                'portfolio_cvar': -0.12,
+                'portfolio_var': 0.08,
+                'portfolio_cvar': 0.12,
                 'maximum_drawdown': 0.15
             }
         elif self._risk_control_level == RiskControlLevel.ENHANCED:
@@ -365,8 +365,8 @@ class AISelectionRiskControlService:
                 'overfitting_risk_score': 0.5,
                 'bias_risk_score': 0.5,
                 'data_quality_risk_score': 0.4,
-                'portfolio_var': -0.06,
-                'portfolio_cvar': -0.09,
+                'portfolio_var': 0.06,
+                'portfolio_cvar': 0.09,
                 'maximum_drawdown': 0.12
             }
         else:  # INSTITUTIONAL
@@ -379,8 +379,8 @@ class AISelectionRiskControlService:
                 'overfitting_risk_score': 0.4,
                 'bias_risk_score': 0.4,
                 'data_quality_risk_score': 0.3,
-                'portfolio_var': -0.04,
-                'portfolio_cvar': -0.06,
+                'portfolio_var': 0.04,
+                'portfolio_cvar': 0.06,
                 'maximum_drawdown': 0.08
             }
     
@@ -542,7 +542,7 @@ class AISelectionRiskControlService:
         """评估市场风险"""
         try:
             if not selected_stocks:
-                return 0.5  # 默认中等风险
+                return 1.0  # fail-closed (批次7: 旧版0.5中等风险可过阈值)  # 默认中等风险
             
             # 获取市场风险数据
             market_data = self._get_market_risk_data(selected_stocks)
@@ -578,7 +578,7 @@ class AISelectionRiskControlService:
             
         except Exception as e:
             logger.error(f"评估市场风险失败: {e}")
-            return 0.5  # 返回默认中等风险
+            return 1.0  # fail-closed (批次7: 旧版0.5中等风险可过阈值)  # 返回默认中等风险
     
     def _get_market_risk_data(self, selected_stocks: List[str]) -> List[Dict[str, Any]]:
         """获取市场风险数据"""
@@ -616,7 +616,7 @@ class AISelectionRiskControlService:
         """评估流动性风险"""
         try:
             if not selected_stocks:
-                return 0.5  # 默认中等风险
+                return 1.0  # fail-closed (批次7: 旧版0.5中等风险可过阈值)  # 默认中等风险
             
             # 获取流动性数据
             liquidity_data = self._get_liquidity_data(selected_stocks)
@@ -654,7 +654,7 @@ class AISelectionRiskControlService:
             
         except Exception as e:
             logger.error(f"评估流动性风险失败: {e}")
-            return 0.5  # 返回默认中等风险
+            return 1.0  # fail-closed (批次7: 旧版0.5中等风险可过阈值)  # 返回默认中等风险
     
     def _get_liquidity_data(self, selected_stocks: List[str]) -> List[Dict[str, Any]]:
         """获取流动性数据"""
@@ -691,7 +691,7 @@ class AISelectionRiskControlService:
         """评估集中度风险"""
         try:
             if not selected_stocks:
-                return 0.5  # 默认中等风险
+                return 1.0  # 空选股 fail-closed
             
             # 计算行业集中度风险
             sector_data = self._get_sector_data(selected_stocks)
@@ -708,18 +708,24 @@ class AISelectionRiskControlService:
                     # 使用赫芬达尔指数(HHI)衡量集中度
                     sector_concentration = sum(weight ** 2 for weight in sector_weights)
                 
-                # 单只股票集中度
-                if len(selected_stocks) > 0:
-                    single_stock_concentration = 1.0 / len(selected_stocks)
-            
-            # 综合集中度风险
-            concentration_risk = (sector_concentration * 0.7 + (1.0 - single_stock_concentration) * 0.3)
+            # 单只股票集中度 (等权 1/n): 持仓越多越分散
+            single_stock_concentration = 1.0 / len(selected_stocks)
+
+            # 综合集中度风险 (批次7: 旧版 (1-1/n) 方向反了,
+            # 股票越多集中度风险反而越高)
+            if sector_data:
+                concentration_risk = (sector_concentration * 0.7
+                                      + single_stock_concentration * 0.3)
+            else:
+                # 行业数据缺失: 只按单股集中度并放大到同量纲, 明示未核验
+                logger.warning("行业数据缺失, 集中度仅按单股权重估算")
+                concentration_risk = single_stock_concentration
             
             return min(1.0, concentration_risk)
             
         except Exception as e:
             logger.error(f"评估集中度风险失败: {e}")
-            return 0.5  # 返回默认中等风险
+            return 1.0  # fail-closed (批次7: 旧版0.5中等风险可过阈值)  # 返回默认中等风险
     
     def _get_sector_data(self, selected_stocks: List[str]) -> List[Dict[str, Any]]:
         """获取行业分布数据"""
@@ -784,7 +790,7 @@ class AISelectionRiskControlService:
             
         except Exception as e:
             logger.error(f"评估模型风险失败: {e}")
-            return 0.5  # 返回默认中等风险
+            return 1.0  # fail-closed (批次7: 旧版0.5中等风险可过阈值)  # 返回默认中等风险
     
     def _calculate_criteria_complexity(self, selection_criteria: StockSelectionCriteria) -> float:
         """计算选股标准的复杂性"""
@@ -812,14 +818,14 @@ class AISelectionRiskControlService:
             
         except Exception as e:
             logger.error(f"计算选股标准复杂性失败: {e}")
-            return 0.5  # 返回默认中等复杂性
+            return 1.0  # fail-closed (批次7: 旧版0.5中等风险可过阈值)  # 返回默认中等复杂性
     
     def _assess_overfitting_risk(self, strategy: SelectionStrategy, 
                                  selected_stocks: List[str]) -> float:
         """评估过拟合风险"""
         try:
             if not selected_stocks:
-                return 0.5  # 默认中等风险
+                return 1.0  # fail-closed (批次7: 旧版0.5中等风险可过阈值)  # 默认中等风险
             
             # 样本数量与特征数量的比例
             # 假设特征数量约为策略相关参数数量
@@ -846,14 +852,14 @@ class AISelectionRiskControlService:
             
         except Exception as e:
             logger.error(f"评估过拟合风险失败: {e}")
-            return 0.5  # 返回默认中等风险
+            return 1.0  # fail-closed (批次7: 旧版0.5中等风险可过阈值)  # 返回默认中等风险
     
     def _assess_bias_risk(self, selected_stocks: List[str], 
                           user_profile: Optional[InvestmentProfile]) -> float:
         """评估偏见风险"""
         try:
             if not selected_stocks:
-                return 0.5  # 默认中等风险
+                return 1.0  # fail-closed (批次7: 旧版0.5中等风险可过阈值)  # 默认中等风险
             
             bias_indicators = []
             
@@ -891,7 +897,7 @@ class AISelectionRiskControlService:
             
         except Exception as e:
             logger.error(f"评估偏见风险失败: {e}")
-            return 0.5  # 返回默认中等风险
+            return 1.0  # fail-closed (批次7: 旧版0.5中等风险可过阈值)  # 返回默认中等风险
     
     def _get_market_cap_data(self, selected_stocks: List[str]) -> List[Dict[str, Any]]:
         """获取市值数据"""
@@ -948,7 +954,7 @@ class AISelectionRiskControlService:
             
         except Exception as e:
             logger.error(f"评估偏好偏见失败: {e}")
-            return 0.5  # 返回默认中等偏见
+            return 1.0  # fail-closed (批次7: 旧版0.5中等风险可过阈值)  # 返回默认中等偏见
     
     def _check_style_based_selection(self, selected_stocks: List[str], 
                                     investment_style: str) -> float:
@@ -965,7 +971,7 @@ class AISelectionRiskControlService:
             results = self._database_service.execute_query(query, selected_stocks)
             
             if not results:
-                return 0.5
+                return 1.0  # fail-closed (批次7: 旧版0.5中等风险可过阈值)
             
             # 计算风格匹配度
             style_matches = sum(1 for row in results if row[1] == investment_style)
@@ -978,7 +984,7 @@ class AISelectionRiskControlService:
             
         except Exception as e:
             logger.error(f"检查基于风格的选股偏见失败: {e}")
-            return 0.5
+            return 1.0  # fail-closed (批次7: 旧版0.5中等风险可过阈值)
     
     def _check_risk_based_selection(self, selected_stocks: List[str], 
                                    risk_tolerance: str) -> float:
@@ -996,7 +1002,7 @@ class AISelectionRiskControlService:
             results = self._database_service.execute_query(query, selected_stocks)
             
             if not results:
-                return 0.5
+                return 1.0  # fail-closed (批次7: 旧版0.5中等风险可过阈值)
             
             # 基于风险偏好分类
             risk_profiles = {
@@ -1019,14 +1025,14 @@ class AISelectionRiskControlService:
             
         except Exception as e:
             logger.error(f"检查基于风险的选股偏见失败: {e}")
-            return 0.5
+            return 1.0  # fail-closed (批次7: 旧版0.5中等风险可过阈值)
     
     def _check_sector_based_selection(self, selected_stocks: List[str], 
                                      preferred_sectors: List[str]) -> float:
         """检查基于行业的选股偏见"""
         try:
             if not preferred_sectors:
-                return 0.5
+                return 1.0  # fail-closed (批次7: 旧版0.5中等风险可过阈值)
             
             # 获取股票行业数据
             placeholders = ','.join(['?' for _ in selected_stocks])
@@ -1039,7 +1045,7 @@ class AISelectionRiskControlService:
             results = self._database_service.execute_query(query, selected_stocks)
             
             if not results:
-                return 0.5
+                return 1.0  # fail-closed (批次7: 旧版0.5中等风险可过阈值)
             
             # 计算偏好行业匹配度
             sector_matches = sum(1 for row in results if row[1] in preferred_sectors)
@@ -1052,14 +1058,14 @@ class AISelectionRiskControlService:
             
         except Exception as e:
             logger.error(f"检查基于行业的选股偏见失败: {e}")
-            return 0.5
+            return 1.0  # fail-closed (批次7: 旧版0.5中等风险可过阈值)
     
     def _assess_data_quality_risk(self, selected_stocks: List[str], 
                                   selection_criteria: StockSelectionCriteria) -> float:
         """评估数据质量风险"""
         try:
             if not selected_stocks:
-                return 0.5  # 默认中等风险
+                return 1.0  # fail-closed (批次7: 旧版0.5中等风险可过阈值)  # 默认中等风险
             
             # 检查数据完整性和质量
             data_quality_issues = 0
@@ -1095,13 +1101,13 @@ class AISelectionRiskControlService:
             
         except Exception as e:
             logger.error(f"评估数据质量风险失败: {e}")
-            return 0.5  # 返回默认中等风险
+            return 1.0  # fail-closed (批次7: 旧版0.5中等风险可过阈值)  # 返回默认中等风险
     
     def _check_price_data_completeness(self, selected_stocks: List[str]) -> float:
         """检查价格数据完整性"""
         try:
             if not self._database_service or not selected_stocks:
-                return 0.5
+                return 1.0  # fail-closed (批次7: 旧版0.5中等风险可过阈值)
             
             # 检查最近30天价格数据完整性
             end_date = datetime.now()
@@ -1137,13 +1143,13 @@ class AISelectionRiskControlService:
             
         except Exception as e:
             logger.error(f"检查价格数据完整性失败: {e}")
-            return 0.5
+            return 1.0  # fail-closed (批次7: 旧版0.5中等风险可过阈值)
     
     def _check_fundamental_data_completeness(self, selected_stocks: List[str]) -> float:
         """检查基本面数据完整性"""
         try:
             if not self._database_service or not selected_stocks:
-                return 0.5
+                return 1.0  # fail-closed (批次7: 旧版0.5中等风险可过阈值)
             
             # 检查关键基本面指标
             key_indicators = ['pe_ratio', 'pb_ratio', 'roe', 'debt_to_equity', 'revenue_growth']
@@ -1181,13 +1187,13 @@ class AISelectionRiskControlService:
             
         except Exception as e:
             logger.error(f"检查基本面数据完整性失败: {e}")
-            return 0.5
+            return 1.0  # fail-closed (批次7: 旧版0.5中等风险可过阈值)
     
     def _check_technical_data_completeness(self, selected_stocks: List[str]) -> float:
         """检查技术指标数据完整性"""
         try:
             if not self._database_service or not selected_stocks:
-                return 0.5
+                return 1.0  # fail-closed (批次7: 旧版0.5中等风险可过阈值)
             
             # 检查关键技术指标
             key_indicators = ['rsi', 'macd', 'bollinger_upper', 'bollinger_lower', 'moving_avg_20']
@@ -1225,13 +1231,13 @@ class AISelectionRiskControlService:
             
         except Exception as e:
             logger.error(f"检查技术指标数据完整性失败: {e}")
-            return 0.5
+            return 1.0  # fail-closed (批次7: 旧版0.5中等风险可过阈值)
     
     def _check_data_timeliness(self, selected_stocks: List[str]) -> float:
         """检查数据时效性"""
         try:
             if not self._database_service or not selected_stocks:
-                return 0.5
+                return 1.0  # fail-closed (批次7: 旧版0.5中等风险可过阈值)
             
             # 检查数据最新更新日期
             placeholders = ','.join(['?' for _ in selected_stocks])
@@ -1264,159 +1270,109 @@ class AISelectionRiskControlService:
             
         except Exception as e:
             logger.error(f"检查数据时效性失败: {e}")
-            return 0.5
+            return 1.0  # fail-closed (批次7: 旧版0.5中等风险可过阈值)
     
-    def _calculate_portfolio_var_cvar(self, selected_stocks: List[str]) -> Tuple[float, float]:
-        """计算组合VaR和条件VaR"""
+    def _aligned_price_frame(self, selected_stocks: List[str],
+                             days: int = 252):
+        """按日期对齐的价格宽表 (批次7: 旧版各股独立截断后按行号
+        拼接, 停牌/上市时间不同导致日期错位)。只保留全部股票
+        都有价格的共同日期。无数据返回 None。"""
+        if not self._database_service or not selected_stocks:
+            return None
+        end_date = datetime.now()
+        start_date = end_date - timedelta(days=days * 2)
+        placeholders = ','.join(['?' for _ in selected_stocks])
+        query = f"""
+        SELECT symbol, date, close
+        FROM daily_price_data
+        WHERE symbol IN ({placeholders})
+        AND date BETWEEN ? AND ?
+        ORDER BY date
+        """
+        results = self._database_service.execute_query(
+            query,
+            selected_stocks + [start_date.strftime('%Y-%m-%d'),
+                               end_date.strftime('%Y-%m-%d')])
+        if not results:
+            return None
+        df = pd.DataFrame(results, columns=['symbol', 'date', 'close'])
+        df['date'] = pd.to_datetime(df['date'])
+        wide = df.pivot_table(index='date', columns='symbol',
+                              values='close', aggfunc='last')
+        wide = wide.reindex(columns=selected_stocks).dropna(how='any')
+        if wide.empty:
+            return None
+        return wide.tail(days + 1)
+
+    def _calculate_portfolio_var_cvar(self, selected_stocks: List[str]):
+        """组合 VaR/CVaR (有符号损失, 正=损失)。
+
+        批次7: 旧版 len(returns_data) 数的是股票只数, <30 只
+        几乎恒返回编造的 -5%/-7%。现要求共同日期对齐后
+        >=30 个组合收益观测, 不足返回 (None, None) 明示不可用。
+        """
         try:
             if not selected_stocks:
-                return 0.0, 0.0
-            
-            # 获取历史收益率数据
-            returns_data = self._get_historical_returns(selected_stocks)
-            
-            if not returns_data or len(returns_data) < 30:
-                # 数据不足，返回默认值
-                return -0.05, -0.07
-            
-            # 计算组合收益率（等权重）
-            returns_df = pd.DataFrame(returns_data)
-            portfolio_returns = returns_df.mean(axis=1)
-            
-            # 计算VaR (95%置信水平)
-            var_95 = np.percentile(portfolio_returns, 5)
-            
-            # 计算条件VaR (CVaR)
-            var_95_value = np.percentile(portfolio_returns, 5)
-            cvar_95 = portfolio_returns[portfolio_returns <= var_95_value].mean()
-            
-            return var_95, cvar_95
-            
+                return None, None
+            wide = self._aligned_price_frame(selected_stocks)
+            if wide is None or len(wide) < 31:
+                return None, None
+            portfolio_returns = wide.pct_change().dropna().mean(axis=1)
+            if len(portfolio_returns) < 30:
+                return None, None
+            var_q = float(np.percentile(portfolio_returns, 5))
+            tail = portfolio_returns[portfolio_returns <= var_q]
+            cvar_q = float(tail.mean()) if len(tail) else var_q
+            return -var_q, -cvar_q
         except Exception as e:
             logger.error(f"计算组合VaR和条件VaR失败: {e}")
-            return -0.05, -0.07  # 返回默认值
-    
-    def _get_historical_returns(self, selected_stocks: List[str], 
+            return None, None
+
+    def _get_historical_returns(self, selected_stocks: List[str],
                                days: int = 252) -> Dict[str, List[float]]:
-        """获取历史收益率数据"""
+        """日期对齐后的各股收益率 (共同日期)。"""
         try:
-            if not self._database_service or not selected_stocks:
+            wide = self._aligned_price_frame(selected_stocks, days)
+            if wide is None or len(wide) < 2:
                 return {}
-            
-            # 获取最近N天的价格数据
-            end_date = datetime.now()
-            start_date = end_date - timedelta(days=days * 2)  # 获取更多数据以计算收益率
-            
-            placeholders = ','.join(['?' for _ in selected_stocks])
-            query = f"""
-            SELECT symbol, date, close
-            FROM daily_price_data
-            WHERE symbol IN ({placeholders})
-            AND date BETWEEN ? AND ?
-            ORDER BY symbol, date
-            """
-            
-            results = self._database_service.execute_query(
-                query, 
-                selected_stocks + [start_date.strftime('%Y-%m-%d'), end_date.strftime('%Y-%m-%d')]
-            )
-            
-            if not results:
-                return {}
-            
-            # 转换为DataFrame
-            df = pd.DataFrame(results, columns=['symbol', 'date', 'close'])
-            df['date'] = pd.to_datetime(df['date'])
-            
-            # 计算收益率
-            returns_data = {}
-            for symbol in selected_stocks:
-                symbol_data = df[df['symbol'] == symbol].sort_values('date')
-                if len(symbol_data) > 1:
-                    prices = symbol_data['close'].values
-                    returns = np.diff(prices) / prices[:-1]
-                    # 只取最近N天的收益率
-                    returns_data[symbol] = returns[-days:].tolist()
-            
-            return returns_data
-            
+            rets = wide.pct_change().dropna()
+            return {c: rets[c].tolist() for c in rets.columns}
         except Exception as e:
             logger.error(f"获取历史收益率数据失败: {e}")
             return {}
-    
-    def _calculate_maximum_drawdown(self, selected_stocks: List[str]) -> float:
-        """计算最大回撤"""
+
+    def _calculate_maximum_drawdown(self, selected_stocks: List[str]):
+        """等权组合最大回撤 (正数)。批次7: 旧版对原始价格取均值,
+        高价股主导组合; 现用对齐收益复利净值。数据不足返回 None。"""
         try:
             if not selected_stocks:
-                return 0.0
-            
-            # 获取历史价格数据
-            prices_data = self._get_historical_prices(selected_stocks)
-            
-            if not prices_data:
-                return 0.0
-            
-            # 计算组合价格（等权重）
-            prices_df = pd.DataFrame(prices_data)
-            portfolio_prices = prices_df.mean(axis=1)
-            
-            # 计算最大回撤
-            cumulative = (1 + portfolio_prices.pct_change()).cumprod()
-            running_max = cumulative.expanding().max()
+                return None
+            wide = self._aligned_price_frame(selected_stocks)
+            if wide is None or len(wide) < 31:
+                return None
+            portfolio_returns = wide.pct_change().dropna().mean(axis=1)
+            if len(portfolio_returns) < 30:
+                return None
+            cumulative = (1 + portfolio_returns).cumprod()
+            running_max = cumulative.expanding().max().clip(lower=1.0)
             drawdown = (cumulative - running_max) / running_max
-            max_drawdown = abs(drawdown.min())
-            
-            return max_drawdown
-            
+            return float(abs(drawdown.min()))
         except Exception as e:
             logger.error(f"计算最大回撤失败: {e}")
-            return 0.1  # 返回默认值
-    
-    def _get_historical_prices(self, selected_stocks: List[str], 
+            return None
+
+    def _get_historical_prices(self, selected_stocks: List[str],
                                days: int = 252) -> Dict[str, List[float]]:
-        """获取历史价格数据"""
+        """日期对齐后的各股价格 (共同日期)。"""
         try:
-            if not self._database_service or not selected_stocks:
+            wide = self._aligned_price_frame(selected_stocks, days)
+            if wide is None:
                 return {}
-            
-            # 获取最近N天的价格数据
-            end_date = datetime.now()
-            start_date = end_date - timedelta(days=days * 2)
-            
-            placeholders = ','.join(['?' for _ in selected_stocks])
-            query = f"""
-            SELECT symbol, date, close
-            FROM daily_price_data
-            WHERE symbol IN ({placeholders})
-            AND date BETWEEN ? AND ?
-            ORDER BY symbol, date
-            """
-            
-            results = self._database_service.execute_query(
-                query, 
-                selected_stocks + [start_date.strftime('%Y-%m-%d'), end_date.strftime('%Y-%m-%d')]
-            )
-            
-            if not results:
-                return {}
-            
-            # 转换为DataFrame
-            df = pd.DataFrame(results, columns=['symbol', 'date', 'close'])
-            df['date'] = pd.to_datetime(df['date'])
-            
-            # 转换为字典格式
-            prices_data = {}
-            for symbol in selected_stocks:
-                symbol_data = df[df['symbol'] == symbol].sort_values('date')
-                if len(symbol_data) > 0:
-                    prices_data[symbol] = symbol_data['close'].tolist()
-            
-            return prices_data
-            
+            return {c: wide[c].tolist() for c in wide.columns}
         except Exception as e:
             logger.error(f"获取历史价格数据失败: {e}")
             return {}
-    
+
     def _assess_correlation_risk(self, selected_stocks: List[str]) -> float:
         """评估相关性风险"""
         try:
@@ -1427,7 +1383,7 @@ class AISelectionRiskControlService:
             returns_data = self._get_historical_returns(selected_stocks)
             
             if not returns_data or len(returns_data) < 2:
-                return 0.5  # 数据不足，返回中等风险
+                return 1.0  # fail-closed (批次7: 旧版0.5中等风险可过阈值)  # 数据不足，返回中等风险
             
             # 计算相关性矩阵
             returns_df = pd.DataFrame(returns_data)
@@ -1439,7 +1395,7 @@ class AISelectionRiskControlService:
             correlations = correlation_matrix.where(mask).stack().values
             
             if len(correlations) == 0:
-                return 0.5
+                return 1.0  # fail-closed (批次7: 旧版0.5中等风险可过阈值)
             
             avg_correlation = np.mean(np.abs(correlations))
             
@@ -1448,14 +1404,14 @@ class AISelectionRiskControlService:
             
         except Exception as e:
             logger.error(f"评估相关性风险失败: {e}")
-            return 0.5  # 返回默认中等风险
+            return 1.0  # fail-closed (批次7: 旧版0.5中等风险可过阈值)  # 返回默认中等风险
     
     def _assess_personalization_appropriateness(self, user_profile: InvestmentProfile, 
                                                 selected_stocks: List[str]) -> float:
         """评估个性化适当性"""
         try:
             if not user_profile or not selected_stocks:
-                return 0.5
+                return 1.0  # fail-closed (批次7: 旧版0.5中等风险可过阈值)
             
             # 1. 风格适当性
             style_appropriateness = self._assess_style_appropriateness(user_profile, selected_stocks)
@@ -1481,14 +1437,14 @@ class AISelectionRiskControlService:
             
         except Exception as e:
             logger.error(f"评估个性化适当性失败: {e}")
-            return 0.5  # 返回默认中等适当性
+            return 1.0  # fail-closed (批次7: 旧版0.5中等风险可过阈值)  # 返回默认中等适当性
     
     def _assess_style_appropriateness(self, user_profile: InvestmentProfile, 
                                      selected_stocks: List[str]) -> float:
         """评估风格适当性"""
         try:
             if not user_profile.investment_style:
-                return 0.5
+                return 1.0  # fail-closed (批次7: 旧版0.5中等风险可过阈值)
             
             # 获取股票风格数据
             placeholders = ','.join(['?' for _ in selected_stocks])
@@ -1501,7 +1457,7 @@ class AISelectionRiskControlService:
             results = self._database_service.execute_query(query, selected_stocks)
             
             if not results:
-                return 0.5
+                return 1.0  # fail-closed (批次7: 旧版0.5中等风险可过阈值)
             
             # 计算风格匹配度
             style_matches = sum(1 for row in results if row[1] == user_profile.investment_style)
@@ -1513,20 +1469,20 @@ class AISelectionRiskControlService:
             elif style_match_ratio < 0.3:
                 return 0.3  # 匹配度过低
             elif style_match_ratio > 0.9:
-                return 0.5  # 匹配度过高，可能存在偏见
+                return 1.0  # fail-closed (批次7: 旧版0.5中等风险可过阈值)  # 匹配度过高，可能存在偏见
             else:
                 return style_match_ratio
             
         except Exception as e:
             logger.error(f"评估风格适当性失败: {e}")
-            return 0.5
+            return 1.0  # fail-closed (批次7: 旧版0.5中等风险可过阈值)
     
     def _assess_risk_appropriateness(self, user_profile: InvestmentProfile, 
                                     selected_stocks: List[str]) -> float:
         """评估风险适当性"""
         try:
             if not user_profile.risk_tolerance:
-                return 0.5
+                return 1.0  # fail-closed (批次7: 旧版0.5中等风险可过阈值)
             
             # 获取股票风险数据
             placeholders = ','.join(['?' for _ in selected_stocks])
@@ -1540,7 +1496,7 @@ class AISelectionRiskControlService:
             results = self._database_service.execute_query(query, selected_stocks)
             
             if not results:
-                return 0.5
+                return 1.0  # fail-closed (批次7: 旧版0.5中等风险可过阈值)
             
             # 定义风险偏好对应的风险参数
             risk_profiles = {
@@ -2399,7 +2355,7 @@ class AISelectionRiskControlService:
                     })
 
             # 基于VaR和CVaR生成建议
-            if risk_metrics.portfolio_var > 0.1:
+            if risk_metrics.portfolio_var is not None and risk_metrics.portfolio_var > 0.1:
                 recommendations.append({
                     'category': 'var_risk',
                     'priority': 'high',
@@ -2415,7 +2371,7 @@ class AISelectionRiskControlService:
                 })
 
             # 基于最大回撤生成建议
-            if risk_metrics.maximum_drawdown > 0.2:
+            if risk_metrics.maximum_drawdown is not None and risk_metrics.maximum_drawdown > 0.2:
                 recommendations.append({
                     'category': 'drawdown_risk',
                     'priority': 'high',

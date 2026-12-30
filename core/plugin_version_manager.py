@@ -12,6 +12,7 @@ from loguru import logger
 import json
 from pathlib import Path
 import re
+import threading
 
 class VersionComparison(Enum):
     """版本比较结果"""
@@ -127,10 +128,10 @@ class PluginVersionManager:
         self._versions: Dict[str, PluginVersion] = {}
         self._version_history: Dict[str, List[PluginVersion]] = {}
         self._conflicts: List[VersionConflict] = []
-        self._lock = object()
+        self._lock = threading.RLock()
         
-        self._storage_dir = storage_dir or Path(__file__).parent / ".plugin_versions"
-        self._storage_dir.mkdir(exist_ok=True)
+        self._storage_dir = Path(storage_dir) if storage_dir else Path(__file__).parent / ".plugin_versions"
+        self._storage_dir.mkdir(parents=True,exist_ok=True)
         
         self._load_versions_from_storage()
         logger.info("插件版本管理器初始化完成")
@@ -237,38 +238,21 @@ class PluginVersionManager:
         return results
     
     def rollback_version(self, plugin_name: str, target_version: str = None) -> Tuple[bool, str]:
-        """回滚插件版本
-        
-        Args:
-            plugin_name: 插件名称
-            target_version: 目标版本，如果为None则回滚到上一个版本
-            
-        Returns:
-            Tuple[bool, str]: (是否成功, 消息)
-        """
+        """回滚注册表版本(不冒充已替换插件文件/实例, 调用方须重载)。"""
         with self._lock:
-            if plugin_name not in self._version_history:
-                return False, f"插件 {plugin_name} 没有版本历史"
-            
-            history = self._version_history[plugin_name]
-            
+            history=self._version_history.get(plugin_name) or []
+            if not history: return False, f"插件 {plugin_name} 没有版本历史"
             if target_version:
-                for version in reversed(history):
-                    if version.version == target_version:
-                        self._versions[plugin_name] = version
-                        self._save_versions_to_storage()
-                        return True, f"插件 {plugin_name} 已回滚到版本 {target_version}"
-                
-                return False, f"插件 {plugin_name} 未找到版本 {target_version}"
+                idx=next((i for i in range(len(history)-1,-1,-1) if history[i].version==target_version),None)
+                if idx is None: return False, f"插件 {plugin_name} 未找到版本 {target_version}"
             else:
-                if len(history) < 2:
-                    return False, f"插件 {plugin_name} 没有可回滚的版本"
-                
-                previous_version = history[-2]
-                self._versions[plugin_name] = previous_version
-                self._save_versions_to_storage()
-                return True, f"插件 {plugin_name} 已回滚到版本 {previous_version.version}"
-    
+                idx=len(history)-1  # 旧版要求>=2且取[-2], 单历史必失败/多历史跳一版
+            target=history[idx]
+            self._versions[plugin_name]=target
+            self._version_history[plugin_name]=history[:idx]
+            self._save_versions_to_storage()
+            return True, f"插件 {plugin_name} 已回滚到版本 {target.version}(需重载插件生效)"
+
     def get_version_history(self, plugin_name: str) -> List[PluginVersion]:
         """获取插件版本历史
         
@@ -328,7 +312,7 @@ class PluginVersionManager:
         if not conflicting_version:
             return False, f"插件 {conflict.conflicting_plugin} 未安装"
         
-        return True, f"依赖冲突已记录，需要手动解决"
+        return False, "依赖冲突未解决，需要手动解决"
     
     def _check_conflicts(self, plugin_name: str):
         """检查插件冲突
@@ -433,8 +417,10 @@ class PluginVersionManager:
                 'last_updated': datetime.now().isoformat()
             }
             
-            with open(storage_file, 'w', encoding='utf-8') as f:
+            tmp=storage_file.with_suffix('.tmp')
+            with open(tmp, 'w', encoding='utf-8') as f:
                 json.dump(data, f, indent=2, ensure_ascii=False)
+            tmp.replace(storage_file)
             
             logger.debug("版本信息已保存到存储")
         except Exception as e:
@@ -488,7 +474,7 @@ class PluginVersionManager:
             
             logger.info(f"版本信息已导出到: {file_path}")
         except Exception as e:
-            logger.error(f"导出版本信息失败: {str(e)}")
+            logger.error(f"导出版本信息失败: {str(e)}"); raise
     
     def clear_history(self, plugin_name: str = None):
         """清空版本历史

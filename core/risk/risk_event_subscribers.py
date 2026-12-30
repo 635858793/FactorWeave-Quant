@@ -108,8 +108,10 @@ class RiskEventSubscriber:
         executor = self._resolve_executor()
         if executor is not None:
             try:
-                executor.halt_trading(reason=f"停止交易事件 (duration={getattr(event, 'duration_minutes', 30)}min)")
-                logger.critical("已执行风控响应: 熔断所有新订单")
+                executor.halt_trading(
+                    reason=f"停止交易事件 (duration={getattr(event, 'duration_minutes', 30)}min)",
+                    duration_minutes=getattr(event, 'duration_minutes', 30))
+                logger.critical("已执行风控响应: 熔断开仓(平仓豁免), 到期自动恢复")
             except Exception as e:
                 logger.error(f"风控熔断执行失败: {e}")
         else:
@@ -131,9 +133,17 @@ class RiskEventSubscriber:
         executor = self._resolve_executor()
         if executor is not None:
             try:
-                executor.halt_trading(reason="紧急平仓事件")
+                executor.halt_trading(
+                    reason="紧急平仓事件",
+                    duration_minutes=getattr(event, 'duration_minutes', None))
             except Exception as e:
                 logger.error(f"风控熔断执行失败: {e}")
+            # 批次7: 紧急平仓必须真生成平仓单, 旧版只撤单不卖
+            try:
+                result = executor.emergency_liquidate(reason="紧急平仓事件")
+                logger.critical(f"紧急平仓单已生成: {result}")
+            except Exception as e:
+                logger.critical(f"紧急平仓单生成失败: {e}")
 
     def _resolve_executor(self):
         """防御式解析 OrderExecutor（未注册/不可用时返回 None）"""

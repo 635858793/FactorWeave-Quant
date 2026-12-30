@@ -363,8 +363,10 @@ class PluginManager:
 
                     # 尝试加载插件实例（如果路径存在）
                     try:
-                        self._load_plugin_instance(plugin_name, plugin_info)
-                        enabled_count += 1
+                        if self._load_plugin_instance(plugin_name, plugin_info):
+                            enabled_count += 1
+                        else:
+                            plugin_info.status = PluginStatus.ERROR
                     except Exception as e:
                         logger.warning(f" 加载插件实例失败 {plugin_name}: {e}")
 
@@ -377,71 +379,19 @@ class PluginManager:
             logger.error(f" 从数据库加载插件失败: {e}")
 
     def _load_plugin_instance(self, plugin_name: str, plugin_info: PluginInfo):
-        """加载插件实例"""
+        """加载真实插件实例; 失败返回 False, 不再造虚拟实例冒充成功。"""
         try:
-            # 对于数据源插件，尝试加载真实的插件实例
-            if self._should_load_real_plugin_instance(plugin_name):
-                real_instance = self._load_real_plugin_instance(plugin_name)
-                if real_instance:
-                    self.plugin_instances[plugin_name] = real_instance
-                    logger.info(f" 加载真实插件实例成功: {plugin_name}")
-                    return True
-                else:
-                    logger.warning(f" 加载真实插件实例失败，使用虚拟实例: {plugin_name}")
-
-            # 对于情绪数据源插件，创建虚拟实例
-            if 'sentiment_data_sources' in plugin_name:
-                # 创建一个简单的插件实例对象
-                class VirtualSentimentPlugin:
-                    def __init__(self, name, info):
-                        self.name = name
-                        self.info = info
-                        self.enabled = True
-
-                    def get_name(self):
-                        return self.name
-
-                    def get_info(self):
-                        return self.info
-
-                virtual_instance = VirtualSentimentPlugin(plugin_name, plugin_info)
-                self.plugin_instances[plugin_name] = virtual_instance
-                logger.debug(f" 创建虚拟插件实例: {plugin_name}")
-                return True
-            
-            # 对于指标插件，创建虚拟实例（如果加载真实实例失败）
-            if 'indicators' in plugin_name:
-                # 创建一个简单的指标插件实例对象
-                class VirtualIndicatorPlugin:
-                    def __init__(self, name, info):
-                        self.name = name
-                        self.info = info
-                        self.enabled = True
-
-                    def get_name(self):
-                        return self.name
-
-                    def get_info(self):
-                        return self.info
-
-                    def get_supported_indicators(self):
-                        return []
-
-                    def calculate_indicator(self, *args, **kwargs):
-                        return None
-
-                virtual_instance = VirtualIndicatorPlugin(plugin_name, plugin_info)
-                self.plugin_instances[plugin_name] = virtual_instance
-                logger.debug(f" 创建虚拟指标插件实例: {plugin_name}")
-                return True
-
-            # 对于其他插件类型，可以添加更多的加载逻辑
-            # 这里暂时创建一个基本的插件实例
-            self.plugin_instances[plugin_name] = plugin_info
+            real_instance = self._load_real_plugin_instance(plugin_name)
+            if real_instance is None:
+                self.plugin_instances.pop(plugin_name, None)
+                logger.error(f"加载真实插件实例失败: {plugin_name}")
+                return False
+            self.plugin_instances[plugin_name] = real_instance
+            logger.info(f"加载真实插件实例成功: {plugin_name}")
             return True
-
         except Exception as e:
-            logger.warning(f" 创建插件实例失败 {plugin_name}: {e}")
+            self.plugin_instances.pop(plugin_name, None)
+            logger.error(f"创建插件实例失败 {plugin_name}: {e}")
             return False
 
     def _should_load_real_plugin_instance(self, plugin_name: str) -> bool:
@@ -1785,8 +1735,8 @@ class PluginManager:
                         else:
                             cfg = {}
                         ok = plugin_instance.initialize(config=cfg)
-                        if not ok:
-                            logger.warning(f"插件初始化返回失败: {plugin_name}")
+                        if ok is False:
+                            raise RuntimeError(f"插件初始化返回失败: {plugin_name}")
                     else:
                         # 旧逻辑：不再传入 PluginContext，使用 config=None
                         try:
@@ -1799,6 +1749,8 @@ class PluginManager:
                                 logger.warning(f"旧式插件需要上下文，已跳过初始化: {plugin_name}")
                 except Exception as e:
                     logger.error(f"插件初始化失败 {plugin_name}: {e}")
+                    self.loaded_plugins.pop(plugin_name,None); self.plugin_instances.pop(plugin_name,None)
+                    self.plugin_metadata.pop(plugin_name,None); sys.modules.pop(plugin_name,None)
                     return False
 
             # 检查是否有plugin_info模块
@@ -1996,38 +1948,59 @@ class PluginManager:
             logger.error(f"加载插件失败 {plugin_name}: {e}")
             return False
 
-    def unload_plugin(self, plugin_name: str) -> bool:
-        """
-        卸载指定插件
-
-        Args:
-            plugin_name: 插件名称
-
-        Returns:
-            bool: 是否卸载成功
-        """
+    def _stop_instance(self, plugin_name, instance):
+        """真停用: disable/shutdown/cleanup 依次调用, 收集错误。"""
+        errors=[]
+        for meth in ('disable','shutdown'):
+            fn=getattr(instance,meth,None)
+            if callable(fn):
+                try: fn()
+                except Exception as e: errors.append(f"{meth}: {e}")
+                break
+        fn=getattr(instance,'cleanup',None)
+        if callable(fn):
+            try: fn()
+            except Exception as e: errors.append(f"cleanup: {e}")
+        for attr in ('enabled','_initialized','initialized','is_active'):
+            if hasattr(instance,attr):
+                try: setattr(instance,attr,False)
+                except Exception: pass
+        with self._data_source_lock:
+            self.data_source_plugins.pop(plugin_name,None)
+        # 从统一路由器注销(若支持)
         try:
-            if plugin_name not in self.loaded_plugins:
-                logger.warning(f"插件未加载: {plugin_name}")
-                return True
-
-            # 清理插件实例
-            if plugin_name in self.plugin_instances:
-                plugin_instance = self.plugin_instances[plugin_name]
-                if hasattr(plugin_instance, 'cleanup'):
-                    plugin_instance.cleanup()
-
-            # 移除插件信息
-            self.loaded_plugins.pop(plugin_name, None)
-            self.plugin_instances.pop(plugin_name, None)
-            self.plugin_metadata.pop(plugin_name, None)
-
-            logger.info(f"插件卸载成功: {plugin_name}")
-            return True
-
+            from .services.unified_data_manager import get_unified_data_manager
+            um=get_unified_data_manager()
+            for meth in ('unregister_data_source_plugin','unregister_plugin','remove_data_source_plugin'):
+                fn=getattr(um,meth,None) if um else None
+                if callable(fn): fn(plugin_name); break
         except Exception as e:
-            logger.error(f"卸载插件失败 {plugin_name}: {e}")
+            logger.debug(f"路由器注销跳过 {plugin_name}: {e}")
+        return errors
+
+    def unload_plugin(self, plugin_name: str) -> bool:
+        """卸载: 真停用并清除全部注册表; 清理失败返回 False。"""
+        known = plugin_name in self.loaded_plugins or plugin_name in self.plugin_instances or plugin_name in self.enhanced_plugins
+        if not known:
+            logger.warning(f"插件未加载: {plugin_name}")
             return False
+        errors=[]
+        instance=self.plugin_instances.get(plugin_name)
+        if instance is not None:
+            errors=self._stop_instance(plugin_name,instance)
+        self.loaded_plugins.pop(plugin_name,None)
+        self.plugin_instances.pop(plugin_name,None)
+        self.plugin_metadata.pop(plugin_name,None)
+        self.enhanced_plugins.pop(plugin_name,None)
+        for names in self.plugins_by_type.values():
+            if plugin_name in names: names.remove(plugin_name)
+        sys.modules.pop(plugin_name,None)
+        self._update_plugin_status_in_db(plugin_name,PluginStatus.UNLOADED,"用户卸载")
+        if errors:
+            logger.error(f"插件卸载清理失败 {plugin_name}: {errors}")
+            return False
+        logger.info(f"插件卸载成功: {plugin_name}")
+        return True
 
     def get_plugin(self, plugin_name: str) -> Optional[Any]:
         """
@@ -2039,6 +2012,9 @@ class PluginManager:
         Returns:
             插件实例或None
         """
+        info=self.enhanced_plugins.get(plugin_name)
+        if info is not None and info.status in (PluginStatus.DISABLED,PluginStatus.ERROR,PluginStatus.UNLOADED):
+            return None
         return self.plugin_instances.get(plugin_name)
 
     def get_all_plugins(self) -> Dict[str, Any]:
@@ -2096,8 +2072,9 @@ class PluginManager:
             if not self.unload_plugin(plugin_name):
                 return False
 
-            # 重新加载插件
-            plugin_path = self.plugin_dir / f"{plugin_name}.py"
+            info=self.enhanced_plugins.get(plugin_name)
+            plugin_path = Path(info.path) if info and info.path else self.plugin_dir / (plugin_name.replace('.', '/') + '.py')
+            if plugin_path.is_dir(): plugin_path = plugin_path / '__init__.py'
             return self.load_plugin(plugin_name, plugin_path)
 
         except Exception as e:
@@ -2362,20 +2339,10 @@ class PluginManager:
             return []
 
     def cleanup(self) -> None:
-        """清理资源"""
-        try:
-            for plugin_name, plugin_instance in self.plugin_instances.items():
-                if hasattr(plugin_instance, 'cleanup'):
-                    plugin_instance.cleanup()
-
-            self.loaded_plugins.clear()
-            self.plugin_instances.clear()
-            self.plugin_metadata.clear()
-
-            logger.info("插件管理器清理完成")
-
-        except Exception as e:
-            logger.error(f"插件管理器清理失败: {e}")
+        for name in list(self.plugin_instances.keys()):
+            self.unload_plugin(name)
+        self.loaded_plugins.clear(); self.plugin_instances.clear(); self.plugin_metadata.clear()
+        logger.info("插件管理器清理完成")
 
     def enable_plugin(self, plugin_name: str) -> bool:
         """
@@ -2394,7 +2361,14 @@ class PluginManager:
 
             plugin_instance = self.plugin_instances[plugin_name]
 
-            # 调用插件的启用方法
+            if getattr(plugin_instance,'_initialized',True) is False and hasattr(plugin_instance,'initialize'):
+                cfg=self.enhanced_plugins[plugin_name].config if plugin_name in self.enhanced_plugins else {}
+                # config 可能是元数据而非初始化配置; V2 插件从 DB 取
+                if self.db_service:
+                    try: cfg=self.db_service.get_plugin_config_json(plugin_name) or {}
+                    except Exception: cfg={}
+                if plugin_instance.initialize(config=cfg) is False:
+                    raise RuntimeError('插件重新初始化返回失败')
             if hasattr(plugin_instance, 'enable'):
                 try:
                     plugin_instance.enable()
@@ -2451,9 +2425,16 @@ class PluginManager:
 
             plugin_instance = self.plugin_instances[plugin_name]
 
-            # 调用插件的禁用方法
-            if hasattr(plugin_instance, 'disable'):
-                plugin_instance.disable()
+            stopped=False
+            for meth in ('disable','shutdown'):
+                fn=getattr(plugin_instance,meth,None)
+                if callable(fn): fn(); stopped=True; break
+            for attr in ('enabled','_initialized','initialized','is_active'):
+                if hasattr(plugin_instance,attr):
+                    try: setattr(plugin_instance,attr,False)
+                    except Exception: pass
+            with self._data_source_lock:
+                self.data_source_plugins.pop(plugin_name,None)
 
             # 更新插件状态
             if plugin_name in self.enhanced_plugins:

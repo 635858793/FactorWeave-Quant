@@ -29,15 +29,20 @@ class RiskControlStrategy:
             else:
                 base_stop = price
 
-            position_ratio = abs(position) / self.position_limits.get(asset, 1.0)
-            if position_ratio > 0.8:
-                base_stop *= 0.95
-
-            market_regime = self._detect_market_regime(risk_metrics)
-            if market_regime == 'bear':
-                base_stop *= 0.95
-            elif market_regime == 'bull':
-                base_stop *= 1.05
+            # 方向由持仓符号定: 调整作用于止损距离, 不得把止损价
+            # 推过现价到错误一侧 (旧版统一乘系数, 空头熊市反而放宽)
+            direction = 1 if position > 0 else -1 if position < 0 else 0
+            if direction:
+                distance = abs(price - base_stop)
+                position_ratio = abs(position) / self.position_limits.get(asset, 1.0)
+                if position_ratio > 0.8:
+                    distance *= 0.8  # 重仓收紧止损距离
+                market_regime = self._detect_market_regime(risk_metrics)
+                # 逆势持仓收紧: 多头遇熊 / 空头遇牛
+                if (direction > 0 and market_regime == 'bear') or \
+                        (direction < 0 and market_regime == 'bull'):
+                    distance *= 0.8
+                base_stop = price - direction * distance
 
             self.stop_loss_levels[asset] = base_stop
 
@@ -45,7 +50,7 @@ class RiskControlStrategy:
 
         except Exception as e:
             logger.error(f"计算止损水平时出错: {str(e)}")
-            return price * 0.9  # 默认10%止损
+            return price * 1.1 if position < 0 else price * 0.9
 
     def calculate_take_profit(self, asset: str, price: float,
                               position: float, risk_metrics: Dict) -> float:
@@ -62,15 +67,14 @@ class RiskControlStrategy:
             else:
                 base_tp = price
 
-            position_ratio = abs(position) / self.position_limits.get(asset, 1.0)
-            if position_ratio > 0.8:
-                base_tp *= 1.05
-
-            market_regime = self._detect_market_regime(risk_metrics)
-            if market_regime == 'bear':
-                base_tp *= 0.95
-            elif market_regime == 'bull':
-                base_tp *= 1.05
+            direction = 1 if position > 0 else -1 if position < 0 else 0
+            if direction:
+                distance = abs(base_tp - price)
+                market_regime = self._detect_market_regime(risk_metrics)
+                if (direction > 0 and market_regime == 'bull') or \
+                        (direction < 0 and market_regime == 'bear'):
+                    distance *= 1.05  # 顺势放宽止盈距离
+                base_tp = price + direction * distance
 
             self.take_profit_levels[asset] = base_tp
 
@@ -78,7 +82,7 @@ class RiskControlStrategy:
 
         except Exception as e:
             logger.error(f"计算止盈水平时出错: {str(e)}")
-            return price * 1.1  # 默认10%止盈
+            return price * 0.9 if position < 0 else price * 1.1
 
     def check_stop_loss_trigger(self, asset: str, position: float,
                                  entry_price: float, current_price: float,
@@ -119,8 +123,9 @@ class RiskControlStrategy:
             return False, ""
 
         except Exception as e:
+            # fail-closed: 检查异常按已触发处置 (拦开仓; 平仓走豁免通道不经此)
             logger.error(f"检查止损触发时出错: {str(e)}")
-            return False, f"止损检查异常: {str(e)}"
+            return True, f"止损检查异常(fail-closed): {str(e)}"
 
     def check_take_profit_trigger(self, asset: str, position: float,
                                   entry_price: float, current_price: float,
@@ -156,7 +161,7 @@ class RiskControlStrategy:
 
         except Exception as e:
             logger.error(f"检查止盈触发时出错: {str(e)}")
-            return False, f"止盈检查异常: {str(e)}"
+            return True, f"止盈检查异常(fail-closed): {str(e)}"
 
     def _detect_market_regime(self, risk_metrics: Dict) -> str:
         """检测市场状态"""

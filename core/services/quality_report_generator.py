@@ -211,16 +211,16 @@ class QualityReportGenerator:
             # 根据格式生成最终报告
             formatted_report = await self._format_report(report_data, config)
 
-            # 保存报告
             if config.output_path:
                 await self._save_report(formatted_report, config)
+            if isinstance(formatted_report,dict): formatted_report.setdefault('success',True)
 
             logger.info(f"数据质量报告生成完成: {len(quality_metrics)} 个指标")
             return formatted_report
 
         except Exception as e:
             logger.error(f"生成数据质量报告失败: {e}")
-            return {'error': f'报告生成失败: {e}'}
+            return {'success':False,'error': f'报告生成失败: {e}'}
 
     def _determine_time_range(self, config: ReportConfig) -> Tuple[datetime, datetime]:
         """确定报告时间范围"""
@@ -326,9 +326,14 @@ class QualityReportGenerator:
                 # 预测下一个值
                 predicted_score, confidence_interval = self._predict_next_score(quality_scores)
 
-                # 与整体趋势的相关性
-                overall_scores = [m.overall_score for m in quality_metrics]
-                correlation = np.corrcoef(quality_scores, overall_scores[:len(quality_scores)])[0, 1] if len(overall_scores) >= len(quality_scores) else 0.0
+                from collections import defaultdict
+                _by_time=defaultdict(list)
+                for m in quality_metrics: _by_time[m.measurement_time].append(m.overall_score)
+                overall_scores=[float(np.mean(_by_time[t])) for t in time_series]
+                if np.std(quality_scores)==0 or np.std(overall_scores)==0: correlation=0.0
+                else:
+                    correlation=float(np.corrcoef(quality_scores,overall_scores)[0,1])
+                    if not np.isfinite(correlation): correlation=0.0
 
                 trend = QualityTrend(
                     data_source=data_source,
@@ -371,8 +376,9 @@ class QualityReportGenerator:
             slope = np.polyfit(x, y, 1)[0]
 
             # 计算相关系数作为趋势强度
+            if np.std(y)==0: return "stable",0.0
             correlation = np.corrcoef(x, y)[0, 1]
-            trend_strength = abs(correlation)
+            trend_strength = abs(correlation) if np.isfinite(correlation) else 0.0
 
             # 确定趋势方向
             if abs(slope) < 0.001:  # 阈值可调整
@@ -407,19 +413,11 @@ class QualityReportGenerator:
 
             # 计算置信区间（基于历史标准差）
             residuals = y - np.polyval(coeffs, x)
-            std_error = np.std(residuals)
-
-            confidence_interval = (
-                predicted_score - stats.norm.ppf(0.975) * std_error,
-                predicted_score + stats.norm.ppf(0.975) * std_error
-            )
-
-            # 确保预测值在合理范围内
-            predicted_score = max(0.0, min(1.0, predicted_score))
-            confidence_interval = (
-                max(0.0, min(1.0, confidence_interval[0])),
-                max(0.0, min(1.0, confidence_interval[1]))
-            )
+            dof=max(len(y)-2,1)
+            std_error = float(np.sqrt(np.sum(residuals**2)/dof))
+            predicted_score = max(0.0, min(1.0, float(predicted_score)))
+            half=stats.norm.ppf(0.975)*std_error
+            confidence_interval=(max(0.0,predicted_score-half),min(1.0,predicted_score+half))
 
             return predicted_score, confidence_interval
 
@@ -932,13 +930,9 @@ class QualityReportGenerator:
                 return await self._format_json_report(report_data, config)
             elif config.format == ReportFormat.MARKDOWN:
                 return await self._format_markdown_report(report_data, config)
-            else:
-                logger.warning(f"不支持的报告格式: {config.format}")
-                return report_data
-
+            else: raise ValueError(f"不支持的报告格式: {config.format}")
         except Exception as e:
-            logger.error(f"格式化报告失败: {e}")
-            return report_data
+            logger.error(f"格式化报告失败: {e}"); raise
 
     async def _format_html_report(self, report_data: Dict[str, Any], config: ReportConfig) -> Dict[str, Any]:
         """格式化HTML报告"""
@@ -966,8 +960,7 @@ class QualityReportGenerator:
             }
 
         except Exception as e:
-            logger.error(f"格式化HTML报告失败: {e}")
-            return report_data
+            logger.error(f"格式化HTML报告失败: {e}"); raise
 
     async def _format_json_report(self, report_data: Dict[str, Any], config: ReportConfig) -> Dict[str, Any]:
         """格式化JSON报告"""
@@ -982,8 +975,7 @@ class QualityReportGenerator:
             }
 
         except Exception as e:
-            logger.error(f"格式化JSON报告失败: {e}")
-            return report_data
+            logger.error(f"格式化JSON报告失败: {e}"); raise
 
     async def _format_markdown_report(self, report_data: Dict[str, Any], config: ReportConfig) -> Dict[str, Any]:
         """格式化Markdown报告"""
@@ -1009,8 +1001,7 @@ class QualityReportGenerator:
             }
 
         except Exception as e:
-            logger.error(f"格式化Markdown报告失败: {e}")
-            return report_data
+            logger.error(f"格式化Markdown报告失败: {e}"); raise
 
     def _make_serializable(self, obj: Any) -> Any:
         """将对象转换为可序列化格式"""
@@ -1036,6 +1027,7 @@ class QualityReportGenerator:
     def _generate_empty_report(self, config: ReportConfig) -> Dict[str, Any]:
         """生成空报告"""
         return {
+            'success': True,'empty': True,
             'format': config.format.value,
             'content': '暂无数据质量信息',
             'metadata': {
@@ -1060,7 +1052,7 @@ class QualityReportGenerator:
             logger.info(f"报告已保存到: {config.output_path}")
 
         except Exception as e:
-            logger.error(f"保存报告失败: {e}")
+            logger.error(f"保存报告失败: {e}"); raise
 
     def _get_html_template(self) -> str:
         """获取HTML报告模板"""

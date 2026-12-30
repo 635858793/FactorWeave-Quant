@@ -47,14 +47,14 @@ except ImportError as e:
 
 # 导入风险监控
 try:
-    from ..core.risk_monitoring.enhanced_risk_monitor import get_enhanced_risk_monitor
+    from ..risk_monitoring.enhanced_risk_monitor import get_enhanced_risk_monitor
     RISK_MONITORING_AVAILABLE = True
 except ImportError:
     RISK_MONITORING_AVAILABLE = False
 
 # 导入AI预测服务
 try:
-    from ..core.services.ai_prediction_service import AIPredictionService
+    from ..services.ai_prediction_service import AIPredictionService
     AI_PREDICTION_AVAILABLE = True
 except ImportError:
     AI_PREDICTION_AVAILABLE = False

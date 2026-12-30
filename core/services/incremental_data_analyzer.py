@@ -54,6 +54,12 @@ class DownloadPlan:
     estimated_total_records: int
     download_ranges: Dict[str, Tuple[datetime, datetime]]
     analysis_timestamp: datetime
+    # 分析异常的标的 (计失败, 不计 skip 冒充已最新/完成)
+    failed_symbols: Dict[str, str] = None
+
+    def __post_init__(self):
+        if self.failed_symbols is None:
+            self.failed_symbols = {}
 
 
 @dataclass
@@ -78,7 +84,8 @@ class IncrementalDataAnalyzer:
         self.default_strategy = DownloadStrategy.LATEST_ONLY
         self.latest_days_to_download = 7  # Default: download last 7 days
         self.gap_fill_threshold = 30  # Maximum days to fill in one gap
-        self.min_records_threshold = 10  # Minimum records to consider download worthwhile
+        # 日常增量常只有 1-9 条新 bar; 旧阈值 10 把日常更新全挡掉报完成
+        self.min_records_threshold = 1
 
     async def analyze_incremental_requirements(
         self,
@@ -109,6 +116,7 @@ class IncrementalDataAnalyzer:
         symbols_to_download = []
         symbols_to_skip = []
         symbols_to_skip_reason = {}
+        failed_symbols = {}
         download_ranges = {}
         total_missing_dates = 0
         estimated_total_records = 0
@@ -128,9 +136,9 @@ class IncrementalDataAnalyzer:
         for i, result in enumerate(results):
             symbol = symbols[i]
             if isinstance(result, Exception):
+                # 异常 != 已最新: 计失败, 禁止计 skip 让上层报完成
                 logger.error(f"Error analyzing {symbol}: {str(result)}")
-                symbols_to_skip_reason[symbol] = f"Analysis failed: {str(result)}"
-                symbols_to_skip.append(symbol)
+                failed_symbols[symbol] = f"Analysis failed: {str(result)}"
                 continue
 
             if result.skip_download:
@@ -151,7 +159,8 @@ class IncrementalDataAnalyzer:
             total_missing_dates=total_missing_dates,
             estimated_total_records=estimated_total_records,
             download_ranges=download_ranges,
-            analysis_timestamp=analysis_timestamp
+            analysis_timestamp=analysis_timestamp,
+            failed_symbols=failed_symbols
         )
 
         # Publish analysis event
@@ -167,6 +176,24 @@ class IncrementalDataAnalyzer:
 
         logger.info(f"Incremental analysis completed. Download: {len(symbols_to_download)}, Skip: {len(symbols_to_skip)}")
         return download_plan
+
+    async def _get_latest_date(self, symbol: str):
+        """最新 bar 日期。注入的 db_manager 是 DuckDBConnectionManager
+        (无 get_latest_date), 旧调用恒 AttributeError -> 全标的异常
+        -> 计 skip -> 智能增量永远不下载还报完成。改走完整性检查器
+        查真表; 兼容真有 get_latest_date 的注入对象。"""
+        checker = self.completeness_checker
+        if checker is not None and hasattr(checker, 'get_latest_date'):
+            return await checker.get_latest_date(symbol)
+        fn = getattr(self.db_manager, 'get_latest_date', None)
+        if fn is None:
+            raise RuntimeError(
+                'db_manager/completeness_checker 均无 get_latest_date, '
+                '无法判断增量范围 (不假装已最新)')
+        result = fn(symbol)
+        if asyncio.iscoroutine(result):
+            result = await result
+        return result
 
     async def _analyze_single_symbol(
         self,
@@ -191,7 +218,7 @@ class IncrementalDataAnalyzer:
         """
         try:
             # Get latest data date
-            latest_date = await self.db_manager.get_latest_date(symbol)
+            latest_date = await self._get_latest_date(symbol)
 
             # If no data exists, download from start to end
             if latest_date is None:
@@ -208,8 +235,7 @@ class IncrementalDataAnalyzer:
                 )
 
             # Check if data is recent enough to skip
-            days_since_latest = (end_date - latest_date).days
-            if days_since_latest < 1 and strategy == DownloadStrategy.LATEST_ONLY:
+            if latest_date.date() >= end_date.date() and strategy == DownloadStrategy.LATEST_ONLY:
                 return IncrementalAnalysisResult(
                     symbol=symbol,
                     download_strategy=strategy,
@@ -228,7 +254,8 @@ class IncrementalDataAnalyzer:
             )
 
             # Estimate records count
-            estimated_records = await self._estimate_records_count(download_range, skip_weekends, skip_holidays)
+            estimated_records = (len(missing_dates) if missing_dates else
+                                 await self._estimate_records_count(download_range, skip_weekends, skip_holidays))
 
             # Skip if too few records to download
             if estimated_records < self.min_records_threshold:
@@ -289,26 +316,29 @@ class IncrementalDataAnalyzer:
             Tuple of (download_range, missing_dates)
         """
         if strategy == DownloadStrategy.LATEST_ONLY:
-            # Download only recent data (last N trading days)
-            start_date = end_date - timedelta(days=self.latest_days_to_download)
-            start_date = max(start_date, latest_date + timedelta(days=1))
+            # 从最新 bar 次日补到 end: 旧式 max(end-7天, latest+1)
+            # 在 latest 落后 >7 天时把中间缺口永久跳过
+            start_date = latest_date + timedelta(days=1)
 
         elif strategy == DownloadStrategy.MISSING_ONLY:
             # Check for missing data and fill gaps
+            # 查近一年窗口内的洞 (只查 latest..end 查不到历史洞)
+            window_start = min(latest_date, end_date - timedelta(days=365))
             completeness_result = await self.completeness_checker.check_completeness(
-                symbol, latest_date, end_date, skip_weekends, skip_holidays
+                symbol, window_start, end_date, skip_weekends, skip_holidays
             )
-            start_date = min(completeness_result.missing_dates) if completeness_result.missing_dates else latest_date
+            start_date = min(completeness_result.missing_dates) if completeness_result.missing_dates else latest_date + timedelta(days=1)
             missing_dates = completeness_result.missing_dates
 
             return (start_date, end_date), missing_dates
 
         elif strategy == DownloadStrategy.GAP_FILL:
             # Fill all gaps in the data
+            window_start = min(latest_date, end_date - timedelta(days=365))
             completeness_result = await self.completeness_checker.check_completeness(
-                symbol, latest_date, end_date, skip_weekends, skip_holidays
+                symbol, window_start, end_date, skip_weekends, skip_holidays
             )
-            start_date = min(completeness_result.missing_dates) if completeness_result.missing_dates else latest_date
+            start_date = min(completeness_result.missing_dates) if completeness_result.missing_dates else latest_date + timedelta(days=1)
             missing_dates = completeness_result.missing_dates
 
             return (start_date, end_date), missing_dates
@@ -352,7 +382,8 @@ class IncrementalDataAnalyzer:
         """
         # Get missing data report
         missing_report = await self.completeness_checker.get_missing_data_report(
-            [symbol], latest_date, end_date, threshold=0.01
+            [symbol], min(latest_date, end_date - timedelta(days=365)),
+            end_date, threshold=0.01
         )
 
         if symbol not in missing_report:
@@ -432,18 +463,16 @@ class IncrementalDataAnalyzer:
             Estimated number of records
         """
         start_date, end_date = download_range
-        days_diff = (end_date - start_date).days
-
-        # Simple estimation: about 250 trading days per year
-        years = days_diff / 365.0
-        estimated_trading_days = int(years * 250)
-
-        # Adjust for weekends and holidays
-        if skip_weekends or skip_holidays:
-            # Rough adjustment: about 20% fewer days for weekends and holidays
-            estimated_trading_days = int(estimated_trading_days * 0.8)
-
-        return max(estimated_trading_days, 1)
+        # 工作日计数: 旧式 years*250*0.8 对 7 天范围只估 3 条,
+        # 叠加阈值 10 把日常增量全挡掉
+        d = datetime(start_date.year, start_date.month, start_date.day)
+        end_day = datetime(end_date.year, end_date.month, end_date.day)
+        n = 0
+        while d <= end_day:
+            if not skip_weekends or d.weekday() < 5:
+                n += 1
+            d += timedelta(days=1)
+        return n
 
     async def get_update_priority_analysis(
         self,
@@ -464,7 +493,7 @@ class IncrementalDataAnalyzer:
 
         for symbol in symbols:
             try:
-                latest_date = await self.db_manager.get_latest_date(symbol)
+                latest_date = await self._get_latest_date(symbol)
                 days_since_latest = (end_date - latest_date).days if latest_date else float('inf')
 
                 # Priority scoring
@@ -485,7 +514,7 @@ class IncrementalDataAnalyzer:
 
             except Exception as e:
                 logger.error(f"Error analyzing priority for {symbol}: {str(e)}")
-                priority_list.append((symbol, 4, f"Error: {str(e)}"))
+                priority_list.append((symbol, 1, f"Error (unknown, not up-to-date): {str(e)}"))
 
         # Sort by priority (1=high, 4=low)
         priority_list.sort(key=lambda x: x[1])

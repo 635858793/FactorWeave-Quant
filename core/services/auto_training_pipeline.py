@@ -5,7 +5,7 @@ AI 选股自动化训练流程
 """
 
 from loguru import logger
-from typing import Dict, List, Optional, Any, Callable
+from typing import Dict, List, Optional, Any, Callable, Tuple
 from datetime import datetime, timedelta
 from dataclasses import dataclass, field
 from enum import Enum
@@ -51,8 +51,10 @@ class AutoTrainingConfig:
     min_accuracy: float = 0.6
     min_f1_score: float = 0.5
     
-    # 部署配置
-    auto_deploy: bool = True
+    # 部署配置 (批次4: 默认不自动部署; pickle 序列化默认拒绝,
+    # 须显式 allow_unsafe_pickle_deploy=True 才落盘, 加载端走 safe_load)
+    auto_deploy: bool = False
+    allow_unsafe_pickle_deploy: bool = False
     deploy_threshold: float = 0.7
     
     # 调度配置
@@ -75,7 +77,7 @@ class AutoTrainingResult:
     deployed: bool
     deployed_model_path: Optional[str] = None
     error_message: Optional[str] = None
-    started_at: datetime
+    started_at: datetime = field(default_factory=datetime.now)
     completed_at: Optional[datetime] = None
     duration_seconds: float = 0.0
 
@@ -400,7 +402,15 @@ class AutoTrainingPipeline:
         training_id: str,
         config: AutoTrainingConfig
     ) -> str:
-        """部署模型"""
+        """部署模型 (批次4 fail-closed: 裸 pickle 须显式 opt-in)。
+
+        pickle 文件被篡改后加载即任意代码执行; 默认拒绝部署并抛错,
+        调用方 result.deployed 保持 False, 不假报部署成功。
+        """
+        if not getattr(config, 'allow_unsafe_pickle_deploy', False):
+            raise RuntimeError(
+                "模型部署已拒绝: pickle 序列化不安全, 须显式 "
+                "allow_unsafe_pickle_deploy=True 并确保目录可信")
         import pickle
         from datetime import datetime
         
@@ -415,6 +425,7 @@ class AutoTrainingPipeline:
         
         # 保存元数据
         metadata = {
+            'serialization': 'pickle-unsafe-opt-in',
             'training_id': training_id,
             'model_type': config.model_type,
             'model_params': config.model_params,

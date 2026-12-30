@@ -61,7 +61,8 @@ class PluginTableManager:
     """插件表管理器"""
 
     def __init__(self, duckdb_path: str = "data/factorweave_analytics.duckdb"):
-        self.duckdb_path = Path(duckdb_path)
+        from core.paths import resolve_data_path
+        self.duckdb_path = resolve_data_path(duckdb_path)
         self.duckdb_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
         self._conn = None
@@ -396,7 +397,8 @@ class DataQualityMonitor:
     """数据质量监控器"""
 
     def __init__(self, sqlite_path: str = "data/factorweave_system.sqlite"):
-        self.sqlite_path = Path(sqlite_path)
+        from core.paths import resolve_data_path
+        self.sqlite_path = resolve_data_path(sqlite_path)
         self.sqlite_path.parent.mkdir(parents=True, exist_ok=True)
         self._init_tables()
 
@@ -885,7 +887,8 @@ class FieldMappingManager:
     """字段映射管理器"""
 
     def __init__(self, sqlite_path: str = "data/factorweave_system.sqlite"):
-        self.sqlite_path = Path(sqlite_path)
+        from core.paths import resolve_data_path
+        self.sqlite_path = resolve_data_path(sqlite_path)
         self.sqlite_path.parent.mkdir(parents=True, exist_ok=True)
         self._init_tables()
 

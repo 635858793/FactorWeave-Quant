@@ -30,6 +30,7 @@ from .db_utils import configure_connection
 # get_duckdb_operations() 模块级单例)
 from ..database.sqlite_extensions import SQLiteExtensionManager
 from ..asset_database_manager import AssetSeparatedDatabaseManager
+from core.paths import resolve_data_path
 # from ..enhanced_asset_database_manager import EnhancedAssetDatabaseManager  # 已集成到DatabaseService
 from ..database.factorweave_analytics_db import FactorWeaveAnalyticsDB
 from ..events import EventBus, get_event_bus
@@ -472,25 +473,25 @@ class DatabaseService(BaseService):
         self._default_db_configs = {
             "factorweave_system_sqlite": DatabaseConfig(
                 db_type=DatabaseType.SQLITE,
-                db_path="data/factorweave_system.sqlite",
+                db_path=str(resolve_data_path("data/factorweave_system.sqlite")),
                 pool_size=10,
                 max_pool_size=30
             ),
             "analytics_duckdb": DatabaseConfig(
                 db_type=DatabaseType.DUCKDB,
-                db_path="data/factorweave_analytics.duckdb",
+                db_path=str(resolve_data_path("data/factorweave_analytics.duckdb")),
                 pool_size=15,      # 从5增加到15
                 max_pool_size=40   # 从20增加到40
             ),
             "strategy_sqlite": DatabaseConfig(
                 db_type=DatabaseType.SQLITE,
-                db_path="data/strategy.sqlite",
+                db_path=str(resolve_data_path("data/strategy.sqlite")),
                 pool_size=10,      # 从5增加到10
                 max_pool_size=30   # 从15增加到30
             ),
             "tradeaccount_sqlite": DatabaseConfig(
                 db_type=DatabaseType.SQLITE,
-                db_path="data/tradeaccount.sqlite",
+                db_path=str(resolve_data_path("data/tradeaccount.sqlite")),
                 pool_size=10,
                 max_pool_size=30
             )
@@ -958,7 +959,7 @@ class DatabaseService(BaseService):
 
             # 检查查询缓存（仅针对读操作）
             if self._config["enable_query_cache"] and not is_write_operation:
-                cache_key = self._generate_query_cache_key(sql, parameters)
+                cache_key = self._generate_query_cache_key(sql, parameters, pool_name)
                 cached_result = self._get_from_query_cache(cache_key)
                 if cached_result is not None:
                     return cached_result
@@ -970,6 +971,13 @@ class DatabaseService(BaseService):
                 # 如果是写操作，提交事务
                 if is_write_operation:
                     conn.commit()
+                    # A write invalidates cached reads for this pool;
+                    # otherwise a pre-insert empty SELECT is served
+                    # from cache for the whole TTL (stale accounts).
+                    prefix = f"{pool_name}:"
+                    for _k in [k for k in self._query_cache
+                               if k.startswith(prefix)]:
+                        del self._query_cache[_k]
                     logger.debug(f"事务已提交: {sql[:100]}...")
 
                 # 对于读操作，获取所有结果（避免游标在连接归还后失效）
@@ -1245,8 +1253,9 @@ class DatabaseService(BaseService):
             logger.error(f"Query in transaction {transaction_id} failed: {e}")
             raise
 
-    def _generate_query_cache_key(self, sql: str, parameters: Optional[Union[Dict[str, Any], List[Any]]]) -> str:
-        """生成查询缓存键"""
+    def _generate_query_cache_key(self, sql: str, parameters: Optional[Union[Dict[str, Any], List[Any]]], pool_name: str = "") -> str:
+        """生成查询缓存键 (pool-scoped: same SQL on another pool
+        must not share a cached result)."""
         import hashlib
 
         key_data = sql
@@ -1257,7 +1266,7 @@ class DatabaseService(BaseService):
                 param_str = str(parameters)
             key_data += param_str
 
-        return hashlib.md5(key_data.encode()).hexdigest()
+        return f"{pool_name}:" + hashlib.md5(key_data.encode()).hexdigest()
 
     def _get_from_query_cache(self, cache_key: str) -> Optional[Any]:
         """从查询缓存获取结果"""
@@ -1419,16 +1428,16 @@ class DatabaseService(BaseService):
             AdaptiveConnectionPoolManager实例或None（如果失败）
         """
         try:
-            from .database.adaptive_connection_pool import AdaptiveConnectionPoolManager
-            from .database.factorweave_analytics_db import get_analytics_db
-            from .database.connection_pool_config import ConnectionPoolConfig
+            from ..database.adaptive_connection_pool import AdaptiveConnectionPoolManager
+            from ..database.factorweave_analytics_db import get_analytics_db
+            from ..database.connection_pool_config import ConnectionPoolConfig
             
             # 检查是否启用自适应
             from core.services.config_service import ConfigService
             from core.containers import get_service_container
             container = get_service_container()
             config_service = container.resolve(ConfigService)
-            from .database.connection_pool_config import ConnectionPoolConfigManager
+            from ..database.connection_pool_config import ConnectionPoolConfigManager
             config_manager = ConnectionPoolConfigManager(config_service)
             
             pool_config = config_manager.load_adaptive_pool_config(pool_name)
@@ -1445,7 +1454,7 @@ class DatabaseService(BaseService):
                 return None
             
             # 创建自适应配置
-            from .database.adaptive_connection_pool import AdaptivePoolConfig
+            from ..database.adaptive_connection_pool import AdaptivePoolConfig
             adaptive_config = AdaptivePoolConfig(**pool_config)
             
             # 创建并启动管理器

@@ -30,6 +30,10 @@ class CompletenessCheckResult:
     status: str  # 'complete', 'partial', 'missing'
     latest_data_date: Optional[datetime] = None
     earliest_data_date: Optional[datetime] = None
+    expected_count: int = 0
+    # 'reference_bars' = 期望日期取自库内指数参考 bar (真实交易日);
+    # 'weekday_approx' = 无参考数据, 仅工作日近似 (节假日会误报缺失, 明示)
+    calendar_source: str = 'weekday_approx'
 
 
 @dataclass
@@ -80,8 +84,9 @@ class DataCompletenessChecker:
             # Get existing data dates
             existing_dates = await self._get_existing_data_dates(symbol, start_date, end_date)
 
-            # Generate expected trading dates
-            expected_dates = await self._generate_trading_calendar(start_date, end_date, skip_weekends, skip_holidays)
+            # Generate expected trading dates (真实参考 bar 优先)
+            expected_dates, calendar_source = await self._expected_trading_dates(
+                start_date, end_date, skip_weekends)
 
             # Calculate missing dates
             missing_dates = expected_dates - existing_dates
@@ -107,7 +112,9 @@ class DataCompletenessChecker:
                 completeness_percentage=completeness_percentage,
                 status=status,
                 latest_data_date=latest_date,
-                earliest_data_date=earliest_date
+                earliest_data_date=earliest_date,
+                expected_count=len(expected_dates),
+                calendar_source=calendar_source
             )
 
             # Publish event
@@ -178,8 +185,9 @@ class DataCompletenessChecker:
 
         for symbol in symbols:
             try:
-                # Get latest data date for this symbol
-                latest_date = await self.db_manager.get_latest_date(symbol)
+                # Get latest data date (查真表; db_manager 是连接管理器,
+                # 无 get_latest_date, 旧调用恒 AttributeError)
+                latest_date = await self.get_latest_date(symbol)
 
                 # Get recent 30 days for completeness calculation
                 start_date = end_date - timedelta(days=30)
@@ -193,7 +201,7 @@ class DataCompletenessChecker:
                 status = StockStatus(
                     symbol=symbol,
                     name="",  # To be populated by caller
-                    latest_date=latest_date or end_date,
+                    latest_date=latest_date,  # 无数据=None, 不拿 end_date 冒充
                     completeness=completeness_result.completeness_percentage,
                     status=completeness_result.status,
                     missing_dates_count=len(completeness_result.missing_dates),
@@ -252,7 +260,7 @@ class DataCompletenessChecker:
                 report[symbol] = {
                     'completeness': result.completeness_percentage,
                     'missing_count': len(missing_dates_list),
-                    'total_trading_days': len(missing_dates_list) + len(set(result.missing_dates)),
+                    'total_trading_days': result.expected_count,
                     'missing_periods': missing_periods,
                     'latest_date': result.latest_data_date,
                     'earliest_date': result.earliest_data_date,
@@ -261,25 +269,65 @@ class DataCompletenessChecker:
 
         return report
 
-    async def _get_existing_data_dates(self, symbol: str, start_date: datetime, end_date: datetime) -> Set[datetime]:
-        """Get existing data dates for a symbol within date range"""
-        query = """
-        SELECT DISTINCT datetime
-        FROM kline_data
-        WHERE symbol = ?
-        AND datetime >= ?
-        AND datetime <= ?
-        """
+    # 参考指数: 其 bar 日期即真实交易日 (库内已有数据, 非编造日历)
+    _REFERENCE_SYMBOLS = ('000001.SH', '399001.SZ', '000300.SH', '399006.SZ')
 
+    def _query_dates(self, query, params):
         with self.db_manager.get_connection(self.db_path) as conn:
-            results = conn.execute(query, (symbol, start_date, end_date)).fetchall()
+            return conn.execute(query, params).fetchall()
 
-        existing_dates = set()
+    async def get_latest_date(self, symbol: str, frequency: str = '1d') -> Optional[datetime]:
+        """查 historical_kline_data 最新 timestamp; 表不存在/无数据=None,
+        查询异常向上抛 (调用方不得把异常当无数据/已最新)。"""
+        rows = self._query_dates(
+            "SELECT MAX(timestamp) FROM historical_kline_data "
+            "WHERE symbol = ? AND frequency = ?", (symbol, frequency))
+        if rows and rows[0][0] is not None:
+            v = rows[0][0]
+            return v if isinstance(v, datetime) else datetime.fromisoformat(str(v))
+        return None
 
-        for row in results:
-            existing_dates.add(row[0])
+    async def _get_existing_data_dates(self, symbol: str, start_date: datetime, end_date: datetime,
+                                       frequency: str = '1d') -> Set[datetime]:
+        """已有 bar 日期 (日期粒度归一到零点; 真表 historical_kline_data,
+        旧实现查不存在的 kline_data/datetime 列恒抛错)。"""
+        rows = self._query_dates(
+            "SELECT DISTINCT CAST(timestamp AS DATE) FROM historical_kline_data "
+            "WHERE symbol = ? AND frequency = ? "
+            "AND CAST(timestamp AS DATE) >= ? AND CAST(timestamp AS DATE) <= ?",
+            (symbol, frequency, start_date.date(), end_date.date()))
+        out = set()
+        for (v,) in rows:
+            if v is None:
+                continue
+            d = v.date() if isinstance(v, datetime) else v
+            out.add(datetime(d.year, d.month, d.day))
+        return out
 
-        return existing_dates
+    async def _expected_trading_dates(self, start_date, end_date, skip_weekends=True):
+        """期望交易日: 优先库内参考指数真实 bar 日期; 无参考数据才退
+        工作日近似并明示 calendar_source (旧实现编造元旦/国庆假日表,
+        春节/清明等全漏, 完整性数字不可信)。"""
+        try:
+            placeholders = ','.join('?' * len(self._REFERENCE_SYMBOLS))
+            rows = self._query_dates(
+                f"SELECT DISTINCT CAST(timestamp AS DATE) FROM historical_kline_data "
+                f"WHERE symbol IN ({placeholders}) AND frequency = '1d' "
+                f"AND CAST(timestamp AS DATE) >= ? AND CAST(timestamp AS DATE) <= ?",
+                (*self._REFERENCE_SYMBOLS, start_date.date(), end_date.date()))
+            dates = set()
+            for (v,) in rows:
+                if v is None:
+                    continue
+                d = v.date() if isinstance(v, datetime) else v
+                dates.add(datetime(d.year, d.month, d.day))
+            if dates:
+                return dates, 'reference_bars'
+        except Exception as e:
+            logger.warning(f"参考交易日查询失败, 退工作日近似: {e}")
+        dates = await self._generate_trading_calendar(
+            start_date, end_date, skip_weekends, False)
+        return dates, 'weekday_approx'
 
     async def _generate_trading_calendar(
         self,
@@ -301,42 +349,23 @@ class DataCompletenessChecker:
             Set of expected trading dates
         """
         trading_dates = set()
-        current_date = start_date
+        # 日期粒度归一: 带时刻的 start/end 旧实现生成带时刻集合,
+        # 与库内零点日期永不相等 -> 全报缺失
+        current_date = datetime(start_date.year, start_date.month, start_date.day)
+        end_day = datetime(end_date.year, end_date.month, end_date.day)
 
-        while current_date <= end_date:
+        while current_date <= end_day:
             # Skip weekends if requested
             if skip_weekends and current_date.weekday() >= 5:  # Saturday=5, Sunday=6
                 current_date += timedelta(days=1)
                 continue
 
-            # Skip holidays if requested (simplified - add holiday logic as needed)
-            if skip_holidays and self._is_holiday(current_date):
-                current_date += timedelta(days=1)
-                continue
-
+            # 节假日无真实日历源: 不编造假日表 (skip_holidays 保留兼容,
+            # 真实交易日走 _expected_trading_dates 参考 bar)
             trading_dates.add(current_date)
             current_date += timedelta(days=1)
 
         return trading_dates
-
-    def _is_holiday(self, date: datetime) -> bool:
-        """
-        Check if a date is a holiday (simplified implementation)
-
-        Args:
-            date: Date to check
-
-        Returns:
-            True if date is a holiday, False otherwise
-        """
-        # Simplified holiday detection - should be enhanced with proper holiday calendar
-        # For now, check some major holidays
-        if date.month == 1 and date.day == 1:  # New Year's Day
-            return True
-        if date.month == 10 and 1 <= date.day <= 7:  # Chinese National Day (simplified)
-            return True
-
-        return False
 
     def _group_missing_dates(self, missing_dates: List[datetime]) -> List[Dict]:
         """
@@ -385,10 +414,16 @@ class DataCompletenessChecker:
         Returns:
             Estimated number of trading days
         """
-        # Simple estimation: about 250 trading days per year
-        days_diff = (end_date - start_date).days
-        years = days_diff / 365.0
-        return int(years * 250)  # Approximately 250 trading days per year
+        # 工作日计数 (近似上限; 旧式 years*250 对 30 天只给 20,
+        # 且与 expected_count 口径不一致)
+        d = datetime(start_date.year, start_date.month, start_date.day)
+        end_day = datetime(end_date.year, end_date.month, end_date.day)
+        n = 0
+        while d <= end_day:
+            if d.weekday() < 5:
+                n += 1
+            d += timedelta(days=1)
+        return n
 
     def clear_cache(self):
         """Clear the internal cache"""

@@ -47,7 +47,7 @@ except ImportError as e:
 
 # 导入配置
 try:
-    from ..config_service import ConfigService
+    from .config_service import ConfigService
     CONFIG_SERVICE_AVAILABLE = True
 except ImportError:
     CONFIG_SERVICE_AVAILABLE = False

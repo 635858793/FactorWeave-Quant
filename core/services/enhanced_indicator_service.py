@@ -619,7 +619,7 @@ def add_indicators_to_dataframe(df: pd.DataFrame,
     Returns:
         包含技术指标的DataFrame
     """
-    service = TalibIndicatorService()
+    service = EnhancedIndicatorService()
     results = service.batch_calculate_indicators(indicators, df, parameters)
     
     # 创建结果DataFrame的副本
@@ -656,7 +656,7 @@ if __name__ == "__main__":
     print("数据标准化成功")
     
     # 测试指标计算
-    service = TalibIndicatorService()
+    service = EnhancedIndicatorService()
     
     # 测试单个指标
     rsi_result = service.calculate_indicator("RSI", validated_data, {"timeperiod": 14})

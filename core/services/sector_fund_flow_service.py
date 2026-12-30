@@ -231,7 +231,7 @@ class SectorFundFlowService(QObject):
         try:
             # 使用AkShare获取板块资金流数据
             import akshare as ak
-            df = ak.stock_sector_fund_flow_rank(indicator=indicator)
+            df = (getattr(ak, "stock_fund_flow_sector_rank_em", None) or ak.stock_sector_fund_flow_rank)(indicator=indicator)
             
             if not df.empty and symbol:
                 # 过滤指定板块
@@ -553,6 +553,7 @@ class SectorFundFlowService(QObject):
             fund_flow_methods = [
                 'get_sector_fund_flow',
                 'get_fund_flow',
+                'stock_fund_flow_sector_rank_em',
                 'stock_sector_fund_flow_rank',
                 'sector_fund_flow'
             ]
@@ -765,12 +766,12 @@ class SectorFundFlowService(QObject):
                 source_instance = source_info.get('instance')
                 if source_instance:
                     # 尝试各种可能的方法名
-                    method_names = ['get_sector_fund_flow', 'get_fund_flow', 'stock_sector_fund_flow_rank']
+                    method_names = ['get_sector_fund_flow', 'get_fund_flow', 'stock_fund_flow_sector_rank_em', 'stock_sector_fund_flow_rank']
                     for method_name in method_names:
                         if hasattr(source_instance, method_name):
                             try:
                                 method = getattr(source_instance, method_name)
-                                if method_name == 'stock_sector_fund_flow_rank':
+                                if method_name in ('stock_fund_flow_sector_rank_em', 'stock_sector_fund_flow_rank'):
                                     data = method(indicator=indicator)
                                 else:
                                     data = method()
@@ -795,7 +796,7 @@ class SectorFundFlowService(QObject):
             import akshare as ak
             
             logger.info(f"直接使用akshare获取板块资金流数据...")
-            df = ak.stock_sector_fund_flow_rank(indicator=indicator)
+            df = (getattr(ak, "stock_fund_flow_sector_rank_em", None) or ak.stock_sector_fund_flow_rank)(indicator=indicator)
             
             if not df.empty:
                 self._current_source = "akshare直接调用"

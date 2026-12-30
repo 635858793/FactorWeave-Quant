@@ -45,6 +45,33 @@ def _assert_node_url_safe(url: str) -> bool:
     _uv_assert(url, dns_resolve=False, mode="lan_ok")
     return True
 
+# 心跳 TTL (R8): 超过此秒数无心跳/健康探测成功, active/busy 节点降 inactive。
+# 节点 heartbeat_interval 默认 10s, 30s = 连丢 3 次。
+NODE_HEARTBEAT_TTL_SECONDS = 30.0
+
+
+def _node_api_headers(node: "NodeInfo") -> Dict[str, str]:
+    """健康探测带 X-API-Key: 节点专属 key 优先, 其次环境 NODE_API_KEY。
+    无 key 时不带头, 节点端 fail-closed 回 401/503, 探测失败走降级。"""
+    key = getattr(node, "api_key", None) or os.environ.get("NODE_API_KEY")
+    return {"X-API-Key": key} if key else {}
+
+
+def _expire_stale_node(node: "NodeInfo", now: Optional[datetime] = None) -> bool:
+    """心跳过期降 inactive (原地改 status), 返回是否刚降级。
+    无心跳记录的 active/busy 同样不可信, 一并降级。"""
+    if node.status not in ("active", "busy"):
+        return False
+    now = now or datetime.now()
+    hb = node.last_heartbeat
+    if hb is not None and (now - hb).total_seconds() <= NODE_HEARTBEAT_TTL_SECONDS:
+        return False
+    logger.warning(
+        f"节点 {node.node_id} 心跳过期 (last={hb}), {node.status} -> inactive")
+    node.status = "inactive"
+    return True
+
+
 @dataclass
 class NodeInfo:
     """节点信息"""
@@ -61,6 +88,7 @@ class NodeInfo:
     last_heartbeat: Optional[datetime] = None
     capabilities: List[str] = None
     created_at: Optional[datetime] = None  # 节点创建时间，用于计算uptime
+    api_key: Optional[str] = None  # 节点 X-API-Key (健康探测/任务下发用, 不序列化外泄)
 
     def __post_init__(self):
         if self.capabilities is None:
@@ -71,8 +99,11 @@ class NodeInfo:
     def to_dict(self) -> Dict[str, Any]:
         """转换为字典"""
         data = asdict(self)
+        data.pop('api_key', None)
         if self.last_heartbeat:
             data['last_heartbeat'] = self.last_heartbeat.isoformat()
+        if self.created_at:
+            data['created_at'] = self.created_at.isoformat()
         return data
 
     @classmethod
@@ -101,6 +132,7 @@ class DistributedTask:
     end_time: Optional[datetime] = None
     result: Optional[Dict[str, Any]] = None
     error_message: Optional[str] = None
+    cancel_requested: bool = False
 
     def __post_init__(self):
         if self.created_time is None:
@@ -280,9 +312,17 @@ class DistributedTaskScheduler:
         self.nodes: Dict[str, NodeInfo] = {}
         self.executor = ThreadPoolExecutor(os.cpu_count() * 2)
         self.http_bridge = http_bridge  # 添加http_bridge属性
+        # 队列/节点/运行表多线程访问 (调度线程+UI+执行线程) 统一锁
+        self._lock = threading.RLock()
+        self._probe_inflight = set()
+
+    def _expire_stale_nodes(self):
+        for node in self.nodes.values():
+            _expire_stale_node(node)
 
     def add_node(self, node_id: str = None, host: str = None, port: int = None,
-                 node_type: str = "worker", node: NodeInfo = None) -> bool:
+                 node_type: str = "worker", node: NodeInfo = None,
+                 api_key: str = None) -> bool:
         """
         添加节点（支持两种方式）
         1. 直接传入NodeInfo对象
@@ -296,16 +336,36 @@ class DistributedTaskScheduler:
                 # 方式1: 直接使用NodeInfo对象
                 # 检查节点是否已存在
                 if node.node_id in self.nodes:
-                    logger.warning(f"节点已存在，无法添加重复节点: {node.node_id}")
-                    return False
+                    # 重注册更新地址/能力 (节点换 IP/端口后旧址失效)
+                    existing = self.nodes[node.node_id]
+                    existing.ip_address = node.ip_address
+                    existing.port = node.port
+                    if node.capabilities:
+                        existing.capabilities = list(node.capabilities)
+                    existing.last_heartbeat = datetime.now()
+                    existing.status = node.status or "active"
+                    existing.cpu_usage = node.cpu_usage
+                    existing.memory_usage = node.memory_usage
+                    existing.task_count = node.task_count
+                    if api_key:
+                        existing.api_key = api_key
+                    return True
 
+                if api_key and not node.api_key:
+                    node.api_key = api_key
                 self.nodes[node.node_id] = node
                 logger.info(f"添加节点: {node.node_id} ({node.ip_address}:{node.port})")
             elif node_id and host and port:
-                # 检查节点是否已存在
                 if node_id in self.nodes:
-                    logger.warning(f"节点已存在，无法添加重复节点: {node_id}")
-                    return False
+                    existing = self.nodes[node_id]
+                    existing.ip_address = host
+                    existing.port = port
+                    existing.status = "active"
+                    existing.last_heartbeat = datetime.now()
+                    if api_key:
+                        existing.api_key = api_key
+                    logger.info(f"节点重注册更新地址: {node_id} ({host}:{port})")
+                    return True
 
                 # 方式2: 从参数构建NodeInfo
                 new_node = NodeInfo(
@@ -318,7 +378,8 @@ class DistributedTaskScheduler:
                     memory_usage=0.0,
                     task_count=0,
                     last_heartbeat=datetime.now(),
-                    capabilities=["data_fetch", "data_process"]
+                    capabilities=["data_fetch", "data_process"],
+                    api_key=api_key
                 )
                 self.nodes[node_id] = new_node
                 logger.info(f"添加节点: {node_id} ({host}:{port})")
@@ -329,6 +390,66 @@ class DistributedTaskScheduler:
         except Exception as e:
             logger.error(f"添加节点失败: {e}")
             return False
+
+    def register_node(self, payload: Dict[str, Any],
+                      api_key: str = None) -> NodeInfo:
+        """节点注册/重注册 (主控端点调用): 更新地址/能力/心跳。"""
+        node_id = str(payload.get('node_id') or '').strip()
+        host = str(payload.get('host') or payload.get('ip_address') or '').strip()
+        port = payload.get('port')
+        if not node_id or not host or not isinstance(port, int) \
+                or not (1 <= port <= 65535):
+            raise ValueError('node_id/host/port invalid')
+        caps = payload.get('capabilities') or []
+        if not isinstance(caps, list) or not all(
+                isinstance(c, str) for c in caps):
+            raise ValueError('capabilities must be list[str]')
+        with self._lock:
+            node = self.nodes.get(node_id)
+            if node is None:
+                node = NodeInfo(node_id=node_id, ip_address=host, port=port)
+                self.nodes[node_id] = node
+            node.ip_address = host
+            node.port = port
+            node.capabilities = list(caps)
+            node.status = 'active'
+            node.last_heartbeat = datetime.now()
+            if api_key:
+                node.api_key = api_key
+            return node
+
+    def node_heartbeat(self, payload: Dict[str, Any]) -> bool:
+        """心跳: 未知节点返回 False (节点应重新注册)。"""
+        node_id = str(payload.get('node_id') or '').strip()
+        with self._lock:
+            node = self.nodes.get(node_id)
+            if node is None:
+                return False
+            if payload.get('host'):
+                node.ip_address = str(payload['host'])
+            if isinstance(payload.get('port'), int):
+                node.port = payload['port']
+            if isinstance(payload.get('capabilities'), list):
+                node.capabilities = list(payload['capabilities'])
+            node.status = 'active'
+            node.last_heartbeat = datetime.now()
+            return True
+
+    def probe_known_nodes(self):
+        """周期探测已知节点健康 (单飞): 心跳断了也能靠探测
+        发现恢复/失联, 不只靠过期降级。"""
+        with self._lock:
+            ids = [nid for nid in self.nodes
+                   if nid not in self._probe_inflight]
+            self._probe_inflight.update(ids)
+        for nid in ids:
+            def _probe(nid=nid):
+                try:
+                    self._update_node_stats_sync(nid)
+                finally:
+                    with self._lock:
+                        self._probe_inflight.discard(nid)
+            self.executor.submit(_probe)
 
     def remove_node(self, node_id: str) -> bool:
         """移除节点"""
@@ -345,6 +466,7 @@ class DistributedTaskScheduler:
 
         注意：返回当前缓存的值，后台异步更新
         """
+        self._expire_stale_nodes()
         nodes_status = []
         for node_id, node in self.nodes.items():
             # 计算运行时间（从节点创建时间到现在）
@@ -397,42 +519,36 @@ class DistributedTaskScheduler:
     def _update_node_stats_sync(self, node_id: str):
         """
         同步更新节点统计信息（在后台线程中调用，不阻塞UI）
+        健康探测带 X-API-Key; 非 200/异常一律降 inactive, 不保留假 active。
         """
         if node_id not in self.nodes:
             return
-
         node = self.nodes[node_id]
-
-        # 首先尝试HTTP调用获取真实节点状态
         try:
             import requests
-
-            # 使用正确的health端点
             url = f"http://{node.ip_address}:{node.port}/api/v1/health"
-            # R240-P0: SSRF 校验节点 URL (lan_ok: 允许内网, 拦回环/元数据)
             _assert_node_url_safe(url)
-            response = requests.get(url, timeout=1)  # 短超时避免长时间阻塞
-
+            response = requests.get(
+                url, headers=_node_api_headers(node), timeout=1,
+                allow_redirects=False)
             if response.status_code == 200:
                 data = response.json()
-                # 从health响应中提取数据
                 node.cpu_usage = data.get('cpu_percent', 0.0)
                 node.memory_usage = data.get('memory_percent', 0.0)
                 node.task_count = data.get('active_tasks', 0)
                 node.status = data.get('status', 'active')
                 node.last_heartbeat = datetime.now()
-
-                # 更新节点能力（只在第一次获取或能力为空时更新）
-                # 避免重复检测，提高性能
                 if 'capabilities' in data:
                     if not node.capabilities or node.capabilities == [""]:
                         node.capabilities = data['capabilities']
                         logger.info(f"节点 {node.node_id} 能力已获取: {node.capabilities}")
-
                 return
-        except Exception:
-            # HTTP调用失败，继续fallback逻辑
-            pass
+            logger.warning(
+                f"节点 {node_id} 健康探测 HTTP {response.status_code}, 降 inactive")
+            node.status = 'inactive'
+        except Exception as e:
+            logger.warning(f"节点 {node_id} 健康探测失败 ({type(e).__name__}), 降 inactive")
+            node.status = 'inactive'
 
     def test_node_connection(self, node_id: str) -> Optional[Dict[str, Any]]:
         """
@@ -451,7 +567,7 @@ class DistributedTaskScheduler:
 
         try:
             # 使用distributed_http_bridge测试连接
-            if hasattr(self, 'http_bridge') and self.http_bridge:
+            if self.http_bridge and hasattr(self.http_bridge, 'get_node_status'):
                 import asyncio
                 # 创建异步任务
 
@@ -489,7 +605,9 @@ class DistributedTaskScheduler:
                 url = f"http://{node.ip_address}:{node.port}/api/v1/health"
                 # R240-P0: SSRF 校验节点 URL (lan_ok: 允许内网, 拦回环/元数据)
                 _assert_node_url_safe(url)
-                response = requests.get(url, timeout=5)
+                response = requests.get(
+                    url, headers=_node_api_headers(node), timeout=5,
+                    allow_redirects=False)
                 response_time = (time.time() - start_time) * 1000
 
                 if response.status_code == 200:
@@ -497,8 +615,8 @@ class DistributedTaskScheduler:
                     node_status = health_data.get('status', 'active')
                     logger.info(f"节点 {node_id} 连接成功，响应时间: {response_time:.2f}ms")
 
-                    # 更新节点状态为active
                     node.status = node_status
+                    node.last_heartbeat = datetime.now()
 
                     # 获取节点能力（第一次测试时）
                     if 'capabilities' in health_data:
@@ -513,26 +631,26 @@ class DistributedTaskScheduler:
                         'capabilities': node.capabilities
                     }
                 else:
-                    # 更新节点状态为offline
-                    node.status = 'offline'
+                    node.status = 'inactive'
                     return {
                         'success': False,
                         'error': f"HTTP {response.status_code}"
                     }
             except requests.RequestException as e:
                 logger.warning(f"节点 {node_id} HTTP测试失败: {e}，节点可能离线")
-                # 更新节点状态为offline
-                node.status = 'offline'
+                node.status = 'inactive'
                 return {
                     'success': False,
                     'error': str(e),
-                    'node_status': 'offline'
+                    'node_status': 'inactive'
                 }
             except Exception as e:
                 logger.error(f"节点 {node_id} 测试异常: {e}")
+                node.status = 'inactive'
                 return {
                     'success': False,
-                    'error': str(e)
+                    'error': str(e),
+                    'node_status': 'inactive'
                 }
 
         except Exception as e:
@@ -543,13 +661,25 @@ class DistributedTaskScheduler:
             }
 
     def submit_task(self, task: DistributedTask) -> str:
-        """提交任务"""
-        self.task_queue.append(task)
-        self.task_queue.sort(key=lambda t: t.priority)  # 按优先级排序
+        """提交任务; 重复 task_id 幂等返回已有 id, 不重复入队执行。"""
+        with self._lock:
+            known = ({t.task_id for t in self.task_queue}
+                     | set(self.running_tasks)
+                     | {t.task_id for t in self.completed_tasks})
+            if task.task_id in known:
+                logger.warning(f"重复 task_id 忽略: {task.task_id}")
+                return task.task_id
+            self.task_queue.append(task)
+            # priority 数字越小越高
+            self.task_queue.sort(key=lambda t: (t.priority, t.created_time))
         logger.info(f"提交任务: {task.task_id} (类型: {task.task_type})")
         return task.task_id
 
     def schedule_tasks(self):
+        with self._lock:
+            self._schedule_tasks_locked()
+
+    def _schedule_tasks_locked(self):
         """
         调度任务（基于节点能力和负载均衡）
 
@@ -559,7 +689,7 @@ class DistributedTaskScheduler:
         3. 优先级调度：高优先级任务优先分配
         4. Fallback机制：找不到合适节点时，fallback到本地执行
         """
-        # 获取可用节点（活跃且未超载）
+        self._expire_stale_nodes()
         available_nodes = [node for node in self.nodes.values()
                            if node.status == "active" and node.task_count < 5]
 
@@ -583,6 +713,35 @@ class DistributedTaskScheduler:
             for task in list(self.task_queue):  # 使用list()复制避免迭代中修改
                 self._execute_task_locally(task)
 
+    def requeue_task(self, task: DistributedTask, reason: str = "") -> bool:
+        """未被节点接单的任务重排队首 (已接单/结果未知不得调用,
+        防远程+本地双跑)。"""
+        with self._lock:
+            if task.task_id in self.running_tasks:
+                return False
+            if any(t.task_id == task.task_id for t in self.task_queue):
+                return False
+            task.status = "pending"
+            task.assigned_node = None
+            task.error_message = reason or task.error_message
+            self.task_queue.append(task)
+            self.task_queue.sort(key=lambda t: (t.priority, t.created_time))
+            return True
+
+    def _execute_task_locally(self, task: DistributedTask):
+        """无可用远程节点时本地执行 (与 DistributedService 同名方法同义)。"""
+        if task in self.task_queue:
+            self.task_queue.remove(task)
+        task.status = "running_locally"
+        task.assigned_node = "local"
+        task.start_time = datetime.now()
+        self.running_tasks[task.task_id] = task
+        local_node = NodeInfo(
+            node_id="local", ip_address="localhost", port=0,
+            status="active", node_type="local",
+            last_heartbeat=datetime.now())
+        self.executor.submit(self._execute_task_on_node, task, local_node)
+
     def _find_suitable_task_for_node(self, node: NodeInfo) -> Optional[DistributedTask]:
         """
         为节点找到合适的任务（基于能力匹配）
@@ -593,20 +752,20 @@ class DistributedTaskScheduler:
         3. 优先级优先：在符合能力的任务中选择优先级最高的
         """
         # 任务类型映射表（某些任务类型的可替代能力）
+        # 只认节点真宣称的能力: 旧映射把 backtest 派给只有
+        # analysis/data_process 的节点, 节点端未实现只会 degraded
         task_capability_mapping = {
-            'backtest': ['backtest', 'analysis', 'data_process'],
-            'optimization': ['optimization', 'genetic_algorithm', 'analysis'],
-            'analysis': ['analysis', 'indicator_calc', 'data_process'],
-            'data_import': ['data_import', 'data_fetch', 'stock_data'],
-            'indicator_calc': ['indicator_calc', 'analysis', 'data_process'],
-            'machine_learning': ['machine_learning', 'model_training', 'deep_learning'],
-            'deep_learning': ['deep_learning', 'neural_network', 'machine_learning'],
+            'backtest': ['backtest'],
+            'optimization': ['optimization'],
+            'analysis': ['analysis'],
+            'data_import': ['data_import'],
         }
 
         node_capabilities = node.capabilities or []
 
         # 按优先级从高到低遍历任务队列
-        for task in sorted(self.task_queue, key=lambda t: t.priority, reverse=True):
+        # priority 数字越小越高 (旧 reverse=True 优先级反转)
+        for task in sorted(self.task_queue, key=lambda t: (t.priority, t.created_time)):
             task_type = task.task_type
 
             # 精确匹配
@@ -646,16 +805,17 @@ class DistributedTaskScheduler:
     def _execute_task_on_node(self, task: DistributedTask, node: NodeInfo):
         """在节点上执行任务 - 使用HTTP Bridge真正分布式执行"""
         try:
+            is_local = node.node_type == "local" or node.node_id == "local"
             # 使用HTTP Bridge进行真正的分布式执行
-            if self.http_bridge and hasattr(self.http_bridge, '_execute_distributed'):
+            if not is_local and self.http_bridge and hasattr(self.http_bridge, '_execute_distributed'):
                 import asyncio
 
-                # 准备节点信息
-                node_dict = {
-                    'node_id': node.node_id,
-                    'host': node.ip_address,
-                    'port': node.port
-                }
+                # 目标节点注册进 bridge (旧实现只建 node_dict 不注册,
+                # bridge 无可用节点恒抛错); 带节点 api_key 供下发鉴权。
+                if hasattr(self.http_bridge, 'add_node'):
+                    self.http_bridge.add_node(
+                        node.node_id, node.ip_address, node.port,
+                        api_key=getattr(node, 'api_key', None))
 
                 # 异步执行任务
                 async def execute():
@@ -678,8 +838,13 @@ class DistributedTaskScheduler:
                     else:
                         # 否则直接运行
                         task_result = loop.run_until_complete(execute())
-                except RuntimeError:
-                    # 线程池中没有事件循环，创建新的
+                except RuntimeError as _re:
+                    # bridge 的未接单/结果未知也是 RuntimeError 子类,
+                    # 不得误判为无事件循环而重跑一遍 (双跑)
+                    if type(_re).__name__ in (
+                            'RemoteNotAcceptedError',
+                            'RemoteResultUnknownError'):
+                        raise
                     logger.debug(f"线程池中创建新的事件循环执行任务 {task.task_id}")
                     loop = asyncio.new_event_loop()
                     asyncio.set_event_loop(loop)
@@ -689,6 +854,13 @@ class DistributedTaskScheduler:
                         loop.close()
 
                 result = task_result.result if task_result else {}
+                bridge_status = str(getattr(task_result, 'status', '') or '')
+                bridge_status = bridge_status.split('.')[-1].lower()
+                if bridge_status != 'completed':
+                    task.result = result if isinstance(result, dict) else None
+                    raise RuntimeError(
+                        f"bridge task not completed: {bridge_status or 'no result'}"
+                        f" {getattr(task_result, 'error', '') or ''}".strip())
                 logger.info(f"HTTP Bridge执行完成: {task.task_id}")
 
             else:
@@ -707,29 +879,50 @@ class DistributedTaskScheduler:
                 else:
                     raise ValueError(f"不支持的任务类型: {task.task_type}")
 
-            # 更新任务状态
-            task.status = "completed"
-            task.end_time = datetime.now()
-            task.result = result
-
-            # 移动到完成列表
-            if task.task_id in self.running_tasks:
-                del self.running_tasks[task.task_id]
-            self.completed_tasks.append(task)
+            # 内层状态向上传播: degraded/failed/service_unavailable/error/
+            # saved_to_db=False 不得报 completed (旧实现一律 completed)。
+            if isinstance(result, dict):
+                inner_status = result.get('status')
+                if result.get('error') or result.get('saved_to_db') is False or (
+                        inner_status is not None and inner_status != 'completed'):
+                    task.result = result
+                    raise RuntimeError(
+                        str(result.get('error') or
+                            f"inner status: {inner_status}"))
+            with self._lock:
+                if task.cancel_requested:
+                    task.status = "cancelled"
+                    task.result = None
+                else:
+                    task.status = "completed"
+                    task.result = result
+                task.end_time = datetime.now()
+                self.running_tasks.pop(task.task_id, None)
+                if task not in self.completed_tasks:
+                    self.completed_tasks.append(task)
+                del self.completed_tasks[:-500]  # 历史限长
 
             logger.info(f"任务 {task.task_id} 在节点 {node.node_id} 上执行完成")
 
         except Exception as e:
+            if type(e).__name__ == 'RemoteNotAcceptedError' and not task.cancel_requested:
+                # 未接单: 安全转本地执行 (失败重排/降级), 不报 failed
+                logger.warning(f"远程未接单, 转本地执行 {task.task_id}: {e}")
+                with self._lock:
+                    self.running_tasks.pop(task.task_id, None)
+                self._execute_task_locally(task)
+                return
             logger.error(f"任务执行失败: {e}")
             import traceback
             logger.error(traceback.format_exc())
-            task.status = "failed"
-            task.error_message = str(e)
-            task.end_time = datetime.now()
-
-            if task.task_id in self.running_tasks:
-                del self.running_tasks[task.task_id]
-            self.completed_tasks.append(task)
+            with self._lock:
+                task.status = "cancelled" if task.cancel_requested else "failed"
+                task.error_message = str(e)
+                task.end_time = datetime.now()
+                self.running_tasks.pop(task.task_id, None)
+                if task not in self.completed_tasks:
+                    self.completed_tasks.append(task)
+                del self.completed_tasks[:-500]
 
     def _execute_analysis_task(self, task: DistributedTask, node: NodeInfo) -> Dict[str, Any]:
         """执行真实分析任务"""
@@ -1001,17 +1194,16 @@ class DistributedTaskScheduler:
 
             logger.info(f"节点 {node.node_id} 开始处理数据导入: {len(symbols)} 只股票")
 
-            # 这里可以调用真实的数据导入逻辑
-            # 例如：real_data_provider.get_real_kdata(...)
-
+            # 本地 fallback 无真实导入实现: 不假造 records_imported 报完成。
             return {
                 "task_type": "data_import",
                 "symbols_count": len(symbols),
                 "data_source": data_source,
-                "records_imported": len(symbols) * 250,  # 假设每只股票250条记录
+                "records_imported": 0,
                 "processed_by": node.node_id,
-                "status": "completed",
-                "is_mock": False  # 可以实现为真实数据导入
+                "status": "failed",
+                "error": "data_import not implemented in local fallback",
+                "is_mock": False
             }
         except Exception as e:
             logger.error(f"分布式数据导入失败: {e}")
@@ -1026,14 +1218,21 @@ class DistributedTaskScheduler:
 class DistributedService:
     """分布式服务主类"""
 
-    def __init__(self, discovery_port: int = 8888):
-        """
-        初始化分布式服务
-
-        Args:
-            discovery_port: 节点发现端口
-        """
+    def __init__(self, discovery_port: int = 8888,
+                 master_host: str = None, master_port: int = None,
+                 master_api_key: str = None):
+        """初始化分布式服务。主控注册/心跳 HTTP 端点默认绑回环,
+        需 NODE_API_KEY (或 master_api_key) 才启用, 无 key 不开
+        未鉴权注册口 (防伪节点注入)。"""
         self.discovery_port = discovery_port
+        self.master_host = master_host or os.environ.get(
+            'MASTER_BIND_HOST', '127.0.0.1')
+        self.master_port = master_port or int(os.environ.get(
+            'MASTER_PORT', discovery_port))
+        self._master_api_key = master_api_key or os.environ.get(
+            'NODE_API_KEY')
+        self._registry_server = None
+        self._last_probe_at = 0.0
         self.node_discovery = NodeDiscovery(discovery_port)
 
         # 初始化HTTP Bridge用于真正的分布式通信
@@ -1051,7 +1250,7 @@ class DistributedService:
 
         # 连接节点发现和任务调度
         self.node_discovery.add_discovery_callback(
-            self.task_scheduler.add_node)
+            lambda node: self.task_scheduler.add_node(node=node))
 
     def start_service(self):
         """启动分布式服务"""
@@ -1060,6 +1259,7 @@ class DistributedService:
 
         self.running = True
         self.node_discovery.start_discovery()
+        self._start_registry_server()
 
         # 启动任务调度循环
         self.schedule_thread = threading.Thread(
@@ -1072,17 +1272,85 @@ class DistributedService:
         """停止分布式服务"""
         self.running = False
         self.node_discovery.stop_discovery()
+        if self._registry_server is not None:
+            self._registry_server.shutdown()
+            self._registry_server.server_close()
+            self._registry_server = None
 
         if hasattr(self, 'schedule_thread'):
             self.schedule_thread.join(timeout=5)
 
         logger.info("分布式服务已停止")
 
+    def _start_registry_server(self):
+        if not self._master_api_key:
+            logger.warning(
+                "NODE_API_KEY 未配置, 主控注册/心跳端点不启用 "
+                "(节点自动注册将失败, 可手动 add_node)")
+            return
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        service = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def _reply(self, code, payload):
+                body = json.dumps(payload).encode()
+                self.send_response(code)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_POST(self):
+                import hmac as _hmac
+                presented = self.headers.get('X-API-Key', '')
+                if not _hmac.compare_digest(
+                        presented, service._master_api_key):
+                    return self._reply(401, {'error': 'unauthorized'})
+                try:
+                    length = min(int(self.headers.get(
+                        'Content-Length', 0)), 65536)
+                    payload = json.loads(
+                        self.rfile.read(length) or b'{}')
+                except Exception:
+                    return self._reply(400, {'error': 'bad json'})
+                if self.path == '/api/v1/nodes/register':
+                    try:
+                        node = service.task_scheduler.register_node(
+                            payload, api_key=presented)
+                    except ValueError as e:
+                        return self._reply(400, {'error': str(e)})
+                    return self._reply(200, {
+                        'node_id': node.node_id, 'status': 'registered'})
+                if self.path == '/api/v1/nodes/heartbeat':
+                    if service.task_scheduler.node_heartbeat(payload):
+                        return self._reply(200, {'status': 'ok'})
+                    return self._reply(404, {'error': 'unknown node'})
+                return self._reply(404, {'error': 'not found'})
+
+        try:
+            self._registry_server = ThreadingHTTPServer(
+                (self.master_host, self.master_port), Handler)
+        except OSError as e:
+            logger.error(f"主控注册端点启动失败: {e}")
+            self._registry_server = None
+            return
+        threading.Thread(
+            target=self._registry_server.serve_forever,
+            name='MasterRegistry', daemon=True).start()
+        logger.info(
+            f"主控注册/心跳端点已启动 {self.master_host}:{self.master_port}")
+
     def _schedule_loop(self):
         """任务调度循环"""
         while self.running:
             try:
                 self.task_scheduler.schedule_tasks()
+                if time.time() - self._last_probe_at >= 10:
+                    self._last_probe_at = time.time()
+                    self.task_scheduler.probe_known_nodes()
                 time.sleep(1)  # 每秒调度一次
             except Exception as e:
                 logger.error(f"任务调度错误: {e}")
@@ -1129,11 +1397,13 @@ class DistributedService:
         return self.task_scheduler.submit_task(task)
 
     def add_node(self, node_id: str = None, host: str = None, port: int = None,
-                 node_type: str = "worker", node: NodeInfo = None) -> bool:
+                 node_type: str = "worker", node: NodeInfo = None,
+                 api_key: str = None) -> bool:
         """
         添加节点（委托给DistributedTaskScheduler）
         """
-        return self.task_scheduler.add_node(node_id, host, port, node_type, node)
+        return self.task_scheduler.add_node(
+            node_id, host, port, node_type, node, api_key=api_key)
 
     def remove_node(self, node_id: str) -> bool:
         """移除节点（委托给DistributedTaskScheduler）"""
@@ -1212,8 +1482,11 @@ class DistributedService:
     def clear_task_queue(self) -> bool:
         """清空任务队列（与UI监控对话框兼容）"""
         try:
-            count = len(self.task_scheduler.task_queue)
-            self.task_scheduler.task_queue.clear()
+            with self.task_scheduler._lock:
+                count = len(self.task_scheduler.task_queue)
+                for t in self.task_scheduler.task_queue:
+                    t.status = 'cancelled'
+                self.task_scheduler.task_queue.clear()
             logger.info(f"任务队列已清空，移除了 {count} 个任务")
             return True
         except Exception as e:
@@ -1252,22 +1525,24 @@ class DistributedService:
                     logger.warning(f"未找到任务 {task_id}")
                     return False
 
-            # 检查是否在运行中
-            if full_task_id in self.task_scheduler.running_tasks:
-                task = self.task_scheduler.running_tasks[full_task_id]
-                task.status = 'cancelled'
-                task.end_time = datetime.now()
-                del self.task_scheduler.running_tasks[full_task_id]
-                self.task_scheduler.completed_tasks.append(task)
-                logger.info(f"任务 {full_task_id} 已取消")
-                return True
-
-            # 检查是否在队列中
-            for i, task in enumerate(self.task_scheduler.task_queue):
-                if task.task_id == full_task_id:
-                    self.task_scheduler.task_queue.pop(i)
-                    logger.info(f"任务 {full_task_id} 已从队列中移除")
+            with self.task_scheduler._lock:
+                if full_task_id in self.task_scheduler.running_tasks:
+                    # 运行中不能假装已停: 标记取消请求, 执行线程
+                    # 完成时丢弃结果落 cancelled (远程任务可能已
+                    # 在节点执行, 本地不重跑)
+                    task = self.task_scheduler.running_tasks[full_task_id]
+                    task.cancel_requested = True
+                    task.status = 'cancelling'
+                    logger.info(f"任务 {full_task_id} 已请求取消 (运行中)")
                     return True
+                for i, task in enumerate(self.task_scheduler.task_queue):
+                    if task.task_id == full_task_id:
+                        task = self.task_scheduler.task_queue.pop(i)
+                        task.status = 'cancelled'
+                        task.end_time = datetime.now()
+                        self.task_scheduler.completed_tasks.append(task)
+                        logger.info(f"任务 {full_task_id} 已从队列取消")
+                        return True
 
             logger.warning(f"任务 {full_task_id} 未找到")
             return False
@@ -1324,10 +1599,12 @@ class DistributedService:
 
     def get_nodes_info(self) -> List[NodeInfo]:
         """获取所有节点信息"""
+        self.task_scheduler._expire_stale_nodes()
         return list(self.task_scheduler.nodes.values())
 
     def get_service_status(self) -> Dict[str, Any]:
         """获取服务状态"""
+        self.task_scheduler._expire_stale_nodes()
         return {
             "running": self.running,
             "discovery_port": self.discovery_port,
@@ -1353,6 +1630,7 @@ class DistributedService:
             最适合的节点信息，如果没有可用节点则返回None
         """
         try:
+            self.task_scheduler._expire_stale_nodes()
             active_nodes = [n for n in self.task_scheduler.nodes.values() if n.status == "active"]
 
             if not active_nodes:
@@ -1500,6 +1778,7 @@ class DistributedService:
     def get_cluster_performance_metrics(self) -> Dict[str, Any]:
         """获取集群性能指标"""
         try:
+            self.task_scheduler._expire_stale_nodes()
             active_nodes = [n for n in self.task_scheduler.nodes.values() if n.status == "active"]
 
             if not active_nodes:
@@ -1552,6 +1831,7 @@ class DistributedService:
             - nodes_by_capability: 按能力分组的节点列表
         """
         try:
+            self.task_scheduler._expire_stale_nodes()
             nodes = list(self.task_scheduler.nodes.values())
 
             if not nodes:
@@ -1620,6 +1900,7 @@ class DistributedService:
             }
 
             # 获取活跃节点
+            self.task_scheduler._expire_stale_nodes()
             active_nodes = [n for n in self.task_scheduler.nodes.values()
                             if n.status == "active"]
 
@@ -1719,7 +2000,8 @@ class DistributedService:
                 ip_address="localhost",
                 port=0,
                 status="active",
-                node_type="local"
+                node_type="local",
+                last_heartbeat=datetime.now()
             )
 
             # 提交到线程池执行（使用相同的执行逻辑）

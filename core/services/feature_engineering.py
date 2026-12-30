@@ -118,9 +118,9 @@ class FeatureEngineer:
         df['stochastic_d'] = df['stochastic_k'].rolling(window=3).mean()
         
         period_trix = self.config.get('trix_period', 15)
-        ema1 = close.ewm(span=period_trix).mean()
-        ema2 = ema1.ewm(span=period_trix).mean()
-        ema3 = ema2.ewm(span=period_trix).mean()
+        ema1 = close.ewm(span=period_trix,adjust=False).mean()
+        ema2 = ema1.ewm(span=period_trix,adjust=False).mean()
+        ema3 = ema2.ewm(span=period_trix,adjust=False).mean()
         df['trix'] = ((ema3 - ema3.shift(1)) / ema3.shift(1)) * 100
         
         period_cci = self.config.get('cci_period', 20)
@@ -128,21 +128,21 @@ class FeatureEngineer:
         sma_tp = tp.rolling(window=period_cci).mean()
         if len(tp) < period_cci:
             df['cci'] = np.nan
-            df['williams_r'] = -100 * (high.rolling(window=14).max() - close) / (high.rolling(window=14).max() - low.rolling(window=14).min() + 1e-10)
+            df['williams_r'] = -100 * (high.rolling(window=14).max() - close) / (high.rolling(window=14).max() - low.rolling(window=14).min()).replace(0,np.nan)
             period_mfi = self.config.get('mfi_period', 14)
             typical_price = (high + low + close) / 3
             money_flow = typical_price * df['volume']
             positive_flow = money_flow.where(typical_price > typical_price.shift(1), 0)
             negative_flow = money_flow.where(typical_price < typical_price.shift(1), 0)
-            df['mfi'] = 100 - (100 / (1 + positive_flow.rolling(window=period_mfi).sum() / (negative_flow.rolling(window=period_mfi).sum() + 1e-10)))
+            _ps=positive_flow.rolling(window=period_mfi).sum();_ns=negative_flow.rolling(window=period_mfi).sum();df['mfi']=(100-(100/(1+_ps/_ns.replace(0,np.nan)))).where(_ns!=0,np.where(_ps>0,100.0,50.0)).where(_ps.notna())
             return df
         tp_sw = sliding_window_view(tp.values, period_cci)
         tp_window_means = tp_sw.mean(axis=1)
         mad_values = np.abs(tp_sw - tp_window_means[:, None]).mean(axis=1)
         mad = pd.Series(np.pad(mad_values, (period_cci - 1, 0), constant_values=np.nan), index=tp.index)
-        df['cci'] = (tp - sma_tp) / (0.015 * mad + 1e-10)
+        df['cci'] = ((tp - sma_tp) / (0.015 * mad)).where(mad!=0,0.0).where(mad.notna())
         
-        df['williams_r'] = -100 * (high.rolling(window=14).max() - close) / (high.rolling(window=14).max() - low.rolling(window=14).min() + 1e-10)
+        df['williams_r'] = -100 * (high.rolling(window=14).max() - close) / (high.rolling(window=14).max() - low.rolling(window=14).min()).replace(0,np.nan)
         
         period_mfi = self.config.get('mfi_period', 14)
         typical_price = (high + low + close) / 3
@@ -151,7 +151,7 @@ class FeatureEngineer:
         negative_flow = money_flow.where(typical_price < typical_price.shift(1), 0)
         positive_sum = positive_flow.rolling(window=period_mfi).sum()
         negative_sum = negative_flow.rolling(window=period_mfi).sum()
-        mfi = 100 - (100 / (1 + positive_sum / (negative_sum + 1e-10)))
+        mfi = (100 - (100 / (1 + positive_sum / negative_sum.replace(0,np.nan)))).where(negative_sum!=0,np.where(positive_sum>0,100.0,50.0)).where(positive_sum.notna())
         df['mfi'] = mfi
         
         return df
@@ -166,33 +166,25 @@ class FeatureEngineer:
         for period in [12, 26, 50]:
             df[f'ema{period}'] = close.ewm(span=period, adjust=False).mean()
         
-        ema12 = close.ewm(span=12, adjust=False).mean()
-        ema26 = close.ewm(span=26, adjust=False).mean()
-        df['macd'] = ema12 - ema26
-        df['macd_signal'] = df['macd'].ewm(span=9, adjust=False).mean()
-        df['macd_hist'] = df['macd'] - df['macd_signal']
+        from core.indicators.indicators_algorithm import calc_macd
+        df['macd'],df['macd_signal'],df['macd_hist']=calc_macd(close.astype(float),12,26,9)
         
         period_adx = self.config.get('adx_period', 14)
         high = df['high']
         low = df['low']
         
-        plus_dm = high.diff()
-        minus_dm = -low.diff()
-        plus_dm[plus_dm < 0] = 0
-        minus_dm[minus_dm < 0] = 0
+        up=high.diff(); down=-low.diff()
+        plus_dm=up.where((up>down)&(up>0),0.0); minus_dm=down.where((down>up)&(down>0),0.0)
         
         tr1 = high - low
         tr2 = abs(high - close.shift(1))
         tr3 = abs(low - close.shift(1))
         tr = pd.concat([tr1, tr2, tr3], axis=1).max(axis=1)
         
-        atr = tr.rolling(window=period_adx).mean()
-        
-        plus_di = 100 * (plus_dm.rolling(window=period_adx).mean() / atr)
-        minus_di = 100 * (minus_dm.rolling(window=period_adx).mean() / atr)
-        
-        dx = 100 * abs(plus_di - minus_di) / (plus_di + minus_di + 1e-10)
-        df['adx'] = dx.rolling(window=period_adx).mean()
+        _w=lambda x:x.ewm(alpha=1.0/period_adx,adjust=False,min_periods=period_adx).mean()
+        atr=_w(tr); plus_di=100*_w(plus_dm)/atr.replace(0,np.nan); minus_di=100*_w(minus_dm)/atr.replace(0,np.nan)
+        dx=(100*abs(plus_di-minus_di)/(plus_di+minus_di).replace(0,np.nan))
+        df['adx']=dx.ewm(alpha=1.0/period_adx,adjust=False,min_periods=period_adx).mean()
         df['plus_di'] = plus_di
         df['minus_di'] = minus_di
         
@@ -221,10 +213,10 @@ class FeatureEngineer:
         tr2 = abs(high - close.shift(1))
         tr3 = abs(low - close.shift(1))
         tr = pd.concat([tr1, tr2, tr3], axis=1).max(axis=1)
-        df['atr'] = tr.rolling(window=period_atr).mean()
+        df['atr'] = tr.ewm(alpha=1.0/period_atr,adjust=False,min_periods=period_atr).mean()
         
         period_bb = 20
-        bb_std = close.rolling(window=period_bb).std()
+        bb_std = close.rolling(window=period_bb).std(ddof=0)
         bb_ma = close.rolling(window=period_bb).mean()
         df['bb_upper'] = bb_ma + 2 * bb_std
         df['bb_lower'] = bb_ma - 2 * bb_std
@@ -256,13 +248,19 @@ class FeatureEngineer:
         df['obv'] = (np.sign(close.diff()) * volume).fillna(0).cumsum()
         
         typical_price = (high + low + close) / 3
-        df['vwap'] = (typical_price * volume).cumsum() / volume.cumsum()
+        # Rolling-window VWAP (default 20 bars, config 'vwap_window'):
+        # full-history cumsum anchored at the first bar makes the feature
+        # depend on sample start / stale prices and never forgets; a
+        # session-anchored VWAP would need intraday bars reset per day,
+        # which daily-bar features do not have. min_periods=1 keeps the
+        # warmup causal (expanding within the window) instead of NaN->0.
+        _vwap_window = int(self.config.get('vwap_window', 20))
+        df['vwap'] = ((typical_price * volume).rolling(window=_vwap_window, min_periods=1).sum()
+                      / volume.rolling(window=_vwap_window, min_periods=1).sum())
         
-        money_flow = typical_price * volume
-        mf_diff = money_flow.diff()
-        positive_flow = mf_diff.where(mf_diff > 0, 0)
-        negative_flow = -mf_diff.where(mf_diff < 0, 0)
-        df['ad'] = (positive_flow.rolling(window=1).sum() - negative_flow.rolling(window=1).sum()).cumsum()
+        _rng=(high-low).replace(0,np.nan)
+        clv=(((close-low)-(high-close))/_rng).fillna(0.0)
+        df['ad']=(clv*volume).cumsum()  # Chaikin A/D, 旧版是资金流差分累积
         
         # mfi_volume: 与动量组 mfi 同口径（此前只在特征清单里、从未生成）
         if 'mfi' in df.columns:
@@ -272,11 +270,10 @@ class FeatureEngineer:
             mf = typical_price * volume
             pos = mf.where(typical_price > typical_price.shift(1), 0)
             neg = mf.where(typical_price < typical_price.shift(1), 0)
-            df['mfi_volume'] = 100 - (100 / (1 + pos.rolling(window=period_mfi).sum() / (neg.rolling(window=period_mfi).sum() + 1e-10)))
+            _ps=pos.rolling(window=period_mfi).sum();_ns=neg.rolling(window=period_mfi).sum();df['mfi_volume']=(100-(100/(1+_ps/_ns.replace(0,np.nan)))).where(_ns!=0,np.where(_ps>0,100.0,50.0)).where(_ps.notna())
 
         period_cmf = 20
-        df['cmf'] = (positive_flow.rolling(window=period_cmf).sum() / volume.rolling(window=period_cmf).sum() -
-                    negative_flow.rolling(window=period_cmf).sum() / volume.rolling(window=period_cmf).sum())
+        df['cmf'] = (clv*volume).rolling(window=period_cmf).sum()/volume.rolling(window=period_cmf).sum().replace(0,np.nan)
         
         return df
     
@@ -287,9 +284,7 @@ class FeatureEngineer:
 
     def _clean_infinite_na(self, df: pd.DataFrame) -> pd.DataFrame:
         """清理无穷值和NA"""
-        df = df.replace([np.inf, -np.inf], np.nan)
-        df = df.ffill().fillna(0)
-        return df
+        return df.replace([np.inf, -np.inf], np.nan)  # 不 ffill/fillna 伪造预热期
     
 
     def extract_training_features(self, df: pd.DataFrame, horizon: int = 0) -> pd.DataFrame:
@@ -297,7 +292,8 @@ class FeatureEngineer:
 
         全部为因果特征：t 行只依赖 <=t 的数据（截断验证见
         tests/test_deadcode_revival.py）。列名/口径与原内嵌实现一致，
-        horizon>0 时截去尾部 horizon 行以对齐未来收益标签。
+        horizon>0 时截去尾部 horizon+1 行以对齐未来收益标签
+        （入场 t+1、出场 t+horizon+1，少截 1 行会留无出场价的样本）。
         """
         close = df['close'].astype(float)
         volume = df['volume'].astype(float).replace(0, np.nan)
@@ -305,32 +301,41 @@ class FeatureEngineer:
         low = df['low'].astype(float)
         open_price = df['open'].astype(float)
 
+        # Warmup rows stay NaN and are dropped below: fillna(0/1)
+        # fabricated training samples (return=0, vol=0, ratio=1) for
+        # bars where the indicator does not exist yet.
         feature_frame = pd.DataFrame(index=df.index)
-        feature_frame['return_1'] = close.pct_change().fillna(0)
-        feature_frame['return_5'] = close.pct_change(5).fillna(0)
-        feature_frame['momentum_10'] = close.pct_change(10).fillna(0)
-        feature_frame['price_change'] = close.diff().fillna(0)
-        feature_frame['high_low_spread'] = ((high - low) / close.replace(0, np.nan)).fillna(0)
-        feature_frame['close_open_ratio'] = ((close - open_price) / open_price.replace(0, np.nan)).fillna(0)
-        feature_frame['volatility_5'] = close.pct_change().rolling(5).std().fillna(0)
-        feature_frame['volatility_20'] = close.pct_change().rolling(20).std().fillna(0)
-        feature_frame['sma_ratio_5_20'] = (close.rolling(5).mean() / (close.rolling(20).mean() + 1e-9)).fillna(1.0)
-        feature_frame['ema_ratio_12_26'] = (close.ewm(span=12).mean() / (close.ewm(span=26).mean() + 1e-9)).fillna(1.0)
+        feature_frame['return_1'] = close.pct_change()
+        feature_frame['return_5'] = close.pct_change(5)
+        feature_frame['momentum_10'] = close.pct_change(10)
+        # price_change as RELATIVE change: raw diff() scale depends on
+        # price level (a 100-yuan stock dwarfs a 5-yuan one).
+        feature_frame['price_change'] = close.pct_change()
+        feature_frame['high_low_spread'] = (high - low) / close.replace(0, np.nan)
+        feature_frame['close_open_ratio'] = (close - open_price) / open_price.replace(0, np.nan)
+        feature_frame['volatility_5'] = close.pct_change().rolling(5).std()
+        feature_frame['volatility_20'] = close.pct_change().rolling(20).std()
+        feature_frame['sma_ratio_5_20'] = close.rolling(5).mean() / (close.rolling(20).mean() + 1e-9)
+        feature_frame['ema_ratio_12_26'] = close.ewm(span=12).mean() / (close.ewm(span=26).mean() + 1e-9)
         feature_frame['volume_zscore'] = ((volume - volume.rolling(20).mean()) /
-                                          (volume.rolling(20).std() + 1e-9)).fillna(0)
-        feature_frame['volume_acceleration'] = volume.pct_change().fillna(0)
-        feature_frame['bollinger_width'] = ((close.rolling(20).std() * 2) / close.replace(0, np.nan)).fillna(0)
+                                          (volume.rolling(20).std() + 1e-9))
+        feature_frame['volume_acceleration'] = volume.pct_change()
+        feature_frame['bollinger_width'] = (close.rolling(20).std() * 2) / close.replace(0, np.nan)
         true_ranges = pd.concat([
             (high - low).abs(),
             (high - close.shift(1)).abs(),
             (low - close.shift(1)).abs()
         ], axis=1)
-        feature_frame['avg_true_range'] = true_ranges.max(axis=1).fillna(0)
+        # ATR relative to price (scale-free), warmup NaN dropped below
+        feature_frame['avg_true_range'] = true_ranges.max(axis=1) / close.replace(0, np.nan)
 
         if horizon > 0:
-            feature_frame = feature_frame.iloc[:-horizon]
+            feature_frame = feature_frame.iloc[:-(horizon + 1)]
 
-        return feature_frame.replace([np.inf, -np.inf], 0).fillna(0)
+        feature_frame = feature_frame.replace([np.inf, -np.inf], np.nan)
+        # Drop warmup/invalid rows instead of fabricating values;
+        # index alignment with labels is by index in the caller.
+        return feature_frame.dropna()
 
     def latest_feature_dict(self, price_data: pd.DataFrame) -> Dict[str, float]:
         """最新一根 K 线的特征字典（统一入口，替代 training_data_collector 内嵌实现）。
@@ -382,7 +387,9 @@ class FeatureEngineer:
         n_features: int = 50
     ) -> List[str]:
         """
-        特征选择（注意：只能在训练集上调用，在全样本上选特征会泄漏未来信息）
+        特征选择（警告：只能在训练集上调用！在全样本上选特征再在
+        测试集评估 = 选择泄漏，分数系统性乐观。本函数无法知道调用方
+        是否传入了全样本，调用方必须只传训练段。）
         
         Args:
             X: 特征数据

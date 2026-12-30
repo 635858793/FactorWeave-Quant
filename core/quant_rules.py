@@ -89,12 +89,15 @@ def validate_backtest_params(initial_capital, position_size, n_bars=None):
         raise ValueError("empty backtest data")
 
 def pit_fundamental_ok(as_of, announcement_date) -> bool:
-    """Historical backtest may only use fundamentals announced by as_of.
+    """Historical backtest may only use fundamentals announced BEFORE
+    as_of (signal date). A-share announcements dated D are typically
+    published after D's close, so using them for a D-close signal is
+    lookahead; they become usable from the next trading day.
     Missing announcement_date -> False (fail-closed, no PIT = no use)."""
     if announcement_date is None or str(announcement_date).strip() in ("", "None", "NaT", "nan"):
         return False
     try:
-        return parse_date(announcement_date) <= parse_date(as_of)
+        return parse_date(announcement_date) < parse_date(as_of)
     except Exception:
         return False
 
@@ -298,6 +301,67 @@ def assert_panel_grouped(rows: Sequence[Dict[str, Any]], code_key: str = "symbol
         if last_date is not None and d <= last_date:
             raise ValueError(f"panel dates not increasing for {code}: {d} <= {last_date}")
         last_date = d
+
+
+# ---------- risk limits: single source (批次7) ----------
+# 旧四套: enhanced 0.5/0.3warn、validator 总仓0.3(分母可用资金)、
+# confirmation 单股0.3、RiskManager 单股0.1/总仓0.3。现统一在此定义,
+# live/backtest 两档显式区分 (回测档保留原值不静默改回测结果),
+# 消费方只读本表, 不得再硬编码各自限额。
+RISK_LIMITS = {
+    "live": {
+        "max_single_position_ratio": 0.30,
+        "concentration_warn_ratio": 0.20,
+        "max_total_position_ratio": 0.90,
+        "max_daily_loss_ratio": 0.05,
+        "max_single_order_value": 10_000_000.0,
+        "order_value_warn": 5_000_000.0,
+        "min_cash_ratio": 0.10,
+    },
+    "backtest": {
+        "max_single_position_ratio": 0.10,
+        "concentration_warn_ratio": 0.08,
+        "max_total_position_ratio": 0.30,
+        "max_daily_loss_ratio": 0.05,
+        "max_single_order_value": 10_000_000.0,
+        "order_value_warn": 5_000_000.0,
+        "min_cash_ratio": 0.0,
+    },
+}
+
+
+def risk_limits(profile: str = "live") -> Dict[str, float]:
+    if profile not in RISK_LIMITS:
+        raise ValueError(f"unknown risk profile: {profile!r}")
+    return dict(RISK_LIMITS[profile])
+
+
+def position_direction(position_info: Any = None, default: int = 1) -> int:
+    """止损/止盈方向由持仓符号定, 不由趋势定 (批次7)。
+
+    position_info 可为数值持仓, 或含 position/quantity/side 的 dict。
+    无持仓信息时默认多头方向 (default), 趋势不得翻转止损侧。
+    """
+    qty = None
+    if isinstance(position_info, (int, float)):
+        qty = float(position_info)
+    elif isinstance(position_info, dict):
+        for k in ("position", "quantity", "qty", "shares"):
+            if position_info.get(k) is not None:
+                try:
+                    qty = float(position_info[k])
+                except (TypeError, ValueError):
+                    qty = None
+                break
+        if qty is None or qty == 0:
+            side = str(position_info.get("side", "")).strip().lower()
+            if side in ("short", "sell_short", "-1"):
+                return -1
+            if side in ("long", "buy", "1"):
+                return 1
+    if qty is None or qty == 0:
+        return 1 if default >= 0 else -1
+    return 1 if qty > 0 else -1
 
 
 # ---------- risk: never block closing ----------

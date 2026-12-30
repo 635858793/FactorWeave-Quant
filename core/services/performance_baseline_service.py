@@ -646,6 +646,38 @@ class PerformanceBaselineService(BaseService):
             metric_changes=metric_changes
         )
 
+    def compare_with_local_baseline_file(
+            self, current_benchmark: PerformanceBenchmark, baseline_path: str,
+            tolerance_pct: float = 5.0) -> PerformanceComparison:
+        """批次4: 与本地基线 JSON 文件比对 (CI 可用, 独立模块实现)。
+
+        基线文件不存在/指标缺失不假装通过: regressions 含 missing 标注。
+        """
+        from core.performance_baseline_compare import (
+            compare_metrics, load_metrics)
+        current = {m.name: m.value for m in current_benchmark.metrics}
+        try:
+            baseline = load_metrics(baseline_path)
+        except Exception as e:
+            return PerformanceComparison(
+                baseline_id=f"file:{baseline_path}",
+                current_id=current_benchmark.id, improvements=[],
+                regressions=[f"baseline unavailable: {e}"],
+                metric_changes={})
+        result = compare_metrics(current, baseline,
+                                 tolerance_pct=tolerance_pct)
+        return PerformanceComparison(
+            baseline_id=f"file:{baseline_path}",
+            current_id=current_benchmark.id,
+            improvements=result.improvements,
+            regressions=result.regressions + [
+                f"{name}: missing in current" for name in result.missing],
+            metric_changes={
+                k: {'baseline_value': v['baseline'],
+                    'current_value': v['current'],
+                    'change_percent': v['change_percent']}
+                for k, v in result.changes.items()})
+
     def get_benchmark_history(self, limit: int = 10) -> List[PerformanceBenchmark]:
         """
         获取基准测试历史

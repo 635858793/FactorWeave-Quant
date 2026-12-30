@@ -120,7 +120,8 @@ class AutoMLOptimizer:
         scoring: str = 'accuracy',
         objective: ObjectiveType = ObjectiveType.MAXIMIZE,
         random_state: int = 42,
-        n_jobs: int = -1
+        n_jobs: int = -1,
+        label_horizon: int = 1
     ):
         self.algorithm = algorithm
         self.method = method
@@ -130,6 +131,10 @@ class AutoMLOptimizer:
         self.objective = objective
         self.random_state = random_state
         self.n_jobs = n_jobs
+        # Label horizon (bars) for purge gap: a train label at t reads
+        # prices to t+horizon+1 (entry t+1), so CV folds need
+        # gap=horizon+1 or train labels peek into the test fold.
+        self.label_horizon = max(0, int(label_horizon))
         
         self.param_space = self.SUPPORTED_ALGORITHMS.get(algorithm, {})
         self.trials: List[Dict[str, Any]] = []
@@ -154,7 +159,10 @@ class AutoMLOptimizer:
             model = model_factory(params)
             # R7: int cv meant plain KFold — training folds included
             # future bars (time-series leakage). Always time-ordered.
-            cv = TimeSeriesSplit(n_splits=self.cv) if isinstance(self.cv, int) else self.cv
+            cv = TimeSeriesSplit(
+                n_splits=self.cv,
+                gap=self.label_horizon + 1 if self.label_horizon else 0,
+            ) if isinstance(self.cv, int) else self.cv
             scores = cross_val_score(
                 model, X, y,
                 cv=cv,

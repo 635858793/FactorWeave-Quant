@@ -15,7 +15,7 @@ import os
 import json
 from typing import Dict, Any, List, Optional, Tuple
 from dataclasses import dataclass, asdict
-from threading import Lock
+from threading import RLock
 from contextlib import contextmanager
 from filelock import FileLock
 
@@ -62,7 +62,7 @@ class BacktestResultManager:
         self._cache_service = cache_service
         
         self._results: Dict[str, List[BacktestResult]] = {}
-        self._lock = Lock()
+        self._lock = RLock()  # add/delete 持锁调用 _save_to_json 再入锁, Lock 必死锁
         
         self._duckdb_available = False
         self._duckdb_ops = None
@@ -125,7 +125,8 @@ class BacktestResultManager:
         try:
             from core.database.duckdb_manager import get_connection_manager
             self._connection_manager = get_connection_manager()
-            self._db_path = self._DB_FILE
+            from core.paths import resolve_data_path
+            self._db_path = str(resolve_data_path(self._DB_FILE))
             self._duckdb_available = True
             self._ensure_table_exists()
             logger.info("BacktestResultManager DuckDB 初始化成功")
@@ -345,7 +346,7 @@ class BacktestResultManager:
             回测结果列表
         """
         with self._lock:
-            return self._results.get(stock_code, [])
+            return list(self._results.get(stock_code, []))
     
     def clear_results(self, stock_code: Optional[str] = None) -> None:
         """清空回测结果
@@ -399,12 +400,45 @@ class BacktestResultManager:
         with self._lock:
             if stock_code in self._results and 0 <= result_index < len(self._results[stock_code]):
                 del self._results[stock_code][result_index]
+                # 同步 DB: 旧只写 JSON, 重启从 DB 加载已删结果复活
+                if self._duckdb_available:
+                    remaining=list(self._results[stock_code])
+                    self._delete_from_db(stock_code)
+                    for r in remaining: self._save_to_db(r)
                 self._save_to_json(stock_code)
                 logger.info(f"删除回测结果: {stock_code} 第{result_index}条")
                 return True
             logger.warning(f"删除回测结果失败: {stock_code} 索引{result_index}无效")
             return False
     
+
+    @staticmethod
+    def _metric(result, keys, nested):
+        d=result.backtest_results if isinstance(result.backtest_results,dict) else {}
+        for k in keys:
+            if k in d and d[k] is not None:
+                try: return float(d[k])
+                except (TypeError,ValueError): pass
+        for sec,ks in nested:
+            sub=d.get(sec)
+            if isinstance(sub,dict):
+                for k in ks:
+                    if k in sub and sub[k] is not None:
+                        try: return float(sub[k])
+                        except (TypeError,ValueError): pass
+        return None
+
+    @classmethod
+    def _matches(cls,result,min_return,max_return,min_success_rate,max_success_rate):
+        # DB/内存同一口径; 缺指标时有过滤条件即不匹配(旧内存缺省0/DB忽略过滤)
+        if min_return is not None or max_return is not None:
+            v=cls._metric(result,['avg_return','total_return'],[('risk_metrics',['总收益率','total_return']),('performance',['total_return','avg_return'])])
+            if v is None or (min_return is not None and v<min_return) or (max_return is not None and v>max_return): return False
+        if min_success_rate is not None or max_success_rate is not None:
+            v=cls._metric(result,['success_rate','win_rate'],[('performance',['win_rate','success_rate']),('risk_metrics',['胜率','win_rate'])])
+            if v is None or (min_success_rate is not None and v<min_success_rate) or (max_success_rate is not None and v>max_success_rate): return False
+        return True
+
     def get_filtered_results(self, stock_code: Optional[str] = None, 
                           strategy_name: Optional[str] = None, 
                           start_time: Optional[float] = None, 
@@ -481,44 +515,26 @@ class BacktestResultManager:
                 params.append(datetime.datetime.fromtimestamp(end_time))
             
             where_clause = " AND ".join(conditions) if conditions else "1=1"
-            
-            count_sql = f"SELECT COUNT(*) as cnt FROM {self._TABLE_NAME} WHERE {where_clause}"
-            count_columns, count_data = self._execute_sql(count_sql, params)
-            total = int(count_data[0][0]) if count_data and count_data[0] else 0
-            
-            offset = (page - 1) * page_size
-            select_sql = f"""
-                SELECT * FROM {self._TABLE_NAME}
-                WHERE {where_clause}
-                ORDER BY backtest_time DESC
-                LIMIT {page_size} OFFSET {offset}
-            """
+            # 不在 SQL 分页: return/success 在 JSON 内, 先全量取基础条件再用与内存相同口径过滤分页
+            select_sql = f"SELECT * FROM {self._TABLE_NAME} WHERE {where_clause} ORDER BY backtest_time DESC"
             columns, data = self._execute_sql(select_sql, params)
-            
             results = []
             if columns and data:
                 for row in data:
                     row_dict = dict(zip(columns, row))
                     backtest_results = json.loads(row_dict['backtest_results']) if row_dict.get('backtest_results') else {}
                     trades = json.loads(row_dict['trades']) if row_dict.get('trades') else []
-                    
                     bt_time = row_dict['backtest_time']
-                    if isinstance(bt_time, datetime.datetime):
-                        bt_timestamp = bt_time.timestamp()
-                    else:
-                        bt_timestamp = float(bt_time)
-                    
+                    bt_timestamp = bt_time.timestamp() if isinstance(bt_time, datetime.datetime) else float(bt_time)
                     results.append(BacktestResult(
-                        stock_code=row_dict['stock_code'],
-                        stock_name=row_dict.get('stock_name', ''),
-                        strategy_name=row_dict.get('strategy_name', ''),
-                        backtest_time=bt_timestamp,
-                        backtest_results=backtest_results,
-                        trades=trades,
+                        stock_code=row_dict['stock_code'], stock_name=row_dict.get('stock_name', ''),
+                        strategy_name=row_dict.get('strategy_name', ''), backtest_time=bt_timestamp,
+                        backtest_results=backtest_results, trades=trades,
                         duration=float(row_dict.get('duration', 0)),
-                        is_professional=bool(row_dict.get('is_professional', False))
-                    ))
-            
+                        is_professional=bool(row_dict.get('is_professional', False))))
+            results=[r for r in results if self._matches(r,min_return,max_return,min_success_rate,max_success_rate)]
+            total=len(results); offset=(page-1)*page_size
+            results=results[offset:offset+page_size]
             return results, total
         except Exception as e:
             logger.warning(f"DuckDB 查询失败，回退到内存: {e}")
@@ -548,28 +564,8 @@ class BacktestResultManager:
                         if end_time and result.backtest_time > end_time:
                             continue
                         
-                        return_value = 0.0
-                        if isinstance(result.backtest_results, dict):
-                            return_value = result.backtest_results.get('avg_return', 0)
-                            if return_value == 0 and 'risk_metrics' in result.backtest_results:
-                                return_value = result.backtest_results['risk_metrics'].get('总收益率', 0)
-                            elif return_value == 0 and 'performance' in result.backtest_results:
-                                return_value = result.backtest_results['performance'].get('total_return', 0)
-                        if min_return is not None and return_value < min_return:
+                        if not self._matches(result,min_return,max_return,min_success_rate,max_success_rate):
                             continue
-                        if max_return is not None and return_value > max_return:
-                            continue
-                        
-                        success_rate = 0.0
-                        if isinstance(result.backtest_results, dict):
-                            success_rate = result.backtest_results.get('success_rate', 0)
-                            if success_rate == 0 and 'performance' in result.backtest_results:
-                                success_rate = result.backtest_results['performance'].get('win_rate', 0)
-                        if min_success_rate is not None and success_rate < min_success_rate:
-                            continue
-                        if max_success_rate is not None and success_rate > max_success_rate:
-                            continue
-                        
                         all_results.append(result)
             
             all_results.sort(key=lambda x: x.backtest_time, reverse=True)
@@ -596,7 +592,14 @@ class BacktestResultManager:
             是否导出成功
         """
         try:
-            results, _ = self.get_filtered_results(**filter_params, page=1, page_size=10000)
+            # get_filtered_results 单页上限1000, 旧导出请求10000被截断; 按 total 分页取全
+            filter_params.pop('page',None); filter_params.pop('page_size',None)
+            results,total=self.get_filtered_results(**filter_params,page=1,page_size=1000)
+            page=2
+            while len(results)<total:
+                batch,_=self.get_filtered_results(**filter_params,page=page,page_size=1000)
+                if not batch: break
+                results.extend(batch); page+=1
             
             export_data = [result.to_dict() for result in results]
             
@@ -629,7 +632,7 @@ class BacktestResultManager:
         
         try:
             import datetime
-            select_sql = f"SELECT * FROM {self._TABLE_NAME} ORDER BY backtest_time DESC LIMIT 1000"
+            select_sql = f"""SELECT * FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY stock_code ORDER BY backtest_time DESC) AS _rn FROM {self._TABLE_NAME}) WHERE _rn<=10 ORDER BY stock_code, backtest_time ASC"""
             columns, data = self._execute_sql(select_sql)
             
             if columns and data:
@@ -663,8 +666,8 @@ class BacktestResultManager:
                     stock_results[sc].append(backtest_result)
                 
                 for sc, results_list in stock_results.items():
-                    if len(results_list) > 10:
-                        stock_results[sc] = results_list[-10:]
+                    # 已按时间升序且每股<=10; 旧 DESC+[-10:] 取到最旧10条
+                    stock_results[sc] = sorted(results_list,key=lambda r:r.backtest_time)[-10:]
                 
                 with self._lock:
                     self._results = stock_results
