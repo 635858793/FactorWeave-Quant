@@ -74,7 +74,7 @@ class WaveAnalysisTabPro(BaseAnalysisTab):
             'pattern_recognition': {
                 'zigzag_threshold': 0.05,  # 之字转向阈值
                 'trend_strength': 0.7,     # 趋势强度阈值
-                'pattern_confidence': 0.8   # 形态置信度阈值
+                'pattern_confidence': 0.8   # 形态评分阈值
             }
         }
 
@@ -224,12 +224,12 @@ class WaveAnalysisTabPro(BaseAnalysisTab):
         self.min_wave_spin.setSuffix("%")
         params_layout.addRow("最小波浪幅度:", self.min_wave_spin)
 
-        # 置信度阈值
+        # 评分阈值
         self.confidence_spin = QDoubleSpinBox()
         self.confidence_spin.setRange(0.5, 0.95)
         self.confidence_spin.setValue(0.7)
         self.confidence_spin.setDecimals(2)
-        params_layout.addRow("置信度阈值:", self.confidence_spin)
+        params_layout.addRow("评分阈值:", self.confidence_spin)
 
         layout.addWidget(params_group)
 
@@ -844,11 +844,11 @@ class WaveAnalysisTabPro(BaseAnalysisTab):
             last_wave = elliott_waves[-1]
             confidence = last_wave.get('confidence', 0)
             try:
-                conf_str = f"{float(confidence):.0%}"
+                conf_str = f"{float(confidence):.3f}"
             except (TypeError, ValueError):
                 conf_str = str(confidence)
             wave_line = (f"{last_wave.get('wave', '未知')}（{last_wave.get('type', '')}），"
-                         f"置信度 {conf_str}，状态: {last_wave.get('status', '')}")
+                         f"未校准评分 {conf_str}，状态: {last_wave.get('status', '')}")
 
         def _fmt(v):
             return f"{v:.2f}" if v is not None else "无"

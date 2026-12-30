@@ -858,11 +858,10 @@ class PerformanceEvaluationDialog(BaseDialog):
                 "Excel文件 (*.xlsx);;CSV文件 (*.csv);;所有文件 (*)"
             )
 
+            if file_path and file_path.lower().endswith('.xlsx'):
+                QMessageBox.warning(self, "未导出", "Excel 导出未接入，请选择 .csv 格式，未写入文件")
+                return
             if file_path:
-                # Actually write CSV content (old code showed success
-                # without creating any file). .xlsx name gets CSV
-                # content only if user picked csv; force csv suffix
-                # honesty by writing csv and reporting the real path.
                 import csv as _csv
                 _headers = []
                 for _c in range(self.detailed_table.columnCount()):

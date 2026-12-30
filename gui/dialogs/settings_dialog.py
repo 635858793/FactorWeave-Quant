@@ -706,11 +706,15 @@ class SettingsDialog(BaseDialog):
             memory_gb = self.memory_limit_spin.value()
             threads = self.thread_count_spin.value()
 
+            saved = False
             if self.config_service:
-                self.config_service.set('duckdb.performance_mode', mode)
-                self.config_service.set('duckdb.memory_limit_gb', memory_gb)
-                self.config_service.set('duckdb.thread_count', threads)
-                logger.info("DuckDB配置已保存到配置服务")
+                saved = all([
+                    self.config_service.set('duckdb.performance_mode', mode),
+                    self.config_service.set('duckdb.memory_limit_gb', memory_gb),
+                    self.config_service.set('duckdb.thread_count', threads),
+                ])
+                if saved:
+                    logger.info("DuckDB配置已保存到配置服务")
 
             # R288 修复：原 DuckDBPerformanceOptimizer 在自建独立连接上 SET 配置，
             # 与业务连接池脱节（"假生效"）。改为注入全局 DuckDBConnectionManager，
@@ -718,7 +722,7 @@ class SettingsDialog(BaseDialog):
             success = self._apply_duckdb_config_to_manager(memory_gb, threads)
 
             if success:
-                self.duckdb_status_label.setText(f"状态: 已应用并保存 {mode} (内存: {memory_gb}GB, 线程: {threads})")
+                self.duckdb_status_label.setText(f"状态: 已应用{'并保存' if saved else '未保存'} {mode} (内存: {memory_gb}GB, 线程: {threads})")
                 self.duckdb_status_label.setStyleSheet("""
                     QLabel {
                         background-color: #d1ecf1;
@@ -730,7 +734,8 @@ class SettingsDialog(BaseDialog):
                     }
                 """)
                 logger.info(f"DuckDB配置已应用: 内存={memory_gb}GB, 线程={threads}, 模式={mode}")
-                QMessageBox.information(self, "成功", f"DuckDB配置已应用并保存:\n模式: {mode}\n内存: {memory_gb}GB\n线程: {threads}")
+                saved_text = "已保存" if saved else "未保存（配置服务不可用或落盘失败，重启后恢复）"
+                QMessageBox.information(self, "成功", f"DuckDB配置已应用，{saved_text}:\n模式: {mode}\n内存: {memory_gb}GB\n线程: {threads}")
             else:
                 self.duckdb_status_label.setText("状态: 配置应用失败")
                 QMessageBox.warning(self, "警告", "DuckDB配置应用失败，请检查日志")
@@ -746,11 +751,12 @@ class SettingsDialog(BaseDialog):
             self.memory_limit_spin.setValue(8)
             self.thread_count_spin.setValue(4)
 
-            if self.config_service:
-                self.config_service.set('duckdb.performance_mode', '自动优化 (推荐)')
-                self.config_service.set('duckdb.memory_limit_gb', 8)
-                self.config_service.set('duckdb.thread_count', 4)
-                logger.info("DuckDB默认配置已保存到配置服务")
+            saved = bool(self.config_service) and all([
+                self.config_service.set('duckdb.performance_mode', '自动优化 (推荐)'),
+                self.config_service.set('duckdb.memory_limit_gb', 8),
+                self.config_service.set('duckdb.thread_count', 4)])
+            if not saved:
+                logger.warning("DuckDB默认配置保存失败(配置服务不可用或落盘失败)")
 
             # R288 修复：见 _apply_duckdb_config_to_manager（注入全局 manager，业务池真正生效）
             success = self._apply_duckdb_config_to_manager(8, 4)
@@ -768,7 +774,10 @@ class SettingsDialog(BaseDialog):
                     }
                 """)
                 logger.info("DuckDB配置已重置并应用: 内存=8GB, 线程=4")
-                QMessageBox.information(self, "成功", "DuckDB配置已重置为默认值并应用:\n内存: 8GB\n线程: 4")
+                if saved:
+                    QMessageBox.information(self, "成功", "DuckDB配置已重置为默认值并应用:\n内存: 8GB\n线程: 4")
+                else:
+                    QMessageBox.warning(self, "部分成功", "DuckDB配置已应用(内存: 8GB, 线程: 4),但保存失败,重启后将丢失")
             else:
                 self.duckdb_status_label.setText("状态: 重置失败")
                 QMessageBox.warning(self, "警告", "DuckDB配置重置失败，请检查日志")
@@ -1202,20 +1211,20 @@ class SettingsDialog(BaseDialog):
     def _on_apply_clicked(self) -> None:
         """应用设置"""
         try:
-            self._apply_settings()
-            QMessageBox.information(self, "设置", "设置已应用")
+            if self._apply_settings():
+                QMessageBox.information(self, "设置", "设置已应用")
         except Exception as e:
             show_user_error(self, "错误", e, context='应用设置失败:', level='critical')
 
     def _on_ok_clicked(self) -> None:
         """确定按钮点击"""
         try:
-            self._apply_settings()
-            self.accept()
+            if self._apply_settings():
+                self.accept()
         except Exception as e:
             show_user_error(self, "错误", e, context='保存设置失败:', level='critical')
 
-    def _apply_settings(self) -> None:
+    def _apply_settings(self) -> bool:
         """应用设置"""
         if not self.config_service:
             raise RuntimeError("配置服务未接入，设置未保存")
@@ -1260,7 +1269,7 @@ class SettingsDialog(BaseDialog):
                 RuntimeError(f"{len(_save_failures)} 项配置未落盘"),
                 context="以下设置保存失败: " + ", ".join(_save_failures[:8]),
                 level="warning")
-            return
+            return False
 
         if self.theme_service and self.theme_combo.currentText():
             theme_name = self.theme_combo.currentText()
@@ -1284,6 +1293,7 @@ class SettingsDialog(BaseDialog):
         self._original_theme = self.theme_combo.currentText() or self._original_theme
         self._previewed_theme = None
         self.settings_applied.emit(settings)
+        return True
 
     def _apply_cache_config(self, data_config: dict) -> None:
         """应用缓存配置到CacheService"""

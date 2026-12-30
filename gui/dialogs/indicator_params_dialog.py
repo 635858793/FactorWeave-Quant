@@ -372,10 +372,12 @@ class IndicatorParamsDialog(BaseDialog):
                 preset_data = json.load(f)
 
             # 应用预设参数
-            self.set_params(preset_data.get('parameters', {}))
-
+            applied = self.set_params(preset_data.get('parameters', {}))
+            if not applied:
+                QMessageBox.warning(self, "未应用", "预设中无匹配指标参数，未应用任何参数")
+                return
             QMessageBox.information(
-                self, "成功", f"预设 '{preset_data.get('name', '未命名')}' 已加载")
+                self, "成功", f"预设 '{preset_data.get('name', '未命名')}' 已加载，应用 {applied} 个指标参数")
 
         except Exception as e:
             show_user_error(self, "错误", e, context='加载预设失败:', level='critical')
@@ -444,19 +446,20 @@ class IndicatorParamsDialog(BaseDialog):
                 logger.error(f"获取参数失败 {indicator_name}: {e}")
         return params
 
-    def set_params(self, params: Dict[str, Dict[str, Any]]):
-        """设置参数"""
+    def set_params(self, params: Dict[str, Dict[str, Any]]) -> int:
+        """设置参数，返回实际应用的指标数"""
+        applied = 0
         for indicator_name, indicator_params in params.items():
             if indicator_name in self.param_widgets:
                 try:
                     widget = self.param_widgets[indicator_name]
                     if hasattr(widget, 'set_params'):
-                        widget.set_params(indicator_params)
+                        widget.set_params(indicator_params); applied += 1
                     elif hasattr(widget, 'widget') and hasattr(widget.widget(), 'set_params'):
-                        # 处理可能被QScrollArea包装的情况
-                        widget.widget().set_params(indicator_params)
+                        widget.widget().set_params(indicator_params); applied += 1
                 except Exception as e:
                     logger.error(f"设置参数失败 {indicator_name}: {e}")
+        return applied
 
 def main():
     """测试函数"""

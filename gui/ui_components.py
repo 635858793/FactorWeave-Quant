@@ -380,7 +380,11 @@ class AnalysisToolsPanel(BaseAnalysisPanel, EnhancedBatchAnalysisMixin):
 
             # 调用增强批量分析的启动入口执行真实回测（异步线程运行，
             # 进度条由真实回测进度驱动，而非假定时器模拟）
-            self.start_enhanced_batch_analysis()
+            if not self.start_enhanced_batch_analysis():
+                # 未启动(未选股票/策略/启动失败)不进完成收尾,不报假完成
+                self.show_progress(False)
+                self.update_status("分析未启动")
+                return
 
             # 真实回测在后台线程执行，轮询线程结束后完成收尾（汇总真实结果）
             def _wait_analysis_finished():
@@ -460,7 +464,10 @@ class AnalysisToolsPanel(BaseAnalysisPanel, EnhancedBatchAnalysisMixin):
             amount = trade_record.get('amount', 0)
             logger.info(f"交易已执行: {trade_type} {stock_code} "
                        f"{quantity}股 @ {price:.2f} 金额: {amount:.2f}")
-            self.update_status(f"交易完成: {trade_type} {stock_code}")
+            if trade_record.get('local_only'):
+                self.update_status(f"本地记账完成（未真实下单）: {trade_type} {stock_code}")
+            else:
+                self.update_status(f"交易完成: {trade_type} {stock_code}")
         except Exception as e:
             logger.error(f"处理交易执行信号失败: {e}")
 

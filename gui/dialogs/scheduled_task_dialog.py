@@ -665,15 +665,21 @@ class ScheduledTaskDialog(BaseDialog):
             return
 
         try:
+            ok = fail = 0
             for task_id in self.selected_task_ids:
-                self.config_manager.update_import_task(
-                    task_id,
-                    schedule_cron=self.schedule_cron,
-                    enabled=self.enable_checkbox.isChecked()
-                )
-                logger.info(f"保存定时任务配置: {task_id}, cron: {self.schedule_cron}")
-            
-            QMessageBox.information(self, "成功", f"已为 {len(self.selected_task_ids)} 个任务设置定时任务")
+                if self.config_manager.update_import_task(
+                        task_id, schedule_cron=self.schedule_cron,
+                        enabled=self.enable_checkbox.isChecked()):
+                    ok += 1
+                else:
+                    fail += 1
+            if fail:
+                QMessageBox.warning(self, "部分失败",
+                    f"已为 {ok} 个任务设置定时任务,{fail} 个失败(任务不存在或保存失败)")
+                if ok == 0:
+                    return
+            else:
+                QMessageBox.information(self, "成功", f"已为 {ok} 个任务设置定时任务")
             self.accept()
 
         except Exception as e:
@@ -827,18 +833,17 @@ class ScheduledTaskDialog(BaseDialog):
 
         if reply == QMessageBox.Yes:
             try:
+                deleted = False
                 for task in self.config_manager.get_import_tasks():
                     if task.name == task_name:
-                        self.config_manager.update_import_task(
-                            task.task_id,
-                            schedule_cron=None,
-                            enabled=True
-                        )
-                        logger.info(f"已删除定时配置: {task_name}")
+                        deleted = bool(self.config_manager.update_import_task(
+                            task.task_id, schedule_cron=None, enabled=True))
                         break
-
                 self._load_scheduled_tasks()
-                QMessageBox.information(self, "成功", "定时配置已删除")
+                if deleted:
+                    QMessageBox.information(self, "成功", "定时配置已删除")
+                else:
+                    QMessageBox.warning(self, "失败", "未找到任务或删除定时配置失败")
 
             except Exception as e:
                 logger.error(f"删除定时配置失败: {e}")

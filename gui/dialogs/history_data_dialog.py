@@ -688,6 +688,9 @@ class HistoryDataDialog(BaseDialog):
                     df.to_csv(file_path, index=False, encoding='utf-8-sig')
                 elif file_path.endswith('.json'):
                     df.to_json(file_path, orient='records', date_format='iso')
+                else:
+                    QMessageBox.warning(self, "警告", "不支持的导出格式，请使用 .xlsx/.csv/.json，未导出")
+                    return
 
                 # 发送导出完成信号
                 self.data_exported.emit(file_path)

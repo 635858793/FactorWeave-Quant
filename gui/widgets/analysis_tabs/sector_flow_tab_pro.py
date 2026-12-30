@@ -613,7 +613,7 @@ class SectorFlowTabPro(BaseAnalysisTab):
             logger.info("[DEBUG] 实时监控按钮被点击")
 
             # 立即显示用户反馈
-            QMessageBox.information(self, "实时监控", "实时监控功能已启动，正在分析数据...")
+            self.status_label.setText("实时监控功能已启动，正在分析数据...") if hasattr(self, "status_label") else None  # 模态弹窗会阻塞线程启动, 改状态提示
 
             # 显示进度条
             if hasattr(self, 'progress_bar'):
@@ -1197,14 +1197,15 @@ class SectorFlowTabPro(BaseAnalysisTab):
 
             if hasattr(self, 'progress_bar'):
                 self.progress_bar.setVisible(False)
-            if hasattr(self, 'status_label'):
-                self.status_label.setText("实时监控完成")
-
-            if 'error' in results:
+            if isinstance(results, dict) and results.get('error'):
+                if hasattr(self, 'status_label'):
+                    self.status_label.setText("实时监控失败")
                 logger.info(f" [DEBUG] 分析出现错误: {results['error']}")
                 QMessageBox.warning(self, "错误", results['error'])
                 return
 
+            if hasattr(self, 'status_label'):
+                self.status_label.setText("实时监控完成")
             # 更新实时监控表格
             if 'realtime_data' in results:
                 realtime_data = results['realtime_data']
@@ -1279,7 +1280,7 @@ class SectorFlowTabPro(BaseAnalysisTab):
             logger.info("[DEBUG] 板块轮动按钮被点击")
 
             # 立即显示用户反馈
-            QMessageBox.information(self, "板块轮动分析", "板块轮动分析功能已启动，正在分析数据...")
+            self.status_label.setText("板块轮动分析功能已启动，正在分析数据...") if hasattr(self, "status_label") else None  # 模态弹窗会阻塞线程启动, 改状态提示
 
             # 显示进度条
             if hasattr(self, 'progress_bar'):
@@ -1422,7 +1423,7 @@ class SectorFlowTabPro(BaseAnalysisTab):
             logger.info("[DEBUG] 聪明资金按钮被点击")
 
             # 立即显示用户反馈
-            QMessageBox.information(self, "聪明资金检测", "聪明资金检测功能已启动，正在分析数据...")
+            self.status_label.setText("聪明资金检测功能已启动，正在分析数据...") if hasattr(self, "status_label") else None  # 模态弹窗会阻塞线程启动, 改状态提示
 
             # 显示进度条
             if hasattr(self, 'progress_bar'):

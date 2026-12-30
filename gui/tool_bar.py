@@ -47,6 +47,7 @@ class MainToolBar(QToolBar):
         try:
             super().__init__(parent)
 
+            self.build_failures = []
             # 初始化缩放级别
             self._zoom_level = 1.0
             self._zoom_history = []
@@ -72,7 +73,10 @@ class MainToolBar(QToolBar):
             # 初始化 UI
             self.init_ui()
 
-            logger.info("toolbar_init", status="success")
+            if self.build_failures:
+                logger.warning(f"toolbar_init 部分失败: {self.build_failures}")
+            else:
+                logger.info("toolbar_init", status="success")
 
         except Exception as e:
             logger.info(f"初始化工具栏失败：{str(e)}")
@@ -92,7 +96,17 @@ class MainToolBar(QToolBar):
             self.create_actions()
 
         except Exception as e:
+            if not hasattr(self, 'build_failures'):
+                self.build_failures = []
+            self.build_failures.append(f"工具栏: {e}")
             logger.error(f"初始化工具栏失败：{str(e)}")
+            try:
+                _act = QAction("⚠ 工具栏加载失败", self)
+                _act.setEnabled(False)
+                _act.setStatusTip(str(e))
+                self.addAction(_act)
+            except Exception:
+                pass
 
     def create_actions(self):
         """创建工具栏按钮"""

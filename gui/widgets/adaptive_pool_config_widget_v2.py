@@ -358,7 +358,9 @@ class AdaptivePoolConfigWidget(QWidget):
             container = get_service_container()
             config_service = container.resolve(ConfigService)
             config_manager = ConnectionPoolConfigManager(config_service)
-            config_manager.save_adaptive_pool_config(self.current_pool_name, config)
+            if not config_manager.save_adaptive_pool_config(self.current_pool_name, config):
+                QMessageBox.warning(self, "保存失败", "自适应配置保存失败,未落盘")
+                return
 
             # 提示重启
             reply = QMessageBox.question(
@@ -395,8 +397,11 @@ class AdaptivePoolConfigWidget(QWidget):
                         'scale_up_factor': config['scale_up_factor'],
                         'scale_down_factor': config['scale_down_factor']
                     }
-                    db_service.create_adaptive_manager(self.current_pool_name, new_config)
-                    QMessageBox.information(self, "成功", "自适应管理已重启，新配置已生效！")
+                    created = db_service.create_adaptive_manager(self.current_pool_name, new_config)
+                    if created is None:
+                        QMessageBox.warning(self, "失败", "配置已保存,但自适应管理重启失败")
+                    else:
+                        QMessageBox.information(self, "成功", "自适应管理已重启，新配置已生效！")
                 else:
                     QMessageBox.information(self, "成功", "配置已保存，自适应管理已禁用！")
 
@@ -445,7 +450,7 @@ class AdaptivePoolConfigWidget(QWidget):
                 self.cooldown_spin.setValue(60)
                 self.collection_interval_spin.setValue(10)
 
-            QMessageBox.information(self, "成功", "配置已重置为默认值！")
+            QMessageBox.information(self, "已重置界面", "界面配置已重置为默认值，点「保存并应用」后才生效")
 
     def _load_pool_config(self):
         """加载连接池配置"""

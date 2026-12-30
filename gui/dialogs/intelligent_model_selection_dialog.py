@@ -747,7 +747,7 @@ class IntelligentModelSelectionDialog(BaseDialog):
                     result_text += f"中位数绝对误差: {reg_metrics.get('medae', 0):.4f}\n"
             
             result_text += f"\n综合评分: {performance.basic_performance.composite_score:.4f}\n"
-            result_text += f"可靠性评分: {performance.basic_performance.reliability_score:.4f}\n"
+            result_text += f"误差一致性/稳定性评分(未校准): {performance.basic_performance.reliability_score:.4f}\n"
             result_text += f"样本数: {performance.basic_performance.sample_size}\n"
             
             self.eval_result_text.setText(result_text)
@@ -926,7 +926,10 @@ class IntelligentModelSelectionDialog(BaseDialog):
             self.viz_progress.setVisible(False)
             self.visualize_btn.setEnabled(True)
             
-            QMessageBox.information(self, "成功", "可视化图表生成完成！")
+            if chart_paths:
+                QMessageBox.information(self, "成功", "可视化图表生成完成！")
+            else:
+                QMessageBox.warning(self, "提示", "未生成任何图表")
             
         except Exception as e:
             logger.error(f"显示可视化结果失败: {e}")

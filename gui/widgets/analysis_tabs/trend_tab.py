@@ -406,7 +406,7 @@ class TrendAnalysisTab(BaseAnalysisTab):
         self.sensitivity_slider.setToolTip("趋势识别的敏感度设置")
         params_layout.addRow("敏感度:", self.sensitivity_slider)
 
-        # 置信度阈值
+        # 评分阈值
         self.confidence_spin = QDoubleSpinBox()
         self.confidence_spin.setMinimum(0.5)
         self.confidence_spin.setMaximum(0.99)
@@ -414,7 +414,7 @@ class TrendAnalysisTab(BaseAnalysisTab):
         self.confidence_spin.setValue(0.8)
         self.confidence_spin.setDecimals(2)
         self.confidence_spin.setToolTip("趋势信号的最低置信度要求")
-        params_layout.addRow("置信度阈值:", self.confidence_spin)
+        params_layout.addRow("评分阈值:", self.confidence_spin)
 
         layout.addWidget(params_group)
 
@@ -1188,17 +1188,17 @@ class TrendAnalysisTab(BaseAnalysisTab):
                 'prediction_horizon': '5-10个交易日',
                 'scenarios': {
                     'bullish': {
-                        'probability': 0.55,  # 基于历史趋势计算
+                        'scenario_weight': 0.55,  # 固定情景权重(未校准,非概率)
                         'target_price': current_price * 1.05,  # 5%上涨预期
                         'description': '看涨情景：突破关键阻力位'
                     },
                     'bearish': {
-                        'probability': 0.30,  # 基于历史趋势计算
+                        'scenario_weight': 0.30,  # 固定情景权重(未校准,非概率)
                         'target_price': current_price * 0.95,  # 5%下跌预期
                         'description': '看跌情景：跌破关键支撑位'
                     },
                     'neutral': {
-                        'probability': 0.15,  # 基于历史趋势计算
+                        'scenario_weight': 0.15,  # 固定情景权重(未校准,非概率)
                         'target_price': current_price * 1.00,  # 维持当前价格
                         'description': '中性情景：区间震荡'
                     }
@@ -1318,11 +1318,11 @@ class TrendAnalysisTab(BaseAnalysisTab):
             elif isinstance(strength_val, (int, float)):
                 strength_val = float(strength_val)
 
-            # 高置信度趋势预警（使用用户设置的阈值）
+            # 高评分趋势预警（使用用户设置的阈值）
             if enable_high_confidence and confidence_val > confidence_threshold and strength_val > strength_threshold:
                 alert = {
                     'type': 'high_confidence_trend',
-                    'message': f"检测到高置信度{trend.get('direction', '')}趋势",
+                    'message': f"检测到高评分{trend.get('direction', '')}趋势",
                     'trend_type': trend.get('type', ''),
                     'confidence': confidence_val,
                     'strength': strength_val,
@@ -1367,7 +1367,7 @@ class TrendAnalysisTab(BaseAnalysisTab):
             trend_reversal_cb.setChecked(self.alert_settings.get('trend_reversal', True))
             alert_layout.addWidget(trend_reversal_cb)
 
-            high_confidence_cb = QCheckBox("高置信度趋势预警")
+            high_confidence_cb = QCheckBox("高评分趋势预警")
             high_confidence_cb.setChecked(self.alert_settings.get('high_confidence', True))
             alert_layout.addWidget(high_confidence_cb)
 
@@ -1385,7 +1385,7 @@ class TrendAnalysisTab(BaseAnalysisTab):
             confidence_threshold.setRange(0.5, 0.95)
             confidence_threshold.setValue(self.alert_settings.get('confidence_threshold', 0.8))
             confidence_threshold.setDecimals(2)
-            params_layout.addRow("置信度阈值:", confidence_threshold)
+            params_layout.addRow("评分阈值:", confidence_threshold)
 
             strength_threshold = QDoubleSpinBox()
             strength_threshold.setRange(30, 90)
@@ -1489,10 +1489,13 @@ class TrendAnalysisTab(BaseAnalysisTab):
                     with open(filename, 'w', encoding='utf-8') as f:
                         json.dump(export_data, f, ensure_ascii=False, indent=2)
                 elif filename.endswith('.xlsx'):
-                    self._export_to_excel(filename)
+                    if not self._export_to_excel(filename):
+                        return
                 elif filename.endswith('.csv'):
                     self._export_to_csv(filename)
-
+                else:
+                    QMessageBox.warning(self, "导出失败", "不支持的文件扩展名,未导出")
+                    return
                 QMessageBox.information(self, "成功", f"趋势分析结果已导出到: {filename}")
             except Exception as e:
                 show_user_error(self, "错误", e, context='导出失败:', level='critical')
@@ -1517,9 +1520,10 @@ class TrendAnalysisTab(BaseAnalysisTab):
 
             df = pd.DataFrame(data)
             df.to_excel(filename, index=False)
+            return True
         except ImportError:
             self.show_library_warning("pandas", "Excel文件导出")
-            return
+            return False
 
     def _export_to_csv(self, filename):
         """导出到CSV"""
@@ -1689,7 +1693,7 @@ class TrendAnalysisTab(BaseAnalysisTab):
                 f"下降 {stats.get('downward_trends', 0)} 个, "
                 f"震荡 {stats.get('sideways_trends', 0)} 个 | "
                 f"平均强度 {avg_strength_val:.1f}%, "
-                f"平均置信度 {avg_confidence_val:.1f}%"
+                f"平均未校准评分 {avg_confidence_val:.1f}%"
             )
             self.trend_stats_label.setText(stats_text)
         except Exception as e:
@@ -1765,7 +1769,7 @@ class TrendAnalysisTab(BaseAnalysisTab):
         for scenario_name, scenario in scenarios.items():
             text += f"""
 {scenario_name.upper()}情景:
-- 概率: {scenario.get('probability', 0):.2%}
+- 情景权重(未校准): {scenario.get('scenario_weight', 0):.2f}
 - 目标价: {scenario.get('target_price', 0):.2f}
 - 描述: {scenario.get('description', '')}
 """

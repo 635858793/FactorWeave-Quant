@@ -648,7 +648,7 @@ class AnalysisWidget(QWidget):
 
             if isinstance(kdata, pd.DataFrame) and not kdata.empty:
                 data_str = f"{len(kdata)}_{kdata.iloc[-1].to_string() if len(kdata) > 0 else ''}"
-                self._current_data_hash = hashlib.md5(data_str.encode()).hexdigest()
+                self._current_data_hash = hashlib.md5(data_str.encode(), usedforsecurity=False).hexdigest()
             else:
                 self._current_data_hash = "empty"
 

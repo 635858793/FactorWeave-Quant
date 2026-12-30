@@ -614,12 +614,12 @@ class PredictionDisplayWidget(QWidget):
         stats_layout.addWidget(self.daily_predictions_label, 0, 1)
 
         # 平均置信度
-        stats_layout.addWidget(QLabel("平均置信度:"), 1, 0)
+        stats_layout.addWidget(QLabel("平均未校准评分:"), 1, 0)
         self.avg_confidence_label = QLabel("0%")
         stats_layout.addWidget(self.avg_confidence_label, 1, 1)
 
         # 成功率
-        stats_layout.addWidget(QLabel("预测成功率:"), 2, 0)
+        stats_layout.addWidget(QLabel("高分占比:"), 2, 0)
         self.success_rate_label = QLabel("0%")
         stats_layout.addWidget(self.success_rate_label, 2, 1)
 
@@ -714,7 +714,7 @@ class PredictionDisplayWidget(QWidget):
                     prediction_result = {}
 
                 result_value = prediction_result.get('prediction') or prediction_result.get('result', 'N/A')
-                confidence = prediction_result.get('confidence', 0.0)
+                confidence = prediction_result.get('score', prediction_result.get('confidence')) or 0.0  # 未校准评分
                 # 确保confidence是数值类型
                 if not isinstance(confidence, (int, float)):
                     try:
@@ -840,7 +840,7 @@ class PredictionDisplayWidget(QWidget):
             avg_confidence = max(0.0, min(1.0, avg_confidence))  # 限制在0-1之间
         else:
             avg_confidence = 0.0
-        self.avg_confidence_label.setText(f"{avg_confidence:.1%}")
+        self.avg_confidence_label.setText(f"{avg_confidence:.3f}")
 
         # 修复：成功率（置信度 >= 70%）（安全的除法操作）
         success_count = sum(1 for p in self.predictions if p.confidence >= 0.7)

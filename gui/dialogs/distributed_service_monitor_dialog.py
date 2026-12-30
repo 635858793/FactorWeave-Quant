@@ -744,7 +744,7 @@ class DistributedServiceMonitorDialog(BaseDialog):
             try:
                 success = self.distributed_service.cancel_task(task_id)
                 if success:
-                    QMessageBox.information(self, "成功", f"任务 {task_id} 已取消")
+                    QMessageBox.information(self, "成功", f"任务 {task_id} 已请求取消（远程终态待确认）")
                     self.refresh_all()
                 else:
                     QMessageBox.warning(self, "失败", "取消任务失败")
@@ -780,8 +780,10 @@ class DistributedServiceMonitorDialog(BaseDialog):
 
         if reply == QMessageBox.Yes:
             try:
-                self.distributed_service.clear_task_queue()
-                QMessageBox.information(self, "成功", "任务队列已清空")
+                if self.distributed_service.clear_task_queue():
+                    QMessageBox.information(self, "成功", "任务队列已清空")
+                else:
+                    QMessageBox.warning(self, "失败", "清空任务队列失败")
                 self.refresh_all()
             except Exception as e:
                 logger.error(f"清空队列失败: {e}")

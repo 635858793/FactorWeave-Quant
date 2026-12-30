@@ -197,11 +197,11 @@ class TradingSignalPanel(QWidget):
         self.accuracy_label = QLabel("0.0%")
         self.profit_rate_label = QLabel("0.0%")
         
-        success_layout.addWidget(QLabel("总成功率:"), 0, 0)
+        success_layout.addWidget(QLabel("已确认占比:"), 0, 0)
         success_layout.addWidget(self.success_rate_label, 0, 1)
-        success_layout.addWidget(QLabel("准确率:"), 1, 0)
+        success_layout.addWidget(QLabel("高分占比:"), 1, 0)
         success_layout.addWidget(self.accuracy_label, 1, 1)
-        success_layout.addWidget(QLabel("盈利率:"), 2, 0)
+        success_layout.addWidget(QLabel("买入信号占比:"), 2, 0)
         success_layout.addWidget(self.profit_rate_label, 2, 1)
         
         layout.addWidget(success_group)
