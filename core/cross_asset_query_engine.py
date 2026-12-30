@@ -588,14 +588,16 @@ class CrossAssetQueryEngine:
                 success=not _failed,
                 data=combined_data,
                 total_records=len(combined_data),
-                affected_assets=affected_assets
+                affected_assets=affected_assets,
+                errors=[f"{a} 查询失败" for a in _failed]
             )
         else:
             return QueryResult(
-                success=True,
+                success=not _failed,
                 data=pd.DataFrame(),
                 total_records=0,
-                affected_assets=affected_assets
+                affected_assets=affected_assets,
+                errors=[f"{a} 查询失败" for a in _failed]
             )
 
     def _execute_sequential_query(self, execution_plan: QueryExecutionPlan) -> QueryResult:
@@ -623,14 +625,16 @@ class CrossAssetQueryEngine:
                 success=not _failed,
                 data=combined_data,
                 total_records=len(combined_data),
-                affected_assets=affected_assets
+                affected_assets=affected_assets,
+                errors=[f"{a} 查询失败" for a in _failed]
             )
         else:
             return QueryResult(
-                success=True,
+                success=not _failed,
                 data=pd.DataFrame(),
                 total_records=0,
-                affected_assets=affected_assets
+                affected_assets=affected_assets,
+                errors=[f"{a} 查询失败" for a in _failed]
             )
 
     def _execute_single_asset_query(self, asset_type: AssetType, sql_query: str) -> Optional[pd.DataFrame]:

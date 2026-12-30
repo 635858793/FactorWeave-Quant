@@ -324,10 +324,7 @@ class AssetSeparatedDatabaseManager:
                         -- 数据源优先级：有质量评分的优先，其次按数据源名称稳定排序
                         CASE 
                             WHEN dqm.quality_score IS NOT NULL THEN dqm.quality_score
-                            WHEN hkd.data_source IN ('tongdaxin','通达信','data_sources.stock.tongdaxin_plugin') THEN 60.0
-                            WHEN hkd.data_source IN ('akshare','data_sources.stock.akshare_plugin') THEN 55.0
-                            WHEN hkd.data_source IN ('tushare','data_sources.stock.tushare_plugin') THEN 65.0
-                            ELSE 50.0
+                            ELSE 0.0  -- 无质量分不编造回退分,排序垫底
                         END as effective_quality_score,
                         ROW_NUMBER() OVER (
                             PARTITION BY hkd.symbol, hkd.timestamp, hkd.frequency 
@@ -335,10 +332,7 @@ class AssetSeparatedDatabaseManager:
                                 -- 首先按有效质量分数排序（降序）
                                 CASE 
                                     WHEN dqm.quality_score IS NOT NULL THEN dqm.quality_score
-                                    WHEN hkd.data_source IN ('tongdaxin','通达信','data_sources.stock.tongdaxin_plugin') THEN 60.0
-                                    WHEN hkd.data_source IN ('akshare','data_sources.stock.akshare_plugin') THEN 55.0
-                                    WHEN hkd.data_source IN ('tushare','data_sources.stock.tushare_plugin') THEN 65.0
-                                    ELSE 50.0
+                                    ELSE 0.0  -- 无质量分不编造回退分,排序垫底
                                 END DESC,
                                 -- 其次按更新时间排序（降序，最新的优先）
                                 hkd.updated_at DESC
@@ -1666,6 +1660,9 @@ class AssetSeparatedDatabaseManager:
                                        f"score={quality_score:.1f} < {self._QUALITY_REJECT_THRESHOLD}")
                         return False
                 except Exception as quality_error:
+                    if self._reject_low_quality_kline_enabled():
+                        logger.warning(f"落库质量评估失败,拒绝落库(fail-closed): {quality_error}")
+                        return False
                     logger.debug(f"落库质量评估/记录失败: {quality_error}")
 
             # 溯源 canonical 收敛到中央落库入口: 短名/显示名归一 plugin_id,
@@ -1885,10 +1882,10 @@ class AssetSeparatedDatabaseManager:
             config_mgr = get_config_manager()
             data_cfg = config_mgr.get('data')
             if isinstance(data_cfg, dict):
-                return bool(data_cfg.get('reject_low_quality_kline', False))
+                return bool(data_cfg.get('reject_low_quality_kline', True))  # 默认拦截fail-closed
         except Exception:
             pass
-        return False
+        return True  # 配置异常fail-closed
 
     def _generate_table_name(self, data_type: DataType, asset_type: AssetType) -> str:
         """生成表名 - 新架构使用统一的表名"""
@@ -3190,6 +3187,19 @@ class AssetSeparatedDatabaseManager:
                     logger.debug(f"数据库中未找到K线数据: {symbol}, frequency={frequency}")
                     return pd.DataFrame()
 
+                # 统一质量门:现场评估<60或评估不出不交付,调用方回源
+                try:
+                    from core.data_quality_risk_manager import DataQualityRiskManager
+                    _mgr = getattr(self, '_read_quality_manager', None)
+                    if _mgr is None:
+                        _mgr = DataQualityRiskManager(); self._read_quality_manager = _mgr
+                    _score = _mgr.assess_quality(result, 'kline', {'source': 'db_read_gate', 'backfill': True}).get('quality_score')
+                except Exception as _qe:
+                    logger.warning(f"load_kline质量评估失败(fail-closed): {symbol} {_qe}")
+                    return pd.DataFrame()
+                if _score is None or float(_score) < 60.0:
+                    logger.warning(f"load_kline质量门未过(score={_score}),不交付: {symbol}")
+                    return pd.DataFrame()
                 logger.debug(f"从数据库加载K线数据成功: {symbol}, 记录数={len(result)}")
                 return result
 

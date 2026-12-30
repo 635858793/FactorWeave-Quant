@@ -758,9 +758,10 @@ for i in range(len(kdata)):
                 else:
                     result = {
                         'total_signals': 0,
-                        'success_rate': 0,
-                        'average_return': 0,
-                        'average_confidence': 0
+                        'success_rate': None,  # 无样本不冒充0%成功率
+                        'average_return': None,
+                        'average_confidence': None,
+                        'source': 'no_data'
                     }
                 
                 self._effectiveness_cache[cache_key] = (result, time.time())
@@ -770,9 +771,10 @@ for i in range(len(kdata)):
             logger.info(f"获取形态有效性失败: {e}")
             return {
                 'total_signals': 0,
-                'success_rate': 0,
-                'average_return': 0,
-                'average_confidence': 0
+                'success_rate': None,
+                'average_return': None,
+                'average_confidence': None,
+                'source': 'no_data'
             }
 
     def record_pattern_result(self, pattern_type: str, stock_code: str,
@@ -1060,10 +1062,11 @@ for i in range(len(kdata)):
                         trigger_date = datetime.strptime(trigger_date_str, '%Y-%m-%d')
                         result_date = trigger_date + timedelta(days=days)
                         result_date_str = result_date.strftime('%Y-%m-%d')
-                        if future_price and future_price > 0:
-                            result_price = future_price
-                        else:
-                            result_price = trigger_price
+                        if not (future_price and future_price > 0):
+                            # 无未来价不得用触发价冒充结果价(恒零收益编造结算)
+                            result['failed_count'] += 1
+                            continue
+                        result_price = future_price
                         return_rate = (result_price - trigger_price) / trigger_price * 100
                         if signal_type == 'buy':
                             is_successful = 1 if return_rate > 0 else 0

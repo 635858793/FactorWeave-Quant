@@ -269,7 +269,10 @@ class BettaFishAgent(BaseService):
         for agent_signal in getattr(result, 'agent_signals', []) or []:
             name = getattr(agent_signal, 'agent_name', None) or getattr(agent_signal, 'agent_type', None)
             if name:
-                consensus[str(name)] = getattr(agent_signal, 'score', None)
+                _v = getattr(agent_signal, 'score', None)
+                if not isinstance(_v, (int, float)):
+                    _v = getattr(agent_signal, 'confidence', None)
+                consensus[str(name)] = float(_v) if isinstance(_v, (int, float)) else 0.0
         return {
             'stock_code': stock_code,
             'signal_type': signal_type,
@@ -279,6 +282,9 @@ class BettaFishAgent(BaseService):
             'confidence_source': getattr(result, 'confidence_source', 'agent_rule_prior_mean_uncalibrated'),
             'confidence_calibrated': False,
             'agents_consensus': consensus,
+            'agent_scores': consensus,
+            'vote_share': getattr(result, 'vote_share', None),
+            'consensus_level': getattr(result, 'consensus_level', None),
             'reasoning': {'fusion': '; '.join(getattr(result, 'recommendations', []) or [])},
             'risk_level': 'HIGH' if getattr(result, 'risk_warning', None) else 'MEDIUM',
         }

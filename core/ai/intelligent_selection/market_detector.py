@@ -19,6 +19,7 @@ class VolatilityState(Enum):
     LOW = "low"
     NORMAL = "normal"
     HIGH = "high"
+    UNKNOWN = "unknown"  # 无数据未验证,不假设正常
 
 
 class TrendStrengthState(Enum):
@@ -26,6 +27,7 @@ class TrendStrengthState(Enum):
     WEAK = "weak"
     NORMAL = "normal"
     STRONG = "strong"
+    UNKNOWN = "unknown"
 
 
 class MarketRegime(Enum):
@@ -35,6 +37,7 @@ class MarketRegime(Enum):
     SIDEWAYS = "sideways"
     VOLATILE = "volatile"
     STABLE = "stable"
+    UNKNOWN = "unknown"
 
 
 class LiquidityState(Enum):
@@ -42,45 +45,54 @@ class LiquidityState(Enum):
     LOW = "low"
     NORMAL = "normal"
     HIGH = "high"
+    UNKNOWN = "unknown"
 
 
 @dataclass
 class VolatilityAnalysis:
     """波动率分析结果"""
     level: VolatilityState
-    historical_volatility: float
-    realized_volatility: float
-    volatility_ratio: float
+    historical_volatility: Optional[float]
+    realized_volatility: Optional[float]
+    volatility_ratio: Optional[float]
     timestamp: datetime
+    status: str = 'measured'  # measured/unverified
 
 
 @dataclass
 class TrendStrengthAnalysis:
     """趋势强度分析结果"""
     level: TrendStrengthState
-    strength: float
-    direction: str  # up, down, sideways
-    confidence: float
+    strength: Optional[float]
+    direction: str  # up, down, sideways, unknown
     timestamp: datetime
+    score: Optional[float] = None  # |corr|未校准评分,非概率
+    confidence: Optional[float] = None
+    confidence_calibrated: bool = False
+    status: str = 'measured' 
 
 
 @dataclass
 class MarketRegimeAnalysis:
     """市场体制分析结果"""
     regime: MarketRegime
-    confidence: float
-    duration: int  # 天数
+    duration: Optional[int]  # 观测窗口天数,非体制持续天数
     characteristics: Dict[str, Any]
     timestamp: datetime
+    score: Optional[float] = None  # 规则评分未校准,非概率
+    confidence: Optional[float] = None
+    confidence_calibrated: bool = False
+    status: str = 'measured' 
 
 
 @dataclass
 class LiquidityAnalysis:
     """流动性分析结果"""
     level: LiquidityState
-    score: float
+    score: Optional[float]
     factors: Dict[str, float]
     timestamp: datetime
+    status: str = 'measured' 
 
 
 @dataclass
@@ -99,24 +111,24 @@ class MarketState:
                 'level': self.volatility.level.value,
                 'historical_volatility': self.volatility.historical_volatility,
                 'realized_volatility': self.volatility.realized_volatility,
-                'volatility_ratio': self.volatility.volatility_ratio
+                'volatility_ratio': self.volatility.volatility_ratio, 'status': self.volatility.status
             },
             'trend_strength': {
                 'level': self.trend_strength.level.value,
                 'strength': self.trend_strength.strength,
                 'direction': self.trend_strength.direction,
-                'confidence': self.trend_strength.confidence
+                'confidence': None, 'score': self.trend_strength.score, 'confidence_calibrated': False, 'status': self.trend_strength.status
             },
             'market_regime': {
                 'regime': self.market_regime.regime.value,
-                'confidence': self.market_regime.confidence,
+                'confidence': None, 'score': self.market_regime.score, 'confidence_calibrated': False, 'status': self.market_regime.status,
                 'duration': self.market_regime.duration,
                 'characteristics': self.market_regime.characteristics
             },
             'liquidity': {
                 'level': self.liquidity.level.value,
                 'score': self.liquidity.score,
-                'factors': self.liquidity.factors
+                'factors': self.liquidity.factors, 'status': self.liquidity.status
             },
             'timestamp': self.timestamp.isoformat()
         }
@@ -158,7 +170,7 @@ class VolatilityAnalyzer:
                 level=level,
                 historical_volatility=historical_vol,
                 realized_volatility=realized_vol,
-                volatility_ratio=realized_vol / historical_vol if historical_vol > 0 else 1.0,
+                volatility_ratio=realized_vol / historical_vol if historical_vol > 0 else None,
                 timestamp=datetime.now()
             )
             
@@ -169,11 +181,11 @@ class VolatilityAnalyzer:
     def _get_default_analysis(self) -> VolatilityAnalysis:
         """获取默认分析结果"""
         return VolatilityAnalysis(
-            level=VolatilityState.NORMAL,
-            historical_volatility=0.15,
-            realized_volatility=0.15,
-            volatility_ratio=1.0,
-            timestamp=datetime.now()
+            level=VolatilityState.UNKNOWN,
+            historical_volatility=None,
+            realized_volatility=None,
+            volatility_ratio=None,
+            timestamp=datetime.now(), status='unverified'
         )
 
 
@@ -223,13 +235,13 @@ class TrendStrengthAnalyzer:
             
             # 计算置信度
             correlation = np.corrcoef(x, y)[0, 1]
-            confidence = abs(correlation) if not np.isnan(correlation) else 0.5
+            score = abs(correlation) if not np.isnan(correlation) else None
             
             return TrendStrengthAnalysis(
                 level=level,
                 strength=strength,
                 direction=direction,
-                confidence=confidence,
+                score=score,
                 timestamp=datetime.now()
             )
             
@@ -240,11 +252,10 @@ class TrendStrengthAnalyzer:
     def _get_default_analysis(self) -> TrendStrengthAnalysis:
         """获取默认分析结果"""
         return TrendStrengthAnalysis(
-            level=TrendStrengthState.NORMAL,
-            strength=0.5,
-            direction='sideways',
-            confidence=0.0,  # 无数据不编造
-            timestamp=datetime.now()
+            level=TrendStrengthState.UNKNOWN,
+            strength=None,
+            direction='unknown',
+            timestamp=datetime.now(), status='unverified'
         )
 
 
@@ -260,7 +271,9 @@ class MarketRegimeClassifier:
                 trend_analysis: TrendStrengthAnalysis) -> MarketRegimeAnalysis:
         """分类市场体制"""
         try:
-            if len(kdata) < self.classification_period:
+            if (len(kdata) < self.classification_period
+                    or volatility_analysis.status != 'measured'
+                    or trend_analysis.status != 'measured'):
                 return self._get_default_analysis()
             
             close_prices = kdata['close']
@@ -280,23 +293,23 @@ class MarketRegimeClassifier:
             # 体制分类逻辑
             if total_return > 0.1 and trend_analysis.direction == 'up':
                 regime = MarketRegime.BULL
-                confidence = min(0.9, 0.5 + abs(total_return) * 2)
+                score = min(1.0, abs(total_return) * 2)
             elif total_return < -0.1 and trend_analysis.direction == 'down':
                 regime = MarketRegime.BEAR
-                confidence = min(0.9, 0.5 + abs(total_return) * 2)
+                score = min(1.0, abs(total_return) * 2)
             elif volatility_analysis.level == VolatilityState.HIGH:
                 regime = MarketRegime.VOLATILE
-                confidence = min(0.8, 0.6 + volatility_analysis.realized_volatility)
+                score = min(1.0, volatility_analysis.realized_volatility or 0.0)
             elif abs(total_return) < 0.05:
                 regime = MarketRegime.SIDEWAYS
-                confidence = 0.7
+                score = max(0.0, 1.0 - abs(total_return) / 0.05)
             else:
                 regime = MarketRegime.STABLE
-                confidence = 0.6
+                score = min(1.0, abs(total_return))
             
             return MarketRegimeAnalysis(
                 regime=regime,
-                confidence=confidence,
+                score=score,
                 duration=self.classification_period,
                 characteristics=characteristics,
                 timestamp=datetime.now()
@@ -309,11 +322,10 @@ class MarketRegimeClassifier:
     def _get_default_analysis(self) -> MarketRegimeAnalysis:
         """获取默认分析结果"""
         return MarketRegimeAnalysis(
-            regime=MarketRegime.STABLE,
-            confidence=0.0,  # 无数据不编造
-            duration=30,
+            regime=MarketRegime.UNKNOWN,
+            duration=None,
             characteristics={},
-            timestamp=datetime.now()
+            timestamp=datetime.now(), status='unverified'
         )
 
 
@@ -328,7 +340,7 @@ class LiquidityStateAssessor:
         """评估流动性状态"""
         try:
             factors = {}
-            score = 0.5  # 默认分数
+            _scores = []  # 只用实测因子,不给中性地板
             
             # 基于成交量的评估
             if 'volume' in market_data:
@@ -340,15 +352,18 @@ class LiquidityStateAssessor:
                     volume_ratio = recent_volume / avg_volume if avg_volume > 0 else 1.0
                     volume_score = min(volume_ratio, 2.0) / 2.0  # 归一化到0-1
                     factors['volume_ratio'] = volume_ratio
-                    score = score * 0.7 + volume_score * 0.3
+                    _scores.append((volume_score, 0.6))
             
             # 基于价差的评估（如果有相关数据）
             if 'spread' in market_data:
                 spread = market_data['spread']
                 spread_score = max(0, 1 - spread * 10)  # 假设价差越小流动性越好
                 factors['spread_score'] = spread_score
-                score = score * 0.8 + spread_score * 0.2
+                _scores.append((spread_score, 0.4))
             
+            if not _scores:
+                return self._get_default_analysis()
+            score = sum(s * w for s, w in _scores) / sum(w for _, w in _scores)
             # 流动性状态分类
             if score < self.low_threshold:
                 level = LiquidityState.LOW
@@ -371,10 +386,10 @@ class LiquidityStateAssessor:
     def _get_default_analysis(self) -> LiquidityAnalysis:
         """获取默认分析结果"""
         return LiquidityAnalysis(
-            level=LiquidityState.NORMAL,
-            score=0.5,
+            level=LiquidityState.UNKNOWN,
+            score=None,
             factors={},
-            timestamp=datetime.now()
+            timestamp=datetime.now(), status='unverified'
         )
 
 
@@ -437,34 +452,32 @@ class MarketStateDetector:
     def _get_default_market_state(self) -> MarketState:
         """获取默认市场状态"""
         default_volatility = VolatilityAnalysis(
-            level=VolatilityState.NORMAL,
-            historical_volatility=0.15,
-            realized_volatility=0.15,
-            volatility_ratio=1.0,
-            timestamp=datetime.now()
+            level=VolatilityState.UNKNOWN,
+            historical_volatility=None,
+            realized_volatility=None,
+            volatility_ratio=None,
+            timestamp=datetime.now(), status='unverified'
         )
         
         default_trend = TrendStrengthAnalysis(
-            level=TrendStrengthState.NORMAL,
-            strength=0.5,
-            direction='sideways',
-            confidence=0.0,  # 无数据不编造
-            timestamp=datetime.now()
+            level=TrendStrengthState.UNKNOWN,
+            strength=None,
+            direction='unknown',
+            timestamp=datetime.now(), status='unverified'
         )
         
         default_regime = MarketRegimeAnalysis(
-            regime=MarketRegime.STABLE,
-            confidence=0.0,  # 无数据不编造
-            duration=30,
+            regime=MarketRegime.UNKNOWN,
+            duration=None,
             characteristics={},
-            timestamp=datetime.now()
+            timestamp=datetime.now(), status='unverified'
         )
         
         default_liquidity = LiquidityAnalysis(
-            level=LiquidityState.NORMAL,
-            score=0.5,
+            level=LiquidityState.UNKNOWN,
+            score=None,
             factors={},
-            timestamp=datetime.now()
+            timestamp=datetime.now(), status='unverified'
         )
         
         return MarketState(

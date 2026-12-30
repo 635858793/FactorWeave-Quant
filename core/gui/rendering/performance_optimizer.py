@@ -380,13 +380,18 @@ class ChartPerformanceOptimizer:
             if cache_key in self.cache:
                 # 更新缓存时间戳
                 self.cache_timestamps[cache_key] = datetime.now()
-                self.metrics.cache_hit_rate = min(1.0, self.metrics.cache_hit_rate + 0.01)
+                self._cache_hits = getattr(self, '_cache_hits', 0) + 1
+                _tot = self._cache_hits + getattr(self, '_cache_misses', 0)
+                self.metrics.cache_hit_rate = self._cache_hits / _tot if _tot else 0.0
                 return self.cache[cache_key]
                 
             # 添加到缓存
             if len(self.cache) >= self.config.cache_size:
                 self._cleanup_cache()
                 
+            self._cache_misses = getattr(self, '_cache_misses', 0) + 1
+            _tot = getattr(self, '_cache_hits', 0) + self._cache_misses
+            self.metrics.cache_hit_rate = getattr(self, '_cache_hits', 0) / _tot if _tot else 0.0
             self.cache[cache_key] = data
             self.cache_timestamps[cache_key] = datetime.now()
             

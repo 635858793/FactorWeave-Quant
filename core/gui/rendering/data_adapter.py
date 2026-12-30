@@ -447,12 +447,15 @@ class DataAdapter:
             if data.empty:
                 return 0.0
 
-            required_cols = [col for col in schema.required_columns if col in data.columns]
-            if not required_cols:
+            if not schema.required_columns:
                 return 0.0
-
-            complete_rows = data[required_cols].notna().all(axis=1).sum()
-            return float(complete_rows) / len(data)
+            # 缺整列required按全缺失计,不得只算现存列冒充满分
+            present = [col for col in schema.required_columns if col in data.columns]
+            if not present:
+                return 0.0
+            complete_rows = data[present].notna().all(axis=1).sum()
+            coverage = len(present) / len(schema.required_columns)
+            return float(complete_rows) / len(data) * coverage
 
         except Exception as e:
             logger.error(f"计算完整性失败: {e}")

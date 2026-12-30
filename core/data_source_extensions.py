@@ -35,7 +35,7 @@ class HealthCheckResult:
     is_healthy: bool
     message: str
     # 兼容两种时间参数命名
-    response_time: float = 0.0              # 响应时间(毫秒) - 主要参数
+    response_time: float = None             # 响应时间(毫秒),None=未实测
     response_time_ms: Optional[float] = None  # 兼容参数
     # 兼容两种时间戳参数
     timestamp: datetime = field(default_factory=datetime.now)  # 时间戳 - 主要参数
@@ -46,7 +46,7 @@ class HealthCheckResult:
     extra_info: Dict[str, Any] = field(default_factory=dict)  # 额外信息 - 主要参数
     details: Optional[Dict[str, Any]] = None    # 兼容参数
     # 其他可选参数
-    status_code: int = 200                      # HTTP状态码
+    status_code: int = None                     # HTTP状态码,None=未实测
     error_message: Optional[str] = None         # 错误信息（兼容参数）
 
     def __post_init__(self):
@@ -342,28 +342,22 @@ class IDataSourcePlugin(ABC):
         return {}
 
     def validate_config(self, config: Dict[str, Any]) -> Tuple[bool, str]:
-        """
-        验证配置
-
-        Args:
-            config: 配置字典
-
-        Returns:
-            Tuple[bool, str]: (是否有效, 错误信息)
-        """
+        """验证配置。基类无 schema 不得恒真冒充已校验。"""
+        if not isinstance(config, dict):
+            return False, "配置必须是字典"
+        schema = self.get_config_schema()
+        if not schema or not isinstance(schema, dict):
+            return False, "插件未提供配置模式，无法校验"
+        unknown = set(config) - set(schema)
+        if unknown:
+            return False, f"未知配置项: {sorted(unknown)}"
         return True, ""
 
     def update_config(self, config: Dict[str, Any]) -> bool:
-        """
-        更新配置
+        """更新配置。基类无运行时应用实现，返回 False 不空转假成功；
+        子类须重写并真应用后才可返回 True。"""
+        return False
 
-        Args:
-            config: 新配置
-
-        Returns:
-            bool: 更新是否成功
-        """
-        return True
 
 
 class DataSourcePluginAdapter:

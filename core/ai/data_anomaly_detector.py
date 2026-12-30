@@ -74,7 +74,7 @@ class AnomalyDetectionConfig:
     duplicate_threshold: float = 0.02       # 重复数据阈值
     pattern_sensitivity: float = 0.8        # 模式敏感度
     
-    auto_repair_enabled: bool = True        # 启用自动修复
+    auto_repair_enabled: bool = False       # 自动改数据默认关,显式opt-in才执行
     max_repair_attempts: int = 3            # 最大修复尝试次数
     repair_confidence_threshold: float = 0.8  # 修复规则评分阈值(常数先验未校准,非概率;自动修复须可逆)
     
@@ -127,8 +127,10 @@ class RepairResult:
     before_data: Dict[str, Any]
     after_data: Dict[str, Any]
     repair_time: datetime
-    confidence: float
+    confidence: float  # 规则先验评分,未校准非概率
     side_effects: List[str] = field(default_factory=list)
+    confidence_source: str = 'rule_prior_unvalidated'
+    confidence_calibrated: bool = False
 
 class DataAnomalyDetector:
     """
@@ -1423,7 +1425,7 @@ def main():
         
         # 显示修复建议
         for suggestion in anomaly.repair_suggestions:
-            logger.info(f"  建议: {suggestion.description} (置信度: {suggestion.confidence:.2f})")
+            logger.info(f"  建议: {suggestion.description} (未校准评分: {suggestion.confidence:.2f})")
         
         logger.info("---")
     

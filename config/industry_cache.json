@@ -849,7 +849,7 @@
     },
     "600165": {
       "code": "600165",
-      "name": "ST宁科",
+      "name": "宁科生物",
       "csrc_industry": "",
       "exchange_industry": "",
       "market": "SH"
@@ -1325,7 +1325,7 @@
     },
     "600251": {
       "code": "600251",
-      "name": "冠农股份",
+      "name": "新疆冠农",
       "csrc_industry": "",
       "exchange_industry": "",
       "market": "SH"
@@ -1906,7 +1906,7 @@
     },
     "600363": {
       "code": "600363",
-      "name": "联创光电",
+      "name": "ST联光",
       "csrc_industry": "",
       "exchange_industry": "",
       "market": "SH"
@@ -2018,7 +2018,7 @@
     },
     "600381": {
       "code": "600381",
-      "name": "*ST春天",
+      "name": "青海春天",
       "csrc_industry": "",
       "exchange_industry": "",
       "market": "SH"
@@ -2046,7 +2046,7 @@
     },
     "600388": {
       "code": "600388",
-      "name": "龙净环保",
+      "name": "紫金龙净",
       "csrc_industry": "",
       "exchange_industry": "",
       "market": "SH"
@@ -2697,7 +2697,7 @@
     },
     "600525": {
       "code": "600525",
-      "name": "ST长园",
+      "name": "长园集团",
       "csrc_industry": "",
       "exchange_industry": "",
       "market": "SH"
@@ -4111,7 +4111,7 @@
     },
     "600768": {
       "code": "600768",
-      "name": "宁波富邦",
+      "name": "富邦新材",
       "csrc_industry": "",
       "exchange_industry": "",
       "market": "SH"
@@ -4335,7 +4335,7 @@
     },
     "600807": {
       "code": "600807",
-      "name": "济高发展",
+      "name": "ST高发",
       "csrc_industry": "",
       "exchange_industry": "",
       "market": "SH"
@@ -5042,7 +5042,7 @@
     },
     "600962": {
       "code": "600962",
-      "name": "国投中鲁",
+      "name": "国投电子",
       "csrc_industry": "",
       "exchange_industry": "",
       "market": "SH"
@@ -7919,7 +7919,7 @@
     },
     "603268": {
       "code": "603268",
-      "name": "松发股份",
+      "name": "恒力重工",
       "csrc_industry": "",
       "exchange_industry": "",
       "market": "SH"
@@ -8297,7 +8297,7 @@
     },
     "603360": {
       "code": "603360",
-      "name": "百傲化学",
+      "name": "ST百傲",
       "csrc_industry": "",
       "exchange_industry": "",
       "market": "SH"
@@ -8444,7 +8444,7 @@
     },
     "603398": {
       "code": "603398",
-      "name": "*ST沐邦",
+      "name": "ST沐邦",
       "csrc_industry": "",
       "exchange_industry": "",
       "market": "SH"
@@ -8626,7 +8626,7 @@
     },
     "603517": {
       "code": "603517",
-      "name": "ST绝味",
+      "name": "绝味食品",
       "csrc_industry": "",
       "exchange_industry": "",
       "market": "SH"
@@ -8836,7 +8836,7 @@
     },
     "603588": {
       "code": "603588",
-      "name": "高能环境",
+      "name": "高能时代",
       "csrc_industry": "",
       "exchange_industry": "",
       "market": "SH"
@@ -8857,7 +8857,7 @@
     },
     "603595": {
       "code": "603595",
-      "name": "ST东尼",
+      "name": "东尼电子",
       "csrc_industry": "",
       "exchange_industry": "",
       "market": "SH"
@@ -8927,7 +8927,7 @@
     },
     "603608": {
       "code": "603608",
-      "name": "天创时尚",
+      "name": "天创股份",
       "csrc_industry": "",
       "exchange_industry": "",
       "market": "SH"
@@ -9564,7 +9564,7 @@
     },
     "603778": {
       "code": "603778",
-      "name": "国晟科技",
+      "name": "ST国晟",
       "csrc_industry": "",
       "exchange_industry": "",
       "market": "SH"
@@ -9788,7 +9788,7 @@
     },
     "603838": {
       "code": "603838",
-      "name": "*ST四通",
+      "name": "四通股份",
       "csrc_industry": "",
       "exchange_industry": "",
       "market": "SH"
@@ -10229,7 +10229,7 @@
     },
     "603955": {
       "code": "603955",
-      "name": "大千生态",
+      "name": "灵动股份",
       "csrc_industry": "",
       "exchange_industry": "",
       "market": "SH"
@@ -11229,5 +11229,5 @@
       "market": "SH"
     }
   },
-  "last_update": "2026-08-16T15:26:00.482869"
+  "last_update": "2026-12-30T07:32:13.045937"
 }

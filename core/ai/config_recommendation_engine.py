@@ -677,8 +677,10 @@ class ConfigRecommendationEngine:
                     predictions['is_default'] = True
                     predictions['source'] = 'default_model_failed'
             
+            if not predictions:
+                predictions = {'is_default': True, 'source': 'default_no_model'}
             return predictions
-            
+
         except Exception as e:
             logger.error(f"预测性能失败: {e}")
             return {
@@ -728,14 +730,17 @@ class ConfigRecommendationEngine:
                         (1 / max(exec_time, 1)) * 0.2 + 
                         throughput / 10000 * 0.2)
             
-            scores.append(score)
-        
-        # 选择最高分的配置
-        best_idx = np.argmax(scores)
+            # is_default默认预测(success_rate0.9等先验)不得凭编造值胜出:
+            # 真实预测恒排默认之前,全默认时才在默认间选
+            scores.append((0 if perf.get('is_default') else 1, score))
+
+        best_idx = max(range(len(scores)), key=lambda i: scores[i])
         return candidate_configs[best_idx], performance_predictions[best_idx]
 
     def _calculate_confidence(self, config: Dict[str, Any], performance: Dict[str, float]) -> float:
-        """计算推荐置信度"""
+        """未校准推荐评分(非概率);默认预测恒0"""
+        if performance.get('is_default'):
+            return 0.0
         try:
             confidence_factors = []
             
@@ -744,13 +749,13 @@ class ConfigRecommendationEngine:
                 data_confidence = min(1.0, len(self.historical_data) / 100)  # 100条数据为满分
                 confidence_factors.append(data_confidence)
             else:
-                confidence_factors.append(0.3)  # 无历史数据时的基础置信度
+                confidence_factors.append(0.0)  # 无历史数据不编造基础分
             
             # 基于模型性能的置信度
-            model_confidence = 0.7  # 默认模型置信度
+            model_confidence = 0.0  # 无模型分数不编造默认置信
             if hasattr(self, 'model_scores'):
                 avg_score = np.mean(list(self.model_scores.values()))
-                model_confidence = max(0.3, min(1.0, avg_score))
+                model_confidence = max(0.0, min(1.0, avg_score))
             confidence_factors.append(model_confidence)
             
             # 基于配置合理性的置信度
@@ -763,11 +768,11 @@ class ConfigRecommendationEngine:
             
             # 综合置信度
             overall_confidence = np.mean(confidence_factors)
-            return max(0.1, min(1.0, overall_confidence))
+            return max(0.0, min(1.0, overall_confidence))
             
         except Exception as e:
             logger.error(f"计算置信度失败: {e}")
-            return 0.5
+            return 0.0
 
     def _assess_config_reasonableness(self, config: Dict[str, Any]) -> float:
         """评估配置合理性"""
@@ -880,7 +885,10 @@ class ConfigRecommendationEngine:
             success_rate = performance.get('success_rate', 0.0)
             execution_time = performance.get('execution_time', 60.0)
             
-            rationale_parts.append(f"预期成功率{success_rate:.1%}，执行时间{execution_time:.1f}秒")
+            if performance.get('is_default'):
+                rationale_parts.append("性能为默认先验估算(无历史/模型失败),非实测预期")
+            else:
+                rationale_parts.append(f"预期成功率{success_rate:.1%}，执行时间{execution_time:.1f}秒")
             
             return "，".join(rationale_parts) + "。"
             
@@ -961,9 +969,8 @@ class ConfigRecommendationEngine:
                         throughput / 10000 * 0.2)
                 
                 scored_configs.append((config, perf, score))
-            
-            # 按得分排序并选择前几个
-            scored_configs.sort(key=lambda x: x[2], reverse=True)
+
+            scored_configs.sort(key=lambda x: (0 if x[1].get('is_default') else 1, x[2]), reverse=True)
             
             for config, perf, score in scored_configs[:num_alternatives]:
                 alternative = {
@@ -1021,7 +1028,7 @@ class ConfigRecommendationEngine:
             
             return ConfigRecommendation(
                 recommended_config=recommended_config,
-                confidence_score=0.6,  # 中等置信度
+                confidence_score=0.0,  # 经验回退未校准,不编造中等置信
                 expected_performance=expected_performance,
                 optimization_rationale="基于经验规则的配置推荐，建议收集更多历史数据以提高推荐准确性。",
                 alternative_configs=[],
@@ -1036,7 +1043,7 @@ class ConfigRecommendationEngine:
                     'max_workers': 4,
                     'batch_size': 1000
                 },
-                confidence_score=0.3,
+                confidence_score=0.0,
                 expected_performance={
                     'is_default': True, 'source': 'fallback_heuristic',
                     'execution_time': 60.0,

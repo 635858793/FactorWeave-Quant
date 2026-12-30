@@ -68,7 +68,7 @@ class UserAction:
     timestamp: datetime
     context: Dict[str, Any] = field(default_factory=dict)
     duration: Optional[float] = None  # 操作持续时间（秒）
-    success: bool = True
+    success: bool = False
     error_message: Optional[str] = None
     metadata: Dict[str, Any] = field(default_factory=dict)
 
@@ -97,8 +97,10 @@ class BehaviorPattern:
     pattern_type: str
     description: str
     frequency: float
-    confidence: float
     user_segments: List[UserSegment]
+    score: object = None
+    confidence: object = None
+    confidence_calibrated: bool = False
     conditions: Dict[str, Any] = field(default_factory=dict)
     outcomes: Dict[str, Any] = field(default_factory=dict)
     created_at: datetime = field(default_factory=datetime.now)
@@ -112,7 +114,6 @@ class Recommendation:
     recommendation_type: RecommendationType
     title: str
     description: str
-    confidence: float
     priority: int  # 1-5, 5最高
     context: Dict[str, Any] = field(default_factory=dict)
     action_data: Dict[str, Any] = field(default_factory=dict)
@@ -121,6 +122,9 @@ class Recommendation:
     is_shown: bool = False
     is_accepted: bool = False
     is_dismissed: bool = False
+    score: object = None  # 规则推荐无校准评分
+    confidence: object = None
+    confidence_calibrated: bool = False
 
 
 class UserBehaviorStorage:
@@ -917,7 +921,6 @@ class RecommendationEngine:
                         recommendation_type=rec_data['type'],
                         title=rec_data['title'],
                         description=rec_data['description'],
-                        confidence=0.8,
                         priority=rec_data['priority'],
                         context={'segment': profile.segment.value, 'rule_type': 'feature'},
                         expires_at=datetime.now() + timedelta(days=7)
@@ -947,7 +950,6 @@ class RecommendationEngine:
                         recommendation_type=rec_data['type'],
                         title=rec_data['title'],
                         description=rec_data['description'],
-                        confidence=0.75,
                         priority=rec_data['priority'],
                         context={'rule_name': rule_name, 'rule_type': 'configuration'},
                         expires_at=datetime.now() + timedelta(days=5)
@@ -977,7 +979,6 @@ class RecommendationEngine:
                         recommendation_type=rec_data['type'],
                         title=rec_data['title'],
                         description=rec_data['description'],
-                        confidence=0.7,
                         priority=rec_data['priority'],
                         context={'rule_name': rule_name, 'rule_type': 'workflow'},
                         expires_at=datetime.now() + timedelta(days=3)
@@ -1016,7 +1017,6 @@ class RecommendationEngine:
                         recommendation_type=RecommendationType.SHORTCUT,
                         title=f"快捷键: {shortcut_info['key']}",
                         description=f"{shortcut_info['description']} - 您经常使用此功能",
-                        confidence=0.9,
                         priority=2,
                         context={'action_type': action_type, 'usage_count': count},
                         action_data={'shortcut_key': shortcut_info['key']},
@@ -1059,7 +1059,7 @@ class UserBehaviorLearner:
     def record_action(self, user_id: str, session_id: str, action_type: ActionType,
                       context: Optional[Dict[str, Any]] = None,
                       duration: Optional[float] = None,
-                      success: bool = True,
+                      success: bool = False,
                       error_message: Optional[str] = None,
                       metadata: Optional[Dict[str, Any]] = None) -> bool:
         """记录用户行为"""
@@ -1208,7 +1208,7 @@ class UserBehaviorLearner:
         profile = UserProfile(
             user_id=user_id,
             segment=UserSegment.BEGINNER,
-            skill_level=0.1,
+            skill_level=0.0,  # 无样本不编造画像分,total_actions=0可辨
             activity_score=0.0,
             preferences={},
             frequent_actions=[],
@@ -1244,10 +1244,14 @@ class UserBehaviorLearner:
             behavior_analysis = self.analyzer.analyze_user_behavior(actions)
 
             # 更新技能水平
-            profile.skill_level = self._calculate_skill_level(profile, behavior_analysis)
+            _skill = self._calculate_skill_level(profile, behavior_analysis)
+            if _skill is not None:
+                profile.skill_level = _skill
 
             # 更新活跃度
-            profile.activity_score = self._calculate_activity_score(profile, behavior_analysis)
+            _act = self._calculate_activity_score(profile, behavior_analysis)
+            if _act is not None:
+                profile.activity_score = _act
 
             # 更新常用操作
             action_distribution = behavior_analysis.get('action_distribution', {})
@@ -1278,19 +1282,19 @@ class UserBehaviorLearner:
             logger.error(f"更新用户画像失败: {e}")
             return profile
 
-    def _calculate_skill_level(self, profile: UserProfile, behavior_analysis: Dict[str, Any]) -> float:
+    def _calculate_skill_level(self, profile: UserProfile, behavior_analysis: Dict[str, Any]):  # 未校准规则评分
         """计算技能水平"""
         try:
             # 基础因子
             base_score = min(profile.total_actions / 1000.0, 0.5)  # 操作数量
 
             # 成功率因子
-            success_rate = behavior_analysis.get('success_rate', 1.0)
-            success_score = success_rate * 0.3
+            success_rate = behavior_analysis.get('success_rate')
+            success_score = success_rate * 0.3 if success_rate is not None else 0.0  # 缺失不假设满分
 
             # 错误率因子（反向）
-            error_rate = behavior_analysis.get('error_patterns', {}).get('error_rate', 0.0)
-            error_score = max(0, 0.2 - error_rate * 2)
+            error_rate = behavior_analysis.get('error_patterns', {}).get('error_rate')
+            error_score = max(0, 0.2 - error_rate * 2) if error_rate is not None else 0.0
 
             # 操作多样性因子
             action_types = len(behavior_analysis.get('action_distribution', {}))
@@ -1303,16 +1307,16 @@ class UserBehaviorLearner:
                 avg_duration = np.mean(avg_durations)
                 efficiency_score = max(0, 0.2 - (avg_duration - 30) / 300)  # 30秒为基准
             else:
-                efficiency_score = 0.1
+                efficiency_score = 0.0  # 无效率数据不给地板分
 
             total_score = base_score + success_score + error_score + diversity_score + efficiency_score
             return min(max(total_score, 0.0), 1.0)
 
         except Exception as e:
             logger.error(f"计算技能水平失败: {e}")
-            return 0.5
+            return None  # 算不出不报假中性
 
-    def _calculate_activity_score(self, profile: UserProfile, behavior_analysis: Dict[str, Any]) -> float:
+    def _calculate_activity_score(self, profile: UserProfile, behavior_analysis: Dict[str, Any]):
         """计算活跃度"""
         try:
             # 时间因子
@@ -1341,7 +1345,7 @@ class UserBehaviorLearner:
 
         except Exception as e:
             logger.error(f"计算活跃度失败: {e}")
-            return 0.5
+            return None
 
     def _async_update_profile(self, user_id: str):
         """异步更新用户画像"""
@@ -1374,17 +1378,16 @@ class UserBehaviorLearner:
         try:
             # 无统计数据源的字段返回 None/空，不模拟
             return {
-                'total_users': len(self.profile_cache),
+                'total_users': None,  # 无全量数据源
+                'cached_profiles': len(self.profile_cache),
                 'total_actions_today': self._calculate_total_actions_today(),
                 'active_users_today': self._calculate_active_users_today(),
                 'cache_size': len(self.profile_cache) + len(self.analysis_cache),
-                'user_segments': {
-                    'beginner': 0,
-                    'intermediate': 0,
-                    'advanced': 0,
-                    'power_user': 0,
-                    'analyst': 0,
-                    'developer': 0
+                'user_segments_cached': {
+                    seg: sum(1 for pr in self.profile_cache.values()
+                             if getattr(pr.segment, 'value', pr.segment) == seg)
+                    for seg in ('beginner', 'intermediate', 'advanced',
+                                'power_user', 'analyst', 'developer')
                 },
                 'top_actions': self._calculate_top_actions(),
                 'recommendation_acceptance_rate': self._calculate_recommendation_acceptance_rate()
@@ -1432,14 +1435,14 @@ class UserBehaviorLearner:
             if hasattr(self, '_recommendation_feedback'):
                 total = len(self._recommendation_feedback)
                 if total == 0:
-                    return 0.0
+                    return None  # 无反馈不编造0接受率
                 accepted = sum(1 for feedback in self._recommendation_feedback.values()
                                if feedback.get('is_accepted', False))
                 return accepted / total
             else:
                 return None  # 无反馈数据，接受率未知
         except Exception:
-            return 0.0
+            return None
 
 
 # 全局实例

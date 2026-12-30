@@ -57,9 +57,12 @@ class MappingResult:
     """映射结果"""
     source_field: str
     target_field: str
-    confidence: float                   # 匹配置信度 (0-1)
-    match_type: str                     # 匹配类型: exact, fuzzy, inferred
-    field_type: FieldType
+    score: Optional[float] = None       # 相似度评分未校准,非概率;exact=1.0
+    confidence: Optional[float] = None  # 无校准恒None
+    confidence_calibrated: bool = False
+    match_type: str = "inferred"        # exact/custom/fuzzy/inferred
+    status: str = "measured"            # inferred=unverified不自动改名
+    field_type: Optional[FieldType] = None
     validation_passed: bool = True
     error_message: Optional[str] = None
 
@@ -224,14 +227,7 @@ class FieldTypeDetector:
         if any(keyword in column_name.lower() for keyword in ['pct', 'percent', '百分比', '率', 'ratio']):
             return True
 
-        # 检查数值范围（百分比通常在-100到100之间，或0到1之间）
-        try:
-            numeric_values = pd.to_numeric(sample_values.head(20))
-            if all(abs(val) <= 100 for val in numeric_values if not pd.isna(val)):
-                return True
-        except Exception:
-            pass
-
+        # 不以值域判百分比:价格/比率同在±100内,误判会驱动推断改名
         return False
 
     def _is_currency_like(self, sample_values: pd.Series, column_name: str) -> bool:
@@ -339,6 +335,11 @@ class FieldMappingEngine:
             result = self._map_single_field(column, raw_data[column], base_mapping, custom_rules, data_type)
             mapping_results.append(result)
 
+            # 推断映射未验证不自动改名(防语义污染),只登记建议
+            if result.match_type == "inferred" and result.target_field != result.source_field:
+                self.logger.warning(
+                    f"推断映射未验证不改名: {result.source_field} -> {result.target_field} (建议)")
+                continue
             # 应用映射结果
             if result.target_field != result.source_field:
                 # 目标列已存在时跳过 rename, 避免产生重复列:
@@ -398,7 +399,7 @@ class FieldMappingEngine:
             result = MappingResult(
                 source_field=column_name,
                 target_field=base_mapping[column_name],
-                confidence=1.0,
+                score=1.0,
                 match_type="exact",
                 field_type=self.type_detector.detect_field_type(column_name, column_data)
             )
@@ -412,7 +413,7 @@ class FieldMappingEngine:
                     result = MappingResult(
                         source_field=column_name,
                         target_field=rule.target_field,
-                        confidence=0.9,
+                        score=None,  # 自定义规则无相似度不编造
                         match_type="custom",
                         field_type=rule.field_type
                     )
@@ -423,7 +424,7 @@ class FieldMappingEngine:
         if column_name in self._IDENTITY_FIELDS:
             result = MappingResult(
                 source_field=column_name, target_field=column_name,
-                confidence=1.0, match_type="exact",
+                score=1.0, match_type="exact",
                 field_type=self.type_detector.detect_field_type(column_name, column_data))
             self._mapping_cache[cache_key] = result
             return result
@@ -433,12 +434,12 @@ class FieldMappingEngine:
         fuzzy_match = self.fuzzy_matcher.find_best_match(column_name, candidates)
 
         if fuzzy_match and fuzzy_match[1] >= 0.85:
-            matched_field, confidence = fuzzy_match
+            matched_field, similarity = fuzzy_match
             target_field = base_mapping[matched_field]
             result = MappingResult(
                 source_field=column_name,
                 target_field=target_field,
-                confidence=confidence,
+                score=similarity,
                 match_type="fuzzy",
                 field_type=self.type_detector.detect_field_type(column_name, column_data)
             )
@@ -452,8 +453,9 @@ class FieldMappingEngine:
         result = MappingResult(
             source_field=column_name,
             target_field=inferred_target,
-            confidence=0.6,
+            score=None,
             match_type="inferred",
+            status="unverified",
             field_type=field_type
         )
 
@@ -598,6 +600,8 @@ class FieldMappingEngine:
                 self.stats["fuzzy_matches"] += 1
             elif result.match_type == "inferred":
                 self.stats["inferred_matches"] += 1
+            elif result.match_type == "custom":
+                self.stats["custom_matches"] = self.stats.get("custom_matches", 0) + 1
             else:
                 self.stats["failed_matches"] += 1
 
@@ -607,7 +611,7 @@ class FieldMappingEngine:
         if stats["total_mappings"] > 0:
             stats["exact_match_rate"] = stats["exact_matches"] / stats["total_mappings"]
             stats["fuzzy_match_rate"] = stats["fuzzy_matches"] / stats["total_mappings"]
-            stats["success_rate"] = (stats["exact_matches"] + stats["fuzzy_matches"]) / stats["total_mappings"]
+            stats["mapping_coverage"] = (stats["exact_matches"] + stats["fuzzy_matches"] + stats.get("custom_matches", 0)) / stats["total_mappings"]  # 已应用覆盖率,非成功率;inferred未应用不计
 
         return stats
 

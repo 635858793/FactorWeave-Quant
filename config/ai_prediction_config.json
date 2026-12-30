@@ -23,7 +23,6 @@
     },
     "fallback_config": {
         "enable_fallback": true,
-        "fallback_confidence": 0.5,
         "fallback_type": "rule_based"
     },
     "cache_config": {

@@ -407,14 +407,14 @@ class WaveAnalyzer:
                         'signal': 'buy',
                         'price': wave['points'][0][1],
                         'index': wave['points'][0][0],
-                        'strength': 0.8
+                        'strength': None, 'strength_basis': 'unvalidated_rule_signal'
                     })
                     signals.append({
                         'type': 'elliott',
                         'signal': 'sell',
                         'price': wave['points'][-1][1],
                         'index': wave['points'][-1][0],
-                        'strength': 0.8
+                        'strength': None, 'strength_basis': 'unvalidated_rule_signal'
                     })
                 else:
                     signals.append({
@@ -422,14 +422,14 @@ class WaveAnalyzer:
                         'signal': 'sell',
                         'price': wave['points'][0][1],
                         'index': wave['points'][0][0],
-                        'strength': 0.8
+                        'strength': None, 'strength_basis': 'unvalidated_rule_signal'
                     })
                     signals.append({
                         'type': 'elliott',
                         'signal': 'buy',
                         'price': wave['points'][-1][1],
                         'index': wave['points'][-1][0],
-                        'strength': 0.8
+                        'strength': None, 'strength_basis': 'unvalidated_rule_signal'
                     })
 
             # Generate Gann signals

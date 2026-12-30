@@ -557,6 +557,35 @@ class DataStandardizationEngine:
 
         logger.info(f"注册标准化规则: {rule_key}")
 
+    def standardize_realtime_data(self, data, data_type=None, plugin_id=None):
+        """实时单条标准化: 键归一/数值化/来源标注。非dict返回{}由调用方跳过。"""
+        if not isinstance(data, dict) or not data:
+            return {}
+        out = dict(data)
+        # symbol归一
+        if not out.get('symbol'):
+            for k in ('code', 'stock_code', 'ts_code', 'security_code'):
+                if out.get(k):
+                    out['symbol'] = str(out[k]).split('.')[0]
+                    break
+        if out.get('symbol') is not None:
+            out['symbol'] = str(out['symbol']).split('.')[0]
+        # 价格/量数值化(失败保留原值由验证器拒绝,不编造0)
+        for k in ('price', 'last_price', 'open', 'high', 'low', 'close',
+                  'bid_price', 'ask_price', 'volume', 'amount', 'turnover'):
+            v = out.get(k)
+            if isinstance(v, str):
+                try:
+                    out[k] = float(v.replace(',', ''))
+                except ValueError:
+                    pass
+        if 'price' not in out and isinstance(out.get('last_price'), (int, float)):
+            out['price'] = out['last_price']
+        out.setdefault('data_type', getattr(data_type, 'value', str(data_type)) if data_type is not None else 'realtime')
+        if plugin_id:
+            out.setdefault('source_plugin', plugin_id)
+        return out
+
     def standardize_data(self, raw_data: Any, source: DataSource, data_type: DataType,
                          asset_type: AssetType, symbol: str = "") -> StandardizationResult:
         """

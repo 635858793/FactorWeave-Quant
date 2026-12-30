@@ -420,9 +420,13 @@ class SignalAggregator(BaseAggregator):
 
         for i, existing in enumerate(group):
             if self._are_similar(existing, signal):
-                if hasattr(existing, 'confidence') and hasattr(signal, 'confidence'):
-                    if signal.confidence > existing.confidence:
-                        group[i] = signal
+                def _rank(s):
+                    v = getattr(s, 'score', None)
+                    if v is None:
+                        v = getattr(s, 'strength', None)
+                    return v if isinstance(v, (int, float)) else 0.0
+                if _rank(signal) > _rank(existing):
+                    group[i] = signal
                 return
 
         group.append(signal)

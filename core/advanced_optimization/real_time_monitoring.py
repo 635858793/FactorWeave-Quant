@@ -304,18 +304,20 @@ class DeepOptimizationMonitor:
                 else:
                     # 如果没有comprehensive_stats方法，使用默认值
                     metrics.update({
-                        'cache_hit_rate': 0.75,
-                        'cache_avg_access_time': 15.0,
-                        'cache_memory_usage': 50.0,
-                        'cache_preload_hits': 10
+                        'cache_hit_rate': 0.0,
+                        'cache_avg_access_time': 0.0,
+                        'cache_memory_usage': 0.0,
+                        'cache_preload_hits': 0,
+                        'cache_metrics_source': 'unavailable'
                     })
             else:
                 # 默认缓存指标
                 metrics.update({
-                    'cache_hit_rate': 0.70,
-                    'cache_avg_access_time': 20.0,
-                    'cache_memory_usage': 45.0,
-                    'cache_preload_hits': 5
+                    'cache_hit_rate': 0.0,
+                    'cache_avg_access_time': 0.0,
+                    'cache_memory_usage': 0.0,
+                    'cache_preload_hits': 0,
+                    'cache_metrics_source': 'unavailable'
                 })
                 
         except Exception as e:

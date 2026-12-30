@@ -40,10 +40,14 @@ class TechnicalIndicator:
     name: str
     value: float
     signal: TechnicalSignal
-    confidence: float  # 规则先验分数,非校准概率
+    score: float  # 规则先验分数,非校准概率
     description: str
     confidence_source: str = 'rule_prior_unvalidated'
     confidence_calibrated: bool = False
+
+    @property
+    def confidence(self):
+        return None  # 未校准,不冒充概率
 
 @dataclass
 class ChartPattern:
@@ -51,11 +55,15 @@ class ChartPattern:
     pattern_type: str
     pattern_name: str
     signal: TechnicalSignal
-    confidence: float  # 规则先验分数,非校准概率
+    score: float  # 规则先验分数,非校准概率
     target_price: Optional[float] = None
     confidence_source: str = 'rule_prior_unvalidated'
     confidence_calibrated: bool = False
     stop_loss: Optional[float] = None
+
+    @property
+    def confidence(self):
+        return None  # 未校准,不冒充概率
 
 @dataclass
 class TechnicalAnalysisResult:
@@ -70,9 +78,13 @@ class TechnicalAnalysisResult:
     support_resistance_levels: Dict[str, float]
     volume_analysis: Dict[str, Any]
     recommendations: List[str]
-    confidence: float  # 未校准规则评分均值，非概率
+    score: float  # 未校准规则评分均值，非概率
     confidence_source: str = 'rule_prior_unvalidated'
     confidence_calibrated: bool = False
+
+    @property
+    def confidence(self):
+        return None  # 未校准,不冒充概率
 
 class TechnicalAnalysisAgent(BaseService):
     """技术分析Agent"""
@@ -162,7 +174,7 @@ class TechnicalAnalysisAgent(BaseService):
                 support_resistance_levels=support_resistance,
                 volume_analysis=volume_analysis,
                 recommendations=recommendations,
-                confidence=min(0.9, self._calculate_confidence(indicators, patterns))
+                score=min(0.9, self._calculate_score(indicators, patterns))
             )
             
             # 缓存结果
@@ -326,22 +338,22 @@ class TechnicalAnalysisAgent(BaseService):
             
             if current_price > current_ma * 1.02:
                 signal = TechnicalSignal.BUY
-                confidence = 0.7
+                score = 0.7
             elif current_price > current_ma:
                 signal = TechnicalSignal.HOLD
-                confidence = 0.6
+                score = 0.6
             elif current_price < current_ma * 0.98:
                 signal = TechnicalSignal.SELL
-                confidence = 0.7
+                score = 0.7
             else:
                 signal = TechnicalSignal.HOLD
-                confidence = 0.5
+                score = 0.5
             
             indicator = TechnicalIndicator(
                 name=f"MA{period}",
                 value=current_ma,
                 signal=signal,
-                confidence=confidence,
+                score=score,
                 description=f"{period}日移动平均线，当前价格{'高于' if current_price > current_ma else '低于'}均线"
             )
             indicators.append(indicator)
@@ -382,26 +394,26 @@ class TechnicalAnalysisAgent(BaseService):
             
             if current_rsi > 70:
                 signal = TechnicalSignal.SELL
-                confidence = 0.8
+                score = 0.8
                 description = "RSI超买，可能回调"
             elif current_rsi < 30:
                 signal = TechnicalSignal.BUY
-                confidence = 0.8
+                score = 0.8
                 description = "RSI超卖，可能反弹"
             elif current_rsi > 50:
                 signal = TechnicalSignal.HOLD
-                confidence = 0.6
+                score = 0.6
                 description = "RSI偏强，趋势向好"
             else:
                 signal = TechnicalSignal.HOLD
-                confidence = 0.6
+                score = 0.6
                 description = "RSI偏弱，趋势偏弱"
             
             return TechnicalIndicator(
                 name="RSI",
                 value=current_rsi,
                 signal=signal,
-                confidence=confidence,
+                score=score,
                 description=description
             )
             
@@ -463,22 +475,22 @@ class TechnicalAnalysisAgent(BaseService):
             
             if current_macd > current_signal and current_histogram > 0:
                 signal = TechnicalSignal.BUY
-                confidence = 0.7
+                score = 0.7
                 description = "MACD金叉，买入信号"
             elif current_macd < current_signal and current_histogram < 0:
                 signal = TechnicalSignal.SELL
-                confidence = 0.7
+                score = 0.7
                 description = "MACD死叉，卖出信号"
             else:
                 signal = TechnicalSignal.HOLD
-                confidence = 0.5
+                score = 0.5
                 description = "MACD信号不明确"
             
             return TechnicalIndicator(
                 name="MACD",
                 value=current_histogram,
                 signal=signal,
-                confidence=confidence,
+                score=score,
                 description=description
             )
             
@@ -538,22 +550,22 @@ class TechnicalAnalysisAgent(BaseService):
             
             if current_price > current_upper:
                 signal = TechnicalSignal.BUY
-                confidence = 0.7
+                score = 0.7
                 description = "价格突破布林带上轨，可能继续上涨"
             elif current_price < current_lower:
                 signal = TechnicalSignal.BUY
-                confidence = 0.7
+                score = 0.7
                 description = "价格触及布林带下轨，可能获得支撑"
             else:
                 signal = TechnicalSignal.HOLD
-                confidence = 0.5
+                score = 0.5
                 description = "价格在布林带区间内震荡"
             
             upper_indicator = TechnicalIndicator(
                 name="BB_Upper",
                 value=current_upper,
                 signal=signal,
-                confidence=confidence,
+                score=score,
                 description=f"布林带上轨: {description}"
             )
             indicators.append(upper_indicator)
@@ -562,7 +574,7 @@ class TechnicalAnalysisAgent(BaseService):
                 name="BB_Lower",
                 value=current_lower,
                 signal=signal,
-                confidence=confidence,
+                score=score,
                 description=f"布林带下轨: {description}"
             )
             indicators.append(lower_indicator)
@@ -592,19 +604,19 @@ class TechnicalAnalysisAgent(BaseService):
             # 判断信号
             if current_k < 20 and current_d < 20:
                 signal = TechnicalSignal.BUY
-                confidence = 0.8
+                score = 0.8
                 description = "KDJ超卖区域，可能反弹"
             elif current_k > 80 and current_d > 80:
                 signal = TechnicalSignal.SELL
-                confidence = 0.8
+                score = 0.8
                 description = "KDJ超买区域，可能回调"
             elif current_k > current_d:
                 signal = TechnicalSignal.HOLD
-                confidence = 0.6
+                score = 0.6
                 description = "K线在D线上方，偏强"
             else:
                 signal = TechnicalSignal.HOLD
-                confidence = 0.6
+                score = 0.6
                 description = "K线在D线下方，偏弱"
             
             # K指标
@@ -612,7 +624,7 @@ class TechnicalAnalysisAgent(BaseService):
                 name="K",
                 value=current_k,
                 signal=signal,
-                confidence=confidence,
+                score=score,
                 description=f"K值({current_k:.2f}): {description}"
             )
             indicators.append(k_indicator)
@@ -622,7 +634,7 @@ class TechnicalAnalysisAgent(BaseService):
                 name="D",
                 value=current_d,
                 signal=signal,
-                confidence=confidence,
+                score=score,
                 description=f"D值({current_d:.2f}): {description}"
             )
             indicators.append(d_indicator)
@@ -648,22 +660,22 @@ class TechnicalAnalysisAgent(BaseService):
             
             if volume_ratio > 1.5:
                 signal = TechnicalSignal.BUY
-                confidence = 0.7
+                score = 0.7
                 description = f"成交量放大至平均的{volume_ratio:.2f}倍"
             elif volume_ratio < 0.5:
                 signal = TechnicalSignal.SELL
-                confidence = 0.6
+                score = 0.6
                 description = f"成交量萎缩至平均的{volume_ratio:.2f}倍"
             else:
                 signal = TechnicalSignal.HOLD
-                confidence = 0.5
+                score = 0.5
                 description = f"成交量正常，为平均的{volume_ratio:.2f}倍"
             
             indicator = TechnicalIndicator(
                 name="Volume",
                 value=volume_ratio,
                 signal=signal,
-                confidence=confidence,
+                score=score,
                 description=description
             )
             indicators.append(indicator)
@@ -721,7 +733,7 @@ class TechnicalAnalysisAgent(BaseService):
                         pattern_type="double_bottom",
                         pattern_name="双重底",
                         signal=TechnicalSignal.BUY,
-                        confidence=0.7,
+                        score=0.7,
                         target_price=trough1_price * 1.1,
                         stop_loss=min(trough1_price, trough2_price) * 0.95
                     )
@@ -749,7 +761,7 @@ class TechnicalAnalysisAgent(BaseService):
                     pattern_type="triangle",
                     pattern_name="三角形整理",
                     signal=TechnicalSignal.HOLD,
-                    confidence=0.6
+                    score=0.6
                 )
             
             return None
@@ -949,7 +961,7 @@ class TechnicalAnalysisAgent(BaseService):
             logger.error(f"生成建议失败: {str(e)}")
             return ["技术分析建议生成失败，请谨慎操作"]
 
-    def _calculate_confidence(self, indicators: List[TechnicalIndicator], 
+    def _calculate_score(self, indicators: List[TechnicalIndicator], 
                             patterns: List[ChartPattern]) -> float:
         """计算置信度"""
         try:
@@ -957,19 +969,24 @@ class TechnicalAnalysisAgent(BaseService):
                 return 0.0  # 无指标不得编造中等置信
             
             # 基于指标置信度
-            indicator_confidence = np.mean([ind.confidence for ind in indicators])
+            indicator_score = np.mean([ind.score for ind in indicators])
             
             # 基于形态置信度
-            pattern_confidence = sum(pattern.confidence for pattern in patterns) / max(1, len(patterns))
+            pattern_score = sum(pattern.score for pattern in patterns) / max(1, len(patterns))
             
-            # 综合置信度
-            overall_confidence = indicator_confidence * 0.7 + pattern_confidence * 0.3
+            # 综合未校准评分; 无形态时不系统性压低30%
+            if patterns:
+                overall_score = indicator_score * 0.7 + pattern_score * 0.3
+            else:
+                overall_score = indicator_score
             
-            return min(0.9, overall_confidence)
+            return min(0.9, overall_score)
             
         except Exception as e:
             logger.error(f"计算置信度失败: {str(e)}")
             return 0.0
+
+    _calculate_confidence = _calculate_score  # 旧名别名,值是未校准评分
 
     def _update_processing_stats(self, processing_time: float):
         """更新处理统计"""

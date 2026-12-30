@@ -362,6 +362,31 @@ class ProfessionalDataValidator:
 
         return suggestions
 
+    def validate_realtime_data(self, data, data_type=None) -> bool:
+        """实时单条验证: 须有symbol; 价格/量字段若存在须有限非负; 盘口须为列表。"""
+        import math as _math
+        if not isinstance(data, dict) or not data:
+            return False
+        if not str(data.get('symbol') or '').strip():
+            return False
+        for k in ('price', 'last_price', 'open', 'high', 'low', 'close',
+                  'bid_price', 'ask_price'):
+            v = data.get(k)
+            if v is not None and (not isinstance(v, (int, float))
+                                  or isinstance(v, bool)
+                                  or not _math.isfinite(v) or v < 0):
+                return False
+        for k in ('volume', 'amount', 'turnover'):
+            v = data.get(k)
+            if v is not None and (not isinstance(v, (int, float))
+                                  or isinstance(v, bool)
+                                  or not _math.isfinite(v) or v < 0):
+                return False
+        for k in ('bids', 'asks', 'bid_levels', 'ask_levels'):
+            if k in data and data[k] is not None and not isinstance(data[k], (list, tuple)):
+                return False
+        return True
+
     def validate_batch_data(self, data_dict: Dict[str, pd.DataFrame]) -> Dict[str, ValidationResult]:
         """
         批量验证数据
