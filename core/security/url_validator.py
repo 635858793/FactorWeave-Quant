@@ -218,9 +218,13 @@ def validate_url(url: str, *, dns_resolve: bool = True, mode: str = "strict") ->
     if host.lower() in _LOCAL_HOSTNAMES or host.lower().endswith(".local"):
         return False, f"主机名 {host} 为本地保留主机名"
 
-    # 5. 敏感端口拒绝 (仅在显式端口时)
-    if parsed.port is not None and parsed.port in _BLOCKED_PORTS:
-        return False, f"端口 {parsed.port} 为敏感端口, 已拒绝"
+    # 5. 敏感端口拒绝 (仅在显式端口时); 非法端口 parsed.port 抛ValueError
+    try:
+        _port = parsed.port
+    except ValueError:
+        return False, "URL 端口非法"
+    if _port is not None and _port in _BLOCKED_PORTS:
+        return False, f"端口 {_port} 为敏感端口, 已拒绝"
 
     # 3/4. host 解析校验 (批次4: inet_aton 非标准编码一律识别;
     # 非规范写法直接拒绝, 不给解析器差异留绕过面)
@@ -267,7 +271,7 @@ def assert_safe_url(url: str, *, dns_resolve: bool = True, mode: str = "strict")
     """
     ok, reason = validate_url(url, dns_resolve=dns_resolve, mode=mode)
     if not ok:
-        logger.warning(f"[SSRF] 拦截不安全 URL: {reason} — {url}")
+        logger.warning(f"[SSRF] 拦截不安全 URL: {reason}")  # 不记完整URL防凭据进日志
         raise SSRFBlockedError(reason)
     return url
 

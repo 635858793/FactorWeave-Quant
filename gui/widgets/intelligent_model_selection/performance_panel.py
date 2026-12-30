@@ -306,15 +306,15 @@ class ModelPerformancePanel(QWidget):
         # 填充详细指标
         detail_metrics = [
             ("准确率 (精确度)", "0.0%", "0.0%", "0.0%"),
-            ("准确率 (召回率)", "0.0%", "0.0%", "0.0%"),
-            ("F1-Score", "0.0%", "0.0%", "0.0%"),
-            ("AUC-ROC", "0.0%", "0.0%", "0.0%"),
+            ("准确率 (召回率)", "未接入", "未接入", "未接入"),
+            ("F1-Score", "未接入", "未接入", "未接入"),
+            ("AUC-ROC", "未接入", "未接入", "未接入"),
             ("平均响应时间", "0ms", "0ms", "0ms"),
-            ("P95响应时间", "0ms", "0ms", "0ms"),
-            ("P99响应时间", "0ms", "0ms", "0ms"),
+            ("P95响应时间", "未接入", "未接入", "未接入"),
+            ("P99响应时间", "未接入", "未接入", "未接入"),
             ("峰值内存使用", "0MB", "0MB", "0MB"),
             ("错误率", "0.0%", "0.0%", "0.0%"),
-            ("可用性", "0.0%", "0.0%", "0.0%")
+            ("可用性", "未接入", "未接入", "未接入"),
         ]
         
         for i, (metric, current, avg, std) in enumerate(detail_metrics):
@@ -446,7 +446,7 @@ class ModelPerformancePanel(QWidget):
             ("内存使用", "0MB", "0MB", "+0MB"),
             ("CPU使用率", "0%", "0%", "+0%"),
             ("错误率", "0.0%", "0.0%", "+0.0%"),
-            ("可用性", "0.0%", "0.0%", "+0.0%"),
+            ("可用性", "未接入", "未接入", "未接入"),
             ("综合评分", "0.0", "0.0", "+0.0")
         ]
         
@@ -1104,15 +1104,15 @@ class ModelPerformancePanel(QWidget):
         # 更新详细指标表格
         detail_data = [
             ("准确率 (精确度)", f"{model_data['accuracy']:.1%}", f"{avg_accuracy:.1%}", f"±{std_accuracy:.1%}"),
-            ("准确率 (召回率)", f"{model_data['accuracy'] * 0.95:.1%}", f"{avg_accuracy * 0.95:.1%}", f"±{std_accuracy * 0.95:.1%}"),
-            ("F1-Score", f"{model_data['accuracy'] * 0.92:.1%}", f"{avg_accuracy * 0.92:.1%}", f"±{std_accuracy * 0.92:.1%}"),
-            ("AUC-ROC", f"{model_data['accuracy'] * 0.98:.1%}", f"{avg_accuracy * 0.98:.1%}", f"±{std_accuracy * 0.98:.1%}"),
+            ("准确率 (召回率)", "未接入", "未接入", "未接入"),
+            ("F1-Score", "未接入", "未接入", "未接入"),
+            ("AUC-ROC", "未接入", "未接入", "未接入"),
             ("平均响应时间", f"{model_data['latency']:.0f}ms", f"{avg_latency:.0f}ms", f"±{std_latency:.0f}ms"),
-            ("P95响应时间", f"{model_data['latency'] * 1.5:.0f}ms", f"{avg_latency * 1.5:.0f}ms", f"±{std_latency * 1.5:.0f}ms"),
-            ("P99响应时间", f"{model_data['latency'] * 2.0:.0f}ms", f"{avg_latency * 2.0:.0f}ms", f"±{std_latency * 2.0:.0f}ms"),
+            ("P95响应时间", "未接入", "未接入", "未接入"),
+            ("P99响应时间", "未接入", "未接入", "未接入"),
             ("峰值内存使用", f"{model_data['memory']:.0f}MB", f"{model_data['memory'] * 0.9:.0f}MB", f"±{model_data['memory'] * 0.1:.0f}MB"),
             ("错误率", f"{max(0, 1 - model_data['accuracy']) * 100:.2f}%", f"{max(0, 1 - avg_accuracy) * 100:.2f}%", f"±{std_accuracy * 100:.2f}%"),
-            ("可用性", f"{min(100, 95 + model_data['accuracy'] * 5):.1f}%", f"{min(100, 95 + avg_accuracy * 5):.1f}%", f"±{std_accuracy * 5:.1f}%")
+            ("可用性", "未接入", "未接入", "未接入"),
         ]
         
         for i, (metric, current, avg, std) in enumerate(detail_data):
@@ -1134,7 +1134,7 @@ class ModelPerformancePanel(QWidget):
             ("准确率", 
              f"{main_data['accuracy']:.1%}", 
              f"{compare_data['accuracy']:.1%}", 
-             f"{((compare_data['accuracy'] - main_data['accuracy']) / main_data['accuracy'] * 100):+.1f}%"),
+             f"{((compare_data['accuracy'] - main_data['accuracy']) / main_data['accuracy'] * 100):+.1f}%" if main_data['accuracy'] else "未接入"),
             ("平均延迟", 
              f"{main_data['latency']:.0f}ms", 
              f"{compare_data['latency']:.0f}ms", 
@@ -1155,10 +1155,7 @@ class ModelPerformancePanel(QWidget):
              f"{max(0, 1 - main_data['accuracy']) * 100:.2f}%", 
              f"{max(0, 1 - compare_data['accuracy']) * 100:.2f}%", 
              f"{((max(0, 1 - compare_data['accuracy']) - max(0, 1 - main_data['accuracy'])) / max(0, 1 - main_data['accuracy']) * 100):+.1f}%"),
-            ("可用性", 
-             f"{min(100, 95 + main_data['accuracy'] * 5):.1f}%", 
-             f"{min(100, 95 + compare_data['accuracy'] * 5):.1f}%", 
-             f"{((min(100, 95 + compare_data['accuracy'] * 5) - min(100, 95 + main_data['accuracy'] * 5)) / min(100, 95 + main_data['accuracy'] * 5) * 100):+.1f}%"),
+            ("可用性", "未接入", "未接入", "未接入"),
             ("综合评分", 
              f"{(main_data['accuracy'] * 0.4 + (1 - main_data['latency'] / 1000) * 0.3 + main_data['throughput'] / 50 * 0.3) * 100:.1f}", 
              f"{(compare_data['accuracy'] * 0.4 + (1 - compare_data['latency'] / 1000) * 0.3 + compare_data['throughput'] / 50 * 0.3) * 100:.1f}", 

@@ -1923,7 +1923,10 @@ class ModelTrainingService(BaseService):
             evaluation_targets = training_data.get('val_targets')
             evaluation_returns = training_data.get('val_future_returns')
 
+            evaluation_scope = 'out_of_sample'
             if evaluation_features is None or len(evaluation_features) == 0:
+                # 验证集为空回退训练集: 样本内评估必须明示, 不得冒充验证
+                evaluation_scope = 'in_sample'
                 evaluation_features = training_data.get('train_features')
                 evaluation_targets = training_data.get('train_targets')
                 evaluation_returns = training_data.get('train_future_returns')
@@ -1931,7 +1934,8 @@ class ModelTrainingService(BaseService):
             metrics: Dict[str, Any] = {
                 'evaluated_at': datetime.now().isoformat(),
                 'validation_samples': int(len(evaluation_features) if evaluation_features is not None else 0),
-                'training_source': training_data.get('source')
+                'training_source': training_data.get('source'),
+                'evaluation_scope': evaluation_scope,
             }
 
             if isinstance(model, IncrementalTrainingModel) and evaluation_features is not None:
@@ -1970,6 +1974,8 @@ class ModelTrainingService(BaseService):
                     walk_returns = self._compute_signal_returns(model, predictions, evaluation_returns)
                     walk_metrics = self._compute_walkforward_statistics(walk_returns, horizon=int(config.get('prediction_horizon', (config.get('data',{}) or {}).get('prediction_horizon',1)) or 1))
                     if walk_metrics:
+                        # walk_forward 为信号毛收益未扣成本, 与净收益同框须标注口径
+                        walk_metrics = {**walk_metrics, 'basis': 'gross', 'costs_included': False}
                         metrics['walk_forward'] = walk_metrics
             else:
                 metrics.update({

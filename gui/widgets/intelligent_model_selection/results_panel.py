@@ -959,12 +959,24 @@ class PredictionResultsPanel(QWidget):
         """更新对比表格"""
         self.comparison_table.setRowCount(0)
         
-        comparison_data = [
-            ("LSTM预测模型", "85.2%", "86.1%", "+0.9%"),
-            ("ARIMA模型", "78.5%", "79.2%", "+0.7%"),
-            ("XGBoost模型", "82.1%", "83.0%", "+0.9%"),
-            ("随机森林模型", "76.8%", "77.5%", "+0.7%")
-        ]
+        # 真实统计: 按模型分前后半段平均准确率, 无数据 -- 不编造
+        from collections import defaultdict
+        _by_model = defaultdict(list)
+        for _r in getattr(self, 'historical_results', []) or []:
+            if _r.get('accuracy') is not None and _r.get('model'):
+                _by_model[_r['model']].append(float(_r['accuracy']))
+        comparison_data = []
+        for _model, _accs in sorted(_by_model.items()):
+            if len(_accs) >= 2:
+                _half = len(_accs) // 2
+                _before = sum(_accs[:_half]) / _half
+                _after = sum(_accs[_half:]) / (len(_accs) - _half)
+                comparison_data.append((_model, f"{_before:.1%}", f"{_after:.1%}",
+                                        f"{_after - _before:+.1%}"))
+            else:
+                comparison_data.append((_model, "--", f"{_accs[0]:.1%}", "--"))
+        if not comparison_data:
+            comparison_data = [("暂无真实结果", "--", "--", "--")]
         
         for row, (model, before, after, improvement) in enumerate(comparison_data):
             self.comparison_table.insertRow(row)

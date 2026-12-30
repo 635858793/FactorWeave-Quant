@@ -11,9 +11,7 @@ class ComponentState(Enum):
     """
     组件状态枚举
 
-    合并了以下模块的组件状态定义：
-    - gui/registry/component_registry.py
-    - gui/coordinators/modern_ui_coordinator.py
+    （原 gui/registry、gui/coordinators 死代码已删除，枚举在此统一维护）
 
     状态说明：
     - UNREGISTERED: 组件未注册
@@ -91,9 +89,7 @@ class ComponentType(Enum):
     """
     组件类型枚举
 
-    合并了以下模块的组件类型定义：
-    - gui/registry/component_registry.py
-    - gui/coordinators/modern_ui_coordinator.py
+    （原 gui/registry、gui/coordinators 死代码已删除，枚举在此统一维护）
 
     类型说明：
     - WIDGET: 小部件

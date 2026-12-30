@@ -505,7 +505,7 @@ class RealDataProvider:
                 self.logger.warning("UniPluginManager 不可用")
                 return None
 
-            from ..plugin_types import AssetType
+            from core.plugin_types import AssetType
             result = uni_plugin_manager.get_real_time_data(
                 symbols=[symbol],
                 asset_type=AssetType.STOCK_A

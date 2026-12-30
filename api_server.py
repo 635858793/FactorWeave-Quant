@@ -634,7 +634,10 @@ def ai_select_stocks(params: Dict[str, Any], request: Request = None):
     selected = selector.select_stocks(df, criteria)
     explanations = {code: selector.explain_selection(
         code) for code in selected}
-    return {"selected": selected, "explanations": explanations}
+    # 本接口从不训练/加载模型: 明示仅因子过滤, 不冒充 AI 预测
+    return {"selected": selected, "explanations": explanations,
+            "degraded": True, "model_trained": False,
+            "note": "未训练模型, 仅按 criteria 因子过滤"}
 
 
 @app.post("/api/ai/recommend_strategy")
@@ -911,9 +914,10 @@ def ai_optimize_params(params: Dict[str, Any], request: Request = None):
         signal_func_name = params.get('signal_func', strategy)
 
         if (not isinstance(param_space, dict) or not param_space
+                or len(param_space) > 20
                 or any(not isinstance(v, (list, tuple)) or not v
                        for v in param_space.values())):
-            raise HTTPException(status_code=400, detail="param_space 必须是非空 dict 且每项为非空列表")
+            raise HTTPException(status_code=400, detail="param_space 必须是非空 dict(键≤20)且每项为非空列表")
         param_names = list(param_space.keys())
         param_values = [param_space[k] for k in param_names]
 
@@ -924,8 +928,8 @@ def ai_optimize_params(params: Dict[str, Any], request: Request = None):
         total_combinations = 1
         for v in param_values:
             total_combinations *= len(v)
-        if total_combinations > 10000:
-            raise HTTPException(status_code=413, detail=f"参数组合数 {total_combinations} 超过上限 10000")
+            if total_combinations > 10000:  # 提前break防大整数DoS
+                raise HTTPException(status_code=413, detail="参数组合数超过上限 10000")
         logger.info(f"AI参数优化开始: 策略={strategy}, 参数组合数={total_combinations}")
         # 配额已按组合数预扣(中间件); 计算启动后失败不退款
         _mark_compute_started(request)

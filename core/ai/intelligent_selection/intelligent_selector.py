@@ -814,13 +814,13 @@ class IntelligentModelSelector:
                 X, y = self._aligned_xy(request)
                 if X is not None and y is not None and len(X) > 0:
                     try:
-                        from sklearn.model_selection import cross_val_score
+                        from sklearn.model_selection import cross_val_score, TimeSeriesSplit
                         X_cv, y_cv = X, y
                         n_splits = min(3, len(X_cv) - 1)
                         if n_splits >= 2:
                             scores = cross_val_score(
                                 model_instance, X_cv, y_cv,
-                                cv=n_splits, scoring='neg_mean_squared_error'
+                                cv=TimeSeriesSplit(n_splits=n_splits, gap=1), scoring='neg_mean_squared_error'
                             )
                             performance_score = float(np.mean(scores))
                             adjusted_score = max(0.0, min(1.0, 1.0 / (1.0 + abs(performance_score))))
@@ -840,7 +840,7 @@ class IntelligentModelSelector:
                                 model_type=model_type,
                                 metrics=real_metrics,
                                 composite_score=adjusted_score,
-                                reliability_score=min(adjusted_score * 1.1, 1.0),
+                                reliability_score=adjusted_score,  # 无实测依据不放大
                                 sample_size=len(X_cv),
                                 evaluation_timestamp=datetime.now()
                             )

@@ -288,7 +288,12 @@ class AISelectionBacktestService:
                     rebalance = (cur.year, (cur.month - 1) // 3) != \
                         (nxt.year, (nxt.month - 1) // 3)
             if rebalance and total > 0:
-                alloc = np.full(n, total / n)
+                # 再平衡真实换仓成本: 双边换手*(佣金+滑点双边+卖出印花)
+                # 此前零成本, 波动收割全额入账冒充收益
+                _target = np.full(n, total / n)
+                _turnover = float(np.abs(_target - alloc).sum()) / total
+                _cost_rate = 0.0003 + 0.0002 + 0.0005 / 2  # 单边口径近似
+                alloc = _target * (1.0 - _turnover * _cost_rate)
         combined = pd.Series(combined_vals, index=idx)
         total = float(alloc.sum())
         weights = {str(c): float(alloc[j] / total) if total else 0.0

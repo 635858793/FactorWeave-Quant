@@ -3,10 +3,10 @@
 =============================================================
 | 文件                         | 版本     | 说明                        |
 |------------------------------|----------|-----------------------------|
-| adj_vwap_strategies.py       | ✅ 完整版 | 推荐使用，含完整交易逻辑     |
+| adj_vwap_strategies.py       | 交易逻辑实现，绩效走统一引擎     |
 =============================================================
 
-AdjMomentumPlugin、VWAPReversionPlugin 定义于 adj_vwap_strategies.py（完整版）。
+AdjMomentumPlugin、VWAPReversionPlugin 定义于 adj_vwap_strategies.py。
 """
 
 import sys

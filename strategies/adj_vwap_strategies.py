@@ -51,7 +51,7 @@ from core.strategy_extensions import (
 # 导入新的20字段标准策略
 
 
-# ✅ 此文件为完整版实现，推荐使用。
+# 绩效口径: 胜率按已实现盈亏, 完整回测走统一引擎。
 class AdjMomentumPlugin(IStrategyPlugin):
     """复权价格动量策略插件 - ✅ 完整实现（推荐使用）"""
 
@@ -328,16 +328,17 @@ class AdjMomentumPlugin(IStrategyPlugin):
 
             # 计算年化收益
             days = (context.end_date - context.start_date).days
-            annual_return = total_return * (365 / days) if days > 0 else 0
+            annual_return = ((1 + total_return) ** (365 / days) - 1) if days > 0 and total_return > -1 else 0
 
-            # 计算胜率
-            winning_trades = sum(1 for t in self.trades if self._is_winning_trade(t))
-            losing_trades = len(self.trades) - winning_trades
-            win_rate = winning_trades / len(self.trades) if self.trades else 0
-
-            # 计算平均盈亏
-            winning_pnls = [self._get_trade_pnl(t) for t in self.trades if self._is_winning_trade(t)]
-            losing_pnls = [self._get_trade_pnl(t) for t in self.trades if not self._is_winning_trade(t)]
+            # 胜率按已实现盈亏持仓计 (买入即胜是假胜率, 已删)
+            _realized = [pos.realized_pnl for pos in self.positions.values()
+                         if pos.realized_pnl != 0]
+            winning_pnls = [x for x in _realized if x > 0]
+            losing_pnls = [x for x in _realized if x < 0]
+            winning_trades = len(winning_pnls)
+            losing_trades = len(losing_pnls)
+            _closed = winning_trades + losing_trades
+            win_rate = winning_trades / _closed if _closed else 0
 
             avg_win = sum(winning_pnls) / len(winning_pnls) if winning_pnls else 0
             avg_loss = sum(losing_pnls) / len(losing_pnls) if losing_pnls else 0
@@ -390,9 +391,8 @@ class AdjMomentumPlugin(IStrategyPlugin):
         self.trades.clear()
 
     def _is_winning_trade(self, trade: TradeResult) -> bool:
-        """判断是否盈利交易"""
-        # 简化实现：假设买入后价格上涨就是盈利
-        return trade.action == TradeAction.BUY
+        """单笔成交无已平仓盈亏字段, 不可判胜负 (假胜率已删)"""
+        return False
 
     def _get_trade_pnl(self, trade: TradeResult) -> float:
         """获取交易盈亏"""
@@ -410,9 +410,9 @@ class AdjMomentumPlugin(IStrategyPlugin):
         return 0.0
 
 
-# ✅ 此文件为完整版实现，推荐使用。
+# 绩效口径: 胜率按已实现盈亏, 完整回测走统一引擎。
 class VWAPReversionPlugin(IStrategyPlugin):
-    """VWAP均值回归策略插件 - ✅ 完整实现（推荐使用）"""
+    """VWAP均值回归策略插件"""
 
     def __init__(self):
         """初始化策略插件"""
@@ -704,11 +704,14 @@ class VWAPReversionPlugin(IStrategyPlugin):
             total_return = total_pnl / context.initial_capital
 
             days = (context.end_date - context.start_date).days
-            annual_return = total_return * (365 / days) if days > 0 else 0
+            annual_return = ((1 + total_return) ** (365 / days) - 1) if days > 0 and total_return > -1 else 0
 
-            winning_trades = sum(1 for t in self.trades if t.action == TradeAction.BUY)
-            losing_trades = len(self.trades) - winning_trades
-            win_rate = winning_trades / len(self.trades) if self.trades else 0
+            _realized = [pos.realized_pnl for pos in self.positions.values()
+                         if pos.realized_pnl != 0]
+            winning_trades = sum(1 for x in _realized if x > 0)
+            losing_trades = sum(1 for x in _realized if x < 0)
+            _closed = winning_trades + losing_trades
+            win_rate = winning_trades / _closed if _closed else 0
 
             metrics = TradingPerformanceMetrics(
                 total_return=total_return,

@@ -218,7 +218,9 @@ class AIExplainabilityService(BaseService):
         factors = {}
         
         # 技术指标因子
-        technical_indicators = stock_data.get('technical_indicators', {})
+        # 调用方 schema: indicators/fundamentals + 大写键; 与旧 schema 并认
+        technical_indicators = {str(k).lower(): v for k, v in
+            (stock_data.get('technical_indicators') or stock_data.get('indicators') or {}).items()}
         technical_factors = {
             'RSI': technical_indicators.get('rsi'),
             'MACD': technical_indicators.get('macd'),
@@ -230,11 +232,12 @@ class AIExplainabilityService(BaseService):
             'BOLL_UPPER': technical_indicators.get('boll_upper'),
             'BOLL_MIDDLE': technical_indicators.get('boll_middle'),
             'BOLL_LOWER': technical_indicators.get('boll_lower'),
-            'VOLUME': stock_data.get('volume', 0)
+            'VOLUME': stock_data.get('volume', technical_indicators.get('volume'))
         }
         
         # 基本面因子
-        fundamental_data = stock_data.get('fundamental_data', {})
+        fundamental_data = {str(k).lower(): v for k, v in
+            (stock_data.get('fundamental_data') or stock_data.get('fundamentals') or {}).items()}
         fundamental_factors = {
             'PE_RATIO': fundamental_data.get('pe_ratio'),
             'PB_RATIO': fundamental_data.get('pb_ratio'),
@@ -278,7 +281,9 @@ class AIExplainabilityService(BaseService):
     def _calculate_factor_contributions(self, factors: Dict[str, Dict[str, Any]]) -> List[FactorContribution]:
         """计算因子贡献"""
         contributions = []
-        
+        # 类别权重按类内因子数均分, 防因子多的类别权重被全额重复套用
+        from collections import Counter
+        _cat_counts = Counter(d['category'] for d in factors.values())
         for factor_name, factor_data in factors.items():
             value = factor_data['value']
             category = factor_data['category']
@@ -287,7 +292,7 @@ class AIExplainabilityService(BaseService):
             normalized_value = self._normalize_factor_value(factor_name, value)
             
             # 计算权重
-            weight = self._factor_weights.get(category, 0.1)
+            weight = self._factor_weights.get(category, 0.1) / max(_cat_counts.get(category, 1), 1)
             
             # 计算贡献分数
             contribution_score = normalized_value * weight
@@ -332,6 +337,8 @@ class AIExplainabilityService(BaseService):
             'SENTIMENT_SCORE': lambda x: (x + 1) / 2  # 情绪分数标准化到0-1
         }
         
+        if not isinstance(value, (int, float)) or isinstance(value, bool):
+            return 0.0  # SECTOR 等非数值不崩
         normalize_func = normalization_rules.get(factor_name, lambda x: x)
         return max(0, min(1, normalize_func(value)))
 
@@ -510,8 +517,9 @@ class AIExplainabilityService(BaseService):
         
         # 2. 加权一致性：考虑因子权重
         if contributions:
-            weighted_positive = sum(f.contribution_score * f.weight for f in positive_contributions)
-            weighted_negative = sum(abs(f.contribution_score) * f.weight for f in negative_contributions)
+            # contribution 已含权重, 不再乘 weight 防权重平方化
+            weighted_positive = sum(f.contribution_score for f in positive_contributions)
+            weighted_negative = sum(abs(f.contribution_score) for f in negative_contributions)
             total_weighted = weighted_positive + weighted_negative
             weighted_consistency = weighted_positive / total_weighted if total_weighted > 0 else 0
         else:
