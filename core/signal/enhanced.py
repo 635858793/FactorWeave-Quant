@@ -50,44 +50,24 @@ class EnhancedSignal(BaseSignal):
         super().__init__(name)
         
         # 默认参数
+        # 仅保留真正参与计算的参数 (旧版 kdj/boll/cci/obv/dmi/volume_ratio 等
+        # 假参数从不被读取, 传入静默无效)。未知参数直接报错, 不假成功。
         default_params = {
-            "n_fast": 12,              # 快速均线周期
-            "n_slow": 26,              # 慢速均线周期
-            "n_signal": 9,             # 信号线周期
-            "rsi_window": 14,          # RSI计算窗口
-            "rsi_buy_threshold": 30,   # RSI买入阈值
-            "rsi_sell_threshold": 70,  # RSI卖出阈值
-            "volume_ma": 20,           # 成交量均线周期
-            "trend_strength": 0.02,    # 趋势强度阈值
-            "signal_confirm_window": 3,  # 信号确认窗口
-            "min_signal_strength": 2,   # 最小信号强度要求
-            "kdj_n": 9,                # KDJ周期
-            "boll_n": 20,              # 布林带周期
-            "boll_width": 2,           # 布林带宽度
-            "atr_period": 14,          # ATR周期
-            "atr_multiplier": 2,       # ATR倍数
-            "cci_period": 20,          # CCI周期
-            "cci_threshold": 100,      # CCI阈值
-            "obv_ma": 20,              # OBV均线周期
-            "dmi_period": 14,          # DMI周期
-            "dmi_threshold": 25,       # DMI阈值
-            "volume_ratio": 1.5,       # 成交量比率阈值
-            "volatility_threshold": 1.5,  # 波动率阈值
-            "enable_ml": False,        # 是否启用机器学习
-            "ml_model_path": None,     # 机器学习模型路径
-            "ml_features": [],         # 机器学习特征列表
-            "ml_threshold": 0.6,       # 机器学习信号阈值
-            "signal_weights": {        # 信号权重
-                "trend": 0.3,
-                "momentum": 0.2,
-                "volume": 0.15,
-                "volatility": 0.15,
-                "ml": 0.2
-            }
+            "n_fast": 12, "n_slow": 26, "n_signal": 9,
+            "rsi_window": 14, "rsi_buy_threshold": 30, "rsi_sell_threshold": 70,
+            "trend_strength": 0.02,
+            # 信号量纲: base 上限 0.8 (MA金叉.3+MACD金叉.3+RSI.2), final≈base*0.8。
+            # 旧默认 2.0 恒不可达, 三入口永不发信号。0.4 = 双金叉(0.48)或金叉+RSI(0.40)。
+            "min_signal_strength": 0.4,
+            "atr_period": 14,
+            "enable_ml": False, "ml_model_path": None, "ml_features": [],
+            "ml_threshold": 0.6, "ml_weight": 0.2,
         }
         
-        # 更新参数
-        if params is not None and isinstance(params, dict):
+        if params:
+            unknown = set(params) - set(default_params)
+            if unknown:
+                raise ValueError(f"EnhancedSignal 未知参数: {sorted(unknown)}")
             default_params.update(params)
         
         for key, value in default_params.items():
@@ -194,344 +174,121 @@ class EnhancedSignal(BaseSignal):
         cloned.ml_model = self.ml_model
         return cloned
 
-    def _calculate(self, data: pd.DataFrame, record) -> float:
-        """基于pandas数据的计算逻辑"""
-        try:
-            if data.empty:
-                return 0.0
-                
-            # 计算技术指标
-            indicators = self._calculate_indicators(data)
-            
-            # 基础信号计算
-            base_signal = self._calculate_base_signals(data, indicators)
-            
-            # 机器学习信号
-            ml_signal = self._calculate_ml_signal(data)
-            
-            # 综合信号
-            signal_strength = self._calculate_final_signal(base_signal, ml_signal)
-            
-            # 更新市场状态
-            self.market_regime = self._detect_market_regime(data, indicators)
-            self.volatility = self._calculate_volatility_pandas(data)
-            
-            # 更新历史记录和最后信号
-            if hasattr(data.index, 'tolist') and len(data) > 0:
-                timestamp = data.index[-1]
-            else:
-                timestamp = datetime.now()
-                
-            if signal_strength >= self.get_param("min_signal_strength", 2):
-                if self.last_signal <= 0:
-                    if hasattr(record, 'add_buy_signal'):
-                        record.add_buy_signal(timestamp)
-                    self.last_signal = 1
-                    self.signal_history.append((timestamp, 1))
-            elif signal_strength <= -self.get_param("min_signal_strength", 2):
-                if self.last_signal >= 0:
-                    if hasattr(record, 'add_sell_signal'):
-                        record.add_sell_signal(timestamp)
-                    self.last_signal = -1
-                    self.signal_history.append((timestamp, -1))
-                    
-            # 保持历史记录长度
-            if len(self.signal_history) > self.get_param("signal_confirm_window", 3):
-                self.signal_history.pop(0)
-                
-            return signal_strength
-            
-        except Exception as e:
-            logger.warning(f"EnhancedSignal计算错误: {str(e)}")
+    # ---- 统一信号序列: 实时与批量共用同一实现 (旧版两套 RSI/EMA 口径漂移,
+    # 实时还用上一根的 market_regime 缩放当根信号) ----
+    def _signal_series(self, data: pd.DataFrame) -> np.ndarray:
+        from core.indicators.indicators_algorithm import calc_macd, calc_rsi
+        n = len(data)
+        close = data['close'].astype(float)
+        ma_fast = close.rolling(window=self.get_param("n_fast", 12)).mean()
+        ma_slow = close.rolling(window=self.get_param("n_slow", 26)).mean()
+        macd, macd_sig, _ = calc_macd(close, fast=self.get_param("n_fast", 12),
+                                      slow=self.get_param("n_slow", 26),
+                                      signal=self.get_param("n_signal", 9))
+        rsi = calc_rsi(close, n=self.get_param("rsi_window", 14))
+        base = np.zeros(n, dtype=np.float64)
+        def _cross(a, b):
+            bull = (a > b).fillna(False).values
+            valid = (a.notna() & b.notna()).values
+            prev = np.roll(bull, 1); prev[0] = bull[0]
+            prev_valid = np.roll(valid, 1); prev_valid[0] = False
+            golden = bull & ~prev & valid & prev_valid
+            death = ~bull & prev & valid & prev_valid
+            return golden, death
+        for a, b in ((ma_fast, ma_slow), (macd, macd_sig)):
+            g, d = _cross(a, b)
+            base[g] += 0.3; base[d] -= 0.3
+        rsi_v = rsi.values
+        base[np.nan_to_num(rsi_v, nan=50.0) < self.get_param("rsi_buy_threshold", 30)] += 0.2
+        base[np.nan_to_num(rsi_v, nan=50.0) > self.get_param("rsi_sell_threshold", 70)] -= 0.2
+        # market regime 当根计算 (close vs ma_slow), 实时/批量一致
+        rel = ((close - ma_slow) / ma_slow).values
+        ts = self.get_param("trend_strength", 0.02)
+        mult = np.where(rel > ts, 1.2, np.where(rel < -ts, 0.8, 1.0))
+        mult = np.where(np.isnan(rel), 1.0, mult)
+        ml_w = float(self.get_param("ml_weight", 0.2))
+        final = base * (1 - ml_w) * mult
+        if self.get_param("enable_ml") and self.ml_model and n:
+            final[-1] += self._calculate_ml_signal(data) * ml_w
+        self._last_regime = ("bullish" if rel[-1] > ts else
+                             "bearish" if rel[-1] < -ts else "neutral") if n and not np.isnan(rel[-1]) else "neutral"
+        return final
+
+    def _calculate(self, data: pd.DataFrame, record=None) -> float:
+        if data is None or data.empty:
             return 0.0
-            
-    def _calculate_indicators(self, data: pd.DataFrame) -> Dict[str, float]:
-        """计算技术指标"""
-        indicators = {}
-        
-        try:
-            # 移动平均线
-            n_fast = self.get_param("n_fast", 12)
-            n_slow = self.get_param("n_slow", 26)
-            
-            ma_fast = data['close'].rolling(window=n_fast).mean()
-            ma_slow = data['close'].rolling(window=n_slow).mean()
-            
-            indicators['ma_fast'] = ma_fast.iloc[-1] if not pd.isna(ma_fast.iloc[-1]) else 0.0
-            indicators['ma_slow'] = ma_slow.iloc[-1] if not pd.isna(ma_slow.iloc[-1]) else 0.0
-            
-            # MACD
-            ema_fast = data['close'].ewm(span=n_fast).mean()
-            ema_slow = data['close'].ewm(span=n_slow).mean()
-            macd_line = ema_fast - ema_slow
-            signal_line = macd_line.ewm(span=self.get_param("n_signal", 9)).mean()
-            
-            indicators['macd'] = macd_line.iloc[-1] if not pd.isna(macd_line.iloc[-1]) else 0.0
-            indicators['macd_signal'] = signal_line.iloc[-1] if not pd.isna(signal_line.iloc[-1]) else 0.0
-            
-            # RSI
-            delta = data['close'].diff()
-            gain = (delta.where(delta > 0, 0)).rolling(window=14).mean()
-            loss = (-delta.where(delta < 0, 0)).rolling(window=14).mean()
-            rs = gain / loss
-            rsi = 100 - (100 / (1 + rs))
-            indicators['rsi'] = rsi.iloc[-1] if not pd.isna(rsi.iloc[-1]) else 50.0
-            
-            # 成交量均线
-            if 'volume' in data.columns:
-                volume_ma = data['volume'].rolling(window=self.get_param("volume_ma", 20)).mean()
-                indicators['volume_ma'] = volume_ma.iloc[-1] if not pd.isna(volume_ma.iloc[-1]) else 0.0
-            
-            return indicators
-            
-        except Exception as e:
-            logger.warning(f"计算技术指标错误: {str(e)}")
-            return {}
-    
-    def _calculate_base_signals(self, data: pd.DataFrame, indicators: Dict[str, float]) -> float:
-        """计算基础信号"""
-        signal = 0.0
-        
-        try:
-            # 趋势信号 - 仅金叉/死叉时刻触发
-            curr_ma_state = indicators.get('ma_fast', 0) > indicators.get('ma_slow', 0)
-            if self._prev_ma_state is not None:
-                if curr_ma_state and not self._prev_ma_state:
-                    signal += 0.3
-                elif not curr_ma_state and self._prev_ma_state:
-                    signal -= 0.3
-            self._prev_ma_state = curr_ma_state
-                
-            # MACD信号 - 仅金叉/死叉时刻触发
-            curr_macd_state = indicators.get('macd', 0) > indicators.get('macd_signal', 0)
-            if self._prev_macd_state is not None:
-                if curr_macd_state and not self._prev_macd_state:
-                    signal += 0.3
-                elif not curr_macd_state and self._prev_macd_state:
-                    signal -= 0.3
-            self._prev_macd_state = curr_macd_state
-                
-            # RSI信号
-            rsi = indicators.get('rsi', 50)
-            if rsi < self.get_param("rsi_buy_threshold", 30):
-                signal += 0.2
-            elif rsi > self.get_param("rsi_sell_threshold", 70):
-                signal -= 0.2
-                
-            return signal
-            
-        except Exception as e:
-            logger.warning(f"计算基础信号错误: {str(e)}")
-            return 0.0
+        series = self._signal_series(data)
+        signal_strength = float(series[-1])
+        self.market_regime = getattr(self, '_last_regime', 'neutral')
+        self.volatility = self._calculate_volatility_pandas(data)
+        timestamp = data.index[-1]
+        thr = float(self.get_param("min_signal_strength", 0.4))
+        # 状态跃迁才记录; 回到中性重置 last_signal (旧版不重置, 一次买入后
+        # 同方向信号被永久吞掉直到反向信号出现)
+        state = 1 if signal_strength >= thr else -1 if signal_strength <= -thr else 0
+        if state != 0 and state != self.last_signal:
+            if record is not None:
+                if state > 0 and hasattr(record, 'add_buy_signal'):
+                    record.add_buy_signal(timestamp)
+                elif state < 0 and hasattr(record, 'add_sell_signal'):
+                    record.add_sell_signal(timestamp)
+            self.signal_history.append((timestamp, state))
+            self.signal_history = self.signal_history[-50:]
+        self.last_signal = state
+        return signal_strength
 
-    def _calculate_base_signals_batch(self, data: pd.DataFrame) -> np.ndarray:
-        """批量计算所有bar的基础信号（numpy向量化实现，替代逐bar状态跟踪）
-
-        使用np.roll检测MA金叉/死叉和MACD金叉/死叉，
-        与RSI信号综合后返回每个bar的信号强度数组。
-
-        Args:
-            data: 完整的K线DataFrame
-
-        Returns:
-            信号强度数组，正值为买入偏多，负值为卖出偏多
-        """
-        try:
-            n = len(data)
-            signals = np.zeros(n, dtype=np.float64)
-
-            n_fast = self.get_param("n_fast", 12)
-            n_slow = self.get_param("n_slow", 26)
-            n_signal = self.get_param("n_signal", 9)
-
-            close = data['close'].values
-
-            # MA趋势信号 - 批量金叉/死叉检测
-            ma_fast = pd.Series(close).rolling(window=n_fast).mean().values
-            ma_slow = pd.Series(close).rolling(window=n_slow).mean().values
-
-            ma_bull = ma_fast > ma_slow
-            prev_ma_bull = np.roll(ma_bull, 1)
-            prev_ma_bull[0] = ma_bull[0]
-
-            ma_golden = ma_bull & (~prev_ma_bull)
-            ma_death = (~ma_bull) & prev_ma_bull
-
-            signals[ma_golden] += 0.3
-            signals[ma_death] -= 0.3
-
-            # MACD信号 - 批量金叉/死叉检测
-            ema_fast = pd.Series(close).ewm(span=n_fast).mean().values
-            ema_slow = pd.Series(close).ewm(span=n_slow).mean().values
-            macd_line = ema_fast - ema_slow
-            signal_line = pd.Series(macd_line).ewm(span=n_signal).mean().values
-
-            macd_bull = macd_line > signal_line
-            prev_macd_bull = np.roll(macd_bull, 1)
-            prev_macd_bull[0] = macd_bull[0]
-
-            macd_golden = macd_bull & (~prev_macd_bull)
-            macd_death = (~macd_bull) & prev_macd_bull
-
-            signals[macd_golden] += 0.3
-            signals[macd_death] -= 0.3
-
-            # RSI信号
-            delta = np.diff(close, prepend=close[0])
-            gain = np.maximum(delta, 0)
-            loss = np.abs(np.minimum(delta, 0))
-            rsi_window = self.get_param("rsi_window", 14)
-
-            avg_gain = pd.Series(gain).rolling(window=rsi_window).mean().values
-            avg_loss = pd.Series(loss).rolling(window=rsi_window).mean().values
-            rs = np.divide(avg_gain, avg_loss, out=np.ones_like(avg_gain), where=avg_loss != 0)
-            rsi = 100.0 - (100.0 / (1.0 + rs))
-
-            rsi_buy_threshold = self.get_param("rsi_buy_threshold", 30)
-            rsi_sell_threshold = self.get_param("rsi_sell_threshold", 70)
-
-            signals[rsi < rsi_buy_threshold] += 0.2
-            signals[rsi > rsi_sell_threshold] -= 0.2
-
-            return signals
-
-        except Exception as e:
-            logger.warning(f"批量基础信号计算错误: {str(e)}")
-            return np.zeros(len(data), dtype=np.float64)
-    
-    def _calculate_final_signal(self, base_signal: float, ml_signal: float) -> float:
-        """计算最终信号"""
-        weights = self.get_param("signal_weights", {
-            "trend": 0.3, "momentum": 0.2, "volume": 0.15, "volatility": 0.15, "ml": 0.2
-        })
-        
-        # 综合信号计算
-        final_signal = base_signal * (1 - weights.get('ml', 0.2)) + ml_signal * weights.get('ml', 0.2)
-        
-        # 根据市场状态调整
-        if self.market_regime == "bullish":
-            final_signal *= 1.2
-        elif self.market_regime == "bearish":
-            final_signal *= 0.8
-            
-        return final_signal
-        
     def _calculate_volatility_pandas(self, data: pd.DataFrame) -> float:
-        """计算市场波动率"""
         try:
             returns = data['close'].pct_change().dropna()
-            if len(returns) >= self.get_param("atr_period", 14):
-                volatility = returns.rolling(window=self.get_param("atr_period", 14)).std().iloc[-1]
-                return volatility if not pd.isna(volatility) else 0.0
+            w = self.get_param("atr_period", 14)
+            if len(returns) >= w:
+                v = returns.rolling(window=w).std().iloc[-1]
+                return float(v) if not pd.isna(v) else 0.0
             return 0.0
-        except Exception as e:
-            logger.warning(f"波动率计算错误: {str(e)}")
+        except Exception:
             return 0.0
-
-    def _detect_market_regime(self, data: pd.DataFrame, indicators: Dict[str, float]) -> str:
-        """检测市场状态"""
-        try:
-            trend_strength = self.get_param("trend_strength", 0.02)
-            current_price = data['close'].iloc[-1]
-            ma_slow_value = indicators.get('ma_slow', 0)
-            
-            if ma_slow_value != 0:
-                relative_strength = (current_price - ma_slow_value) / ma_slow_value
-                if relative_strength > trend_strength:
-                    return "bullish"
-                elif relative_strength < -trend_strength:
-                    return "bearish"
-            return "neutral"
-        except Exception as e:
-            logger.warning(f"市场状态检测错误: {str(e)}")
-            return "neutral"
-
-    def _calculate_volatility(self, data: pd.DataFrame, atr_values: Optional[np.ndarray] = None) -> float:
-        """计算市场波动率"""
-        try:
-            if atr_values is not None and len(atr_values) > 0:
-                current_atr = atr_values[-1]
-                current_price = data['close'].iloc[-1]
-                if current_price != 0:
-                    return current_atr / current_price
-            
-            # 使用pandas直接计算波动率
-            returns = data['close'].pct_change().dropna()
-            if len(returns) >= 14:
-                volatility = returns.rolling(window=14).std().iloc[-1]
-                return volatility if not pd.isna(volatility) else 0.01
-            return 0.01
-        except Exception as e:
-            logger.warning(f"波动率计算错误: {str(e)}")
-            return 0.01
 
     def calculate_signal(self, data: pd.DataFrame) -> Dict[str, Any]:
-        """主计算接口"""
-        try:
-            if data.empty:
-                return {"signal": 0.0, "info": {"error": "Empty data"}}
-
-            signal_value = self._calculate(data)
-
-            signal_info = self.get_signal_info()
-            signal_info.update({
-                "current_signal": signal_value,
-                "timestamp": data.index[-1] if hasattr(data.index, 'tolist') else datetime.now(),
-                "data_points": len(data)
-            })
-
-            return {
-                "signal": signal_value,
-                "info": signal_info
-            }
-
-        except Exception as e:
-            logger.warning(f"EnhancedSignal计算信号错误: {str(e)}")
-            return {"signal": 0.0, "info": {"error": str(e)}}
+        if data is None or data.empty:
+            raise ValueError("EnhancedSignal: empty data")
+        value = self._calculate(data)
+        return {"signal": value,
+                "info": {"current_signal": value, "timestamp": data.index[-1],
+                         "data_points": len(data), "market_regime": self.market_regime,
+                         "min_signal_strength": self.get_param("min_signal_strength")}}
 
     def calculate_signals_batch(self, data: pd.DataFrame) -> np.ndarray:
-        """批量计算所有bar的交易信号（numpy向量化，单次遍历）
+        """批量信号序列, 与逐根 _calculate(data.iloc[:i+1]) 末值等价 (ML 除外:
+        ML 只对最后一根预测, 历史根不回填)。"""
+        if data is None or data.empty:
+            return np.array([], dtype=np.float64)
+        return self._signal_series(data)
 
-        一次性对完整历史数据计算所有bar的MA/MACD/RSI信号，
-        使用np.roll向量化检测交叉点，避免逐bar状态跟踪的开销。
-        适用于回测场景或需要完整信号序列的场景。
-
-        Args:
-            data: 完整的K线DataFrame
-
-        Returns:
-            信号强度数组 (n,) float64，正=买入偏多，负=卖出偏多
-        """
-        try:
-            if data.empty:
-                return np.array([], dtype=np.float64)
-
-            base_signals = self._calculate_base_signals_batch(data)
-
-            ml_signals = np.zeros(len(data), dtype=np.float64)
-            if self.get_param("enable_ml") and self.ml_model:
-                ml_signal_value = self._calculate_ml_signal(data)
-                ml_signals[-1] = ml_signal_value
-
-            weights = self.get_param("signal_weights", {
-                "trend": 0.3, "momentum": 0.2, "volume": 0.15, "volatility": 0.15, "ml": 0.2
-            })
-            ml_weight = weights.get('ml', 0.2)
-            final_signals = base_signals * (1 - ml_weight) + ml_signals * ml_weight
-
-            return final_signals
-
-        except Exception as e:
-            logger.warning(f"批量信号计算错误: {str(e)}")
-            return np.zeros(len(data), dtype=np.float64)
+    def calculate(self, data: pd.DataFrame, symbol: str = ""):
+        """信号列表入口 (工厂 calculate_signals 走此路; 旧版继承基类
+        _check_buy_signal 恒 None, enhanced 永远返回空列表)。只发状态跃迁。"""
+        if data is None or len(data) == 0:
+            return []
+        series = self.calculate_signals_batch(data)
+        thr = float(self.get_param("min_signal_strength", 0.4))
+        out, state = [], 0
+        for i, v in enumerate(series):
+            cur = 1 if v >= thr else -1 if v <= -thr else 0
+            if cur != 0 and cur != state:
+                out.append(Signal(symbol=symbol, timestamp=data.index[i],
+                                  signal_type='buy' if cur > 0 else 'sell',
+                                  price=float(data['close'].iloc[i]),
+                                  strength=min(abs(float(v)), 1.0),
+                                  confidence=min(abs(float(v)), 1.0),
+                                  reason='EnhancedSignal state transition'))
+            state = cur
+        return out
 
     def update_params(self, **params):
-        """更新参数"""
+        unknown = set(params) - set(self._params)
+        if unknown:
+            raise ValueError(f"EnhancedSignal 未知参数: {sorted(unknown)}")
         for key, value in params.items():
             self._params[key] = value
-            
-        # 重新加载模型如果需要
         if "ml_model_path" in params or "enable_ml" in params:
             self._load_ml_model()
-            
-        logger.info(f"EnhancedSignal参数已更新: {list(params.keys())}")

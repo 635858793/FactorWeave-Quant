@@ -302,7 +302,11 @@ ALLOWED_BUILTIN_NAMES = frozenset({
 _DENIED_ATTRS = frozenset({
     'eval', 'exec', 'compile', 'open', 'system', 'popen', 'remove',
     'unlink', 'rename', 'mkdir', 'rmdir', 'connect', 'request', 'urlopen',
+    'tofile','fromfile','memmap','genfromtxt','loadtxt','savetxt','pipe','apply',
+    'applymap','map','query','style','format','format_map','ExcelWriter','HDFStore',
 })
+_DENIED_SUBSTR=('file','write','read','save','load','dump','pickle','excel','csv','json',
+ 'sql','html','parquet','feather','hdf','store','writer','memmap','socket','urlopen')
 
 
 def _validate_ast(code: str) -> None:
@@ -320,9 +324,12 @@ def _validate_ast(code: str) -> None:
                 raise ValueError(f"算法代码不允许访问双下划线属性: {node.attr}")
             # pd.read_csv/df.to_csv/np.save etc. are plain Attribute calls:
             # without this, DB-stored indicator code = arbitrary file IO.
+            low=node.attr.lower()
             if node.attr.startswith('_') or node.attr in _DENIED_ATTRS or node.attr.startswith(
-                    ('read_', 'to_', 'save', 'load', 'dump')):
+                    ('read_', 'to_', 'save', 'load', 'dump')) or any(x in low for x in _DENIED_SUBSTR):
                 raise ValueError(f"算法代码不允许文件/序列化属性: {node.attr}")
+        if isinstance(node, ast.Constant) and isinstance(node.value,str) and '__' in node.value:
+            raise ValueError('算法代码字符串不允许双下划线')
 
         if type(node) not in ALLOWED_AST_NODES:
             raise ValueError(f"算法代码包含不支持的语法结构: {type(node).__name__}")
@@ -1345,8 +1352,7 @@ class UnifiedIndicatorService:
                 logger.debug(f"指标 {name} 数据库无记录，使用 TA-Lib 直算兜底")
                 return self._calculate_talib_indicator(name, df, impl, params, indicator)
 
-        logger.error(f"指标或形态 {name} 不存在")
-        return df.copy()
+        raise ValueError(f"指标或形态 {name} 不存在")
 
     def _calculate_indicator_with_plugins(self, name: str, df: pd.DataFrame, params: Dict[str, Any]) -> Optional[pd.DataFrame]:
         """
@@ -1431,8 +1437,7 @@ class UnifiedIndicatorService:
         Returns:
             pd.DataFrame: 包含所有指标的结果
         """
-        result_df = df.copy()
-
+        result_df = df.copy(); errors=[]
         try:
             if not TALIB_AVAILABLE:
                 for indicator_name, params in indicators:
@@ -1443,7 +1448,8 @@ class UnifiedIndicatorService:
                                 if col not in df.columns:
                                     result_df[col] = indicator_result[col]
                     except Exception as e:
-                        logger.error(f"计算指标失败 {indicator_name}: {e}")
+                        errors.append(f"{indicator_name}: {e}")
+                if errors: raise RuntimeError('批量指标失败: '+'; '.join(errors))
                 return result_df
 
             for indicator_name, params in indicators:
@@ -1473,18 +1479,12 @@ class UnifiedIndicatorService:
                                 if col not in result_df.columns:
                                     result_df[col] = indicator_result[col]
                 except Exception as e:
-                    logger.warning(f"批量计算指标 {indicator_name} 失败: {e}")
-                    continue
-
+                    errors.append(f"{indicator_name}: {e}"); continue
+            if errors: raise RuntimeError('批量指标失败: '+'; '.join(errors))
             return result_df
-
+        except RuntimeError: raise
         except Exception as e:
-            logger.error(f"批量计算指标失败: {e}")
-            return result_df
-
-        except Exception as e:
-            logger.error(f"批量计算指标失败: {e}")
-            return result_df
+            raise RuntimeError(f"批量计算指标失败: {e}") from e
 
     def _batch_calculate_with_plugins(self, indicators: List[Tuple[str, Dict[str, Any]]], df: pd.DataFrame) -> Dict[str, Any]:
         """
@@ -1559,9 +1559,7 @@ class UnifiedIndicatorService:
 
         # 获取最佳实现
         impl = self._get_best_implementation(indicator)
-        if not impl:
-            logger.error(f"指标 {name} 没有可用的实现")
-            return df.copy()
+        if not impl: raise RuntimeError(f"指标 {name} 没有可用的实现")
 
         try:
             result = df.copy()
@@ -1572,16 +1570,9 @@ class UnifiedIndicatorService:
             elif impl['engine'] in ['custom', 'pandas']:
                 # 自定义实现
                 result = self._calculate_custom_indicator(name, result, impl, params, indicator)
-            else:
-                logger.error(f"不支持的实现引擎: {impl['engine']}")
-
+            else: raise RuntimeError(f"不支持的实现引擎: {impl['engine']}")
             return result
-
-        except Exception as e:
-            logger.error(f"计算指标 {name} 时发生错误: {str(e)}")
-            import traceback
-            logger.error(traceback.format_exc())
-            return df.copy()
+        except Exception: raise
 
     def _calculate_pattern_indicator(self, name: str, df: pd.DataFrame, params: Optional[Dict[str, Any]], pattern: Dict[str, Any]) -> pd.DataFrame:
         """计算形态指标"""
@@ -1615,17 +1606,11 @@ class UnifiedIndicatorService:
             result[name] = signal
             return result
 
-        except Exception as e:
-            logger.error(f"计算形态 {name} 时发生错误: {str(e)}")
-            import traceback
-            logger.error(traceback.format_exc())
-            return df.copy()
+        except Exception as e: raise RuntimeError(f"计算形态 {name} 失败: {e}") from e
 
     def _calculate_talib_indicator(self, name: str, df: pd.DataFrame, impl: Dict, params: Dict, indicator: Dict) -> pd.DataFrame:
         """使用TA-Lib计算指标"""
-        if not TALIB_AVAILABLE:
-            logger.error(f"TA-Lib 未安装，无法计算指标 {name}")
-            return df
+        if not TALIB_AVAILABLE: raise RuntimeError(f"TA-Lib 未安装，无法计算指标 {name}")
 
         try:
             function_name = impl['function_name']
@@ -1673,10 +1658,10 @@ class UnifiedIndicatorService:
             result_df = df.copy()
 
             if isinstance(talib_result, tuple):
-                # 多个输出
+                if len(output_names)!=len(talib_result):
+                    raise RuntimeError(f"指标 {name} 输出数 {len(talib_result)} 与映射 {len(output_names)} 不一致")
                 for i, output_name in enumerate(output_names):
-                    if i < len(talib_result):
-                        result_df[output_name] = pd.Series(talib_result[i], index=df.index)
+                    result_df[output_name] = pd.Series(talib_result[i], index=df.index)
             else:
                 # 单个输出
                 if output_names:
@@ -1686,9 +1671,7 @@ class UnifiedIndicatorService:
 
             return result_df
 
-        except Exception as e:
-            logger.error(f"TA-Lib计算指标 {name} 失败: {str(e)}")
-            return df.copy()
+        except Exception as e: raise RuntimeError(f"TA-Lib计算指标 {name} 失败: {e}") from e
 
     def _prepare_talib_inputs(self, df: pd.DataFrame, function_name: str, params: Dict) -> Dict:
         """准备TA-Lib函数的输入参数
@@ -1772,12 +1755,14 @@ class UnifiedIndicatorService:
             'NATR': ['timeperiod'],   # 默认 timeperiod=14
         }
 
-        # 只添加支持的参数
-        allowed_params = supported_params.get(function_name, ['timeperiod'])  # 默认支持timeperiod
-        for key, value in params.items():
-            if key not in inputs and key in allowed_params:  # 避免覆盖数据列，并且只添加支持的参数
-                inputs[key] = value
-
+        allowed=set(supported_params.get(function_name,[]))
+        if TALIB_AVAILABLE and hasattr(talib,function_name):
+            import inspect
+            allowed|=set(inspect.signature(getattr(talib,function_name)).parameters)
+        allowed-=set(inputs)
+        unknown=set(params)-allowed
+        if unknown: raise ValueError(f"指标 {function_name} 未知参数: {sorted(unknown)}")
+        for key, value in params.items(): inputs[key]=value
         return inputs
 
     def _calculate_custom_indicator(self, name: str, df: pd.DataFrame, impl: Dict, params: Dict, indicator: Dict) -> pd.DataFrame:
@@ -1786,8 +1771,7 @@ class UnifiedIndicatorService:
             if impl['engine'] == 'custom' and impl.get('code'):
                 # 编译并执行自定义代码
                 func = self._compile_custom_function(impl['code'], impl['function_name'])
-                if not func:
-                    return df
+                if not func: raise RuntimeError(f"自定义指标 {name} 编译失败")
             else:
                 # 导入预定义的函数
                 try:
@@ -1800,55 +1784,36 @@ class UnifiedIndicatorService:
                     else:
                         # 尝试从全局命名空间获取
                         func = globals().get(impl['function_name'])
-                        if not func:
-                            logger.error(f"找不到函数: {impl['function_name']}")
-                            return df
-                except Exception as e:
-                    logger.error(f"导入函数 {impl['function_name']} 失败: {str(e)}")
-                    return df
+                        if not func: raise RuntimeError(f"找不到函数: {impl['function_name']}")
+                except Exception as e: raise RuntimeError(f"导入函数 {impl['function_name']} 失败: {e}") from e
 
-            # 准备函数参数
             import inspect
-            sig = inspect.signature(func)
-            call_args = {}
-
+            sig=inspect.signature(func); call_args={}
             for param_name in sig.parameters:
-                if param_name == 'df':
-                    call_args['df'] = df
-                elif param_name in ['close', 'open', 'high', 'low', 'volume']:
-                    if param_name in df.columns:
-                        call_args[param_name] = df[param_name]
-                elif param_name in params:
-                    call_args[param_name] = params[param_name]
-
-            # 调用函数
-            custom_result = func(**call_args)
-
-            # 处理返回结果
-            output_names = indicator.get('output_names', [])
-
-            if isinstance(custom_result, pd.DataFrame):
-                # 返回DataFrame，合并结果
-                for output_name in output_names:
-                    if output_name in custom_result.columns:
-                        df[output_name] = custom_result[output_name]
-            elif isinstance(custom_result, tuple):
-                # 返回多个Series
-                for i, output_name in enumerate(output_names):
-                    if i < len(custom_result):
-                        df[output_name] = custom_result[i]
-            elif isinstance(custom_result, pd.Series):
-                # 返回单个Series
-                if output_names:
-                    df[output_names[0]] = custom_result
-                else:
-                    df[name] = custom_result
-
-            return df
-
-        except Exception as e:
-            logger.error(f"自定义计算指标 {name} 失败: {str(e)}")
-            return df
+                if param_name=='df': call_args['df']=df.copy()
+                elif param_name in ['close','open','high','low','volume']:
+                    if param_name not in df.columns: raise ValueError(f'缺数据列 {param_name}')
+                    call_args[param_name]=df[param_name]
+                elif param_name in params: call_args[param_name]=params[param_name]
+            unknown=set(params)-set(sig.parameters)
+            if unknown: raise ValueError(f"自定义指标 {name} 未知参数: {sorted(unknown)}")
+            custom_result=func(**call_args)
+            output_names=indicator.get('output_names',[]); result_df=df.copy()
+            if isinstance(custom_result,pd.DataFrame):
+                missing=[o for o in output_names if o not in custom_result.columns]
+                if missing: raise RuntimeError(f"自定义指标 {name} 缺输出列 {missing}")
+                for o in output_names: result_df[o]=custom_result[o]
+                if not output_names:
+                    for c in custom_result.columns:
+                        if c not in result_df.columns: result_df[c]=custom_result[c]
+            elif isinstance(custom_result,tuple):
+                if len(custom_result)!=len(output_names): raise RuntimeError(f"自定义指标 {name} 输出数不一致")
+                for o,v in zip(output_names,custom_result): result_df[o]=v
+            elif isinstance(custom_result,pd.Series):
+                result_df[output_names[0] if output_names else name]=custom_result
+            else: raise RuntimeError(f"自定义指标 {name} 返回类型不支持: {type(custom_result)}")
+            return result_df
+        except Exception: raise
 
     # ==================== 统一查询方法 ====================
 

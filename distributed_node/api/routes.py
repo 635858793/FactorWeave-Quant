@@ -4,24 +4,136 @@ FastAPI路由定义
 提供节点的HTTP API接口
 """
 
+import json
+import threading
+import time
+
 import psutil
 import secrets
 from datetime import datetime
 from typing import Dict, Any
 from fastapi import FastAPI, HTTPException, Header, Depends
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from loguru import logger
 
 from distributed_node.api.models import (
     TaskRequest, TaskResponse, TaskResult,
-    NodeHealth, APIResponse, TaskStatus
+    NodeHealth, APIResponse, TaskStatus, MAX_TASK_DATA_BYTES
 )
-from distributed_node.task_executor import TaskExecutor
-from distributed_node.node_config import get_node_config
+from distributed_node.task_executor import (
+    TaskExecutor, DuplicateTaskError, TaskQueueFullError)
+from distributed_node.node_config import get_node_config, is_strong_api_key
 
 
 # 创建FastAPI应用
 app = FastAPI(title="Distributed Node API", version="1.0.0", docs_url=None, redoc_url=None, openapi_url=None)
+
+# 请求体上限: task_data cap + 信封余量。
+MAX_REQUEST_BYTES = MAX_TASK_DATA_BYTES + 65_536
+# 批次4 限流: 每 IP 60 次/分钟 (此前节点 API 无限流, 弱 key 可爆破)
+RATE_LIMIT_MAX = 60
+RATE_LIMIT_WINDOW = 60.0
+_rate_store: Dict[str, list] = {}
+_rate_lock = threading.Lock()
+
+
+def _rate_limit_ok(client_ip: str) -> bool:
+    now = time.time()
+    with _rate_lock:
+        if len(_rate_store) > 10000:
+            for ip in [k for k, v in _rate_store.items()
+                       if not v or now - v[-1] >= RATE_LIMIT_WINDOW]:
+                del _rate_store[ip]
+        hits = [t for t in _rate_store.get(client_ip, [])
+                if now - t < RATE_LIMIT_WINDOW]
+        if len(hits) >= RATE_LIMIT_MAX:
+            _rate_store[client_ip] = hits
+            return False
+        hits.append(now)
+        _rate_store[client_ip] = hits
+        return True
+
+
+class _NodeSecurityMiddleware:
+    """纯 ASGI: 限流 + 流式计数 body 上限 (批次4 chunked 绕过修复)。
+
+    此前仅看 Content-Length, chunked 编码无长度头可绕过上限把超大
+    body 灌进 JSON 解析。现逐块计数, 超限 413, 合法 body 回放下游。
+    """
+
+    def __init__(self, app):
+        self.app = app
+
+    @staticmethod
+    async def _send_json(send, status, payload):
+        body = json.dumps(payload).encode("utf-8")
+        await send({"type": "http.response.start", "status": status,
+                    "headers": [(b"content-type", b"application/json"),
+                                (b"content-length", str(len(body)).encode())]})
+        await send({"type": "http.response.body", "body": body})
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+        client = scope.get("client") or ("unknown", 0)
+        if not _rate_limit_ok(str(client[0] if client else "unknown")):
+            await self._send_json(send, 429, {"detail": "rate limit exceeded"})
+            return
+        headers = {k.lower(): v for k, v in scope.get("headers", [])}
+        length = headers.get(b"content-length")
+        if length is not None:
+            try:
+                if int(length) > MAX_REQUEST_BYTES:
+                    await self._send_json(
+                        send, 413, {"detail": "request body too large"})
+                    return
+            except ValueError:
+                await self._send_json(
+                    send, 400, {"detail": "invalid content-length"})
+                return
+        parts, size = [], 0
+        while True:
+            message = await receive()
+            if message["type"] == "http.disconnect":
+                return
+            if message["type"] != "http.request":
+                continue
+            chunk = message.get("body", b"")
+            size += len(chunk)
+            if size > MAX_REQUEST_BYTES:
+                await self._send_json(
+                    send, 413, {"detail": "request body too large"})
+                return
+            parts.append(chunk)
+            if not message.get("more_body", False):
+                break
+        replayed = False
+
+        async def replay_receive():
+            nonlocal replayed
+            if not replayed:
+                replayed = True
+                return {"type": "http.request",
+                        "body": b"".join(parts), "more_body": False}
+            return await receive()
+
+        await self.app(scope, replay_receive, send)
+
+
+app.add_middleware(_NodeSecurityMiddleware)
+
+
+@app.exception_handler(RequestValidationError)
+async def _validation_handler(request, exc):
+    """批次4: 422 不回显输入 (FastAPI 默认 detail 含 input 原文,
+    可把任务数据/密钥片段反射回响应)。只回字段路径与错误类型。"""
+    errors = [{"loc": [str(x) for x in e.get("loc", [])],
+               "type": e.get("type", "validation_error")}
+              for e in exc.errors()]
+    return JSONResponse(status_code=422, content={"detail": errors})
+
 
 # 全局任务执行器
 _task_executor: TaskExecutor = None
@@ -40,7 +152,8 @@ def get_task_executor() -> TaskExecutor:
 
 async def verify_api_key(x_api_key: str = Header(default="")):
     config = get_node_config()
-    if not config.api_key:
+    if not is_strong_api_key(config.api_key):
+        # 弱 key 等同未配置, fail-closed (不给爆破面)
         raise HTTPException(status_code=503, detail="node api key not configured")
     if not secrets.compare_digest(x_api_key or "", config.api_key):
         raise HTTPException(status_code=401, detail="Invalid API key")
@@ -49,15 +162,9 @@ async def verify_api_key(x_api_key: str = Header(default="")):
 
 @app.get("/")
 async def root():
-    """根路径"""
-    config = get_node_config()
-    return {
-        "service": "Distributed Node API",
-        "version": "1.0.0",
-        "node_id": config.node_id,
-        "node_name": config.node_name,
-        "status": "running"
-    }
+    """根路径: 未鉴权只回存活状态, 不泄露 node_id/name/版本 (去标识)。
+    节点身份与状态走带 X-API-Key 的 /api/v1/health。"""
+    return {"status": "ok"}
 
 
 @app.get("/api/v1/health", response_model=NodeHealth)
@@ -102,51 +209,35 @@ async def health_check(api_key: str = Depends(verify_api_key), executor: TaskExe
 @app.post("/api/v1/task/execute", response_model=TaskResponse)
 async def execute_task(
     task_request: TaskRequest,
-    executor: TaskExecutor = Depends(get_task_executor),
-    api_key: str = Depends(verify_api_key)
+    api_key: str = Depends(verify_api_key), executor: TaskExecutor = Depends(get_task_executor)
 ):
     """
-    执行任务
-
-    接收任务请求并异步执行
+    接收任务: 同步校验并入队后才回 PENDING (R8)。
+    重复 task_id -> 409, 队列满 -> 503, 入参超限 -> 422 (模型层) /
+    ValueError -> 422; 不再 create_task 后台吞错假报 RUNNING。
+    节点繁忙不再拒收: 任务排队, 状态可查 pending->running->终态。
     """
+    logger.info(f"接收任务请求: {task_request.task_id} (类型: {task_request.task_type.value})")
     try:
-        logger.info(f"接收任务请求: {task_request.task_id} (类型: {task_request.task_type.value})")
-
-        # 检查节点负载
-        config = get_node_config()
-        stats = executor.get_statistics()
-
-        if stats["active_tasks"] >= config.max_workers:
-            raise HTTPException(
-                status_code=503,
-                detail=f"节点繁忙，当前任务数: {stats['active_tasks']}/{config.max_workers}"
-            )
-
-        # 异步执行任务（在后台），传递优先级和超时
-        import asyncio
-        asyncio.create_task(
-            executor.execute_task(
-                task_request.task_id,
-                task_request.task_type,
-                task_request.task_data,
-                task_request.timeout,
-                task_request.priority
-            )
+        executor.enqueue_task(
+            task_request.task_id,
+            task_request.task_type,
+            task_request.task_data,
+            task_request.priority,
+            task_request.timeout,
         )
-
-        return TaskResponse(
-            task_id=task_request.task_id,
-            status=TaskStatus.RUNNING,
-            message="任务已接收并开始执行",
-            started_at=datetime.now()
-        )
-
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"执行任务失败: {e}")
-        raise HTTPException(status_code=500, detail="internal error")
+    except DuplicateTaskError as e:
+        raise HTTPException(status_code=409, detail=str(e)) from e
+    except TaskQueueFullError as e:
+        raise HTTPException(status_code=503, detail=str(e)) from e
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e)) from e
+    return TaskResponse(
+        task_id=task_request.task_id,
+        status=TaskStatus.PENDING,
+        message="任务已入队",
+        started_at=None
+    )
 
 
 @app.get("/api/v1/statistics")

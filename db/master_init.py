@@ -2,13 +2,14 @@ from loguru import logger
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-FactorWeave-Quant 数据库系统统一初始化入口
+数据库初始化脚本 —— 批次4 诚实标注 + 入口禁用。
 
-这是系统唯一的数据库初始化入口点，整合了所有初始化逻辑：
-1. 完整数据库架构初始化（SQLite + DuckDB）
-2. 形态算法代码初始化
-3. 系统配置和初始数据
-4. 完整性验证和报告生成
+此前自称唯一初始化入口, 实际跑不起来: 顶层相对导入
+(from ..core...) 以脚本方式运行即失败, 内部 complete_database_init /
+init_pattern_algorithms 裸导入依赖 cwd=db/。生产消费者为 0。
+现入口默认拒绝运行并指向真实路径, 文件保留待重写 (不删除):
+真实初始化走 db/init_database_and_tables.py 与应用启动期
+DatabaseService 建表。显式 --allow-legacy-master-init 才尝试旧流程。
 """
 
 import os
@@ -200,7 +201,13 @@ class MasterDatabaseInitializer:
         logger.error(f"错误报告已生成: {error_path}")
 
 def main():
-    """主函数"""
+    """主函数 (默认禁用, 见模块 docstring)"""
+    if "--allow-legacy-master-init" not in sys.argv:
+        logger.error(
+            "已禁用: master_init 自称唯一入口但实际跑不起来且无生产消费者。"
+            "真实初始化请用 db/init_database_and_tables.py 或应用启动建表;"
+            "确需尝试旧流程加 --allow-legacy-master-init。")
+        return False
     logger.info("=" * 60)
     logger.info("FactorWeave-Quant 数据库系统统一初始化")
     logger.info("=" * 60)

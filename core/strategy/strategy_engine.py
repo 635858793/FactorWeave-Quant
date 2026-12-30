@@ -6,9 +6,13 @@
 集成数据库存储，使用系统统一组件
 """
 
+import inspect
+import json
+import os
 import time
 import hashlib
 import threading
+from enum import Enum
 from typing import Dict, List, Optional, Any, Union, Tuple
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta
@@ -77,7 +81,12 @@ class StrategyEngine:
         self._stats_lock = threading.Lock()
         self._strategy_update_lock = threading.RLock()
 
+        # 热更新参数覆盖表：factory 每次 execute 都新建默认参数实例，
+        # 不在此保存并在执行前重放，热更新会被静默丢弃
+        self._strategy_params_override: Dict[str, Dict[str, Any]] = {}
+        self._code_fingerprint_cache: Dict[str, Tuple[int, int, str]] = {}
         self._auto_submit_orders = engine_config.get('auto_submit_orders', False)
+        self._submitted_signal_keys = set()  # auto_submit 去重指纹
         self._strategy_name = engine_config.get('strategy_name', 'default')
 
         self.logger.info(f"策略执行引擎初始化完成: max_workers={self.max_workers}")
@@ -109,7 +118,8 @@ class StrategyEngine:
             self.database_service = None
 
     def execute_strategy(self, strategy_name: str, data: pd.DataFrame,
-                         use_cache: bool = True, save_to_db: bool = True) -> Tuple[List[StrategySignal], Dict[str, Any]]:
+                         use_cache: bool = True, save_to_db: bool = True,
+                         params: Optional[Dict[str, Any]] = None) -> Tuple[List[StrategySignal], Dict[str, Any]]:
         """
         执行单个策略
 
@@ -134,9 +144,25 @@ class StrategyEngine:
         }
 
         try:
-            # 生成数据哈希用于缓存
+            # 缓存键 = 策略名 + 参数规范化哈希 + 代码指纹 + 全量数据哈希。
+            # 旧键只有 strategy_name:head/tail 数据哈希，改参数/改代码/
+            # 改中间行数据都会误命中旧信号。参数与代码指纹需先有实例，
+            # 故实例创建（含热更新覆盖重放）提前到查缓存之前。
             data_hash = self._generate_data_hash(data)
-            cache_key = f"{strategy_name}:{data_hash}"
+            with self._strategy_update_lock:
+                factory = get_strategy_factory()
+                strategy_instance = factory.create_strategy(strategy_name)
+                if strategy_instance is None:
+                    raise ValueError(f"策略不存在或创建失败: {strategy_name}")
+                overrides = dict(self._strategy_params_override.get(strategy_name) or {})
+                if params:
+                    overrides.update(params)  # 本次执行参数优先于热更新覆盖
+                if overrides:
+                    rejected = self._apply_params(strategy_instance, overrides)
+                    if rejected:
+                        raise ValueError(f"策略参数被拒绝: {rejected}")
+                cache_key = self._generate_cache_key(
+                    strategy_name, strategy_instance, data_hash, overrides)
 
             # 尝试从缓存获取结果
             if use_cache:
@@ -151,14 +177,8 @@ class StrategyEngine:
                     self.logger.debug(f"缓存命中: {strategy_name}")
                     return cached_result, execution_info
 
-            # 使用策略工厂创建策略实例 - 转移职责到StrategyFactory
-            # 使用RLock保护策略创建与执行，防止热更新时的并发读写
+            # 使用RLock保护执行，防止热更新时的并发读写
             with self._strategy_update_lock:
-                factory = get_strategy_factory()
-                strategy_instance = factory.create_strategy(strategy_name)
-                if strategy_instance is None:
-                    raise ValueError(f"策略不存在或创建失败: {strategy_name}")
-
                 # 验证数据
                 required_columns = strategy_instance.get_required_columns()
                 missing_columns = [
@@ -226,11 +246,27 @@ class StrategyEngine:
                     if order_service is None:
                         self.logger.warning("OrderService 实例不可用，跳过信号→订单转换")
                     else:
+                        # P0: 只提交最新一根的信号。旧版把全部历史信号逐个下单,
+                        # 一次执行可把数百个历史信号变成真实订单。
+                        _latest_ts = data.index[-1] if len(data) else None
+                        _prev_type = None
+                        for _s in sorted(signals, key=lambda x: x.timestamp):
+                            if _s.timestamp != _latest_ts:
+                                _prev_type = _s.signal_type
                         for signal in signals:
+                            if signal.timestamp != _latest_ts:
+                                continue
+                            if signal.signal_type == _prev_type:
+                                continue  # 与上一信号同向, 非状态跃迁
+                            _key = (strategy_name, str(signal.timestamp),
+                                    str(signal.signal_type), float(signal.price or 0))
+                            if _key in self._submitted_signal_keys:
+                                continue  # 重复执行不重复下单
                             if signal.signal_type in _valid_trade_types:
                                 order_request = SignalToOrderConverter.convert(signal, strategy_name)
                                 if order_request:
                                     order_service.create_order(order_request)
+                                    self._submitted_signal_keys.add(_key)
                                     self.logger.debug(f"策略 {strategy_name} 信号已转订单: {signal.signal_type.value} {order_request.stock_code}")
                 except Exception as e:
                     self.logger.error(f"信号→订单转换失败: {e}", exc_info=True)
@@ -421,8 +457,10 @@ class StrategyEngine:
             self.cache.clear()
             self.logger.info("已清理所有策略缓存")
         else:
-            # 使用改进后的方法清理特定策略的缓存
-            self.cache.invalidate_by_strategy(strategy_name)
+            if hasattr(self.cache, 'invalidate_by_strategy'):
+                self.cache.invalidate_by_strategy(strategy_name)
+            else:
+                self.cache.clear()
             self.logger.info(f"已清理策略缓存: {strategy_name}")
 
     def get_engine_stats(self) -> Dict[str, Any]:
@@ -523,14 +561,16 @@ class StrategyEngine:
                     self.logger.warning(f"策略不存在，无法热更新参数: {strategy_name}")
                     return False
 
-                if hasattr(strategy, 'update_params'):
-                    strategy.update_params(params)
-                elif hasattr(strategy, 'set_params'):
-                    strategy.set_params(params)
-                else:
-                    for key, value in params.items():
-                        if hasattr(strategy, key):
-                            setattr(strategy, key, value)
+                rejected = self._apply_params(strategy, params)
+                if rejected:
+                    self.logger.warning(f"热更新参数被拒绝 {strategy_name}: {rejected}")
+                    return False
+                # 持久化覆盖（下次 execute 新建实例时重放）+ 清该策略
+                # 缓存，杜绝旧参数信号被继续命中
+                merged = dict(self._strategy_params_override.get(strategy_name, {}))
+                merged.update(params)
+                self._strategy_params_override[strategy_name] = merged
+                self.clear_cache(strategy_name)
 
                 self.logger.info(f"策略参数热更新成功: {strategy_name}, params={params}")
                 return True
@@ -556,15 +596,114 @@ class StrategyEngine:
 
         self.logger.info("策略执行引擎已关闭")
 
-    def _generate_data_hash(self, data: pd.DataFrame) -> str:
-        """生成数据哈希"""
+    @staticmethod
+    def _normalize_for_hash(value: Any) -> Any:
+        """参数规范化：dict 键序无关、tuple/list 等价、Enum 取值、
+        set 排序；类型仍可区分（1 / "1" / True 哈希不同）。"""
+        if isinstance(value, Enum):
+            return {'__enum__': f"{type(value).__name__}.{value.name}",
+                    'value': StrategyEngine._normalize_for_hash(value.value)}
+        if isinstance(value, dict):
+            return {str(k): StrategyEngine._normalize_for_hash(value[k])
+                    for k in sorted(value, key=str)}
+        if isinstance(value, (list, tuple)):
+            return [StrategyEngine._normalize_for_hash(v) for v in value]
+        if isinstance(value, (set, frozenset)):
+            return sorted((StrategyEngine._normalize_for_hash(v) for v in value),
+                          key=lambda v: json.dumps(v, sort_keys=True, default=str))
+        if isinstance(value, float) and value != value:
+            return '__nan__'
+        if isinstance(value, (str, int, float, bool)) or value is None:
+            return value
+        return {'__repr__': repr(value)}
+
+    @classmethod
+    def _params_fingerprint(cls, strategy_instance: Any,
+                            overrides: Optional[Dict[str, Any]] = None) -> str:
+        params: Dict[str, Any] = {}
+        if hasattr(strategy_instance, 'get_parameters_dict'):
+            try:
+                params.update(strategy_instance.get_parameters_dict() or {})
+            except Exception:
+                pass
+        if overrides:
+            params.update(overrides)
+        normalized = cls._normalize_for_hash(params)
+        return hashlib.sha256(
+            json.dumps(normalized, sort_keys=True, default=str).encode()
+        ).hexdigest()
+
+    def _code_fingerprint(self, strategy_instance: Any) -> str:
+        """策略代码指纹：所在模块文件内容哈希（覆盖类外 helper），
+        按 (mtime, size) 备忘；取不到文件时退到类源码/qualname。"""
+        cls = type(strategy_instance)
         try:
-            # 使用数据的形状、列名和部分数据生成哈希
-            hash_content = f"{data.shape}_{list(data.columns)}_{data.head().to_string()}_{data.tail().to_string()}"
-            return hashlib.md5(hash_content.encode()).hexdigest()
-        except Exception as e:
-            self.logger.warning(f"生成数据哈希失败: {e}")
-            return str(hash(str(data.shape) + str(list(data.columns))))
+            path = inspect.getfile(cls)
+            st = os.stat(path)
+            cached = self._code_fingerprint_cache.get(path)
+            if cached and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+                return cached[2]
+            with open(path, 'rb') as fh:
+                digest = hashlib.sha256(fh.read()).hexdigest()
+            self._code_fingerprint_cache[path] = (st.st_mtime_ns, st.st_size, digest)
+            return digest
+        except Exception:
+            pass
+        try:
+            return hashlib.sha256(inspect.getsource(cls).encode()).hexdigest()
+        except Exception:
+            return hashlib.sha256(
+                f"{cls.__module__}.{cls.__qualname__}".encode()).hexdigest()
+
+    def _generate_cache_key(self, strategy_name: str, strategy_instance: Any,
+                            data_hash: str,
+                            overrides: Optional[Dict[str, Any]] = None) -> str:
+        return (f"{strategy_name}:"
+                f"{self._params_fingerprint(strategy_instance, overrides)}:"
+                f"{self._code_fingerprint(strategy_instance)}:"
+                f"{data_hash}")
+
+    @staticmethod
+    def _apply_params(strategy: Any, params: Dict[str, Any]) -> List[str]:
+        """把参数写进实例, 返回被拒绝的参数名列表。
+        旧版未知参数/校验失败静默丢弃, 热更新仍报成功 (假成功)。"""
+        rejected = []
+        remaining = dict(params)
+        if hasattr(strategy, 'set_parameter'):
+            known = getattr(strategy, 'parameters', {}) or {}
+            for key in list(remaining):
+                if key in known:
+                    if not strategy.set_parameter(key, remaining.pop(key)):
+                        rejected.append(key)
+        if remaining:
+            if hasattr(strategy, 'update_params'):
+                try:
+                    strategy.update_params(remaining)
+                except Exception:
+                    rejected.extend(remaining)
+            elif hasattr(strategy, 'set_params'):
+                try:
+                    strategy.set_params(remaining)
+                except Exception:
+                    rejected.extend(remaining)
+            else:
+                for key, value in remaining.items():
+                    if hasattr(strategy, key) and not key.startswith('_'):
+                        setattr(strategy, key, value)
+                    else:
+                        rejected.append(key)
+        return rejected
+
+    def _generate_data_hash(self, data: pd.DataFrame) -> str:
+        """全量数据哈希：hash_pandas_object 逐行哈希（含索引）+ 形状/
+        列名/dtype。旧实现只看 head/tail，中间行变化不失效。"""
+        row_hashes = pd.util.hash_pandas_object(data, index=True)
+        h = hashlib.sha256()
+        h.update(str(data.shape).encode())
+        h.update(json.dumps([str(c) for c in data.columns]).encode())
+        h.update(json.dumps([str(d) for d in data.dtypes]).encode())
+        h.update(np.ascontiguousarray(row_hashes.to_numpy()).tobytes())
+        return h.hexdigest()
 
     def _calculate_performance_metrics(self, signals: List[StrategySignal]) -> Dict[str, Any]:
         """计算性能指标，字段与PerformanceMetrics数据类对齐"""

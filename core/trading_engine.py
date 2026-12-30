@@ -343,6 +343,8 @@ class TradingEngine:
             是否执行成功
         """
         try:
+            if signal.signal_type in (SignalType.HOLD,SignalType.NEUTRAL):
+                return True  # 无操作信号 volume=0 合法, 不走交易校验/风控
             if not self._validate_signal(signal):
                 logger.warning(f"信号校验未通过: {signal}")
                 return False

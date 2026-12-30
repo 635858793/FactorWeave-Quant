@@ -1000,18 +1000,23 @@ class UnifiedDataManager:
             # 3. 插件补齐 + 落库（DB缺失数据的回退链路，补齐后写入historical_kline_data）
             if df.empty:
                 try:
-                    fallback_df, plugin_id = self._fetch_kdata_from_tet(stock_code, period, count, asset_type)
+                    fallback_df, plugin_id = self._fetch_kdata_from_tet(stock_code, period, count, asset_type, adjustment=adjustment or 'none')
                     if fallback_df is not None and not fallback_df.empty:
                         df = fallback_df
                         # 落库（统一表名 historical_kline_data，INSERT OR REPLACE 幂等）
+                        persisted = False
                         try:
                             if self.asset_manager is not None:
                                 self._persist_kdata_to_duckdb(df, stock_code, period, asset_type,
                                                               data_source=plugin_id)
+                                persisted = True
                         except Exception as e:
                             logger.warning(f"补齐数据落库失败: {stock_code} - {e}")
-                        self._cache_data(cache_key, df)
-                        logger.info(f"插件补齐并落库成功: {stock_code} ({asset_type.value}), 来源={plugin_id}, 记录数={len(df)}")
+                        if persisted:
+                            self._cache_data(cache_key, df)
+                            logger.info(f"插件补齐并落库成功: {stock_code} ({asset_type.value}), 来源={plugin_id}, 记录数={len(df)}")
+                        else:
+                            logger.warning(f"插件补齐成功但未落库: {stock_code}, 来源={plugin_id}, 记录数={len(df)} (不缓存, 下次重拉)")
                         return df
                 except Exception as e:
                     logger.error(f"插件补齐K线数据失败: {stock_code} - {e}")
@@ -1080,8 +1085,12 @@ class UnifiedDataManager:
         # write_duration/write_speed 模式），用于排查"获取快/落库慢"的性能瓶颈。
         persist_start = time.time()
         try:
-            self.asset_manager.store_standardized_data(
+            stored = self.asset_manager.store_standardized_data(
                 persist_df, asset_type, DataType.HISTORICAL_KLINE)
+            if stored is False:
+                raise RuntimeError(
+                    f"K线落库被拒绝/失败 (store_standardized_data=False): "
+                    f"{stock_code} {period} {len(persist_df)}行")
             persist_duration = time.time() - persist_start
             persist_speed = len(persist_df) / persist_duration if persist_duration > 0 else 0
             if persist_duration > 1.0:
@@ -1128,6 +1137,30 @@ class UnifiedDataManager:
         except Exception as e:
             logger.debug(f"获取增强数据质量监控器失败: {e}")
             return None
+
+    @staticmethod
+    def _corrected_existing_rows(db_df, merged, day_level):
+        """merged 中与 DB 同键但 OHLCV 已修正的行 (待 upsert)。"""
+        cols = [c for c in ('open', 'high', 'low', 'close', 'volume', 'amount')
+                if c in db_df.columns and c in merged.columns]
+        if not cols:
+            return merged.iloc[0:0]
+        def key(series):
+            ts = pd.to_datetime(series)
+            return ts.dt.date if day_level else ts
+        db = db_df.copy(); db['_k'] = key(db['datetime'])
+        mg = merged.copy(); mg['_k'] = key(mg['datetime'])
+        mg = mg.drop_duplicates(subset=['_k'], keep='last')
+        joined = mg.set_index('_k').join(
+            db.set_index('_k')[cols], rsuffix='_db', how='inner')
+        changed = pd.Series(False, index=joined.index)
+        for c in cols:
+            a = pd.to_numeric(joined[c], errors='coerce')
+            b = pd.to_numeric(joined[f'{c}_db'], errors='coerce')
+            changed |= (a - b).abs() > 1e-9
+            changed |= a.isna() != b.isna()
+        return joined[changed].reset_index(drop=True).drop(
+            columns=[f'{c}_db' for c in cols], errors='ignore')
 
     def _incremental_fill_kdata(self, stock_code: str, period: str, count: int,
                                 db_df: pd.DataFrame,
@@ -1265,8 +1298,11 @@ class UnifiedDataManager:
             else:
                 db_keys = set(ts_series)
                 all_new = merged[~merged['datetime'].isin(db_keys)]
-            if all_new.empty:
-                # 无新增：若场景B曾拉取仍未扩展历史，标记历史尽头，避免重复全量拉取
+            # 已有 bar 修正 (同日期 OHLCV 变化) 也须落库: 旧实现只插
+            # all_new, 修正只进内存 merged, 重启后旧值复活
+            corrected = self._corrected_existing_rows(db_df, merged, _day_level)
+            if all_new.empty and corrected.empty:
+                # 无新增无修正：若场景B曾拉取仍未扩展历史，标记历史尽头
                 self._kdata_incremental_checked[check_key] = now
                 if len(db_df) < count:
                     self._kdata_history_exhausted[check_key] = now
@@ -1286,13 +1322,17 @@ class UnifiedDataManager:
             # data_source → _persist_kdata_to_duckdb 恒回退 'tet_plugin'，与 DB 中
             # 既有 (symbol, 'tongdaxin', ...) 主键不匹配 → 主键错配插入重复行。
             # 现改为：只插新增行 all_new + 透传 TET failover 真实成功源 plugin_id。
+            persist_rows = pd.concat(
+                [r for r in (all_new, corrected) if not r.empty],
+                ignore_index=True) if (not all_new.empty or not corrected.empty) else all_new
             try:
-                # persist new dates AND corrected existing dates (upsert by PK)
-                _new_rows = all_new  # R3: tail slice missed history backfill at head
                 self._persist_kdata_to_duckdb(
-                    _new_rows, stock_code, period, asset_type, data_source=persist_source)
+                    persist_rows, stock_code, period, asset_type, data_source=persist_source)
             except Exception as e:
+                # 落库失败: 不记 TTL (下次重试), 不把未落库 merged
+                # 当已更新返回
                 logger.warning(f"[增量更新] 落库失败: {stock_code} {period} - {e}")
+                return None
 
             self._kdata_incremental_checked[check_key] = now
             logger.info(f"[增量更新] {stock_code} {period} 合并完成: {len(db_df)} → {len(merged)} 条")
@@ -1310,7 +1350,8 @@ class UnifiedDataManager:
 
     def _fetch_kdata_from_tet(self, stock_code: str, period: str, count: int,
                               asset_type: AssetType, start_date: str = None,
-                              end_date: str = None) -> Optional[Tuple[pd.DataFrame, Optional[str]]]:
+                              end_date: str = None,
+                              adjustment: str = 'none') -> Optional[Tuple[pd.DataFrame, Optional[str]]]:
         """
         通过TET数据管道从插件数据源补齐K线数据（DuckDB无数据时的网络回退）
 
@@ -1346,7 +1387,7 @@ class UnifiedDataManager:
                 period=period,
                 start_date=start_date,
                 end_date=end_date,
-                extra_params={'count': count}
+                extra_params={'count': count, 'adjustment': adjustment or 'none'}
             )
 
             result = self.tet_pipeline.process(query)
@@ -1431,7 +1472,8 @@ class UnifiedDataManager:
         else:
             final_asset_type = asset_type
 
-        return self.get_kdata(stock_code, period, count, asset_type=final_asset_type)
+        return self.get_kdata(stock_code, period, count, asset_type=final_asset_type,
+                              adjustment=kwargs.get('adjustment'))
 
     def get_kdata_from_source(self, stock_code: str, period: str = 'D', count: int = 365,
                               data_source: str = None, asset_type: AssetType = None,
@@ -1456,7 +1498,8 @@ class UnifiedDataManager:
             from core.plugin_types import Period
             frequency = Period.to_frequency(period)
 
-            cache_key = f"kdata_{stock_code}_{period}_{count}_{data_source}_{adjustment}"
+            cache_key = (f"kdata_{stock_code}_{period}_{count}_{data_source}"
+                         f"_{adjustment}_{start_date}_{end_date}_{asset_type}")
 
             # 1. 检查缓存
             cached_data = self._get_cached_data(cache_key)
@@ -1611,23 +1654,28 @@ class UnifiedDataManager:
 
             # 3. 降级到默认get_kdata方法
             logger.warning(f"从指定数据源 {data_source} 获取失败，降级到默认方法")
-            return self.get_kdata(stock_code, period, count, asset_type=asset_type)
+            return self.get_kdata(stock_code, period, count, asset_type=asset_type,
+                                  adjustment=adjustment)
 
         except Exception as e:
             logger.error(f"从数据源 {data_source} 获取K线数据失败: {stock_code} - {e}")
             return pd.DataFrame()
 
     def _get_cached_data(self, cache_key: str) -> Optional[pd.DataFrame]:
-        """增强缓存获取 - 统一使用CacheService"""
+        """L1 multi_cache -> L2 cache_manager; L2 命中回填 L1,
+        两层 TTL 同口径 (旧实现 L2 命中不回填, L1/L2 长期不一致)。"""
         try:
-            if self.duckdb_available and self.multi_cache:
+            if self.multi_cache:
                 cached_data = self.multi_cache.get(cache_key)
                 if cached_data is not None:
                     return cached_data
-
             if self.cache_manager:
-                return self.cache_manager.get(cache_key, namespace='unified_data_manager')
-
+                cached_data = self.cache_manager.get(
+                    cache_key, namespace='unified_data_manager')
+                if cached_data is not None and self.multi_cache:
+                    self.multi_cache.set(
+                        cache_key, cached_data, ttl=self._cache_ttl)
+                return cached_data
             return None
         except Exception as e:
             logger.warning(f"缓存获取失败: {e}")
@@ -1636,7 +1684,7 @@ class UnifiedDataManager:
     def _cache_data(self, cache_key: str, data: pd.DataFrame):
         """增强缓存存储 - 统一使用CacheService"""
         try:
-            if self.duckdb_available and self.multi_cache:
+            if self.multi_cache:
                 self.multi_cache.set(cache_key, data, ttl=self._cache_ttl)
 
             if self.cache_manager:
@@ -1984,10 +2032,10 @@ class UnifiedDataManager:
             # "Table with name kline_data_default_* does not exist" Catalog Error。
             table_name = "historical_kline_data"
             self._ensure_kline_columns(database_path)
-            # R5: 指定复权口径按口径过滤;未指定时行数优先、平票 none>qfq>hfq
+            # 指定复权按口径过滤;未指定时新鲜度优先 (旧行数优先会选陈旧 qfq), 平票行数/none>qfq>hfq
             # (原平票字母序 hfq 胜出且标签与价格名实不符)
             _adj_filter = ("COALESCE(hkd.adj_type,'none') = ?" if adjustment else
-                "COALESCE(hkd.adj_type,'none') = (SELECT COALESCE(adj_type,'none') FROM historical_kline_data WHERE symbol=? AND frequency=? GROUP BY 1 ORDER BY COUNT(*) DESC, CASE COALESCE(adj_type,'none') WHEN 'none' THEN 0 WHEN 'qfq' THEN 1 ELSE 2 END LIMIT 1)")
+                "COALESCE(hkd.adj_type,'none') = (SELECT COALESCE(adj_type,'none') FROM historical_kline_data WHERE symbol=? AND frequency=? GROUP BY 1 ORDER BY MAX(timestamp) DESC, COUNT(*) DESC, CASE COALESCE(adj_type,'none') WHEN 'none' THEN 0 WHEN 'qfq' THEN 1 ELSE 2 END LIMIT 1)")
             _adj_params = [adjustment] if adjustment else [stock_code, frequency]
 
             # 优化：在CTE中添加WHERE条件，提前过滤数据，减少JOIN的数据量
@@ -3354,9 +3402,37 @@ class UnifiedDataManager:
 
         return end_date >= today
 
+    @staticmethod
+    def _coerce_date_bound(value):
+        """Coerce a start/end bound to datetime; None stays None.
+
+        Accepts datetime/date/Timestamp and 'YYYY-MM-DD'/'YYYYMMDD'
+        strings. Unparseable values raise ValueError (callers fail
+        closed) instead of silently re-anchoring to now, which would
+        leak future bars into a historical (PIT) request.
+        """
+        if value is None:
+            return None
+        if isinstance(value, datetime):
+            return value
+        # date / pd.Timestamp without importing date at module scope
+        if hasattr(value, 'year') and hasattr(value, 'month'):
+            return datetime(value.year, value.month, value.day,
+                            getattr(value, 'hour', 0),
+                            getattr(value, 'minute', 0),
+                            getattr(value, 'second', 0))
+        text = str(value).strip()
+        for fmt in ('%Y-%m-%d %H:%M:%S', '%Y-%m-%d', '%Y%m%d'):
+            try:
+                return datetime.strptime(text, fmt)
+            except ValueError:
+                continue
+        raise ValueError(f"无法解析日期边界: {value!r}")
+
     async def request_data(self, stock_code: str, data_type: str = 'kdata',
                            period: str = 'D', time_range: str = "最近1年",
-                           asset_type: AssetType = AssetType.STOCK_A, **kwargs) -> Any:
+                           asset_type: AssetType = AssetType.STOCK_A,
+                           start_date=None, end_date=None, **kwargs) -> Any:
         """请求数据（优化：支持多资产类型）
 
         Args:
@@ -3365,6 +3441,10 @@ class UnifiedDataManager:
             period: 周期，如'D'(日线)、'W'(周线)、'M'(月线)、'60'(60分钟)等
             time_range: 时间范围，如"最近7天"、"最近30天"、"最近1年"等
             asset_type: 资产类型（默认为股票，支持CRYPTO/FUTURES/FOREX/INDEX/FUND等）
+            start_date/end_date: 可选日期边界（datetime/date/'YYYY-MM-DD'）。
+                给了 end_date 时时间窗口锚定 end_date 向前取 time_range，
+                不再按 now 锚定（历史/PIT 请求不得看到 end_date 之后数据）；
+                两者都给时以该区间为准。kwargs 里的同名键同样生效（兼容旧调用）。
             **kwargs: 其他参数
 
         Returns:
@@ -3404,20 +3484,48 @@ class UnifiedDataManager:
             # 导致"最近1年"实际显示约 1.5 年数据（起点提前约 6 个月）。
             # 修复：按周期把自然日换算为"覆盖该区间所需K线根数"作为 LIMIT 上限（adjusted_count），
             # 并在 _get_kdata 返回后按日期区间精确裁剪，保证起点/终点与用户选择一致。
-            start_date = None
-            end_date = None
+            # PIT: explicit bounds (arg or legacy kwargs) anchor the
+            # window; end_date must never be dropped in favour of now.
+            if start_date is None:
+                start_date = kwargs.pop('start_date', None)
+            else:
+                kwargs.pop('start_date', None)
+            if end_date is None:
+                end_date = kwargs.pop('end_date', None)
+            else:
+                kwargs.pop('end_date', None)
+            start_date = self._coerce_date_bound(start_date)
+            end_date = self._coerce_date_bound(end_date)
+            if start_date is not None and end_date is not None \
+                    and start_date > end_date:
+                raise ValueError(
+                    f"日期范围无效: start_date={start_date} > end_date={end_date}")
             count = days
             if days is not None:
-                from datetime import datetime, timedelta
-                end_date = datetime.now()
-                start_date = end_date - timedelta(days=days)
-                count = self._calc_period_adjusted_count(days, actual_period)
+                from datetime import timedelta
+                if end_date is None:
+                    end_date = (start_date + timedelta(days=days)
+                                if start_date is not None
+                                else datetime.now())
+                if start_date is None:
+                    start_date = end_date - timedelta(days=days)
+                span_days = max((end_date - start_date).days, 1)
+                count = self._calc_period_adjusted_count(span_days,
+                                                         actual_period)
                 logger.info(f"请求数据：代码={stock_code}, 类型={data_type}, 周期={actual_period}, "
-                            f"时间范围={days}天 ({start_date.strftime('%Y-%m-%d')} ~ {end_date.strftime('%Y-%m-%d')}), "
+                            f"时间范围={span_days}天 ({start_date.strftime('%Y-%m-%d')} ~ {end_date.strftime('%Y-%m-%d')}), "
                             f"覆盖条数={count}, 资产类型={asset_type.value}")
             else:
+                # "全部": keep explicit bounds, cap fetch count so the
+                # downstream LIMIT is never None.
+                if start_date is not None and end_date is not None:
+                    count = self._calc_period_adjusted_count(
+                        max((end_date - start_date).days, 1), actual_period)
+                else:
+                    count = int(kwargs.pop('count', 5000))
                 logger.info(f"请求数据：代码={stock_code}, 类型={data_type}, 周期={actual_period}, "
-                            f"时间范围=全部, 资产类型={asset_type.value}")
+                            f"时间范围=全部 ({start_date} ~ {end_date}), "
+                            f"覆盖条数={count}, 资产类型={asset_type.value}")
 
             if data_type == 'kdata':
                 # 获取K线数据（传递资产类型与日期区间）
@@ -3436,7 +3544,7 @@ class UnifiedDataManager:
                 return await self._get_news(stock_code)
             elif data_type == 'all':
                 # 获取所有数据（传递资产类型）
-                kdata = await self._get_kdata(stock_code, period=actual_period, count=count, asset_type=asset_type)
+                kdata = await self._get_kdata(stock_code, period=actual_period, count=count, asset_type=asset_type, start_date=start_date, end_date=end_date)
                 financial = await self._get_financial_data(stock_code)
                 news = await self._get_news(stock_code)
                 return {
@@ -3452,8 +3560,9 @@ class UnifiedDataManager:
             return None
 
     async def get_data_async(self, symbol: str, asset_type: AssetType = AssetType.STOCK_A,
-                           data_type: str = 'kdata', period: str = 'D', 
-                           time_range: int = 365, **kwargs) -> Any:
+                           data_type: str = 'kdata', period: str = 'D',
+                           time_range: int = 365, start_date=None,
+                           end_date=None, **kwargs) -> Any:
         """获取数据（异步适配器方法）
 
         这是 request_data 方法的适配器，用于兼容调用方使用的参数格式。
@@ -3465,6 +3574,8 @@ class UnifiedDataManager:
             data_type: 数据类型，如'kdata', 'financial', 'news'等
             period: 周期，如'D'(日线)、'W'(周线)、'M'(月线)等
             time_range: 时间范围（天数，整数）
+            start_date/end_date: 可选日期边界，透传 request_data 锚定窗口
+                （历史请求按 end_date 向前取，不按 now）；kwargs 同名键兼容。
             **kwargs: 其他参数
 
         Returns:
@@ -3489,13 +3600,23 @@ class UnifiedDataManager:
             else:
                 time_range_str = str(time_range)
             
-            # 调用 request_data 方法
+            if start_date is None:
+                start_date = kwargs.pop('start_date', None)
+            else:
+                kwargs.pop('start_date', None)
+            if end_date is None:
+                end_date = kwargs.pop('end_date', None)
+            else:
+                kwargs.pop('end_date', None)
+            # 调用 request_data 方法（end_date 透传，不按 now 锚定）
             return await self.request_data(
                 stock_code=symbol,
                 data_type=data_type,
                 period=period,
                 time_range=time_range_str,
                 asset_type=asset_type,
+                start_date=start_date,
+                end_date=end_date,
                 **kwargs
             )
         except Exception as e:
@@ -3520,23 +3641,51 @@ class UnifiedDataManager:
         """
         try:
             logger.info(f"获取K线数据: {stock_code}, 周期={period}, 数量={count}, 资产类型={asset_type.value}")
+            end_bound = self._coerce_date_bound(end_date)
+            start_bound = self._coerce_date_bound(start_date)
+
+            # 历史 end_date: ChartService/get_kdata 只按 now 取最近 count
+            # 条，窗口在过去时取不到。优先走批量 DB 查询（日期下推到
+            # ROW_NUMBER 之前，见 get_historical_data_batch）。
+            if end_bound is not None and getattr(self, 'duckdb_available', False) \
+                    and getattr(self, 'duckdb_operations', None):
+                try:
+                    batch = await self.get_historical_data_batch(
+                        symbols=[stock_code], period=period,
+                        start_date=start_bound, end_date=end_bound,
+                        count=count or 365, asset_type=asset_type)
+                except Exception as batch_err:
+                    logger.warning(f"历史批量查询失败，回退放大count取数: {batch_err}")
+                    batch = None
+                df = batch.get(stock_code) if batch else None
+                if df is not None and not df.empty:
+                    return self._clip_kdata_by_date(df, start_bound,
+                                                    end_bound)
+
+            # 回退路径按 now 取数：把 count 放大到能覆盖 end_date..now
+            # 的间隔再裁剪（裁剪 fail-closed，绝不返回 end_date 之后行；
+            # 放大有上限，太久远的窗口可能取不全但不会取错）。
+            fetch_count = count
+            if end_bound is not None and count:
+                days_since = (datetime.now() - end_bound).days
+                if days_since > 0:
+                    fetch_count = min(
+                        count + self._calc_period_adjusted_count(
+                            days_since, period), 50000)
 
             # 尝试从服务容器解析ChartService
             from core.services.chart_service import ChartService
             chart_service = self.service_container.resolve(ChartService)
 
             if chart_service:
-                df = await chart_service.get_kdata_async(stock_code, period, count, asset_type=asset_type)
-                return self._clip_kdata_by_date(df, start_date, end_date)
+                df = await chart_service.get_kdata_async(stock_code, period, fetch_count, asset_type=asset_type)
+                return self._clip_kdata_by_date(df, start_bound, end_bound)
 
-            # 如果没有ChartService，使用默认数据源
-            # 注意：core.data_manager已迁移，使用当前实例
             data_manager = self
 
             if data_manager:
-                # 传递asset_type参数
-                df = data_manager.get_kdata(stock_code, period, count, asset_type=asset_type)
-                return self._clip_kdata_by_date(df, start_date, end_date)
+                df = data_manager.get_kdata(stock_code, period, fetch_count, asset_type=asset_type)
+                return self._clip_kdata_by_date(df, start_bound, end_bound)
 
             logger.error("无法获取K线数据：未找到数据服务")
             return pd.DataFrame()
@@ -3562,21 +3711,40 @@ class UnifiedDataManager:
 
     @staticmethod
     def _clip_kdata_by_date(df, start_date, end_date) -> pd.DataFrame:
-        """R277: 按日期区间裁剪K线数据（start_date/end_date 为 None 时不裁剪）"""
-        if df is None or df.empty or start_date is None or end_date is None:
+        """按日期边界裁剪K线：两边界各自独立生效（只给 end_date 也裁）。
+
+        PIT fail-closed：给了边界却解析不出日期（无 datetime 列且索引
+        非时间、或日期全为 NaT）时返回空表，绝不原样放行未验证数据。
+        无边界时原样返回。
+        """
+        if df is None or df.empty:
             return df if df is not None else pd.DataFrame()
+        if start_date is None and end_date is None:
+            return df
         try:
-            ts = pd.to_datetime(df['datetime']) if 'datetime' in df.columns else pd.to_datetime(df.index)
-            start_ts = pd.Timestamp(start_date)
-            end_ts = pd.Timestamp(end_date)
-            mask = (ts >= start_ts) & (ts <= end_ts)
+            if 'datetime' in df.columns:
+                ts = pd.to_datetime(df['datetime'], errors='coerce')
+            elif isinstance(df.index, pd.DatetimeIndex):
+                ts = pd.Series(df.index, index=df.index)
+            else:
+                logger.warning("K线无日期列/时间索引，无法验证日期边界，"
+                               "fail-closed 返回空表")
+                return df.iloc[0:0]
+            if ts.isna().all():
+                logger.warning("K线日期全部无法解析，fail-closed 返回空表")
+                return df.iloc[0:0]
+            mask = ts.notna()
+            if start_date is not None:
+                mask &= ts >= pd.Timestamp(start_date)
+            if end_date is not None:
+                mask &= ts <= pd.Timestamp(end_date)
             clipped = df[mask].copy()
-            logger.info(f"按日期区间裁剪K线: 原 {len(df)} 条 -> {len(clipped)} 条 "
-                        f"({start_ts.date()} ~ {end_ts.date()})")
+            logger.info(f"按日期区间裁剪K线: 原 {len(df)} 条 -> "
+                        f"{len(clipped)} 条 ({start_date} ~ {end_date})")
             return clipped
         except Exception as e:
-            logger.warning(f"按日期区间裁剪K线失败: {e}，返回原数据")
-            return df if df is not None else pd.DataFrame()
+            logger.warning(f"按日期区间裁剪K线失败: {e}，fail-closed 返回空表")
+            return df.iloc[0:0]
 
     async def _get_financial_data(self, stock_code: str) -> Dict[str, Any]:
         """获取财务数据（增强版：集成DuckDB存储）
@@ -4085,8 +4253,20 @@ class UnifiedDataManager:
             # 准备批量插入数据
             symbols_values = [(s,) for s in symbols]
             
-            # 准备查询参数
-            query_params = [frequency]
+            # 日期过滤下推到最内层 WHERE（去重 QUALIFY 与 rn 的
+            # ROW_NUMBER 之前）：旧实现先按全历史算 rn<=count 再按日期
+            # 过滤，end_date 在过去时最近 count 条全在 end_date 之后被
+            # 滤掉，历史窗口取空/取少。参数顺序与 SQL 占位符一致：
+            # frequency, [start_date], [end_date], count。
+            date_filter_sql = ""
+            date_params = []
+            if start_date:
+                date_filter_sql += " AND hkd.timestamp >= ?"
+                date_params.append(start_date)
+            if end_date:
+                date_filter_sql += " AND hkd.timestamp <= ?"
+                date_params.append(end_date)
+            query_params = [frequency] + date_params + [count]
             
             # 优先查询质量优选视图（使用临时表JOIN）
             view_query = f"""
@@ -4141,7 +4321,7 @@ class UnifiedDataManager:
                                 AND hkd.frequency = dqm.frequency
                             )
                             WHERE hkd.frequency = ?
-                              AND (hkd.frequency <> '1d' OR CAST(hkd.timestamp AS TIME) = TIME '00:00:00')
+                              AND (hkd.frequency <> '1d' OR CAST(hkd.timestamp AS TIME) = TIME '00:00:00'){date_filter_sql}
                             QUALIFY ROW_NUMBER() OVER (
                                 PARTITION BY hkd.symbol, hkd.timestamp, hkd.frequency 
                                 ORDER BY
@@ -4159,24 +4339,9 @@ class UnifiedDataManager:
                     ) subq
                 """
 
-                # 添加日期过滤条件和行数限制
-                if start_date or end_date:
-                    if start_date:
-                        view_query += " WHERE datetime >= ?"
-                        query_params.append(start_date)
-                    
-                    if end_date:
-                        if start_date:
-                            view_query += " AND datetime <= ?"
-                        else:
-                            view_query += " WHERE datetime <= ?"
-                        query_params.append(end_date)
-                    
-                    view_query += " AND rn <= ?"
-                    query_params.append(count)
-                else:
-                    view_query += " WHERE rn <= ?"
-                    query_params.append(count)
+                # 日期已下推内层（见 date_filter_sql），外层只做
+                # rn<=count：取日期窗口内最近 count 条。
+                view_query += " WHERE rn <= ?"
 
                 # 按symbol和timestamp排序
                 view_query += " ORDER BY code, datetime DESC"
@@ -4860,25 +5025,40 @@ class UnifiedDataManager:
         """
         with self._cache_lock:
             if stock_code is None and data_type is None:
-                # 清理所有缓存
+                # 三层全清: 旧实现只清已弃用的 _data_cache 空壳,
+                # multi_cache/cache_manager 陈旧数据照常命中
                 self._data_cache.clear()
                 self._cache_timestamps.clear()
+                if self.multi_cache:
+                    self.multi_cache.clear()
+                if self.cache_manager:
+                    # 只清本命名空间, 不误清全站缓存
+                    if hasattr(self.cache_manager, 'clear_namespace'):
+                        self.cache_manager.clear_namespace(
+                            'unified_data_manager')
+                    elif hasattr(self.cache_manager, 'delete_namespace'):
+                        self.cache_manager.delete_namespace(
+                            'unified_data_manager')
                 logger.info("All cache cleared")
             else:
-                # 清理特定缓存
-                keys_to_remove = []
-                for key in self._data_cache.keys():
-                    if stock_code and stock_code not in key:
-                        continue
-                    if data_type and data_type not in key:
-                        continue
-                    keys_to_remove.append(key)
-
+                keys = set(self._data_cache) | set(self._cache_timestamps)
+                if self.multi_cache:
+                    keys |= set(getattr(self.multi_cache, '_cache', {}))
+                keys_to_remove = [
+                    k for k in keys
+                    if (not stock_code or stock_code in k)
+                    and (not data_type or data_type in k)]
                 for key in keys_to_remove:
-                    del self._data_cache[key]
-                    if key in self._cache_timestamps:
-                        del self._cache_timestamps[key]
-
+                    self._data_cache.pop(key, None)
+                    self._cache_timestamps.pop(key, None)
+                    if self.multi_cache:
+                        self.multi_cache.delete(key)
+                    if self.cache_manager:
+                        try:
+                            self.cache_manager.delete(
+                                key, namespace='unified_data_manager')
+                        except Exception:
+                            pass
                 logger.info(f"Cleared {len(keys_to_remove)} cache entries")
 
     def _submit_request(self, request: DataRequest) -> None:
@@ -4998,8 +5178,10 @@ class UnifiedDataManager:
     def _get_cache_key(self, stock_code: str, data_type: str, period: str,
                        time_range: int, parameters: Dict[str, Any]) -> str:
         """生成缓存键"""
-        param_hash = hash(str(sorted(parameters.items()))
-                          if parameters else "")
+        import hashlib
+        param_hash = hashlib.md5(
+            str(sorted(parameters.items()) if parameters else "").encode()
+        ).hexdigest()[:16]  # hash() 每进程随机, 跨进程键不一致
         return f"{data_type}_{stock_code}_{period}_{time_range}_{param_hash}"
 
     def _get_request_key(self, stock_code: str, data_type: str, period: str,
@@ -5008,25 +5190,17 @@ class UnifiedDataManager:
         return self._get_cache_key(stock_code, data_type, period, time_range, parameters)
 
     def _get_from_cache(self, cache_key: str) -> Optional[Any]:
-        """从缓存获取数据 - 使用统一的MultiLevelCacheManager"""
-        with self._cache_lock:
-            # if cache_key in self._data_cache:  # 已统一使用MultiLevelCacheManager
-            if self.multi_cache and self.multi_cache.get(cache_key) is not None:
-                timestamp = self._cache_timestamps.get(cache_key, 0)
-                if time.time() - timestamp < self._cache_ttl:
-                    return self.multi_cache.get(cache_key)
-                else:
-                    # 缓存过期，清理
-                    del self._data_cache[cache_key]
-                    if cache_key in self._cache_timestamps:
-                        del self._cache_timestamps[cache_key]
-
+        """multi_cache 自带 TTL 为准; _cache_timestamps 仅作记录。
+        旧实现 _put 不写时间戳 -> get 恒判过期并 del 不存在的
+        _data_cache[key] 抛 KeyError。"""
+        if self.multi_cache:
+            return self.multi_cache.get(cache_key)
         return None
 
     def _put_to_cache(self, cache_key: str, data: Any) -> None:
         """将数据放入缓存 - 使用统一的MultiLevelCacheManager"""
         with self._cache_lock:
-            # self._data_cache[cache_key] = data  # 已统一使用MultiLevelCacheManager
+            self._cache_timestamps[cache_key] = time.time()
             if self.multi_cache:
                 self.multi_cache.set(cache_key, data, ttl=self._cache_ttl)
 
@@ -5289,9 +5463,9 @@ class UnifiedDataManager:
                     import akshare as ak
                     # 根据symbol类型选择合适的akshare函数
                     if symbol == "sector":
-                        return ak.stock_sector_fund_flow_rank(indicator="今日")
+                        return (getattr(ak, "stock_fund_flow_sector_rank_em", None) or ak.stock_sector_fund_flow_rank)(indicator="今日")
                     else:
-                        return ak.stock_sector_fund_flow_summary(symbol=symbol, indicator="今日")
+                        return (getattr(ak, "stock_fund_flow_sector_summary_em", None) or ak.stock_sector_fund_flow_summary)(symbol=symbol, indicator="今日")
                 except Exception as e:
                     logger.error(f"获取板块资金流数据失败: {e}")
                     return None

@@ -49,9 +49,11 @@ class OrderValidator:
                 'start': time(9, 30),
                 'end': time(15, 0)
             },
-            'max_position_ratio': 0.3,
-            'max_daily_loss_ratio': 0.05,
-            'max_order_value_ratio': 0.1
+            # 限额单源 core.quant_rules.RISK_LIMITS['live'] (批次7)
+            'max_position_ratio': None,
+            'max_daily_loss_ratio': None,
+            'max_order_value_ratio': None,
+            'live_mode': False
         }
 
     def validate_order_request(self, request: OrderRequest) -> ValidationResult:
@@ -236,156 +238,294 @@ class OrderValidator:
 
         return ValidationResult(passed=True)
 
-    def _validate_order_value_limit(self, request: OrderRequest) -> ValidationResult:
-        """验证订单价值限制"""
+    def _is_live(self, request) -> bool:
+        meta = getattr(request, 'metadata', None) or {}
+        return bool(self._config.get('live_mode')
+                    or meta.get('trading_mode') == 'live'
+                    or meta.get('live_mode'))
+
+    def _account_manager(self):
+        if not self.service_container:
+            return None
         try:
-            account_manager = None
-            if self.service_container:
-                try:
-                    account_manager = self.service_container.get_service('account_manager')
-                except Exception as e:
-                    logger.warning(f"无法获取账户管理器: {e}")
+            from core.trading.account_manager import AccountManager
+            mgr = self.service_container.try_resolve(AccountManager)
+            if mgr is not None:
+                return mgr
+        except Exception:
+            pass
+        try:
+            return self.service_container.get_service('account_manager')
+        except Exception:
+            return None
 
+    def _effective_closing(self, request, account_manager=None) -> bool:
+        """sell/cover 且量<=可用持仓才算平仓; 超卖是开空不豁免。"""
+        from core.quant_rules import is_closing_order
+        if not is_closing_order(getattr(request, 'order_type', None)):
+            return False
+        mgr = account_manager or self._account_manager()
+        if mgr is None or not getattr(request, 'account_id', None) \
+                or request.account_id == 'default':
+            # 无法核验持仓: paper 按平仓豁免(执行器通道再核验),
+            # live 不豁免 (fail-closed)
+            return not self._is_live(request)
+        try:
+            positions = mgr.get_account_positions(request.account_id) or []
+        except Exception:
+            return not self._is_live(request)
+        side = str(getattr(request.order_type, 'value', request.order_type)).lower()
+        want_short = side == 'cover'
+        for pos in positions:
+            if getattr(pos, 'stock_code', None) != request.stock_code:
+                continue
+            pos_side = str(getattr(getattr(pos, 'side', None), 'value',
+                                   getattr(pos, 'side', 'long'))).lower()
+            if want_short != (pos_side == 'short'):
+                continue
+            avail = getattr(pos, 'available_quantity', None)
+            if avail is None:
+                avail = getattr(pos, 'quantity', 0)
+            return request.order_quantity <= int(avail or 0)
+        return False
+
+    def _validate_order_value_limit(self, request: OrderRequest) -> ValidationResult:
+        """投后权重检查: 分母总资产(含现金), 单股+总仓单源限额 (批次7)。
+
+        旧版: 分母可用资金、available_fund 字段不存在恒 inf、账户
+        不可用/异常一律放行 (fail-open)。现: 平仓豁免; 开仓核验
+        不可用即拒绝 (本检查被显式开启时)。
+        """
+        from core.quant_rules import risk_limits
+        lim = risk_limits('live')
+        if self._effective_closing(request):
+            return ValidationResult(passed=True)
+        try:
+            account_manager = self._account_manager()
             if account_manager is None:
-                logger.debug("账户管理器不可用，跳过订单价值限制验证")
-                return ValidationResult(passed=True)
-
-            account_id = request.account_id if hasattr(request, 'account_id') else 'default'
+                return ValidationResult(
+                    passed=False, message="账户管理器不可用, 无法核验仓位限额",
+                    error_code="ACCOUNT_MANAGER_UNAVAILABLE")
+            account_id = getattr(request, 'account_id', None)
+            if not account_id or account_id == 'default':
+                return ValidationResult(
+                    passed=False, message="订单账户未指定, 禁止猜账户核验仓位",
+                    error_code="ACCOUNT_NOT_SPECIFIED")
             account = account_manager.get_account(account_id)
-
             if account is None:
-                logger.warning(f"账户不存在: {account_id}，跳过资金验证")
-                return ValidationResult(passed=True)
-
+                return ValidationResult(
+                    passed=False, message=f"账户不存在: {account_id}",
+                    error_code="ACCOUNT_NOT_FOUND")
+            total_assets = float(getattr(account, 'total_assets', 0) or 0)
+            if total_assets <= 0:
+                total_assets = (float(getattr(account, 'balance', 0) or 0)
+                                + float(getattr(account, 'market_value', 0) or 0))
+            if total_assets <= 0:
+                return ValidationResult(
+                    passed=False, message="账户总资产未知/为零, 无法核验仓位限额",
+                    error_code="TOTAL_ASSETS_UNKNOWN")
             order_value = request.order_price * request.order_quantity
-            available_fund = getattr(account, 'available_fund', float('inf'))
-            max_order_value_ratio = self._config.get('max_order_value_ratio', 0.1)
-            max_order_value = available_fund * max_order_value_ratio
+            side = str(getattr(request.order_type, 'value', request.order_type)).lower()
+            delta = -order_value if side == 'short' else order_value
+            positions = account_manager.get_account_positions(account_id) or []
 
-            if order_value > max_order_value:
+            def _signed(pos):
+                v = float(getattr(pos, 'market_value', 0) or 0)
+                if not v:
+                    v = float(getattr(pos, 'quantity', 0) or 0) * float(
+                        getattr(pos, 'current_price', 0) or getattr(pos, 'open_price', 0) or 0)
+                pos_side = str(getattr(getattr(pos, 'side', None), 'value',
+                                       getattr(pos, 'side', 'long'))).lower()
+                return -abs(v) if pos_side == 'short' else abs(v)
+
+            existing_single = sum(_signed(pos) for pos in positions
+                                  if getattr(pos, 'stock_code', None) == request.stock_code)
+            post_single_ratio = abs(existing_single + delta) / total_assets
+            max_single = self._config.get('max_position_ratio') or lim['max_single_position_ratio']
+            if post_single_ratio > max_single:
                 return ValidationResult(
                     passed=False,
-                    message=f"订单金额 {order_value:.2f} 超过账户最大可下单金额 {max_order_value:.2f}",
-                    error_code="ORDER_VALUE_EXCEEDS_LIMIT",
-                    details={
-                        'order_value': order_value,
-                        'available_fund': available_fund,
-                        'max_order_value': max_order_value,
-                        'ratio': max_order_value_ratio
-                    }
-                )
-
-            positions = account_manager.get_account_positions(account_id)
-            max_position_ratio = self._config.get('max_position_ratio', 0.3)
-            total_position_value = sum(
-                getattr(p, 'market_value', 0) for p in positions
-            )
-            available_position_value = available_fund * max_position_ratio
-            new_position_value = order_value
-
-            if total_position_value + new_position_value > available_position_value:
-                return ValidationResult(
-                    passed=False,
-                    message=f"持仓金额将超过账户最大持仓限制",
+                    message=(f"投后单股仓位 {post_single_ratio:.2%} 超过限额 "
+                             f"{max_single:.0%} (分母总资产)"),
                     error_code="POSITION_VALUE_EXCEEDS_LIMIT",
-                    details={
-                        'current_position_value': total_position_value,
-                        'new_position_value': new_position_value,
-                        'available_position_value': available_position_value,
-                        'max_position_ratio': max_position_ratio
-                    }
-                )
-
-            logger.debug(f"订单价值验证通过: 订单金额={order_value:.2f}, 可用资金={available_fund:.2f}")
+                    details={'post_single_ratio': post_single_ratio,
+                             'max_single_position_ratio': max_single,
+                             'total_assets': total_assets})
+            post_total_ratio = (sum(abs(_signed(pos)) for pos in positions)
+                                + order_value) / total_assets
+            if post_total_ratio > lim['max_total_position_ratio']:
+                return ValidationResult(
+                    passed=False,
+                    message=(f"投后总仓位 {post_total_ratio:.2%} 超过限额 "
+                             f"{lim['max_total_position_ratio']:.0%}"),
+                    error_code="TOTAL_POSITION_EXCEEDS_LIMIT",
+                    details={'post_total_ratio': post_total_ratio,
+                             'total_assets': total_assets})
             return ValidationResult(passed=True)
-
         except Exception as e:
-            logger.error(f"订单价值验证失败: {e}，跳过验证")
-            return ValidationResult(passed=True)
+            logger.error(f"订单价值验证失败: {e}")
+            return ValidationResult(
+                passed=False, message=f"仓位限额核验异常, 拒绝开仓: {e}",
+                error_code="ORDER_VALUE_CHECK_FAILED")
+
+    @staticmethod
+    def _realized_pnl_today(orders, start_of_day):
+        """已实现盈亏(成本结转): 全历史成交建平均成本账, 只计今日平仓。
+
+        旧版 Σ卖出全额-Σ买入全额: 当日买入记 -全额亏损、卖出记
+        +全额盈利, 熔断口径完全反了。现: 买入只结转成本不计盈亏,
+        卖出 realized=收入-结转成本-费; 开空同理, 平空 realized=
+        (开仓价-平仓价)*量-费。卖量超过账面持仓(历史缺失)标 unknown。
+        返回 (realized_today, unknown_cost: bool)。
+        """
+        long_book = {}   # code -> [qty, avg_cost]
+        short_book = {}
+        realized = 0.0
+        unknown = False
+        for order in sorted(orders, key=lambda o: getattr(o, 'create_time', None) or start_of_day):
+            side = getattr(order, 'order_type', None)
+            side = str(getattr(side, 'value', side)).lower()
+            code = getattr(order, 'stock_code', '')
+            qty = float(getattr(order, 'filled_quantity', 0) or 0)
+            price = float(getattr(order, 'filled_price', 0) or 0)
+            commission = float(getattr(order, 'commission', 0) or 0)
+            if qty <= 0 or price <= 0:
+                continue
+            when = getattr(order, 'create_time', None)
+            is_today = when is not None and when >= start_of_day
+            if side == 'buy':
+                book = long_book.setdefault(code, [0.0, 0.0])
+                total_cost = book[0] * book[1] + qty * price + commission
+                book[0] += qty
+                book[1] = total_cost / book[0] if book[0] else 0.0
+            elif side == 'short':
+                book = short_book.setdefault(code, [0.0, 0.0])
+                total_entry = book[0] * book[1] + qty * price - commission
+                book[0] += qty
+                book[1] = total_entry / book[0] if book[0] else 0.0
+            elif side == 'sell':
+                book = long_book.get(code, [0.0, 0.0])
+                if qty > book[0] + 1e-9:
+                    unknown = True
+                    matched = book[0]
+                else:
+                    matched = qty
+                if is_today and matched > 0:
+                    realized += matched * price - matched * book[1] - commission
+                book[0] = max(0.0, book[0] - qty)
+                if book[0] == 0:
+                    book[1] = 0.0
+                long_book[code] = book
+            elif side == 'cover':
+                book = short_book.get(code, [0.0, 0.0])
+                if qty > book[0] + 1e-9:
+                    unknown = True
+                    matched = book[0]
+                else:
+                    matched = qty
+                if is_today and matched > 0:
+                    realized += matched * book[1] - matched * price - commission
+                book[0] = max(0.0, book[0] - qty)
+                if book[0] == 0:
+                    book[1] = 0.0
+                short_book[code] = book
+        return realized, unknown
 
     def _validate_daily_loss_limit(self, request: OrderRequest) -> ValidationResult:
-        """R269-D1: 单日最大亏损熔断 (消费 order_validator.py:53 max_daily_loss_ratio)。
+        """单日亏损熔断 (批次7 重写口径)。
 
-        数据源: 当日已成交(FILLED)订单按买卖方向反推当日已实现盈亏
-        (order_repository.query_orders 按 create_time 当日口径, order_models.py:281-298)。
-        当日已实现盈亏 = Σ卖出收入 - Σ买入成本 - Σ手续费。
-        亏损比例 = |已实现亏损| / 账户总资产(balance + market_value) > 阈值 → 拒绝新订单。
-
-        Ponytail: 账户/查询数据不可用时降级放行 (基础设施异常不阻塞下单),
-        仅当有明确成交数据时才熔断。
+        PnL 两口径: 账户有日初权益 (metadata.day_start_equity) 时用
+        权益变化 (含浮盈); 否则用已实现成本结转。平仓永不拦截。
+        live 核验不可用 (账户缺失/总资产未知/成本历史缺失/异常)
+        一律 fail-closed 拒绝开仓; paper 降级放行但 details 明示。
         """
+        from core.quant_rules import risk_limits
+        live = self._is_live(request)
         try:
-            from core.quant_rules import is_closing_order
-            if is_closing_order(getattr(request, 'order_type', None)):
-                return ValidationResult(passed=True)  # 熔断只拦开仓, 永不阻平仓
-            threshold = self._config.get('max_daily_loss_ratio', 0.05)
+            if self._effective_closing(request):
+                return ValidationResult(passed=True)
+            threshold = self._config.get('max_daily_loss_ratio') \
+                or risk_limits('live')['max_daily_loss_ratio']
             if not threshold or threshold <= 0:
                 return ValidationResult(passed=True)
 
-            # 默认账户不熔断 (风控作用于真实账户)
-            if request.account_id in (None, '', 'default'):
-                return ValidationResult(passed=True)
+            def _unavailable(msg, code):
+                if live:
+                    return ValidationResult(passed=False, message=msg, error_code=code)
+                return ValidationResult(
+                    passed=True, details={'warning': f'{msg} (paper降级放行, 未核验单日亏损)'})
 
-            # 1. 账户总资产做分母 (account_models.py:71 balance + :74 market_value)
-            from core.trading.account_manager import AccountManager
-            account_manager = self.service_container.try_resolve(AccountManager)
+            if request.account_id in (None, '', 'default'):
+                return _unavailable("订单账户未指定, 无法核验单日亏损", "ACCOUNT_NOT_SPECIFIED")
+            account_manager = self._account_manager()
             account = account_manager.get_account(request.account_id) if account_manager else None
             if not account:
-                return ValidationResult(passed=True)
-            total_assets = float(getattr(account, 'balance', 0) or 0) + float(getattr(account, 'market_value', 0) or 0)
+                return _unavailable(f"账户不存在/管理器不可用: {request.account_id}",
+                                    "ACCOUNT_NOT_FOUND")
+            total_assets = float(getattr(account, 'total_assets', 0) or 0)
             if total_assets <= 0:
-                return ValidationResult(passed=True)
+                total_assets = (float(getattr(account, 'balance', 0) or 0)
+                                + float(getattr(account, 'market_value', 0) or 0))
+            if total_assets <= 0:
+                return _unavailable("账户总资产未知/为零, 无法核验单日亏损",
+                                    "TOTAL_ASSETS_UNKNOWN")
 
-            # 2. 查询当日已成交订单 (OrderRepository 未注册容器, 兜底自建, 参照 order_executor.py:352)
-            from core.trading.order_repository import OrderRepository
-            from core.trading.order_models import OrderQuery
-            repo = self.service_container.try_resolve(OrderRepository)
-            if not repo:
-                repo = OrderRepository(self.service_container, self.event_bus)
-            now = datetime.now()
-            start_of_day = now.replace(hour=0, minute=0, second=0, microsecond=0)
-            orders = repo.query_orders(OrderQuery(
-                account_id=request.account_id,
-                order_statuses=[OrderStatus.FILLED],
-                start_time=start_of_day,
-                end_time=now,
-            ))
+            meta = getattr(account, 'metadata', None) or {}
+            day_start = meta.get('day_start_equity') or meta.get('prev_total_assets')
+            if day_start:
+                daily_pnl = total_assets - float(day_start)
+                pnl_source = 'equity_change'
+                unknown_cost = False
+                filled_count = 0
+            else:
+                from core.trading.order_repository import OrderRepository
+                from core.trading.order_models import OrderQuery
+                repo = self.service_container.try_resolve(OrderRepository) \
+                    if self.service_container else None
+                if not repo:
+                    repo = OrderRepository(self.service_container, self.event_bus)
+                now = datetime.now()
+                start_of_day = now.replace(hour=0, minute=0, second=0, microsecond=0)
+                # 全历史已成交建成本账 (成本结转), 只计今日平仓盈亏
+                orders = repo.query_orders(OrderQuery(
+                    account_id=request.account_id,
+                    order_statuses=[OrderStatus.FILLED],
+                    start_time=None, end_time=now,
+                ))
+                daily_pnl, unknown_cost = self._realized_pnl_today(orders, start_of_day)
+                pnl_source = 'realized_cost_carryover'
+                filled_count = len(orders)
+                if unknown_cost:
+                    return _unavailable("平仓成本历史缺失, 单日已实现盈亏不可核验",
+                                        "PNL_COST_UNKNOWN")
 
-            # 3. 反推当日已实现盈亏
-            realized_pnl = 0.0
-            for order in orders:
-                side = getattr(order, 'order_type', None)
-                filled_value = float(getattr(order, 'filled_price', 0) or 0) * float(getattr(order, 'filled_quantity', 0) or 0)
-                commission = float(getattr(order, 'commission', 0) or 0)
-                if side in (OrderType.SELL, OrderType.COVER):
-                    realized_pnl += filled_value - commission
-                elif side in (OrderType.BUY, OrderType.SHORT):
-                    realized_pnl -= filled_value + commission
-
-            if realized_pnl >= 0:
-                return ValidationResult(passed=True)
-
-            loss_ratio = abs(realized_pnl) / total_assets
+            if daily_pnl >= 0:
+                return ValidationResult(passed=True, details={
+                    'daily_pnl': daily_pnl, 'pnl_source': pnl_source})
+            loss_ratio = abs(daily_pnl) / total_assets
             if loss_ratio > threshold:
                 logger.warning(
-                    f"单日亏损熔断: 账户{request.account_id} 当日已实现亏损 {realized_pnl:.2f} "
-                    f"占总资产 {loss_ratio:.2%} > 阈值 {threshold:.2%}, 拒绝新订单"
-                )
+                    f"单日亏损熔断: 账户{request.account_id} 当日盈亏 {daily_pnl:.2f} "
+                    f"({pnl_source}) 占总资产 {loss_ratio:.2%} > 阈值 {threshold:.2%}, 拒绝开仓")
                 return ValidationResult(
                     passed=False,
-                    message=f"单日亏损超过熔断阈值({threshold:.0%}), 已停止下单",
+                    message=f"单日亏损超过熔断阈值({threshold:.0%}), 已停止开仓(平仓豁免)",
                     error_code="DAILY_LOSS_LIMIT_EXCEEDED",
-                    details={
-                        'realized_pnl': realized_pnl,
-                        'loss_ratio': loss_ratio,
-                        'threshold': threshold,
-                        'filled_orders': len(orders),
-                    },
+                    details={'daily_pnl': daily_pnl, 'realized_pnl': daily_pnl, 'loss_ratio': loss_ratio,
+                             'threshold': threshold, 'pnl_source': pnl_source,
+                             'filled_orders': filled_count},
                 )
-            return ValidationResult(passed=True)
+            return ValidationResult(passed=True, details={
+                'daily_pnl': daily_pnl, 'pnl_source': pnl_source})
         except Exception as e:
-            logger.warning(f"单日亏损熔断检查异常, 降级放行: {e}")
-            return ValidationResult(passed=True)
+            if live:
+                logger.critical(f"单日亏损熔断检查异常, live拒绝开仓: {e}")
+                return ValidationResult(
+                    passed=False, message=f"单日亏损核验异常, 拒绝开仓: {e}",
+                    error_code="DAILY_LOSS_CHECK_FAILED")
+            logger.warning(f"单日亏损熔断检查异常, paper降级放行(未核验): {e}")
+            return ValidationResult(passed=True, details={
+                'warning': f'单日亏损未核验(paper降级): {e}'})
 
     def _validate_order_status(self, order: Order) -> ValidationResult:
         """验证订单状态"""
@@ -490,7 +630,10 @@ class OrderValidator:
         try:
             # 股票订单的额外验证
             # 验证订单数量是否为100的整数倍（A股最小交易单位）
-            if order.asset_type == AssetType.STOCK_A and order.order_quantity % 100 != 0:
+            from core.quant_rules import is_closing_order as _is_closing
+            if (order.asset_type == AssetType.STOCK_A
+                    and not _is_closing(getattr(order, 'order_type', None))
+                    and order.order_quantity % 100 != 0):
                 return ValidationResult(
                     passed=False,
                     message=f"A股订单数量 {order.order_quantity} 必须是100的整数倍",

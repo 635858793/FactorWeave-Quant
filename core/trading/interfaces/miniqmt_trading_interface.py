@@ -67,6 +67,9 @@ class MiniQMTConfig:
 class MiniQMTTradingInterface(TradingInterface):
     """miniQMT交易接口"""
 
+    is_simulated = False
+    is_real_broker = True
+
     def __init__(self, config: MiniQMTConfig = None):
         """
         初始化miniQMT交易接口
@@ -190,11 +193,11 @@ class MiniQMTTradingInterface(TradingInterface):
 
             self.logger.info(f"提交订单: {order.order_id}, {order.stock_code}, {order.order_type.value}, {order.order_category.value}, {order.order_quantity}")
 
-            # 转换订单类型
-            xt_order_type = self._convert_order_type(order.order_category)
-
-            # 转换订单方向
-            xt_order_side = self._convert_order_side(order.order_type)
+            # xtquant: order_type=买卖方向(23买/24卖),
+            # price_type=报价类型(11限价/5最新价)。批次4 修正此前
+            # 两者接反 + OrderType.MARKET 不存在的枚举误用。
+            xt_order_type = self._convert_order_side(order.order_type)
+            xt_price_type = self._convert_order_type(order.order_category)
 
             # 提交订单
             order_result = self._trader.order_stock(
@@ -202,20 +205,24 @@ class MiniQMTTradingInterface(TradingInterface):
                 stock_code=order.stock_code,
                 order_type=xt_order_type,
                 order_volume=order.order_quantity,
-                price_type=xt_order_side,
+                price_type=xt_price_type,
                 price=order.order_price if order.order_price else 0
             )
 
-            # 检查结果
-            if order_result != 0:
+            # 检查结果: xtquant order_stock 返回委托号 (>0 成功,
+            # <=0/None 失败)。批次4: 此前把 0 当成功且单号为 "0" 假成功。
+            if not isinstance(order_result, int) or isinstance(order_result, bool) \
+                    or order_result <= 0:
                 self._stats['failed_orders'] += 1
-                error_msg = self._get_error_message(order_result)
-                self.logger.error(f"订单提交失败: {error_msg}")
+                error_msg = self._get_error_message(
+                    order_result if isinstance(order_result, int) else -1)
+                self.logger.error(f"订单提交失败: {error_msg} (raw={order_result!r})")
                 return ExecutionResult(
                     order_id=order.order_id,
                     status=ExecutionStatus.FAILED,
                     message=f"订单提交失败: {error_msg}",
-                    error_code=str(order_result)
+                    error_code=str(order_result),
+                    details={"operation": "submit"},
                 )
 
             # 缓存订单
@@ -236,7 +243,8 @@ class MiniQMTTradingInterface(TradingInterface):
                 order_id=order.order_id,
                 status=ExecutionStatus.SUCCESS,
                 message="订单提交成功",
-                exchange_order_id=str(order_result)
+                exchange_order_id=str(order_result),
+                details={"operation": "submit"},
             )
 
         except Exception as e:
@@ -425,23 +433,25 @@ class MiniQMTTradingInterface(TradingInterface):
             self.logger.error(f"查询持仓信息异常: {e}")
             return []
 
-    def _convert_order_type(self, order_type: OrderType) -> int:
-        """转换订单类型"""
+    def _convert_order_type(self, order_category: OrderCategory) -> int:
+        """订单类别 → xtquant price_type (11=限价 FIX_PRICE, 5=最新价)。"""
         type_mapping = {
-            OrderType.MARKET: 23,      # 市价单
-            OrderType.LIMIT: 24,       # 限价单
-            OrderType.STOP: 25,        # 止损单
-            OrderType.STOP_LIMIT: 26    # 止损限价单
+            OrderCategory.LIMIT: 11,
+            OrderCategory.MARKET: 5,
         }
-        return type_mapping.get(order_type, 24)  # 默认限价单
+        if order_category not in type_mapping:
+            raise ValueError(f"miniQMT 不支持的订单类别: {order_category!r}")
+        return type_mapping[order_category]
 
     def _convert_order_side(self, order_side: OrderType) -> int:
-        """转换订单方向"""
+        """买卖方向 → xtquant order_type (23=买入, 24=卖出)。"""
         side_mapping = {
-            OrderType.BUY: 11,          # 买入
-            OrderType.SELL: 12         # 卖出
+            OrderType.BUY: 23,
+            OrderType.SELL: 24,
         }
-        return side_mapping.get(order_side, 11)  # 默认买入
+        if order_side not in side_mapping:
+            raise ValueError(f"miniQMT 不支持的订单方向: {order_side!r}")
+        return side_mapping[order_side]
 
     def _get_error_message(self, error_code: int) -> str:
         """获取错误消息"""

@@ -1,24 +1,13 @@
 """
-TET数据源基础组件
-
-提供TET框架的核心接口和基类
+TET数据源基础组件（未实现骨架，见 core/tet/__init__.py）
 """
+# 未实现骨架：原 try/except 悬空 import（目标模块从未存在）已移除，
+# 导出名保留为 None 以兼容既有引用，调用方须判 None，不得冒充可用。
 
-try:
-    from .tet_data_source_interface import ITETDataSource, TETDataSourceCapability
-except ImportError:
-    ITETDataSource = None
-    TETDataSourceCapability = None
-
-try:
-    from .tet_adapter_base import TETAdapterBase
-except ImportError:
-    TETAdapterBase = None
-
-try:
-    from .tet_plugin_validator import TETPluginValidator
-except ImportError:
-    TETPluginValidator = None
+ITETDataSource = None
+TETDataSourceCapability = None
+TETAdapterBase = None
+TETPluginValidator = None
 
 __all__ = [
     'ITETDataSource',

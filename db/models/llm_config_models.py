@@ -5,12 +5,60 @@ LLM配置数据库模型
 """
 
 import json
+import os
+from urllib.parse import urlparse
 from datetime import datetime
 from typing import Dict, Any, Optional, List
 from pathlib import Path
 from cryptography.fernet import Fernet
 from loguru import logger
 from core.database.unified_sqlite_access import UnifiedSQLiteAccess
+
+
+REDACTED = "***REDACTED***"
+_SECRET_KEYS = ("api_key", "api_secret", "secret", "password", "token",
+                "access_key", "private_key", "authorization")
+# 已知提供商官方域名 (与 llm_config_service 预设一致)
+KNOWN_LLM_HOSTS = {
+    "api.openai.com", "api.anthropic.com",
+    "generativelanguage.googleapis.com", "dashscope.aliyuncs.com",
+    "aip.baidubce.com", "open.bigmodel.cn", "api.deepseek.com",
+    "api.baichuan-ai.com", "api.moonshot.cn",
+}
+
+
+def redact_config(obj):
+    """递归脱敏: 密钥类字段一律占位符 (批次7: 历史表/导出明文)。"""
+    if isinstance(obj, dict):
+        out = {}
+        for k, v in obj.items():
+            lk = str(k).lower()
+            if any(sk in lk for sk in _SECRET_KEYS) and v:
+                out[k] = REDACTED
+            else:
+                out[k] = redact_config(v)
+        return out
+    if isinstance(obj, list):
+        return [redact_config(v) for v in obj]
+    return obj
+
+
+def validate_base_url(base_url, allow_custom=False):
+    """base_url 校验: 必须 https; 非已知官方域名须显式确认
+    (allow_custom=True), 防 key 被发往任意端点。空值放行(用默认)。"""
+    if not base_url:
+        return True
+    parsed = urlparse(str(base_url))
+    if parsed.scheme != "https":
+        raise ValueError(f"base_url 必须使用 https: {base_url!r}")
+    host = (parsed.hostname or "").lower()
+    if not host:
+        raise ValueError(f"base_url 缺少主机名: {base_url!r}")
+    if host not in KNOWN_LLM_HOSTS and not allow_custom:
+        raise ValueError(
+            f"base_url 域名 {host} 非已知提供商官方域名, "
+            "如确为自建/兼容端点请显式 allow_custom_base_url=True 确认")
+    return True
 
 
 class LLMConfigManager:
@@ -94,12 +142,18 @@ class LLMConfigManager:
             key_file = Path(self._key_path) if self._key_path else Path("config/.llm_key")
             
             if key_file.exists():
+                # 收紧既有密钥文件权限 (旧版默认 umask 可达 0660)
+                try:
+                    os.chmod(key_file, 0o600)
+                except OSError:
+                    pass
                 with open(key_file, 'rb') as f:
                     key = f.read()
             else:
                 key = Fernet.generate_key()
                 key_file.parent.mkdir(parents=True, exist_ok=True)
-                with open(key_file, 'wb') as f:
+                fd = os.open(key_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                with os.fdopen(fd, 'wb') as f:
                     f.write(key)
                 logger.info("LLM加密密钥已生成")
             
@@ -157,6 +211,12 @@ class LLMConfigManager:
             provider = config.get('provider')
             if not provider:
                 raise ValueError("provider不能为空")
+            _extra = config.get('extra_params') or {}
+            validate_base_url(
+                config.get('base_url'),
+                allow_custom=bool(config.get('allow_custom_base_url')
+                                  or (isinstance(_extra, dict)
+                                      and _extra.get('allow_custom_base_url'))))
 
             db = UnifiedSQLiteAccess.get_instance(self.db_path)
             with db.get_connection() as conn:
@@ -168,9 +228,19 @@ class LLMConfigManager:
 
                 current_time = datetime.now().isoformat()
 
-                # 加密敏感信息
-                api_key_encrypted = self._encrypt(config.get('api_key', ''))
-                api_secret_encrypted = self._encrypt(config.get('api_secret', '')) if config.get('api_secret') else None
+                # 加密敏感信息; 脱敏占位/空值导入时保留既有密钥不覆盖
+                _api_key = config.get('api_key', '')
+                if (not _api_key or _api_key == REDACTED) and old_row:
+                    api_key_encrypted = old_row[2]
+                else:
+                    api_key_encrypted = self._encrypt(
+                        '' if _api_key == REDACTED else _api_key)
+                _api_secret = config.get('api_secret', '')
+                if (not _api_secret or _api_secret == REDACTED) and old_row:
+                    api_secret_encrypted = old_row[3]
+                else:
+                    api_secret_encrypted = self._encrypt(_api_secret) \
+                        if _api_secret and _api_secret != REDACTED else None
 
                 # 序列化额外参数 - 确保空字典也被序列化
                 extra_params = config.get('extra_params')
@@ -181,21 +251,26 @@ class LLMConfigManager:
 
                 if old_row:
                     # 记录历史
-                    old_config = {
+                    # 列序: id,provider,api_key_enc,api_secret_enc,
+                    # base_url,model,temperature,max_tokens,timeout,
+                    # enabled,proxy,extra_params (旧版下标整体错位,
+                    # base_url 实际存的是加密 secret)
+                    old_config = redact_config({
                         'provider': old_row[1],
-                        'base_url': old_row[3],
-                        'model': old_row[4],
-                        'temperature': old_row[5],
-                        'max_tokens': old_row[6],
-                        'timeout': old_row[7],
-                        'enabled': bool(old_row[8]),
-                        'proxy': old_row[9],
-                        'extra_params': self._safe_json_loads(old_row[10])
-                    }
+                        'api_key': REDACTED if old_row[2] else '',
+                        'base_url': old_row[4],
+                        'model': old_row[5],
+                        'temperature': old_row[6],
+                        'max_tokens': old_row[7],
+                        'timeout': old_row[8],
+                        'enabled': bool(old_row[9]),
+                        'proxy': old_row[10],
+                        'extra_params': self._safe_json_loads(old_row[11])
+                    })
                     cursor.execute("""
                         INSERT INTO llm_config_history (provider, old_config, new_config, changed_by, changed_at, operation)
                         VALUES (?, ?, ?, ?, ?, ?)
-                    """, (provider, json.dumps(old_config, ensure_ascii=False), json.dumps(config, ensure_ascii=False), changed_by, current_time, 'update'))
+                    """, (provider, json.dumps(old_config, ensure_ascii=False), json.dumps(redact_config(config), ensure_ascii=False), changed_by, current_time, 'update'))
 
                     # 更新配置
                     cursor.execute("""
@@ -213,7 +288,7 @@ class LLMConfigManager:
                     cursor.execute("""
                         INSERT INTO llm_config_history (provider, old_config, new_config, changed_by, changed_at, operation)
                         VALUES (?, ?, ?, ?, ?, ?)
-                    """, (provider, None, json.dumps(config, ensure_ascii=False), changed_by, current_time, 'create'))
+                    """, (provider, None, json.dumps(redact_config(config), ensure_ascii=False), changed_by, current_time, 'create'))
 
                     # 插入新配置
                     cursor.execute("""
@@ -334,17 +409,22 @@ class LLMConfigManager:
 
                 if old_row:
                     # 记录历史
-                    old_config = {
+                    # 列序: id,provider,api_key_enc,api_secret_enc,
+                    # base_url,model,temperature,max_tokens,timeout,
+                    # enabled,proxy,extra_params (旧版下标整体错位,
+                    # base_url 实际存的是加密 secret)
+                    old_config = redact_config({
                         'provider': old_row[1],
-                        'base_url': old_row[3],
-                        'model': old_row[4],
-                        'temperature': old_row[5],
-                        'max_tokens': old_row[6],
-                        'timeout': old_row[7],
-                        'enabled': bool(old_row[8]),
-                        'proxy': old_row[9],
-                        'extra_params': self._safe_json_loads(old_row[10])
-                    }
+                        'api_key': REDACTED if old_row[2] else '',
+                        'base_url': old_row[4],
+                        'model': old_row[5],
+                        'temperature': old_row[6],
+                        'max_tokens': old_row[7],
+                        'timeout': old_row[8],
+                        'enabled': bool(old_row[9]),
+                        'proxy': old_row[10],
+                        'extra_params': self._safe_json_loads(old_row[11])
+                    })
                     current_time = datetime.now().isoformat()
                     cursor.execute("""
                         INSERT INTO llm_config_history (provider, old_config, new_config, changed_by, changed_at, operation)
@@ -499,27 +579,29 @@ class LLMConfigManager:
             logger.error(f"获取已启用的提供商失败: {e}")
             return []
 
-    def export_config(self, file_path: str) -> bool:
-        """
-        导出配置到文件
-
-        Args:
-            file_path: 文件路径
-
-        Returns:
-            是否成功
-        """
+    def export_config(self, file_path: str,
+                      include_secrets: bool = False) -> bool:
+        """导出配置。默认脱敏 (批次7: 旧版明文导出全部 key);
+        include_secrets=True 须显式 opt-in。文件权限 0600。"""
         try:
             configs = self.get_all_configs()
+            if not include_secrets:
+                configs = redact_config(configs)
             current_provider = self.get_current_provider()
-            
+
             export_data = {
                 'current_provider': current_provider,
-                'providers': configs
+                'providers': configs,
+                'secrets_included': bool(include_secrets),
             }
-            
-            with open(file_path, 'w', encoding='utf-8') as f:
+
+            fd = os.open(file_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, 'w', encoding='utf-8') as f:
                 json.dump(export_data, f, ensure_ascii=False, indent=2)
+            try:
+                os.chmod(file_path, 0o600)
+            except OSError:
+                pass
             
             logger.info(f"LLM配置已导出到: {file_path}")
             return True

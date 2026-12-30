@@ -82,6 +82,64 @@ def register_with_master(config: NodeConfig) -> bool:
         return False
 
 
+def _heartbeat_loop(config: NodeConfig, stop_event):
+    """注册重试 + 周期心跳: 旧实现启动时注册一次就完事, 主控
+    重启/节点换址后心跳过期被降 inactive 且永不恢复。"""
+    import requests
+    import socket
+    base = f"http://{config.master_host}:{config.master_port}"
+    headers = {"X-API-Key": config.api_key} if config.api_key else {}
+    registered = False
+    backoff = 2.0
+    while not stop_event.is_set():
+        try:
+            if not registered:
+                payload = {
+                    "node_id": config.node_id,
+                    "node_name": config.node_name,
+                    "host": socket.gethostbyname(socket.gethostname()),
+                    "port": config.port,
+                    "max_workers": config.max_workers,
+                    "capabilities": config.capabilities or [],
+                    "status": "active",
+                }
+                resp = requests.post(
+                    f"{base}/api/v1/nodes/register", json=payload,
+                    headers=headers, timeout=10)
+                registered = resp.status_code in (200, 201, 409)
+                if registered:
+                    logger.info("向主控注册成功 (心跳线程)")
+                    backoff = 2.0
+                else:
+                    logger.warning(
+                        f"向主控注册失败 HTTP {resp.status_code}, "
+                        f"{backoff:.0f}s 后重试")
+                    stop_event.wait(backoff)
+                    backoff = min(backoff * 2, 60.0)
+                    continue
+            else:
+                resp = requests.post(
+                    f"{base}/api/v1/nodes/heartbeat",
+                    json={"node_id": config.node_id,
+                          "host": socket.gethostbyname(
+                              socket.gethostname()),
+                          "port": config.port,
+                          "capabilities": config.capabilities or []},
+                    headers=headers, timeout=10)
+                if resp.status_code == 404:
+                    registered = False  # 主控已忘掉本节点, 重新注册
+                    continue
+                if resp.status_code != 200:
+                    logger.warning(f"心跳失败 HTTP {resp.status_code}")
+        except Exception as e:
+            logger.warning(f"注册/心跳异常: {type(e).__name__}")
+            registered = False
+            stop_event.wait(backoff)
+            backoff = min(backoff * 2, 60.0)
+            continue
+        stop_event.wait(max(1, config.heartbeat_interval))
+
+
 def setup_logging(config: NodeConfig):
     """设置日志"""
     log_file = Path(config.log_file)
@@ -156,8 +214,16 @@ def start_server(config: NodeConfig = None, debug: bool = False):
     logger.info(f"API认证: {'启用' if config.api_key else '禁用'}")
     logger.info("="*80)
     
-    # 自动向主控节点注册
-    register_with_master(config)
+    config.persist_node_id()
+    # 注册+心跳后台线程 (重试/周期), 不再只注册一次
+    import threading
+    _stop = threading.Event()
+    _hb = None
+    if config.auto_register:
+        _hb = threading.Thread(
+            target=_heartbeat_loop, args=(config, _stop),
+            name='NodeHeartbeat', daemon=True)
+        _hb.start()
     
     # 启动FastAPI服务器
     try:
@@ -175,6 +241,7 @@ def start_server(config: NodeConfig = None, debug: bool = False):
         logger.error(f"服务器启动失败: {e}")
         raise
     finally:
+        _stop.set()
         logger.info("服务器已关闭")
 
 

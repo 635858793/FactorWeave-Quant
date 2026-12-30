@@ -6,7 +6,9 @@ macro_economic_data_manager、model_converters、alert_rule_dialog、interval_st
 cache_status_monitor、intelligent_config_widget），1 项部分处理（enhanced_asset_selector 删硬编码
 回退、暂无消费者未接入口），9 项登记未接（见下）。重写 17 项中 level2 已标注未接入并禁用臆造
 端点，其余 16 项登记待重写。baostock 已补 SDK 依赖（.venv-r2 装 0.9.4），本机网络 login 超时未供数。
-删除实证：113 文件已删，引用同步（gui 对话框注册表、quick_start、测试导入/源码断言、crypto_universal 摘 huobi）；插件扫描实测保留插件仍加载、huobi 不再加载。
+删除实证：113 文件已删，引用同步（gui 对话框注册表、quick_start、测试导入/源码断言、crypto_universal 摘 huobi）；插件扫描实测保留插件仍加载。
+批次4 台账修正：huobi_plugin 已于 a8a77ce（恢复火币数据源插件）恢复，
+下表 [已删] huobi 一行过期，现行状态为已恢复保留，删除计数相应为 112。
 
 ## 已删除（113）
 
@@ -104,7 +106,7 @@ cache_status_monitor、intelligent_config_widget），1 项部分处理（enhanc
 - [已删] optimization.architecture_performance_optimizer (optimization/architecture_performance_optimizer.py)
 - [已删] optimization.async_data_processor (optimization/async_data_processor.py)
 - [已删] optimization.final_architecture_optimization (optimization/final_architecture_optimization.py)
-- [已删] plugins.data_sources.crypto.huobi_plugin (plugins/data_sources/crypto/huobi_plugin.py)
+- [已恢复 a8a77ce] plugins.data_sources.crypto.huobi_plugin (plugins/data_sources/crypto/huobi_plugin.py) — 曾删后恢复, 现行保留
 - [已删] plugins.indicators.my_custom_indicator.indicator_impl (plugins/indicators/my_custom_indicator/indicator_impl.py)
 - [已删] plugins.indicators.my_custom_indicator.indicators (plugins/indicators/my_custom_indicator/indicators.py)
 - [已删] plugins.sentiment_data_sources.config_base_loguru (plugins/sentiment_data_sources/config_base_loguru.py)
@@ -134,7 +136,7 @@ cache_status_monitor、intelligent_config_widget），1 项部分处理（enhanc
 - [已复活] core.services.feature_engineering (core/services/feature_engineering.py) — 统一特征库，两处内嵌改调用，因果截断测试
 - [登记未接] core.services.integrated_signal_aggregator_service (core/services/integrated_signal_aggregator_service.py) — 与 GUI 版聚合重叠，先定唯一入口再接
 - [已复活] core.services.macro_economic_data_manager (core/services/macro_economic_data_manager.py) — AkShare 宏观源+PIT 发布日过滤+vintage 修订
-- [登记未接] core.services.performance_baseline_service (core/services/performance_baseline_service.py) — 待接 CI 基线存储再启用
+- [已接本地基线 批次4] core.services.performance_baseline_service — compare_with_local_baseline_file 接 core/performance_baseline_compare.py 本地 JSON 基线比对 (CI exit code), 服务本体仍无生产消费者
 - [登记未接] core.services.progress_persistence_manager (core/services/progress_persistence_manager.py) — 下载断点已有，通用检查点无消费者
 - [部分处理] gui.components.enhanced_asset_selector (gui/components/enhanced_asset_selector.py) — 硬编码资产回退已删，暂无消费者未接入口
 - [已复活] gui.dialogs.alert_rule_dialog (gui/dialogs/alert_rule_dialog.py) — 工具菜单入口+dict 适配落库+引擎热加载
@@ -147,16 +149,16 @@ cache_status_monitor、intelligent_config_widget），1 项部分处理（enhanc
 
 ## 重写待办（17）：level2 已标注未接入，其余 16 登记待重写（假数据/泄漏/端点臆造等）
 
-- [保留] ai-model-general-scripts.generate_ai_models (ai-model-general-scripts/generate_ai_models.py)
+- [禁用入口 批次4] ai-model-general-scripts.generate_ai_models — 随机数据冒充训练, 默认拒绝运行, --allow-synthetic-demo 才演示且产物 synthetic 标记
 - [保留] components.ai_alert (components/ai_alert.py)
 - [保留] components.ai_kg (components/ai_kg.py)
 - [保留] components.ai_market_news (components/ai_market_news.py)
 - [保留] components.ai_rebalance (components/ai_rebalance.py)
 - [保留] components.market_sentiment (components/market_sentiment.py)
 - [保留] core.services.auto_ml_optimizer (core/services/auto_ml_optimizer.py)
-- [保留] core.services.auto_training_pipeline (core/services/auto_training_pipeline.py)
+- [已加固 批次4] core.services.auto_training_pipeline — auto_deploy 默认关, 裸 pickle 部署须显式 opt-in 否则 fail-closed
 - [保留] core.services.indicator_dependency_manager (core/services/indicator_dependency_manager.py)
-- [保留] db.master_init (db/master_init.py)
+- [禁用入口 批次4] db.master_init — 自称唯一入口实际跑不起来, 默认拒绝并指向真实初始化路径, 文件保留待重写
 - [保留] deployment.scripts.start_production (deployment/scripts/start_production.py)
 - [保留] gui.dialogs.distributed_service_monitor_dialog (gui/dialogs/distributed_service_monitor_dialog.py)
 - [保留] gui.dialogs.enhanced_config_management_dialog (gui/dialogs/enhanced_config_management_dialog.py)
@@ -205,3 +207,8 @@ cache_status_monitor、intelligent_config_widget），1 项部分处理（enhanc
 ## R7 处理记录（2026-12-29）
 - 登记未接 9 项：逐项复核，生产消费者仍为 0，保持登记未接（ai_multimodal 付费 key、akshare 代理池、db 监控、信号聚合唯一入口、性能基线、进度持久化、utils 三件套解耦）；不为接线而接线。
 - 重写 16 项：market_sentiment 假回退 0.65 修为 unavailable/None；ai_market_news 加 SSRF 防护；auto_ml_optimizer KFold 时序泄漏改 TimeSeriesSplit；wenhua 端点未验证明示（mock 合约本已返回空）；level2 保持标注未接入。其余（ai_alert/ai_kg/ai_rebalance/auto_training/indicator_dependency/master_init/start_production/3 dialog/universal_network/generate_ai_models）保持登记待重写，生产消费者 0。
+
+## 批次4 处理记录（2026-12-30）
+- 未接 9 项子集：performance_baseline 接本地基线文件比对（独立模块+测试+服务委托）；其余 8 项生产消费者仍 0，保持登记未接。
+- 重写 16 项子集：generate_ai_models/master_init 诚实标注+禁用入口（不删）；auto_training_pipeline 关 auto_deploy 默认+pickle fail-closed；其余保持登记待重写。
+- huobi 台账过期已修正（a8a77ce 已恢复）。

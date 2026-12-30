@@ -11,6 +11,7 @@ from loguru import logger
 - 任务历史记录
 """
 
+import os
 import time
 import json
 from typing import Dict, Any, Optional, List, Callable, Union
@@ -371,6 +372,7 @@ class TaskScheduler(QObject):
 
             # 更新任务状态
             self.tasks[task_id].status = TaskStatus.CANCELLED
+            self._save_tasks()
             self.task_cancelled.emit(task_id)
 
             logger.info(f"取消任务: {task_id}")
@@ -389,6 +391,7 @@ class TaskScheduler(QObject):
             task = self.tasks[task_id]
             if task.status == TaskStatus.PENDING:
                 task.status = TaskStatus.PAUSED
+                self._save_tasks()
 
                 # 取消定时器
                 if task_id in self.task_timers:
@@ -414,6 +417,7 @@ class TaskScheduler(QObject):
             if task.status == TaskStatus.PAUSED:
                 task.status = TaskStatus.PENDING
                 self._schedule_next_execution(task)
+                self._save_tasks()
 
                 logger.info(f"恢复任务: {task_id}")
                 return True
@@ -450,6 +454,7 @@ class TaskScheduler(QObject):
                 return False
 
             self.tasks[task.task_id] = task
+            self._save_tasks()  # 变更即落盘, 不等 5 分钟定时存
             self.task_added.emit(task.task_id)
 
             # 调度下次执行
@@ -523,7 +528,9 @@ class TaskScheduler(QObject):
             )
 
             task.executions.append(execution)
+            self._trim_executions()
             task.status = TaskStatus.RUNNING
+            self._save_tasks()  # RUNNING 落盘, 崩溃后可回收
             task.execution_count += 1
             task.last_execution_at = execution.start_time
 
@@ -547,6 +554,7 @@ class TaskScheduler(QObject):
 
             # 计算下次执行时间
             self._calculate_next_execution(task)
+            self._save_tasks()
 
             # 清理定时器
             if task_id in self.task_timers:
@@ -660,23 +668,77 @@ class TaskScheduler(QObject):
                     self.tasks[task.task_id] = task
 
                 logger.info(f"加载了 {len(self.tasks)} 个调度任务")
-
-                # 恢复待执行的任务
+                self._recover_running()
+                self._trim_executions()
                 self._resume_pending_tasks()
 
         except Exception as e:
             logger.error(f"加载调度任务失败: {e}")
 
+    # 执行历史限长: 每任务保留最近 N 条终态, RUNNING 不裁
+    _MAX_EXECUTIONS_PER_TASK = 50
+
+    def _recover_running(self):
+        """RUNNING 回收: 上次进程崩溃时在跑的执行不可能还在跑,
+        标 interrupted; 任务未达上限回 PENDING 立即重排
+        (at-least-once, 任务函数需幂等), 达上限标 FAILED。"""
+        now = datetime.now()
+        for task in self.tasks.values():
+            interrupted = False
+            for execution in task.executions:
+                if execution.status == TaskStatus.RUNNING:
+                    execution.status = TaskStatus.FAILED
+                    execution.end_time = now.isoformat()
+                    execution.error_message = (
+                        'interrupted by restart; rescheduled')
+                    interrupted = True
+            if interrupted or task.status == TaskStatus.RUNNING:
+                if (task.max_executions
+                        and task.execution_count >= task.max_executions):
+                    task.status = TaskStatus.FAILED
+                else:
+                    task.status = TaskStatus.PENDING
+                    task.next_execution_at = now.isoformat()
+
+    def _trim_executions(self):
+        for task in self.tasks.values():
+            finished = [e for e in task.executions
+                        if e.status != TaskStatus.RUNNING]
+            if len(finished) <= self._MAX_EXECUTIONS_PER_TASK:
+                continue
+            keep = {id(e) for e in
+                    finished[-self._MAX_EXECUTIONS_PER_TASK:]}
+            task.executions = [
+                e for e in task.executions
+                if e.status == TaskStatus.RUNNING or id(e) in keep]
+
     def _save_tasks(self):
         """保存任务到文件"""
         try:
+            self._trim_executions()
             data = {
                 'tasks': [task.to_dict() for task in self.tasks.values()],
                 'saved_at': datetime.now().isoformat()
             }
-
-            with open(self.storage_path, 'w', encoding='utf-8') as f:
-                json.dump(data, f, ensure_ascii=False, indent=2)
+            # 原子写: 同目录临时文件 + fsync + os.replace,
+            # 崩溃不写坏原文件 (旧: 直接覆盖, 半写即全丢)
+            import tempfile
+            directory = str(self.storage_path.parent)
+            os.makedirs(directory, exist_ok=True)
+            fd, tmp_path = tempfile.mkstemp(
+                dir=directory, prefix='.tasks-', suffix='.tmp')
+            try:
+                with os.fdopen(fd, 'w', encoding='utf-8') as f:
+                    json.dump(data, f, ensure_ascii=False, indent=2)
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(tmp_path, self.storage_path)
+            except BaseException:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+                raise
 
         except Exception as e:
             logger.error(f"保存调度任务失败: {e}")

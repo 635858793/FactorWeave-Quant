@@ -43,7 +43,11 @@ def optimize_features_with_pca(X, variance_threshold=0.95):
 
     return X_pca, pca
 
-def enhanced_feature_selection(X, y):
+def enhanced_feature_selection(X, y, label_horizon=1):
+    # WARNING: scores below fit on the FULL sample passed in. Calling
+    # this on train+test and then evaluating on test leaks feature
+    # selection into the evaluation. Call on the training segment
+    # only. Stability CV uses a purge gap for the label horizon.
     """
     增强型特征选择
 
@@ -145,7 +149,10 @@ def enhanced_feature_selection(X, y):
         stability_scores = np.zeros(X_values.shape[1])
 
         # 使用交叉验证进行稳定性分析
-        cv = TimeSeriesSplit(n_splits=5)  # time-ordered, no shuffle leakage
+        # purge gap: train labels read horizon+1 bars ahead
+        cv = TimeSeriesSplit(n_splits=5,
+                             gap=int(label_horizon) + 1
+                             if label_horizon else 0)
 
         # 定义每次迭代计算特征稳定性的函数
         def compute_stability_iteration(i):

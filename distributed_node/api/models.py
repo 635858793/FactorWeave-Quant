@@ -4,10 +4,41 @@ API数据模型定义
 使用Pydantic进行数据验证和序列化
 """
 
+import json
 from typing import Dict, Any, Optional, List
 from datetime import datetime
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from enum import Enum
+
+# 节点资源上限 (R8): 单任务入参封顶, 防超大 task_data / symbols / timeout 占满节点。
+# executor 侧复用同一组常量做纵深校验 (本地 fallback 不经 HTTP 模型)。
+MAX_TASK_DATA_BYTES = 1_000_000
+MAX_SYMBOLS = 10_000
+MAX_SYMBOL_LEN = 32
+MAX_TIMEOUT_SECONDS = 3600
+MAX_TASK_ID_LEN = 256
+
+
+def validate_task_data_caps(task_data: Any) -> Dict[str, Any]:
+    """校验 task_data 资源上限, 超限抛 ValueError。HTTP 模型与 executor 共用。"""
+    if not isinstance(task_data, dict):
+        raise ValueError("task_data must be an object")
+    try:
+        size = len(json.dumps(task_data, ensure_ascii=False, default=str).encode("utf-8"))
+    except (TypeError, ValueError) as e:
+        raise ValueError(f"task_data not serializable: {e}") from e
+    if size > MAX_TASK_DATA_BYTES:
+        raise ValueError(f"task_data too large: {size} > {MAX_TASK_DATA_BYTES} bytes")
+    symbols = task_data.get("symbols")
+    if symbols is not None:
+        if not isinstance(symbols, (list, tuple)):
+            raise ValueError("symbols must be a list")
+        if len(symbols) > MAX_SYMBOLS:
+            raise ValueError(f"too many symbols: {len(symbols)} > {MAX_SYMBOLS}")
+        for sym in symbols:
+            if not isinstance(sym, str) or not sym or len(sym) > MAX_SYMBOL_LEN:
+                raise ValueError(f"invalid symbol: {sym!r}")
+    return task_data
 
 
 class TaskStatus(str, Enum):
@@ -30,11 +61,16 @@ class TaskType(str, Enum):
 
 class TaskRequest(BaseModel):
     """任务请求"""
-    task_id: str = Field(..., description="任务ID")
+    task_id: str = Field(..., min_length=1, max_length=MAX_TASK_ID_LEN, description="任务ID")
     task_type: TaskType = Field(..., description="任务类型")
     task_data: Dict[str, Any] = Field(default_factory=dict, description="任务数据")
     priority: int = Field(default=5, ge=1, le=10, description="任务优先级（1-10）")
-    timeout: int = Field(default=300, ge=10, description="任务超时时间（秒）")
+    timeout: int = Field(default=300, ge=1, le=MAX_TIMEOUT_SECONDS, description="任务超时时间（秒）")
+
+    @field_validator("task_data")
+    @classmethod
+    def _cap_task_data(cls, v):
+        return validate_task_data_caps(v)
 
     class Config:
         json_schema_extra = {

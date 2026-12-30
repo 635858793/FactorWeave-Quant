@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-XTP交易接口实现
-
-XTP（迅投）是专业的证券交易接口，支持A股、港股、美股等市场。
+XTP交易接口实现 —— 批次4 诚实标注: 本模块无真实 XTP SDK 接入,
+connect/login/submit 均为本地模拟, 绝不冒充实盘。身份契约
+is_simulated=True, 模式闸门在 live 模式一律拒绝本接口; 模拟单号
+统一 SIM- 前缀, 结果 status=SIMULATED。真实 XTP 接入走
+xtp_pro_trading_interface 的 SDK 路径 (且须真实会话建立后才转实盘身份)。
 """
 
 from typing import Dict, Optional
@@ -15,7 +17,12 @@ from core.trading.trading_types import ExecutionResult, ExecutionStatus, Trading
 
 
 class XTPTradingInterface(TradingInterface):
-    """XTP交易接口"""
+    """XTP交易接口 (无 SDK, 纯模拟, 见模块 docstring)"""
+
+    is_simulated = True
+    is_real_broker = False
+    _is_mock_interface = True
+    _simulation_mode = True
 
     def __init__(self, account_id: str = None, password: str = None, server_address: str = None):
         """
@@ -47,14 +54,14 @@ class XTPTradingInterface(TradingInterface):
             logger.info("正在连接XTP服务器...")
 
             if not self.server_address:
-                logger.warning("XTP服务器地址未配置，使用模拟模式")
+                logger.warning("XTP无真实SDK接入, 本地模拟连接（未真实连接券商）")
                 self._connected = True
                 return True
 
-            logger.info(f"连接XTP服务器: {self.server_address}")
+            logger.warning(f"XTP无真实SDK接入, 忽略服务器地址 {self.server_address}, 本地模拟连接")
 
             self._connected = True
-            logger.info("XTP服务器连接成功")
+            logger.warning("XTP模拟连接建立（未真实连接券商）")
             return True
 
         except Exception as e:
@@ -77,14 +84,14 @@ class XTPTradingInterface(TradingInterface):
                 return False
 
             if not self.account_id or not self.password:
-                logger.warning("XTP账户信息未配置，使用模拟模式")
+                logger.warning("XTP无真实SDK接入, 本地模拟登录（未真实登录券商）")
                 self._logged_in = True
                 return True
 
-            logger.info(f"登录XTP账户: {self.account_id}")
+            logger.warning(f"XTP模拟登录: {self.account_id}（未真实登录券商）")
 
             self._logged_in = True
-            logger.info("XTP账户登录成功")
+            logger.warning("XTP模拟登录完成（未真实登录券商）")
             return True
 
         except Exception as e:
@@ -142,13 +149,15 @@ class XTPTradingInterface(TradingInterface):
             # 保存订单
             self._orders[order.order_id] = order
 
-            logger.info(f"XTP订单提交成功: {order.order_id} -> {exchange_order_id}")
+            logger.warning(f"XTP模拟报单（未真实下单）: {order.order_id} -> {exchange_order_id}")
 
             return ExecutionResult(
                 order_id=order.order_id,
-                status=ExecutionStatus.SUCCESS,
-                message="订单提交成功",
-                exchange_order_id=exchange_order_id
+                status=ExecutionStatus.SIMULATED,
+                message="模拟报单（XTP无真实SDK接入, 未真实下单）",
+                exchange_order_id=exchange_order_id,
+                simulated=True,
+                details={"operation": "submit", "simulated": True},
             )
 
         except Exception as e:
@@ -183,11 +192,13 @@ class XTPTradingInterface(TradingInterface):
                 )
 
             if order_id in self._orders:
-                logger.info(f"XTP订单取消成功: {order_id}")
+                logger.warning(f"XTP模拟撤单（未真实撤单）: {order_id}")
                 return ExecutionResult(
                     order_id=order_id,
-                    status=ExecutionStatus.SUCCESS,
-                    message="订单取消成功"
+                    status=ExecutionStatus.SIMULATED,
+                    message="模拟撤单（未真实下单/撤单）",
+                    simulated=True,
+                    details={"operation": "cancel", "simulated": True},
                 )
             else:
                 return ExecutionResult(
@@ -233,9 +244,11 @@ class XTPTradingInterface(TradingInterface):
                 logger.debug(f"XTP订单状态: {order_id} -> {order.order_status.value}")
                 return ExecutionResult(
                     order_id=order_id,
-                    status=ExecutionStatus.SUCCESS,
-                    message="查询成功",
-                    details={'order_status': order.order_status.value}
+                    status=ExecutionStatus.SIMULATED,
+                    message="模拟查询（本地记录, 非券商回报）",
+                    simulated=True,
+                    details={'order_status': order.order_status.value,
+                             'operation': 'query', 'simulated': True}
                 )
             else:
                 return ExecutionResult(
@@ -266,7 +279,7 @@ class XTPTradingInterface(TradingInterface):
         """
         import time
         timestamp = int(time.time() * 1000)
-        return f"XTP{timestamp}{order.order_id[-8:]}"
+        return f"SIM-XTP{timestamp}{order.order_id[-8:]}"
 
     def query_fund_info(self, account_id: str):
         try:
@@ -280,11 +293,14 @@ class XTPTradingInterface(TradingInterface):
 
             try:
                 from core.trading.account_manager import AccountManager
-                from core.services.service_container import ServiceContainer
-                from core.events.event_bus import EventBus
+                # 真实容器在 core.containers（原 core.services.service_container
+                # 不存在，此路径此前永远 ImportError）；用全局容器而非新建空
+                # 容器——新建的 resolve(EventBus) 必抛未注册。
+                from core.containers import get_service_container
+                from core.events.event_bus import EventBus, get_event_bus
 
-                service_container = ServiceContainer()
-                event_bus = service_container.resolve(EventBus)
+                service_container = get_service_container()
+                event_bus = service_container.try_resolve(EventBus) or get_event_bus()
                 account_manager = AccountManager(service_container, event_bus)
 
                 fund_info = account_manager.get_fund_info(account_id)
@@ -335,11 +351,14 @@ class XTPTradingInterface(TradingInterface):
 
             try:
                 from core.trading.account_manager import AccountManager
-                from core.services.service_container import ServiceContainer
-                from core.events.event_bus import EventBus
+                # 真实容器在 core.containers（原 core.services.service_container
+                # 不存在，此路径此前永远 ImportError）；用全局容器而非新建空
+                # 容器——新建的 resolve(EventBus) 必抛未注册。
+                from core.containers import get_service_container
+                from core.events.event_bus import EventBus, get_event_bus
 
-                service_container = ServiceContainer()
-                event_bus = service_container.resolve(EventBus)
+                service_container = get_service_container()
+                event_bus = service_container.try_resolve(EventBus) or get_event_bus()
                 account_manager = AccountManager(service_container, event_bus)
 
                 positions = account_manager.get_account_positions(account_id)

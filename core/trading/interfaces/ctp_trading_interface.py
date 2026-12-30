@@ -95,6 +95,11 @@ class TradingApi(CtpbeeApi if CTP_AVAILABLE else object):
 class CTPTradingInterface(TradingInterface):
     """CTP交易接口 - 基于ctpbee实现"""
 
+    # 批次4 身份契约: 真实券商接口 (ctpbee 缺失时 connect/login 失败,
+    # 不模拟; use_simulation 仅指 SimNow 仿真柜台, 仍是真实报单通道)
+    is_simulated = False
+    is_real_broker = True
+
     def __init__(self, config: CTPConfig = None, event_bus: EventBus = None):
         """
         初始化CTP交易接口
@@ -368,13 +373,27 @@ class CTPTradingInterface(TradingInterface):
                     else:
                         logger.debug(f"CTP下单未返回字符串订单号({ctpbee_order_id!r}), 跳过交易所映射: {order.order_id}")
 
-                logger.info(f"CTP订单提交成功: {order.order_id}")
-
+                # 批次4: 无字符串单号不得 SUCCESS (此前 exchange_order_id
+                # 可为 None 仍报成功); 结果未知待回报, 禁止重复报单
+                if isinstance(ctpbee_order_id, str) and ctpbee_order_id.strip() \
+                        and ctpbee_order_id.strip() != "0":
+                    logger.info(f"CTP订单提交成功: {order.order_id}")
+                    return ExecutionResult(
+                        order_id=order.order_id,
+                        status=ExecutionStatus.SUCCESS,
+                        message="订单提交成功",
+                        exchange_order_id=ctpbee_order_id,
+                        details={"operation": "submit"},
+                    )
+                logger.warning(
+                    f"CTP报单已发出但无券商单号, 结果未知: {order.order_id}")
                 return ExecutionResult(
                     order_id=order.order_id,
-                    status=ExecutionStatus.SUCCESS,
-                    message="订单提交成功",
-                    exchange_order_id=ctpbee_order_id if isinstance(ctpbee_order_id, str) else None
+                    status=ExecutionStatus.UNKNOWN,
+                    message="报单已发出但未取得券商单号, 结果未知, 待回报确认",
+                    exchange_order_id=None,
+                    error_code="NO_EXCHANGE_ORDER_ID",
+                    details={"operation": "submit"},
                 )
 
             except Exception as e:

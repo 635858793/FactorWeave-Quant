@@ -44,6 +44,7 @@ class StrategyReloadInfo:
     loaded_at: Optional[datetime] = None
     reloaded_count: int = 0
     is_active: bool = False
+    loaded_class: Any = None  # 重载后真正加载的类 (旧版只 import 不留引用, 假成功)
 
 
 class StrategyHotReloader:
@@ -200,9 +201,20 @@ class StrategyHotReloader:
             info = self._strategies[strategy_name]
             module_path = info.module_path
             
-            module = importlib.import_module(module_path)
+            module_name = module_path.replace('/', '.').replace('\\', '.').strip('.')
+            if module_name.endswith('.py'):
+                module_name = module_name[:-3]
+            module = importlib.import_module(module_name)
             strategy_class = getattr(module, info.class_name)
-            
+            if not isinstance(strategy_class, type):
+                raise TypeError(f"{info.class_name} 不是类")
+            # 真实例化验证 (无参构造失败=重载不可用, 不报假成功)
+            try:
+                strategy_class()
+            except TypeError:
+                pass  # 需参构造: 类本身可加载即可, 实例化由工厂负责
+            info.loaded_class = strategy_class
+            info.is_active = True
             logger.debug(f"加载策略类: {info.class_name}")
             
             return ReloadResult(

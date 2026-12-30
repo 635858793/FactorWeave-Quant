@@ -77,7 +77,9 @@ class Order:
     account_id: str = "default"
     tags: List[str] = field(default_factory=list)
     metadata: Dict[str, Any] = field(default_factory=dict)
-    
+    # 批次4 幂等键: 同账户同 client_order_id 重试返回原订单不重复创建
+    client_order_id: Optional[str] = None
+
     contract_multiplier: int = 1
     margin_ratio: float = 0.0
     strike_price: Optional[float] = None
@@ -148,7 +150,9 @@ class Order:
             'user_id': self.user_id,
             'account_id': self.account_id,
             'tags': self.tags,
-            'metadata': self.metadata,
+            'metadata': {**self.metadata,
+                         **({'client_order_id': self.client_order_id}
+                            if self.client_order_id else {})},
             'contract_multiplier': self.contract_multiplier,
             'margin_ratio': self.margin_ratio,
             'strike_price': self.strike_price,
@@ -196,6 +200,9 @@ class Order:
             account_id=data.get('account_id', 'default'),
             tags=data.get('tags', []),
             metadata=cls._parse_metadata(data.get('metadata', '{}')),
+            client_order_id=(data.get('client_order_id')
+                             or cls._parse_metadata(
+                                 data.get('metadata', '{}')).get('client_order_id')),
             contract_multiplier=data.get('contract_multiplier', 1),
             margin_ratio=data.get('margin_ratio', 0.0),
             strike_price=data.get('strike_price'),
@@ -219,7 +226,8 @@ class OrderRequest:
     account_id: str = "default"
     tags: List[str] = field(default_factory=list)
     metadata: Dict[str, Any] = field(default_factory=dict)
-    
+    client_order_id: Optional[str] = None
+
     contract_multiplier: int = 1
     margin_ratio: float = 0.0
     strike_price: Optional[float] = None

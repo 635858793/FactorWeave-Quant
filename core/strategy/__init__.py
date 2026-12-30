@@ -377,7 +377,7 @@ __all__ = [
     # 核心类
     'BaseStrategy', 'StrategySignal', 'StrategyParameter', 'StrategyType', 'SignalType',
     'StrategyRegistry', 'StrategyEngine', 'StrategyFactory',
-    'StrategyParameterManager', 'ParameterValidator', 'StrategyPerformanceEvaluator',
+    'StrategyParameterManager', 'ParameterValidator',
     'StrategyLifecycleManager', 'StrategyDatabaseManager',
 
     # 装饰器

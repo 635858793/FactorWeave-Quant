@@ -77,6 +77,7 @@ class SlippageAnalysis:
     negative_slippage_count: int
     avg_positive_slippage: float
     avg_negative_slippage: float
+    avg_abs_slippage: float = 0.0
 
     def to_dict(self) -> Dict[str, Any]:
         """转换为字典"""
@@ -89,7 +90,8 @@ class SlippageAnalysis:
             'positive_slippage_count': self.positive_slippage_count,
             'negative_slippage_count': self.negative_slippage_count,
             'avg_positive_slippage': self.avg_positive_slippage,
-            'avg_negative_slippage': self.avg_negative_slippage
+            'avg_negative_slippage': self.avg_negative_slippage,
+            'avg_abs_slippage': self.avg_abs_slippage
         }
 
 
@@ -104,7 +106,7 @@ class VolumeAnalysis:
     volume_std: float
     buy_volume: int
     sell_volume: int
-    buy_sell_ratio: float
+    buy_sell_ratio: Optional[float]
 
     def to_dict(self) -> Dict[str, Any]:
         """转换为字典"""
@@ -175,7 +177,7 @@ class OrderAnalyzer:
                 start_time, end_time = self._get_period_range(period)
 
             # 2. 查询订单
-            query = OrderQuery(limit=10000)
+            query = OrderQuery(limit=10000,start_time=start_time,end_time=end_time)
             orders = self.repository.query_orders(query)
 
             # 3. 过滤时间范围内的订单
@@ -204,7 +206,7 @@ class OrderAnalyzer:
             avg_execution_time = statistics.mean(execution_times) if execution_times else 0
 
             # 7. 计算平均成交比例
-            fill_ratios = [o.fill_ratio for o in period_orders if o.filled_quantity > 0]
+            fill_ratios = [o.fill_ratio for o in period_orders]
             avg_fill_ratio = statistics.mean(fill_ratios) if fill_ratios else 0
 
             # 8. 计算订单价值
@@ -213,7 +215,7 @@ class OrderAnalyzer:
             total_commission = sum(o.commission for o in period_orders)
 
             avg_order_value = total_value / total_orders if total_orders > 0 else 0
-            avg_fill_value = filled_value / filled_orders if filled_orders > 0 else 0
+            _n=len([o for o in period_orders if o.filled_quantity>0]); avg_fill_value = filled_value/_n if _n else 0
 
             # 9. 生成分析结果
             analysis = OrderExecutionAnalysis(
@@ -236,8 +238,7 @@ class OrderAnalyzer:
             return analysis
 
         except Exception as e:
-            logger.error(f"分析订单执行异常: {e}")
-            return self._empty_execution_analysis(period.value)
+            logger.error(f"分析订单执行异常: {e}"); raise
 
     def analyze_slippage(self, period: AnalysisPeriod = AnalysisPeriod.DAY,
                        start_time: Optional[datetime] = None,
@@ -253,7 +254,7 @@ class OrderAnalyzer:
                 start_time, end_time = self._get_period_range(period)
 
             # 2. 查询已成交订单
-            query = OrderQuery(order_status=OrderStatus.FILLED, limit=10000)
+            query = OrderQuery(limit=10000,start_time=start_time,end_time=end_time)
             orders = self.repository.query_orders(query)
 
             # 3. 过滤时间范围内的订单
@@ -264,11 +265,10 @@ class OrderAnalyzer:
                 return self._empty_slippage_analysis(period.value)
 
             # 4. 计算滑点（假设滑点 = (成交价格 - 订单价格) / 订单价格）
-            slippages = [
-                (order.filled_price - order.order_price) / order.order_price
-                for order in period_orders
-                if order.order_price > 0 and order.filled_price > 0
-            ]
+            def _slip(o):
+                raw=(o.filled_price-o.order_price)/o.order_price
+                return raw if o.order_type==OrderType.BUY else -raw  # 正=不利滑点
+            slippages=[_slip(o) for o in period_orders if o.filled_quantity>0 and o.order_price>0 and o.filled_price>0]
 
             if not slippages:
                 logger.warning("没有可计算的滑点数据")
@@ -300,15 +300,15 @@ class OrderAnalyzer:
                 positive_slippage_count=positive_slippage_count,
                 negative_slippage_count=negative_slippage_count,
                 avg_positive_slippage=avg_positive_slippage,
-                avg_negative_slippage=avg_negative_slippage
+                avg_negative_slippage=avg_negative_slippage,
+                avg_abs_slippage=statistics.mean([abs(x) for x in slippages])
             )
 
             logger.info(f"滑点分析完成: {analysis.to_dict()}")
             return analysis
 
         except Exception as e:
-            logger.error(f"分析滑点异常: {e}")
-            return self._empty_slippage_analysis(period.value)
+            logger.error(f"分析滑点异常: {e}"); raise
 
     def analyze_volume(self, period: AnalysisPeriod = AnalysisPeriod.DAY,
                     start_time: Optional[datetime] = None,
@@ -324,7 +324,7 @@ class OrderAnalyzer:
                 start_time, end_time = self._get_period_range(period)
 
             # 2. 查询订单
-            query = OrderQuery(limit=10000)
+            query = OrderQuery(limit=10000,start_time=start_time,end_time=end_time)
             orders = self.repository.query_orders(query)
 
             # 3. 过滤时间范围内的订单
@@ -335,7 +335,7 @@ class OrderAnalyzer:
                 return self._empty_volume_analysis(period.value)
 
             # 4. 统计成交量
-            volumes = [o.order_quantity for o in period_orders]
+            volumes = [o.filled_quantity for o in period_orders]
             total_volume = sum(volumes)
 
             # 5. 计算成交量统计
@@ -348,11 +348,11 @@ class OrderAnalyzer:
             buy_orders = [o for o in period_orders if o.order_type == OrderType.BUY]
             sell_orders = [o for o in period_orders if o.order_type == OrderType.SELL]
 
-            buy_volume = sum(o.order_quantity for o in buy_orders)
-            sell_volume = sum(o.order_quantity for o in sell_orders)
+            buy_volume = sum(o.filled_quantity for o in buy_orders)
+            sell_volume = sum(o.filled_quantity for o in sell_orders)
 
             # 7. 计算买卖比例
-            buy_sell_ratio = buy_volume / sell_volume if sell_volume > 0 else float('inf')
+            buy_sell_ratio = buy_volume/sell_volume if sell_volume>0 else (None if buy_volume>0 else 0)
 
             # 8. 生成分析结果
             analysis = VolumeAnalysis(
@@ -371,8 +371,7 @@ class OrderAnalyzer:
             return analysis
 
         except Exception as e:
-            logger.error(f"分析成交量异常: {e}")
-            return self._empty_volume_analysis(period.value)
+            logger.error(f"分析成交量异常: {e}"); raise
 
     def analyze_order_efficiency(self, period: AnalysisPeriod = AnalysisPeriod.DAY,
                               start_time: Optional[datetime] = None,
@@ -385,6 +384,8 @@ class OrderAnalyzer:
 
             # 1. 获取订单执行分析
             execution_analysis = self.analyze_order_execution(period, start_time, end_time)
+            if execution_analysis.total_orders==0:
+                return self._empty_efficiency_analysis(period.value)
 
             # 2. 获取滑点分析
             slippage_analysis = self.analyze_slippage(period, start_time, end_time)
@@ -393,7 +394,7 @@ class OrderAnalyzer:
             fill_efficiency = execution_analysis.fill_rate
 
             # 4. 计算成本效率（基于滑点）
-            cost_efficiency = max(0, 1 - abs(slippage_analysis.avg_slippage) * 10)
+            cost_efficiency = max(0, 1 - slippage_analysis.avg_abs_slippage * 10)
 
             # 5. 计算时间效率（基于平均执行时间）
             time_efficiency = max(0, 1 - execution_analysis.avg_execution_time / 300)
@@ -429,8 +430,7 @@ class OrderAnalyzer:
             return analysis
 
         except Exception as e:
-            logger.error(f"分析订单效率异常: {e}")
-            return self._empty_efficiency_analysis(period.value)
+            logger.error(f"分析订单效率异常: {e}"); raise
 
     def generate_comprehensive_report(self, period: AnalysisPeriod = AnalysisPeriod.DAY) -> Dict[str, Any]:
         """生成综合分析报告"""
@@ -447,6 +447,7 @@ class OrderAnalyzer:
 
             # 2. 生成综合报告
             report = {
+                'success': True,
                 'report_time': datetime.now().isoformat(),
                 'period': period.value,
                 'execution_analysis': execution_analysis.to_dict(),
@@ -472,7 +473,7 @@ class OrderAnalyzer:
 
         except Exception as e:
             logger.error(f"生成综合分析报告异常: {e}")
-            return {}
+            return {'success':False,'error':str(e)}
 
     def _get_period_range(self, period: AnalysisPeriod) -> Tuple[datetime, datetime]:
         """获取时间范围"""
@@ -589,7 +590,7 @@ class OrderAnalyzer:
                 start_time, end_time = self._get_period_range(period)
 
             # 2. 查询订单
-            query = OrderQuery(limit=10000)
+            query = OrderQuery(limit=10000,start_time=start_time,end_time=end_time)
             orders = self.repository.query_orders(query)
 
             # 3. 过滤时间范围内的订单
@@ -645,7 +646,7 @@ class OrderAnalyzer:
         total_commission = sum(o.commission for o in orders)
 
         avg_order_value = total_value / total_orders if total_orders > 0 else 0
-        avg_fill_value = filled_value / filled_orders if filled_orders > 0 else 0
+        _n=len([o for o in period_orders if o.filled_quantity>0]); avg_fill_value = filled_value/_n if _n else 0
 
         return OrderExecutionAnalysis(
             period=period,
@@ -746,6 +747,7 @@ class OrderAnalyzer:
 
             # 4. 生成综合报告
             report = {
+                'success': True,
                 'report_time': datetime.now().isoformat(),
                 'period': period.value,
                 'overall_analysis': {
@@ -1486,7 +1488,7 @@ class OrderAnalyzer:
             start_time, end_time = self._get_period_range(period)
 
             # 2. 查询订单
-            query = OrderQuery(limit=10000)
+            query = OrderQuery(limit=10000,start_time=start_time,end_time=end_time)
             orders = self.repository.query_orders(query)
 
             # 3. 过滤时间范围内的订单
@@ -1661,7 +1663,7 @@ class OrderAnalyzer:
             logger.info("开始预测订单成交概率")
 
             # 1. 获取历史订单数据
-            query = OrderQuery(limit=10000)
+            query = OrderQuery(limit=10000,start_time=start_time,end_time=end_time)
             orders = self.repository.query_orders(query)
 
             # 2. 筛选相似订单

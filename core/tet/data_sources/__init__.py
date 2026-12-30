@@ -1,23 +1,12 @@
 """
-TET数据源统一管理模块
-
-提供标准化的数据源接口、适配器和提供商实现
+TET数据源统一管理模块（未实现骨架，见 core/tet/__init__.py）
 """
+# 未实现骨架：原 try/except 悬空 import（目标模块从未存在）已移除，
+# 导出名保留为 None 以兼容既有引用，调用方须判 None，不得冒充可用。
 
-try:
-    from .base.tet_data_source_interface import ITETDataSource
-except ImportError:
-    ITETDataSource = None
-
-try:
-    from .base.tet_adapter_base import TETAdapterBase
-except ImportError:
-    TETAdapterBase = None
-
-try:
-    from .registry.tet_provider_registry import TETProviderRegistry
-except ImportError:
-    TETProviderRegistry = None
+ITETDataSource = None
+TETAdapterBase = None
+TETProviderRegistry = None
 
 __all__ = [
     'ITETDataSource',

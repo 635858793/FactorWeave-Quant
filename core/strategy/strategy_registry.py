@@ -602,6 +602,8 @@ class StrategyRegistry:
                 return None
 
             # 解析类路径
+            from core.strategy.strategy_database import is_allowed_class_path
+            if not is_allowed_class_path(class_path): return None
             module_name, class_name = class_path.rsplit('.', 1)
 
             # 导入模块和类
