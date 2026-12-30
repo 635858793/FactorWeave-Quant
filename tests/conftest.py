@@ -49,10 +49,9 @@ _GUI_MOCK_MODULES = [
     # 导入 ('gui.widgets' is not a package), 致 strategy_components/ui_improvements
     # 等约98条旧测试假失败。offscreen 下真实模块可导入; 确有硬崩溃的子模块
     # 应单点 mock 并注明, 不再整包 mock。
-    'gui.widgets.backtest_widget',
     'gui.widgets.trading_panel',
-    # R4: order_book_widget offscreen 真实可导入, 移除 mock (mock 致 level2 面板 addWidget MagicMock 假 error)
-    'gui.widgets.performance.tabs',
+    # R4: order_book_widget offscreen 真实可导入, 移除 mock
+    # 1000轮2批次1: backtest_widget/performance.tabs/main_window_coordinator 真实可导入, 移除 mock (mock 致假通过测试 return False 被掩盖)
     'core.ui',
     'core.ui.panels',
     'core.ui.panels.base_panel',
@@ -61,7 +60,6 @@ _GUI_MOCK_MODULES = [
     'core.ui.panels.right_panel',
     'core.ui.panels.bottom_panel',
     'core.ui.widgets',
-    'core.coordinators.main_window_coordinator',
 ]
 
 for _mod in _QT_MOCK_MODULES + _GUI_MOCK_MODULES:
@@ -460,3 +458,23 @@ def _qapp_session():
         return
     app = QApplication.instance() or QApplication([])
     yield app
+
+
+# 1000轮2批次1: 旧测试以 return True/False 表成败, pytest 忽略返回值致假通过。
+# 钩子将 return False 判为失败; 异步测试让行给 asyncio 插件/默认处理。
+import inspect as _inspect
+
+
+def pytest_pyfunc_call(pyfuncitem):
+    testfunction = pyfuncitem.obj
+    if _inspect.iscoroutinefunction(testfunction):
+        return None
+    funcargs = pyfuncitem.funcargs
+    testargs = {arg: funcargs[arg] for arg in pyfuncitem._fixtureinfo.argnames}
+    result = testfunction(**testargs)
+    if result is not None and result is not True:
+        # return False/0/元组/dict/数值 都是旧打印式判定, pytest 忽略即假通过
+        raise AssertionError(
+            f"{pyfuncitem.nodeid}: test returned {result!r} "
+            "(legacy print-style check; use assert)")
+    return True

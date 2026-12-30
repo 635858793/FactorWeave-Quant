@@ -47,7 +47,7 @@ class LoguruExceptionHandler:
             enqueue=True,
             serialize=True,  # 启用JSON序列化以便后续分析
             backtrace=True,
-            diagnose=True,
+            diagnose=False,  # diagnose 会把栈帧变量(含密钥)写进日志
             catch=True
         )
 

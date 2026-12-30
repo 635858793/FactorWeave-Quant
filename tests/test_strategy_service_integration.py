@@ -219,7 +219,7 @@ class TestConcurrencyConfiguration(unittest.TestCase):
                         self.assertGreater(service._max_concurrent_optimizations, 0)
                         logger.info(f"最大并发回测数: {service._max_concurrent_backtests}")
                         logger.info(f"最大并发优化数: {service._max_concurrent_optimizations}")
-        except Exception as e:
+        except (ImportError, AttributeError) as e:
             self.skipTest(f"Concurrent configuration not available: {e}")
 
     def test_system_resource_detection(self):
@@ -258,7 +258,7 @@ class TestTimeoutConfiguration(unittest.TestCase):
             self.assertEqual(optimization_timeout, 600)
             logger.info(f"回测超时: {backtest_timeout}秒")
             logger.info(f"优化超时: {optimization_timeout}秒")
-        except Exception as e:
+        except (ImportError, AttributeError) as e:
             self.skipTest(f"Timeout configuration not available: {e}")
 
     def test_timeout_config_validation(self):
@@ -288,7 +288,7 @@ class TestPluginTypes(unittest.TestCase):
             self.assertIsInstance(plugin_types, list)
             if plugin_types:
                 logger.info(f"可用插件类型: {', '.join(plugin_types)}")
-        except Exception as e:
+        except (ImportError, AttributeError) as e:
             self.skipTest(f"Plugin types not available: {e}")
 
     def test_plugin_info_retrieval(self):
@@ -300,7 +300,7 @@ class TestPluginTypes(unittest.TestCase):
 
             custom_info = service.get_strategy_info('custom')
             logger.info(f"Custom plugin info: {custom_info}")
-        except Exception as e:
+        except (ImportError, AttributeError) as e:
             self.skipTest(f"Plugin info not available: {e}")
 
 
@@ -319,9 +319,9 @@ class TestStrategyConfigStorage(unittest.TestCase):
             service = StrategyService()
             configs = service.get_all_strategy_configs()
 
-            self.assertIsInstance(configs, dict)
+            self.assertIsInstance(configs, list)
             logger.info(f"当前策略配置数量: {len(configs)}")
-        except Exception as e:
+        except (ImportError, AttributeError) as e:
             self.skipTest(f"Strategy config storage not available: {e}")
 
     def test_strategy_config_persistence(self):
@@ -338,8 +338,8 @@ class TestStrategyConfigStorage(unittest.TestCase):
             )
 
             configs = service.get_all_strategy_configs()
-            self.assertIsInstance(configs, dict)
-        except Exception as e:
+            self.assertIsInstance(configs, list)
+        except (ImportError, AttributeError) as e:
             self.skipTest(f"Strategy config persistence not available: {e}")
 
 
@@ -360,7 +360,7 @@ class TestBacktestTaskManagement(unittest.TestCase):
 
             self.assertIsInstance(tasks, dict)
             logger.info(f"当前回测任务数量: {len(tasks)}")
-        except Exception as e:
+        except (ImportError, AttributeError) as e:
             self.skipTest(f"Backtest task management not available: {e}")
 
     def test_backtest_status_retrieval(self):
@@ -375,7 +375,7 @@ class TestBacktestTaskManagement(unittest.TestCase):
                 logger.info("不存在的任务返回None，符合预期")
             else:
                 self.assertIsInstance(status, dict)
-        except Exception as e:
+        except (ImportError, AttributeError) as e:
             self.skipTest(f"Backtest status not available: {e}")
 
 
@@ -401,7 +401,7 @@ class TestIntegrationComplete(unittest.TestCase):
             logger.info("StrategyService初始化成功")
             logger.info(f"插件工厂数量: {len(service._plugin_factories)}")
             logger.info(f"策略配置数量: {len(service._strategy_configs)}")
-        except Exception as e:
+        except (ImportError, AttributeError) as e:
             self.skipTest(f"Service initialization not available: {e}")
 
     def test_ui_service_integration(self):
@@ -416,11 +416,11 @@ class TestIntegrationComplete(unittest.TestCase):
             backtest_tasks = service.get_all_backtest_tasks()
 
             self.assertIsInstance(plugin_types, list)
-            self.assertIsInstance(configs, dict)
+            self.assertIsInstance(configs, list)
             self.assertIsInstance(backtest_tasks, dict)
 
             logger.info("UI→Service→Database集成正常")
-        except Exception as e:
+        except (ImportError, AttributeError) as e:
             self.skipTest(f"UI service integration not available: {e}")
 
 
@@ -442,7 +442,7 @@ class TestAsyncBacktestE2E(unittest.TestCase):
             self.assertTrue(callable(getattr(service, 'run_backtest', None)))
 
             logger.info("run_backtest方法存在且可调用")
-        except Exception as e:
+        except (ImportError, AttributeError) as e:
             self.skipTest(f"Backtest method not available: {e}")
 
     def test_backtest_task_tracking(self):
@@ -463,7 +463,7 @@ class TestAsyncBacktestE2E(unittest.TestCase):
                 logger.info(f"回测任务状态: {status.get('status')}")
             else:
                 logger.info("当前无回测任务，符合预期")
-        except Exception as e:
+        except (ImportError, AttributeError) as e:
             self.skipTest(f"Backtest tracking not available: {e}")
 
     def test_backtest_status_enum_complete(self):
@@ -497,7 +497,7 @@ class TestAsyncOptimizationE2E(unittest.TestCase):
             self.assertTrue(callable(getattr(service, 'run_optimization', None)))
 
             logger.info("run_optimization方法存在且可调用")
-        except Exception as e:
+        except (ImportError, AttributeError) as e:
             self.skipTest(f"Optimization method not available: {e}")
 
     def test_optimization_task_tracking(self):
@@ -511,7 +511,7 @@ class TestAsyncOptimizationE2E(unittest.TestCase):
             self.assertTrue(callable(getattr(service, 'get_optimization_status', None)))
 
             logger.info("get_optimization_status方法存在")
-        except Exception as e:
+        except (ImportError, AttributeError) as e:
             self.skipTest(f"Optimization tracking not available: {e}")
 
     def test_optimization_status_enum_complete(self):
@@ -548,7 +548,7 @@ class TestAsyncExecutionFlow(unittest.TestCase):
             self.assertLessEqual(running_count, max_concurrent)
 
             logger.info(f"最大并发回测数: {max_concurrent}, 当前运行: {running_count}")
-        except Exception as e:
+        except (ImportError, AttributeError) as e:
             self.skipTest(f"Concurrent limit not available: {e}")
 
     def test_concurrent_optimization_limit(self):
@@ -565,7 +565,7 @@ class TestAsyncExecutionFlow(unittest.TestCase):
             self.assertLessEqual(running_count, max_concurrent)
 
             logger.info(f"最大并发优化数: {max_concurrent}, 当前运行: {running_count}")
-        except Exception as e:
+        except (ImportError, AttributeError) as e:
             self.skipTest(f"Concurrent limit not available: {e}")
 
     def test_dynamic_concurrency_update(self):
@@ -582,7 +582,7 @@ class TestAsyncExecutionFlow(unittest.TestCase):
             new_max = service._max_concurrent_backtests
 
             logger.info(f"并发限制已更新: {original_max} -> {new_max}")
-        except Exception as e:
+        except (ImportError, AttributeError) as e:
             self.skipTest(f"Dynamic concurrency not available: {e}")
 
 

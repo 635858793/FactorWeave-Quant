@@ -468,15 +468,13 @@ class SinaPlugin(StandardDataSourcePlugin):
                     prefix = self.config.market_prefix_map[market]
                     return f"{prefix}{code}"
             else:
-                # 根据代码规则判断市场
-                if symbol.startswith('00') or symbol.startswith('30'):
-                    return f"sz{symbol}"  # 深圳
-                elif symbol.startswith('60') or symbol.startswith('68'):
-                    return f"sh{symbol}"  # 上海
-                elif symbol.startswith(('4', '8', '9')):
-                    return f"bj{symbol}"  # 北京
-                else:
-                    return f"sh{symbol}"  # 默认上海
+                # 1000轮2批次2: 市场推断单源 infer_market
+                # (900=沪市B股非北交所, 未知代码 fail-closed 不默认上海)
+                from core.quant_rules import infer_market
+                _mkt = infer_market(symbol)
+                if _mkt in ('SH', 'SZ', 'BJ'):
+                    return f"{_mkt.lower()}{symbol}"
+                return None
 
             return None
 

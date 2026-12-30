@@ -60,7 +60,7 @@ class PureLoguruConfig:
             compression="zip",
             enqueue=async_logging,
             backtrace=True,
-            diagnose=True,
+            diagnose=False,  # diagnose 会把栈帧变量(含密钥)写进日志
             catch=True
         )
         self.handlers["error"] = error_handler

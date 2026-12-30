@@ -70,7 +70,7 @@ class LoguruManager:
                 "enqueue": True
             },
             "backtrace": True,
-            "diagnose": True
+            "diagnose": False
         }
     
     def initialize(self, config: Optional[Dict[str, Any]] = None):

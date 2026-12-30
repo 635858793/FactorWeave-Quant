@@ -224,7 +224,8 @@ class OrderValidator:
 
     def _validate_trading_time(self) -> ValidationResult:
         """验证交易时间"""
-        now = datetime.now().time()
+        from core.quant_rules import market_now
+        now = market_now().time()  # 上海时区, 本机在海外不错位
         start_time = self._config['trading_hours']['start']
         end_time = self._config['trading_hours']['end']
 

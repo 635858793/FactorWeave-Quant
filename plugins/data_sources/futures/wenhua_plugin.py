@@ -570,13 +570,13 @@ def create_plugin() -> WenhuaPlugin:
 PLUGIN_METADATA = {
     "name": "文华财经期货数据源",
     "version": "2.0.0",
-    "description": "提供文华财经期货实时和历史数据，生产级实现",
+    "description": "文华财经期货数据源（未接入：端点未验证，无授权真源）",
     "author": "FactorWeave-Quant 开发团队",
     "plugin_type": "data_source_futures",
     "asset_types": ["futures"],
     "data_types": ["historical_kline", "real_time_quote", "market_depth", "trade_tick"],
     "exchanges": ["SHFE", "DCE", "CZCE", "CFFEX", "INE"],
-    "production_ready": True,
+    "production_ready": False,
     "features": [
         "async_initialization",
         "connection_pool",

@@ -92,7 +92,7 @@ def test_main_window_coordinator():
         # 检查是否移除了HealthMonitorWidget的导入
         has_health_import = 'from gui.widgets.health_monitor_widget import HealthMonitorWidget' in content
         logger.info(f"✓ HealthMonitorWidget导入已移除: {not has_health_import}")
-        if has_health:
+        if has_health_import:
             logger.warning("⚠ HealthMonitorWidget导入仍然存在")
         
         # 检查是否移除了PerformanceMonitorWidget的导入

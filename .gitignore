@@ -63,3 +63,16 @@ deployment/current_config.json
 config/*.key
 config/startup_config.env
 charts/*.png
+
+# 1000轮2批次2: 凭据落盘面补漏
+.env.*
+!.env.example
+**/*.pem
+**/*.p12
+id_rsa*
+credentials*.json
+backups/
+exports/
+config/external_alerts/
+config/sentiment_plugins/*.json
+config/system_config.json

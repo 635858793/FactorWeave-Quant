@@ -2752,6 +2752,19 @@ class DataImportExecutionEngine(QObject):
                 # 不发送task_completed信号，因为任务是被取消的
                 return
 
+            # 1000轮2批次2: 完成判定前先 flush 写线程, 落盘失败计入
+            # failed_records, 禁止报成功但库里没数据
+            if hasattr(self, 'db_writer_thread'):
+                try:
+                    self.db_writer_thread.stop(wait=True, timeout=30.0)
+                    _wstats = self.db_writer_thread.get_stats()
+                    _wfailed = int(_wstats.get('failed_records', 0) or 0)
+                    if _wfailed:
+                        result.failed_records = getattr(result, 'failed_records', 0) + _wfailed
+                        logger.error(f"落盘失败 {_wfailed} 条, 任务不得报完全成功")
+                except Exception as _e:
+                    logger.error(f"flush 写线程失败: {_e}")
+                    result.failed_records = getattr(result, 'failed_records', 0) + 1
             # R3: all-failed must not report COMPLETED/success
             if getattr(result, 'failed_records', 0) and not getattr(result, 'processed_records', 0):
                 result.status = TaskExecutionStatus.FAILED
@@ -3363,9 +3376,16 @@ class DataImportExecutionEngine(QObject):
 
             # 修复：单独处理data_source字段，确保使用正确的数据源标识
             # 如果传入了data_source参数（来自任务配置），始终使用它（这是最权威的数据源标识）
-            if data_source:
-                df['data_source'] = data_source
-                logger.debug(f"设置data_source字段: {data_source} (来自任务配置)")
+            actual = df.attrs.get('actual_source') if hasattr(df, 'attrs') else None
+            existing = None
+            if 'data_source' in df.columns:
+                vals = [v for v in df['data_source'].dropna().unique() if str(v) not in ('', 'unknown')]
+                existing = vals[0] if len(vals) == 1 else None
+            chosen = actual or existing or data_source
+            if chosen:
+                df['data_source'] = chosen
+                if data_source and chosen != data_source:
+                    logger.warning(f"实际源 {chosen} 与任务所选源 {data_source} 不一致, 按实际源落库")
             elif 'data_source' not in df.columns:
                 # 如果没有传入data_source参数且字段不存在，使用默认值'unknown'
                 df['data_source'] = 'unknown'
@@ -3738,10 +3758,13 @@ class DataImportExecutionEngine(QObject):
 
             # 保存不复权数据
             db_start = time.time()
-            self._save_kdata_to_database(symbol, kdata, task_config)
+            _saved = self._save_kdata_to_database(symbol, kdata, task_config)
             db_elapsed = time.time() - db_start
             logger.debug(f"[不复权数据入队完成] {symbol}, 入队耗时:{db_elapsed:.2f}秒")
-            all_record_count += len(kdata)
+            if _saved:
+                all_record_count += len(kdata)
+            else:
+                logger.error(f"[不复权数据保存失败] {symbol}")
 
             # 2. 本地计算前复权和后复权（如果有需要）
             for adj_type in ['qfq', 'hfq']:
@@ -3777,10 +3800,13 @@ class DataImportExecutionEngine(QObject):
 
                 # 保存复权数据
                 db_start = time.time()
-                self._save_kdata_to_database(symbol, calculated_kdata, task_config)
+                _saved = self._save_kdata_to_database(symbol, calculated_kdata, task_config)
                 db_elapsed = time.time() - db_start
                 logger.debug(f"[复权数据入队完成] {symbol} 复权类型={adj_type}, 入队耗时:{db_elapsed:.2f}秒")
-                all_record_count += len(calculated_kdata)
+                if _saved:
+                    all_record_count += len(calculated_kdata)
+                else:
+                    logger.error(f"[复权数据保存失败] {symbol} {adj_type}")
 
             network_elapsed = time.time() - network_start
             logger.info(f"⏱️  [网络请求完成] {symbol} | 耗时:{network_elapsed:.2f}秒 | 线程:{thread_id}")

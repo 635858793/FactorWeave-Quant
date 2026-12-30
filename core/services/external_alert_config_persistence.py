@@ -144,6 +144,8 @@ class ExternalAlertConfigPersistence:
             # 删除指定渠道配置
             if channel_type in all_configs:
                 del all_configs[channel_type]
+                for b in self.backup_dir.glob('channel_configs_*.json'):
+                    b.unlink(missing_ok=True)  # 删渠道同步清含凭据备份
 
                 # 保存剩余配置
                 return self._save_all_configs(all_configs)
@@ -165,10 +167,11 @@ class ExternalAlertConfigPersistence:
             是否导出成功
         """
         try:
-            configs = self.load_all_configs()
+            configs = self._redact(self.load_all_configs())
 
             with open(export_path, 'w', encoding='utf-8') as f:
                 json.dump(configs, f, indent=2, ensure_ascii=False)
+            os.chmod(export_path, 0o600)
 
             logger.info(f"配置导出成功: {export_path}")
             return True
@@ -202,6 +205,17 @@ class ExternalAlertConfigPersistence:
             logger.error(f"导入配置失败: {e}")
             return False
 
+    @staticmethod
+    def _redact(obj):
+        sensitive = ('password','secret','api_key','apikey','token','webhook_url','authorization','headers')
+        if isinstance(obj, dict):
+            return {k: ('***' if any(s in k.lower() for s in sensitive) and v else v)
+                    if not isinstance(v, (dict, list)) else ExternalAlertConfigPersistence._redact(v)
+                    for k, v in obj.items()}
+        if isinstance(obj, list):
+            return [ExternalAlertConfigPersistence._redact(x) for x in obj]
+        return obj
+
     def _save_all_configs(self, configs: Dict[str, Dict[str, Any]]) -> bool:
         """
         保存所有配置到文件
@@ -215,6 +229,7 @@ class ExternalAlertConfigPersistence:
         try:
             with open(self.config_file, 'w', encoding='utf-8') as f:
                 json.dump(configs, f, indent=2, ensure_ascii=False)
+            os.chmod(self.config_file, 0o600)  # 含SMTP/webhook凭据
 
             logger.debug(f"保存外部告警渠道配置成功: {list(configs.keys())}")
             return True

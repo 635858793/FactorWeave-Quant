@@ -83,7 +83,7 @@ class SecurityMiddleware:
             return False
         if not isinstance(data, dict):
             return False
-        if data.get("success") is False:
+        if data.get("success") is False or data.get("degraded") is True:
             return True
         if data.get("error"):
             return True  # R6: {error: ...} 形状
@@ -123,7 +123,7 @@ class SecurityMiddleware:
                         rows = max(rows, sum(cls._data_rows(
                             v.get("data") if isinstance(v, dict) else v)
                             for v in pd_.values()))
-                    if rows > 200000:
+                    if rows > 1000000:  # 组合上限1M,此前>200k回1致越大越便宜
                         return 1
                     return max(1, -(-rows // 5000))
             except Exception:

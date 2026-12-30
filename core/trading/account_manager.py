@@ -635,8 +635,13 @@ class AccountManager:
             positions = self.get_account_positions(account_id)
             fund_info = self.get_fund_info(account_id)
 
+            # 1000轮2批次1: 汇总供 UI 展示, 密码/auth_code/software_key 脱敏,
+            # 明文只经 repository 加密落盘链, 不进展示/导出面
+            _acct = {k: ('***' if v and any(s in k for s in
+                      ('password', 'auth_code', 'software_key')) else v)
+                     for k, v in account.to_dict().items()}
             summary = {
-                'account': account.to_dict(),
+                'account': _acct,
                 'positions': [p.to_dict() for p in positions],
                 'fund_info': fund_info.to_dict() if fund_info else None,
                 'position_count': len(positions),

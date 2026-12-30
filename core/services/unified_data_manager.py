@@ -985,7 +985,7 @@ class UnifiedDataManager:
                     else:
                         # R263 增量更新：DB 命中后按需补齐（隔天增量 / 历史不足），
                         # 修复"隔天数据不更新"与"重启后重新联网拉全量"两个缺陷
-                        merged_df = self._incremental_fill_kdata(stock_code, period, count, df, asset_type)
+                        merged_df = self._incremental_fill_kdata(stock_code, period, count, df, asset_type, adjustment=adjustment or 'none')
                         if merged_df is not None and not merged_df.empty:
                             df = merged_df
                         if len(df) > count:
@@ -1164,7 +1164,8 @@ class UnifiedDataManager:
 
     def _incremental_fill_kdata(self, stock_code: str, period: str, count: int,
                                 db_df: pd.DataFrame,
-                                asset_type: AssetType) -> Optional[pd.DataFrame]:
+                                asset_type: AssetType,
+                                adjustment: str = 'none') -> Optional[pd.DataFrame]:
         """R263 增量更新：DB 命中后按需补齐缺口数据，合并去重并落库
 
         场景A（隔天增量）：DB 最新K线日期 < 今天 → 只拉最新日期之后的新K线
@@ -1188,6 +1189,11 @@ class UnifiedDataManager:
             if db_df is None or db_df.empty or 'datetime' not in db_df.columns:
                 return None
 
+            if adjustment in (None, 'none') and 'adj_type' in db_df.columns \
+                    and db_df['adj_type'].notna().any():
+                _mode = str(db_df['adj_type'].dropna().mode().iloc[0])
+                if _mode in ('qfq', 'hfq'):
+                    adjustment = _mode  # DB 主口径为准, 防 qfq 永不增量
             ts_series = pd.to_datetime(db_df['datetime'])
             latest_ts = pd.Timestamp(ts_series.max())
             earliest_ts = pd.Timestamp(ts_series.min())
@@ -1198,7 +1204,7 @@ class UnifiedDataManager:
                 freq = Period.to_duckdb_frequency(period)
             except Exception:
                 freq = str(period)
-            check_key = f"{asset_type.value}|{stock_code}|{freq}"
+            check_key = f"{asset_type.value}|{stock_code}|{freq}|{adjustment}|{count}"
             now = datetime.now()
             last_check = self._kdata_incremental_checked.get(check_key)
             if last_check and (now - last_check).total_seconds() < self._kdata_incremental_ttl:
@@ -1213,7 +1219,7 @@ class UnifiedDataManager:
                 logger.info(f"[增量更新-隔天] {stock_code} {period} 最新={latest_ts.date()} < 今天={today}，"
                             f"拉取 {start_date} 起的新数据")
                 new_df, new_plugin_id = self._fetch_kdata_from_tet(
-                    stock_code, period, count, asset_type, start_date=start_date)
+                    stock_code, period, count, asset_type, start_date=start_date, adjustment=adjustment)
                 if new_df is not None and not new_df.empty:
                     new_parts.append((new_df, new_plugin_id))
             else:
@@ -1234,7 +1240,7 @@ class UnifiedDataManager:
                         logger.info(f"[增量更新-分钟当天] {stock_code} {period} 最新={latest_ts} "
                                     f"落后>={2 * intraday_minutes}分钟，重拉当天 {start_date} 增量")
                         new_df, new_plugin_id = self._fetch_kdata_from_tet(
-                            stock_code, period, count, asset_type, start_date=start_date)
+                            stock_code, period, count, asset_type, start_date=start_date, adjustment=adjustment)
                         if new_df is not None and not new_df.empty:
                             new_parts.append((new_df, new_plugin_id))
 
@@ -1245,7 +1251,7 @@ class UnifiedDataManager:
                 logger.info(f"[增量更新-历史] {stock_code} {period} DB={len(db_df)}条 < count={count}，"
                             f"拉取 {end_date} 前的缺口历史")
                 history_df, history_plugin_id = self._fetch_kdata_from_tet(
-                    stock_code, period, count, asset_type, end_date=end_date)
+                    stock_code, period, count, asset_type, end_date=end_date, adjustment=adjustment)
                 if history_df is not None and not history_df.empty:
                     new_parts.append((history_df, history_plugin_id))
 
@@ -1644,6 +1650,7 @@ class UnifiedDataManager:
                         # 缓存数据
                         self._cache_data(cache_key, df)
 
+                        df.attrs.update(requested_source=data_source, actual_source=data_source, is_degraded=False)
                         logger.info(f"[数据获取] 从数据源 {data_source} 获取K线数据成功: {stock_code}, 最终数据量: {len(df)}, 时间跨度: {df['datetime'].min() if 'datetime' in df.columns else 'N/A'} ~ {df['datetime'].max() if 'datetime' in df.columns else 'N/A'}")
                         return df
                     else:
@@ -1652,8 +1659,14 @@ class UnifiedDataManager:
                 except Exception as e:
                     logger.error(f"使用UniPluginDataManager从数据源 {data_source} 获取K线数据失败: {e}")
 
-            # 3. 降级到默认get_kdata方法
-            logger.warning(f"从指定数据源 {data_source} 获取失败，降级到默认方法")
+            # 3. 指定源失败 fail-closed: 禁止静默换源冒充所选源成功
+            if data_source:
+                logger.error(f"指定数据源 {data_source} 获取失败, 不降级换源")
+                empty = pd.DataFrame()
+                empty.attrs.update(requested_source=data_source,
+                                   actual_source=None, is_degraded=False,
+                                   fallback_reason='specified_source_failed')
+                return empty
             return self.get_kdata(stock_code, period, count, asset_type=asset_type,
                                   adjustment=adjustment)
 
