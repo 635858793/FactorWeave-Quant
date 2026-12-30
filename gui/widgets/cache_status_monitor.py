@@ -670,9 +670,8 @@ class CacheHotspotWidget(QWidget):
         total_size = sum(h.size for h in self.hotspots)
         self.total_cache_size_label.setText(self._format_bytes(total_size))
 
-        # 热点贡献率（模拟计算）
-        contribution_rate = min(0.8, avg_hit_rate * 0.9)  # 简化计算
-        self.hotspot_contribution_label.setText(f"{contribution_rate:.1%}")
+        # 热点贡献率无真实口径, 不编造公式
+        self.hotspot_contribution_label.setText("未接入")
 
     def _format_bytes(self, bytes_value: int) -> str:
         """格式化字节数"""

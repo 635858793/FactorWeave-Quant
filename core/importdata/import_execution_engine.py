@@ -3683,6 +3683,64 @@ class DataImportExecutionEngine(QObject):
                 logger.error(f"导入 {symbol} 实时行情失败: {e}"); result.failed_records+=1
         result.processed_symbols_list=done
 
+    def _existing_kline_dates(self, symbol, task_config):
+        """已有日线日期集合; 查询失败抛错由调用方 fail-closed,
+        不把查不到当全缺失整段重下冒充补洞。"""
+        dm = getattr(self, 'data_manager', None)
+        if dm is None or not hasattr(dm, 'get_kdata'):
+            raise RuntimeError('data_manager.get_kdata 不可用, 无法判定已有日期')
+        df = dm.get_kdata(symbol, period='D', count=10000)
+        if df is None or (hasattr(df, 'empty') and df.empty):
+            return set()
+        import pandas as pd
+        for col in ('datetime', 'date', 'timestamp', 'trade_date'):
+            if col in df.columns:
+                return set(pd.to_datetime(df[col]).dt.date)
+        return set(pd.to_datetime(df.index).date)
+
+    def _import_symbol_by_mode(self, symbol, index, total, task_config, mode):
+        """按 download_mode 计算实际段并逐段执行 (段内走全量路径)。"""
+        import copy as _copy
+        from .download_mode_plan import plan_download_segments
+        freq = task_config.frequency.value if hasattr(task_config.frequency, 'value') else str(task_config.frequency)
+        if mode in ('gap_fill', 'smart_fill') and str(freq).lower() not in ('d', '1d', 'daily', 'day'):
+            return {'symbol': symbol, 'success': False, 'record_count': 0,
+                    'error': f'{mode} 仅支持日线, 当前频率 {freq}'}
+        existing = set()
+        if mode in ('gap_fill', 'smart_fill'):
+            try:
+                existing = self._existing_kline_dates(symbol, task_config)
+            except Exception as e:
+                return {'symbol': symbol, 'success': False, 'record_count': 0,
+                        'error': f'{mode} 已有日期查询失败, 未下载: {e}'}
+            if mode == 'smart_fill' and str(getattr(task_config, 'completion_strategy', '')) == '仅重要数据':
+                logger.warning(f"[smart_fill] {symbol} 仅重要数据无重要性数据源, 按全部补全执行")
+        try:
+            segments = plan_download_segments(
+                mode, task_config.start_date, task_config.end_date, existing,
+                incremental_days=getattr(task_config, 'incremental_days', 7),
+                gap_threshold=getattr(task_config, 'gap_threshold', 30),
+                completion_strategy=getattr(task_config, 'completion_strategy', '全部补全'))
+        except Exception as e:
+            return {'symbol': symbol, 'success': False, 'record_count': 0, 'error': str(e)}
+        if not segments:
+            logger.info(f"[{mode}] {symbol} 区间内无缺失工作日, 无需下载")
+            return {'symbol': symbol, 'success': True, 'record_count': 0, 'error': None}
+        total_records, errors = 0, []
+        for seg_start, seg_end in segments:
+            sub = _copy.copy(task_config)
+            sub.download_mode = 'full'
+            sub.start_date = seg_start.isoformat()
+            sub.end_date = seg_end.isoformat()
+            r = self._import_single_symbol_kline(symbol, index, total, sub)
+            total_records += r.get('record_count', 0)
+            if not r.get('success'):
+                errors.append(f"{seg_start}..{seg_end}: {r.get('error')}")
+        if errors:
+            return {'symbol': symbol, 'success': False, 'record_count': total_records,
+                    'error': f"{mode} {len(errors)}/{len(segments)}段失败: " + '; '.join(errors[:3])}
+        return {'symbol': symbol, 'success': True, 'record_count': total_records, 'error': None}
+
     def _import_single_symbol_kline(self, symbol: str, index: int, total: int, task_config: ImportTaskConfig) -> dict:
         """
         导入单个股票的K线数据（用于并行处理）
@@ -3703,6 +3761,11 @@ class DataImportExecutionEngine(QObject):
                 if task_result.status == TaskExecutionStatus.CANCELLED:
                     logger.info(f"⚠️ [任务已取消] {symbol} 跳过执行")
                     return {'symbol': symbol, 'success': False, 'record_count': 0, 'error': '任务已取消'}
+
+            # download_mode 分派: 此前只存不用, 四模式全按全量下。
+            _mode = str(getattr(task_config, 'download_mode', 'full') or 'full').lower()
+            if _mode != 'full':
+                return self._import_symbol_by_mode(symbol, index, total, task_config, _mode)
 
             logger.info(f"🔵 [开始] {symbol} ({index+1}/{total}) | 线程:{thread_id}")
             

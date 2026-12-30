@@ -1578,18 +1578,7 @@ class OrderExecutor:
                     f"订单报单结果: {order.order_id} status={result.status.value} "
                     f"simulated={result.simulated} -> {result.exchange_order_id}, "
                     f"账号: {account.account_id}")
-                self.event_bus.publish('order.executed',
-                    order_id=order.order_id,
-                    stock_code=order.stock_code,
-                    order_price=order.order_price,
-                    order_quantity=order.order_quantity,
-                    filled_price=result.details.get('filled_price', order.order_price) if result.details else order.order_price,
-                    asset_type=order.asset_type.value,
-                    account_id=account.account_id,
-                    exchange_order_id=result.exchange_order_id,
-                    simulated=result.simulated,
-                    timestamp=datetime.now()
-                )
+                # order.executed 只在真实成交记账时发布, 报单受理不冒充成交
                 self.event_bus.publish('order_submitted_success',
                     order_id=order.order_id,
                     exchange_order_id=result.exchange_order_id,
@@ -1688,14 +1677,7 @@ class OrderExecutor:
                     error_code="ORDER_COMPLETED"
                 )
 
-            # 3. 检查部分成交状态
-            if order.order_status == OrderStatus.PARTIALLY_FILLED:
-                return ExecutionResult(
-                    order_id=order_id,
-                    status=ExecutionStatus.FAILED,
-                    message=f"订单部分成交，不能取消",
-                    error_code="ORDER_PARTIALLY_FILLED"
-                )
+            # 部分成交可撤剩余量 (A股规则; 此前直接拒绝)
 
             # 4. 获取交易接口: 账户缓存优先 (R256-P0: 与 submit 路径对齐,
             #    connect_ctp_account 注入的已登录实例), 未命中回退注册接口
@@ -1864,13 +1846,6 @@ class OrderExecutor:
                     / (prev_qty + fill_quantity))
             else:
                 order.filled_price = fill_price
-            order.filled_quantity += fill_quantity
-            order.update_time = datetime.now()
-            order.order_status = (OrderStatus.FILLED
-                                  if order.filled_quantity >= order.order_quantity
-                                  else OrderStatus.PARTIALLY_FILLED)
-            self.repository.update_order(order)
-
             commission_rate = self._get_commission_rate()
             fill = OrderFill(
                 fill_id=fill_id or self.repository.generate_fill_id(),
@@ -1881,11 +1856,25 @@ class OrderExecutor:
                 fill_time=datetime.now(),
                 commission=fill_price * fill_quantity * commission_rate
             )
+            # 先落 fill 再更新订单: 此前先记账后落盘, 落盘失败订单已
+            # 记账, 重试双计/超量误拒。fill 落盘成功后重试靠 fill_id 去重。
             saved = self.repository.save_order_fill(fill, order.asset_type)
             if saved is False:
                 logger.error(f"成交落盘失败: {fill.fill_id}")
                 return False
             seen.add(fill.fill_id)
+            order.filled_quantity += fill_quantity
+            order.update_time = datetime.now()
+            order.order_status = (OrderStatus.FILLED
+                                  if order.filled_quantity >= order.order_quantity
+                                  else OrderStatus.PARTIALLY_FILLED)
+            if self.repository.update_order(order) is False:
+                logger.error(f"成交已落盘但订单更新失败, 待对账: {order_id} {fill.fill_id}")
+                return False
+            self.event_bus.publish('order.executed',
+                order_id=order_id, stock_code=order.stock_code,
+                filled_price=fill_price, filled_quantity=fill_quantity,
+                asset_type=order.asset_type.value, timestamp=datetime.now())
 
             logger.info(f"订单成交处理完成: {order_id} ({order.asset_type.value}) - 已成交: {order.filled_quantity}/{order.order_quantity}")
             if order.order_status == OrderStatus.FILLED:

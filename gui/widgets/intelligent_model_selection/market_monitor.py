@@ -427,11 +427,11 @@ class MarketStateMonitor(QWidget):
         
         # 填充表格数据
         volatility_items = [
-            ("实时波动率", "0.00", "正常"),
-            ("历史波动率", "0.00", "正常"),
-            ("隐含波动率", "0.00", "正常"),
-            ("波动率偏斜", "0.00", "正常"),
-            ("波动率聚集", "0.00", "正常")
+            ("实时波动率", "未接入", "—"),
+            ("历史波动率", "未接入", "—"),
+            ("隐含波动率", "未接入", "—"),
+            ("波动率偏斜", "未接入", "—"),
+            ("波动率聚集", "未接入", "—")
         ]
         
         for i, (item, value, status) in enumerate(volatility_items):
@@ -486,12 +486,12 @@ class MarketStateMonitor(QWidget):
         
         # 填充表格数据
         trend_items = [
-            ("趋势方向", "↗️", "↗️", "↘️"),
-            ("趋势强度", "0.75", "0.60", "0.25"),
-            ("动量指标", "0.80", "0.65", "0.30"),
-            ("支撑阻力", "强支撑", "中等支撑", "弱阻力"),
-            ("突破信号", "无", "潜在突破", "无"),
-            ("趋势确认", "已确认", "待确认", "未确认")
+            ("趋势方向", "未接入", "未接入", "未接入"),
+            ("趋势强度", "未接入", "未接入", "未接入"),
+            ("动量指标", "未接入", "未接入", "未接入"),
+            ("支撑阻力", "未接入", "未接入", "未接入"),
+            ("突破信号", "未接入", "未接入", "未接入"),
+            ("趋势确认", "未接入", "未接入", "未接入")
         ]
         
         for i, row_data in enumerate(trend_items):
@@ -526,12 +526,12 @@ class MarketStateMonitor(QWidget):
         # 创建流动性指标卡片
         self.liquidity_metrics = {}
         liquidity_items = [
-            ("成交量", "0", "正常"),
-            ("成交额", "¥0", "正常"),
-            ("换手率", "0%", "正常"),
-            ("买卖价差", "0.00%", "正常"),
-            ("深度指标", "0", "正常"),
-            ("冲击成本", "0.00%", "正常")
+            ("成交量", "未接入", "—"),
+            ("成交额", "未接入", "—"),
+            ("换手率", "未接入", "—"),
+            ("买卖价差", "未接入", "—"),
+            ("深度指标", "未接入", "—"),
+            ("冲击成本", "未接入", "—")
         ]
         
         for i, (name, value, status) in enumerate(liquidity_items):
@@ -949,7 +949,7 @@ class MarketStateMonitor(QWidget):
         self.trend_strength_label.setText(f"{trend_strength:.1%}")
         
         trend_direction = market_data.get('trend_direction', 'unknown')
-        direction_icon = "↗️" if trend_direction == 'upward' else "↘️" if trend_direction == 'downward' else "➡️"
+        direction_icon = "↗️" if trend_direction in ('upward','up') else "↘️" if trend_direction in ('downward','down') else "➡️"
         self.trend_direction_label.setText(f"方向: {direction_icon} {trend_direction}")
         
         trend_stability = "稳定" if trend_strength > 0.6 else "不稳定" if trend_strength < 0.4 else "一般"
@@ -980,11 +980,11 @@ class MarketStateMonitor(QWidget):
         """更新详细表格"""
         # 更新波动率表格
         volatility_data = [
-            ("实时波动率", f"{market_data.get('volatility', 0):.2%}", self._get_status_text(market_data.get('volatility', 0))),
-            ("历史波动率", f"{market_data.get('volatility', 0) * 0.9:.2%}", "正常"),
-            ("隐含波动率", f"{market_data.get('volatility', 0) * 1.1:.2%}", "正常"),
-            ("波动率偏斜", "0.05", "正常"),
-            ("波动率聚集", "0.12", "正常")
+            ("实时波动率", f"{market_data.get('volatility', 0):.2%}", self._get_status_text(market_data.get('volatility', 0), self.alert_thresholds['volatility_low'], self.alert_thresholds['volatility_high'])),
+            ("历史波动率", "未接入", "—"),
+            ("隐含波动率", "未接入", "—"),
+            ("波动率偏斜", "未接入", "—"),
+            ("波动率聚集", "未接入", "—")
         ]
         
         for i, (item, value, status) in enumerate(volatility_data):
@@ -994,12 +994,12 @@ class MarketStateMonitor(QWidget):
         
         # 更新趋势表格
         trend_data = [
-            ("趋势方向", "↗️", "↗️", "↘️"),
-            ("趋势强度", f"{market_data.get('trend_strength', 0):.2f}", f"{market_data.get('trend_strength', 0) * 0.8:.2f}", f"{market_data.get('trend_strength', 0) * 0.6:.2f}"),
-            ("动量指标", f"{market_data.get('trend_strength', 0) * 1.1:.2f}", f"{market_data.get('trend_strength', 0) * 0.9:.2f}", f"{market_data.get('trend_strength', 0) * 0.7:.2f}"),
-            ("支撑阻力", "强支撑", "中等支撑", "弱阻力"),
-            ("突破信号", "无", "潜在突破", "无"),
-            ("趋势确认", "已确认", "待确认", "未确认")
+            ("趋势方向", "未接入", "未接入", "未接入"),
+            ("趋势强度", f"{market_data.get('trend_strength', 0):.2f}", "未接入", "未接入"),
+            ("动量指标", "未接入", "未接入", "未接入"),
+            ("支撑阻力", "未接入", "未接入", "未接入"),
+            ("突破信号", "未接入", "未接入", "未接入"),
+            ("趋势确认", "未接入", "未接入", "未接入")
         ]
         
         for i, row_data in enumerate(trend_data):
@@ -1011,11 +1011,11 @@ class MarketStateMonitor(QWidget):
         # 更新流动性指标
         liquidity_data = [
             ("成交量", f"{market_data.get('volume', 0):,}", "正常"),
-            ("成交额", f"¥{market_data.get('volume', 0) * 1000:,}", "正常"),
-            ("换手率", f"{market_data.get('liquidity', 0) * 2:.1%}", "正常"),
-            ("买卖价差", f"{0.05 - market_data.get('liquidity', 0) * 0.03:.2%}", "正常"),
-            ("深度指标", f"{market_data.get('liquidity', 0) * 100:.0f}", "正常"),
-            ("冲击成本", f"{0.1 - market_data.get('liquidity', 0) * 0.05:.2%}", "正常")
+            ("成交额", "未接入", "—"),
+            ("换手率", "未接入", "—"),
+            ("买卖价差", "未接入", "—"),
+            ("深度指标", "未接入", "—"),
+            ("冲击成本", "未接入", "—")
         ]
         
         for i, (name, value, status) in enumerate(liquidity_data):

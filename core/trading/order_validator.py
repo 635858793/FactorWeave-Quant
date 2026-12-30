@@ -633,14 +633,25 @@ class OrderValidator:
             # 验证订单数量是否为100的整数倍（A股最小交易单位）
             from core.quant_rules import is_closing_order as _is_closing
             if (order.asset_type == AssetType.STOCK_A
-                    and not _is_closing(getattr(order, 'order_type', None))
-                    and order.order_quantity % 100 != 0):
-                return ValidationResult(
-                    passed=False,
-                    message=f"A股订单数量 {order.order_quantity} 必须是100的整数倍",
-                    error_code="INVALID_QUANTITY",
-                    details={'order_quantity': order.order_quantity}
-                )
+                    and not _is_closing(getattr(order, 'order_type', None))):
+                _code = str(getattr(order, 'stock_code', '') or '')
+                _qty = order.order_quantity
+                # 科创板单笔>=200股、超过后以1股递增; 北交所>=100股1股递增;
+                # 其余A股100整数倍 (此前一刀切: 688买100放行、201误拒)
+                if _code.startswith(('688', '689')):
+                    _bad = _qty < 200
+                    _msg = f"科创板订单数量 {_qty} 不得低于200股"
+                elif _code.startswith(('4', '8', '920')):
+                    _bad = _qty < 100
+                    _msg = f"北交所订单数量 {_qty} 不得低于100股"
+                else:
+                    _bad = _qty % 100 != 0
+                    _msg = f"A股订单数量 {_qty} 必须是100的整数倍"
+                if _bad:
+                    return ValidationResult(
+                        passed=False, message=_msg,
+                        error_code="INVALID_QUANTITY",
+                        details={'order_quantity': _qty})
 
             logger.debug(f"股票订单验证通过: {order.order_id}")
             return ValidationResult(passed=True)

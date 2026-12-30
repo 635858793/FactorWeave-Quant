@@ -41,6 +41,12 @@ class IncrementalAnalysisResult:
     estimated_records: int
     confidence_level: float
     analysis_timestamp: datetime
+    # 中间洞逐段下载段 (start,end) 列表; 单区间时为 [download_range]
+    download_segments: List[Tuple[datetime, datetime]] = None
+
+    def __post_init__(self):
+        if self.download_segments is None:
+            self.download_segments = [self.download_range]
 
 
 @dataclass
@@ -56,10 +62,16 @@ class DownloadPlan:
     analysis_timestamp: datetime
     # 分析异常的标的 (计失败, 不计 skip 冒充已最新/完成)
     failed_symbols: Dict[str, str] = None
+    download_segments: Dict[str, List[Tuple[datetime, datetime]]] = None
+    missing_dates_by_symbol: Dict[str, Set[datetime]] = None
 
     def __post_init__(self):
         if self.failed_symbols is None:
             self.failed_symbols = {}
+        if self.download_segments is None:
+            self.download_segments = {k: [v] for k, v in self.download_ranges.items()}
+        if self.missing_dates_by_symbol is None:
+            self.missing_dates_by_symbol = {}
 
 
 @dataclass
@@ -118,6 +130,8 @@ class IncrementalDataAnalyzer:
         symbols_to_skip_reason = {}
         failed_symbols = {}
         download_ranges = {}
+        download_segments = {}
+        missing_by_symbol = {}
         total_missing_dates = 0
         estimated_total_records = 0
 
@@ -147,6 +161,8 @@ class IncrementalDataAnalyzer:
             else:
                 symbols_to_download.append(symbol)
                 download_ranges[symbol] = result.download_range
+                download_segments[symbol] = list(result.download_segments or [result.download_range])
+                missing_by_symbol[symbol] = set(result.missing_dates or set())
                 total_missing_dates += len(result.missing_dates)
                 estimated_total_records += result.estimated_records
 
@@ -160,7 +176,9 @@ class IncrementalDataAnalyzer:
             estimated_total_records=estimated_total_records,
             download_ranges=download_ranges,
             analysis_timestamp=analysis_timestamp,
-            failed_symbols=failed_symbols
+            failed_symbols=failed_symbols,
+            download_segments=download_segments,
+            missing_dates_by_symbol=missing_by_symbol
         )
 
         # Publish analysis event
@@ -259,7 +277,7 @@ class IncrementalDataAnalyzer:
                 )
 
             # Determine download range based on strategy
-            download_range, missing_dates = await self._calculate_download_range(
+            download_range, missing_dates, download_segments = await self._calculate_download_range(
                 symbol, latest_date, end_date, strategy, skip_weekends, skip_holidays
             )
 
@@ -278,6 +296,7 @@ class IncrementalDataAnalyzer:
                     skip_reason=f"Only {estimated_records} records to download (threshold: {self.min_records_threshold})",
                     estimated_records=estimated_records,
                     confidence_level=0.8,
+                    download_segments=download_segments,
                     analysis_timestamp=datetime.now()
                 )
 
@@ -295,12 +314,31 @@ class IncrementalDataAnalyzer:
                 skip_reason="",
                 estimated_records=estimated_records,
                 confidence_level=0.9,
+                download_segments=download_segments,
                 analysis_timestamp=datetime.now()
             )
 
         except Exception as e:
             logger.error(f"Error analyzing {symbol}: {str(e)}")
             raise
+
+    def _segments_from_missing(self, missing_dates):
+        """缺失日 -> 逐段下载段: 连续日合并, 单段上限 gap_fill_threshold 天。
+        此前计划分段在执行层被压成单区间 (min缺失..end), 已有数据被
+        整段重下且超长洞无法逐段控制。"""
+        if not missing_dates:
+            return []
+        cap = max(1, int(self.gap_fill_threshold or 30))
+        days = sorted({datetime(d.year, d.month, d.day) for d in missing_dates})
+        segments, start, prev = [], days[0], days[0]
+        for d in days[1:]:
+            if (d - prev).days == 1 and (d - start).days < cap:
+                prev = d
+                continue
+            segments.append((start, prev))
+            start = prev = d
+        segments.append((start, prev))
+        return segments
 
     async def _calculate_download_range(
         self,
@@ -340,7 +378,7 @@ class IncrementalDataAnalyzer:
             start_date = min(completeness_result.missing_dates) if completeness_result.missing_dates else latest_date + timedelta(days=1)
             missing_dates = completeness_result.missing_dates
 
-            return (start_date, end_date), missing_dates
+            return (start_date, end_date), missing_dates, self._segments_from_missing(missing_dates) or [(start_date, end_date)]
 
         elif strategy == DownloadStrategy.GAP_FILL:
             # Fill all gaps in the data
@@ -351,7 +389,7 @@ class IncrementalDataAnalyzer:
             start_date = min(completeness_result.missing_dates) if completeness_result.missing_dates else latest_date + timedelta(days=1)
             missing_dates = completeness_result.missing_dates
 
-            return (start_date, end_date), missing_dates
+            return (start_date, end_date), missing_dates, self._segments_from_missing(missing_dates) or [(start_date, end_date)]
 
         elif strategy == DownloadStrategy.SMART_FILL:
             # Fill gaps based on importance (recent gaps filled first)
@@ -368,7 +406,7 @@ class IncrementalDataAnalyzer:
                 start_date = latest_date + timedelta(days=1)
                 missing_dates = set()
 
-            return (start_date, end_date), missing_dates
+            return (start_date, end_date), missing_dates, self._segments_from_missing(missing_dates) or [(start_date, end_date)]
 
         else:
             raise ValueError(f"Unknown download strategy: {strategy}")
@@ -376,7 +414,7 @@ class IncrementalDataAnalyzer:
         # For strategies without detailed gap analysis, estimate missing dates
         missing_dates = await self._estimate_missing_dates(symbol, start_date, end_date, skip_weekends, skip_holidays)
 
-        return (start_date, end_date), missing_dates
+        return (start_date, end_date), missing_dates, [(start_date, end_date)]
 
     async def _create_gap_fill_plan(self, symbol: str, latest_date: datetime, end_date: datetime) -> GapFillPlan:
         """

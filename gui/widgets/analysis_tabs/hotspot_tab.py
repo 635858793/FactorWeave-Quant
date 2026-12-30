@@ -848,14 +848,13 @@ class HotspotAnalysisTab(BaseAnalysisTab):
                     change_pct = float(change_pct.replace('%', ''))
 
                 # 估算逻辑 (非真实数据): 按涨跌幅估算资金流
-                estimated_flow = change_pct * 10000000  # 按涨跌幅估算总量
                 # R6: fixed 70/30 split made 资金偏好 a pure function of
                 # sign(change); no split/preference/intensity inference.
                 self.capital_flow.append({
                     '板块名称': sector_name,
                     '主力净流入': '暂无数据',
                     '散户净流入': '暂无数据',
-                    '总净流入': f"{estimated_flow/10000:.0f}万",
+                    '总净流入': '暂无数据',
                     '流入强度': '暂无数据',
                     '资金偏好': '暂无数据',
                     '数据来源': '估算'
