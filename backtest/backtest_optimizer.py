@@ -731,6 +731,8 @@ class ParallelBacktestEngine:
             raise ValueError(f"unknown optimization_metric: {optimization_metric!r}")
         if purge_bars < 0:
             raise ValueError("purge_bars must be >= 0")
+        if cv_folds < 1:
+            raise ValueError("cv_folds must be >= 1")
         try:
             from itertools import product
             param_names = list(param_grid.keys())
@@ -741,12 +743,18 @@ class ParallelBacktestEngine:
             ]
             self.logger.info(f"开始参数优化 - 参数组合数: {len(param_combinations)}")
             fold_size = len(data) // (cv_folds + 1)
+            if purge_bars >= fold_size and fold_size >= 2:
+                # purge 吃光 holdout 时 OOS 静默为空,不得照常返回 best
+                raise ValueError(
+                    f"purge_bars={purge_bars} >= fold_size={fold_size}: "
+                    "holdout 无可评分 bar")
             if fold_size < 2:
                 self.logger.error(f"数据量不足，无法进行{cv_folds}折交叉验证")
                 return {'best_params': None, 'best_score': None,
                         'all_results': [],
                         'optimization_metric': optimization_metric}
             optimization_results = []
+            failed_combinations = 0
             for params in param_combinations:
                 test_scores = []
                 train_score = None
@@ -757,11 +765,13 @@ class ParallelBacktestEngine:
                         strategy_func(data, **params))
                 except Exception as e:
                     self.logger.warning(f"参数组合 {params} 失败: {e}")
+                    failed_combinations += 1
                     continue
                 if len(full) != len(data):
                     self.logger.warning(
                         f"参数组合 {params}: strategy_func 改变行数 "
                         f"{len(data)}->{len(full)}, 跳过(无法对齐折段)")
+                    failed_combinations += 1
                     continue
                 last_train_end = cv_folds * fold_size
                 train_seg = full.iloc[:max(0, last_train_end - purge_bars)]
@@ -771,7 +781,9 @@ class ParallelBacktestEngine:
                 # 只评最后一折 holdout: 前折落在选参段内冒充OOS
                 for fold in range(cv_folds, cv_folds + 1):
                     test_start = fold * fold_size
-                    test_end = min(test_start + fold_size, len(data))
+                    # 余数 bar 并入 holdout:此前 test_end 截在 fold 边界,
+                    # 最新余数 bar 既不在 train 也不在 holdout 被永丢
+                    test_end = len(data)
                     if test_end <= test_start:
                         break
                     # purge gap between train end (=test_start) label
@@ -780,21 +792,28 @@ class ParallelBacktestEngine:
                     if test_end - seg_start < 1:
                         continue
                     test_seg = full.iloc[seg_start:test_end]
-                    test_scores.append(self._calculate_optimization_metric(
-                        test_seg, optimization_metric))
+                    _ts = self._calculate_optimization_metric(
+                        test_seg, optimization_metric)
+                    if _ts is not None:
+                        test_scores.append(_ts)
                 if train_score is not None:
                     optimization_results.append({
                         'params': params,
                         'score': float(train_score),
+                        # 单折无折间离散度:0.0 冒充稳定,改 None 未评估
                         'score_std': float(np.std(test_scores))
-                        if len(test_scores) > 1 else 0.0,
+                        if len(test_scores) > 1 else None,
                         'fold_scores': test_scores,
                         'test_score': float(np.mean(test_scores))
                         if test_scores else None,
                         'test_fold_scores': test_scores,
+                        'oos_available': bool(test_scores),
                         'purge_bars': purge_bars,
                         'selection_basis': 'train_union_segment',
                         'test_basis': 'last_fold_holdout',
+                        # strategy_func 全样本一次运行再切段:含全样本
+                        # 归一化/未来函数的策略会泄漏,披露不冒充隔离
+                        'strategy_saw_full_sample': True,
                     })
             optimization_results.sort(key=lambda x: x['score'], reverse=True)
             best_result = optimization_results[0] if optimization_results else None
@@ -805,6 +824,8 @@ class ParallelBacktestEngine:
                 'all_results': optimization_results,
                 'optimization_metric': optimization_metric,
                 'purge_bars': purge_bars,
+                'failed_combinations': failed_combinations,
+                'total_combinations': len(param_combinations),
             }
         except Exception as e:
             self.logger.error(f"参数优化失败: {e}")
@@ -839,12 +860,12 @@ class ParallelBacktestEngine:
         """计算优化指标"""
         try:
             if 'returns' not in result.columns:
-                return 0.0
+                return None  # 无收益列未评估, 0分会被选为best冒充
 
             returns = result['returns'].dropna()
 
             if len(returns) == 0:
-                return 0.0
+                return None
 
             # Single metric source: core.risk_metrics (geometric
             # annualisation, first-bar drawdown counts, sample std).
@@ -865,7 +886,7 @@ class ParallelBacktestEngine:
             raise  # unknown metric must not silently score 0 (fake tie)
         except Exception as e:
             self.logger.error(f"计算优化指标失败: {e}")
-            return 0.0
+            return None  # 失败组合不得以0分胜过全负组合
 
 class MemoryOptimizedBacktestEngine:
     """

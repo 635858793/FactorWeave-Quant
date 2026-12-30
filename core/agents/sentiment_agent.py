@@ -204,6 +204,7 @@ class SentimentAnalysisAgent(BaseService):
                 'data_sources': sentiment_data.get('sources', []),
                 'proxy_views': sentiment_data.get('views', []),
                 'has_real_data': False,
+                'assessed': sentiment_score is not None,
                 'confidence_calibrated': False,
                 'keyword_analysis': sentiment_data.get('keywords', []),
                 'trend_analysis': trend_analysis,
@@ -229,7 +230,7 @@ class SentimentAnalysisAgent(BaseService):
                 response_time=response_time
             )
             
-            logger.debug(f"舆情分析完成: {stock_code}, 得分: {sentiment_score:.2f}")
+            logger.debug(f"舆情分析完成: {stock_code}, 得分: {sentiment_score}")
             return analysis_result
             
         except Exception as e:
@@ -459,7 +460,7 @@ class SentimentAnalysisAgent(BaseService):
                 keywords = ['趋势向下', '共识']
             
             return {
-                'threads_count': max(1, n // 2),
+                'threads_count': None,  # 价格代理无帖子,K线根数不冒充帖数
                 'sentiment_distribution': {'positive': pos, 'negative': neg, 'neutral': neu},
                 'keywords': keywords,
                 'trending_score': trending,
@@ -605,6 +606,8 @@ class SentimentAnalysisAgent(BaseService):
         for source, source_data in sentiment_data.get('raw_data', {}).items():
             if source in weights and 'sentiment_distribution' in source_data:
                 dist = source_data['sentiment_distribution']
+                if sum(float(dist.get(k) or 0) for k in ('positive','negative','neutral')) <= 0:
+                    continue  # 全零分布=无数据,不计权重不冒充中性
                 # 计算该数据源的舆情得分
                 source_score = (
                     dist['positive'] * 1.0 +
@@ -618,7 +621,7 @@ class SentimentAnalysisAgent(BaseService):
         if total_weight > 0:
             base_score = total_score / total_weight
         else:
-            base_score = 0.0
+            return None  # 无有效数据未评估,不报中性0分
         
         # 考虑趋势影响
         trend_factor = trend_analysis.get('trend_strength') or 0.0  # 缺失不补0.5
@@ -630,8 +633,10 @@ class SentimentAnalysisAgent(BaseService):
         # 限制在-1到1范围内
         return max(-1.0, min(1.0, final_score))
 
-    def _classify_sentiment_type(self, sentiment_score: float) -> str:
+    def _classify_sentiment_type(self, sentiment_score) -> str:
         """分类舆情类型"""
+        if sentiment_score is None:
+            return 'UNKNOWN'
         if sentiment_score > 0.3:
             return 'POSITIVE'
         elif sentiment_score < -0.3:
@@ -642,7 +647,10 @@ class SentimentAnalysisAgent(BaseService):
     def _calculate_confidence(self, sentiment_data: Dict[str, Any],
                             trend_analysis: Dict[str, Any]) -> float:
         """计算置信度"""
-        # 单一价格代理源: 四个视图同源不计独立源数, 置信度封顶
+        _raw = sentiment_data.get('raw_data', {})
+        _valid = [d for d in _raw.values() if 'sentiment_distribution' in d and sum(float(d['sentiment_distribution'].get(k) or 0) for k in ('positive','negative','neutral')) > 0]
+        if not _valid:
+            return 0.0  # 无数据置信归零,不靠一致性拉满
         source_confidence = 0.25
         
         # 考虑数据一致性
@@ -669,6 +677,7 @@ class SentimentAnalysisAgent(BaseService):
             source_data['sentiment_distribution']['positive'] - source_data['sentiment_distribution']['negative']
             for source_data in raw_data.values()
             if 'sentiment_distribution' in source_data
+            and sum(float(source_data['sentiment_distribution'].get(k) or 0) for k in ('positive','negative','neutral')) > 0
         ]
         
         if len(scores) < 2:
@@ -683,9 +692,11 @@ class SentimentAnalysisAgent(BaseService):
         
         return consistency
 
-    def _generate_sentiment_recommendation(self, sentiment_score: float, 
+    def _generate_sentiment_recommendation(self, sentiment_score, 
                                          confidence: float) -> Dict[str, Any]:
         """生成舆情建议"""
+        if sentiment_score is None:
+            return {'action': 'UNKNOWN', 'description': '舆情无数据,未评估', 'strength': 'NONE', 'assessed': False}
         if sentiment_score > 0.5 and confidence > 0.35:
             return {
                 'action': 'POSITIVE',

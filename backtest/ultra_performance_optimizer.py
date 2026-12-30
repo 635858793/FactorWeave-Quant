@@ -295,8 +295,13 @@ class UltraPerformanceOptimizer:
         """Ultra njit core. Costs mirror core.cost_model.CostModel exactly
         (previously commission-only, and full-size buys never filled because
         shares were sized before adding commission). A-share short opening
-        rejected unless allow_short; one transaction per bar."""
+        rejected unless allow_short; one transaction per bar.
+        WARNING benchmark-only: NO market-rule gates."""
         n = len(prices)
+        if n == 0 or len(signals) != n:
+            return (np.zeros(0, dtype=np.float64),
+                    np.zeros(0, dtype=np.float64),
+                    np.zeros(0, dtype=np.float64))
         positions = np.zeros(n, dtype=np.float64)
         capital = np.zeros(n, dtype=np.float64)
         returns = np.zeros(n, dtype=np.float64)
@@ -668,7 +673,14 @@ class UltraPerformanceOptimizer:
 
             logger.info(
                 f"超高性能回测完成 - 耗时: {execution_time:.3f}秒, 吞吐量: {throughput:.0f}点/秒")
-
+            # 无交易门披露必须随结果传播,消费方不得与统一引擎口径混比
+            try:
+                result.attrs['engine'] = 'ultra_benchmark_only'
+                result.attrs['gates_applied'] = False
+                result.attrs['comparable_to_gated'] = False
+                result.attrs['disclosure'] = 'NO market-rule gates (price limits/suspension/volume/T+1); benchmark only'
+            except Exception:
+                pass
             return result, performance_metrics
 
         except Exception as e:
@@ -697,7 +709,7 @@ class UltraPerformanceOptimizer:
             with self._cache_lock:
                 if data_hash in self.cache:
                     self.cache_stats["hits"] += 1
-                    return self.cache[data_hash]
+                    return self.cache[data_hash].copy()
                 self.cache_stats["misses"] += 1
 
             # 数据清理和优化
@@ -729,7 +741,7 @@ class UltraPerformanceOptimizer:
             # 缓存结果
             with self._cache_lock:
                 if len(self.cache) < self.config["cache_size"]:
-                    self.cache[data_hash] = processed
+                    self.cache[data_hash] = processed.copy()
 
             return processed
 
@@ -739,7 +751,7 @@ class UltraPerformanceOptimizer:
             raise
         except Exception as e:
             logger.error(f"数据预处理失败: {e}")
-            return data
+            raise
 
 
 

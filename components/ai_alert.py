@@ -67,9 +67,11 @@ class AIAlert:
             return {"error": "预警条件解析失败"}
         self.running = True
         self.alert_condition = condition
+        self._alert_generation = getattr(self, '_alert_generation', 0) + 1
+        _gen = self._alert_generation
 
         def monitor():
-            while self.running:
+            while self.running and getattr(self, '_alert_generation', 0) == _gen:
                 try:
                     triggered = False
                     check_result = self._check_condition(condition)
@@ -84,7 +86,10 @@ class AIAlert:
                         logger.info(f"AI预警触发: {check_result['message']}")
                 except Exception as e:
                     logger.error(f"预警检测异常: {e}")
-                time.sleep(60)
+                for _ in range(60):
+                    if not self.running or getattr(self, '_alert_generation', 0) != _gen:
+                        break
+                    time.sleep(1)
         threading.Thread(target=monitor, daemon=True).start()
         return {"status": "预警已启动"}
 
@@ -99,6 +104,9 @@ class AIAlert:
                 return {'triggered': False, 'message': '条件不完整'}
 
             current_value = self._fetch_indicator_value(indicator, stock_code)
+            import math as _math
+            if current_value is not None and not _math.isfinite(float(current_value)):
+                current_value = None
             if current_value is None:
                 return {'triggered': False, 'message': f'{indicator} 数据不可用，未判定',
                         'value': None}
@@ -214,6 +222,7 @@ class AIAlert:
 
     def stop_alert(self):
         self.running = False
+        self._alert_generation = getattr(self, '_alert_generation', 0) + 1
         return {"status": "预警已停止"}
 
     def get_history(self):

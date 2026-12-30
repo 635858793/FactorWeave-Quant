@@ -596,13 +596,13 @@ class ThreadMonitor:
                 utilization = metrics.thread_pool_active_count / metrics.thread_pool_size
                 load_balance_efficiency = 1.0 - abs(utilization - 0.7)  # 目标利用率为70%
             else:
-                load_balance_efficiency = 1.0
+                load_balance_efficiency = None  # 无线程池未评估,不报满分
             
             return {
                 'thread_quality_score': max(0.0, min(1.0, quality_score)),
                 'deadlock_risk_level': deadlock_risk,
                 'thread_starvation_level': starvation_level,
-                'load_balancing_efficiency': max(0.0, min(1.0, load_balance_efficiency)),
+                'load_balancing_efficiency': (None if load_balance_efficiency is None else max(0.0, min(1.0, load_balance_efficiency))),
                 'concurrent_operations_per_second': metrics.thread_pool_completed_count / max(1, len(self.metrics_history))
             }
             
@@ -709,19 +709,16 @@ class ThreadMonitor:
             
             # 收集WebGPU线程指标
             webgpu_metrics = self.collect_webgpu_thread_metrics()
-            
-            # 计算线程质量指标
-            quality_metrics = self.calculate_thread_quality_metrics()
-            
-            # 更新线程指标
+
+            # 迭代71: 先应用本轮原始指标再算派生质量,此前首轮默认满分/后续滞后一轮
             for key, value in system_metrics.items():
                 setattr(self.thread_metrics, key, value)
-            
             for key, value in pool_metrics.items():
                 setattr(self.thread_metrics, key, value)
-            
             for key, value in webgpu_metrics.items():
                 setattr(self.thread_metrics, key, value)
+
+            quality_metrics = self.calculate_thread_quality_metrics()
             
             for key, value in quality_metrics.items():
                 setattr(self.thread_metrics, key, value)

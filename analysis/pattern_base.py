@@ -206,14 +206,13 @@ class BasePatternRecognizer(ABC):
                 'sma60': float,  # 60日均线(如果有)
             }
         """
-        if kdata is None or len(kdata) < period:
-            return {'trend': 'sideways', 'strength': 0.0, 'slope': 0.0, 'sma20': 0.0, 'sma60': 0.0}
-        
-        close = kdata['close'].values
-        
-        sma20 = np.mean(close[-period:]) if len(close) >= period else np.mean(close)
-        
-        sma60 = np.mean(close[-60:]) if len(close) >= 60 else sma20
+        if kdata is None or len(kdata) < period or 'close' not in kdata.columns:
+            return {'trend': 'unknown', 'strength': None, 'slope': None, 'sma20': None, 'sma60': None}
+        close = np.asarray(kdata['close'].values, dtype=float)
+        if not np.all(np.isfinite(close[-period:])):
+            return {'trend': 'unknown', 'strength': None, 'slope': None, 'sma20': None, 'sma60': None}
+        sma20 = float(np.mean(close[-period:]))
+        sma60 = float(np.mean(close[-60:])) if len(close) >= 60 and np.all(np.isfinite(close[-60:])) else None
         
         slope = 0.0
         if len(close) >= period:
@@ -275,8 +274,7 @@ class BasePatternRecognizer(ABC):
             - 返回 False 表示完全过滤（不建议）
         """
         pattern_signal = pattern_signal.lower().strip()
-        trend_type = trend.get('trend', 'sideways')
-        trend_strength = trend.get('strength', 0.5)
+        trend_type = trend.get('trend', 'unknown')
         
         bullish_patterns = ['buy', 'bullish', '上升', '看涨']
         bearish_patterns = ['sell', 'bearish', '下降', '看跌']
@@ -286,16 +284,20 @@ class BasePatternRecognizer(ABC):
                 return True, '形态出现在上涨趋势中，符合顺势买入', 1.1
             elif trend_type == 'downtrend':
                 return True, '形态出现在下跌趋势中，是潜在的反转买入信号', 1.3
-            else:
+            elif trend_type == 'sideways':
                 return True, '形态出现在横盘震荡中', 1.0
+            else:
+                return True, '趋势未评估,不增强不放行系数', 0.9
         
         if pattern_signal in bearish_patterns:
             if trend_type == 'downtrend':
                 return True, '形态出现在下跌趋势中，符合顺势卖出', 1.1
             elif trend_type == 'uptrend':
                 return True, '形态出现在上涨趋势中，是潜在的反转卖出信号', 1.3
-            else:
+            elif trend_type == 'sideways':
                 return True, '形态出现在横盘震荡中', 1.0
+            else:
+                return True, '趋势未评估,不增强不放行系数', 0.9
         
         return True, '中性形态无需趋势判断', 1.0
 
@@ -506,7 +508,7 @@ def calculate_rsi(prices: np.ndarray, period: int = 14) -> float:
         RSI值 (0-100)
     """
     if len(prices) < period + 1:
-        return 50.0
+        return float('nan')  # 样本不足未评估, 不冒充中性 50
 
     # 计算价格变化
     price_changes = np.diff(prices[-period-1:])

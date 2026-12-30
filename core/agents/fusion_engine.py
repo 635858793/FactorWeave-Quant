@@ -236,9 +236,9 @@ class SignalFusionEngine:
 
     @staticmethod
     def _weight_of(signal) -> float:
-        """融合权重因子: 已测score原值; 未实测用中性0.5权重政策(不展示为置信)。"""
+        """融合权重因子: 已测score原值(clamp); 未实测/零分权重0,不给中性分冒充。"""
         v = getattr(signal, 'score', None)
-        return float(v) if isinstance(v, (int, float)) and math.isfinite(v) else 0.5
+        return max(0.0, min(1.0, float(v))) if isinstance(v, (int, float)) and math.isfinite(v) else 0.0
 
     @staticmethod
     def _mean_measured(agent_signals):
@@ -303,7 +303,11 @@ class SignalFusionEngine:
                         or sentiment_data.get('has_real_data') is False
                         or sentiment_data.get('data_sources') == ['price_proxy']))
                     or getattr(sentiment_data, 'has_real_data', None) is False)
-                if _is_proxy:
+                if sentiment_score is None:
+                    logger.warning("舆情情绪未评估(None), 不建幻影信号")
+                elif isinstance(sentiment_data, dict) and 'sentiment_score' not in sentiment_data:
+                    logger.warning("舆情空载荷无sentiment_score, 不建幻影信号")
+                elif _is_proxy:
                     logger.warning("舆情为 price_proxy 同源代理, 融合中剔除")
                 else:
                     signals.append(AgentSignal(
@@ -354,7 +358,11 @@ class SignalFusionEngine:
                         or news_data.get('source_type') == 'price_proxy'))
                     or getattr(news_data, 'has_real_data', None) is False
                     or getattr(news_data, 'source_type', None) == 'price_proxy')
-                if _news_proxy:
+                if news_sentiment is None:
+                    logger.warning("新闻情绪未评估(None), 不建幻影信号")
+                elif isinstance(news_data, dict) and 'sentiment_score' not in news_data:
+                    logger.warning("新闻空载荷无sentiment_score, 不建幻影信号")
+                elif _news_proxy:
                     logger.warning("新闻为 price_proxy 同源代理, 融合中剔除")
                 else:
                   signals.append(AgentSignal(
@@ -402,7 +410,10 @@ class SignalFusionEngine:
                     indicators_count = 0
                     patterns_count = 0
 
-                signals.append(AgentSignal(
+                if isinstance(tech_data, dict) and not ({'signal_value','overall_signal'} & set(tech_data)):
+                    logger.warning("技术空载荷无信号字段, 不建幻影信号")
+                else:
+                  signals.append(AgentSignal(
                     agent_name="technical",
                     signal_type="technical",
                     signal_value=tech_signal_value,
@@ -437,21 +448,24 @@ class SignalFusionEngine:
                     risk_level = risk_data.overall_risk_level.value
                     alerts_count = len(risk_data.risk_alerts)
                 elif isinstance(risk_data, dict):
-                    risk_level_str = risk_data.get('risk_level', 'MEDIUM')
-                    risk_level_enum = getattr(RiskLevel, risk_level_str.upper(), RiskLevel.MEDIUM)
+                    risk_level_str = risk_data.get('risk_level') or 'UNKNOWN'
+                    risk_level_enum = getattr(RiskLevel, str(risk_level_str).upper(), RiskLevel.VERY_HIGH)
                     risk_signal_value = self._risk_level_to_signal(risk_level_enum)
                     risk_confidence = self._score_of(risk_data)
                     risk_score = risk_data.get('risk_score')  # 缺失不编造50
                     risk_level = risk_level_str
                     alerts_count = risk_data.get('alerts_count', len(risk_data.get('risk_alerts', [])))
                 else:
-                    risk_signal_value = 0.0
+                    risk_signal_value = -0.8  # 未知风险按最高,不中性
                     risk_confidence = None  # 无数据未实测,不冒充低置信
                     risk_score = None
-                    risk_level = 'MEDIUM'
+                    risk_level = 'UNKNOWN'
                     alerts_count = 0
 
-                signals.append(AgentSignal(
+                if isinstance(risk_data, dict) and not ({'risk_level','overall_risk_level','risk_score'} & set(risk_data)):
+                    logger.warning("风险空载荷无风险字段, 不建幻影信号")
+                else:
+                  signals.append(AgentSignal(
                     agent_name="risk",
                     signal_type="risk",
                     signal_value=risk_signal_value,
@@ -492,7 +506,7 @@ class SignalFusionEngine:
             RiskLevel.HIGH: -0.5,       # 高风险 -> 负信号
             RiskLevel.VERY_HIGH: -0.8   # 极高风险 -> 强负信号
         }
-        return mapping.get(risk_level, 0.0)
+        return mapping.get(risk_level, -0.8)  # 未知风险按最高, 不得中性
 
     async def _adaptive_fusion(self, stock_code: str, 
                              agent_signals: List[AgentSignal]) -> FusionResult:
@@ -661,8 +675,9 @@ class SignalFusionEngine:
                 confidence = self._mean_measured(high_conf_signals)
             else:
                 # 使用所有信号，但给予更高置信度信号更多权重
-                weights = [self._weight_of(s)**2 for s in agent_signals]  # 平方提高高评分信号权重,未实测中性
-                final_signal = np.average([s.signal_value for s in agent_signals], weights=weights)
+                weights = [self._weight_of(s)**2 for s in agent_signals]
+                final_signal = (np.average([s.signal_value for s in agent_signals], weights=weights)
+                                if sum(weights) > 0 else 0.0)  # 全零/未实测无信号,不等权
                 confidence = self._mean_measured(agent_signals)
             
             # 计算一致性
@@ -697,18 +712,16 @@ class SignalFusionEngine:
         """保守型融合"""
         try:
             # 保守型融合：取最保守的信号（倾向于中性）
-            signals = [s.signal_value for s in agent_signals]
-            
-            # 计算中位数（更保守）
-            final_signal = np.median(signals)
+            signals = [s.signal_value for s in agent_signals if self._weight_of(s) > 0]
+            final_signal = np.median(signals) if signals else 0.0
             
             # 评分降低（保守）; 全未实测保持None
             _m = self._mean_measured(agent_signals)
             confidence = _m * 0.8 if _m is not None else None
             
             # 检查是否有强烈冲突
-            max_signal = max(signals)
-            min_signal = min(signals)
+            max_signal = max(signals) if signals else 0.0
+            min_signal = min(signals) if signals else 0.0
             
             if abs(max_signal - min_signal) > self.config["conflict_thresholds"]["extreme_divergence"]:  # 信号差异过大
                 final_signal = 0.0  # 趋于中性
@@ -759,8 +772,8 @@ class SignalFusionEngine:
                 base_weight = weights.get(agent_name, 0.25)
                 # 未校准评分参与权重:0.2地板+0.8*score,单调且零分不完全消失
                 _measured = signal.score if isinstance(getattr(signal,'score',None), (int, float)) and math.isfinite(signal.score) else None
-                _score = max(0.0, min(1.0, _measured)) if _measured is not None else 0.5  # 未实测中性权重
-                weight = base_weight * (0.2 + 0.8 * _score)
+                _score = max(0.0, min(1.0, _measured)) if _measured is not None else 0.0  # 未实测不占权重
+                weight = base_weight * _score
                 total_weighted_signal += signal.signal_value * weight
                 total_weight += weight
                 if _measured is not None:
@@ -783,9 +796,9 @@ class SignalFusionEngine:
     def _calculate_consensus(self, agent_signals: List[AgentSignal]) -> Dict[str, Any]:
         """计算信号一致性"""
         try:
+            agent_signals = [s for s in agent_signals if self._weight_of(s) > 0]
             if len(agent_signals) < 2:
-                return {"level": 0.0, "agreement": "unknown_single"}  # 单信号无一致性证据
-            
+                return {"level": 0.0, "agreement": "unknown_single"}  # 单/零分信号无一致性证据
             signals = [s.signal_value for s in agent_signals]
             
             # 计算信号标准差
@@ -817,8 +830,8 @@ class SignalFusionEngine:
         """解决信号冲突"""
         try:
             signals = [s.signal_value for s in agent_signals]
-            max_signal = max(signals)
-            min_signal = min(signals)
+            max_signal = max(signals) if signals else 0.0
+            min_signal = min(signals) if signals else 0.0
             signal_range = max_signal - min_signal
             
             conflicts = []
@@ -945,7 +958,7 @@ class SignalFusionEngine:
 
         except Exception as e:
             logger.error(f"生成风险警告失败: {str(e)}")
-            return None
+            return "⚠️ 风险警告生成失败，未评估"
 
     def _update_processing_stats(self, processing_time: float):
         """更新处理统计"""

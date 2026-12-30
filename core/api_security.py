@@ -263,8 +263,10 @@ class SecurityMiddleware:
                 "detail": f"Expensive request timed out after {self.COMPUTE_TIMEOUT}s"})
             return
         except BaseException:
+            # 断开/取消: shield计算仍占worker,槽持有到真结束
             if _counted:
-                self._release_id(_tid)
+                if task.done(): self._release_id(_tid)
+                else: task.add_done_callback(lambda _t: self._release_id(_tid))
             raise
         if _counted:
             self._release_id(_tid)

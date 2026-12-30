@@ -113,17 +113,19 @@ class BettaFishAgent(BaseService):
                 self.risk_agent.initialize()
             ]
             
-            await asyncio.gather(*init_tasks, return_exceptions=True)
-            
+            _names = ['sentiment', 'news', 'technical', 'risk']
+            _results = await asyncio.gather(*init_tasks, return_exceptions=True)
+            _ready = [n for n, r in zip(_names, _results) if not isinstance(r, Exception) and r is not False]
+            _failed = [n for n in _names if n not in _ready]
+            self._failed_agents = _failed
+            self._degraded = bool(_failed)
+            if not _ready:
+                raise RuntimeError(f"全部子Agent初始化失败: {_failed}")
             self._is_running = True
             self._initialized = True
             self._initialization_time = time.time()
-            
-            # 发布初始化完成事件
             self.event_bus.publish('bettafish.agent.initialized',
-                timestamp=datetime.now(),
-                agents_ready=['sentiment', 'news', 'technical', 'risk']
-            )
+                timestamp=datetime.now(), agents_ready=_ready, agents_failed=_failed)
             
             logger.info("BettaFish Agent初始化完成")
             
@@ -182,6 +184,10 @@ class BettaFishAgent(BaseService):
                         'error': str(analysis)
                     })
                     logger.error(f"股票 {stock_codes[i]} 分析失败: {analysis}")
+                elif not analysis.get('signal'):
+                    failed_analyses.append({'stock_code': stock_codes[i],
+                        'error': 'no_valid_signal', 'failed_agents': analysis.get('failed_agents', []),
+                        'analysis_results': analysis.get('analysis_results', {})})
                 else:
                     successful_analyses.append(analysis)
             
@@ -194,8 +200,11 @@ class BettaFishAgent(BaseService):
             response_time = time.time() - start_time
             self._update_performance_metrics(response_time, len(successful_analyses), len(failed_analyses))
             
-            # 缓存结果
-            self._cache_analysis(cache_key, comprehensive_result)
+            # 缓存结果: 失败报告不缓存, 窗口内重试不得返回旧失败冒充新分析
+            if not (isinstance(comprehensive_result, dict)
+                    and (comprehensive_result.get('error') or comprehensive_result.get('degraded')
+                         or comprehensive_result.get('failed_analyses'))):
+                self._cache_analysis(cache_key, comprehensive_result)
             
             # 发布分析完成事件
             self.event_bus.publish('bettafish.analysis.completed',
@@ -229,16 +238,15 @@ class BettaFishAgent(BaseService):
                 return_exceptions=True
             )
             
-            # 处理异常结果
-            results = {}
-            if not isinstance(sentiment_result, Exception):
-                results['sentiment'] = sentiment_result
-            if not isinstance(news_result, Exception):
-                results['news'] = news_result
-            if not isinstance(technical_result, Exception):
-                results['technical'] = technical_result
-            if not isinstance(risk_result, Exception):
-                results['risk'] = risk_result
+            results = {}; failed_agents = []
+            for _n, _r in (('sentiment',sentiment_result),('news',news_result),
+                           ('technical',technical_result),('risk',risk_result)):
+                if isinstance(_r, Exception):
+                    failed_agents.append(_n)
+                else:
+                    results[_n] = _r
+                    if isinstance(_r, dict) and _r.get('status') not in (None, 'success'):
+                        failed_agents.append(_n)
             
             # 使用融合引擎生成交易信号（context 不是 strategy，勿位置传参）
             fusion = await self.fusion_engine.fuse_signals(stock_code, results)
@@ -248,6 +256,8 @@ class BettaFishAgent(BaseService):
                 'stock_code': stock_code,
                 'analysis_results': results,
                 'signal': signal,
+                'failed_agents': failed_agents,
+                'degraded': bool(failed_agents) or signal is None,
                 'timestamp': datetime.now()
             }
             
@@ -286,7 +296,7 @@ class BettaFishAgent(BaseService):
             'vote_share': getattr(result, 'vote_share', None),
             'consensus_level': getattr(result, 'consensus_level', None),
             'reasoning': {'fusion': '; '.join(getattr(result, 'recommendations', []) or [])},
-            'risk_level': 'HIGH' if getattr(result, 'risk_warning', None) else 'MEDIUM',
+            'risk_level': 'HIGH' if getattr(result, 'risk_warning', None) else 'UNKNOWN',
         }
 
     def _generate_comprehensive_report(self, successful_analyses: List[Dict],
@@ -312,7 +322,8 @@ class BettaFishAgent(BaseService):
                 results_map = analysis.get('analysis_results') or {}
                 for agent_name in agent_performance.keys():
                     agent_performance[agent_name]['analyzed'] += 1
-                    if agent_name in results_map:
+                    _r = results_map.get(agent_name)
+                    if isinstance(_r, dict) and _r.get('status') in (None, 'success'):
                         agent_performance[agent_name]['success'] += 1
             
             # 计算成功率
@@ -325,6 +336,7 @@ class BettaFishAgent(BaseService):
             recommendations = self._generate_recommendations(signals, context)
             
             return {
+                'degraded': bool(failed_analyses) or any(a.get('degraded') for a in successful_analyses),
                 'summary': {
                     'total_stocks': total_stocks,
                     'successful_analyses': len(successful_analyses),
@@ -359,7 +371,8 @@ class BettaFishAgent(BaseService):
         if cache_key in self._analysis_cache:
             cached_item = self._analysis_cache[cache_key]
             if time.time() - cached_item['timestamp'] < self._cache_ttl:
-                return cached_item['data']
+                import copy as _copy
+                return _copy.deepcopy(cached_item['data'])  # 防调用方改动污染缓存
             else:
                 # 清理过期缓存
                 del self._analysis_cache[cache_key]
@@ -367,8 +380,9 @@ class BettaFishAgent(BaseService):
 
     def _cache_analysis(self, cache_key: str, result: Dict[str, Any]):
         """缓存分析结果"""
+        import copy as _copy
         self._analysis_cache[cache_key] = {
-            'data': result,
+            'data': _copy.deepcopy(result),
             'timestamp': time.time()
         }
         
@@ -438,9 +452,19 @@ class BettaFishAgent(BaseService):
         Returns:
             交易信号列表
         """
+        self.last_signal_error = None
+        self.last_signal_failed = []
         try:
             # 执行综合分析
             analysis_result = await self.analyze_comprehensive(stock_codes)
+            _failed = (analysis_result.get('failed_analyses')
+                       or (analysis_result.get('summary') or {}).get('failed_analyses')
+                       or [])
+            self.last_signal_failed = list(_failed)
+            if analysis_result.get('error'):
+                self.last_signal_error = str(analysis_result['error'])
+            elif _failed:
+                self.last_signal_error = f"partial_failed:{len(_failed)}" 
             
             # 提取信号
             signals = []
@@ -455,7 +479,7 @@ class BettaFishAgent(BaseService):
                     confidence_calibrated=False,
                     agents_consensus=signal_dict.get('agents_consensus') or {},
                     reasoning=signal_dict.get('reasoning') or {},
-                    risk_level=signal_dict.get('risk_level', 'MEDIUM'),
+                    risk_level=signal_dict.get('risk_level') or 'UNKNOWN',
                 )
                 
                 # 过滤信号类型
@@ -471,6 +495,7 @@ class BettaFishAgent(BaseService):
             
         except Exception as e:
             logger.error(f"获取交易信号失败: {e}")
+            self.last_signal_error = str(e)
             return []
 
     async def shutdown(self):
@@ -656,15 +681,32 @@ class BettaFishAgent(BaseService):
             logger.error(f"获取风险预警失败: {e}")
         return alerts
 
-    def _latest_risk_assessment(self) -> Optional[Any]:
-        """从 risk_agent 缓存中提取最新一次成功的风险评估结果"""
+    def _latest_risk_assessment(self, stock_code: str = None,
+                                max_age: float = None) -> Optional[Any]:
+        """缓存中最新成功评估: 按股过滤(给定时)+年龄门(默认 risk TTL),
+        陈旧/他股评估不冒充当前面板数据; 无时间戳视为未验证不返回"""
         cache = getattr(self.risk_agent, "_risk_cache", None)
         if not cache:
             return None
-        latest = None
+        if max_age is None:
+            max_age = getattr(self.risk_agent, "_cache_ttl", 1800)
+        latest, latest_time = None, None
         for value in cache.values():
-            if isinstance(value, dict) and value.get("status") == "success":
-                latest = value.get("assessment_result")
+            if not (isinstance(value, dict) and value.get("status") == "success"):
+                continue
+            result = value.get("assessment_result")
+            if result is None:
+                continue
+            if stock_code is not None and getattr(result, "stock_code", None) != stock_code:
+                continue
+            ts = getattr(result, "assessment_time", None)
+            if not isinstance(ts, datetime):
+                continue
+            age = (datetime.now() - ts).total_seconds()
+            if age < 0 or age > max_age:
+                continue
+            if latest_time is None or ts > latest_time:
+                latest, latest_time = result, ts
         return latest
 
     def _risk_assessment_to_panel_dict(self, assessment: Any) -> Dict[str, Any]:
@@ -672,11 +714,11 @@ class BettaFishAgent(BaseService):
         metrics = {m.name: m for m in getattr(assessment, "risk_metrics", None) or []}
         decomposition = getattr(assessment, "risk_decomposition", None) or {}
 
-        def metric_value(name, default=0.0):
+        def metric_value(name, default=None):
             metric = metrics.get(name)
             return metric.value if metric is not None else default
 
-        def metric_level(name, default="low"):
+        def metric_level(name, default="unknown"):
             metric = metrics.get(name)
             if metric is None:
                 return default
@@ -684,7 +726,7 @@ class BettaFishAgent(BaseService):
                 metric.risk_level.value, default)
 
         def decomposition_pct(name):
-            return (decomposition.get(name) or 0) * 100
+            v=decomposition.get(name); return v*100 if isinstance(v,(int,float)) else None
 
         breakdown = {
             "market_risk_pct": decomposition_pct("MarketRisk"),
@@ -699,12 +741,12 @@ class BettaFishAgent(BaseService):
         return {
             "overall_risk": getattr(assessment, "risk_score", 0.0),
             "overall_risk_level": getattr(assessment, "overall_risk_level", "unknown"),
-            "var_95": (getattr(assessment, "var_estimate", None) or 0) * 100,
-            "max_drawdown": metric_value("MaxDrawdown") * 100,
+            "var_95": (lambda v: v*100 if isinstance(v,(int,float)) else None)(getattr(assessment,"var_estimate",None)),
+            "max_drawdown": (lambda v: v*100 if isinstance(v,(int,float)) else None)(metric_value("MaxDrawdown")),
             "sharpe_ratio": metric_value("SharpeRatio"),
-            "volatility": metric_value("Volatility") * 100,
-            "correlation": metric_value("Beta"),
-            "concentration": metric_value("ConcentrationRisk") * 100,
+            "volatility": (lambda v: v*100 if isinstance(v,(int,float)) else None)(metric_value("Volatility")),
+            "correlation": None, "beta": metric_value("Beta"),
+            "concentration": (lambda v: v*100 if isinstance(v,(int,float)) else None)(metric_value("ConcentrationRisk")),
             "market_risk": metric_level("MarketRisk"),
             "liquidity_risk": metric_level("LiquidityRisk"),
             "credit_risk": metric_level("CreditRisk"),
@@ -717,24 +759,24 @@ class BettaFishAgent(BaseService):
     def _default_risk_assessment(self) -> Dict[str, Any]:
         """无缓存时的默认风险数据（含全部面板期望键, 数值 0 占位）"""
         return {
-            "overall_risk": 0,
+            "overall_risk": None,
             "overall_risk_level": "unknown",
-            "var_95": 0.0,
-            "max_drawdown": 0.0,
-            "sharpe_ratio": 0.0,
-            "volatility": 0.0,
-            "correlation": 0.0,
-            "concentration": 0.0,
-            "market_risk": "low",
-            "liquidity_risk": "low",
-            "credit_risk": "low",
-            "operational_risk": "low",
-            "concentration_risk": "low",
-            "market_risk_pct": 0.0,
-            "liquidity_risk_pct": 0.0,
-            "credit_risk_pct": 0.0,
-            "operational_risk_pct": 0.0,
-            "concentration_risk_pct": 0.0,
+            "var_95": None,
+            "max_drawdown": None,
+            "sharpe_ratio": None,
+            "volatility": None,
+            "correlation": None,
+            "concentration": None,
+            "market_risk": "unknown",
+            "liquidity_risk": "unknown",
+            "credit_risk": "unknown",
+            "operational_risk": "unknown",
+            "concentration_risk": "unknown",
+            "market_risk_pct": None,
+            "liquidity_risk_pct": None,
+            "credit_risk_pct": None,
+            "operational_risk_pct": None,
+            "concentration_risk_pct": None,
             "breakdown_available": False,
             "data_available": False,
         }
@@ -776,12 +818,13 @@ class BettaFishAgent(BaseService):
                 'impact_analysis': {},
                 'historical_impacts': [],
                 'impact_sources': {},
+                'data_available': False,
                 'impact_statistics': {
-                    'total_count': 0,
-                    'positive_percentage': 0.0,
-                    'negative_percentage': 0.0,
-                    'neutral_percentage': 0.0,
-                    'average_impact_time': 0,
+                    'total_count': None,
+                    'positive_percentage': None,
+                    'negative_percentage': None,
+                    'neutral_percentage': None,
+                    'average_impact_time': None,
                 },
             }
         except Exception as e:

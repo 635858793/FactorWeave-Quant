@@ -1405,8 +1405,8 @@ class UserBehaviorLearner:
                 return len(self.storage.get_actions_by_date(today))
             else:
                 return None  # 无统计数据源，不估算冒充真实操作数
-        except Exception:
-            return 0
+        except Exception as e:
+            self._last_stats_error=str(e); return None
 
     def _calculate_active_users_today(self) -> int:
         """计算今日活跃用户数"""
@@ -1416,8 +1416,8 @@ class UserBehaviorLearner:
                 return len(self.storage.get_active_users_by_date(today))
             else:
                 return None  # 无统计数据源，不估算冒充活跃用户
-        except Exception:
-            return 0
+        except Exception as e:
+            self._last_stats_error=str(e); return None
 
     def _calculate_top_actions(self) -> Dict[str, int]:
         """计算热门操作"""

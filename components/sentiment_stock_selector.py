@@ -203,12 +203,14 @@ class SentimentStockSelectorDialog(QDialog):
                 logger.warning("情绪选股: 股票列表为空，无可选股票（不使用硬编码回退）")
                 QMessageBox.warning(self, "无数据", "股票列表为空，无法选股。请先导入/更新股票数据。")
                 return
+            # 情绪区间/指标/筛选条件未接入选股逻辑,仅前50只10日动量;明示不冒充
             self.selected_stocks = self._select_by_real_momentum(stock_list, filter_val)
+            self.backtest_result.setText(
+                "注:情绪/指标/筛选条件未生效,仅股票池前50只按10日动量取前3")
 
             self.result_list.clear()
             for s in self.selected_stocks:
                 self.result_list.addItem(s)
-            self.backtest_result.clear()
             if not self.selected_stocks:
                 QMessageBox.warning(self, "无结果", "无可用真实价格数据，未选出股票。")
 
@@ -361,9 +363,10 @@ class SentimentStockSelectorDialog(QDialog):
         if not self.selected_stocks:
             QMessageBox.information(self, "提示", "请先选股！")
             return
-        self.simtrade_positions = {s: {"买入价": round(
-            100+10*i, 2), "持仓": 100} for i, s in enumerate(self.selected_stocks)}
-        msg = "实盘模拟已建仓：\n"
+        # 无真实行情价不编造建仓价
+        self.simtrade_positions = {s: {"买入价": None, "持仓": 100}
+                                   for s in self.selected_stocks}
+        msg = "模拟建仓(占位,买入价未接入真实行情)：\n"
         for s, info in self.simtrade_positions.items():
             msg += f"{s} 买入价:{info['买入价']} 持仓:{info['持仓']}\n"
         QMessageBox.information(self, "实盘模拟", msg)
@@ -381,6 +384,11 @@ class SentimentStockSelectorDialog(QDialog):
         QMessageBox.information(self, "实盘下单", "\n".join(results))
 
     def autotune(self):
+        # _simulate_score 忽略信号与参数(全体同一只000001买入持有),假调优
+        # 保存'最优'会污染配置:诚实禁用,待真信号回测接线。
+        QMessageBox.warning(self, "未接入",
+                            "自动调优未接入真实信号回测,已禁用,未保存任何参数")
+        return
         # 多信号多目标调优，支持自定义信号参数区间，预留分布式加速接口
         signals = list(self.signal_config.keys())
         target = self.tune_target_combo.currentText()

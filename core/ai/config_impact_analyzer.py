@@ -73,8 +73,10 @@ class ImpactPrediction:
     current_value: float
     predicted_value: float
     change_percentage: float
-    confidence: float
-    impact_severity: ImpactSeverity
+    confidence: Optional[float] = None  # 未校准,不冒充概率
+    impact_severity: ImpactSeverity = None
+    score: float = 0.0  # 规则先验评分(未校准)
+    confidence_calibrated: bool = False
 
 @dataclass
 class RiskAssessment:
@@ -82,10 +84,11 @@ class RiskAssessment:
     risk_id: str
     risk_category: RiskCategory
     risk_description: str
-    probability: float  # 风险发生概率
+    probability: float  # 未校准风险评分(常数公式,非实测概率)
     impact_score: float  # 影响分数
     risk_level: ImpactSeverity
     mitigation_strategies: List[str] = field(default_factory=list)
+    probability_calibrated: bool = False
 
 @dataclass
 class ConfigImpactAnalysis:
@@ -328,13 +331,13 @@ class ConfigImpactAnalyzer:
         """
         try:
             # 检查缓存
-            cache_key = self._generate_cache_key(original_config, target_config)
+            cache_key = self._generate_cache_key(original_config, target_config, context)
             
             with self._cache_lock:
                 if cache_key in self.analysis_cache:
                     cached_analysis = self.analysis_cache[cache_key]
                     cache_time = datetime.fromisoformat(cached_analysis.created_at)
-                    if (datetime.now() - cache_time).seconds < self.cache_ttl:
+                    if (datetime.now() - cache_time).total_seconds() < self.cache_ttl:
                         logger.info("返回缓存的影响分析结果")
                         return cached_analysis
             
@@ -447,7 +450,7 @@ class ConfigImpactAnalyzer:
             
         except Exception as e:
             logger.error(f"识别配置变更失败: {e}")
-            return []
+            raise  # 空变更冒充无风险,上抛走最高风险回退
 
     def _predict_impacts(self,
                         original: ImportTaskConfig,
@@ -491,7 +494,8 @@ class ConfigImpactAnalyzer:
                     current_value=current_value,
                     predicted_value=predicted_value,
                     change_percentage=change_percentage,
-                    confidence=confidence,
+                    confidence=None,
+                    score=confidence,
                     impact_severity=impact_severity
                 )
                 
@@ -502,7 +506,7 @@ class ConfigImpactAnalyzer:
             
         except Exception as e:
             logger.error(f"预测配置影响失败: {e}")
-            return []
+            raise
 
     def _get_performance_baseline(self, config: ImportTaskConfig, context: Optional[Dict[str, Any]]) -> Dict[str, float]:
         """获取性能基线"""
@@ -522,8 +526,9 @@ class ConfigImpactAnalyzer:
                         'success_rate': similar_configs['success_rate'].median(),
                         'error_rate': similar_configs['error_rate'].median(),
                         'throughput': similar_configs['throughput'].median(),
-                        'cpu_utilization': 0.5,  # 默认值
-                        'memory_utilization': 0.4  # 默认值
+                        'cpu_utilization': 0.5,  # 默认值未实测
+                        'memory_utilization': 0.4,  # 默认值未实测
+                        'is_default': True  # 含编造基线,置信记0
                     }
             
             # 使用默认基线
@@ -701,7 +706,7 @@ class ConfigImpactAnalyzer:
             
         except Exception as e:
             logger.error(f"计算预测置信度失败: {e}")
-            return 0.5
+            return 0.0  # 未知不补中性置信
 
     def _determine_impact_severity(self, metric: str, change_percentage: float) -> ImpactSeverity:
         """确定影响严重程度"""
@@ -752,7 +757,7 @@ class ConfigImpactAnalyzer:
                     
         except Exception as e:
             logger.error(f"确定影响严重程度失败: {e}")
-            return ImpactSeverity.MEDIUM
+            return ImpactSeverity.CRITICAL  # 判定失败按最高,不报中等
 
     def _assess_risks(self,
                      changes: List[ConfigChange],
@@ -812,7 +817,7 @@ class ConfigImpactAnalyzer:
             
         except Exception as e:
             logger.error(f"评估风险失败: {e}")
-            return []
+            raise  # 风险评估失败不得返回空列表冒充零风险
 
     def _calculate_risk_probability(self,
                                    prediction: ImpactPrediction,
@@ -823,7 +828,7 @@ class ConfigImpactAnalyzer:
             base_probability = 0.1  # 基础概率
             
             # 基于预测置信度调整概率
-            confidence_factor = prediction.confidence
+            confidence_factor = prediction.score or 0.0
             probability = base_probability + (1 - confidence_factor) * 0.3
             
             # 基于变更幅度调整概率
@@ -835,7 +840,7 @@ class ConfigImpactAnalyzer:
             
             # 基于历史经验调整概率
             if self.historical_changes:
-                similar_changes = [c for c in self.historical_changes if not c.get('success', True)]
+                similar_changes = [c for c in self.historical_changes if c.get('success') is False]  # 缺字段不默认成功
                 if similar_changes:
                     failure_rate = len(similar_changes) / len(self.historical_changes)
                     probability += failure_rate * 0.3
@@ -844,7 +849,7 @@ class ConfigImpactAnalyzer:
             
         except Exception as e:
             logger.error(f"计算风险概率失败: {e}")
-            return 0.3
+            return 1.0  # 概率未知按最高
 
     def _calculate_impact_score(self, prediction: ImpactPrediction) -> float:
         """计算影响分数"""
@@ -870,7 +875,7 @@ class ConfigImpactAnalyzer:
             
         except Exception as e:
             logger.error(f"计算影响分数失败: {e}")
-            return 0.5
+            return 1.0  # 影响未知按最高,不冒充中性
 
     def _generate_risk_description(self, prediction: ImpactPrediction, changes: List[ConfigChange]) -> str:
         """生成风险描述"""
@@ -1040,7 +1045,7 @@ class ConfigImpactAnalyzer:
             
         except Exception as e:
             logger.error(f"评估配置特定风险失败: {e}")
-            return []
+            raise  # 不得返回空列表冒充零风险,由上层回退为最高风险分析
 
     def _calculate_overall_risk_score(self, risk_assessments: List[RiskAssessment]) -> float:
         """计算整体风险分数"""
@@ -1069,7 +1074,7 @@ class ConfigImpactAnalyzer:
             
         except Exception as e:
             logger.error(f"计算整体风险分数失败: {e}")
-            return 0.5
+            return 1.0  # 风险未知按最高,不冒充中性
 
     def _get_severity_score(self, severity: ImpactSeverity) -> float:
         """获取严重程度分数"""
@@ -1080,13 +1085,13 @@ class ConfigImpactAnalyzer:
             ImpactSeverity.HIGH: 0.8,
             ImpactSeverity.CRITICAL: 1.0
         }
-        return severity_scores.get(severity, 0.5)
+        return severity_scores.get(severity, 1.0)  # 未知严重度按最高
 
     def _determine_overall_severity(self, risk_assessments: List[RiskAssessment]) -> ImpactSeverity:
         """确定整体影响严重程度"""
         try:
             if not risk_assessments:
-                return ImpactSeverity.MINIMAL
+                return ImpactSeverity.CRITICAL  # 无评估不得报最小风险
             
             # 取最高风险等级
             max_severity = ImpactSeverity.MINIMAL
@@ -1106,7 +1111,7 @@ class ConfigImpactAnalyzer:
             
         except Exception as e:
             logger.error(f"确定整体严重程度失败: {e}")
-            return ImpactSeverity.MEDIUM
+            return ImpactSeverity.CRITICAL
 
     def _generate_recommendations(self,
                                  changes: List[ConfigChange],
@@ -1276,7 +1281,7 @@ class ConfigImpactAnalyzer:
                 risk_description="配置变更存在不确定性风险",
                 probability=0.3,
                 impact_score=0.5,
-                risk_level=ImpactSeverity.MEDIUM,
+                risk_level=ImpactSeverity.CRITICAL,
                 mitigation_strategies=["建议在测试环境验证", "准备回滚方案", "加强监控"]
             )
             
@@ -1287,8 +1292,8 @@ class ConfigImpactAnalyzer:
                 changes=changes,
                 impact_predictions=[],
                 risk_assessments=[risk_assessment],
-                overall_risk_score=0.5,
-                overall_impact_severity=ImpactSeverity.MEDIUM,
+                overall_risk_score=1.0,  # 分析失败风险未知按最高,不给中性分
+                overall_impact_severity=ImpactSeverity.CRITICAL,
                 recommendations=["建议谨慎实施配置变更", "做好监控和回滚准备"],
                 rollback_strategy={
                     'rollback_config': original.to_dict(),
@@ -1311,36 +1316,31 @@ class ConfigImpactAnalyzer:
                 changes=[],
                 impact_predictions=[],
                 risk_assessments=[],
-                overall_risk_score=0.5,
-                overall_impact_severity=ImpactSeverity.MEDIUM,
+                overall_risk_score=1.0,  # 分析失败风险未知按最高,不给中性分
+                overall_impact_severity=ImpactSeverity.CRITICAL,
                 recommendations=["建议谨慎实施变更"],
                 rollback_strategy={'rollback_config': {}},
                 dependencies=[]
             )
 
-    def _generate_cache_key(self, original: ImportTaskConfig, target: ImportTaskConfig) -> str:
-        """生成缓存键"""
+    def _generate_cache_key(self, original: ImportTaskConfig, target: ImportTaskConfig,
+                            context=None) -> str:
+        """生成缓存键(迭代71: 完整配置+context,此前仅5字段致不同变更复用旧风险结论)"""
         import hashlib
-        
-        key_data = {
-            'original': {
-                'max_workers': original.max_workers,
-                'batch_size': original.batch_size,
-                'data_source': original.data_source,
-                'asset_type': original.asset_type,
-                'frequency': original.frequency.value
-            },
-            'target': {
-                'max_workers': target.max_workers,
-                'batch_size': target.batch_size,
-                'data_source': target.data_source,
-                'asset_type': target.asset_type,
-                'frequency': target.frequency.value
-            }
-        }
-        
-        key_str = json.dumps(key_data, sort_keys=True)
-        return hashlib.md5(key_str.encode(), usedforsecurity=False).hexdigest()
+        def _cfg(c):
+            try:
+                d = dict(c.to_dict())
+            except Exception:
+                d = {k: str(getattr(c, k, None)) for k in
+                     ('max_workers','batch_size','data_source','asset_type','symbols',
+                      'start_date','end_date','retry_count','timeout','validate_data')}
+            for k in ('created_at', 'updated_at'):
+                d.pop(k, None)
+            return d
+        key_data = {'original': _cfg(original), 'target': _cfg(target),
+                    'context': context or {}}
+        key_str = json.dumps(key_data, sort_keys=True, default=str)
+        return hashlib.sha256(key_str.encode()).hexdigest()
 
     def get_analysis_summary(self, analysis: ConfigImpactAnalysis) -> Dict[str, Any]:
         """获取分析摘要"""
@@ -1418,13 +1418,13 @@ def main():
     logger.info(f"影响预测数量: {len(analysis.impact_predictions)}")
     for prediction in analysis.impact_predictions:
         logger.info(f"预测: {prediction.metric_name} 从 {prediction.current_value:.3f} 变为 {prediction.predicted_value:.3f} "
-                   f"(变化: {prediction.change_percentage:.1%}, 置信度: {prediction.confidence:.3f}, "
+                   f"(变化: {prediction.change_percentage:.1%}, 未校准评分: {prediction.score:.3f}, "
                    f"严重程度: {prediction.impact_severity.value})")
     
     logger.info(f"风险评估数量: {len(analysis.risk_assessments)}")
     for risk in analysis.risk_assessments:
         logger.info(f"风险: {risk.risk_description} "
-                   f"(类别: {risk.risk_category.value}, 概率: {risk.probability:.3f}, "
+                   f"(类别: {risk.risk_category.value}, 未校准风险评分: {risk.probability:.3f}, "
                    f"影响: {risk.impact_score:.3f}, 等级: {risk.risk_level.value})")
     
     logger.info(f"整体风险分数: {analysis.overall_risk_score:.3f}")

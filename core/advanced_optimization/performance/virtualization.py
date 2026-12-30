@@ -572,8 +572,8 @@ class ChunkRenderer:
             return usage
         except Exception as e:
             logger.warning(f"获取内存使用率失败: {e}")
-            # 返回默认值
-            return 0.5
+            # 内存未知按最高压力保守处理,不假设50%中性
+            return 1.0
 
 class VirtualScrollRenderer(QObject):
     """虚拟滚动渲染器主类（集成WebGPU加速），实现IVirtualRenderer接口"""

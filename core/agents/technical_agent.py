@@ -159,7 +159,9 @@ class TechnicalAnalysisAgent(BaseService):
             # 成交量分析
             volume_analysis = await self._analyze_volume(price_data)
             
-            # 生成综合建议
+            if trend_analysis.get("status") == "error" or trend_analysis.get("signal") is None:
+                return {"status": "error", "message": "趋势分析失败,不冒充横盘/HOLD",
+                        "stock_code": stock_code, "degraded": True}
             recommendations = self._generate_recommendations(indicators, patterns, trend_analysis)
             
             # 构建分析结果
@@ -180,6 +182,10 @@ class TechnicalAnalysisAgent(BaseService):
             # 缓存结果
             self._technical_cache[cache_key] = {
                 "status": "success",
+                "degraded": bool(getattr(self, 'last_data_stale', False)) or support_resistance.get("status") == "error",
+                "data_stale": bool(getattr(self, 'last_data_stale', False)),
+                "data_as_of": getattr(self, 'last_data_as_of', None),
+                "data_age_days": getattr(self, 'last_data_age_days', None),
                 "analysis_result": analysis_result,
                 "raw_data_summary": {
                     "data_points": len(price_data),
@@ -215,6 +221,9 @@ class TechnicalAnalysisAgent(BaseService):
             df = await self._fetch_real_price_data(stock_code)
             if df is not None and not df.empty and len(df) >= self.config["min_data_points"]:
                 self.has_real_data = True
+                self.last_data_stale = bool(getattr(df, 'attrs', {}).get('stale', False))
+                self.last_data_as_of = getattr(df, 'attrs', {}).get('as_of')
+                self.last_data_age_days = getattr(df, 'attrs', {}).get('age_days')
                 logger.info(f"成功从真实数据源获取{stock_code}价格数据: {len(df)}条")
                 return df
             self.has_real_data = False
@@ -600,7 +609,9 @@ class TechnicalAnalysisAgent(BaseService):
             current_k = k_series.iloc[-1]
             current_d = d_series.iloc[-1]
             current_j = j_series.iloc[-1]
-            
+            if pd.isna(current_k) or pd.isna(current_d):
+                return []
+
             # 判断信号
             if current_k < 20 and current_d < 20:
                 signal = TechnicalSignal.BUY
@@ -655,8 +666,9 @@ class TechnicalAnalysisAgent(BaseService):
             current_volume = volume.iloc[-1]
             avg_volume = volume_ma.iloc[-1]
             
-            # 成交量比率
-            volume_ratio = current_volume / avg_volume if avg_volume > 0 else 1
+            if pd.isna(current_volume) or pd.isna(avg_volume) or not avg_volume or avg_volume <= 0:
+                return []
+            volume_ratio = current_volume / avg_volume
             
             if volume_ratio > 1.5:
                 signal = TechnicalSignal.BUY
@@ -819,11 +831,8 @@ class TechnicalAnalysisAgent(BaseService):
             
         except Exception as e:
             logger.error(f"分析趋势失败: {str(e)}")
-            return {
-                "direction": TrendDirection.SIDEWAYS,
-                "signal": TechnicalSignal.HOLD,
-                "strength": 0.0
-            }
+            return {"direction": None, "signal": None, "strength": None,
+                    "status": "error", "error": str(e)}
 
     async def _find_support_resistance(self, price_data: pd.DataFrame) -> Dict[str, float]:
         """寻找支撑阻力位"""
@@ -846,11 +855,10 @@ class TechnicalAnalysisAgent(BaseService):
             support_indices = argrelextrema(recent_lows.values, np.less, order=5)[0]
             support_levels = recent_lows.values[support_indices].tolist()
             
-            # 选择最重要的支撑阻力位
-            key_resistance = min([r for r in resistance_levels if r > current_price], 
-                               default=current_price * 1.1)
-            key_support = max([s for s in support_levels if s < current_price], 
-                            default=current_price * 0.9)
+            _res = [r for r in resistance_levels if r > current_price]
+            _sup = [x for x in support_levels if x < current_price]
+            key_resistance = min(_res) if _res else None
+            key_support = max(_sup) if _sup else None
             
             return {
                 "key_resistance": key_resistance,
@@ -861,12 +869,9 @@ class TechnicalAnalysisAgent(BaseService):
             
         except Exception as e:
             logger.error(f"寻找支撑阻力位失败: {str(e)}")
-            return {
-                "key_resistance": current_price * 1.1,
-                "key_support": current_price * 0.9,
-                "resistance_levels": [],
-                "support_levels": []
-            }
+            return {"key_resistance": None, "key_support": None,
+                    "resistance_levels": [], "support_levels": [],
+                    "status": "error", "error": str(e)}
 
     async def _analyze_volume(self, price_data: pd.DataFrame) -> Dict[str, Any]:
         """分析成交量"""
@@ -1010,11 +1015,24 @@ class TechnicalAnalysisAgent(BaseService):
     async def cleanup_cache(self):
         """清理过期缓存"""
         current_time = time.time()
+        def _entry_time(value):
+            # 时间在嵌套结果对象/内层 dict 上, 原查顶层键恒不淘汰
+            if not isinstance(value, dict):
+                return None
+            ts = value.get("analysis_time")
+            if isinstance(ts, datetime):
+                return ts
+            for inner in value.values():
+                ts = getattr(inner, "analysis_time", None)
+                if isinstance(ts, datetime):
+                    return ts
+                if isinstance(inner, dict) and isinstance(inner.get("analysis_time"), datetime):
+                    return inner["analysis_time"]
+            return None
         expired_keys = [
             key for key, value in self._technical_cache.items()
-            if isinstance(value, dict) and "analysis_time" in value
-            and isinstance(value["analysis_time"], datetime)
-            and (current_time - value["analysis_time"].timestamp()) > self._cache_ttl
+            if (_ts := _entry_time(value)) is None
+            or (current_time - _ts.timestamp()) > self._cache_ttl
         ]
         
         for key in expired_keys:

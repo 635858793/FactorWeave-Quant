@@ -159,37 +159,37 @@ class UnifiedRiskMetrics:
 
     # 风险调整收益指标
     sharpe_ratio: float = 0.0
-    sortino_ratio: float = 0.0
+    sortino_ratio: Optional[float] = None  # None=未计算/无基准,不零填充冒充实测
     calmar_ratio: float = 0.0
-    omega_ratio: float = 0.0
+    omega_ratio: Optional[float] = None
 
     # 风险指标
-    max_drawdown: float = 0.0
-    max_drawdown_duration: int = 0
-    var_95: float = 0.0
-    var_99: float = 0.0
-    cvar_95: float = 0.0
-    cvar_99: float = 0.0
+    max_drawdown: Optional[float] = None  # None=未计算/无基准,不零填充冒充实测
+    max_drawdown_duration: Optional[int] = None
+    var_95: Optional[float] = None  # None=未计算/无基准,不零填充冒充实测
+    var_99: Optional[float] = None  # None=未计算/无基准,不零填充冒充实测
+    cvar_95: Optional[float] = None  # None=未计算/无基准,不零填充冒充实测
+    cvar_99: Optional[float] = None  # None=未计算/无基准,不零填充冒充实测
 
     # 高阶矩
     skewness: float = 0.0
     kurtosis: float = 0.0
 
     # 相对指标
-    beta: float = 0.0
-    alpha: float = 0.0
-    tracking_error: float = 0.0
-    information_ratio: float = 0.0
-    treynor_ratio: float = 0.0
+    beta: Optional[float] = None  # None=未计算/无基准,不零填充冒充实测
+    alpha: Optional[float] = None  # None=未计算/无基准,不零填充冒充实测
+    tracking_error: Optional[float] = None  # None=未计算/无基准,不零填充冒充实测
+    information_ratio: Optional[float] = None  # None=未计算/无基准,不零填充冒充实测
+    treynor_ratio: Optional[float] = None  # None=未计算/无基准,不零填充冒充实测
 
     # 下行风险指标
-    downside_deviation: float = 0.0
-    upside_capture: float = 0.0
-    downside_capture: float = 0.0
+    downside_deviation: Optional[float] = None  # None=未计算/无基准,不零填充冒充实测
+    upside_capture: Optional[float] = None  # None=未计算/无基准,不零填充冒充实测
+    downside_capture: Optional[float] = None  # None=未计算/无基准,不零填充冒充实测
 
     # 尾部风险指标
-    tail_ratio: float = 0.0
-    common_sense_ratio: float = 0.0
+    tail_ratio: Optional[float] = None
+    common_sense_ratio: Optional[float] = None
 
     # 交易统计
     win_rate: float = 0.0
@@ -831,6 +831,7 @@ class UnifiedBacktestEngine:
                                  stamp_tax_pct: float = None,
                                  transfer_fee_pct: float = None,
                                  allow_short: bool = None,
+                                 enable_compound: bool = True,
                                  cost_model=None) -> pd.DataFrame:
         """
         使用向量化引擎运行回测
@@ -943,33 +944,14 @@ class UnifiedBacktestEngine:
                                 'fees_total': fees.total,
                             })
 
-            # 向量化计算持仓每日盈亏（做多+做空）
-            if 'position' in results.columns and price_col in results.columns:
-                EPSILON = 1e-10
-                close_prices = results[price_col].values.astype(float)
+            # cumulative_pnl 口径:已实现+未实现-费用 = equity-initial。
+            # 旧实现无 entry_price 列时拿 close[0] 冒充入场价逐 bar 编造
+            # (实测持仓期 +49000 vs 真实权益 -123,平仓后归 0 抹掉已实现)。
+            if 'position' in results.columns:
                 self.positions = results['position'].values.astype(float)
-                if 'entry_price' in results.columns:
-                    self.entry_prices = results['entry_price'].values.astype(float)
-                else:
-                    self.entry_prices = np.full(len(results), close_prices[0], dtype=float)
-                self.cumulative_pnl = np.zeros(len(results), dtype=float)
-
-                long_mask = self.positions > 0
-                if long_mask.any():
-                    long_entry_prices = self.entry_prices[long_mask]
-                    long_exit_prices = close_prices[long_mask]
-                    safe_long_entry = np.where(np.abs(long_entry_prices) < EPSILON, EPSILON, long_entry_prices)
-                    long_pnl = (long_exit_prices - safe_long_entry) * np.abs(self.positions[long_mask])
-                    self.cumulative_pnl[long_mask] += long_pnl
-
-                short_mask = self.positions < 0
-                if short_mask.any():
-                    short_entry_prices = self.entry_prices[short_mask]
-                    short_exit_prices = close_prices[short_mask]
-                    safe_short_entry = np.where(np.abs(short_entry_prices) < EPSILON, EPSILON, short_entry_prices)
-                    short_pnl = (safe_short_entry - short_exit_prices) * np.abs(self.positions[short_mask])
-                    self.cumulative_pnl[short_mask] += short_pnl
-
+            if 'equity' in results.columns:
+                self.cumulative_pnl = (results['equity'].values.astype(float)
+                                        - float(initial_capital))
                 results['cumulative_pnl'] = self.cumulative_pnl
 
             self.logger.info(f"向量化回测完成，交易次数: {len(self.trades)}")
@@ -981,11 +963,16 @@ class UnifiedBacktestEngine:
             self._engine_used = 'standard'
             self.logger.info("降级使用标准引擎")
             self.logger.warning("向量化降级标准引擎，保留止损/止盈/持有期参数")
+            # 降级须披露且复利口径不静默翻转(直调方 enable_compound=False)
+            if not hasattr(self, '_backtest_warnings'):
+                self._backtest_warnings = []
+            self._backtest_warnings.append(
+                f"向量化引擎失败降级标准引擎: {e}")
             return self._run_core_backtest(
                 data, signal_col, price_col, initial_capital,
                 position_size, cm.commission_pct, cm.slippage_pct,
                 cm.min_commission, stop_loss_pct, take_profit_pct,
-                max_holding_periods, True, cost_model=cm
+                max_holding_periods, enable_compound, cost_model=cm
             )
 
     def _ensure_datetime_index(self, data: pd.DataFrame):
@@ -1246,6 +1233,9 @@ class UnifiedBacktestEngine:
 
         # 向量化计算收益率（替换循环内逐笔计算，性能提升约15-25%）
         results['returns'] = results['equity'].pct_change().fillna(0.0)
+        # 与向量化路同口径:已实现+未实现-费用 = equity-initial
+        results['cumulative_pnl'] = (results['equity'].values.astype(float)
+                                      - float(initial_capital))
 
         return results
 
@@ -2072,8 +2062,8 @@ class UnifiedBacktestEngine:
                 self.logger.debug(f"下行风险指标计算完成 - 下行偏差: {downside_deviation:.6f}, Sortino比率: {sortino_ratio:.6f}")
             except Exception as e:
                 self.logger.error(f"下行风险指标计算失败: {e}")
-                downside_deviation = 0.0
-                sortino_ratio = 0.0
+                downside_deviation = None
+                sortino_ratio = None
 
             drawdown = pd.Series(0.0, index=returns.index); max_drawdown = 0.0
             try:
@@ -2085,14 +2075,14 @@ class UnifiedBacktestEngine:
                 self.logger.debug(f"最大回撤计算完成: {max_drawdown:.6f}")
             except Exception as e:
                 self.logger.error(f"最大回撤计算失败: {e}")
-                max_drawdown = 0.0
+                max_drawdown = None
             max_drawdown_duration = self._calculate_max_drawdown_duration(
                 drawdown)
 
             # Calmar比率
             calmar_ratio = _rm.calmar_ratio(returns.values)
 
-            var_95=cvar_95=var_99=cvar_99=0.0
+            var_95=cvar_95=var_99=cvar_99=None
             try:
                 # Signed VaR: -percentile (all-gain sample => negative,
                 # never abs() into a fabricated loss).
@@ -2120,8 +2110,8 @@ class UnifiedBacktestEngine:
             trade_stats = self._calculate_trade_statistics()
 
             # 相对指标（如果有基准数据）
-            beta, alpha, tracking_error, information_ratio, treynor_ratio = 0, 0, 0, 0, 0
-            upside_capture, downside_capture = 0, 0
+            beta = alpha = tracking_error = information_ratio = treynor_ratio = None
+            upside_capture = downside_capture = None  # 无基准未计算,不零填充
 
             if benchmark_data is not None:
                 benchmark_returns = self._extract_benchmark_returns(
@@ -2169,9 +2159,11 @@ class UnifiedBacktestEngine:
             self.logger.error(f"计算风险指标失败: {e}")
             return self._empty_risk_metrics()
 
-    def _calculate_max_drawdown_duration(self, drawdown: pd.Series) -> int:
+    def _calculate_max_drawdown_duration(self, drawdown: pd.Series):
         """计算最大回撤持续期（向量化版本）"""
         try:
+            if drawdown is None or len(drawdown) == 0 or not np.isfinite(drawdown.astype(float)).all():
+                return None
             is_dd = drawdown < 0
             if not is_dd.any():
                 return 0
@@ -2180,7 +2172,7 @@ class UnifiedBacktestEngine:
             return int(durations.max())
         except (ValueError, TypeError, ZeroDivisionError) as e:
             logger.error(f'_calculate_max_drawdown_duration执行失败: {e}')
-            return 0
+            return None
 
     def _calculate_omega_ratio(self, returns: pd.Series, threshold: float) -> float:
         """计算Omega比率"""
@@ -2189,10 +2181,10 @@ class UnifiedBacktestEngine:
             positive_returns = excess_returns[excess_returns > 0].sum()
             negative_returns = abs(excess_returns[excess_returns < 0].sum())
 
-            return positive_returns / negative_returns if negative_returns != 0 else 0
+            return positive_returns / negative_returns if negative_returns != 0 else None
         except (ValueError, TypeError, ZeroDivisionError) as e:
             logger.error(f'_calculate_omega_ratio执行失败: {e}')
-            return 0
+            return None
 
     def _calculate_tail_ratio(self, returns: pd.Series) -> float:
         """计算尾部比率"""
@@ -2201,18 +2193,18 @@ class UnifiedBacktestEngine:
             top_5_pct = float(np.percentile(returns_array, 95))
             bottom_5_pct = float(np.percentile(returns_array, 5))
 
-            return abs(top_5_pct / bottom_5_pct) if bottom_5_pct != 0 else 0
+            return abs(top_5_pct / bottom_5_pct) if bottom_5_pct != 0 else None
         except (ValueError, TypeError, ZeroDivisionError) as e:
             logger.error(f'_calculate_tail_ratio执行失败: {e}')
-            return 0
+            return None
 
     def _calculate_common_sense_ratio(self, returns: pd.Series, tail_ratio: float) -> float:
         """计算常识比率"""
         try:
-            return tail_ratio * (1 + returns.mean()) if tail_ratio != 0 else 0
+            return tail_ratio * (1 + returns.mean()) if tail_ratio else None
         except (ValueError, TypeError, ZeroDivisionError) as e:
             logger.error(f'_calculate_common_sense_ratio执行失败: {e}')
-            return 0
+            return None
 
     def _extract_benchmark_returns(self, benchmark_data: pd.DataFrame,
                                    target_index: pd.Index) -> Optional[pd.Series]:
@@ -2243,7 +2235,7 @@ class UnifiedBacktestEngine:
             # 对齐数据
             common_dates = returns.index.intersection(benchmark_returns.index)
             if len(common_dates) < 2:
-                return 0, 0, 0, 0, 0, 0, 0
+                return None, None, None, None, None, None, None
 
             aligned_returns = returns.loc[common_dates]
             aligned_benchmark = benchmark_returns.loc[common_dates]
@@ -2267,9 +2259,9 @@ class UnifiedBacktestEngine:
                 self.logger.debug(f"Beta和Alpha计算完成 - Beta: {beta:.6f}, Alpha: {alpha:.6f}")
             except Exception as e:
                 self.logger.error(f"Beta和Alpha计算失败: {e}")
-                beta = 0.0
-                alpha = 0.0
-            alpha = alpha * 252  # 年化
+                beta = None
+                alpha = None
+            alpha = alpha * 252 if alpha is not None else None  # 年化
 
             # 跟踪误差 - 添加类型安全处理
             try:
@@ -2283,18 +2275,18 @@ class UnifiedBacktestEngine:
                 self.logger.debug(f"跟踪误差和信息比率计算完成 - 跟踪误差: {tracking_error:.6f}, 信息比率: {information_ratio:.6f}")
             except Exception as e:
                 self.logger.error(f"跟踪误差计算失败: {e}")
-                tracking_error = 0.0
-                information_ratio = 0.0
+                tracking_error = None
+                information_ratio = None
 
             # Treynor比率
-            treynor_ratio = safe_divide(aligned_returns.mean() * 252 - risk_free_rate, beta, 0.0)
+            treynor_ratio = safe_divide(aligned_returns.mean() * 252 - risk_free_rate, beta, None) if beta else None
 
             # 上行/下行捕获率
             up_market = aligned_benchmark > 0
             down_market = aligned_benchmark < 0
 
-            upside_capture = 0
-            downside_capture = 0
+            upside_capture = None
+            downside_capture = None
 
             if up_market.sum() > 0:
                 upside_capture = safe_divide(
@@ -2314,7 +2306,7 @@ class UnifiedBacktestEngine:
 
         except Exception as e:
             self.logger.error(f"计算相对指标失败: {e}")
-            return 0, 0, 0, 0, 0, 0, 0
+            return None, None, None, None, None, None, None
 
     def _calculate_trade_statistics(self) -> Dict[str, float]:
         """计算交易统计（向量化版本）"""
@@ -2557,6 +2549,11 @@ class PortfolioBacktestEngine:
                 'gated_rebalance_trades': sim['gated_trades'],
                 'tradability_gated': sim['tradability_gated'],
                 'ungated_symbols': sim['ungated_symbols'],
+                'dropped_symbols': sim['dropped_symbols'],
+                'stale_bars': sim['stale_bars'],
+                'unfilled_trades': sim['unfilled_trades'],
+                'cash_shrunk_trades': sim['cash_shrunk_trades'],
+                'degraded': sim['degraded'],
                 'warnings': sim['warnings'],
                 'final_equity': float(sim['equity'].iloc[-1])
                 if len(sim['equity']) else float(initial_capital),
@@ -2617,6 +2614,8 @@ class PortfolioBacktestEngine:
                      'transfer_fee': 0.0, 'slippage_cost': 0.0}
         gated_trades = 0
         ungated = set()
+        unfilled_trades = 0
+        cash_shrunk_trades = 0
         total_turnover_value = 0.0
         for pos, date in enumerate(index):
             for s in symbols:
@@ -2703,6 +2702,7 @@ class PortfolioBacktestEngine:
                                 qty = float(_lot_cm.round_down_lot(qty))
                             # 清仓卖出允许零股全卖
                         if qty <= 0:
+                            unfilled_trades += 1  # 整手买不起不静默
                             continue
                         if not is_buy:
                             qty = min(qty, holdings[s])
@@ -2712,11 +2712,13 @@ class PortfolioBacktestEngine:
                         if is_buy:
                             # 现金不足(含费用)按可负担股数缩减
                             if value + fees.total > cash:
+                                cash_shrunk_trades += 1
                                 qty = float(cm.affordable_shares(cash, px)) \
                                     if hasattr(cm, 'affordable_shares') else qty
                                 if infer_market(code) is not None:
                                     qty = float(_lot_cm.round_down_lot(qty))
                                 if qty <= 0:
+                                    unfilled_trades += 1
                                     continue
                                 value = qty * exec_px
                                 fees = cm.fees(value, is_sell=False, trade_date=date)
@@ -2742,6 +2744,21 @@ class PortfolioBacktestEngine:
             returns.iloc[0] = equity.iloc[0] / float(initial_capital) - 1.0
         returns = returns.fillna(0.0)
         warnings = []
+        dropped_symbols = sorted(str(s) for s in symbols
+                                 if float(weights.get(s, 0.0)) > 0 and s not in last_price)
+        if dropped_symbols:
+            warnings.append(f"标的无有效价格被丢弃(权重沉为现金,未重归一): {dropped_symbols}")
+        _filled = {str(s): int(aligned_data[s].attrs.get('filled_bars', 0)) for s in symbols}
+        stale_bars = {k: v for k, v in _filled.items() if v}
+        if stale_bars:
+            warnings.append(f"并集对齐前向填充陈旧估值bar数: {stale_bars}")
+        _ronly = sorted(str(s) for s in symbols if aligned_data[s].attrs.get('returns_only_synthesized_close'))
+        if _ronly:
+            warnings.append(f"returns-only标的以合成价格序列模拟: {_ronly}")
+        if unfilled_trades:
+            warnings.append(f"{unfilled_trades} 笔调仓因整手/现金不足未成交")
+        if cash_shrunk_trades:
+            warnings.append(f"{cash_shrunk_trades} 笔买入因现金不足缩量")
         if ungated:
             warnings.append(
                 f"再平衡门控未覆盖标的 {sorted(map(str, ungated))}: "
@@ -2763,6 +2780,11 @@ class PortfolioBacktestEngine:
             'gated_trades': int(gated_trades),
             'tradability_gated': not ungated,
             'ungated_symbols': sorted(map(str, ungated)),
+            'dropped_symbols': dropped_symbols,
+            'stale_bars': stale_bars,
+            'unfilled_trades': int(unfilled_trades),
+            'cash_shrunk_trades': int(cash_shrunk_trades),
+            'degraded': bool(dropped_symbols or stale_bars or unfilled_trades or ungated),
             'warnings': warnings,
         }
 
@@ -2791,8 +2813,12 @@ class PortfolioBacktestEngine:
                         f"{stock}: 并集对齐前向填充 {filled} 根缺失K线"
                         "(未上市/停牌期收益按0计)")
                 _present = all_dates.isin(d.index)
+                if 'close' in d.columns:
+                    _cv = pd.to_numeric(d['close'], errors='coerce').reindex(all_dates)
+                    _present = _present & (_cv.notna() & (_cv > 0)).fillna(False).values
                 d = d.reindex(all_dates)
-                d['_present'] = _present  # 真实bar标记: 再平衡门控用
+                d['_present'] = _present  # 真实bar且close有限>0: NaN bar不得按陈旧价成交
+                d.attrs['filled_bars'] = filled
                 price_cols = [c for c in ('open', 'high', 'low', 'close')
                               if c in d.columns]
                 if price_cols:
@@ -2802,7 +2828,10 @@ class PortfolioBacktestEngine:
                     # filled bars earn exactly 0, not a stale return
                     d['returns'] = d['close'].pct_change()
                 elif 'returns' in d.columns:
+                    # returns-only: 合成价格序列供持仓模拟, 明示披露不静默纹丝不动
                     d['returns'] = d['returns'].fillna(0.0)
+                    d['close'] = 100.0 * (1.0 + d['returns']).cumprod()
+                    d.attrs['returns_only_synthesized_close'] = True
                 else:
                     raise ValueError(f"股票 {stock} 缺少价格或收益率数据")
                 aligned_data[stock] = d
@@ -2917,7 +2946,7 @@ class PortfolioBacktestEngine:
 
         except Exception as e:
             self.logger.error(f"计算组合指标失败: {e}")
-            return {}
+            return {'metrics_error': str(e)}
 
 # 便利函数
 

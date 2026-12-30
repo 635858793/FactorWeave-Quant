@@ -68,6 +68,8 @@ class InvestmentProfile:
     learning_progress: Dict[str, Any]
     created_at: datetime = field(default_factory=datetime.now)
     updated_at: datetime = field(default_factory=datetime.now)
+    # default_prior=系统默认先验(未验证)/user_set=用户更新过/unknown=存量行来源不明
+    profile_source: str = "unknown"
 
 
 @dataclass
@@ -81,6 +83,7 @@ class PersonalizedSelectionCriteria:
     risk_adjustments: Dict[str, float]      # 风险权重调整
     experience_level: InvestmentExperience
     confidence_threshold: float
+    degraded: bool = False
 
 
 @dataclass
@@ -160,9 +163,16 @@ class PersonalizedStockSelectionEngine:
                         feedback_history TEXT,
                         learning_progress TEXT,
                         created_at TEXT NOT NULL,
-                        updated_at TEXT NOT NULL
+                        updated_at TEXT NOT NULL,
+                        profile_source TEXT NOT NULL DEFAULT 'unknown'
                     )
                 """)
+                # 存量表迁移:无来源列补列,旧行标unknown不冒充真实画像
+                cols = [r[1] for r in cursor.execute(
+                    "PRAGMA table_info(investment_profiles)").fetchall()]
+                if 'profile_source' not in cols:
+                    cursor.execute("ALTER TABLE investment_profiles "
+                                   "ADD COLUMN profile_source TEXT NOT NULL DEFAULT 'unknown'")
                 
                 # 选股反馈表
                 cursor.execute("""
@@ -228,7 +238,8 @@ class PersonalizedStockSelectionEngine:
                         feedback_history=json.loads(row[11]) if row[11] else [],
                         learning_progress=json.loads(row[12]) if row[12] else {},
                         created_at=datetime.fromisoformat(row[13]),
-                        updated_at=datetime.fromisoformat(row[14])
+                        updated_at=datetime.fromisoformat(row[14]),
+                        profile_source=(row[15] if len(row) > 15 and row[15] else 'unknown')
                     )
                     
                     # 缓存到内存
@@ -281,7 +292,8 @@ class PersonalizedStockSelectionEngine:
             rebalance_frequency="monthly",
             performance_history={},
             feedback_history=[],
-            learning_progress={}
+            learning_progress={},
+            profile_source='default_prior'  # 默认先验落库须带来源,不冒充真实画像
         )
         
         # 保存到数据库和缓存
@@ -298,8 +310,8 @@ class PersonalizedStockSelectionEngine:
                     (user_id, investment_experience, risk_tolerance_score, investment_horizon,
                      preferred_industries, excluded_industries, investment_style, preferred_stock_count,
                      max_position_size, rebalance_frequency, performance_history, feedback_history,
-                     learning_progress, created_at, updated_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     learning_progress, created_at, updated_at, profile_source)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """, (
                     profile.user_id,
                     profile.investment_experience.value,
@@ -315,7 +327,8 @@ class PersonalizedStockSelectionEngine:
                     json.dumps(profile.feedback_history),
                     json.dumps(profile.learning_progress),
                     profile.created_at.isoformat(),
-                    datetime.now().isoformat()
+                    datetime.now().isoformat(),
+                    getattr(profile, 'profile_source', 'unknown') or 'unknown'
                 ))
                 
                 # 更新缓存
@@ -341,6 +354,7 @@ class PersonalizedStockSelectionEngine:
                     setattr(profile, key, value)
                     
             profile.updated_at = datetime.now()
+            profile.profile_source = 'user_set'
             
             # 记录学习进度
             if 'learning_progress' not in profile.learning_progress:
@@ -401,16 +415,23 @@ class PersonalizedStockSelectionEngine:
             
         except Exception as e:
             logger.error(f"创建个性化选股标准失败: {e}")
-            # 返回基础标准
+            # 降级但保留用户排除行业, 不静默丢弃; degraded 明示
+            _excluded = []
+            try:
+                _p = self.get_investment_profile(user_id)
+                _excluded = list(getattr(_p, 'excluded_industries', []) or [])
+            except Exception:
+                pass
             return PersonalizedSelectionCriteria(
                 base_criteria=base_criteria,
                 personalized_weights={},
                 preferred_stocks=[],
-                excluded_stocks=[],
+                excluded_stocks=_excluded,
                 industry_adjustments={},
                 risk_adjustments={},
                 experience_level=InvestmentExperience.INTERMEDIATE,
-                confidence_threshold=0.7
+                confidence_threshold=0.7,
+                degraded=True
             )
             
     def _calculate_personalized_weights(self, 
@@ -541,10 +562,10 @@ class PersonalizedStockSelectionEngine:
         
         # 基于历史表现调整
         if profile.performance_history:
-            success_rate = profile.performance_history.get("success_rate", 0.5)
-            if success_rate > 0.8:
+            success_rate = profile.performance_history.get("success_rate")  # 缺失不补0.5
+            if success_rate is not None and success_rate > 0.8:
                 base_threshold *= 0.9  # 表现好的用户可以降低阈值
-            elif success_rate < 0.3:
+            elif success_rate is not None and success_rate < 0.3:
                 base_threshold *= 1.1  # 表现差的用户需要提高阈值
                 
         return max(0.3, min(0.9, base_threshold))

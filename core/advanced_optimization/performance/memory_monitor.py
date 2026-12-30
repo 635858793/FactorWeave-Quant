@@ -55,7 +55,7 @@ class MemoryMetrics:
     # GPU内存指标已移除
     
     # 内存效率指标
-    memory_efficiency: float = 1.0
+    memory_efficiency: float = None  # 未采集未评估,不默认满分
     garbage_collection_frequency: float = 0.0
     memory_leak_detection: float = 0.0
     memory_pressure_level: float = 0.0
@@ -213,11 +213,12 @@ class MemoryMonitor:
         except Exception as e:
             logger.error(f"收集内存效率指标失败: {e}")
             self.stats['error_count'] += 1
+            # 迭代71: 计算失败未评估=None,不填效率满分/压力0冒充健康
             return {
-                'memory_efficiency': 1.0,
-                'garbage_collection_frequency': 0.0,
-                'memory_leak_detection': 0.0,
-                'memory_pressure_level': 0.0
+                'memory_efficiency': None,
+                'garbage_collection_frequency': None,
+                'memory_leak_detection': None,
+                'memory_pressure_level': None
             }
     
     def update_memory_status(self):
@@ -285,15 +286,10 @@ class MemoryMonitor:
             
             # WebGPU内存监控已移除
             
-            # 收集内存效率指标
-            efficiency_metrics = self.collect_memory_efficiency_metrics()
-            
-            # 更新内存指标
+            # 迭代71: 先应用本轮系统指标再算效率,此前首轮满分/滞后一轮
             for key, value in system_metrics.items():
                 setattr(self.memory_metrics, key, value)
-            
-
-            
+            efficiency_metrics = self.collect_memory_efficiency_metrics()
             for key, value in efficiency_metrics.items():
                 setattr(self.memory_metrics, key, value)
             

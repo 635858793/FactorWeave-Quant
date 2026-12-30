@@ -1257,6 +1257,8 @@ for i in range(len(kdata)):
         return self.get_pattern_configs(active_only=active_only)
 
     def invalidate_cache(self):
-        """使缓存失效"""
+        """使缓存失效(三缓存全清,负缓存不得永生)"""
         with self._cache_lock:
             self._patterns_cache = None
+            self._pattern_by_name_cache.clear()
+            self._pattern_by_type_cache.clear()

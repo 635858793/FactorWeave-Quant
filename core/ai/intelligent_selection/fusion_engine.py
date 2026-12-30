@@ -5,6 +5,7 @@
 """
 
 from loguru import logger
+import math
 import numpy as np
 from datetime import datetime
 from typing import List, Dict, Any, Optional, Union
@@ -53,6 +54,31 @@ class EnsemblePredictionResult:
     confidence_calibrated: bool = False
 
 
+
+def _valid_predictions(predictions):
+    """真实且有正评分的成员才进融合;dummy/零值/None/零分剔除,不等权回退。"""
+    valid, excluded = [], []
+    for pred in predictions or []:
+        md = pred.metadata if isinstance(getattr(pred, 'metadata', None), dict) else {}
+        score = getattr(pred, 'score', None)
+        ok = (md.get('is_real') is not False and not md.get('using_fallback')
+              and isinstance(score, (int, float)) and not isinstance(score, bool)
+              and math.isfinite(score) and score > 0
+              and isinstance(pred.prediction_value, (int, float))
+              and math.isfinite(pred.prediction_value))
+        (valid if ok else excluded).append(pred)
+    return valid, excluded
+
+
+def _no_signal_result(method, predictions, excluded):
+    return EnsemblePredictionResult(
+        final_prediction=0.0, score=0.0, contributing_models=[],
+        fusion_method=method, individual_predictions=list(predictions or []),
+        timestamp=datetime.now(),
+        metadata={'no_signal': True, 'coverage': 0.0,
+                  'excluded_models': [p.model_type for p in excluded]})
+
+
 class WeightedAverageFusion:
     """加权平均融合策略"""
     
@@ -63,18 +89,16 @@ class WeightedAverageFusion:
     def fuse_predictions(self, predictions: List[ModelPrediction]) -> EnsemblePredictionResult:
         """加权平均融合"""
         try:
+            predictions, excluded = _valid_predictions(predictions)
             if not predictions:
-                raise ValueError("没有预测结果可融合")
-            
+                return _no_signal_result(FusionMethod.WEIGHTED_AVERAGE.value, predictions, excluded)
             # 计算动态权重
             weights = self.weight_calculator.calculate_weights(predictions)
             
             # 加权平均
             total_weight = sum(weights.values())
             if total_weight == 0:
-                # 如果权重总和为0，使用等权重
-                weights = {pred.model_type: 1.0 for pred in predictions}
-                total_weight = len(predictions)
+                return _no_signal_result(FusionMethod.WEIGHTED_AVERAGE.value, predictions, excluded)
             
             weighted_sum = sum(
                 pred.prediction_value * weights.get(pred.model_type, 0.0)
@@ -100,6 +124,9 @@ class WeightedAverageFusion:
                 timestamp=datetime.now(),
                 metadata={
                     'weights': weights,
+                    'weight_source': getattr(self.weight_calculator, 'last_weight_source', 'score_only'),
+                    'coverage': len(predictions) / max(1, len(predictions) + len(excluded)),
+                    'excluded_models': [p.model_type for p in excluded],
                     'method_specific': {
                         'total_weight': total_weight,
                         'prediction_count': len(predictions)
@@ -145,9 +172,12 @@ class WeightedAverageFusion:
                 timestamp=datetime.now()
             )
         
-        # 使用简单平均
-        avg_prediction = np.mean([p.prediction_value for p in predictions])
-        avg_confidence = np.mean([p.score for p in predictions])
+        predictions, excluded = _valid_predictions(predictions)
+        if not predictions:
+            return _no_signal_result(FusionMethod.WEIGHTED_AVERAGE.value + "_fallback", predictions, excluded)
+        _w = [float(p.score) for p in predictions]
+        avg_prediction = float(np.average([p.prediction_value for p in predictions], weights=_w))
+        avg_confidence = float(np.average(_w, weights=_w))
         
         return EnsemblePredictionResult(
             final_prediction=avg_prediction,
@@ -169,9 +199,9 @@ class VotingFusion:
     def fuse_predictions(self, predictions: List[ModelPrediction]) -> EnsemblePredictionResult:
         """投票融合"""
         try:
+            predictions, excluded = _valid_predictions(predictions)
             if not predictions:
-                raise ValueError("没有预测结果可融合")
-            
+                return _no_signal_result(FusionMethod.VOTING.value, predictions, excluded)
             # 基于未校准评分进行加权投票
             weighted_votes = {}
             total_weight = 0
@@ -183,11 +213,7 @@ class VotingFusion:
                 total_weight += weight
             
             if total_weight == 0:
-                # 如果总权重为0，使用等权重
-                for pred in predictions:
-                    weighted_votes[pred.prediction_value] = \
-                        weighted_votes.get(pred.prediction_value, 0) + 1
-                total_weight = len(predictions)
+                return _no_signal_result(FusionMethod.VOTING.value, predictions, excluded)
             
             # 选择得票最多的预测值
             final_prediction = max(weighted_votes.items(), key=lambda x: x[1])[0]
@@ -206,6 +232,8 @@ class VotingFusion:
                 individual_predictions=predictions,
                 timestamp=datetime.now(),
                 metadata={
+                    'coverage': len(predictions) / max(1, len(predictions) + len(excluded)),
+                    'excluded_models': [p.model_type for p in excluded],
                     'vote_counts': weighted_votes,
                     'total_weight': total_weight,
                     'winning_votes': winning_votes
@@ -228,6 +256,9 @@ class VotingFusion:
                 timestamp=datetime.now()
             )
         
+        predictions, excluded = _valid_predictions(predictions)
+        if not predictions:
+            return _no_signal_result(FusionMethod.VOTING.value + "_fallback", predictions, excluded)
         # 使用多数预测值
         predictions_by_value = {}
         for pred in predictions:
@@ -253,69 +284,46 @@ class DynamicWeightCalculator:
     
     def __init__(self, config: FusionConfig):
         self.config = config
-        self.historical_performance = {}  # 缓存历史性能数据
+        self.historical_performance = {}  # 仅实测历史性能(model->(value,samples)),先验不入此缓存
+        self.last_weight_source = 'score_only'
     
     def calculate_weights(self, predictions: List[ModelPrediction]) -> Dict[str, float]:
         """基于历史性能动态计算权重"""
         try:
             weights = {}
             
+            sources = set()
             for pred in predictions:
-                # 获取模型历史性能
-                performance_score = self._get_model_performance(pred.model_type)
-                
-                # 结合当前预测未校准评分
-                # 未校准评分参与权重
-                confidence_weight = pred.score  # 未校准评分作票重
-                
-                # 综合权重
-                weight = performance_score * confidence_weight
+                measured = self._get_model_performance(pred.model_type)
+                score = pred.score if isinstance(pred.score, (int, float)) and math.isfinite(pred.score) else 0.0
+                if measured is not None:
+                    weight = measured * max(0.0, score); sources.add('measured_performance_x_score')
+                else:
+                    weight = max(0.0, score); sources.add('score_only_no_measured_history')
                 weights[pred.model_type] = weight
+            self.last_weight_source = '+'.join(sorted(sources)) if sources else 'score_only'
             
             # 归一化权重
             total_weight = sum(weights.values())
             if total_weight > 0:
                 weights = {k: v / total_weight for k, v in weights.items()}
             else:
-                # 如果总权重为0，使用等权重
-                weights = {pred.model_type: 1.0 / len(predictions) 
-                          for pred in predictions}
-            
+                weights = {pred.model_type: 0.0 for pred in predictions}  # 全零分不等权冒充
             return weights
-            
         except Exception as e:
             logger.warning(f"动态权重计算失败: {e}")
-            # 返回等权重
-            return {pred.model_type: 1.0 / len(predictions) 
-                   for pred in predictions}
+            return {pred.model_type: 0.0 for pred in predictions}
     
-    def _get_model_performance(self, model_type: str) -> float:
-        """获取模型性能评分"""
-        try:
-            if model_type in self.historical_performance:
-                return self.historical_performance[model_type]
-            
-            # 无实测历史性能时用路由先验权重（非实测性能，勿当性能指标）
-            default_performance = self._get_default_performance(model_type)
-            self.historical_performance[model_type] = default_performance
-            return default_performance
-            
-        except Exception as e:
-            logger.warning(f"获取模型{model_type}性能失败: {e}")
-            return 0.0  # 无权重不编造
-    
-    def _get_default_performance(self, model_type: str) -> float:
-        """路由先验权重（非实测性能）"""
-        # 基于模型类型的默认性能评分
-        default_performances = {
-            'linear_regression': 0.6,
-            'random_forest': 0.7,
-            'svm': 0.65,
-            'neural_network': 0.75,
-            'lstm': 0.8,
-            'xgboost': 0.85
-        }
-        return default_performances.get(model_type, 0.5)
+    def record_measured_performance(self, model_type: str, value: float, samples: int):
+        """仅实测历史性能可入缓存;先验表不再冒充历史。"""
+        if samples and samples > 0 and isinstance(value, (int, float)) and math.isfinite(value):
+            self.historical_performance[model_type] = (max(0.0, min(1.0, float(value))), int(samples))
+
+    def _get_model_performance(self, model_type: str):
+        entry = self.historical_performance.get(model_type)
+        if isinstance(entry, tuple) and len(entry) == 2 and entry[1] > 0:
+            return entry[0]
+        return None  # 无实测历史:不用先验表冒充
 
 
 class PredictionFusionEngine:

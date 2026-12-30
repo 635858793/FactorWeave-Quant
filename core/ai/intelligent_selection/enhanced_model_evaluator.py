@@ -10,7 +10,7 @@ import matplotlib.pyplot as plt
 import seaborn as sns
 from datetime import datetime, timedelta
 from typing import Dict, Any, List, Optional, Union, Tuple
-from dataclasses import dataclass, asdict
+from dataclasses import dataclass, asdict, field
 from collections import deque
 import json
 import sqlite3
@@ -45,7 +45,7 @@ class EnhancedModelMetrics:
     roc_auc: Optional[float] = None
     pr_auc: Optional[float] = None
     best_threshold: Optional[float] = None
-    timestamp: datetime = datetime.now()
+    timestamp: datetime = field(default_factory=datetime.now)
 
 
 @dataclass
@@ -54,7 +54,7 @@ class EnhancedModelPerformance:
     model_type: str
     basic_performance: ModelPerformance
     enhanced_metrics: EnhancedModelMetrics
-    evaluation_timestamp: datetime = datetime.now()
+    evaluation_timestamp: datetime = field(default_factory=datetime.now)
     
     def to_dict(self) -> Dict[str, Any]:
         """转换为字典格式"""
@@ -204,7 +204,8 @@ class EnhancedModelEvaluator:
             # 基于F1分数的最佳阈值
             if y_pred_proba is not None:
                 best_threshold_f1 = self._find_best_threshold_f1(y_true, y_pred_proba)
-                classification_metrics['best_threshold_f1'] = float(best_threshold_f1)
+                classification_metrics['best_threshold_f1'] = (
+                    float(best_threshold_f1) if best_threshold_f1 is not None else None)
             
             enhanced_metrics = EnhancedModelMetrics(
                 basic_metrics=None,
@@ -286,7 +287,7 @@ class EnhancedModelEvaluator:
         try:
             thresholds = np.arange(0, 1, 0.01)
             best_f1 = 0.0
-            best_threshold = 0.5
+            best_threshold = None  # 无可达F1不编0.5阈值
             
             for threshold in thresholds:
                 y_pred_threshold = (y_pred_proba >= threshold).astype(int)
@@ -310,7 +311,7 @@ class EnhancedModelEvaluator:
             
         except Exception as e:
             logger.error(f"基于F1分数找最佳阈值失败: {e}")
-            return 0.5
+            return None
     
     def plot_confusion_matrix(
         self,

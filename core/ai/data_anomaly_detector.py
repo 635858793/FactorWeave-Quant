@@ -156,6 +156,9 @@ class DataAnomalyDetector:
         self.pattern_history: Dict[str, List[Dict[str, Any]]] = {}
         self.repair_feedback: Dict[str, List[Dict[str, Any]]] = {}
         
+        self.last_detection_error = None
+        self.last_detection_status = 'never_run'  # ok/partial/error/no_data/never_run
+        self.last_partial_errors = []
         self.detection_lock = threading.RLock()
         self.repair_lock = threading.RLock()
         self.learning_lock = threading.RLock()
@@ -343,8 +346,11 @@ class DataAnomalyDetector:
             with self.detection_lock:
                 start_time = datetime.now()
                 detected_anomalies = []
+                self.last_partial_errors = []
                 
                 if data.empty:
+                    self.last_detection_status = 'no_data'
+                    self.last_detection_error = 'empty_input'
                     return detected_anomalies
                 
                 # 数据缺失检测
@@ -389,11 +395,19 @@ class DataAnomalyDetector:
                 
                 if detected_anomalies:
                     logger.info(f"检测到异常: {len(detected_anomalies)}个 ({data_source}/{symbol}/{data_type})")
-                
+
+                if self.last_partial_errors:
+                    self.last_detection_status = 'partial'
+                    self.last_detection_error = '; '.join(self.last_partial_errors)
+                else:
+                    self.last_detection_status = 'ok'
+                    self.last_detection_error = None
                 return detected_anomalies
                 
         except Exception as e:
             logger.error(f"异常检测失败: {e}")
+            self.last_detection_error = str(e)  # 与真无异常区分
+            self.last_detection_status = 'error'
             return []
 
     def _detect_missing_data(self, data: pd.DataFrame, data_source: str, symbol: str, data_type: str) -> List[AnomalyRecord]:
@@ -438,6 +452,7 @@ class DataAnomalyDetector:
             
         except Exception as e:
             logger.error(f"检测数据缺失失败: {e}")
+            self.last_partial_errors.append(f"检测数据缺失失败: {e}")
             return []
 
     def _detect_duplicates(self, data: pd.DataFrame, data_source: str, symbol: str, data_type: str) -> List[AnomalyRecord]:
@@ -483,6 +498,7 @@ class DataAnomalyDetector:
             
         except Exception as e:
             logger.error(f"检测重复数据失败: {e}")
+            self.last_partial_errors.append(f"检测重复数据失败: {e}")
             return []
 
     def _detect_outliers(self, data: pd.DataFrame, data_source: str, symbol: str, data_type: str) -> List[AnomalyRecord]:
@@ -556,6 +572,7 @@ class DataAnomalyDetector:
             
         except Exception as e:
             logger.error(f"检测异常值失败: {e}")
+            self.last_partial_errors.append(f"检测异常值失败: {e}")
             return []
 
     def _detect_temporal_anomalies(self, data: pd.DataFrame, data_source: str, symbol: str, data_type: str) -> List[AnomalyRecord]:
@@ -636,6 +653,7 @@ class DataAnomalyDetector:
             
         except Exception as e:
             logger.error(f"检测时间序列异常失败: {e}")
+            self.last_partial_errors.append(f"检测时间序列异常失败: {e}")
             return []
 
     def _detect_pattern_anomalies(self, data: pd.DataFrame, data_source: str, symbol: str, data_type: str) -> List[AnomalyRecord]:
@@ -707,6 +725,7 @@ class DataAnomalyDetector:
             
         except Exception as e:
             logger.error(f"检测模式异常失败: {e}")
+            self.last_partial_errors.append(f"检测模式异常失败: {e}")
             return []
 
     def _generate_missing_data_repair_suggestions(self, data: pd.DataFrame, column: str, missing_ratio: float) -> List[RepairSuggestion]:
@@ -1285,6 +1304,8 @@ class DataAnomalyDetector:
         """获取异常统计信息"""
         try:
             stats = {
+                'detection_status': self.last_detection_status,
+                'last_detection_error': self.last_detection_error,
                 'total_anomalies': len(self.anomaly_records),
                 'resolved_anomalies': sum(1 for a in self.anomaly_records.values() if a.is_resolved),
                 'anomaly_types': {},
@@ -1320,7 +1341,16 @@ class DataAnomalyDetector:
             
         except Exception as e:
             logger.error(f"获取异常统计信息失败: {e}")
-            return {}
+            return {'detection_status': 'error', 'error': str(e),
+                    'total_anomalies': None}
+
+    def get_anomaly_count(self) -> int:
+        return len([a for a in self.anomaly_records.values() if not a.is_resolved])
+
+    def get_critical_count(self) -> int:
+        return len([a for a in self.anomaly_records.values()
+                    if not a.is_resolved
+                    and str(getattr(a.severity, 'value', a.severity)).lower() == 'critical'])
 
     def get_recent_anomalies(self, hours: int = 24, limit: int = 100) -> List[AnomalyRecord]:
         """获取最近的异常记录"""
@@ -1338,6 +1368,8 @@ class DataAnomalyDetector:
             
         except Exception as e:
             logger.error(f"获取最近异常记录失败: {e}")
+            self.last_detection_error = str(e)
+            self.last_detection_status = 'error'
             return []
 
     def cleanup_old_records(self, days: int = None):

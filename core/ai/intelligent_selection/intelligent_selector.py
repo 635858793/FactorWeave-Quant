@@ -151,7 +151,9 @@ class SelectionRequest:
     user_preferences: Optional[Dict[str, Any]] = None
     constraints: Optional[Dict[str, Any]] = None
     timestamp: datetime = None
-    
+    from_cache: bool = False
+    cache_age_seconds: float = 0.0
+
     def __post_init__(self):
         if self.timestamp is None:
             self.timestamp = datetime.now()
@@ -185,6 +187,7 @@ class IntelligentModelSelector:
         self.performance_evaluator = ModelPerformanceEvaluator(self.config.performance_evaluation)
         self.enhanced_evaluator = EnhancedModelEvaluator(self.performance_evaluator)
         self.selection_strategy = ModelSelectionStrategy(self.config.selection_strategy)
+        self.selection_strategy.performance_evaluator = self.performance_evaluator
         self.fusion_engine = PredictionFusionEngine(self.config.fusion)
         
         # 模型档案管理
@@ -581,7 +584,8 @@ class IntelligentModelSelector:
             from sklearn.dummy import DummyRegressor
 
             model = DummyRegressor(strategy='mean')
-            model.model_type = model_type
+            model.model_type = 'fallback_dummy'
+            model.is_fallback_dummy = True
             model.profile = profile
             model.is_fitted = False
             model._original_fit = model.fit
@@ -713,15 +717,27 @@ class IntelligentModelSelector:
             cache_data = {
                 'models': request.available_models,
                 'market_data': request.market_data,
-                'kline_data': request.kline_data
+                'kline_data': request.kline_data,
+                'prediction_type': request.prediction_type,
+                'user_preferences': request.user_preferences,
+                'constraints': request.constraints,
             }
             cache_key = self._generate_cache_key(cache_data, 'selection')
-            if cache_key in self.selection_cache:
-                logger.info("命中缓存，直接返回结果")
-                self.statistics['cache_hits'] += 1
-                cached_result = self.selection_cache[cache_key]
-                cached_result.timestamp = datetime.now()  # 更新时间戳
-                return cached_result
+            _entry = self.selection_cache.get(cache_key)
+            if _entry is not None:
+                _age = (datetime.now() - _entry['timestamp']).total_seconds()
+                if _age < getattr(self.config, 'cache_ttl', 300):
+                    logger.info("命中缓存，直接返回结果")
+                    self.statistics['cache_hits'] += 1
+                    # 不刷timestamp冒充新鲜:原结果时点保留,年龄可查
+                    _result = _entry['result']
+                    try:
+                        _result.from_cache = True
+                        _result.cache_age_seconds = _age
+                    except Exception:
+                        pass
+                    return _result
+                del self.selection_cache[cache_key]
             
             self.statistics['cache_misses'] += 1
             
@@ -767,12 +783,17 @@ class IntelligentModelSelector:
                 selection_metadata={
                     'processing_time_ms': (datetime.now() - start_time).total_seconds() * 1000,
                     'cache_key': cache_key,
-                    'config_version': self.config.version
+                    'config_version': self.config.version,
+                    'degraded': any(getattr(m, 'degraded', False) for m in selected_models),
+                    'selection_mode': ('fallback' if any(
+                        getattr(m, 'selection_mode', '') == 'fallback'
+                        for m in selected_models) else 'ranked'),
                 }
             )
             
-            # 8. 缓存结果
-            self._cache_result(cache_key, result)
+            # 8. 缓存结果(degraded 不缓存,瞬时失败不毒化后续选择)
+            if not result.selection_metadata.get('degraded'):
+                self._cache_result(cache_key, result)
             
             # 9. 更新统计信息
             self._update_statistics(start_time, success=True)
@@ -860,7 +881,9 @@ class IntelligentModelSelector:
             return None
 
     def _try_get_cached_evaluation(self, model_type: str) -> Optional[ModelPerformance]:
-        """尝试从 performance_evaluator 获取缓存的评估结果"""
+        """历史评估复用已禁用:记录无symbol/dataset/horizon出处,
+        只按model_type复用会跨股票跨时间串用旧高分。补齐出处字段前返回None。"""
+        return None
         try:
             if not hasattr(self.performance_evaluator, '_recent_evaluations'):
                 return None
@@ -874,19 +897,8 @@ class IntelligentModelSelector:
         except Exception:
             return None
     
-    def _get_base_accuracy(self, model_type: str) -> float:
-        """获取模型基础准确率"""
-        base_accuracies = {
-            'linear_regression': 0.65,
-            'random_forest': 0.75,
-            'svm': 0.70,
-            'neural_network': 0.80,
-            'lstm': 0.85,
-            'xgboost': 0.82,
-            'prophet': 0.78,
-            'arima': 0.72
-        }
-        return base_accuracies.get(model_type, 0.6)
+    def _get_base_accuracy(self, model_type: str):
+        return None  # 无实测不得编造基础准确率
     
     def _get_volatility_factor(self, volatility_level: str) -> float:
         """获取波动率调整因子"""
@@ -951,7 +963,7 @@ class IntelligentModelSelector:
             return SelectionCriteria(
                 prediction_type=request.prediction_type,
                 market_state={},
-                data_quality="medium",
+                data_quality=0.0,  # 异常未评估不冒充medium
                 latency_requirement=1000,
                 accuracy_requirement=0.7,
                 available_models=request.available_models,
@@ -1059,20 +1071,7 @@ class IntelligentModelSelector:
                 f"[融合] 无可用的特征数据（{len(selected_models)} 个模型），"
                 f"所有预测值设为 0.0"
             )
-            for model_selection in selected_models:
-                predictions.append(ModelPrediction(
-                    model_type=model_selection.model_type,
-                    prediction_value=0.0,
-                    score=model_selection.stability_score,
-                    timestamp=datetime.now(),
-                    metadata={
-                        'selection_weight': model_selection.weight,
-                        'selection_stability_score': model_selection.stability_score,
-                        'is_real': False,
-                        'reason': 'no_feature_data'
-                    }
-                ))
-            return predictions
+            return []  # 无特征数据不生成零预测冒充真实成员
 
         self._using_fallback_model = False
 
@@ -1082,24 +1081,19 @@ class IntelligentModelSelector:
                 model_instance = self.initialized_models.get(model_type)
                 use_fallback = False
 
-                if model_instance is not None and hasattr(model_instance, 'predict'):
+                _is_dummy = False
+                if model_instance is not None:
+                    _info = model_instance.get_model_info() if hasattr(model_instance, 'get_model_info') else {}
+                    _is_dummy = (getattr(model_instance, 'is_fallback_dummy', False) or type(model_instance).__name__ == 'DummyRegressor'
+                                 or (isinstance(_info, dict) and 'dummy' in str(_info.get('status', ''))))
+                if model_instance is not None and hasattr(model_instance, 'predict') and not _is_dummy:
                     pred_values = model_instance.predict(X_all[-1:])
                 elif X is None or y is None:
-                    # 对齐样本不足: 明示无预测, 不以同行标签训练
-                    predictions.append(ModelPrediction(
-                        model_type=model_type, prediction_value=0.0,
-                        score=model_selection.stability_score,
-                        timestamp=datetime.now(),
-                        metadata={'is_real': False,
-                                  'reason': 'insufficient_aligned_samples'}))
-                    continue
+                    continue  # 对齐样本不足:无预测,不生成零值成员
                 else:
-                    profile = self.model_profiles.get(model_type)
-                    model_instance = self._create_fallback_model(model_type, profile) if profile else self._create_fallback_model(model_type, None)
-                    model_instance.fit(X, y)  # X[t]->close[t+1]
-                    use_fallback = True
+                    # 子模型不可用/dummy:不以DummyRegressor冒充该模型进融合
                     self._using_fallback_model = True
-                    pred_values = model_instance.predict(X_all[-1:])
+                    continue
 
                 pred_values = np.atleast_1d(np.asarray(pred_values, dtype=np.float64))
                 if len(pred_values) == 0:
@@ -1127,19 +1121,7 @@ class IntelligentModelSelector:
                     logger.debug(f"[融合] {model_type} 使用已初始化模型生成预测 "
                                  f"value={pred_value:.4f}")
             except Exception as exc:
-                logger.warning(f"[融合] {model_type} 预测失败: {exc}，使用零值")
-                predictions.append(ModelPrediction(
-                    model_type=model_type,
-                    prediction_value=0.0,
-                    score=model_selection.stability_score,
-                    timestamp=datetime.now(),
-                    metadata={
-                        'selection_weight': model_selection.weight,
-                        'selection_stability_score': model_selection.stability_score,
-                        'is_real': False,
-                        'reason': f'prediction_error: {exc}'
-                    }
-                ))
+                logger.warning(f"[融合] {model_type} 预测失败: {exc}，剔除该成员")
 
         return predictions
 
@@ -1215,30 +1197,26 @@ class IntelligentModelSelector:
             logger.warning(f"[融合] 目标变量提取失败: {e}")
             return None
     
-    def _assess_data_quality(self, request: SelectionRequest) -> float:
-        """评估数据质量"""
+    def _assess_data_quality(self, request) -> float:
+        """数据完整性评分:仅按实际字段完整度/市场数据广度,无0.8先验底座。
+        接受SelectionRequest或dict(processed_data),此前dict传入恒异常返0。"""
         try:
-            quality_score = 0.8 if (request.kline_data or getattr(request, 'market_data', None)) else 0.0  # 无数据不给0.8
-            
-            # 检查K线数据完整性
-            if request.kline_data:
-                required_fields = ['open', 'high', 'low', 'close', 'volume']
-                available_fields = [field for field in required_fields if field in request.kline_data]
-                completeness = len(available_fields) / len(required_fields)
-                quality_score *= (0.5 + 0.5 * completeness)
-            
-            # 检查市场数据
-            if request.market_data:
-                data_count = len(request.market_data)
-                if data_count >= 5:
-                    quality_score *= 1.0
-                elif data_count >= 3:
-                    quality_score *= 0.8
+            def _get(obj, name):
+                return obj.get(name) if isinstance(obj, dict) else getattr(obj, name, None)
+            kline = _get(request, 'kline_data')
+            market = _get(request, 'market_data')
+            parts = []
+            if kline:
+                required = ['open', 'high', 'low', 'close', 'volume']
+                if isinstance(kline, dict):
+                    parts.append(sum(1 for f in required if kline.get(f) is not None) / len(required))
                 else:
-                    quality_score *= 0.6
-            
-            return min(1.0, quality_score)
-            
+                    parts.append(1.0)  # 非dict序列视为已提供完整K线
+            if market:
+                parts.append(min(1.0, len(market) / 5))
+            if not parts:
+                return 0.0
+            return sum(parts) / len(parts)
         except Exception as e:
             logger.warning(f"数据质量评估失败: {e}")
             return 0.0
@@ -1247,14 +1225,9 @@ class IntelligentModelSelector:
         """生成缓存键"""
         import hashlib
         
-        key_data = {
-            'prediction_type': prediction_type,
-            'data_hash': hash(str(sorted(data.items()))),
-            'timestamp_hour': datetime.now().replace(minute=0, second=0, microsecond=0).timestamp()
-        }
-        
-        key_str = str(key_data)
-        return hashlib.md5(key_str.encode(), usedforsecurity=False).hexdigest()
+        # 全量内容哈希:hash()进程随机且str截断会串键;时效由TTL管,不用小时桶
+        key_str = prediction_type + '|' + repr(sorted(data.items(), key=lambda kv: str(kv[0])))
+        return hashlib.sha256(key_str.encode()).hexdigest()
     
     def _update_statistics(self, start_time: datetime, success: bool):
         """更新统计信息"""
@@ -1285,9 +1258,11 @@ class IntelligentModelSelector:
             selection = ModelSelection(
                 model_type=model_type,
                 stability_score=0.0,
-                weight=0.5,
-                selection_reason="默认选择策略",
-                timestamp=datetime.now()
+                weight=1.0 / len(fallback_models) if fallback_models else 0.0,
+                selection_reason="默认选择策略(降级兜底,未评估)",
+                timestamp=datetime.now(),
+                degraded=True,
+                selection_mode='fallback'
             )
             selected_models.append(selection)
         
@@ -1453,6 +1428,8 @@ class IntelligentModelSelector:
             else:
                 final_prediction = predictions[0]
             
+            if hasattr(final_prediction, 'contributing_models') and not final_prediction.contributing_models:
+                return self._fallback_prediction(prediction_type, data)
             # 8. 转换为字典格式并添加元数据
             if hasattr(final_prediction, 'final_prediction'):
                 # 融合引擎返回的对象
@@ -1471,7 +1448,10 @@ class IntelligentModelSelector:
                             'prediction': p.prediction_value,
                             'confidence': None,
                             'score': p.score,
-                            'confidence_calibrated': False
+                            'confidence_calibrated': False,
+                            'is_real': (p.metadata or {}).get('is_real'),
+                            'using_fallback': (p.metadata or {}).get('using_fallback'),
+                            'reason': (p.metadata or {}).get('reason')
                         }
                         for p in final_prediction.individual_predictions
                     ],
@@ -1671,6 +1651,8 @@ class IntelligentModelSelector:
                 'confidence_level': confidence_explanation['level'],
                 'confidence_reason': confidence_explanation['reason'],
                 'feature_importance': feature_importance,
+                # 常数先验表,非模型实测重要性,不得冒充计算结果
+                'feature_importance_source': 'rule_prior_unvalidated',
                 'market_factors': market_factors,
                 'prediction_basis': self._get_prediction_basis(
                     prediction_dict.get('prediction', 100.0),

@@ -76,8 +76,8 @@ class UnifiedPerformanceMetrics:
     network_error_rate: float = 0.0
     
     # 综合指标
-    overall_performance_score: float = 1.0
-    system_health_score: float = 1.0
+    overall_performance_score = None  # 未采集不报满分
+    system_health_score = None
     optimization_potential: float = 0.0
     
     # 告警信息
@@ -138,7 +138,7 @@ class UnifiedPerformanceCoordinator:
             'alerts_generated': 0,
             'alerts_resolved': 0,
             'error_count': 0,
-            'last_system_health_score': 1.0
+            'last_system_health_score': None  # 未采集不报满分
         }
         
         logger.info("统一性能监控协调器初始化完成")
@@ -266,13 +266,10 @@ class UnifiedPerformanceCoordinator:
             
 
             
-            if unified_metrics.memory_metrics:
-                memory_score = 1.0 - unified_metrics.memory_metrics.memory_pressure_level
-                scores.append(memory_score)
-            
-            if unified_metrics.thread_metrics:
-                thread_score = unified_metrics.thread_metrics.thread_quality_score
-                scores.append(thread_score)
+            if unified_metrics.memory_metrics and unified_metrics.memory_metrics.memory_pressure_level is not None:
+                scores.append(1.0 - unified_metrics.memory_metrics.memory_pressure_level)
+            if unified_metrics.thread_metrics and unified_metrics.thread_metrics.thread_quality_score is not None:
+                scores.append(unified_metrics.thread_metrics.thread_quality_score)
             
             # 计算系统健康评分
             if scores:
@@ -283,15 +280,16 @@ class UnifiedPerformanceCoordinator:
             optimization_potential = 0.0
             
             if unified_metrics.memory_metrics:
-                if unified_metrics.memory_metrics.memory_fragmentation_rate > 0.2:
+                if (unified_metrics.memory_metrics.memory_fragmentation_rate or 0) > 0.2:
                     optimization_potential += 0.3
-                if unified_metrics.memory_metrics.memory_leak_detection > 0.1:
+                if (unified_metrics.memory_metrics.memory_leak_detection or 0) > 0.1:
                     optimization_potential += 0.2
             
             if unified_metrics.thread_metrics:
                 if unified_metrics.thread_metrics.deadlock_risk_level > 0.5:
                     optimization_potential += 0.2
-                if unified_metrics.thread_metrics.load_balancing_efficiency < 0.8:
+                _lb = unified_metrics.thread_metrics.load_balancing_efficiency
+                if _lb is not None and _lb < 0.8:
                     optimization_potential += 0.1
             
 
@@ -485,6 +483,7 @@ class UnifiedPerformanceCoordinator:
             
             memory_count = 0
             thread_count = 0
+            perf_count = 0
             
             for metrics in recent_metrics:
                 if metrics.memory_metrics:
@@ -495,14 +494,16 @@ class UnifiedPerformanceCoordinator:
                     avg_cpu_util += metrics.thread_metrics.cpu_utilization_percent
                     thread_count += 1
                 
-                avg_performance_score += metrics.overall_performance_score
+                if metrics.overall_performance_score is not None:
+                    avg_performance_score += metrics.overall_performance_score
+                    perf_count += 1
             
             if memory_count > 0:
                 avg_memory_usage /= memory_count
             if thread_count > 0:
                 avg_cpu_util /= thread_count
             
-            avg_performance_score /= len(recent_metrics)
+            avg_performance_score = (avg_performance_score / perf_count) if perf_count else None
             
             # 活跃告警统计
             alert_stats = {
