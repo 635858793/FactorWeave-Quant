@@ -133,10 +133,7 @@ class XTPProTradingInterface(TradingInterface):
                     logger.warning(f"连接XTP Pro行情服务器失败: {result}")
 
             self._connected = True
-            self._simulation_mode = False
-            self._is_mock_interface = False
-            self.is_simulated = False
-            self.is_real_broker = True
+            # 未登录不得标实盘身份,登录成功后才置位
             logger.info("XTP Pro服务器连接成功")
             return True
 
@@ -163,11 +160,15 @@ class XTPProTradingInterface(TradingInterface):
             if not XTP_AVAILABLE:
                 logger.warning("XTP SDK未安装，使用模拟模式")
                 self._logged_in = True
+                self.is_simulated = True; self.is_real_broker = False
+                self._simulation_mode = True; self._is_mock_interface = True
                 return True
 
             if not self.account_id or not self.password:
                 logger.warning("XTP Pro账户信息未配置，使用模拟模式")
                 self._logged_in = True
+                self.is_simulated = True; self.is_real_broker = False
+                self._simulation_mode = True; self._is_mock_interface = True
                 return True
 
             logger.info(f"登录XTP Pro账户: {self.account_id}")
@@ -181,9 +182,13 @@ class XTPProTradingInterface(TradingInterface):
             
             if result != 0:
                 logger.error(f"登录XTP Pro账户失败: {result}")
+                self._logged_in = False
+                self.is_real_broker = False
                 return False
 
             self._logged_in = True
+            self._simulation_mode = False; self._is_mock_interface = False
+            self.is_simulated = False; self.is_real_broker = True
             logger.info("XTP Pro账户登录成功")
             return True
 
@@ -203,18 +208,16 @@ class XTPProTradingInterface(TradingInterface):
                 self._xtp_api.Disconnect()
                 self._xtp_api.DisconnectQuote()
 
+            logger.info("XTP Pro连接已断开")
+        except Exception as e:
+            logger.error(f"断开XTP Pro连接失败: {e}")
+        finally:
             self._logged_in = False
             self._connected = False
-            # 断开后不再具备实盘身份, 回到模拟/未知, 闸门 fail-closed
             self._simulation_mode = True
             self._is_mock_interface = True
             self.is_simulated = True
             self.is_real_broker = False
-
-            logger.info("XTP Pro连接已断开")
-
-        except Exception as e:
-            logger.error(f"断开XTP Pro连接失败: {e}")
 
     def submit_order(self, order: Order) -> ExecutionResult:
         """
@@ -363,11 +366,12 @@ class XTPProTradingInterface(TradingInterface):
                         error_code=str(result)
                     )
 
-                logger.info(f"XTP Pro订单取消成功: {order_id}")
+                logger.info(f"XTP Pro撤单请求已受理(未确认): {order_id}")
                 return ExecutionResult(
                     order_id=order_id,
-                    status=ExecutionStatus.SUCCESS,
-                    message="订单取消成功"
+                    status=ExecutionStatus.PENDING,
+                    message="撤单请求已受理",
+                    details={"operation": "cancel", "cancel_confirmed": False}
                 )
             else:
                 return ExecutionResult(
@@ -416,14 +420,14 @@ class XTPProTradingInterface(TradingInterface):
                     status=(ExecutionStatus.SIMULATED if _sim
                             else ExecutionStatus.SUCCESS),
                     message=("模拟查询（本地记录, 非券商回报）" if _sim
-                             else "订单状态查询成功（本地记录）"),
+                             else "本地记录（非券商回报,可能陈旧）"),
                     simulated=_sim,
                     details={
                         "order_status": order.order_status.value,
                         "filled_quantity": order.filled_quantity,
                         "avg_price": getattr(order, 'filled_price', None),
                         "remaining_quantity": order.remaining_quantity,
-                        "operation": "query", "simulated": _sim,
+                        "operation": "query", "simulated": _sim, "source": "local", "stale": True,
                     }
                 )
             else:
@@ -444,6 +448,9 @@ class XTPProTradingInterface(TradingInterface):
             )
 
     def query_fund_info(self, account_id: str):
+        if getattr(self, 'account_id', None) and account_id != self.account_id:
+            logger.warning("查询账户与登录账户不一致,拒绝冒充")
+            return None
         try:
             logger.debug(f"查询XTP Pro账户资金信息: {account_id}")
 
@@ -451,21 +458,35 @@ class XTPProTradingInterface(TradingInterface):
                 logger.warning("未登录XTP Pro账户")
                 return None
 
+            if XTP_AVAILABLE and getattr(self, '_xtp_api', None) is not None:
+                asset = self._xtp_api.QueryAsset()
+                if asset:
+                    from core.trading.account_models import FundInfo
+                    return FundInfo(
+                        account_id=account_id,
+                        total_balance=asset.cash + asset.frozen_cash,
+                        available_balance=asset.cash,
+                        frozen_balance=asset.frozen_cash,
+                        market_value=asset.total_asset - asset.cash,
+                        total_assets=asset.total_asset,
+                        profit_loss=asset.total_asset - asset.balance if hasattr(asset, 'balance') else 0.0,
+                        profit_loss_ratio=0.0, margin_used=0.0,
+                        margin_available=asset.cash, maintenance_margin=0.0,
+                        update_time=datetime.now(),
+                        metadata={'source': 'broker_xtp'})
+                logger.warning("XTP QueryAsset 无结果,不以本地快照冒充实时资金")
+                return None
             try:
                 from core.trading.account_manager import AccountManager
-                # 真实容器在 core.containers（原 core.services.service_container
-                # 不存在，此路径此前永远 ImportError）；用全局容器而非新建空
-                # 容器——新建的 resolve(EventBus) 必抛未注册。
                 from core.containers import get_service_container
                 from core.events.event_bus import EventBus, get_event_bus
-
                 service_container = get_service_container()
                 event_bus = service_container.try_resolve(EventBus) or get_event_bus()
                 account_manager = AccountManager(service_container, event_bus)
-
                 fund_info = account_manager.get_fund_info(account_id)
                 if fund_info:
-                    logger.debug(f"通过AccountManager获取资金信息成功: {account_id}")
+                    fund_info.metadata = {**(fund_info.metadata or {}),
+                        'source': 'local_snapshot', 'stale': True}
                     return fund_info
 
                 account = account_manager.get_account(account_id)
@@ -483,7 +504,8 @@ class XTPProTradingInterface(TradingInterface):
                         margin_used=0.0,
                         margin_available=account.available_balance,
                         maintenance_margin=account.maintenance_margin,
-                        update_time=datetime.now()
+                        update_time=getattr(account, 'update_time', None) or datetime.now(),
+                        metadata={'source': 'local_snapshot', 'stale': True}
                     )
                     logger.debug(f"从Account构建资金信息成功: {account_id}")
                     return fund_info
@@ -524,42 +546,27 @@ class XTPProTradingInterface(TradingInterface):
             return None
 
     def query_positions(self, account_id: str):
+        if getattr(self, 'account_id', None) and account_id != self.account_id:
+            logger.warning("查询账户与登录账户不一致,拒绝冒充")
+            return None
         try:
             logger.debug(f"查询XTP Pro账户持仓信息: {account_id}")
 
             if not self._logged_in:
                 logger.warning("未登录XTP Pro账户")
-                return []
+                return None  # None=查询失败, []=真空仓
 
-            try:
-                from core.trading.account_manager import AccountManager
-                # 真实容器在 core.containers（原 core.services.service_container
-                # 不存在，此路径此前永远 ImportError）；用全局容器而非新建空
-                # 容器——新建的 resolve(EventBus) 必抛未注册。
-                from core.containers import get_service_container
-                from core.events.event_bus import EventBus, get_event_bus
-
-                service_container = get_service_container()
-                event_bus = service_container.try_resolve(EventBus) or get_event_bus()
-                account_manager = AccountManager(service_container, event_bus)
-
-                positions = account_manager.get_account_positions(account_id)
-                if positions:
-                    logger.debug(f"通过AccountManager获取持仓信息成功: {account_id}, 数量: {len(positions)}")
-                    return positions
-
-                logger.warning(f"AccountManager中未找到账户持仓: {account_id}")
-
-            except ImportError as e:
-                logger.warning(f"AccountManager不可用: {e}")
-            except Exception as e:
-                logger.warning(f"通过AccountManager获取持仓信息失败: {e}")
-
+            if XTP_AVAILABLE and getattr(self, '_xtp_api', None) is not None:
+                pass  # 券商优先,下方 QueryPosition;本地持仓不得冒充券商真仓
+            else:
+                # 无券商API时本地持仓不是券商真仓,返回None保留本地不假同步
+                logger.warning("XTP API不可用,持仓查询返回None不冒充真仓")
+                return None
             if XTP_AVAILABLE:
                 positions_data = self._xtp_api.QueryPosition()
                 positions = []
 
-                if positions_data:
+                if positions_data is not None:
                     from core.trading.account_models import Position
                     from core.trading.account_models import PositionSide
                     from core.plugin_types import AssetType
@@ -590,11 +597,11 @@ class XTPProTradingInterface(TradingInterface):
                     return positions
 
             logger.warning(f"无法获取XTP Pro账户持仓信息: {account_id}")
-            return []
+            return None
 
         except Exception as e:
             logger.error(f"查询XTP Pro账户持仓信息失败: {e}")
-            return []
+            return None
 
     def _setup_callbacks(self):
         """设置XTP回调函数"""

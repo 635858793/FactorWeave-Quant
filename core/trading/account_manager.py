@@ -42,6 +42,8 @@ class AccountManager:
         self._fund_infos: Dict[str, FundInfo] = {}
 
         self._account_lock = threading.RLock()
+        self.last_sync_error = None
+        self.last_query_error = None  # 查询故障标记,空列表不得冒充真空
         self._position_lock = threading.RLock()
         self._fund_info_lock = threading.RLock()
 
@@ -67,7 +69,7 @@ class AccountManager:
             bool: 是否加载成功
         """
         try:
-            accounts = self.repository.get_accounts()
+            accounts = self.repository.get_accounts(raise_on_error=True)
             
             with self._account_lock:
                 self._accounts.clear()
@@ -108,7 +110,7 @@ class AccountManager:
         try:
             with self._account_lock:
                 old_count = len(self._accounts)
-                accounts = self.repository.get_accounts()
+                accounts = self.repository.get_accounts(raise_on_error=True)
                 self._accounts.clear()
                 for account in accounts:
                     self._accounts[account.account_id] = account
@@ -136,7 +138,7 @@ class AccountManager:
             bool: 是否刷新成功
         """
         try:
-            account = self.repository.get_account(account_id)
+            account = self.repository.get_account(account_id, raise_on_error=True)
             
             with self._account_lock:
                 if account:
@@ -160,7 +162,7 @@ class AccountManager:
             bool: 是否刷新成功
         """
         try:
-            positions = self.repository.get_positions()
+            positions = self.repository.get_positions(raise_on_error=True)
             
             with self._position_lock:
                 self._positions.clear()
@@ -184,7 +186,7 @@ class AccountManager:
             bool: 是否刷新成功
         """
         try:
-            fund_infos = self.repository.get_all_fund_infos()
+            fund_infos = self.repository.get_all_fund_infos(raise_on_error=True)
             
             with self._fund_info_lock:
                 self._fund_infos.clear()
@@ -214,19 +216,18 @@ class AccountManager:
         }
 
         try:
-            accounts = self.repository.get_accounts()
+            # 先全部取成功再替换内存, 任一失败保留旧数据不清空报成功
+            accounts = self.repository.get_accounts(raise_on_error=True)
+            positions = self.repository.get_positions(raise_on_error=True)
+            fund_infos = self.repository.get_all_fund_infos(raise_on_error=True)
             self._accounts.clear()
             for account in accounts:
                 self._accounts[account.account_id] = account
             results['accounts'] = len(accounts)
-
-            positions = self.repository.get_positions()
             self._positions.clear()
             for position in positions:
                 self._positions[position.position_id] = position
             results['positions'] = len(positions)
-
-            fund_infos = self.repository.get_all_fund_infos()
             self._fund_infos.clear()
             for fund_info in fund_infos:
                 self._fund_infos[fund_info.account_id] = fund_info
@@ -239,7 +240,8 @@ class AccountManager:
 
         except Exception as e:
             logger.error(f"✗ 全量数据同步失败: {e}")
-            return results
+            return {'accounts': -1, 'positions': -1, 'fund_infos': -1,
+                    'error': str(e)}
 
     def create_account(self, account: Account) -> bool:
         """创建账户
@@ -359,9 +361,11 @@ class AccountManager:
                 if query.limit:
                     accounts = accounts[query.offset:query.offset + query.limit]
 
+                self.last_query_error = None
                 return accounts
 
         except Exception as e:
+            self.last_query_error = str(e)
             logger.error(f"查询账户列表失败: {e}")
             return []
 
@@ -507,9 +511,11 @@ class AccountManager:
                 if query.limit:
                     positions = positions[query.offset:query.offset + query.limit]
 
+                self.last_query_error = None
                 return positions
 
         except Exception as e:
+            self.last_query_error = str(e)
             logger.error(f"查询持仓列表失败: {e}")
             return []
 
@@ -630,6 +636,7 @@ class AccountManager:
         try:
             account = self.get_account(account_id)
             if not account:
+                self.last_query_error = None
                 return None
 
             positions = self.get_account_positions(account_id)
@@ -649,9 +656,11 @@ class AccountManager:
                 'total_profit_loss': sum(p.profit_loss for p in positions)
             }
 
+            self.last_query_error = None
             return summary
 
         except Exception as e:
+            self.last_query_error = str(e)
             logger.error(f"获取账户汇总信息失败: {e}")
             return None
 
@@ -746,7 +755,7 @@ class AccountManager:
 
             if account_id in self._monitor_timers:
                 logger.warning(f"账户监控已存在: {account_id}")
-                return
+                return True
 
             timer = QTimer()
             timer.timeout.connect(lambda: self._monitor_account_status(account_id))
@@ -754,11 +763,13 @@ class AccountManager:
 
             self._monitor_timers[account_id] = timer
             logger.info(f"账户监控已启动: {account_id}")
+            return True
 
         except Exception as e:
             logger.error(f"启动账户监控失败: {e}")
+            return False
 
-    def stop_account_monitoring(self, account_id: str):
+    def stop_account_monitoring(self, account_id: str) -> bool:
         """
         停止账户状态监控
 
@@ -771,9 +782,10 @@ class AccountManager:
                 timer.stop()
                 del self._monitor_timers[account_id]
                 logger.info(f"账户监控已停止: {account_id}")
-
+            return True
         except Exception as e:
             logger.error(f"停止账户监控失败: {e}")
+            return False
 
     def _monitor_account_status(self, account_id: str):
         """
@@ -831,6 +843,15 @@ class AccountManager:
             if not trading_interface:
                 logger.warning(f"无法获取交易接口: {account_id}")
                 return False
+            # 与持仓同步对称: 未登录/模拟接口资金不得落盘真实账户
+            if getattr(trading_interface, 'is_simulated', False) is True:
+                logger.warning(f"模拟接口资金拒绝落盘真实账户: {account_id}")
+                self.last_sync_error = 'simulated_interface_fund_rejected'
+                return False
+            if not getattr(trading_interface, '_logged_in', False):
+                logger.warning(f"交易接口未登录, 资金不同步: {account_id}")
+                self.last_sync_error = 'trading_interface_not_logged_in'
+                return False
 
             raw_fund = trading_interface.query_fund_info(account_id)
             fund_info = self._normalize_broker_fund(account, raw_fund)
@@ -842,13 +863,19 @@ class AccountManager:
                 return False
             # 回写账户余额字段, 否则风控读的 available/frozen 永不更新
             with self._account_lock:
+                _snap = (account.available_balance, account.frozen_balance, account.balance,
+                         account.market_value, account.total_assets, account.update_time)
                 account.available_balance = fund_info.available_balance
                 account.frozen_balance = fund_info.frozen_balance
                 account.balance = fund_info.total_balance
                 account.market_value = fund_info.market_value
                 account.total_assets = fund_info.total_assets
                 account.update_time = datetime.now()
-                self.repository.save_account(account)
+                if not self.repository.save_account(account):
+                    (account.available_balance, account.frozen_balance, account.balance,
+                     account.market_value, account.total_assets, account.update_time) = _snap
+                    logger.error(f"账户余额回写落盘失败,已回滚: {account_id}")
+                    return False
             logger.debug(f"账户资金同步成功: {account_id}")
             return True
 
@@ -885,6 +912,10 @@ class AccountManager:
             if not trading_interface:
                 logger.warning(f"无法获取交易接口: {account_id}")
                 return False
+            if getattr(trading_interface, 'is_simulated', False) is True:
+                logger.warning(f"模拟接口持仓拒绝同步真实账户: {account_id}")
+                self.last_sync_error = 'simulated_interface_position_rejected'
+                return False
             if not getattr(trading_interface, '_logged_in', False):
                 logger.warning(f"交易接口未登录: {account_id}")
                 return False
@@ -896,21 +927,35 @@ class AccountManager:
             # 形态归一: miniQMT 返回 List[Dict], 其它接口可能返回 Position 对象;
             # 此前直接 position.position_id 对 dict 必 AttributeError 被吞, 同步恒失败。
             normalized = []
+            _norm_fail = 0
             for raw in positions:
                 pos = self._normalize_broker_position(account, raw)
-                if pos is not None and pos.quantity > 0:
+                if pos is None:
+                    _norm_fail += 1
+                elif pos.quantity > 0:
                     normalized.append(pos)
+            if _norm_fail:
+                # 部分归一失败不得冒充全量:禁止删除阶段,防假清仓
+                self.last_sync_error = f'持仓归一失败{_norm_fail}只,同步中止保留本地持仓'
+                logger.error(self.last_sync_error)
+                return False
             seen_ids = set()
             for position in normalized:
                 seen_ids.add(position.position_id)
-                if self.get_position(position.position_id):
-                    self.update_position(position)
-                else:
-                    self.create_position(position)
+                ok = (self.update_position(position) if self.get_position(position.position_id)
+                      else self.create_position(position))
+                if not ok:
+                    self.last_sync_error = f'持仓落盘失败:{position.position_id}'
+                    logger.error(self.last_sync_error)
+                    return False
             # 券商已无的本地持仓删除(含空仓清仓); 此前空列表报失败且旧持仓永驻。
             for pid, local in list(self._positions.items()):
                 if local.account_id == account_id and pid not in seen_ids:
-                    self.delete_position(pid)
+                    if not self.delete_position(pid):
+                        self.last_sync_error = f'持仓删除失败:{pid}'
+                        logger.error(self.last_sync_error)
+                        return False
+            self.last_sync_error = None
             logger.debug(f"账户持仓同步成功: {account_id}, 数量: {len(normalized)}")
             return True
 
@@ -922,8 +967,21 @@ class AccountManager:
         """券商资金 dict/对象 -> FundInfo; error dict/缺失返回 None 不假成功。"""
         try:
             if isinstance(raw, FundInfo):
+                if (raw.metadata or {}).get('is_simulated'):
+                    return None
+                if (raw.metadata or {}).get('source') == 'local_snapshot':
+                    self.last_sync_error = 'local_snapshot_fund_rejected'
+                    return None
                 return raw
             if not isinstance(raw, dict) or raw.get('error'):
+                return None
+            if raw.get('is_simulated'):
+                return None
+            # 字段全缺失的空dict不得归一成零资金覆盖真实余额
+            _fund_keys = ('total_assets', 'total_asset', 'total_balance',
+                          'available_balance', 'available_cash', 'cash')
+            if not any(raw.get(k) is not None for k in _fund_keys):
+                logger.warning("资金dict无任何资金字段, 拒绝归一为零资金")
                 return None
             total = float(raw.get('total_assets', raw.get('total_asset',
                                   raw.get('total_balance', 0))) or 0)
@@ -959,8 +1017,12 @@ class AccountManager:
                 return None
             from core.plugin_types import AssetType
             qty = int(raw.get('quantity', raw.get('volume', 0)) or 0)
-            avail = int(raw.get('available_quantity',
-                                raw.get('can_use_volume', qty)) or 0)
+            _avail_raw = raw.get('available_quantity', raw.get('can_use_volume'))
+            if _avail_raw is None:
+                logger.warning(f"持仓可用量缺失,按未知0处理不假设全可卖: {code}")
+                avail = 0
+            else:
+                avail = int(_avail_raw or 0)
             open_price = float(raw.get('avg_price', raw.get('open_price', 0)) or 0)
             cur_price = float(raw.get('current_price', raw.get('last_price', open_price)) or 0)
             now = datetime.now()
@@ -1064,7 +1126,11 @@ class AccountManager:
                 account.available_balance -= amount
                 account.frozen_balance += amount
 
-                self.repository.save_account(account)
+                if not self.repository.save_account(account):
+                    account.available_balance += amount
+                    account.frozen_balance -= amount
+                    logger.error("冻结落盘失败,已回滚内存")
+                    return False
                 logger.info(f"资金冻结成功: account={account_id}, amount={amount:.2f}, "
                             f"available={account.available_balance:.2f}, frozen={account.frozen_balance:.2f}")
 
@@ -1099,6 +1165,7 @@ class AccountManager:
                     logger.warning(f"账户不存在: {account_id}")
                     return False
 
+                _snap = (account.available_balance, account.frozen_balance)
                 if account.frozen_balance < amount:
                     logger.warning(f"冻结资金不足: 需要解冻{amount:.2f}, 已冻结{account.frozen_balance:.2f}")
                     account.available_balance += account.frozen_balance
@@ -1107,7 +1174,10 @@ class AccountManager:
                     account.available_balance += amount
                     account.frozen_balance -= amount
 
-                self.repository.save_account(account)
+                if not self.repository.save_account(account):
+                    account.available_balance, account.frozen_balance = _snap
+                    logger.error("解冻落盘失败,已回滚内存")
+                    return False
                 logger.info(f"资金解冻成功: account={account_id}, amount={amount:.2f}, "
                             f"available={account.available_balance:.2f}, frozen={account.frozen_balance:.2f}")
 
@@ -1134,6 +1204,7 @@ class AccountManager:
                 if not account:
                     logger.warning(f"账户不存在: {account_id}")
                     return False
+                _snap = (account.frozen_balance, account.available_balance, account.balance, account.update_time)
                 deduct = min(reserved_slice, account.frozen_balance)
                 if deduct < reserved_slice:
                     logger.warning(
@@ -1142,7 +1213,11 @@ class AccountManager:
                 account.available_balance += reserved_slice - actual_cost
                 account.balance -= actual_cost
                 account.update_time = datetime.now()
-                self.repository.save_account(account)
+                if not self.repository.save_account(account):
+                    (account.frozen_balance, account.available_balance,
+                     account.balance, account.update_time) = _snap
+                    logger.error("结算落盘失败,已回滚内存")
+                    return False
             self.event_bus.publish('cash_settled', account_id=account_id,
                                    reserved_slice=reserved_slice,
                                    actual_cost=actual_cost)
@@ -1174,11 +1249,15 @@ class AccountManager:
                     logger.warning(f"更新后可用余额为负: account={account_id}, delta={delta:.2f}")
                     return False
 
+                _snap = (account.available_balance, account.balance, account.update_time)
                 account.available_balance = new_available
                 account.balance += delta
                 account.update_time = datetime.now()
 
-                self.repository.save_account(account)
+                if not self.repository.save_account(account):
+                    account.available_balance, account.balance, account.update_time = _snap
+                    logger.error("余额更新落盘失败,已回滚内存")
+                    return False
                 logger.debug(f"可用余额更新: account={account_id}, delta={delta:.2f}, "
                              f"available={account.available_balance:.2f}")
 
@@ -1257,8 +1336,8 @@ class AccountManager:
             now = time.time()
             for account_id in accounts_to_sync:
                 try:
-                    self.sync_account_positions(account_id)
-                    self._last_sync_times[account_id] = now
+                    if self.sync_account_positions(account_id):
+                        self._last_sync_times[account_id] = now
                 except Exception as e:
                     logger.error(f"同步账户持仓失败 {account_id}: {e}")
                     
@@ -1270,31 +1349,50 @@ class AccountManager:
         try:
             if self._realtime_sync_enabled:
                 logger.warning("实时持仓同步已启用")
-                return
-            
-            self._realtime_sync_enabled = True
-            
-            for account_id in self._accounts:
-                self.start_account_monitoring(account_id, interval_seconds)
-            
-            logger.info(f"实时持仓同步已启用，间隔: {interval_seconds}秒")
+                return True
+            _accounts = list(self._accounts)
+            if not _accounts:
+                logger.warning("无账户,实时同步未启用")
+                return False
+            _started = []
+            _ok = True
+            for _a in _accounts:
+                if self.start_account_monitoring(_a, interval_seconds):
+                    _started.append(_a)
+                else:
+                    _ok = False
+                    break
+            if not _ok:
+                for _a in _started:
+                    self.stop_account_monitoring(_a)
+            self._realtime_sync_enabled = bool(_ok)
+            if _ok:
+                logger.info(f"实时持仓同步已启用，间隔: {interval_seconds}秒")
+            else:
+                logger.error("实时持仓同步启动失败,不报已启用")
+            return bool(_ok)
             
         except Exception as e:
             logger.error(f"启用实时持仓同步失败: {e}")
+            return False
 
-    def disable_realtime_sync(self):
-        """禁用实时持仓同步"""
+    def disable_realtime_sync(self) -> bool:
         try:
-            self._realtime_sync_enabled = False
-            
+            _ok = True
             if hasattr(self, '_monitor_timers'):
                 for account_id in list(self._monitor_timers.keys()):
-                    self.stop_account_monitoring(account_id)
-            
-            logger.info("实时持仓同步已禁用")
-            
+                    if not self.stop_account_monitoring(account_id):
+                        _ok = False
+            self._realtime_sync_enabled = not _ok and self._realtime_sync_enabled
+            if _ok:
+                self._realtime_sync_enabled = False
+                logger.info("实时持仓同步已禁用")
+            else:
+                logger.error("实时持仓同步禁用未确认")
+            return _ok
         except Exception as e:
             logger.error(f"禁用实时持仓同步失败: {e}")
+            return False
 
     def force_sync_all_positions(self) -> Dict[str, bool]:
         """强制同步所有账户持仓（线程安全）"""
@@ -1303,7 +1401,8 @@ class AccountManager:
             for account_id in self._accounts:
                 try:
                     results[account_id] = self._sync_positions_internal(account_id)
-                    self._last_sync_times[account_id] = datetime.now()
+                    if results[account_id]:
+                        self._last_sync_times[account_id] = time.time()
                 except Exception as e:
                     logger.error(f"强制同步持仓失败 {account_id}: {e}")
                     results[account_id] = False

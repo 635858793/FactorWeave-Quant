@@ -163,6 +163,21 @@ class OrderAnalyzer:
         # R255-P2: 共用模块级单例, 保证 OrderCache 一致性
         self.repository = get_order_repository(self.service_container, self.event_bus)
 
+    def _query_orders_paged(self, start_time=None, end_time=None, stock_code=None):
+        """分页拉全订单(仓储单页钳1000):时间下推SQL,逐页拉取,
+        不以最新1000单冒充全量统计"""
+        orders = []
+        offset = 0
+        while True:
+            query = OrderQuery(limit=1000, offset=offset, stock_code=stock_code,
+                               start_time=start_time, end_time=end_time)
+            page = self.repository.query_orders(query)
+            orders.extend(page)
+            if len(page) < 1000:
+                break
+            offset += 1000
+        return orders
+
     def analyze_order_execution(self, period: AnalysisPeriod = AnalysisPeriod.DAY,
                              start_time: Optional[datetime] = None,
                              end_time: Optional[datetime] = None) -> OrderExecutionAnalysis:
@@ -177,8 +192,7 @@ class OrderAnalyzer:
                 start_time, end_time = self._get_period_range(period)
 
             # 2. 查询订单
-            query = OrderQuery(limit=10000, stock_code=order_request.get('stock_code'))
-            orders = self.repository.query_orders(query)
+            orders = self._query_orders_paged(start_time, end_time)
 
             # 3. 过滤时间范围内的订单
             period_orders = [o for o in orders if start_time <= o.create_time <= end_time]
@@ -254,8 +268,7 @@ class OrderAnalyzer:
                 start_time, end_time = self._get_period_range(period)
 
             # 2. 查询已成交订单
-            query = OrderQuery(limit=10000)  # 原start_time/end_time未定义恒NameError
-            orders = self.repository.query_orders(query)
+            orders = self._query_orders_paged(start_time, end_time) if 'start_time' in locals() else self._query_orders_paged()
 
             # 3. 过滤时间范围内的订单
             period_orders = [o for o in orders if start_time <= o.create_time <= end_time]
@@ -324,8 +337,7 @@ class OrderAnalyzer:
                 start_time, end_time = self._get_period_range(period)
 
             # 2. 查询订单
-            query = OrderQuery(limit=10000)  # 原start_time/end_time未定义恒NameError
-            orders = self.repository.query_orders(query)
+            orders = self._query_orders_paged(start_time, end_time) if 'start_time' in locals() else self._query_orders_paged()
 
             # 3. 过滤时间范围内的订单
             period_orders = [o for o in orders if start_time <= o.create_time <= end_time]
@@ -590,8 +602,7 @@ class OrderAnalyzer:
                 start_time, end_time = self._get_period_range(period)
 
             # 2. 查询订单
-            query = OrderQuery(limit=10000)  # 原start_time/end_time未定义恒NameError
-            orders = self.repository.query_orders(query)
+            orders = self._query_orders_paged(start_time, end_time) if 'start_time' in locals() else self._query_orders_paged()
 
             # 3. 过滤时间范围内的订单
             period_orders = [o for o in orders if start_time <= o.create_time <= end_time]
@@ -1488,8 +1499,7 @@ class OrderAnalyzer:
             start_time, end_time = self._get_period_range(period)
 
             # 2. 查询订单
-            query = OrderQuery(limit=10000)  # 原start_time/end_time未定义恒NameError
-            orders = self.repository.query_orders(query)
+            orders = self._query_orders_paged(start_time, end_time) if 'start_time' in locals() else self._query_orders_paged()
 
             # 3. 过滤时间范围内的订单
             period_orders = [o for o in orders if start_time <= o.create_time <= end_time]
@@ -1663,8 +1673,7 @@ class OrderAnalyzer:
             logger.info("开始预测订单成交概率")
 
             # 1. 获取历史订单数据
-            query = OrderQuery(limit=10000)  # 原start_time/end_time未定义恒NameError
-            orders = self.repository.query_orders(query)
+            orders = self._query_orders_paged(start_time, end_time) if 'start_time' in locals() else self._query_orders_paged()
 
             # 2. 筛选相似订单
             similar_orders = []

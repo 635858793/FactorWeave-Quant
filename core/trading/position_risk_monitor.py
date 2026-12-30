@@ -20,6 +20,7 @@
 保证任何异常都不阻断主交易链路 (风控降级放行原则, 与 R252-F1 一致)。
 """
 
+import math
 import pandas as pd
 from loguru import logger
 from typing import Dict, List, Optional, Any
@@ -46,6 +47,8 @@ class PositionRiskMonitor:
         self._take_profit = None
         self._money_manager = None
         self._position_manager = None
+        self.last_degraded = None
+        self.last_components = []
 
         self._init_components()
         logger.info("持仓风控执行器初始化完成 (动态止损/止盈/资金管理)")
@@ -94,7 +97,10 @@ class PositionRiskMonitor:
         Returns:
             float 止损价 (>0); 数据完全不可用/异常时返回 0 (调用方自行兜底)
         """
-        if current_price <= 0:
+        self.last_degraded = None
+        self.last_components = []
+        if not math.isfinite(current_price) or current_price <= 0:
+            self.last_degraded = 'invalid_price'
             return 0.0
         pos_info = dict(position_info or {})
         if 'entry_price' not in pos_info:
@@ -105,14 +111,17 @@ class PositionRiskMonitor:
             kdata = data
             if kdata is None:
                 kdata = self._get_kline_data(stock_code)
-            if kdata is not None and not kdata.empty:
+            if self._kdata_usable(kdata):
                 try:
                     stop = self._stop_loss.calculate_stop_price(kdata, current_price, pos_info)
-                    if stop and stop > 0:
+                    self.last_components = list(getattr(self._stop_loss,'last_components',[]) or [])
+                    self.last_degraded = getattr(self._stop_loss,'last_degraded',None)
+                    if stop and math.isfinite(stop) and stop > 0:
                         return float(stop)
                 except Exception as e:
                     logger.debug(f"自适应止损计算异常, 降级固定比例: {e}")
 
+        self.last_degraded = 'stale_or_insufficient_kline'
         # 降级: 固定比例 (min_stop_loss 默认 2%)
         ratio = self._stop_loss.get_param('min_stop_loss', 0.02) if self._stop_loss else 0.02
         return current_price * (1 - ratio) if position >= 0 else current_price * (1 + ratio)
@@ -127,23 +136,29 @@ class PositionRiskMonitor:
 
         position: 持仓方向 (正=多头, 负=空头); 固定比例降级时多头 (1+ratio)、空头 (1-ratio)。
         """
-        if current_price <= 0:
+        self.last_degraded = None
+        self.last_components = []
+        if not math.isfinite(current_price) or current_price <= 0:
+            self.last_degraded = 'invalid_price'
             return 0.0
 
         if self._take_profit is not None:
             kdata = data
             if kdata is None:
                 kdata = self._get_kline_data(stock_code)
-            if kdata is not None and not kdata.empty:
+            if self._kdata_usable(kdata):
                 try:
                     _tp_info = dict(position_info or {})
                     _tp_info.setdefault('position', position)
                     tp = self._take_profit.calculate_profit_price(kdata, current_price, _tp_info)
-                    if tp and tp > 0:
+                    self.last_components = list(getattr(self._take_profit,'last_components',[]) or [])
+                    self.last_degraded = getattr(self._take_profit,'last_degraded',None)
+                    if tp and math.isfinite(tp) and tp > 0:
                         return float(tp)
                 except Exception as e:
                     logger.debug(f"自适应止盈计算异常, 降级固定比例: {e}")
 
+        self.last_degraded = self.last_degraded or 'stale_or_insufficient_kline'
         ratio = self._take_profit.get_param('min_take_profit', 0.02) if self._take_profit else 0.02
         return current_price * (1 + ratio) if position >= 0 else current_price * (1 - ratio)
 
@@ -167,20 +182,54 @@ class PositionRiskMonitor:
 
     # ---------------- 多空敞口 ----------------
 
-    def calculate_exposure(self, positions: List) -> Dict[str, float]:
-        """计算多空敞口市值 (PositionManager.calculate_exposure)。"""
-        if self._position_manager is None or not positions:
-            return {'long': 0.0, 'short': 0.0, 'net': 0.0}
+    def calculate_exposure(self, positions: List) -> Dict:
+        """计算多空敞口市值。未知(monitor缺失/异常)net=None+assessed=False,
+        不得以0冒充无敞口使预警永不触发;真无持仓才 assessed 0。"""
+        if self._position_manager is None:
+            return {'long': None, 'short': None, 'net': None,
+                    'assessed': False, 'error': 'position_manager_unavailable'}
+        if not positions:
+            return {'long': 0.0, 'short': 0.0, 'net': 0.0, 'assessed': True}
         try:
             result = self._position_manager.calculate_exposure(positions)
             return {
                 'long': float(result.get('long', 0.0) or 0.0),
                 'short': float(result.get('short', 0.0) or 0.0),
                 'net': float(result.get('net', 0.0) or 0.0),
+                'assessed': True,
             }
         except Exception as e:
-            logger.warning(f"敞口计算异常, 返回 0: {e}")
-            return {'long': 0.0, 'short': 0.0, 'net': 0.0}
+            logger.warning(f"敞口计算异常, 未评估: {e}")
+            return {'long': None, 'short': None, 'net': None,
+                    'assessed': False, 'error': str(e)}
+
+    def _kdata_usable(self, kdata) -> bool:
+        """自适应组件可用门: 根数>=21 且末根10日内, 陈旧/不足降级固定比例。
+        无日期列无法验新鲜度同样降级, 不以陈旧K线冒充自适应。"""
+        try:
+            if kdata is None or len(kdata) < 21:
+                return False
+            if 'date' in kdata.columns:
+                dates = pd.to_datetime(kdata['date'], errors='coerce')
+            elif 'datetime' in kdata.columns:
+                dates = pd.to_datetime(kdata['datetime'], errors='coerce')
+            elif isinstance(kdata.index, pd.DatetimeIndex):
+                dates = pd.Series(kdata.index)
+            else:
+                return False
+            _ohlc=[c for c in ('open','high','low','close') if c in kdata.columns]
+            if len(_ohlc)<4:
+                return False
+            _finite=pd.to_numeric(kdata['close'],errors='coerce').notna().mean()
+            if not (_finite>=0.9):
+                return False
+            last = pd.Timestamp(dates.iloc[-1])
+            if pd.isna(last):
+                return False
+            stale = (pd.Timestamp.now().normalize() - last.normalize()).days
+            return 0 <= stale <= 10
+        except Exception:
+            return False
 
     # ---------------- 数据源 ----------------
 
@@ -234,5 +283,7 @@ class PositionRiskMonitor:
         self._take_profit = None
         self._money_manager = None
         self._position_manager = None
+        self.last_degraded = None
+        self.last_components = []
         self._service_container = None
         logger.info("持仓风控执行器已释放")

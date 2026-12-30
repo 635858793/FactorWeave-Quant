@@ -9,7 +9,7 @@
 from typing import Dict, Optional, List
 from datetime import datetime, timedelta
 from loguru import logger
-from threading import Lock
+from threading import RLock as Lock
 
 from core.trading.order_models import Order
 

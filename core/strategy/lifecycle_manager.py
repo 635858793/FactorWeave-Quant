@@ -138,6 +138,9 @@ class StrategyLifecycleManager:
         """
         try:
             with self._lock:
+                if strategy.name in self._strategy_instances:
+                    self.logger.warning(f"策略实例已存在,拒绝重复注册覆盖: {strategy.name}")
+                    return False
                 instance = StrategyInstance(
                     name=strategy.name,
                     strategy_class_name=type(strategy).__name__,
@@ -187,15 +190,21 @@ class StrategyLifecycleManager:
                     self.logger.warning(f"策略实例不存在: {strategy_name}")
                     return False
 
+                _old = instance.current_stage
+                if _old in (LifecycleStage.TERMINATED, LifecycleStage.ARCHIVED) and stage != _old:
+                    self.logger.warning(f"终态策略不可复活: {strategy_name} {_old.value}->{stage.value}")
+                    return False
                 instance.add_event(
                     stage,
                     event_type or f"stage_changed_to_{stage.value}",
                     details or {},
                     success=success
                 )
-
+                if not success:
+                    self.logger.warning(f"策略 {strategy_name} 阶段事件失败,阶段保持 {_old.value}")
+                    return False
                 self.logger.debug(
-                    f"策略 {strategy_name} 阶段更新: {instance.current_stage.value} -> {stage.value}")
+                    f"策略 {strategy_name} 阶段更新: {_old.value} -> {stage.value}")
                 return True
 
         except Exception as e:
@@ -239,19 +248,28 @@ class StrategyLifecycleManager:
             self.logger.error(f"移除策略实例失败 {strategy_name}: {e}")
             return False
 
-    def stop_monitoring(self):
-        """停止监控"""
+    def stop_monitoring(self) -> bool:
+        """停止监控,返回线程是否真停"""
         self._monitoring_enabled = False
         if self._monitoring_thread and self._monitoring_thread.is_alive():
             self._monitoring_thread.join(timeout=5)
+            if self._monitoring_thread.is_alive():
+                self.logger.warning("监控线程join超时未停")
+                return False
+        return True
 
-    def shutdown(self):
-        """关闭生命周期管理器"""
+    def shutdown(self) -> bool:
+        """关闭,返回是否真关闭"""
         try:
-            self.stop_monitoring()
-            self.logger.info("生命周期管理器已关闭")
+            ok = self.stop_monitoring()
+            if ok:
+                self.logger.info("生命周期管理器已关闭")
+            else:
+                self.logger.warning("生命周期管理器关闭未完成:监控线程仍活")
+            return ok
         except Exception as e:
             self.logger.error(f"关闭生命周期管理器失败: {e}")
+            return False
 
     def __del__(self):
         """析构函数"""

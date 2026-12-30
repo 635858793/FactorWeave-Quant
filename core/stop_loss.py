@@ -1,4 +1,5 @@
 from abc import ABC, abstractmethod
+import math
 import numpy as np
 import pandas as pd
 from loguru import logger
@@ -21,8 +22,8 @@ class StopLossStrategy(ABC):
     
     @abstractmethod
     def calculate_stop_price(self, data: pd.DataFrame, current_price: float,
-                           position_info: Optional[Dict[str, Any]] = None) -> float:
-        """计算止损价格"""
+                           position_info: Optional[Dict[str, Any]] = None) -> Optional[float]:
+        """计算止损价格; 组件全失败/数据不足返回 None, 不以 0 冒充有效止损"""
         pass
     
     def get_param(self, key: str, default: Any = None) -> Any:
@@ -64,12 +65,12 @@ class AdaptiveStopLoss(StopLossStrategy):
         self.positions = {}  # 记录每个持仓的止损信息
 
     def calculate_stop_price(self, data: pd.DataFrame, current_price: float,
-                           position_info: Optional[Dict[str, Any]] = None) -> float:
-        """计算止损价格"""
+                           position_info: Optional[Dict[str, Any]] = None) -> Optional[float]:
+        """计算止损价格; 无有效组件返回 None(调用方降级固定比例)"""
         try:
             # 1. 检查数据有效性
-            if data.empty or current_price <= 0:
-                return 0.0
+            if data is None or data.empty or not math.isfinite(current_price) or current_price <= 0:
+                return None
 
             # 2. 获取或初始化持仓信息
             position = position_info or {}
@@ -83,6 +84,7 @@ class AdaptiveStopLoss(StopLossStrategy):
             trend = position_direction(position)
 
             # 4. 计算不同类型的止损价格
+            _had_real_extreme = bool(position.get('highest_price') or position.get('lowest_price'))
             stops = {
                 'atr': self._calculate_atr_stop(current_price, atr, trend),
                 'ma': self._calculate_ma_stop(current_price, ma),
@@ -91,8 +93,19 @@ class AdaptiveStopLoss(StopLossStrategy):
                 'fixed': self._calculate_fixed_stop(current_price, trend)
             }
 
+            # 组件可用性披露: trailing 现价自填最高价属合成, 数据驱动组件
+            # (atr/ma/volatility) 全失败时不得冒充自适应融合
+            _valid=[k for k in ('atr','ma','trailing','volatility')
+                    if stops.get(k) is not None and math.isfinite(stops[k]) and stops[k]>0]
+            _data_driven=[k for k in _valid if k!='trailing']
+            _synthetic_trailing = not _had_real_extreme
+            self.last_components=_valid
+            self.last_degraded=(None if _data_driven else
+                ('trailing_only_synthetic' if _synthetic_trailing else 'trailing_only'))
             # 5. 选择最终的止损价格
             stop_price = self._select_stop_price(current_price, stops, position, trend)
+            if stop_price is None:
+                return None
 
             # 6. 更新持仓信息
             self._update_position_info(current_price, stop_price, position)
@@ -101,9 +114,10 @@ class AdaptiveStopLoss(StopLossStrategy):
 
         except Exception as e:
             logger.error(f"止损价格计算错误: {str(e)}")
-            return 0.0
+            self.last_components=[]; self.last_degraded='calculation_failed'
+            return None
 
-    def _calculate_atr(self, data: pd.DataFrame, method: str = None) -> float:
+    def _calculate_atr(self, data: pd.DataFrame, method: str = None) -> Optional[float]:
         """
         ATR计算，支持三种平滑方式：
           - 'sma':   简单移动平均SMA（当前默认，与旧版兼容）
@@ -127,19 +141,20 @@ class AdaptiveStopLoss(StopLossStrategy):
             )
 
             period = self.get_param("atr_period")
-            if len(tr) < period:
-                return 0.0
+            if len(tr) < period or not np.all(np.isfinite(tr[-period:])):
+                return None
 
             if method == 'wilder':
-                return self._wilder_atr(tr, period)
+                atr = self._wilder_atr(tr, period)
             elif method == 'ema':
-                return self._ema_atr(tr, period)
+                atr = self._ema_atr(tr, period)
             else:
-                return np.mean(tr[-period:])
+                atr = np.mean(tr[-period:])
+            return float(atr) if atr is not None and math.isfinite(atr) and atr > 0 else None
 
         except Exception as e:
             logger.error(f"ATR计算错误: {str(e)}")
-            return 0.0
+            return None
 
     def _wilder_atr(self, tr: np.ndarray, period: int) -> float:
         tr_series = pd.Series(tr)
@@ -152,31 +167,42 @@ class AdaptiveStopLoss(StopLossStrategy):
         tr_series = pd.Series(tr)
         return tr_series.ewm(span=period, adjust=False).mean().iloc[-1]
 
-    def _calculate_ma(self, data: pd.DataFrame) -> float:
-        """计算移动平均"""
+    def _calculate_ma(self, data: pd.DataFrame) -> Optional[float]:
+        """计算移动平均; 样本不足/NaN 返回 None 不冒充 0 价"""
         try:
-            return data['close'].rolling(window=self.get_param("ma_period")).mean().iloc[-1]
+            period = self.get_param("ma_period")
+            if len(data) < period:
+                return None
+            ma = data['close'].rolling(window=period).mean().iloc[-1]
+            return float(ma) if ma is not None and math.isfinite(ma) and ma > 0 else None
         except Exception as e:
             logger.error(f"MA计算错误: {str(e)}")
-            return 0.0
+            return None
 
-    def _calculate_volatility(self, data: pd.DataFrame) -> float:
-        """计算波动率"""
+    def _calculate_volatility(self, data: pd.DataFrame) -> Optional[float]:
+        """计算波动率; 样本不足/NaN 返回 None"""
         try:
+            period = self.get_param("volatility_period")
+            if len(data) <= period:
+                return None
             returns = data['close'].pct_change()
-            return returns.rolling(window=self.get_param("volatility_period")).std().iloc[-1]
+            vol = returns.rolling(window=period).std().iloc[-1]
+            return float(vol) if vol is not None and math.isfinite(vol) and vol > 0 else None
         except Exception as e:
             logger.error(f"波动率计算错误: {str(e)}")
-            return 0.0
+            return None
 
     def _calculate_trend(self, data: pd.DataFrame) -> int:
         """计算趋势"""
         try:
             ma = data['close'].rolling(window=self.get_param("ma_period")).mean()
-            return 1 if data['close'].iloc[-1] > ma.iloc[-1] else -1
+            _last, _ma = data['close'].iloc[-1], ma.iloc[-1]
+            if _last is None or _ma is None or not math.isfinite(_last) or not math.isfinite(_ma):
+                return None
+            return 1 if _last > _ma else -1
         except Exception as e:
             logger.error(f"趋势计算错误: {str(e)}")
-            return 0
+            return None  # 失败不返中性0,方向判定不得自相矛盾
 
     def _get_position_info(self, position_key: str) -> Dict[str, Any]:
         """获取持仓信息"""
@@ -196,8 +222,10 @@ class AdaptiveStopLoss(StopLossStrategy):
             logger.error(f"获取持仓信息错误: {str(e)}")
             return {}
 
-    def _calculate_atr_stop(self, price: float, atr: float, trend: int) -> float:
-        """计算ATR止损价格"""
+    def _calculate_atr_stop(self, price: float, atr: Optional[float], trend: int) -> Optional[float]:
+        """计算ATR止损价格; ATR 无效返回 None 不参与融合"""
+        if atr is None or not math.isfinite(atr) or atr <= 0:
+            return None
         try:
             stop_distance = atr * self.get_param("atr_multiplier")
             if trend > 0:
@@ -206,15 +234,17 @@ class AdaptiveStopLoss(StopLossStrategy):
                 return price + stop_distance
         except Exception as e:
             logger.error(f"ATR止损计算错误: {str(e)}")
-            return 0.0
+            return None
 
-    def _calculate_ma_stop(self, price: float, ma: float) -> float:
-        """计算均线止损价格"""
+    def _calculate_ma_stop(self, price: float, ma: Optional[float]) -> Optional[float]:
+        """计算均线止损价格; MA 无效返回 None"""
+        if ma is None or not math.isfinite(ma) or ma <= 0:
+            return None
         try:
-            return ma
+            return float(ma)
         except Exception as e:
             logger.error(f"均线止损计算错误: {str(e)}")
-            return 0.0
+            return None
 
     def _calculate_trailing_stop(self, price: float, position: Dict[str, Any], trend: int = 1) -> float:
         """计算跟踪止损价格"""
@@ -233,10 +263,12 @@ class AdaptiveStopLoss(StopLossStrategy):
 
         except Exception as e:
             logger.error(f"跟踪止损计算错误: {str(e)}")
-            return 0.0
+            return None
 
-    def _calculate_volatility_stop(self, price: float, volatility: float, trend: int = 1) -> float:
-        """计算波动率止损价格"""
+    def _calculate_volatility_stop(self, price: float, volatility: Optional[float], trend: int = 1) -> Optional[float]:
+        """计算波动率止损价格; 波动率无效返回 None"""
+        if volatility is None or not math.isfinite(volatility) or volatility <= 0:
+            return None
         try:
             stop_distance = price * volatility * self.get_param("volatility_factor")
             if trend < 0:
@@ -244,7 +276,7 @@ class AdaptiveStopLoss(StopLossStrategy):
             return price - stop_distance
         except Exception as e:
             logger.error(f"波动率止损计算错误: {str(e)}")
-            return 0.0
+            return None
 
     def _calculate_fixed_stop(self, price: float, trend: int = 1) -> float:
         """计算固定止损价格"""
@@ -254,26 +286,18 @@ class AdaptiveStopLoss(StopLossStrategy):
             return price * (1 - self.get_param("min_stop_loss"))
         except Exception as e:
             logger.error(f"固定止损计算错误: {str(e)}")
-            return 0.0
+            return None
 
-    def _select_stop_price(self, price: float, stops: Dict[str, float], 
-                          position: Dict[str, Any], trend: int) -> float:
-        """选择最终的止损价格"""
+    def _select_stop_price(self, price: float, stops: Dict[str, Optional[float]],
+                          position: Dict[str, Any], trend: int) -> Optional[float]:
+        """选择最终的止损价格; 失败组件(None/非有限/<=0)剔除, 全失败返回 None,
+        不再以 0 参与 min 后被钳成最宽止损冒充自适应结果"""
         try:
-            if trend > 0:
-                stop_price = min(
-                    stops['atr'],
-                    stops['ma'],
-                    stops['trailing'],
-                    stops['volatility']
-                )
-            else:
-                stop_price = max(
-                    stops['atr'],
-                    stops['ma'],
-                    stops['trailing'],
-                    stops['volatility']
-                )
+            valid = [float(v) for k in ('atr', 'ma', 'trailing', 'volatility')
+                     if (v := stops.get(k)) is not None and math.isfinite(v) and v > 0]
+            if not valid:
+                return None
+            stop_price = min(valid) if trend > 0 else max(valid)
 
             if trend < 0:
                 min_stop = price * (1 + self.get_param("min_stop_loss"))
@@ -284,6 +308,8 @@ class AdaptiveStopLoss(StopLossStrategy):
             stop_price = max(min_stop, min(stop_price, max_stop))
 
             entry_price = position.get('entry_price', price)
+            if not entry_price or not math.isfinite(entry_price) or entry_price <= 0:
+                entry_price = price
             if trend < 0:
                 if price < entry_price:
                     profit_ratio = (entry_price - price) / entry_price
@@ -301,7 +327,7 @@ class AdaptiveStopLoss(StopLossStrategy):
 
         except Exception as e:
             logger.error(f"选择止损价格错误: {str(e)}")
-            return 0.0
+            return None
 
     def _update_position_info(self, current_price: float, stop_price: float, 
                             position: Dict[str, Any]) -> None:

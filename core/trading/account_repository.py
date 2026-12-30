@@ -390,7 +390,7 @@ class AccountRepository:
             logger.error(f"保存账户失败: {e}")
             return False
 
-    def get_account(self, account_id: str) -> Optional[Account]:
+    def get_account(self, account_id: str, raise_on_error: bool = False) -> Optional[Account]:
         """获取账户"""
         try:
             db_service = self._get_database_service()
@@ -406,9 +406,11 @@ class AccountRepository:
 
         except Exception as e:
             logger.error(f"获取账户失败: {e}")
+            if raise_on_error:
+                raise  # DB故障 != 账户不存在,防刷新删内存账户
             return None
 
-    def get_accounts(self, query: AccountQuery = None) -> List[Account]:
+    def get_accounts(self, query: AccountQuery = None, raise_on_error: bool = False) -> List[Account]:
         """获取账户列表"""
         try:
             db_service = self._get_database_service()
@@ -447,11 +449,15 @@ class AccountRepository:
                     logger.debug(f"get_accounts: loaded account {account.account_id}")
                 except Exception as e:
                     logger.error(f"Failed to create account from dict (row {i}): {e}, data keys: {list(r.keys()) if isinstance(r, dict) else type(r)}")
+                    if raise_on_error:
+                        raise  # 解析失败静默丢账户=部分成功冒充全量,刷新路径必须传播
             logger.debug(f"get_accounts: returning {len(accounts)} accounts, account_ids: {[a.account_id for a in accounts]}")
             return accounts
 
         except Exception as e:
             logger.error(f"获取账户列表失败: {e}")
+            if raise_on_error:
+                raise  # 刷新路径不得把DB故障冒充无账户清空内存
             return []
 
     def delete_account(self, account_id: str) -> bool:
@@ -460,7 +466,10 @@ class AccountRepository:
             db_service = self._get_database_service()
 
             sql = "DELETE FROM accounts WHERE account_id = :account_id"
-            db_service.execute_query(sql, {'account_id': account_id}, pool_name="tradeaccount_sqlite")
+            _res = db_service.execute_query(sql, {'account_id': account_id}, pool_name="tradeaccount_sqlite")
+            if getattr(_res, 'rowcount', None) == 0:
+                logger.warning(f"账户删除零行(不存在): {account_id}")
+                return False
 
             logger.info(f"账户删除成功: {account_id}")
             self.event_bus.publish('account_deleted', account_id=account_id)
@@ -504,7 +513,7 @@ class AccountRepository:
             logger.error(f"保存持仓失败: {e}")
             return False
 
-    def get_positions(self, query: PositionQuery = None) -> List[Position]:
+    def get_positions(self, query: PositionQuery = None, raise_on_error: bool = False) -> List[Position]:
         """获取持仓列表"""
         try:
             db_service = self._get_database_service()
@@ -537,6 +546,8 @@ class AccountRepository:
 
         except Exception as e:
             logger.error(f"获取持仓列表失败: {e}")
+            if raise_on_error:
+                raise
             return []
 
     def delete_position(self, position_id: str) -> bool:
@@ -545,7 +556,10 @@ class AccountRepository:
             db_service = self._get_database_service()
 
             sql = "DELETE FROM positions WHERE position_id = :position_id"
-            db_service.execute_query(sql, {'position_id': position_id}, pool_name="tradeaccount_sqlite")
+            _res = db_service.execute_query(sql, {'position_id': position_id}, pool_name="tradeaccount_sqlite")
+            if getattr(_res, 'rowcount', None) == 0:
+                logger.warning(f"持仓删除零行(不存在): {position_id}")
+                return False
 
             logger.info(f"持仓删除成功: {position_id}")
             self.event_bus.publish('position_deleted', position_id=position_id)
@@ -587,7 +601,7 @@ class AccountRepository:
             logger.error(f"保存资金信息失败: {e}")
             return False
 
-    def get_fund_info(self, account_id: str) -> Optional[FundInfo]:
+    def get_fund_info(self, account_id: str, raise_on_error: bool = False) -> Optional[FundInfo]:
         """获取资金信息"""
         try:
             db_service = self._get_database_service()
@@ -601,9 +615,11 @@ class AccountRepository:
 
         except Exception as e:
             logger.error(f"获取资金信息失败: {e}")
+            if raise_on_error:
+                raise
             return None
 
-    def get_all_fund_infos(self) -> List[FundInfo]:
+    def get_all_fund_infos(self, raise_on_error: bool = False) -> List[FundInfo]:
         """获取所有资金信息"""
         try:
             db_service = self._get_database_service()
@@ -614,4 +630,6 @@ class AccountRepository:
 
         except Exception as e:
             logger.error(f"获取资金信息列表失败: {e}")
+            if raise_on_error:
+                raise
             return []

@@ -347,7 +347,7 @@ class XTPTradingInterface(TradingInterface):
 
             if not self._logged_in:
                 logger.warning("未登录XTP账户")
-                return []
+                return None  # None=查询失败, []=真空仓
 
             try:
                 from core.trading.account_manager import AccountManager
@@ -362,20 +362,16 @@ class XTPTradingInterface(TradingInterface):
                 account_manager = AccountManager(service_container, event_bus)
 
                 positions = account_manager.get_account_positions(account_id)
-                if positions:
-                    logger.debug(f"通过AccountManager获取持仓信息成功: {account_id}, 数量: {len(positions)}")
-                    return positions
-
-                logger.warning(f"AccountManager中未找到账户持仓: {account_id}")
-                return []
+                logger.debug(f"通过AccountManager获取持仓信息: {account_id}, 数量: {len(positions)}")
+                return positions
 
             except ImportError as e:
                 logger.warning(f"AccountManager不可用: {e}")
-                return []
+                return None
             except Exception as e:
                 logger.warning(f"通过AccountManager获取持仓信息失败: {e}")
-                return []
+                return None
 
         except Exception as e:
             logger.error(f"查询账户持仓信息失败: {e}")
-            return []
+            return None

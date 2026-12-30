@@ -103,13 +103,10 @@ class LeftPanel(BasePanel):
         # 添加防抖相关属性
         self._selection_timer = None
         self._pending_selection = None
-        # 缓存没有数据的股票（有上限，防止内存泄漏）
-        self._no_data_cache = set()
-        self._no_data_cache_max_size = 2000  # 最大缓存2000条
-        # 启动定时清理
-        self._cache_cleanup_timer = QTimer()
-        self._cache_cleanup_timer.timeout.connect(self._cleanup_no_data_cache)
-        self._cache_cleanup_timer.start(300000)  # 每5分钟清理一次
+        # 负缓存键分维度(资产/市场/代码/周期/区间),带TTL防跨维度毒化
+        from core.services.negative_cache import NegativeCache
+        self._no_data_cache = NegativeCache(default_ttl=300.0, max_entries=2000)
+        self._no_data_cache_max_size = 2000
 
         self.current_stocks = []
         self.favorites = set()
@@ -1704,10 +1701,6 @@ class LeftPanel(BasePanel):
         self._current_selected_stock = stock_code
         self._current_selected_name = stock_name
 
-        if stock_code in self._no_data_cache:
-            self.show_message(f"'{stock_name}' 之前已确认无可用数据。", 'warning')
-            return
-
         self.status_label.setText(f"正在加载 {stock_name} 数据...")
         self._show_loading(True)
 
@@ -1720,6 +1713,11 @@ class LeftPanel(BasePanel):
                 time_range = getattr(middle_panel, '_current_time_range', '')
                 logger.info(f"[筛选条件] 从MiddlePanel获取: period={period}, time_range={time_range}")
 
+        _neg_key = self._neg_cache_key(stock_code, market, period, time_range)
+        if _neg_key in self._no_data_cache:
+            self.show_message(f"'{stock_name}' 上次未取到数据，稍后重试。", 'warning')
+            self._show_loading(False)
+            return
         asyncio.create_task(self._async_select_stock(
             stock_code, stock_name, market, period, time_range))
 
@@ -1784,32 +1782,35 @@ class LeftPanel(BasePanel):
                     chart_type=chart_type
                 )
                 self.event_bus.publish(event)
+                self._no_data_cache.discard(
+                    self._neg_cache_key(stock_code, market, period, time_range))
                 self.status_label.setText(f"已选择: {stock_name}")
                 logger.debug(f"事件已发布，K线数据行数: {len(kline_data) if hasattr(kline_data, '__len__') else 'N/A'}")
             else:
-                logger.warning(f"数据加载成功但无数据: {stock_code}")
+                _err = getattr(kline_data, 'attrs', {}).get('error') if kline_data is not None else 'no_data'
+                logger.warning(f"数据加载成功但无数据: {stock_code} error={_err}")
                 self.show_message(f"'{stock_name}' 暂无可用K线数据。", "warning")
-                self._add_to_no_data_cache(stock_code)
+                self._add_to_no_data_cache(stock_code, market, period, time_range, error=_err)
                 self.status_label.setText(f"数据加载失败: {stock_name}")
 
         finally:
             self._show_loading(False)
 
-    def _add_to_no_data_cache(self, stock_code: str) -> None:
-        """添加到无数据缓存（有上限控制）"""
-        if len(self._no_data_cache) >= self._no_data_cache_max_size:
-            # 缓存已满，清空一半（删除最早的）
-            cache_list = list(self._no_data_cache)
-            self._no_data_cache = set(cache_list[:len(cache_list) // 2])
-            logger.debug(f"无数据缓存已满，已清理至 {len(self._no_data_cache)} 条")
-        self._no_data_cache.add(stock_code)
+    def _neg_cache_key(self, stock_code, market='', period='', time_range=''):
+        _at = getattr(getattr(self, 'current_asset_type', None), 'value',
+                      str(getattr(self, 'current_asset_type', '')))
+        return f"{_at}|{market or ''}|{stock_code}|{period or ''}|{time_range or ''}"
+
+    def _add_to_no_data_cache(self, stock_code: str, market='', period='',
+                              time_range='', error=None) -> None:
+        """负缓存:故障短TTL60s,真空300s,键分维度"""
+        key = self._neg_cache_key(stock_code, market, period, time_range)
+        self._no_data_cache.add(key, ttl=60.0 if error else 300.0,
+                                reason=f'error:{error}' if error else 'empty')
 
     def _cleanup_no_data_cache(self) -> None:
         """清理无数据缓存"""
-        if self._no_data_cache:
-            original_size = len(self._no_data_cache)
-            self._no_data_cache.clear()
-            logger.debug(f"无数据缓存已清理，释放 {original_size} 条记录")
+        self._no_data_cache.clear()
 
     def _handle_data_error(self, error: Exception, stock_name: str) -> None:
         """在主线程中处理错误"""

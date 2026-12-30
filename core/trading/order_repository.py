@@ -8,6 +8,7 @@ from loguru import logger
 from datetime import datetime
 from typing import List, Optional, Dict, Any
 from uuid import uuid4
+import json
 import threading
 
 from core.trading.order_models import Order, OrderFill, OrderQuery, OrderType, OrderStatus
@@ -58,12 +59,35 @@ class OrderRepository:
 
         # 初始化订单缓存
         self.cache = OrderCache(ttl_seconds=300)
+        self.last_query_error = None  # 查询失败标记, 空结果不得冒充真无单
 
         logger.info("订单仓储初始化完成")
 
     def _get_database_pool_name(self, asset_type: AssetType) -> str:
         """根据资产类型获取数据库名称"""
         return f"{asset_type.value.lower()}_orders"
+
+
+    @staticmethod
+    def _affected_rows(result) -> Optional[int]:
+        """从 execute_query 返回判定影响行数; 无法判定返回 None。
+        DuckDB UPDATE 返回 [(count,)]/游标 fetchone, sqlite 游标 rowcount。"""
+        rc = getattr(result, 'rowcount', None)
+        if isinstance(rc, int) and rc >= 0:
+            return rc
+        rows = result
+        if hasattr(result, 'fetchall'):
+            try:
+                rows = result.fetchall()
+            except Exception:
+                return None
+        if isinstance(rows, (list, tuple)) and len(rows) == 1:
+            row = rows[0]
+            if isinstance(row, (list, tuple)) and len(row) == 1 and isinstance(row[0], int):
+                return row[0]
+            if isinstance(row, int):
+                return row
+        return None
 
     def save_order(self, order: Order) -> bool:
         """保存订单（带重试机制）"""
@@ -114,8 +138,8 @@ class OrderRepository:
                     order_data['stop_price'],
                     order_data['user_id'],
                     order_data['account_id'],
-                    order_data['tags'],
-                    order_data['metadata'],
+                    json.dumps(order_data['tags'] or []),
+                    json.dumps(order_data['metadata'] or {}),
                     order_data['contract_multiplier'],
                     order_data['margin_ratio'],
                     order_data['strike_price'],
@@ -240,8 +264,8 @@ class OrderRepository:
                             order_data['stop_price'],
                             order_data['user_id'],
                             order_data['account_id'],
-                            order_data['tags'],
-                            order_data['metadata'],
+                            json.dumps(order_data['tags'] or []),
+                            json.dumps(order_data['metadata'] or {}),
                             order_data['contract_multiplier'],
                             order_data['margin_ratio'],
                             order_data['strike_price'],
@@ -332,8 +356,8 @@ class OrderRepository:
                 order_data['stop_price'],
                 order_data['user_id'],
                 order_data['account_id'],
-                order_data['tags'],
-                order_data['metadata'],
+                json.dumps(order_data['tags'] or []),
+                json.dumps(order_data['metadata'] or {}),
                 order_data['contract_multiplier'],
                 order_data['margin_ratio'],
                 order_data['strike_price'],
@@ -343,7 +367,10 @@ class OrderRepository:
             ]
 
             pool_name = self._get_database_pool_name(order.asset_type)
-            db_service.execute_query(sql, params, pool_name=pool_name)
+            _res = db_service.execute_query(sql, params, pool_name=pool_name)
+            if self._affected_rows(_res) == 0:
+                logger.error(f"订单更新零行(订单不存在): {order.order_id}")
+                return False
 
             # 更新缓存
             self.cache.update(order)
@@ -438,8 +465,8 @@ class OrderRepository:
                             order_data['stop_price'],
                             order_data['user_id'],
                             order_data['account_id'],
-                            order_data['tags'],
-                            order_data['metadata'],
+                            json.dumps(order_data['tags'] or []),
+                            json.dumps(order_data['metadata'] or {}),
                             order_data['contract_multiplier'],
                             order_data['margin_ratio'],
                             order_data['strike_price'],
@@ -448,7 +475,12 @@ class OrderRepository:
                             order_data['order_id']
                         ]
 
-                        db_service.execute_query(sql, params, pool_name=pool_name)
+                        _res = db_service.execute_query(sql, params, pool_name=pool_name)
+                        if self._affected_rows(_res) == 0:
+                            logger.error(f"批量更新订单零行(不存在): {order.order_id}")
+                            results[order.order_id] = False
+                            failed_count += 1
+                            continue
 
                         # 更新缓存
                         self.cache.update(order)
@@ -468,7 +500,7 @@ class OrderRepository:
             logger.error(f"批量更新订单异常: {e}")
             return {order.order_id: False for order in orders}
 
-    def get_order(self, order_id: str, asset_type: Optional[AssetType] = None, use_cache: bool = True) -> Optional[Order]:
+    def get_order(self, order_id: str, asset_type: Optional[AssetType] = None, use_cache: bool = True, raise_on_error: bool = False) -> Optional[Order]:
         """
         获取订单
 
@@ -528,6 +560,9 @@ class OrderRepository:
 
         except Exception as e:
             logger.error(f"获取订单失败: {order_id} - {e}")
+            self.last_query_error = str(e)
+            if raise_on_error:
+                raise
             return None
 
     def query_orders(self, query: OrderQuery, raise_on_error: bool = False) -> List[Order]:
@@ -583,7 +618,11 @@ class OrderRepository:
 
             _sort=query.sort_by if query.sort_by in {'create_time','update_time','price','quantity','symbol','status'} else 'create_time'
             _dir='DESC' if str(query.sort_order).upper()=='DESC' else 'ASC'
-            query.limit=max(1,min(int(query.limit),1000)); query.offset=max(0,int(query.offset))
+            _requested_limit = int(query.limit)
+            query.limit=max(1,min(_requested_limit,1000)); query.offset=max(0,int(query.offset))
+            self.last_query_truncated = _requested_limit > 1000
+            if self.last_query_truncated:
+                logger.warning(f"订单查询 limit {_requested_limit} 被钳制为1000,结果可能截断,须分页拉全")
             sql = f"""
             SELECT * FROM orders
             WHERE {where_clause}
@@ -600,8 +639,10 @@ class OrderRepository:
                 all_orders = []
                 for asset_type_enum in AssetType:
                     pool_name = self._get_database_pool_name(asset_type_enum)
+                    # 跨池合并后统一切片:每池取前 limit+offset 条,
+                    # 此前每池先 offset 再合并切片,双重偏移致分页丢单
                     sql_with_limit = f"{sql} LIMIT ? OFFSET ?"
-                    all_params = parameters + [query.limit, query.offset]
+                    all_params = parameters + [query.limit + query.offset, 0]
                     results = db_service.fetch_all(sql_with_limit, all_params, pool_name=pool_name)
                     orders = [Order.from_dict(order_data) for order_data in results]
                     all_orders.extend(orders)
@@ -616,6 +657,7 @@ class OrderRepository:
 
         except Exception as e:
             logger.error(f"查询订单失败: {e}")
+            self.last_query_error = str(e)
             if raise_on_error:
                 raise  # 风控/幂等路径不得把DB故障冒充无订单(fail-open)
             return []
@@ -632,23 +674,24 @@ class OrderRepository:
             account_id=account_id,
             limit=1000
         )
-        return self.query_orders(query)
+        # 活跃订单供风控在途敞口/撤单/对账: DB故障不得冒充无活跃订单
+        return self.query_orders(query, raise_on_error=True)
 
-    def get_orders_by_strategy(self, strategy_id: str, limit: int = 100) -> List[Order]:
+    def get_orders_by_strategy(self, strategy_id: str, limit: int = 100, raise_on_error: bool = False) -> List[Order]:
         """获取策略订单"""
         query = OrderQuery(
             strategy_id=strategy_id,
             limit=limit
         )
-        return self.query_orders(query)
+        return self.query_orders(query, raise_on_error=raise_on_error)
 
-    def get_orders_by_stock(self, stock_code: str, limit: int = 100) -> List[Order]:
+    def get_orders_by_stock(self, stock_code: str, limit: int = 100, raise_on_error: bool = False) -> List[Order]:
         """获取股票订单"""
         query = OrderQuery(
             stock_code=stock_code,
             limit=limit
         )
-        return self.query_orders(query)
+        return self.query_orders(query, raise_on_error=raise_on_error)
 
     def save_order_fill(self, fill: OrderFill, asset_type: AssetType) -> bool:
         """保存订单成交记录"""
@@ -688,7 +731,7 @@ class OrderRepository:
             logger.error(f"保存订单成交记录失败: {e}")
             return False
 
-    def get_order_fills(self, order_id: str, asset_type: AssetType) -> List[OrderFill]:
+    def get_order_fills(self, order_id: str, asset_type: AssetType, raise_on_error: bool = False) -> List[OrderFill]:
         """获取订单成交记录"""
         try:
             from core.services.database_service import DatabaseService
@@ -712,6 +755,9 @@ class OrderRepository:
 
         except Exception as e:
             logger.error(f"获取订单成交记录失败: {e}")
+            self.last_query_error = str(e)
+            if raise_on_error:
+                raise
             return []
 
     def delete_order(self, order_id: str, asset_type: AssetType = None) -> bool:
@@ -733,6 +779,12 @@ class OrderRepository:
             deleted = False
             for pool_name in pools_to_try:
                 try:
+                    # 先确认该池真有此单, 影响0行不得报删除成功
+                    _exists = db_service.fetch_one(
+                        "SELECT order_id FROM orders WHERE order_id = ?",
+                        parameters, pool_name=pool_name)
+                    if not _exists:
+                        continue
                     db_service.execute_query(sql, parameters, pool_name=pool_name)
                     deleted = True
                     logger.info(f"订单删除成功: {order_id} → {pool_name}")
@@ -753,7 +805,7 @@ class OrderRepository:
             logger.error(f"删除订单失败: {e}")
             return False
 
-    def get_order_statistics(self, query: OrderQuery) -> Dict[str, Any]:
+    def get_order_statistics(self, query: OrderQuery, raise_on_error: bool = False) -> Dict[str, Any]:
         """获取订单统计"""
         try:
             from core.services.database_service import DatabaseService
@@ -837,6 +889,9 @@ class OrderRepository:
 
         except Exception as e:
             logger.error(f"获取订单统计失败: {e}")
+            self.last_query_error = str(e)
+            if raise_on_error:
+                raise
             return {}
 
     def generate_order_id(self) -> str:

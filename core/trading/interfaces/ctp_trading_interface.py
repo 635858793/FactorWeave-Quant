@@ -113,6 +113,7 @@ class CTPTradingInterface(TradingInterface):
 
         self._connected = False
         self._logged_in = False
+        self.last_error = None
         self._authenticated = False
         self._orders: Dict[str, Order] = {}
         self._exchange_order_map: Dict[str, str] = {}
@@ -122,6 +123,8 @@ class CTPTradingInterface(TradingInterface):
         self._app: Optional[CtpBee] = None
         self._api: Optional[TradingApi] = None
         self._init_complete = False
+        self._account_snapshot_ready = False  # 资金快照到达前不报零资金
+        self._position_snapshot_ready = False  # 持仓快照到达前不报空仓
         self._login_timeout = 10.0  # 等待初始化回调秒数,超时不冒充已登录
         self._contracts: Dict[str, ContractData] = {}
 
@@ -258,6 +261,8 @@ class CTPTradingInterface(TradingInterface):
                 return False
 
             self._init_complete = False
+            self._account_snapshot_ready = False
+            self._position_snapshot_ready = False
             self._start_app()
             # 等初始化回调确认, 未等到不置已登录(防登录失败放行报单闸门)
             _deadline = time.time() + self._login_timeout
@@ -295,6 +300,8 @@ class CTPTradingInterface(TradingInterface):
             self._authenticated = False
             self._logged_in = False
             self._connected = False
+            self._account_snapshot_ready = False
+            self._position_snapshot_ready = False
             self._app = None
             self._api = None
 
@@ -475,11 +482,12 @@ class CTPTradingInterface(TradingInterface):
                         cancel_req = self._make_cancel_request(
                             order.stock_code, getattr(origin, 'exchange', 'SHFE'), ctpbee_id)
                         self._api.action.cancel_order(cancel_req)
-                        logger.info(f"CTP订单取消成功: {order_id} -> {ctpbee_id}")
+                        logger.info(f"CTP撤单请求已受理(未确认): {order_id} -> {ctpbee_id}")
                         return ExecutionResult(
                             order_id=order_id,
-                            status=ExecutionStatus.SUCCESS,
-                            message="订单取消成功"
+                            status=ExecutionStatus.PENDING,
+                            message="CTP撤单请求已受理",
+                            details={"operation": "cancel", "cancel_confirmed": False}
                         )
                     except Exception as e:
                         logger.error(f"CTP撤单失败: {e}")
@@ -610,6 +618,8 @@ class CTPTradingInterface(TradingInterface):
             from core.trading.account_models import Position, PositionSide
             from core.plugin_types import AssetType
             raw_positions = self.get_position()
+            if raw_positions is None:
+                return None  # 未登录/查询失败 != 真空仓,防同步清仓
             positions = []
             for symbol, pos_data in raw_positions.items():
                 long_qty = pos_data.get('long_pos', 0)
@@ -659,7 +669,7 @@ class CTPTradingInterface(TradingInterface):
             logger.error(f"查询CTP账户持仓信息失败: {e}")
             return None  # None=失败, []=真空仓
 
-    def get_position(self, symbol: str = None) -> Dict[str, Any]:
+    def get_position(self, symbol: str = None):  # None=未登录/失败, {}=真空仓
         """
         获取持仓信息（原始CTP格式）
 
@@ -671,10 +681,19 @@ class CTPTradingInterface(TradingInterface):
         """
         try:
             if not self._api or not self._logged_in:
-                return {}
+                return None
 
+            if not hasattr(self._api, 'center'):
+                logger.error("CTP接口无center,持仓快照不可用")
+                return None
+            _raw = getattr(self._api.center, 'positions', None)
+            if _raw:
+                self._position_snapshot_ready = True
+            elif not getattr(self, '_position_snapshot_ready', False):
+                logger.error("CTP持仓快照未就绪,不冒充空仓")
+                return None
             positions = {}
-            if hasattr(self._api, 'center'):
+            if True:
                 pos_manager = self._api.center
                 if symbol:
                     pos = pos_manager.get_position(symbol)
@@ -698,9 +717,9 @@ class CTPTradingInterface(TradingInterface):
 
         except Exception as e:
             logger.error(f"获取持仓信息失败: {e}")
-            return {}
+            return None
 
-    def get_account(self) -> Dict[str, Any]:
+    def get_account(self):  # None=未登录/失败, {}=无账户数据
         """
         获取账户资金信息（原始CTP格式）
 
@@ -709,24 +728,31 @@ class CTPTradingInterface(TradingInterface):
         """
         try:
             if not self._api or not self._logged_in:
-                return {}
+                return None
 
-            account = {}
-            if hasattr(self._api, 'center') and hasattr(self._api.center, 'account'):
-                acc = self._api.center.account
-                account = {
-                    'balance': acc.balance if hasattr(acc, 'balance') else 0,
-                    'available': acc.available if hasattr(acc, 'available') else 0,
-                    'margin': acc.margin if hasattr(acc, 'margin') else 0,
-                    'frozen_margin': acc.frozen_margin if hasattr(acc, 'frozen_margin') else 0,
-                    'frozen_cash': acc.frozen_cash if hasattr(acc, 'frozen_cash') else 0,
-                }
-
-            return account
+            if not (hasattr(self._api, 'center') and hasattr(self._api.center, 'account')):
+                logger.error("CTP接口无center/account,资金快照不可用")
+                return None
+            acc = self._api.center.account
+            if not (hasattr(acc, 'balance') and hasattr(acc, 'available')):
+                logger.error("CTP资金字段缺失,不编造零资金")
+                return None
+            if acc.balance or acc.available or getattr(acc, 'margin', 0) or getattr(acc, 'frozen_margin', 0):
+                self._account_snapshot_ready = True
+            elif not getattr(self, '_account_snapshot_ready', False):
+                logger.error("CTP资金快照未就绪,不冒充零资金")
+                return None
+            return {
+                'balance': acc.balance,
+                'available': acc.available,
+                'margin': getattr(acc, 'margin', 0),
+                'frozen_margin': getattr(acc, 'frozen_margin', 0),
+                'frozen_cash': getattr(acc, 'frozen_cash', 0),
+            }
 
         except Exception as e:
             logger.error(f"获取账户资金信息失败: {e}")
-            return {}
+            return None
 
     def _validate_config(self) -> bool:
         """验证配置参数"""
@@ -941,7 +967,6 @@ class CTPTradingInterface(TradingInterface):
                     if trade_id in self._processed_trades:
                         logger.debug(f"重复成交回报已忽略: {trade_id}")
                         return
-                    self._processed_trades.add(trade_id)
 
                 # R257-P0: 同 _on_order_data, 经 _exchange_order_map 反查本地订单
                 # R261-P0-A: 归一化剥离 gateway 前缀
@@ -949,7 +974,9 @@ class CTPTradingInterface(TradingInterface):
                 local_id = self._exchange_order_map.get(ctpbee_id) or ctpbee_id
 
                 if local_id not in self._orders:
+                    # 未匹配不登记去重:订单可能后到,重报须能再处理
                     logger.warning(f"CTP成交回报未匹配到本地订单: {ctpbee_id}")
+                    self.last_error = f'成交回报未匹配本地订单:{ctpbee_id}'
                     return
 
                 order = self._orders[local_id]
@@ -977,6 +1004,11 @@ class CTPTradingInterface(TradingInterface):
                         )
                     except Exception as e:
                         logger.error(f"发布成交事件失败: {e}")
+                        self.last_error = f'成交事件发布失败:{local_id}:{e}'
+                # 处理完成才登记去重;此前异常重报可再处理不丢成交
+                if trade_id is not None:
+                    self._processed_trades.add(trade_id)
 
         except Exception as e:
             logger.error(f"处理CTP成交回报回调失败: {e}")
+            self.last_error = f'成交回报处理失败:{e}'

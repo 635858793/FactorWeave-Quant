@@ -162,8 +162,10 @@ class TETRouterEngine:
             # 检查路由决策缓存
             cache_key = self._generate_cache_key(available_plugins, context)
             cached_decision = self._get_cached_decision(cache_key)
-            if cached_decision:
+            if cached_decision and not self._is_circuit_breaker_open(cached_decision):
                 return cached_decision
+            if cached_decision:
+                self.routing_decision_cache.pop(cache_key, None)
 
             # 智能路由策略选择
             if self.intelligent_routing_enabled:
@@ -255,7 +257,7 @@ class TETRouterEngine:
         plugins = []
 
         for plugin_id in available_plugins:
-            weight = 1.0  # 默认权重
+            weight = 0.05  # 无指标探索小权重,不压过已实测源
 
             # 从plugin_center获取指标
             if hasattr(plugin_center, 'plugin_metrics') and plugin_id in plugin_center.plugin_metrics:
@@ -279,7 +281,7 @@ class TETRouterEngine:
         # 加权随机选择
         total_weight = sum(weights)
         if total_weight == 0:
-            return random.choice(plugins)
+            return None  # 全零权重无合格源,不随机选
 
         r = random.uniform(0, total_weight)
         cumulative_weight = 0
@@ -327,21 +329,25 @@ class TETRouterEngine:
         if healthy_plugins:
             return self._health_priority_strategy(healthy_plugins, context, plugin_center)
 
-        # 如果没有健康的插件，返回第一个可用的插件
-        return available_plugins[0] if available_plugins else None
+        # 无健康插件返回None,不回退熔断插件冒充可用
+        return None
 
     def _calculate_health_score(self, plugin_id: str, plugin_center) -> float:
-        """计算插件健康分数"""
+        """计算插件健康分数:无任何实测样本记0,不给满分健康。"""
+        _has_metrics = (hasattr(plugin_center, 'plugin_metrics')
+                        and plugin_id in plugin_center.plugin_metrics
+                        and getattr(plugin_center.plugin_metrics[plugin_id],
+                                    'total_requests', 0) > 0)
+        _health0 = self.plugin_health.get(plugin_id, {})
+        if not _has_metrics and _health0.get('total_requests', 0) <= 0:
+            return 0.0
         score = 1.0
 
         # 从plugin_center获取指标
         if hasattr(plugin_center, 'plugin_metrics') and plugin_id in plugin_center.plugin_metrics:
             metrics = plugin_center.plugin_metrics[plugin_id]
 
-            # 基于成功率
-            if metrics.total_requests > 0:
-                success_rate = metrics.success_requests / metrics.total_requests
-                score *= success_rate
+            # 成功率只乘一次:内部EMA优先(见下),此处不重复连乘同源数据
 
             # 基于质量分数
             score *= metrics.quality_score
@@ -359,9 +365,15 @@ class TETRouterEngine:
         total_requests = health.get('total_requests', 0)
         success_requests = health.get('success_requests', 0)
 
-        if total_requests > 0:
-            success_rate = success_requests / total_requests
-            score *= success_rate
+        _ema = health.get('ema_success_rate')
+        if _ema is not None:
+            score *= _ema
+        elif total_requests > 0:
+            score *= success_requests / total_requests
+        elif _has_metrics:
+            _m = plugin_center.plugin_metrics[plugin_id]
+            if _m.total_requests > 0:
+                score *= _m.success_requests / _m.total_requests
 
         return max(0.0, min(1.0, score))  # 确保分数在0-1之间
 
@@ -401,6 +413,15 @@ class TETRouterEngine:
                 health = self.plugin_health[plugin_id]
                 health['last_check'] = datetime.now()
                 health['total_requests'] += 1
+                _outcome = 1.0 if success else 0.0
+                _prev = health.get('ema_success_rate')
+                health['ema_success_rate'] = (_outcome if _prev is None
+                                              else _prev * 0.8 + _outcome * 0.2)
+                if not success:
+                    # 失败即失效含该源的路由决策缓存,防健康衰减被缓存短路
+                    self.routing_decision_cache = {
+                        k: v for k, v in self.routing_decision_cache.items()
+                        if v.get('plugin_id') != plugin_id}
 
                 if success:
                     health['success_requests'] += 1
@@ -428,7 +449,9 @@ class TETRouterEngine:
         success_requests = health['success_requests']
 
         if total_requests >= self.circuit_breaker_thresholds['min_requests']:
-            error_rate = 1.0 - (success_requests / total_requests)
+            _ema = health.get('ema_success_rate')
+            error_rate = (1.0 - _ema if _ema is not None
+                          else 1.0 - (success_requests / total_requests))
 
             if error_rate >= self.circuit_breaker_thresholds['error_rate']:
                 # 触发熔断器
@@ -548,18 +571,18 @@ class TETRouterEngine:
 
         except Exception as e:
             logger.error(f"计算智能评分失败 {plugin_id}: {e}")
-            score = 0.5  # 默认中等分数
+            score = 0.0  # 评分异常未评估,不给中等分参与路由
 
         return max(0.0, min(1.0, score))
 
     def _calculate_performance_score(self, plugin_id: str) -> float:
         """计算插件历史性能分数"""
         if plugin_id not in self.plugin_performance_history:
-            return 0.8  # 新插件给予较高初始分数
+            return 0.0  # 新插件无实测不给初始分(探索由权重策略显式给)
 
         history = self.plugin_performance_history[plugin_id]
         if not history:
-            return 0.8
+            return 0.0
 
         # 计算最近性能指标
         recent_history = history[-20:]  # 最近20次请求
@@ -598,8 +621,11 @@ class TETRouterEngine:
         return max(0.0, 1.0 - load_ratio * 0.5)
 
     def _calculate_context_match_score(self, plugin_id: str, context, plugin_center) -> float:
-        """计算上下文匹配分数"""
-        score = 1.0
+        """计算上下文匹配分数:无能力信息记0,不给满分基线。"""
+        if not (hasattr(plugin_center, 'plugin_capabilities')
+                and plugin_id in plugin_center.plugin_capabilities):
+            return 0.0
+        score = 0.5
 
         try:
             # 检查插件能力匹配
@@ -635,6 +661,7 @@ class TETRouterEngine:
 
         except Exception as e:
             logger.error(f"计算上下文匹配分数失败 {plugin_id}: {e}")
+            return 0.0  # 异常不保留中性0.5压过明确不匹配
 
         return max(0.0, min(1.0, score))
 

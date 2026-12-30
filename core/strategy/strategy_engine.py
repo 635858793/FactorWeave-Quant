@@ -210,11 +210,15 @@ class StrategyEngine:
 
             # 保存到数据库
             if save_to_db:
+                execution_info['persisted'] = False
                 try:
                     self._ensure_database_service()
                     if self.database_service:
                         # 获取策略ID
                         all_strategies = self.database_service.list_strategies()
+                        if all_strategies is None:
+                            execution_info['persist_error'] = 'strategy_list_unavailable'
+                            all_strategies = []
                         strategy_id = None
                         for s in all_strategies:
                             if s['name'] == strategy_name:
@@ -231,8 +235,14 @@ class StrategyEngine:
                                 'success': True,
                                 'performance_metrics': self._calculate_performance_metrics(signals)
                             }
-                            self.database_service.save_execution_result(execution_data)
+                            _saved = self.database_service.save_execution_result(execution_data)
+                            execution_info['persisted'] = bool(_saved)
+                            if not _saved:
+                                execution_info['persist_error'] = 'save_returned_false'
+                        else:
+                            execution_info.setdefault('persist_error', 'strategy_not_in_db')
                 except Exception as e:
+                    execution_info['persist_error'] = str(e)
                     self.logger.warning(f"保存执行结果到数据库失败: {e}")
 
             # 信号→订单转换 (P0-3修复)
@@ -289,7 +299,7 @@ class StrategyEngine:
                     self._ensure_database_service()
                     if self.database_service:
                         # 获取策略ID
-                        all_strategies = self.database_service.list_strategies()
+                        all_strategies = self.database_service.list_strategies() or []
                         strategy_id = None
                         for s in all_strategies:
                             if s['name'] == strategy_name:
@@ -431,6 +441,10 @@ class StrategyEngine:
 
             # 先根据策略名称查找策略ID
             all_strategies = self.database_service.list_strategies()
+            if all_strategies is None:
+                self.last_history_error = getattr(
+                    self.database_service, 'last_list_strategies_error', 'db_error')
+                return None
             strategy_id = None
             for s in all_strategies:
                 if s['name'] == strategy_name:

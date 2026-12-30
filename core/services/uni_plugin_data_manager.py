@@ -84,13 +84,17 @@ class UniPluginDataManager:
             "successful_requests": 0,
             "failed_requests": 0,
             "cache_hits": 0,
-            "avg_response_time": 0.0
+            "avg_response_time": 0.0,
+            "persist_failed_requests": 0,
+            "partial_requests": 0
         }
 
         # 统一缓存服务（强制）
         self._unified_cache = None
         self._cache_namespace = 'uni_plugin_data'
-        self._cache_ttl = 300  # 缓存TTL: 5分钟
+        self._cache_sources = {}  # cache_key->产出plugin_id,禁用后不交付其缓存
+        from datetime import timedelta as _td
+        self._cache_ttl = _td(seconds=300)  # CacheEntry.ttl须timedelta,int致is_expired恒TypeError恒miss
         self._init_unified_cache()
 
         # 线程池（v2.4性能优化）
@@ -134,6 +138,10 @@ class UniPluginDataManager:
             registered_count = 0
 
             for plugin_id, plugin_instance in data_source_plugins.items():
+                _st = self.plugin_center.plugin_status.get(plugin_id)
+                if str(getattr(_st, 'value', _st)).lower() in ('disabled', 'error') or getattr(plugin_instance, 'enabled', True) is False:
+                    logger.info(f"禁用/错误插件不注册到路由器: {plugin_id}")
+                    continue
                 try:
                     # 创建数据源适配器
                     from core.data_source_extensions import DataSourcePluginAdapter
@@ -388,7 +396,8 @@ class UniPluginDataManager:
             try:
                 asset_type = AssetType(asset_type)
             except ValueError:
-                asset_type = AssetType.STOCK_A
+                # 无效资产类型拒绝,不静默改道STOCK_A冒充正常查询/落库
+                raise ValueError(f"无效的资产类型: {asset_type!r}")
 
         context = RequestContext(
             asset_type=asset_type,
@@ -412,9 +421,10 @@ class UniPluginDataManager:
                 if actual:
                     result.attrs['actual_source'] = actual
                     result.attrs['requested_source'] = params.get('data_source')
+                    from core.data.source_canonical import same_source
                     result.attrs['is_degraded'] = bool(
                         params.get('data_source')
-                        and actual != params.get('data_source'))
+                        and not same_source(actual, params.get('data_source')))
         except Exception:
             pass
         return result
@@ -437,7 +447,8 @@ class UniPluginDataManager:
             try:
                 asset_type = AssetType(asset_type)
             except ValueError:
-                asset_type = AssetType.STOCK_A
+                # 无效资产类型拒绝,不静默改道STOCK_A冒充正常查询/落库
+                raise ValueError(f"无效的资产类型: {asset_type!r}")
 
         context = RequestContext(
             asset_type=asset_type,
@@ -470,7 +481,8 @@ class UniPluginDataManager:
             try:
                 asset_type = AssetType(asset_type)
             except ValueError:
-                asset_type = AssetType.STOCK_A
+                # 无效资产类型拒绝,不静默改道STOCK_A冒充正常查询/落库
+                raise ValueError(f"无效的资产类型: {asset_type!r}")
 
         context = RequestContext(
             asset_type=asset_type,
@@ -504,7 +516,8 @@ class UniPluginDataManager:
             try:
                 asset_type = AssetType(asset_type)
             except ValueError:
-                asset_type = AssetType.STOCK_A
+                # 无效资产类型拒绝,不静默改道STOCK_A冒充正常查询/落库
+                raise ValueError(f"无效的资产类型: {asset_type!r}")
 
         result = {}
         
@@ -517,7 +530,7 @@ class UniPluginDataManager:
                 symbol=symbol
             )
             cache_key = self._generate_cache_key(context, 'get_fundamental_data', symbol=symbol, **params)
-            cached_result = self._get_from_cache(cache_key)
+            cached_result = None if params.get('data_source') else self._get_from_cache(cache_key)
             if cached_result is not None:
                 result[symbol] = cached_result
             else:
@@ -541,6 +554,10 @@ class UniPluginDataManager:
             # 批量从数据库加载
             db_results = self._asset_db_manager.load_fundamental_data_batch(uncached_symbols, asset_type)
             
+            # 新鲜度门:陈旧/年龄未知不冒充当前,留待回源刷新(容忍天数待主人定,默认7天可调)
+            _tol = float(params.get('fundamental_stale_tolerance_days', 7))
+            db_results = {s: d for s, d in db_results.items()
+                          if d.get('_stale_days') is not None and d['_stale_days'] <= _tol}
             # 缓存数据库结果
             for symbol, fundamental_data in db_results.items():
                 context = RequestContext(
@@ -572,7 +589,7 @@ class UniPluginDataManager:
                     result[symbol] = fundamental_data
                 except Exception as e:
                     logger.warning(f"获取股票 {symbol} 基本面数据失败: {e}")
-                    result[symbol] = {}
+                    result[symbol] = {'_error': str(e), '_degraded': True}
         
         return result
 
@@ -594,11 +611,19 @@ class UniPluginDataManager:
         try:
             # 1. 检查缓存
             cache_key = self._generate_cache_key(context, method_name, **params)
-            cached_result = self._get_from_cache(cache_key)
+            # 指定源请求跳过缓存直过可用性闸,防禁用源缓存绕闸交付
+            cached_result = None if params.get('data_source') else self._get_from_cache(cache_key)
             if cached_result is not None:
-                self.stats["cache_hits"] += 1
-                logger.info(f"[CACHE] 缓存命中 - 方法: {method_name}, 数据类型: {context.data_type.value}")
-                return cached_result
+                if (context.data_type == DataType.HISTORICAL_KLINE
+                        and isinstance(cached_result, pd.DataFrame)
+                        and not cached_result.empty
+                        and not self._kline_quality_ok(cached_result)):
+                    logger.warning(f"[CACHE] 缓存K线质量门未过,回源: {context.symbol}")
+                    cached_result = None
+                else:
+                    self.stats["cache_hits"] += 1
+                    logger.info(f"[CACHE] 缓存命中 - 方法: {method_name}, 数据类型: {context.data_type.value}")
+                    return cached_result
 
             # 2. 新增：K线数据 DB 优先（三级缓存策略，避免直调插件走网络）
             # R254 修复：此前仅 FUNDAMENTAL 有 DB 优先分支，K 线请求直调插件方重启后走网络
@@ -622,6 +647,12 @@ class UniPluginDataManager:
                 if symbol:
                     logger.info(f"[DATABASE-QUERY] 开始查询基本面数据: {symbol}, asset_type={context.asset_type.value}")
                     db_result = self._load_fundamental_from_database(symbol, context.asset_type)
+                    _tol = float(params.get('fundamental_stale_tolerance_days', 7))
+                    if db_result and (db_result.get('_stale_days') is None
+                                      or db_result['_stale_days'] > _tol):
+                        logger.info(f"[DATABASE-STALE] 基本面陈旧/年龄未知(_stale_days={db_result.get('_stale_days')}),回源刷新: {symbol}")
+                        context.stale_db_fallback = db_result
+                        db_result = None
                     if db_result:
                         # 缓存数据库结果
                         self._cache_result(cache_key, db_result)
@@ -652,6 +683,10 @@ class UniPluginDataManager:
                 all_registered_plugins = list(self.plugin_center.data_source_plugins.keys())
                 for plugin_id in all_registered_plugins:
                     if specified_data_source == plugin_id:
+                        # 指定源同样过可用性闸: 禁用指定源明确拒绝不直达
+                        if not self.plugin_center._is_plugin_available(plugin_id):
+                            raise RuntimeError(
+                                f"指定数据源 '{specified_data_source}' 已禁用或不可用, 拒绝使用")
                         filtered_plugins.append(plugin_id)
                         continue
                     plugin = self.plugin_center.get_plugin(plugin_id)
@@ -660,6 +695,8 @@ class UniPluginDataManager:
                              getattr(info, 'chinese_name', None),
                              getattr(plugin, 'name', None) if plugin else None}
                     if specified_data_source in names:
+                        if not self.plugin_center._is_plugin_available(plugin_id):
+                            raise RuntimeError(f"指定数据源 '{specified_data_source}' 已禁用或不可用, 拒绝使用")
                         filtered_plugins.append(plugin_id)
                 if filtered_plugins:
                     available_plugins = filtered_plugins
@@ -669,9 +706,7 @@ class UniPluginDataManager:
                         f"指定数据源 '{specified_data_source}' 无精确匹配插件, "
                         f"拒绝静默换源。已注册: {all_registered_plugins}")
 
-            if not available_plugins:
-                        available_plugins = all_registered_plugins
-                        logger.warning(f"[DATA_SOURCE] 能力匹配为空，使用所有已注册插件作为备选: {available_plugins}")
+            # 能力匹配为空直接报错,不扩围到所有已注册插件冒充支持
 
             if not available_plugins:
                 error_msg = f"没有可用的插件支持数据类型: {context.data_type.value}/{context.asset_type.value}"
@@ -757,23 +792,24 @@ class UniPluginDataManager:
             # 从故障转移结果中获取实际使用的插件ID
             actual_plugin_id = getattr(validation_result, 'plugin_id', selected_plugin_id)
 
-            self.plugin_center.update_plugin_metrics(
-                actual_plugin_id, validation_result.is_valid, execution_time, validation_result.quality_score
-            )
-
-            # 8. 更新TET路由引擎健康状态
-            logger.info(f"[METRICS] TET路由引擎更新插件健康状态 - 插件: {actual_plugin_id}, 成功: {validation_result.is_valid}")
-            self.tet_engine.update_plugin_health(
-                actual_plugin_id, validation_result.is_valid, execution_time
-            )
+            # 指标已在failover逐尝试记账(含失败源),外层不再重复记成功源
 
             # 9. 缓存结果（仅当数据有效时）
-            if validation_result.is_valid and validation_result.quality_score >= 0.3:
-                self._cache_result(cache_key, result)
-                logger.info(f"[CACHE] TET数据缓存 - 质量分数: {validation_result.quality_score:.3f} >= 0.3，结果已缓存")
+            _cache_floor = max(0.6, min(1.0, float(getattr(context, 'quality_requirement', 0.6) or 0.6)))
+            if getattr(context, 'persist_state', None) == 'failed_error':
+                logger.warning("[PERSIST] 落库失败,不写缓存不计成功,交付明示未落库")
+            elif validation_result.is_valid and validation_result.quality_score >= _cache_floor and (context.data_type != DataType.HISTORICAL_KLINE or not isinstance(result, pd.DataFrame) or self._kline_quality_ok(result)):
+                self._cache_result(cache_key, result, source_plugin_id=actual_plugin_id)
+                logger.info(f"[CACHE] TET数据缓存 - 质量分数: {validation_result.quality_score:.3f} >= 0.6，结果已缓存")
 
             # 10. 更新统计信息
-            self.stats["successful_requests"] += 1
+            if getattr(context, 'persist_state', None) == 'failed_error':
+                self.stats["persist_failed_requests"] += 1
+            elif getattr(context, 'partial_delivery', False):
+                self.stats["partial_requests"] += 1
+                self.stats["successful_requests"] += 1
+            else:
+                self.stats["successful_requests"] += 1
             self._update_avg_response_time(execution_time)
 
             logger.info(f"[COMPLETE] TET框架数据请求完成 - 插件: {actual_plugin_id}, 方法: {method_name}, "
@@ -903,15 +939,21 @@ class UniPluginDataManager:
         """从缓存获取数据 - 使用统一缓存服务"""
         if self._unified_cache is None:
             return None
-        
+        _src = self._cache_sources.get(cache_key)
+        if _src and not self.plugin_center._is_plugin_available(_src):
+            logger.warning(f"[CACHE] 产出源 {_src} 已禁用/不可用,不交付其缓存")
+            return None
         return self._unified_cache.get(cache_key, namespace=self._cache_namespace)
 
-    def _cache_result(self, cache_key: str, result: Any) -> None:
+    def _cache_result(self, cache_key: str, result: Any, source_plugin_id=None) -> None:
         """缓存结果 - 使用统一缓存服务"""
         try:
             if self._unified_cache is None:
                 return
-            
+            if source_plugin_id:
+                self._cache_sources[cache_key] = source_plugin_id
+            else:
+                self._cache_sources.pop(cache_key, None)
             self._unified_cache.set(cache_key, result, ttl=self._cache_ttl, namespace=self._cache_namespace)
 
         except Exception as e:
@@ -947,14 +989,9 @@ class UniPluginDataManager:
                 'tet_enabled': True,
                 'framework_version': 'TET-2.0-Enhanced'
             },
-            'cache_size': len(self._cache),
+            'cache_size': (len(self._unified_cache.get_namespace_keys(self._cache_namespace)) if self._unified_cache is not None and hasattr(self._unified_cache,'get_namespace_keys') else 0),
             'cache_hit_rate': self.stats["cache_hits"] / max(1, self.stats["total_requests"])
         }
-
-    def clear_cache(self) -> None:
-        """清空缓存"""
-        self._cache.clear()
-        logger.info("缓存已清空")
 
     def _load_fundamental_from_database(self, symbol: str, asset_type: AssetType) -> Optional[Dict[str, Any]]:
         """从数据库加载基本面数据（三级缓存策略的第二层）
@@ -1191,6 +1228,9 @@ class UniPluginDataManager:
 
     def _attempt_plugin_connection(self, plugin, plugin_id: str) -> bool:
         """尝试连接单个插件"""
+        if getattr(plugin, 'enabled', True) is False:
+            logger.warning(f"插件 {plugin_id} 已禁用, 拒绝重连复活")
+            return False
         try:
             # 如果插件已经连接，直接返回
             if self._check_plugin_connection(plugin, plugin_id):
@@ -1238,6 +1278,12 @@ class UniPluginDataManager:
         plugin_order = [primary_plugin_id] + [p for p in connected_plugins if p != primary_plugin_id]
 
         for attempt, plugin_id in enumerate(plugin_order, 1):
+            _attempt_start = datetime.now()
+            def _elapsed():
+                return max(0.0, (datetime.now() - _attempt_start).total_seconds())
+            def _record(success, quality=None):
+                self.tet_engine.record_plugin_performance(plugin_id, success, _elapsed(), context)
+                self.plugin_center.update_plugin_metrics(plugin_id, success, _elapsed(), quality)
             try:
                 logger.info(f"[RETRY] 尝试插件 {plugin_id} (第 {attempt}/{len(plugin_order)} 次尝试)")
 
@@ -1245,6 +1291,7 @@ class UniPluginDataManager:
                 if not plugin:
                     logger.warning(f" 无法获取插件实例: {plugin_id}")
                     failed_plugins.append(plugin_id)
+                    _record(False)
                     continue
 
                 # 再次检查连接状态
@@ -1253,6 +1300,7 @@ class UniPluginDataManager:
                     if not self._attempt_plugin_connection(plugin, plugin_id):
                         logger.error(f"[ERROR] 插件 {plugin_id} 重连失败")
                         failed_plugins.append(plugin_id)
+                        _record(False)
                         continue
 
                 # 检查插件是否支持该方法
@@ -1267,6 +1315,7 @@ class UniPluginDataManager:
                     if not actual_method:
                         logger.warning(f" 插件 {plugin_id} 不支持方法 {method_name}")
                         failed_plugins.append(plugin_id)
+                        _record(False)
                         continue
 
                     method_name = actual_method
@@ -1301,21 +1350,65 @@ class UniPluginDataManager:
 
                 # 执行并监控
                 result, validation_result = self.risk_manager.execute_with_monitoring(
-                    plugin_id, method, **method_params
+                    plugin_id, method,
+                    data_type=getattr(context.data_type, 'value', str(context.data_type)),
+                    **method_params
                 )
 
+                # quality_requirement 真执行:声明的质量下限此前无人读,
+                # is_valid 只看风险等级,低于要求的源也照常交付。
+                _req = getattr(context, 'quality_requirement', None)
+                _req = max(0.0, min(1.0, float(_req))) if _req is not None else 0.0
+                _score = getattr(validation_result, 'quality_score', None)
+                if validation_result.is_valid and (_score is None or float(_score) < _req):
+                    logger.warning(
+                        f" 插件 {plugin_id} 质量分 {_score} 低于要求 {_req},换源")
+                    failed_plugins.append(plugin_id)
+                    last_error = f"质量分{_score}低于要求{_req}"
+                    _record(False)
+                    continue
+
                 if validation_result.is_valid:
+                    # 落库在循环内判定:被质量门拒绝且数据低质时继续换源,
+                    # 此前落库在循环外、被拒直接抛错,备选源根本没机会。
+                    persist_state = self._persist_fetched_data(
+                        context, params, result, validation_result)
+                    context.persist_state = persist_state
+                    if isinstance(result, pd.DataFrame) and result.attrs.get('complete') is False:
+                        result.attrs['partial'] = True
+                        context.partial_delivery = True
+                        logger.warning(f" 插件 {plugin_id} 返回半成品历史(complete=False,{result.attrs.get('partial_reason')}),真行交付但完整性单独记账")
+                    if isinstance(result, pd.DataFrame):
+                        result.attrs['persisted'] = (persist_state == 'persisted')
+                        result.attrs['persist_state'] = persist_state
+                    elif isinstance(result, dict):
+                        result['_persisted'] = (persist_state == 'persisted')
+                        result['_persist_state'] = persist_state
+                    if (persist_state == 'rejected_quality'
+                            and context.data_type == DataType.FUNDAMENTAL):
+                        logger.warning(f" 插件 {plugin_id} 基本面落库被质量门拒绝,与K线同口径换源不交付")
+                        failed_plugins.append(plugin_id)
+                        last_error = "基本面落库被质量门拒绝"
+                        _record(False)
+                        continue
+                    if (persist_state == 'rejected_quality'
+                            and context.data_type == DataType.HISTORICAL_KLINE
+                            and isinstance(result, pd.DataFrame)
+                            and not self._kline_quality_ok(result)):
+                        logger.warning(
+                            f" 插件 {plugin_id} K线落库被质量门拒绝且低质,换源")
+                        failed_plugins.append(plugin_id)
+                        last_error = "K线落库被质量门拒绝且数据低质"
+                        _record(False)
+                        continue
                     if attempt > 1:
                         logger.info(f"[FAILOVER] TET故障转移成功 - 插件: {plugin_id} (第 {attempt} 次尝试)")
                     else:
                         logger.info(f"TET数据获取成功 - 插件: {plugin_id}")
 
                     # 更新TET路由引擎，记录成功的插件
-                    self.tet_engine.record_plugin_performance(
-                        plugin_id, True, 0.1, context  # 成功执行，响应时间很短
-                    )
+                    _record(True, getattr(validation_result, 'quality_score', None))
 
-                    # R254 修复：记录成功结果后跳出循环，落库统一在循环外执行一次
                     success_result = result
                     success_validation = validation_result
                     break
@@ -1326,9 +1419,7 @@ class UniPluginDataManager:
 
                     # R249 修复：is_valid=False（数据质量不合格）也应记录插件性能失败，
                     # 与 except 分支保持一致，避免 TET 路由引擎对失败插件的健康度评估失真
-                    self.tet_engine.record_plugin_performance(
-                        plugin_id, False, 1.0, context  # 失败执行，响应时间较长
-                    )
+                    _record(False, getattr(validation_result, 'quality_score', None))
 
             except Exception as e:
                 logger.error(f"[ERROR] 插件 {plugin_id} 执行失败: {e}")
@@ -1336,13 +1427,10 @@ class UniPluginDataManager:
                 last_error = str(e)
 
                 # 更新TET路由引擎，记录失败的插件
-                self.tet_engine.record_plugin_performance(
-                    plugin_id, False, 1.0, context  # 失败执行，响应时间较长
-                )
+                _record(False)
 
-        # R254 修复：落库块移出 for 循环（职责解耦），failover 成功后统一落库一次
+        # 落库已在循环内完成(被拒换源);此处只交付成功结果,不重复落库。
         if success_result is not None and success_validation is not None:
-            self._persist_fetched_data(context, params, success_result, success_validation)
             return success_result, success_validation
 
         # 所有插件都失败了
@@ -1352,6 +1440,28 @@ class UniPluginDataManager:
 
         logger.error(f"[ERROR] {error_msg}")
         raise RuntimeError(error_msg)
+
+    def _kline_quality_ok(self, df) -> bool:
+        try:
+            from core.data_quality_risk_manager import DataQualityRiskManager
+            mgr = getattr(self, '_quality_manager', None)
+            if mgr is None:
+                mgr = DataQualityRiskManager(); self._quality_manager = mgr
+            score = mgr.assess_quality(df, 'kline', {'source': 'uni_plugin_gate', 'backfill': True}).get('quality_score')
+            return score is not None and float(score) >= 60.0
+        except Exception:
+            return False
+
+    def clear_cache(self):
+        try:
+            cache = getattr(self, '_unified_cache', None)
+            if cache is not None:
+                if hasattr(cache, 'clear_namespace'):
+                    cache.clear_namespace(getattr(self, '_cache_namespace', 'uni_plugin_data'))
+                elif hasattr(cache, 'delete_namespace'):
+                    cache.delete_namespace(getattr(self, '_cache_namespace', 'uni_plugin_data'))
+        except Exception:
+            pass
 
     def _persist_fetched_data(self, context: RequestContext, params: Dict[str, Any],
                               result: Any, validation_result: Any) -> None:
@@ -1363,7 +1473,7 @@ class UniPluginDataManager:
         - data_source 使用真实插件 id（validation_result.plugin_id），
           替代硬编码 'tet_plugin'，保证 DuckDB 数据源可追溯；
         - 落库条件扩展 FUNDAMENTAL：单条 dict → 单行 DataFrame → 补 symbol 列落库。
-        落库失败仅告警，不阻断数据返回。
+        落库被质量门拒绝且数据低质时返回False,调用方不交付。
         """
         persist_target = None
         data_type = getattr(context, 'data_type', None)
@@ -1379,7 +1489,8 @@ class UniPluginDataManager:
             persist_target = pd.DataFrame([result])
 
         if persist_target is None:
-            return
+            logger.warning("无可落盘数据(空/不支持类型), 不冒充已落盘")
+            return 'not_applicable'
 
         try:
             if self._asset_db_manager is None:
@@ -1432,14 +1543,24 @@ class UniPluginDataManager:
                 # 基本面落库：补 symbol 列（fundamentals 表主键）
                 if 'symbol' not in persist_df.columns:
                     persist_df['symbol'] = getattr(context, 'symbol', None) or ''
+                # 写新鲜戳:此前updated_time无人写,_stale_days恒None陈旧冒充当前
+                persist_df['updated_time'] = datetime.now()
 
             if 'data_source' not in persist_df.columns:
                 persist_df['data_source'] = data_source
 
-            self._asset_db_manager.store_standardized_data(
+            stored = self._asset_db_manager.store_standardized_data(
                 persist_df, context.asset_type, data_type)
+            if stored is False:
+                logger.warning(f"插件数据落库被拒绝: {getattr(context, 'symbol', '')}")
+                return 'rejected_quality'
+            # 基本面落库成功盖新鲜戳(此前updated_time无人写,_stale_days恒None)
+            if data_type == DataType.FUNDAMENTAL and isinstance(result, dict):
+                result['_stale_days'] = 0
+            return 'persisted'
         except Exception as e:
             logger.warning(f"插件数据落库失败: {getattr(context, 'symbol', '')} - {e}")
+            return 'failed_error'
 
     def shutdown(self) -> None:
         """关闭管理器"""

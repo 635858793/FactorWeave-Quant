@@ -324,17 +324,15 @@ class MiniQMTTradingInterface(TradingInterface):
                     error_code=str(cancel_result)
                 )
 
-            # 从缓存移除
-            self._orders.pop(order_id, None)
-
+            # 未确认前不删本地缓存: 拒撤/成交回报仍需对账依据
             self._stats['total_cancels'] += 1
-            self._stats['successful_cancels'] += 1
 
-            self.logger.info(f"订单取消成功: {order_id}")
+            self.logger.info(f"撤单请求已受理(未确认): {order_id}")
             return ExecutionResult(
                 order_id=order_id,
-                status=ExecutionStatus.SUCCESS,
-                message="订单取消成功"
+                status=ExecutionStatus.PENDING,
+                message="撤单请求已受理",
+                details={"operation": "cancel", "cancel_confirmed": False}
             )
 
         except Exception as e:
@@ -450,10 +448,12 @@ class MiniQMTTradingInterface(TradingInterface):
 
             if fund_info:
                 # 官方 XtAsset 为属性对象, 非 dict; 双形态兼容
-                def _f(name, default=0):
+                def _f(name, default=None):
                     v = fund_info.get(name) if isinstance(fund_info, dict) \
                         else getattr(fund_info, name, None)
                     return default if v is None else v
+                if _f('total_asset') is None and _f('cash') is None:
+                    return {'error': '资金字段缺失,不编造零资金'}
                 return {
                     'account_id': account_id,
                     'total_asset': _f('total_asset'),
@@ -485,6 +485,8 @@ class MiniQMTTradingInterface(TradingInterface):
                 account=self._stock_account()
             )
 
+            if positions is None:
+                return None  # SDK失败形态 != 真空仓,防同步清仓
             if positions:
                 def _p(obj, name, default=None):
                     v = obj.get(name) if isinstance(obj, dict) \

@@ -36,6 +36,7 @@ class TrainingDataSample:
     pe_ratio: float
     pb_ratio: float
     roe: float
+    label_end_timestamp: Optional[datetime] = None  # 标签窗末端,日期切分purge用
 
 
 @dataclass
@@ -206,55 +207,112 @@ class TrainingDataCollector:
             }
             
             price_data = await self._data_manager.get_data_async(**data_request)
-            
-            if price_data is None or price_data.empty or len(price_data) < 60:
-                return None
-            
-            # 计算收益率
-            returns_5d = price_data['close'].pct_change(5)
-            returns_20d = price_data['close'].pct_change(20)
-            
-            # Label = FUTURE 20d return from sample point 20 bars ago;
-            # features below use only data up to that point (no identity leak).
-            if len(price_data) < 81:
-                return None
-            _base = price_data['close'].iloc[-21]
-            current_return_20d = price_data['close'].iloc[-1] / _base - 1 if _base else 0
-            
-            if min_return <= current_return_20d <= max_return:
-                label = 1.0  # 买入
-            elif current_return_20d < -min_return:
-                label = 0.0  # 不买入
-            else:
-                label = 0.0  # 不买入
-            
-            # 计算技术指标
-            features = await self._calculate_features(price_data.iloc[:-20])
-            
-            # 获取基本面数据
             fundamental_data = await self._get_fundamental_data(stock_code)
-            
-            # 创建样本
-            sample = TrainingDataSample(
-                stock_code=stock_code,
-                stock_name=stock_name,
-                features=features,
-                label=label,
-                timestamp=datetime.now(),
-                return_5d=float(returns_5d.iloc[-1]) if not returns_5d.empty else 0.0,
-                return_20d=float(current_return_20d),
-                market_cap=fundamental_data.get('market_cap', 0.0),
-                pe_ratio=fundamental_data.get('pe_ratio', 0.0),
-                pb_ratio=fundamental_data.get('pb_ratio', 0.0),
-                roe=fundamental_data.get('roe', 0.0)
-            )
-            
-            return sample
-            
+            return await self._build_sample(
+                stock_code, stock_name, price_data, min_return, fundamental_data)
+
         except Exception as e:
             logger.warning(f"收集股票 {stock_code} 数据失败: {e}")
             return None
-    
+
+    async def _build_sample(self, stock_code, stock_name, price_data,
+                            min_return, fundamental_data):
+        """由截至标签窗口末端的K线构建单时点样本;特征只用样本时点(t-20)及以前。"""
+        if price_data is None or price_data.empty or len(price_data) < 81:
+            return None
+        returns_5d = price_data['close'].pct_change(5)
+        _base = price_data['close'].iloc[-21]
+        if not _base or pd.isna(_base):
+            return None
+        current_return_20d = price_data['close'].iloc[-1] / _base - 1
+        # 单调标签:大涨不得标不买;中间带噪声样本剔除不混入负类
+        if current_return_20d >= min_return:
+            label = 1.0
+        elif current_return_20d <= -min_return:
+            label = 0.0
+        else:
+            return None
+        if not hasattr(price_data.index[-21], 'to_pydatetime'):
+            return None  # 无日期轴不得以now冒充样本时点
+        features = await self._calculate_features(price_data.iloc[:-20])
+        if not features:
+            return None  # 无特征样本不得入训练集冒充可用
+        return TrainingDataSample(
+            stock_code=stock_code,
+            stock_name=stock_name,
+            features=features,
+            label=label,
+            timestamp=(price_data.index[-21].to_pydatetime() if hasattr(price_data.index[-21], 'to_pydatetime') else None),
+            return_5d=float(returns_5d.iloc[-21]) if len(returns_5d) >= 21 and pd.notna(returns_5d.iloc[-21]) else 0.0,
+            return_20d=float(current_return_20d),
+            market_cap=fundamental_data.get('market_cap', 0.0),
+            pe_ratio=fundamental_data.get('pe_ratio', 0.0),
+            pb_ratio=fundamental_data.get('pb_ratio', 0.0),
+            roe=fundamental_data.get('roe', 0.0),
+            label_end_timestamp=(price_data.index[-1].to_pydatetime() if hasattr(price_data.index[-1], 'to_pydatetime') else None)
+        )
+
+    async def collect_panel_samples(self, stock_code: str, lookback_days: int = 504,
+                                    min_return: float = 0.05, stride: int = 20,
+                                    max_points: int = 24) -> List[TrainingDataSample]:
+        """面板化收集:单股多时点样本。
+
+        stride默认20=标签窗长度,相邻样本标签窗不重叠,避免随机切分下
+        标签泄漏;stride<20时标签窗重叠,调用方须用purge/embargo切分。
+        历史时点基本面为当前快照不可回填,置0未知不冒充当时值。
+        """
+        if stride < 1 or max_points < 1:
+            raise ValueError("stride/max_points必须>=1")
+        stock_name = await self._get_stock_name(stock_code)
+        price_data = await self._data_manager.get_data_async(
+            symbol=stock_code, asset_type=AssetType.STOCK_A,
+            data_type="kdata", period="D", time_range=lookback_days)
+        if price_data is None or price_data.empty or len(price_data) < 81:
+            return []
+        samples = []
+        offset = 0
+        while len(samples) < max_points:
+            end = len(price_data) - offset
+            if end < 81:
+                break
+            sliced = price_data.iloc[:end]
+            # 仅最新时点可用当前基本面快照存档,历史时点置未知
+            fundamental = await self._get_fundamental_data(stock_code) if offset == 0 else {}
+            sample = await self._build_sample(
+                stock_code, stock_name, sliced, min_return, fundamental)
+            if sample is not None:
+                samples.append(sample)
+            offset += stride
+        samples.sort(key=lambda x: x.timestamp)
+        return samples
+
+    async def collect_panel_dataset(self, stock_codes, lookback_days=504,
+                                    min_return=0.05, stride=20, max_points=24,
+                                    max_samples=100000, batch_size=50):
+        """多股面板数据集:每股多时点,供日期切分时序评估。"""
+        import uuid
+        samples=[]; feature_columns=set()
+        for i in range(0,len(stock_codes),batch_size):
+            if len(samples)>=max_samples: break
+            batch=stock_codes[i:i+batch_size]
+            results=await asyncio.gather(*[self.collect_panel_samples(c,lookback_days,min_return,stride,max_points) for c in batch],return_exceptions=True)
+            for r in results:
+                if isinstance(r,Exception):
+                    logger.warning(f"面板收集失败: {r}"); continue
+                for sample in r:
+                    if len(samples)>=max_samples: break
+                    samples.append(sample); feature_columns.update(sample.features.keys())
+        samples.sort(key=lambda x:x.timestamp)
+        dataset=TrainingDataset(dataset_id=str(uuid.uuid4()),
+            name=f"面板训练数据集_{datetime.now().strftime('%Y%m%d_%H%M%S')}",
+            samples=samples,created_at=datetime.now(),updated_at=datetime.now(),
+            feature_columns=sorted(feature_columns),
+            metadata={'basis':'panel_multi_date','stride':stride,'label_horizon_bars':20})
+        self._dataset_cache[dataset.dataset_id]=dataset
+        await self._save_dataset(dataset)
+        logger.info(f"面板训练数据收集完成: {len(samples)} 样本")
+        return dataset
+
     async def _calculate_features(self, price_data: pd.DataFrame) -> Dict[str, float]:
         """计算技术指标特征（统一特征库入口，勿再内嵌实现）"""
         try:
@@ -308,7 +366,7 @@ class TrainingDataCollector:
                 all_feature_keys.update(sample.features.keys())
 
             base_columns = [
-                'stock_code', 'stock_name', 'label', 'timestamp',
+                'stock_code', 'stock_name', 'label', 'timestamp', 'label_end_timestamp',
                 'return_5d', 'return_20d', 'market_cap', 'pe_ratio',
                 'pb_ratio', 'roe'
             ]
@@ -325,6 +383,7 @@ class TrainingDataCollector:
                         'stock_name': sample.stock_name,
                         'label': sample.label,
                         'timestamp': sample.timestamp.isoformat(),
+                        'label_end_timestamp': sample.label_end_timestamp.isoformat() if sample.label_end_timestamp else None,
                         'return_5d': sample.return_5d,
                         'return_20d': sample.return_20d,
                         'market_cap': sample.market_cap,
@@ -404,6 +463,7 @@ class TrainingDataCollector:
                     features=features,
                     label=row_dict['label'],
                     timestamp=datetime.fromisoformat(row_dict['timestamp']),
+                    label_end_timestamp=(datetime.fromisoformat(row_dict['label_end_timestamp']) if row_dict.get('label_end_timestamp') and str(row_dict['label_end_timestamp'])!='nan' else None),
                     return_5d=row_dict['return_5d'],
                     return_20d=row_dict['return_20d'],
                     market_cap=row_dict['market_cap'],

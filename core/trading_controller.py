@@ -136,24 +136,34 @@ class TradingController(QObject):
                 self.log_updated.emit("风险检查失败: 交易服务不可用")
                 return False
 
-            # 获取当前风险状态
+            # 获取当前风险状态:组合未知/资产非正一律 fail-closed,
+            # 查询故障不得当作风险通过
             portfolio = self._trading_service.get_portfolio()
-            if portfolio:
-                # 计算仓位比例
-                total_assets = portfolio.total_assets
-                market_value = portfolio.market_value
-
-                if total_assets > 0:
-                    exposure = market_value / total_assets
-                    if exposure > 0.8:
-                        self.log_updated.emit("风险警告: 仓位超过80%")
-                        self.risk_updated.emit({
-                            'type': 'high_exposure',
-                            'exposure': exposure,
-                            'message': '仓位超过80%'
-                        })
-                        return False
-
+            if portfolio is None or getattr(self._trading_service, 'last_query_error', None):
+                self.log_updated.emit("风险检查失败: 组合状态未知,拒绝信号")
+                return False
+            total_assets = portfolio.total_assets
+            market_value = portfolio.market_value
+            try:
+                total_assets_f = float(total_assets)
+                market_value_f = float(market_value)
+            except (TypeError, ValueError):
+                self.log_updated.emit("风险检查失败: 资产数值无效,拒绝信号")
+                return False
+            import math
+            if not math.isfinite(total_assets_f) or total_assets_f <= 0 \
+                    or not math.isfinite(market_value_f) or market_value_f < 0:
+                self.log_updated.emit("风险检查失败: 总资产非正或市值无效,拒绝信号")
+                return False
+            exposure = market_value_f / total_assets_f
+            if exposure > 0.8:
+                self.log_updated.emit("风险警告: 仓位超过80%")
+                self.risk_updated.emit({
+                    'type': 'high_exposure',
+                    'exposure': exposure,
+                    'message': '仓位超过80%'
+                })
+                return False
             return True
 
         except Exception as e:
@@ -332,42 +342,39 @@ class TradingController(QObject):
         """计算风险指标"""
         try:
             if not results or 'performance' not in results:
-                return {
-                    'max_drawdown': 0,
-                    'sharpe_ratio': 0,
-                    'var_95': 0
-                }
+                # 无数据不以回撤0/VaR0冒充零风险
+                return {'max_drawdown': None, 'sharpe_ratio': None,
+                        'var_95': None, 'assessed': False}
 
             performance = results.get('performance', {})
 
             return {
-                'max_drawdown': performance.get('max_drawdown', 0),
-                'sharpe_ratio': performance.get('sharpe_ratio', 0),
-                'var_95': performance.get('var', 0)
+                'max_drawdown': performance.get('max_drawdown'),
+                'sharpe_ratio': performance.get('sharpe_ratio'),
+                'var_95': performance.get('var'),
+                'assessed': all(performance.get(k) is not None
+                                for k in ('max_drawdown', 'sharpe_ratio', 'var')),
             }
 
         except Exception as e:
             self.log_updated.emit(f"计算风险指标失败: {str(e)}")
-            return {
-                'max_drawdown': 0,
-                'sharpe_ratio': 0,
-                'var_95': 0
-            }
+            return {'max_drawdown': None, 'sharpe_ratio': None,
+                    'var_95': None, 'assessed': False, 'error': str(e)}
 
     def get_current_positions(self):
         """获取当前持仓"""
         try:
             if self._trading_service and hasattr(self._trading_service, 'get_portfolio'):
                 portfolio = self._trading_service.get_portfolio()
-                return portfolio.positions if portfolio else []
+                return portfolio.positions if portfolio else None
             elif self._trading_engine and hasattr(self._trading_engine, 'get_all_positions'):
                 return self._trading_engine.get_all_positions()
             else:
-                return []
+                return None  # 无服务=持仓未知, 与真空仓区分
 
         except Exception as e:
             self.log_updated.emit(f"获取持仓失败: {str(e)}")
-            return []
+            return None
 
     def get_trading_statistics(self):
         """获取交易统计"""

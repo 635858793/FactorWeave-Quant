@@ -405,7 +405,9 @@ class TETDataPipeline:
                 return False
 
             # 注册到路由器
-            self.router.register_data_source(plugin_id, adapter)
+            if not self.router.register_data_source(plugin_id, adapter):
+                self.logger.error(f"路由器拒绝注册(禁用等): {plugin_id}")
+                return False
 
             # 保存引用
             self._plugins[plugin_id] = plugin
@@ -429,8 +431,10 @@ class TETDataPipeline:
             bool: 注销是否成功
         """
         try:
-            # 从路由器注销
-            self.router.unregister_data_source(plugin_id)
+            _was = plugin_id in self._plugins or plugin_id in self._adapters
+            _ok = self.router.unregister_data_source(plugin_id)
+            if not _was and not _ok:
+                return False
 
             # 断开连接
             if plugin_id in self._adapters:
@@ -440,6 +444,10 @@ class TETDataPipeline:
             # 清理引用
             if plugin_id in self._plugins:
                 del self._plugins[plugin_id]
+
+            # 注销即停用:清掉该源产出的缓存,防禁用后仍交付
+            self._cache = {k: v for k, v in self._cache.items()
+                           if (getattr(v[0], 'source_info', None) or {}).get('provider') != plugin_id}
 
             self.logger.info(f"数据源插件注销成功: {plugin_id}")
             return True
@@ -471,9 +479,36 @@ class TETDataPipeline:
             cache_key = self._generate_cache_key(query)
             cached_result = self._get_from_cache(cache_key)
             if cached_result:
-                self._stats["cache_hits"] += 1
-                self.logger.debug(f"缓存命中: {query.symbol}")
-                return cached_result
+                _src = (getattr(cached_result, 'source_info', None) or {}).get('provider')
+                _gate_src = query.provider or _src
+                if _gate_src and hasattr(self.router, 'is_data_source_available') \
+                        and not self.router.is_data_source_available(_gate_src):
+                    self._cache.pop(cache_key, None)
+                    cached_result = None
+                    self.logger.warning(f"TET缓存产出源 {_gate_src} 已禁用/不可用,不交付缓存: {query.symbol}")
+            if cached_result:
+                if ((query.data_type == DataType.HISTORICAL_KLINE
+                        and not (self._is_kline_quality_acceptable(cached_result.data)
+                                 and self._kline_quality_ok(cached_result.data)))
+                        or (query.data_type != DataType.HISTORICAL_KLINE
+                            and not self._non_kline_ok(cached_result.data))):
+                    self._cache.pop(cache_key, None)
+                    self.logger.warning(f"TET缓存质量门未过,回源: {query.symbol}")
+                else:
+                    self._stats["cache_hits"] += 1
+                    self.logger.debug(f"缓存命中: {query.symbol}")
+                    import copy as _copy
+                    _hit = _copy.copy(cached_result)
+                    _hit.metadata = dict(getattr(cached_result, 'metadata', None) or {})
+                    _hit.metadata['cached'] = True
+                    _cat = _hit.metadata.get('cached_at')
+                    if _cat:
+                        try:
+                            _hit.metadata['cache_age_s'] = max(
+                                0.0, (datetime.now() - datetime.fromisoformat(_cat)).total_seconds())
+                        except Exception:
+                            _hit.metadata['cache_age_s'] = None
+                    return _hit
 
             # Stage 1: Transform Query（查询转换）
             routing_request = self.transform_query(query)
@@ -488,9 +523,24 @@ class TETDataPipeline:
 
             self.logger.debug(f"数据提取完成: {len(raw_data) if raw_data is not None else 0} 条记录")
 
-            # Stage 3: Transform Data（数据标准化）
-            standard_data = self.transform_data(raw_data, query)
+            # Stage 3: Transform Data（failover内已变换+过门则复用,防二次变换漂移）
+            standard_data = (provider_info or {}).pop('_standard_data', None)
+            if standard_data is None:
+                standard_data = self.transform_data(raw_data, query)
             self.logger.debug(f"数据标准化完成: {len(standard_data)} 条记录")
+
+            # 变换后交付门:变换前轻量门只查原始列,映射/清洗可能引入
+            # NaN/零价/倒挂或整表变空;此前无条件 success=True 交付,
+            # 质量门只决定缓存。K线变换后复检同口径,不合格抛错不假成功。
+            if raw_data is not None and not raw_data.empty:
+                if standard_data is None or standard_data.empty:
+                    raise Exception(f"数据标准化后为空,拒绝交付: {query.symbol}")
+                if query.data_type == DataType.HISTORICAL_KLINE and (
+                        not self._is_kline_quality_acceptable(standard_data)
+                        or not self._kline_quality_ok(standard_data)):
+                    raise Exception(f"K线变换后质量门未过,拒绝交付: {query.symbol}")
+                if query.data_type != DataType.HISTORICAL_KLINE and not self._non_kline_ok(standard_data):
+                    raise Exception(f"非K线变换后质量门未过,拒绝交付: {query.symbol}")
 
             processing_time = (time.time() - start_time) * 1000
 
@@ -503,8 +553,11 @@ class TETDataPipeline:
                 success=True
             )
 
-            # 更新缓存
-            self._set_to_cache(cache_key, result)
+            # 更新缓存:K线须过60分门才缓存,防低质放大
+            if ((query.data_type != DataType.HISTORICAL_KLINE and self._non_kline_ok(standard_data))
+                    or (query.data_type == DataType.HISTORICAL_KLINE
+                        and self._kline_quality_ok(standard_data))):
+                self._set_to_cache(cache_key, result)
 
             # 更新统计
             self._update_stats(processing_time)
@@ -565,7 +618,7 @@ class TETDataPipeline:
         # 如果指定了特定提供商，直接使用，避免检查其他数据源
         if original_query.provider:
             # 检查指定的数据源是否存在
-            if self.router.has_data_source(original_query.provider):
+            if self.router.has_data_source(original_query.provider) and (not hasattr(self.router,'is_data_source_available') or self.router.is_data_source_available(original_query.provider)):
                 available_sources = [original_query.provider]
                 self.logger.info(f"使用指定的数据源: {original_query.provider}")
             else:
@@ -669,10 +722,39 @@ class TETDataPipeline:
                         self.logger.warning(error_msg)
                         continue
 
+                    # 变换后门进逐源循环:映射/清洗变坏时记失败换下一源,
+                    # 成功记账推迟到变换后门通过之后(此前源已记成功永不换)
+                    try:
+                        _standard = self.transform_data(raw_data, original_query)
+                    except Exception as _te:
+                        _standard = None
+                        error_msg = f"数据源 {source_id} 变换失败: {_te}"
+                    else:
+                        error_msg = None
+                        if _standard is None or _standard.empty:
+                            error_msg = f"数据源 {source_id} 变换后为空"
+                        elif original_query.data_type == DataType.HISTORICAL_KLINE and (
+                                not self._is_kline_quality_acceptable(_standard)
+                                or not self._kline_quality_ok(_standard)):
+                            error_msg = f"数据源 {source_id} K线变换后质量门未过"
+                        elif original_query.data_type != DataType.HISTORICAL_KLINE and not self._non_kline_ok(_standard):
+                            error_msg = f"数据源 {source_id} 非K线变换后质量门未过"
+                    if error_msg:
+                        error_messages.append(error_msg)
+                        failed_sources.append(source_id)
+                        try:
+                            self.router.record_request_result(source_id, success=False,
+                                                       response_time_ms=(time.time() - start_time) * 1000,
+                                                       error=error_msg)
+                        except Exception:
+                            pass
+                        self.logger.warning(error_msg + ",换下一源")
+                        continue
                     provider_info = {
                         'provider': source_id,
                         'plugin_info': adapter.get_plugin_info(),
-                        'extraction_time': datetime.now().isoformat()
+                        'extraction_time': datetime.now().isoformat(),
+                        '_standard_data': _standard,
                     }
 
                     failover_result = FailoverResult(
@@ -739,6 +821,27 @@ class TETDataPipeline:
         )
 
         return pd.DataFrame(), {}, failover_result
+
+    @staticmethod
+    def _non_kline_ok(df) -> bool:
+        """非K线交付门复用落库口径:全空行/完整度<50%/身份列空/重复多数拒。"""
+        try:
+            from core.asset_database_manager import AssetSeparatedDatabaseManager
+            ok, _ = AssetSeparatedDatabaseManager._non_kline_quality_gate(df)
+            return bool(ok)
+        except Exception:
+            return False
+
+    def _kline_quality_ok(self, df) -> bool:
+        try:
+            from core.data_quality_risk_manager import DataQualityRiskManager
+            mgr = getattr(self, '_quality_manager', None)
+            if mgr is None:
+                mgr = DataQualityRiskManager(); self._quality_manager = mgr
+            score = mgr.assess_quality(df, 'kline', {'source': 'tet_cache_gate', 'backfill': True}).get('quality_score')
+            return score is not None and float(score) >= 60.0
+        except Exception:
+            return False
 
     def _is_kline_quality_acceptable(self, df: pd.DataFrame) -> bool:
         """K线轻量质量门槛: 必需列 + OHLC 逻辑 + 有限正价。
@@ -913,9 +1016,9 @@ class TETDataPipeline:
                 standardized_data = self._apply_basic_mapping(raw_data, query)
 
             # 4. 应用数据质量检查（集成现有功能）
+            # 强制重算:插件自报 data_quality_score 不信任(全零数据自报0.99曾直通)
             quality_score = self._calculate_quality_score(standardized_data, query.data_type)
-            if 'data_quality_score' not in standardized_data.columns:
-                standardized_data['data_quality_score'] = quality_score
+            standardized_data['data_quality_score'] = quality_score
 
             # 5. 数据清洗
             standardized_data = self._clean_data(standardized_data)
@@ -928,7 +1031,7 @@ class TETDataPipeline:
 
         except Exception as e:
             self.logger.error(f"数据标准化失败: {e}")
-            # 降级到基础映射
+            # 降级到基础映射;基础映射再失败返回空,不 raw 直通冒充标准化
             return self._apply_basic_mapping(raw_data, query)
 
     def transform_asset_list_data(self, raw_data: pd.DataFrame,
@@ -1185,7 +1288,7 @@ class TETDataPipeline:
 
         except Exception as e:
             self.logger.error(f"基础映射失败: {e}")
-            return raw_data
+            return pd.DataFrame()
 
     def _standardize_data_types(self, data: pd.DataFrame, data_type: DataType) -> pd.DataFrame:
         """
@@ -1362,6 +1465,11 @@ class TETDataPipeline:
 
     def _set_to_cache(self, cache_key: str, data: StandardData) -> None:
         """设置缓存"""
+        try:
+            if isinstance(getattr(data, 'metadata', None), dict):
+                data.metadata.setdefault('cached_at', datetime.now().isoformat())
+        except Exception:
+            pass
         self._cache[cache_key] = (data, datetime.now())
 
     def _build_metadata(self, query: StandardQuery, raw_data: pd.DataFrame,

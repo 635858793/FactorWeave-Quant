@@ -127,7 +127,7 @@ class DataMissingManager:
             if cache_key in self.availability_cache:
                 cached_info = self.availability_cache[cache_key]
                 # 如果缓存未过期（5分钟内），直接返回
-                if (datetime.now() - cached_info.last_check).seconds < 300:
+                if (datetime.now() - cached_info.last_check).total_seconds() < 300:
                     return cached_info
 
             # 执行实际检查
@@ -300,7 +300,7 @@ class DataMissingManager:
             self.download_tasks[task_id] = task
 
             # 异步执行下载
-            self.executor.submit(self._execute_download_task, task_id)
+            task._future = self.executor.submit(self._execute_download_task, task_id)
 
             if logger:
                 logger.info(f"创建下载任务: {task_id}")
@@ -319,43 +319,36 @@ class DataMissingManager:
             if not task:
                 return
 
+            if task.status in ("cancelled", "cancelling"):
+                task.status = "cancelled"
+                return
             # 更新任务状态
             task.status = "running"
             task.started_at = datetime.now()
             self._notify_download_progress(task_id, 0.0, "开始下载")
 
-            # 模拟下载过程
-            for progress in [0.1, 0.3, 0.5, 0.7, 0.9, 1.0]:
-                if task.status != "running":  # 任务被取消
-                    return
-
-                task.progress = progress
-                self._notify_download_progress(task_id, progress, f"下载进度: {progress*100:.0f}%")
-
-                # 模拟下载时间
-                import time
-                time.sleep(1)
-
-            # 完成任务
-            task.status = "completed"
+            if task.status in ("cancelled", "cancelling"):
+                task.status = "cancelled"
+                task.completed_at = datetime.now()
+                return
+            # 未接真实下载链路: 不得模拟进度报 completed/清缓存
+            task.status = "failed"
+            task.error_message = "下载链路未接入, 未执行真实下载"
             task.completed_at = datetime.now()
-            task.progress = 1.0
-            self._notify_download_progress(task_id, 1.0, "下载完成")
-
-            # 清除相关缓存
-            cache_key = f"{task.symbol}_{task.asset_type.value}_{task.data_type.value}"
-            if cache_key in self.availability_cache:
-                del self.availability_cache[cache_key]
-
+            task.progress = 0.0
+            self._notify_download_progress(task_id, 0.0, "下载未接入, 未执行")
             if logger:
-                logger.info(f"下载任务完成: {task_id}")
+                logger.error(f"下载任务未接入真实链路: {task_id}")
+            return
 
         except Exception as e:
             if logger:
                 logger.error(f"执行下载任务失败: {e}")
 
             task = self.download_tasks.get(task_id)
-            if task:
+            if task and task.status in ("cancelled", "cancelling"):
+                task.status = "cancelled"
+            elif task:
                 task.status = "failed"
                 task.error_message = str(e)
                 task.completed_at = datetime.now()
@@ -378,12 +371,18 @@ class DataMissingManager:
         """取消下载任务"""
         try:
             task = self.download_tasks.get(task_id)
-            if task and task.status == "running":
+            if not task or task.status not in ("pending", "running"):
+                return False
+            _fut = getattr(task, "_future", None)
+            if _fut is not None and _fut.cancel():
+                task.status = "cancelled"  # 未开始, 已确认
+            elif task.status == "pending":
                 task.status = "cancelled"
-                if logger:
-                    logger.info(f"取消下载任务: {task_id}")
-                return True
-            return False
+            else:
+                task.status = "cancelling"  # 运行中未确认, 执行体落终态
+            if logger:
+                logger.info(f"取消下载任务({task.status}): {task_id}")
+            return True
         except Exception as e:
             if logger:
                 logger.error(f"取消下载任务失败: {e}")
@@ -418,16 +417,8 @@ class DataMissingManager:
     def get_plugin_availability(self) -> Dict[str, bool]:
         """获取插件可用性"""
         try:
-            # 这里应该查询实际的插件状态
-            # 为了演示，返回模拟结果
-            return {
-                "tongdaxin_stock_plugin": True,
-                "eastmoney_stock_plugin": True,
-                "sina_stock_plugin": False,  # 模拟插件未启用
-                "tencent_stock_plugin": True,
-                "binance_plugin": False,
-                "yahoo_finance_plugin": True
-            }
+            # 无真实探针: 返回空表示未知, 不编造可用性
+            return {}
         except Exception as e:
             if logger:
                 logger.error(f"获取插件可用性失败: {e}")
@@ -442,14 +433,14 @@ class DataMissingManager:
 
             suggestions = []
             for plugin in suggested_plugins:
-                is_available = plugin_status.get(plugin, False)
+                is_available = plugin_status.get(plugin)  # None=未知
                 suggestions.append({
                     'plugin_name': plugin,
                     'display_name': plugin.replace('_plugin', '').replace('_', ' ').title(),
                     'is_available': is_available,
                     'asset_types': self._get_plugin_asset_types(plugin),
                     'data_types': self._get_plugin_data_types(plugin),
-                    'priority': 1 if is_available else 0
+                    'priority': 1 if is_available else 0  # 未知不给优先
                 })
 
             # 按优先级排序
