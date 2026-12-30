@@ -398,18 +398,18 @@ class DeepOptimizationMonitor:
                     })
                     
                 else:
-                    # 默认AI指标
+                    # 无AI统计接口:不编造默认指标
                     metrics.update({
-                        'ai_recommendation_count': 3,
-                        'ai_confidence_score': 0.75,
-                        'ai_user_satisfaction': 0.70
+                        'ai_recommendation_count': 0,
+                        'ai_confidence_score': 0.0,
+                        'ai_user_satisfaction': 0.0
                     })
             else:
-                # 默认AI指标
+                # 无AI推荐器:不编造默认指标
                 metrics.update({
-                    'ai_recommendation_count': 2,
-                    'ai_confidence_score': 0.60,
-                    'ai_user_satisfaction': 0.65
+                    'ai_recommendation_count': 0,
+                    'ai_confidence_score': 0.0,
+                    'ai_user_satisfaction': 0.0
                 })
                 
         except Exception as e:

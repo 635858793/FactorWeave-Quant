@@ -24,7 +24,11 @@ class CryptoFundamentalData(FundamentalDataBase):
     """加密货币基本面数据类"""
 
     def __init__(self, symbol: str, data_date: date, raw_data: Dict[str, Any]):
-        super().__init__(symbol, data_date, raw_data, AssetType.CRYPTO)
+        super().__init__(asset_type='crypto', asset_code=symbol, raw_data=raw_data)
+        self.data_date = data_date
+        self._calculate_indicators()
+
+    def _calculate_indicators(self):
         self._initialize_indicators()
 
     def _initialize_indicators(self):
@@ -246,7 +250,7 @@ class CryptoFundamentalData(FundamentalDataBase):
         weighted_score = 0.0
 
         for indicator in self._indicators.values():
-            normalized_score = indicator.get_normalized_score()
+            normalized_score = indicator.get_normalized_value()
             weighted_score += normalized_score * indicator.weight
             total_weight += indicator.weight
 
@@ -332,7 +336,7 @@ class CryptoFundamentalData(FundamentalDataBase):
         for indicator_name in market_indicators:
             indicator = self.get_indicator(indicator_name)
             if indicator:
-                normalized_score = indicator.get_normalized_score()
+                normalized_score = indicator.get_normalized_value()
                 weighted_score += normalized_score * indicator.weight
                 total_weight += indicator.weight
 
@@ -347,7 +351,7 @@ class CryptoFundamentalData(FundamentalDataBase):
         for indicator_name in network_health_indicators:
             indicator = self.get_indicator(indicator_name)
             if indicator:
-                normalized_score = indicator.get_normalized_score()
+                normalized_score = indicator.get_normalized_value()
                 weighted_score += normalized_score * indicator.weight
                 total_weight += indicator.weight
 
@@ -362,7 +366,7 @@ class CryptoFundamentalData(FundamentalDataBase):
         for indicator_name in development_indicators:
             indicator = self.get_indicator(indicator_name)
             if indicator:
-                normalized_score = indicator.get_normalized_score()
+                normalized_score = indicator.get_normalized_value()
                 weighted_score += normalized_score * indicator.weight
                 total_weight += indicator.weight
 
@@ -372,19 +376,19 @@ class CryptoFundamentalData(FundamentalDataBase):
         """获取社区评分"""
         indicator = self.get_indicator("COMMUNITY_SCORE")
         if indicator:
-            return indicator.get_normalized_score()
+            return indicator.get_normalized_value()
         return 0.0
 
     def get_sentiment_score(self) -> float:
         """获取情绪评分"""
         indicator = self.get_indicator("SOCIAL_SENTIMENT")
         if indicator:
-            return indicator.get_normalized_score()
+            return indicator.get_normalized_value()
         return 0.0
 
     def get_growth_score(self) -> float:
         """获取增长评分"""
         indicator = self.get_indicator("NETWORK_GROWTH")
         if indicator:
-            return indicator.get_normalized_score()
+            return indicator.get_normalized_value()
         return 0.0

@@ -76,7 +76,7 @@ class AnomalyDetectionConfig:
     
     auto_repair_enabled: bool = True        # 启用自动修复
     max_repair_attempts: int = 3            # 最大修复尝试次数
-    repair_confidence_threshold: float = 0.8  # 修复置信度阈值
+    repair_confidence_threshold: float = 0.8  # 修复规则评分阈值(常数先验未校准,非概率;自动修复须可逆)
     
     learning_enabled: bool = True           # 启用学习
     model_update_interval: int = 3600       # 模型更新间隔（秒）
@@ -107,12 +107,14 @@ class RepairSuggestion:
     """修复建议"""
     suggestion_id: str
     action: RepairAction
-    confidence: float
+    confidence: float  # 规则先验评分，未校准非概率
     description: str
     parameters: Dict[str, Any] = field(default_factory=dict)
     expected_outcome: str = ""
     risk_level: str = "low"
     estimated_time: float = 0.0  # 预计修复时间（秒）
+    confidence_source: str = 'rule_prior_unvalidated'
+    confidence_calibrated: bool = False
 
 @dataclass
 class RepairResult:
@@ -949,7 +951,7 @@ class DataAnomalyDetector:
                     return None
                 
                 if best_suggestion.confidence < self.config.repair_confidence_threshold:
-                    logger.info(f"修复置信度不足: {best_suggestion.confidence} < {self.config.repair_confidence_threshold}")
+                    logger.info(f"修复规则评分不足: {best_suggestion.confidence} < {self.config.repair_confidence_threshold}")
                     return None
                 
                 # 执行修复
@@ -984,9 +986,11 @@ class DataAnomalyDetector:
             if not anomaly.repair_suggestions:
                 return None
             
-            # 过滤掉需要人工审核的建议（自动修复时）
-            auto_suggestions = [s for s in anomaly.repair_suggestions 
-                              if s.action not in [RepairAction.MANUAL_REVIEW, RepairAction.ALERT_ONLY]]
+            # 自动修复白名单：仅可逆低风险动作可自动执行；
+            # REMOVE/REPLACE/CORRECT 改数据不可逆，常数评分再高也须人工审核
+            auto_suggestions = [s for s in anomaly.repair_suggestions
+                              if s.action in (RepairAction.INTERPOLATE, RepairAction.IGNORE)
+                              and s.risk_level == 'low']
             
             if not auto_suggestions:
                 return None

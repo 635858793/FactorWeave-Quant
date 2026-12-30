@@ -1063,11 +1063,11 @@ class IntelligentModelSelector:
                 predictions.append(ModelPrediction(
                     model_type=model_selection.model_type,
                     prediction_value=0.0,
-                    confidence=model_selection.confidence,
+                    score=model_selection.stability_score,
                     timestamp=datetime.now(),
                     metadata={
                         'selection_weight': model_selection.weight,
-                        'selection_confidence': model_selection.confidence,
+                        'selection_stability_score': model_selection.stability_score,
                         'is_real': False,
                         'reason': 'no_feature_data'
                     }
@@ -1088,7 +1088,7 @@ class IntelligentModelSelector:
                     # 对齐样本不足: 明示无预测, 不以同行标签训练
                     predictions.append(ModelPrediction(
                         model_type=model_type, prediction_value=0.0,
-                        confidence=model_selection.confidence,
+                        score=model_selection.stability_score,
                         timestamp=datetime.now(),
                         metadata={'is_real': False,
                                   'reason': 'insufficient_aligned_samples'}))
@@ -1110,11 +1110,11 @@ class IntelligentModelSelector:
                 predictions.append(ModelPrediction(
                     model_type=model_type,
                     prediction_value=pred_value,
-                    confidence=model_selection.confidence,
+                    score=model_selection.stability_score,
                     timestamp=datetime.now(),
                     metadata={
                         'selection_weight': model_selection.weight,
-                        'selection_confidence': model_selection.confidence,
+                        'selection_stability_score': model_selection.stability_score,
                         'is_real': True,
                         'using_fallback': use_fallback
                     }
@@ -1131,11 +1131,11 @@ class IntelligentModelSelector:
                 predictions.append(ModelPrediction(
                     model_type=model_type,
                     prediction_value=0.0,
-                    confidence=model_selection.confidence,
+                    score=model_selection.stability_score,
                     timestamp=datetime.now(),
                     metadata={
                         'selection_weight': model_selection.weight,
-                        'selection_confidence': model_selection.confidence,
+                        'selection_stability_score': model_selection.stability_score,
                         'is_real': False,
                         'reason': f'prediction_error: {exc}'
                     }
@@ -1254,7 +1254,7 @@ class IntelligentModelSelector:
         }
         
         key_str = str(key_data)
-        return hashlib.md5(key_str.encode()).hexdigest()
+        return hashlib.md5(key_str.encode(), usedforsecurity=False).hexdigest()
     
     def _update_statistics(self, start_time: datetime, success: bool):
         """更新统计信息"""
@@ -1284,7 +1284,7 @@ class IntelligentModelSelector:
         for i, model_type in enumerate(fallback_models):
             selection = ModelSelection(
                 model_type=model_type,
-                confidence=0.5,
+                stability_score=0.0,
                 weight=0.5,
                 selection_reason="默认选择策略",
                 timestamp=datetime.now()
@@ -1458,7 +1458,10 @@ class IntelligentModelSelector:
                 # 融合引擎返回的对象
                 prediction_dict = {
                     'prediction': final_prediction.final_prediction,
-                    'confidence': final_prediction.confidence,
+                    'confidence': None,
+                    'score': final_prediction.score,
+                    'confidence_source': final_prediction.confidence_source,
+                    'confidence_calibrated': False,
                     'model_type': final_prediction.contributing_models[0] if final_prediction.contributing_models else 'ensemble',
                     'strategy': final_prediction.fusion_method,
                     'timestamp': final_prediction.timestamp,
@@ -1466,14 +1469,17 @@ class IntelligentModelSelector:
                         {
                             'model_type': p.model_type,
                             'prediction': p.prediction_value,
-                            'confidence': p.confidence
+                            'confidence': None,
+                            'score': p.score,
+                            'confidence_calibrated': False
                         }
                         for p in final_prediction.individual_predictions
                     ],
                     'selection_metadata': {
                         'selected_models': [s.model_type for s in selection_result.selected_models],
                         'market_state': selection_result.market_state.__dict__,
-                        'selection_confidence': np.mean([s.confidence for s in selection_result.selected_models]),
+                        'selection_stability_score': float(np.mean([s.stability_score for s in selection_result.selected_models])) if selection_result.selected_models else 0.0,
+                        'confidence_calibrated': False,
                         'processing_time_ms': (datetime.now() - start_time).total_seconds() * 1000
                     }
                 }
@@ -1484,7 +1490,8 @@ class IntelligentModelSelector:
                     'selection_metadata': {
                         'selected_models': [s.model_type for s in selection_result.selected_models],
                         'market_state': selection_result.market_state.__dict__,
-                        'selection_confidence': np.mean([s.confidence for s in selection_result.selected_models]),
+                        'selection_stability_score': float(np.mean([s.stability_score for s in selection_result.selected_models])) if selection_result.selected_models else 0.0,
+                        'confidence_calibrated': False,
                         'processing_time_ms': (datetime.now() - start_time).total_seconds() * 1000
                     }
                 })
@@ -1602,7 +1609,9 @@ class IntelligentModelSelector:
         logger.warning("AI预测引擎不可用，无法生成真实预测。返回空结果。")
         return {
             'prediction': None,
-            'confidence': 0.0,
+            'confidence': None,
+            'score': 0.0,
+            'confidence_calibrated': False,
             'model_type': 'none',
             'strategy': 'unavailable',
             'timestamp': datetime.now(),
@@ -1642,7 +1651,7 @@ class IntelligentModelSelector:
             )
             
             confidence_explanation = self._generate_confidence_explanation(
-                prediction_dict.get('confidence', 0.5),
+                prediction_dict.get('score') or 0.0,
                 prediction_dict.get('model_type', 'ensemble'),
                 selection_result.market_state
             )
@@ -1668,7 +1677,7 @@ class IntelligentModelSelector:
                     market_data
                 ),
                 'limitations': self._identify_limitations(
-                    prediction_dict.get('confidence', 0.5),
+                    prediction_dict.get('score') or 0.0,
                     processed_data
                 ),
                 'processing_time_ms': (datetime.now() - start_time).total_seconds() * 1000
@@ -1771,15 +1780,15 @@ class IntelligentModelSelector:
                                         model_type: str,
                                         market_state: MarketState) -> Dict[str, Any]:
         """
-        生成置信度说明
+        生成未校准评分说明
         
         Args:
-            confidence: 置信度值
+            confidence: 未校准评分数值
             model_type: 模型类型
             market_state: 市场状态
             
         Returns:
-            置信度说明字典
+            评分说明字典
         """
         try:
             trend_dir = self._safe_get_market_attr(market_state, 'trend_direction', '未知')
@@ -1787,7 +1796,7 @@ class IntelligentModelSelector:
                 level = 'very_high'
                 level_text = '非常高'
                 reason_parts = [
-                    f"模型置信度 {confidence:.2%} 处于较高水平",
+                    f"未校准评分 {confidence:.3f}（非概率） 处于较高水平",
                     f"基于{model_type}模型的稳定表现",
                     f"当前市场状态（{trend_dir}趋势）较为明确"
                 ]
@@ -1795,7 +1804,7 @@ class IntelligentModelSelector:
                 level = 'high'
                 level_text = '高'
                 reason_parts = [
-                    f"模型置信度 {confidence:.2%} 达到预期水平",
+                    f"未校准评分 {confidence:.3f}（非概率） 达到预期水平",
                     f"{model_type}模型在该场景下表现良好",
                     f"市场趋势（{trend_dir}）提供了有效的参考依据"
                 ]
@@ -1803,7 +1812,7 @@ class IntelligentModelSelector:
                 level = 'medium'
                 level_text = '中等'
                 reason_parts = [
-                    f"模型置信度 {confidence:.2%} 处于中等水平",
+                    f"未校准评分 {confidence:.3f}（非概率） 处于中等水平",
                     f"{model_type}模型的预测存在一定不确定性",
                     f"建议结合其他指标进行综合判断"
                 ]
@@ -1811,7 +1820,7 @@ class IntelligentModelSelector:
                 level = 'low'
                 level_text = '低'
                 reason_parts = [
-                    f"模型置信度 {confidence:.2%} 较低",
+                    f"未校准评分 {confidence:.3f}（非概率） 较低",
                     f"{model_type}模型对该类型数据的预测能力有限",
                     f"当前市场状态（{trend_dir}趋势）可能存在波动",
                     f"建议等待更多数据或使用其他模型进行验证"
@@ -1820,7 +1829,7 @@ class IntelligentModelSelector:
                 level = 'very_low'
                 level_text = '非常低'
                 reason_parts = [
-                    f"模型置信度 {confidence:.2%} 处于较低水平",
+                    f"未校准评分 {confidence:.3f}（非概率） 处于较低水平",
                     f"{model_type}模型的预测结果仅供参考",
                     f"当前市场环境复杂，建议谨慎决策",
                     f"强烈建议结合人工分析和其他信息源"
@@ -1841,12 +1850,14 @@ class IntelligentModelSelector:
             return {
                 'level': level,
                 'level_text': level_text,
-                'confidence': round(confidence, 3),
+                'confidence': None,
+                'score': round(confidence, 3),
+                'confidence_calibrated': False,
                 'reason': '；'.join(reason_parts)
             }
             
         except Exception as e:
-            logger.error(f"生成置信度说明失败: {e}")
+            logger.error(f"生成未校准评分说明失败: {e}")
             return {
                 'level': 'unknown',
                 'level_text': '未知',

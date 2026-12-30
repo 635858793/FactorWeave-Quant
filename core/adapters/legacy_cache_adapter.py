@@ -427,7 +427,7 @@ class AsyncIOManagerAdapter:
         import hashlib
         from pathlib import Path
         
-        cache_key = hashlib.md5(f"{file_path}:{dataset_name}".encode()).hexdigest()
+        cache_key = hashlib.md5(f"{file_path}:{dataset_name}".encode(), usedforsecurity=False).hexdigest()
         
         cached_data = self.get_cached_data(cache_key)
         if cached_data is not None:
@@ -475,7 +475,7 @@ class AsyncIOManagerAdapter:
                         del f[dataset_name]
                     f.create_dataset(dataset_name, data=data)
                 
-                cache_key = hashlib.md5(f"{file_path}:{dataset_name}".encode()).hexdigest()
+                cache_key = hashlib.md5(f"{file_path}:{dataset_name}".encode(), usedforsecurity=False).hexdigest()
                 self.cache_data(cache_key, data, ttl=3600)
                 self._stats['writes'] += 1
                 

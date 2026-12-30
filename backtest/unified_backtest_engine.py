@@ -1192,10 +1192,19 @@ class UnifiedBacktestEngine:
             if trade_state['position'] != 0:
                 trade_state['holding_periods'] += 1
 
-            # 检查止损止盈和最大持有期
-            exit_triggered, exit_reason = self._check_exit_conditions(
-                trade_state, current_price, stop_loss_pct, take_profit_pct, max_holding_periods
-            )
+            # 检查止损止盈和最大持有期 (台账 B7: 止损/止盈收盘触发
+            # 次 bar 成交, 与向量引擎同语义; 持有期已知同 bar)
+            _pending_exit = trade_state.get('pending_exit_reason')
+            if _pending_exit and trade_state['position'] != 0:
+                exit_triggered, exit_reason = True, _pending_exit
+                trade_state['pending_exit_reason'] = None
+            else:
+                exit_triggered, exit_reason = self._check_exit_conditions(
+                    trade_state, current_price, stop_loss_pct, take_profit_pct, max_holding_periods
+                )
+                if exit_triggered and exit_reason.startswith(('Stop Loss', 'Take Profit')):
+                    trade_state['pending_exit_reason'] = exit_reason
+                    exit_triggered, exit_reason = False, ''
 
             # 处理交易信号
             self._process_trading_signals(
@@ -1285,11 +1294,9 @@ class UnifiedBacktestEngine:
     def _check_exit_conditions(self, trade_state: Dict[str, Any], current_price: float,
                                stop_loss_pct: Optional[float], take_profit_pct: Optional[float],
                                max_holding_periods: Optional[int]) -> Tuple[bool, str]:
-        """检查退出条件. Stop/take semantics: triggered on this bar's
-        price_col (close) and filled the same bar at close±slippage.
-        Intraday gap-through-stop is not modelled; exit_reason is
-        labelled '(close)' so reports cannot present it as a real
-        intraday stop fill."""
+        """检查退出条件. Stop/take semantics (台账 B7): triggered on
+        this bar's price_col (close), filled NEXT bar (pending_exit_reason
+        carried by caller). Intraday gap-through-stop not modelled."""
         if trade_state['position'] == 0:
             return False, ''
 
@@ -1297,19 +1304,19 @@ class UnifiedBacktestEngine:
         if stop_loss_pct is not None:
             if (trade_state['position'] > 0 and
                     current_price <= trade_state['entry_price'] * (1 - stop_loss_pct)):
-                return True, 'Stop Loss (close)'
+                return True, 'Stop Loss (next-bar)'
             elif (trade_state['position'] < 0 and
                   current_price >= trade_state['entry_price'] * (1 + stop_loss_pct)):
-                return True, 'Stop Loss (close)'
+                return True, 'Stop Loss (next-bar)'
 
         # 止盈检查
         if take_profit_pct is not None:
             if (trade_state['position'] > 0 and
                     current_price >= trade_state['entry_price'] * (1 + take_profit_pct)):
-                return True, 'Take Profit (close)'
+                return True, 'Take Profit (next-bar)'
             elif (trade_state['position'] < 0 and
                   current_price <= trade_state['entry_price'] * (1 - take_profit_pct)):
-                return True, 'Take Profit (close)'
+                return True, 'Take Profit (next-bar)'
 
         # 最大持有期检查
         if max_holding_periods is not None and trade_state['holding_periods'] >= max_holding_periods:
@@ -1349,6 +1356,11 @@ class UnifiedBacktestEngine:
         # Q10: a fill cannot print outside TODAY's traded range. The
         # vwap/random models are seeded from yesterday's high/low and
         # could fill above today's high / below today's low.
+        # B7: fixed-slippage model must NOT be clamped -- clamping to
+        # [low,high] silently erases slippage exactly when close==high
+        # (buy) / close==low (sell), systematically optimistic.
+        if execution_model not in ('vwap', 'typical_price', 'random'):
+            return float(px)
         try:
             row = results.iloc[i]
             lo, hi = row.get('low'), row.get('high')
@@ -2476,6 +2488,17 @@ class PortfolioBacktestEngine:
         import math as _math
         if not portfolio_data:
             raise ValueError("portfolio_data 为空")
+        # B10: portfolio engine has no lot/T+1 accounting; intraday
+        # bars would allow same-day round trips. Fail closed.
+        for _sym, _df in portfolio_data.items():
+            try:
+                _days = pd.to_datetime(_df.index).normalize()
+            except Exception:
+                continue
+            if _days.duplicated().any():
+                raise ValueError(
+                    f"组合回测不支持日内K线({_sym}同日多根bar): "
+                    "无T+1批次账本, 请用日线数据")
         _unknown = set(weights) - set(portfolio_data)
         if _unknown:
             raise ValueError(f"weights 含 portfolio_data 外标的: {_unknown}")

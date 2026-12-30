@@ -350,14 +350,14 @@ class UnifiedTableNameGenerator:
         # 检查长度
         if len(table_name) > cls.MAX_TABLE_NAME_LENGTH:
             # 生成哈希后缀
-            hash_suffix = hashlib.md5(table_name.encode()).hexdigest()[:8]
+            hash_suffix = hashlib.md5(table_name.encode(), usedforsecurity=False).hexdigest()[:8]
             max_prefix_length = cls.MAX_TABLE_NAME_LENGTH - len(hash_suffix) - 1
             table_name = f"{table_name[:max_prefix_length]}_{hash_suffix}"
 
         # 确保表名有效
         if not re.match(r'^[a-zA-Z][a-zA-Z0-9_]*$', table_name):
             # 如果表名无效，使用哈希值
-            hash_name = hashlib.md5(table_name.encode()).hexdigest()
+            hash_name = hashlib.md5(table_name.encode(), usedforsecurity=False).hexdigest()
             table_name = f"table_{hash_name[:16]}"
 
         return table_name
@@ -367,7 +367,7 @@ class UnifiedTableNameGenerator:
         """生成缓存键"""
         key_parts = [str(arg) for arg in args if arg is not None]
         key_string = '|'.join(key_parts)
-        return hashlib.md5(key_string.encode()).hexdigest()
+        return hashlib.md5(key_string.encode(), usedforsecurity=False).hexdigest()
 
     @classmethod
     def clear_cache(cls):

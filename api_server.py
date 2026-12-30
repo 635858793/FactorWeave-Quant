@@ -159,6 +159,18 @@ def get_strategy_service():
         return None
 
 
+# 台账P11: 限流/并发上限为进程内计数, 多worker会按进程数翻倍失效。
+# 部署形态单worker(Dockerfile CMD无--workers); 显式多worker环境直接拒绝启动,
+# 防误扩后限流静默失效。真多worker需先把计数迁共享存储。
+for _w_env in ("WEB_CONCURRENCY", "UVICORN_WORKERS", "FACTOR_WORKERS"):
+    try:
+        if int(os.environ.get(_w_env, "1") or 1) > 1:
+            raise RuntimeError(
+                f"{_w_env}>1 不支持: 限流/并发计数为进程内状态,"
+                "多worker会翻倍失效; 先迁共享存储再扩")
+    except ValueError:
+        raise RuntimeError(f"{_w_env} 非整数: {os.environ.get(_w_env)!r}")
+
 _rate_limit_store = defaultdict(list)
 _rate_limit_lock = threading.Lock()
 
@@ -800,10 +812,9 @@ def ai_recommend_strategy(params: Dict[str, Any], request: Request):
             min_score = min(s.get('score', 0) for s in _scored.values())
             score_range = max_score - min_score
             
-            if score_range > 0:
-                confidence = (recommended_score - min_score) / score_range
-            else:
-                confidence = 0.5
+            # 相对分差不是校准概率:胜者恒1.0冒充置信度,改相对分
+            relative_score = (recommended_score - min_score) / score_range if score_range > 0 else 0.0
+            confidence = None
             
             # 生成推荐理由
             top_scores = sorted_strategies[:3]
@@ -828,7 +839,7 @@ def ai_recommend_strategy(params: Dict[str, Any], request: Request):
             
             reason = "，".join(reason_parts) + "。"
             
-            logger.info(f"推荐策略: {recommended}, 置信度: {confidence:.2f}")
+            logger.info(f"推荐策略: {recommended}, 相对分: {relative_score:.2f}")
         
         # 市场分析（简化版）
         market_condition = params.get('market_condition', 'unknown')
@@ -851,7 +862,8 @@ def ai_recommend_strategy(params: Dict[str, Any], request: Request):
         
         return {
             "recommended": recommended,
-            "confidence": round(confidence, 2),
+            "confidence": None, "confidence_calibrated": False,
+            "relative_score": round(relative_score, 2),
             "reason": reason,
             "market_analysis": market_analysis,
             "strategy_scores": strategy_scores,

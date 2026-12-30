@@ -54,73 +54,6 @@ class VectorizedBacktestEngine:
         self.logger = logger
 
     @staticmethod
-    @jit(nopython=True, cache=True, fastmath=True)
-    def _vectorized_backtest_core(prices: np.ndarray, signals: np.ndarray,
-                                  initial_capital: float, position_size: float,
-                                  commission_pct: float = DEFAULT_COST_MODEL.commission_pct,
-                                  slippage_pct: float = DEFAULT_COST_MODEL.slippage_pct,
-                                  min_commission: float = DEFAULT_COST_MODEL.min_commission,
-                                  stamp_tax_pct: float = DEFAULT_COST_MODEL.stamp_tax_pct,
-                                  transfer_fee_pct: float = DEFAULT_COST_MODEL.transfer_fee_pct,
-                                  allow_short: bool = DEFAULT_COST_MODEL.allow_short,
-                                  lot_size: float = float(DEFAULT_COST_MODEL.lot_size),
-                                  lot_step: float = float(DEFAULT_COST_MODEL.lot_size)) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """Legacy njit core. Costs mirror core.cost_model.CostModel exactly:
-        adverse slippage, min commission, sell-only stamp tax, transfer fee,
-        A-share no short opening unless allow_short."""
-        n = len(prices)
-        positions = np.zeros(n)
-        capital = np.zeros(n)
-        returns = np.zeros(n)
-        capital[0] = initial_capital
-        buy_day = -1
-        current_position = 0.0
-        current_capital = initial_capital
-        for i in range(1, n):
-            signal = signals[i-1]  # causal: signal from prior bar, execute this bar
-            price = prices[i]
-            if signal == 1 and current_position == 0:  # buy open
-                exec_price = price * (1.0 + slippage_pct)
-                budget = current_capital * position_size
-                shares = budget / (exec_price * (1.0 + commission_pct + transfer_fee_pct))
-                if shares * exec_price * commission_pct < min_commission:
-                    shares = (budget - min_commission) / (exec_price * (1.0 + transfer_fee_pct)) if budget > min_commission else 0.0
-                shares = (lot_size + np.floor((shares - lot_size) / lot_step) * lot_step) if (lot_size > 1 and shares >= lot_size) else (0.0 if lot_size > 1 else shares)
-                value = shares * exec_price
-                fee = (max(value * commission_pct, min_commission) + value * transfer_fee_pct) if shares > 0 else 0.0
-                current_position = shares
-                current_capital -= value + fee
-            elif signal == -1 and current_position > 0:  # sell close (stamp tax)
-                exec_price = price * (1.0 - slippage_pct)
-                value = current_position * exec_price
-                fee = max(value * commission_pct, min_commission) + value * (stamp_tax_pct + transfer_fee_pct)
-                current_capital += value - fee
-                current_position = 0.0
-            elif signal == -1 and current_position == 0 and allow_short:  # short open (sell side: stamp)
-                exec_price = price * (1.0 - slippage_pct)
-                budget = current_capital * position_size
-                shares = budget / (exec_price * (1.0 + commission_pct + stamp_tax_pct + transfer_fee_pct))
-                if shares * exec_price * commission_pct < min_commission:
-                    shares = (budget - min_commission) / (exec_price * (1.0 + stamp_tax_pct + transfer_fee_pct)) if budget > min_commission else 0.0
-                shares = (lot_size + np.floor((shares - lot_size) / lot_step) * lot_step) if (lot_size > 1 and shares >= lot_size) else (0.0 if lot_size > 1 else shares)
-                value = shares * exec_price
-                fee = (max(value * commission_pct, min_commission) + value * (stamp_tax_pct + transfer_fee_pct)) if shares > 0 else 0.0
-                current_position = -shares
-                current_capital += value - fee
-            elif signal == 1 and current_position < 0:  # cover (buy side: no stamp)
-                exec_price = price * (1.0 + slippage_pct)
-                value = abs(current_position) * exec_price
-                fee = max(value * commission_pct, min_commission) + value * transfer_fee_pct
-                current_capital -= value + fee
-                current_position = 0.0
-            positions[i] = current_position
-            capital[i] = current_capital + current_position * price
-            if capital[i-1] != 0:
-                returns[i] = (capital[i] - capital[i-1]) / capital[i-1]
-        return positions, capital, returns
-
-
-    @staticmethod
     @njit(cache=True)  # no fastmath: NaN limit checks
     def _core_state(prices, signals, can_buy, can_sell, bar_day,
                     init_cash, init_position, init_buy_day,
@@ -365,6 +298,7 @@ class VectorizedBacktestEngine:
         buy_day = -1
         pending = 0.0  # R5: blocked signal carried (mirror _core_state)
         pending_risk_exit = False  # R5: blocked stop/take/holding exit intent
+        pending_risk_reason = 0  # 台账 B7: 止损/止盈收盘触发, 次 bar 成交
         use_stop_loss = stop_loss_pct >= 0
         use_take_profit = take_profit_pct >= 0
         use_max_holding = max_holding_periods >= 0
@@ -384,12 +318,24 @@ class VectorizedBacktestEngine:
                 holding_days = 0
                 holding_periods[i] = 0
             # risk exits (sell long = stamp side; cover short = buy side)
-            _risk_long = current_position > 0 and ((use_stop_loss and price <= entry_price * (1 - stop_loss_pct)) or \
-                   (use_take_profit and price >= entry_price * (1 + take_profit_pct)) or \
-                   (use_max_holding and holding_days >= max_holding_periods) or pending_risk_exit)
-            if _risk_long:
+            _trig_long = current_position > 0 and ((use_stop_loss and price <= entry_price * (1 - stop_loss_pct)) or \
+                   (use_take_profit and price >= entry_price * (1 + take_profit_pct)))
+            _just_triggered = False
+            _trig_short = current_position < 0 and ((use_stop_loss and price >= entry_price * (1 + stop_loss_pct)) or \
+                   (use_take_profit and price <= entry_price * (1 - take_profit_pct)))
+            if _trig_short and not pending_risk_exit:
+                pending_risk_exit = True
+                pending_risk_reason = 1 if (use_stop_loss and price >= entry_price * (1 + stop_loss_pct)) else 2
+                _just_triggered = True
+            if _trig_long and not pending_risk_exit:
+                # 收盘价触发只能次 bar 成交, 同 bar 收盘成交是假成交
+                pending_risk_exit = True
+                pending_risk_reason = 1 if (use_stop_loss and price <= entry_price * (1 - stop_loss_pct)) else 2
+                _just_triggered = True
+            _risk_long = current_position > 0 and ((use_max_holding and holding_days >= max_holding_periods) or pending_risk_exit) and not _just_triggered
+            if _risk_long and (pending_risk_reason != 0 or (use_max_holding and holding_days >= max_holding_periods)):
                 if (can_sell is None or can_sell[i]) and (bar_day is None or bar_day[i] > buy_day):
-                    exit_reason = 1 if (use_stop_loss and price <= entry_price * (1 - stop_loss_pct)) else (2 if (use_take_profit and price >= entry_price * (1 + take_profit_pct)) else 3)
+                    exit_reason = pending_risk_reason if pending_risk_reason != 0 else 3
                     exec_price = price * (1.0 - slippage_pct)
                     if limit_down is not None and limit_down[i] == limit_down[i] and exec_price < limit_down[i]:
                         # slippage crosses limit-down: no fill, exit
@@ -403,13 +349,12 @@ class VectorizedBacktestEngine:
                         current_capital += value - fee
                         current_position = 0.0
                         pending_risk_exit = False
+                        pending_risk_reason = 0
                 else:
                     pending_risk_exit = True  # R5: 跌停挡住止损,意图不消失
-            elif current_position < 0 and ((use_stop_loss and price >= entry_price * (1 + stop_loss_pct)) or \
-                   (use_take_profit and price <= entry_price * (1 - take_profit_pct)) or \
-                   (use_max_holding and holding_days >= max_holding_periods) or pending_risk_exit):
+            elif current_position < 0 and ((use_max_holding and holding_days >= max_holding_periods) or pending_risk_exit) and not _just_triggered:
                 if (can_buy is None or can_buy[i]) and (bar_day is None or bar_day[i] > buy_day):
-                    exit_reason = 1 if (use_stop_loss and price >= entry_price * (1 + stop_loss_pct)) else (2 if (use_take_profit and price <= entry_price * (1 - take_profit_pct)) else 3)
+                    exit_reason = pending_risk_reason if pending_risk_reason != 0 else 3
                     exec_price = price * (1.0 + slippage_pct)
                     if limit_up is not None and limit_up[i] == limit_up[i] and exec_price > limit_up[i]:
                         pending_risk_exit = True
@@ -420,6 +365,7 @@ class VectorizedBacktestEngine:
                         current_capital -= value + fee
                         current_position = 0.0
                         pending_risk_exit = False
+                        pending_risk_reason = 0
                 else:
                     pending_risk_exit = True
             # signal exits (previously a -1 signal never closed a long here;
@@ -434,6 +380,8 @@ class VectorizedBacktestEngine:
                     fee = max(value * commission_pct, min_commission) + value * (_st + transfer_fee_pct)
                     current_capital += value - fee
                     current_position = 0.0
+                    pending_risk_exit = False
+                    pending_risk_reason = 0
                     exit_reason = 4
             elif current_position < 0 and signal == 1 and (can_buy is None or can_buy[i]) and (bar_day is None or bar_day[i] > buy_day):
                 exec_price = price * (1.0 + slippage_pct)
@@ -444,6 +392,8 @@ class VectorizedBacktestEngine:
                     fee = max(value * commission_pct, min_commission) + value * transfer_fee_pct
                     current_capital -= value + fee
                     current_position = 0.0
+                    pending_risk_exit = False
+                    pending_risk_reason = 0
                     exit_reason = 4
             elif current_position == 0 and exit_reason == 0:  # one txn/bar: no same-bar re-entry after any exit
                 if signal == 1 and (can_buy is None or can_buy[i]):
@@ -569,15 +519,14 @@ class VectorizedBacktestEngine:
             result['exit_reason'] = exit_reasons
             result['holding_periods'] = holding_periods
             result['cumulative_returns'] = np.cumprod(1.0 + returns) - 1.0
-            # Stop/take semantics: triggered AND filled on the same
-            # bar's close (price_col). Intraday gaps through the stop
-            # are NOT modelled; fills can be optimistic vs a real
-            # stop order. Labelled, not hidden.
+            # Stop/take semantics (台账 B7): close-triggered, filled
+            # NEXT bar at its price_col. Intraday gaps through the
+            # stop are NOT modelled. Labelled, not hidden.
             result.attrs['stop_semantics'] = (
-                'close-triggered close-fill; intraday gap-through-stop '
+                'close-triggered next-bar-fill; intraday gap-through-stop '
                 'not modelled')
             result.attrs['exit_reason_legend'] = {
-                0: 'none', 1: 'stop_loss(close)', 2: 'take_profit(close)',
+                0: 'none', 1: 'stop_loss(next-bar)', 2: 'take_profit(next-bar)',
                 3: 'max_holding', 4: 'signal'}
 
             return result

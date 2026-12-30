@@ -304,7 +304,7 @@ class AsyncIOManager:
 
     def _generate_cache_key(self, identifier: str) -> str:
         """生成缓存键"""
-        return hashlib.md5(identifier.encode()).hexdigest()
+        return hashlib.md5(identifier.encode(), usedforsecurity=False).hexdigest()
 
     def _get_from_cache(self, key: str) -> Optional[Any]:
         """从缓存获取数据"""

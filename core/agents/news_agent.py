@@ -209,7 +209,7 @@ class NewsAnalysisAgent(BaseService):
                     publish_time=datetime.now(),
                     news_type=NewsType.MARKET_NEWS,
                     impact_level=impact,
-                    confidence=0.9,
+                    confidence=0.0,  # 价格代理非新闻,方向置信未实测
                     keywords=["行情", "涨跌", stock_code],
                     source_type='price_proxy'
                 ))

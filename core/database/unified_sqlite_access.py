@@ -49,6 +49,8 @@ class UnifiedSQLiteAccess:
         # "file is not a database" 拖崩下载面板。检测文件头, 非 SQLite
         # 则隔离改名保留数据, 再新建真正的 SQLite 文件。
         import os
+        if not db_path or not str(db_path).strip():
+            raise ValueError("数据库路径为空，拒绝创建 SQLite 访问实例")
         if db_path != ":memory:":
             parent = os.path.dirname(os.path.abspath(db_path))
             os.makedirs(parent, exist_ok=True)

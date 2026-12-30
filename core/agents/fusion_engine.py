@@ -39,9 +39,11 @@ class AgentSignal:
     agent_name: str
     signal_type: str
     signal_value: float  # -1 to 1, 负值看跌，正值看涨
-    confidence: float    # 0 to 1
+    confidence: float    # 规则先验未校准评分 0-1，非概率
     timestamp: datetime
     metadata: Dict[str, Any] = field(default_factory=dict)
+    confidence_source: str = 'agent_rule_prior_uncalibrated'
+    confidence_calibrated: bool = False
 
 @dataclass
 class FusionResult:
@@ -50,13 +52,17 @@ class FusionResult:
     fusion_time: datetime
     final_signal: float           # 综合信号强度
     signal_strength: SignalStrength
-    confidence: float            # 综合置信度
+    score: float                 # 未校准综合评分/投票份额，非概率
     agent_signals: List[AgentSignal]
     strategy_used: FusionStrategy
     consensus_level: float       # 一致性水平
     conflict_resolution: Dict[str, Any]
     recommendations: List[str]
     risk_warning: Optional[str] = None
+    confidence: Any = None
+    vote_share: Any = None
+    confidence_source: str = 'agent_rule_prior_mean_uncalibrated'
+    confidence_calibrated: bool = False
 
 class SignalFusionEngine:
     """信号融合引擎"""
@@ -205,10 +211,10 @@ class SignalFusionEngine:
     def _normalize_agent_output(self, agent_name: str, output: dict) -> dict:
         """标准化不同agent的输出键名"""
         key_mapping = {
-            "sentiment": {"sentiment": "signal_type", "score": "confidence"},
-            "news": {"sentiment": "signal_type", "score": "confidence"},
-            "technical": {"signal": "signal_type", "strength": "confidence"},
-            "risk": {"risk_score": "signal_type", "risk_level": "confidence"},
+            "sentiment": {"sentiment": "signal_type", "score": "score"},
+            "news": {"sentiment": "signal_type", "score": "score"},
+            "technical": {"signal": "signal_type", "strength": "score"},
+            "risk": {"risk_score": "signal_type", "risk_level": "score"},
         }
         mapping = key_mapping.get(agent_name, {})
         return {mapping.get(k, k): v for k, v in output.items()}
@@ -238,12 +244,12 @@ class SignalFusionEngine:
                     key_themes = getattr(sentiment_data, 'key_themes', [])
                 elif isinstance(sentiment_data, dict):
                     sentiment_score = sentiment_data.get('sentiment_score', 0.0)
-                    sentiment_confidence = sentiment_data.get('confidence', 0.5)
+                    sentiment_confidence = sentiment_data.get('confidence', 0.0)  # 缺失不编造
                     news_count = sentiment_data.get('news_count', sentiment_data.get('source_count', 0))
                     key_themes = sentiment_data.get('key_themes', sentiment_data.get('keyword_analysis', []))
                 else:
                     sentiment_score = 0.0
-                    sentiment_confidence = 0.5
+                    sentiment_confidence = 0.0  # 无数据不编造置信度
                     news_count = 0
                     key_themes = []
 
@@ -287,12 +293,12 @@ class SignalFusionEngine:
                     impact_analysis = getattr(news_data, 'impact_analysis', [])
                 elif isinstance(news_data, dict):
                     news_sentiment = news_data.get('sentiment_score', 0.0)
-                    news_confidence = news_data.get('confidence', 0.5)
+                    news_confidence = news_data.get('confidence', 0.0)  # 缺失不编造
                     news_count = news_data.get('news_count', 0)
                     impact_analysis = news_data.get('impact_analysis', [])
                 else:
                     news_sentiment = 0.0
-                    news_confidence = 0.5
+                    news_confidence = 0.0  # 无数据不编造置信度
                     news_count = 0
                     impact_analysis = []
 
@@ -329,13 +335,13 @@ class SignalFusionEngine:
                     tech_signal_value = tech_data.get('signal_value', tech_data.get('overall_signal', 0.0))
                     if isinstance(tech_signal_value, str):
                         tech_signal_value = 0.0
-                    tech_confidence = tech_data.get('confidence', 0.5)
+                    tech_confidence = tech_data.get('confidence', 0.0)  # 缺失不编造
                     trend_direction = tech_data.get('trend_direction', 'unknown')
                     indicators_count = tech_data.get('indicators_count', 0)
                     patterns_count = tech_data.get('patterns_count', 0)
                 else:
                     tech_signal_value = 0.0
-                    tech_confidence = 0.5
+                    tech_confidence = 0.0  # 无数据不编造置信度
                     trend_direction = 'unknown'
                     indicators_count = 0
                     patterns_count = 0
@@ -377,13 +383,13 @@ class SignalFusionEngine:
                     risk_level_str = risk_data.get('risk_level', 'MEDIUM')
                     risk_level_enum = getattr(RiskLevel, risk_level_str.upper(), RiskLevel.MEDIUM)
                     risk_signal_value = self._risk_level_to_signal(risk_level_enum)
-                    risk_confidence = risk_data.get('confidence', 0.5)
+                    risk_confidence = risk_data.get('confidence', 0.0)  # 缺失不编造
                     risk_score = risk_data.get('risk_score', 50.0)
                     risk_level = risk_level_str
                     alerts_count = risk_data.get('alerts_count', len(risk_data.get('risk_alerts', [])))
                 else:
                     risk_signal_value = 0.0
-                    risk_confidence = 0.5
+                    risk_confidence = 0.0  # 无数据不编造置信度
                     risk_score = 50.0
                     risk_level = 'MEDIUM'
                     alerts_count = 0
@@ -471,7 +477,7 @@ class SignalFusionEngine:
                 fusion_time=datetime.now(),
                 final_signal=final_signal,
                 signal_strength=self._determine_signal_strength(final_signal),
-                confidence=confidence,
+                score=confidence,
                 agent_signals=agent_signals,
                 strategy_used=FusionStrategy.ADAPTIVE,
                 consensus_level=consensus["level"],
@@ -509,7 +515,7 @@ class SignalFusionEngine:
                 fusion_time=datetime.now(),
                 final_signal=final_signal,
                 signal_strength=self._determine_signal_strength(final_signal),
-                confidence=confidence,
+                score=confidence,
                 agent_signals=agent_signals,
                 strategy_used=FusionStrategy.WEIGHTED_AVERAGE,
                 consensus_level=consensus["level"],
@@ -549,8 +555,8 @@ class SignalFusionEngine:
             else:
                 final_signal = 0.0
             
-            # 计算置信度
-            confidence = max(votes.values()) / total_confidence if total_confidence > 0 else 0.5
+            # 投票份额（非置信度）
+            confidence = max(votes.values()) / total_confidence if total_confidence > 0 else 0.0  # 无投票不编造
             
             # 计算一致性
             consensus = self._calculate_consensus(agent_signals)
@@ -566,7 +572,9 @@ class SignalFusionEngine:
                 fusion_time=datetime.now(),
                 final_signal=final_signal,
                 signal_strength=self._determine_signal_strength(final_signal),
-                confidence=confidence,
+                score=confidence,
+                vote_share=confidence,
+                confidence_source='vote_share_uncalibrated',
                 agent_signals=agent_signals,
                 strategy_used=FusionStrategy.VOTING,
                 consensus_level=consensus["level"],
@@ -613,7 +621,7 @@ class SignalFusionEngine:
                 fusion_time=datetime.now(),
                 final_signal=final_signal,
                 signal_strength=self._determine_signal_strength(final_signal),
-                confidence=confidence,
+                score=confidence,
                 agent_signals=agent_signals,
                 strategy_used=FusionStrategy.CONFIDENCE_BASED,
                 consensus_level=consensus["level"],
@@ -661,7 +669,7 @@ class SignalFusionEngine:
                 fusion_time=datetime.now(),
                 final_signal=final_signal,
                 signal_strength=self._determine_signal_strength(final_signal),
-                confidence=confidence,
+                score=confidence,
                 agent_signals=agent_signals,
                 strategy_used=FusionStrategy.CONSERVATIVE,
                 consensus_level=consensus["level"],
@@ -711,7 +719,7 @@ class SignalFusionEngine:
         """计算信号一致性"""
         try:
             if len(agent_signals) < 2:
-                return {"level": 1.0, "agreement": "complete"}
+                return {"level": 0.0, "agreement": "unknown_single"}  # 单信号无一致性证据
             
             signals = [s.signal_value for s in agent_signals]
             
@@ -738,7 +746,7 @@ class SignalFusionEngine:
             
         except Exception as e:
             logger.error(f"计算一致性失败: {str(e)}")
-            return {"level": 0.5, "agreement": "medium", "signal_std": 0.5, "signal_range": 1.0}
+            return {"level": 0.0, "agreement": "unknown", "signal_std": None, "signal_range": None}
 
     def _resolve_conflicts(self, agent_signals: List[AgentSignal]) -> Dict[str, Any]:
         """解决信号冲突"""

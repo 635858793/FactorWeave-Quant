@@ -40,8 +40,10 @@ class TechnicalIndicator:
     name: str
     value: float
     signal: TechnicalSignal
-    confidence: float
+    confidence: float  # 规则先验分数,非校准概率
     description: str
+    confidence_source: str = 'rule_prior_unvalidated'
+    confidence_calibrated: bool = False
 
 @dataclass
 class ChartPattern:
@@ -49,8 +51,10 @@ class ChartPattern:
     pattern_type: str
     pattern_name: str
     signal: TechnicalSignal
-    confidence: float
+    confidence: float  # 规则先验分数,非校准概率
     target_price: Optional[float] = None
+    confidence_source: str = 'rule_prior_unvalidated'
+    confidence_calibrated: bool = False
     stop_loss: Optional[float] = None
 
 @dataclass
@@ -66,7 +70,9 @@ class TechnicalAnalysisResult:
     support_resistance_levels: Dict[str, float]
     volume_analysis: Dict[str, Any]
     recommendations: List[str]
-    confidence: float
+    confidence: float  # 未校准规则评分均值，非概率
+    confidence_source: str = 'rule_prior_unvalidated'
+    confidence_calibrated: bool = False
 
 class TechnicalAnalysisAgent(BaseService):
     """技术分析Agent"""
@@ -948,7 +954,7 @@ class TechnicalAnalysisAgent(BaseService):
         """计算置信度"""
         try:
             if not indicators:
-                return 0.5
+                return 0.0  # 无指标不得编造中等置信
             
             # 基于指标置信度
             indicator_confidence = np.mean([ind.confidence for ind in indicators])
@@ -963,7 +969,7 @@ class TechnicalAnalysisAgent(BaseService):
             
         except Exception as e:
             logger.error(f"计算置信度失败: {str(e)}")
-            return 0.5
+            return 0.0
 
     def _update_processing_stats(self, processing_time: float):
         """更新处理统计"""

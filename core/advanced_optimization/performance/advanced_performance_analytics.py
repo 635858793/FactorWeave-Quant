@@ -267,9 +267,10 @@ class TrendPredictor:
             predicted_values=predicted_values.tolist(),
             confidence_intervals=confidence_intervals,
             trend_direction=trend_dir,
-            change_probability=0.8,  # 多项式模型一般有较高置信度
+            # 拟合优度R2(样本内),非预测准确率实测
+            change_probability=float(max(0.0, min(1.0, 1 - residual / (np.sum((y - np.mean(y)) ** 2) + 1e-8)))),
             risk_level=abs(trend_slope) / (np.mean(values) + 1e-8),
-            forecast_accuracy=0.7
+            forecast_accuracy=float(max(0.0, min(1.0, 1 - residual / (np.sum((y - np.mean(y)) ** 2) + 1e-8))))
         )
     
     def _exponential_prediction(self, metric_name: str, values: List[float], 
@@ -346,9 +347,9 @@ class TrendPredictor:
             predicted_values=predicted_values,
             confidence_intervals=confidence_intervals,
             trend_direction=trend_dir,
-            change_probability=0.75,
-            risk_level=0.5,  # 季节性预测中等风险
-            forecast_accuracy=0.6
+            change_probability=0.0,  # 未实测,不编造
+            risk_level=float(np.std(values) / (abs(np.mean(values)) + 1e-8)),
+            forecast_accuracy=0.0  # 未回测验证
         )
     
     def _moving_average_prediction(self, metric_name: str, values: List[float], 
@@ -373,9 +374,9 @@ class TrendPredictor:
             predicted_values=predicted_values,
             confidence_intervals=confidence_intervals,
             trend_direction=TrendDirection.STABLE,
-            change_probability=0.3,
-            risk_level=0.2,
-            forecast_accuracy=0.4
+            change_probability=0.0,  # 未实测,不编造
+            risk_level=float(std_dev / (abs(recent_avg) + 1e-8)),
+            forecast_accuracy=0.0  # 未回测验证
         )
     
     def _detect_cyclical_period(self, values: List[float]) -> float:
@@ -540,7 +541,7 @@ class BottleneckAnalyzer:
             return BottleneckAnalysis(
                 bottleneck_type=BottleneckType.MEMORY_BOUND,
                 severity=min(1.0, severity_score),
-                confidence=0.85,
+                confidence=min(0.95, severity_score),  # 严重度派生分数,非校准概率
                 affected_metrics=["system_memory_usage", "memory_leak_detection", "memory_fragmentation"],
                 description=f"内存使用压力较大，当前平均: {avg_memory_usage:.2%}",
                 root_causes=[
@@ -618,7 +619,7 @@ class BottleneckAnalyzer:
             return BottleneckAnalysis(
                 bottleneck_type=BottleneckType.THREADING_BOUND,
                 severity=min(1.0, severity_score),
-                confidence=0.75,
+                confidence=min(0.95, severity_score),  # 严重度派生分数,非校准概率
                 affected_metrics=["thread_count", "cpu_utilization", "deadlock_risk", "context_switches"],
                 description=f"线程管理问题，线程数: {avg_thread_count:.0f}, 死锁风险: {avg_deadlock_risk:.2f}",
                 root_causes=[
@@ -670,7 +671,7 @@ class BottleneckAnalyzer:
             return BottleneckAnalysis(
                 bottleneck_type=BottleneckType.CPU_BOUND,
                 severity=min(1.0, severity_score),
-                confidence=0.8,
+                confidence=min(0.95, severity_score),  # 严重度派生分数,非校准概率
                 affected_metrics=["cpu_utilization"],
                 description=f"CPU使用率过高，当前平均: {avg_cpu_util:.2%}",
                 root_causes=[
@@ -728,7 +729,7 @@ class BottleneckAnalyzer:
             return BottleneckAnalysis(
                 bottleneck_type=BottleneckType.RENDERING_BOUND,
                 severity=min(1.0, severity_score),
-                confidence=0.85,
+                confidence=min(0.95, severity_score),  # 严重度派生分数,非校准概率
                 affected_metrics=["rendering_fps", "rendering_latency"],
                 description=f"渲染性能问题，FPS: {np.mean(fps_values):.1f}" if fps_values else "渲染指标异常",
                 root_causes=[
@@ -780,7 +781,7 @@ class BottleneckAnalyzer:
             return BottleneckAnalysis(
                 bottleneck_type=BottleneckType.CPU_BOUND,  # 通用类型
                 severity=max(0.3, 1.0 - avg_performance),
-                confidence=0.7,
+                confidence=min(0.95, severity_score),  # 严重度派生分数,非校准概率
                 affected_metrics=["overall_performance_score"],
                 description=f"整体性能下降，平均评分: {avg_performance:.2f}",
                 root_causes=root_causes,
@@ -1099,7 +1100,7 @@ class PerformancePatternAnalyzer:
             
             # 确定主要模式
             pattern_type = PerformancePattern.STABLE
-            confidence = 0.5
+            confidence = 0.0  # 无模式证据不给默认置信
             
             if cyclical_strength > 0.3:
                 pattern_type = PerformancePattern.CYCLIC

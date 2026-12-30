@@ -443,7 +443,16 @@ class MainWindowCoordinator(BaseCoordinator):
             self._main_window.setMenuBar(menu_bar)
             self._menu_bar = menu_bar
 
-            logger.info("Menu bar (MainMenuBar) setup completed")
+            _fails = getattr(menu_bar, 'build_failures', [])
+            if _fails:
+                logger.warning(f"Menu bar setup 部分失败: {_fails}")
+                try:
+                    self._main_window.statusBar().showMessage(
+                        f"菜单部分加载失败（{len(_fails)}项），详见日志", 10000)
+                except Exception:
+                    pass
+            else:
+                logger.info("Menu bar (MainMenuBar) setup completed")
 
         except Exception as e:
             logger.error(f"Failed to setup menu bar: {e}")
@@ -470,7 +479,16 @@ class MainWindowCoordinator(BaseCoordinator):
             main_window.addToolBar(toolbar)
             self._toolbar = toolbar
 
-            logger.info("ToolBar setup completed")
+            _fails = getattr(toolbar, 'build_failures', [])
+            if _fails:
+                logger.warning(f"ToolBar setup 部分失败: {_fails}")
+                try:
+                    main_window.statusBar().showMessage(
+                        f"工具栏部分加载失败（{len(_fails)}项），详见日志", 10000)
+                except Exception:
+                    pass
+            else:
+                logger.info("ToolBar setup completed")
         except Exception as e:
             logger.error(f"Failed to setup toolbar: {e}")
 
@@ -755,8 +773,10 @@ class MainWindowCoordinator(BaseCoordinator):
     def _on_refresh(self) -> None:
         """刷新数据 - 代理到 PanelCoordinator"""
         try:
-            self._panel_coordinator.refresh_panel_data('left')
-            self.show_message("数据已刷新")
+            if self._panel_coordinator.refresh_panel_data('left'):
+                self.show_message("数据已刷新")
+            else:
+                self.show_message("刷新失败:左面板不存在或不支持刷新")
             logger.info("Data refreshed")
 
         except Exception as e:
@@ -859,10 +879,15 @@ class MainWindowCoordinator(BaseCoordinator):
     def _on_settings_applied(self, settings: dict) -> None:
         """处理设置应用事件"""
         try:
-            # 保存设置到配置服务
-            if self._config_service:
-                for key, value in settings.items():
-                    self._config_service.set(key, value)
+            # 保存设置到配置服务:逐键查落盘结果,失败不报已保存
+            if not self._config_service:
+                self.show_message("设置未保存:配置服务不可用")
+                return
+            failed_keys = [k for k, v in settings.items()
+                           if self._config_service.set(k, v) is False]
+            if failed_keys:
+                self.show_message(f"设置保存失败: {', '.join(failed_keys)}")
+                return
 
             # 应用相关设置
             if 'font_size' in settings:
@@ -1768,8 +1793,9 @@ FactorWeave-Quant  {_ver}
             show_user_error(self._main_window, "错误", e, context='打开批量质量检查对话框失败:', level='critical')
 
     # 缓存管理方法
-    def _do_clear_data_cache(self) -> None:
+    def _do_clear_data_cache(self) -> tuple:
         """执行清理数据缓存（无确认，供 _on_clear_data_cache / _on_clear_all_cache 复用）"""
+        cleared, failed = 0, 0
         try:
             # 清理统一缓存服务
             try:
@@ -1780,18 +1806,22 @@ FactorWeave-Quant  {_ver}
                     for ns in namespaces:
                         cache_service.clear_namespace(ns)
                     logger.info("统一缓存已清理")
+                    cleared += 1
             except Exception as e:
                 logger.warning(f"清理统一缓存失败: {e}")
+                failed += 1
 
             # 获取股票服务
             stock_service = self.service_container.get_service(StockService)
             if stock_service:
                 stock_service.clear_cache('data')
+                cleared += 1
 
             # 获取图表服务
             chart_service = self.service_container.get_service(ChartService)
             if chart_service:
                 chart_service.clear_cache()
+                cleared += 1
 
             # 获取分析服务
             analysis_service = self.service_container.get_service(
@@ -1800,26 +1830,28 @@ FactorWeave-Quant  {_ver}
             # 继承 BaseService)，无 clear_cache 方法，加防御避免 AttributeError 假失败
             if analysis_service and hasattr(analysis_service, 'clear_cache'):
                 analysis_service.clear_cache()
+                cleared += 1
 
             logger.info("Data cache cleared")
+            return cleared, failed
         except Exception as e:
             logger.error(f"Failed to clear data cache: {e}")
             raise
 
-    def _do_clear_negative_cache(self) -> None:
+    def _do_clear_negative_cache(self) -> tuple:
         """执行清理负缓存（无确认，供 _on_clear_negative_cache / _on_clear_all_cache 复用）"""
+        cleared = 0
         try:
-            # 获取股票服务
             stock_service = self.service_container.get_service(StockService)
             if stock_service:
                 stock_service.clear_cache('negative')
-
-            # 清理左侧面板的负缓存
+                cleared += 1
             left_panel = self._panels.get('left')
             if left_panel and hasattr(left_panel, '_no_data_cache'):
                 left_panel._no_data_cache.clear()
-
+                cleared += 1
             logger.info("Negative cache cleared")
+            return cleared, 0
         except Exception as e:
             logger.error(f"Failed to clear negative cache: {e}")
             raise
@@ -1833,8 +1865,10 @@ FactorWeave-Quant  {_ver}
         if reply != QMessageBox.Yes:
             return
         try:
-            self._do_clear_data_cache()
-            QMessageBox.information(self._main_window, "成功", "数据缓存已清理")
+            cleared, failed = self._do_clear_data_cache()
+            QMessageBox.information(self._main_window, "清理结果",
+                f"数据缓存已清理 {cleared} 项" + (f",{failed} 项失败" if failed else "")
+                + ("(无可清理服务接入)" if cleared == 0 else ""))
         except Exception as e:
             show_user_error(self._main_window, "错误", e, context='清理数据缓存失败:', level='critical')
 
@@ -1847,8 +1881,9 @@ FactorWeave-Quant  {_ver}
         if reply != QMessageBox.Yes:
             return
         try:
-            self._do_clear_negative_cache()
-            QMessageBox.information(self._main_window, "成功", "负缓存已清理")
+            cleared, failed = self._do_clear_negative_cache()
+            QMessageBox.information(self._main_window, "清理结果",
+                f"负缓存已清理 {cleared} 项" + ("(无可清理服务接入)" if cleared == 0 else ""))
         except Exception as e:
             show_user_error(self._main_window, "错误", e, context='清理负缓存失败:', level='critical')
 
@@ -1861,9 +1896,11 @@ FactorWeave-Quant  {_ver}
         if reply != QMessageBox.Yes:
             return
         try:
-            self._do_clear_data_cache()
-            self._do_clear_negative_cache()
-            QMessageBox.information(self._main_window, "成功", "所有缓存已清理")
+            c1, f1 = self._do_clear_data_cache()
+            c2, f2 = self._do_clear_negative_cache()
+            QMessageBox.information(self._main_window, "清理结果",
+                f"缓存已清理 {c1 + c2} 项" + (f",{f1 + f2} 项失败" if f1 + f2 else "")
+                + ("(无可清理服务接入)" if c1 + c2 == 0 else ""))
             logger.info("All cache cleared")
         except Exception as e:
             logger.error(f"Failed to clear all cache: {e}")
@@ -2781,9 +2818,11 @@ FactorWeave-Quant  {_ver}
             if theme_manager is None:
                 raise RuntimeError("ThemeManager 不可用")
             if hasattr(theme_manager, 'set_theme'):
-                theme_manager.set_theme(theme_name)
+                if theme_manager.set_theme(theme_name) is False:
+                    raise RuntimeError(f"主题不存在: {theme_name}")
             elif hasattr(theme_manager, 'apply_theme'):
-                theme_manager.apply_theme(theme_name)
+                if theme_manager.apply_theme(theme_name) is False:
+                    raise RuntimeError(f"主题应用失败: {theme_name}")
             else:
                 raise RuntimeError("ThemeManager 缺少 set_theme/apply_theme 方法")
             logger.info(f"主题已切换: {theme_name}")

@@ -428,7 +428,7 @@ class PatternRecognizer(BasePatternRecognizer):
 
                     calculator = self._signal_calculator
                     index = data.get('index', 0)
-                    confidence = data.get('confidence', 0.5)
+                    confidence = data.get('confidence') or 0  # 缺失不补0.5冒充中等置信
                     pattern_name = data.get('pattern_name', self.config.name)
                     pattern_category = data.get('pattern_category', self.config.category)
                     
@@ -450,18 +450,22 @@ class PatternRecognizer(BasePatternRecognizer):
                     signal_type = final_signal
                     confidence = adjusted_confidence
                     
-                    if 'extra_data' not in data:
+                    if not isinstance(data.get('extra_data'), dict):
                         data['extra_data'] = {}
                     data['extra_data']['signal_reason'] = reason
+                    # 保留未校准标注透传,不被signal_reason覆盖丢失
+                    for _k in ('score', 'confidence_source', 'confidence_calibrated'):
+                        if _k in data:
+                            data['extra_data'][_k] = data[_k]
                     
                 except Exception as e:
                     if self.debug_mode:
                         logger.warning(f"[智能信号计算失败] 使用原始信号: {e}")
                     signal_type = base_signal
-                    confidence = data.get('confidence', 0.5)
+                    confidence = data.get('confidence') or 0  # 缺失不补0.5冒充中等置信
             else:
                 signal_type = base_signal
-                confidence = data.get('confidence', 0.5)
+                confidence = data.get('confidence') or 0  # 缺失不补0.5冒充中等置信
             
             return PatternResult(
                 pattern_type=data.get('pattern_type', 'unknown'),
@@ -475,7 +479,10 @@ class PatternRecognizer(BasePatternRecognizer):
                 price=data.get('price', 0.0),
                 start_index=data.get('start_index', data.get('index', 0)),
                 end_index=data.get('end_index', data.get('index', 0)),
-                extra_data=data.get('extra_data', data)
+                extra_data=data.get('extra_data', data),
+                score=data.get('score', confidence),
+                confidence_source=data.get('confidence_source', 'rule_prior_unvalidated'),
+                confidence_calibrated=bool(data.get('confidence_calibrated', False))
             )
         except Exception as e:
             if self.debug_mode:
@@ -1404,7 +1411,7 @@ class PatternRecognizer(BasePatternRecognizer):
                                 'pattern_name': '双重顶',
                                 'pattern_category': '反转形态',
                                 'signal_type': 'sell',
-                                'confidence': 0.75,
+                                'confidence': 0.75, 'score': 0.75, 'confidence_source': 'rule_prior_unvalidated', 'confidence_calibrated': False,
                                 'index': int(idx),
                                 'datetime_val': None,
                                 'price': float(closes[idx]),
@@ -1448,7 +1455,7 @@ class PatternRecognizer(BasePatternRecognizer):
                                 'pattern_name': '双重底',
                                 'pattern_category': '反转形态',
                                 'signal_type': 'buy',
-                                'confidence': 0.75,
+                                'confidence': 0.75, 'score': 0.75, 'confidence_source': 'rule_prior_unvalidated', 'confidence_calibrated': False,
                                 'index': int(idx),
                                 'datetime_val': None,
                                 'price': float(closes[idx]),
@@ -1496,7 +1503,7 @@ class PatternRecognizer(BasePatternRecognizer):
                             'pattern_name': '头肩顶',
                             'pattern_category': '反转形态',
                             'signal_type': 'sell',
-                            'confidence': 0.8,
+                            'confidence': 0.8, 'score': 0.8, 'confidence_source': 'rule_prior_unvalidated', 'confidence_calibrated': False,
                             'index': int(idx),
                             'datetime_val': None,
                             'price': float(closes[idx]),
@@ -1544,7 +1551,7 @@ class PatternRecognizer(BasePatternRecognizer):
                             'pattern_name': '头肩底',
                             'pattern_category': '反转形态',
                             'signal_type': 'buy',
-                            'confidence': 0.8,
+                            'confidence': 0.8, 'score': 0.8, 'confidence_source': 'rule_prior_unvalidated', 'confidence_calibrated': False,
                             'index': int(idx),
                             'datetime_val': None,
                             'price': float(closes[idx]),
@@ -1589,7 +1596,7 @@ class PatternRecognizer(BasePatternRecognizer):
                             'pattern_name': '三重顶',
                             'pattern_category': '反转形态',
                             'signal_type': 'sell',
-                            'confidence': 0.7,
+                            'confidence': 0.7, 'score': 0.7, 'confidence_source': 'rule_prior_unvalidated', 'confidence_calibrated': False,
                             'index': int(idx),
                             'datetime_val': None,
                             'price': float(closes[idx]),
@@ -1634,7 +1641,7 @@ class PatternRecognizer(BasePatternRecognizer):
                             'pattern_name': '三重底',
                             'pattern_category': '反转形态',
                             'signal_type': 'buy',
-                            'confidence': 0.7,
+                            'confidence': 0.7, 'score': 0.7, 'confidence_source': 'rule_prior_unvalidated', 'confidence_calibrated': False,
                             'index': int(idx),
                             'datetime_val': None,
                             'price': float(closes[idx]),
@@ -1678,7 +1685,7 @@ class PatternRecognizer(BasePatternRecognizer):
                         'pattern_name': '上升三角形',
                         'pattern_category': '持续形态',
                         'signal_type': 'buy',
-                        'confidence': 0.7,
+                        'confidence': 0.7, 'score': 0.7, 'confidence_source': 'rule_prior_unvalidated', 'confidence_calibrated': False,
                         'index': int(i),
                         'datetime_val': None,
                         'price': float(closes[i]),
@@ -1718,7 +1725,7 @@ class PatternRecognizer(BasePatternRecognizer):
                         'pattern_name': '下降三角形',
                         'pattern_category': '持续形态',
                         'signal_type': 'sell',
-                        'confidence': 0.7,
+                        'confidence': 0.7, 'score': 0.7, 'confidence_source': 'rule_prior_unvalidated', 'confidence_calibrated': False,
                         'index': int(i),
                         'datetime_val': None,
                         'price': float(closes[i]),

@@ -41,7 +41,7 @@ class RiskMetric:
     description: str
     threshold: float
     current_vs_threshold: float
-    confidence: float = 1.0
+    confidence: float = 0.0  # 缺失不默认满格,非校准概率
 
 @dataclass
 class RiskAlert:
@@ -854,7 +854,7 @@ class RiskAssessmentAgent(BaseService):
             
             for metric in risk_metrics:
                 score = risk_score_map.get(metric.risk_level, 50)
-                weight = metric.confidence  # 使用置信度作为权重
+                weight = 1.0  # 等权;置信为未校准评分不作权重(原恒0致风险分恒50)
                 total_score += score * weight
                 total_weight += weight
             
@@ -914,14 +914,14 @@ class RiskAssessmentAgent(BaseService):
         """计算评估置信度"""
         try:
             if not risk_metrics:
-                return 0.5
+                return 0.0
             
             avg_confidence = np.mean([metric.confidence for metric in risk_metrics])
             return min(0.9, avg_confidence)
             
         except Exception as e:
             logger.error(f"计算置信度失败: {str(e)}")
-            return 0.5
+            return 0.0
 
     def _update_processing_stats(self, processing_time: float):
         """更新处理统计"""

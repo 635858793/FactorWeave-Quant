@@ -116,7 +116,8 @@ class DataSourceInfo:
     data_types: List[DataType]
     is_available: bool = True
     last_check_time: Optional[datetime] = None
-    success_rate: float = 1.0
+    success_rate: float = 1.0  # 路由先验权重,非实测;health_samples>0后为EMA实测
+    health_samples: int = 0
     avg_response_time_ms: int = 1000
     quality_score: float = 0.8
     cost_per_request: float = 0.0
@@ -162,6 +163,8 @@ class DataRouter:
         # 缓存和统计
         self._route_cache: Dict[str, RouteResult] = {}
         self._route_stats: Dict[str, Dict[str, Any]] = {}
+        self._cache_hits = 0
+        self._cache_misses = 0
 
         # 线程锁
         self._router_lock = threading.RLock()
@@ -174,7 +177,7 @@ class DataRouter:
         logger.info("DataRouter 初始化完成")
 
     def _initialize_default_sources(self):
-        """初始化默认数据源配置"""
+        """初始化默认数据源配置(success_rate/quality_score为路由先验权重,非实测指标)"""
         default_sources = [
             # 股票数据源
             DataSourceInfo(
@@ -321,6 +324,7 @@ class DataRouter:
                 source_info.success_rate = (
                     alpha * new_success_rate + (1 - alpha) * source_info.success_rate
                 )
+                source_info.health_samples += 1
 
         logger.debug(f"更新数据源健康状态: {source.value}, 可用: {is_available}")
 
@@ -342,8 +346,10 @@ class DataRouter:
             if cache_key in self._route_cache:
                 cached_result = self._route_cache[cache_key]
                 if self._is_cache_valid(cached_result):
+                    self._cache_hits += 1
                     logger.debug(f"使用缓存路由结果: {request.symbol}")
                     return cached_result
+            self._cache_misses += 1
 
             # 识别资产类型
             asset_type = self.asset_identifier.identify_asset_type_by_symbol(request.symbol)
@@ -558,9 +564,9 @@ class DataRouter:
             }
 
     def _calculate_cache_hit_ratio(self) -> float:
-        """计算缓存命中率"""
-        # 简单实现，实际应该跟踪命中和未命中次数
-        return 0.8 if self._route_cache else 0.0
+        """真实缓存命中率: hits/(hits+misses),无样本为0"""
+        total = self._cache_hits + self._cache_misses
+        return self._cache_hits / total if total else 0.0
 
     def get_data_sources_status(self) -> Dict[str, Dict[str, Any]]:
         """获取数据源状态"""
@@ -569,6 +575,8 @@ class DataRouter:
                 source.value: {
                     'is_available': info.is_available,
                     'success_rate': info.success_rate,
+                    'success_rate_measured': info.health_samples > 0,
+                    'health_samples': info.health_samples,
                     'avg_response_time_ms': info.avg_response_time_ms,
                     'quality_score': info.quality_score,
                     'supported_assets': [at.value for at in info.asset_types],

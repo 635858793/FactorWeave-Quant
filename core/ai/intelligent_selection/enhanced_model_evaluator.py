@@ -709,7 +709,7 @@ class EnhancedModelEvaluator:
             report_lines.append("综合评分:")
             report_lines.append("-" * 40)
             report_lines.append(f"综合评分: {enhanced_performance.basic_performance.composite_score:.4f}")
-            report_lines.append(f"可靠性评分: {enhanced_performance.basic_performance.reliability_score:.4f}")
+            report_lines.append(f"误差一致性/稳定性评分(未校准): {enhanced_performance.basic_performance.reliability_score:.4f}")
             report_lines.append(f"样本数量: {enhanced_performance.basic_performance.sample_size}")
             report_lines.append("")
             

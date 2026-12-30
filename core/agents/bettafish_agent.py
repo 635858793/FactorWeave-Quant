@@ -24,11 +24,14 @@ class BettaFishSignal:
     """BettaFish交易信号"""
     stock_code: str
     signal_type: str  # 'BUY', 'SELL', 'HOLD'
-    strength: float  # 0.0-1.0
-    confidence: float  # 0.0-1.0
+    strength: float  # 0.0-1.0 未校准评分，非概率
     agents_consensus: Dict[str, float]  # 各Agent共识度
     reasoning: Dict[str, str]  # 详细推理
     risk_level: str  # 'LOW', 'MEDIUM', 'HIGH'
+    confidence: Any = None  # 无概率校准实现，恒 None，不得冒充概率
+    score: float = 0.0  # 未校准综合评分
+    confidence_source: str = 'agent_rule_prior_mean_uncalibrated'
+    confidence_calibrated: bool = False
     target_price: Optional[float] = None
     stop_loss: Optional[float] = None
     take_profit: Optional[float] = None
@@ -150,8 +153,10 @@ class BettaFishAgent(BaseService):
             # 检查缓存
             cache_key = self._generate_cache_key(stock_codes, context)
             cached_result = self._get_cached_analysis(cache_key)
+            self._metrics['cache_requests'] = self._metrics.get('cache_requests', 0) + 1
             if cached_result:
-                self._metrics['cache_hit_rate'] += 1
+                self._metrics['cache_hits'] = self._metrics.get('cache_hits', 0) + 1
+                self._metrics['cache_hit_rate'] = self._metrics['cache_hits'] / self._metrics['cache_requests']
                 logger.debug(f"返回缓存的分析结果: {cache_key}")
                 return cached_result
             
@@ -235,21 +240,48 @@ class BettaFishAgent(BaseService):
             if not isinstance(risk_result, Exception):
                 results['risk'] = risk_result
             
-            # 使用融合引擎生成交易信号
-            signal = await self.fusion_engine.fuse_signals(
-                stock_code, results, context
-            )
-            
+            # 使用融合引擎生成交易信号（context 不是 strategy，勿位置传参）
+            fusion = await self.fusion_engine.fuse_signals(stock_code, results)
+            signal = self._fusion_to_signal_dict(stock_code, fusion)
+
             return {
                 'stock_code': stock_code,
                 'analysis_results': results,
-                'signal': asdict(signal) if signal else None,
+                'signal': signal,
                 'timestamp': datetime.now()
             }
             
         except Exception as e:
             logger.error(f"股票 {stock_code} 分析异常: {e}")
             raise
+
+    @staticmethod
+    def _fusion_to_signal_dict(stock_code: str, fusion: Any) -> Optional[Dict[str, Any]]:
+        """FusionResult -> 信号 dict 显式映射；失败/无信号返回 None 不编造。"""
+        if not isinstance(fusion, dict) or fusion.get('status') != 'success':
+            return None
+        result = fusion.get('fusion_result')
+        if result is None:
+            return None
+        final = getattr(result, 'final_signal', 0.0) or 0.0
+        signal_type = 'BUY' if final > 0.1 else ('SELL' if final < -0.1 else 'HOLD')
+        consensus = {}
+        for agent_signal in getattr(result, 'agent_signals', []) or []:
+            name = getattr(agent_signal, 'agent_name', None) or getattr(agent_signal, 'agent_type', None)
+            if name:
+                consensus[str(name)] = getattr(agent_signal, 'score', None)
+        return {
+            'stock_code': stock_code,
+            'signal_type': signal_type,
+            'strength': abs(final),
+            'score': getattr(result, 'score', None),
+            'confidence': None,
+            'confidence_source': getattr(result, 'confidence_source', 'agent_rule_prior_mean_uncalibrated'),
+            'confidence_calibrated': False,
+            'agents_consensus': consensus,
+            'reasoning': {'fusion': '; '.join(getattr(result, 'recommendations', []) or [])},
+            'risk_level': 'HIGH' if getattr(result, 'risk_warning', None) else 'MEDIUM',
+        }
 
     def _generate_comprehensive_report(self, successful_analyses: List[Dict],
                                      failed_analyses: List[Dict],
@@ -269,11 +301,12 @@ class BettaFishAgent(BaseService):
                 'risk': {'analyzed': 0, 'success': 0}
             }
             
-            for analysis in successful_analyses:
-                # 统计各Agent表现
+            for analysis in successful_analyses + failed_analyses:
+                # analyzed 计尝试总数（含失败），success 只计有结果者，成功率非恒 100%
+                results_map = analysis.get('analysis_results') or {}
                 for agent_name in agent_performance.keys():
-                    if agent_name in analysis['analysis_results']:
-                        agent_performance[agent_name]['analyzed'] += 1
+                    agent_performance[agent_name]['analyzed'] += 1
+                    if agent_name in results_map:
                         agent_performance[agent_name]['success'] += 1
             
             # 计算成功率
@@ -362,7 +395,7 @@ class BettaFishAgent(BaseService):
         recommendations = []
         
         # 基于信号强度排序
-        sorted_signals = sorted(signals, key=lambda x: x.get('strength', 0), reverse=True)
+        sorted_signals = sorted(signals, key=lambda x: x.get('strength') or 0, reverse=True)
         
         # 生成买入建议
         buy_signals = [s for s in sorted_signals if s.get('signal_type') == 'BUY']
@@ -371,7 +404,8 @@ class BettaFishAgent(BaseService):
                 'type': 'BUY_RECOMMENDATION',
                 'stocks': [s['stock_code'] for s in buy_signals[:5]],
                 'reason': f'检测到{len(buy_signals)}个强烈买入信号',
-                'confidence': sum(s.get('confidence', 0) for s in buy_signals) / len(buy_signals)
+                'score': sum(s.get('score') or 0 for s in buy_signals) / len(buy_signals),
+                'confidence': None, 'confidence_calibrated': False
             })
         
         # 生成风险警告
@@ -405,7 +439,18 @@ class BettaFishAgent(BaseService):
             # 提取信号
             signals = []
             for signal_dict in analysis_result.get('signals', []):
-                signal = BettaFishSignal(**signal_dict)
+                signal = BettaFishSignal(
+                    stock_code=signal_dict.get('stock_code', ''),
+                    signal_type=signal_dict.get('signal_type', 'HOLD'),
+                    strength=signal_dict.get('strength') or 0.0,
+                    score=signal_dict.get('score') or 0.0,
+                    confidence=None,
+                    confidence_source=signal_dict.get('confidence_source', 'agent_rule_prior_mean_uncalibrated'),
+                    confidence_calibrated=False,
+                    agents_consensus=signal_dict.get('agents_consensus') or {},
+                    reasoning=signal_dict.get('reasoning') or {},
+                    risk_level=signal_dict.get('risk_level', 'MEDIUM'),
+                )
                 
                 # 过滤信号类型
                 if signal_types and signal.signal_type not in signal_types:
@@ -642,10 +687,8 @@ class BettaFishAgent(BaseService):
             "operational_risk_pct": decomposition_pct("OperationalRisk"),
             "concentration_risk_pct": decomposition_pct("ConcentrationRisk"),
         }
-        # 风险分解为空时均分兜底, 保证 breakdown 图有数据
-        if not decomposition:
-            share = 100.0 / 5
-            breakdown = {key: share for key in breakdown}
+        # 风险分解为空时保持 0 并标注无数据，不得均分编造
+        breakdown_available = bool(decomposition)
 
         return {
             "overall_risk": getattr(assessment, "risk_score", 0.0),
@@ -661,6 +704,7 @@ class BettaFishAgent(BaseService):
             "credit_risk": metric_level("CreditRisk"),
             "operational_risk": metric_level("OperationalRisk"),
             "concentration_risk": metric_level("ConcentrationRisk"),
+            "breakdown_available": breakdown_available,
             **breakdown,
         }
 
@@ -680,11 +724,13 @@ class BettaFishAgent(BaseService):
             "credit_risk": "low",
             "operational_risk": "low",
             "concentration_risk": "low",
-            "market_risk_pct": 20.0,
-            "liquidity_risk_pct": 20.0,
-            "credit_risk_pct": 20.0,
-            "operational_risk_pct": 20.0,
-            "concentration_risk_pct": 20.0,
+            "market_risk_pct": 0.0,
+            "liquidity_risk_pct": 0.0,
+            "credit_risk_pct": 0.0,
+            "operational_risk_pct": 0.0,
+            "concentration_risk_pct": 0.0,
+            "breakdown_available": False,
+            "data_available": False,
         }
 
     def get_sentiment_analysis(self) -> Dict[str, Any]:
@@ -695,11 +741,13 @@ class BettaFishAgent(BaseService):
             舆情分析数据，包含市场情绪、社交舆情、新闻舆情等
         """
         try:
+            # 无真实舆情数据时返回 None，不得用 0.5 冒充中性实测
             return {
-                'market_sentiment': 0.5,
-                'social_sentiment': 0.5,
-                'news_sentiment': 0.5,
-                'overall_sentiment': 0.5,
+                'market_sentiment': None,
+                'social_sentiment': None,
+                'news_sentiment': None,
+                'overall_sentiment': None,
+                'data_available': False,
                 'sentiment_trend': [],
                 'key_events': [],
                 'sentiment_sources': {},

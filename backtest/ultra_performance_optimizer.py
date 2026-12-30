@@ -545,7 +545,7 @@ class UltraPerformanceOptimizer:
             try:
                 data_hash = self._data_cache_key(data)
                 _kw = repr(sorted((k, repr(v)) for k, v in kwargs.items()))
-                cache_key = f"backtest_data_{data_hash}_{hashlib.md5(_kw.encode()).hexdigest()}"
+                cache_key = f"backtest_data_{data_hash}_{hashlib.md5(_kw.encode(), usedforsecurity=False).hexdigest()}"
 
                 cached_result = smart_cache.get(cache_key)
                 if cached_result is not None:

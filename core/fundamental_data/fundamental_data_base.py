@@ -88,6 +88,10 @@ class FundamentalDataBase(ABC):
         self._indicators: Dict[str, FundamentalIndicator] = {}
         self._score: Optional[float] = None
 
+    @property
+    def symbol(self) -> str:
+        return self.asset_code
+
     @abstractmethod
     def _calculate_indicators(self):
         """计算基本面指标（子类实现）"""
