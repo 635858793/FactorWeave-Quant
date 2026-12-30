@@ -129,8 +129,9 @@ class ProfessionalRiskMetrics:
             logger.info(f"VaR计算完成: 方法={method}, 样本数={len(returns)}")
 
         except Exception as e:
+            # 批次7: 不再回退编造 VaR=2%, 失败如实上抛
             logger.error(f"VaR计算失败: {e}")
-            results = self._get_fallback_var_results()
+            raise
 
         return results
 
@@ -158,11 +159,11 @@ class ProfessionalRiskMetrics:
                 horizon_vol = daily_vol * np.sqrt(horizon)
                 horizon_mean = daily_mean * horizon
 
-                # 相对VaR（相对于期望收益）
-                var_relative = -(horizon_mean + z_score * horizon_vol)
-
-                # 绝对VaR（相对于零收益）
-                var_absolute = -z_score * horizon_vol
+                # 批次7 标签纠正 (旧版互换):
+                # 绝对VaR = 相对零收益的损失 = -(mean + z*vol)
+                # 相对VaR = 相对期望收益的损失 = -z*vol
+                var_absolute = -(horizon_mean + z_score * horizon_vol)
+                var_relative = -z_score * horizon_vol
 
                 # 组合键名
                 key = f'VaR_{int(conf*100)}%_{horizon}d'
@@ -216,9 +217,11 @@ class ProfessionalRiskMetrics:
 
                 key = f'VaR_{int(conf*100)}%_{horizon}d'
 
+                # 有符号损失: 分位数为正(全盈利样本)时VaR为负,
+                # abs() 会把盈利编造成损失 (批次7)
                 results[key] = {
-                    'relative_var': abs(var_value),
-                    'absolute_var': abs(var_value),
+                    'relative_var': float(-(var_value - returns.mean() * horizon)),
+                    'absolute_var': float(-var_value),
                     'confidence': conf,
                     'horizon_days': horizon,
                     'percentile_used': percentile,
@@ -281,8 +284,8 @@ class ProfessionalRiskMetrics:
                 key = f'VaR_{int(conf*100)}%_{horizon}d'
 
                 results[key] = {
-                    'relative_var': abs(var_value),
-                    'absolute_var': abs(var_value),
+                    'relative_var': float(-(var_value - daily_mean * horizon)),
+                    'absolute_var': float(-var_value),
                     'confidence': conf,
                     'horizon_days': horizon,
                     'num_simulations': num_simulations,
@@ -613,11 +616,7 @@ class ProfessionalRiskMetrics:
 
         except Exception as e:
             logger.error(f"最大回撤计算失败: {e}")
-            results = {
-                'max_drawdown': 0.0,
-                'max_drawdown_pct': 0.0,
-                'severity_rating': 'Unknown'
-            }
+            raise
 
         return results
 
@@ -658,30 +657,26 @@ class ProfessionalRiskMetrics:
 
             if len(tail_losses) > 0:
                 cvar = tail_losses.mean()
-                cvar_abs = abs(cvar)
             else:
                 cvar = var_threshold
-                cvar_abs = abs(var_threshold)
+            # 有符号损失: 尾部仍盈利时 CVaR 为负, 不 abs 编造
+            cvar_signed = -float(cvar)
 
             results = {
-                'conditional_var': cvar_abs,
-                'conditional_var_pct': cvar_abs * 100,
-                'var_threshold': abs(var_threshold),
+                'conditional_var': cvar_signed,
+                'conditional_var_pct': cvar_signed * 100,
+                'var_threshold': -float(var_threshold),
                 'tail_expectation': cvar,
                 'tail_observations': len(tail_losses),
                 'tail_percentage': len(tail_losses) / len(returns) * 100,
                 'confidence': confidence
             }
 
-            logger.info(f"CVaR计算完成: {cvar_abs:.1%} (置信度{confidence:.0%})")
+            logger.info(f"CVaR计算完成: {cvar_signed:.1%} (置信度{confidence:.0%})")
 
         except Exception as e:
             logger.error(f"CVaR计算失败: {e}")
-            results = {
-                'conditional_var': 0.0,
-                'conditional_var_pct': 0.0,
-                'confidence': confidence
-            }
+            raise
 
         return results
 
@@ -710,22 +705,6 @@ class ProfessionalRiskMetrics:
             return 0.6  # 样本一般
         else:
             return 0.9  # 样本充足
-
-    def _get_fallback_var_results(self) -> Dict[str, Dict]:
-        """获取VaR计算失败时的回退结果"""
-        return {
-            'VaR_95%_1d': {
-                'relative_var': 0.02,
-                'absolute_var': 0.02,
-                'confidence': 0.95,
-                'horizon_days': 1,
-                'method': 'fallback'
-            },
-            'metadata': {
-                'method': 'fallback',
-                'status': 'calculation_failed'
-            }
-        }
 
 class FinancialMetricsValidator:
     """

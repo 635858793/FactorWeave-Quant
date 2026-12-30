@@ -89,8 +89,11 @@ class TradeRecord:
     quantity: int = 0
     price: float = 0.0
     timestamp: datetime = field(default_factory=datetime.now)
-    status: str = "pending"  # 'pending', 'executed', 'failed'
+    status: str = "pending"  # 'pending', 'simulated', 'executed', 'failed'
     order_id: Optional[str] = None
+    # 批次4: TradingService 是内存模拟盘, 成交一律 simulated=True,
+    # status='simulated', UI 不得渲染为真实成交
+    simulated: bool = True
     commission: float = 0.0
     total_amount: float = 0.0
 
@@ -116,6 +119,7 @@ class TradingOrder:
     filled_quantity: int = 0
     filled_price: Optional[Decimal] = None
     commission: Decimal = Decimal('0')
+    account_id: str = 'default'
 
     @property
     def is_active(self) -> bool:
@@ -332,6 +336,8 @@ class TradingService(BaseService, ModeAwareMixin):
             mode: 交易模式
             **config: 模式相关配置
         """
+        _prev_context = self._current_mode_context
+        _prev_config = self._mode_config
         self._current_mode_context = ModeContext(
             mode=mode,
             config=config,
@@ -345,16 +351,26 @@ class TradingService(BaseService, ModeAwareMixin):
             self._trading_config["enable_risk_control"] = True
             self._trading_config["commission_rate"] = config.get("commission_rate", 0.001)
             logger.info("实盘模式：启用严格风控")
-            self._sync_order_executor_trading_mode('live')
+            _sync_ok = self._sync_order_executor_trading_mode('live')
         elif mode == TradingMode.PAPER:
             self._trading_config["enable_risk_control"] = True
             self._trading_config["commission_rate"] = config.get("commission_rate", 0.001)
             logger.info("模拟模式：启用风控但不实际下单")
-            self._sync_order_executor_trading_mode('paper')
+            _sync_ok = self._sync_order_executor_trading_mode('paper')
         elif mode == TradingMode.BACKTEST:
             self._trading_config["enable_risk_control"] = config.get("enable_risk_control", False)
             logger.info("回测模式：风控可选")
-            self._sync_order_executor_trading_mode('backtest')
+            _sync_ok = self._sync_order_executor_trading_mode('backtest')
+        else:
+            _sync_ok = False
+        # 批次4: 模式同步失败 fail-closed —— 此前仅 warning, UI 显示实盘
+        # 而执行器仍 paper (或反之) 双轨。同步失败回退原模式并抛错,
+        # GUI 调用方已有 except 回退选择器。
+        if not _sync_ok:
+            self._current_mode_context = _prev_context
+            self._mode_config = _prev_config
+            raise RuntimeError(
+                f"交易模式同步到 OrderExecutor 失败, 已回退原模式: {mode.value}")
 
     def _sync_order_executor_trading_mode(self, mode: str) -> None:
         """R255-P0 联动: TradingService.set_mode 同步 OrderExecutor 模式闸门。
@@ -379,8 +395,18 @@ class TradingService(BaseService, ModeAwareMixin):
                     mode,
                     enable_risk_control=self._trading_config.get("enable_risk_control", True),
                 )
+                # 回读确认闸门模式真的切过去, 不只信调用不抛错
+                getter = getattr(executor, 'get_trading_mode', None)
+                _readback = getter() if callable(getter) else None
+                if isinstance(_readback, str) and _readback != mode:
+                    logger.error(f"OrderExecutor 模式回读不一致: {_readback} != {mode}")
+                    return False
+                return True
+            logger.error("OrderExecutor 不可解析, 交易模式同步失败")
+            return False
         except Exception as e:
-            logger.warning(f"OrderExecutor 交易模式联动失败 (降级, 不影响主链路): {e}")
+            logger.error(f"OrderExecutor 交易模式联动失败: {e}")
+            return False
 
     def get_mode(self) -> TradingMode:
         """获取当前交易模式"""
@@ -394,7 +420,7 @@ class TradingService(BaseService, ModeAwareMixin):
 
     def is_live_mode(self) -> bool:
         """是否为实盘模式"""
-        return self.get_mode() in (TradingMode.LIVE, TradingMode.PAPER)
+        return self.get_mode() == TradingMode.LIVE  # 批次4: PAPER 不是实盘
 
     def _initialize_default_portfolio(self) -> None:
         """初始化默认投资组合"""
@@ -496,8 +522,9 @@ class TradingService(BaseService, ModeAwareMixin):
                 action="buy",
                 quantity=quantity,
                 price=float(current_price),
-                status="executed",
-                order_id=order_id
+                status="simulated",
+                order_id=order_id,
+                simulated=True
             )
 
             # 添加到交易历史
@@ -563,8 +590,9 @@ class TradingService(BaseService, ModeAwareMixin):
                 action="sell",
                 quantity=quantity,
                 price=float(current_price),
-                status="executed",
-                order_id=order_id
+                status="simulated",
+                order_id=order_id,
+                simulated=True
             )
 
             # 添加到交易历史

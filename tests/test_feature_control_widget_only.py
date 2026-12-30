@@ -11,6 +11,11 @@ sys.path.insert(0, str(project_root))
 
 from loguru import logger
 
+# 批次6棘轮: 本文件已清 return 型假通过, 回归即 error
+import pytest as _pytest
+pytestmark = _pytest.mark.filterwarnings(
+    'error::pytest.PytestReturnNotNoneWarning')
+
 def test_feature_control_widget():
     """测试FeatureControlWidget"""
     logger.info("=" * 60)
@@ -31,7 +36,9 @@ def test_feature_control_widget():
         widget = FeatureControlWidget()
         logger.info("✓ FeatureControlWidget创建成功")
         
-        # 测试服务初始化
+        assert widget.tab_widget.count() > 0, 'no tabs'
+        assert hasattr(widget, 'feature_toggled')
+        assert hasattr(widget, 'feature_config_updated')  # 现行信号名
         if widget.feature_service:
             logger.info("✓ FeatureControlService初始化成功")
         else:
@@ -61,18 +68,20 @@ def test_feature_control_widget():
         # 测试信号连接
         logger.info("✓ 信号连接:")
         logger.info(f"  - feature_toggled: {widget.feature_toggled}")
-        logger.info(f"  - feature_status_changed: {widget.feature_status_changed}")
+        logger.info(f"  - feature_config_updated: {widget.feature_config_updated}")
         
         logger.info("✓ FeatureControlWidget测试通过")
-        return True
+        pass
         
     except Exception as e:
         logger.error(f"✗ FeatureControlWidget测试失败: {e}")
         import traceback
         traceback.print_exc()
-        return False
+        raise AssertionError('widget check failed')
 
 
 if __name__ == "__main__":
-    result = test_feature_control_widget()
-    sys.exit(0 if result else 1)
+    try:
+        test_feature_control_widget(); sys.exit(0)
+    except Exception:
+        sys.exit(1)

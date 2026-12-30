@@ -44,9 +44,13 @@ class AccountRepository:
             # 检查连接池是否存在，如果不存在则创建
             if "tradeaccount_sqlite" not in db_service._connection_pools:
                 from core.services.database_service import DatabaseConfig, DatabaseType
+                from core.paths import resolve_data_path
                 config = DatabaseConfig(
                     db_type=DatabaseType.SQLITE,
-                    db_path="data/tradeaccount.sqlite",
+                    # Anchor to the data root (FACTORWEAVE_DATA_DIR),
+                    # not the process cwd.
+                    db_path=str(resolve_data_path(
+                        "data/tradeaccount.sqlite")),
                     pool_size=10,
                     max_pool_size=30
                 )

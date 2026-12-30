@@ -412,24 +412,133 @@ class StrategyService(BaseService):
         except Exception as e:
             logger.error(f"注册内置策略插件工厂失败: {e}")
 
+
+    # 租户存储上限(单项字节/tags/batch): 防单租户用超大 JSON/tags 撑爆内存与 DB。
+    MAX_CONFIG_BYTES = 256 * 1024
+    MAX_TEMPLATE_BYTES = 256 * 1024
+    MAX_GROUP_BYTES = 64 * 1024
+    MAX_TAGS_PER_CONFIG = 50
+    MAX_TAG_CHARS = 64
+    MAX_BATCH_IDS = 200
+    _CONFIG_COLUMNS = ("owner_id", "strategy_id", "plugin_type", "parameters",
+                       "enabled", "created_at", "updated_at", "metadata")
+
+    @staticmethod
+    def _serialized_bytes(obj) -> Optional[int]:
+        try:
+            return len(json.dumps(obj, ensure_ascii=False, default=str).encode("utf-8"))
+        except (TypeError, ValueError):
+            return None
+
+    @classmethod
+    def _config_within_cap(cls, config) -> bool:
+        size = cls._serialized_bytes(
+            {"parameters": config.parameters, "metadata": config.metadata})
+        return size is not None and size <= cls.MAX_CONFIG_BYTES
+
+    @classmethod
+    def _item_within_cap(cls, item, cap: int) -> bool:
+        try:
+            size = cls._serialized_bytes(asdict(item))
+        except Exception:
+            return False
+        return size is not None and size <= cap
+
+    @classmethod
+    def _clean_tags(cls, tags) -> Optional[List[str]]:
+        """校验并去重 tags; 不合法/超限返回 None(调用方报失败, 不部分写入)。"""
+        if not isinstance(tags, (list, tuple)) or len(tags) > cls.MAX_TAGS_PER_CONFIG:
+            return None
+        out = []
+        for tag in tags:
+            if (not isinstance(tag, str) or not tag.strip()
+                    or len(tag.strip()) > cls.MAX_TAG_CHARS):
+                return None
+            if tag.strip() not in out:
+                out.append(tag.strip())
+        return out
+
+    def _get_database_service(self):
+        # 可注入(self._database_service, 测试/装配用); 否则走服务容器。
+        injected = getattr(self, "_database_service", None)
+        if injected is not None:
+            return injected
+        from ..containers.service_container import get_service_container
+        from .database_service import DatabaseService
+        return get_service_container().resolve(DatabaseService)
+
+    def _persist_strategy_configs(self, items, delete_keys=()) -> bool:
+        """策略配置统一持久化入口: 一事务 upsert items + 删除 delete_keys。
+
+        items: [(key, StrategyConfig)]; delete_keys: [(owner, strategy_id)]。
+        任一步失败回滚事务并返回 False —— 调用方必须回滚内存并报失败,
+        不得假成功(重启后配置消失/复活)。
+        """
+        try:
+            database_service = self._get_database_service()
+            if database_service is None:
+                logger.error("持久化策略配置失败: 数据库服务不可用")
+                return False
+            upsert = """
+                INSERT INTO strategy_configs (
+                    owner_id, strategy_id, plugin_type, parameters, enabled,
+                    created_at, updated_at, metadata
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(owner_id, strategy_id) DO UPDATE SET
+                    plugin_type = excluded.plugin_type,
+                    parameters = excluded.parameters,
+                    enabled = excluded.enabled,
+                    updated_at = excluded.updated_at,
+                    metadata = excluded.metadata
+            """
+            with database_service.get_connection("strategy_sqlite") as conn:
+                try:
+                    for key, config in items:
+                        conn.execute(upsert, (
+                            key[0], config.strategy_id, config.plugin_type,
+                            json.dumps(config.parameters, ensure_ascii=False),
+                            bool(config.enabled),
+                            config.created_at.isoformat(),
+                            config.updated_at.isoformat(),
+                            json.dumps(config.metadata, ensure_ascii=False)))
+                    for key in delete_keys:
+                        conn.execute(
+                            "DELETE FROM strategy_configs "
+                            "WHERE owner_id = ? AND strategy_id = ?",
+                            (key[0], key[1]))
+                    conn.commit()
+                except Exception:
+                    try:
+                        conn.rollback()
+                    except Exception:
+                        pass
+                    raise
+            return True
+        except Exception as e:
+            logger.error(f"持久化策略配置失败: {e}")
+            return False
+
+    @staticmethod
+    def _row_dict(columns, row) -> Dict[str, Any]:
+        # 按列名解析: dict 行直用, tuple/list 行与显式列名 zip(列序变化不串位)。
+        if isinstance(row, dict):
+            return row
+        return dict(zip(columns, row))
+
     def _load_strategy_configs(self) -> None:
         """从数据库加载策略配置，发布策略配置加载完成事件"""
         try:
-            # 尝试从服务容器获取数据库服务
-            from ..containers.service_container import get_service_container
-            container = get_service_container()
-            database_service = None
-            
             try:
-                from .database_service import DatabaseService
-                database_service = container.resolve(DatabaseService)
+                database_service = self._get_database_service()
                 logger.info("成功获取数据库服务")
                 
                 # 从数据库加载策略配置
                 logger.info("尝试从数据库加载策略配置")
                 
-                # 查询 strategy_configs 表
-                sql = "SELECT * FROM strategy_configs"
+                # 显式列名(表首列 owner_id): SELECT * 按下标解析会整体错位
+                sql = ("SELECT owner_id, strategy_id, plugin_type, parameters, "
+                       "enabled, created_at, updated_at, metadata "
+                       "FROM strategy_configs")
                 with database_service.get_connection("strategy_sqlite") as conn:
                     db_configs = conn.execute(sql)
                 
@@ -437,29 +546,39 @@ class StrategyService(BaseService):
                 
                 if db_configs:
                     # 转换数据库配置为 StrategyConfig 对象
-                    for config in db_configs:
-                        # 将数据库记录转换为 StrategyConfig 对象
-                        # SQLite 返回的是元组，需要按顺序解析
-                        strategy_id = config[0]
-                        plugin_type = config[1]
-                        parameters = json.loads(config[2])
-                        enabled = config[3]
-                        created_at = datetime.fromisoformat(config[4])
-                        updated_at = datetime.fromisoformat(config[5])
-                        metadata = json.loads(config[6])
-                        
-                        # 创建 StrategyConfig 对象
-                        strategy_config = StrategyConfig(
-                            strategy_id=strategy_id,
-                            plugin_type=plugin_type,
-                            parameters=parameters,
-                            enabled=enabled,
-                            created_at=created_at,
-                            updated_at=updated_at,
-                            metadata=metadata
-                        )
-                        
-                        self._strategy_configs[self._key(metadata.get('owner_id'), strategy_id)] = strategy_config
+                    for row in db_configs:
+                        try:
+                            rec = self._row_dict(self._CONFIG_COLUMNS, row)
+                            parameters = rec.get("parameters") or {}
+                            if isinstance(parameters, str):
+                                parameters = json.loads(parameters)
+                            metadata = rec.get("metadata") or {}
+                            if isinstance(metadata, str):
+                                metadata = json.loads(metadata)
+                            if not isinstance(parameters, dict):
+                                parameters = {}
+                            if not isinstance(metadata, dict):
+                                metadata = {}
+                            owner_id = rec.get("owner_id") or metadata.get("owner_id")
+                            if owner_id:
+                                metadata["owner_id"] = owner_id
+                            else:
+                                metadata.pop("owner_id", None)
+                            def _dt(v):
+                                return v if isinstance(v, datetime) else datetime.fromisoformat(str(v))
+                            strategy_config = StrategyConfig(
+                                strategy_id=rec["strategy_id"],
+                                plugin_type=rec["plugin_type"],
+                                parameters=parameters,
+                                enabled=bool(rec.get("enabled", True)),
+                                created_at=_dt(rec["created_at"]),
+                                updated_at=_dt(rec["updated_at"]),
+                                metadata=metadata)
+                            self._strategy_configs[
+                                self._key(owner_id, rec["strategy_id"])] = strategy_config
+                        except Exception as e_row:
+                            # 单行损坏只跳过该行, 不拖垮整表加载
+                            logger.warning(f"跳过损坏的策略配置行: {e_row}")
                     
                     logger.info(f"从 strategy_configs 表加载到 {len(self._strategy_configs)} 个策略配置")
                 
@@ -475,7 +594,10 @@ class StrategyService(BaseService):
                 
                 # 为每个已注册策略创建配置
                 for strategy in registered_strategies:
-                    strategy_dict = dict(strategy)
+                    strategy_dict = self._row_dict(
+                        ('id','name','strategy_type','version','author','description',
+                         'category','created_at','updated_at','is_active','metadata','class_path'),
+                        strategy)
                     strategy_id = str(strategy_dict['id'])
                     strategy_name = strategy_dict['name']
                     strategy_type = strategy_dict['strategy_type']
@@ -836,88 +958,53 @@ class StrategyService(BaseService):
                                parameters: Dict[str, Any],
                                metadata: Optional[Dict[str, Any]] = None,
                                owner_id: Optional[str] = None) -> bool:
-        """创建策略配置并保存到数据库，发布策略配置创建事件"""
+        """创建策略配置; DB 持久化失败回滚内存并返回 False(不假成功)。"""
         try:
             if not self._valid_id(strategy_id):
                 logger.error(f"策略ID不合法: {strategy_id!r}")
+                return False
+            if not isinstance(parameters, dict) or not isinstance(metadata or {}, dict):
+                logger.error("策略 parameters/metadata 必须是 dict")
                 return False
             _owner = owner_id if owner_id is not None else (metadata or {}).get('owner_id')
             if _owner is not None and sum(1 for k in self._strategy_configs if k[0] == _owner) >= 200:
                 logger.warning(f"租户 {_owner} 策略配置数已达上限200")
                 return False
-            if self._key(_owner, strategy_id) in self._strategy_configs:
+            _k = self._key(_owner, strategy_id)
+            if _k in self._strategy_configs:
                 logger.error(f"策略配置已存在: {strategy_id}")
                 return False
-
             if plugin_type not in self._plugin_factories:
                 logger.error(f"策略插件类型不存在: {plugin_type}")
                 return False
-
             _meta = dict(metadata or {})
             if _owner is not None:
                 _meta['owner_id'] = _owner
+            else:
+                _meta.pop('owner_id', None)
+            if 'tags' in _meta:
+                _tags = self._clean_tags(_meta['tags'])
+                if _tags is None:
+                    logger.warning("策略 tags 不合法或超过上限")
+                    return False
+                _meta['tags'] = _tags
             config = StrategyConfig(
-                strategy_id=strategy_id,
-                plugin_type=plugin_type,
-                parameters=parameters,
-                metadata=_meta
-            )
-
-            # 添加到内存中的策略配置
-            self._strategy_configs[self._key(_owner, strategy_id)] = config
-            logger.info(f"策略配置已添加到内存: {strategy_id}")
-            
-            # 保存到数据库（可选，失败不影响内存配置）
-            try:
-                from ..containers.service_container import get_service_container
-                from .database_service import DatabaseService
-                container = get_service_container()
-                database_service = container.resolve(DatabaseService)
-                
-                sql = """
-                INSERT INTO strategy_configs (
-                    owner_id, strategy_id, plugin_type, parameters, enabled, created_at, updated_at, metadata
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                """
-                
-                with database_service.get_connection("strategy_sqlite") as conn:
-                    conn.execute(sql, (
-                        _owner or '',
-                        strategy_id,
-                        plugin_type,
-                        json.dumps(parameters),
-                        config.enabled,
-                        config.created_at.isoformat(),
-                        config.updated_at.isoformat(),
-                        json.dumps(config.metadata)
-                    ))
-                    conn.commit()
-                
-                logger.info(f"策略配置已保存到数据库: {strategy_id}")
-            except Exception as e:
-                logger.warning(f"保存策略配置到数据库失败，但策略已添加到内存: {e}")
-                # 数据库保存失败不影响内存配置的创建
-                pass
-            except Exception as e_db:
-                logger.error(f"保存策略配置到数据库失败: {e_db}")
+                strategy_id=strategy_id, plugin_type=plugin_type,
+                parameters=dict(parameters), metadata=_meta)
+            if not self._config_within_cap(config):
+                logger.warning(f"策略配置单项超过 {self.MAX_CONFIG_BYTES} 字节上限")
                 return False
-
-            # 添加到内存中
-            self._strategy_configs[self._key(_owner, strategy_id)] = config
-            
-            # 发布策略配置创建事件
+            self._strategy_configs[_k] = config
+            if not self._persist_strategy_configs([(_k, config)]):
+                del self._strategy_configs[_k]  # 回滚内存
+                return False
             from ..events import StrategyConfigCreatedEvent
             from ..events.event_bus import get_event_bus
-            event_bus = get_event_bus()
-            event_bus.publish(StrategyConfigCreatedEvent(
-                strategy_id=strategy_id,
-                plugin_type=plugin_type,
-                parameters=parameters
-            ))
-            
+            get_event_bus().publish(StrategyConfigCreatedEvent(
+                strategy_id=strategy_id, plugin_type=plugin_type,
+                parameters=parameters))
             logger.info(f"策略配置已创建: {strategy_id}")
             return True
-
         except Exception as e:
             logger.error(f"创建策略配置失败: {e}")
             return False
@@ -928,115 +1015,71 @@ class StrategyService(BaseService):
                                enabled: Optional[bool] = None,
                                metadata: Optional[Dict[str, Any]] = None,
                                owner_id: Optional[str] = None) -> bool:
-        """更新策略配置并保存到数据库，发布策略配置更新事件"""
+        """更新策略配置; DB 持久化失败回滚内存并返回 False(不假成功)。"""
         try:
             _k = self._find_key(self._strategy_configs, strategy_id, owner_id)
             if _k is None:
                 logger.error(f"策略配置不存在: {strategy_id}")
                 return False
-
+            if parameters is not None and not isinstance(parameters, dict):
+                return False
+            if metadata is not None and not isinstance(metadata, dict):
+                return False
             config = self._strategy_configs[_k]
-
-            updated_at = datetime.now()
-
-            # 先更新内存中的配置
+            import copy as _copy
+            _old = (_copy.deepcopy(config.parameters), config.enabled,
+                    _copy.deepcopy(config.metadata), config.updated_at)
             if parameters is not None:
                 config.parameters.update(parameters)
             if enabled is not None:
                 config.enabled = enabled
             if metadata is not None:
-                config.metadata.update(metadata)
-            config.updated_at = updated_at
-
-            # 更新到数据库（可选，失败不影响内存配置）
-            try:
-                from ..containers.service_container import get_service_container
-                from .database_service import DatabaseService
-                container = get_service_container()
-                database_service = container.resolve(DatabaseService)
-                
-                sql = """
-                UPDATE strategy_configs 
-                SET parameters = ?, enabled = ?, updated_at = ?, metadata = ?
-                WHERE owner_id = ? AND strategy_id = ?
-                """
-                
-                with database_service.get_connection("strategy_sqlite") as conn:
-                    conn.execute(sql, (
-                        json.dumps(config.parameters),
-                        config.enabled,
-                        config.updated_at.isoformat(),
-                        json.dumps(config.metadata),
-                        _k[0],
-                        strategy_id
-                    ))
-                    conn.commit()
-                
-                logger.info(f"策略配置已更新到数据库: {strategy_id}")
-            except Exception as e_db:
-                logger.warning(f"更新策略配置到数据库失败，但内存配置已更新: {e_db}")
-            
-            # 发布策略配置更新事件
+                _meta = dict(metadata)
+                _meta.pop('owner_id', None)  # owner 由复合键定, 不可经 metadata 改
+                if 'tags' in _meta:
+                    _tags = self._clean_tags(_meta['tags'])
+                    if _tags is None:
+                        (config.parameters, config.enabled,
+                         config.metadata, config.updated_at) = _old
+                        return False
+                    _meta['tags'] = _tags
+                config.metadata.update(_meta)
+                if _k[0]:
+                    config.metadata['owner_id'] = _k[0]
+            config.updated_at = datetime.now()
+            if (not self._config_within_cap(config)
+                    or not self._persist_strategy_configs([(_k, config)])):
+                (config.parameters, config.enabled,
+                 config.metadata, config.updated_at) = _old  # 回滚内存
+                return False
             from ..events import StrategyConfigUpdatedEvent
             from ..events.event_bus import get_event_bus
-            event_bus = get_event_bus()
-            event_bus.publish(StrategyConfigUpdatedEvent(
-                strategy_id=strategy_id,
-                parameters=config.parameters,
-                enabled=config.enabled,
-                metadata=config.metadata
-            ))
-
+            get_event_bus().publish(StrategyConfigUpdatedEvent(
+                strategy_id=strategy_id, parameters=config.parameters,
+                enabled=config.enabled, metadata=config.metadata))
             logger.info(f"策略配置已更新: {strategy_id}")
             return True
-
         except Exception as e:
             logger.error(f"更新策略配置失败: {e}")
             return False
 
     def delete_strategy_config(self, strategy_id: str, owner_id: Optional[str] = None) -> bool:
-        """删除策略配置并从数据库中删除，发布策略配置删除事件"""
+        """删除策略配置; DB 删除失败保留内存并返回 False(不假成功/不复活)。"""
         try:
             _k = self._find_key(self._strategy_configs, strategy_id, owner_id)
             if _k is None:
                 logger.error(f"策略配置不存在: {strategy_id}")
                 return False
-
-            # 从数据库中删除
-            try:
-                from ..containers.service_container import get_service_container
-                from .database_service import DatabaseService
-                container = get_service_container()
-                database_service = container.resolve(DatabaseService)
-                
-                sql = "DELETE FROM strategy_configs WHERE owner_id = ? AND strategy_id = ?"
-                
-                with database_service.get_connection("strategy_sqlite") as conn:
-                    conn.execute(sql, (_k[0], strategy_id))
-                    conn.commit()
-                
-                logger.info(f"策略配置已从数据库中删除: {strategy_id}")
-            except Exception as e_db:
-                # R6: 与创建/更新一致, DB 可选失败不阻断内存删除(原删除假失败且残留)
-                logger.warning(f"从数据库中删除策略配置失败, 继续删内存: {e_db}")
-
-            # 从内存中删除
+            if not self._persist_strategy_configs([], delete_keys=[_k]):
+                return False
             del self._strategy_configs[_k]
-
-            # 清理相关的回测和优化任务
             self._cleanup_strategy_tasks(strategy_id)
-            
-            # 发布策略配置删除事件
             from ..events import StrategyConfigDeletedEvent
             from ..events.event_bus import get_event_bus
-            event_bus = get_event_bus()
-            event_bus.publish(StrategyConfigDeletedEvent(
-                strategy_id=strategy_id
-            ))
-
+            get_event_bus().publish(StrategyConfigDeletedEvent(
+                strategy_id=strategy_id))
             logger.info(f"策略配置已删除: {strategy_id}")
             return True
-
         except Exception as e:
             logger.error(f"删除策略配置失败: {e}")
             return False
@@ -1073,9 +1116,21 @@ class StrategyService(BaseService):
                 metadata=__import__('copy').deepcopy(source_config.metadata)
             )
 
-            new_config.metadata['owner_id'] = _owner
-            self._strategy_configs[self._key(_owner, new_strategy_id)] = new_config
-
+            if not self._valid_id(new_strategy_id):
+                return False
+            if _owner is not None and sum(1 for k in self._strategy_configs if k[0] == _owner) >= 200:
+                return False
+            if _owner is not None:
+                new_config.metadata['owner_id'] = _owner
+            else:
+                new_config.metadata.pop('owner_id', None)
+            if not self._config_within_cap(new_config):
+                return False
+            _k = self._key(_owner, new_strategy_id)
+            self._strategy_configs[_k] = new_config
+            if not self._persist_strategy_configs([(_k, new_config)]):
+                del self._strategy_configs[_k]
+                return False
             logger.info(f"策略配置已克隆: {source_strategy_id} -> {new_strategy_id}")
             return True
 
@@ -1449,8 +1504,17 @@ class StrategyService(BaseService):
         return task.result
 
     def cancel_backtest(self, task_id: str) -> bool:
-        """取消回测"""
+        """取消回测. Unknown or already-terminal task -> False
+        (old code returned True for any id: fake cancel success)."""
         try:
+            _task = self._backtest_tasks.get(task_id)
+            if _task is None and task_id not in self._running_backtests:
+                logger.warning(f"取消回测: 任务不存在 {task_id}")
+                return False
+            if _task is not None and _task.status in (
+                    BacktestStatus.COMPLETED, BacktestStatus.FAILED):
+                logger.warning(f"取消回测: 任务已终态 {_task.status}")
+                return False
             if task_id in self._running_backtests:
                 self._running_backtests[task_id].cancel()
                 del self._running_backtests[task_id]
@@ -2086,8 +2150,15 @@ class StrategyService(BaseService):
         }
 
     def cancel_optimization(self, task_id: str) -> bool:
-        """取消优化"""
+        """取消优化. Unknown/terminal -> False (no fake success)."""
         try:
+            _task = self._optimization_tasks.get(task_id)
+            if _task is None and task_id not in self._running_optimizations:
+                logger.warning(f"取消优化: 任务不存在 {task_id}")
+                return False
+            if _task is not None and _task.status in (
+                    OptimizationStatus.COMPLETED, OptimizationStatus.FAILED):
+                return False
             if task_id in self._running_optimizations:
                 self._running_optimizations[task_id].cancel()
                 del self._running_optimizations[task_id]
@@ -2164,8 +2235,11 @@ class StrategyService(BaseService):
                 return None
 
             # 获取该策略的所有回测结果
+            # R8: 同 strategy_id 不同租户任务须按 config owner 过滤,
+            # 否则本租户同名配置会聚合到他人回测绩效
             strategy_backtests = [task for task in self._backtest_tasks.values()
                                   if task.strategy_config.strategy_id == strategy_id
+                                  and self._config_visible(owner_id, task.strategy_config)
                                   and task.status == BacktestStatus.COMPLETED]
 
             if not strategy_backtests:
@@ -2870,7 +2944,7 @@ class StrategyService(BaseService):
 
     @staticmethod
     def _visible(owner_id: Optional[str], item) -> bool:
-        # owner_id=None is the local/admin caller (GUI, legacy API key).
+        # owner_id=None is the local/admin caller (GUI, explicit admin tenant).
         return owner_id is None or getattr(item, 'is_builtin', False) or getattr(item, 'owner_id', None) == owner_id
 
     @staticmethod
@@ -2937,7 +3011,7 @@ class StrategyService(BaseService):
             if self._key(_owner, template.template_id) in self._strategy_templates:
                 logger.warning(f"模板 {template.template_id} 已存在")
                 return False
-            # R5 租户存储上限: 每租户模板≤200(本地/legacy不限)
+            # R5 租户存储上限: 每租户模板≤200(本地/admin不限)
             if owner_id is not None and sum(
                     1 for t in self._strategy_templates.values()
                     if getattr(t, 'owner_id', None) == owner_id) >= 200:
@@ -2946,6 +3020,11 @@ class StrategyService(BaseService):
             if owner_id is not None:
                 template.owner_id = owner_id
                 template.is_builtin = False
+            _tags = self._clean_tags(template.tags)
+            if _tags is None or not self._item_within_cap(template, self.MAX_TEMPLATE_BYTES):
+                logger.warning("模板 tags/单项字节超过上限")
+                return False
+            template.tags = _tags
             self._strategy_templates[self._key(_owner, template.template_id)] = template
             if not self._persist_custom_templates_groups():
                 del self._strategy_templates[self._key(_owner, template.template_id)]
@@ -2970,6 +3049,11 @@ class StrategyService(BaseService):
                 return False
             template.owner_id = existing.owner_id
             template.is_builtin = False
+            _tags = self._clean_tags(template.tags)
+            if _tags is None or not self._item_within_cap(template, self.MAX_TEMPLATE_BYTES):
+                logger.warning("模板 tags/单项字节超过上限")
+                return False
+            template.tags = _tags
             # 更新时间戳
             template.updated_at = datetime.now()
             self._strategy_templates[_k] = template
@@ -3201,6 +3285,9 @@ class StrategyService(BaseService):
             if owner_id is not None:
                 group.owner_id = owner_id
                 group.is_builtin = False
+            if not self._item_within_cap(group, self.MAX_GROUP_BYTES):
+                logger.warning("分组单项字节超过上限")
+                return False
             self._strategy_groups[self._key(_owner, group.group_id)] = group
             if not self._persist_custom_templates_groups():
                 del self._strategy_groups[self._key(_owner, group.group_id)]
@@ -3226,7 +3313,9 @@ class StrategyService(BaseService):
                 return False
             group.owner_id = existing_group.owner_id
             group.is_builtin = False
-            
+            if not self._item_within_cap(group, self.MAX_GROUP_BYTES):
+                logger.warning("分组单项字节超过上限")
+                return False
             self._strategy_groups[_k] = group
             if not self._persist_custom_templates_groups():
                 self._strategy_groups[_k] = existing_group
@@ -3251,14 +3340,20 @@ class StrategyService(BaseService):
                 logger.warning(f"不能删除内置/他人分组: {group_id}")
                 return False
             
-            # 将该分组下的策略移到默认分组
+            # 将该分组下的策略移到默认分组(走统一持久化, 失败不删分组)
+            _changes, _old_metas = [], []
             for _ck, config in self._strategy_configs.items():
-                if config.group == group_id and self._config_visible(owner_id, config) and (group.is_builtin or _ck[0] == _k[0]):
-                    config.metadata['group'] = 'default'
-            
+                if config.group == group_id and self._config_visible(owner_id, config) and _ck[0] == _k[0]:
+                    _old_metas.append((_ck, config, dict(config.metadata)))
+                    _nm = dict(config.metadata); _nm['group'] = 'default'
+                    _changes.append((_ck, config, _nm))
+            if not self._mutate_configs(_changes):
+                return False
             del self._strategy_groups[_k]
             if not self._persist_custom_templates_groups():
                 self._strategy_groups[_k] = group
+                # 配置分组回滚(尽力; 失败已在 _mutate_configs 内记日志)
+                self._mutate_configs(_old_metas)
                 return False
             logger.info(f"删除策略分组: {group_id}")
             return True
@@ -3267,85 +3362,118 @@ class StrategyService(BaseService):
             logger.error(f"删除策略分组失败: {e}")
             return False
     
+    def _mutate_configs(self, changes) -> bool:
+        """changes: [(key, config, new_metadata)] 原子改 metadata 并统一持久化。
+
+        校验单项字节上限; 任一失败回滚全部内存 metadata 并返回 False。
+        """
+        import copy as _copy
+        olds = []
+        for _k, config, new_meta in changes:
+            olds.append((_k, config, _copy.deepcopy(config.metadata),
+                         config.updated_at))
+            config.metadata = new_meta
+            config.updated_at = datetime.now()
+            if not self._config_within_cap(config):
+                for _k2, cfg2, old_meta, old_ts in olds:
+                    cfg2.metadata, cfg2.updated_at = old_meta, old_ts
+                logger.warning("策略配置单项字节超过上限, 已回滚")
+                return False
+        if changes and not self._persist_strategy_configs(
+                [(_k, cfg) for _k, cfg, _ in changes]):
+            for _k2, cfg2, old_meta, old_ts in olds:
+                cfg2.metadata, cfg2.updated_at = old_meta, old_ts
+            return False
+        return True
+
     def assign_strategy_to_group(self, strategy_id: str, group_id: str, owner_id: Optional[str] = None) -> bool:
-        """将策略分配到分组"""
+        """将策略分配到分组(持久化失败回滚并报失败)。"""
         try:
-            _cfg = self._config_by_id(strategy_id, owner_id)
-            if _cfg is None:
+            _k = self._find_key(self._strategy_configs, strategy_id, owner_id)
+            if _k is None:
                 logger.warning(f"策略 {strategy_id} 不存在")
                 return False
+            _cfg = self._strategy_configs[_k]
             if self.get_group(group_id, owner_id=owner_id) is None:
                 logger.warning(f"分组 {group_id} 不存在")
                 return False
             if not self._config_visible(owner_id, _cfg):
                 return False
-            _cfg.metadata['group'] = group_id
+            new_meta = dict(_cfg.metadata); new_meta['group'] = group_id
+            if not self._mutate_configs([(_k, _cfg, new_meta)]):
+                return False
             logger.info(f"将策略 {strategy_id} 分配到分组 {group_id}")
             return True
-            
         except Exception as e:
             logger.error(f"分配策略到分组失败: {e}")
             return False
-    
+
     def get_strategies_by_group(self, group_id: str, owner_id: Optional[str] = None) -> List[StrategyConfig]:
         """获取指定分组下的所有策略"""
         return [config for config in self._strategy_configs.values()
                 if config.group == group_id and self._config_visible(owner_id, config)]
-    
+
     def add_strategy_tags(self, strategy_id: str, tags: List[str], owner_id: Optional[str] = None) -> bool:
-        """为策略添加标签"""
+        """为策略添加标签(tags 数量/长度上限, 持久化失败回滚)。"""
         try:
-            _cfg = self._config_by_id(strategy_id, owner_id)
-            if _cfg is None or not self._config_visible(owner_id, _cfg):
+            _clean = self._clean_tags(tags)
+            if _clean is None:
+                logger.warning("tags 不合法或超过上限")
+                return False
+            _k = self._find_key(self._strategy_configs, strategy_id, owner_id)
+            if _k is None:
                 logger.warning(f"策略 {strategy_id} 不存在")
                 return False
-            current_tags = _cfg.tags
-            # 合并标签，去重
-            new_tags = list(set(current_tags + tags))
-            _cfg.metadata['tags'] = new_tags
-            
-            logger.info(f"为策略 {strategy_id} 添加标签: {tags}")
+            _cfg = self._strategy_configs[_k]
+            if not self._config_visible(owner_id, _cfg):
+                return False
+            merged = list(_cfg.tags)
+            for t in _clean:
+                if t not in merged:
+                    merged.append(t)
+            if len(merged) > self.MAX_TAGS_PER_CONFIG:
+                logger.warning("策略 tags 总数超过上限")
+                return False
+            new_meta = dict(_cfg.metadata); new_meta['tags'] = merged
+            if not self._mutate_configs([(_k, _cfg, new_meta)]):
+                return False
+            logger.info(f"为策略 {strategy_id} 添加标签: {_clean}")
             return True
-            
         except Exception as e:
             logger.error(f"添加策略标签失败: {e}")
             return False
-    
+
     def remove_strategy_tags(self, strategy_id: str, tags: List[str], owner_id: Optional[str] = None) -> bool:
-        """从策略移除标签"""
+        """从策略移除标签(持久化失败回滚并报失败)。"""
         try:
-            _cfg = self._config_by_id(strategy_id, owner_id)
-            if _cfg is None or not self._config_visible(owner_id, _cfg):
+            _clean = self._clean_tags(tags)
+            if _clean is None:
+                return False
+            _k = self._find_key(self._strategy_configs, strategy_id, owner_id)
+            if _k is None:
                 logger.warning(f"策略 {strategy_id} 不存在")
                 return False
-            current_tags = _cfg.tags
-            # 移除指定标签
-            new_tags = [tag for tag in current_tags if tag not in tags]
-            _cfg.metadata['tags'] = new_tags
-            
-            logger.info(f"从策略 {strategy_id} 移除标签: {tags}")
+            _cfg = self._strategy_configs[_k]
+            if not self._config_visible(owner_id, _cfg):
+                return False
+            new_meta = dict(_cfg.metadata)
+            new_meta['tags'] = [t for t in _cfg.tags if t not in _clean]
+            if not self._mutate_configs([(_k, _cfg, new_meta)]):
+                return False
+            logger.info(f"从策略 {strategy_id} 移除标签: {_clean}")
             return True
-            
         except Exception as e:
             logger.error(f"移除策略标签失败: {e}")
             return False
-    
+
     def get_strategies_by_tags(self, tags: List[str], match_all: bool = False, owner_id: Optional[str] = None) -> List[StrategyConfig]:
-        """按标签获取策略
-        
-        Args:
-            tags: 标签列表
-            match_all: True表示匹配所有标签，False表示匹配任一标签
-        """
+        """按标签获取策略(match_all=True 须全部命中)。"""
         if match_all:
-            # 匹配所有标签
             return [config for config in self._strategy_configs.values()
                     if self._config_visible(owner_id, config) and all(tag in config.tags for tag in tags)]
-        else:
-            # 匹配任一标签
-            return [config for config in self._strategy_configs.values()
-                    if self._config_visible(owner_id, config) and any(tag in config.tags for tag in tags)]
-    
+        return [config for config in self._strategy_configs.values()
+                if self._config_visible(owner_id, config) and any(tag in config.tags for tag in tags)]
+
     def get_all_tags(self, owner_id: Optional[str] = None) -> List[str]:
         """获取所有使用过的标签"""
         all_tags = set()
@@ -3353,7 +3481,7 @@ class StrategyService(BaseService):
             if self._config_visible(owner_id, config):
                 all_tags.update(config.tags)
         return sorted(list(all_tags))
-    
+
     def get_tag_statistics(self, owner_id: Optional[str] = None) -> Dict[str, int]:
         """获取标签使用统计"""
         tag_stats = {}
@@ -3361,50 +3489,76 @@ class StrategyService(BaseService):
             if not self._config_visible(owner_id, config):
                 continue
             for tag in config.tags:
-                if tag not in tag_stats:
-                    tag_stats[tag] = 0
-                tag_stats[tag] += 1
+                tag_stats[tag] = tag_stats.get(tag, 0) + 1
         return tag_stats
-    
+
     def batch_update_strategy_group(self, strategy_ids: List[str], group_id: str, owner_id: Optional[str] = None) -> int:
-        """批量更新策略分组"""
+        """批量更新策略分组。返回更新数; -1=校验/持久化失败(全量回滚)。
+
+        数量上限 MAX_BATCH_IDS, 超限整批拒绝不部分写入。
+        """
         try:
+            if (not isinstance(strategy_ids, (list, tuple))
+                    or len(strategy_ids) > self.MAX_BATCH_IDS
+                    or not all(isinstance(x, str) for x in strategy_ids)):
+                logger.warning("batch strategy_ids 不合法或超过上限")
+                return -1
             if self.get_group(group_id, owner_id=owner_id) is None:
                 logger.warning(f"分组 {group_id} 不存在")
-                return 0
-            
-            updated_count = 0
+                return -1
+            changes, seen = [], set()
             for strategy_id in strategy_ids:
-                _cfg = self._config_by_id(strategy_id, owner_id)
-                if _cfg is not None and self._config_visible(owner_id, _cfg):
-                    _cfg.metadata['group'] = group_id
-                    updated_count += 1
-            
-            logger.info(f"批量更新 {updated_count} 个策略的分组为 {group_id}")
-            return updated_count
-            
+                _k = self._find_key(self._strategy_configs, strategy_id, owner_id)
+                if _k is None or _k in seen:
+                    continue
+                _cfg = self._strategy_configs[_k]
+                if not self._config_visible(owner_id, _cfg):
+                    continue
+                seen.add(_k)
+                new_meta = dict(_cfg.metadata); new_meta['group'] = group_id
+                changes.append((_k, _cfg, new_meta))
+            if not self._mutate_configs(changes):
+                return -1
+            logger.info(f"批量更新 {len(changes)} 个策略的分组为 {group_id}")
+            return len(changes)
         except Exception as e:
             logger.error(f"批量更新策略分组失败: {e}")
-            return 0
-    
+            return -1
+
     def batch_add_strategy_tags(self, strategy_ids: List[str], tags: List[str], owner_id: Optional[str] = None) -> int:
-        """批量为策略添加标签"""
+        """批量为策略添加标签。返回更新数; -1=校验/持久化失败(全量回滚)。"""
         try:
-            updated_count = 0
+            _clean = self._clean_tags(tags)
+            if (_clean is None or not isinstance(strategy_ids, (list, tuple))
+                    or len(strategy_ids) > self.MAX_BATCH_IDS
+                    or not all(isinstance(x, str) for x in strategy_ids)):
+                logger.warning("batch 参数不合法或超过上限")
+                return -1
+            changes, seen = [], set()
             for strategy_id in strategy_ids:
-                _cfg = self._config_by_id(strategy_id, owner_id)
-                if _cfg is not None and self._config_visible(owner_id, _cfg):
-                    current_tags = _cfg.tags
-                    new_tags = list(set(current_tags + tags))
-                    _cfg.metadata['tags'] = new_tags
-                    updated_count += 1
-            
-            logger.info(f"批量为 {updated_count} 个策略添加标签: {tags}")
-            return updated_count
-            
+                _k = self._find_key(self._strategy_configs, strategy_id, owner_id)
+                if _k is None or _k in seen:
+                    continue
+                _cfg = self._strategy_configs[_k]
+                if not self._config_visible(owner_id, _cfg):
+                    continue
+                merged = list(_cfg.tags)
+                for t in _clean:
+                    if t not in merged:
+                        merged.append(t)
+                if len(merged) > self.MAX_TAGS_PER_CONFIG:
+                    logger.warning("策略 tags 总数超过上限, 整批拒绝")
+                    return -1
+                seen.add(_k)
+                new_meta = dict(_cfg.metadata); new_meta['tags'] = merged
+                changes.append((_k, _cfg, new_meta))
+            if not self._mutate_configs(changes):
+                return -1
+            logger.info(f"批量为 {len(changes)} 个策略添加标签: {_clean}")
+            return len(changes)
         except Exception as e:
             logger.error(f"批量添加策略标签失败: {e}")
-            return 0
+            return -1
 
     def _do_dispose(self) -> None:
         """清理资源"""

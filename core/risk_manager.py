@@ -24,9 +24,11 @@ class RiskManager:
         # 纯Loguru架构，移除log_manager依赖
         self.initialized = False
 
-        # 风险控制参数
-        self.max_position_size = 0.3  # 最大持仓比例
-        self.max_single_position = 0.1  # 单个股票最大持仓比例
+        # 风险控制参数: 单源 core.quant_rules.RISK_LIMITS['backtest']
+        from core.quant_rules import risk_limits as _rl
+        _lim = _rl('backtest')
+        self.max_position_size = _lim['max_total_position_ratio']
+        self.max_single_position = _lim['max_single_position_ratio']
         self.stop_loss = 0.05  # 止损比例
         self.max_drawdown = 0.2  # 最大回撤限制
 
@@ -124,7 +126,8 @@ class RiskManager:
                               and stock_code in self.current_positions):
                 return True
 
-            signal_type = 'buy' if signal > 0 else 'sell'
+            # signal<0 且无多头持仓 = 开空, 按 short 受限额 (旧版当 sell 全放行)
+            signal_type = 'buy' if signal > 0 else 'short'
             signal_dict = {
                 'type': signal_type,
                 'stock_code': stock_code,
@@ -148,81 +151,76 @@ class RiskManager:
             return False
 
     def _check_position_limit(self, signal: Dict) -> bool:
-        """检查持仓限制"""
+        """投后仓位检查 (批次7): 总仓含本单、开空同受限额。
+
+        旧版: 总仓只看存量不含本单 (首笔/临界单全放行), 且只查
+        buy, 开空无限额。现 buy/short 均按投后绝对敞口核单股+总仓。
+        """
         try:
-            if signal['type'] == 'buy':
-                if self.current_equity <= 0:
-                    logger.warning("当前权益为零或负数，跳过持仓限制检查")
-                    return False
-
-                # 计算当前总持仓市值
-                total_position_value = sum(
-                    pos.get('amount', 0) if isinstance(pos, dict) else pos
-                    for pos in self.current_positions.values()
-                )
-                total_position_ratio = total_position_value / self.current_equity
-
-                # 检查是否超过最大持仓比例
-                if total_position_ratio >= self.max_position_size:
-                    logger.warning("超过最大持仓比例限制")
-                    return False
-
-                # 计算目标股票持仓比例
-                stock_code = signal['stock_code']
-                current_pos = self.current_positions.get(stock_code, 0)
-                current_amount = current_pos.get('amount', 0) if isinstance(current_pos, dict) else current_pos
-                new_position = current_amount + signal['amount']
-                position_ratio = new_position / self.current_equity
-
-                # 检查是否超过单个股票最大持仓比例
-                if position_ratio > self.max_single_position:
-                    logger.warning("超过单个股票最大持仓比例限制")
-                    return False
-
+            if signal['type'] not in ('buy', 'short'):
+                return True
+            if self.current_equity <= 0:
+                logger.warning("当前权益为零或负数, 拒绝开仓")
+                return False
+            amount = abs(float(signal.get('amount', 0) or 0))
+            if amount <= 0:
+                return False
+            def _amt(pos):
+                return abs(float(pos.get('amount', 0) if isinstance(pos, dict) else pos or 0))
+            total_existing = sum(_amt(pos) for pos in self.current_positions.values())
+            if (total_existing + amount) / self.current_equity > self.max_position_size:
+                logger.warning("投后总仓超过最大持仓比例限制")
+                return False
+            stock_code = signal['stock_code']
+            current_amount = _amt(self.current_positions.get(stock_code, 0))
+            if (current_amount + amount) / self.current_equity > self.max_single_position:
+                logger.warning("投后单股超过最大持仓比例限制")
+                return False
             return True
-
         except Exception as e:
-            logger.error(f"检查持仓限制失败: {str(e)}")
+            logger.error(f"检查持仓限制失败: {e}")
             return False
 
     def _check_stop_loss(self, signal: Dict) -> bool:
-        """检查止损"""
-        try:
-            if signal['type'] == 'buy':
-                return True
+        """止损检查: 只拦开仓加仓方向, 平仓永不拦截 (批次7)。
 
+        buy 加仓多头且浮亏已超止损线 -> 拒绝继续加仓;
+        short 加仓空头且浮亏超线 -> 拒绝。sell/cover 平仓直接放行
+        (旧版 sell 浮亏超线返回 False, 把止损平仓本身拦死)。
+        """
+        try:
+            if signal['type'] in ('sell', 'cover'):
+                return True
             stock_code = signal['stock_code']
             if stock_code not in self.current_positions:
                 return True
-
-            # 获取持仓中的均价（兼容字典和数值两种格式）
             pos_data = self.current_positions[stock_code]
             if isinstance(pos_data, dict):
                 avg_cost = pos_data.get('avg_cost', 0)
+                pos_amount = pos_data.get('amount', 0)
             else:
+                # 数值型持仓兼容旧格式: 数值即均价
                 avg_cost = float(pos_data) if pos_data else 0
-
-            if avg_cost <= 0:
+                pos_amount = avg_cost
+            if not avg_cost or avg_cost <= 0:
                 return True
-
-            # 计算浮动盈亏比例
-            current_price = signal['price']
-            profit_ratio = (current_price - avg_cost) / avg_cost
-
+            # 持仓符号与开仓方向不一致 = 反向开仓, 不受原仓止损线拦截
+            if signal['type'] == 'buy' and pos_amount < 0:
+                return True
+            if signal['type'] == 'short' and pos_amount > 0:
+                return True
+            profit_ratio = (signal['price'] - avg_cost) / avg_cost
             if signal['type'] == 'short':
                 if profit_ratio >= self.stop_loss:
-                    logger.warning(f"触发做空止损: {stock_code}, 亏损: {profit_ratio:.2%}")
+                    logger.warning(f"触发做空止损, 拒绝加仓: {stock_code} {profit_ratio:.2%}")
                     return False
                 return True
-
             if profit_ratio <= -self.stop_loss:
-                logger.warning(f"触发止损: {stock_code}, 亏损: {profit_ratio:.2%}")
+                logger.warning(f"触发止损, 拒绝加仓: {stock_code} {profit_ratio:.2%}")
                 return False
-
             return True
-
         except Exception as e:
-            logger.error(f"检查止损失败: {str(e)}")
+            logger.error(f"检查止损失败: {e}")
             return False
 
     def _check_drawdown(self) -> bool:

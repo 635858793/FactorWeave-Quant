@@ -28,7 +28,8 @@ from backtest.unified_backtest_engine import (
 # AI选股相关服务
 from .ai_selection_integration_service import (
     AISelectionIntegrationService, StockSelectionCriteria, SelectionStrategy,
-    StockSelectionResult, SelectionPerformanceMetrics
+    StockSelectionResult, SelectionPerformanceMetrics,
+    survivorship_bias_metadata
 )
 
 # 用户画像和个性化引擎
@@ -106,6 +107,10 @@ class AISelectionBacktestConfig:
         self.take_profit_pct = take_profit_pct
         self.max_holding_periods = max_holding_periods
         self.enable_compound = enable_compound
+        if rebalancing_frequency not in ('daily', 'monthly', 'quarterly', 'none'):
+            raise ValueError(
+                f"rebalancing_frequency 须为 daily/monthly/quarterly/none, "
+                f"收到 {rebalancing_frequency!r}")
         self.rebalancing_frequency = rebalancing_frequency
         self.benchmark_symbol = benchmark_symbol
         self.risk_free_rate = risk_free_rate
@@ -141,6 +146,10 @@ class AISelectionBacktestResult:
     calculation_timestamp: datetime = field(default_factory=datetime.now)
     execution_time: float = 0.0
     total_simulations: int = 0
+    # 幸存者偏差标注：历史回测股票池为硬编码存活标的时恒为 True；
+    # 成分生效日未知记 None，不编造（无 PIT 历史成分数据）。
+    survivorship_bias_warning: bool = True
+    universe_metadata: Dict[str, Any] = field(default_factory=dict)
 
     def cleanup(self):
         """显式清理大型DataFrame引用，释放内存"""
@@ -216,10 +225,12 @@ class AISelectionBacktestService:
         self.personalization_engine = personalization_engine
         
         # 初始化统一回测引擎
+        # 标准引擎: 向量化核不执行 RiskManager 风控(最大总仓/单股/
+        # 回撤), 袖套回测同样不能绕过。
         self.unified_engine = UnifiedBacktestEngine(
             backtest_level=BacktestLevel.PROFESSIONAL,
             risk_management_level=RiskManagementLevel.PROFESSIONAL,
-            use_vectorized_engine=True,
+            use_vectorized_engine=False,
             auto_select_engine=True
         )
         
@@ -230,6 +241,170 @@ class AISelectionBacktestService:
         
         logger.info("AI选股回测服务初始化完成")
     
+    @staticmethod
+    def _simulate_sleeves(equities, initial_capital,
+                          rebalancing_frequency='none'):
+        """袖套组合模拟 (批次7: 再平衡配置此前是死配置, panel.mean
+        是买入持有漂移却标"固定权重")。
+
+        frequency: none=买入持有(权重漂移); daily=每 bar 回等权;
+        monthly/quarterly=期末回等权, 期内漂移。返回
+        (combined, panel, final_weights 实际期末权重)。
+        统一日历: 袖套首 bar 前按现金 initial_capital 计。"""
+        if not equities:
+            raise ValueError("无袖套权益曲线")
+        if rebalancing_frequency not in ('daily', 'monthly', 'quarterly', 'none'):
+            raise ValueError(f"未知再平衡频率: {rebalancing_frequency!r}")
+        cap = float(initial_capital)
+        panel = pd.concat(equities, axis=1).sort_index()
+        panel = panel.ffill().fillna(cap)
+        n = panel.shape[1]
+        if rebalancing_frequency == 'none':
+            combined = panel.mean(axis=1)
+            final = panel.iloc[-1]
+            weights = (final / final.sum()).to_dict() if final.sum() else {}
+            return combined, panel, {str(k): float(v) for k, v in weights.items()}
+        # 袖套逐 bar 收益 (首 bar 相对初始资金)
+        rets = panel.pct_change()
+        if len(panel):
+            rets.iloc[0] = panel.iloc[0] / cap - 1.0
+        rets = rets.fillna(0.0)
+        alloc = np.full(n, cap / n)
+        combined_vals = []
+        idx = panel.index
+        for i in range(len(panel)):
+            alloc = alloc * (1.0 + rets.iloc[i].values.astype(float))
+            total = float(alloc.sum())
+            combined_vals.append(total)
+            # 期末再平衡: 下一 bar 进入新周期则回等权
+            rebalance = False
+            if rebalancing_frequency == 'daily':
+                rebalance = True
+            elif i + 1 < len(panel) and hasattr(idx[i], 'year'):
+                cur, nxt = idx[i], idx[i + 1]
+                if rebalancing_frequency == 'monthly':
+                    rebalance = (cur.year, cur.month) != (nxt.year, nxt.month)
+                else:  # quarterly
+                    rebalance = (cur.year, (cur.month - 1) // 3) != \
+                        (nxt.year, (nxt.month - 1) // 3)
+            if rebalance and total > 0:
+                alloc = np.full(n, total / n)
+        combined = pd.Series(combined_vals, index=idx)
+        total = float(alloc.sum())
+        weights = {str(c): float(alloc[j] / total) if total else 0.0
+                   for j, c in enumerate(panel.columns)}
+        return combined, panel, weights
+
+    @staticmethod
+    def _combine_sleeve_equities(equities, initial_capital,
+                                 rebalancing_frequency='none'):
+        combined, panel, _ = AISelectionBacktestService._simulate_sleeves(
+            equities, initial_capital, rebalancing_frequency)
+        return combined, panel
+
+    @classmethod
+    def _aggregate_sleeve_results(cls, equities, sleeve_results,
+                                  initial_capital, bench=None,
+                                  rebalancing_frequency='monthly'):
+        """组合曲线 + 指标全部由组合曲线重算(不抄最后一个袖套)。
+        默认 monthly 与 AISelectionBacktestConfig 默认一致。"""
+        combined, panel, final_weights = cls._simulate_sleeves(
+            equities, initial_capital, rebalancing_frequency)
+        cap = float(initial_capital)
+        rets = combined.pct_change()
+        if len(combined):
+            rets.iloc[0] = combined.iloc[0] / cap - 1.0
+        rets = rets.dropna()
+        from core import risk_metrics as _rm
+        summary = _rm.summarize_returns(rets.values) if len(rets) else {}
+        all_trades = []
+        warnings = []
+        for r in sleeve_results:
+            if isinstance(r, dict):
+                all_trades.extend(r.get('trades') or [])
+                for w in (r.get('warnings') or []):
+                    if w not in warnings:
+                        warnings.append(w)
+        profits = np.array(
+            [t['trade_profit'] for t in all_trades
+             if isinstance(t, dict) and 'trade_profit' in t
+             and np.isfinite(t['trade_profit'])], dtype=float)
+        win_rate = float((profits > 0).mean()) if len(profits) else 0.0
+        gross_win = float(profits[profits > 0].sum()) if len(profits) else 0.0
+        gross_loss = float(abs(profits[profits < 0].sum())) \
+            if len(profits) else 0.0
+        profit_factor = (float('inf') if gross_loss == 0 and gross_win > 0
+                         else gross_win / gross_loss if gross_loss else 0.0)
+        data = dict(sleeve_results[-1]) if sleeve_results else {}
+        # 相对指标默认清零防抄最后袖套; 有基准曲线则对组合收益重算
+        rel = {'beta': 0.0, 'alpha': 0.0, 'tracking_error': 0.0,
+               'information_ratio': 0.0, 'treynor_ratio': 0.0,
+               'upside_capture': 0.0, 'downside_capture': 0.0}
+        try:
+            if bench is not None and len(bench) and 'close' in bench.columns:
+                b = bench.copy()
+                if 'date' in b.columns:
+                    b = b.set_index(pd.to_datetime(b['date']))
+                bench_close = b['close'].astype(float).sort_index()
+                bench_close = bench_close[~bench_close.index.duplicated(
+                    keep='last')].reindex(combined.index).ffill()
+                bench_rets = bench_close.pct_change()
+                if len(bench_close):
+                    bench_rets.iloc[0] = 0.0
+                aligned = pd.concat(
+                    [rets.rename('r'), bench_rets.rename('b')],
+                    axis=1).dropna()
+                if len(aligned) > 2 and aligned['b'].std() > 0:
+                    beta, alpha = _rm.beta_alpha(
+                        aligned['r'].values, aligned['b'].values)
+                    active = aligned['r'] - aligned['b']
+                    te = float(active.std() * np.sqrt(252))
+                    rel.update({
+                        'beta': float(beta), 'alpha': float(alpha),
+                        'tracking_error': te,
+                        'information_ratio': float(
+                            active.mean() * 252 / te) if te > 0 else 0.0,
+                    })
+        except Exception as e:
+            logger.warning(f"组合相对指标重算失败, 置零标注: {e}")
+        data.update({
+            'equity_curve': combined,
+            'sleeve_panel': panel,
+            'per_symbol_count': len(equities),
+            # 实际期末权重 (漂移后), 目标权重另列 (批次7)
+            'sleeve_weights': final_weights,
+            'sleeve_target_weights': {str(c): 1.0 / len(equities)
+                                      for c in panel.columns},
+            'rebalancing_frequency': rebalancing_frequency,
+            'final_equity': float(combined.iloc[-1]) if len(combined)
+            else cap,
+            'total_return': float(combined.iloc[-1] / cap - 1.0)
+            if len(combined) else 0.0,
+            'annualized_return': float(summary.get('annualized_return', 0.0)),
+            'volatility': float(summary.get('volatility', 0.0)),
+            'sharpe_ratio': float(summary.get('sharpe_ratio', 0.0)),
+            'sortino_ratio': float(summary.get('sortino_ratio', 0.0)),
+            'calmar_ratio': float(summary.get('calmar_ratio', 0.0)),
+            'max_drawdown': float(summary.get('max_drawdown', 0.0)),
+            'max_drawdown_duration': int(
+                summary.get('max_drawdown_duration', 0) or 0),
+            'downside_deviation': float(
+                summary.get('downside_deviation', 0.0)),
+            'var_95': float(summary.get('var_95', 0.0)),
+            'cvar_95': float(summary.get('cvar_95', 0.0)),
+            'var_99': float(summary.get('var_99', 0.0)),
+            'cvar_99': float(summary.get('cvar_99', 0.0)),
+            'omega_ratio': float(summary.get('omega_ratio', 0.0)),
+            'win_rate': win_rate,
+            'profit_factor': profit_factor,
+            'trades': all_trades,
+            'total_trades': len(all_trades),
+            'warnings': warnings,
+            'metrics_source': f'combined_{rebalancing_frequency}_rebalance_unified_calendar',
+            **rel,
+        })
+        return data
+
     def run_backtest(self,
                      user_id: str,
                      stock_selection_criteria: StockSelectionCriteria,
@@ -292,10 +467,14 @@ class AISelectionBacktestService:
                 score_as_of=score_as_of
             )
             
-            # 5. 逐股回测后等权组合（禁止多股面板喂单股引擎串股）
+            # 5. 逐股回测后等权组合（禁止多股面板喂单股引擎串股;
+            # 基准股不进袖套, 无非基准标的直接报错不拿基准凑数）
             bench = historical_data[historical_data['symbol'] == backtest_config.benchmark_symbol]
-            symbols = [x for x in ai_signals['symbol'].dropna().unique() if x != backtest_config.benchmark_symbol] or list(ai_signals['symbol'].dropna().unique())
-            equities=[]; last={}
+            symbols = [x for x in ai_signals['symbol'].dropna().unique()
+                       if x != backtest_config.benchmark_symbol]
+            if not symbols:
+                raise ValueError("无非基准可回测标的（信号只有基准股）")
+            equities=[]; sleeve_results=[]
             for sym in symbols:
                 sub = ai_signals[ai_signals['symbol']==sym].sort_values('date')
                 if len(sub)<2: continue
@@ -306,35 +485,29 @@ class AISelectionBacktestService:
                     take_profit_pct=backtest_config.take_profit_pct, max_holding_periods=backtest_config.max_holding_periods,
                     enable_compound=backtest_config.enable_compound, benchmark_data=bench)
                 eq = r.get('equity_curve') if isinstance(r,dict) else None
-                if eq is not None and len(eq): equities.append(eq.rename(sym)); last=r
+                if eq is not None and len(eq):
+                    equities.append(eq.rename(sym)); sleeve_results.append(r)
             if not equities: raise ValueError("无可回测标的（逐股数据不足）")
-            panel = pd.concat(equities,axis=1).sort_index().ffill()
-            # R6: mean over sleeves present that bar (ffill only within a
-            # sleeve's own span via panel construction); metrics below are
-            # recomputed from the combined curve, not copied from the
-            # last sleeve.
-            combined = panel.mean(axis=1, skipna=True)
-            backtest_result_data = dict(last); backtest_result_data['equity_curve']=combined
-            backtest_result_data['per_symbol_count']=len(equities)
-            _cap = float(backtest_config.initial_capital)
-            _rets = combined.pct_change().dropna()
-            _dd = combined / combined.cummax() - 1.0
-            backtest_result_data.update({
-                'final_equity': float(combined.iloc[-1]),
-                'total_return': float(combined.iloc[-1] / _cap - 1.0),
-                'max_drawdown': float(abs(_dd.min())) if len(_dd) else 0.0,
-                'sharpe_ratio': float(_rets.mean() / _rets.std() * (252 ** 0.5))
-                    if len(_rets) > 1 and _rets.std() > 0 else 0.0,
-                'volatility': float(_rets.std() * (252 ** 0.5)) if len(_rets) > 1 else 0.0,
-                'metrics_source': 'combined_equal_weight_curve',
-            })
-            
+            backtest_result_data = self._aggregate_sleeve_results(
+                equities, sleeve_results,
+                backtest_config.initial_capital, bench=bench,
+                rebalancing_frequency=backtest_config.rebalancing_frequency)
+
             # 6. 计算AI选股特有指标
             ai_selection_metrics = self._calculate_ai_selection_metrics(
                 self._build_backtest_dataframe(backtest_result_data),
                 ai_signals,
                 historical_data
             )
+            universe_metadata = getattr(
+                self, '_last_universe_metadata', None) or \
+                survivorship_bias_metadata(
+                    pool_source='hardcoded_fixed_pool',
+                    selection_date=start_date, hardcoded_pool=True)
+            if isinstance(ai_selection_metrics, dict):
+                ai_selection_metrics['survivorship_bias_warning'] = \
+                    universe_metadata['survivorship_bias_warning']
+                ai_selection_metrics['universe_metadata'] = universe_metadata
             
             # 7. 计算个性化影响（如果启用个性化）
             personalization_impact = None
@@ -381,7 +554,10 @@ class AISelectionBacktestService:
                 backtest_config=backtest_config,
                 calculation_timestamp=datetime.now(),
                 execution_time=execution_time,
-                total_simulations=total_simulations
+                total_simulations=total_simulations,
+                survivorship_bias_warning=(
+                    universe_metadata['survivorship_bias_warning']),
+                universe_metadata=universe_metadata
             )
             
             # 12. 保存回测结果到数据库
@@ -415,9 +591,24 @@ class AISelectionBacktestService:
                            start_date: datetime, 
                            end_date: datetime, 
                            benchmark_symbol: str) -> Optional[pd.DataFrame]:
-        """获取历史数据"""
+        """获取历史数据（硬编码固定股票池，幸存者偏差见 universe_metadata）"""
         try:
             symbols = ['000001', '000002', '600000', '600036', benchmark_symbol]
+            self._last_universe_metadata = survivorship_bias_metadata(
+                pool_source='hardcoded_fixed_pool',
+                selection_date=start_date,
+                candidate_count=len(symbols),
+                hardcoded_pool=True)
+            self._last_universe_metadata.update({
+                'symbols': list(symbols),
+                'benchmark_symbol': benchmark_symbol,
+                'backtest_start_date': pd.Timestamp(start_date).isoformat(),
+                'backtest_end_date': pd.Timestamp(end_date).isoformat(),
+            })
+            logger.warning(
+                "幸存者偏差警告: 历史回测使用硬编码股票池 "
+                f"{symbols}，成分生效日未知(None)，无 PIT 历史成分数据，"
+                "结果不得当作无偏历史绩效")
             data_list = []
 
             if self.database_service:
@@ -481,7 +672,8 @@ class AISelectionBacktestService:
                                      data: pd.DataFrame,
                                      start_date: datetime,
                                      end_date: datetime,
-                                     score_as_of=None) -> pd.DataFrame:
+                                     score_as_of=None,
+                                     score_valid_days: int = 10) -> pd.DataFrame:
         """生成AI选股信号 (point-in-time).
 
         select_stocks() returns *current* scores. Applying them to every
@@ -489,7 +681,10 @@ class AISelectionBacktestService:
         bars >= score_as_of; with no score_as_of they are treated as known
         today, so a purely historical window gets zero signals and an
         explicit flag instead of fabricated alpha. Pass score_as_of (date
-        the scores were actually computed) for a valid historical run."""
+        the scores were actually computed) for a valid historical run.
+        Scores also EXPIRE: they are only valid for score_valid_days
+        calendar days after score_as_of (a stale score applied forever
+        fabricates persistent alpha)."""
         try:
             logger.info(f"生成AI选股信号 - 策略: {strategy.value}")
 
@@ -513,6 +708,9 @@ class AISelectionBacktestService:
             from core.quant_rules import parse_date as _pd_date
             _as_of = _pd_date(score_as_of) if score_as_of is not None else None
             _raw = data_filtered['symbol'].map(stock_scores)
+            # R8: 选股评分量纲 0-100, 阈值按 0-1; 归一化防恒买入永不卖出
+            if _raw.notna().any() and float(_raw.max()) > 1.0:
+                _raw = _raw / 100.0
             if _as_of is None:
                 if stock_scores:
                     logger.warning("AI选股评分无score_as_of: 当前评分不得回填历史, 历史信号置0 (point-in-time)")
@@ -521,9 +719,14 @@ class AISelectionBacktestService:
                 _valid = pd.Series(False, index=data_filtered.index)
             else:
                 _dates = pd.to_datetime(data_filtered['date']).dt.date
-                _valid = _raw.notna() & (_dates >= _as_of)
-                data_filtered['score'] = _raw.where(_dates >= _as_of, 0.0).fillna(0.0)
-                data_filtered['pit_flag'] = 'point_in_time_ok'
+                from datetime import timedelta as _td
+                _expiry = _as_of + _td(days=int(score_valid_days))
+                _in_window = (_dates >= _as_of) & (_dates <= _expiry)
+                _valid = _raw.notna() & _in_window
+                data_filtered['score'] = _raw.where(_in_window, 0.0).fillna(0.0)
+                data_filtered['pit_flag'] = np.where(
+                    _dates > _expiry, 'score_expired_zeroed',
+                    'point_in_time_ok')
             # Q3: missing/zeroed score is NO signal (0), not a sell (-1).
             # Only a genuine scored 0<score<0.3 is bearish.
             data_filtered['ai_signal'] = np.select(
@@ -650,167 +853,247 @@ class AISelectionBacktestService:
             logger.error(f"计算个性化影响失败: {e}")
             return {}
     
+    @staticmethod
+    def _benchmark_return(ai_signals, historical_data, config):
+        """基准总收益: 优先 historical_data 基准行, 其次信号表基准行。
+        无基准数据返回 None(超越概率不可算, 不拿固定 10% 冒充)。"""
+        for frame in (historical_data, ai_signals):
+            if frame is None or len(frame) == 0 or \
+                    'symbol' not in frame.columns or \
+                    'close' not in frame.columns:
+                continue
+            bench = frame[frame['symbol'] == getattr(config, 'benchmark_symbol', '000300')]
+            if len(bench) < 2:
+                continue
+            if 'date' in bench.columns:
+                bench = bench.sort_values('date')
+            closes = bench['close'].astype(float).dropna()
+            closes = closes[closes > 0]
+            if len(closes) >= 2:
+                return float(closes.iloc[-1] / closes.iloc[0] - 1.0)
+        return None
+
     def _run_monte_carlo_simulation(self,
                                   ai_signals: pd.DataFrame,
                                   config: AISelectionBacktestConfig,
                                   historical_data: pd.DataFrame) -> Dict[str, Any]:
-        """运行蒙特卡洛模拟"""
+        """蒙特卡洛: 剔除基准股, 信号变化噪声只取同股内 diff
+        (旧实现整表 diff 跨股边界制造假变化), 期末强平补全成本,
+        超越概率对基准收益计算(旧实现对固定 +10%)。"""
         try:
             logger.info(f"开始蒙特卡洛模拟 - {config.monte_carlo_simulations}次")
-            
-            signal_changes = ai_signals['ai_signal'].diff().dropna().values
+            signals = ai_signals[
+                ai_signals['symbol'] != getattr(config, 'benchmark_symbol', '000300')].copy()
+            if signals.empty:
+                logger.warning("剔除基准股后无信号, 无法蒙特卡洛模拟")
+                return {}
+            signals = signals.sort_values(['symbol', 'date'])
+            # 跨股 diff 边界修复: groupby 内 diff, 每股首行 NaN 剔除
+            signal_changes = signals.groupby('symbol')['ai_signal'] \
+                .diff().dropna().values
             if len(signal_changes) == 0:
                 logger.warning("信号变化数据不足，无法进行蒙特卡洛模拟")
                 return {}
-
             simulation_results = []
             signal_changes_list = signal_changes.tolist()
             rng = random.Random(42)
-
+            # Block noise: iid per-bar noise destroys signal
+            # persistence (real signals persist for days; iid flips
+            # fabricate turnover and unrealistic paths). Noise is
+            # drawn per symbol per BLOCK of bars and held constant
+            # within the block, preserving run-length structure.
+            _block = int(getattr(config, 'mc_noise_block_bars', 5) or 5)
+            _sym = signals['symbol'].values
+            _pos_in_sym = signals.groupby('symbol').cumcount().values
+            _block_id = np.array(
+                [f"{a}:{b // _block}" for a, b in zip(_sym, _pos_in_sym)])
+            _unique_blocks = list(dict.fromkeys(_block_id))
             for i in range(config.monte_carlo_simulations):
-                perturbed_signals = ai_signals.copy()
-                noise = np.array([rng.choice(signal_changes_list) for _ in range(len(perturbed_signals))])
-                perturbed_signals['ai_signal'] = np.clip(
-                    perturbed_signals['ai_signal'] + noise, -1, 1
-                )
-                
-                # 运行简化回测
+                perturbed_signals = signals.copy()
+                _block_noise = {b: rng.choice(signal_changes_list)
+                                for b in _unique_blocks}
+                noise = np.array([_block_noise[b] for b in _block_id],
+                                 dtype=float)
+                perturbed_signals['ai_signal'] = np.sign(np.clip(
+                    perturbed_signals['ai_signal'].astype(float) + noise,
+                    -1, 1))
                 simulation_result = self._run_simplified_backtest(
                     perturbed_signals, historical_data, config
                 )
                 simulation_results.append(simulation_result)
-            
-            # 计算统计结果
             returns = [r['total_return'] for r in simulation_results]
-            max_drawdowns = [r['max_drawdown'] for r in simulation_results if r['max_drawdown'] is not None]
+            max_drawdowns = [r['max_drawdown'] for r in simulation_results
+                             if r['max_drawdown'] is not None]
             sharpe_ratios = [r['sharpe_ratio'] for r in simulation_results]
-
+            benchmark_return = self._benchmark_return(
+                ai_signals, historical_data, config)
             monte_carlo_results = {
-                'simulations_count': config.monte_carlo_simulations,
+                'simulations_count': len(simulation_results),
+                'benchmark_symbol': getattr(config, 'benchmark_symbol', '000300'),
+                'benchmark_return': benchmark_return,
+                'benchmark_excluded_from_simulation': True,
+                'costs_included': True,
+                'noise_model': 'block_constant_per_symbol',
+                'noise_block_bars': _block,
+                'terminal_liquidation_costs_included': True,
+                'mean_terminal_liquidation_cost': float(np.mean([
+                    r.get('terminal_liquidation_cost', 0.0)
+                    for r in simulation_results])) if simulation_results
+                else 0.0,
                 'return_statistics': {
-                    'mean': np.mean(returns),
-                    'std': np.std(returns),
-                    'min': np.min(returns),
-                    'max': np.max(returns),
-                    'percentile_5': np.percentile(returns, 5),
-                    'percentile_95': np.percentile(returns, 95)
+                    'mean': float(np.mean(returns)),
+                    'std': float(np.std(returns)),
+                    'min': float(np.min(returns)),
+                    'max': float(np.max(returns)),
+                    'percentile_5': float(np.percentile(returns, 5)),
+                    'percentile_95': float(np.percentile(returns, 95))
                 },
                 'drawdown_statistics': {
-                    'mean': np.mean(max_drawdowns) if max_drawdowns else None,
-                    'std': np.std(max_drawdowns) if max_drawdowns else None,
-                    'max': np.max(max_drawdowns) if max_drawdowns else None
+                    'mean': float(np.mean(max_drawdowns))
+                    if max_drawdowns else None,
+                    'std': float(np.std(max_drawdowns))
+                    if max_drawdowns else None,
+                    'max': float(np.max(max_drawdowns))
+                    if max_drawdowns else None
                 },
                 'sharpe_statistics': {
-                    'mean': np.mean(sharpe_ratios),
-                    'std': np.std(sharpe_ratios),
-                    'min': np.min(sharpe_ratios),
-                    'max': np.max(sharpe_ratios)
+                    'mean': float(np.mean(sharpe_ratios)),
+                    'std': float(np.std(sharpe_ratios)),
+                    'min': float(np.min(sharpe_ratios)),
+                    'max': float(np.max(sharpe_ratios))
                 },
-                'probability_of_loss': len([r for r in returns if r < 0]) / len(returns),
-                'probability_of_outperformance': len([r for r in returns if r > 0.1]) / len(returns)
+                'probability_of_loss': len(
+                    [r for r in returns if r < 0]) / len(returns),
+                # 对基准收益的超越概率; 无基准数据为 None 不编造
+                'probability_of_outperformance': (
+                    len([r for r in returns if r > benchmark_return])
+                    / len(returns)
+                    if benchmark_return is not None else None),
             }
-            
             logger.info("蒙特卡洛模拟完成")
             return monte_carlo_results
-            
         except Exception as e:
             logger.error(f"蒙特卡洛模拟失败: {e}")
             return {}
-    
+
     def _run_simplified_backtest(self,
                                ai_signals: pd.DataFrame,
                                historical_data: pd.DataFrame,
                                config: AISelectionBacktestConfig) -> Dict[str, Any]:
-        """运行简化回测（用于蒙特卡洛模拟）"""
+        """简化回测（蒙特卡洛用）: 剔基准股, 全 CostModel 成本,
+        期末强平按卖出滑点+佣金(最低)+印花+过户补全。"""
         try:
+            from core.cost_model import CostModel as _CM, lot_for_code as _lot
+            _cm = _CM(commission_pct=config.commission_pct,
+                      min_commission=getattr(config, 'min_commission', 5.0),
+                      slippage_pct=getattr(config, 'slippage_pct', 0.001))
             capital = config.initial_capital
             positions = {}
             trades = 0
             daily_portfolio_values = {}
-
-            _sig = ai_signals.sort_values(['symbol','date']).copy()
+            _sig = ai_signals[
+                ai_signals['symbol'] != getattr(config, 'benchmark_symbol', '000300')].copy()
+            _sig = _sig.sort_values(['symbol', 'date'])
             _sig['ai_signal'] = _sig.groupby('symbol')['ai_signal'].shift(1).fillna(0)  # causal next-bar
-            last_prices={}
+            last_prices = {}
             for date, day_data in _sig.groupby('date'):
-                for row_dict in day_data.to_dict('records'):
-                    last_prices[row_dict['symbol']]=row_dict['close']
-                    signal = row_dict['ai_signal']
-                    price = row_dict['close']
-
-                    # Q4: direction matters. -1 was treated as a BUY
-                    # (signal != 0); now +1 buys, -1 closes any holding
-                    # (no short opening in this A-share simulation).
-                    # R3: full CostModel (slippage/min/stamp/transfer) + board lot;
-                    # was commission-only, fixed 100 lot. Still simplified:
-                    # no limit/suspension gating (labelled in result).
-                    from core.cost_model import CostModel as _CM, lot_for_code as _lot
-                    _cm = _CM(commission_pct=config.commission_pct,
-                              min_commission=getattr(config, 'min_commission', 5.0),
-                              slippage_pct=getattr(config, 'slippage_pct', 0.001))
-                    if signal > 0 and capital > 0 and price > 0 and row_dict['symbol'] not in positions:
-                        position_value = capital * config.position_size
-                        _ls, _lst = _lot(row_dict['symbol'])
-                        _exec = price * (1 + _cm.slippage_pct)
-                        shares = int(_CM(lot_size=_ls, lot_step=_lst).round_down_lot(
-                            _cm.affordable_shares(position_value, _exec)))
-                        if shares > 0:
-                            cost = shares * _exec + _cm.fees(shares * _exec, is_sell=False).total
-                            if capital >= cost:
-                                capital -= cost
-                                positions[row_dict['symbol']] = positions.get(row_dict['symbol'], 0) + shares
-                                trades += 1
-                    elif signal < 0 and price > 0:
+                _rows = day_data.to_dict('records')
+                for row_dict in _rows:
+                    last_prices[row_dict['symbol']] = row_dict['close']
+                # Pass 1: sells (frees capital). Pass 2: buys split
+                # the available budget EQUALLY across buy intents.
+                # The old sequential loop gave early symbols (row
+                # order) capital*position_size each and starved later
+                # ones: allocation depended on sort order, not signal.
+                for row_dict in _rows:
+                    if row_dict['ai_signal'] < 0 and row_dict['close'] > 0:
                         held = positions.pop(row_dict['symbol'], 0)
                         if held > 0:
-                            _exec = price * (1 - _cm.slippage_pct)
-                            capital += held * _exec - _cm.fees(held * _exec, is_sell=True).total
+                            _exec = row_dict['close'] * (1 - _cm.slippage_pct)
+                            capital += held * _exec - _cm.fees(
+                                held * _exec, is_sell=True).total
                             trades += 1
-
-                day_total_value = capital
-                for symbol, held_shares in positions.items():
-                    if symbol in last_prices:
-                        day_total_value += held_shares * last_prices[symbol]
+                _buy_rows = [r for r in _rows
+                             if r['ai_signal'] > 0 and r['close'] > 0
+                             and r['symbol'] not in positions]
+                if _buy_rows and capital > 0:
+                    _budget_total = capital * min(
+                        1.0, config.position_size * len(_buy_rows))
+                    _per_name = _budget_total / len(_buy_rows)
+                    for row_dict in sorted(_buy_rows,
+                                           key=lambda r: str(r['symbol'])):
+                        price = row_dict['close']
+                        _ls, _lst = _lot(row_dict['symbol'])
+                        _exec = price * (1 + _cm.slippage_pct)
+                        shares = int(_CM(lot_size=_ls, lot_step=_lst)
+                                     .round_down_lot(
+                                         _cm.affordable_shares(
+                                             min(_per_name, capital), price)))
+                        if shares > 0:
+                            cost = shares * _exec + _cm.fees(
+                                shares * _exec, is_sell=False).total
+                            if capital >= cost:
+                                capital -= cost
+                                positions[row_dict['symbol']] = shares
+                                trades += 1
+                day_total_value = capital + sum(
+                    held_shares * last_prices[symbol]
+                    for symbol, held_shares in positions.items()
+                    if symbol in last_prices)
                 daily_portfolio_values[date] = day_total_value
-
+            # 期末强平补全成本: 卖出滑点 + 佣金(含最低) + 印花 + 过户
+            # (旧实现只扣 commission_pct 一项, 系统性高估期末权益)
             final_value = capital
+            terminal_cost = 0.0
             for symbol, shares in positions.items():
-                last_price_data = ai_signals[ai_signals['symbol'] == symbol]
-                if not last_price_data.empty:
-                    last_price = last_price_data.iloc[-1]['close']
-                    final_value += shares * last_price * (1 - config.commission_pct)
-
-            total_return = (final_value - config.initial_capital) / config.initial_capital
-
+                last_price = last_prices.get(symbol)
+                if last_price is None or last_price <= 0:
+                    continue
+                _exec = last_price * (1 - _cm.slippage_pct)
+                fees = _cm.fees(shares * _exec, is_sell=True)
+                proceeds = shares * _exec - fees.total
+                terminal_cost += (shares * last_price - proceeds)
+                final_value += proceeds
+                trades += 1
+            if daily_portfolio_values:
+                _last_date = sorted(daily_portfolio_values.keys())[-1]
+                daily_portfolio_values[_last_date] = final_value
+            total_return = (final_value - config.initial_capital) / \
+                config.initial_capital
             sorted_dates = sorted(daily_portfolio_values.keys())
             if len(sorted_dates) > 1:
-                portfolio_values = np.array([daily_portfolio_values[d] for d in sorted_dates])
-                daily_returns = np.diff(portfolio_values) / portfolio_values[:-1]
+                portfolio_values = np.array(
+                    [daily_portfolio_values[d] for d in sorted_dates],
+                    dtype=float)
+                daily_returns = np.diff(portfolio_values) / \
+                    portfolio_values[:-1]
                 volatility = float(np.std(daily_returns) * np.sqrt(252))
-
                 cumulative = np.cumprod(1 + daily_returns)
                 running_max = np.maximum.accumulate(cumulative)
                 drawdowns = (cumulative - running_max) / running_max
-                max_drawdown = float(-np.min(drawdowns))  # positive convention
+                max_drawdown = float(-np.min(drawdowns))
             else:
                 volatility = None
                 max_drawdown = None
-
+                daily_returns = np.array([])
             if volatility is not None and volatility > 0:
                 risk_free_rate = 0.02
                 annual_mean = np.mean(daily_returns) * 252
                 sharpe_ratio = (annual_mean - risk_free_rate) / volatility
             else:
                 sharpe_ratio = 0.0
-
             return {
-                'total_return': total_return,
+                'total_return': float(total_return),
                 'max_drawdown': max_drawdown,
-                'sharpe_ratio': sharpe_ratio,
+                'sharpe_ratio': float(sharpe_ratio),
                 'total_trades': trades,
-                'final_capital': final_value,
-                '_approx': 'simplified MC: no limit/suspension gating'
+                'final_capital': float(final_value),
+                'terminal_liquidation_cost': float(terminal_cost),
+                'costs_included': True,
+                '_approx': 'simplified MC: no limit/suspension gating; '
+                           'benchmark excluded; terminal liquidation '
+                           'full costs',
             }
-
         except Exception as e:
             logger.error(f"简化回测失败: {e}")
             return {
@@ -818,9 +1101,11 @@ class AISelectionBacktestService:
                 'max_drawdown': None,
                 'sharpe_ratio': 0.0,
                 'total_trades': 0,
-                'final_capital': config.initial_capital
+                'final_capital': config.initial_capital,
+                'terminal_liquidation_cost': 0.0,
+                'costs_included': True,
             }
-    
+
     def _run_stress_test(self,
                        backtest_result: pd.DataFrame,
                        historical_data: pd.DataFrame) -> Dict[str, Any]:
@@ -1116,6 +1401,16 @@ AI选股策略回测报告
    执行时间: {result.execution_time:.2f}秒
 """
             
+            # 幸存者偏差标注（硬编码池历史回测必须显式提示）
+            _um = getattr(result, 'universe_metadata', {}) or {}
+            if getattr(result, 'survivorship_bias_warning', False):
+                report += f"""
+⚠️ 幸存者偏差警告
+   {_um.get('survivorship_bias_reason', '股票池非 PIT 历史成分')}
+   股票池来源: {_um.get('pool_source', 'unknown')} | 成分: {_um.get('symbols', '见universe_metadata')}
+   成分生效日: {_um.get('constituent_effective_date') or '未知（无PIT历史成分数据，未编造）'} | 池快照日: {_um.get('universe_snapshot_date', '未知')}
+"""
+
             # 核心绩效指标
             metrics = result.unified_risk_metrics
             report += f"""
@@ -1208,6 +1503,12 @@ AI选股策略回测报告
             # 蒙特卡洛结果
             if result.monte_carlo_results:
                 mc_results = result.monte_carlo_results
+                _prob_out = mc_results.get('probability_of_outperformance')
+                _prob_out_txt = (f"{_prob_out:.1%}" if _prob_out is not None
+                                 else "不可算(无基准数据)")
+                _bench_ret = mc_results.get('benchmark_return')
+                _bench_txt = (f"{_bench_ret:+.2%}" if _bench_ret is not None
+                              else "无数据")
                 report += f"""
 蒙特卡洛模拟 ({mc_results.get('simulations_count', 0)}次)
    收益均值: {mc_results.get('return_statistics', {}).get('mean', 0):+.2%}
@@ -1215,7 +1516,8 @@ AI选股策略回测报告
    5%分位数: {mc_results.get('return_statistics', {}).get('percentile_5', 0):+.2%}
    95%分位数: {mc_results.get('return_statistics', {}).get('percentile_95', 0):+.2%}
    亏损概率: {mc_results.get('probability_of_loss', 0):.1%}
-   超越概率: {mc_results.get('probability_of_outperformance', 0):.1%}
+   基准收益: {_bench_txt}
+   超越基准概率: {_prob_out_txt}
 """
             
             # 压力测试结果

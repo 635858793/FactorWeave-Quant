@@ -1,3 +1,4 @@
+from core.utils.user_error import sanitize
 # -*- coding: utf-8 -*-
 
 """
@@ -483,7 +484,7 @@ class FeatureControlWidget(QWidget):
 
         except Exception as e:
             logger.error(f"刷新功能列表失败: {e}")
-            self.status_bar.setText(f"刷新失败: {e}")
+            self.status_bar.setText(f"刷新失败: {sanitize(e)}")
 
     def update_feature_widgets(self, ui_config: Dict[str, Any]):
         """更新功能组件"""

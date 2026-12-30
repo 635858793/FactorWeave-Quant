@@ -103,6 +103,11 @@ class CustomIndicatorDialog(QDialog):
                 'ask_price': 100.05,
                 'total_volume': 2200
             }
+            import ast as _ast
+            _tree = _ast.parse(formula, mode='eval')
+            if any(isinstance(n, _ast.Attribute) or (isinstance(n, _ast.Name) and n.id not in test_data) for n in _ast.walk(_tree)):
+                QMessageBox.warning(self, "无效公式", "公式含非法名称/属性")
+                return None
             result = eval(formula, {"__builtins__": None}, test_data)
             if self.isVisible():
                 QMessageBox.information(self, "测试成功", f"计算结果: {result}")
@@ -391,6 +396,8 @@ class Level2DataPanel(QWidget):
     data_updated = pyqtSignal(dict)
     error_occurred = pyqtSignal(str)
     alert_triggered = pyqtSignal(str, float, str)
+    # 异步完成回调回主线程 (跨线程 QTimer.singleShot 不触发)
+    _async_done = pyqtSignal(object, object, object)
 
     def __init__(self, parent=None, event_bus: EventBus = None,
                  realtime_manager: EnhancedRealtimeDataManager = None):
@@ -427,6 +434,8 @@ class Level2DataPanel(QWidget):
         self.update_timer.timeout.connect(self._update_display)
         self.update_timer.start(100)
 
+        self._async_done.connect(
+            lambda cb, result, error: cb(result, error))
         self.init_ui()
         self.setup_event_connections()
 
@@ -741,7 +750,8 @@ class Level2DataPanel(QWidget):
         # R6: completion/exception marshalled back to the UI thread.
         def _finish(result, error):
             if on_done is not None:
-                QTimer.singleShot(0, self, lambda: on_done(result, error))
+                # 信号跨线程自动队列到 GUI 线程执行
+                self._async_done.emit(on_done, result, error)
         try:
             task = asyncio.get_running_loop().create_task(coro)
             def _cb(t):

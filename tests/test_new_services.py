@@ -52,7 +52,7 @@ def test_imports():
         print(f"✗ getter 函数导入失败: {e}")
         results.append(("getter函数导入", False))
     
-    return results
+    assert results and all(ok for _, ok in results), results
 
 
 def test_index_service():
@@ -97,7 +97,7 @@ def test_index_service():
         traceback.print_exc()
         results.append(("IndexService测试", False))
     
-    return results
+    assert results and all(ok for _, ok in results), results
 
 
 def test_fund_service():
@@ -150,7 +150,7 @@ def test_fund_service():
         traceback.print_exc()
         results.append(("FundService测试", False))
     
-    return results
+    assert results and all(ok for _, ok in results), results
 
 
 def test_bond_service():
@@ -207,7 +207,7 @@ def test_bond_service():
         traceback.print_exc()
         results.append(("BondService测试", False))
     
-    return results
+    assert results and all(ok for _, ok in results), results
 
 
 def test_container_export():
@@ -247,7 +247,7 @@ def test_container_export():
         traceback.print_exc()
         results.append(("容器导出", False))
     
-    return results
+    assert results and all(ok for _, ok in results), results
 
 
 def test_unified_data_manager():
@@ -283,7 +283,7 @@ def test_unified_data_manager():
         traceback.print_exc()
         results.append(("UnifiedDataManager测试", False))
     
-    return results
+    assert results and all(ok for _, ok in results), results
 
 
 def main():

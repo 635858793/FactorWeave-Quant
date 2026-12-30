@@ -164,12 +164,14 @@ class QualityTrendChart:
             timestamps = pd.date_range(end=datetime.now(), periods=24, freq='H')
 
             # 使用传入的 quality_data 计算当前质量分数，避免调用可能获取锁的方法
-            if quality_data:
-                current_score = sum(quality_data.values()) / len(quality_data)
-            else:
-                current_score = 0.85
-
-            quality_scores = np.full(24, current_score)
+            _vals = [v for v in (quality_data or {}).values()
+                     if isinstance(v, (int, float))]
+            # Unknown quality -> NaN line (gap), not a fake 0.85 trend.
+            # (Single current value repeated is labelled as current,
+            # not history: no history store is wired up.)
+            current_score = sum(_vals) / len(_vals) if _vals else None
+            quality_scores = np.full(
+                24, current_score if current_score is not None else np.nan)
             quality_scores = np.clip(quality_scores, 0, 1)
 
             first_frame = self.quality_trend_line is None
@@ -200,7 +202,9 @@ class QualityTrendChart:
                     rect.set_height(h)
 
             # 使用默认数据源健康度（避免调用可能获取锁的方法）
-            sources_data = [{'name': 'System', 'score': current_score}]
+            sources_data = [{'name': 'System(当前)' if current_score is not None
+                             else '未接入',
+                             'score': current_score or 0.0}]
             sources = [s['name'].rsplit('.', 1)[-1] if '.' in s['name'] else s['name'] for s in sources_data[:30]]
             health_scores = [s['score'] for s in sources_data[:30]]
             colors = ['#27AE60' if s >= 0.9 else '#F39C12' if s >= 0.8 else '#E74C3C' for s in health_scores]
@@ -225,7 +229,9 @@ class QualityTrendChart:
 
             # 饼图（数据恒定：R267 仅首帧创建，后续跳过重建避免每帧 clear 全量开销）
             if self.quality_pie is None:
-                quality_distribution = {'优秀': 50, '良好': 30, '一般': 15, '较差': 5}
+                quality_distribution = self._calculate_quality_distribution()
+                if not any(quality_distribution.values()):
+                    quality_distribution = {'未接入': 100}
                 quality_levels = list(quality_distribution.keys())
                 quality_counts = list(quality_distribution.values())
                 colors_pie = ['#27AE60', '#3498DB', '#F39C12', '#E74C3C']
@@ -960,7 +966,7 @@ class DataQualityMonitorTab(QWidget):
 
             # 更新质量指标进度条
             for key, value in quality_metrics.items():
-                if key in self.quality_metrics:
+                if key in self.quality_metrics and value is not None:
                     progress_value = int(value * 100)
                     self.quality_metrics[key].setValue(progress_value)
 
@@ -1030,7 +1036,7 @@ class DataQualityMonitorTab(QWidget):
 
             # 更新进度条
             for key, value in metrics_data.items():
-                if key in self.quality_metrics:
+                if key in self.quality_metrics and value is not None:
                     progress_value = int(value * 100)
                     self.quality_metrics[key].setValue(progress_value)
 
@@ -1134,10 +1140,11 @@ class DataQualityMonitorTab(QWidget):
                 status_item.setForeground(QColor(status_color))
 
             # 质量评分
-            score_text = f"{source['score']:.2f}"
-            if source['score'] >= 0.9:
+            _sc = source.get('score')
+            score_text = f"{_sc:.2f}" if _sc is not None else "未接入"
+            if _sc is not None and _sc >= 0.9:
                 score_color = "#27AE60"
-            elif source['score'] >= 0.8:
+            elif _sc is not None and _sc >= 0.8:
                 score_color = "#F39C12"
             else:
                 score_color = "#E74C3C"
@@ -1153,7 +1160,8 @@ class DataQualityMonitorTab(QWidget):
 
             # 完整性、准确性、及时性
             for col, key in enumerate(['completeness', 'accuracy', 'timeliness'], 3):
-                value_text = f"{source[key]:.2f}"
+                _v = source.get(key)
+                value_text = f"{_v:.2f}" if _v is not None else "未接入"
                 value_item = self.sources_table.item(row, col)
                 if value_item is None:
                     value_item = QTableWidgetItem(value_text)
@@ -1172,7 +1180,8 @@ class DataQualityMonitorTab(QWidget):
                 update_item.setText(last_update)
 
             # 状态
-            status = "正常" if source['connected'] and source['score'] >= 0.8 else "异常"
+            status = ("未知" if _sc is None else
+                      "正常" if source['connected'] and _sc >= 0.8 else "异常")
             status_color = "#27AE60" if status == "正常" else "#E74C3C"
             status_item = self.sources_table.item(row, 7)
             if status_item is None:
@@ -1209,7 +1218,8 @@ class DataQualityMonitorTab(QWidget):
                 type_item.setText(datatype['type'])
 
             # 记录数量
-            count_text = f"{datatype['count']:,}"
+            _cnt = datatype.get('count')
+            count_text = f"{_cnt:,}" if _cnt is not None else "未接入"
             count_item = self.datatypes_table.item(row, 1)
             if count_item is None:
                 count_item = QTableWidgetItem(count_text)
@@ -1219,10 +1229,11 @@ class DataQualityMonitorTab(QWidget):
                 count_item.setText(count_text)
 
             # 质量评分
-            score_text = f"{datatype['score']:.2f}"
-            if datatype['score'] >= 0.9:
+            _sc = datatype.get('score')
+            score_text = f"{_sc:.2f}" if _sc is not None else "未接入"
+            if _sc is not None and _sc >= 0.9:
                 score_color = "#27AE60"
-            elif datatype['score'] >= 0.8:
+            elif _sc is not None and _sc >= 0.8:
                 score_color = "#F39C12"
             else:
                 score_color = "#E74C3C"
@@ -1237,10 +1248,11 @@ class DataQualityMonitorTab(QWidget):
                 score_item.setForeground(QColor(score_color))
 
             # 异常数量
-            anomaly_text = str(datatype['anomalies'])
-            if datatype['anomalies'] > 20:
+            _an = datatype.get('anomalies')
+            anomaly_text = str(_an) if _an is not None else "未接入"
+            if _an is not None and _an > 20:
                 anomaly_color = "#E74C3C"
-            elif datatype['anomalies'] > 10:
+            elif _an is not None and _an > 10:
                 anomaly_color = "#F39C12"
             else:
                 anomaly_color = "#27AE60"
@@ -1255,7 +1267,8 @@ class DataQualityMonitorTab(QWidget):
                 anomaly_item.setForeground(QColor(anomaly_color))
 
             # 缺失率
-            missing_text = f"{datatype['missing_rate']:.2%}"
+            _mr = datatype.get('missing_rate')
+            missing_text = f"{_mr:.2%}" if _mr is not None else "未接入"
             missing_item = self.datatypes_table.item(row, 4)
             if missing_item is None:
                 missing_item = QTableWidgetItem(missing_text)
@@ -1265,7 +1278,8 @@ class DataQualityMonitorTab(QWidget):
                 missing_item.setText(missing_text)
 
             # 错误率
-            error_text = f"{datatype['error_rate']:.2%}"
+            _er = datatype.get('error_rate')
+            error_text = f"{_er:.2%}" if _er is not None else "未接入"
             error_item = self.datatypes_table.item(row, 5)
             if error_item is None:
                 error_item = QTableWidgetItem(error_text)
@@ -1275,7 +1289,10 @@ class DataQualityMonitorTab(QWidget):
                 error_item.setText(error_text)
 
             # 评级
-            if datatype['score'] >= 0.95:
+            if datatype.get('score') is None:
+                rating = "未接入"
+                color = "#95A5A6"
+            elif datatype['score'] >= 0.95:
                 rating = "优秀"
                 color = "#27AE60"
             elif datatype['score'] >= 0.85:
@@ -1308,7 +1325,8 @@ class DataQualityMonitorTab(QWidget):
 
         for key, value in stats_data.items():
             if key in self.anomaly_stats:
-                self.anomaly_stats[key].setText(str(value))
+                self.anomaly_stats[key].setText(
+                    str(value) if value is not None else "未接入")
 
         # 更新异常详情表格
         self._update_anomaly_table()
@@ -1670,19 +1688,17 @@ class DataQualityMonitorTab(QWidget):
             current_metrics = self.real_data_provider.get_quality_metrics()
 
             # 计算总体质量分数
-            if current_metrics:
-                current_score = sum(current_metrics.values()) / len(current_metrics)
-            else:
-                current_score = 0.85
-
-            scores = np.full(periods, current_score)
+            _vals = [v for v in (current_metrics or {}).values()
+                     if isinstance(v, (int, float))]
+            current_score = sum(_vals) / len(_vals) if _vals else None
+            scores = np.full(periods, current_score
+                             if current_score is not None else np.nan)
             scores = np.clip(scores, 0, 1)
 
             return scores
         except Exception as e:
             _get_logger().error(f"获取质量历史分数失败: {e}")
-            # 返回默认值
-            return np.full(periods, 0.85)
+            return np.full(periods, np.nan)  # unknown, not fake 0.85
 
     def _get_anomaly_history_counts(self, periods: int = 24) -> 'np.ndarray':
         """获取历史异常数量（periods小时）"""
@@ -1718,13 +1734,14 @@ class DataQualityMonitorTab(QWidget):
             # 合并所有评分
             all_scores = []
             for source in sources:
-                if source.get('connected'):
-                    all_scores.append(source.get('score', 0))
+                if source.get('connected') and source.get('score') is not None:
+                    all_scores.append(source['score'])
             for datatype in datatypes:
-                all_scores.append(datatype.get('score', 0))
+                if datatype.get('score') is not None:
+                    all_scores.append(datatype['score'])
 
             if not all_scores:
-                return {'优秀': 50, '良好': 30, '一般': 15, '较差': 5}
+                return {'优秀': 0, '良好': 0, '一般': 0, '较差': 0}
 
             # 分类统计
             excellent = sum(1 for s in all_scores if s >= 0.95)
@@ -2702,7 +2719,7 @@ class DataQualityMonitorTab(QWidget):
                 name = source.get('name', '')
                 source_type = source.get('type', '')
                 connected = source.get('connected', False)
-                score = source.get('score', 0)
+                score = source.get('score')
 
                 # 数据源名称
                 name_item = QTableWidgetItem(name)
@@ -2719,7 +2736,9 @@ class DataQualityMonitorTab(QWidget):
                 self.datasource_table.setItem(row, 2, status_item)
 
                 # 连接质量（基于评分）
-                quality = "优秀" if score >= 0.95 else "良好" if score >= 0.85 else "一般" if score >= 0.75 else "较差"
+                quality = ("未接入" if score is None else
+                           "优秀" if score >= 0.95 else "良好" if score >= 0.85
+                           else "一般" if score >= 0.75 else "较差")
                 quality_item = QTableWidgetItem(quality)
                 self.datasource_table.setItem(row, 3, quality_item)
 
@@ -2775,7 +2794,7 @@ class DataQualityMonitorTab(QWidget):
                 name = source.get('name', '')
                 source_type = source.get('type', '')
                 connected = source.get('connected', False)
-                score = source.get('score', 0)
+                score = source.get('score')
 
                 name_item = QTableWidgetItem(name)
                 self.datasource_table.setItem(row, 0, name_item)
@@ -2788,7 +2807,9 @@ class DataQualityMonitorTab(QWidget):
                 status_item.setForeground(QColor("green") if connected else QColor("red"))
                 self.datasource_table.setItem(row, 2, status_item)
 
-                quality = "优秀" if score >= 0.95 else "良好" if score >= 0.85 else "一般" if score >= 0.75 else "较差"
+                quality = ("未接入" if score is None else
+                           "优秀" if score >= 0.95 else "良好" if score >= 0.85
+                           else "一般" if score >= 0.75 else "较差")
                 quality_item = QTableWidgetItem(quality)
                 self.datasource_table.setItem(row, 3, quality_item)
 
@@ -2800,8 +2821,9 @@ class DataQualityMonitorTab(QWidget):
                 throughput_item = QTableWidgetItem(str(throughput))
                 self.datasource_table.setItem(row, 5, throughput_item)
 
-                error_rate = (1 - score) * 100 if connected else 100
-                error_item = QTableWidgetItem(f"{error_rate:.1f}")
+                error_item = QTableWidgetItem(
+                    f"{(1 - score) * 100:.1f}" if score is not None
+                    else "未接入")
                 self.datasource_table.setItem(row, 6, error_item)
 
                 last_update = datetime.now().strftime("%H:%M:%S")

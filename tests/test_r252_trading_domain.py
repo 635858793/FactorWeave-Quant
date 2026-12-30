@@ -230,7 +230,7 @@ class TestF1EnhancedRiskMonitorFallback(unittest.TestCase):
         executor.repository = MagicMock()
         return executor
 
-    def _make_order(self, account_id: str = 'default') -> RiskOrder:
+    def _make_order(self, account_id: str = 'ACC_001') -> RiskOrder:
         now = datetime.now()
         return RiskOrder(
             order_id='ORDER_R252_001',
@@ -258,15 +258,25 @@ class TestF1EnhancedRiskMonitorFallback(unittest.TestCase):
         container = MagicMock()
 
         def fake_resolve(service_type):
-            if service_type is _ERM:
+            # 类身份可能因 mock 模块注入漂移, 按类名匹配
+            if service_type is _ERM or getattr(service_type, '__name__', '') == 'EnhancedRiskMonitor':
                 if registered_monitor:
                     rm = enhanced_monitor
                     if enhanced_raises is not None:
                         rm.check_order_risk.side_effect = enhanced_raises
                     return rm
                 raise ValueError("Service EnhancedRiskMonitor is not registered")
-            if service_type is _AM:
-                return MagicMock()
+            if service_type is _AM or getattr(service_type, '__name__', '') == 'AccountManager':
+                am = MagicMock()
+                acct = MagicMock()
+                acct.available_balance = 1_000_000.0
+                acct.total_assets = 1_000_000.0
+                acct.balance = 1_000_000.0
+                acct.available_cash = 1_000_000.0
+                acct.position_limit = 0
+                am.get_account.return_value = acct
+                am.get_positions.return_value = []
+                return am
             raise ValueError(f"Service {getattr(service_type, '__name__', service_type)} is not registered")
 
         container.resolve.side_effect = fake_resolve

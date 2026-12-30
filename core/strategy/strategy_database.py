@@ -19,6 +19,9 @@ from contextlib import contextmanager
 from core.system_adapters import get_config, get_data_validator
 from .base_strategy import BaseStrategy, StrategySignal, StrategyParameter
 
+ALLOWED_CLASS_PREFIXES=('core.strategy.','strategies.','plugins.strategies.')
+def is_allowed_class_path(class_path):
+    return bool(class_path) and '.' in class_path and class_path.startswith(ALLOWED_CLASS_PREFIXES)
 class StrategyDatabaseManager:
     """策略数据库管理器 - 统一接入DatabaseService"""
 
@@ -491,57 +494,46 @@ class StrategyDatabaseManager:
             self.logger.error(f"删除策略失败 {strategy_name}: {e}")
             return False
 
-    def import_strategies(self, strategies_data: List[Dict[str, Any]]) -> Tuple[int, int]:
-        """
-        批量导入策略
-
-        Args:
-            strategies_data: 策略数据列表
-
-        Returns:
-            (成功数量, 失败数量)
-        """
-        success_count = 0
-        failure_count = 0
-
+    def import_strategies(self, strategies_data):
+        success_count=failure_count=0
         for strategy_data in strategies_data:
             try:
-                # 验证数据格式
                 if not self.validator.validate_strategy_data(strategy_data):
-                    self.logger.warning(
-                        f"策略数据格式无效: {strategy_data.get('name', 'Unknown')}")
-                    failure_count += 1
-                    continue
-
+                    failure_count+=1; continue
+                class_path=strategy_data.get('class_path','') or ''
+                if class_path and not is_allowed_class_path(class_path):
+                    self.logger.warning(f"拒绝非白名单 class_path: {class_path}")
+                    failure_count+=1; continue
                 with self._get_connection() as conn:
-                    cursor = conn.cursor()
-
-                    # 插入或更新策略
-                    cursor.execute('''
-                        INSERT OR REPLACE INTO strategies 
-                        (name, strategy_type, version, author, description, category, metadata, class_path)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                    ''', (
-                        strategy_data['name'],
-                        strategy_data.get('strategy_type', 'CUSTOM'),
-                        strategy_data.get('version', '1.0.0'),
-                        strategy_data.get('author', ''),
-                        strategy_data.get('description', ''),
-                        strategy_data.get('category', ''),
-                        json.dumps(strategy_data.get('metadata', {})),
-                        strategy_data.get('class_path', '')
-                    ))
-
-                    conn.commit()
-                    success_count += 1
-
+                    cur=conn.cursor()
+                    cur.execute('SELECT id FROM strategies WHERE name=?',(strategy_data['name'],))
+                    row=cur.fetchone()
+                    vals=(strategy_data.get('strategy_type','CUSTOM'),strategy_data.get('version','1.0.0'),
+                          strategy_data.get('author',''),strategy_data.get('description',''),
+                          strategy_data.get('category',''),json.dumps(strategy_data.get('metadata',{})),class_path)
+                    if row:
+                        sid=row['id'] if hasattr(row,'keys') else row[0]
+                        cur.execute("UPDATE strategies SET strategy_type=?,version=?,author=?,description=?,category=?,metadata=?,class_path=?,is_active=1,updated_at=CURRENT_TIMESTAMP WHERE id=?",vals+(sid,))
+                    else:
+                        cur.execute("INSERT INTO strategies (name,strategy_type,version,author,description,category,metadata,class_path) VALUES (?,?,?,?,?,?,?,?)",(strategy_data['name'],)+vals)
+                        sid=cur.lastrowid
+                    params=strategy_data.get('parameters') or {}
+                    if params:
+                        cur.execute('DELETE FROM strategy_parameters WHERE strategy_id=?',(sid,))
+                        for pname,pv in params.items():
+                            if isinstance(pv,dict):
+                                value=pv.get('value'); ptype=pv.get('type') or type(value).__name__
+                                desc=pv.get('description',''); mn=pv.get('min_value'); mx=pv.get('max_value')
+                            else:
+                                value=pv; ptype=type(value).__name__; desc=''; mn=mx=None
+                            cur.execute("INSERT INTO strategy_parameters (strategy_id,param_name,param_value,param_type,description,min_value,max_value) VALUES (?,?,?,?,?,?,?)",
+                                (sid,pname,self._serialize_value(value),ptype,desc,
+                                 self._serialize_value(mn) if mn is not None else None,
+                                 self._serialize_value(mx) if mx is not None else None))
+                    conn.commit(); success_count+=1
             except Exception as e:
-                self.logger.error(
-                    f"导入策略失败 {strategy_data.get('name', 'Unknown')}: {e}")
-                failure_count += 1
-
-        self.logger.info(f"策略导入完成: 成功 {success_count}, 失败 {failure_count}")
-        return success_count, failure_count
+                self.logger.error(f"导入策略失败 {strategy_data.get('name','Unknown')}: {e}"); failure_count+=1
+        return success_count,failure_count
 
     def export_strategies(self, strategy_names: Optional[List[str]] = None) -> List[Dict[str, Any]]:
         """

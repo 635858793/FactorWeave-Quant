@@ -79,6 +79,8 @@ def test_strategy():
     print("测试完成")
     print("=" * 60)
     
+    assert isinstance(signals, list)
+    assert all(hasattr(sg, 'signal_type') or isinstance(sg, dict) for sg in signals)
     return len(signals) > 0
 
 if __name__ == "__main__":

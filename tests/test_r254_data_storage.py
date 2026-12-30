@@ -328,7 +328,7 @@ class TestDegradedDownload(unittest.TestCase):
 
         self.assertIsNotNone(result)
         self.assertIsNone(result['task_id'])
-        self.assertEqual(result['success_count'], 2)  # kline + fundamental
+        self.assertEqual(result['success_count'], 1)  # 只计K线成功标的, 基本面不重复计数
         self.assertEqual(result['total_records'], 5)
         dl.download_historical_kline_data.assert_awaited_once()
         dl.download_fundamental_data.assert_awaited_once()

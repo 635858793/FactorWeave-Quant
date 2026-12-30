@@ -465,7 +465,7 @@ class TestOrderManagementIntegration(unittest.TestCase):
         # 先提交原订单 (R272: 接口层 cancel 需订单已在接口 _orders,
         # MockTradingInterface.cancel_order 对未提交订单返回"订单不存在")
         submitted = self.order_service.submit_order(order.order_id)
-        self.assertEqual(submitted.status, ExecutionStatus.SUCCESS)
+        self.assertEqual(submitted.status, ExecutionStatus.SIMULATED)  # 批次4 模拟显式标记
 
         # 修改订单 (撤单重下: 原单取消 + 新单创建提交, order_service.py:471-538)
         success = self.order_service.modify_order(
@@ -516,13 +516,13 @@ class TestOrderManagementIntegration(unittest.TestCase):
 
         # 先提交订单 (R272: 接口层 cancel 需订单已在接口 _orders)
         submitted = self.order_service.submit_order(order.order_id)
-        self.assertEqual(submitted.status, ExecutionStatus.SUCCESS)
+        self.assertEqual(submitted.status, ExecutionStatus.SIMULATED)  # 批次4 模拟显式标记
 
         # 取消订单
         result = self.order_service.cancel_order(order.order_id)
 
         # 验证取消结果
-        self.assertEqual(result.status, ExecutionStatus.SUCCESS)
+        self.assertEqual(result.status, ExecutionStatus.SIMULATED)  # 批次4 模拟显式标记
 
         # 查询取消后的订单
         cancelled_order = self.order_service.get_order(order.order_id)
@@ -568,7 +568,7 @@ class TestOrderManagementIntegration(unittest.TestCase):
         result = self.order_service.submit_order(order.order_id)
 
         # 验证提交结果
-        self.assertEqual(result.status, ExecutionStatus.SUCCESS)
+        self.assertEqual(result.status, ExecutionStatus.SIMULATED)  # 批次4 模拟显式标记
 
         # 查询提交后的订单
         submitted_order = self.order_service.get_order(order.order_id)

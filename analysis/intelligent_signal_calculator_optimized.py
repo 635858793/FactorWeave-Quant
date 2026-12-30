@@ -108,8 +108,17 @@ class IntelligentSignalCalculatorOptimized:
             else:
                 date_str = str(index)
             
-            close_hash = hash(tuple(kdata['close'].iloc[max(0, index-20):index+1].values))
-            return f"{date_str}_{close_hash}"
+            import hashlib
+            win = kdata.iloc[max(0, index-60):index+1]
+            cols = [c for c in ('open','high','low','close','volume') if c in win.columns]
+            digest = hashlib.sha256(
+                win[cols].to_numpy(dtype='float64', na_value=float('nan')).tobytes()
+            ).hexdigest()
+            symbol = ''
+            for c in ('code','symbol','stock_code'):
+                if c in kdata.columns and len(kdata):
+                    symbol = str(kdata[c].iloc[index]); break
+            return f"{symbol}_{date_str}_{index}_{digest}"
         except Exception:
             return str(index)
     
@@ -169,10 +178,11 @@ class IntelligentSignalCalculatorOptimized:
             current_price = float(close[-1])
             
             atr_multiplier = 0.015
-            if len(kdata) >= 20:
-                high = kdata['high'].values
-                low = kdata['low'].values
-                close_vals = kdata['close'].values
+            if index >= 20:
+                # 因果: 只用 index 及以前的 bar (旧版 tr[-20:] 取全样本尾部=未来函数)
+                high = kdata['high'].values[:index+1]
+                low = kdata['low'].values[:index+1]
+                close_vals = kdata['close'].values[:index+1]
                 
                 tr = np.maximum(
                     high[1:] - low[1:],
@@ -260,29 +270,31 @@ class IntelligentSignalCalculatorOptimized:
     def _get_pattern_intrinsic_signal(self, pattern_name: str, pattern_category: str) -> SignalType:
         """获取形态的内在信号属性"""
         pattern_lower = pattern_name.lower()
-        
         bearish_keywords = [
             '顶', '头肩顶', '双顶', '三重顶', 'm顶', '圆弧顶',
-            '射击', '上吊', '流星', '黄昏', '乌云', '覆盖',
+            '射击', '上吊', '流星', '黄昏', '乌云', '覆盖', '看跌', '乌云盖顶',
             'top', 'head_shoulders_top', 'double_top', 'triple_top',
-            'shooting', 'hanging', 'evening', 'dark_cloud'
+            'shooting', 'hanging', 'evening', 'dark_cloud', 'bearish'
         ]
-        
         bullish_keywords = [
             '底', '头肩底', '双底', '三重底', 'w底', '圆弧底',
-            '锤子', '启明星', '刺透', '孕线', '看涨',
+            '锤子', '锤头', '启明星', '早晨之星', '刺透', '孕线', '看涨',
             'bottom', 'head_shoulders_bottom', 'double_bottom', 'triple_bottom',
             'hammer', 'morning', 'piercing', 'bullish'
         ]
-        
-        for keyword in bearish_keywords:
-            if keyword in pattern_lower:
-                return SignalType.SELL
-        
-        for keyword in bullish_keywords:
-            if keyword in pattern_lower:
-                return SignalType.BUY
-        
+        # 最长关键词优先: '看涨覆盖' 应命中看涨(2字)而非覆盖类泛词先吞;
+        # 同长时看跌优先(保守)。旧版先扫完看跌表, 泛词'顶/覆盖'吞方向。
+        best = None  # (score, is_bearish); 显式方向词看涨/看跌/bullish/bearish 加权
+        def _score(kw):
+            return len(kw) + (10 if kw in ('看涨','看跌','bullish','bearish') else 0)
+        for kw in bearish_keywords:
+            if kw in pattern_lower and (best is None or _score(kw) >= best[0]):
+                best = (_score(kw), True)
+        for kw in bullish_keywords:
+            if kw in pattern_lower and (best is None or _score(kw) > best[0]):
+                best = (_score(kw), False)
+        if best is not None:
+            return SignalType.SELL if best[1] else SignalType.BUY
         return SignalType.NEUTRAL
     
     def _synthesize_signal(

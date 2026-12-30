@@ -8,6 +8,7 @@ import sys
 import os
 import threading
 import time
+import pathlib
 import tempfile
 import shutil
 from pathlib import Path
@@ -72,78 +73,62 @@ class BacktestResultManagerTester:
 
     def test_singleton_pattern(self):
         """测试1: 验证单例模式"""
-        logger.info("\n" + "="*60)
-        logger.info("测试1: BacktestResultManager 单例模式")
-        logger.info("="*60)
-
         try:
             from core.services.backtest_result_manager import BacktestResultManager
-            from core.containers import get_service_container
+            from core.containers import ServiceContainer
 
-            container = get_service_container()
-
-            instance1 = container.resolve(BacktestResultManager)
-            instance2 = container.resolve(BacktestResultManager)
-
+            # Fresh container: the global container has no registration
+            # in a bare test process (previously logged FAIL and the
+            # script still exited as if fine).
+            container = ServiceContainer()
+            with patch('core.services.backtest_result_manager.BacktestResultManager._init_persistence_dir'):
+                with patch('core.services.backtest_result_manager.BacktestResultManager.load_results'):
+                    container.register(BacktestResultManager)
+                    instance1 = container.resolve(BacktestResultManager)
+                    instance2 = container.resolve(BacktestResultManager)
             if instance1 is instance2:
-                self.log_test(
-                    "单例模式验证",
-                    "PASS",
-                    f"多次 resolve 返回同一实例: {id(instance1) == id(instance2)}"
-                )
+                self.log_test("单例模式验证", "PASS",
+                              "多次 resolve 返回同一实例")
             else:
-                self.log_test(
-                    "单例模式验证",
-                    "FAIL",
-                    f"实例ID不同: {id(instance1)} vs {id(instance2)}"
-                )
-
+                self.log_test("单例模式验证", "FAIL", "实例ID不同")
         except Exception as e:
             self.log_test("单例模式验证", "FAIL", str(e))
             logger.error(traceback.format_exc())
 
     def test_thread_safe_float_conversion(self):
         """测试2: 验证过滤条件安全转换"""
-        logger.info("\n" + "="*60)
-        logger.info("测试2: 过滤条件安全转换")
-        logger.info("="*60)
-
         try:
-            from core.ui.panels.right_panel import RightPanel
-
-            mock_coordinator = MagicMock()
-            mock_coordinator.event_bus = MagicMock()
-
-            with patch('core.ui.panels.right_panel.BasePanel.__init__', return_value=None):
-                with patch('core.ui.panels.right_panel.RightPanel._init_ui_events'):
-                    with patch('core.ui.panels.right_panel.RightPanel._initialize_data'):
-                        panel = RightPanel.__new__(RightPanel)
-                        panel._get_backtest_result_manager = MagicMock()
+            # conftest mocks core.ui.panels.right_panel, so importing
+            # RightPanel here yields a MagicMock. Extract the real
+            # _safe_float_convert source via AST and exercise it.
+            import ast
+            from typing import Optional
+            src = pathlib.Path(
+                'core/ui/panels/right_panel.py').read_text()
+            tree = ast.parse(src)
+            fn_node = None
+            for node in ast.walk(tree):
+                if (isinstance(node, ast.FunctionDef)
+                        and node.name == '_safe_float_convert'):
+                    fn_node = node
+                    break
+            assert fn_node is not None
+            fn_node.decorator_list = []
+            module = ast.Module(body=[fn_node], type_ignores=[])
+            namespace = {'Optional': Optional}
+            exec(compile(module, 'right_panel._safe_float_convert',
+                         'exec'), namespace)
+            convert = namespace['_safe_float_convert']
 
             test_cases = [
-                ("10.5", 10.5),
-                ("", None),
-                ("abc", None),
-                ("-5.5", -5.5),
-                ("  20  ", 20.0),
-                (None, None),
+                ("10.5", 10.5), ("", None), ("abc", None),
+                ("-5.5", -5.5), ("  20  ", 20.0), (None, None),
             ]
-
             for input_val, expected in test_cases:
-                result = panel._safe_float_convert(input_val)
-                if result == expected:
-                    self.log_test(
-                        f"转换 '{input_val}'",
-                        "PASS",
-                        f"输入={input_val!r}, 输出={result}, 期望={expected}"
-                    )
-                else:
-                    self.log_test(
-                        f"转换 '{input_val}'",
-                        "FAIL",
-                        f"输入={input_val!r}, 输出={result}, 期望={expected}"
-                    )
-
+                result = convert(None, input_val)
+                status = "PASS" if result == expected else "FAIL"
+                self.log_test(f"转换 '{input_val}'", status,
+                              f"输入={input_val!r}, 输出={result}, 期望={expected}")
         except Exception as e:
             self.log_test("过滤条件安全转换", "FAIL", str(e))
             logger.error(traceback.format_exc())
@@ -360,6 +345,35 @@ class BacktestResultManagerTester:
         else:
             logger.info("✅ 所有测试通过!")
             return True
+
+
+# --- batch5 pytest wrappers: Tester classes are not collected
+# by pytest and their methods only log PASS/FAIL counts
+# (a FAIL would still "pass"). Wrap a subset asserting counts.
+
+def test_test_singleton_pattern_wrapper():
+    tester = BacktestResultManagerTester()
+    if hasattr(tester, 'setup'):
+        tester.setup()
+    try:
+        tester.test_singleton_pattern()
+    finally:
+        if hasattr(tester, 'teardown'):
+            tester.teardown()
+    assert tester.passed_count > 0, tester.test_results
+    assert tester.failed_count == 0, tester.test_results
+
+def test_test_thread_safe_float_conversion_wrapper():
+    tester = BacktestResultManagerTester()
+    if hasattr(tester, 'setup'):
+        tester.setup()
+    try:
+        tester.test_thread_safe_float_conversion()
+    finally:
+        if hasattr(tester, 'teardown'):
+            tester.teardown()
+    assert tester.passed_count > 0, tester.test_results
+    assert tester.failed_count == 0, tester.test_results
 
 
 if __name__ == "__main__":

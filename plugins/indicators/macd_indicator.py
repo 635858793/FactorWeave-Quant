@@ -105,17 +105,11 @@ class MACDIndicatorPlugin(IIndicatorPluginV2):
         if len(data) < slow_period:
             raise ValueError(f"数据长度不足，需要至少{slow_period}个数据点")
 
-        close_prices = data['close']
-        ema_fast = self._calculate_ema(close_prices, fast_period)
-        ema_slow = self._calculate_ema(close_prices, slow_period)
-        macd_line = ema_fast - ema_slow
-        signal_line = self._calculate_ema(macd_line, signal_period)
-        histogram = macd_line - signal_line
-        return {
-            'macd': macd_line,
-            'signal': signal_line,
-            'histogram': histogram
-        }
+        unknown=set(params)-{'fast_period','slow_period','signal_period'}
+        if unknown: raise ValueError(f'未知参数: {sorted(unknown)}')
+        from core.indicators.indicators_algorithm import calc_macd
+        macd_line,signal_line,histogram=calc_macd(data['close'].astype(float),fast_period,slow_period,signal_period)
+        return {'macd':macd_line,'signal':signal_line,'histogram':histogram}
 
     def _calculate_ema(self, prices: pd.Series, period: int) -> pd.Series:
         alpha = 2.0 / (period + 1)

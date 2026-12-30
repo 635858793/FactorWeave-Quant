@@ -8,6 +8,7 @@ from typing import Dict, List, Set, Optional, Tuple
 from dataclasses import dataclass, field
 from enum import Enum
 from loguru import logger
+import threading
 
 
 class DependencyType(Enum):
@@ -34,7 +35,7 @@ class StrategyDependencyGraph:
     def __init__(self):
         self._dependencies: Dict[str, List[StrategyDependency]] = {}
         self._reverse_dependencies: Dict[str, List[StrategyDependency]] = {}
-        self._lock = object()
+        self._lock = threading.RLock()
     
     def add_dependency(self, dependency: StrategyDependency):
         """添加依赖关系"""
@@ -225,7 +226,7 @@ class StrategyDependencyManager:
     def __init__(self):
         self.graph = StrategyDependencyGraph()
         self._strategy_versions: Dict[str, str] = {}
-        self._lock = object()
+        self._lock = threading.RLock()
     
     def register_strategy(self, strategy_name: str, version: str = "1.0.0"):
         """注册策略

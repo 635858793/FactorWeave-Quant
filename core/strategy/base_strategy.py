@@ -92,10 +92,13 @@ class StrategyParameter:
     max_value: Optional[Union[int, float]] = None
     choices: Optional[List[Any]] = None
     required: bool = True
+    default_value: Any = None  # 注册时默认值; value 是当前值, 两者不可混回显
 
     def validate(self, value: Any) -> bool:
         """验证参数值"""
         try:
+            if isinstance(value, bool) and self.param_type is not bool:
+                return False
             # 类型检查
             if not isinstance(value, self.param_type):
                 if self.param_type in (int, float) and isinstance(value, (int, float)):
@@ -290,7 +293,8 @@ class BaseStrategy(ABC, ModeAwareMixin):
             min_value=min_value,
             max_value=max_value,
             choices=choices,
-            required=required
+            required=required,
+            default_value=value
         )
 
     def set_parameter(self, name: str, value: Any) -> bool:
@@ -368,7 +372,7 @@ class BaseStrategy(ABC, ModeAwareMixin):
             parameter_defs.append(ParameterDef(
                 name=name,
                 type=param.param_type,
-                default_value=param.value,
+                default_value=param.default_value if param.default_value is not None else param.value,
                 description=param.description,
                 min_value=param.min_value,
                 max_value=param.max_value,

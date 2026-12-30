@@ -28,6 +28,7 @@ from loguru import logger
 # 消费者 (unified_data_manager / backtest_result_manager 等) 各自建池,
 # 同 DB 双池 + 配置 (R288/R289 apply_default_config 仅注入单例) 不共享。
 from core.database.duckdb_manager import get_connection_manager, DuckDBConfig
+from core.paths import resolve_data_path
 from core.asset_type_identifier import AssetTypeIdentifier, get_asset_type_identifier
 from core.plugin_types import AssetType, DataType
 
@@ -133,6 +134,9 @@ class AssetSeparatedDatabaseManager:
             return
 
         self.config = config or AssetDatabaseConfig()
+        # 相对 base_path 锚定数据根（$FACTORWEAVE_DATA_DIR 或仓库根），
+        # 不随启动 cwd 漂移；绝对路径原样。见 core/paths.py。
+        self.config.base_path = str(resolve_data_path(self.config.base_path))
 
         # 修复：从数据库加载数据库连接池配置
         try:
@@ -1600,6 +1604,10 @@ class AssetSeparatedDatabaseManager:
                     # 修复：移除运行时视图检测
                     # 视图在系统初始化时已经100%创建成功，运行时不需要检测
 
+                    if not rows_affected:
+                        logger.error(
+                            f"存储 0 行到 {asset_type.value}/{table_name}, 不报成功")
+                        return False
                     logger.info(f"成功存储 {rows_affected} 行数据到 {asset_type.value}/{table_name}")
                     return True
 
@@ -1717,7 +1725,7 @@ class AssetSeparatedDatabaseManager:
                     details TEXT,
                     PRIMARY KEY (symbol, data_source, frequency)
                 )
-            """).fetchall()
+            """)
             self._monitor_latest_table_ready = True
         except Exception as e:
             logger.debug(f"确保 monitor_latest 表存在失败: {e}")

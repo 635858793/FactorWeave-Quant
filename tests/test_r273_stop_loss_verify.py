@@ -58,6 +58,9 @@ class _FakeContainer:
         from core.trading.account_manager import AccountManager
         if cls is AccountManager:
             return self._am
+        if getattr(cls, '__name__', '') == 'StrategyManager':
+            sm = MagicMock(); sm.get_strategy.return_value = None
+            return sm
         raise ValueError(f"未注册服务: {cls}")
 
 
@@ -134,6 +137,10 @@ def _make_executor(account_manager, position=None):
     ex._logger = MagicMock()
     ex._max_retry_count = 3
     ex._account_interface_cache = {}
+    ex.repository = MagicMock()
+    ex._submitted_keys = set()
+    ex._trading_mode = 'paper'
+    ex._interface_health = {}
     return ex
 
 
@@ -216,10 +223,11 @@ def test_c_fill_degrades_to_calculate_stop_loss_when_monitor_broken():
     with patch('core.trading.position_risk_monitor.PositionRiskMonitor',
                side_effect=RuntimeError('monitor down')):
         ex._fill_stop_loss_level(risk_ctrl, order, entry_price=10.0, position=100)
-    # calculate_stop_loss: max(10*(1-0.2), 8)=8.0, position_ratio>0.8 → *0.95=7.6, regime neutral
+    # calculate_stop_loss 方向感知: base 8.0 距离2.0, 重仓收紧距离x0.8=1.6 → 8.4
     assert '000001.SZ' in risk_ctrl.stop_loss_levels
     assert risk_ctrl.stop_loss_levels['000001.SZ'] > 0
-    assert risk_ctrl.stop_loss_levels['000001.SZ'] == pytest.approx(7.6)
+    assert risk_ctrl.stop_loss_levels['000001.SZ'] == pytest.approx(8.4)
+    assert risk_ctrl.stop_loss_levels['000001.SZ'] < 10.0  # 多头止损在现价下方
 
 
 def test_c_trigger_fallback_no_level_long_short():

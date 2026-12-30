@@ -99,6 +99,7 @@ class PositionRiskMonitor:
         pos_info = dict(position_info or {})
         if 'entry_price' not in pos_info:
             pos_info['entry_price'] = current_price
+        pos_info.setdefault('position', position)
 
         if self._stop_loss is not None:
             kdata = data
@@ -135,7 +136,9 @@ class PositionRiskMonitor:
                 kdata = self._get_kline_data(stock_code)
             if kdata is not None and not kdata.empty:
                 try:
-                    tp = self._take_profit.calculate_profit_price(kdata, current_price, position_info or {})
+                    _tp_info = dict(position_info or {})
+                    _tp_info.setdefault('position', position)
+                    tp = self._take_profit.calculate_profit_price(kdata, current_price, _tp_info)
                     if tp and tp > 0:
                         return float(tp)
                 except Exception as e:

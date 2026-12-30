@@ -1,48 +1,18 @@
 # -*- coding: utf-8 -*-
-import sys
-sys.path.insert(0, '.')
+"""导入冒烟 (批次7: 此前脚本式 print 且吞异常, pytest 零收集)。"""
+import pytest
 
-print("=" * 50)
-print("Test 1: UnifiedPerformanceMonitor import")
-print("=" * 50)
-try:
+pytestmark = pytest.mark.filterwarnings(
+    "error::pytest.PytestReturnNotNoneWarning")
+
+
+def test_unified_performance_monitor_import_and_metrics():
     from core.performance.unified_monitor import UnifiedPerformanceMonitor
     monitor = UnifiedPerformanceMonitor()
-    print("[OK] UnifiedPerformanceMonitor imported")
-except Exception as e:
-    print(f"[FAIL] {e}")
-    import traceback
-    traceback.print_exc()
-
-print("")
-print("=" * 50)
-print("Test 2: collect_all_metrics method")
-print("=" * 50)
-try:
     metrics = monitor.collect_all_metrics()
-    print(f"[OK] collect_all_metrics returned {len(metrics)} metrics")
-    print(f"  - Response time: {metrics.get('Response time', 'N/A')} ms")
-    print(f"  - Render FPS: {metrics.get('Render FPS', 'N/A')}")
-    print(f"  - Cache hit rate: {metrics.get('Cache hit rate', 'N/A')}")
-except Exception as e:
-    print(f"[FAIL] {e}")
-    import traceback
-    traceback.print_exc()
+    assert isinstance(metrics, dict) and len(metrics) > 0
 
-print("")
-print("=" * 50)
-print("Test 3: ApplicationMetricsService import")
-print("=" * 50)
-try:
+
+def test_application_metrics_service_import():
     from core.metrics.app_metrics_service import ApplicationMetricsService
-    ams = ApplicationMetricsService()
-    print("[OK] ApplicationMetricsService imported")
-except Exception as e:
-    print(f"[FAIL] {e}")
-    import traceback
-    traceback.print_exc()
-
-print("")
-print("=" * 50)
-print("All tests completed!")
-print("=" * 50)
+    assert ApplicationMetricsService() is not None

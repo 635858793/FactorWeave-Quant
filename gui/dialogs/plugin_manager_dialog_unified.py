@@ -1201,6 +1201,8 @@ class PluginManagerDialogUnified(BaseDialog):
                 QApplication.processEvents()
 
                 try:
+                    if not self.plugin_manager.enable_plugin(plugin_name):
+                        raise RuntimeError('插件管理器启用失败')
                     if self.db_service:
                         from db.models.plugin_models import PluginStatus as DbPluginStatus
                         self.db_service.update_plugin_status(
@@ -1249,6 +1251,8 @@ class PluginManagerDialogUnified(BaseDialog):
                 QApplication.processEvents()
 
                 try:
+                    if not self.plugin_manager.disable_plugin(plugin_name):
+                        raise RuntimeError('插件管理器禁用失败')
                     if self.db_service:
                         from db.models.plugin_models import PluginStatus as DbPluginStatus
                         self.db_service.update_plugin_status(
@@ -1469,32 +1473,41 @@ class PluginManagerDialogUnified(BaseDialog):
         except Exception as e:
             logger.error(f"\u914d\u7f6e\u6307\u6807/\u7b56\u7565\u5931\u8d25: {e}")
 
+    @staticmethod
+    def _redact_config(obj):
+        if isinstance(obj,dict):
+            return {k:('***REDACTED***' if any(x in k.lower() for x in ('key','secret','password','token','credential')) and v else PluginManagerDialog._redact_config(v)) for k,v in obj.items()}
+        if isinstance(obj,list): return [PluginManagerDialog._redact_config(x) for x in obj]
+        return obj
     def batch_apply_indicators(self):
-        """批量应用指标/策略配置"""
-        try:
-            count = self.indicator_strategy_list.count()
-            if count == 0:
-                QMessageBox.information(self, "\u63d0\u793a", "\u6ca1\u6709\u53ef\u5e94\u7528\u7684\u6307\u6807/\u7b56\u7565\u63d2\u4ef6")
-                return
-
-            reply = QMessageBox.question(self, "\u786e\u8ba4", f"\u786e\u5b9a\u8981\u6279\u91cf\u5e94\u7528 {count} \u4e2a\u63d2\u4ef6\u7684\u914d\u7f6e\u5417\uff1f",
-                                         QMessageBox.Yes | QMessageBox.No)
-            if reply == QMessageBox.Yes:
-                self.add_log(f" \u6279\u91cf\u5e94\u7528 {count} \u4e2a\u6307\u6807/\u7b56\u7565\u914d\u7f6e")
-                QMessageBox.information(self, "\u6210\u529f", "\u6279\u91cf\u914d\u7f6e\u5e94\u7528\u6210\u529f")
-
-        except Exception as e:
-            logger.error(f"\u6279\u91cf\u5e94\u7528\u6307\u6807/\u7b56\u7565\u5931\u8d25: {e}")
+        cfg=getattr(self,'_imported_config',None)
+        if not cfg:
+            QMessageBox.information(self,"提示","请先导入配置再批量应用"); return
+        ok=fail=0; failed=[]
+        for name,config in cfg.items():
+            if not isinstance(config,dict): fail+=1; failed.append(name); continue
+            try:
+                if self.plugin_manager.update_plugin_config(name,config): ok+=1
+                else: fail+=1; failed.append(name)
+            except Exception: fail+=1; failed.append(name)
+        self.add_log(f"批量应用完成 成功{ok} 失败{fail} {failed}")
+        if fail: QMessageBox.warning(self,"部分失败",f"成功{ok} 失败{fail}: {failed}")
+        else: QMessageBox.information(self,"成功",f"批量应用成功 {ok} 个")
 
     def export_indicator_configs(self):
-        """导出指标/策略配置"""
-        try:
-            file_path, _ = QFileDialog.getSaveFileName(self, "\u5bfc\u51fa\u914d\u7f6e", "", "JSON Files (*.json)")
-            if file_path:
-                self.add_log(f" \u5bfc\u51fa\u6307\u6807/\u7b56\u7565\u914d\u7f6e\u5230: {file_path}")
-                QMessageBox.information(self, "\u6210\u529f", "\u914d\u7f6e\u5df2\u5bfc\u51fa")
-        except Exception as e:
-            logger.error(f"\u5bfc\u51fa\u914d\u7f6e\u5931\u8d25: {e}")
+        file_path,_=QFileDialog.getSaveFileName(self,"导出配置","","JSON Files (*.json)")
+        if not file_path: return
+        configs={}
+        for i in range(self.indicator_strategy_list.count()):
+            name=self.indicator_strategy_list.item(i).data(Qt.UserRole)
+            meta={}
+            try: meta=self.plugin_manager.get_plugin_metadata(name) or {}
+            except Exception: meta={}
+            configs[name]=meta.get('config',{}) if isinstance(meta,dict) else {}
+        with open(file_path,'w',encoding='utf-8') as f:
+            json.dump(self._redact_config(configs),f,ensure_ascii=False,indent=2)
+        self.add_log(f"导出指标/策略配置到: {file_path} ({len(configs)}项)")
+        QMessageBox.information(self,"成功",f"配置已导出 {len(configs)} 项")
 
     def import_indicator_configs(self):
         """导入指标/策略配置"""
@@ -1764,7 +1777,7 @@ class PluginManagerDialogUnified(BaseDialog):
             if file_path:
                 configs = {}
                 for plugin_name, widget in self.plugin_widgets.items():
-                    configs[plugin_name] = widget.plugin_info.config
+                    configs[plugin_name] = self._redact_config(widget.plugin_info.config)
 
                 with open(file_path, 'w', encoding='utf-8') as f:
                     json.dump(configs, f, ensure_ascii=False, indent=2)
@@ -1784,11 +1797,19 @@ class PluginManagerDialogUnified(BaseDialog):
                 with open(file_path, 'r', encoding='utf-8') as f:
                     configs = json.load(f)
 
-                imported_count = 0
+                imported_count = 0; failed=[]
                 for plugin_name, config in configs.items():
-                    if plugin_name in self.plugin_widgets:
-                        self.plugin_widgets[plugin_name].plugin_info.config.update(config)
-                        imported_count += 1
+                    if not isinstance(config,dict): failed.append(plugin_name); continue
+                    clean={k:v for k,v in config.items() if v!='***REDACTED***'}
+                    try:
+                        if self.plugin_manager.update_plugin_config(plugin_name,clean):
+                            if plugin_name in self.plugin_widgets:
+                                self.plugin_widgets[plugin_name].plugin_info.config.update(clean)
+                            imported_count += 1
+                        else: failed.append(plugin_name)
+                    except Exception: failed.append(plugin_name)
+                if failed:
+                    QMessageBox.warning(self,"部分失败",f"导入{imported_count} 失败{len(failed)}: {failed}")
 
                 self.add_log(f" \u4ece {file_path} \u5bfc\u5165\u4e86 {imported_count} \u4e2a\u63d2\u4ef6\u7684\u914d\u7f6e")
                 QMessageBox.information(self, "\u6210\u529f", f"\u6210\u529f\u5bfc\u5165 {imported_count} \u4e2a\u63d2\u4ef6\u7684\u914d\u7f6e")

@@ -56,88 +56,89 @@ from core.utils.user_error import show_user_error
 logger = logger.bind(module=__name__)
 
 
+def _parse_stock_codes(text: str) -> List[str]:
+    """解析用户输入的股票代码（逗号/空格/分号分隔），去重保序。"""
+    codes, seen = [], set()
+    for tok in str(text or "").replace(";", ",").replace("，", ",").replace(" ", ",").split(","):
+        code = tok.strip()
+        if code and code not in seen:
+            seen.add(code)
+            codes.append(code)
+    return codes
+
+
 class DataImportThread(QThread):
-    """数据导入工作线程"""
-    
+    """数据导入工作线程：接真实 import_stock_data_with_validation，
+    无股票/导入0只一律 import_failed，绝不回退硬编码股票冒充导入。"""
+
     progress_updated = pyqtSignal(int, str)
     import_completed = pyqtSignal(str)
     import_failed = pyqtSignal(str)
-    
+
     def __init__(self, import_config: Dict[str, Any]):
         super().__init__()
         self.import_config = import_config
-    
+
+    def _resolve_codes(self, provider) -> List[str]:
+        stock_range = self.import_config.get('stock_range', '')
+        if stock_range == '自定义列表':
+            return _parse_stock_codes(self.import_config.get('custom_codes', ''))
+        if stock_range in ('沪深300', '中证500'):
+            raise ValueError(
+                f"{stock_range} 成分股数据源未接入，请改用「自定义列表」输入股票代码")
+        codes = provider.get_real_stock_list(market='all', limit=0) or []
+        codes = [str(c) for c in codes]
+        if stock_range == '创业板':
+            codes = [c for c in codes if c.startswith(('300', '301'))]
+        elif stock_range != '全部A股':
+            raise ValueError(f"不支持的股票范围: {stock_range}")
+        return codes
+
     def run(self):
         try:
             self.progress_updated.emit(5, "正在初始化数据导入引擎...")
-
             data_type = self.import_config.get('data_type', '股票数据')
-            start_date = self.import_config.get('start_date', '')
-            end_date = self.import_config.get('end_date', '')
-            stock_range = self.import_config.get('stock_range', '')
-
-            asset_type_map = {
-                '股票数据': 'stock_a',
-                '债券数据': 'bond',
-                '期货数据': 'future',
-                '外汇数据': 'forex',
-                '基金数据': 'fund',
-                '宏观数据': 'macro',
-            }
-            asset_type = asset_type_map.get(data_type, 'stock_a')
-
-            self.progress_updated.emit(15, "获取数据提供器...")
+            if data_type != '股票数据':
+                self.import_failed.emit(
+                    f"数据类型「{data_type}」导入未接入，当前仅支持股票K线导入")
+                return
 
             from core.real_data_provider import get_real_data_provider
             provider = get_real_data_provider()
 
-            self.progress_updated.emit(25, "获取股票列表...")
+            self.progress_updated.emit(15, "获取股票列表...")
+            codes = self._resolve_codes(provider)
+            if not codes:
+                self.import_failed.emit("未获取到任何股票代码，导入未执行（不使用默认股票回退）")
+                return
+            if self.isInterruptionRequested():
+                self.import_failed.emit("导入已被中断，未执行")
+                return
 
-            try:
-                stocks = provider.get_stock_list(asset_type=asset_type)
-            except Exception:
-                stocks = []
-                self.progress_updated.emit(25, "使用默认股票列表...")
+            total = len(codes)
+            done = {'n': 0}
 
-            if not stocks:
-                default_stocks = [
-                    {"code": "000001", "name": "平安银行"},
-                    {"code": "000002", "name": "万科A"},
-                    {"code": "600000", "name": "浦发银行"},
-                    {"code": "600036", "name": "招商银行"},
-                ]
-                stocks = default_stocks
+            def _progress(msg):
+                done['n'] += 1
+                pct = 20 + int(75 * done['n'] / max(total, 1))
+                self.progress_updated.emit(min(pct, 95), str(msg))
 
-            total_count = len(stocks)
-            self.progress_updated.emit(30, f"共 {total_count} 只股票待导入")
-
-            imported_count = 0
-            failed_count = 0
-
-            for idx, stock in enumerate(stocks):
-                # R248 修复：检查中断请求，支持关闭对话框时安全停止线程
-                if self.isInterruptionRequested():
-                    break
-                try:
-                    code = stock.get('code', stock.get('stock_code', ''))
-                    name = stock.get('name', code)
-
-                    progress_pct = 30 + int(65 * (idx + 1) / total_count)
-                    self.progress_updated.emit(progress_pct, f"导入 {code} {name} ({idx + 1}/{total_count})...")
-
-                    import_config = {
-                        'symbol': code,
-                        'start_date': start_date,
-                        'end_date': end_date,
-                        'asset_type': asset_type,
-                    }
-                    provider.import_stock_data(**import_config)
-                    imported_count += 1
-                except Exception as e:
-                    failed_count += 1
-                    logger.warning(f"导入股票 {stock} 失败: {e}")
-
-            summary = f"导入完成: 成功 {imported_count}, 失败 {failed_count}"
+            self.progress_updated.emit(20, f"共 {total} 只股票待导入")
+            results = provider.import_stock_data_with_validation(
+                codes,
+                freq=self.import_config.get('freq', 'D'),
+                start_date=self.import_config.get('start_date') or None,
+                end_date=self.import_config.get('end_date') or None,
+                skip_existing=bool(self.import_config.get('skip_existing', True)),
+                progress_callback=_progress,
+            )
+            imported = int(results.get('imported_stocks', 0) or 0)
+            skipped = int(results.get('skipped_stocks', 0) or 0)
+            failed = int(results.get('failed_stocks', 0) or 0)
+            summary = f"导入完成: 成功 {imported}, 跳过 {skipped}, 失败 {failed}（共 {total} 只）"
+            if imported == 0:
+                self.import_failed.emit(summary + "；实际导入0只，不计为成功")
+                return
             self.progress_updated.emit(100, summary)
             self.import_completed.emit(summary)
         except Exception as e:
@@ -146,38 +147,52 @@ class DataImportThread(QThread):
 
 
 class DataExportThread(QThread):
-    """数据导出工作线程"""
-    
+    """数据导出工作线程：未知格式/空数据/空路径一律 export_failed。"""
+
     progress_updated = pyqtSignal(int, str)
     export_completed = pyqtSignal(str)
     export_failed = pyqtSignal(str)
-    
+
+    SUPPORTED_FORMATS = ('Excel', 'CSV', 'JSON', 'Parquet')
+
     def __init__(self, export_config: Dict[str, Any]):
         super().__init__()
         self.export_config = export_config
-    
+
     def run(self):
-        """执行导出"""
         try:
             import pandas as pd
-            
-            self.progress_updated.emit(10, "准备导出数据...")
-            
-            export_format = self.export_config.get('format', 'Excel')
+
+            export_format = self.export_config.get('format', '')
             file_path = self.export_config.get('file_path', '')
             data = self.export_config.get('data', pd.DataFrame())
-            
+            include_index = bool(self.export_config.get('include_index', False))
+            include_header = bool(self.export_config.get('include_header', True))
+            row_limit = int(self.export_config.get('row_limit', 0) or 0)
+
+            if export_format not in self.SUPPORTED_FORMATS:
+                self.export_failed.emit(f"不支持的导出格式: {export_format!r}")
+                return
+            if not file_path:
+                self.export_failed.emit("未选择导出文件路径")
+                return
+            if data is None or (hasattr(data, 'empty') and data.empty) or len(data) == 0:
+                self.export_failed.emit("没有可导出的数据（空数据不生成文件）")
+                return
+            if row_limit > 0:
+                data = data.head(row_limit)
+
             self.progress_updated.emit(30, f"导出为{export_format}格式...")
-            
             if export_format == 'Excel':
-                data.to_excel(file_path, index=False)
+                data.to_excel(file_path, index=include_index, header=include_header)
             elif export_format == 'CSV':
-                data.to_csv(file_path, index=False, encoding='utf-8-sig')
+                data.to_csv(file_path, index=include_index, header=include_header,
+                            encoding='utf-8-sig')
             elif export_format == 'JSON':
                 data.to_json(file_path, orient='records', date_format='iso')
             elif export_format == 'Parquet':
-                data.to_parquet(file_path)
-            
+                data.to_parquet(file_path, index=include_index)
+
             self.progress_updated.emit(100, "导出完成")
             self.export_completed.emit(file_path)
         except Exception as e:
@@ -277,7 +292,8 @@ class UnifiedDataManagementDialog(BaseDialog):
         
         sidebar_layout.addStretch()
         
-        version_label = QLabel("v2.0")
+        from core.version import get_version as _gv
+        version_label = QLabel(f"v{_gv()}")
         version_label.setAlignment(Qt.AlignCenter)
         version_label.setStyleSheet("color: #6c757d; font-size: 11px; padding: 5px;")
         sidebar_layout.addWidget(version_label)
@@ -496,12 +512,15 @@ class UnifiedDataManagementDialog(BaseDialog):
         self.import_provider_combo.addItems([
             "Tushare", "东方财富", "同花顺", "聚宽", "自定义"
         ])
+        self.import_provider_combo.setToolTip(
+            "当前导入走统一数据源路由，所选提供商未单独接入，不影响实际数据源")
         source_layout.addWidget(self.import_provider_combo, 1, 1)
         
         source_layout.addWidget(QLabel("API密钥:"), 2, 0)
         self.import_api_key_edit = QLineEdit()
         self.import_api_key_edit.setEchoMode(QLineEdit.Password)
-        self.import_api_key_edit.setPlaceholderText("请输入API密钥")
+        self.import_api_key_edit.setPlaceholderText("API密钥未接入（统一数据源路由，无需填写）")
+        self.import_api_key_edit.setEnabled(False)
         source_layout.addWidget(self.import_api_key_edit, 2, 1)
         
         test_conn_btn = QPushButton("测试连接")
@@ -531,22 +550,29 @@ class UnifiedDataManagementDialog(BaseDialog):
             "全部A股", "沪深300", "中证500", "创业板", "自定义列表"
         ])
         range_layout.addWidget(self.import_stock_range_combo, 1, 1)
+
+        range_layout.addWidget(QLabel("自定义代码:"), 2, 0)
+        self.import_custom_codes_edit = QLineEdit()
+        self.import_custom_codes_edit.setPlaceholderText(
+            "股票范围选「自定义列表」时填写，如 000001,600519")
+        range_layout.addWidget(self.import_custom_codes_edit, 2, 1, 1, 3)
         
         scroll_layout.addWidget(range_group)
         
         options_group = QGroupBox("导入选项")
         options_layout = QVBoxLayout(options_group)
         
-        self.import_cache_cb = QCheckBox("启用多级缓存")
+        self.import_cache_cb = QCheckBox("跳过已存在数据")
         self.import_cache_cb.setChecked(True)
         options_layout.addWidget(self.import_cache_cb)
         
-        self.import_compress_cb = QCheckBox("启用数据压缩")
-        self.import_compress_cb.setChecked(True)
+        self.import_compress_cb = QCheckBox("启用数据压缩（未接入）")
+        self.import_compress_cb.setEnabled(False)
         options_layout.addWidget(self.import_compress_cb)
         
-        self.import_validate_cb = QCheckBox("启用数据验证")
+        self.import_validate_cb = QCheckBox("启用数据验证（导入自带，始终开启）")
         self.import_validate_cb.setChecked(True)
+        self.import_validate_cb.setEnabled(False)
         options_layout.addWidget(self.import_validate_cb)
         
         scroll_layout.addWidget(options_group)
@@ -738,7 +764,12 @@ class UnifiedDataManagementDialog(BaseDialog):
         self.basic_end_date.setCalendarPopup(True)
         settings_layout.addWidget(self.basic_end_date, 1, 3)
         
-        settings_layout.addWidget(QLabel("包含数据:"), 2, 0)
+        settings_layout.addWidget(QLabel("股票代码:"), 2, 0)
+        self.basic_codes_edit = QLineEdit()
+        self.basic_codes_edit.setPlaceholderText("必填，如 000001,600519（逗号分隔）")
+        settings_layout.addWidget(self.basic_codes_edit, 2, 1, 1, 3)
+
+        settings_layout.addWidget(QLabel("包含数据:"), 3, 0)
         data_layout = QHBoxLayout()
         self.basic_kline_cb = QCheckBox("K线数据")
         self.basic_kline_cb.setChecked(True)
@@ -748,7 +779,7 @@ class UnifiedDataManagementDialog(BaseDialog):
         data_layout.addWidget(self.basic_volume_cb)
         self.basic_indicators_cb = QCheckBox("技术指标")
         data_layout.addWidget(self.basic_indicators_cb)
-        settings_layout.addLayout(data_layout, 2, 1, 1, 3)
+        settings_layout.addLayout(data_layout, 3, 1, 1, 3)
         
         layout.addWidget(settings_group)
         
@@ -829,6 +860,11 @@ class UnifiedDataManagementDialog(BaseDialog):
         self.advanced_row_limit_spin.setValue(0)
         self.advanced_row_limit_spin.setSpecialValueText("无限制")
         options_layout.addWidget(self.advanced_row_limit_spin, 1, 1)
+
+        options_layout.addWidget(QLabel("股票代码:"), 2, 0)
+        self.advanced_codes_edit = QLineEdit()
+        self.advanced_codes_edit.setPlaceholderText("必填，如 000001,600519（逗号分隔）")
+        options_layout.addWidget(self.advanced_codes_edit, 2, 1)
         
         layout.addWidget(options_group)
         
@@ -1078,49 +1114,34 @@ class UnifiedDataManagementDialog(BaseDialog):
         return widget
     
     def _test_import_connection(self):
-        provider_name = self.import_provider_combo.currentText()
-        api_key = self.import_api_key_edit.text()
-        if not api_key:
-            QMessageBox.warning(self, "提示", "请先输入API密钥")
-            return
-        try:
-            from core.real_data_provider import get_real_data_provider
-            provider = get_real_data_provider()
-            result = provider.test_connection(provider_name, api_key)
-            if result:
-                QMessageBox.information(self, "连接测试", f"连接 {provider_name} 测试成功！")
-            else:
-                QMessageBox.warning(self, "连接测试", f"连接 {provider_name} 测试失败，请检查密钥和网络")
-        except Exception as e:
-            logger.warning(f"连接测试异常: {e}")
-            show_user_error(self, "连接测试", e, context='连接测试失败:', level='warning')
-    
+        QMessageBox.information(
+            self, "连接测试",
+            "当前导入走统一数据源路由，提供商单独连接测试未接入；"
+            "实际可用性以导入结果为准。")
+
     def _start_import(self):
-        """开始数据导入"""
-        api_key = self.import_api_key_edit.text()
-        if not api_key:
-            QMessageBox.warning(self, "警告", "请输入API密钥")
-            return
-        
+        """开始数据导入（透传UI配置到真实导入线程）"""
         self.import_progress_bar.setVisible(True)
         self.import_progress_bar.setValue(0)
         self.import_progress_label.setText("正在初始化导入任务...")
-        
+
         import_config = {
             'data_type': self.import_type_combo.currentText(),
             'provider': self.import_provider_combo.currentText(),
-            'api_key': api_key,
-            'start_date': self.import_start_date.date().toString(),
-            'end_date': self.import_end_date.date().toString(),
+            'start_date': self.import_start_date.date().toString("yyyy-MM-dd"),
+            'end_date': self.import_end_date.date().toString("yyyy-MM-dd"),
             'stock_range': self.import_stock_range_combo.currentText(),
+            'custom_codes': self.import_custom_codes_edit.text().strip(),
+            'skip_existing': self.import_cache_cb.isChecked(),
+            'freq': 'D',
         }
-        
+
         self.import_thread = DataImportThread(import_config)
         self.import_thread.progress_updated.connect(self._on_import_progress)
         self.import_thread.import_completed.connect(self._on_import_completed)
         self.import_thread.import_failed.connect(self._on_import_failed)
         self.import_thread.start()
-    
+
     def _on_import_progress(self, progress: int, message: str):
         """导入进度更新"""
         self.import_progress_bar.setValue(progress)
@@ -1199,16 +1220,25 @@ class UnifiedDataManagementDialog(BaseDialog):
             self.history_table.setItem(row, 7, QTableWidgetItem(str(record.get('total_records', 0))))
     
     def _clear_import_history(self):
-        """清除导入历史"""
+        """清除导入历史（真实删除 import_history 表记录）"""
         reply = QMessageBox.question(
             self,
             "确认清除",
             "确定要清除所有历史记录吗？\n此操作不可恢复。",
             QMessageBox.Yes | QMessageBox.No
         )
-        if reply == QMessageBox.Yes:
-            self.load_import_history()
-    
+        if reply != QMessageBox.Yes:
+            return
+        try:
+            from core.importdata.import_config_manager import ImportConfigManager
+            deleted = ImportConfigManager().clear_history()
+        except Exception as e:
+            logger.error(f"清除导入历史失败: {e}")
+            show_user_error(self, "清除失败", e, context='清除导入历史失败:', level='critical')
+            return
+        self.load_import_history()
+        QMessageBox.information(self, "清除完成", f"已清除 {deleted} 条导入历史记录")
+
     def _on_data_imported(self, data: dict):
         self.load_statistics()
         self.load_import_history()
@@ -1248,93 +1278,113 @@ class UnifiedDataManagementDialog(BaseDialog):
         if file_path:
             self.advanced_file_path_edit.setText(file_path)
     
+    def _collect_export_data(self, codes, start_date=None, end_date=None, count=250):
+        """按用户输入代码用 get_real_kdata 取真实K线；无数据返回空表。"""
+        import pandas as pd
+        from core.real_data_provider import get_real_data_provider
+        provider = get_real_data_provider()
+        frames, errors = [], []
+        for code in codes:
+            try:
+                df = provider.get_real_kdata(
+                    code, start_date=start_date, end_date=end_date, count=count)
+                if df is not None and not df.empty:
+                    df = df.copy()
+                    if 'code' not in df.columns:
+                        df.insert(0, 'code', code)
+                    frames.append(df)
+                else:
+                    errors.append(f"{code}: 无数据")
+            except Exception as e:
+                errors.append(f"{code}: {e}")
+        if errors:
+            logger.warning(f"导出取数部分失败: {errors}")
+        if not frames:
+            return pd.DataFrame(), errors
+        return pd.concat(frames, ignore_index=True), errors
+
+    def _launch_export(self, export_config):
+        self.export_thread = DataExportThread(export_config)
+        self.export_thread.export_completed.connect(
+            lambda path: self.data_exported.emit(path))
+        self.export_thread.export_failed.connect(
+            lambda err: show_user_error(
+                self, "导出失败", err, context='导出失败:', level='critical'))
+        self.export_thread.start()
+
     def _start_basic_export(self):
         file_path = self.basic_file_path_edit.text().strip()
         if not file_path:
             QMessageBox.warning(self, "提示", "请选择保存位置")
             return
-
+        codes = _parse_stock_codes(self.basic_codes_edit.text())
+        if not codes:
+            QMessageBox.warning(self, "提示", "请填写要导出的股票代码（不使用默认股票）")
+            return
+        if self.basic_indicators_cb.isChecked():
+            QMessageBox.warning(self, "提示", "技术指标导出未接入，请取消勾选后再导出")
+            return
+        if not self.basic_kline_cb.isChecked() and not self.basic_volume_cb.isChecked():
+            QMessageBox.warning(self, "提示", "请至少勾选K线数据或成交量")
+            return
         try:
-            import pandas as pd
-            from core.real_data_provider import get_real_data_provider
-            provider = get_real_data_provider()
-
-            start_date = self.basic_start_date.date().toString("yyyy-MM-dd")
-            end_date = self.basic_end_date.date().toString("yyyy-MM-dd")
-
-            data_list = []
-            codes = ["000001", "000002", "600000", "600036"]
-            for code in codes:
-                try:
-                    stock_data = provider.get_market_data(code, start_date, end_date)
-                    if stock_data is not None and not stock_data.empty:
-                        data_list.append(stock_data)
-                except Exception:
-                    pass
-
-            if not data_list:
-                QMessageBox.warning(self, "导出", "没有可导出的数据")
+            export_data, errors = self._collect_export_data(
+                codes,
+                start_date=self.basic_start_date.date().toString("yyyy-MM-dd"),
+                end_date=self.basic_end_date.date().toString("yyyy-MM-dd"),
+            )
+            if export_data.empty:
+                QMessageBox.warning(
+                    self, "导出失败",
+                    "没有可导出的数据" + (f"（{'; '.join(errors)}）" if errors else ""))
                 return
-
-            export_data = pd.concat(data_list, ignore_index=True)
-
-            export_config = {
-                'format': 'Excel' if file_path.endswith('.xlsx') else 'CSV',
+            if not self.basic_volume_cb.isChecked() and 'volume' in export_data.columns:
+                export_data = export_data.drop(columns=['volume'])
+            if not self.basic_kline_cb.isChecked():
+                keep = [c for c in ('code', 'datetime', 'date', 'volume')
+                        if c in export_data.columns]
+                export_data = export_data[keep]
+            fmt_text = self.basic_format_combo.currentText()
+            export_format = 'Excel' if fmt_text.startswith('Excel') else 'CSV'
+            self._launch_export({
+                'format': export_format,
                 'file_path': file_path,
                 'data': export_data,
-            }
-            self.export_thread = DataExportThread(export_config)
-            self.export_thread.export_completed.connect(
-                lambda path: self.data_exported.emit(path)
-            )
-            self.export_thread.start()
-            QMessageBox.information(self, "导出", f"开始导出到: {file_path}")
+            })
         except Exception as e:
             logger.warning(f"基础导出失败: {e}")
             show_user_error(self, "导出失败", e, context='导出失败:', level='warning')
-    
+
     def _start_advanced_export(self):
         file_path = self.advanced_file_path_edit.text().strip()
         if not file_path:
             QMessageBox.warning(self, "提示", "请选择保存位置")
             return
-
+        codes = _parse_stock_codes(self.advanced_codes_edit.text())
+        if not codes:
+            QMessageBox.warning(self, "提示", "请填写要导出的股票代码（不使用默认股票）")
+            return
         try:
-            import pandas as pd
-            from core.real_data_provider import get_real_data_provider
-            provider = get_real_data_provider()
-
-            data_list = []
-            codes = ["000001", "000002", "600000", "600036"]
-            for code in codes:
-                try:
-                    stock_data = provider.get_market_data(code)
-                    if stock_data is not None and not stock_data.empty:
-                        data_list.append(stock_data)
-                except Exception:
-                    pass
-
-            if not data_list:
-                QMessageBox.warning(self, "导出", "没有可导出的数据")
+            row_limit = self.advanced_row_limit_spin.value()
+            export_data, errors = self._collect_export_data(
+                codes, count=row_limit if row_limit > 0 else 250)
+            if export_data.empty:
+                QMessageBox.warning(
+                    self, "导出失败",
+                    "没有可导出的数据" + (f"（{'; '.join(errors)}）" if errors else ""))
                 return
-
-            export_data = pd.concat(data_list, ignore_index=True)
-
-            export_config = {
+            self._launch_export({
                 'format': self.advanced_format_combo.currentText(),
                 'file_path': file_path,
                 'data': export_data,
-            }
-            self.export_thread = DataExportThread(export_config)
-            self.export_thread.export_completed.connect(
-                lambda path: self.data_exported.emit(path)
-            )
-            self.export_thread.start()
-            QMessageBox.information(self, "导出", f"开始高级导出到: {file_path}")
+                'include_index': self.advanced_index_cb.isChecked(),
+                'include_header': self.advanced_header_cb.isChecked(),
+                'row_limit': row_limit,
+            })
         except Exception as e:
             logger.warning(f"高级导出失败: {e}")
             show_user_error(self, "导出失败", e, context='导出失败:', level='warning')
-    
+
     def _scan_databases(self):
         self.db_progress_bar.setVisible(True)
         self.db_progress_bar.setValue(0)

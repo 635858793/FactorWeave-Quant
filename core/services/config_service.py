@@ -290,7 +290,7 @@ class ConfigService(BaseService):
             logger.error(f"从SQLite加载配置失败: {e}")
             self._config_data = self._default_config.copy()
 
-    def _save_config_to_file(self):
+    def _save_config_to_file(self) -> bool:
         """保存配置到文件"""
         try:
             _tmp=str(self._config_file)+'.tmp'
@@ -298,6 +298,7 @@ class ConfigService(BaseService):
                 json.dump(self._config_data, f, ensure_ascii=False, indent=2)
             __import__('os').replace(_tmp, self._config_file)
             logger.info(f"配置保存到文件成功: {self._config_file}")
+            return True
         except Exception as e:
             logger.error(f"保存配置到文件失败: {e}")
             raise
@@ -411,10 +412,22 @@ class ConfigService(BaseService):
                 config[keys[-1]] = value
 
             if save:
-                if self._use_sqlite:
-                    self._save_config_to_sqlite(key, value)
-                else:
-                    self._save_config_to_file()
+                _saved = (self._save_config_to_sqlite(key, value)
+                          if self._use_sqlite
+                          else self._save_config_to_file())
+                if not _saved:
+                    # Roll back in-memory value: reporting success
+                    # while persistence failed is fake save.
+                    with self._db_lock:
+                        _cfg = self._config_data
+                        for _k in keys[:-1]:
+                            _cfg = _cfg.get(_k, {})
+                        if old_value is None:
+                            _cfg.pop(keys[-1], None)
+                        else:
+                            _cfg[keys[-1]] = old_value
+                    logger.error(f"配置保存失败已回滚: {key}")
+                    return False
 
             # 发送变更信号
             if old_value != value:
@@ -430,8 +443,8 @@ class ConfigService(BaseService):
             logger.error(f"设置配置失败 '{key}': {e}")
             return False
 
-    def _save_config_to_sqlite(self, key: str, value: Any):
-        """保存单个配置到SQLite"""
+    def _save_config_to_sqlite(self, key: str, value: Any) -> bool:
+        """保存单个配置到SQLite; 返回是否成功(不吞错假保存)。"""
         try:
             if isinstance(value, (dict, list)):
                 value_str = json.dumps(value, ensure_ascii=False)
@@ -457,20 +470,20 @@ class ConfigService(BaseService):
                     VALUES (?, ?, ?, CURRENT_TIMESTAMP)
                 ''', (key, value_str, value_type))
 
+            return True
         except Exception as e:
             logger.error(f"保存配置到SQLite失败 '{key}': {e}")
+            return False
 
-    def _save_config(self):
-        """保存所有配置"""
+    def _save_config(self) -> bool:
+        """保存所有配置; 返回是否成功。"""
         try:
             if self._use_sqlite:
-                # 保存所有配置到SQLite
-                self._save_all_config_to_sqlite()
-            else:
-                # 保存到文件
-                self._save_config_to_file()
+                return bool(self._save_all_config_to_sqlite())
+            return bool(self._save_config_to_file())
         except Exception as e:
             logger.error(f"保存配置失败: {e}")
+            return False
 
     def _save_all_config_to_sqlite(self):
         """保存所有配置到SQLite"""
@@ -516,5 +529,7 @@ class ConfigService(BaseService):
             if operations:
                 db.execute_in_transaction(operations)
 
+            return True
         except Exception as e:
             logger.error(f"保存所有配置到SQLite失败: {e}")
+            return False

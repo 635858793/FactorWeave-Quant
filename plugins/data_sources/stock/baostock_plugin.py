@@ -370,8 +370,14 @@ class BaostockPlugin(IDataSourcePlugin):
                 self.logger.warning(f"Baostock不支持频率: {freq}（支持 D/W/M/5/15/30/60分钟）")
                 return pd.DataFrame()
 
-            # 复权映射
-            bs_adj = self._ADJ_MAP.get(adjustment, "3")
+            # 复权映射: 未知值拒绝 (旧 .get 默认不复权却按请求值
+            # 标 adj_type, 价格与标签名实不符)
+            if adjustment not in self._ADJ_MAP:
+                self.logger.warning(f"Baostock未知复权类型: {adjustment!r}")
+                return pd.DataFrame()
+            bs_adj = self._ADJ_MAP[adjustment]
+            adjustment = {'': 'none', None: 'none', '前复权': 'qfq',
+                          '后复权': 'hfq'}.get(adjustment, adjustment)
 
             # 代码格式转换：600000.SH -> sh.600000
             bs_code = self._convert_symbol(symbol)
@@ -779,8 +785,15 @@ class BaostockPlugin(IDataSourcePlugin):
     def _standardize_kline_df(self, df: pd.DataFrame, is_minute: bool) -> pd.DataFrame:
         """标准化K线DataFrame列名与数据类型"""
         # 构造 datetime 列
-        if is_minute and 'time' in df.columns and 'date' in df.columns:
-            df['datetime'] = pd.to_datetime(df['date'] + ' ' + df['time'], errors='coerce')
+        if is_minute and 'time' in df.columns:
+            # baostock 分钟 time 是 YYYYMMDDHHMMSSmmm 17位串;
+            # 旧式 date+' '+time 恒 NaT -> 分钟线全被 dropna 丢弃
+            t = df['time'].astype(str).str.strip()
+            parsed = pd.to_datetime(t, format='%Y%m%d%H%M%S%f', errors='coerce')
+            if parsed.isna().all() and 'date' in df.columns:
+                parsed = pd.to_datetime(
+                    df['date'].astype(str) + ' ' + t, errors='coerce')
+            df['datetime'] = parsed
         elif 'date' in df.columns:
             df['datetime'] = pd.to_datetime(df['date'], errors='coerce')
         else:
@@ -795,7 +808,10 @@ class BaostockPlugin(IDataSourcePlugin):
             if col in df.columns:
                 df[col] = pd.to_numeric(df[col], errors='coerce')
         if 'is_st' in df.columns:
-            df['is_st'] = pd.to_numeric(df['is_st'], errors='coerce').fillna(0).astype(int)
+            # 未知保持 NA: fillna(0) 把未知 ST 冒充非 ST, 涨跌停
+            # 门控按 10% 而非 5% 放行
+            df['is_st'] = pd.to_numeric(
+                df['is_st'], errors='coerce').astype('Int64')
         if 'tradestatus' in df.columns:
             df['tradestatus'] = pd.to_numeric(df['tradestatus'], errors='coerce')
 

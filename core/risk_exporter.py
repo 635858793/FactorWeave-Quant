@@ -70,6 +70,25 @@ class RiskExporter:
             self.logger.error(f"导出风险报告失败: {str(e)}")
             raise
 
+    @staticmethod
+    def _risk_rows(risk_report):
+        import math
+        specs=[('VaR(95%)','var_95',5.0,'%','high'),('最大回撤','max_drawdown',15.0,'%','high'),
+               ('波动率','volatility',20.0,'%','high'),('夏普比率','sharpe_ratio',1.0,'','low'),
+               ('Beta系数','beta',1.0,'','beta'),('仓位风险','position_risk',70.0,'%','high'),
+               ('市场风险','market_risk',60.0,'%','high'),('流动性风险','liquidity_risk',40.0,'%','high')]
+        rows=[]
+        for name,key,thr,unit,kind in specs:
+            try: v=float(risk_report.get(key))
+            except Exception: v=None
+            if v is None or not math.isfinite(v):
+                rows.append([name,'无数据','未知',f'{thr}{unit}','无数据']); continue
+            if kind=='high': level,status=('低','正常') if v<=thr*0.7 else ('中等','关注') if v<=thr else ('高','超阈值')
+            elif kind=='low': level,status=('良好','优秀') if v>=thr else ('中等','关注') if v>=0 else ('差','负收益风险')
+            else:
+                d=abs(v-1.0); level,status=('中性','正常') if d<=0.2 else ('偏离','关注') if d<=0.5 else ('高偏离','超阈值')
+            rows.append([name,f'{v:.2f}{unit}',level,f'{thr}{unit}',status])
+        return rows
     def _export_to_excel(self, risk_report: Dict, filename: str) -> str:
         """导出为Excel格式"""
         try:
@@ -92,17 +111,7 @@ class RiskExporter:
             ws_overview['A2'] = f"生成时间: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}"
 
             # 风险指标数据
-            risk_data = [
-                ["指标名称", "当前值", "风险等级", "阈值", "状态"],
-                ["VaR(95%)", f"{risk_report.get('var_95', 0):.2f}%", "中等", "5.0%", "正常"],
-                ["最大回撤", f"{risk_report.get('max_drawdown', 0):.2f}%", "中等", "15.0%", "正常"],
-                ["波动率", f"{risk_report.get('volatility', 0):.2f}%", "低", "20.0%", "正常"],
-                ["夏普比率", f"{risk_report.get('sharpe_ratio', 0):.2f}", "良好", "1.0", "优秀"],
-                ["Beta系数", f"{risk_report.get('beta', 1):.2f}", "中性", "1.0", "正常"],
-                ["仓位风险", f"{risk_report.get('position_risk', 0):.2f}%", "中等", "70.0%", "正常"],
-                ["市场风险", f"{risk_report.get('market_risk', 0):.2f}%", "中等", "60.0%", "正常"],
-                ["流动性风险", f"{risk_report.get('liquidity_risk', 0):.2f}%", "低", "40.0%", "正常"]
-            ]
+            risk_data = [["指标名称","当前值","风险等级","阈值","状态"]] + self._risk_rows(risk_report)
 
             # 添加数据到工作表
             for i, row in enumerate(risk_data, start=4):
@@ -193,14 +202,7 @@ class RiskExporter:
             story.append(Spacer(1, 12))
 
             # 风险概览表格
-            risk_data = [
-                ["指标名称", "当前值", "风险等级", "阈值", "状态"],
-                ["VaR(95%)", f"{risk_report.get('var_95', 0):.2f}%", "中等", "5.0%", "正常"],
-                ["最大回撤", f"{risk_report.get('max_drawdown', 0):.2f}%", "中等", "15.0%", "正常"],
-                ["波动率", f"{risk_report.get('volatility', 0):.2f}%", "低", "20.0%", "正常"],
-                ["夏普比率", f"{risk_report.get('sharpe_ratio', 0):.2f}", "良好", "1.0", "优秀"],
-                ["Beta系数", f"{risk_report.get('beta', 1):.2f}", "中性", "1.0", "正常"]
-            ]
+            risk_data = [["指标名称","当前值","风险等级","阈值","状态"]] + self._risk_rows(risk_report)[:5]
 
             table = Table(risk_data)
             table.setStyle(TableStyle([
@@ -224,7 +226,7 @@ class RiskExporter:
                 story.append(Spacer(1, 6))
 
                 for alert in risk_report['alerts'][:5]:  # 只显示前5个告警
-                    alert_text = f"• {alert.get('message', '')}"
+                    import html as _html; alert_text = f"• {_html.escape(str(alert.get('message', '')))}"
                     alert_para = Paragraph(alert_text, styles['Normal'])
                     story.append(alert_para)
 
@@ -244,22 +246,8 @@ class RiskExporter:
             os.makedirs(self.output_dir, exist_ok=True)
 
             # 创建风险指标DataFrame
-            risk_data = {
-                '指标名称': ['VaR(95%)', '最大回撤', '波动率', '夏普比率', 'Beta系数', '仓位风险', '市场风险', '流动性风险'],
-                '当前值': [
-                    f"{risk_report.get('var_95', 0):.2f}%",
-                    f"{risk_report.get('max_drawdown', 0):.2f}%",
-                    f"{risk_report.get('volatility', 0):.2f}%",
-                    f"{risk_report.get('sharpe_ratio', 0):.2f}",
-                    f"{risk_report.get('beta', 1):.2f}",
-                    f"{risk_report.get('position_risk', 0):.2f}%",
-                    f"{risk_report.get('market_risk', 0):.2f}%",
-                    f"{risk_report.get('liquidity_risk', 0):.2f}%"
-                ],
-                '风险等级': ['中等', '中等', '低', '良好', '中性', '中等', '中等', '低'],
-                '阈值': ['5.0%', '15.0%', '20.0%', '1.0', '1.0', '70.0%', '60.0%', '40.0%'],
-                '状态': ['正常', '正常', '正常', '优秀', '正常', '正常', '正常', '正常']
-            }
+            _rows=self._risk_rows(risk_report)
+            risk_data={'指标名称':[r[0] for r in _rows],'当前值':[r[1] for r in _rows],'风险等级':[r[2] for r in _rows],'阈值':[r[3] for r in _rows],'状态':[r[4] for r in _rows]}
 
             df = pd.DataFrame(risk_data)
             df.to_csv(output_path, index=False, encoding='utf-8-sig')
@@ -316,43 +304,7 @@ class RiskExporter:
                             <th>状态</th>
                         </tr>
                     </thead>
-                    <tbody>
-                        <tr>
-                            <td>VaR(95%)</td>
-                            <td>{risk_report.get('var_95', 0):.2f}%</td>
-                            <td>中等</td>
-                            <td>5.0%</td>
-                            <td><span class="status-normal">正常</span></td>
-                        </tr>
-                        <tr>
-                            <td>最大回撤</td>
-                            <td>{risk_report.get('max_drawdown', 0):.2f}%</td>
-                            <td>中等</td>
-                            <td>15.0%</td>
-                            <td><span class="status-normal">正常</span></td>
-                        </tr>
-                        <tr>
-                            <td>波动率</td>
-                            <td>{risk_report.get('volatility', 0):.2f}%</td>
-                            <td>低</td>
-                            <td>20.0%</td>
-                            <td><span class="status-normal">正常</span></td>
-                        </tr>
-                        <tr>
-                            <td>夏普比率</td>
-                            <td>{risk_report.get('sharpe_ratio', 0):.2f}</td>
-                            <td>良好</td>
-                            <td>1.0</td>
-                            <td><span class="status-excellent">优秀</span></td>
-                        </tr>
-                        <tr>
-                            <td>Beta系数</td>
-                            <td>{risk_report.get('beta', 1):.2f}</td>
-                            <td>中性</td>
-                            <td>1.0</td>
-                            <td><span class="status-normal">正常</span></td>
-                        </tr>
-                    </tbody>
+                    <tbody>{''.join(f'<tr><td>{r[0]}</td><td>{r[1]}</td><td>{r[2]}</td><td>{r[3]}</td><td>{r[4]}</td></tr>' for r in self._risk_rows(risk_report))}</tbody>
                 </table>
             """
 
@@ -363,7 +315,7 @@ class RiskExporter:
                     <h3>风险告警</h3>
                 """
                 for alert in risk_report['alerts']:
-                    html_content += f'<div class="alert-item">• {alert.get("message", "")}</div>'
+                    import html as _html; html_content += f'<div class="alert-item">• {_html.escape(str(alert.get("message", "")))}</div>'
                 html_content += "</div>"
 
             html_content += """

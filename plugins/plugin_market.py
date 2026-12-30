@@ -18,6 +18,7 @@ from dataclasses import dataclass, asdict
 from PyQt5.QtCore import QThread, pyqtSignal, QObject
 from PyQt5.QtWidgets import QApplication
 from pathlib import Path
+from urllib.parse import quote as _urlquote
 
 # 添加项目根目录到Python路径，确保可以导入plugins包
 current_dir = Path(__file__).parent
@@ -28,10 +29,10 @@ if str(project_root) not in sys.path:
 # R240-P0: CWE-918 SSRF 防御接入 (L323 download_url 远端可控)
 try:
     from core.security.url_validator import SSRFBlockedError, assert_safe_url as _uv_assert
-except Exception:
-    SSRFBlockedError = Exception
+except Exception as _ssrf_import_error:  # fail-closed: 校验器不可用时拒绝下载, 旧版放行=SSRF
+    class SSRFBlockedError(Exception): pass
     def _uv_assert(url, **kw):
-        return url
+        raise SSRFBlockedError(f"SSRF校验器不可用,拒绝下载: {_ssrf_import_error}")
 
 
 def _assert_download_url_safe(url: str) -> bool:
@@ -113,21 +114,55 @@ except ImportError:
                         for key, value in kwargs.items():
                             setattr(self, key, value)
 
+
+def _metadata_from_dict(data):
+    """plugin.json/API 元数据容错构造: 字符串枚举转换、缺字段默认、未知字段忽略。
+    旧版 PluginMetadata(**data) 遇 main_module/sha256 等额外字段或缺字段必崩, 安装链断。"""
+    d=dict(data or {})
+    for key,enum in (('plugin_type',PluginType),('category',PluginCategory)):
+        v=d.get(key)
+        if isinstance(v,str) and enum is not None:
+            try: d[key]=enum(v)
+            except Exception:
+                try: d[key]=enum[v.upper()]
+                except Exception: d[key]=None
+    defaults=dict(name='',version='1.0.0',description='',author='',email='',website='',license='',
+                  plugin_type=None,category=None,dependencies=[],min_framework_version='',
+                  max_framework_version='',tags=[])
+    defaults.update({k:v for k,v in d.items() if k in defaults or k in
+                     ('icon_path','documentation_url','support_url','changelog_url')})
+    if not defaults['name']: raise ValueError('插件元数据缺少 name')
+    try:
+        return PluginMetadata(**defaults)
+    except TypeError:
+        obj=PluginMetadata.__new__(PluginMetadata)
+        for k,v in defaults.items(): setattr(obj,k,v)
+        return obj
+
+def _sha256_file(path):
+    h=hashlib.sha256()
+    with open(path,'rb') as f:
+        for chunk in iter(lambda:f.read(1024*1024),b''): h.update(chunk)
+    return h.hexdigest()
+
 @dataclass
 class PluginInfo:
     """插件信息"""
     metadata: PluginMetadata
-    download_url: str
-    file_size: int
-    download_count: int
-    rating: float
-    rating_count: int
-    last_updated: str
-    screenshots: List[str]
-    readme: str
-    changelog: str
+    download_url: str = ''
+    file_size: int = 0
+    download_count: int = 0
+    rating: float = 0.0
+    rating_count: int = 0
+    last_updated: str = ''
+    screenshots: List[str] = None
+    def __post_init__(self):
+        if self.screenshots is None: self.screenshots=[]
+    readme: str = ''
+    changelog: str = ''
     verified: bool = False
     featured: bool = False
+    sha256: str = ''  # 市场必须提供, 安装门禁校验
 
     def to_dict(self) -> Dict[str, Any]:
         """转换为字典"""
@@ -135,10 +170,10 @@ class PluginInfo:
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> 'PluginInfo':
-        """从字典创建"""
-        metadata_data = data.pop('metadata')
-        metadata = PluginMetadata(**metadata_data)
-        return cls(metadata=metadata, **data)
+        data=dict(data); metadata_data=dict(data.pop('metadata',{}) or {})
+        metadata=_metadata_from_dict(metadata_data)
+        known={f for f in cls.__dataclass_fields__ if f!='metadata'}
+        return cls(metadata=metadata, **{k:v for k,v in data.items() if k in known})
 
 class PluginMarketAPI:
     """插件市场API客户端"""
@@ -150,7 +185,8 @@ class PluginMarketAPI:
         Args:
             base_url: API基础URL
         """
-        self.base_url = base_url
+        if not str(base_url).startswith('https://'): raise ValueError('插件市场 API 必须 https')
+        self.base_url = str(base_url).rstrip('/')
         self.session = requests.Session()
         self.session.headers.update({
             'User-Agent': 'FactorWeave-Quant/2.0 Plugin Market Client'
@@ -190,8 +226,7 @@ class PluginMarketAPI:
             params['type'] = plugin_type.value
 
         try:
-            response = self.session.get(
-                f"{self.base_url}/search", params=params)
+            response = self.session.get(f"{self.base_url}/search", params=params, timeout=15, allow_redirects=False)
             response.raise_for_status()
 
             data = response.json()
@@ -212,7 +247,7 @@ class PluginMarketAPI:
             插件信息
         """
         try:
-            response = self.session.get(f"{self.base_url}/{plugin_id}")
+            response = self.session.get(f"{self.base_url}/{_urlquote(str(plugin_id),safe="")}", timeout=15, allow_redirects=False)
             response.raise_for_status()
 
             data = response.json()
@@ -229,7 +264,7 @@ class PluginMarketAPI:
             精选插件列表
         """
         try:
-            response = self.session.get(f"{self.base_url}/featured")
+            response = self.session.get(f"{self.base_url}/featured", timeout=15, allow_redirects=False)
             response.raise_for_status()
 
             data = response.json()
@@ -246,7 +281,7 @@ class PluginMarketAPI:
             分类列表
         """
         try:
-            response = self.session.get(f"{self.base_url}/categories")
+            response = self.session.get(f"{self.base_url}/categories", timeout=15, allow_redirects=False)
             response.raise_for_status()
 
             return response.json()['categories']
@@ -273,8 +308,7 @@ class PluginMarketAPI:
         }
 
         try:
-            response = self.session.post(
-                f"{self.base_url}/{plugin_id}/rate", json=data)
+            response = self.session.post(f"{self.base_url}/{_urlquote(str(plugin_id),safe="")}/rate", json=data, timeout=15, allow_redirects=False)
             response.raise_for_status()
 
             return response.json()['success']
@@ -300,8 +334,7 @@ class PluginMarketAPI:
         }
 
         try:
-            response = self.session.post(
-                f"{self.base_url}/{plugin_id}/report", json=data)
+            response = self.session.post(f"{self.base_url}/{_urlquote(str(plugin_id),safe="")}/report", json=data, timeout=15, allow_redirects=False)
             response.raise_for_status()
 
             return response.json()['success']
@@ -339,19 +372,38 @@ class PluginDownloader(QThread):
             filename = f"{os.path.basename(str(self.plugin_info.metadata.name))}-{os.path.basename(str(self.plugin_info.metadata.version))}.zip"
             file_path = os.path.join(self.download_dir, filename)
 
-            # R240-P0: SSRF 校验 download_url (远端可控, strict 全黑名单)
-            _assert_download_url_safe(self.plugin_info.download_url)
-
-            response = requests.get(self.plugin_info.download_url, stream=True, timeout=30)
+            # R240-P0 + 批次4: SSRF 校验 download_url 且重定向逐跳复检
+            # (此前 requests 自动跟随, 公网 URL 可 302 到内网)
+            from core.security.url_validator import validate_redirect
+            _url = self.plugin_info.download_url
+            _assert_download_url_safe(_url)
+            response = None
+            for _hop in range(6):
+                response = requests.get(_url, stream=True, timeout=30,
+                                        allow_redirects=False)
+                if response.status_code in (301, 302, 303, 307, 308):
+                    _loc = response.headers.get('Location', '')
+                    _ok, _reason, _url, _ = validate_redirect(
+                        _url, _loc, {}, dns_resolve=True, mode="strict")
+                    response.close()
+                    if not _ok:
+                        raise Exception(f"插件下载重定向被 SSRF 防御拦截: {_reason}")
+                    continue
+                break
+            else:
+                raise Exception("插件下载重定向次数超限")
             response.raise_for_status()
 
             total_size = int(response.headers.get('content-length', 0))
+            expected_sha=(getattr(self.plugin_info,'sha256','') or '').strip().lower()
+            if not expected_sha:
+                raise Exception('插件缺少 sha256, 拒绝下载安装(信任门禁)')
             downloaded = 0
-
-            with open(file_path, 'wb') as f:
+            part_path=file_path+'.part'
+            with open(part_path, 'wb') as f:
                 for chunk in response.iter_content(chunk_size=8192):
                     if self.cancelled:
-                        f.close(); os.path.exists(file_path) and os.remove(file_path); return
+                        f.close(); os.path.exists(part_path) and os.remove(part_path); return
 
                     if chunk:
                         f.write(chunk)
@@ -362,6 +414,10 @@ class PluginDownloader(QThread):
                             progress = int((downloaded / total_size) * 100)
                             self.progress_updated.emit(progress)
 
+            if total_size and downloaded!=total_size: raise Exception(f'下载大小不一致 {downloaded}!={total_size}')
+            if _sha256_file(part_path)!=expected_sha:
+                os.remove(part_path); raise Exception('插件 sha256 校验失败, 已删除')
+            os.replace(part_path,file_path)
             self.download_completed.emit(file_path)
 
         except Exception as e:
@@ -405,54 +461,48 @@ class PluginInstaller:
             raise Exception(f"非法插件名称: {raw_name!r} (CWE-22 路径逃逸拦截)")
         return name
 
-    def install_plugin(self, plugin_file: str) -> bool:
-        """
-        安装插件
-
-        Args:
-            plugin_file: 插件文件路径
-
-        Returns:
-            是否安装成功
-        """
+    def install_plugin(self, plugin_file: str, expected_sha256: str = None,
+                       require_hash: bool = True) -> bool:
+        """安装: 哈希门禁 + 暂存解压验证 + 原子替换(失败保留旧版)。"""
+        import tempfile
+        staging=None; backup=None
         try:
-            # 验证插件文件
+            if require_hash and not expected_sha256:
+                raise Exception('缺少 expected_sha256, 拒绝安装(信任门禁)')
+            if expected_sha256 and _sha256_file(plugin_file)!=expected_sha256.strip().lower():
+                raise Exception('插件 sha256 校验失败')
             if not self._verify_plugin_file(plugin_file):
                 raise Exception("插件文件验证失败")
-
-            # 解压插件
             with zipfile.ZipFile(plugin_file, 'r') as zip_ref:
-                # 读取插件元数据
                 metadata = self._read_plugin_metadata(zip_ref)
-
-                # 创建插件目录
-                # R238-NEW-P0-CWE-22 修复 (2026-08-01): 净化 metadata.name 防路径逃逸
-                # Why: metadata.name 来自 zip 内 plugin.json (攻击者可控), 含 `../../`
-                #      可逃逸 plugins_dir, safe_extract_zip 白名单以逃逸目录为根而失效
-                #      (CWE-22 zip-slip, CVSS 6.5)
-                # Fix: _sanitize_plugin_name basename 净化 + realpath 校验仍位于 plugins_dir 内
-                # TDD: tests/test_r238_c_plugin_market_cwe22_path_traversal.py
-                plugin_name = self._sanitize_plugin_name(metadata.name)
-
-                plugin_dir = os.path.join(self.plugins_dir, plugin_name)
-                resolved_plugins_dir = os.path.realpath(self.plugins_dir)
-                resolved_plugin_dir = os.path.realpath(plugin_dir)
-                if not resolved_plugin_dir.startswith(resolved_plugins_dir + os.sep):
-                    raise Exception(f"插件目录逃逸拦截: {plugin_dir!r} (CWE-22)")
-
-                os.makedirs(plugin_dir, exist_ok=True)
-
-                # [R237-C CWE-22 修复] 替代 zip_ref.extractall, 防 zip-slip
-                from core.security import safe_extract_zip
-                safe_extract_zip(plugin_file, plugin_dir)
-
-            # 清理下载文件
+            plugin_name = self._sanitize_plugin_name(metadata.name)
+            os.makedirs(self.plugins_dir, exist_ok=True)
+            resolved_plugins_dir = os.path.realpath(self.plugins_dir)
+            plugin_dir = os.path.join(self.plugins_dir, plugin_name)
+            if not os.path.realpath(plugin_dir).startswith(resolved_plugins_dir + os.sep):
+                raise Exception(f"插件目录逃逸拦截: {plugin_dir!r} (CWE-22)")
+            staging=tempfile.mkdtemp(prefix=f'.staging-{plugin_name}-',dir=self.plugins_dir)
+            from core.security import safe_extract_zip
+            safe_extract_zip(plugin_file, staging)
+            if not os.path.exists(os.path.join(staging,'plugin.json')):
+                raise Exception('暂存验证失败: 缺 plugin.json')
+            if not any(f.endswith('.py') for _,_,fs in os.walk(staging) for f in fs):
+                raise Exception('暂存验证失败: 缺 .py')
+            if os.path.exists(plugin_dir):
+                backup=tempfile.mkdtemp(prefix=f'.backup-{plugin_name}-',dir=self.plugins_dir)
+                os.rmdir(backup); os.replace(plugin_dir,backup)
+            try:
+                os.replace(staging,plugin_dir); staging=None
+            except Exception:
+                if backup and os.path.exists(backup): os.replace(backup,plugin_dir); backup=None
+                raise
+            if backup and os.path.exists(backup): shutil.rmtree(backup)
             os.remove(plugin_file)
-
             return True
-
         except Exception as e:
-            raise Exception(f"安装插件失败: {e}")
+            logger.error(f"安装插件失败: {e}"); return False
+        finally:
+            if staging and os.path.exists(staging): shutil.rmtree(staging,ignore_errors=True)
 
     def uninstall_plugin(self, plugin_name: str) -> bool:
         """
@@ -478,7 +528,7 @@ class PluginInstaller:
             return False
 
         except Exception as e:
-            raise Exception(f"卸载插件失败: {e}")
+            logger.error(f"卸载插件失败: {e}"); return False
 
     def _verify_plugin_file(self, plugin_file: str) -> bool:
         """
@@ -530,7 +580,7 @@ class PluginInstaller:
         try:
             with zip_ref.open('plugin.json') as f:
                 data = json.load(f)
-                return PluginMetadata(**data)
+                return _metadata_from_dict(data)
 
         except Exception as e:
             raise Exception(f"读取插件元数据失败: {e}")

@@ -96,24 +96,16 @@ class MainToolBar(QToolBar):
 
     def create_actions(self):
         """创建工具栏按钮"""
-        # 文件操作
-        self.new_action = QAction(QIcon("icons/new.png"), "新建", self)
-        self.new_action.setStatusTip("创建新的策略")
-        # shortcut owned by menu_bar (Ctrl+N); duplicate = Qt ambiguity, neither fires
-        self.new_action.triggered.connect(self.new_file)
-        self.addAction(self.new_action)
-
-        self.open_action = QAction(QIcon("icons/open.png"), "打开", self)
-        self.open_action.setStatusTip("打开策略文件")
-        # shortcut owned by menu_bar (Ctrl+O); duplicate = Qt ambiguity, neither fires
-        self.open_action.triggered.connect(self.open_file)
-        self.addAction(self.open_action)
-
-        self.save_action = QAction(QIcon("icons/save.png"), "保存", self)
-        self.save_action.setStatusTip("保存当前策略")
-        # shortcut owned by menu_bar (Ctrl+S); duplicate = Qt ambiguity, neither fires
-        self.save_action.triggered.connect(self.save_file)
-        self.addAction(self.save_action)
+        # 文件操作: 应用无文档模型, 未实现。禁用不冒充可用（与 menu_bar 一致）
+        for attr, icon, label in (("new_action", "icons/new.png", "新建"),
+                                  ("open_action", "icons/open.png", "打开"),
+                                  ("save_action", "icons/save.png", "保存")):
+            action = QAction(QIcon(icon), label, self)
+            action.setEnabled(False)
+            action.setStatusTip("未实现：本应用无文档模型（策略经策略管理维护）")
+            action.setToolTip("未实现：本应用无文档模型")
+            setattr(self, attr, action)
+            self.addAction(action)
 
         self.addSeparator()
 

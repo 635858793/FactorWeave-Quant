@@ -64,7 +64,7 @@ def get_cache_stats() -> Dict[str, Any]:
             'cache_enabled': True
         }
 
-@njit(cache=True, fastmath=True)
+@njit(cache=True)
 def calculate_sma_jit(prices: 'np.ndarray', period: int) -> 'np.ndarray':
     """
     计算简单移动平均（JIT优化版 - 滑动窗口O(n)）
@@ -81,16 +81,33 @@ def calculate_sma_jit(prices: 'np.ndarray', period: int) -> 'np.ndarray':
     if period <= 0 or n < period:
         return sma
 
-    running_sum = np.sum(prices[:period])
-    sma[period - 1] = running_sum / period
-
+    # NaN 毒化防护: 滑动和遇 NaN 旧版永久 NaN。维护窗口内 NaN 计数,
+    # 含 NaN 的窗口输出 NaN, NaN 移出窗口后恢复。
+    running_sum = 0.0
+    nan_count = 0
+    for i in range(period):
+        if np.isnan(prices[i]):
+            nan_count += 1
+        else:
+            running_sum += prices[i]
+    if nan_count == 0:
+        sma[period - 1] = running_sum / period
     for i in range(period, n):
-        running_sum += prices[i] - prices[i - period]
-        sma[i] = running_sum / period
-
+        out_v = prices[i - period]
+        if np.isnan(out_v):
+            nan_count -= 1
+        else:
+            running_sum -= out_v
+        in_v = prices[i]
+        if np.isnan(in_v):
+            nan_count += 1
+        else:
+            running_sum += in_v
+        if nan_count == 0:
+            sma[i] = running_sum / period
     return sma
 
-@njit(cache=True, fastmath=True)
+@njit(cache=True)
 def calculate_ema_jit(prices: 'np.ndarray', period: int) -> 'np.ndarray':
     """
     计算指数移动平均（JIT优化版）
@@ -108,16 +125,21 @@ def calculate_ema_jit(prices: 'np.ndarray', period: int) -> 'np.ndarray':
     multiplier = 2.0 / (period + 1.0)
 
     # R6: warmup bars are NaN (seeded internally), not tradable values.
-    state = prices[0]
-    for i in range(1, n):
-        state = (prices[i] - state) * multiplier + state
-        if i >= period - 1:
+    state = np.nan
+    valid = 0
+    for i in range(n):
+        if np.isnan(prices[i]):
+            continue  # NaN bar 输出 NaN, 状态不毒化
+        if np.isnan(state):
+            state = prices[i]
+        else:
+            state = (prices[i] - state) * multiplier + state
+        valid += 1
+        if valid >= period:
             ema[i] = state
-    if period == 1:
-        ema[0] = prices[0]
     return ema
 
-@njit(cache=True, fastmath=True)
+@njit(cache=True)
 def calculate_rsi_jit(prices: 'np.ndarray', period: int = 14) -> 'np.ndarray':
     """
     计算RSI指标（JIT优化版 - 合并循环+消除冗余SMA）
@@ -134,49 +156,35 @@ def calculate_rsi_jit(prices: 'np.ndarray', period: int = 14) -> 'np.ndarray':
     if period <= 0 or n < period + 1:
         return rsi
 
-    gains = np.zeros(n, dtype=np.float64)
-    losses = np.zeros(n, dtype=np.float64)
-
-    # 合并循环1: 价格变化 + 涨跌分离 (单次遍历, 消除deltas中间数组)
-    for i in range(1, n):
-        delta = prices[i] - prices[i - 1]
-        if delta > 0:
-            gains[i] = delta
-            losses[i] = 0.0
-        else:
-            gains[i] = 0.0
-            losses[i] = -delta
-
-    # 仅计算初始SMA作为Wilder平滑种子 (O(period)替代原O(n*period))
+    # 流式 Wilder: NaN delta 跳过不毒化 (旧版 gains/losses 含 NaN 后 avg 永久 NaN);
+    # 种子取前 period 个有效 delta。
     avg_gain = 0.0
     avg_loss = 0.0
-    for i in range(1, period + 1):
-        avg_gain += gains[i]
-        avg_loss += losses[i]
-    avg_gain /= period
-    avg_loss /= period
-
-    # 合并循环2: Wilder指数平滑 + RSI计算 (单次遍历)
-    if avg_loss == 0.0:
-        rsi[period] = 100.0 if avg_gain > 0.0 else 50.0  # flat -> 50
-    elif avg_gain == 0.0:
-        rsi[period] = 0.0
-    else:
-        rsi[period] = 100.0 - (100.0 / (1.0 + avg_gain / avg_loss))
-    for i in range(period + 1, n):
-        avg_gain = (avg_gain * (period - 1) + gains[i]) / period
-        avg_loss = (avg_loss * (period - 1) + losses[i]) / period
+    seed_count = 0
+    seeded = False
+    for i in range(1, n):
+        if np.isnan(prices[i]) or np.isnan(prices[i - 1]):
+            continue
+        delta = prices[i] - prices[i - 1]
+        gain = delta if delta > 0 else 0.0
+        loss = -delta if delta < 0 else 0.0
+        if not seeded:
+            avg_gain += gain; avg_loss += loss; seed_count += 1
+            if seed_count < period:
+                continue
+            avg_gain /= period; avg_loss /= period; seeded = True
+        else:
+            avg_gain = (avg_gain * (period - 1) + gain) / period
+            avg_loss = (avg_loss * (period - 1) + loss) / period
         if avg_loss == 0.0:
             rsi[i] = 100.0 if avg_gain > 0.0 else 50.0
         elif avg_gain == 0.0:
             rsi[i] = 0.0
         else:
-            rs = avg_gain / avg_loss
-            rsi[i] = 100.0 - (100.0 / (1.0 + rs))
-
+            rsi[i] = 100.0 - (100.0 / (1.0 + avg_gain / avg_loss))
     return rsi
 
-@njit(cache=True, fastmath=True)
+@njit(cache=True)
 def calculate_macd_jit(prices: 'np.ndarray', fast_period: int = 12, slow_period: int = 26, signal_period: int = 9) -> Tuple['np.ndarray', 'np.ndarray', 'np.ndarray']:
     """
     计算MACD指标（JIT优化版）
@@ -206,7 +214,7 @@ def calculate_macd_jit(prices: 'np.ndarray', fast_period: int = 12, slow_period:
         histogram[:_warm] = np.nan
     return macd, signal, histogram
 
-@njit(cache=True, fastmath=True, parallel=True)
+@njit(cache=True, parallel=True)
 def calculate_bollinger_bands_jit(prices: 'np.ndarray', period: int = 20, num_std: float = 2.0) -> Tuple['np.ndarray', 'np.ndarray', 'np.ndarray']:
     """
     计算布林带（JIT优化版 - 并行化窗口计算）
@@ -241,7 +249,7 @@ def calculate_bollinger_bands_jit(prices: 'np.ndarray', period: int = 20, num_st
     
     return upper, middle, lower
 
-@njit(cache=True, fastmath=True)
+@njit(cache=True)
 def calculate_atr_jit(high: 'np.ndarray', low: 'np.ndarray', close: 'np.ndarray', period: int = 14) -> 'np.ndarray':
     """
     计算平均真实波幅（JIT优化版）
@@ -256,25 +264,25 @@ def calculate_atr_jit(high: 'np.ndarray', low: 'np.ndarray', close: 'np.ndarray'
     """
     n = len(close)
     atr = np.full(n, np.nan, dtype=np.float64)
-    trues = np.zeros(n, dtype=np.float64)
-    
+    # 流式 Wilder ATR: NaN TR 跳过 (旧版 atr[i-1] NaN 后永久 NaN)
+    state = 0.0
+    seed_count = 0
+    seeded = False
     for i in range(1, n):
-        tr1 = high[i] - low[i]
-        tr2 = abs(high[i] - close[i - 1])
-        tr3 = abs(low[i] - close[i - 1])
-        trues[i] = max(tr1, tr2, tr3)
-    
-    for i in range(1, n):
-        if i < period:
-            atr[i] = np.nan
-        elif i == period:
-            atr[i] = np.mean(trues[1:period + 1])
+        if np.isnan(high[i]) or np.isnan(low[i]) or np.isnan(close[i]) or np.isnan(close[i - 1]):
+            continue
+        tr = max(high[i] - low[i], abs(high[i] - close[i - 1]), abs(low[i] - close[i - 1]))
+        if not seeded:
+            state += tr; seed_count += 1
+            if seed_count < period:
+                continue
+            state /= period; seeded = True
         else:
-            atr[i] = (atr[i - 1] * (period - 1) + trues[i]) / period
-    
+            state = (state * (period - 1) + tr) / period
+        atr[i] = state
     return atr
 
-@njit(cache=True, fastmath=True, parallel=True)
+@njit(cache=True, parallel=True)
 def calculate_stochastic_jit(high: 'np.ndarray', low: 'np.ndarray', close: 'np.ndarray', k_period: int = 14, d_period: int = 3, smooth_period: int = 3) -> Tuple['np.ndarray', 'np.ndarray']:
     """
     计算随机指标（JIT优化版）
@@ -308,7 +316,7 @@ def calculate_stochastic_jit(high: 'np.ndarray', low: 'np.ndarray', close: 'np.n
     
     return k, d
 
-@njit(cache=True, fastmath=True, parallel=True)
+@njit(cache=True, parallel=True)
 def calculate_williams_r_jit(high: 'np.ndarray', low: 'np.ndarray', close: 'np.ndarray', period: int = 14) -> 'np.ndarray':
     """
     计算威廉指标（JIT优化版 - 并行化窗口计算）
@@ -335,7 +343,7 @@ def calculate_williams_r_jit(high: 'np.ndarray', low: 'np.ndarray', close: 'np.n
     
     return williams_r
 
-@njit(cache=True, fastmath=True)
+@njit(cache=True)
 def batch_calculate_indicators_jit(prices: 'np.ndarray', high: 'np.ndarray', low: 'np.ndarray', close: 'np.ndarray', indicators: list) -> Dict[str, 'np.ndarray']:
     """
     批量计算技术指标（JIT优化版）

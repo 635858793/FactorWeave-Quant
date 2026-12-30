@@ -12,6 +12,11 @@ from datetime import datetime
 project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, project_root)
 
+# 批次6棘轮: 本文件已清 return 型假通过, 回归即 error
+import pytest as _pytest
+pytestmark = _pytest.mark.filterwarnings(
+    'error::pytest.PytestReturnNotNoneWarning')
+
 def test_imports():
     """测试模块导入"""
     print("=" * 80)
@@ -28,17 +33,19 @@ def test_imports():
 
         print("\n[测试2] 创建动态风险调整引擎...")
         engine = DynamicRiskAdjustmentEngine()
+        assert engine.current_params, 'engine params empty'
+        assert engine.base_params, 'engine base params empty'
         print(f"✓ 动态风险调整引擎创建成功: {type(engine).__name__}")
         print(f"  - 当前参数数量: {len(engine.current_params)}")
         print(f"  - 基准参数数量: {len(engine.base_params)}")
 
-        return True
+        pass
 
     except Exception as e:
         print(f"✗ 导入测试失败: {e}")
         import traceback
         print(traceback.format_exc())
-        return False
+        raise AssertionError('check failed (see output above)')
 
 def test_risk_control_tab_code():
     """测试ModernRiskControlCenterTab代码"""
@@ -123,13 +130,19 @@ def test_risk_control_tab_code():
         if has_tab_add:
             print("✓ 动态调整标签页已添加到标签页组件中")
 
-        return True
+        # 真断言 (旧: 只打印不判, 缺失也 return True)
+        assert has_dynamic_import, 'dynamic risk import missing'
+        assert has_engine_init, 'dynamic risk engine init missing'
+        assert has_dynamic_tab, 'dynamic adjustment tab missing'
+        for method_name in subtab_methods + update_methods + action_methods:
+            assert method_name in content, f'{method_name} missing'
+        assert has_tab_add, 'dynamic adjustment tab not added'
 
     except Exception as e:
         print(f"✗ ModernRiskControlCenterTab代码测试失败: {e}")
         import traceback
         print(traceback.format_exc())
-        return False
+        raise AssertionError('check failed (see output above)')
 
 def test_main_window_coordinator():
     """测试MainWindowCoordinator是否已移除DynamicRiskAdjustmentWidget"""
@@ -156,28 +169,28 @@ def test_main_window_coordinator():
 
         if has_dynamic_risk_widget or has_dynamic_risk_import or has_dynamic_risk_creation or has_dynamic_risk_dock:
             print("✗ MainWindowCoordinator中仍存在DynamicRiskAdjustmentWidget相关代码")
-            return False
+            raise AssertionError('check failed (see output above)')
         else:
             print("✓ MainWindowCoordinator中已移除DynamicRiskAdjustmentWidget相关代码")
-            return True
+            pass
 
     except Exception as e:
         print(f"✗ 测试失败: {e}")
         import traceback
         print(traceback.format_exc())
-        return False
+        raise AssertionError('check failed (see output above)')
 
 if __name__ == "__main__":
     print("开始测试动态调整功能整合...")
     
-    # 测试1: 测试模块导入
-    test1_result = test_imports()
-    
-    # 测试2: 测试ModernRiskControlCenterTab代码
-    test2_result = test_risk_control_tab_code()
-    
-    # 测试3: 测试MainWindowCoordinator
-    test3_result = test_main_window_coordinator()
+    def _run(fn):
+        try:
+            fn(); return True
+        except Exception:
+            return False
+    test1_result = _run(test_imports)
+    test2_result = _run(test_risk_control_tab_code)
+    test3_result = _run(test_main_window_coordinator)
     
     # 总结
     print("\n" + "=" * 80)

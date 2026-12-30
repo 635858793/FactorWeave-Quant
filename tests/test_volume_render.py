@@ -1,6 +1,5 @@
 """测试成交量渲染（WebGPU 假实现已删除，渲染统一走 fallback MatplotlibRenderer）"""
 import sys
-sys.path.insert(0, r'D:\DevelopTool\FreeCode\HIkyuu-UI\hikyuu-ui')
 
 import numpy as np
 import matplotlib
@@ -25,9 +24,8 @@ def test_volume_rendering():
     })
 
     # 创建渲染器
-    renderer = MatplotlibRenderer.__new__(MatplotlibRenderer)
-    renderer._initialized = True
-    renderer._update_performance_stats = lambda *a, **k: None
+    renderer = MatplotlibRenderer()
+    assert renderer.initialize() is True
 
     # 创建图表
     fig, (price_ax, volume_ax) = plt.subplots(2, 1, figsize=(12, 8))
@@ -83,9 +81,12 @@ def test_volume_rendering():
     print(f"  xlim: {volume_ax.get_xlim()}")
     print(f"  ylim: {volume_ax.get_ylim()}")
 
-    # 保存图片
-    fig.savefig(r'D:\DevelopTool\FreeCode\HIkyuu-UI\hikyuu-ui\test_volume_output.png', dpi=100)
-    print(f"\n图片已保存到 test_volume_output.png")
+    # 真断言(批次10): 两次渲染须成功且 volume_ax 有绘制内容, 不再写 D 盘路径
+    assert result1 is True and result2 is True
+    assert len(volume_ax.patches) + len(volume_ax.artists) + len(volume_ax.collections) > 0
+    import io
+    buf = io.BytesIO(); fig.savefig(buf, format='png', dpi=50)
+    assert buf.tell() > 1000
 
     plt.close(fig)
 

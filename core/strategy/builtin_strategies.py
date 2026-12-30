@@ -13,7 +13,7 @@ from datetime import datetime
 
 from .base_strategy import BaseStrategy, StrategySignal, StrategyType, SignalType
 from .strategy_registry import register_strategy
-from core.indicators.indicators_algorithm import calc_kdj
+from core.indicators.indicators_algorithm import calc_kdj, calc_macd, calc_rsi, calc_boll
 
 @register_strategy("MA策略", {
     "category": "技术分析",
@@ -107,11 +107,10 @@ class MAStrategy(BaseStrategy):
         ma_separation = abs(recent_data['ma_short'].iloc[-1] -
                             recent_data['ma_long'].iloc[-1]) / recent_data['ma_long'].iloc[-1]
 
-        # 综合置信度
-        confidence = min(
-            0.9, max(0.1, (price_change * 2 + volume_ratio * 0.3 + ma_separation * 5) / 3))
-
-        return confidence
+        # 综合置信度: 旧式 (0.04+0.3+0.05)/3≈0.13 恒 < min_confidence 0.6 永不发信号。
+        # 基准 0.45 + 趋势/量能/分离度增量, 强信号可达 >0.6, 弱信号仍被过滤。
+        confidence = 0.45 + min(price_change * 2, 0.2) + min(max(volume_ratio - 1, 0) * 0.15, 0.15) + min(ma_separation * 5, 0.15)
+        return min(0.9, max(0.1, confidence))
 
 @register_strategy("MACD策略", {
     "category": "技术分析",
@@ -144,11 +143,8 @@ class MACDStrategy(BaseStrategy):
 
         # 计算MACD
         data = data.copy()
-        exp1 = data['close'].ewm(span=fast_period, adjust=False).mean()
-        exp2 = data['close'].ewm(span=slow_period, adjust=False).mean()
-        data['macd'] = exp1 - exp2
-        data['signal_line'] = data['macd'].ewm(span=signal_period, adjust=False).mean()
-        data['histogram'] = data['macd'] - data['signal_line']
+        data['macd'], data['signal_line'], data['histogram'] = calc_macd(
+            data['close'], fast=fast_period, slow=slow_period, signal=signal_period)
 
         # 计算信号
         data['macd_signal'] = 0
@@ -208,11 +204,8 @@ class MACDStrategy(BaseStrategy):
         price_trend = (recent_data['close'].iloc[-1] -
                        recent_data['close'].iloc[-5]) / recent_data['close'].iloc[-5]
 
-        # 综合置信度
-        confidence = min(0.9, max(0.1, (macd_strength * 100 +
-                         abs(histogram_trend) * 10 + abs(price_trend) * 2) / 3))
-
-        return confidence
+        confidence = 0.45 + min(macd_strength * 20, 0.2) + min(abs(price_trend) * 2, 0.2)
+        return min(0.9, max(0.1, confidence))
 
 @register_strategy("RSI策略", {
     "category": "技术分析",
@@ -245,11 +238,7 @@ class RSIStrategy(BaseStrategy):
 
         # 计算RSI
         data = data.copy()
-        delta = data['close'].diff()
-        gain = (delta.where(delta > 0, 0)).rolling(window=period).mean()
-        loss = (-delta.where(delta < 0, 0)).rolling(window=period).mean()
-        rs = gain / loss
-        data['rsi'] = 100 - (100 / (1 + rs))
+        data['rsi'] = calc_rsi(data['close'], n=period)  # 单源 Wilder 口径
 
         data['prev_rsi'] = data['rsi'].shift(1)
         buy_mask = (data['prev_rsi'] <= oversold) & (data['rsi'] > oversold)
@@ -292,7 +281,8 @@ class RSIStrategy(BaseStrategy):
 
         # RSI极值程度
         current_rsi = recent_data['rsi'].iloc[-1]
-        rsi_extreme = min(current_rsi, 100 - current_rsi) / 50  # 越接近极值置信度越高
+        # 旧式 min(rsi,100-rsi)/50 在极值处=0、中性=1, 与注释完全相反
+        rsi_extreme = 1.0 - min(current_rsi, 100 - current_rsi) / 50
 
         # 价格确认
         price_change = (recent_data['close'].iloc[-1] -
@@ -303,11 +293,8 @@ class RSIStrategy(BaseStrategy):
             recent_data['volume'].mean(
         ) if recent_data['volume'].mean() > 0 else 1
 
-        # 综合置信度
-        confidence = min(
-            0.9, max(0.1, (rsi_extreme + abs(price_change) * 2 + volume_ratio * 0.2) / 3))
-
-        return confidence
+        confidence = 0.52 + rsi_extreme * 0.30  # 穿越点 RSI≈30, extreme≈0.4 + min(abs(price_change) * 2, 0.15)
+        return min(0.9, max(0.1, confidence))
 
 @register_strategy("KDJ策略", {
     "category": "技术分析",
@@ -392,18 +379,15 @@ class KDJStrategy(BaseStrategy):
             recent_data['k'].iloc[-1] - recent_data['d'].iloc[-1]) / 100
 
         # J值极值程度
-        j_extreme = min(
-            abs(recent_data['j'].iloc[-1]), abs(100 - recent_data['j'].iloc[-1])) / 50
+        _j = recent_data['j'].iloc[-1]
+        j_extreme = 1.0 - min(abs(_j), abs(100 - _j)) / 50  # 旧式极值处=0, 反了
 
         # 价格确认
         price_trend = (recent_data['close'].iloc[-1] -
                        recent_data['close'].iloc[-5]) / recent_data['close'].iloc[-5]
 
-        # 综合置信度
-        confidence = min(
-            0.9, max(0.1, (kd_separation * 2 + j_extreme + abs(price_trend) * 2) / 3))
-
-        return confidence
+        confidence = 0.45 + min(kd_separation * 2, 0.15) + max(j_extreme, 0) * 0.3 + min(abs(price_trend) * 2, 0.1)
+        return min(0.9, max(0.1, confidence))
 
 @register_strategy("布林带策略", {
     "category": "技术分析",
@@ -434,10 +418,8 @@ class BollingerBandsStrategy(BaseStrategy):
 
         # 计算布林带
         data = data.copy()
-        data['bb_middle'] = data['close'].rolling(window=period).mean()
-        data['bb_std'] = data['close'].rolling(window=period).std()
-        data['bb_upper'] = data['bb_middle'] + (data['bb_std'] * std_dev)
-        data['bb_lower'] = data['bb_middle'] - (data['bb_std'] * std_dev)
+        data['bb_middle'], data['bb_upper'], data['bb_lower'] = calc_boll(
+            data['close'], n=period, p=std_dev)  # 单源 ddof=0
 
         data['prev_close'] = data['close'].shift(1)
         data['prev_bb_upper'] = data['bb_upper'].shift(1)
@@ -496,11 +478,8 @@ class BollingerBandsStrategy(BaseStrategy):
             recent_data['volume'].mean(
         ) if recent_data['volume'].mean() > 0 else 1
 
-        # 综合置信度
-        confidence = min(0.9, max(
-            0.1, (bb_width * 5 + abs(0.5 - price_position) * 2 + volume_ratio * 0.3) / 3))
-
-        return confidence
+        confidence = 0.45 + min(bb_width * 2, 0.15) + min(abs(0.5 - price_position), 0.5) * 0.3
+        return min(0.9, max(0.1, confidence))
 
 @register_strategy("形态分析策略", {
     "category": "形态识别",
@@ -531,17 +510,23 @@ class PatternAnalysisStrategy(BaseStrategy):
         # and produced all-zero signals.
         pattern_results = self.recognizer.recognize(data)
         for result in pattern_results:
-            end_date = getattr(result, 'end_date', None) or getattr(result, 'timestamp', None)
-            if end_date is None or end_date not in data.index:
+            # PatternResult 字段是 index/end_index/datetime_val/signal_type(enum),
+            # 无 end_date/timestamp/pattern_name 外的旧假设 -> 旧版恒零信号
+            pos = getattr(result, 'end_index', None)
+            if pos is None:
+                pos = getattr(result, 'index', None)
+            if pos is None or not (0 <= int(pos) < len(data)):
                 continue
-            raw = str(getattr(result, 'signal_type', getattr(result, 'signal', ''))).lower()
+            pos = int(pos)
+            raw = str(getattr(getattr(result, 'signal_type', ''), 'value',
+                              getattr(result, 'signal_type', ''))).lower()
             sig_type = (SignalType.BUY if 'buy' in raw or 'bull' in raw else
                         SignalType.SELL if 'sell' in raw or 'bear' in raw else SignalType.HOLD)
             if sig_type == SignalType.HOLD:
                 continue
             signals.append(StrategySignal(
-                timestamp=end_date, signal_type=sig_type,
-                price=data.loc[end_date, 'close'],
+                timestamp=data.index[pos], signal_type=sig_type,
+                price=float(data['close'].iloc[pos]),
                 confidence=float(getattr(result, 'confidence', 0.5) or 0.5),
                 strategy_name=self.name,
                 reason=str(getattr(result, 'pattern_name', '未知形态'))))

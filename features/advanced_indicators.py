@@ -28,19 +28,20 @@ def calculate_advanced_indicators(df):
     返回:
         DataFrame: 添加了高级技术指标的DataFrame
     """
+    if not TALIB_AVAILABLE: raise RuntimeError('TA-Lib不可用, 高级指标无法计算')
     df = _kdata_preprocess(df, context="高级指标")
     if df is None or df.empty:
         return df
 
     # MACD
-    df['macd'], df['signal'], df['macd_hist'] = talib.MACD(df['close'], fastperiod=12, slowperiod=26, signalperiod=9)
+    df['macd'], df['signal'], _h = talib.MACD(df['close'], fastperiod=12, slowperiod=26, signalperiod=9); df['macd_hist']=2.0*_h
 
     # RSI
     df['rsi'] = talib.RSI(df['close'], timeperiod=14)
 
     # Bollinger Bands
     df['bb_upper'], df['bb_middle'], df['bb_lower'] = talib.BBANDS(df['close'], timeperiod=20, nbdevup=2, nbdevdn=2)
-    df['bb_std'] = df['close'].rolling(window=20).std()
+    df['bb_std'] = df['close'].rolling(window=20).std(ddof=0)
     df['bb_width'] = (df['bb_upper'] - df['bb_lower']) / df['bb_middle']
 
     # ATR
@@ -291,23 +292,15 @@ def add_advanced_indicators(df):
     # 计算相对强弱指数 (RSI) - 多周期（若已由talib等计算则跳过）
     rsi_cols_exist = all(f'rsi_{w}' in result.columns and not result[f'rsi_{w}'].isna().all() for w in [6, 14, 21])
     if not rsi_cols_exist:
+        from core.indicators.indicators_algorithm import calc_rsi
         for window in [6, 14, 21]:
-            delta = result['close'].diff()
-            gain = delta.where(delta > 0, 0)
-            loss = -delta.where(delta < 0, 0)
-
-            avg_gain = gain.rolling(window=window).mean()
-            avg_loss = loss.rolling(window=window).mean()
-
-            avg_loss = avg_loss.replace(0, 0.00001)
-            rs = avg_gain / avg_loss
-
-            result[f'rsi_{window}'] = 100 - (100 / (1 + rs))
+            result[f'rsi_{window}'] = calc_rsi(result['close'].astype(float),window)
 
     # 计算枢轴点
-    result['pivot_point'] = (result['high'] + result['low'] + result['close']) / 3
-    result['pivot_r1'] = 2 * result['pivot_point'] - result['low']  # 阻力位1
-    result['pivot_s1'] = 2 * result['pivot_point'] - result['high']  # 支撑位1
+    _ph,_pl,_pc=result['high'].shift(1),result['low'].shift(1),result['close'].shift(1)
+    result['pivot_point'] = (_ph + _pl + _pc) / 3  # 上一根K线, 同根=未来泄漏
+    result['pivot_r1'] = 2 * result['pivot_point'] - _pl
+    result['pivot_s1'] = 2 * result['pivot_point'] - _ph
 
     # 计算MACD - 如果基本指标中未计算
     if 'macd' not in result.columns:
@@ -315,7 +308,7 @@ def add_advanced_indicators(df):
         result['ema26'] = result['close'].ewm(span=26, adjust=False).mean()
         result['macd'] = result['ema12'] - result['ema26']
         result['macd_signal'] = result['macd'].ewm(span=9, adjust=False).mean()
-        result['macd_hist'] = result['macd'] - result['macd_signal']
+        result['macd_hist'] = 2.0*(result['macd'] - result['macd_signal'])
 
     # 计算随机指标 (Stochastic) - 若talib已计算则跳过
     if 'stoch_k' not in result.columns or result['stoch_k'].isna().all():
@@ -324,8 +317,7 @@ def add_advanced_indicators(df):
         high_max = result['high'].rolling(window=window).max()
 
         denom = high_max - low_min
-        denom = denom.replace(0, 0.00001)
-
+        denom = denom.replace(0, np.nan)
         result['stoch_k'] = 100 * ((result['close'] - low_min) / denom)
         result['stoch_d'] = result['stoch_k'].rolling(window=3).mean()
 
@@ -335,14 +327,14 @@ def add_advanced_indicators(df):
         low_min = result['low'].rolling(window=window).min()
         high_max = result['high'].rolling(window=window).max()
         denom = high_max - low_min
-        denom = denom.replace(0, 0.00001)
+        denom = denom.replace(0, np.nan)
         result['williams_r'] = -100 * (high_max - result['close']) / denom
 
     # 计算布林带 - 若talib已计算则跳过
     if 'bollinger_mid' not in result.columns or result['bollinger_mid'].isna().all():
         window = 20
         mid_band = result['close'].rolling(window=window).mean()
-        std_dev = result['close'].rolling(window=window).std()
+        std_dev = result['close'].rolling(window=window).std(ddof=0)
 
         result['bollinger_mid'] = mid_band
         result['bollinger_high'] = mid_band + 2 * std_dev
@@ -361,11 +353,14 @@ def add_advanced_indicators(df):
     # 计算顺势指标 (CCI) - 若talib已计算则跳过
     if 'cci' not in result.columns or result['cci'].isna().all():
         typical_price = (result['high'] + result['low'] + result['close']) / 3
-        mean_deviation = abs(typical_price - typical_price.rolling(window=20).mean()).rolling(window=20).mean()
-
-        mean_deviation = mean_deviation.replace(0, 0.00001)
-
-        result['cci'] = (typical_price - typical_price.rolling(window=20).mean()) / (0.015 * mean_deviation)
+        _sma=typical_price.rolling(window=20).mean()
+        if len(typical_price)>=20:
+            from numpy.lib.stride_tricks import sliding_window_view
+            _sw=sliding_window_view(typical_price.values.astype(float),20)
+            _mad=np.abs(_sw-_sw.mean(axis=1,keepdims=True)).mean(axis=1)
+            mean_deviation=pd.Series(np.pad(_mad,(19,0),constant_values=np.nan),index=typical_price.index)
+        else: mean_deviation=pd.Series(np.nan,index=typical_price.index)
+        result['cci'] = ((typical_price-_sma)/(0.015*mean_deviation)).where(mean_deviation!=0,0.0).where(mean_deviation.notna())
 
     # 计算威廉姆累积/派发线 (Williams A/D) - 向量化实现
     tr_denom = result['high'] - result['low']
@@ -389,10 +384,7 @@ def add_advanced_indicators(df):
         pos_flow_sum = pos_flow.rolling(window=14).sum()
         neg_flow_sum = neg_flow.rolling(window=14).sum()
 
-        neg_flow_sum = neg_flow_sum.replace(0, 0.00001)
-
-        money_ratio = pos_flow_sum / neg_flow_sum
-        result['mfi'] = 100 - (100 / (1 + money_ratio))
+        result['mfi'] = (100-(100/(1+pos_flow_sum/neg_flow_sum.replace(0,np.nan)))).where(neg_flow_sum!=0,np.where(pos_flow_sum>0,100.0,50.0)).where(pos_flow_sum.notna())
 
     # 计算相对强度指数 (RSI) 的超买超卖信号
     if 'rsi_14' in result.columns:
@@ -414,6 +406,6 @@ def add_advanced_indicators(df):
     # the old trailing fillna(0) fabricated indicator readings (RSI=0,
     # MA=0) for the warmup window. Consumers (feature selection)
     # already mean-fill/dropna explicitly.
-    result = result.ffill()
+    # 预热 NaN 保留, 不 ffill 伪造
 
     return result

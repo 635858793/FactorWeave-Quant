@@ -162,20 +162,35 @@ class TestLevel2DataPanelEnhanced:
         level2_panel.set_symbol('600000')
         assert level2_panel.get_current_symbol() == '600000'
 
-    def test_subscription(self, level2_panel, sample_level2_data):
-        """测试订阅功能"""
+    @staticmethod
+    def _wait_until(qapp, predicate, timeout_s=5.0):
+        """订阅/取消是异步的 (线程+QTimer 回主线程), 等完成再断言。"""
+        import time as _time
+        deadline = _time.time() + timeout_s
+        while _time.time() < deadline:
+            qapp.processEvents()
+            if predicate():
+                return True
+            _time.sleep(0.01)
+        qapp.processEvents()
+        return predicate()
+
+    def test_subscription(self, qapp, level2_panel, sample_level2_data):
+        """测试订阅功能 (异步完成才标记)"""
         level2_panel.set_symbol('600000')
         level2_panel._subscribe_symbol('600000')
-
-        assert '600000' in level2_panel.subscribed_symbols
+        assert self._wait_until(
+            qapp, lambda: '600000' in level2_panel.subscribed_symbols), \
+            '订阅异步回调超时未标记'
         assert level2_panel.is_subscribed('600000') is True
 
-    def test_unsubscription(self, level2_panel):
-        """测试取消订阅功能"""
+    def test_unsubscription(self, qapp, level2_panel):
+        """测试取消订阅功能 (异步完成才移除)"""
         level2_panel.subscribed_symbols.add('600000')
         level2_panel._unsubscribe_symbol('600000')
-
-        assert '600000' not in level2_panel.subscribed_symbols
+        assert self._wait_until(
+            qapp, lambda: '600000' not in level2_panel.subscribed_symbols), \
+            '取消订阅异步回调超时未移除'
         assert level2_panel.is_subscribed('600000') is False
 
     def test_handle_realtime_data(self, level2_panel, sample_level2_data):

@@ -495,7 +495,8 @@ class DuckDBConnectionPool:
                     active_connections_after = max(0, total_connections_after - available_connections_after)
 
                     stats = {
-                        'status': 'healthy',
+                        # 读写测试失败不得硬编码 healthy(批次10)
+                        'status': 'healthy' if rw_test_passed else 'degraded',
                         'database_path': self.database_path,
                         'pool_size': self.pool_size,
                         'total_connections': total_connections_after,

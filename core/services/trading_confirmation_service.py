@@ -36,10 +36,12 @@ class TradingConfirmationService(BaseService):
         
         self._account_manager: Optional[AccountManager] = None
         
+        from core.quant_rules import risk_limits as _rl
+        _lim = _rl('live')
         self._config = {
-            'max_order_amount': Decimal('1000000'),
-            'max_single_position_ratio': Decimal('0.3'),
-            'min_cash_ratio': Decimal('0.1'),
+            'max_order_amount': Decimal(str(_lim['max_single_order_value'])),
+            'max_single_position_ratio': Decimal(str(_lim['max_single_position_ratio'])),
+            'min_cash_ratio': Decimal(str(_lim['min_cash_ratio'])),
             'enable_risk_check': True,
             'enable_position_limit': True,
         }
@@ -150,7 +152,7 @@ class TradingConfirmationService(BaseService):
             if not self._account_manager:
                 return {'passed': False, 'reason': '账户管理器未初始化'}
 
-            account = self._account_manager.get_account(order.order_id)
+            account = self._account_manager.get_account(getattr(order, 'account_id', 'default'))
             if not account:
                 return {'passed': False, 'reason': '账户不存在'}
 
@@ -163,8 +165,11 @@ class TradingConfirmationService(BaseService):
                     }
 
             if order.side == OrderSide.SELL:
-                position = self._account_manager.get_position(order.order_id, order.symbol)
-                if not position or position.quantity < order.quantity:
+                position = self._account_manager.get_position(getattr(order, 'account_id', 'default'), order.symbol)
+                _avail = getattr(position, 'available_quantity', None) if position else None
+                if _avail is None:
+                    _avail = position.quantity if position else 0
+                if not position or _avail < order.quantity:
                     return {
                         'passed': False,
                         'reason': f'持仓不足: 需要 {order.quantity}, 可用 {position.quantity if position else 0}'
@@ -190,7 +195,7 @@ class TradingConfirmationService(BaseService):
             if not self._account_manager:
                 return {'passed': False, 'reason': '账户管理器未初始化'}
 
-            account = self._account_manager.get_account(order.order_id)
+            account = self._account_manager.get_account(getattr(order, 'account_id', 'default'))
             if not account:
                 return {'passed': False, 'reason': '账户不存在'}
 
@@ -203,7 +208,7 @@ class TradingConfirmationService(BaseService):
                 }
 
             if order.side == OrderSide.BUY:
-                current_position = self._account_manager.get_position(order.order_id, order.symbol)
+                current_position = self._account_manager.get_position(getattr(order, 'account_id', 'default'), order.symbol)
                 current_value = current_position.market_value if current_position else Decimal('0')
                 new_value = current_value + order_amount
                 total_value = account.total_assets

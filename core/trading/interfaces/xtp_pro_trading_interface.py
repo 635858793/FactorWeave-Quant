@@ -80,6 +80,8 @@ class XTPProTradingInterface(TradingInterface):
         self._simulation_mode = True
         self._is_mock_interface = True
         self.is_simulated = True
+        # 批次4 身份契约: 仅真实 SDK Connect 成功后才转实盘身份
+        self.is_real_broker = False
         self._orders: Dict[str, Order] = {}
         self._exchange_order_map: Dict[str, str] = {}  # exchange_order_id -> order_id
         self._xtp_api = None
@@ -134,6 +136,7 @@ class XTPProTradingInterface(TradingInterface):
             self._simulation_mode = False
             self._is_mock_interface = False
             self.is_simulated = False
+            self.is_real_broker = True
             logger.info("XTP Pro服务器连接成功")
             return True
 
@@ -202,6 +205,11 @@ class XTPProTradingInterface(TradingInterface):
 
             self._logged_in = False
             self._connected = False
+            # 断开后不再具备实盘身份, 回到模拟/未知, 闸门 fail-closed
+            self._simulation_mode = True
+            self._is_mock_interface = True
+            self.is_simulated = True
+            self.is_real_broker = False
 
             logger.info("XTP Pro连接已断开")
 
@@ -239,18 +247,20 @@ class XTPProTradingInterface(TradingInterface):
                     error_code="NOT_CONNECTED"
                 )
 
-            if not XTP_AVAILABLE:
-                # 模拟模式
+            if not XTP_AVAILABLE or self.is_simulated:
+                # 模拟模式 (SDK 缺失或未建立真实会话)
                 exchange_order_id = self._generate_exchange_order_id(order)
                 order.order_status = OrderStatus.SUBMITTED  # 更新订单状态
                 self._orders[order.order_id] = order
                 self._exchange_order_map[exchange_order_id] = order.order_id
-                logger.info(f"XTP Pro订单提交成功（模拟模式）: {order.order_id} -> {exchange_order_id}")
+                logger.warning(f"XTP Pro模拟报单（未真实下单）: {order.order_id} -> {exchange_order_id}")
                 return ExecutionResult(
                     order_id=order.order_id,
-                    status=ExecutionStatus.SUCCESS,
-                    message="订单提交成功（模拟模式）",
-                    exchange_order_id=exchange_order_id
+                    status=ExecutionStatus.SIMULATED,
+                    message="模拟报单（XTP SDK未安装, 未真实下单）",
+                    exchange_order_id=exchange_order_id,
+                    simulated=True,
+                    details={"operation": "submit", "simulated": True},
                 )
 
             # 真实模式：使用XTP API提交订单
@@ -275,17 +285,19 @@ class XTPProTradingInterface(TradingInterface):
                     error_code=str(result)
                 )
 
-            exchange_order_id = self._generate_exchange_order_id(order)
+            # 批次4: InsertOrder 回 0 仅是成功码, 未捕获券商 order_xtp_id
+            # 前禁止本地造单号冒充 SUCCESS; 结果未知, 待回报回调确认,
+            # 禁止据此重复报单。本地仅登记订单供回报反查。
             self._orders[order.order_id] = order
-            self._exchange_order_map[exchange_order_id] = order.order_id
-
-            logger.info(f"XTP Pro订单提交成功: {order.order_id} -> {exchange_order_id}")
-
+            logger.warning(
+                f"XTP Pro报单已发出但无券商单号, 结果未知: {order.order_id}")
             return ExecutionResult(
                 order_id=order.order_id,
-                status=ExecutionStatus.SUCCESS,
-                message="订单提交成功",
-                exchange_order_id=exchange_order_id
+                status=ExecutionStatus.UNKNOWN,
+                message="报单已发出但未取得券商单号, 结果未知, 待回报确认",
+                exchange_order_id=None,
+                error_code="NO_EXCHANGE_ORDER_ID",
+                details={"operation": "submit"},
             )
 
         except Exception as e:
@@ -322,13 +334,15 @@ class XTPProTradingInterface(TradingInterface):
             if order_id in self._orders:
                 order = self._orders[order_id]
                 
-                if not XTP_AVAILABLE:
+                if not XTP_AVAILABLE or self.is_simulated:
                     # 模拟模式
-                    logger.info(f"XTP Pro订单取消成功（模拟模式）: {order_id}")
+                    logger.warning(f"XTP Pro模拟撤单（未真实撤单）: {order_id}")
                     return ExecutionResult(
                         order_id=order_id,
-                        status=ExecutionStatus.SUCCESS,
-                        message="订单取消成功（模拟模式）"
+                        status=ExecutionStatus.SIMULATED,
+                        message="模拟撤单（未真实下单/撤单）",
+                        simulated=True,
+                        details={"operation": "cancel", "simulated": True},
                     )
 
                 # 真实模式：使用XTP API取消订单
@@ -393,14 +407,19 @@ class XTPProTradingInterface(TradingInterface):
 
             if order_id in self._orders:
                 order = self._orders[order_id]
+                _sim = bool(getattr(self, "is_simulated", True))
                 return ExecutionResult(
                     order_id=order_id,
-                    status=ExecutionStatus.SUCCESS,
-                    message="订单状态查询成功",
+                    status=(ExecutionStatus.SIMULATED if _sim
+                            else ExecutionStatus.SUCCESS),
+                    message=("模拟查询（本地记录, 非券商回报）" if _sim
+                             else "订单状态查询成功（本地记录）"),
+                    simulated=_sim,
                     details={
                         "order_status": order.order_status.value,
                         "filled_quantity": order.filled_quantity,
-                        "remaining_quantity": order.remaining_quantity
+                        "remaining_quantity": order.remaining_quantity,
+                        "operation": "query", "simulated": _sim,
                     }
                 )
             else:
@@ -430,11 +449,14 @@ class XTPProTradingInterface(TradingInterface):
 
             try:
                 from core.trading.account_manager import AccountManager
-                from core.services.service_container import ServiceContainer
-                from core.events.event_bus import EventBus
+                # 真实容器在 core.containers（原 core.services.service_container
+                # 不存在，此路径此前永远 ImportError）；用全局容器而非新建空
+                # 容器——新建的 resolve(EventBus) 必抛未注册。
+                from core.containers import get_service_container
+                from core.events.event_bus import EventBus, get_event_bus
 
-                service_container = ServiceContainer()
-                event_bus = service_container.resolve(EventBus)
+                service_container = get_service_container()
+                event_bus = service_container.try_resolve(EventBus) or get_event_bus()
                 account_manager = AccountManager(service_container, event_bus)
 
                 fund_info = account_manager.get_fund_info(account_id)
@@ -507,11 +529,14 @@ class XTPProTradingInterface(TradingInterface):
 
             try:
                 from core.trading.account_manager import AccountManager
-                from core.services.service_container import ServiceContainer
-                from core.events.event_bus import EventBus
+                # 真实容器在 core.containers（原 core.services.service_container
+                # 不存在，此路径此前永远 ImportError）；用全局容器而非新建空
+                # 容器——新建的 resolve(EventBus) 必抛未注册。
+                from core.containers import get_service_container
+                from core.events.event_bus import EventBus, get_event_bus
 
-                service_container = ServiceContainer()
-                event_bus = service_container.resolve(EventBus)
+                service_container = get_service_container()
+                event_bus = service_container.try_resolve(EventBus) or get_event_bus()
                 account_manager = AccountManager(service_container, event_bus)
 
                 positions = account_manager.get_account_positions(account_id)
@@ -873,4 +898,5 @@ class XTPProTradingInterface(TradingInterface):
         """
         import time
         timestamp = int(time.time() * 1000)
-        return f"XTPPRO{timestamp}{order.order_id[-8:]}"
+        prefix = "SIM-XTPPRO" if getattr(self, "is_simulated", True) else "XTPPRO"
+        return f"{prefix}{timestamp}{order.order_id[-8:]}"

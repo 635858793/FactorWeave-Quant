@@ -7,9 +7,4 @@
 
 from .stock_manager import StockManager
 
-__all__ = [
-    'StockManager',
-    'PortfolioManager',
-    'AnalysisManager',
-    'TradingManager'
-]
+__all__ = ['StockManager']

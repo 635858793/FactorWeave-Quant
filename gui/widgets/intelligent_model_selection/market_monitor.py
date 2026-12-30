@@ -20,7 +20,7 @@ from PyQt5.QtWidgets import (
     QLabel, QPushButton, QGroupBox, QScrollArea,
     QProgressBar, QTextEdit, QSplitter,
     QFrame, QTabWidget, QTableWidget, QTableWidgetItem,
-    QHeaderView, QSizePolicy
+    QHeaderView, QSizePolicy, QMessageBox
 )
 from PyQt5.QtCore import (
     Qt, QTimer, pyqtSignal, QThread, QSize, 
@@ -753,7 +753,7 @@ class MarketStateMonitor(QWidget):
     def export_report(self):
         """导出报告"""
         logger.info("导出市场状态报告")
-        # TODO: 实现报告导出功能
+        QMessageBox.information(self, "未实现", "市场状态报告导出尚未实现")
     
     def update_market_data(self):
         """更新市场数据"""

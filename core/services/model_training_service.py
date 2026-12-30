@@ -1192,14 +1192,21 @@ class ModelTrainingService(BaseService):
         feature_frame = self._extract_features(df, model_type, horizon)
         target_series, future_return_series = self._extract_targets(df, model_type, horizon, config)
 
-        min_len = min(len(feature_frame), len(target_series), len(future_return_series))
-        if min_len <= 0:
+        # 按索引对齐（标签 NaN 行已在 _extract_targets 丢弃，tail/min_len
+        # 位置对齐会把特征错配到别的日期的标签上）
+        common = feature_frame.index.intersection(target_series.index) \
+            .intersection(future_return_series.index)
+        if len(common) <= 0:
             raise ValueError("训练样本数量不足，无法训练模型")
-
-        # 对齐特征与目标
-        feature_frame = feature_frame.tail(min_len)
-        target_series = target_series.tail(min_len)
-        future_return_series = future_return_series.tail(min_len)
+        feature_frame = feature_frame.loc[common]
+        target_series = target_series.loc[common]
+        future_return_series = future_return_series.loc[common]
+        valid = target_series.notna() & future_return_series.notna()
+        feature_frame = feature_frame[valid]
+        target_series = target_series[valid]
+        future_return_series = future_return_series[valid]
+        if len(feature_frame) <= 0:
+            raise ValueError("训练样本数量不足，无法训练模型")
 
         features = feature_frame.to_numpy(dtype=np.float32)
         targets = target_series.to_numpy()
@@ -1265,12 +1272,13 @@ class ModelTrainingService(BaseService):
         validation_ratio = min(max(validation_ratio, 0.05), 0.4)
         val_size = max(1, int(total * validation_ratio))
         train_size = max(1, total - val_size)
-        # Q17: purge the label horizon at the boundary. A training
-        # label at t reads prices up to t+horizon, so the last
-        # `horizon` training rows peek into the validation window.
+        # Q17: purge the label horizon at the boundary. Entry is t+1 and
+        # exit is t+horizon+1, so a training label at t reads prices up
+        # to t+horizon+1: the last `horizon+1` training rows peek into
+        # the validation window (old purge=horizon was off by one).
         _dc=config.get('data',{}) if isinstance(config.get('data',{}),dict) else {}
         horizon = int(config.get('prediction_horizon', config.get('horizon', _dc.get('prediction_horizon', _dc.get('horizon',0)))) or 0)
-        purge = max(0, horizon)
+        purge = horizon + 1 if horizon > 0 else 0
         train_end = max(1, train_size - purge) if purge else train_size
         if purge and train_end >= train_size:
             train_end = train_size  # too little data to purge; keep 1+
@@ -1312,9 +1320,22 @@ class ModelTrainingService(BaseService):
             logger.warning(f"计算验证损失失败: {e}")
             return None
 
+    @staticmethod
+    def _long_only_signals(predictions: Any, config: Dict[str, Any]):
+        """Validation PnL position mapping. A-share cash equity cannot
+        short: a -1 prediction means FLAT, not a short position earning
+        -return (old code booked short profits). allow_short=True in
+        config opts into margin/futures semantics explicitly."""
+        raw = np.sign(np.asarray(predictions, dtype=np.float64))
+        if config.get('allow_short'):
+            return raw
+        return np.where(raw > 0, 1.0, 0.0)
+
     def _calculate_cost_adjusted_metrics(self, model: Any, features: Any,
                                          future_returns: Any, config: Dict[str, Any]) -> Dict[str, Any]:
-        """根据交易成本模拟调整后的收益指标"""
+        """验证 PnL: 长仓映射(默认不可做空)、非重叠 horizon 采样
+        (重叠 horizon 每步全仓双计资金)、CostModel 真实往返成本
+        (佣金+过户+滑点, 卖出加印花; 非扁平 cost_per_trade)。"""
         if not isinstance(model, IncrementalTrainingModel):
             return {}
         if features is None or future_returns is None:
@@ -1323,32 +1344,51 @@ class ModelTrainingService(BaseService):
             return {}
 
         try:
-            cost_per_trade = float(config.get('cost_per_trade', 0.0005))
             predictions = model.predict(features)
-            returns_array = np.asarray(future_returns, dtype=np.float32)
-            signals = np.asarray(predictions).astype(np.float32)
-
-            if model.is_classifier:
-                gross_returns = float(np.mean(signals * returns_array))
-                trade_changes = np.abs(np.diff(signals, prepend=0.0))  # entry from flat costs too
-            else:
-                signal_directions = np.sign(signals)
-                gross_returns = float(np.mean(signal_directions * returns_array))
-                trade_changes = np.abs(np.diff(signal_directions, prepend=0.0))
-
-            avg_trades = float(np.mean(trade_changes))
-            # Q18: gross_returns is a per-step MEAN; subtracting the
-            # TOTAL cost over all steps mixed units and scaled the
-            # cost drag by n. Cost per step = cost * mean(changes).
-            cost_per_step = cost_per_trade * avg_trades
+            returns_array = np.asarray(future_returns, dtype=np.float64)
+            signals = self._long_only_signals(predictions, config)
+            n = min(len(signals), len(returns_array))
+            signals, returns_array = signals[:n], returns_array[:n]
+            horizon = int(config.get('prediction_horizon',
+                                     config.get('horizon', 1)) or 1)
+            if horizon > 1:
+                # Non-overlapping: overlapping horizon returns each
+                # assume full capital for `horizon` bars, double-
+                # counting capital horizon-fold.
+                signals = signals[::horizon]
+                returns_array = returns_array[::horizon]
+            gross_returns = float(np.mean(signals * returns_array)) \
+                if len(signals) else 0.0
+            # Real round-trip cost components per unit position change:
+            # entry = commission+transfer+slippage; exit adds stamp.
+            from core.cost_model import DEFAULT_COST_MODEL as _cm
+            _entry = _cm.commission_pct + _cm.transfer_fee_pct \
+                + _cm.slippage_pct
+            _exit = _entry + _cm.stamp_tax_pct
+            if 'cost_per_trade' in config:
+                _entry = _exit = float(config['cost_per_trade'])
+            changes = np.diff(signals, prepend=0.0)
+            # long-only: +1 entry, -1 exit; allow_short flips add both
+            cost_steps = np.where(
+                changes > 0, changes * _entry,
+                np.where(changes < 0, -changes * _exit, 0.0))
+            # terminal liquidation of a still-open position
+            if len(signals) and signals[-1] != 0:
+                cost_steps = cost_steps.copy()
+                cost_steps[-1] += abs(signals[-1]) * _exit
+            cost_per_step = float(np.mean(cost_steps)) if len(cost_steps) else 0.0
             net_return = gross_returns - cost_per_step
-
             return {
                 'gross_return': gross_returns,
                 'net_return': net_return,
-                'avg_trades_per_step': avg_trades,
+                'avg_trades_per_step': float(np.mean(np.abs(changes)))
+                if len(changes) else 0.0,
                 'cost_per_step': cost_per_step,
-                'cost_per_trade': cost_per_trade
+                'entry_cost_pct': _entry,
+                'exit_cost_pct': _exit,
+                'allow_short': bool(config.get('allow_short')),
+                'non_overlapping_horizon': horizon,
+                'validation_trades_sampled': int(len(signals)),
             }
         except Exception as e:
             logger.warning(f"成本模型评估失败: {e}")
@@ -1360,10 +1400,10 @@ class ModelTrainingService(BaseService):
         if len(returns_array) == 0:
             return returns_array
 
-        if model.is_classifier:
-            signal = np.asarray(predictions, dtype=np.float32)
-        else:
-            signal = np.sign(np.asarray(predictions, dtype=np.float32))
+        # Long-only by default (see _long_only_signals); this helper
+        # has no config, so it never books short profits.
+        signal = np.where(np.asarray(predictions, dtype=np.float64) > 0,
+                          1.0, 0.0)
 
         if len(signal) != len(returns_array):
             min_len = min(len(signal), len(returns_array))
@@ -1378,20 +1418,28 @@ class ModelTrainingService(BaseService):
 
         if horizon and horizon>1:
             signal_returns = signal_returns[::int(horizon)]  # non-overlapping: overlapping horizon returns double-count
-        cumulative = np.cumsum(signal_returns)
-        total_return = float(cumulative[-1]) if len(cumulative) else 0.0
+        # Compounded equity (cumsum understates compounding and its
+        # drawdown is in return-points, not % of peak equity).
+        equity = np.cumprod(1.0 + signal_returns)
+        total_return = float(equity[-1] - 1.0) if len(equity) else 0.0
         mean_return = float(np.mean(signal_returns))
-        std_return = float(np.std(signal_returns))
+        std_return = float(np.std(signal_returns, ddof=1)) \
+            if len(signal_returns) > 1 else 0.0
         sharpe = 0.0
         if std_return > 1e-9:
             # Q18: annualised Sharpe scales by sqrt(periods/year);
             # sqrt(n) is a t-statistic that grows with sample size.
             sharpe = float((mean_return / std_return) * math.sqrt(252/max(1,horizon)))
 
-        peak = np.maximum.accumulate(cumulative)
-        drawdown = cumulative - peak
+        peak = np.maximum.accumulate(
+            np.concatenate(([1.0], equity)))[:-1] if len(equity) else equity
+        peak = np.maximum(peak, equity) if len(equity) else peak
+        drawdown = (equity - peak) / peak if len(equity) else equity
         max_drawdown = float(drawdown.min()) if len(drawdown) else 0.0
-        win_rate = float((signal_returns > 0).mean())
+        # Win rate over ACTIVE (non-zero) periods only: flat periods
+        # are not losses.
+        active = signal_returns[signal_returns != 0]
+        win_rate = float((active > 0).mean()) if len(active) else 0.0
 
         return {
             'total_return': total_return,
@@ -1418,24 +1466,37 @@ class ModelTrainingService(BaseService):
             if pd is None or np is None:
                 raise ImportError("缺少Pandas或NumPy，无法计算目标")
 
-            if horizon >= len(df):
+            # entry=t+1, exit=t+horizon+1: last valid t is n-horizon-2,
+            # so truncate horizon+1 tail rows (old :-horizon kept one row
+            # whose exit price does not exist and fillna(0) faked its label)
+            if horizon + 1 >= len(df):
                 raise ValueError(f"数据长度不足，无法生成预测视窗({horizon})")
 
             close = df['close'].astype(float)
             entry = close.shift(-1)  # signal at t close, enter next bar
             future_close = close.shift(-(horizon+1))
-            future_return = ((future_close - entry) / entry.replace(0, np.nan)).fillna(0)
+            future_return = (future_close - entry) / entry.replace(0, np.nan)
 
-            aligned_future_return = future_return.iloc[:-horizon].fillna(0)
+            aligned_future_return = future_return.iloc[:-(horizon + 1)]
 
             if model_type == 'price':
-                target = (future_close - entry).iloc[:-horizon].fillna(0)
+                target = (future_close - entry).iloc[:-(horizon + 1)]
             else:
                 threshold = float(config.get('classification_threshold', 0.003))
-                labels = np.where(future_return > threshold, 1,
-                                  np.where(future_return < -threshold, -1, 0))
-                target = pd.Series(labels, index=df.index).iloc[:-horizon].fillna(0).astype(int)
+                labels = np.where(future_return > threshold, 1.0,
+                                  np.where(future_return < -threshold, -1.0, 0.0))
+                # NaN future_return must stay NaN (np.where alone fakes it
+                # into a neutral 0 label); dropped below, never fillna(0)
+                labels = np.where(future_return.isna(), np.nan, labels)
+                target = pd.Series(labels, index=df.index).iloc[:-(horizon + 1)]
 
+            # Drop rows whose label/return is unknown instead of
+            # fabricating 0 (fake neutral samples poison training)
+            valid = target.notna() & aligned_future_return.notna()
+            target = target[valid]
+            aligned_future_return = aligned_future_return[valid]
+            if model_type != 'price':
+                target = target.astype(int)
             return target, aligned_future_return.astype(float)
 
         except Exception as e:

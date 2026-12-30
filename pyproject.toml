@@ -4,7 +4,10 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "factorweave-quant"
-version = "10.11.0"
+# 版本单源（core/version.py 读取，检查更新/main 启动日志共用）。
+# 语义 = 最近发布线版本：V10.13.0 已合并 main；开发分支 HEAD 含其后
+# 未发布提交，发版时只 bump 此处一处。原 10.11.0 已落后两个发布线。
+version = "10.13.0"
 description = "FactorWeave-Quant A-share quantitative research platform (backtests are not for capital decisions)"
 requires-python = ">=3.11,<3.13"
 dependencies = []

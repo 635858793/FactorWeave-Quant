@@ -617,15 +617,15 @@ class KlineRepository(BaseRepository):
                     return False
                 except Exception as dm_e:
                     self.logger.error(f" 创建DataManager失败: {dm_e}")
-                    # 如果都失败，创建备用数据管理器
+                    # fallback 空管理器不算真连接(与 MarketRepository 一致, 批次10)
                     self._create_fallback_data_manager()
+                    return False
 
             return True
         except Exception as e:
             self.logger.error(f"Failed to connect kline repository: {e}")
-            # 如果都失败，创建备用数据管理器
             self._create_fallback_data_manager()
-            return True
+            return False
 
     def disconnect(self) -> None:
         """断开连接"""

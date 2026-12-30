@@ -332,6 +332,13 @@ class LLMConfigService(ConfigurableService):
             }
         
         try:
+            # 连接测试前同样校验 base_url, 防 key 发往任意端点
+            from db.models.llm_config_models import validate_base_url
+            _extra = getattr(config, 'extra_params', None) or {}
+            validate_base_url(
+                config.base_url,
+                allow_custom=bool(isinstance(_extra, dict)
+                                  and _extra.get('allow_custom_base_url')))
             if provider == LLMProvider.OPENAI:
                 return self._test_openai_connection(config)
             elif provider == LLMProvider.ANTHROPIC:
@@ -499,7 +506,8 @@ class LLMConfigService(ConfigurableService):
             logger.error(f"获取配置历史失败: {e}")
             return []
 
-    def export_config(self, file_path: str) -> bool:
+    def export_config(self, file_path: str,
+                      include_secrets: bool = False) -> bool:
         """
         导出配置到文件
 
@@ -510,7 +518,8 @@ class LLMConfigService(ConfigurableService):
             是否成功
         """
         try:
-            return self._config_manager.export_config(file_path)
+            return self._config_manager.export_config(
+                file_path, include_secrets=include_secrets)
         except Exception as e:
             logger.error(f"导出配置失败: {e}")
             return False

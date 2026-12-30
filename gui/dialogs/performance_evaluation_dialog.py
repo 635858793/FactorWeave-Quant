@@ -819,7 +819,31 @@ class PerformanceEvaluationDialog(BaseDialog):
             )
 
             if file_path:
-                QMessageBox.information(self, "成功", "评估报告保存成功！")
+                # Actually write the report (old code showed success
+                # without creating any file).
+                _rows = []
+                for _r in range(self.detailed_table.rowCount()):
+                    _rows.append([self.detailed_table.item(_r, _c).text()
+                                  if self.detailed_table.item(_r, _c)
+                                  else ""
+                                  for _c in range(
+                                      self.detailed_table.columnCount())])
+                _metrics = {k: v.text() for k, v in
+                            getattr(self, 'metric_labels', {}).items()}
+                with open(file_path, 'w', encoding='utf-8') as _f:
+                    _f.write("<html><head><meta charset='utf-8'>"
+                             "<title>性能评估报告</title></head><body>")
+                    _f.write(f"<h1>性能评估报告</h1><p>{datetime.now()}</p>")
+                    _f.write("<h2>指标</h2><ul>")
+                    for _k, _v in _metrics.items():
+                        _f.write(f"<li>{_k}: {_v}</li>")
+                    _f.write("</ul><h2>详细结果</h2><table border='1'>")
+                    for _row in _rows:
+                        _f.write("<tr>" + "".join(
+                            f"<td>{_c}</td>" for _c in _row) + "</tr>")
+                    _f.write("</table></body></html>")
+                QMessageBox.information(
+                    self, "成功", f"评估报告已保存到: {file_path}")
 
         except Exception as e:
             self.logger.error(f"保存报告失败: {e}")
@@ -835,7 +859,27 @@ class PerformanceEvaluationDialog(BaseDialog):
             )
 
             if file_path:
-                QMessageBox.information(self, "成功", "评估数据导出成功！")
+                # Actually write CSV content (old code showed success
+                # without creating any file). .xlsx name gets CSV
+                # content only if user picked csv; force csv suffix
+                # honesty by writing csv and reporting the real path.
+                import csv as _csv
+                _headers = []
+                for _c in range(self.detailed_table.columnCount()):
+                    _h = self.detailed_table.horizontalHeaderItem(_c)
+                    _headers.append(_h.text() if _h else f"col{_c}")
+                with open(file_path, 'w', encoding='utf-8-sig',
+                          newline='') as _f:
+                    _w = _csv.writer(_f)
+                    _w.writerow(_headers)
+                    for _r in range(self.detailed_table.rowCount()):
+                        _w.writerow([
+                            self.detailed_table.item(_r, _c).text()
+                            if self.detailed_table.item(_r, _c) else ""
+                            for _c in range(
+                                self.detailed_table.columnCount())])
+                QMessageBox.information(
+                    self, "成功", f"评估数据已导出到: {file_path}")
 
         except Exception as e:
             self.logger.error(f"导出数据失败: {e}")

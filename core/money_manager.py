@@ -79,11 +79,75 @@ class EnhancedMoneyManager(MoneyManagerStrategy):
         # R237 HVD-237-B-002: dispose 幂等标志 (R78 铁律 #6)
         self._disposed = False
 
+    def update_portfolio_state(self, equity=None, positions=None,
+                               risk_budget_used=None, peak_equity=None):
+        """更新风险跟踪状态 (批次7: 此前状态字段初始化后从不更新,
+        _calculate_position_scale 恒为 1, 回撤/敞口/预算/持仓数
+        四道缩放全部失效)。
+
+        positions: dict code->{quantity/amount, current_price/price,
+        market_value} 或 list[dict]; equity: 当前总权益。
+        敞口 = |持仓市值| 合计 / equity (equity 缺失时用市值合计
+        作分母下限, 敞口=1 保守)。返回状态快照。"""
+        if peak_equity is not None and peak_equity > 0:
+            self.peak_equity = max(float(peak_equity), self.peak_equity)
+        if equity is not None and equity > 0:
+            equity = float(equity)
+            self.peak_equity = max(self.peak_equity, equity)
+            self.current_drawdown = (
+                (self.peak_equity - equity) / self.peak_equity
+                if self.peak_equity > 0 else 0.0)
+        if positions is not None:
+            if isinstance(positions, dict):
+                items = list(positions.items())
+            else:
+                items = [(str(p.get('stock_code') or p.get('symbol') or i), p)
+                         for i, p in enumerate(positions)]
+            self.positions = {}
+            total_mv = 0.0
+            for code, pos in items:
+                if isinstance(pos, dict):
+                    mv = pos.get('market_value')
+                    if mv is None:
+                        qty = pos.get('quantity', pos.get('amount', 0)) or 0
+                        px = pos.get('current_price', pos.get('price', 0)) or 0
+                        mv = float(qty) * float(px)
+                    mv = float(mv)
+                else:
+                    mv = float(pos or 0)
+                if mv != 0:
+                    self.positions[code] = mv
+                    total_mv += abs(mv)
+            self.position_count = len(self.positions)
+            denom = float(equity) if equity else total_mv
+            self.current_risk_exposure = (
+                total_mv / denom if denom > 0 else 0.0)
+        if risk_budget_used is not None:
+            self.risk_budget_used = max(0.0, float(risk_budget_used))
+        return {
+            'peak_equity': self.peak_equity,
+            'current_drawdown': self.current_drawdown,
+            'current_risk_exposure': self.current_risk_exposure,
+            'position_count': self.position_count,
+            'risk_budget_used': self.risk_budget_used,
+        }
+
     def calculate_position_size(self, data: pd.DataFrame, current_price: float, 
                                stop_loss_price: float, available_cash: float,
                                position_info: Optional[Dict[str, Any]] = None) -> int:
-        """计算头寸大小"""
+        """计算头寸大小。position_info 可带 equity/total_assets/
+        peak_equity/positions/risk_budget_used, 先更新状态再缩放。"""
         try:
+            if position_info:
+                self.update_portfolio_state(
+                    equity=(position_info.get('equity')
+                            or position_info.get('total_assets')),
+                    positions=position_info.get('positions'),
+                    risk_budget_used=position_info.get('risk_budget_used'),
+                    peak_equity=position_info.get('peak_equity'))
+                if position_info.get('current_drawdown') is not None:
+                    self.current_drawdown = float(
+                        position_info['current_drawdown'])
             # Q31: guards + cash cap. A tight stop made risk-based size
             # arbitrarily large (risk_per_share -> 0) with no relation
             # to available cash / max_position.
@@ -147,8 +211,8 @@ class EnhancedMoneyManager(MoneyManagerStrategy):
             return max(0.0, min(scale, 1.0))
 
         except Exception as e:
-            logger.error(f"仓位缩放因子计算错误: {str(e)}")
-            return 1.0
+            logger.error(f"仓位缩放因子计算错误(fail-closed返回0): {str(e)}")
+            return 0.0
 
     def _calculate_sell_ratio(self, profit_ratio: float) -> float:
         """计算卖出比例"""

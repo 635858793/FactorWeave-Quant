@@ -44,6 +44,9 @@ class OrderService:
         # 并发控制：订单级别锁
         self._order_locks: Dict[str, threading.Lock] = {}
         self._lock_manager_lock = threading.Lock()
+        # 批次4 幂等: (account_id, client_order_id) -> order_id 内存注册表,
+        # 落盘侧 client_order_id 存 metadata, 重启后扫描账户订单兜底
+        self._client_order_registry: Dict[str, str] = {}
 
         self._initialize()
 
@@ -122,37 +125,56 @@ class OrderService:
                 logger.error("将跳过策略验证，使用请求中的策略信息")
                 strategy_manager = None
             
-            # 验证 account_id
+            # 验证 account_id (批次4 错账户修复: default/不存在只允许
+            # 策略显式默认账户救援, 禁止降级第一个账户; 账户管理器
+            # 不可用同样拒绝, 不跳过验证猜账户)
             account_id = request.account_id
-            if account_manager and (account_id == "default" or not account_manager.get_account(account_id)):
-                # 尝试从策略获取默认账号
+            if account_manager is None:
+                logger.error("AccountManager 不可用, 拒绝创建订单（禁止猜账户）")
+                return None
+            if account_id == "default" or not account_manager.get_account(account_id):
+                rescued = None
                 if request.strategy_id and request.strategy_id != "default":
                     strategy = strategy_manager.get_strategy(request.strategy_id) if strategy_manager else None
                     if strategy and strategy.default_account_id:
                         account = account_manager.get_account(strategy.default_account_id)
                         if account:
-                            account_id = account.account_id
-                            logger.info(f"使用策略的默认账号: {account_id}")
-                
-                # 如果还是没有有效账号，根据资产类型选择匹配的账号
-                if account_id == "default":
-                    accounts = account_manager.get_all_accounts()
-                    if accounts:
-                        # 优先选择与请求资产类型匹配的账号
-                        matched_accounts = [
-                            acc for acc in accounts 
-                            if acc.account_id != "default"
-                        ]
-                        if matched_accounts:
-                            account_id = matched_accounts[0].account_id
-                            logger.info(f"使用系统第一个非默认账号: {account_id}")
-                        else:
-                            account_id = accounts[0].account_id
-                            logger.warning(f"系统中只有默认账号，使用: {account_id}")
-                    else:
-                        logger.error("系统中没有可用的账号")
-                        return None
-            
+                            rescued = account.account_id
+                            logger.info(f"使用策略的默认账号: {rescued}")
+                if rescued:
+                    account_id = rescued
+                else:
+                    logger.error(
+                        f"订单账户无效且无策略显式默认账户, 拒绝创建: "
+                        f"account_id={request.account_id!r}")
+                    return None
+
+            # 批次4 幂等: client_order_id 去重 (内存注册表 + 落盘扫描)
+            client_order_id = (getattr(request, 'client_order_id', None)
+                               or (request.metadata or {}).get('client_order_id'))
+            if client_order_id:
+                registry = getattr(self, '_client_order_registry', None)
+                if registry is None:
+                    registry = self._client_order_registry = {}
+                key = f"{account_id}:{client_order_id}"
+                existing_id = registry.get(key)
+                if existing_id:
+                    existing = self.repository.get_order(existing_id)
+                    if existing is not None:
+                        logger.info(f"client_order_id 幂等命中, 返回原订单: {existing_id}")
+                        return existing
+                try:
+                    for prev in self.repository.query_orders(
+                            OrderQuery(account_id=account_id, limit=1000)) or []:
+                        prev_client = (getattr(prev, 'client_order_id', None)
+                                       or (prev.metadata or {}).get('client_order_id'))
+                        if prev_client == client_order_id:
+                            registry[key] = prev.order_id
+                            logger.info(f"client_order_id 落盘幂等命中: {prev.order_id}")
+                            return prev
+                except Exception as e:
+                    logger.warning(f"client_order_id 落盘去重扫描失败, 仅内存去重: {e}")
+
             # 验证 strategy_id
             strategy_id = request.strategy_id
             if strategy_manager and (strategy_id == "default" or not strategy_manager.get_strategy(strategy_id)):
@@ -181,7 +203,10 @@ class OrderService:
                 user_id=request.user_id,
                 account_id=account_id,
                 tags=request.tags,
-                metadata=request.metadata
+                metadata={**(request.metadata or {}),
+                          **({'client_order_id': client_order_id}
+                             if client_order_id else {})},
+                client_order_id=client_order_id
             )
 
             # 4. 保存订单
@@ -195,6 +220,8 @@ class OrderService:
                 logger.error(f"订单保存验证失败: {order.order_id} - 数据库中未找到订单")
                 return None
 
+            if client_order_id:
+                self._client_order_registry[f"{account_id}:{client_order_id}"] = order.order_id
             logger.info(f"订单创建成功: {order.order_id}")
 
             # 6. 发布事件（确认保存成功后）
@@ -213,187 +240,110 @@ class OrderService:
             return None
 
     def create_orders_batch(self, requests: List[OrderRequest]) -> List[Order]:
-        """
-        批量创建订单（性能优化）
-
-        Args:
-            requests: 订单请求列表
-
-        Returns:
-            List[Order]: 创建的订单列表
-        """
-        try:
-            logger.info(f"开始批量创建订单: {len(requests)} 个订单")
-
-            if not requests:
-                return []
-
-            orders = []
-            failed_count = 0
-
-            # 1. 验证所有订单请求
-            for request in requests:
-                if not request.validate():
-                    logger.error(f"订单请求参数无效: {request.stock_code}")
-                    failed_count += 1
-                    continue
-
-                validation_result = self.validator.validate_order_request(request)
-                if not validation_result.passed:
-                    logger.error(f"订单验证失败: {request.stock_code} - {validation_result.message}")
-                    failed_count += 1
-                    continue
-
-                # 2. 创建订单对象
-                order = Order(
-                    order_id=self.repository.generate_order_id(),
-                    strategy_id=request.strategy_id,
-                    asset_type=request.asset_type,
-                    stock_code=request.stock_code,
-                    order_type=request.order_type,
-                    order_category=request.order_category,
-                    order_price=request.order_price,
-                    order_quantity=request.order_quantity,
-                    order_status=OrderStatus.PENDING,
-                    create_time=datetime.now(),
-                    update_time=datetime.now(),
-                    stop_price=request.stop_price,
-                    user_id=request.user_id,
-                    account_id=request.account_id,
-                    tags=request.tags,
-                    metadata=request.metadata
-                )
-
+        """批量创建订单: 逐单走 create_order 全校验 (批次4: 此前批量路径
+        跳过账户验证, default 账户订单可落库后降级首账户)。"""
+        orders = []
+        for request in requests or []:
+            order = self.create_order(request)
+            if order is not None:
                 orders.append(order)
-
-            # 3. 批量保存订单（性能优化）
-            save_results = self.repository.save_orders_batch(orders)
-
-            # 4. 验证所有订单是否已保存到数据库
-            verified_orders = []
-            for order in orders:
-                if save_results.get(order.order_id, False):
-                    verified_order = self.repository.get_order(order.order_id, asset_type=order.asset_type, use_cache=False)
-                    if verified_order:
-                        verified_orders.append(verified_order)
-                    else:
-                        logger.error(f"订单保存验证失败: {order.order_id} - 数据库中未找到订单")
-                        failed_count += 1
-                else:
-                    logger.error(f"订单保存失败: {order.order_id}")
-                    failed_count += 1
-
-            logger.info(f"批量创建订单完成: 成功 {len(verified_orders)}, 失败 {failed_count}")
-
-            # 5. 发布批量事件（确认所有订单保存成功后）
-            if verified_orders:
-                self.event_bus.publish('batch_orders_created',
-                    count=len(verified_orders),
-                    order_ids=[order.order_id for order in verified_orders]
-                )
-
-            return verified_orders
-
-        except Exception as e:
-            logger.error(f"批量创建订单异常: {e}")
-            return []
+        logger.info(f"批量创建订单完成: 成功 {len(orders)}, "
+                    f"失败 {len(requests or []) - len(orders)}")
+        return orders
 
     def submit_order(self, order_id: str) -> ExecutionResult:
-        """提交订单（带并发控制）"""
+        """提交订单（带并发控制 + 批次4 状态机闸门/结果映射）"""
         lock = self._get_order_lock(order_id)
         try:
             with lock:
                 logger.info(f"开始提交订单: {order_id}")
-
-                # 1. 获取订单
                 order = self.repository.get_order(order_id)
                 if not order:
                     logger.error(f"订单不存在: {order_id}")
                     return ExecutionResult(
-                        order_id=order_id,
-                        status=ExecutionStatus.FAILED,
-                        message="订单不存在",
-                        error_code="ORDER_NOT_FOUND"
-                    )
+                        order_id=order_id, status=ExecutionStatus.FAILED,
+                        message="订单不存在", error_code="ORDER_NOT_FOUND")
 
-                # 2. 验证订单
+                # 状态机闸门: 仅 PENDING 可 submit, SUBMITTED/终态重复
+                # submit 一律拒绝 (幂等, 防双报)
+                if order.order_status != OrderStatus.PENDING:
+                    logger.warning(
+                        f"重复 submit 被闸门拒绝: {order_id} "
+                        f"status={order.order_status.value}")
+                    return ExecutionResult(
+                        order_id=order_id, status=ExecutionStatus.FAILED,
+                        message=(f"订单状态 {order.order_status.value} "
+                                 "不可重复报单（幂等闸门）"),
+                        error_code="DUPLICATE_SUBMIT",
+                        details={"existing_status": order.order_status.value})
+
                 validation_result = self.validator.validate_order(order)
                 if not validation_result.passed:
                     logger.error(f"订单验证失败: {validation_result.message}")
-
                     order.order_status = OrderStatus.REJECTED
                     order.error_message = validation_result.message
+                    order.error_code = getattr(validation_result, 'error_code', None)
                     order.update_time = datetime.now()
                     self.repository.update_order(order)
-
-                    # 订单达到终态（REJECTED），清理锁防止内存泄漏
                     self._cleanup_order_lock(order_id)
-
                     self.event_bus.publish('order_terminal_state',
                         order_id=order.order_id,
                         terminal_state=order.order_status.value,
-                        timestamp=datetime.now().isoformat()
-                    )
-
-                    # 发布订单被拒绝事件 (R271: 载荷补 error_code, 供 UI 展示具体拒绝原因)
+                        timestamp=datetime.now().isoformat())
                     self.event_bus.publish('order_rejected',
-                        order_id=order_id,
-                        error=validation_result.message,
-                        error_code=validation_result.error_code
-                    )
-
+                        order_id=order_id, error=validation_result.message,
+                        error_code=validation_result.error_code)
                     return ExecutionResult(
-                        order_id=order_id,
-                        status=ExecutionStatus.FAILED,
+                        order_id=order_id, status=ExecutionStatus.FAILED,
                         message=validation_result.message,
-                        error_code=validation_result.error_code
-                    )
+                        error_code=validation_result.error_code)
 
-                # 3. 执行订单
                 result = self.executor.submit_order(order)
 
-                # 4. 发布事件
-                if result.status == ExecutionStatus.SUCCESS:
+                # 结果映射由 executor._apply_submit_result 落状态;
+                # 此处只发事件: SUCCESS/SIMULATED 已报, PENDING/TIMEOUT/
+                # UNKNOWN 结果未定保持 SUBMITTED 不标失败终态
+                if result.status in (ExecutionStatus.SUCCESS,
+                                     ExecutionStatus.SIMULATED):
                     self.event_bus.publish('order_submitted',
                         order_id=order_id,
-                        exchange_order_id=result.exchange_order_id
-                    )
+                        exchange_order_id=result.exchange_order_id,
+                        simulated=bool(getattr(result, 'simulated', False)))
+                elif result.status in (ExecutionStatus.PENDING,
+                                       ExecutionStatus.TIMEOUT,
+                                       ExecutionStatus.UNKNOWN):
+                    logger.warning(
+                        f"报单结果未定保持 SUBMITTED: {order_id} "
+                        f"{result.status.value} {result.message}")
+                    self.event_bus.publish('order_submit_unknown',
+                        order_id=order_id, error=result.message,
+                        error_code=getattr(result, 'error_code', None))
                 else:
-                    # 执行失败时更新订单状态
-                    if result.status == ExecutionStatus.FAILED:
+                    # 执行失败落盘: executor 早期拒绝(风控/账户/接口)不改订单状态,
+                    # 此处统一写终态+error_code, 否则订单停 PENDING 可重复报单
+                    if order.order_status not in (OrderStatus.FAILED,
+                                                  OrderStatus.REJECTED):
                         order.order_status = OrderStatus.FAILED
                         order.error_message = result.message
-                        # R271: 风控拒绝错误码 (RISK_HALTED/DAILY_LOSS_LIMIT_EXCEEDED 等) 落盘,
-                        # 供订单列表 UI 展示拒绝原因
                         order.error_code = getattr(result, 'error_code', None)
                         order.update_time = datetime.now()
                         self.repository.update_order(order)
-                        
-                        # 订单状态变为终态，清理锁防止内存泄漏
+                    if order.order_status in (OrderStatus.FAILED,
+                                              OrderStatus.REJECTED):
                         self._cleanup_order_lock(order_id)
-
                         self.event_bus.publish('order_terminal_state',
                             order_id=order.order_id,
                             terminal_state=order.order_status.value,
-                            timestamp=datetime.now().isoformat()
-                        )
-
+                            timestamp=datetime.now().isoformat())
                     self.event_bus.publish('order_submit_failed',
-                        order_id=order_id,
-                        error=result.message,
-                        error_code=getattr(result, 'error_code', None)
-                    )
-
+                        order_id=order_id, error=result.message,
+                        error_code=getattr(result, 'error_code', None))
                 return result
-
         except Exception as e:
             logger.error(f"提交订单异常: {e}")
             return ExecutionResult(
-                order_id=order_id,
-                status=ExecutionStatus.FAILED,
-                message=f"提交订单异常: {str(e)}",
-                error_code="SUBMIT_ERROR"
-            )
+                order_id=order_id, status=ExecutionStatus.FAILED,
+                message=f"提交订单异常: {str(e)}", error_code="SUBMIT_ERROR")
 
     def cancel_order(self, order_id: str) -> ExecutionResult:
         """取消订单（带并发控制）"""
@@ -444,7 +394,7 @@ class OrderService:
                     result = self.executor.cancel_order(order_id)
                     results[order_id] = (result.status == ExecutionStatus.SUCCESS)
 
-                    if result.status == ExecutionStatus.SUCCESS:
+                    if result.status in (ExecutionStatus.SUCCESS, ExecutionStatus.SIMULATED):
                         success_count += 1
                     else:
                         failed_count += 1
@@ -495,7 +445,7 @@ class OrderService:
 
                 # 4. 取消原订单（先取消，再创建新订单，避免竞态）
                 cancel_result = self.cancel_order(order_id)
-                if cancel_result.status != ExecutionStatus.SUCCESS:
+                if cancel_result.status not in (ExecutionStatus.SUCCESS, ExecutionStatus.SIMULATED):
                     logger.error(f"取消原订单失败: {order_id}")
                     return False
 
@@ -527,7 +477,7 @@ class OrderService:
 
                 # 6. 提交新订单
                 result = self.submit_order(new_order.order_id)
-                if result.status != ExecutionStatus.SUCCESS:
+                if result.status not in (ExecutionStatus.SUCCESS, ExecutionStatus.SIMULATED):
                     logger.error(f"提交新订单失败: {new_order.order_id}")
                     return False
 
@@ -699,7 +649,7 @@ class OrderService:
 
             for order in active_orders:
                 result = self.cancel_order(order.order_id)
-                if result.status == ExecutionStatus.SUCCESS:
+                if result.status in (ExecutionStatus.SUCCESS, ExecutionStatus.SIMULATED):
                     cancelled_count += 1
 
             logger.info(f"取消活跃订单完成: {cancelled_count}/{len(active_orders)}")

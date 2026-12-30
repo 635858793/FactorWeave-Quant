@@ -14,6 +14,7 @@ import asyncio
 import pandas as pd
 from datetime import datetime, timedelta
 from unittest.mock import MagicMock, AsyncMock, patch, PropertyMock
+from types import SimpleNamespace
 
 
 @pytest.fixture
@@ -246,7 +247,7 @@ class TestStoreKlineDataToDuckDB:
         """正常存储返回成功"""
         mock_downloader.table_manager.ensure_table_exists = AsyncMock()
         mock_downloader.duckdb_operations.insert_dataframe = MagicMock(
-            return_value={"success": True, "rows_inserted": 2}
+            return_value=SimpleNamespace(success=True, rows_inserted=2, failed_batches=[], error_message=None)
         )
 
         async def run():
@@ -261,7 +262,7 @@ class TestStoreKlineDataToDuckDB:
         """验证使用 upsert 与统一四键冲突列 (R251: insert_dataframe 接口适配)"""
         mock_downloader.table_manager.ensure_table_exists = AsyncMock()
         mock_downloader.duckdb_operations.insert_dataframe = MagicMock(
-            return_value={"success": True}
+            return_value=SimpleNamespace(success=True, rows_inserted=2, failed_batches=[], error_message=None)
         )
 
         async def run():
@@ -275,11 +276,11 @@ class TestStoreKlineDataToDuckDB:
         assert call_kwargs["conflict_columns"] == [
             'symbol', 'data_source', 'timestamp', 'frequency', 'adj_type']  # R6: 与主键一致
 
-    def test_store_failure_does_not_raise(self, mock_downloader, sample_kline_df):
-        """存储失败不抛异常"""
+    def test_store_failure_raises(self, mock_downloader, sample_kline_df):
+        """存储失败向上抛，禁止假成功（调用方计 failed）"""
         mock_downloader.table_manager.ensure_table_exists = AsyncMock()
         mock_downloader.duckdb_operations.insert_dataframe = MagicMock(
-            return_value={"success": False, "error": "duplicate key"}
+            return_value=SimpleNamespace(success=False, rows_inserted=0, failed_batches=[1], error_message="duplicate key")
         )
 
         async def run():
@@ -287,10 +288,11 @@ class TestStoreKlineDataToDuckDB:
                 sample_kline_df, "000001", "D"
             )
 
-        asyncio.run(run())
+        with pytest.raises(RuntimeError, match="duplicate key"):
+            asyncio.run(run())
 
-    def test_store_db_error_does_not_raise(self, mock_downloader, sample_kline_df):
-        """DB异常不传播"""
+    def test_store_db_error_raises(self, mock_downloader, sample_kline_df):
+        """DB异常向上抛，禁止吞异常假成功"""
         mock_downloader.table_manager.ensure_table_exists = AsyncMock()
         mock_downloader.duckdb_operations.insert_dataframe = MagicMock(
             side_effect=Exception("disk full")
@@ -301,7 +303,8 @@ class TestStoreKlineDataToDuckDB:
                 sample_kline_df, "000001", "D"
             )
 
-        asyncio.run(run())
+        with pytest.raises(Exception, match="disk full"):
+            asyncio.run(run())
 
 
 # ==================== download_historical_kline_data (主流程集成) ====================
@@ -325,7 +328,7 @@ class TestDownloadHistoricalKlineData:
         )
         mock_downloader.table_manager.ensure_table_exists = AsyncMock()
         mock_downloader.duckdb_operations.insert_dataframe = MagicMock(
-            return_value={"success": True}
+            return_value=SimpleNamespace(success=True, rows_inserted=2, failed_batches=[], error_message=None)
         )
         mock_downloader._validate_and_clean_kline_data = MagicMock(
             side_effect=lambda df, symbol: df

@@ -182,6 +182,7 @@ MODEL_TYPE_DISPLAY_NAMES = {
     'statistical': '统计模型',
     'rule_based': '规则模型',
     'ensemble': '集成模型',
+    'rule_ensemble': '规则集成(无真模型)',
     'pattern_analysis': '形态分析',
     'pattern_analysis_fallback': '形态分析（后备）',
     'fallback': '后备模型',
@@ -1675,6 +1676,36 @@ class AIPredictionService(BaseService):
 
         return np.array(features)
 
+
+    def _pattern_feature_dict(self, kdata: pd.DataFrame) -> Dict[str, float]:
+        """命名特征字典 (批次7: _extract_pattern_features 返回
+        ndarray, 三个预测方法却按 dict .get 取键, 恒崩/恒默认)。
+        由真实 K 线计算动量/量能/波动/zscore/均线信号。"""
+        close = kdata['close'].astype(float).values
+        volume = (kdata['volume'].astype(float).values
+                  if 'volume' in kdata else np.ones(len(close)))
+        def _ma(n):
+            return float(np.mean(close[-n:])) if len(close) >= n else float(close[-1])
+        ma5, ma20 = _ma(5), _ma(20)
+        rets = np.diff(close) / close[:-1] if len(close) > 1 else np.array([0.0])
+        vol = float(np.std(rets[-20:])) if len(rets) else 0.0
+        mean20, std20 = _ma(20), float(np.std(close[-20:])) if len(close) else 0.0
+        vol_ma = float(np.mean(volume[-20:])) if len(volume) else 1.0
+        momentum = float(close[-1] / close[-20] - 1) if len(close) >= 20 else 0.0
+        return {
+            'price_momentum': float(np.clip(0.5 + momentum * 2, 0, 1)),
+            'volume_strength': float(np.clip(
+                volume[-1] / vol_ma / 2 if vol_ma else 0.5, 0, 1)),
+            'volatility_signal': float(np.clip(vol * 10, 0, 1)),
+            'pattern_strength': 0.5,
+            'support_resistance': 0.5,
+            'ma_signal': float(np.clip((ma5 / ma20 - 1) * 20, -1, 1)) if ma20 else 0.0,
+            'price_zscore': float((close[-1] - mean20) / std20) if std20 else 0.0,
+            'volume_zscore': float(
+                (volume[-1] - vol_ma) / np.std(volume[-20:]))
+                if len(volume) >= 2 and np.std(volume[-20:]) else 0.0,
+        }
+
     def _predict_with_deep_learning(self, kdata: pd.DataFrame) -> Dict[str, Any]:
         """深度学习模型预测"""
         logger.info("=== 深度学习模型预测开始 ===")
@@ -1685,7 +1716,7 @@ class AIPredictionService(BaseService):
 
         try:
             # 提取特征
-            features = self._extract_pattern_features(kdata)
+            features = self._pattern_feature_dict(kdata)
             logger.info(f" 特征提取完成，特征数量: {len(features)}")
 
             # 准备特征数据
@@ -1707,12 +1738,14 @@ class AIPredictionService(BaseService):
 
                     # 优先尝试使用真实训练模型预测；不可用则回退确定性规则特征均值（无随机噪声）
                     prediction_strength = None
+                    real_model_used = False
                     model_obj = self._models.get(PredictionType.PATTERN)
                     if model_obj is not None and not isinstance(model_obj, str) and hasattr(model_obj, 'predict'):
                         try:
                             model_pred = np.asarray(model_obj.predict(feature_tensor)).flatten()
                             if model_pred.size > 0:
                                 prediction_strength = float(np.clip(np.mean(model_pred), 0, 1))
+                                real_model_used = True
                                 logger.info("  使用已加载的真实深度学习模型进行预测")
                         except Exception as e:
                             logger.warning(f"  已加载模型预测失败，尝试其他模型: {e}")
@@ -1728,6 +1761,7 @@ class AIPredictionService(BaseService):
                                     _model_pred = np.asarray(_loaded_model.predict(feature_tensor)).flatten()
                                     if _model_pred.size > 0:
                                         prediction_strength = float(np.clip(np.mean(_model_pred), 0, 1))
+                                        real_model_used = True
                                         logger.info(f"  加载真实模型 {_model_name} 预测成功")
                                         break
                                 except Exception as e:
@@ -1740,7 +1774,8 @@ class AIPredictionService(BaseService):
 
                     adjusted_strength = np.clip(prediction_strength, 0, 1)
             else:
-                # 回退到CPU计算
+                # 无 TF/无真模型: CPU 规则特征均值, 不是深度学习
+                real_model_used = False
                 prediction_strength = np.mean([
                     features.get('price_momentum', 0.5),
                     features.get('volume_strength', 0.5),
@@ -1750,18 +1785,23 @@ class AIPredictionService(BaseService):
 
             if adjusted_strength > 0.6:
                 direction = "上涨"
-                confidence = 0.65 + (adjusted_strength - 0.6) * 0.3
+                score = 0.65 + (adjusted_strength - 0.6) * 0.3
             elif adjusted_strength < 0.4:
                 direction = "下跌"
-                confidence = 0.65 + (0.4 - adjusted_strength) * 0.3
+                score = 0.65 + (0.4 - adjusted_strength) * 0.3
             else:
                 direction = "震荡"
-                confidence = 0.55 + abs(adjusted_strength - 0.5) * 0.2
+                score = 0.55 + abs(adjusted_strength - 0.5) * 0.2
 
+            # 批次7: 无真模型时规则均值冒充 deep_learning 且编造
+            # 置信度; 现如实标 rule_based, 置信度未校准=None, 数值叫 score
             result = {
                 'direction': direction,
-                'confidence': confidence,
-                'model_type': 'deep_learning',
+                'confidence': None,
+                'score': float(score),
+                'confidence_calibrated': False,
+                'real_model_used': bool(real_model_used),
+                'model_type': 'deep_learning' if real_model_used else 'rule_based',
                 'device_used': device,
                 'gpu_enabled': self._gpu_enabled,
                 'prediction_type': PredictionType.PATTERN,
@@ -1770,7 +1810,7 @@ class AIPredictionService(BaseService):
                 'random_factor': 0.0  # 已移除随机噪声（tf.random.normal），固定为 0 保持结果结构兼容
             }
 
-            logger.info(f" 深度学习预测结果: {direction}, 置信度: {confidence:.3f}")
+            logger.info(f" 预测结果({result['model_type']}): {direction}, score: {score:.3f} (置信度未校准)")
             return result
 
         except Exception as e:
@@ -1783,7 +1823,7 @@ class AIPredictionService(BaseService):
 
         try:
             # 计算统计指标
-            features = self._extract_pattern_features(kdata)
+            features = self._pattern_feature_dict(kdata)
             logger.info(f" 统计特征提取完成")
 
             # 基于Z-score的统计分析
@@ -1803,7 +1843,10 @@ class AIPredictionService(BaseService):
 
             result = {
                 'direction': direction,
-                'confidence': confidence,
+                'confidence': None,
+                'score': float(confidence),
+                'confidence_calibrated': False,
+                'real_model_used': False,
                 'model_type': 'statistical',
                 'prediction_type': PredictionType.PATTERN,
                 'price_zscore': price_zscore,
@@ -1811,7 +1854,7 @@ class AIPredictionService(BaseService):
                 'features_used': len(features)
             }
 
-            logger.info(f" 统计模型预测结果: {direction}, 置信度: {confidence:.3f}")
+            logger.info(f" 统计模型预测结果: {direction}, score: {confidence:.3f} (未校准)")
             return result
 
         except Exception as e:
@@ -1823,7 +1866,7 @@ class AIPredictionService(BaseService):
         logger.info("=== 规则模型预测开始 ===")
 
         try:
-            features = self._extract_pattern_features(kdata)
+            features = self._pattern_feature_dict(kdata)
             logger.info(f" 规则特征提取完成")
 
             # 多重技术指标规则
@@ -1859,7 +1902,10 @@ class AIPredictionService(BaseService):
 
             result = {
                 'direction': direction,
-                'confidence': confidence,
+                'confidence': None,
+                'score': float(confidence),
+                'confidence_calibrated': False,
+                'real_model_used': False,
                 'model_type': 'rule_based',
                 'prediction_type': PredictionType.PATTERN,
                 'signals_count': len(signals),
@@ -1868,7 +1914,7 @@ class AIPredictionService(BaseService):
                 'features_used': len(features)
             }
 
-            logger.info(f" 规则模型预测结果: {direction}, 置信度: {confidence:.3f}")
+            logger.info(f" 规则模型预测结果: {direction}, score: {confidence:.3f} (未校准)")
             return result
 
         except Exception as e:
@@ -1890,33 +1936,37 @@ class AIPredictionService(BaseService):
             logger.info("调用规则模型子模型...")
             rule_result = self._predict_with_rule_based_method(kdata)
 
-            # 加权投票
-            models = [
-                (dl_result, 0.4),      # 深度学习权重40%
-                (stat_result, 0.35),   # 统计模型权重35%
-                (rule_result, 0.25)    # 规则模型权重25%
-            ]
+            # 加权投票: 名义权重只给真模型; DL 实为规则时三路等权
+            dl_real = bool(dl_result.get('real_model_used'))
+            if dl_real:
+                models = [(dl_result, 0.4), (stat_result, 0.35),
+                          (rule_result, 0.25)]
+            else:
+                models = [(dl_result, 1 / 3), (stat_result, 1 / 3),
+                          (rule_result, 1 / 3)]
 
             direction_votes = {'上涨': 0, '下跌': 0, '震荡': 0}
-            total_confidence = 0
+            total_score = 0
             total_weight = 0
-
             for result, weight in models:
                 direction = result.get('direction', '震荡')
-                confidence = result.get('confidence', 0.5)
-
-                direction_votes[direction] += weight * confidence
-                total_confidence += weight * confidence
+                score = result.get('score')
+                if score is None:
+                    score = result.get('confidence') or 0.5
+                direction_votes[direction] += weight * score
+                total_score += weight * score
                 total_weight += weight
 
-            # 确定最终方向
             final_direction = max(direction_votes.items(), key=lambda x: x[1])[0]
-            final_confidence = total_confidence / total_weight
+            final_score = total_score / total_weight
 
             result = {
                 'direction': final_direction,
-                'confidence': final_confidence,
-                'model_type': 'ensemble',
+                'confidence': None,
+                'score': float(final_score),
+                'confidence_calibrated': False,
+                'real_model_used': dl_real,
+                'model_type': 'ensemble' if dl_real else 'rule_ensemble',
                 'prediction_type': PredictionType.PATTERN,
                 'sub_models': {
                     'deep_learning': dl_result,
@@ -1926,7 +1976,7 @@ class AIPredictionService(BaseService):
                 'vote_weights': direction_votes
             }
 
-            logger.info(f" 集成模型预测结果: {final_direction}, 置信度: {final_confidence:.3f}")
+            logger.info(f" 集成预测结果({result['model_type']}): {final_direction}, score: {final_score:.3f} (未校准)")
             return result
 
         except Exception as e:
@@ -2540,6 +2590,7 @@ class AIPredictionService(BaseService):
         """获取模型类型的显示名称"""
         display_names = {
             'ensemble': '集成模型',
+    'rule_ensemble': '规则集成(无真模型)',
             'deep_learning': '深度学习',
             'statistical': '统计模型',
             'rule_based': '规则模型'
@@ -2702,7 +2753,7 @@ class AIPredictionService(BaseService):
 
         # 提取形态特征
         pattern_features = self._extract_pattern_features_from_patterns(patterns)
-        kdata_features = self._extract_pattern_features(kdata)
+        kdata_features = self._pattern_feature_dict(kdata)
 
         # 确保kdata_features是字典类型
         if isinstance(kdata_features, np.ndarray):
@@ -2740,17 +2791,21 @@ class AIPredictionService(BaseService):
             direction = "震荡"
             confidence = 0.60 + abs(final_strength - 0.5) * 0.3
 
+        # 批次7: tanh 公式不是神经网络, 不冒充 deep_learning
         result = {
             'direction': direction,
-            'confidence': confidence,
-            'model_type': 'deep_learning',
-            'model_path': 'deep_learning_with_patterns',
+            'confidence': None,
+            'score': float(confidence),
+            'confidence_calibrated': False,
+            'real_model_used': False,
+            'model_type': 'rule_based',
+            'model_path': 'rule_formula_with_patterns',
             'pattern_strength': combined_strength,
             'neural_factor': neural_factor,
             'signal_bias': signal_bias
         }
 
-        logger.info(f" 深度学习形态预测结果: {direction}, 置信度: {confidence:.3f}")
+        logger.info(f" 规则公式形态预测结果: {direction}, score: {confidence:.3f} (未校准)")
         return result
 
     def _predict_with_patterns_statistical(self, kdata: pd.DataFrame, patterns: List[Dict], pattern_analysis: Dict) -> Dict[str, Any]:
@@ -2791,7 +2846,10 @@ class AIPredictionService(BaseService):
 
         result = {
             'direction': direction,
-            'confidence': confidence,
+            'confidence': None,
+            'score': float(confidence),
+            'confidence_calibrated': False,
+            'real_model_used': False,
             'model_type': 'statistical',
             'model_path': 'statistical_with_patterns',
             'z_score': z_score,
@@ -2799,7 +2857,7 @@ class AIPredictionService(BaseService):
             'confidence_std': pattern_confidence_std
         }
 
-        logger.info(f" 统计模型形态预测结果: {direction}, 置信度: {confidence:.3f}")
+        logger.info(f" 统计模型形态预测结果: {direction}, score: {confidence:.3f} (未校准)")
         return result
 
     def _predict_with_patterns_rule_based(self, kdata: pd.DataFrame, patterns: List[Dict], pattern_analysis: Dict) -> Dict[str, Any]:
@@ -2851,7 +2909,10 @@ class AIPredictionService(BaseService):
 
         result = {
             'direction': direction,
-            'confidence': confidence,
+            'confidence': None,
+            'score': float(confidence),
+            'confidence_calibrated': False,
+            'real_model_used': False,
             'model_type': 'rule_based',
             'model_path': 'rule_based_with_patterns',
             'rules_score': rules_score,
@@ -2859,7 +2920,7 @@ class AIPredictionService(BaseService):
             'pattern_density': pattern_density
         }
 
-        logger.info(f" 规则模型形态预测结果: {direction}, 置信度: {confidence:.3f}")
+        logger.info(f" 规则模型形态预测结果: {direction}, score: {confidence:.3f} (未校准)")
         logger.info(f" 应用规则: {rules_applied}")
         return result
 
@@ -2872,33 +2933,34 @@ class AIPredictionService(BaseService):
         stat_result = self._predict_with_patterns_statistical(kdata, patterns, pattern_analysis)
         rule_result = self._predict_with_patterns_rule_based(kdata, patterns, pattern_analysis)
 
-        # 集成加权投票
-        models = [
-            (dl_result, 0.45),    # 深度学习权重45%
-            (stat_result, 0.30),  # 统计模型权重30%
-            (rule_result, 0.25)   # 规则模型权重25%
-        ]
+        # 三路均为规则/统计公式 (无真模型), 等权投票
+        models = [(dl_result, 1 / 3), (stat_result, 1 / 3),
+                  (rule_result, 1 / 3)]
 
         direction_votes = {'上涨': 0, '下跌': 0, '震荡': 0}
-        total_confidence = 0
+        total_score = 0
         total_weight = 0
 
         for result, weight in models:
             direction = result.get('direction', '震荡')
-            confidence = result.get('confidence', 0.5)
-
-            direction_votes[direction] += weight * confidence
-            total_confidence += weight * confidence
+            score = result.get('score')
+            if score is None:
+                score = result.get('confidence') or 0.5
+            direction_votes[direction] += weight * score
+            total_score += weight * score
             total_weight += weight
 
         final_direction = max(direction_votes.items(), key=lambda x: x[1])[0]
-        final_confidence = total_confidence / total_weight
+        final_score = total_score / total_weight
 
         result = {
             'direction': final_direction,
-            'confidence': final_confidence,
-            'model_type': 'ensemble',
-            'model_path': 'ensemble_with_patterns',
+            'confidence': None,
+            'score': float(final_score),
+            'confidence_calibrated': False,
+            'real_model_used': False,
+            'model_type': 'rule_ensemble',
+            'model_path': 'rule_ensemble_with_patterns',
             'sub_models': {
                 'deep_learning': dl_result,
                 'statistical': stat_result,
@@ -2907,7 +2969,7 @@ class AIPredictionService(BaseService):
             'vote_weights': direction_votes
         }
 
-        logger.info(f" 集成模型形态预测结果: {final_direction}, 置信度: {final_confidence:.3f}")
+        logger.info(f" 规则集成形态预测结果: {final_direction}, score: {final_score:.3f} (未校准)")
         return result
 
     def _extract_pattern_features_from_patterns(self, patterns: List[Dict]) -> Dict[str, float]:
@@ -2946,7 +3008,10 @@ class AIPredictionService(BaseService):
 
         return {
             'direction': direction,
-            'confidence': confidence,
+            'confidence': None,
+            'score': float(confidence),
+            'confidence_calibrated': False,
+            'real_model_used': False,
             'model_type': 'pattern_analysis_fallback',
             'model_path': 'fallback_pattern_analysis',
             'prediction_type': PredictionType.PATTERN

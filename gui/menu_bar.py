@@ -101,28 +101,23 @@ class MainMenuBar(QMenuBar):
     def init_file_menu(self):
         """初始化文件菜单"""
         try:
-            # 新建
-            self.new_action = QAction("新建(&N)", self)
-            self.new_action.setShortcut("Ctrl+N")
-            self.new_action.setStatusTip("创建新的策略")
-            self.file_menu.addAction(self.new_action)
-
-            # 打开
-            self.open_action = QAction("打开(&O)", self)
-            self.open_action.setShortcut("Ctrl+O")
-            self.open_action.setStatusTip("打开策略文件")
-            self.file_menu.addAction(self.open_action)
-
-            # 保存
-            self.save_action = QAction("保存(&S)", self)
-            self.save_action.setShortcut("Ctrl+S")
-            self.save_action.setStatusTip("保存当前策略")
-            self.file_menu.addAction(self.save_action)
+            # 新建/打开/保存: 应用无文档模型, 未实现。禁用且不占快捷键
+            # (原 Ctrl+N/O/S 只弹"功能待实现", 还会抢焦点控件的快捷键)。
+            for attr, label in (("new_action", "新建(&N)"),
+                                ("open_action", "打开(&O)"),
+                                ("save_action", "保存(&S)")):
+                action = QAction(label, self)
+                action.setEnabled(False)
+                action.setStatusTip("未实现：本应用无文档模型（策略经策略管理维护）")
+                action.setToolTip("未实现：本应用无文档模型")
+                setattr(self, attr, action)
+                self.file_menu.addAction(action)
 
             self.file_menu.addSeparator()
 
-            # 最近打开的文件
+            # 最近打开的文件: 无文档模型, 从未填充, 禁用不冒充可用
             self.recent_menu = self.file_menu.addMenu("最近打开的文件")
+            self.recent_menu.setEnabled(False)
 
             self.file_menu.addSeparator()
 
@@ -140,27 +135,32 @@ class MainMenuBar(QMenuBar):
     def init_edit_menu(self):
         """初始化编辑菜单"""
         try:
-            # 撤销
+            # 撤销/重做/复制/粘贴: 转发给当前焦点控件（见
+            # _forward_edit_to_focus）。不设菜单快捷键：文本控件自带
+            # Ctrl+Z/Y/C/V，菜单再占一份会造成 Qt 快捷键歧义、两边都不触发。
             self.undo_action = QAction("撤销(&U)", self)
-            self.undo_action.setShortcut("Ctrl+Z")
+            self.undo_action.setStatusTip("撤销当前输入框的编辑 (Ctrl+Z)")
             self.edit_menu.addAction(self.undo_action)
 
-            # 重做
             self.redo_action = QAction("重做(&R)", self)
-            self.redo_action.setShortcut("Ctrl+Y")
+            self.redo_action.setStatusTip("重做当前输入框的编辑 (Ctrl+Y)")
             self.edit_menu.addAction(self.redo_action)
 
             self.edit_menu.addSeparator()
 
-            # 复制
             self.copy_action = QAction("复制(&C)", self)
-            self.copy_action.setShortcut("Ctrl+C")
+            self.copy_action.setStatusTip("复制当前控件的选中内容 (Ctrl+C)")
             self.edit_menu.addAction(self.copy_action)
 
-            # 粘贴
             self.paste_action = QAction("粘贴(&V)", self)
-            self.paste_action.setShortcut("Ctrl+V")
+            self.paste_action.setStatusTip("粘贴到当前输入框 (Ctrl+V)")
             self.edit_menu.addAction(self.paste_action)
+
+            # 直接连接本地转发（不依赖 coordinator 是否存在）
+            self.undo_action.triggered.connect(self.undo)
+            self.redo_action.triggered.connect(self.redo)
+            self.copy_action.triggered.connect(self.copy)
+            self.paste_action.triggered.connect(self.paste)
 
             # 注意：信号连接已在connect_signals方法中统一处理，这里不再重复连接
 
@@ -788,29 +788,57 @@ class MainMenuBar(QMenuBar):
         except Exception as e:
             show_user_error(self, "错误", e, context='保存文件失败:', level='critical')
 
+    def _forward_edit_to_focus(self, method_name: str) -> bool:
+        """把编辑动作转发给当前焦点控件。
+
+        QLineEdit/QTextEdit/QPlainTextEdit/QComboBox(可编辑) 等均有
+        undo/redo/cut/copy/paste/selectAll。焦点控件不支持该动作时
+        如实返回 False（状态栏提示），不弹"开发中"冒充。
+        """
+        from PyQt5.QtWidgets import QApplication
+
+        widget = QApplication.focusWidget()
+        # 可编辑下拉框的编辑动作在内部 lineEdit 上
+        if widget is not None and not hasattr(widget, method_name):
+            line_edit = getattr(widget, "lineEdit", None)
+            if callable(line_edit):
+                widget = line_edit()
+        method = getattr(widget, method_name, None) if widget is not None else None
+        if not callable(method):
+            window = self.window()
+            status_bar = getattr(window, "statusBar", None)
+            if callable(status_bar):
+                try:
+                    status_bar().showMessage("当前焦点控件不支持该编辑操作", 3000)
+                except Exception:
+                    pass
+            return False
+        method()
+        return True
+
     def undo(self):
-        """Undo last action"""
-        QMessageBox.information(self, "提示", "撤销功能开发中，敬请期待。")
+        """撤销：转发焦点控件"""
+        return self._forward_edit_to_focus("undo")
 
     def redo(self):
-        """Redo last undone action"""
-        QMessageBox.information(self, "提示", "重做功能开发中，敬请期待。")
+        """重做：转发焦点控件"""
+        return self._forward_edit_to_focus("redo")
 
     def cut(self):
-        """Cut selected content"""
-        QMessageBox.information(self, "提示", "剪切功能开发中，敬请期待。")
+        """剪切：转发焦点控件"""
+        return self._forward_edit_to_focus("cut")
 
     def copy(self):
-        """Copy selected content"""
-        QMessageBox.information(self, "提示", "复制功能开发中，敬请期待。")
+        """复制：转发焦点控件"""
+        return self._forward_edit_to_focus("copy")
 
     def paste(self):
-        """Paste content"""
-        QMessageBox.information(self, "提示", "粘贴功能开发中，敬请期待。")
+        """粘贴：转发焦点控件"""
+        return self._forward_edit_to_focus("paste")
 
     def select_all(self):
-        """Select all content"""
-        QMessageBox.information(self, "提示", "全选功能开发中，敬请期待。")
+        """全选：转发焦点控件"""
+        return self._forward_edit_to_focus("selectAll")
 
     def toggle_fullscreen(self):
         """Toggle fullscreen mode"""
@@ -874,7 +902,8 @@ class MainMenuBar(QMenuBar):
             dialog = WebGPUStatusDialog(self.parent())
             dialog.exec_()
         except Exception as e:
-            QMessageBox.critical(self.parent(), "错误", f"打开WebGPU状态对话框失败: {str(e)}")
+            from core.utils.user_error import show_user_error as _sue
+            _sue(self.parent(), "错误", e, context="打开WebGPU状态对话框失败:", level="critical")
             logger.error(f"打开WebGPU状态对话框失败: {str(e)}")
 
     def apply_theme(self, theme_manager):
@@ -930,17 +959,10 @@ class MainMenuBar(QMenuBar):
         try:
             # 连接所有已创建的action的信号
             actions_to_connect = [
-                # 文件菜单
-                ('new_action', '_on_new_file'),
-                ('open_action', '_on_open_file'),
-                ('save_action', '_on_save_file'),
+                # 文件菜单（新建/打开/保存未实现已禁用，不连接）
                 ('exit_action', '_on_exit'),
 
-                # 编辑菜单
-                ('undo_action', '_on_undo'),
-                ('redo_action', '_on_redo'),
-                ('copy_action', '_on_copy'),
-                ('paste_action', '_on_paste'),
+                # 编辑菜单已在 init_edit_menu 直接连接转发，不在此重复连接
 
                 # 视图菜单
                 ('toolbar_action', '_on_toggle_toolbar'),

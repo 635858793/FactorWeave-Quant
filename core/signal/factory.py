@@ -66,10 +66,17 @@ class SignalFactory:
         signal_name = name or signal_type
         
         try:
-            if params:
-                signal_instance = signal_class(name=signal_name, **params)
+            # 工厂传参: EnhancedSignal 收 params=dict, BaseSignal 只收 name。
+            # 旧版一律 **params 展开 -> enhanced 传任何参数都 TypeError。
+            import inspect
+            if 'params' in inspect.signature(signal_class.__init__).parameters:
+                signal_instance = signal_class(name=signal_name, params=params or None)
             else:
                 signal_instance = signal_class(name=signal_name)
+                for k, v in (params or {}).items():
+                    if k not in signal_instance.get_params():
+                        raise ValueError(f"{signal_type} 未知参数: {k}")
+                    signal_instance.set_param(k, v)
             
             logger.info(f"成功创建信号系统: {signal_name} ({signal_type})")
             return signal_instance
@@ -133,7 +140,7 @@ class SignalFactory:
                 
         except Exception as e:
             logger.error(f"信号计算失败 {signal_type}: {str(e)}")
-            return []
+            raise  # 不以空列表冒充无信号
 
     # 兼容性方法 - 为了向后兼容
     # 已废弃：create_signal_with_hikyuu 方法已移除

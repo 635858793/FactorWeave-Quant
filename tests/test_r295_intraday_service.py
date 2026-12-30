@@ -231,8 +231,9 @@ class TestTencentIntradayProvider:
         assert df.index[0] == datetime(2026, 8, 14, 9, 31)
         assert df.index[1] == datetime(2026, 8, 14, 9, 32)
         # 累计值 → 每分钟增量 (09:31 增量 = 09:31 累计 - 09:30 累计)
-        assert df.iloc[0]['vol'] == 18364.0 - 5105.0
-        assert df.iloc[1]['vol'] == 26845.0 - 18364.0
+        # vol 出口统一股 (腾讯原始手 x100)
+        assert df.iloc[0]['vol'] == (18364.0 - 5105.0) * 100
+        assert df.iloc[1]['vol'] == (26845.0 - 18364.0) * 100
         assert df.iloc[1]['amount'] == 24502017.0 - 16769279.0
 
     def test_a_share_240_minute_contract_clipping(self):
@@ -284,7 +285,7 @@ class TestTencentIntradayProvider:
             df = TencentIntradayProvider.fetch_intraday('000001')
         assert len(df) == 1
         assert df.iloc[0]['price'] == 10.0
-        assert df.iloc[0]['vol'] == 1000.0
+        assert df.iloc[0]['vol'] == 1000.0 * 100  # 手->股
         assert df.iloc[0]['amount'] == 10000.0
 
     def test_amount_fallback_to_price_mul_vol(self):
@@ -293,7 +294,7 @@ class TestTencentIntradayProvider:
         with patch('requests.get') as mock_get:
             mock_get.return_value = MagicMock(json=lambda: payload)
             df = TencentIntradayProvider.fetch_intraday('600000')
-        assert df.iloc[0]['amount'] == 10.0 * 2000.0
+        assert df.iloc[0]['amount'] == 10.0 * 2000.0 * 100  # price*vol(股)
 
     def test_date_param_overrides_response_date(self):
         """date 参数优先于响应日期 (历史分时)"""
@@ -314,7 +315,7 @@ class TestTencentIntradayProvider:
             df = TencentIntradayProvider.fetch_intraday('600000')
         assert len(df) == 1
         assert df.iloc[0]['price'] == 10.1
-        assert df.iloc[0]['vol'] == 300.0
+        assert df.iloc[0]['vol'] == 300.0 * 100  # 手->股
 
     def test_non_cumulative_series_kept_as_is(self):
         """非累计 (单调下降) vol 序列 → 原样保留不转增量"""
@@ -325,7 +326,7 @@ class TestTencentIntradayProvider:
         with patch('requests.get') as mock_get:
             mock_get.return_value = MagicMock(json=lambda: payload)
             df = TencentIntradayProvider.fetch_intraday('600000')
-        assert df.iloc[1]['vol'] == 50.0
+        assert df.iloc[1]['vol'] == 50.0 * 100  # 手->股
         assert df.iloc[1]['amount'] == 600.0
 
     def test_symbol_normalization(self):
@@ -557,7 +558,11 @@ class TestTencentStockPlugin:
         conn = plugin.get_connection_info()
         assert conn.is_connected is True
         assert conn.connection_params.get('endpoint') == 'web.ifzq.gtimg.cn'
-        assert plugin.health_check().is_healthy is True
+        # health_check 真实探测: mock HTTP 200 / 失败分别断言, 不打真网
+        with patch('requests.get', return_value=MagicMock(status_code=200)):
+            assert plugin.health_check().is_healthy is True
+        with patch('requests.get', side_effect=RuntimeError('down')):
+            assert plugin.health_check().is_healthy is False
 
     def test_fetch_data_intraday_branches_route(self):
         """分时三分支 (minute_time/intraday/intraday_data) 路由到 get_minute_time_data"""

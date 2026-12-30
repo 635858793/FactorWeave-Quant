@@ -43,7 +43,8 @@ from loguru import logger
 import glob
 from datetime import datetime
 
-from .base_dialog import BaseDialog
+from ..base_dialog import BaseDialog
+from core.utils.user_error import show_user_error
 
 
 class DatabaseScanThread(QThread):
@@ -917,7 +918,7 @@ class DatabaseAdminDialog(BaseDialog):
             self._monitor_query_performance(start_time, table_name, "SELECT (ERROR)")
             # 隐藏加载进度
             self._hide_loading_progress()
-            QMessageBox.critical(self, "错误", f"加载表 {table_name} 失败: {str(e)}")
+            show_user_error(self, "错误", e, context=f"加载表 {table_name} 失败:", level="critical")
 
     def refresh_table(self):
         """刷新当前表（保持当前页码）"""
@@ -1471,7 +1472,7 @@ class DatabaseAdminDialog(BaseDialog):
             
         except Exception as e:
             print(f"显示搜索帮助失败: {e}")
-            QMessageBox.warning(self, "错误", f"无法显示搜索帮助：{e}")
+            show_user_error(self, "错误", e, context="无法显示搜索帮助:", level="warning")
 
     def show_log(self):
         if self.log_window is None:
@@ -2151,7 +2152,7 @@ class DatabaseAdminDialog(BaseDialog):
             QMessageBox.information(self, "成功", f"已连接到数据库: {os.path.basename(selected_path)}")
 
         except Exception as e:
-            QMessageBox.critical(self, "连接失败", f"连接数据库失败: {str(e)}")
+            show_user_error(self, "连接失败", e, context="连接数据库失败:", level="critical")
 
     def _reload_database_tables(self):
         """重新连接数据库并加载表列表 - 支持 SQLite 和 DuckDB"""
@@ -2204,7 +2205,7 @@ class DatabaseAdminDialog(BaseDialog):
                     self.load_table(first_item)
 
         except Exception as e:
-            QMessageBox.critical(self, "错误", f"重新加载数据库表失败: {str(e)}")
+            show_user_error(self, "错误", e, context="重新加载数据库表失败:", level="critical")
 
     def _create_duckdb_table_model(self, schema_result, data_result, total_rows):
         """为 DuckDB 创建可编辑的自定义表模型"""
@@ -3392,7 +3393,7 @@ class DatabaseAdminDialog(BaseDialog):
             else:
                 QMessageBox.warning(self, "警告", "请先选择一个表")
         except Exception as e:
-            QMessageBox.critical(self, "错误", f"切换编辑模式失败: {str(e)}")
+            show_user_error(self, "错误", e, context="切换编辑模式失败:", level="critical")
 
     def show_batch_modify(self):
         """显示批量修改对话框"""
@@ -3536,7 +3537,7 @@ class DatabaseAdminDialog(BaseDialog):
                 dlg.accept()
 
             except Exception as e:
-                QMessageBox.critical(dlg, "错误", f"批量修改失败: {str(e)}")
+                show_user_error(dlg, "错误", e, context="批量修改失败:", level="critical")
 
         apply_btn.clicked.connect(do_batch)
         cancel_btn.clicked.connect(dlg.reject)
@@ -3580,7 +3581,7 @@ class DatabaseAdminDialog(BaseDialog):
 
                 QMessageBox.information(self, "成功", f"慢查询记录已导出到: {file_path}")
             except Exception as e:
-                QMessageBox.warning(self, "错误", f"导出失败: {str(e)}")
+                show_user_error(self, "错误", e, context="导出失败:", level="warning")
 
     def record_slow_query(self, sql, duration, error=None):
         """记录慢查询"""

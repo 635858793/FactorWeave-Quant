@@ -24,3 +24,4 @@ pytdx>=1.72,<2
 defusedxml>=0.7.1,<1.0
 aiohttp>=3.9.0,<4
 matplotlib>=3.8.2,<4
+packaging>=23,<27

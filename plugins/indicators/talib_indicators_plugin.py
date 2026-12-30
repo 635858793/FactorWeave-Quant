@@ -152,7 +152,7 @@ class TALibIndicatorsPlugin(IIndicatorPlugin):
             )
 
             # 转换结果格式
-            result_df = self._convert_result_to_dataframe(result_data, kline_data.datetime, indicator_name)
+            result_df = self._convert_result_to_dataframe(result_data, kline_data.datetime_index, indicator_name)
 
             calculation_time = (time.time() - start_time) * 1000
             self._total_calculation_time += calculation_time
@@ -167,8 +167,7 @@ class TALibIndicatorsPlugin(IIndicatorPlugin):
                     'timeframe': context.timeframe,
                     'parameters': params.copy(),
                     'data_points': len(result_df)
-                }
-            )
+                },calculation_time_ms=calculation_time,parameters=params.copy())
 
         except Exception as e:
             self._error_count += 1
@@ -273,12 +272,11 @@ class TALibIndicatorsPlugin(IIndicatorPlugin):
                         if input_name in ohlcv_mapping:
                             input_args.append(ohlcv_mapping[input_name])
                         else:
-                            logger.warning(f"指标 {indicator_name} 需要的输入 '{input_name}' 未在OHLCV映射中找到，跳过")
+                            raise ValueError(f"指标 {indicator_name} 需要的输入 '{input_name}' 无数据源")
 
                     # 如果没有匹配到任何输入参数，使用close作为默认值
                     if not input_args:
-                        logger.warning(f"指标 {indicator_name} 没有匹配到输入参数，使用close作为默认值")
-                        input_args = [close]
+                        raise ValueError(f"指标 {indicator_name} 无可用输入")
 
                     # 🔥 关键：使用inspect.signature动态提取配置参数
                     import inspect
@@ -295,6 +293,8 @@ class TALibIndicatorsPlugin(IIndicatorPlugin):
                         # 如果params中提供了这个配置参数，使用它
                         if param_name in params:
                             config_params[param_name] = params[param_name]
+                    unknown=set(params)-set(config_params)
+                    if unknown: raise ValueError(f"指标 {indicator_name} 未知参数: {sorted(unknown)}")
 
                     logger.debug(f"动态调用TA-Lib指标 {indicator_name}，输入参数: {required_inputs}, 配置参数: {config_params}")
                     return func(*input_args, **config_params)
@@ -343,8 +343,7 @@ class TALibIndicatorsPlugin(IIndicatorPlugin):
 
         except Exception as e:
             logger.error(f"转换TA-Lib结果到DataFrame失败: {e}")
-            # 返回空DataFrame
-            return pd.DataFrame(index=datetime_index)
+            raise ValueError(f'指标结果转换失败: {e}')
 
     def _initialize_metadata(self):
         """初始化指标元数据"""

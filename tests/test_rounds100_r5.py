@@ -94,7 +94,10 @@ def test_r5_announcement_pit():
             {'announcement_date': None},
             {'announcement_date': '2025-01-01'}]
     assert len(pit_filter_records(recs, '2025-04-29')) == 1
-    assert len(pit_filter_records(recs, '2025-04-30')) == 2
+    # announcement dated D is published after D close: not usable
+    # for a D signal, usable next day
+    assert len(pit_filter_records(recs, '2025-04-30')) == 1
+    assert len(pit_filter_records(recs, '2025-05-01')) == 2
     s = src('plugins/data_sources/eastmoney_unified_plugin.py')
     assert 'RPT_F10_FINANCE_MAINFINADATA' in s and 'NOTICE_DATE' in s
     assert 'pit_filter_records' in src('core/services/fundamental_data_manager.py')
@@ -108,9 +111,9 @@ def test_r5_double_refund_once():
         def authenticate(self, k):
             class T: tenant_id = 't1'
             return T()
-        def meter(self, t):
+        def meter(self, t, units=1):  # R8: meter 按 units 预扣
             return True, {'month': '2026-12'}
-        def refund(self, t, month=None):
+        def refund(self, t, month=None, units=1):
             self.refunds += 1
 
     async def app(scope, receive, send):

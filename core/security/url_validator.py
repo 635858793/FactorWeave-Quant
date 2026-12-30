@@ -19,9 +19,10 @@ CWE-918 SSRF 5 重防御 (R236-C 假修复重建):
 DNS 解析失败默认 fail-closed (返回不安全) — SSRF 防御宁可误杀不可漏网.
 """
 import ipaddress
+import re
 import socket
-from typing import Optional, Tuple
-from urllib.parse import urlparse
+from typing import Dict, Optional, Tuple
+from urllib.parse import urljoin, urlparse
 
 from loguru import logger
 
@@ -85,6 +86,99 @@ def _is_blocked_ip(ip: ipaddress._BaseAddress, mode: str = "strict") -> bool:
     return False
 
 
+_SENSITIVE_HEADERS = frozenset({
+    "authorization", "proxy-authorization", "x-api-key", "api-key",
+    "cookie", "x-auth-token",
+})
+
+
+def _parse_inet_aton_part(part: str) -> Optional[int]:
+    """inet_aton 单段解析: 0x=十六进制, 前导 0=八进制, 其余十进制。"""
+    if not part:
+        return None
+    try:
+        if part.lower().startswith("0x"):
+            if not re.fullmatch(r"0[xX][0-9a-fA-F]+", part):
+                return None
+            return int(part, 16)
+        if len(part) > 1 and part.startswith("0"):
+            if not re.fullmatch(r"0[0-7]+", part):
+                return None
+            return int(part, 8)
+        if not part.isdigit():
+            return None
+        return int(part, 10)
+    except ValueError:
+        return None
+
+
+def parse_ip_literal(host: str):
+    """解析 IP 字面量, 含 inet_aton 非标准编码 (批次4 SSRF 绕过修复)。
+
+    2130706433 / 0x7f000001 / 0177.0.0.1 / 127.1 等此前被当域名,
+    dns_resolve=False 时直接放行且带 key 出站。返回 IPv4/IPv6Address
+    或 None (非 IP 字面量)。IPv4-mapped IPv6 归一为 IPv4 再判黑名单。
+    """
+    if not host:
+        return None
+    host = host.strip().rstrip(".")
+    if "%" in host:  # zone id 不接受
+        return None
+    try:
+        ip = ipaddress.ip_address(host)
+        mapped = getattr(ip, "ipv4_mapped", None)
+        return mapped if mapped is not None else ip
+    except ValueError:
+        pass
+    if ":" in host:
+        return None
+    parts = host.split(".")
+    if not (1 <= len(parts) <= 4):
+        return None
+    values = []
+    for part in parts:
+        value = _parse_inet_aton_part(part)
+        if value is None:
+            return None
+        values.append(value)
+    # inet_aton 语义: 前 n-1 段各占 1 字节, 末段占剩余字节
+    for value in values[:-1]:
+        if value > 255:
+            return None
+    last_bits = 8 * (5 - len(values))
+    if values[-1] >= (1 << last_bits):
+        return None
+    addr = values[-1]
+    for i, value in enumerate(values[:-1]):
+        addr |= value << (8 * (3 - i))
+    return ipaddress.IPv4Address(addr)
+
+
+def strip_sensitive_headers(headers: Optional[Dict[str, str]]) -> Dict[str, str]:
+    """跨主机重定向时剥离凭据头 (Authorization/X-API-Key/Cookie 等)。"""
+    return {k: v for k, v in (headers or {}).items()
+            if k.lower() not in _SENSITIVE_HEADERS}
+
+
+def validate_redirect(from_url: str, location: str,
+                      headers: Optional[Dict[str, str]] = None, *,
+                      dns_resolve: bool = True,
+                      mode: str = "strict") -> Tuple[bool, str, str, Dict[str, str]]:
+    """重定向目标复检 (批次4): 每跳重新 validate_url, 跨主机剥 key。
+
+    返回 (ok, reason, absolute_url, filtered_headers)。
+    """
+    target = urljoin(from_url, location or "")
+    ok, reason = validate_url(target, dns_resolve=dns_resolve, mode=mode)
+    if not ok:
+        return False, reason, target, {}
+    from_host = (urlparse(from_url).hostname or "").lower().rstrip(".")
+    to_host = (urlparse(target).hostname or "").lower().rstrip(".")
+    filtered = (dict(headers or {}) if from_host == to_host
+                else strip_sensitive_headers(headers))
+    return True, "", target, filtered
+
+
 def validate_url(url: str, *, dns_resolve: bool = True, mode: str = "strict") -> Tuple[bool, str]:
     """
     校验 URL 是否安全 (SSRF 5 重防御)
@@ -116,6 +210,9 @@ def validate_url(url: str, *, dns_resolve: bool = True, mode: str = "strict") ->
     host = parsed.hostname
     if not host:
         return False, "URL 缺少 host"
+    host = host.rstrip(".")  # localhost. / 127.0.0.1. 尾点绕过
+    if not host or "%" in host:
+        return False, "URL host 非法 (zone id 不接受)"
 
     # 本地保留主机名黑名单 (不依赖 DNS)
     if host.lower() in _LOCAL_HOSTNAMES or host.lower().endswith(".local"):
@@ -125,18 +222,21 @@ def validate_url(url: str, *, dns_resolve: bool = True, mode: str = "strict") ->
     if parsed.port is not None and parsed.port in _BLOCKED_PORTS:
         return False, f"端口 {parsed.port} 为敏感端口, 已拒绝"
 
-    # 3/4. host 解析校验
-    try:
-        ip = ipaddress.ip_address(host)
-        # IP 字面量 → 直接黑名单
+    # 3/4. host 解析校验 (批次4: inet_aton 非标准编码一律识别;
+    # 非规范写法直接拒绝, 不给解析器差异留绕过面)
+    ip = parse_ip_literal(host)
+    if ip is not None:
+        if ":" not in host and host != str(ip):
+            return False, f"非标准 IP 编码已拒绝: {host} (={ip})"
         if _is_blocked_ip(ip, mode=mode):
             return False, f"目标 IP {host} 为内网/保留地址"
         return True, ""
-    except ValueError:
-        # 域名 → 语法检查 + (可选) DNS 二次校验
-        if not dns_resolve:
-            return True, ""
-        return _check_dns(host, mode=mode)
+    # 看起来像 IP 尝试 (纯数字/十六进制段) 但解析失败 → 拒绝而非当域名
+    if re.fullmatch(r"[0-9a-fA-FxX.]+", host) and any(c.isdigit() for c in host):
+        return False, f"疑似 IP 编码但非法: {host}"
+    if not dns_resolve:
+        return True, ""
+    return _check_dns(host, mode=mode)
 
 
 def _check_dns(host: str, mode: str = "strict") -> Tuple[bool, str]:
@@ -152,9 +252,8 @@ def _check_dns(host: str, mode: str = "strict") -> Tuple[bool, str]:
 
     for info in infos:
         addr = info[4][0]
-        try:
-            ip = ipaddress.ip_address(addr)
-        except ValueError:
+        ip = parse_ip_literal(str(addr))
+        if ip is None:
             continue
         if _is_blocked_ip(ip, mode=mode):
             return False, f"域名 {host} 解析到内网/保留地址 {addr} (可能 DNS 重绑定)"
@@ -173,4 +272,5 @@ def assert_safe_url(url: str, *, dns_resolve: bool = True, mode: str = "strict")
     return url
 
 
-__all__ = ["SSRFBlockedError", "validate_url", "assert_safe_url"]
+__all__ = ["SSRFBlockedError", "validate_url", "assert_safe_url",
+           "parse_ip_literal", "validate_redirect", "strip_sensitive_headers"]

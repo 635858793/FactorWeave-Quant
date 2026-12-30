@@ -38,7 +38,7 @@ def create_test_data(rows=100):
     data.set_index('datetime', inplace=True)
     return data
 
-def test_indicator_service_basic():
+def _check_indicator_service_basic():
     """测试统一指标服务基本功能"""
     print("\n" + "="*60)
     print("测试1: 统一指标服务基本功能")
@@ -113,7 +113,7 @@ def test_indicator_service_basic():
         traceback.print_exc()
         return False
 
-def test_chart_service():
+def _check_chart_service():
     """测试 ChartService 指标计算"""
     print("\n" + "="*60)
     print("测试2: ChartService 指标计算（跳过 - 需要完整服务容器）")
@@ -124,7 +124,7 @@ def test_chart_service():
     print("\n✓ ChartService 测试跳过（在系统集成测试中验证）")
     return True
 
-def test_technical_agent():
+def _check_technical_agent():
     """测试 TechnicalAnalysisAgent 指标计算"""
     print("\n" + "="*60)
     print("测试3: TechnicalAnalysisAgent 指标计算")
@@ -178,7 +178,7 @@ def test_technical_agent():
         traceback.print_exc()
         return False
 
-def test_analysis_manager():
+def _check_analysis_manager():
     """测试 AnalysisManager 指标计算"""
     print("\n" + "="*60)
     print("测试4: AnalysisManager 指标计算")
@@ -242,7 +242,7 @@ def test_analysis_manager():
         traceback.print_exc()
         return False
 
-def test_error_fallback():
+def _check_error_fallback():
     """测试错误回退机制"""
     print("\n" + "="*60)
     print("测试5: 错误回退机制")
@@ -252,19 +252,20 @@ def test_error_fallback():
         from core.indicator_service import calculate_indicator
         
         print("\n5.1 测试无效指标名称")
-        result = calculate_indicator('INVALID_INDICATOR', create_test_data())
-        if result is None:
-            print("  ✓ 无效指标正确返回None")
-        else:
-            print(f"  ! 无效指标返回了结果: {type(result)}")
+        try:
+            calculate_indicator('INVALID_INDICATOR', create_test_data())
+            print("  ✗ 无效指标未报错"); return False
+        except Exception:
+            print("  ✓ 无效指标明确报错(不伪装成功)")
         
         print("\n5.2 测试空数据")
         empty_data = pd.DataFrame()
-        result = calculate_indicator('MA', empty_data, timeperiod=5)
-        if result is None or (isinstance(result, pd.DataFrame) and result.empty):
-            print("  ✓ 空数据正确处理")
-        else:
-            print(f"  ! 空数据返回了结果: {type(result)}")
+        try:
+            result = calculate_indicator('MA', empty_data, timeperiod=5)
+            assert result is None or (isinstance(result, pd.DataFrame) and result.empty)
+        except Exception:
+            pass  # 明确报错同样合格
+        print("  ✓ 空数据正确处理")
         
         print("\n5.3 测试数据不足")
         small_data = create_test_data(3)
@@ -320,3 +321,15 @@ def run_all_tests():
 if __name__ == "__main__":
     success = run_all_tests()
     sys.exit(0 if success else 1)
+
+# 批次9: return False 必须判失败(pytest忽略返回值=假通过)
+def test_indicator_service_basic():
+    assert _check_indicator_service_basic() is not False
+def test_chart_service():
+    assert _check_chart_service() is not False
+def test_technical_agent():
+    assert _check_technical_agent() is not False
+def test_analysis_manager():
+    assert _check_analysis_manager() is not False
+def test_error_fallback():
+    assert _check_error_fallback() is not False

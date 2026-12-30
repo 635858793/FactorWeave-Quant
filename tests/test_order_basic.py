@@ -27,22 +27,27 @@ def test_basic_order_creation():
         from core.containers.service_registry import ServiceScope
         from core.events import get_event_bus
 
-        service_container = get_service_container()
-        event_bus = get_event_bus()
-
-        # 注册订单服务
-        if not service_container.is_registered(OrderService):
-            service_container.register(
-                OrderService,
-                scope=ServiceScope.SINGLETON,
-                factory=lambda: OrderService(
-                    service_container=service_container,
-                    event_bus=event_bus
-                )
-            )
-
-        # 获取订单服务
-        order_service = service_container.resolve(OrderService)
+        # 批次10: 独立容器隔离 + 注册 fake AccountManager
+        # (批次4 fail-closed: AccountManager 不可用拒绝创建, 禁止猜账户;
+        #  旧测试靠 return False 假通过掩盖了这一点)
+        from core.containers import ServiceContainer
+        from core.events import EventBus
+        from core.trading.account_manager import AccountManager
+        from types import SimpleNamespace
+        service_container = ServiceContainer()
+        event_bus = EventBus()
+        import tempfile
+        os.environ['FACTORWEAVE_DATA_DIR'] = tempfile.mkdtemp(prefix='fw-order-basic-')
+        from core.services.database_service import DatabaseService
+        _db = DatabaseService(service_container); _db.initialize()
+        service_container.register_instance(DatabaseService, _db)
+        service_container.register(
+            AccountManager, scope=ServiceScope.SINGLETON,
+            factory=lambda: SimpleNamespace(
+                get_account=lambda aid: SimpleNamespace(account_id=aid)
+                if aid == "test_account" else None))
+        order_service = OrderService(
+            service_container=service_container, event_bus=event_bus)
 
         # 创建订单请求
         request = OrderRequest(
@@ -82,13 +87,13 @@ def test_basic_order_creation():
             return True
         else:
             logger.error("订单创建失败")
-            return False
+            assert False, "旧测试 return False 假通过(批次10改真失败)"
 
     except Exception as e:
         logger.error(f"测试失败: {e}")
         import traceback
         traceback.print_exc()
-        return False
+        assert False, "旧测试 return False 假通过(批次10改真失败)"
 
 
 def test_order_query():
@@ -130,7 +135,7 @@ def test_order_query():
         logger.error(f"测试失败: {e}")
         import traceback
         traceback.print_exc()
-        return False
+        assert False, "旧测试 return False 假通过(批次10改真失败)"
 
 
 def main():

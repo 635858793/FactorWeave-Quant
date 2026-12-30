@@ -310,43 +310,38 @@ class ModernStrategyPerformanceTab(QWidget):
         parent_layout.addWidget(info_frame)
 
     def open_stock_pool_settings(self):
-        """打开增强版股票池设置对话框"""
+        """股票池设置：内联真实设置（数量上限+指定代码），
+        原 gui.widgets.performance.dialogs.enhanced_stock_pool_settings_dialog
+        模块不存在，禁止悬空 import 后假装打开。"""
         try:
-            # 获取当前选择的特定股票
-            current_selected = getattr(self, 'selected_specific_stocks', [])
-
-            # 使用增强版对话框
-            from gui.widgets.performance.dialogs.enhanced_stock_pool_settings_dialog import EnhancedStockPoolSettingsDialog
-            dialog = EnhancedStockPoolSettingsDialog(
-                self.strategy_stock_limit,
-                current_selected,
-                self
-            )
-
-            if dialog.exec_() == QDialog.Accepted:
-                settings = dialog.get_settings()
-
-                # 更新设置
-                old_limit = self.strategy_stock_limit
-                self.strategy_stock_limit = settings['quantity_limit']
-                self.use_specific_stocks = settings['use_specific_stocks']
-                self.selected_specific_stocks = settings['selected_stocks']
-
-                logger.info(f"股票池设置已更新: 特定股票={self.use_specific_stocks}, "
-                            f"选择数量={len(self.selected_specific_stocks)}, 数量限制={self.strategy_stock_limit}")
-
-                # 如果设置有变化，立即重新获取数据
-                if (old_limit != self.strategy_stock_limit or
-                    self.use_specific_stocks or
-                        len(self.selected_specific_stocks) > 0):
-
-                    # 立即重新获取数据
-                    self.stocks_value.setText("重新加载中...")
-                    self.quality_value.setText("重新评估中...")
-
-                    # 触发数据更新 500ms
-                    QTimer.singleShot(500, self._refresh_strategy_data)
-
+            limit, ok = QInputDialog.getInt(
+                self, "股票池设置", "分析股票数量上限:",
+                int(getattr(self, 'strategy_stock_limit', 10) or 10), 1, 5000, 1)
+            if not ok:
+                return
+            current = ",".join(getattr(self, 'selected_specific_stocks', []) or [])
+            text, ok = QInputDialog.getText(
+                self, "股票池设置",
+                "指定股票代码（逗号分隔，留空=按数量上限自动取）:",
+                text=current)
+            if not ok:
+                return
+            codes = [c.strip() for c in text.replace("，", ",").replace(" ", ",").split(",")
+                     if c.strip()]
+            invalid = [c for c in codes if not (len(c) == 6 and c.isdigit())]
+            if invalid:
+                QMessageBox.warning(
+                    self, "设置失败",
+                    f"股票代码须为6位数字，无效代码: {', '.join(invalid)}")
+                return
+            self.strategy_stock_limit = limit
+            self.use_specific_stocks = bool(codes)
+            self.selected_specific_stocks = codes
+            logger.info(f"股票池设置已更新: 特定股票={self.use_specific_stocks}, "
+                        f"选择数量={len(codes)}, 数量限制={limit}")
+            self.stocks_value.setText("重新加载中...")
+            self.quality_value.setText("重新评估中...")
+            QTimer.singleShot(500, self._refresh_strategy_data)
         except Exception as e:
             logger.error(f"打开股票池设置失败: {e}")
             show_user_error(self, "设置失败", e, context='无法打开设置对话框:', level='warning')

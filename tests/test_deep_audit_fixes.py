@@ -9,6 +9,11 @@ import sys
 sys.path.insert(0, '.')
 
 
+# 批次6棘轮: 本文件已清 return 型假通过, 回归即 error
+import pytest as _pytest
+pytestmark = _pytest.mark.filterwarnings(
+    'error::pytest.PytestReturnNotNoneWarning')
+
 def test_p0_dual_container_unification():
     print('=' * 60)
     print('P0: 双容器统一验证')
@@ -31,13 +36,13 @@ def test_p0_dual_container_unification():
         print('OK get_service_container()和get_unified_container()返回同一实例')
         print('OK 双容器系统已统一')
         print()
-        return True
+        pass  # 断言已在上方
     except Exception as e:
         print(f'FAIL: {e}')
         import traceback
         traceback.print_exc()
         print()
-        return False
+        raise AssertionError('check failed (see FAIL above)')
 
 
 def test_p0_init_py_get_unified_container():
@@ -60,13 +65,13 @@ def test_p0_init_py_get_unified_container():
 
         print('OK __init__.py的get_unified_container()正确委托')
         print()
-        return True
+        pass  # 断言已在上方
     except Exception as e:
         print(f'FAIL: {e}')
         import traceback
         traceback.print_exc()
         print()
-        return False
+        raise AssertionError('check failed (see FAIL above)')
 
 
 def test_p0_convenience_functions():
@@ -96,13 +101,13 @@ def test_p0_convenience_functions():
 
         print('OK get_performance_service()从统一容器解析成功')
         print()
-        return True
+        pass  # 断言已在上方
     except Exception as e:
         print(f'FAIL: {e}')
         import traceback
         traceback.print_exc()
         print()
-        return False
+        raise AssertionError('check failed (see FAIL above)')
 
 
 def test_p1_deep_analysis_service_registration():
@@ -135,13 +140,13 @@ def test_p1_deep_analysis_service_registration():
         print('OK DeepAnalysisService注册并解析成功')
         print('OK 单例模式验证通过')
         print()
-        return True
+        pass  # 断言已在上方
     except Exception as e:
         print(f'FAIL: {e}')
         import traceback
         traceback.print_exc()
         print()
-        return False
+        raise AssertionError('check failed (see FAIL above)')
 
 
 def test_p1_plugin_database_service_registration():
@@ -170,13 +175,13 @@ def test_p1_plugin_database_service_registration():
 
         print('OK PluginDatabaseService注册并解析成功')
         print()
-        return True
+        pass  # 断言已在上方
     except Exception as e:
         print(f'FAIL: {e}')
         import traceback
         traceback.print_exc()
         print()
-        return False
+        raise AssertionError('check failed (see FAIL above)')
 
 
 def test_p1_data_quality_risk_manager_container_resolution():
@@ -204,13 +209,13 @@ def test_p1_data_quality_risk_manager_container_resolution():
 
         print('OK DataQualityRiskManager容器解析成功')
         print()
-        return True
+        pass  # 断言已在上方
     except Exception as e:
         print(f'FAIL: {e}')
         import traceback
         traceback.print_exc()
         print()
-        return False
+        raise AssertionError('check failed (see FAIL above)')
 
 
 def test_service_bootstrap_new_registrations():
@@ -241,11 +246,11 @@ def test_service_bootstrap_new_registrations():
                 all_pass = False
 
         print()
-        return all_pass
+        assert all_pass, 'source checks failed (see FAIL lines)'
     except Exception as e:
         print(f'FAIL: {e}')
         print()
-        return False
+        raise AssertionError('check failed (see FAIL above)')
 
 
 def test_unified_container_source_code():
@@ -271,11 +276,11 @@ def test_unified_container_source_code():
                 all_pass = False
 
         print()
-        return all_pass
+        assert all_pass, 'source checks failed (see FAIL lines)'
     except Exception as e:
         print(f'FAIL: {e}')
         print()
-        return False
+        raise AssertionError('check failed (see FAIL above)')
 
 
 def test_init_py_source_code():
@@ -302,11 +307,11 @@ def test_init_py_source_code():
                 all_pass = False
 
         print()
-        return all_pass
+        assert all_pass, 'source checks failed (see FAIL lines)'
     except Exception as e:
         print(f'FAIL: {e}')
         print()
-        return False
+        raise AssertionError('check failed (see FAIL above)')
 
 
 def test_p1_direct_instantiation_files():
@@ -322,9 +327,7 @@ def test_p1_direct_instantiation_files():
             'core/services/data_service.py': [
                 ('容器解析DataQualityRiskManager', 'get_service_container().resolve(DataQualityRiskManager)' in open('core/services/data_service.py', 'r', encoding='utf-8').read()),
             ],
-            'core/importdata/unified_data_import_engine.py': [
-                ('容器解析DeepAnalysisService', 'get_service_container().resolve(DeepAnalysisService)' in open('core/importdata/unified_data_import_engine.py', 'r', encoding='utf-8').read()),
-            ],
+            # unified_data_import_engine.py 已随死代码清理删除, 不再核查
             'core/importdata/import_execution_engine.py': [
                 ('容器解析DeepAnalysisService', 'get_service_container().resolve(DeepAnalysisService)' in open('core/importdata/import_execution_engine.py', 'r', encoding='utf-8').read()),
             ],
@@ -343,11 +346,11 @@ def test_p1_direct_instantiation_files():
                     all_pass = False
 
         print()
-        return all_pass
+        assert all_pass, 'source checks failed (see FAIL lines)'
     except Exception as e:
         print(f'FAIL: {e}')
         print()
-        return False
+        raise AssertionError('check failed (see FAIL above)')
 
 
 if __name__ == '__main__':
@@ -355,18 +358,24 @@ if __name__ == '__main__':
     print('深度审核修复验证测试')
     print('=' * 60 + '\n')
 
+    _fns = [
+        ('P0 双容器统一', test_p0_dual_container_unification),
+        ('P0 __init__.py修复', test_p0_init_py_get_unified_container),
+        ('P0 便捷函数验证', test_p0_convenience_functions),
+        ('P1 DeepAnalysisService注册', test_p1_deep_analysis_service_registration),
+        ('P1 PluginDatabaseService注册', test_p1_plugin_database_service_registration),
+        ('P1 DataQualityRiskManager解析', test_p1_data_quality_risk_manager_container_resolution),
+        ('service_bootstrap新注册', test_service_bootstrap_new_registrations),
+        ('unified_container源码', test_unified_container_source_code),
+        ('__init__.py源码', test_init_py_source_code),
+        ('P1 直接实例化修复文件', test_p1_direct_instantiation_files),
+    ]
     results = {}
-
-    results['P0 双容器统一'] = test_p0_dual_container_unification()
-    results['P0 __init__.py修复'] = test_p0_init_py_get_unified_container()
-    results['P0 便捷函数验证'] = test_p0_convenience_functions()
-    results['P1 DeepAnalysisService注册'] = test_p1_deep_analysis_service_registration()
-    results['P1 PluginDatabaseService注册'] = test_p1_plugin_database_service_registration()
-    results['P1 DataQualityRiskManager解析'] = test_p1_data_quality_risk_manager_container_resolution()
-    results['service_bootstrap新注册'] = test_service_bootstrap_new_registrations()
-    results['unified_container源码'] = test_unified_container_source_code()
-    results['__init__.py源码'] = test_init_py_source_code()
-    results['P1 直接实例化修复文件'] = test_p1_direct_instantiation_files()
+    for _name, _fn in _fns:
+        try:
+            _fn(); results[_name] = True
+        except Exception:
+            results[_name] = False
 
     print('\n' + '=' * 60)
     print('测试结果汇总')

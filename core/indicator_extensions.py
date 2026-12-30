@@ -9,7 +9,7 @@ import numpy as np
 from abc import ABC, abstractmethod
 from core.network.universal_network_config import INetworkConfigurable
 from typing import Dict, Any, List, Optional, Union, Tuple
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 from datetime import datetime
 
@@ -38,11 +38,19 @@ class ParameterDef:
     name: str
     type: ParameterType
     default_value: Any
+    description: str = ""  # 调用方位置参数顺序 (name,type,default,desc,min,max); 旧字段序致错位
     min_value: Optional[float] = None
     max_value: Optional[float] = None
-    description: str = ""
     enum_values: Optional[List[str]] = None
     required: bool = True
+    def __post_init__(self):
+        for v in (self.min_value,self.max_value):
+            if v is not None and not isinstance(v,(int,float)): raise ValueError(f'参数{self.name}范围非数值: {v!r}')
+        if self.min_value is not None and self.max_value is not None and self.min_value>self.max_value:
+            raise ValueError(f'参数{self.name} min>max')
+        if isinstance(self.default_value,(int,float)) and not isinstance(self.default_value,bool):
+            if self.min_value is not None and self.default_value<self.min_value: raise ValueError(f'参数{self.name}默认值小于min')
+            if self.max_value is not None and self.default_value>self.max_value: raise ValueError(f'参数{self.name}默认值大于max')
 
 @dataclass
 class IndicatorMetadata:
@@ -58,6 +66,7 @@ class IndicatorMetadata:
     author: str = ""
     version: str = "1.0.0"
     tags: List[str] = None
+    source: str = ''
 
     def __post_init__(self):
         if self.input_columns is None:
@@ -194,9 +203,9 @@ class StandardIndicatorResult:
     """标准指标结果格式"""
     data: pd.DataFrame
     metadata: Dict[str, Any]
-    calculation_time_ms: float
-    parameters: Dict[str, Any]
-    indicator_name: str
+    calculation_time_ms: float = 0.0
+    parameters: Dict[str, Any] = field(default_factory=dict)
+    indicator_name: str = ''
 
     def get_column(self, column_name: str) -> pd.Series:
         """获取指定列"""
@@ -258,7 +267,6 @@ class IIndicatorPlugin(ABC, INetworkConfigurable):
         """
         pass
 
-    @abstractmethod
     def validate_parameters(self, indicator_name: str, parameters: Dict[str, Any]) -> Tuple[bool, str]:
         """
         验证指标参数
@@ -270,7 +278,26 @@ class IIndicatorPlugin(ABC, INetworkConfigurable):
         Returns:
             Tuple[bool, str]: (是否有效, 错误信息)
         """
-        pass
+        meta=self.get_indicator_metadata(indicator_name)
+        if meta is None:
+            return (indicator_name.upper() in [x.upper() for x in self.get_supported_indicators()]), f'未知指标: {indicator_name}'
+        defs={p.name:p for p in meta.parameters}
+        for k,v in (parameters or {}).items():
+            if k not in defs: return False, f'未知参数: {k}'
+            d=defs[k]
+            if d.type==ParameterType.INTEGER and (isinstance(v,bool) or not isinstance(v,(int,))): return False, f'参数{k}应为整数'
+            if d.type==ParameterType.FLOAT and (isinstance(v,bool) or not isinstance(v,(int,float))): return False, f'参数{k}应为数值'
+            if isinstance(v,(int,float)):
+                if d.min_value is not None and v<d.min_value: return False, f'参数{k}小于最小值{d.min_value}'
+                if d.max_value is not None and v>d.max_value: return False, f'参数{k}大于最大值{d.max_value}'
+            if d.enum_values and v not in d.enum_values: return False, f'参数{k}不在枚举内'
+        return True, ''
+    # 本地指标插件默认无网络(诚实, 不冒充连通)
+    def get_network_config(self):
+        from core.network.universal_network_config import PluginNetworkConfig
+        return PluginNetworkConfig(plugin_id=str(self.plugin_info.get('id','indicator')),endpoints=[])
+    def update_network_config(self, config): return False
+    def test_network_connectivity(self): return False
 
     @abstractmethod
     def calculate_indicator(self,

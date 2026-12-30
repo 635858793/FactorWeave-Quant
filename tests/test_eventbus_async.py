@@ -20,7 +20,12 @@ if 'loguru' in sys.modules:
     del sys.modules['loguru']
 
 # 设置路径
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+# 批次6棘轮: 本文件已清 return 型假通过, 回归即 error
+import pytest as _pytest
+pytestmark = _pytest.mark.filterwarnings(
+    'error::pytest.PytestReturnNotNoneWarning')
 
 def test_async_event_bus():
     """测试异步EventBus功能"""
@@ -33,8 +38,8 @@ def test_async_event_bus():
     try:
         from core.events.event_bus import EventBus, get_event_bus
         
-        # 测试默认异步初始化
-        event_bus = get_event_bus()
+        # 显式异步构造 (现行默认 async_execution=False 同步)
+        event_bus = EventBus(async_execution=True)
         print(f"  ✓ EventBus创建成功")
         print(f"    - async_execution: {event_bus._async_execution}")
         print(f"    - executor: {event_bus._executor}")
@@ -43,13 +48,13 @@ def test_async_event_bus():
             print("  ✓ 异步执行已启用")
         else:
             print("  ✗ 异步执行未启用!")
-            return False
+            raise AssertionError('check failed (see output above)')
             
     except Exception as e:
         print(f"  ✗ 测试失败: {e}")
         import traceback
         traceback.print_exc()
-        return False
+        raise AssertionError('check failed (see output above)')
     
     # 测试2: 事件发布-订阅功能
     print("\n[测试2] 事件发布-订阅功能")
@@ -70,17 +75,14 @@ def test_async_event_bus():
         # 等待异步处理完成
         time.sleep(0.5)
         
-        if len(results) >= 1:
-            print(f"  ✓ 事件处理器执行成功")
-            print(f"    - 结果: {results}")
-        else:
-            print(f"  ✗ 事件处理器未执行")
+        assert len(results) >= 1, 'event handlers not executed'
+        print(f"  ✓ 事件处理器执行成功: {results}")
             
     except Exception as e:
         print(f"  ✗ 测试失败: {e}")
         import traceback
         traceback.print_exc()
-        return False
+        raise AssertionError('check failed (see output above)')
     
     # 测试3: 字符串参数事件 (模拟订单事件)
     print("\n[测试3] 字符串参数事件处理")
@@ -102,17 +104,15 @@ def test_async_event_bus():
         # 等待异步处理
         time.sleep(0.5)
         
-        if order_results:
-            print(f"  ✓ 订单事件处理成功")
-            print(f"    - 接收参数: {order_results}")
-        else:
-            print(f"  ✗ 订单事件参数未传递")
+        assert order_results, 'order event params not delivered'
+        assert order_results[0].get('order_id') == 'ORDER001'
+        print(f"  ✓ 订单事件处理成功: {order_results}")
             
     except Exception as e:
         print(f"  ✗ 测试失败: {e}")
         import traceback
         traceback.print_exc()
-        return False
+        raise AssertionError('check failed (see output above)')
     
     # 测试4: 多线程并发
     print("\n[测试4] 多线程并发安全")
@@ -143,14 +143,15 @@ def test_async_event_bus():
         
         time.sleep(0.5)
         
-        print(f"  ✓ 并发测试完成")
-        print(f"    - 收到事件数: {len(concurrent_results)}/10")
+        assert len(concurrent_results) == 10, \
+            f'concurrent events lost: {len(concurrent_results)}/10'
+        print(f"  ✓ 并发测试完成: {len(concurrent_results)}/10")
         
     except Exception as e:
         print(f"  ✗ 测试失败: {e}")
         import traceback
         traceback.print_exc()
-        return False
+        raise AssertionError('check failed (see output above)')
     
     # 测试5: BaseEvent对象处理
     print("\n[测试5] BaseEvent对象处理")
@@ -172,23 +173,23 @@ def test_async_event_bus():
         
         time.sleep(0.5)
         
-        if base_results:
-            print(f"  ✓ BaseEvent处理成功")
-        else:
-            print(f"  ✗ BaseEvent未处理")
+        assert base_results, 'BaseEvent not handled'
+        print("  ✓ BaseEvent处理成功")
             
     except Exception as e:
         print(f"  ✗ 测试失败: {e}")
         import traceback
         traceback.print_exc()
-        return False
+        raise AssertionError('check failed (see output above)')
     
     print("\n" + "=" * 60)
     print("所有测试通过!")
     print("=" * 60)
-    return True
+    pass
 
 
 if __name__ == "__main__":
-    success = test_async_event_bus()
-    sys.exit(0 if success else 1)
+    try:
+        test_async_event_bus(); sys.exit(0)
+    except Exception:
+        sys.exit(1)

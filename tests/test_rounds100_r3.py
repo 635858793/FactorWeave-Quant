@@ -121,7 +121,10 @@ def test_r3_13_14_short_sizing_and_param_guard():
 
 def test_r3_15_16_prof_ui_and_risk_cap():
     assert "backtest_df = opt_result" not in _src("backtest/professional_ui_system.py")
-    assert "min(position_size, _cap)" in _src("backtest/unified_backtest_engine.py")
+    # 风控缩仓在开仓计划内执行, 送检金额=实际开仓金额(旧假金额已删)
+    _ube = _src("backtest/unified_backtest_engine.py")
+    assert "cap_frac * equity" in _ube and "amount=amount" in _ube
+    assert "min(position_size, _cap)" not in _ube
 
 
 def test_r3_17_20_cover_pending_prevclose_failclosed():
@@ -155,7 +158,7 @@ def test_r3_26_30_gating_label_mc_adj():
 
 
 def test_r3_31_37_import_pipeline():
-    assert "all_new  # R3" in _src("core/services/unified_data_manager.py")
+    assert "all_new" in _src("core/services/unified_data_manager.py") and "_corrected_existing_rows" in _src("core/services/unified_data_manager.py")
     assert "_buffer_asset_types" in _src("core/importdata/database_writer.py")
     assert "PARTIAL" in _src("core/importdata/models.py")
     assert "duplicate enqueue removed" in _src("core/importdata/import_execution_engine.py")

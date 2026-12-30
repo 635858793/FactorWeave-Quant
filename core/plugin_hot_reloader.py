@@ -51,22 +51,38 @@ class PluginReloadInfo:
     is_active: bool = False
     file_hash: Optional[str] = None
     dependencies: List[str] = field(default_factory=list)
+    instance: Any = None
+    plugin_class: Any = None
 
 
 class PluginHotReloader:
     """插件热重载器"""
     
-    def __init__(self):
+    def __init__(self, backup_dir=None):
         self._plugins: Dict[str, PluginReloadInfo] = {}
         self._reload_history: List[ReloadResult] = []
         self._reload_listeners: List[Callable[[ReloadResult], None]] = []
         self._lock = threading.RLock()
         self._status = ReloadStatus.IDLE
-        self._backup_dir = Path(__file__).parent / ".plugin_backups"
+        self._backup_dir = Path(backup_dir) if backup_dir else Path(__file__).parent / ".plugin_backups"
         
-        self._backup_dir.mkdir(exist_ok=True)
+        self._backup_dir.mkdir(parents=True,exist_ok=True)
         logger.info("插件热重载器初始化完成")
     
+    def _resolve_file(self, module_path):
+        p=Path(module_path.replace('.', '/')).with_suffix('.py')
+        if p.exists(): return p
+        try:
+            spec=importlib.util.find_spec(module_path)
+            if spec and spec.origin: return Path(spec.origin)
+        except Exception: pass
+        return p
+    @staticmethod
+    def _safe_name(name):
+        import re as _re
+        n=_re.sub(r'[^A-Za-z0-9_.-]','_',str(name))
+        if not n or n in ('.','..'): raise ValueError('非法插件名')
+        return n
     def register_plugin(self, plugin_name: str, module_path: str, 
                      class_name: str, version: str = "1.0.0",
                      dependencies: List[str] = None):
@@ -80,7 +96,7 @@ class PluginHotReloader:
             dependencies: 依赖列表
         """
         with self._lock:
-            file_path = Path(module_path.replace('.', '/')).with_suffix('.py')
+            file_path = self._resolve_file(module_path)
             file_hash = self._calculate_file_hash(file_path) if file_path.exists() else None
             
             info = PluginReloadInfo(
@@ -95,7 +111,7 @@ class PluginHotReloader:
                 dependencies=dependencies or []
             )
             self._plugins[plugin_name] = info
-            logger.info(f"注册插件: {plugin_name} v{version}")
+            logger.info(f"注册插件: {plugin_name} v{version}"); return True
     
     def unregister_plugin(self, plugin_name: str):
         """取消注册插件
@@ -155,6 +171,15 @@ class PluginHotReloader:
             
             step4_result = self._load_plugin(plugin_name)
             if step4_result.status != ReloadStatus.SUCCESS:
+                # 恢复备份文件并尝试加载旧版, 不留半死状态
+                try:
+                    backups=sorted(self._backup_dir.glob(f"{self._safe_name(plugin_name)}_*.py"),key=lambda p:p.stat().st_mtime)
+                    if backups:
+                        fp=self._resolve_file(info.module_path)
+                        fp.write_text(backups[-1].read_text(encoding='utf-8'),encoding='utf-8')
+                        self._unload_plugin(plugin_name); self._load_plugin(plugin_name)
+                except Exception as rb_e:
+                    logger.error(f"重载失败后回滚也失败 {plugin_name}: {rb_e}")
                 return step4_result
             
             new_hash = self._plugins[plugin_name].file_hash
@@ -206,11 +231,10 @@ class PluginHotReloader:
             bool: 文件是否变化
         """
         info = self._plugins[plugin_name]
-        file_path = Path(info.module_path.replace('.', '/')).with_suffix('.py')
+        file_path = self._resolve_file(info.module_path)
         
         if not file_path.exists():
-            logger.warning(f"插件文件不存在: {file_path}")
-            return False
+            raise FileNotFoundError(f"插件文件不存在: {file_path}")
         
         new_hash = self._calculate_file_hash(file_path)
         return new_hash != info.file_hash
@@ -226,16 +250,13 @@ class PluginHotReloader:
         """
         try:
             info = self._plugins[plugin_name]
-            file_path = Path(info.module_path.replace('.', '/')).with_suffix('.py')
+            file_path = self._resolve_file(info.module_path)
             
             if not file_path.exists():
-                return ReloadResult(
-                    plugin_name=plugin_name,
-                    status=ReloadStatus.SUCCESS,
-                    message=f"插件文件不存在，跳过备份"
-                )
+                return ReloadResult(plugin_name=plugin_name,status=ReloadStatus.FAILED,
+                                    message=f"插件文件不存在，无法备份: {file_path}")
             
-            backup_path = self._backup_dir / f"{plugin_name}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.py"
+            backup_path = self._backup_dir / f"{self._safe_name(plugin_name)}_{datetime.now().strftime('%Y%m%d_%H%M%S_%f')}.py"
             backup_path.write_text(file_path.read_text(encoding='utf-8'), encoding='utf-8')
             
             logger.debug(f"插件备份成功: {plugin_name} -> {backup_path}")
@@ -269,7 +290,7 @@ class PluginHotReloader:
             
             modules_to_remove = [module_name]
             for mod_name in list(sys.modules.keys()):
-                if mod_name.startswith(module_name):
+                if mod_name==module_name or mod_name.startswith(module_name+'.'):
                     modules_to_remove.append(mod_name)
             
             for mod_name in modules_to_remove:
@@ -292,37 +313,22 @@ class PluginHotReloader:
             )
     
     def _load_plugin(self, plugin_name: str) -> ReloadResult:
-        """加载插件
-        
-        Args:
-            plugin_name: 插件名称
-            
-        Returns:
-            ReloadResult: 加载结果
-        """
         try:
             info = self._plugins[plugin_name]
-            module_path = info.module_path
-            
-            module = importlib.import_module(module_path)
+            module = importlib.import_module(info.module_path)
             plugin_class = getattr(module, info.class_name)
-            
-            logger.debug(f"加载插件类: {info.class_name}")
-            
-            return ReloadResult(
-                plugin_name=plugin_name,
-                status=ReloadStatus.SUCCESS,
-                message=f"插件 {plugin_name} 加载成功"
-            )
+            if not isinstance(plugin_class,type):
+                raise TypeError(f"{info.class_name} 不是类")
+            instance = plugin_class()  # 旧版只 import+getattr 就报成功, 实例从未替换
+            info.plugin_class=plugin_class; info.instance=instance; info.is_active=True
+            fp=self._resolve_file(info.module_path)
+            if fp.exists(): info.file_hash=self._calculate_file_hash(fp)
+            return ReloadResult(plugin_name=plugin_name,status=ReloadStatus.SUCCESS,
+                                message=f"插件 {plugin_name} 加载成功")
         except Exception as e:
-            logger.error(f"插件加载失败: {plugin_name}, 错误: {str(e)}")
-            return ReloadResult(
-                plugin_name=plugin_name,
-                status=ReloadStatus.FAILED,
-                message=f"插件 {plugin_name} 加载失败: {str(e)}",
-                error=e
-            )
-    
+            return ReloadResult(plugin_name=plugin_name,status=ReloadStatus.FAILED,
+                                message=f"插件 {plugin_name} 加载失败: {e}",error=e)
+
     def _calculate_file_hash(self, file_path: Path) -> str:
         """计算文件哈希
         
@@ -491,7 +497,7 @@ class PluginHotReloader:
             ReloadResult: 回滚结果
         """
         try:
-            backup_files = list(self._backup_dir.glob(f"{plugin_name}_*.py"))
+            backup_files = list(self._backup_dir.glob(f"{self._safe_name(plugin_name)}_*.py"))
             
             if not backup_files:
                 return ReloadResult(
@@ -501,7 +507,7 @@ class PluginHotReloader:
                 )
             
             if backup_version:
-                backup_file = self._backup_dir / f"{plugin_name}_{backup_version}.py"
+                backup_file = self._backup_dir / f"{self._safe_name(plugin_name)}_{self._safe_name(backup_version)}.py"
                 if not backup_file.exists():
                     return ReloadResult(
                         plugin_name=plugin_name,
@@ -512,7 +518,7 @@ class PluginHotReloader:
                 backup_file = max(backup_files, key=lambda p: p.stat().st_mtime)
             
             info = self._plugins[plugin_name]
-            file_path = Path(info.module_path.replace('.', '/')).with_suffix('.py')
+            file_path = self._resolve_file(info.module_path)
             
             file_path.write_text(backup_file.read_text(encoding='utf-8'), encoding='utf-8')
             

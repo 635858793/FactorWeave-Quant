@@ -47,6 +47,15 @@ except ImportError as e:
     RiskLevel = None
 
 
+
+def _fmt_score(v):
+    return f"{v:.2f}" if isinstance(v, (int, float)) else "N/A"
+
+
+def _fmt_conf(v):
+    return f"{v:.1%}" if isinstance(v, (int, float)) else "未校准"
+
+
 class AISelectionWorker(QThread):
     """AI选股工作线程（增强版 - 支持进度更新和取消、自然语言解析）"""
     finished = pyqtSignal(dict)
@@ -184,12 +193,12 @@ class ResultUpdateWorker(QThread):
                 stock_list.append([
                     stock_code,
                     data.get("name", ""),
-                    f"{data.get('total_score', 0):.2f}",
-                    f"{data.get('technical_score', 0):.2f}",
-                    f"{data.get('fundamental_score', 0):.2f}",
-                    f"{data.get('risk_score', 0):.2f}",
+                    _fmt_score(data.get('total_score')),
+                    _fmt_score(data.get('technical_score')),
+                    _fmt_score(data.get('fundamental_score')),
+                    _fmt_score(data.get('risk_score')),
                     data.get("reason", ""),
-                    f"{data.get('confidence', 0):.1%}"
+                    _fmt_conf(data.get('confidence'))
                 ])
                 
             # 按评分排序（在工作线程中执行，不阻塞UI）
@@ -1104,20 +1113,19 @@ class AIStockSelectionPanel(BaseAnalysisPanel):
                 volatility_score = detail.get("volatility_score", 0)
                 liquidity_score = detail.get("liquidity_score", 0)
                 
-                # 计算基本面评分（基于动量评分）
-                fundamental_score = momentum_score
-                
-                # 计算风险评分（基于波动性评分）
-                risk_score = 100 - volatility_score
-                
-                logger.debug(f"股票 {stock_code}: 综合评分={total_score:.2f}, 技术评分={technical_score:.2f}, 基本面评分={fundamental_score:.2f}, 风险评分={risk_score:.2f}")
+                # 基本面评分只认显式 fundamental_score, 动量不冒充
+                fundamental_score = detail.get("fundamental_score")
+                # 风险评分标注口径: 100-波动性评分
+                risk_score = (100 - volatility_score
+                              if isinstance(volatility_score, (int, float))
+                              else None)
+                momentum_out = momentum_score
             else:
-                # 回退到基于综合评分的假设
-                technical_score = total_score * 0.4
-                fundamental_score = total_score * 0.4
-                risk_score = 100 - total_score
-                
-                logger.debug(f"股票 {stock_code}（使用回退评分）: 综合评分={total_score:.2f}, 技术评分={technical_score:.2f}, 基本面评分={fundamental_score:.2f}, 风险评分={risk_score:.2f}")
+                # 无详细评分: 各维度不可用, 不按总分比例编造
+                technical_score = None
+                fundamental_score = None
+                risk_score = None
+                momentum_out = None
             
             # 从股票列表中获取股票名称
             stock_name = stock_name_map.get(stock_code, "")
@@ -1128,8 +1136,11 @@ class AIStockSelectionPanel(BaseAnalysisPanel):
                 "technical_score": technical_score,
                 "fundamental_score": fundamental_score,
                 "risk_score": risk_score,
+                "risk_score_basis": "100-volatility_score" if risk_score is not None else None,
+                "momentum_score": momentum_out,
                 "reason": "",
-                "confidence": total_score / 100,
+                "confidence": None,  # 总分/100 不是校准置信度
+                "confidence_calibrated": False,
                 "industry": "",
                 "market_cap": ""
             }
@@ -1290,12 +1301,12 @@ class AIStockSelectionPanel(BaseAnalysisPanel):
                 stock_list.append([
                     stock_code,
                     data.get("name", ""),
-                    f"{data.get('total_score', 0):.2f}",
-                    f"{data.get('technical_score', 0):.2f}",
-                    f"{data.get('fundamental_score', 0):.2f}",
-                    f"{data.get('risk_score', 0):.2f}",
+                    _fmt_score(data.get('total_score')),
+                    _fmt_score(data.get('technical_score')),
+                    _fmt_score(data.get('fundamental_score')),
+                    _fmt_score(data.get('risk_score')),
                     data.get("reason", ""),
-                    f"{data.get('confidence', 0):.1%}"
+                    _fmt_conf(data.get('confidence'))
                 ])
                 
             # 按评分排序

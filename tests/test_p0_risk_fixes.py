@@ -78,18 +78,29 @@ class TestP01_RiskCheckFailClosed:
             result = executor._pre_trade_risk_check(order)
             assert result['passed'] is False, \
                 f"{order_type}订单异常时 passed=True (静默放行)"
-            assert result['error_code'] == 'RISK_CHECK_FAILED'
+            # 批次7: SELL无持仓核验为超卖拒绝, 其余异常 fail-closed
+            assert result['error_code'] in (
+                'RISK_CHECK_FAILED', 'CLOSING_QTY_EXCEEDS_AVAILABLE')
 
     def test_normal_order_passes(self, executor):
-        """P0-1: 正常风控路径不受影响"""
-        executor.service_container.resolve = MagicMock(return_value=None)
+        """P0-1: 正常风控路径不受影响 (显式账户+资金充足)"""
+        from types import SimpleNamespace as _NS
+        _mgr = MagicMock()
+        _mgr.get_account = MagicMock(return_value=_NS(
+            account_id='acc1', available_balance=1000000.0,
+            total_assets=1000000.0, position_limit=None))
+        _mgr.get_account_positions = MagicMock(return_value=[])
+        executor.service_container.try_resolve = MagicMock(return_value=None)
+        executor.service_container.resolve = MagicMock(return_value=_mgr)
         order = MagicMock()
         order.order_id = 'NORMAL'
         order.symbol = '000001'
+        order.stock_code = '000001'
         order.order_price = 10.0
         order.order_quantity = 100
         order.order_type = 'BUY'
-        order.account_id = None
+        order.account_id = 'acc1'
+        order.metadata = {}
         order.target_account_id = 'test'
 
         result = executor._pre_trade_risk_check(order)
@@ -124,11 +135,13 @@ class TestP02_ShortStopLoss:
         assert result is True
 
     def test_long_loss_triggers_stop(self, risk_mgr):
-        """多头: avg=10, price=8 -> profit=-20% < -5% -> 触发"""
+        """多头浮亏-20%: buy加仓被拦; sell平仓永不拦 (批次7)"""
         risk_mgr.current_positions = {'000001': {'avg_cost': 10.0}}
         result = risk_mgr._check_stop_loss(
-            {'type': 'sell', 'stock_code': '000001', 'price': 8.0})
-        assert result is False, f"多头亏损20%应触发, 实际: {result}"
+            {'type': 'buy', 'stock_code': '000001', 'price': 8.0})
+        assert result is False, f"多头亏损20%加仓应触发, 实际: {result}"
+        assert risk_mgr._check_stop_loss(
+            {'type': 'sell', 'stock_code': '000001', 'price': 8.0}) is True
 
     def test_long_profitable_no_stop(self, risk_mgr):
         """多头: avg=10, price=12 -> profit=+20% -> 不触发"""
@@ -198,7 +211,7 @@ class TestFullStopLossMatrix:
         assert result is expected, \
             f"{desc}: ratio={ratio:.2%} 期望={expected_action} 实际={actual_action}"
 
-    # ---- 多头 sell (平多): (price-avg)/avg < 0 = 亏损, <= -0.05 触发 ----
+    # ---- 多头 buy 加仓: 浮亏超线拒绝加仓 (批次7: sell平仓永不拦, 见下) ----
     @pytest.mark.parametrize("price,avg,expected,desc", [
         ( 8.0, 10, False, "多头亏损20%触发"),
         ( 9.4, 10, False, "多头亏损6%触发"),
@@ -209,7 +222,10 @@ class TestFullStopLossMatrix:
     def test_long_stop_loss_matrix(self, risk_mgr, price, avg, expected, desc):
         risk_mgr.current_positions = {'TEST': {'avg_cost': avg}}
         result = risk_mgr._check_stop_loss(
-            {'type': 'sell', 'stock_code': 'TEST', 'price': price})
+            {'type': 'buy', 'stock_code': 'TEST', 'price': price})
+        # 平仓 sell 在任何浮亏下都放行
+        assert risk_mgr._check_stop_loss(
+            {'type': 'sell', 'stock_code': 'TEST', 'price': price}) is True
         ratio = (price - avg) / avg
         expected_action = "止损" if not expected else "不触发"
         actual_action = "止损" if not result else "不触发"
@@ -238,10 +254,13 @@ class TestIntegrationP0RiskFixes:
             {'type': 'short', 'stock_code': 'SHRT', 'price': 106}) is False
 
         rmgr.current_positions = {'LONG': {'avg_cost': 10.0}}
+        # 批次7: sell平仓永不被止损拦截; buy加仓浮亏超线才拦
         assert rmgr._check_stop_loss(
-            {'type': 'sell', 'stock_code': 'LONG', 'price': 8.0}) is False
+            {'type': 'sell', 'stock_code': 'LONG', 'price': 8.0}) is True
         assert rmgr._check_stop_loss(
-            {'type': 'sell', 'stock_code': 'LONG', 'price': 12.0}) is True
+            {'type': 'buy', 'stock_code': 'LONG', 'price': 8.0}) is False
+        assert rmgr._check_stop_loss(
+            {'type': 'buy', 'stock_code': 'LONG', 'price': 12.0}) is True
 
         # -- P0-1: OrderExecutor --
         with patch.object(OrderExecutor, '__init__', return_value=None):
@@ -297,11 +316,24 @@ class TestP01_FullPathRegression:
         order.order_price = 10.0
         order.order_quantity = 100
         order.order_type = 'BUY'
+        order.stock_code = '000001'
+        order.metadata = {}
         order.target_account_id = 'test'
-        order.account_id = None
+        order.account_id = 'acc1'
         for k, v in overrides.items():
             setattr(order, k, v)
         return order
+
+    def _mock_account_env(self, executor, cash=1000000.0):
+        from types import SimpleNamespace as _NS
+        mgr = MagicMock()
+        mgr.get_account = MagicMock(return_value=_NS(
+            account_id='acc1', available_balance=cash,
+            total_assets=cash, position_limit=None))
+        mgr.get_account_positions = MagicMock(return_value=[])
+        executor.service_container.try_resolve = MagicMock(return_value=None)
+        executor.service_container.resolve = MagicMock(return_value=mgr)
+        return mgr
 
     def test_import_error_path_skips_enhanced_monitor(self, executor):
         """R252-F1: try_resolve ImportError -> debug日志 -> 继续执行, 账户检查正常"""
@@ -312,9 +344,11 @@ class TestP01_FullPathRegression:
             if call_count[0] == 1:
                 raise ImportError("No module named enhanced")
             return None
-        # R252-F1: 风控增强使用 try_resolve 而非 resolve
+        # 增强风控 try_resolve 抛 ImportError 后降级, 账户检查正常
+        _mgr = self._mock_account_env(executor)
         executor.service_container.try_resolve = MagicMock(
             side_effect=_try_resolve_import_then_none)
+        executor.service_container.resolve = MagicMock(return_value=_mgr)
         order = self._make_order()
         result = executor._pre_trade_risk_check(order)
         assert result['passed'] is True
@@ -334,7 +368,9 @@ class TestP01_FullPathRegression:
         """L756-L762: risk_monitor通过 -> 继续账户风控"""
         mock_monitor = MagicMock()
         mock_monitor.check_order_risk = MagicMock(return_value={'passed': True})
-        executor.service_container.resolve = MagicMock(return_value=mock_monitor)
+        _mgr = self._mock_account_env(executor)
+        executor.service_container.try_resolve = MagicMock(return_value=mock_monitor)
+        executor.service_container.resolve = MagicMock(return_value=_mgr)
         order = self._make_order()
         result = executor._pre_trade_risk_check(order)
         assert result['passed'] is True
@@ -410,24 +446,24 @@ class TestP01_FullPathRegression:
         assert len(result['warnings']) > 0
 
     def test_zero_quantity_rejected(self, executor):
-        """L794-L797: quantity<=0 -> 拒绝"""
-        executor.service_container.resolve = MagicMock(return_value=None)
+        """quantity<=0 -> 拒绝"""
+        self._mock_account_env(executor)
         order = self._make_order(order_quantity=0)
         result = executor._pre_trade_risk_check(order)
         assert result['passed'] is False
         assert '数量' in result['reason']
 
     def test_negative_price_rejected(self, executor):
-        """L799-L802: price<=0 -> 拒绝"""
-        executor.service_container.resolve = MagicMock(return_value=None)
+        """price<=0 -> 拒绝"""
+        self._mock_account_env(executor)
         order = self._make_order(order_price=-5.0)
         result = executor._pre_trade_risk_check(order)
         assert result['passed'] is False
         assert '价格' in result['reason']
 
     def test_large_order_value_warning(self, executor):
-        """L804-L807: 金额>10M -> warnings"""
-        executor.service_container.resolve = MagicMock(return_value=None)
+        """金额>10M -> warnings (资金充足时)"""
+        self._mock_account_env(executor, cash=100_000_000.0)
         order = self._make_order(order_price=5000.0, order_quantity=3000)
         result = executor._pre_trade_risk_check(order)
         assert result['passed'] is True
@@ -488,7 +524,7 @@ class TestP02_FullPathRegression:
             yield mgr
 
     def _make_signal(self, **overrides):
-        defaults = {'type': 'sell', 'stock_code': '000001', 'price': 10.0}
+        defaults = {'type': 'buy', 'stock_code': '000001', 'price': 10.0}  # 批次7: sell平仓豁免, 止损只拦加仓
         defaults.update(overrides)
         return defaults
 
@@ -553,7 +589,7 @@ class TestP02_FullPathRegression:
         risk_mgr.stop_loss = 0.03
         risk_mgr.current_positions = {'000001': {'avg_cost': 100.0}}
         assert risk_mgr._check_stop_loss(
-            self._make_signal(price=96.9, type='sell')) is False
+            self._make_signal(price=96.9, type='buy')) is False
         risk_mgr.current_positions = {'000002': {'avg_cost': 100.0}}
         assert risk_mgr._check_stop_loss(
             self._make_signal(price=103.1, type='short', stock_code='000002')) is False
@@ -625,7 +661,7 @@ class TestP02_FullPathRegression:
         """多头 100->30 -> 亏损70% -> 触发"""
         risk_mgr.current_positions = {'LOW': {'avg_cost': 100.0}}
         result = risk_mgr._check_stop_loss(
-            {'type': 'sell', 'stock_code': 'LOW', 'price': 30.0})
+            {'type': 'buy', 'stock_code': 'LOW', 'price': 30.0})
         assert result is False
 
     def test_short_zero_price(self, risk_mgr):
@@ -715,9 +751,9 @@ class TestEnhancedRiskMonitorCheckOrderRisk:
         }
         result = monitor.check_order_risk(order)
         assert result['passed'] is True
-        assert result['risk_level'] == 'LOW'
+        # 批次7: 总资产未知时集中度未核验须明示警告, 不冒充已通过
+        assert any(w['rule'] == 'concentration_unknown' for w in result['warnings'])
         assert result['violations'] == []
-        assert result['warnings'] == []
         assert result['error_code'] == ''
 
     def test_abnormal_order_rejected_missing_code(self, monitor):
@@ -762,8 +798,9 @@ class TestEnhancedRiskMonitorCheckOrderRisk:
             'order_quantity': 100,
         }
         result = monitor.check_order_risk(order)
-        assert len(result['warnings']) >= 1
-        assert any('集中度' in w['message'] for w in result['warnings'])
+        # 批次7 单源限额30%: 投后40% 已超限额为 violation (旧50%只警告)
+        assert result['passed'] is False
+        assert any(v['rule'] == 'concentration_limit' for v in result['violations'])
 
     def test_concentration_risk_violation(self, monitor):
         monitor._current_positions = [
@@ -825,7 +862,8 @@ class TestEnhancedRiskMonitorCheckOrderRisk:
         order.order_quantity = 100
         result = monitor.check_order_risk(order)
         assert result['passed'] is True
-        assert result['risk_level'] == 'LOW'
+        # 批次7: 总资产未知集中度未核验警告 -> MEDIUM, 不冒充LOW已核验
+        assert result['risk_level'] == 'MEDIUM'
 
     def test_order_object_with_symbol(self, monitor):
         order = MagicMock()
@@ -834,7 +872,7 @@ class TestEnhancedRiskMonitorCheckOrderRisk:
         order.order_quantity = 100
         result = monitor.check_order_risk(order)
         assert result['passed'] is True
-        assert result['risk_level'] == 'LOW'
+        assert result['risk_level'] == 'MEDIUM'  # 批次7集中度未核验警告
 
     def test_empty_positions_no_concentration_check(self, monitor):
         monitor._current_positions = []
@@ -846,4 +884,5 @@ class TestEnhancedRiskMonitorCheckOrderRisk:
         result = monitor.check_order_risk(order)
         assert result['passed'] is True
         assert not any('集中度' in v.get('message', '') for v in result['violations'])
-        assert not any('集中度' in w.get('message', '') for w in result['warnings'])
+        # 批次7: 首笔/空仓也须核验集中度, 总资产未知时明示未核验警告
+        assert any(w['rule'] == 'concentration_unknown' for w in result['warnings'])

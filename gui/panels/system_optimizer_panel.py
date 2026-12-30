@@ -242,34 +242,20 @@ class SystemOptimizerPanel(QWidget):
         return widget
 
     def _init_service(self):
-        """初始化维护服务"""
-        try:
-            # 创建服务实例
-            self.optimizer_service = SystemOptimizerService()
+        """初始化维护服务 (async, UI thread never blocks)."""
+        self.optimizer_service = SystemOptimizerService()
+        self._service_ready = False
+        from gui.async_call_worker import run_async
+        self._init_call = run_async(
+            self._init_service_in_thread,
+            on_done=lambda _r: self._on_service_ready(),
+            on_error=lambda e: self._log_message(
+                f"初始化失败: {e}", "error"),
+            timeout_ms=60_000, parent=self)
 
-            # 检查是否已有事件循环
-            try:
-                loop = asyncio.get_event_loop()
-                if loop.is_running():
-                    # 如果事件循环正在运行，使用线程池执行
-                    import concurrent.futures
-                    with concurrent.futures.ThreadPoolExecutor() as executor:
-                        future = executor.submit(self._init_service_in_thread)
-                        future.result()
-                else:
-                    loop.run_until_complete(
-                        self.optimizer_service.initialize_async())
-            except RuntimeError:
-                # 没有事件循环，创建新的
-                loop = asyncio.new_event_loop()
-                asyncio.set_event_loop(loop)
-                loop.run_until_complete(
-                    self.optimizer_service.initialize_async())
-
-            self._log_message("系统维护服务初始化成功")
-        except Exception as e:
-            self._log_message(f"初始化失败: {e}", "error")
-            logger.error(f"系统维护服务初始化失败: {e}")
+    def _on_service_ready(self):
+        self._service_ready = True
+        self._log_message("系统维护服务初始化成功")
 
     def _init_service_in_thread(self):
         """在新线程中初始化服务"""
@@ -379,66 +365,37 @@ class SystemOptimizerPanel(QWidget):
         self._start_optimization()
 
     def _analyze_system(self):
-        """分析系统"""
+        """分析系统 (async off UI thread with timeout)."""
         self._log_message("正在分析系统状态...")
+        from gui.async_call_worker import run_async
 
-        try:
-            # 检查是否已有事件循环
+        def _work():
+            analysis = self._analyze_in_thread()
             try:
-                loop = asyncio.get_event_loop()
-                if loop.is_running():
-                    # 如果事件循环正在运行，使用线程池执行
-                    with concurrent.futures.ThreadPoolExecutor() as executor:
-                        future = executor.submit(self._analyze_in_thread)
-                        analysis = future.result()
-                else:
-                    analysis = loop.run_until_complete(
-                        self.optimizer_service.analyze_system())
-            except RuntimeError:
-                # 没有事件循环，创建新的
-                loop = asyncio.new_event_loop()
-                asyncio.set_event_loop(loop)
-                analysis = loop.run_until_complete(
-                    self.optimizer_service.analyze_system())
+                suggestions = self._get_suggestions_in_thread()
+            except Exception:
+                suggestions = []
+            return analysis, suggestions
 
-            # 显示分析结果
-            message = f"""
-系统分析完成：
-- 总文件数: {analysis['total_files']}
-- Python文件数: {analysis['python_files']}
-- 大文件数: {len(analysis['large_files'])}
-- 缓存文件数: {len(analysis['cache_files'])}
-- 临时文件数: {len(analysis['temp_files'])}
-"""
-            self._log_message(message)
-
-            # 获取维护建议
-            try:
-                loop = asyncio.get_event_loop()
-                if loop.is_running():
-                    with concurrent.futures.ThreadPoolExecutor() as executor:
-                        future = executor.submit(
-                            self._get_suggestions_in_thread)
-                        suggestions = future.result()
-                else:
-                    suggestions = loop.run_until_complete(
-                        self.optimizer_service.get_optimization_suggestions()
-                    )
-            except RuntimeError:
-                loop = asyncio.new_event_loop()
-                asyncio.set_event_loop(loop)
-                suggestions = loop.run_until_complete(
-                    self.optimizer_service.get_optimization_suggestions()
-                )
-
+        def _done(pair):
+            analysis, suggestions = pair
+            self._log_message(
+                f"系统分析完成：\n- 总文件数: {analysis['total_files']}\n"
+                f"- Python文件数: {analysis['python_files']}\n"
+                f"- 大文件数: {len(analysis['large_files'])}\n"
+                f"- 缓存文件数: {len(analysis['cache_files'])}\n"
+                f"- 临时文件数: {len(analysis['temp_files'])}")
             if suggestions:
                 self._log_message("维护建议:")
-                for suggestion in suggestions[:3]:  # 只显示前3个建议
+                for suggestion in suggestions[:3]:
                     self._log_message(f"- {suggestion}")
 
-        except Exception as e:
+        def _err(e):
             self._log_message(f"系统分析失败: {e}", "error")
             logger.error(f"系统分析失败: {e}")
+
+        self._analyze_call = run_async(_work, _done, _err,
+                                       timeout_ms=120_000, parent=self)
 
     def _on_progress_updated(self, message: str, progress: float):
         """更新进度"""

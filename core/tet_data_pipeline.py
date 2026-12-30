@@ -142,7 +142,17 @@ class TETDataPipeline:
                 # 复权元数据字段直通: 无显式规则时 adj_type/adj_source 会被
                 # 模糊匹配误映射到 adj_close, 导致最终字段出现重复的 adj_close 列
                 'adj_type': 'adj_type', 'adj_source': 'adj_source',
-                'adj_factor': 'adj_factor'
+                'adj_factor': 'adj_factor',
+                # 昨收/ST/停牌直通: 无显式规则时 prev_close 被模糊
+                # 匹配到 adj_close 污染复权价, is_st/tradestatus 被
+                # 模糊改名或丢弃, 涨跌停/ST 门控失去真实输入
+                'prev_close': 'prev_close', 'preclose': 'prev_close',
+                'pre_close': 'prev_close', '昨收': 'prev_close',
+                'is_st': 'is_st', 'isST': 'is_st', 'tradestatus': 'tradestatus',
+                'turnover_rate': 'turnover_rate', 'change': 'change',
+                'change_pct': 'change_pct', 'pct_change': 'change_pct',
+                'symbol': 'symbol', 'code': 'code',
+                'data_source': 'data_source', 'frequency': 'frequency'
             },
 
             # 实时数据映射
@@ -730,28 +740,40 @@ class TETDataPipeline:
         return pd.DataFrame(), {}, failover_result
 
     def _is_kline_quality_acceptable(self, df: pd.DataFrame) -> bool:
-        """R285 修复3：K线数据轻量质量门槛（必需列 + OHLC 逻辑 + 无负值）
+        """K线轻量质量门槛: 必需列 + OHLC 逻辑 + 有限正价。
 
-        TET failover 主链路性能敏感，不做完整六维评分；校验口径与落库侧
-        AssetDatabaseManager._validate_kline_data_quality 保持一致，
-        通过才视为"可用数据"（否则继续故障转移下一数据源）。
-        """
+        旧实现只查 <0: NaN 比较恒 False、零价不 <0, NaN/零价
+        整批放行进 failover 成功路径。停牌 volume=0 合法保留,
+        价格必须 >0 且有限, volume/amount 不得 NaN/负。"""
         try:
             required = ['open', 'high', 'low', 'close']
             if df is None or df.empty:
                 return False
             if not all(col in df.columns for col in required):
                 return False
-            # OHLC 逻辑：high >= max(open,close,low) 且 low <= min(open,close,high)
-            if (df['high'] < df[['open', 'close', 'low']].max(axis=1)).any():
-                return False
-            if (df['low'] > df[['open', 'close', 'high']].min(axis=1)).any():
-                return False
-            # 价格/成交量无负值
-            check_cols = required + (['volume'] if 'volume' in df.columns else [])
-            for col in check_cols:
-                if (df[col] < 0).any():
+            import numpy as np
+            numeric = {}
+            for col in required + [c for c in ('volume', 'amount')
+                                   if c in df.columns]:
+                vals = pd.to_numeric(df[col], errors='coerce')
+                if vals.isna().any() or not np.isfinite(vals).all():
                     return False
+                numeric[col] = vals
+            for col in required:
+                if (numeric[col] <= 0).any():
+                    return False
+            if 'volume' in numeric and (numeric['volume'] < 0).any():
+                return False
+            if 'amount' in numeric and (numeric['amount'] < 0).any():
+                return False
+            if (numeric['high'] < pd.concat(
+                    [numeric['open'], numeric['close'], numeric['low']],
+                    axis=1).max(axis=1)).any():
+                return False
+            if (numeric['low'] > pd.concat(
+                    [numeric['open'], numeric['close'], numeric['high']],
+                    axis=1).min(axis=1)).any():
+                return False
             return True
         except Exception:
             return False
@@ -793,7 +815,9 @@ class TETDataPipeline:
                 start_date=original_query.start_date,
                 end_date=original_query.end_date,
                 count=original_query.extra_params.get('count'),
-                asset_type=original_query.asset_type  # R275: 透传资产类型，适配器签名自适应
+                asset_type=original_query.asset_type,  # R275: 透传资产类型
+                # 复权全链路: 此前不透传, 请求 qfq 拿到 none 还按 qfq 落库
+                adjustment=original_query.extra_params.get('adjustment', 'none')
             )
         elif original_query.data_type == DataType.REAL_TIME_QUOTE:
             return adapter.get_real_time_quotes([original_query.symbol])
@@ -1317,9 +1341,11 @@ class TETDataPipeline:
             query.asset_type.value,
             query.data_type.value,
             query.period,
-            query.start_date or "",
-            query.end_date or "",
-            str(query.extra_params)
+            str(query.start_date or ""),
+            str(query.end_date or ""),
+            query.market or "",
+            query.provider or "",
+            str(sorted((query.extra_params or {}).items()))
         ]
         return "|".join(key_parts)
 

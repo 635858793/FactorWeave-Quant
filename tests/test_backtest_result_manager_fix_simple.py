@@ -249,6 +249,71 @@ class BacktestResultManagerTester:
             return True
 
 
+# --- batch5 pytest wrappers: Tester classes are not collected
+# by pytest and their methods only log PASS/FAIL counts
+# (a FAIL would still "pass"). Wrap a subset asserting counts.
+
+def test_test_file_lock_import_wrapper():
+    tester = BacktestResultManagerTester()
+    if hasattr(tester, 'setup'):
+        tester.setup()
+    try:
+        tester.test_file_lock_import()
+    finally:
+        if hasattr(tester, 'teardown'):
+            tester.teardown()
+    assert tester.passed_count > 0, tester.test_results
+    assert tester.failed_count == 0, tester.test_results
+
+def test_test_backtest_result_manager_import_wrapper():
+    tester = BacktestResultManagerTester()
+    if hasattr(tester, 'setup'):
+        tester.setup()
+    try:
+        tester.test_backtest_result_manager_import()
+    finally:
+        if hasattr(tester, 'teardown'):
+            tester.teardown()
+    assert tester.passed_count > 0, tester.test_results
+    assert tester.failed_count == 0, tester.test_results
+
+def test_test_safe_float_conversion_wrapper():
+    tester = BacktestResultManagerTester()
+    if hasattr(tester, 'setup'):
+        tester.setup()
+    try:
+        tester.test_safe_float_conversion()
+    finally:
+        if hasattr(tester, 'teardown'):
+            tester.teardown()
+    assert tester.passed_count > 0, tester.test_results
+    assert tester.failed_count == 0, tester.test_results
+
+def test_test_file_lock_functionality_wrapper():
+    tester = BacktestResultManagerTester()
+    if hasattr(tester, 'setup'):
+        tester.setup()
+    try:
+        tester.test_file_lock_functionality()
+    finally:
+        if hasattr(tester, 'teardown'):
+            tester.teardown()
+    assert tester.passed_count > 0, tester.test_results
+    assert tester.failed_count == 0, tester.test_results
+
+def test_test_service_container_resolve_fallback_wrapper():
+    tester = BacktestResultManagerTester()
+    if hasattr(tester, 'setup'):
+        tester.setup()
+    try:
+        tester.test_service_container_resolve_fallback()
+    finally:
+        if hasattr(tester, 'teardown'):
+            tester.teardown()
+    assert tester.passed_count > 0, tester.test_results
+    assert tester.failed_count == 0, tester.test_results
+
+
 if __name__ == "__main__":
     tester = BacktestResultManagerTester()
     success = tester.run_all_tests()

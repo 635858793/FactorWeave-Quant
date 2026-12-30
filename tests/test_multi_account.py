@@ -11,6 +11,7 @@
 
 import sys
 import os
+import pytest
 from datetime import datetime
 from loguru import logger
 
@@ -30,7 +31,7 @@ from core.trading.account_manager import AccountManager
 from core.trading.order_service import OrderService
 
 
-def test_account_models():
+def _build_accounts():
     """测试账号模型"""
     logger.info("=" * 60)
     logger.info("测试 1: 账号模型")
@@ -138,7 +139,7 @@ def test_account_models():
         return None
 
 
-def test_account_manager(accounts):
+def _build_account_manager(accounts):
     """测试账号管理器"""
     logger.info("\n" + "=" * 60)
     logger.info("测试 2: 账号管理器")
@@ -148,7 +149,13 @@ def test_account_manager(accounts):
         # 创建服务容器和事件总线
         service_container = ServiceContainer()
         event_bus = EventBus()
-        
+        # AccountRepository 需要 DatabaseService: 注册真实服务, 数据落临时目录
+        import tempfile
+        os.environ['FACTORWEAVE_DATA_DIR'] = tempfile.mkdtemp(prefix='fw-multi-acct-')  # 每跑隔离, 防存量账户串扰
+        from core.services.database_service import DatabaseService
+        _db = DatabaseService(service_container); _db.initialize()
+        service_container.register_instance(DatabaseService, _db)
+
         # 创建账号管理器
         account_manager = AccountManager(service_container, event_bus)
         
@@ -186,7 +193,7 @@ def test_account_manager(accounts):
         return None
 
 
-def test_order_executor(account_manager):
+def _build_order_executor(account_manager):
     """测试订单执行器的多账号功能"""
     logger.info("\n" + "=" * 60)
     logger.info("测试 3: 订单执行器的多账号功能")
@@ -199,7 +206,10 @@ def test_order_executor(account_manager):
         
         # 注册账号管理器到服务容器
         service_container.register_instance(AccountManager, account_manager)
-        
+        from core.services.database_service import DatabaseService
+        _db = DatabaseService(service_container); _db.initialize()
+        service_container.register_instance(DatabaseService, _db)
+
         # 创建订单执行器
         order_executor = OrderExecutor(service_container, event_bus)
         
@@ -281,7 +291,7 @@ def test_order_executor(account_manager):
         return None
 
 
-def test_order_service(account_manager, order_executor):
+def _exercise_order_service(account_manager, order_executor):
     """测试订单服务的多账号功能"""
     logger.info("\n" + "=" * 60)
     logger.info("测试 4: 订单服务的多账号功能")
@@ -295,6 +305,9 @@ def test_order_service(account_manager, order_executor):
         # 注册服务到服务容器
         service_container.register_instance(AccountManager, account_manager)
         service_container.register_instance(OrderExecutor, order_executor)
+        from core.services.database_service import DatabaseService
+        _db = DatabaseService(service_container); _db.initialize()
+        service_container.register_instance(DatabaseService, _db)
         
         # 创建订单服务
         order_service = OrderService(service_container, event_bus)
@@ -354,11 +367,13 @@ def test_order_service(account_manager, order_executor):
                 logger.warning(f"⚠️  订单提交失败: {result.message}")
         
         logger.info("\n订单服务的多账号功能测试通过")
+        return bool(order1 and order1.account_id == "STOCK_001")
     
     except Exception as e:
         logger.error(f"\n❌ 订单服务的多账号功能测试失败: {e}")
         import traceback
         traceback.print_exc()
+        return False
 
 
 def main():
@@ -368,25 +383,25 @@ def main():
     logger.info("=" * 60)
     
     # 测试1：账号模型
-    accounts = test_account_models()
+    accounts = _build_accounts()
     if not accounts:
         logger.error("\n❌ 测试失败：账号模型测试未通过")
         return
     
     # 测试2：账号管理器
-    account_manager = test_account_manager(accounts)
+    account_manager = _build_account_manager(accounts)
     if not account_manager:
         logger.error("\n❌ 测试失败：账号管理器测试未通过")
         return
     
     # 测试3：订单执行器的多账号功能
-    order_executor = test_order_executor(account_manager)
+    order_executor = _build_order_executor(account_manager)
     if not order_executor:
         logger.error("\n❌ 测试失败：订单执行器的多账号功能测试未通过")
         return
     
     # 测试4：订单服务的多账号功能
-    test_order_service(account_manager, order_executor)
+    _exercise_order_service(account_manager, order_executor)
     
     logger.info("\n" + "=" * 60)
     logger.info("所有测试完成")
@@ -395,3 +410,50 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+
+# ---- pytest fixtures (脚本式函数参数不是 fixture, 旧版 3 errors) ----
+@pytest.fixture(scope="module")
+def accounts():
+    built = _build_accounts()
+    assert built and len(built) == 3
+    return built
+
+
+@pytest.fixture(scope="module")
+def account_manager(accounts):
+    mgr = _build_account_manager(accounts)
+    assert mgr is not None
+    assert mgr.get_account("STOCK_001") is not None
+    return mgr
+
+
+@pytest.fixture(scope="module")
+def order_executor(account_manager):
+    ex = _build_order_executor(account_manager)
+    assert ex is not None
+    return ex
+
+
+def test_account_models(accounts):
+    assert [a.account_id for a in accounts] == ["STOCK_001", "STOCK_002", "FUTURES_001"]
+
+
+def test_account_manager(account_manager):
+    assert len(account_manager.get_all_accounts()) == 3
+
+
+def test_order_executor(order_executor, account_manager):
+    order = Order(order_id="ORDER_FIX", strategy_id="manual",
+                  asset_type=AssetType.STOCK_A, stock_code="000001",
+                  order_type=OrderType.BUY, order_category=OrderCategory.LIMIT,
+                  order_price=10.0, order_quantity=100,
+                  order_status=OrderStatus.PENDING,
+                  create_time=datetime.now(), update_time=datetime.now(),
+                  account_id="STOCK_001")
+    resolved = order_executor._resolve_account_for_order(order)
+    assert resolved is not None and resolved.account_id == "STOCK_001"
+
+
+def test_order_service(account_manager, order_executor):
+    assert _exercise_order_service(account_manager, order_executor) is True

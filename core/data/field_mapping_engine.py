@@ -336,7 +336,7 @@ class FieldMappingEngine:
 
         # 对每个字段进行映射
         for column in raw_data.columns:
-            result = self._map_single_field(column, raw_data[column], base_mapping, custom_rules)
+            result = self._map_single_field(column, raw_data[column], base_mapping, custom_rules, data_type)
             mapping_results.append(result)
 
             # 应用映射结果
@@ -363,9 +363,18 @@ class FieldMappingEngine:
 
         return mapped_data
 
+    # 已是标准名的字段永不模糊改名 (prev_close->adj_close 类污染)
+    _IDENTITY_FIELDS = frozenset({
+        'open', 'high', 'low', 'close', 'volume', 'amount', 'datetime',
+        'prev_close', 'is_st', 'tradestatus', 'adj_close', 'adj_type',
+        'adj_source', 'adj_factor', 'turnover_rate', 'change',
+        'change_pct', 'symbol', 'code', 'data_source', 'frequency',
+        'vwap', 'turnover'})
+
     def _map_single_field(self, column_name: str, column_data: pd.Series,
                           base_mapping: Dict[str, str],
-                          custom_rules: List[FieldMappingRule]) -> MappingResult:
+                          custom_rules: List[FieldMappingRule],
+                          data_type=None) -> MappingResult:
         """
         映射单个字段
 
@@ -379,7 +388,8 @@ class FieldMappingEngine:
             映射结果
         """
         # 检查缓存
-        cache_key = f"{column_name}_{len(column_data)}"
+        # 缓存键含 data_type: 旧键跨类型串映射 (同名列不同目标)
+        cache_key = f"{data_type}_{column_name}_{len(column_data)}"
         if cache_key in self._mapping_cache:
             return self._mapping_cache[cache_key]
 
@@ -409,11 +419,20 @@ class FieldMappingEngine:
                     self._mapping_cache[cache_key] = result
                     return result
 
-        # 3. 模糊匹配
+        # 2.5 标准名直通
+        if column_name in self._IDENTITY_FIELDS:
+            result = MappingResult(
+                source_field=column_name, target_field=column_name,
+                confidence=1.0, match_type="exact",
+                field_type=self.type_detector.detect_field_type(column_name, column_data))
+            self._mapping_cache[cache_key] = result
+            return result
+
+        # 3. 模糊匹配 (置信度门槛: 低相似不改名, 保留原名)
         candidates = list(base_mapping.keys())
         fuzzy_match = self.fuzzy_matcher.find_best_match(column_name, candidates)
 
-        if fuzzy_match:
+        if fuzzy_match and fuzzy_match[1] >= 0.85:
             matched_field, confidence = fuzzy_match
             target_field = base_mapping[matched_field]
             result = MappingResult(

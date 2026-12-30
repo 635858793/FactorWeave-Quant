@@ -542,11 +542,13 @@ class VWAPReversionPlugin(IStrategyPlugin):
                 logger.warning(f"偏离度计算失败: {market_data.symbol}")
                 return []
 
-            # 获取最新数据
-            latest_deviation = deviation.iloc[-1]
+            # 同bar防护: 用上一根已收盘偏离生成信号, 最新根价格执行
+            if len(deviation) < 2:
+                return []
+            latest_deviation = deviation.iloc[-2]
             latest_price = df['close'].iloc[-1]
             latest_time = df.index[-1]
-            latest_turnover_rate = df['turnover_rate'].iloc[-1]
+            latest_turnover_rate = df['turnover_rate'].iloc[-2]
 
             # 流动性检查
             if latest_turnover_rate < self.original_strategy.min_turnover_rate:

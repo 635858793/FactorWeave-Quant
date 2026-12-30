@@ -13,7 +13,8 @@ from abc import ABC
 
 from ..data_source_extensions import IDataSourcePlugin, PluginInfo, HealthCheckResult, ConnectionInfo
 from ..plugin_types import AssetType, DataType
-from ..data_source import DataSource
+# 注: 代码库无 DataSource 基类（原 from ..data_source import DataSource
+# 为悬空 import，模块整体不可导入）。legacy_source 按鸭子类型使用。
 
 
 class LegacyDataSourceAdapter(IDataSourcePlugin):
@@ -23,7 +24,7 @@ class LegacyDataSourceAdapter(IDataSourcePlugin):
     将基于DataSource基类的传统数据源适配为IDataSourcePlugin接口
     """
 
-    def __init__(self, legacy_source: DataSource, source_id: str):
+    def __init__(self, legacy_source: Any, source_id: str):
         """
         初始化适配器
 

@@ -152,18 +152,25 @@ class AdjMomentumPlugin(IStrategyPlugin):
             lookback = self._parameters.get('lookback_period', 20)
             threshold = self._parameters.get('signal_strength_threshold', 0.01)
             
-            # 计算动量
+            if price_column not in data.columns:
+                logger.warning(f"数据缺少价格列(close/adj_close): {symbol}")
+                return []
+            data = data.copy()  # 不污染调用方 DataFrame
             data['momentum'] = data[price_column].pct_change(lookback)
-
-            # 生成信号 - 向量化版本
             momentum_values = data['momentum'].values.astype(np.float64)
-            close_values = data['close'].values.astype(np.float64)
+            # 只有 adj_close 时旧版 data['close'] 直接 KeyError 被吞成空信号
+            close_values = data[price_column].values.astype(np.float64)
             date_index = data.index
 
             valid_mask = np.arange(len(data)) >= lookback
 
-            buy_mask = valid_mask & (momentum_values > threshold)
-            sell_mask = valid_mask & (momentum_values < -threshold)
+            # 状态跃迁才发: 旧版动量持续超阈值每根重复发买入信号
+            state = np.where(momentum_values > threshold, 1,
+                             np.where(momentum_values < -threshold, -1, 0))
+            state[~valid_mask] = 0
+            prev = np.roll(state, 1); prev[0] = 0
+            buy_mask = valid_mask & (state == 1) & (prev != 1)
+            sell_mask = valid_mask & (state == -1) & (prev != -1)
 
             for i in np.where(buy_mask)[0]:
                 momentum = float(momentum_values[i])

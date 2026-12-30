@@ -67,8 +67,7 @@ class EnhancedDuckDBDataDownloader:
         # 资产分离数据库管理器
         self.asset_db_manager = AssetSeparatedDatabaseManager.get_instance()
 
-        # 确保数据库目录存在
-        base_path = Path("data/databases")
+        # 确保数据库目录存在（路径由 asset_db_manager 锚定数据根）
         for asset_type in AssetType:
             db_path = self.asset_db_manager.get_database_path(asset_type)
             Path(db_path).parent.mkdir(parents=True, exist_ok=True)
@@ -155,18 +154,18 @@ class EnhancedDuckDBDataDownloader:
 
         results = {}
 
-        # Phase 1: 批量获取所有symbol的最新日期 (单次查询消除N+1)
-        latest_dates = {}
+        # Phase 1: 批量获取覆盖统计 (最新/最早/条数)
+        coverage = {}
         if not force_update:
-            latest_dates = await self._get_latest_data_dates_batch(symbols, period, asset_type)
+            coverage = await self._get_coverage_batch(symbols, period, asset_type)
 
         for symbol in symbols:
             try:
                 # 检查是否需要更新
                 if not force_update:
-                    latest_date = latest_dates.get(symbol)
-                    if latest_date and (end_date - latest_date).days < 1:
-                        logger.debug(f"股票 {symbol} 数据已是最新，跳过下载")
+                    cov = coverage.get(symbol)
+                    if cov and self._coverage_sufficient(cov, start_date, end_date, period):
+                        logger.debug(f"股票 {symbol} 覆盖完整，跳过下载")
                         continue
 
                 # 通过TET框架获取数据
@@ -249,11 +248,14 @@ class EnhancedDuckDBDataDownloader:
                     context = await self.uni_plugin_manager.create_request_context(query)
                     data = await self.uni_plugin_manager.execute_data_request(context)
 
-                    if data is not None:
-                        # 存储到DuckDB
+                    if data is not None and not (hasattr(data, 'empty') and data.empty) \
+                            and not (isinstance(data, (dict, list)) and len(data) == 0):
+                        # 存储到DuckDB（失败向上抛，不计成功）
                         await self._store_fundamental_data_to_duckdb(data, symbol, data_type)
                         symbol_results[data_type] = data
                         logger.debug(f"成功下载 {symbol} {data_type} 数据")
+                    else:
+                        logger.warning(f"未获取到 {symbol} {data_type} 数据")
 
                 except Exception as e:
                     logger.error(f"下载 {symbol} {data_type} 数据失败: {e}")
@@ -294,8 +296,11 @@ class EnhancedDuckDBDataDownloader:
             if data is not None and not data.empty:
                 # 数据清洗和标准化
                 cleaned_data = self._validate_and_clean_stock_list(data)
+                if cleaned_data.empty:
+                    logger.warning("股票列表清洗后为空，不落库")
+                    return pd.DataFrame()
 
-                # 存储到DuckDB
+                # 存储到DuckDB（失败向上抛，外层返回空而非假成功）
                 await self._store_stock_list_to_duckdb(cleaned_data, market)
 
                 logger.info(f"成功下载股票列表: {len(cleaned_data)} 只股票")
@@ -430,20 +435,27 @@ class EnhancedDuckDBDataDownloader:
 
             # 下载符号数据
             success_count = 0
-            failed_count = 0
+            analysis_failed = getattr(download_plan, 'failed_symbols', {}) or {}
+            failed_count = len(analysis_failed)
             skipped_count = len(download_plan.symbols_to_skip)
             total_records = 0
 
             if not download_plan.symbols_to_download:
-                logger.info("没有需要下载的股票")
-                self.update_recorder.complete_task(task_id, 0, 0)
+                if failed_count:
+                    # 分析全失败 != 完成: 如实 fail, 不报 complete
+                    self.update_recorder.fail_task(
+                        task_id, f"增量分析失败 {failed_count} 只: {analysis_failed}")
+                else:
+                    logger.info("没有需要下载的股票")
+                    self.update_recorder.complete_task(task_id, 0, 0)
                 return {
                     'task_id': task_id,
                     'success_count': success_count,
                     'failed_count': failed_count,
                     'skipped_count': skipped_count,
                     'total_records': total_records,
-                    'execution_time': 0
+                    'execution_time': 0,
+                    'errors': analysis_failed,
                 }
 
             # 分批处理符号
@@ -457,6 +469,7 @@ class EnhancedDuckDBDataDownloader:
                 # 更新统计信息
                 success_count += batch_results['success_count']
                 failed_count += batch_results['failed_count']
+                skipped_count += batch_results.get('skipped_count', 0)
                 total_records += batch_results['total_records']
 
                 # 更新进度
@@ -474,10 +487,16 @@ class EnhancedDuckDBDataDownloader:
                 if progress_callback:
                     progress_callback(progress, completed_symbols, total_symbols)
 
-            # 完成任务
+            # 完成任务: 有失败只如实标 failed, 不一律 complete
             execution_time = (datetime.now() - start_time).total_seconds()
             if self.update_recorder:
-                self.update_recorder.complete_task(task_id, total_records, execution_time)
+                if failed_count:
+                    self.update_recorder.fail_task(
+                        task_id,
+                        f"增量下载部分失败: 成功{success_count} 失败{failed_count} "
+                        f"跳过{skipped_count} 记录{total_records}")
+                else:
+                    self.update_recorder.complete_task(task_id, total_records, execution_time)
 
             return {
                 'task_id': task_id,
@@ -485,7 +504,8 @@ class EnhancedDuckDBDataDownloader:
                 'failed_count': failed_count,
                 'skipped_count': skipped_count,
                 'total_records': total_records,
-                'execution_time': execution_time
+                'execution_time': execution_time,
+                'errors': analysis_failed,
             }
 
         except Exception as e:
@@ -516,7 +536,9 @@ class EnhancedDuckDBDataDownloader:
                 end_date=end_date,
                 force_update=False
             )
-            success_count += len(kline_results)
+            # 成功只认实际拿到并落库的行数>0 的股票，不与基本面重复计数
+            success_count = sum(1 for df in kline_results.values()
+                                if df is not None and not df.empty)
             total_records += sum(len(df) for df in kline_results.values() if df is not None and not df.empty)
         except Exception as e:
             errors.append(f"K线数据更新失败: {e}")
@@ -527,14 +549,16 @@ class EnhancedDuckDBDataDownloader:
                 symbols=symbols[:20],
                 data_types=['financial_statement']
             )
-            success_count += len(fundamental_results)
+            # 基本面结果不叠加进 success_count（同一股票会重复计数），仅记录
+            logger.info(f"降级增量下载 - 基本面成功 {len(fundamental_results)} 只（不计入K线成功数）")
         except Exception as e:
             errors.append(f"基本面数据更新失败: {e}")
             logger.error(f"降级增量下载 - 基本面数据更新失败: {e}")
 
+        failed_count = max(0, len(symbols) - success_count)
         execution_time = (datetime.now() - start_time).total_seconds()
         logger.warning(
-            f"降级增量下载完成: 成功={success_count}, 记录数={total_records}, "
+            f"降级增量下载完成: 成功={success_count}, 失败={failed_count}, 记录数={total_records}, "
             f"耗时={execution_time:.2f}s, 错误={errors}"
         )
         return {
@@ -570,6 +594,7 @@ class EnhancedDuckDBDataDownloader:
         """
         success_count = 0
         failed_count = 0
+        skipped_count = 0
         total_records = 0
         error_messages = {}
 
@@ -590,9 +615,15 @@ class EnhancedDuckDBDataDownloader:
                 logger.error(f"下载 {symbol} 失败: {str(result)}")
                 failed_count += 1
                 error_messages[symbol] = str(result)
-            else:
+            elif result.get('status') == 'skipped':
+                skipped_count += 1
+            elif result.get('records_count', 0) > 0:
                 success_count += 1
                 total_records += result['records_count']
+            else:
+                # 0 行不是成功：空数据/清洗失败计 failed，不冒充 success
+                failed_count += 1
+                error_messages[symbol] = result.get('error') or '未获取到有效数据（0条记录）'
 
         # 存储错误消息
         if error_messages:
@@ -603,6 +634,7 @@ class EnhancedDuckDBDataDownloader:
         return {
             'success_count': success_count,
             'failed_count': failed_count,
+            'skipped_count': skipped_count,
             'total_records': total_records
         }
 
@@ -659,20 +691,22 @@ class EnhancedDuckDBDataDownloader:
                     timeout=self.config.get('timeout', 30.0)
                 )
 
-            if data is None or data.empty:
-                logger.info(f"未获取到 {symbol} 的数据 (范围: {start_date} 到 {end_date})")
-                return {'records_count': 0}
-
-            if hasattr(data, 'empty') and data.empty:
-                return {'records_count': 0}
+            if data is None or (hasattr(data, 'empty') and data.empty):
+                logger.warning(f"未获取到 {symbol} 的数据 (范围: {start_date} 到 {end_date})")
+                return {'records_count': 0, 'status': 'failed',
+                        'error': f"未获取到 {symbol} 的数据"}
 
             cleaned_data = self._validate_and_clean_kline_data(data, symbol)
             if cleaned_data.empty:
                 logger.warning(f"{symbol} 数据质量验证失败")
-                return {'records_count': 0}
+                return {'records_count': 0, 'status': 'failed',
+                        'error': f"{symbol} 数据质量验证失败"}
 
             records_count = await self._store_kline_data_incremental(
                 cleaned_data, symbol, strategy, period, asset_type)
+            if records_count <= 0:
+                return {'records_count': 0, 'status': 'failed',
+                        'error': f"{symbol} 落库0条记录"}
 
             logger.info(f"下载并存储 {symbol} 数据: {records_count} 条")
 
@@ -791,17 +825,28 @@ class EnhancedDuckDBDataDownloader:
                         symbol, download_range, DownloadStrategy.GAP_FILL
                     )
 
-                    if raw_data is not None and not raw_data.empty:
-                        cleaned_data = self._validate_and_clean_kline_data(raw_data, symbol)
-                        records_count = await self._store_kline_data_incremental(
-                            cleaned_data, symbol, DownloadStrategy.GAP_FILL
-                        )
-
-                        total_records += records_count
-                        total_gaps_filled += len(completeness_result.missing_dates)
-                        success_count += 1
-
-                        logger.info(f"填充 {symbol} 的 {len(completeness_result.missing_dates)} 个间隙")
+                    if raw_data is None or raw_data.empty:
+                        logger.warning(f"补洞未获取到 {symbol} 数据，间隙未填充")
+                        failed_count += 1
+                        continue
+                    cleaned_data = self._validate_and_clean_kline_data(raw_data, symbol)
+                    if cleaned_data.empty:
+                        logger.warning(f"补洞 {symbol} 数据清洗后为空，间隙未填充")
+                        failed_count += 1
+                        continue
+                    records_count = await self._store_kline_data_incremental(
+                        cleaned_data, symbol, DownloadStrategy.GAP_FILL
+                    )
+                    if records_count <= 0:
+                        logger.warning(f"补洞 {symbol} 落库0条，间隙未填充")
+                        failed_count += 1
+                        continue
+                    total_records += records_count
+                    # 只按实际落库行数计已填间隙，不按缺失天数冒充全填
+                    filled = min(records_count, len(completeness_result.missing_dates))
+                    total_gaps_filled += filled
+                    success_count += 1
+                    logger.info(f"填充 {symbol} 的 {filled}/{len(completeness_result.missing_dates)} 个间隙")
 
                 except Exception as e:
                     logger.error(f"填充 {symbol} 数据间隙失败: {str(e)}")
@@ -884,7 +929,11 @@ class EnhancedDuckDBDataDownloader:
             query = "SELECT DISTINCT code FROM stock_list WHERE market_filter IS NULL OR market_filter = 'all'"
 
             result = self.duckdb_operations.execute_query(db_path, query)
-            return result if result is not None and not result.empty else pd.DataFrame()
+            df = result.data if hasattr(result, 'data') else result
+            if getattr(result, 'success', True) is False:
+                logger.error(f"股票列表查询失败: {result.error_message}")
+                return pd.DataFrame()
+            return df if df is not None and not df.empty else pd.DataFrame()
 
         except Exception as e:
             logger.error(f"从数据库获取股票列表失败: {e}")
@@ -925,8 +974,7 @@ class EnhancedDuckDBDataDownloader:
         # 此前写入 kline_data_daily 表导致读取端(historical_kline_data)查不到数据
         store_data = self._prepare_kline_data_for_storage(data, symbol, period)
         if store_data.empty:
-            logger.warning(f"存储 {symbol} 数据失败: 列名无法映射到 historical_kline_data 表结构")
-            return 0
+            raise ValueError(f"存储 {symbol} 数据失败: 列名无法映射到 historical_kline_data 表结构")
 
         result = self.duckdb_operations.insert_dataframe(
             database_path=db_path,
@@ -937,15 +985,12 @@ class EnhancedDuckDBDataDownloader:
             conflict_columns=['symbol', 'data_source', 'timestamp', 'frequency', 'adj_type']  # R5: 与PK一致
         )
 
-        if result.success:
+        if result.success and result.rows_inserted > 0:
             return result.rows_inserted
-
-        if result.failed_batches:
-            logger.error(f"批量存储 {symbol} 部分失败: {len(result.failed_batches)} 个批次失败, 错误: {result.error_message}")
-        else:
-            logger.error(f"批量存储 {symbol} 数据失败: {result.error_message}")
-
-        return result.rows_inserted
+        # 落库失败/0行向上抛，由调用方计 failed，禁止静默当成功
+        raise RuntimeError(
+            f"批量存储 {symbol} 数据失败: rows_inserted={result.rows_inserted}, "
+            f"failed_batches={len(result.failed_batches or [])}, 错误: {result.error_message}")
 
     def _validate_and_clean_kline_data(self, data: pd.DataFrame, symbol: str) -> pd.DataFrame:
         """验证和清洗K线数据"""
@@ -1031,8 +1076,9 @@ class EnhancedDuckDBDataDownloader:
             params = symbols + [frequency]
 
             result = self.duckdb_operations.execute_query(db_path, query, params)
-            if not result.empty:
-                filtered = result.dropna(subset=['latest_date'])
+            df = result.data if hasattr(result, 'data') else result
+            if df is not None and not df.empty:
+                filtered = df.dropna(subset=['latest_date'])
                 if not filtered.empty:
                     dates = pd.to_datetime(filtered['latest_date'])
                     return dict(zip(filtered['symbol'], dates))
@@ -1041,6 +1087,58 @@ class EnhancedDuckDBDataDownloader:
             logger.debug(f"批量获取最新数据日期失败: {e}")
 
         return {}
+
+    @staticmethod
+    def _coverage_sufficient(cov, start_date, end_date, period) -> bool:
+        """跳过下载的覆盖判据: 最新够新 + 最早够旧 + 条数够密。
+        旧实现只看最新日期: 最新是今天但历史全是洞也跳过。"""
+        latest, earliest, count = cov
+        if latest is None or earliest is None or not count:
+            return False
+        if (end_date - latest).days >= 1 and latest.date() < end_date.date():
+            # 允许周末/假日: 最新距 end 超过 4 天才算不新
+            if (end_date - latest).days > 4:
+                return False
+        if earliest.date() > start_date.date() + timedelta(days=7):
+            return False
+        # 期望条数粗估 (工作日 * 频率密度), 密度 <60% 视为有洞
+        days = max(1, (end_date - start_date).days)
+        per_day = {'D': 0.68, 'W': 0.14, 'M': 0.033}.get(
+            str(period).upper(), None)
+        if per_day is None:
+            return True  # 分钟线密度口径不同, 只看首尾
+        expected = days * per_day
+        return count >= expected * 0.6
+
+    async def _get_coverage_batch(self, symbols, period, asset_type=AssetType.STOCK_A):
+        """批量覆盖统计 {symbol: (latest, earliest, count)}; 查询失败
+        返回 {} (不跳过任何标的, 而非假装已最新)。"""
+        try:
+            db_path = self.asset_db_manager.get_database_path(asset_type)
+            if not db_path or not symbols:
+                return {}
+            from ..plugin_types import Period
+            frequency = Period.to_duckdb_frequency(period)
+            placeholders = ','.join(['?' for _ in symbols])
+            query = f"""
+                SELECT symbol, MAX(timestamp), MIN(timestamp), COUNT(DISTINCT timestamp)
+                FROM historical_kline_data
+                WHERE symbol IN ({placeholders}) AND frequency = ?
+                GROUP BY symbol
+            """
+            result = self.duckdb_operations.execute_query(
+                db_path, query, symbols + [frequency])
+            df = result.data if hasattr(result, 'data') else result
+            if df is None or (hasattr(df, 'empty') and df.empty):
+                return {}
+            out = {}
+            for row in df.itertuples(index=False):
+                out[row[0]] = (pd.to_datetime(row[1]), pd.to_datetime(row[2]),
+                               int(row[3]))
+            return out
+        except Exception as e:
+            logger.warning(f"批量覆盖统计失败, 不跳过下载: {e}")
+            return {}
 
     async def _get_latest_data_date(self, symbol: str, period: str, data_category: str, asset_type: AssetType = AssetType.STOCK_A) -> Optional[datetime]:
         """获取最新数据日期"""
@@ -1059,8 +1157,9 @@ class EnhancedDuckDBDataDownloader:
             """
 
             result = self.duckdb_operations.execute_query(db_path, query, [symbol, frequency])
-            if not result.empty and result.iloc[0]['latest_date']:
-                return pd.to_datetime(result.iloc[0]['latest_date'])
+            df = result.data if hasattr(result, 'data') else result
+            if df is not None and not df.empty and pd.notna(df.iloc[0]['latest_date']):
+                return pd.to_datetime(df.iloc[0]['latest_date'])
 
         except Exception as e:
             logger.debug(f"获取最新数据日期失败 {symbol}: {e}")
@@ -1079,8 +1178,7 @@ class EnhancedDuckDBDataDownloader:
 
             store_data = self._prepare_kline_data_for_storage(data, symbol, period)
             if store_data.empty:
-                logger.warning(f"存储K线数据失败 {symbol}: 列名无法映射到 {table_name} 表结构")
-                return
+                raise ValueError(f"存储K线数据失败 {symbol}: 列名无法映射到 {table_name} 表结构")
 
             # 插入数据
             result = self.duckdb_operations.insert_dataframe(
@@ -1091,13 +1189,16 @@ class EnhancedDuckDBDataDownloader:
                 conflict_columns=['symbol', 'data_source', 'timestamp', 'frequency', 'adj_type']  # R5: 与PK一致
             )
 
-            if result.success:
-                logger.debug(f"K线数据存储成功: {symbol}, {len(data)} 条")
-            else:
-                logger.warning(f"K线数据存储失败: {symbol}")
+            if result.success and result.rows_inserted > 0:
+                logger.debug(f"K线数据存储成功: {symbol}, {result.rows_inserted} 条")
+                return result.rows_inserted
+            raise RuntimeError(
+                f"K线数据存储失败: {symbol}, rows_inserted={result.rows_inserted}, "
+                f"错误: {result.error_message}")
 
         except Exception as e:
             logger.error(f"存储K线数据失败 {symbol}: {e}")
+            raise
 
     def _prepare_kline_data_for_storage(self, data: pd.DataFrame, symbol: str, period: str) -> pd.DataFrame:
         """
@@ -1184,7 +1285,7 @@ class EnhancedDuckDBDataDownloader:
             }
             table_type = table_type_map.get(data_type)
             if data_type not in table_type_map:
-                return
+                raise ValueError(f"不支持的基本面数据类型: {data_type}")
 
             # 确保表存在（同步调用，返回实际表名；R257 起 financial/announcement 统一插件名）
             if table_type is not None:
@@ -1192,8 +1293,7 @@ class EnhancedDuckDBDataDownloader:
                     db_path, table_type, DEFAULT_FINANCIAL_PLUGIN
                 )
                 if not table_name:
-                    logger.error(f"创建基本面数据表失败: {data_type}")
-                    return
+                    raise RuntimeError(f"创建基本面数据表失败: {data_type}")
             else:
                 table_name = "analyst_ratings"
 
@@ -1221,8 +1321,7 @@ class EnhancedDuckDBDataDownloader:
                         df['report_date'] = df[_dc]
                         break
                 else:
-                    logger.error(f"基本面缺 report_date, 拒绝落库 {symbol} {data_type}")
-                    return
+                    raise ValueError(f"基本面缺 report_date, 拒绝落库 {symbol} {data_type}")
             if 'report_type' not in df.columns:
                 df['report_type'] = 'annual'
 
@@ -1235,11 +1334,16 @@ class EnhancedDuckDBDataDownloader:
                 conflict_columns=['symbol', 'report_date', 'report_type']
             )
 
-            if result.success:
+            if result.success and result.rows_inserted > 0:
                 logger.debug(f"基本面数据存储成功: {symbol} {data_type}")
+                return result.rows_inserted
+            raise RuntimeError(
+                f"基本面数据存储失败: {symbol} {data_type}, "
+                f"rows_inserted={result.rows_inserted}, 错误: {result.error_message}")
 
         except Exception as e:
             logger.error(f"存储基本面数据失败 {symbol} {data_type}: {e}")
+            raise
 
     async def _store_stock_list_to_duckdb(self, data: pd.DataFrame, market: str, asset_type: AssetType = AssetType.STOCK_A):
         """存储股票列表到DuckDB"""
@@ -1247,10 +1351,9 @@ class EnhancedDuckDBDataDownloader:
             db_path = self.asset_db_manager.get_database_path(asset_type)
             table_name = "stock_list"
 
-            # 确保表存在
-            await self.table_manager.ensure_table_exists(
-                db_path, 'asset_list', 'enhanced_duckdb_downloader'
-            )
+            # stock_list 表由 asset_database_manager 初始化时确保存在；
+            # 此前 await 同步 ensure_table_exists(且传 str 而非 TableType)
+            # 必抛异常并被吞掉，股票列表从未真正落库却报成功。
 
             # 添加更新时间
             data['update_time'] = datetime.now()
@@ -1265,11 +1368,16 @@ class EnhancedDuckDBDataDownloader:
                 conflict_columns=['code']
             )
 
-            if result.success:
-                logger.debug(f"股票列表存储成功: {len(data)} 只股票")
+            if result.success and result.rows_inserted > 0:
+                logger.debug(f"股票列表存储成功: {result.rows_inserted} 只股票")
+                return result.rows_inserted
+            raise RuntimeError(
+                f"股票列表存储失败: rows_inserted={result.rows_inserted}, "
+                f"错误: {result.error_message}")
 
         except Exception as e:
             logger.error(f"存储股票列表失败: {e}")
+            raise
 
     async def get_data_statistics(self) -> Dict[str, Any]:
         """获取数据统计信息"""
@@ -1387,11 +1495,21 @@ class EnhancedDuckDBDataDownloader:
 
             # 清洗数据
             cleaned_data = self._validate_and_clean_kline_data(raw_data, symbol)
+            if cleaned_data.empty:
+                logger.warning(f"股票数据清洗后为空，不标记完成: {symbol}")
+                if resume_state and symbol not in resume_state.failed_symbols:
+                    resume_state.failed_symbols.append(symbol)
+                return False
 
-            # 增量存储数据
+            # 增量存储数据（失败向上抛到外层计失败）
             records_count = await self._store_kline_data_incremental(
                 cleaned_data, symbol, DownloadStrategy.LATEST_ONLY, period
             )
+            if records_count <= 0:
+                logger.warning(f"股票落库0条，不标记完成: {symbol}")
+                if resume_state and symbol not in resume_state.failed_symbols:
+                    resume_state.failed_symbols.append(symbol)
+                return False
 
             # 更新断点状态
             if resume_state:

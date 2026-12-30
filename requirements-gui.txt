@@ -7,3 +7,12 @@ matplotlib>=3.8.2,<4
 plotly>=5.18.0,<8
 beautifulsoup4>=4.12.0,<5
 Pillow>=10.0.0,<14
+# GUI/数据路径实际 import 此前未声明（干净环境装 gui 依赖会缺包）:
+# akshare: gui/widgets/analysis_widget 顶层导入 + core 数据服务多处
+# openpyxl: pandas to_excel/read_excel 引擎 + core/risk_exporter
+# pyarrow: pandas to_parquet 引擎 (gui/dialogs/data_management_dialog_unified)
+# yfinance: gui/widgets/backtest_widget 备用数据源
+akshare>=1.16,<2
+openpyxl>=3.1.5,<4
+pyarrow>=14.0,<30
+yfinance>=0.2.31,<2

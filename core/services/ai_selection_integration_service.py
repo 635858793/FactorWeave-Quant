@@ -83,6 +83,7 @@ class StockSelectionCriteria:
     pb_ratio_min: Optional[float] = None              # 最小市净率
     pb_ratio_max: Optional[float] = None              # 最大市净率
     roe_min: Optional[float] = None                   # 最小ROE
+    roe_max: Optional[float] = None                   # 最大ROE
     debt_ratio_max: Optional[float] = None            # 最大负债率
     
     # 行业和主题条件
@@ -139,6 +140,68 @@ class SelectionExplanation:
     recommendation_strength: str                    # 推荐强度 (strong/moderate/weak)
 
 
+
+def survivorship_bias_metadata(*, pool_source: str, selection_date=None,
+                               candidate_count: Optional[int] = None,
+                               universe_snapshot_date=None,
+                               constituent_effective_date=None,
+                               pit_universe_available: bool = False,
+                               hardcoded_pool: bool = False) -> Dict[str, Any]:
+    """Survivorship-bias labelling for a candidate/universe pool.
+
+    There is no point-in-time universe (historical index constituents
+    incl. delisted names) in this system, so a pool obtained today --
+    current stock list, current industry constituents, user-supplied
+    codes, or a hardcoded symbol list -- applied to a historical
+    selection/backtest date excludes names that delisted/merged before
+    today and inflates results. That must be labelled, not hidden.
+
+    ``constituent_effective_date`` is recorded only when the caller
+    actually knows it; it is never fabricated from the selection date.
+    ``universe_snapshot_date`` is when the pool list was obtained
+    (defaults to now, which is factual for a just-fetched list).
+    """
+    snapshot = universe_snapshot_date or datetime.now()
+    sel = None
+    if selection_date is not None:
+        try:
+            sel = pd.Timestamp(selection_date)
+        except Exception:
+            sel = None
+    historical = bool(sel is not None
+                      and sel.date() < pd.Timestamp(snapshot).date())
+    warning = bool(hardcoded_pool
+                   or (historical and not pit_universe_available))
+    if hardcoded_pool:
+        reason = ("硬编码固定股票池用于历史回测：成分是事后选定的存活标的，"
+                  "不含回测期内退市/合并标的，收益存在幸存者偏差")
+    elif warning:
+        reason = ("候选池为当前时点股票列表套用于历史选股日：不含选股日后"
+                  "退市/合并标的，无 PIT 历史成分数据，存在幸存者偏差")
+    elif historical and pit_universe_available:
+        reason = "使用 PIT 历史成分池（含退市标的）"
+    else:
+        reason = "当前时点选股使用当前候选池，无历史套用"
+    return {
+        "survivorship_bias_warning": warning,
+        "survivorship_bias_reason": reason,
+        "pool_source": pool_source,
+        "hardcoded_pool": bool(hardcoded_pool),
+        "pit_universe_available": bool(pit_universe_available),
+        "selection_date": sel.isoformat() if sel is not None else None,
+        "candidate_count": candidate_count,
+        # When this pool list was obtained (factual), vs when its
+        # constituents actually became effective (unknown unless the
+        # caller supplies a real effective date -- never fabricated).
+        "universe_snapshot_date": pd.Timestamp(snapshot).isoformat(),
+        "constituent_effective_date": (
+            pd.Timestamp(constituent_effective_date).isoformat()
+            if constituent_effective_date is not None else None),
+        "constituent_effective_date_known":
+            constituent_effective_date is not None,
+    }
+
+
 @dataclass
 class StockSelectionResult:
     """选股结果"""
@@ -166,6 +229,10 @@ class StockSelectionResult:
     computation_time: float = 0.0                    # 计算时间
     data_freshness: Dict[str, datetime] = field(default_factory=dict)  # 数据时效性
     error_message: Optional[str] = None             # 错误信息
+    # 幸存者偏差标注：当前候选池套历史选股日时为 True，详见
+    # survivorship_bias_metadata()；成分生效日未知时为 None 不编造。
+    survivorship_bias_warning: bool = False
+    universe_metadata: Dict[str, Any] = field(default_factory=dict)
 
 
 class AISelectionIntegrationService:
@@ -380,10 +447,11 @@ class AISelectionIntegrationService:
         Returns:
             提示词字符串
         """
+        from core.utils.prompt_guard import wrap_untrusted
         prompt = f"""
 请将以下选股需求转换为结构化的选股条件，输出 JSON 格式：
 
-用户需求：{user_input}
+{wrap_untrusted(user_input, '用户需求')}
 
 请输出以下字段（如果用户没有提到某个条件，则不包含该字段）：
 - market_cap_min: 最小市值（亿元）
@@ -399,7 +467,7 @@ class AISelectionIntegrationService:
 - risk_level: 风险等级（conservative/moderate/aggressive）
 - strategy_type: 策略类型（momentum/value/growth/quality/technical/quantitative/hybrid）
 - technical_indicators: 技术指标权重字典（可选），如 {{"MA5": 0.1, "MACD": 0.15, "RSI": 0.1}}
-- fundamental_indicators: 基本面指标权重字典（可选），如 {{"PE比率": 0.2, "ROE": 0.2}}
+- fundamental_indicators: 基本面指标权重字典（可选），如 {{"PE估值": 0.2, "ROE": 0.2}}
 - max_stocks: 最大选股数量（可选），默认50
 - time_period: 分析时间周期（天）（可选），默认90
 
@@ -412,7 +480,7 @@ class AISelectionIntegrationService:
     "risk_level": "moderate",
     "strategy_type": "growth",
     "technical_indicators": {{"MA5": 0.1, "MACD": 0.15}},
-    "fundamental_indicators": {{"PE比率": 0.2, "ROE": 0.2}},
+    "fundamental_indicators": {{"PE估值": 0.2, "ROE": 0.2}},
     "max_stocks": 50,
     "time_period": 90
 }}
@@ -439,11 +507,10 @@ class AISelectionIntegrationService:
             parsed_conditions = await self.parse_natural_language(user_input)
             
             if not parsed_conditions:
-                logger.warning("LLM 解析失败，使用默认条件")
-                criteria = StockSelectionCriteria(
-                    strategy_type=strategy_type,
-                    risk_level=RiskLevel.MODERATE
-                )
+                # 批次7: 解析失败不再静默套默认条件报成功
+                raise ValueError(
+                    "自然语言解析失败 (LLM 不可用或输出不合规), "
+                    "未执行选股, 不以默认条件冒充用户需求")
             else:
                 # 2. 转换为选股标准
                 criteria = self._convert_parsed_to_criteria(parsed_conditions, strategy_type)
@@ -477,6 +544,7 @@ class AISelectionIntegrationService:
         Returns:
             选股标准
         """
+        parsed = self._validate_parsed_conditions(parsed)
         # 映射风险等级
         risk_level_map = {
             "conservative": RiskLevel.CONSERVATIVE,
@@ -523,6 +591,141 @@ class AISelectionIntegrationService:
         
         return criteria
         
+
+    # LLM 输出权重键别名 -> 策略内部键名
+    _WEIGHT_KEY_ALIASES = {
+        'PE比率': 'PE估值', 'PB比率': 'PB估值', '负债率': '资产负债率',
+        'PE': 'PE估值', 'PB': 'PB估值',
+    }
+
+    @classmethod
+    def _validate_parsed_conditions(cls, parsed):
+        """LLM 解析输出 schema 校验 (批次7: 此前无校验, 任意
+        类型/范围直接进 criteria)。不合格抛 ValueError。"""
+        import math as _math
+        if not isinstance(parsed, dict) or not parsed:
+            raise ValueError("LLM 解析结果为空或非对象")
+        numeric = ('market_cap_min', 'market_cap_max', 'pe_ratio_min',
+                   'pe_ratio_max', 'pb_ratio_min', 'pb_ratio_max',
+                   'roe_min', 'roe_max')
+        out = {}
+        for k in numeric:
+            v = parsed.get(k)
+            if v is None:
+                continue
+            if isinstance(v, bool) or not isinstance(v, (int, float)) \
+                    or not _math.isfinite(float(v)):
+                raise ValueError(f"LLM 字段 {k} 非有限数值: {v!r}")
+            out[k] = float(v)
+        for lo, hi in (('market_cap_min', 'market_cap_max'),
+                       ('pe_ratio_min', 'pe_ratio_max'),
+                       ('pb_ratio_min', 'pb_ratio_max'),
+                       ('roe_min', 'roe_max')):
+            if lo in out and hi in out and out[lo] > out[hi]:
+                raise ValueError(f"LLM 字段 {lo} > {hi}")
+        for k in ('industries', 'themes'):
+            v = parsed.get(k)
+            if v is None:
+                continue
+            if not isinstance(v, list) or not all(
+                    isinstance(x, str) for x in v):
+                raise ValueError(f"LLM 字段 {k} 须为字符串数组")
+            out[k] = v
+        if parsed.get('risk_level') is not None:
+            if parsed['risk_level'] not in (
+                    'conservative', 'moderate', 'aggressive'):
+                raise ValueError(f"LLM risk_level 非法: {parsed['risk_level']!r}")
+            out['risk_level'] = parsed['risk_level']
+        if parsed.get('strategy_type') is not None:
+            if parsed['strategy_type'] not in (
+                    'momentum', 'value', 'growth', 'quality',
+                    'technical', 'quantitative', 'hybrid'):
+                raise ValueError(
+                    f"LLM strategy_type 非法: {parsed['strategy_type']!r}")
+            out['strategy_type'] = parsed['strategy_type']
+        for k, lo, hi in (('max_stocks', 1, 500), ('time_period', 1, 3650)):
+            v = parsed.get(k)
+            if v is None:
+                continue
+            if isinstance(v, bool) or not isinstance(v, (int, float)) \
+                    or not (lo <= v <= hi):
+                raise ValueError(f"LLM 字段 {k} 超出 [{lo},{hi}]: {v!r}")
+            out[k] = int(v)
+        for k in ('technical_indicators', 'fundamental_indicators'):
+            v = parsed.get(k) or {}
+            if not isinstance(v, dict):
+                raise ValueError(f"LLM 字段 {k} 须为权重字典")
+            weights = {}
+            for wk, wv in v.items():
+                if isinstance(wv, bool) or not isinstance(wv, (int, float)) \
+                        or not _math.isfinite(float(wv)) or wv < 0:
+                    raise ValueError(f"LLM 权重 {wk} 非法: {wv!r}")
+                weights[cls._WEIGHT_KEY_ALIASES.get(str(wk), str(wk))] = float(wv)
+            out[k] = weights
+        return out
+
+    @staticmethod
+    def _fundamental_value(data, *names):
+        fd = (data or {}).get('fundamental_data') or {}
+        for n in names:
+            v = fd.get(n)
+            if v is not None:
+                try:
+                    import math as _m
+                    fv = float(v)
+                    if _m.isfinite(fv):
+                        return fv
+                except (TypeError, ValueError):
+                    continue
+        return None
+
+    @classmethod
+    def _passes_fundamental_filters(cls, data, criteria):
+        """PE/PB/ROE/负债率过滤真执行 (批次7: 此前只存不执行)。
+        指定了过滤但基本面缺失 -> 不通过 (fail-closed)。"""
+        checks = [
+            (criteria.pe_ratio_min, criteria.pe_ratio_max,
+             ('pe_ratio', 'pe')),
+            (criteria.pb_ratio_min, criteria.pb_ratio_max,
+             ('pb_ratio', 'pb')),
+            (criteria.roe_min, criteria.roe_max, ('roe',)),
+            (None, criteria.debt_ratio_max,
+             ('debt_ratio', 'asset_liability_ratio')),
+        ]
+        for lo, hi, names in checks:
+            if lo is None and hi is None:
+                continue
+            v = cls._fundamental_value(data, *names)
+            if v is None:
+                return False
+            if lo is not None and v < lo:
+                return False
+            if hi is not None and v > hi:
+                return False
+        return True
+
+    @classmethod
+    def _require_fundamental_coverage(cls, stock_data, required,
+                                      strategy_name):
+        """基本面策略覆盖门槛: 核心字段齐全的股票才参选;
+        无一达标抛 ValueError (批次7: 此前全零分任意选股报成功)。
+        零/负增长是真实数据, 只查存在性不查正负。"""
+        kept = {}
+        for code, data in stock_data.items():
+            if all(cls._fundamental_value(data, *names) is not None
+                   for names in required):
+                kept[code] = data
+        if not kept:
+            raise ValueError(
+                f"{strategy_name}策略基本面数据覆盖不足: "
+                f"{len(stock_data)} 只候选无一具备核心字段 "
+                f"{[n[0] for n in required]}, 拒绝以全零分任意选股")
+        if len(kept) < len(stock_data):
+            logger.warning(
+                f"{strategy_name}策略基本面覆盖 {len(kept)}/"
+                f"{len(stock_data)}, 其余剔除")
+        return kept
+
     def _register_default_strategies(self):
         """注册默认选股策略"""
         self._strategies = {
@@ -633,22 +836,9 @@ class AISelectionIntegrationService:
             if progress_callback:
                 progress_callback(8, "检查缓存...")
             
-            # 生成参数哈希值
-            params_dict = {
-                'max_stocks': selection_criteria.max_stocks,
-                'risk_level': selection_criteria.risk_level.value if selection_criteria.risk_level else None,
-                'market_cap_min': selection_criteria.market_cap_min,
-                'market_cap_max': selection_criteria.market_cap_max,
-                'industries': tuple(selection_criteria.industries) if selection_criteria.industries else None,
-                'themes': tuple(selection_criteria.themes) if selection_criteria.themes else None,
-                'technical_indicators': selection_criteria.technical_indicators,
-                'fundamental_indicators': selection_criteria.fundamental_indicators,
-            }
-            params_str = json.dumps(params_dict, sort_keys=True)
-            params_hash = hashlib.md5(params_str.encode()).hexdigest()
-            
-            # 改进的缓存键
-            cache_key = f"{strategy_id}_{selection_criteria.selection_date.strftime('%Y%m%d')}_{params_hash}"
+            # 缓存键必须覆盖全部 criteria 字段（stock_codes/time_period/
+            # data_period/strategy_type 等任一不同都不得命中旧结果）
+            cache_key = self._selection_cache_key(strategy_id, selection_criteria)
             cached_result = self._get_cached_result(cache_key)
             if cached_result:
                 logger.info("返回缓存的选股结果")
@@ -673,7 +863,7 @@ class AISelectionIntegrationService:
             # 生成解释
             if progress_callback:
                 progress_callback(95, "生成选股解释...")
-            result.explanations = await self._generate_explanations(result, criteria, error_collector)
+            result.explanations = await self._generate_explanations(result, selection_criteria, error_collector)
             result.overall_explanation = await self._generate_overall_explanation(result)
             
             # 计算性能指标
@@ -738,7 +928,18 @@ class AISelectionIntegrationService:
         if progress_callback:
             progress_callback(10, "获取候选股票列表...")
         candidate_stocks = await self._get_candidate_stocks(criteria, error_collector)
-        
+        universe_metadata = survivorship_bias_metadata(
+            pool_source=getattr(self, '_last_candidate_pool_source',
+                                'unknown'),
+            selection_date=criteria.selection_date,
+            candidate_count=len(candidate_stocks))
+        if universe_metadata['survivorship_bias_warning']:
+            logger.warning(
+                f"幸存者偏差警告: {universe_metadata['survivorship_bias_reason']} "
+                f"(pool_source={universe_metadata['pool_source']}, "
+                f"selection_date={universe_metadata['selection_date']}, "
+                f"constituent_effective_date=None/未知)")
+
         if not candidate_stocks:
             return StockSelectionResult(
                 result_id=result_id,
@@ -751,7 +952,10 @@ class AISelectionIntegrationService:
                 weights={},
                 explanations=[],
                 overall_explanation="没有找到符合条件的股票",
-                portfolio_metrics={}
+                portfolio_metrics={},
+                survivorship_bias_warning=(
+                    universe_metadata['survivorship_bias_warning']),
+                universe_metadata=universe_metadata
             )
         
         # 获取股票数据
@@ -785,20 +989,29 @@ class AISelectionIntegrationService:
             weights=weights,
             explanations=[],  # 将在后续步骤中填充
             overall_explanation="",  # 将在后续步骤中填充
-            portfolio_metrics={}  # 将在后续步骤中更新
+            portfolio_metrics={},  # 将在后续步骤中更新
+            survivorship_bias_warning=(
+                universe_metadata['survivorship_bias_warning']),
+            universe_metadata=universe_metadata
         )
         
         # 将详细评分存储到 result 的 metadata 中
         result.portfolio_metrics = {
             "detailed_scores": detailed_scores,
-            "computation_time": 0.0  # 将在后续更新
+            "computation_time": 0.0,  # 将在后续更新
+            "survivorship_bias_warning": (
+                universe_metadata['survivorship_bias_warning']),
+            "universe_metadata": universe_metadata,
         }
         
         return result
     
     async def _get_candidate_stocks(self, criteria: StockSelectionCriteria, error_collector: ErrorCollector) -> List[str]:
-        """获取候选股票列表"""
+        """获取候选股票列表（来源记入 _last_candidate_pool_source 供
+        幸存者偏差标注；均为当前时点列表，无 PIT 历史成分）"""
         if criteria.stock_codes:
+            self._last_candidate_pool_source = \
+                'criteria_stock_codes_user_supplied'
             return criteria.stock_codes
             
         # 使用实际数据服务获取候选股票
@@ -836,6 +1049,9 @@ class AISelectionIntegrationService:
                             )
                             continue
             
+            if candidate_stocks:
+                self._last_candidate_pool_source = \
+                    'industry_constituents_current'
             # 如果没有指定行业，获取主要股票池
             if not candidate_stocks:
                 candidate_stocks = await self._get_main_stock_pool(criteria, error_collector)
@@ -843,7 +1059,8 @@ class AISelectionIntegrationService:
             # 应用市值筛选
             if criteria.market_cap_min or criteria.market_cap_max:
                 candidate_stocks = await self._filter_stocks_by_market_cap(
-                    candidate_stocks, criteria.market_cap_min, criteria.market_cap_max, error_collector
+                    candidate_stocks, criteria.market_cap_min, criteria.market_cap_max, error_collector,
+                    criteria=criteria
                 )
             
             # 去重
@@ -916,11 +1133,13 @@ class AISelectionIntegrationService:
         try:
             # 使用UnifiedDataManager获取主要股票
             if hasattr(self._data_manager, 'get_main_stock_pool'):
+                self._last_candidate_pool_source = 'main_stock_pool_current'
                 stocks = await self._data_manager.get_main_stock_pool()
                 return [stock for stock in stocks if stock]
             
             # 使用StockService获取股票列表
             if hasattr(self._data_manager, 'get_stock_list'):
+                self._last_candidate_pool_source = 'stock_list_current'
                 stock_list = self._data_manager.get_stock_list()
                 if stock_list is not None and not stock_list.empty:
                     return stock_list['code'].tolist() if 'code' in stock_list.columns else []
@@ -938,17 +1157,92 @@ class AISelectionIntegrationService:
             )
             return []
     
-    async def _filter_stocks_by_market_cap(self, stocks: List[str], 
-                                         market_cap_min: Optional[float], 
+    @staticmethod
+    def _selection_cache_key(strategy_id: str,
+                             criteria: StockSelectionCriteria) -> str:
+        """选股缓存键：strategy_id + selection_date + 全部 criteria 字段哈希。
+
+        旧键只含 max_stocks/市值/行业等少数字段，stock_codes、time_period、
+        data_period、strategy_type、技术/财务阈值不同也会误命中旧结果。
+        这里逐字段枚举 StockSelectionCriteria 全部字段，新增字段须同步补入。
+        """
+        def _enum(v):
+            return v.value if isinstance(v, Enum) else v
+        params_dict = {
+            'stock_codes': list(criteria.stock_codes) if criteria.stock_codes else None,
+            'market_cap_min': criteria.market_cap_min,
+            'market_cap_max': criteria.market_cap_max,
+            'max_stocks': criteria.max_stocks,
+            'sma_period': criteria.sma_period,
+            'rsi_min': criteria.rsi_min,
+            'rsi_max': criteria.rsi_max,
+            'macd_signal': criteria.macd_signal,
+            'volume_threshold': criteria.volume_threshold,
+            'pe_ratio_min': criteria.pe_ratio_min,
+            'pe_ratio_max': criteria.pe_ratio_max,
+            'pb_ratio_min': criteria.pb_ratio_min,
+            'pb_ratio_max': criteria.pb_ratio_max,
+            'roe_min': criteria.roe_min,
+            'debt_ratio_max': criteria.debt_ratio_max,
+            'industries': list(criteria.industries) if criteria.industries else None,
+            'themes': list(criteria.themes) if criteria.themes else None,
+            'rebalance_frequency': criteria.rebalance_frequency,
+            'time_period': criteria.time_period,
+            'data_period': criteria.data_period,
+            'risk_level': _enum(criteria.risk_level),
+            'risk_tolerance': criteria.risk_tolerance,
+            'strategy_type': _enum(criteria.strategy_type),
+            'technical_indicators': criteria.technical_indicators,
+            'fundamental_indicators': criteria.fundamental_indicators,
+            'explanation_level': criteria.explanation_level,
+            'use_nlp': criteria.use_nlp,
+            'nlp_query': criteria.nlp_query,
+        }
+        params_str = json.dumps(params_dict, sort_keys=True, default=str)
+        params_hash = hashlib.md5(params_str.encode()).hexdigest()
+        sel = pd.Timestamp(criteria.selection_date)
+        return f"{strategy_id}_{sel.strftime('%Y%m%d%H%M%S')}_{params_hash}"
+
+    @staticmethod
+    def _clip_price_data_pit(df: Optional[pd.DataFrame],
+                             selection_date: Any) -> pd.DataFrame:
+        """PIT 硬过滤：只保留 date <= selection_date 的行。
+
+        取数层传 end_date 只是第一道防线（回退路径的 get_data_async 可能
+        忽略 end_date 按 now 取数）；返回前再按日期列/DatetimeIndex 裁剪并
+        断言 max(date) <= selection_date。无可解析日期列时无法证明 PIT，
+        fail-closed 返回空表，绝不把未验证数据喂给选股。
+        """
+        if df is None or len(df) == 0:
+            return df if df is not None else pd.DataFrame()
+        cutoff = pd.Timestamp(selection_date)
+        date_col = next((c for c in ('datetime', 'date', 'time', 'timestamp',
+                                     'trade_date') if c in df.columns), None)
+        if date_col is not None:
+            dates = pd.to_datetime(df[date_col], errors='coerce')
+        elif isinstance(df.index, pd.DatetimeIndex):
+            dates = pd.Series(df.index, index=df.index)
+        else:
+            logger.warning("价格数据无日期列/时间索引，无法验证 PIT，fail-closed 丢弃")
+            return df.iloc[0:0]
+        clipped = df[dates.notna() & (dates <= cutoff)]
+        if len(clipped):
+            max_date = dates.loc[clipped.index].max()
+            assert max_date <= cutoff, f"PIT 泄漏: max(date)={max_date} > selection_date={cutoff}"
+        return clipped
+
+    async def _filter_stocks_by_market_cap(self, stocks: List[str],
+                                         market_cap_min: Optional[float],
                                          market_cap_max: Optional[float],
-                                         error_collector: ErrorCollector) -> List[str]:
-        """根据市值筛选股票"""
+                                         error_collector: ErrorCollector,
+                                         criteria: Optional[StockSelectionCriteria] = None) -> List[str]:
+        """根据市值筛选股票（PIT：按 criteria.selection_date 取数，禁止用 now）"""
         try:
             filtered_stocks = []
-            
-            # 批量获取股票市值数据
-            stock_data_batch = await self._get_stock_data_batch(stocks, 
-                StockSelectionCriteria(selection_date=datetime.now()), error_collector)
+
+            # 批量获取股票市值数据（历史选股必须截到 selection_date）
+            stock_data_batch = await self._get_stock_data_batch(stocks,
+                criteria or StockSelectionCriteria(selection_date=datetime.now()), error_collector)
             
             for stock_code in stocks:
                 if stock_code in stock_data_batch:
@@ -997,20 +1291,23 @@ class AISelectionIntegrationService:
             if hasattr(self._data_manager, 'get_historical_data_batch'):
                 logger.info(f"使用批量查询方法获取 {len(stock_codes)} 只股票数据")
                 
-                # 使用UnifiedDataManager的批量查询方法（直接从数据库查询）
-                # 不使用日期范围过滤，只使用count参数限制每只股票的数据量
+                # PIT：end_date 必须截到 selection_date，历史选股不得看到
+                # 选股日之后的数据（旧实现 end_date=None 直接未来函数）
                 stock_data_dict = await self._data_manager.get_historical_data_batch(
                     symbols=stock_codes,
                     period=period,
-                    start_date=None,  # 不使用日期范围过滤
-                    end_date=None,    # 不使用日期范围过滤
+                    start_date=None,
+                    end_date=criteria.selection_date,
                     count=time_range
                 )
-                
-                # 转换为统一格式
+
+                # 转换为统一格式 + 返回前 PIT 硬过滤/断言（防取数层漏截）
                 stock_data = {}
                 for stock_code, df in stock_data_dict.items():
                     if df is not None and not df.empty:
+                        df = self._clip_price_data_pit(df, criteria.selection_date)
+                        if df.empty:
+                            continue
                         stock_data[stock_code] = {
                             "price_data": df,
                             "fetched_at": datetime.now()
@@ -1048,7 +1345,8 @@ class AISelectionIntegrationService:
         # 创建获取任务列表
         tasks = []
         for stock_code in stock_codes:
-            task = self._get_single_stock_data(stock_code, time_range, period, error_collector)
+            task = self._get_single_stock_data(stock_code, time_range, period, error_collector,
+                                               end_date=criteria.selection_date)
             tasks.append((stock_code, task))
         
         # 使用asyncio.gather并行执行
@@ -1071,9 +1369,10 @@ class AISelectionIntegrationService:
         stock_code: str,
         time_range: int,
         period: str,
-        error_collector: ErrorCollector
+        error_collector: ErrorCollector,
+        end_date: Optional[datetime] = None
     ) -> Optional[Dict[str, Any]]:
-        """获取单个股票数据"""
+        """获取单个股票数据（PIT：end_date=selection_date，返回前再硬过滤）"""
         try:
             # 使用UnifiedDataManager获取数据
             data_request = {
@@ -1081,12 +1380,18 @@ class AISelectionIntegrationService:
                 "asset_type": AssetType.STOCK_A,
                 "data_type": "kdata",
                 "period": period,
-                "time_range": time_range
+                "time_range": time_range,
+                "end_date": end_date,
             }
-            
-            # 异步获取数据
+
+            # 异步获取数据（注：get_data_async 可能忽略 end_date 按 now
+            # 取数，故下面 _clip_price_data_pit 是不可省的硬防线）
             data = await self._data_manager.get_data_async(**data_request)
             if data is not None and not data.empty:
+                if end_date is not None:
+                    data = self._clip_price_data_pit(data, end_date)
+                    if data.empty:
+                        return None
                 return {
                     "price_data": data,
                     "fetched_at": datetime.now()
@@ -1117,6 +1422,9 @@ class AISelectionIntegrationService:
             scores: 股票评分
             detailed_scores: 详细评分（如果策略支持）
         """
+        # PE/PB/ROE/负债率过滤真执行
+        stock_data = {c: d for c, d in stock_data.items()
+                      if self._passes_fundamental_filters(d, criteria)}
         logger.info(f"开始执行选股策略，输入股票数量: {len(stock_data)}")
         
         # 在线程池中执行策略计算
@@ -1127,10 +1435,9 @@ class AISelectionIntegrationService:
                 lambda: strategy_func(stock_data, criteria)
             )
         except Exception as e:
+            # 策略失败如实上抛, 不以空选股冒充 COMPLETED 成功
             logger.error(f"执行选股策略失败: {e}")
-            import traceback
-            logger.error(traceback.format_exc())
-            return [], {}, {}
+            raise
         
         # 处理不同的返回值格式
         if len(result) == 3:
@@ -1533,17 +1840,17 @@ class AISelectionIntegrationService:
         error_collector: ErrorCollector
     ) -> Dict[str, Dict[str, Any]]:
         """批量获取用于解释的股票数据（使用批量查询方法）"""
+        # PIT：解释也只能用 selection_date 前数据（旧实现用 now() 会把
+        # 未来行情写进历史选股解释）；end_date 须在分支外定义供回退路径用
+        end_date = criteria.selection_date if criteria is not None else datetime.now()
+        start_date = end_date - timedelta(days=365)
         try:
             # 检查是否有批量查询方法
             if hasattr(self._data_manager, 'get_historical_data_batch'):
                 logger.info(f"使用批量查询方法获取 {len(stock_codes)} 只股票数据用于解释生成")
-                
-                # 计算日期范围
-                end_date = datetime.now()
-                start_date = end_date - timedelta(days=365)
-                
+
                 # 使用UnifiedDataManager的批量查询方法（直接从数据库查询）
-                period = criteria.data_period if criteria.data_period else "D"
+                period = criteria.data_period if criteria is not None and criteria.data_period else "D"
                 stock_data_dict = await self._data_manager.get_historical_data_batch(
                     symbols=stock_codes,
                     period=period,
@@ -1575,6 +1882,9 @@ class AISelectionIntegrationService:
                 stock_data = {}
                 for stock_code, df in stock_data_dict.items():
                     if df is not None and not df.empty:
+                        df = self._clip_price_data_pit(df, end_date)
+                        if df.empty:
+                            continue
                         # 计算技术指标
                         technical_indicators = {}
                         try:
@@ -1629,7 +1939,7 @@ class AISelectionIntegrationService:
                 # 回退到逐个获取
                 logger.warning("批量查询方法不可用，回退到逐个获取")
                 stock_data = {}
-                period = criteria.data_period if criteria.data_period else "D"
+                period = criteria.data_period if criteria is not None and criteria.data_period else "D"
                 for stock_code in stock_codes:
                     try:
                         data_request = {
@@ -1637,9 +1947,12 @@ class AISelectionIntegrationService:
                             "asset_type": AssetType.STOCK_A,
                             "data_type": "kdata",
                             "period": period,
-                            "time_range": 365
+                            "time_range": 365,
+                            "end_date": end_date,
                         }
                         price_data = await self._data_manager.get_data_async(**data_request)
+                        if price_data is not None and not price_data.empty:
+                            price_data = self._clip_price_data_pit(price_data, end_date)
                         if price_data is not None and not price_data.empty:
                             # 获取基本面数据
                             try:
@@ -1711,14 +2024,18 @@ class AISelectionIntegrationService:
             stock_data = {}
             for stock_code in stock_codes:
                 try:
+                    _end = criteria.selection_date if criteria is not None else datetime.now()
                     data_request = {
                         "symbol": stock_code,
                         "asset_type": AssetType.STOCK_A,
                         "data_type": "kdata",
                         "period": "D",
-                        "time_range": 365
+                        "time_range": 365,
+                        "end_date": _end,
                     }
                     price_data = await self._data_manager.get_data_async(**data_request)
+                    if price_data is not None and not price_data.empty:
+                        price_data = self._clip_price_data_pit(price_data, _end)
                     if price_data is not None and not price_data.empty:
                         # 获取基本面数据
                         try:
@@ -1750,7 +2067,7 @@ class AISelectionIntegrationService:
             
             # 如果批量数据中没有，回退到单独获取
             if stock_data_info is None:
-                price_data = await self._get_stock_data_for_explanation(stock_code)
+                price_data = await self._get_stock_data_for_explanation(stock_code, end_date=result.selection_date)
                 fundamental_data = {}
                 try:
                     fundamental = await self._data_manager.get_fundamental_data(stock_code)
@@ -1861,18 +2178,22 @@ class AISelectionIntegrationService:
             logger.error(f"使用AIExplainabilityService生成解释失败: {e}")
             raise
     
-    async def _get_stock_data_for_explanation(self, stock_code: str) -> Dict[str, Any]:
-        """获取用于解释的股票数据"""
+    async def _get_stock_data_for_explanation(self, stock_code: str,
+                                              end_date: Optional[datetime] = None) -> Dict[str, Any]:
+        """获取用于解释的股票数据（PIT：截到 selection_date）"""
         try:
             data_request = {
                 "symbol": stock_code,
                 "asset_type": AssetType.STOCK_A,
                 "data_type": "kdata",
                 "period": "D",
-                "time_range": 365
+                "time_range": 365,
+                "end_date": end_date,
             }
-            
+
             price_data = await self._data_manager.get_data_async(**data_request)
+            if price_data is not None and not price_data.empty and end_date is not None:
+                price_data = self._clip_price_data_pit(price_data, end_date)
             
             # 计算技术指标
             indicator_data = {}
@@ -2041,9 +2362,12 @@ class AISelectionIntegrationService:
                     "asset_type": AssetType.STOCK_A,
                     "data_type": "kdata",
                     "period": "D",
-                    "time_range": 365
+                    "time_range": 365,
+                    "end_date": result.selection_date,
                 }
                 price_data = await self._data_manager.get_data_async(**data_request)
+                if price_data is not None and not price_data.empty:
+                    price_data = self._clip_price_data_pit(price_data, result.selection_date)
                 fundamental_data = {}
                 try:
                     fundamental = await self._data_manager.get_fundamental_data(stock_code)
@@ -2641,7 +2965,11 @@ class AISelectionIntegrationService:
                     'industry': '',  # 可以从其他数据源获取
                     'selection_reason': {
                         'overall_explanation': result.overall_explanation,
-                        'criteria': criteria_dict
+                        'criteria': criteria_dict,
+                        'survivorship_bias_warning': getattr(
+                            result, 'survivorship_bias_warning', False),
+                        'universe_metadata': getattr(
+                            result, 'universe_metadata', {}),
                     },
                     'score': result.stock_scores.get(stock_code, 0.0),
                     'weight': result.weights.get(stock_code, 0.0),
@@ -2778,6 +3106,8 @@ class AISelectionIntegrationService:
         
         基于估值指标的选股策略
         """
+        stock_data = self._require_fundamental_coverage(
+            stock_data, [('pe_ratio', 'pe'), ('pb_ratio', 'pb')], '价值')
         
         # 确定权重配置
         if criteria.fundamental_indicators:
@@ -2905,6 +3235,9 @@ class AISelectionIntegrationService:
         基于成长性指标的选股策略
         """
         
+        stock_data = self._require_fundamental_coverage(
+            stock_data,
+            [('revenue_growth',), ('profit_growth',), ('roe',)], '成长')
         # 确定权重配置
         if criteria.fundamental_indicators:
             # 使用用户配置的权重
@@ -3024,6 +3357,9 @@ class AISelectionIntegrationService:
         基于财务质量的选股策略
         """
         
+        stock_data = self._require_fundamental_coverage(
+            stock_data,
+            [('roe',), ('debt_ratio', 'asset_liability_ratio')], '质量')
         # 确定权重配置
         if criteria.fundamental_indicators:
             # 使用用户配置的权重
@@ -3229,6 +3565,10 @@ class AISelectionIntegrationService:
                         for exp in result.explanations
                     ],
                     "overall_explanation": result.overall_explanation,
+                    "survivorship_bias_warning": getattr(
+                        result, 'survivorship_bias_warning', False),
+                    "universe_metadata": getattr(
+                        result, 'universe_metadata', {}),
                     "portfolio_metrics": result.portfolio_metrics,
                     "computation_time": result.computation_time,
                     "error_summary": error_collector.get_summary() if error_collector else None

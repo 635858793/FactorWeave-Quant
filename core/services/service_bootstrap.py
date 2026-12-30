@@ -1258,11 +1258,12 @@ class ServiceBootstrap:
 
             # 1. 注册数据完整性检查器
             logger.info("注册数据完整性检查器...")
+            from core.paths import resolve_data_path
             from ..services.data_completeness_checker import DataCompletenessChecker
             completeness_checker = DataCompletenessChecker(
                 db_manager=unified_data_manager.duckdb_manager,
                 event_bus=event_bus,
-                db_path="data/factorweave_analytics.duckdb"  # 2026-12-26修复: DuckDB不得指向SQLite文件
+                db_path=str(resolve_data_path("data/factorweave_analytics.duckdb"))  # 2026-12-26修复: DuckDB不得指向SQLite文件
             )
             self.service_container.register_instance(
                 DataCompletenessChecker,
@@ -1290,7 +1291,7 @@ class ServiceBootstrap:
             update_recorder = IncrementalUpdateRecorder(
                 db_manager=unified_data_manager.duckdb_manager,
                 event_bus=event_bus,
-                db_path="data/factorweave_analytics.duckdb"  # 2026-12-26修复: DuckDB不得指向SQLite文件
+                db_path=str(resolve_data_path("data/factorweave_analytics.duckdb"))  # 2026-12-26修复: DuckDB不得指向SQLite文件
             )
             self.service_container.register_instance(
                 IncrementalUpdateRecorder,

@@ -50,7 +50,7 @@ class CustomIndicatorFunction:
             elif isinstance(result_data, pd.DataFrame):
                 result_df = result_data
             elif isinstance(result_data, (list, tuple, np.ndarray)):
-                result_df = pd.DataFrame({'value': result_data}, index=kline_data.datetime)
+                result_df = pd.DataFrame({'value': result_data}, index=kline_data.datetime_index)
             else:
                 raise ValueError(f"不支持的指标返回类型: {type(result_data)}")
 
@@ -68,8 +68,7 @@ class CustomIndicatorFunction:
                     'parameters': params.copy(),
                     'data_points': len(result_df),
                     'custom_function': True
-                }
-            )
+                },calculation_time_ms=calculation_time,parameters=params.copy())
 
         except Exception as e:
             self.error_count += 1

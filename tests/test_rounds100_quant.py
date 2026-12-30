@@ -244,8 +244,8 @@ def test_q17_purge_horizon():
     out = fn(SimpleNamespace(), np.arange(n), np.arange(n), np.arange(n),
              {"validation_ratio": 0.2, "prediction_horizon": 5})
     assert len(out["val_features"]) == 20
-    assert len(out["train_features"]) == 75  # 80 - 5 purged
-    assert out["train_features"][-1] == 74
+    assert len(out["train_features"]) == 74  # 80 - (5+1) purged: exit t+h+1
+    assert out["train_features"][-1] == 73
 
 
 def test_q18_cost_units_and_sharpe_annualisation():
@@ -259,14 +259,18 @@ def test_q18_cost_units_and_sharpe_annualisation():
     model = _FakeModel()
     # gross mean = 0.01/step; one entry change over 100 steps ->
     # cost/step = 0.001 * 0.01, NOT 0.001 total.
-    r = cost(SimpleNamespace(), model, np.zeros((100, 1)),
+    _los = extract("core/services/model_training_service.py",
+                   "_long_only_signals")
+    _self = SimpleNamespace(_long_only_signals=_los)  # staticmethod
+    r = cost(_self, model, np.zeros((100, 1)),
              np.full(100, 0.01), {"cost_per_trade": 0.001})
-    assert approx(r["net_return"], 0.01 - 0.001 * 0.01, 1e-7), r
+    # 入场+终端清仓两次成本 /100 步
+    assert approx(r["net_return"], 0.01 - 2 * 0.001 * 0.01, 1e-7), r
     stats = extract("core/services/model_training_service.py",
                     "_compute_walkforward_statistics")
     rets = np.tile([0.02, -0.01], 500)  # n=1000
     s = stats(SimpleNamespace(), rets)
-    expect = rets.mean() / rets.std() * math.sqrt(252)
+    expect = rets.mean() / rets.std(ddof=1) * math.sqrt(252)  # 样本标准差
     assert approx(s["sharpe"], expect, 1e-6), (s, expect)
 
 

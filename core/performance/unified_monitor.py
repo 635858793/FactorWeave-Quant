@@ -1055,14 +1055,14 @@ class UnifiedPerformanceMonitor:
                 'annualized_excess_return': sharpe_results['annualized_excess_return']
             })
 
-            # 3. 索提诺比率 (下行风险调整收益)
-            downside_returns = returns[returns < 0]
-            if len(downside_returns) > 0:
-                downside_deviation = np.sqrt(np.mean(downside_returns ** 2)) * np.sqrt(252)
-                sortino_ratio = (annual_return - 0.02) / downside_deviation
-                metrics['sortino_ratio'] = sortino_ratio
-            else:
-                metrics['sortino_ratio'] = None  # 无下行收益，Sortino 无定义
+            # 3. 索提诺比率: 单源 core.risk_metrics (批次7 口径统一:
+            # 下行偏差分母=全部观测, 分子=算术超额; 旧版只用下行日
+            # 作分母+几何年化分子, 与回测引擎口径不一致)
+            from core import risk_metrics as _rm
+            _dd = _rm.downside_deviation(returns.values, target=0.02 / 252)
+            metrics['sortino_ratio'] = (
+                _rm.sortino_ratio(returns.values, risk_free_rate=0.02)
+                if _dd > 0 else None)  # 无下行偏差 Sortino 无定义
 
             # 4. 专业回撤分析
             drawdown_results = risk_calculator.calculate_maximum_drawdown_precise(returns)
@@ -1130,10 +1130,10 @@ class UnifiedPerformanceMonitor:
             )
 
             # 提取主要VaR指标
-            metrics['var_95'] = var_results.get('VaR_95%_1d', {}).get('absolute_var', 0.02)
-            metrics['var_99'] = var_results.get('VaR_99%_1d', {}).get('absolute_var', 0.03)
-            metrics['var_95_monthly'] = var_results.get('VaR_95%_22d', {}).get('absolute_var', 0.06)
-            metrics['var_95_annual'] = var_results.get('VaR_95%_252d', {}).get('absolute_var', 0.20)
+            metrics['var_95'] = var_results.get('VaR_95%_1d', {}).get('absolute_var')
+            metrics['var_99'] = var_results.get('VaR_99%_1d', {}).get('absolute_var')
+            metrics['var_95_monthly'] = var_results.get('VaR_95%_22d', {}).get('absolute_var')
+            metrics['var_95_annual'] = var_results.get('VaR_95%_252d', {}).get('absolute_var')
 
             # 10. 条件VaR (期望短缺)
             cvar_results = risk_calculator.calculate_conditional_var(returns, confidence=0.95)
@@ -1186,8 +1186,12 @@ class UnifiedPerformanceMonitor:
 
         # 记录所有指标
         for name, value in metrics.items():
-            if not np.isnan(value) and not np.isinf(value):
-                self.record_metric(f"strategy_{name}", value, PerformanceCategory.STRATEGY, MetricType.GAUGE)
+            # 部分子指标可能是 dict/None, isnan 直接 TypeError 崩整函数
+            if isinstance(value, bool) or not isinstance(
+                    value, (int, float, np.integer, np.floating)):
+                continue
+            if np.isfinite(value):
+                self.record_metric(f"strategy_{name}", float(value), PerformanceCategory.STRATEGY, MetricType.GAUGE)
 
         return metrics
 
@@ -1309,14 +1313,13 @@ class UnifiedPerformanceMonitor:
             sharpe_ratio = (annual_return - risk_free_rate) / volatility
             metrics['sharpe_ratio'] = sharpe_ratio
 
-            # 索提诺比率
-            downside_returns = returns[returns < 0]
-            if len(downside_returns) > 0:
-                downside_deviation = np.sqrt(np.mean(downside_returns ** 2)) * np.sqrt(252)
-                sortino_ratio = (annual_return - risk_free_rate) / downside_deviation
-                metrics['sortino_ratio'] = sortino_ratio
-            else:
-                metrics['sortino_ratio'] = None  # 无下行收益，Sortino 无定义
+            # 索提诺比率: 单源 core.risk_metrics (批次7)
+            from core import risk_metrics as _rm
+            _dd = _rm.downside_deviation(returns.values,
+                                         target=risk_free_rate / 252)
+            metrics['sortino_ratio'] = (
+                _rm.sortino_ratio(returns.values, risk_free_rate=risk_free_rate)
+                if _dd > 0 else None)
 
         # 回撤分析
         cumulative = (1 + returns).cumprod()

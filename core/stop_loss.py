@@ -78,7 +78,9 @@ class AdaptiveStopLoss(StopLossStrategy):
             atr = self._calculate_atr(data)
             ma = self._calculate_ma(data)
             volatility = self._calculate_volatility(data)
-            trend = self._calculate_trend(data)
+            # 方向由持仓符号定, 不由趋势定 (批次7)
+            from core.quant_rules import position_direction
+            trend = position_direction(position)
 
             # 4. 计算不同类型的止损价格
             stops = {

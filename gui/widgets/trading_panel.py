@@ -461,7 +461,9 @@ class TradingPanel(QWidget):
         self.refresh_history_btn = QPushButton("刷新历史")
         button_layout.addWidget(self.refresh_history_btn)
 
-        self.export_history_btn = QPushButton("导出历史")
+        self.export_history_btn = QPushButton("导出历史（未接入）")
+        self.export_history_btn.setEnabled(False)
+        self.export_history_btn.setToolTip("交易历史导出功能未接入")
         button_layout.addWidget(self.export_history_btn)
 
         button_layout.addStretch()
@@ -992,25 +994,43 @@ class TradingPanel(QWidget):
                                 self.error.emit("订单创建失败（OrderService 返回 None）")
                                 return
                             result = order_service.submit_order(order.order_id)
-                            # 保持现有 UI 展示逻辑: 复用 TradeRecord 形状通知界面刷新
+                            # 批次4: 按 submit 结果如实渲染, 不再一律
+                            # executed+下单成功。SUCCESS=券商已受理,
+                            # SIMULATED=模拟, 其余走 error 通道。
+                            status_value = getattr(
+                                getattr(result, 'status', None), 'value', '')
+                            simulated = bool(getattr(result, 'simulated', False))
+                            if status_value == 'simulated' or simulated:
+                                ui_status = 'simulated'
+                            elif status_value == 'success':
+                                ui_status = 'executed'
+                            else:
+                                self.error.emit(
+                                    f"下单未成功({status_value or 'unknown'}): "
+                                    f"{getattr(result, 'message', '')}")
+                                return
                             trade_record = TradeRecord(
                                 symbol=self.stock_code,
                                 stock_name=self.stock_name,
                                 action='buy' if self.action == 'BUY' else 'sell',
                                 quantity=self.quantity,
                                 price=float(self.current_price) if self.current_price else 0.0,
-                                status='executed',
+                                status=ui_status,
                                 order_id=order.order_id,
+                                simulated=simulated,
                             )
                             logger.info(
-                                f"OrderService 下单成功: {order.order_id} ({result.status.value if hasattr(result, 'status') else 'ok'})")
+                                f"OrderService 报单结果: {order.order_id} "
+                                f"status={status_value} simulated={simulated}")
                             self.finished.emit(trade_record)
                             return
                         except Exception as e:
                             self.error.emit(f"订单提交失败: {e}")
                             return
 
-                # 回退路径: TradingService 内存模拟盘
+                # 回退路径: TradingService 内存模拟盘 (批次4 显式标记:
+                # 结果 status='simulated', UI 渲染模拟成交未真实下单)
+                logger.warning("无有效账户/OrderService, 回退内存模拟盘（未真实下单）")
                 try:
                     loop = asyncio.new_event_loop()
                     asyncio.set_event_loop(loop)
@@ -1065,7 +1085,15 @@ class TradingPanel(QWidget):
     def _on_trade_finished(self, trade_record: TradeRecord) -> None:
         """处理交易完成"""
         try:
-            if trade_record.status == 'executed':
+            if trade_record.status == 'simulated' or getattr(trade_record, 'simulated', False):
+                QMessageBox.information(
+                    self, "模拟成交（未真实下单）",
+                    f"模拟{trade_record.action} {trade_record.stock_name} "
+                    f"{trade_record.quantity}股 @{trade_record.price:.2f}\n"
+                    "此为模拟盘成交, 未向券商报单。"
+                )
+                self._refresh_data()
+            elif trade_record.status == 'executed':
                 QMessageBox.information(
                     self, "交易成功",
                     f"成功{trade_record.action} {trade_record.stock_name} "
@@ -1906,7 +1934,9 @@ class TradingPanel(QWidget):
                     try:
                         from core.trading.trading_types import ExecutionStatus
                         result = order_service.cancel_order(order_id)
-                        if getattr(result, 'status', None) == ExecutionStatus.SUCCESS:
+                        if getattr(result, 'status', None) == ExecutionStatus.SIMULATED:
+                            QMessageBox.information(self, "模拟撤单", "模拟订单已撤销（未真实下单/撤单）")
+                        elif getattr(result, 'status', None) == ExecutionStatus.SUCCESS:
                             QMessageBox.information(self, "成功", "订单已撤销")
                         else:
                             msg = getattr(result, 'message', None) or '撤销失败'

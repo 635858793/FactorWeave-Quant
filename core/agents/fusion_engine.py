@@ -247,17 +247,27 @@ class SignalFusionEngine:
                     news_count = 0
                     key_themes = []
 
-                signals.append(AgentSignal(
+                # 价格代理舆情与技术信号同源, 不进融合占权重 (批次7)
+                _is_proxy = (
+                    (isinstance(sentiment_data, dict) and (
+                        sentiment_data.get('data_quality') == 'price_proxy'
+                        or sentiment_data.get('has_real_data') is False
+                        or sentiment_data.get('data_sources') == ['price_proxy']))
+                    or getattr(sentiment_data, 'has_real_data', None) is False)
+                if _is_proxy:
+                    logger.warning("舆情为 price_proxy 同源代理, 融合中剔除")
+                else:
+                    signals.append(AgentSignal(
                     agent_name="sentiment",
-                    signal_type="sentiment",
-                    signal_value=sentiment_score,
-                    confidence=sentiment_confidence,
-                    timestamp=datetime.now(),
-                    metadata={
-                        "news_count": news_count,
-                        "key_themes": key_themes
-                    }
-                ))
+                        signal_type="sentiment",
+                        signal_value=sentiment_score,
+                        confidence=sentiment_confidence,
+                        timestamp=datetime.now(),
+                        metadata={
+                            "news_count": news_count,
+                            "key_themes": key_themes
+                        }
+                    ))
 
             # 新闻分析信号
             if "news_analysis" in agent_results:

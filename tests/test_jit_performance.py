@@ -27,7 +27,7 @@ def generate_test_data(size: int = 10000) -> Tuple[np.ndarray, np.ndarray, np.nd
     
     return prices, high, low, close
 
-def test_jit_rsi_performance() -> Dict[str, float]:
+def bench_jit_rsi_performance() -> Dict[str, float]:
     """测试RSI的JIT性能"""
     logger.info("测试RSI JIT性能...")
     
@@ -52,7 +52,7 @@ def test_jit_rsi_performance() -> Dict[str, float]:
         'avg_time_per_call': jit_time / 100
     }
 
-def test_jit_macd_performance() -> Dict[str, float]:
+def bench_jit_macd_performance() -> Dict[str, float]:
     """测试MACD的JIT性能"""
     logger.info("测试MACD JIT性能...")
     
@@ -77,7 +77,7 @@ def test_jit_macd_performance() -> Dict[str, float]:
         'avg_time_per_call': jit_time / 100
     }
 
-def test_jit_sma_performance() -> Dict[str, float]:
+def bench_jit_sma_performance() -> Dict[str, float]:
     """测试SMA的JIT性能"""
     logger.info("测试SMA JIT性能...")
     
@@ -102,7 +102,7 @@ def test_jit_sma_performance() -> Dict[str, float]:
         'avg_time_per_call': jit_time / 100
     }
 
-def test_jit_bollinger_performance() -> Dict[str, float]:
+def bench_jit_bollinger_performance() -> Dict[str, float]:
     """测试布林带的JIT性能"""
     logger.info("测试布林带JIT性能...")
     
@@ -127,7 +127,7 @@ def test_jit_bollinger_performance() -> Dict[str, float]:
         'avg_time_per_call': jit_time / 100
     }
 
-def test_jit_batch_performance() -> Dict[str, float]:
+def bench_jit_batch_performance() -> Dict[str, float]:
     """测试批量计算的JIT性能"""
     logger.info("测试批量计算JIT性能...")
     
@@ -154,7 +154,7 @@ def test_jit_batch_performance() -> Dict[str, float]:
         'indicators_count': len(indicators)
     }
 
-def test_jit_cache_performance() -> Dict[str, float]:
+def bench_jit_cache_performance() -> Dict[str, float]:
     """测试缓存性能"""
     logger.info("测试JIT缓存性能...")
     
@@ -200,7 +200,7 @@ def test_jit_cache_performance() -> Dict[str, float]:
         'cache_stats': cache_stats
     }
 
-def test_jit_optimizer_integration() -> Dict[str, any]:
+def bench_jit_optimizer_integration() -> Dict[str, any]:
     """测试JIT优化器集成"""
     logger.info("测试JIT优化器集成...")
     
@@ -242,13 +242,13 @@ def run_all_tests() -> Dict[str, any]:
     results = {}
     
     # 测试各个指标的JIT性能
-    results['rsi'] = test_jit_rsi_performance()
-    results['macd'] = test_jit_macd_performance()
-    results['sma'] = test_jit_sma_performance()
-    results['bollinger'] = test_jit_bollinger_performance()
-    results['batch'] = test_jit_batch_performance()
-    results['cache'] = test_jit_cache_performance()
-    results['optimizer'] = test_jit_optimizer_integration()
+    results['rsi'] = bench_jit_rsi_performance()
+    results['macd'] = bench_jit_macd_performance()
+    results['sma'] = bench_jit_sma_performance()
+    results['bollinger'] = bench_jit_bollinger_performance()
+    results['batch'] = bench_jit_batch_performance()
+    results['cache'] = bench_jit_cache_performance()
+    results['optimizer'] = bench_jit_optimizer_integration()
     
     # 生成性能报告
     generate_performance_report(results)
@@ -313,3 +313,48 @@ def generate_performance_report(results: Dict[str, any]):
 if __name__ == "__main__":
     results = run_all_tests()
     sys.exit(0)
+
+
+# ---- pytest 入口 (批次7: 此前 7 个 test_* 零断言且返回 dict) ----
+import pytest as _pytest
+
+_pytestmark = _pytest.mark.filterwarnings(
+    "error::pytest.PytestReturnNotNoneWarning")
+
+
+def test_jit_sma_matches_numpy():
+    from core.indicators.jit_indicators import calculate_sma_jit
+    prices, _, _, _ = generate_test_data(500)
+    out = np.asarray(calculate_sma_jit(prices, 20), dtype=float)
+    ref = np.convolve(prices, np.ones(20) / 20, mode='valid')
+    assert len(out) >= len(ref)
+    assert np.allclose(out[-len(ref):], ref, rtol=1e-6, atol=1e-8)
+
+
+def test_jit_rsi_range_and_shape():
+    from core.indicators.jit_indicators import calculate_rsi_jit
+    prices, _, _, _ = generate_test_data(500)
+    out = np.asarray(calculate_rsi_jit(prices, 14), dtype=float)
+    valid = out[np.isfinite(out)]
+    assert len(valid) > 400
+    assert valid.min() >= 0 and valid.max() <= 100
+
+
+def test_jit_macd_finite():
+    from core.indicators.jit_indicators import calculate_macd_jit
+    prices, _, _, _ = generate_test_data(500)
+    out = calculate_macd_jit(prices)
+    arrs = out if isinstance(out, (tuple, list)) else [out]
+    for a in arrs:
+        a = np.asarray(a, dtype=float)
+        assert np.isfinite(a[50:]).all()
+
+
+def test_jit_bollinger_band_order():
+    from core.indicators.jit_indicators import calculate_bollinger_bands_jit
+    prices, _, _, _ = generate_test_data(500)
+    out = calculate_bollinger_bands_jit(prices, 20, 2.0)
+    upper, middle, lower = [np.asarray(x, dtype=float) for x in out[:3]]
+    m = np.isfinite(upper) & np.isfinite(middle) & np.isfinite(lower)
+    assert m.sum() > 400
+    assert (upper[m] >= middle[m]).all() and (middle[m] >= lower[m]).all()

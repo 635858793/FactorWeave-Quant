@@ -17,7 +17,23 @@ from loguru import logger
 project_root = Path(__file__).parent.parent
 sys.path.insert(0, str(project_root))
 
-from distributed_node.api.models import TaskType, TaskStatus, TaskResult
+from distributed_node.api.models import (
+    TaskType, TaskStatus, TaskResult,
+    MAX_TASK_ID_LEN, MAX_TIMEOUT_SECONDS, validate_task_data_caps,
+)
+
+
+class DuplicateTaskError(ValueError):
+    """task_id 已存在 (排队/运行/已完成), 同步拒绝入队。"""
+
+
+class TaskQueueFullError(RuntimeError):
+    """任务队列已满, 同步拒绝入队 (不假报已接收)。"""
+
+
+# 排队(含等信号量)任务总数上限: 调度器会立即把队列抽成等待协程,
+# 只靠 PriorityQueue maxsize 封不住内存, 以 queued_tasks 计数为准。
+MAX_QUEUED_TASKS = 1000
 
 
 class TaskExecutor:
@@ -32,16 +48,23 @@ class TaskExecutor:
         """
         self.config = config
         self.running_tasks: Dict[str, Dict[str, Any]] = {}
+        # 排队中 (含等信号量) 任务: 入队即登记, 状态可查为 PENDING,
+        # 真正开始执行时才移入 running_tasks。旧实现排队任务查无此任务(404)。
+        self.queued_tasks: Dict[str, Dict[str, Any]] = {}
         self.completed_tasks: Dict[str, TaskResult] = {}
         
         # 优先级队列 (priority, task_id, task_future)
         self._task_queue: asyncio.PriorityQueue = asyncio.PriorityQueue(maxsize=1000)
         self._seq=__import__('itertools').count()
         self._seen_ids=set()
-        self._semaphore: asyncio.Semaphore = asyncio.Semaphore(
-            config.max_workers if config and hasattr(config, 'max_workers') else 4
-        )
+        self._max_workers = (
+            config.max_workers if config and hasattr(config, 'max_workers') else 4)
+        self._semaphore: asyncio.Semaphore = asyncio.Semaphore(self._max_workers)
         self._scheduler_task: Optional[asyncio.Task] = None
+        self._bound_loop: Optional[asyncio.AbstractEventLoop] = None
+        # 排队任务原件: loop 更换 (如 TestClient 每请求新 loop / 服务重启
+        # 同进程复用 executor) 时据此重建队列, 任务不丢不假 pending。
+        self._pending_items: Dict[str, tuple] = {}
         
         # 统计信息
         self.total_executed = 0
@@ -51,13 +74,45 @@ class TaskExecutor:
         logger.info("任务执行器初始化完成")
     
     def start_scheduler(self):
-        """启动优先级调度器; 无运行 loop 时延迟到 submit_task (同步依赖在线程池执行)"""
+        """启动优先级调度器; 无运行 loop 时延迟到 submit_task (同步依赖在线程池执行)。
+        loop 已更换时重建队列/信号量并把排队任务重新入队 (旧队列绑死旧 loop,
+        直接复用会让调度器紧循环报错、任务永 pending)。"""
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        if self._bound_loop is not None and self._bound_loop is not loop:
+            self._task_queue = asyncio.PriorityQueue(maxsize=1000)
+            self._semaphore = asyncio.Semaphore(self._max_workers)
+            self._scheduler_task = None
+            # 旧 loop 上 running 的任务已随 loop 消亡: 降回排队重跑
+            for tid in list(self.running_tasks):
+                if tid in self._pending_items:
+                    self.queued_tasks.setdefault(tid, {
+                        "task_type": self._pending_items[tid][3],
+                        "queued_at": datetime.now(),
+                        "priority": self._pending_items[tid][0],
+                        "timeout": self._pending_items[tid][5]})
+                else:
+                    # 已在旧 loop 真正开跑的任务随 loop 消亡: 落 cancelled,
+                    # 不留假 running。
+                    self.completed_tasks[tid] = TaskResult(
+                        task_id=tid, status=TaskStatus.CANCELLED,
+                        error="event loop replaced",
+                        completed_at=datetime.now())
+                    self.total_failed += 1
+                del self.running_tasks[tid]
+            for tid, item in list(self._pending_items.items()):
+                if tid not in self.queued_tasks:
+                    continue
+                future = item[6]
+                if future is not None and future.get_loop() is not loop:
+                    item = item[:6] + (None,)
+                    self._pending_items[tid] = item
+                self._task_queue.put_nowait(item)
+            logger.info("事件循环已更换, 任务队列已重建并重新入队")
+        self._bound_loop = loop
         if self._scheduler_task is None or self._scheduler_task.done():
-            try:
-                asyncio.get_running_loop()
-            except RuntimeError:
-                self._scheduler_task = None
-                return
             self._scheduler_task = asyncio.create_task(self._priority_scheduler())
             logger.info("优先级任务调度器已启动")
     
@@ -67,34 +122,54 @@ class TaskExecutor:
             self._scheduler_task.cancel()
             logger.info("优先级任务调度器已停止")
 
+    def enqueue_task(self, task_id: str, task_type: TaskType,
+                     task_data: Dict[str, Any], priority: int = 5,
+                     timeout: int = 300,
+                     future: Optional["asyncio.Future"] = None) -> None:
+        """
+        同步校验并入队 (R8)。校验/重复/队列满当场抛错, 调用方不得假报
+        已接收; 成功返回时任务已登记为 PENDING 且可查状态。
+        """
+        if not isinstance(task_id, str) or not task_id or len(task_id) > MAX_TASK_ID_LEN:
+            raise ValueError(f"duplicate/empty task_id: {task_id!r}")
+        if task_id in self._seen_ids or task_id in self.queued_tasks \
+                or task_id in self.running_tasks:
+            raise DuplicateTaskError(f"duplicate/empty task_id: {task_id!r}")
+        if isinstance(priority, bool) or not isinstance(priority, int) \
+                or not (1 <= priority <= 10):
+            raise ValueError("priority 1-10")
+        if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) \
+                or not (1 <= float(timeout) <= MAX_TIMEOUT_SECONDS):
+            raise ValueError(f"timeout 1-{MAX_TIMEOUT_SECONDS}")
+        validate_task_data_caps(task_data)
+        if len(self.queued_tasks) >= MAX_QUEUED_TASKS:
+            raise TaskQueueFullError("task queue full")
+        self.start_scheduler()
+        self._seen_ids.add(task_id)
+        if len(self._seen_ids) > 10000:
+            self._seen_ids = set(list(self._seen_ids)[-5000:]) | {task_id}
+        item = (int(priority), next(self._seq), task_id, task_type,
+                task_data, timeout, future)
+        try:
+            self._task_queue.put_nowait(item)
+        except asyncio.QueueFull:
+            self._seen_ids.discard(task_id)
+            raise TaskQueueFullError("task queue full") from None
+        self._pending_items[task_id] = item
+        self.queued_tasks[task_id] = {
+            "task_type": task_type,
+            "queued_at": datetime.now(),
+            "priority": priority,
+            "timeout": timeout,
+        }
+
     async def submit_task(self, task_id: str, task_type: TaskType,
                           task_data: Dict[str, Any], priority: int = 5,
                           timeout: int = 300) -> TaskResult:
-        """
-        提交任务到优先级队列
-        
-        Args:
-            task_id: 任务ID
-            task_type: 任务类型
-            task_data: 任务数据
-            priority: 任务优先级（1-10，数字越小优先级越高）
-            timeout: 超时时间（秒）
-        
-        Returns:
-            任务结果
-        """
-        if not task_id or task_id in self._seen_ids or task_id in self.running_tasks:
-            raise ValueError(f"duplicate/empty task_id: {task_id!r}")
-        if isinstance(priority,bool) or not (1<=int(priority)<=10): raise ValueError("priority 1-10")
-        if isinstance(timeout,bool) or not (1<=float(timeout)<=3600): raise ValueError("timeout 1-3600")
-        self.start_scheduler()
-        self._seen_ids.add(task_id)
-        if len(self._seen_ids)>10000: self._seen_ids=set(list(self._seen_ids)[-5000:])
-        future: asyncio.Future = asyncio.Future()
-        try:
-            self._task_queue.put_nowait((int(priority), next(self._seq), task_id, task_type, task_data, timeout, future))
-        except asyncio.QueueFull:
-            self._seen_ids.discard(task_id); raise RuntimeError("task queue full")
+        """提交任务到优先级队列并等待结果 (校验/重复/满队列同步抛错)。"""
+        future: asyncio.Future = asyncio.get_running_loop().create_future()
+        self.enqueue_task(task_id, task_type, task_data, priority, timeout,
+                          future=future)
         return await future
 
     async def _priority_scheduler(self):
@@ -104,12 +179,24 @@ class TaskExecutor:
                 priority, _seq, task_id, task_type, task_data, timeout, future = await self._task_queue.get()
                 
                 async def _execute_with_semaphore(task_id=task_id,task_type=task_type,task_data=task_data,timeout=timeout,future=future):
-                    async with self._semaphore:
-                        result = await self._execute_task_internal(
-                            task_id, task_type, task_data, timeout
-                        )
-                        if not future.done():
-                            future.set_result(result)
+                    try:
+                        async with self._semaphore:
+                            result = await self._execute_task_internal(
+                                task_id, task_type, task_data, timeout
+                            )
+                    except Exception as e:  # internal 本应自兜底; 这里防 future 悬挂/状态消失
+                        logger.exception("queued task crashed outside internal handler")
+                        self.queued_tasks.pop(task_id, None)
+                        self._pending_items.pop(task_id, None)
+                        self.running_tasks.pop(task_id, None)
+                        result = TaskResult(
+                            task_id=task_id, status=TaskStatus.FAILED,
+                            error=type(e).__name__,
+                            completed_at=datetime.now())
+                        self.completed_tasks[task_id] = result
+                        self.total_failed += 1
+                    if future is not None and not future.done():
+                        future.set_result(result)
                 
                 asyncio.create_task(_execute_with_semaphore())
                 
@@ -118,12 +205,15 @@ class TaskExecutor:
                 break
             except Exception as e:
                 logger.error(f"优先级调度器异常: {e}")
+                await asyncio.sleep(0.1)  # 退避, 防异常紧循环刷爆 CPU/日志
 
     async def _execute_task_internal(self, task_id: str, task_type: TaskType,
                                      task_data: Dict[str, Any],
                                      timeout: int = 300) -> TaskResult:
         """内部任务执行（被调度器调用）"""
         started_at = datetime.now()
+        self.queued_tasks.pop(task_id, None)
+        self._pending_items.pop(task_id, None)
         self.running_tasks[task_id] = {
             "task_type": task_type,
             "started_at": started_at,
@@ -149,24 +239,43 @@ class TaskExecutor:
                     raise ValueError(f"不支持的任务类型: {task_type}")
             
             result = await asyncio.wait_for(_run_task(), timeout=timeout)
-            
+
             completed_at = datetime.now()
             execution_time = (completed_at - started_at).total_seconds()
-            
-            task_result = TaskResult(
-                task_id=task_id,
-                status=TaskStatus.COMPLETED,
-                result=result,
-                started_at=started_at,
-                completed_at=completed_at,
-                execution_time=execution_time
-            )
-            
-            # 更新统计
-            self.total_executed += 1
-            self.total_time += execution_time
-            
-            logger.info(f"任务完成: {task_id}, 耗时: {execution_time:.2f}秒")
+
+            # 内层状态向上传播 (R8): degraded/failed/service_unavailable 等
+            # 非 completed 内层结果不得外层报 COMPLETED、不得计成功。
+            inner_status = result.get("status") if isinstance(result, dict) else None
+            inner_error = result.get("error") if isinstance(result, dict) else None
+            not_saved = isinstance(result, dict) and result.get("saved_to_db") is False
+            if inner_error or not_saved or (
+                    inner_status is not None and inner_status != "completed"):
+                error_msg = str(inner_error or (
+                    "saved_to_db=False" if not_saved
+                    else f"inner status: {inner_status}"))
+                task_result = TaskResult(
+                    task_id=task_id,
+                    status=TaskStatus.FAILED,
+                    result=result if isinstance(result, dict) else None,
+                    error=error_msg,
+                    started_at=started_at,
+                    completed_at=completed_at,
+                    execution_time=execution_time
+                )
+                self.total_failed += 1
+                logger.warning(f"任务内层未成功: {task_id}, {error_msg}")
+            else:
+                task_result = TaskResult(
+                    task_id=task_id,
+                    status=TaskStatus.COMPLETED,
+                    result=result,
+                    started_at=started_at,
+                    completed_at=completed_at,
+                    execution_time=execution_time
+                )
+                self.total_executed += 1
+                self.total_time += execution_time
+                logger.info(f"任务完成: {task_id}, 耗时: {execution_time:.2f}秒")
             
         except asyncio.TimeoutError:
             completed_at = datetime.now()
@@ -207,8 +316,16 @@ class TaskExecutor:
         
         finally:
             # 清理运行中的任务
+            self.queued_tasks.pop(task_id, None)
+            self._pending_items.pop(task_id, None)
             if task_id in self.running_tasks:
                 del self.running_tasks[task_id]
+            if 'task_result' not in locals():  # CancelledError 等未落终态路径
+                task_result = TaskResult(
+                    task_id=task_id, status=TaskStatus.CANCELLED,
+                    error="cancelled", started_at=started_at,
+                    completed_at=datetime.now(),
+                    execution_time=(datetime.now() - started_at).total_seconds())
             
             # 保存已完成的任务（限制数量）
             self.completed_tasks[task_id] = task_result
@@ -236,7 +353,13 @@ class TaskExecutor:
         return await self.submit_task(task_id, task_type, task_data, priority, timeout)
     
     async def _execute_data_import(self, task_id: str, task_data: Dict[str, Any]) -> Dict[str, Any]:
-        """执行数据导入任务"""
+        """数据导入: 同步 provider 循环放线程, 不阻塞事件循环
+        (旧实现 async 里同步逐股拉取, 健康检查/其他任务全卡)。
+        超时由上层 wait_for 截止等待; 线程本身不可强杀。"""
+        return await asyncio.to_thread(
+            self._execute_data_import_sync, task_id, task_data)
+
+    def _execute_data_import_sync(self, task_id: str, task_data: Dict[str, Any]) -> Dict[str, Any]:
         symbols = task_data.get("symbols", [])
         data_source = task_data.get("data_source", "tongdaxin")
         start_date = task_data.get("start_date")
@@ -256,6 +379,7 @@ class TaskExecutor:
             
             imported_count = 0
             total_records = 0
+            failed_symbols = []
             all_kdata_list = []
             
             for symbol in symbols:
@@ -269,7 +393,9 @@ class TaskExecutor:
                         data_source=data_source
                     )
                     
-                    if not kdata.empty:
+                    if kdata is None or kdata.empty:
+                        failed_symbols.append(symbol)
+                    else:
                         # 添加symbol列
                         kdata_with_meta = kdata.copy()
                         kdata_with_meta['symbol'] = symbol
@@ -287,6 +413,7 @@ class TaskExecutor:
                         logger.debug(f"导入 {symbol}: {len(kdata)}条记录")
                 
                 except Exception as e:
+                    failed_symbols.append(symbol)
                     logger.warning(f"导入{symbol}失败: {e}")
             
             # 关键：返回数据给主系统（由主系统统一保存）
@@ -300,13 +427,24 @@ class TaskExecutor:
                 serializable_data = combined_data.to_dict('records')
                 logger.info(f"准备返回{len(serializable_data)}条记录给主系统保存")
             
+            # 无一导入成功=failed; 部分失败=degraded (外层传播为 FAILED,
+            # 但 kdata 仍随结果返回供主系统保存已到手部分)。
+            if not symbols or imported_count == 0:
+                inner_status = "failed"
+            elif failed_symbols:
+                inner_status = "degraded"
+            else:
+                inner_status = "completed"
             return {
                 "task_type": "data_import",
                 "symbols_count": len(symbols),
                 "imported_count": imported_count,
+                "failed_count": len(failed_symbols),
+                "failed_symbols": failed_symbols[:100],
                 "total_records": total_records,
                 "data_source": data_source,
-                "status": "completed",
+                "status": inner_status,
+                **({"error": "no symbols imported"} if inner_status == "failed" else {}),
                 # 返回实际数据，由主系统保存
                 "kdata": serializable_data,
                 "first_symbol": symbols[0] if symbols else None
@@ -444,6 +582,15 @@ class TaskExecutor:
                 completed_at=None,
                 execution_time=(datetime.now() - info["started_at"]).total_seconds()
             )
+        elif task_id in self.queued_tasks:
+            info = self.queued_tasks[task_id]
+            return TaskResult(
+                task_id=task_id,
+                status=TaskStatus.PENDING,
+                started_at=None,
+                completed_at=None,
+                execution_time=0.0
+            )
         elif task_id in self.completed_tasks:
             return self.completed_tasks[task_id]
         else:
@@ -459,6 +606,8 @@ class TaskExecutor:
             "average_time": self.total_time / self.total_executed
                           if self.total_executed > 0 else 0.0,
             "active_tasks": len(self.running_tasks),
+            "queued_tasks": len(self.queued_tasks),
+            "pending_tasks": len(self.queued_tasks),
             "completed_tasks_cached": len(self.completed_tasks)
         }
 

@@ -314,6 +314,7 @@ class WebhookAlertChannel(ExternalAlertChannel):
                             url=self.webhook_url,
                             json=payload,
                             headers=self.headers,
+                            allow_redirects=False,
                             timeout=aiohttp.ClientTimeout(total=self.timeout)
                         ) as response:
                             if response.status == 200:
@@ -405,6 +406,7 @@ class DingTalkAlertChannel(ExternalAlertChannel):
                 async with session.post(
                     self.webhook_url,
                     json=message,
+                    allow_redirects=False,
                     timeout=aiohttp.ClientTimeout(total=10)
                 ) as response:
                     if response.status == 200:

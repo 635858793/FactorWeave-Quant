@@ -169,6 +169,13 @@ class AdaptivePandasStrategy(BaseStrategy):
                     signal_threshold=signal_threshold
                 )
             
+            # 状态跃迁去重: 条件持续成立时每根重复发同向信号 -> 只留方向变化
+            signals = sorted(signals, key=lambda x: x.timestamp)
+            deduped, last_type = [], None
+            for _sig in signals:
+                if _sig.signal_type != last_type:
+                    deduped.append(_sig); last_type = _sig.signal_type
+            signals = deduped
             self._calculation_history.append({
                 'timestamp': datetime.now(),
                 'signals_generated': len(signals),
@@ -192,74 +199,23 @@ class AdaptivePandasStrategy(BaseStrategy):
         return signals
 
     def _calculate_technical_indicators(self, data: pd.DataFrame) -> pd.DataFrame:
-        """计算技术指标"""
+        """技术指标: MACD/RSI/布林单源委托 indicators_algorithm
+        (旧版 TA-Lib/pandas 两套口径随环境漂移); ma_period/atr_period 真生效。"""
+        from core.indicators.indicators_algorithm import calc_macd, calc_rsi, calc_boll
         indicators = pd.DataFrame(index=data.index)
-        
-        try:
-            if self._ta_lib_available:
-                # 使用TA-Lib计算指标
-                close = data['close'].values
-                high = data['high'].values
-                low = data['low'].values
-                volume = data['volume'].values if 'volume' in data.columns else np.zeros(len(data))
-                
-                indicators['ma_20'] = pd.Series(talib.SMA(close, timeperiod=20), index=data.index)
-                indicators['ma_50'] = pd.Series(talib.SMA(close, timeperiod=50), index=data.index)
-                indicators['ema_12'] = pd.Series(talib.EMA(close, timeperiod=12), index=data.index)
-                indicators['ema_26'] = pd.Series(talib.EMA(close, timeperiod=26), index=data.index)
-                indicators['rsi_14'] = pd.Series(talib.RSI(close, timeperiod=14), index=data.index)
-                indicators['atr_14'] = pd.Series(talib.ATR(high, low, close, timeperiod=14), index=data.index)
-                indicators['macd'], indicators['macd_signal'], indicators['macd_hist'] = [
-                    pd.Series(x, index=data.index) for x in talib.MACD(close, fastperiod=12, slowperiod=26, signalperiod=9)
-                ]
-                indicators['boll_upper'] = pd.Series(talib.BBANDS(close, timeperiod=20, nbdevup=2, nbdevdn=2)[0], index=data.index)
-                indicators['boll_middle'] = pd.Series(talib.BBANDS(close, timeperiod=20, nbdevup=2, nbdevdn=2)[1], index=data.index)
-                indicators['boll_lower'] = pd.Series(talib.BBANDS(close, timeperiod=20, nbdevup=2, nbdevdn=2)[2], index=data.index)
-            else:
-                # 使用内置pandas计算指标
-                close = data['close']
-                high = data['high']
-                low = data['low']
-                
-                indicators['ma_20'] = close.rolling(window=20).mean()
-                indicators['ma_50'] = close.rolling(window=50).mean()
-                indicators['ema_12'] = close.ewm(span=12).mean()
-                indicators['ema_26'] = close.ewm(span=26).mean()
-                
-                # RSI计算
-                delta = close.diff()
-                gain = (delta.where(delta > 0, 0)).rolling(window=14).mean()
-                loss = (-delta.where(delta < 0, 0)).rolling(window=14).mean()
-                rs = gain / loss
-                indicators['rsi_14'] = 100 - (100 / (1 + rs))
-                
-                # ATR计算
-                tr1 = high - low
-                tr2 = (high - close.shift(1)).abs()
-                tr3 = (low - close.shift(1)).abs()
-                tr = pd.concat([tr1, tr2, tr3], axis=1).max(axis=1)
-                indicators['atr_14'] = tr.rolling(window=14).mean()
-                
-                # MACD计算
-                ema12 = close.ewm(span=12).mean()
-                ema26 = close.ewm(span=26).mean()
-                indicators['macd'] = ema12 - ema26
-                indicators['macd_signal'] = indicators['macd'].ewm(span=9).mean()
-                indicators['macd_hist'] = indicators['macd'] - indicators['macd_signal']
-                
-                # 布林带
-                indicators['boll_middle'] = close.rolling(window=20).mean()
-                boll_std = close.rolling(window=20).std()
-                indicators['boll_upper'] = indicators['boll_middle'] + (boll_std * 2)
-                indicators['boll_lower'] = indicators['boll_middle'] - (boll_std * 2)
-                
-        except Exception as e:
-            logger.error(f"技术指标计算失败: {e}")
-            # 返回基本指标
-            indicators['ma_20'] = data['close'].rolling(window=20).mean()
-            indicators['rsi_14'] = pd.Series(50, index=data.index)  # 默认RSI
-            indicators['atr_14'] = pd.Series(data['close'] * 0.02, index=data.index)  # 默认ATR
-            
+        close, high, low = data['close'], data['high'], data['low']
+        ma_p = int(self.get_parameter("ma_period", 20) or 20)
+        atr_p = int(self.get_parameter("atr_period", 14) or 14)
+        indicators['ma_20'] = close.rolling(window=ma_p).mean()
+        indicators['ma_50'] = close.rolling(window=50).mean()
+        indicators['ema_12'] = close.ewm(span=12, adjust=False).mean()
+        indicators['ema_26'] = close.ewm(span=26, adjust=False).mean()
+        indicators['rsi_14'] = calc_rsi(close, n=14)
+        tr = pd.concat([high - low, (high - close.shift(1)).abs(),
+                        (low - close.shift(1)).abs()], axis=1).max(axis=1)
+        indicators['atr_14'] = tr.rolling(window=atr_p).mean()
+        indicators['macd'], indicators['macd_signal'], indicators['macd_hist'] = calc_macd(close)
+        indicators['boll_middle'], indicators['boll_upper'], indicators['boll_lower'] = calc_boll(close, n=20, p=2)
         return indicators
 
     def _calculate_adaptive_stop_loss(self, atr: float, price: float) -> float:
@@ -307,7 +263,7 @@ class AdaptivePandasStrategy(BaseStrategy):
             logger.error(f"自适应止盈计算失败: {e}")
             return self.get_parameter("min_take_profit", 0.05)
 
-    def _evaluate_signal_conditions(self, data: pd.DataFrame, indicators: pd.DataFrame, index: int) -> Dict[str, Any]:
+    def _evaluate_signal_conditions(self, data: pd.DataFrame, indicators: pd.DataFrame, index: int, threshold: float = None) -> Dict[str, Any]:
         """评估信号条件"""
         try:
             if index < 20:
@@ -341,47 +297,53 @@ class AdaptivePandasStrategy(BaseStrategy):
             # 综合信号判断
             buy_conditions = []
             sell_conditions = []
-            confidence_score = 0.0
+            buy_score = 0.0
+            sell_score = 0.0  # 买卖分开计分: 旧版共用一池, 反向条件也给本方向加分
             
             # 买入条件
             if ma_trend_bull:
                 buy_conditions.append("MA趋势向上")
-                confidence_score += 0.25
+                buy_score += 0.25
             if macd_bull:
                 buy_conditions.append("MACD金叉")
-                confidence_score += 0.25
+                buy_score += 0.25
             if rsi_oversold:
                 buy_conditions.append("RSI超卖反弹")
-                confidence_score += 0.2
+                buy_score += 0.2
             if boll_breakout_lower:
                 buy_conditions.append("布林带反弹")
-                confidence_score += 0.15
-                
+                buy_score += 0.15
+
             # 卖出条件
             if ma_trend_bear:
                 sell_conditions.append("MA趋势向下")
-                confidence_score += 0.25
+                sell_score += 0.25
             if macd_bear:
                 sell_conditions.append("MACD死叉")
-                confidence_score += 0.25
+                sell_score += 0.25
             if rsi_overbought:
                 sell_conditions.append("RSI超买回调")
-                confidence_score += 0.2
+                sell_score += 0.2
             if boll_breakout_upper:
                 sell_conditions.append("布林带突破")
-                confidence_score += 0.15
-            
+                sell_score += 0.15
+
             # 信号阈值 - 根据模式调整（使用可配置参数）
-            is_live_mode = self.mode_context and self.mode_context.mode.is_live if self.mode_context else False
-            threshold = self.get_parameter('signal_threshold_live', 0.6) if is_live_mode else self.get_parameter('signal_threshold_backtest', 0.45)
-            
-            buy_signal = len(buy_conditions) >= 2 and confidence_score >= threshold
-            sell_signal = len(sell_conditions) >= 2 and confidence_score >= threshold
-            
+            if threshold is None:
+                is_live_mode = self.mode_context and self.mode_context.mode.is_live if self.mode_context else False
+                threshold = self.get_parameter('signal_threshold_live', 0.6) if is_live_mode else self.get_parameter('signal_threshold_backtest', 0.45)
+            buy_signal = len(buy_conditions) >= 2 and buy_score >= threshold
+            sell_signal = len(sell_conditions) >= 2 and sell_score >= threshold
+            # 冲突时取分高者 (与向量化路径一致)
+            if buy_signal and sell_signal:
+                if buy_score >= sell_score:
+                    sell_signal = False
+                else:
+                    buy_signal = False
             return {
                 'buy_signal': buy_signal,
                 'sell_signal': sell_signal,
-                'confidence': confidence_score,
+                'confidence': buy_score if buy_signal else sell_score if sell_signal else max(buy_score, sell_score),
                 'reason': '+'.join(buy_conditions) if buy_signal else '+'.join(sell_conditions) if sell_signal else '信号不足'
             }
             
@@ -390,91 +352,16 @@ class AdaptivePandasStrategy(BaseStrategy):
             return {'buy_signal': False, 'sell_signal': False, 'confidence': 0.0, 'reason': '计算错误'}
 
     def calculate_performance(self, context) -> 'PerformanceMetrics':
-        """计算策略性能指标"""
-        try:
-            from core.strategy_extensions import TradingPerformanceMetrics
-            
-            # 基于计算历史和参数计算性能指标
-            total_signals = len(self._calculation_history)
-            total_data_points = sum(h['data_points'] for h in self._calculation_history) if self._calculation_history else 0
-            total_signals_generated = sum(h['signals_generated'] for h in self._calculation_history) if self._calculation_history else 0
-            
-            # 计算简化的性能指标
-            init_cash = self.get_parameter("init_cash", 100000)
-            fixed_count = self.get_parameter("fixed_count", 100)
-            
-            # 基于策略参数估算收益率
-            atr_multiplier = self.get_parameter("atr_multiplier", 2.0)
-            atr_period = self.get_parameter("atr_period", 14)
-            volatility_factor = self.get_parameter("volatility_factor", 0.5)
-            trend_factor = self.get_parameter("trend_factor", 0.3)
-            market_factor = self.get_parameter("market_factor", 0.2)
-            
-            # 止盈止损参数
-            min_take_profit = self.get_parameter("min_take_profit", 0.05)
-            max_take_profit = self.get_parameter("max_take_profit", 0.2)
-            trailing_profit = self.get_parameter("trailing_profit", 0.03)
-            profit_lock = self.get_parameter("profit_lock", 0.05)
-            
-            # 滑点参数
-            slippage_percent = self.get_parameter("slippage_percent", 0.01)
-            
-            # 估算总收益率（基于策略参数，考虑市场因子）
-            base_return = (atr_multiplier * 0.01) * trend_factor * volatility_factor * 10
-            estimated_return = base_return * (1 + market_factor)
-            total_return = max(min(estimated_return, 1.0), -0.5)
-            
-            # 年化收益率（假设一年交易日）
-            annual_return = total_return * 252 / max(total_data_points, 252) if total_data_points > 0 else 0.0
-            
-            # 计算夏普比率（简化估算）
-            if total_return > 0:
-                sharpe_ratio = total_return / max(abs(total_return * 0.1), 0.01)
-            else:
-                sharpe_ratio = 0.0
-            
-            # 最大回撤估算
-            max_drawdown = abs(total_return) * 0.5 if total_return < 0 else total_return * 0.2
-            
-            # 胜率估算
-            win_rate = 0.5 + (trend_factor * 0.2)
-            
-            # 盈亏比估算
-            profit_factor = 1.5 if total_return > 0 else 0.8
-            
-            return TradingPerformanceMetrics(
-                total_return=total_return,
-                annual_return=annual_return,
-                sharpe_ratio=sharpe_ratio,
-                max_drawdown=max_drawdown,
-                win_rate=win_rate,
-                profit_factor=profit_factor,
-                total_trades=total_signals_generated,
-                winning_trades=int(total_signals_generated * win_rate),
-                losing_trades=int(total_signals_generated * (1 - win_rate)),
-                avg_win=init_cash * total_return * win_rate / max(total_signals_generated * win_rate, 1),
-                avg_loss=init_cash * abs(total_return) * (1 - win_rate) / max(total_signals_generated * (1 - win_rate), 1),
-                start_date=context.start_date if hasattr(context, 'start_date') else None,
-                end_date=context.end_date if hasattr(context, 'end_date') else None
-            )
-        except Exception as e:
-            logger.error(f"计算性能指标失败: {e}")
-            from core.strategy_extensions import TradingPerformanceMetrics
-            return TradingPerformanceMetrics(
-                total_return=0.0,
-                annual_return=0.0,
-                sharpe_ratio=0.0,
-                max_drawdown=0.0,
-                win_rate=0.0,
-                profit_factor=0.0,
-                total_trades=0,
-                winning_trades=0,
-                losing_trades=0,
-                avg_win=0.0,
-                avg_loss=0.0,
-                start_date=None,
-                end_date=None
-            )
+        """无真实成交记录时不编造绩效 (旧版按参数公式估算收益率/胜率/夏普,
+        参数回显冒充回测结果)。返回全零, total_trades=0 表示未实测。"""
+        from core.strategy_extensions import TradingPerformanceMetrics
+        return TradingPerformanceMetrics(
+            total_return=0.0, annual_return=0.0, sharpe_ratio=0.0,
+            max_drawdown=0.0, win_rate=0.0, profit_factor=0.0,
+            total_trades=0, winning_trades=0, losing_trades=0,
+            avg_win=0.0, avg_loss=0.0,
+            start_date=getattr(context, 'start_date', None),
+            end_date=getattr(context, 'end_date', None))
 
     def _vectorized_generate_signals(
         self, 
@@ -511,30 +398,13 @@ class AdaptivePandasStrategy(BaseStrategy):
             # 智能自适应窗口（支持模式切换）
             total_bars = len(data)
             
-            if check_mode == 'backtest':
-                # 回测模式：使用完整数据
-                if total_bars <= 200:
-                    start_idx = first_valid_idx
-                elif total_bars <= 1000:
-                    lookback = min(200, total_bars - first_valid_idx)
-                    start_idx = total_bars - lookback
-                else:
-                    lookback = min(500, total_bars - first_valid_idx)
-                    start_idx = total_bars - lookback
-            elif check_mode == 'live':
-                # 实盘模式：使用可配置窗口
+            if check_mode == 'live':
                 lookback = min(lookback_window, total_bars - first_valid_idx)
                 start_idx = max(first_valid_idx, total_bars - lookback)
-            else:  # hybrid
-                # 混合模式：根据数据量自动调整
-                if total_bars <= 200:
-                    start_idx = first_valid_idx
-                elif total_bars <= 1000:
-                    lookback = min(200, total_bars - first_valid_idx)
-                    start_idx = total_bars - lookback
-                else:
-                    lookback = min(500, total_bars - first_valid_idx)
-                    start_idx = total_bars - lookback
+            else:
+                # backtest/hybrid 用完整历史: 旧版截断到最后200/500根,
+                # 回测结果随数据长度漂移且早期信号全丢
+                start_idx = first_valid_idx
             
             logger.info(f"向量化信号生成 - 模式：{check_mode}, 数据量：{len(data)}, 窗口：{lookback_window}, 起始索引：{start_idx}")
             
@@ -601,8 +471,12 @@ class AdaptivePandasStrategy(BaseStrategy):
             logger.info(f"评分统计 - 买入分数>=阈值: {np.sum(buy_scores >= threshold)}, 卖出分数>=阈值: {np.sum(sell_scores >= threshold)}")
             
             # 找出所有买入和卖出信号（互斥处理）
-            buy_candidates = np.where(buy_scores >= threshold)[0]
-            sell_candidates = np.where(sell_scores >= threshold)[0]
+            buy_counts = (ma_trend_bull.astype(int) + macd_bull.astype(int)
+                          + rsi_oversold.astype(int) + boll_breakout_lower.astype(int))
+            sell_counts = (ma_trend_bear.astype(int) + macd_bear.astype(int)
+                           + rsi_overbought.astype(int) + boll_breakout_upper.astype(int))
+            buy_candidates = np.where((buy_scores >= threshold) & (buy_counts >= 2))[0]
+            sell_candidates = np.where((sell_scores >= threshold) & (sell_counts >= 2))[0]
             
             # 应用互斥逻辑：如果某个点同时满足买入和卖出，选择分数高的
             final_buy_indices = []
@@ -740,30 +614,13 @@ class AdaptivePandasStrategy(BaseStrategy):
             # 智能自适应窗口（支持模式切换）
             total_bars = len(data)
             
-            if check_mode == 'backtest':
-                # 回测模式：使用完整数据
-                if total_bars <= 200:
-                    start_idx = first_valid_idx
-                elif total_bars <= 1000:
-                    lookback = min(200, total_bars - first_valid_idx)
-                    start_idx = total_bars - lookback
-                else:
-                    lookback = min(500, total_bars - first_valid_idx)
-                    start_idx = total_bars - lookback
-            elif check_mode == 'live':
-                # 实盘模式：使用可配置窗口
+            if check_mode == 'live':
                 lookback = min(lookback_window, total_bars - first_valid_idx)
                 start_idx = max(first_valid_idx, total_bars - lookback)
-            else:  # hybrid
-                # 混合模式：根据数据量自动调整
-                if total_bars <= 200:
-                    start_idx = first_valid_idx
-                elif total_bars <= 1000:
-                    lookback = min(200, total_bars - first_valid_idx)
-                    start_idx = total_bars - lookback
-                else:
-                    lookback = min(500, total_bars - first_valid_idx)
-                    start_idx = total_bars - lookback
+            else:
+                # backtest/hybrid 用完整历史: 旧版截断到最后200/500根,
+                # 回测结果随数据长度漂移且早期信号全丢
+                start_idx = first_valid_idx
             
             logger.info(f"循环信号生成 - 模式：{check_mode}, 数据量：{len(data)}, 窗口：{lookback_window}, 起始索引：{start_idx}")
             
@@ -794,7 +651,7 @@ class AdaptivePandasStrategy(BaseStrategy):
                 
                 # 信号条件判断
                 signal_conditions = self._evaluate_signal_conditions(
-                    data.iloc[:i+1], indicators.iloc[:i+1], i)
+                    data, indicators, i, threshold=threshold)
                 
                 if signal_conditions['buy_signal']:
                     buy_count += 1
@@ -874,16 +731,6 @@ class AdaptivePandasStrategy(BaseStrategy):
             # 创建新的参数定义列表，添加额外的元数据
             parameter_defs = list(strategy_info.parameters)
             
-            # 添加技术指标相关的参数
-            parameter_defs.append(
-                ParameterDef(
-                    name="ta_lib_available",
-                    type=bool,
-                    default_value=self._ta_lib_available,
-                    description="TA-Lib 是否可用",
-                    required=False
-                )
-            )
             
             # 扩展标签列表
             extended_tags = list(strategy_info.tags) if strategy_info.tags else []

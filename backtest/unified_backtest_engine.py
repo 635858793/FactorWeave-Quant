@@ -210,24 +210,65 @@ class UnifiedBacktestEngine:
                  backtest_level: BacktestLevel = BacktestLevel.PROFESSIONAL,
                  mode_context: Optional[ModeContext] = None,
                  risk_management_level: RiskManagementLevel = RiskManagementLevel.PROFESSIONAL,
-                 use_vectorized_engine: bool = True,
+                 use_vectorized_engine: bool = False,
                  auto_select_engine: bool = True,
-                 execution_model: str = 'fixed'):
+                 execution_model: str = 'fixed',
+                 enforce_risk_limits: bool = True,
+                 signal_semantics: str = 'state',
+                 pending_expiry_bars: int = 5,
+                 max_participation_rate: Optional[float] = None):
         """
         初始化统一回测引擎
 
         Args:
             backtest_level: 回测级别
             risk_management_level: 风险管理级别
-            use_vectorized_engine: 是否使用向量化引擎（提升3-5倍性能）
+            use_vectorized_engine: 是否使用向量化引擎。默认 False:
+                向量化 JIT 核没有 RiskManager 状态(回撤/pending 复检/
+                event 过期), 默认走标准引擎保证风控真执行; 向量化只在
+                调用方显式 enforce_risk_limits=False 时启用并在结果中
+                降级标注, 不再静默绕过风控换速度。
             auto_select_engine: 是否自动选择最优引擎
-            execution_model: 成交模型 ('fixed', 'vwap', 'random')
+            execution_model: 成交模型 ('fixed', 'typical_price'/'vwap'(旧名),
+                'random')
+            enforce_risk_limits: 执行 RiskManager 最大总仓/单股/回撤限制
+                (开仓金额按上限缩仓并标注); False 为调用方显式关闭,
+                结果 risk_enforcement='disabled_by_caller'。
+            signal_semantics: 'state'(持续状态意图, 默认兼容旧行为) 或
+                'event'(一次性事件, 被风控/门控拒绝进 pending 并过期)。
+            pending_expiry_bars: event 型 pending 最多顺延的执行 bar 数。
+            max_participation_rate: 成交量参与率上限 (0,1]; None 时
+                typical_price 模型默认 0.10, 其他模型不设限。
         """
+        if signal_semantics not in ('state', 'event'):
+            raise ValueError(
+                f"signal_semantics must be state/event: {signal_semantics!r}")
+        if isinstance(pending_expiry_bars, bool) or \
+                int(pending_expiry_bars) != pending_expiry_bars or \
+                pending_expiry_bars <= 0:
+            raise ValueError(
+                f"pending_expiry_bars must be positive int: "
+                f"{pending_expiry_bars!r}")
+        if max_participation_rate is not None and not (
+                0.0 < float(max_participation_rate) <= 1.0):
+            raise ValueError(
+                f"max_participation_rate must be in (0,1]: "
+                f"{max_participation_rate!r}")
         self.backtest_level = backtest_level
         self.risk_management_level = risk_management_level
         self.use_vectorized_engine = use_vectorized_engine
         self.auto_select_engine = auto_select_engine
         self._execution_model = execution_model
+        self.enforce_risk_limits = enforce_risk_limits
+        self.signal_semantics = signal_semantics
+        self.pending_expiry_bars = int(pending_expiry_bars)
+        self.max_participation_rate = max_participation_rate
+        # per-run resolved settings (run_backtest overrides)
+        self._signal_semantics = signal_semantics
+        self._pending_expiry_bars = int(pending_expiry_bars)
+        self._enforce_risk_limits = enforce_risk_limits
+        self._max_participation_rate = max_participation_rate
+        self._risk_stats = {}
         self.logger = logger
 
         # 模式上下文
@@ -243,15 +284,23 @@ class UnifiedBacktestEngine:
         # 根据级别配置参数
         self._configure_settings()
 
-        # 初始化风险管理器
+        # 初始化风险管理器: 失败 fail-closed(拒绝开仓并标注),
+        # 绝不静默跳过风控继续开仓。
         self.risk_manager = None
+        self._risk_init_failed = False
+        self._risk_init_error = None
         try:
-            self.risk_manager = RiskManager()
-            self.risk_manager.initialize()
+            _rmgr = RiskManager()
+            if _rmgr.initialize() is False:
+                raise RuntimeError("RiskManager.initialize() returned False")
+            self.risk_manager = _rmgr
             self.logger.info("风险管理器初始化成功")
         except Exception as e:
-            self.logger.warning(f"风险管理器初始化失败，将跳过风险检查: {e}")
+            self.logger.error(
+                f"风险管理器初始化失败, 风控 fail-closed(拒绝开仓): {e}")
             self.risk_manager = None
+            self._risk_init_failed = True
+            self._risk_init_error = str(e)
 
         # 初始化所有优化引擎
         self.vectorized_engine = None
@@ -334,7 +383,11 @@ class UnifiedBacktestEngine:
                      stamp_tax_pct: float = None,
                      transfer_fee_pct: float = None,
                      allow_short: bool = None,
-                     cost_model=None) -> Dict[str, Any]:
+                     cost_model=None,
+                     signal_semantics: str = None,
+                     pending_expiry_bars: int = None,
+                     enforce_risk_limits: bool = None,
+                     max_participation_rate: float = None) -> Dict[str, Any]:
         """
         运行统一回测
 
@@ -352,9 +405,18 @@ class UnifiedBacktestEngine:
             max_holding_periods: 最大持有期
             enable_compound: 是否启用复利
             benchmark_data: 基准数据
-            execution_model: 成交模型 ('fixed', 'vwap', 'random')
+            execution_model: 成交模型 ('fixed', 'typical_price'/'vwap'(旧名),
+                'random'); 'vwap' 是无日内量价数据的典型价近似, 不是真 VWAP。
             progress_callback: 进度回调函数，签名：callback(bar_index, total_bars, current_result)
             mode_context: 交易模式上下文（可选）
+            signal_semantics: 'state'/'event', None 用引擎默认('state' 兼容)。
+                event 型信号被风控/涨跌停/停牌/T+1 拒绝时进 pending,
+                pending_expiry_bars 个执行 bar 内重试, 过期作废。
+            enforce_risk_limits: None 用引擎默认(True)。True 时开仓执行
+                RiskManager 最大总仓/单股(缩仓到上限)与回撤(拒绝开仓),
+                RiskManager 不可用则 fail-closed 拒绝开仓。
+            max_participation_rate: 量参与率上限; None 时 typical_price
+                模型默认 0.10, 其他模型不限。
 
         Returns:
             包含回测结果的 Dict
@@ -372,10 +434,47 @@ class UnifiedBacktestEngine:
         if not _math.isfinite(float(initial_capital)) or initial_capital <= 0:
             raise ValueError(
                 f"initial_capital must be finite > 0: {initial_capital!r}")
-        if execution_model not in ('fixed', 'vwap', 'random'):
+        if execution_model not in ('fixed', 'vwap', 'typical_price', 'random'):
             raise ValueError(
-                f"execution_model must be fixed/vwap/random: "
+                f"execution_model must be fixed/typical_price/vwap/random: "
                 f"{execution_model!r}")
+        _semantics = signal_semantics or getattr(
+            self, 'signal_semantics', 'state')
+        if _semantics not in ('state', 'event'):
+            raise ValueError(
+                f"signal_semantics must be state/event: {_semantics!r}")
+        _expiry = (pending_expiry_bars if pending_expiry_bars is not None
+                   else getattr(self, 'pending_expiry_bars', 5))
+        if isinstance(_expiry, bool) or int(_expiry) != _expiry or _expiry <= 0:
+            raise ValueError(
+                f"pending_expiry_bars must be positive int: {_expiry!r}")
+        _enforce = (enforce_risk_limits if enforce_risk_limits is not None
+                    else getattr(self, 'enforce_risk_limits', True))
+        _participation = (max_participation_rate
+                          if max_participation_rate is not None
+                          else getattr(self, 'max_participation_rate', None))
+        if _participation is None and execution_model in (
+                'vwap', 'typical_price'):
+            _participation = 0.10
+        if _participation is not None and (
+                isinstance(_participation, bool)
+                or not _math.isfinite(float(_participation))
+                or not (0.0 < float(_participation) <= 1.0)):
+            raise ValueError(
+                f"max_participation_rate must be in (0,1]: "
+                f"{_participation!r}")
+        self._signal_semantics = _semantics
+        self._pending_expiry_bars = int(_expiry)
+        self._enforce_risk_limits = bool(_enforce)
+        self._max_participation_rate = (
+            float(_participation) if _participation is not None else None)
+        self._volume_unknown = False
+        self._risk_stats = {
+            'risk_checks': 0, 'risk_blocked_opens': 0,
+            'risk_capped_opens': 0, 'fail_closed_blocks': 0,
+            'pending_set': 0, 'pending_expired': 0,
+            'participation_capped_fills': 0, 'partial_closes': 0,
+        }
         for _n,_v in (('stop_loss_pct',stop_loss_pct),('take_profit_pct',take_profit_pct)):
             if _v is not None and (isinstance(_v,bool) or not _math.isfinite(float(_v)) or float(_v)<=0):
                 raise ValueError(f"{_n} must be >0 or None: {_v!r}")
@@ -404,6 +503,19 @@ class UnifiedBacktestEngine:
         self._adj_warning = None
         self._backtest_warnings = [
             "成交时点: 信号于t日收盘形成、t+1日收盘成交; 止损/止盈仅按收盘价判定"]
+        if execution_model in ('vwap', 'typical_price'):
+            self._backtest_warnings.append(
+                "typical_price 模型: 无日内量价数据, 用前日高低+基准价的"
+                "典型价近似(非真VWAP); 折价取不利侧+全额滑点, "
+                f"参与率上限={self._max_participation_rate}")
+        if not self._enforce_risk_limits:
+            self._backtest_warnings.append(
+                "风控已被调用方显式关闭(enforce_risk_limits=False): "
+                "RiskManager 最大总仓/单股/回撤限制未执行")
+        elif getattr(self, 'risk_manager', None) is None:
+            self._backtest_warnings.append(
+                "RiskManager 不可用(初始化失败): fail-closed, "
+                "拒绝一切开仓(不静默跳过风控)")
         try:
             _adjs = ({str(x).lower() for x in data['adj_type'].dropna().unique()}
                      if 'adj_type' in data.columns else set())
@@ -481,6 +593,24 @@ class UnifiedBacktestEngine:
                     f"向量化引擎不支持 execution_model={execution_model} / "
                     f"enable_compound={enable_compound}, 改用标准引擎(不静默忽略)")
                 selected_engine = "standard"
+            # 风控/语义降级路由: 向量化 JIT 核无 RiskManager 状态
+            # (回撤峰值、pending 执行日复检、event 过期、参与率),
+            # 风控开启或 event 语义时改标准引擎, 不静默绕过。
+            if selected_engine == "vectorized" and (
+                    self._enforce_risk_limits
+                    or self._signal_semantics == 'event'
+                    or self._max_participation_rate is not None):
+                _why = ("enforce_risk_limits=True" if self._enforce_risk_limits
+                        else f"signal_semantics={self._signal_semantics}"
+                        f"/participation={self._max_participation_rate}")
+                self.logger.warning(
+                    f"向量化核不执行 RiskManager/event pending/参与率"
+                    f"({_why}), 改用标准引擎(降级标注, 不绕风控)")
+                self._backtest_warnings.append(
+                    "已请求向量化引擎但因风控/event语义/参与率改标准引擎: "
+                    "向量化核无 RiskManager 状态")
+                selected_engine = "standard"
+            self._engine_used = selected_engine
 
             if selected_engine == "vectorized":
                 # 使用向量化引擎（JIT极速）
@@ -531,9 +661,43 @@ class UnifiedBacktestEngine:
                 'max_drawdown': self.metrics.max_drawdown if self.metrics is not None else 0,
                 'profit_factor': self.metrics.profit_factor if self.metrics is not None else 0,
                 'cost_model': cm.to_dict(),
+                'costs_included': True,
                 'warnings': list(getattr(self, '_backtest_warnings', [])),
                 'adjustment_warning': getattr(self, '_adj_warning', None),
                 'execution_timing': 'signal_t_close_execute_t_plus_1_close',
+                'engine_used': getattr(self, '_engine_used', 'standard'),
+                'execution_model': execution_model,
+                'execution_model_label': (
+                    'typical_price_model (legacy alias vwap, '
+                    'not volume-weighted)'
+                    if execution_model in ('vwap', 'typical_price')
+                    else execution_model),
+                'signal_semantics': self._signal_semantics,
+                'pending_expiry_bars': (
+                    self._pending_expiry_bars
+                    if self._signal_semantics == 'event' else None),
+                'risk_enforcement': (
+                    'disabled_by_caller' if not self._enforce_risk_limits
+                    else 'fail_closed_risk_manager_unavailable'
+                    if getattr(self, 'risk_manager', None) is None
+                    else 'full'),
+                'risk_limits': (
+                    {'max_position_size': getattr(
+                        self.risk_manager, 'max_position_size', None),
+                     'max_single_position': getattr(
+                        self.risk_manager, 'max_single_position', None),
+                     'max_drawdown': getattr(
+                        self.risk_manager, 'max_drawdown', None)}
+                    if getattr(self, 'risk_manager', None) is not None
+                    else None),
+                'position_size_requested': float(position_size),
+                'risk_stats': dict(getattr(self, '_risk_stats', {})),
+                'max_participation_rate': self._max_participation_rate,
+                'participation_enforced': (
+                    self._max_participation_rate is not None
+                    and getattr(self, '_engine_used', 'standard')
+                    == 'standard'
+                    and not getattr(self, '_volume_unknown', False)),
             }
             
             # 添加风险指标到结果中
@@ -810,6 +974,7 @@ class UnifiedBacktestEngine:
         except Exception as e:
             self.logger.error(f"向量化回测失败: {e}")
             # 降级到标准引擎
+            self._engine_used = 'standard'
             self.logger.info("降级使用标准引擎")
             self.logger.warning("向量化降级标准引擎，保留止损/止盈/持有期参数")
             return self._run_core_backtest(
@@ -1014,24 +1179,10 @@ class UnifiedBacktestEngine:
             current_signal = signal_array[i-1] if i > 0 else 0.0
             current_date = date_index[i]
 
-            # 风险管理检查（StopLoss / PositionSizing）
-            if has_risk_manager and current_signal != 0 and trade_state['position'] == 0:
-                t_risk_start = time.perf_counter()
-                # R3: amount=equity*position_size vs default single cap 0.1
-                # silently blocked every buy when position_size>0.1.
-                # Cap requested amount at the risk limit instead of rejecting.
-                _cap = getattr(self.risk_manager, 'max_single_position', 1.0)
-                _amt = trade_state['current_equity'] * min(position_size, _cap)
-                risk_ok = self.risk_manager.check_trade(current_signal, current_price, trade_state['current_equity'], amount=_amt)
-                t_risk_total += time.perf_counter() - t_risk_start
-                risk_check_count += 1
-                if not risk_ok:
-                    risk_block_count += 1
-                    if trade_state['position'] != 0:
-                        trade_state['holding_periods'] += 1
-                    self._update_account_status_numpy(capital_array, equity_array, i, trade_state, current_price)
-                    position_array[i] = trade_state['position']
-                    continue
+            # 风控检查在 _process_trading_signals 内开仓点执行:
+            # 那里才知道 pending 顺延后的真实信号与实际开仓金额
+            # (旧实现在此送检 min(position_size,cap) 的假金额, 实际
+            # 开仓却按 position_size 全额, 且 pending 日不复检)。
 
             # 更新持有期（交易日）
             if trade_state['position'] != 0:
@@ -1055,12 +1206,16 @@ class UnifiedBacktestEngine:
             trade_state['_capital'] = trade_state['current_capital']
             self._update_account_status_numpy(capital_array, equity_array, i, trade_state, current_price)
             position_array[i] = trade_state['position']
+            trade_state['peak_equity'] = max(
+                trade_state.get('peak_equity', 0.0),
+                trade_state['current_equity'])
             if has_risk_manager:
                 # sync real holdings/peak so risk checks are not self-certifying
                 self.risk_manager.current_equity = trade_state['current_equity']
-                self.risk_manager.peak_equity = max(getattr(self.risk_manager,'peak_equity',0) or 0, trade_state['current_equity'])
+                self.risk_manager.peak_equity = trade_state['peak_equity']
                 if trade_state['position'] != 0:
-                    self.risk_manager.current_positions['backtest'] = {'amount': abs(trade_state['position']*current_price)}
+                    self.risk_manager.current_positions['backtest'] = {
+                        'amount': abs(trade_state['shares'] * current_price)}
                 else:
                     self.risk_manager.current_positions.pop('backtest', None)
 
@@ -1071,8 +1226,12 @@ class UnifiedBacktestEngine:
 
         t_loop = time.perf_counter() - t_loop_start
         self.logger.info(f"[回测循环] 完成 | 总耗时={t_loop:.4f}s | 步数={n_rows} | 平均每步={t_loop/n_rows*1000:.3f}ms")
-        if risk_check_count > 0:
-            self.logger.info(f"[风险管理] 检查次数={risk_check_count} | 阻止交易={risk_block_count} | 总耗时={t_risk_total:.4f}s | 平均={t_risk_total/risk_check_count*1000:.3f}ms")
+        _rs = getattr(self, '_risk_stats', {})
+        if _rs.get('risk_checks'):
+            self.logger.info(
+                f"[风险管理] 检查次数={_rs['risk_checks']} | "
+                f"阻止开仓={_rs.get('risk_blocked_opens', 0)} | "
+                f"缩仓开仓={_rs.get('risk_capped_opens', 0)}")
 
         # 向量化计算收益率（替换循环内逐笔计算，性能提升约15-25%）
         results['returns'] = results['equity'].pct_change().fillna(0.0)
@@ -1108,14 +1267,25 @@ class UnifiedBacktestEngine:
             'initial_capital': initial_capital,
             'current_capital': initial_capital,
             'current_equity': initial_capital,
+            'peak_equity': float(initial_capital),
             'shares': 0,
-            'entry_value': 0.0
+            'shares_opened': 0,
+            'entry_value': 0.0,
+            'entry_fees_total': 0.0,
+            'open_trade_idx': None,
+            'pending_signal': 0.0,
+            'pending_expires_bar': None,
+            'pending_reason': None,
         }
 
     def _check_exit_conditions(self, trade_state: Dict[str, Any], current_price: float,
                                stop_loss_pct: Optional[float], take_profit_pct: Optional[float],
                                max_holding_periods: Optional[int]) -> Tuple[bool, str]:
-        """检查退出条件"""
+        """检查退出条件. Stop/take semantics: triggered on this bar's
+        price_col (close) and filled the same bar at close±slippage.
+        Intraday gap-through-stop is not modelled; exit_reason is
+        labelled '(close)' so reports cannot present it as a real
+        intraday stop fill."""
         if trade_state['position'] == 0:
             return False, ''
 
@@ -1123,19 +1293,19 @@ class UnifiedBacktestEngine:
         if stop_loss_pct is not None:
             if (trade_state['position'] > 0 and
                     current_price <= trade_state['entry_price'] * (1 - stop_loss_pct)):
-                return True, 'Stop Loss'
+                return True, 'Stop Loss (close)'
             elif (trade_state['position'] < 0 and
                   current_price >= trade_state['entry_price'] * (1 + stop_loss_pct)):
-                return True, 'Stop Loss'
+                return True, 'Stop Loss (close)'
 
         # 止盈检查
         if take_profit_pct is not None:
             if (trade_state['position'] > 0 and
                     current_price >= trade_state['entry_price'] * (1 + take_profit_pct)):
-                return True, 'Take Profit'
+                return True, 'Take Profit (close)'
             elif (trade_state['position'] < 0 and
                   current_price <= trade_state['entry_price'] * (1 - take_profit_pct)):
-                return True, 'Take Profit'
+                return True, 'Take Profit (close)'
 
         # 最大持有期检查
         if max_holding_periods is not None and trade_state['holding_periods'] >= max_holding_periods:
@@ -1163,8 +1333,9 @@ class UnifiedBacktestEngine:
             slippage_pct = DEFAULT_COST_MODEL.slippage_pct
         execution_model = self._execution_model_cached
 
-        if execution_model == 'vwap':
-            px = self._calculate_vwap_price(results, i, base_price, is_buy, slippage_pct)
+        if execution_model in ('vwap', 'typical_price'):
+            px = self._calculate_typical_price(
+                results, i, base_price, is_buy, slippage_pct)
         elif execution_model == 'random':
             px = self._calculate_random_price(results, i, base_price, is_buy, slippage_pct)
         elif is_buy:
@@ -1189,23 +1360,17 @@ class UnifiedBacktestEngine:
         combined = '|'.join(str(a) for a in args)
         return int(hashlib.sha256(combined.encode()).hexdigest()[:16], 16)
 
-    def _calculate_vwap_price(self, results: pd.DataFrame, i: int,
-                              base_price: float, is_buy: bool,
-                              slippage_pct: float = None) -> float:
-        """
-        计算VWAP成交价格（成交量加权平均价格）
-        
-        基于前一日高低价和成交量模拟真实市场成交（避免look-ahead bias）
+    def _calculate_typical_price(self, results: pd.DataFrame, i: int,
+                                 base_price: float, is_buy: bool,
+                                 slippage_pct: float = None) -> float:
+        """典型价成交模型 (旧名 'vwap', 并非真 VWAP)。
 
-        Args:
-            results: 回测结果DataFrame
-            i: 当前索引
-            base_price: 基准价格
-            is_buy: 是否买入
-            slippage_pct: 滑点比例
-            
-        Returns:
-            float: VWAP成交价格
+        无日内量价数据时用前一日高/低与基准价的典型价近似。旧实现
+        双向折价 typical*(1-0.001*量因子) + 随机 +-0.2% + 滑点减半,
+        买入系统性便宜、期望成交价优于基准, 是乐观偏差。现改为:
+        冲击折价只取不利侧(买加价/卖减价)、滑点全额、去掉随机项,
+        且成交价不优于 fixed 模型(买 >= base*(1+slip),
+        卖 <= base*(1-slip))。量参与率上限在开/平仓计划中执行。
         """
         if slippage_pct is None:
             slippage_pct = DEFAULT_COST_MODEL.slippage_pct
@@ -1219,40 +1384,33 @@ class UnifiedBacktestEngine:
                 high = base_price * 1.02
                 low = base_price * 0.98
                 volume = 1000000
-            
             if pd.isna(high) or high <= 0:
                 high = base_price * 1.02
             if pd.isna(low) or low <= 0:
                 low = base_price * 0.98
             if pd.isna(volume) or volume <= 0:
                 volume = 1000000
-            
-            typical_price = (high + low + base_price) / 3.0
-            
-            volume_factor = min(volume / 10000000.0, 1.0)
-            vwap_price = typical_price * (1 - 0.001 * volume_factor)
-            
-            seed = self._deterministic_seed(i, results.index[i])
-            intraday_variation = random.Random(seed).uniform(-0.002, 0.002)
-            vwap_price *= (1 + intraday_variation)
-            
+            typical_price = (float(high) + float(low) + base_price) / 3.0
+            volume_factor = min(float(volume) / 10000000.0, 1.0)
+            impact = 0.001 * volume_factor  # 不利侧冲击, 不再双向折价
             if is_buy:
-                vwap_price *= (1 + slippage_pct * 0.5)
+                px = typical_price * (1 + impact + slippage_pct)
+                px = max(px, base_price * (1 + slippage_pct))
             else:
-                vwap_price *= (1 - slippage_pct * 0.5)
-            
-            self.logger.debug(f"VWAP成交价: 基准价={base_price:.2f}, VWAP={vwap_price:.2f}, "
-                            f"最高={high:.2f}, 最低={low:.2f}")
-            
-            return vwap_price
-            
+                px = typical_price * (1 - impact - slippage_pct)
+                px = min(px, base_price * (1 - slippage_pct))
+            self.logger.debug(
+                f"典型价成交: 基准={base_price:.2f}, 成交={px:.2f}, "
+                f"典型价={typical_price:.2f}")
+            return float(px)
         except Exception as e:
-            self.logger.warning(f"VWAP计算失败，使用固定价格: {e}")
-            if is_buy:
-                return base_price * (1 + slippage_pct)
-            else:
-                return base_price * (1 - slippage_pct)
-    
+            self.logger.warning(f"典型价计算失败, 使用固定价格: {e}")
+            return base_price * (1 + slippage_pct) if is_buy \
+                else base_price * (1 - slippage_pct)
+
+    # 兼容旧调用名: 语义已改为典型价模型, 不是真 VWAP。
+    _calculate_vwap_price = _calculate_typical_price
+
     def _calculate_random_price(self, results: pd.DataFrame, i: int,
                                 base_price: float, is_buy: bool,
                                 slippage_pct: float = None) -> float:
@@ -1304,6 +1462,46 @@ class UnifiedBacktestEngine:
             else:
                 return base_price * (1 - slippage_pct)
 
+    def _bar_date(self, results: pd.DataFrame, i: int):
+        for _c in ('date', 'trade_date', 'datetime'):
+            if _c in results.columns:
+                return results[_c].iloc[i]
+        return results.index[i]
+
+    def _limit_prices_at(self, results: pd.DataFrame, i: int):
+        """(limit_up, limit_down) for bar i or (None, None)."""
+        from core.quant_rules import limit_prices, parse_is_st
+        row = results.iloc[i]
+        prev_close = None
+        _has_prev_col = any(_c in results.columns
+                            for _c in ('prev_close', 'pre_close'))
+        for _c in ('prev_close', 'pre_close'):
+            if _c in results.columns and pd.notna(row.get(_c)):
+                prev_close = float(row[_c]); break
+        if prev_close is None and not _has_prev_col and i > 0 \
+                and 'close' in results.columns:
+            _pc = results['close'].iloc[i - 1]
+            prev_close = float(_pc) if pd.notna(_pc) else None
+        code = None
+        for _c in ('symbol', 'code', 'stock_code', 'ts_code'):
+            if _c in results.columns and pd.notna(row.get(_c)) \
+                    and str(row[_c]).strip():
+                code = str(row[_c]); break
+        if prev_close is None or prev_close <= 0:
+            return None, None
+        return limit_prices(prev_close, code or '600000',
+                            parse_is_st(row.get('is_st', False)))
+
+    def _exec_crosses_limit(self, results, i, exec_price, is_buy) -> bool:
+        """Slippage-adjusted exec price beyond the daily limit cannot
+        fill (queue at limit). Clamping to the limit price would
+        erase slippage and fabricate a limit-price fill; filling
+        beyond it is impossible. Caller blocks + pendings instead."""
+        up, down = self._limit_prices_at(results, i)
+        if is_buy:
+            return up is not None and exec_price > up + 1e-9
+        return down is not None and exec_price < down - 1e-9
+
     def _tradeability_at(self, results: pd.DataFrame, i: int,
                            price: float):
         """core.quant_rules.tradeability for bar i (Q9).
@@ -1344,6 +1542,143 @@ class UnifiedBacktestEngine:
         return tradeability(code or '600000', float(price), prev_close,
                             volume, row.get('tradestatus'), is_st)
 
+    # ---- pending / risk helpers -------------------------------------
+    def _set_pending(self, trade_state, signal, i, reason,
+                     expire=True):
+        """顺延意图。event 型带过期(pending_expiry_bars 个执行 bar
+        内重试); state 型保持旧的无过期携带(兼容)。止损等退出意图
+        expire=False: 条件每 bar 重触发, 不应过期消失。"""
+        trade_state['pending_signal'] = float(signal)
+        trade_state['pending_reason'] = reason
+        if expire and getattr(self, '_signal_semantics', 'state') == 'event':
+            # 保留原始过期点: 重试再被拒不续期, 否则永不过期。
+            if not trade_state.get('pending_expires_bar'):
+                trade_state['pending_expires_bar'] = (
+                    i + int(getattr(self, '_pending_expiry_bars', 5)))
+        else:
+            trade_state['pending_expires_bar'] = None
+        stats = getattr(self, '_risk_stats', None)
+        if stats is not None:
+            stats['pending_set'] = stats.get('pending_set', 0) + 1
+
+    @staticmethod
+    def _clear_pending(trade_state):
+        trade_state['pending_signal'] = 0.0
+        trade_state['pending_expires_bar'] = None
+        trade_state['pending_reason'] = None
+
+    def _participation_cap_shares(self, results, i):
+        """量参与率上限股数; 量未知/未设限返回 None(不设限, 结果标注)。"""
+        rate = getattr(self, '_max_participation_rate', None)
+        if rate is None or 'volume' not in results.columns or \
+                getattr(self, '_volume_unknown', False):
+            return None
+        vol = results['volume'].iloc[i]
+        if vol is None or not pd.notna(vol) or float(vol) <= 0:
+            return 0
+        return int(float(rate) * float(vol))
+
+    def _plan_open_position(self, results, i, trade_state, signal, price,
+                            enable_compound, position_size, cm):
+        """开仓计划: 实际股数/成交价/金额。风控送检金额与实际开仓
+        金额同源于此计划, 不再送检假金额。风控开启时预算先按
+        min(最大总仓, 单股上限)*权益缩仓(执行限制而非整单拒绝:
+        单股回测 position_size=1 是策略定义, 缩到上限并标注)。"""
+        is_buy = signal > 0
+        actual_price = self._calculate_execution_price(
+            results, i, price, is_buy, cm.slippage_pct)
+        equity = float(trade_state['current_capital'])  # flat: equity=cash
+        _base = (equity if enable_compound else
+                 min(trade_state.get('initial_capital', equity), equity))
+        budget = _base * position_size
+        risk_capped = False
+        if getattr(self, '_enforce_risk_limits', True) and \
+                getattr(self, 'risk_manager', None) is not None:
+            cap_frac = min(
+                float(getattr(self.risk_manager, 'max_position_size', 1.0)),
+                float(getattr(self.risk_manager, 'max_single_position', 1.0)))
+            if budget > cap_frac * equity:
+                budget = cap_frac * equity
+                risk_capped = True
+        if actual_price <= 0 or budget <= 0:
+            shares = 0
+        elif is_buy:
+            shares = int(budget / (actual_price * (
+                1.0 + cm.commission_pct + cm.transfer_fee_pct)))
+            if shares * actual_price * cm.commission_pct < cm.min_commission:
+                shares = int((budget - cm.min_commission) / (
+                    actual_price * (1.0 + cm.transfer_fee_pct))) \
+                    if budget > cm.min_commission else 0
+        else:
+            shares = int(budget / (actual_price * (
+                1.0 + cm.commission_pct + cm.stamp_tax_pct
+                + cm.transfer_fee_pct)))
+            if shares * actual_price * cm.commission_pct < cm.min_commission:
+                shares = int((budget - cm.min_commission) / (
+                    actual_price * (1.0 + cm.stamp_tax_pct
+                                    + cm.transfer_fee_pct))) \
+                    if budget > cm.min_commission else 0
+        shares = int(cm.round_down_lot(shares))
+        participation_capped = False
+        cap_shares = self._participation_cap_shares(results, i)
+        if cap_shares is not None and shares > cap_shares:
+            shares = int(cm.round_down_lot(cap_shares))
+            participation_capped = True
+        return {
+            'shares': shares, 'actual_price': float(actual_price),
+            'amount': shares * float(actual_price), 'budget': budget,
+            'equity': equity, 'risk_capped': risk_capped,
+            'participation_capped': participation_capped,
+        }
+
+    def _risk_gate_open(self, trade_state, signal, price, plan):
+        """开仓点风控: 最大总仓/单股(计划已缩仓, 此处按实际金额复核)
+        + 最大回撤 + RiskManager.check_trade(送检=实际开仓金额)。
+        返回 (ok, reason)。RiskManager 不可用且风控开启 -> fail-closed。"""
+        if not getattr(self, '_enforce_risk_limits', True):
+            return True, ''
+        stats = getattr(self, '_risk_stats', None)
+        if stats is not None:
+            stats['risk_checks'] = stats.get('risk_checks', 0) + 1
+        rm = getattr(self, 'risk_manager', None)
+        if rm is None:
+            if stats is not None:
+                stats['fail_closed_blocks'] = \
+                    stats.get('fail_closed_blocks', 0) + 1
+                stats['risk_blocked_opens'] = \
+                    stats.get('risk_blocked_opens', 0) + 1
+            return False, 'risk_manager_unavailable_fail_closed'
+        equity = plan['equity']
+        amount = plan['amount']
+        peak = max(float(trade_state.get('peak_equity', equity) or equity),
+                   equity)
+        # 同步真实状态, 不让 RiskManager 自证
+        rm.current_equity = equity
+        rm.peak_equity = peak
+        rm.current_positions = {}
+        max_dd = float(getattr(rm, 'max_drawdown', 1.0))
+        drawdown = (peak - equity) / peak if peak > 0 else 0.0
+        if drawdown >= max_dd:
+            if stats is not None:
+                stats['risk_blocked_opens'] = \
+                    stats.get('risk_blocked_opens', 0) + 1
+            return False, f'max_drawdown({drawdown:.2%}>={max_dd:.2%})'
+        cap_frac = min(
+            float(getattr(rm, 'max_position_size', 1.0)),
+            float(getattr(rm, 'max_single_position', 1.0)))
+        if equity <= 0 or amount > cap_frac * equity * (1 + 1e-9):
+            if stats is not None:
+                stats['risk_blocked_opens'] = \
+                    stats.get('risk_blocked_opens', 0) + 1
+            return False, 'position_limit'
+        # 送检金额 = 实际开仓金额 (shares*实际成交价)
+        if not rm.check_trade(signal, price, equity, amount=amount):
+            if stats is not None:
+                stats['risk_blocked_opens'] = \
+                    stats.get('risk_blocked_opens', 0) + 1
+            return False, 'risk_manager_check_trade'
+        return True, ''
+
     def _process_trading_signals(self, results: pd.DataFrame, i: int,
                                  trade_state: Dict[str, Any], signal: float,
                                  price: float, exit_triggered: bool, exit_reason: str,
@@ -1353,26 +1688,31 @@ class UnifiedBacktestEngine:
                                  transfer_fee_pct: float = None,
                                  allow_short: bool = None, cost_model=None):
         """处理交易信号. Costs from one CostModel; A-share short opening is
-        rejected unless allow_short (closing is never gated)."""
+        rejected unless allow_short (closing is never risk-gated).
+
+        信号语义: state=持续意图(兼容旧行为, pending 无过期携带);
+        event=一次性事件, 被风控/门控/T+1/参与率拒绝进 pending,
+        pending_expiry_bars 内每执行 bar 复检风控+门控, 过期作废,
+        新非零信号覆盖 pending。"""
         cm = resolve_cost_model(cost_model, commission_pct=commission_pct,
             slippage_pct=slippage_pct, min_commission=min_commission,
             stamp_tax_pct=stamp_tax_pct, transfer_fee_pct=transfer_fee_pct,
             allow_short=allow_short)
-        # Q9: standard engine had NO limit-up/down or suspension gate
-        # (the vectorized core had one): it happily bought sealed
-        # limit-ups and sold sealed limit-downs. Gate fills with the
-        # single-source core.quant_rules.tradeability. A blocked close
-        # is deferred to a later bar (market cannot fill it), which is
-        # distinct from a risk rule blocking an exit.
-        # R5: pending 携带(与向量核一致):被涨跌停/停牌/T+1挡住的一次性
-        # 信号不消失,下一根无新信号时重试;新非零信号覆盖;成交清除。
         _pending = trade_state.get('pending_signal', 0.0) or 0.0
+        _expires = trade_state.get('pending_expires_bar')
+        if _pending != 0 and _expires is not None and i > _expires:
+            self._clear_pending(trade_state)
+            _pending = 0.0
+            stats = getattr(self, '_risk_stats', None)
+            if stats is not None:
+                stats['pending_expired'] = \
+                    stats.get('pending_expired', 0) + 1
+            self.logger.debug(f"pending 事件过期作废: bar={i}")
         if signal == 0 and _pending != 0 and not exit_triggered:
             signal = _pending
         elif signal != 0:
-            # R6: a fresh nonzero signal supersedes any blocked pending
-            # intent (previously the stale buy executed bars later).
-            trade_state['pending_signal'] = 0.0
+            # fresh nonzero signal supersedes blocked pending intent
+            self._clear_pending(trade_state)
         _tb = self._tradeability_at(results, i, price)
         exited_this_bar = False
         _entry = trade_state.get('entry_date')
@@ -1383,30 +1723,83 @@ class UnifiedBacktestEngine:
         if (trade_state['position'] != 0 and not _same_day and
                 (signal == -trade_state['position'] or exit_triggered)):
             if _can_close:
-                self._execute_close_position(
+                _closed = self._execute_close_position(
                     results, i, trade_state, price, exit_reason or 'Signal',
                     cost_model=cm)
-                exited_this_bar = True
-                trade_state['pending_signal'] = 0.0
+                if _closed is True:
+                    exited_this_bar = True
+                    self._clear_pending(trade_state)
+                elif _closed == 'partial':
+                    # 参与率上限部分平仓: 剩余仓位顺延下一 bar 继续平
+                    self._set_pending(
+                        trade_state, -trade_state['position'], i,
+                        'participation_partial_close',
+                        expire=not exit_triggered)
+                else:
+                    self._set_pending(
+                        trade_state, -trade_state['position'], i,
+                        'participation_cap_close',
+                        expire=not exit_triggered)
             else:
-                trade_state['pending_signal'] = -trade_state['position']
+                self._set_pending(
+                    trade_state, -trade_state['position'], i,
+                    f'market_gate:{_tb.reason}', expire=not exit_triggered)
                 self.logger.debug(
                     f"平仓被市场规则顺延({_tb.reason}): bar={i}")
         _can_open = _tb.can_buy if signal > 0 else _tb.can_sell
         if (not exited_this_bar and trade_state['position'] == 0
                 and signal != 0 and cm.can_open(signal, 0)):
-            if _can_open:
-                self._execute_open_position(
-                    results, i, trade_state, signal, price, enable_compound,
-                    position_size=position_size, cost_model=cm)
-                if trade_state['position'] != 0:
-                    trade_state['pending_signal'] = 0.0
+            if not _can_open:
+                self._set_pending(trade_state, signal, i,
+                                  f'market_gate:{_tb.reason}')
+            elif self._exec_crosses_limit(
+                    results, i,
+                    self._calculate_execution_price(
+                        results, i, price, signal > 0, cm.slippage_pct),
+                    signal > 0):
+                self._set_pending(trade_state, signal, i,
+                                  'limit_price_slippage_cross')
             else:
-                trade_state['pending_signal'] = signal  # R5: 涨停买/跌停卖顺延
+                plan = self._plan_open_position(
+                    results, i, trade_state, signal, price,
+                    enable_compound, position_size, cm)
+                if plan['shares'] <= 0:
+                    # 预算/整手/参与率不足: event 顺延重试(量/价变化
+                    # 后可能可开), state 携带同旧 pending 行为
+                    self._set_pending(
+                        trade_state, signal, i,
+                        'participation_cap' if plan['participation_capped']
+                        else 'insufficient_budget_or_lot')
+                else:
+                    # pending 执行日同样复检风控(不只首日)
+                    risk_ok, risk_reason = self._risk_gate_open(
+                        trade_state, signal, price, plan)
+                    if not risk_ok:
+                        self._set_pending(trade_state, signal, i,
+                                          f'risk:{risk_reason}')
+                        self.logger.debug(
+                            f"开仓被风控拒绝({risk_reason}): bar={i}")
+                    else:
+                        self._execute_open_position(
+                            results, i, trade_state, signal, price,
+                            enable_compound, position_size=position_size,
+                            cost_model=cm, plan=plan)
+                        if trade_state['position'] != 0:
+                            self._clear_pending(trade_state)
+                            stats = getattr(self, '_risk_stats', None)
+                            if stats is not None:
+                                if plan['risk_capped']:
+                                    stats['risk_capped_opens'] = stats.get(
+                                        'risk_capped_opens', 0) + 1
+                                if plan['participation_capped']:
+                                    stats['participation_capped_fills'] = \
+                                        stats.get(
+                                            'participation_capped_fills',
+                                            0) + 1
         # T+1: 当日买入当日卖出信号顺延到下一交易日
         if (trade_state['position'] != 0 and _same_day
                 and signal == -trade_state['position']):
-            trade_state['pending_signal'] = signal
+            self._set_pending(trade_state, signal, i, 't_plus_1')
 
     def _execute_open_position(self, results: pd.DataFrame, i: int,
                                trade_state: Dict[str, Any], signal: float,
@@ -1415,8 +1808,10 @@ class UnifiedBacktestEngine:
                                min_commission: float = None, position_size: float = 0.9,
                                stamp_tax_pct: float = None,
                                transfer_fee_pct: float = None,
-                               allow_short: bool = None, cost_model=None):
-        """执行开仓 (long by default; short only if CostModel.allow_short)."""
+                               allow_short: bool = None, cost_model=None,
+                               plan: Dict[str, Any] = None):
+        """执行开仓 (long by default; short only if CostModel.allow_short).
+        plan 为风控已送检的开仓计划; 无 plan 时按同一计划函数计算。"""
         cm = resolve_cost_model(cost_model, commission_pct=commission_pct,
             slippage_pct=slippage_pct, min_commission=min_commission,
             stamp_tax_pct=stamp_tax_pct, transfer_fee_pct=transfer_fee_pct,
@@ -1424,47 +1819,25 @@ class UnifiedBacktestEngine:
         if not cm.can_open(signal, trade_state['position']):
             return  # A-share: short opening rejected, stay flat
         current_date = results.index[i]
-        t_exec = time.perf_counter()
-        direction = "LONG" if signal > 0 else "SHORT"
         is_buy = signal > 0
-        actual_price = self._calculate_execution_price(
-            results, i, price, is_buy, cm.slippage_pct)
-        # Q11: non-compounding sizes off INITIAL capital (capped by
-        # cash on hand after losses); current_capital already includes
-        # realised profits, so the old switch changed nothing.
-        _base = (trade_state['current_equity'] if enable_compound else
-                 min(trade_state.get('initial_capital',
-                                     trade_state['current_capital']),
-                     trade_state['current_capital']))
-        available_capital = _base * position_size
-        if actual_price <= 0 or available_capital <= 0:
-            shares = 0
-        elif is_buy:
-            # exact incl. min commission/transfer at the actual fill price
-            # (vwap/random models differ from fixed slippage); int shares
-            shares = int(available_capital / (actual_price * (
-                1.0 + cm.commission_pct + cm.transfer_fee_pct)))
-            if shares * actual_price * cm.commission_pct < cm.min_commission:
-                shares = int((available_capital - cm.min_commission) / (
-                    actual_price * (1.0 + cm.transfer_fee_pct))) \
-                    if available_capital > cm.min_commission else 0
-        else:
-            # R3: short sizing incl. fees (align JIT), was budget/price overdraw.
-            shares = int(available_capital / (actual_price * (
-                1.0 + cm.commission_pct + cm.stamp_tax_pct + cm.transfer_fee_pct)))
-            if shares * actual_price * cm.commission_pct < cm.min_commission:
-                shares = int((available_capital - cm.min_commission) / (
-                    actual_price * (1.0 + cm.stamp_tax_pct + cm.transfer_fee_pct))) \
-                    if available_capital > cm.min_commission else 0
-        shares = int(cm.round_down_lot(shares))  # A-share whole-lot opening
+        direction = "LONG" if is_buy else "SHORT"
+        if plan is None:
+            plan = self._plan_open_position(
+                results, i, trade_state, signal, price, enable_compound,
+                position_size, cm)
+        shares = int(plan['shares'])
+        actual_price = float(plan['actual_price'])
         if shares > 0:
             trade_value = shares * actual_price
-            fees = cm.fees(trade_value, is_sell=not is_buy)
+            fees = cm.fees(trade_value, is_sell=not is_buy,
+                           trade_date=self._bar_date(results, i))
             trade_state['position'] = 1 if is_buy else -1
             trade_state['entry_price'] = actual_price
             trade_state['entry_date'] = current_date
             trade_state['shares'] = shares
+            trade_state['shares_opened'] = shares
             trade_state['entry_value'] = trade_value
+            trade_state['entry_fees_total'] = fees.total
             trade_state['holding_periods'] = 0
             if is_buy:
                 trade_state['current_capital'] -= trade_value + fees.total
@@ -1488,10 +1861,14 @@ class UnifiedBacktestEngine:
                 'stamp_tax': fees.stamp_tax,
                 'transfer_fee': fees.transfer_fee,
                 'entry_value': trade_value,
+                'risk_capped': bool(plan.get('risk_capped')),
+                'participation_capped': bool(
+                    plan.get('participation_capped')),
             })
-            t_elapsed = time.perf_counter() - t_exec
-            if t_elapsed > 0.001:
-                self.logger.debug(f"[交易执行] OPEN {direction} | price={actual_price:.4f} | shares={shares} | commission={fees.commission:.2f} | stamp={fees.stamp_tax:.2f} | 耗时={t_elapsed*1000:.2f}ms")
+            trade_state['open_trade_idx'] = len(self.trades) - 1
+            self.logger.debug(
+                f"[交易执行] OPEN {direction} | price={actual_price:.4f} "
+                f"| shares={shares} | commission={fees.commission:.2f}")
 
     def _execute_close_position(self, results: pd.DataFrame, i: int,
                                 trade_state: Dict[str, Any], price: float, exit_reason: str,
@@ -1499,29 +1876,45 @@ class UnifiedBacktestEngine:
                                 min_commission: float = None, stamp_tax_pct: float = None,
                                 transfer_fee_pct: float = None,
                                 allow_short: bool = None, cost_model=None):
-        """执行平仓. Sell-close pays stamp tax; cover (buy) does not."""
+        """执行平仓. Sell-close pays stamp tax; cover (buy) does not.
+        参与率上限时部分平仓并保留剩余仓位。返回 True=全平,
+        'partial'=部分平, False=参与率挡住未平。"""
         if trade_state['position'] == 0:
-            return
+            return False
         cm = resolve_cost_model(cost_model, commission_pct=commission_pct,
             slippage_pct=slippage_pct, min_commission=min_commission,
             stamp_tax_pct=stamp_tax_pct, transfer_fee_pct=transfer_fee_pct,
             allow_short=allow_short)
         current_date = results.index[i]
         is_sell = trade_state['position'] > 0
+        held = int(trade_state['shares'])
+        close_shares = held
+        cap_shares = self._participation_cap_shares(results, i)
+        if cap_shares is not None and close_shares > cap_shares:
+            close_shares = int(cap_shares)
+            stats = getattr(self, '_risk_stats', None)
+            if stats is not None:
+                stats['participation_capped_fills'] = stats.get(
+                    'participation_capped_fills', 0) + 1
+        if close_shares <= 0:
+            return False
+        partial = close_shares < held
         actual_price = self._calculate_execution_price(
             results, i, price, not is_sell, cm.slippage_pct)
-        trade_value = trade_state['shares'] * actual_price
-        fees = cm.fees(trade_value, is_sell=is_sell)
+        if self._exec_crosses_limit(results, i, actual_price,
+                                    is_buy=not is_sell):
+            return False  # limit-blocked; caller pendings the exit
+        trade_value = close_shares * actual_price
+        fees = cm.fees(trade_value, is_sell=is_sell,
+                       trade_date=self._bar_date(results, i))
         if trade_state['position'] > 0:
-            trade_profit = trade_state['shares'] * (actual_price - trade_state['entry_price'])
+            gross = close_shares * (actual_price - trade_state['entry_price'])
         else:
-            trade_profit = trade_state['shares'] * (trade_state['entry_price'] - actual_price)
-        _entry_fees = 0.0
-        if self.trades:
-            _t = self.trades[-1]
-            _entry_fees = (_t.get('commission', 0.0) + _t.get('stamp_tax', 0.0)
-                           + _t.get('transfer_fee', 0.0))
-        net_profit = trade_profit - fees.total - _entry_fees
+            gross = close_shares * (trade_state['entry_price'] - actual_price)
+        opened = int(trade_state.get('shares_opened') or held)
+        _entry_fees = float(trade_state.get('entry_fees_total', 0.0)) * \
+            (close_shares / opened if opened else 1.0)
+        net_profit = gross - fees.total - _entry_fees
         if is_sell:
             trade_state['current_capital'] += trade_value - fees.total
         else:
@@ -1529,15 +1922,40 @@ class UnifiedBacktestEngine:
         results.loc[results.index[i], 'exit_price'] = float(actual_price)
         results.loc[results.index[i], 'exit_date'] = current_date
         results.loc[results.index[i], 'exit_reason'] = exit_reason
-        results.loc[results.index[i], 'trade_profit'] = float(net_profit)
+        results.loc[results.index[i], 'trade_profit'] = \
+            float(results.loc[results.index[i], 'trade_profit']) + net_profit
         results.loc[results.index[i], 'commission'] += float(fees.commission)
         if 'stamp_tax' in results.columns:
             results.loc[results.index[i], 'stamp_tax'] += float(fees.stamp_tax)
         if 'transfer_fee' in results.columns:
             results.loc[results.index[i], 'transfer_fee'] += float(fees.transfer_fee)
         results.loc[results.index[i], 'holding_periods'] = int(trade_state['holding_periods'])
-        if self.trades:
-            self.trades[-1].update({
+        _idx = trade_state.get('open_trade_idx')
+        if partial:
+            stats = getattr(self, '_risk_stats', None)
+            if stats is not None:
+                stats['partial_closes'] = stats.get('partial_closes', 0) + 1
+            self.trades.append({
+                'entry_date': trade_state['entry_date'],
+                'entry_price': trade_state['entry_price'],
+                'position': trade_state['position'],
+                'shares': close_shares,
+                'exit_date': current_date,
+                'exit_price': actual_price,
+                'exit_reason': exit_reason + ' (partial, participation cap)',
+                'holding_periods': trade_state['holding_periods'],
+                'trade_profit': net_profit,
+                'exit_commission': fees.commission,
+                'exit_stamp_tax': fees.stamp_tax,
+                'exit_transfer_fee': fees.transfer_fee,
+                'partial_close': True,
+            })
+            trade_state['shares'] = held - close_shares
+            trade_state['entry_value'] = \
+                trade_state['shares'] * trade_state['entry_price']
+            return 'partial'
+        if _idx is not None and 0 <= _idx < len(self.trades):
+            self.trades[_idx].update({
                 'exit_date': current_date,
                 'exit_price': actual_price,
                 'exit_reason': exit_reason,
@@ -1551,8 +1969,12 @@ class UnifiedBacktestEngine:
         trade_state['entry_price'] = 0.0
         trade_state['entry_date'] = None
         trade_state['shares'] = 0
+        trade_state['shares_opened'] = 0
         trade_state['entry_value'] = 0.0
+        trade_state['entry_fees_total'] = 0.0
+        trade_state['open_trade_idx'] = None
         trade_state['holding_periods'] = 0
+        return True
 
     def _update_account_status_numpy(self, capital_array: 'np.ndarray', equity_array: 'np.ndarray',
                                      i: int, trade_state: Dict[str, Any], current_price: float):
@@ -1979,14 +2401,16 @@ class UnifiedBacktestEngine:
 # 便利函数
 
 
-def create_unified_backtest_engine(level: str = "professional", use_vectorized_engine: bool = True,
+def create_unified_backtest_engine(level: str = "professional", use_vectorized_engine: bool = False,
                                    auto_select_engine: bool = True) -> UnifiedBacktestEngine:
     """
     创建统一回测引擎
 
     Args:
         level: 回测级别 ("basic", "professional", "institutional", "investment_bank")
-        use_vectorized_engine: 是否使用向量化引擎（默认True，提升3-5倍性能）
+        use_vectorized_engine: 是否使用向量化引擎（默认False: 向量化核
+            不执行 RiskManager 风控, 默认标准引擎; 显式启用且风控开启
+            时仍会降级改标准引擎并标注）
         auto_select_engine: 是否自动选择最优引擎（默认True，智能选择）
 
     Returns:
@@ -2017,15 +2441,27 @@ class PortfolioBacktestEngine:
     def run_portfolio_backtest(self, portfolio_data: Dict[str, pd.DataFrame],
                                weights: Dict[str, float],
                                rebalance_frequency: str = 'M',
-                               initial_capital: float = 1000000) -> Dict[str, Any]:
+                               initial_capital: float = 1000000,
+                               cost_model=None,
+                               commission_pct: float = None,
+                               slippage_pct: float = None,
+                               min_commission: float = None,
+                               stamp_tax_pct: float = None,
+                               transfer_fee_pct: float = None) -> Dict[str, Any]:
         """
-        运行组合回测
+        运行组合回测 (含全成本: 按再平衡换手扣佣金/最低佣金/印花税/
+        过户费/滑点, 结果 costs_included=True)。
+
+        再平衡在 bar 收盘按目标权重调仓; 停牌/未上市(对齐后无真实
+        bar)/涨停买/跌停卖的标的跳过该笔调仓并计数。代码无法识别
+        或缺 prev_close/量等门控数据时该标的标注未门控, 不假装已门控。
 
         Args:
             portfolio_data: 组合股票数据字典
             weights: 股票权重字典
             rebalance_frequency: 再平衡频率 ('D', 'M', 'Q', 'BH')
             initial_capital: 初始资金
+            cost_model: CostModel; 缺省用默认成本模型(不再零成本)
 
         Returns:
             包含组合回测结果的字典
@@ -2049,45 +2485,256 @@ class PortfolioBacktestEngine:
             raise ValueError(f"rebalance_frequency must be D/M/Q/BH: {rebalance_frequency!r}")
         if isinstance(initial_capital,bool) or not _math.isfinite(float(initial_capital)) or float(initial_capital)<=0:
             raise ValueError(f"initial_capital must be positive finite: {initial_capital!r}")
+        cm = resolve_cost_model(
+            cost_model, commission_pct=commission_pct,
+            slippage_pct=slippage_pct, min_commission=min_commission,
+            stamp_tax_pct=stamp_tax_pct, transfer_fee_pct=transfer_fee_pct)
         try:
             self.logger.info(f"开始组合回测 - 股票数: {len(portfolio_data)}")
 
-            # 对齐所有股票的时间序列
             aligned_data = self._align_portfolio_data(portfolio_data)
+            sim = self._simulate_portfolio(
+                aligned_data, weights, rebalance_frequency,
+                float(initial_capital), cm)
+            portfolio_returns = sim['returns']
 
-            # 计算组合收益
-            portfolio_returns = self._calculate_portfolio_returns(
-                aligned_data, weights, rebalance_frequency)
-
-            # 构建结果DataFrame
             result = pd.DataFrame({
                 'portfolio_returns': portfolio_returns,
                 'cumulative_returns': (1 + portfolio_returns).cumprod() - 1,
-                'portfolio_value': initial_capital * (1 + portfolio_returns).cumprod()
+                'portfolio_value': sim['equity'],
+                'costs': sim['costs_by_bar'],
+                'turnover': sim['turnover_by_bar'],
             })
-
-            # 添加个股权重信息
             for stock, weight in weights.items():
                 if stock in aligned_data:
                     result[f'{stock}_weight'] = weight
                     result[f'{stock}_returns'] = aligned_data[stock]['returns']
 
-            # 计算组合风险指标
             portfolio_metrics = self._calculate_portfolio_metrics(
                 portfolio_returns)
-
             self.logger.info("组合回测完成")
-
             return {
                 'portfolio_result': result,
                 'portfolio_metrics': portfolio_metrics,
                 'individual_data': aligned_data,
-                'weights': weights
+                'weights': weights,
+                'costs_included': True,
+                'cost_model': cm.to_dict(),
+                'total_costs': sim['total_costs'],
+                'cost_breakdown': sim['cost_breakdown'],
+                'total_turnover_value': sim['total_turnover_value'],
+                'turnover_ratio': sim['turnover_ratio'],
+                'gated_rebalance_trades': sim['gated_trades'],
+                'tradability_gated': sim['tradability_gated'],
+                'ungated_symbols': sim['ungated_symbols'],
+                'warnings': sim['warnings'],
+                'final_equity': float(sim['equity'].iloc[-1])
+                if len(sim['equity']) else float(initial_capital),
             }
-
         except Exception as e:
             self.logger.error(f"组合回测失败: {e}")
             raise
+
+    def _simulate_portfolio(self, aligned_data, weights,
+                            rebalance_frequency, initial_capital, cm):
+        """逐 bar 持仓模拟: 收盘估值, 再平衡 bar 收盘调仓扣全成本。
+
+        旧实现是权重*收益的零成本加权(无换手概念); 现按真实持仓
+        股数调仓: 卖出付印花税, 每笔付最低佣金, 买卖价含滑点。
+        A股代码按板块整手, 非A股代码用分数股。"""
+        from core.cost_model import lot_for_code
+        from core.quant_rules import infer_market, parse_is_st, tradeability
+        symbols = list(aligned_data.keys())
+        index = None
+        for d in aligned_data.values():
+            index = d.index if index is None else index.union(d.index)
+        index = index.sort_values()
+        closes, present, volumes, statuses, prev_closes, is_sts = {}, {}, {}, {}, {}, {}
+        for s in symbols:
+            d = aligned_data[s].reindex(index)
+            closes[s] = (d['close'].astype(float) if 'close' in d.columns
+                         else pd.Series(np.nan, index=index))
+            present[s] = (d['_present'].fillna(False).astype(bool)
+                          if '_present' in d.columns
+                          else pd.Series(True, index=index))
+            volumes[s] = d['volume'] if 'volume' in d.columns else None
+            statuses[s] = (d['tradestatus']
+                           if 'tradestatus' in d.columns else None)
+            _pc = next((c for c in ('prev_close', 'pre_close')
+                        if c in d.columns), None)
+            prev_closes[s] = d[_pc] if _pc else None
+            is_sts[s] = d['is_st'] if 'is_st' in d.columns else None
+        # 再平衡 bar: D=每bar, M/Q=周期首bar, BH=仅首bar
+        if rebalance_frequency == 'D':
+            rebalance_bars = set(range(len(index)))
+        elif rebalance_frequency == 'BH':
+            rebalance_bars = {0} if len(index) else set()
+        else:
+            freq = 'ME' if rebalance_frequency == 'M' else 'QE'
+            rebalance_bars = set()
+            seen = set()
+            periods = pd.Series(index).dt.to_period(
+                'M' if freq == 'ME' else 'Q')
+            for pos, per in enumerate(periods):
+                if per not in seen:
+                    seen.add(per)
+                    rebalance_bars.add(pos)
+        cash = float(initial_capital)
+        holdings = {s: 0.0 for s in symbols}
+        last_price = {}
+        equity_vals, cost_vals, turnover_vals = [], [], []
+        breakdown = {'commission': 0.0, 'stamp_tax': 0.0,
+                     'transfer_fee': 0.0, 'slippage_cost': 0.0}
+        gated_trades = 0
+        ungated = set()
+        total_turnover_value = 0.0
+        for pos, date in enumerate(index):
+            for s in symbols:
+                px = closes[s].iloc[pos]
+                if pd.notna(px) and float(px) > 0:
+                    last_price[s] = float(px)
+            def _equity():
+                return cash + sum(
+                    holdings[s] * last_price.get(s, 0.0) for s in symbols)
+            bar_cost = 0.0
+            bar_turnover = 0.0
+            if pos in rebalance_bars:
+                equity_before = _equity()
+                # 先卖后买, 释放现金; 门控逐笔判定
+                desired = {}
+                for s in symbols:
+                    px = last_price.get(s)
+                    target_w = float(weights.get(s, 0.0))
+                    if px is None or px <= 0:
+                        desired[s] = holdings[s]
+                    else:
+                        desired[s] = equity_before * target_w / px
+                for side in ('sell', 'buy'):
+                    for s in symbols:
+                        px = last_price.get(s)
+                        if px is None or px <= 0:
+                            continue
+                        delta = desired[s] - holdings[s]
+                        if side == 'sell' and delta >= -1e-9:
+                            continue
+                        if side == 'buy' and delta <= 1e-9:
+                            continue
+                        is_buy = side == 'buy'
+                        # --- 门控: 无真实bar/停牌/涨跌停跳过 ---
+                        if not bool(present[s].iloc[pos]):
+                            gated_trades += 1
+                            continue
+                        code = str(s).split('.')[0]
+                        if infer_market(code) is None:
+                            ungated.add(s)
+                        else:
+                            prev_close = None
+                            if prev_closes[s] is not None and \
+                                    pd.notna(prev_closes[s].iloc[pos]):
+                                prev_close = float(
+                                    prev_closes[s].iloc[pos])
+                            elif pos > 0 and pd.notna(
+                                    closes[s].iloc[pos - 1]):
+                                prev_close = float(closes[s].iloc[pos - 1])
+                            vol = None
+                            if volumes[s] is not None and \
+                                    volumes[s].notna().any():
+                                vol = (float(volumes[s].iloc[pos])
+                                       if pd.notna(volumes[s].iloc[pos])
+                                       else float('nan'))
+                            status = (statuses[s].iloc[pos]
+                                      if statuses[s] is not None else None)
+                            is_st = parse_is_st(
+                                is_sts[s].iloc[pos]
+                                if is_sts[s] is not None else False)
+                            if prev_close is None:
+                                # 窗口首bar无昨收: 只查停牌; 非首bar
+                                # 缺昨收才算门控数据缺失并标注
+                                from core.quant_rules import is_suspended
+                                if is_suspended(vol, status):
+                                    gated_trades += 1
+                                    continue
+                                if pos > 0:
+                                    ungated.add(s)
+                            else:
+                                tb = tradeability(
+                                    code, px, prev_close, vol, status,
+                                    is_st)
+                                if (is_buy and not tb.can_buy) or \
+                                        (not is_buy and not tb.can_sell):
+                                    gated_trades += 1
+                                    continue
+                        qty = abs(delta)
+                        if infer_market(code) is not None:
+                            _ls, _lst = lot_for_code(code)
+                            from core.cost_model import CostModel as _CM
+                            _lot_cm = _CM(lot_size=_ls, lot_step=_lst)
+                            if is_buy or desired[s] > 1e-9:
+                                qty = float(_lot_cm.round_down_lot(qty))
+                            # 清仓卖出允许零股全卖
+                        if qty <= 0:
+                            continue
+                        if not is_buy:
+                            qty = min(qty, holdings[s])
+                        exec_px = cm.execution_price(px, is_buy=is_buy)
+                        value = qty * exec_px
+                        fees = cm.fees(value, is_sell=not is_buy)
+                        if is_buy:
+                            # 现金不足(含费用)按可负担股数缩减
+                            if value + fees.total > cash:
+                                qty = float(cm.affordable_shares(cash, px)) \
+                                    if hasattr(cm, 'affordable_shares') else qty
+                                if infer_market(code) is not None:
+                                    qty = float(_lot_cm.round_down_lot(qty))
+                                if qty <= 0:
+                                    continue
+                                value = qty * exec_px
+                                fees = cm.fees(value, is_sell=False)
+                            cash -= value + fees.total
+                            holdings[s] += qty
+                        else:
+                            cash += value - fees.total
+                            holdings[s] -= qty
+                        bar_cost += fees.total + abs(exec_px - px) * qty
+                        bar_turnover += value
+                        breakdown['commission'] += fees.commission
+                        breakdown['stamp_tax'] += fees.stamp_tax
+                        breakdown['transfer_fee'] += fees.transfer_fee
+                        breakdown['slippage_cost'] += \
+                            abs(exec_px - px) * qty
+            equity_vals.append(_equity())
+            cost_vals.append(bar_cost)
+            turnover_vals.append(bar_turnover)
+            total_turnover_value += bar_turnover
+        equity = pd.Series(equity_vals, index=index, dtype=float)
+        returns = equity.pct_change()
+        if len(equity):
+            returns.iloc[0] = equity.iloc[0] / float(initial_capital) - 1.0
+        returns = returns.fillna(0.0)
+        warnings = []
+        if ungated:
+            warnings.append(
+                f"再平衡门控未覆盖标的 {sorted(map(str, ungated))}: "
+                "代码不可识别或缺 prev_close, 停牌/涨跌停未门控")
+        if gated_trades:
+            warnings.append(
+                f"{gated_trades} 笔再平衡调仓被停牌/未上市/涨跌停门控跳过")
+        mean_equity = float(equity.mean()) if len(equity) else 0.0
+        return {
+            'equity': equity, 'returns': returns,
+            'costs_by_bar': pd.Series(cost_vals, index=index, dtype=float),
+            'turnover_by_bar': pd.Series(
+                turnover_vals, index=index, dtype=float),
+            'total_costs': float(sum(breakdown.values())),
+            'cost_breakdown': {k: float(v) for k, v in breakdown.items()},
+            'total_turnover_value': float(total_turnover_value),
+            'turnover_ratio': (float(total_turnover_value / mean_equity)
+                               if mean_equity > 0 else 0.0),
+            'gated_trades': int(gated_trades),
+            'tradability_gated': not ungated,
+            'ungated_symbols': sorted(map(str, ungated)),
+            'warnings': warnings,
+        }
 
     def _align_portfolio_data(self, portfolio_data: Dict[str, pd.DataFrame]) -> Dict[str, pd.DataFrame]:
         """Align on the UNION of dates with causal ffill (Q13).
@@ -2113,7 +2760,9 @@ class PortfolioBacktestEngine:
                     self.logger.warning(
                         f"{stock}: 并集对齐前向填充 {filled} 根缺失K线"
                         "(未上市/停牌期收益按0计)")
+                _present = all_dates.isin(d.index)
                 d = d.reindex(all_dates)
+                d['_present'] = _present  # 真实bar标记: 再平衡门控用
                 price_cols = [c for c in ('open', 'high', 'low', 'close')
                               if c in d.columns]
                 if price_cols:

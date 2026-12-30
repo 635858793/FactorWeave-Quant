@@ -99,8 +99,12 @@ def test_run_portfolio_backtest_all_rebalance_frequencies(rebalance):
         initial_capital=1_000_000,
     )
 
-    assert set(result.keys()) == {
-        'portfolio_result', 'portfolio_metrics', 'individual_data', 'weights'}
+    assert {
+        'portfolio_result', 'portfolio_metrics', 'individual_data',
+        'weights'} <= set(result.keys())
+    # 组合回测含全成本(佣金/印花/过户/滑点/最低佣金), 不再零成本
+    assert result['costs_included'] is True
+    assert result['total_costs'] > 0
 
     portfolio_result = result['portfolio_result']
     assert isinstance(portfolio_result, pd.DataFrame)
@@ -175,20 +179,17 @@ def test_api_run_backtest_portfolio_route():
 
 
 def test_api_portfolio_backtest_error_paths():
-    """组合回测错误路径: 空数据/缺权重/缺列 返回 error 而非抛异常。"""
+    """组合回测错误路径: 空数据/缺权重/缺列 抛 HTTPException 400 (旧 200 error dict=假成功口径已废)。"""
+    import pytest
+    from fastapi import HTTPException
     from api_server import _run_portfolio_backtest
 
-    # 空组合数据
-    r = _run_portfolio_backtest({'portfolio_data': {}, 'portfolio_weights': WEIGHTS})
-    assert r['result'] == 'error'
-
-    # 缺权重
-    r = _run_portfolio_backtest({'portfolio_data': make_api_payload()})
-    assert r['result'] == 'error'
-
-    # 缺 close/returns 列
-    r = _run_portfolio_backtest({
-        'portfolio_data': {'X': {'data': [{'date': '2024-01-02', 'foo': 1}]}},
-        'portfolio_weights': {'X': 1.0},
-    })
-    assert r['result'] == 'error'
+    for payload in (
+        {'portfolio_data': {}, 'portfolio_weights': WEIGHTS},
+        {'portfolio_data': make_api_payload()},
+        {'portfolio_data': {'X': {'data': [{'date': '2024-01-02', 'foo': 1}]}},
+         'portfolio_weights': {'X': 1.0}},
+    ):
+        with pytest.raises(HTTPException) as ei:
+            _run_portfolio_backtest(payload)
+        assert ei.value.status_code == 400, ei.value

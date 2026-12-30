@@ -84,8 +84,8 @@ class TestGetMinuteTimeData:
         assert list(df.columns) == ['price', 'vol', 'amount']
         assert isinstance(df.index, pd.DatetimeIndex)
         assert df.iloc[0]['price'] == 12.5
-        assert df.iloc[0]['vol'] == 2000
-        assert df.iloc[0]['amount'] == 12.5 * 2000
+        assert df.iloc[0]['vol'] == 2000 * 100  # 手->股统一
+        assert df.iloc[0]['amount'] == 12.5 * 2000 * 100
 
     def test_empty_returns_empty_df(self, plugin):
         """pytdx 返回空/None (停牌/未开盘) -> 空 DataFrame, 不抛异常

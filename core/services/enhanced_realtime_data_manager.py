@@ -42,7 +42,8 @@ from core.database.duckdb_manager import get_connection_manager
 
 logger = logger.bind(module=__name__)
 
-MAIN_DATABASE_PATH = "data/factorweave_analytics.duckdb"
+from core.paths import data_path as _data_path
+MAIN_DATABASE_PATH = str(_data_path("data", "factorweave_analytics.duckdb"))
 
 
 class PluginCallbackAdapter:

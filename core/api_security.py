@@ -2,9 +2,13 @@
 
 Counts streamed request-body bytes (chunked-safe), enforces admin scope
 on the whole hybrid-cache subtree, meters tenant quota before handling
-and refunds on HTTP errors and legacy HTTP-200 error payloads.
+(optimize_params 预扣组合数个单位) and refunds on HTTP errors and legacy
+HTTP-200 error payloads -- but only before compute starts: handler 置
+state["compute_started"]=True 后失败不再退款, 防跑完贵计算再报错白嫖配额。
+Admin scope/免计量只认 tenant.is_admin(显式授予), legacy 默认普通租户。
 """
 import json
+import threading
 
 
 class SecurityMiddleware:
@@ -19,11 +23,42 @@ class SecurityMiddleware:
 
     MAX_BODY_BYTES = 32 * 1024 * 1024
     MAX_INSPECT_BYTES = 2 * 1024 * 1024
+    MAX_OPTIMIZE_COMBINATIONS = 10000  # 与 api_server optimize 上限一致
+
+    # per-tenant 并发上限 (贵计算): 旧版只有 60/min 速率, 单租户可并行
+    # 占满全部 worker。按 plan 分档, 超限 429 不扣配额。
+    CONCURRENCY = {"free": 2, "starter": 4, "pro": 8}
+    EXPENSIVE = {"/api/backtest", "/api/analyze", "/api/ai/select_stocks",
+                 "/api/ai/recommend_strategy", "/api/ai/optimize_params",
+                 "/api/hybrid/recommendation"}
 
     def __init__(self, app, tenants, rate_limit_check):
         self.app = app
         self._tenants = tenants
         self._rate_limit_check = rate_limit_check
+        self._inflight = {}
+        self._inflight_lock = threading.Lock()
+
+    def _acquire(self, tenant, path):
+        if path not in self.EXPENSIVE or getattr(tenant, 'is_admin', False):
+            return True
+        cap = self.CONCURRENCY.get(getattr(tenant, 'plan', 'free'), 2)
+        with self._inflight_lock:
+            cur = self._inflight.get(tenant.tenant_id, 0)
+            if cur >= cap:
+                return False
+            self._inflight[tenant.tenant_id] = cur + 1
+            return True
+
+    def _release(self, tenant, path):
+        if path not in self.EXPENSIVE or getattr(tenant, 'is_admin', False):
+            return
+        with self._inflight_lock:
+            cur = self._inflight.get(tenant.tenant_id, 0)
+            if cur <= 1:
+                self._inflight.pop(tenant.tenant_id, None)
+            else:
+                self._inflight[tenant.tenant_id] = cur - 1
 
     @staticmethod
     def _header(scope, name: bytes):
@@ -55,12 +90,87 @@ class SecurityMiddleware:
         return (data.get("result") == "error"
                 or data.get("status") in ("error", "degraded", "unavailable"))
 
+    MAX_OPTIMIZE_ROWS = 200000
+
+    @classmethod
+    def _data_rows(cls, data) -> int:
+        if isinstance(data, dict):
+            return max((len(v) for v in data.values()
+                        if isinstance(v, (list, tuple))), default=0)
+        if isinstance(data, (list, tuple)):
+            return len(data)
+        return 0
+
+    @classmethod
+    def _meter_units(cls, path: str, body: bytes) -> int:
+        """optimize_params 按 组合数 × 数据行数因子 预扣; 其余 1/请求。
+
+        批次4: 此前只算组合数, 1 组合 × 20 万行与 1 组合 × 10 行同价,
+        配额与实际计算量脱钩。行数因子 = ceil(rows/1000)。
+        组合/行数超上限或参数不合法时只扣 1: handler 校验即报错退款。
+        """
+        path = path.rstrip("/")
+        if path in ("/api/backtest", "/api/analyze", "/api/ai/select_stocks"):
+            # 贵计算按数据行数定价: ceil(rows/5000), 上限行数由 handler 校验退款
+            try:
+                data = json.loads(body.decode("utf-8")) if body else {}
+                if isinstance(data, dict):
+                    rows = 0
+                    for key in ("data", "kline_data", "stock_data"):
+                        rows = max(rows, cls._data_rows(data.get(key)))
+                    pd_ = data.get("portfolio_data")
+                    if isinstance(pd_, dict):
+                        rows = max(rows, sum(cls._data_rows(
+                            v.get("data") if isinstance(v, dict) else v)
+                            for v in pd_.values()))
+                    if rows > 200000:
+                        return 1
+                    return max(1, -(-rows // 5000))
+            except Exception:
+                return 1
+            return 1
+        if path in ("/api/ai/recommend_strategy", "/api/hybrid/recommendation"):
+            try:
+                data = json.loads(body.decode("utf-8")) if body else {}
+                n = 0
+                if isinstance(data, dict):
+                    for key in ("candidate_strategies", "stock_codes"):
+                        v = data.get(key)
+                        if isinstance(v, (list, tuple)):
+                            n = max(n, len(v))
+                return max(1, -(-n // 10))
+            except Exception:
+                return 1
+        if path != "/api/ai/optimize_params":
+            return 1
+        try:
+            data = json.loads(body.decode("utf-8")) if body else {}
+            if not isinstance(data, dict):
+                return 1
+            space = data.get("param_space", {"fast": [5, 10], "slow": [20, 50]})
+            if not isinstance(space, dict) or not space:
+                return 1
+            combos = 1
+            for values in space.values():
+                if not isinstance(values, (list, tuple)) or not values:
+                    return 1
+                combos *= len(values)
+                if combos > cls.MAX_OPTIMIZE_COMBINATIONS:
+                    return 1
+            rows = cls._data_rows(data.get("data"))
+            if rows > cls.MAX_OPTIMIZE_ROWS:
+                return 1
+            row_factor = max(1, -(-rows // 1000))
+            return max(1, combos * row_factor)
+        except Exception:
+            return 1
+
     async def __call__(self, scope, receive, send):
         if scope.get("type") != "http":
             await self.app(scope, receive, send)
             return
         path = scope.get("path", "")
-        if not (path.startswith("/api/") and path != "/api/health"):
+        if not (path.startswith("/api/") and path not in ("/api/health", "/api/readiness")):
             await self.app(scope, receive, send)
             return
 
@@ -84,7 +194,8 @@ class SecurityMiddleware:
                          or _norm == "/api/hybrid/cache"
                          or _norm.startswith("/api/hybrid/cache/")
                          or _norm.startswith("/api/strategy/performance/"))
-        if is_admin_path and getattr(tenant, "tenant_id", None) != "legacy":
+        is_admin = getattr(tenant, "is_admin", False) is True
+        if is_admin_path and not is_admin:
             await self._send_json(send, 403, {"detail": "Admin scope required"})
             return
 
@@ -115,15 +226,29 @@ class SecurityMiddleware:
                         "more_body": False}
             return await receive()
 
-        is_usage = _norm == "/api/usage" or tenant.tenant_id == "legacy"  # R6: 管理员豁免计量
-        if is_usage:
+        if not self._acquire(tenant, _norm):
+            await self._send_json(send, 429, {"detail": "Too many concurrent expensive requests for tenant"})
+            return
+        try:
+            await self._dispatch(scope, receive, send, tenant, _norm, body_parts, replay_receive)
+        finally:
+            self._release(tenant, _norm)
+
+    async def _dispatch(self, scope, receive, send, tenant, _norm, body_parts, replay_receive):
+        is_admin = getattr(tenant, "is_admin", False) is True
+        # 免计量: usage 查询 + 显式 admin; legacy 默认非 admin, 正常计量
+        is_exempt = _norm == "/api/usage" or is_admin
+        units = 1 if is_exempt else self._meter_units(_norm, b"".join(body_parts))
+        if is_exempt:
             _allowed, usage = self._tenants.check_quota(tenant)
         else:
-            _allowed, usage = self._tenants.meter(tenant)
+            _allowed, usage = self._tenants.meter(tenant, units=units)
         state = scope.setdefault("state", {})
         state["tenant"] = tenant
         state["usage"] = usage
-        if not _allowed and not is_usage:
+        state["meter_units"] = units
+        state["compute_started"] = False
+        if not _allowed and not is_exempt:
             await self._send_json(send, 429, {"detail": "Monthly quota exceeded", "usage": usage})
             return
 
@@ -133,9 +258,15 @@ class SecurityMiddleware:
         def _refund_once():
             # R5: error-payload refund in send_wrapper + exception/status
             # refund below could double-refund one metered request.
-            if not is_usage and not refunded["done"]:
+            # 计算已启动(state.compute_started)后失败不退款: 计算资源已
+            # 消耗, 全额退款等于免费跑贵计算; 校验期失败仍全额退 units。
+            if state.get("compute_started"):
                 refunded["done"] = True
-                self._tenants.refund(tenant, month=usage.get("month"))
+                return
+            if not is_exempt and not refunded["done"]:
+                refunded["done"] = True
+                self._tenants.refund(tenant, month=usage.get("month"),
+                                     units=units)
         response_parts = []
         response_size = 0
         buffered_start = None
@@ -172,7 +303,7 @@ class SecurityMiddleware:
                 if message.get("more_body", False):
                     return
                 body = b"".join(response_parts)
-                if (not is_usage and status_holder["status"] < 400
+                if (not is_exempt and status_holder["status"] < 400
                         and self._is_error_payload(body)):
                     _refund_once()
                 if buffered_start is not None:

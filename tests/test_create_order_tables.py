@@ -116,3 +116,20 @@ def create_order_tables():
 
 if __name__ == "__main__":
     create_order_tables()
+
+
+# --- batch5: was a script-only file (0 tests collected). Importing it
+# must stay side-effect free; the manual main() is not run by pytest.
+def test_script_module_imports_without_side_effects():
+    import importlib.util
+    import pathlib
+    spec = importlib.util.spec_from_file_location(
+        "script_test_create_order_tables", pathlib.Path(__file__))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    assert module is not None
+
+
+def test_manual_main_requires_live_environment():
+    import pytest
+    pytest.skip("manual script: creates tables in a live database; run by hand, not in CI")

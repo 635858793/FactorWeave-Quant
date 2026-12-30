@@ -24,7 +24,7 @@ from PyQt5.QtWidgets import (
     QProgressBar, QTextEdit, QSplitter,
     QFrame, QTabWidget, QTableWidget, QTableWidgetItem,
     QHeaderView, QSizePolicy, QComboBox, QSpinBox,
-    QCheckBox, QSlider, QLCDNumber
+    QCheckBox, QSlider, QLCDNumber, QMessageBox
 )
 from PyQt5.QtCore import (
     Qt, QTimer, pyqtSignal, QThread, QSize, 
@@ -779,7 +779,7 @@ class ModelPerformancePanel(QWidget):
     def show_settings(self):
         """显示设置"""
         logger.info("显示性能设置")
-        # TODO: 实现设置对话框
+        QMessageBox.information(self, "未实现", "性能设置对话框尚未实现")
     
     def on_model_selected(self, model_name: str):
         """模型选择处理"""

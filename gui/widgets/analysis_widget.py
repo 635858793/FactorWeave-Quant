@@ -944,6 +944,8 @@ def _add_compatibility_methods(cls):
             return self.trend_tab.analyze_trend()
         else:
             logger.warning("趋势分析功能暂未实现")
+            QMessageBox.information(self, "提示", "趋势分析功能暂未实现")
+            return False
 
     def analyze_wave(self):
         """波浪分析 - 兼容原接口"""
@@ -951,6 +953,8 @@ def _add_compatibility_methods(cls):
             return self.wave_tab.analyze_wave()
         else:
             logger.warning("波浪分析功能暂未实现")
+            QMessageBox.information(self, "提示", "波浪分析功能暂未实现")
+            return False
 
     def analyze_sentiment(self):
         """情绪分析 - 兼容原接口"""
@@ -958,6 +962,8 @@ def _add_compatibility_methods(cls):
             return self.sentiment_tab.analyze_sentiment()
         else:
             logger.warning("情绪分析功能暂未实现")
+            QMessageBox.information(self, "提示", "情绪分析功能暂未实现")
+            return False
 
     def analyze_sector_flow(self):
         """板块资金流分析 - 兼容原接口"""
@@ -965,6 +971,8 @@ def _add_compatibility_methods(cls):
             return self.sector_flow_tab.analyze_sector_flow()
         else:
             logger.warning("板块资金流分析功能暂未实现")
+            QMessageBox.information(self, "提示", "板块资金流分析功能暂未实现")
+            return False
 
     def analyze_hotspot(self):
         """热点分析 - 兼容原接口"""
@@ -972,6 +980,8 @@ def _add_compatibility_methods(cls):
             return self.hotspot_tab.analyze_hotspot()
         else:
             logger.warning("热点分析功能暂未实现")
+            QMessageBox.information(self, "提示", "热点分析功能暂未实现")
+            return False
 
     # 添加清除方法
     def clear_technical(self):

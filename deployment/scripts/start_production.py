@@ -156,7 +156,7 @@ class ProductionServer:
         logger.info("📋 加载生产环境配置...")
 
         # 创建配置
-        environment = os.getenv('ENVIRONMENT', 'development')
+        environment = os.getenv('ENVIRONMENT', 'production')  # 生产脚本默认 production (旧默认 development 关鉴权)
         self.config = create_production_config(environment)
 
         # 验证配置

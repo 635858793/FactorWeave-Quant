@@ -932,8 +932,10 @@ Ctrl+F12 - 关于
 
     def _on_about(self) -> None:
         """关于对话框"""
-        about_text = """
-FactorWeave-Quant  2.0 (重构版本)
+        from core.version import get_version
+        _ver = get_version()
+        about_text = f"""
+FactorWeave-Quant  {_ver}
 
 基于FactorWeave-Quant量化框架的股票分析工具
 
@@ -944,7 +946,7 @@ FactorWeave-Quant  2.0 (重构版本)
  投资组合管理
  数据质量检查
 
-版本：2.0
+版本：{_ver}（pyproject.toml 单源）
 作者：FactorWeave-Quant开发团队
         """
         QMessageBox.about(self._main_window, "关于 FactorWeave-Quant ",
@@ -2238,12 +2240,13 @@ FactorWeave-Quant  2.0 (重构版本)
     def _on_optimization_status(self) -> None:
         """显示优化系统状态"""
         try:
-            # 检查优化系统状态
+            # No optimizer task registry is wired to this menu:
+            # report unknown instead of fabricated 运行中/良好/0任务.
             status_info = {
-                "系统状态": "运行中",
-                "活跃优化任务": 0,
-                "已完成任务": 0,
-                "系统健康度": "良好"
+                "系统状态": "未知（优化任务注册表未接入）",
+                "活跃优化任务": "未知",
+                "已完成任务": "未知",
+                "系统健康度": "未知（未接入健康检查）",
             }
 
             # 构建状态消息
@@ -2723,9 +2726,12 @@ FactorWeave-Quant  2.0 (重构版本)
     def _on_check_update(self) -> None:
         """检查更新"""
         try:
-            # R245: 实现版本比对（本地 v2.0 vs GitHub releases 最新版），断网时优雅降级
-            local_version = "2.0"
-            remote_url = "https://api.github.com/repos/factorweave/FactorWeave-Quant/releases/latest"
+            # 本地版本单源 pyproject.toml（core/version.py），仓库为真实
+            # 635858793/FactorWeave-Quant；原硬编码 v2.0 + 不存在仓库
+            # factorweave/* 使检查更新永远失败/误报。
+            from core.version import GITHUB_REPO, get_version, is_newer_version
+            local_version = get_version()
+            remote_url = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
             try:
                 import requests
                 resp = requests.get(remote_url, timeout=5)
@@ -2740,11 +2746,21 @@ FactorWeave-Quant  2.0 (重构版本)
                 )
                 return
 
-            if remote_version and remote_version != local_version:
+            newer = is_newer_version(remote_version, local_version)
+            if newer:
                 QMessageBox.information(
                     self._main_window,
                     "检查更新",
-                    f"发现新版本: v{remote_version}（当前 v{local_version}）\n\n请访问项目页面获取最新版本。"
+                    f"发现新版本: v{remote_version}（当前 v{local_version}）\n\n"
+                    f"请访问 https://github.com/{GITHUB_REPO}/releases 获取最新版本。"
+                )
+            elif newer is None:
+                # tag 缺失/不可解析：如实说无法判断，不冒充已是最新
+                QMessageBox.information(
+                    self._main_window,
+                    "检查更新",
+                    f"当前版本: v{local_version}\n\n"
+                    "更新服务器未返回可识别的版本号，无法判断是否有新版。"
                 )
             else:
                 QMessageBox.information(

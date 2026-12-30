@@ -21,7 +21,8 @@ from dataclasses import dataclass
 from enum import Enum
 from core.performance_optimizer import ProfessionalPerformanceOptimizer, OptimizationLevel
 from .jit_optimizer import jit_optimizer, optimized_backtest_core
-from core.cost_model import DEFAULT_COST_MODEL, resolve_cost_model
+from core.cost_model import (DEFAULT_COST_MODEL, resolve_cost_model,
+                             stamp_tax_rates_for_dates)
 from core import risk_metrics as _rm
 
 class BacktestOptimizationLevel(Enum):
@@ -133,7 +134,8 @@ class VectorizedBacktestEngine:
                     allow_short=DEFAULT_COST_MODEL.allow_short,
                     lot_size=float(DEFAULT_COST_MODEL.lot_size),
                     lot_step=float(DEFAULT_COST_MODEL.lot_size),
-                    prev_equity=0.0, init_pending=0.0, limit_up=None, limit_down=None):
+                    prev_equity=0.0, init_pending=0.0, limit_up=None, limit_down=None,
+                    stamp_rates=None):
         """Stateful causal core: limit/suspension/T+1 gated, chunk-carryable.
         Costs mirror core.cost_model.CostModel (min commission, sell-only
         stamp, transfer fee, adverse slippage); A-share short opening is
@@ -151,48 +153,60 @@ class VectorizedBacktestEngine:
             elif signal != 0.0:
                 pending = 0.0
             unaffordable = False
+            # Slippage crossing limit price = no fill (pending retry),
+            # not a clamped fill at limit (erased slippage, fake fill).
+            _stamp = stamp_rates[i] if stamp_rates is not None else stamp_tax_pct
+            _limit_blocked = False
             if signal == 1 and pos == 0 and can_buy[i]:
                 exec_price = price * (1.0 + slippage_pct)
                 if limit_up is not None and limit_up[i] == limit_up[i] and exec_price > limit_up[i]:
-                    exec_price = limit_up[i]
+                    _limit_blocked = True
                 budget = cash * position_size
                 shares = budget / (exec_price * (1.0 + commission_pct + transfer_fee_pct))
                 if shares * exec_price * commission_pct < min_commission:
                     shares = (budget - min_commission) / (exec_price * (1.0 + transfer_fee_pct)) if budget > min_commission else 0.0
                 shares = (lot_size + np.floor((shares - lot_size) / lot_step) * lot_step) if (lot_size > 1 and shares >= lot_size) else (0.0 if lot_size > 1 else shares)
-                if shares <= 0:
+                if _limit_blocked:
+                    shares = 0.0
+                if shares <= 0 and not _limit_blocked:
                     unaffordable = True
                 value = shares * exec_price
                 fee = (max(value * commission_pct, min_commission) + value * transfer_fee_pct) if shares > 0 else 0.0
-                pos = shares; cash -= value + fee; buy_day = bar_day[i]
+                if shares > 0:
+                    pos = shares; cash -= value + fee; buy_day = bar_day[i]
             elif signal == -1 and pos > 0 and can_sell[i] and bar_day[i] > buy_day:
                 exec_price = price * (1.0 - slippage_pct)
                 if limit_down is not None and limit_down[i] == limit_down[i] and exec_price < limit_down[i]:
-                    exec_price = limit_down[i]
-                value = pos * exec_price
-                fee = max(value * commission_pct, min_commission) + value * (stamp_tax_pct + transfer_fee_pct)
-                cash += value - fee; pos = 0.0
+                    _limit_blocked = True
+                if not _limit_blocked:
+                    value = pos * exec_price
+                    fee = max(value * commission_pct, min_commission) + value * (_stamp + transfer_fee_pct)
+                    cash += value - fee; pos = 0.0
             elif signal == -1 and pos == 0 and can_sell[i] and allow_short:
                 exec_price = price * (1.0 - slippage_pct)
                 if limit_down is not None and limit_down[i] == limit_down[i] and exec_price < limit_down[i]:
-                    exec_price = limit_down[i]
+                    _limit_blocked = True
                 budget = cash * position_size
-                shares = budget / (exec_price * (1.0 + commission_pct + stamp_tax_pct + transfer_fee_pct))
+                shares = budget / (exec_price * (1.0 + commission_pct + _stamp + transfer_fee_pct))
                 if shares * exec_price * commission_pct < min_commission:
-                    shares = (budget - min_commission) / (exec_price * (1.0 + stamp_tax_pct + transfer_fee_pct)) if budget > min_commission else 0.0
+                    shares = (budget - min_commission) / (exec_price * (1.0 + _stamp + transfer_fee_pct)) if budget > min_commission else 0.0
                 shares = (lot_size + np.floor((shares - lot_size) / lot_step) * lot_step) if (lot_size > 1 and shares >= lot_size) else (0.0 if lot_size > 1 else shares)
-                if shares <= 0:
+                if _limit_blocked:
+                    shares = 0.0
+                if shares <= 0 and not _limit_blocked:
                     unaffordable = True
                 value = shares * exec_price
-                fee = (max(value * commission_pct, min_commission) + value * (stamp_tax_pct + transfer_fee_pct)) if shares > 0 else 0.0
-                pos = -shares; cash += value - fee; buy_day = bar_day[i]
+                fee = (max(value * commission_pct, min_commission) + value * (_stamp + transfer_fee_pct)) if shares > 0 else 0.0
+                if shares > 0:
+                    pos = -shares; cash += value - fee; buy_day = bar_day[i]
             elif signal == 1 and pos < 0 and can_buy[i] and bar_day[i] > buy_day:  # R3 cover T+1
                 exec_price = price * (1.0 + slippage_pct)
                 if limit_up is not None and limit_up[i] == limit_up[i] and exec_price > limit_up[i]:
-                    exec_price = limit_up[i]
-                value = abs(pos) * exec_price
-                fee = max(value * commission_pct, min_commission) + value * transfer_fee_pct
-                cash -= value + fee; pos = 0.0
+                    _limit_blocked = True
+                if not _limit_blocked:
+                    value = abs(pos) * exec_price
+                    fee = max(value * commission_pct, min_commission) + value * transfer_fee_pct
+                    cash -= value + fee; pos = 0.0
             if signal != 0.0 and ((pos > 0 and signal == -1) or (pos < 0 and signal == 1) or (pos == 0 and signal != 0.0)):
                 # desired transition did not happen (limit/suspension/T+1)
                 # R6: capital/lot insufficiency is not a market block;
@@ -254,6 +268,21 @@ class VectorizedBacktestEngine:
         return can_buy, can_sell, limit_up, limit_down
 
     @staticmethod
+    def _bar_dates(data):
+        """Per-bar dates for stamp-tax segmentation, or None."""
+        for col in ('date', 'trade_date', 'datetime'):
+            if col in data.columns:
+                s = data[col]
+                if pd.api.types.is_numeric_dtype(s):
+                    if len(s.dropna()) and s.dropna().between(19000101, 21001231).all():
+                        return [str(int(x)) for x in s]
+                    return None
+                return list(s)
+        if isinstance(data.index, pd.DatetimeIndex):
+            return list(data.index)
+        return None
+
+    @staticmethod
     def _bar_days(data):
         for col in ('date', 'trade_date', 'datetime'):
             if col in data.columns:
@@ -309,7 +338,7 @@ class VectorizedBacktestEngine:
         lot_step: float = float(DEFAULT_COST_MODEL.lot_size),
         can_buy: np.ndarray = None, can_sell: np.ndarray = None,
         bar_day: np.ndarray = None, limit_up: np.ndarray = None,
-        limit_down: np.ndarray = None
+        limit_down: np.ndarray = None, stamp_rates: np.ndarray = None
     ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         """Risk-exit njit core. Costs mirror core.cost_model.CostModel;
         A-share short opening rejected unless allow_short.
@@ -355,12 +384,17 @@ class VectorizedBacktestEngine:
                     exit_reason = 1 if (use_stop_loss and price <= entry_price * (1 - stop_loss_pct)) else (2 if (use_take_profit and price >= entry_price * (1 + take_profit_pct)) else 3)
                     exec_price = price * (1.0 - slippage_pct)
                     if limit_down is not None and limit_down[i] == limit_down[i] and exec_price < limit_down[i]:
-                        exec_price = limit_down[i]
-                    value = current_position * exec_price
-                    fee = max(value * commission_pct, min_commission) + value * (stamp_tax_pct + transfer_fee_pct)
-                    current_capital += value - fee
-                    current_position = 0.0
-                    pending_risk_exit = False
+                        # slippage crosses limit-down: no fill, exit
+                        # intent stays pending (not clamped fake fill)
+                        pending_risk_exit = True
+                        exit_reason = 0
+                    else:
+                        _st = stamp_rates[i] if stamp_rates is not None else stamp_tax_pct
+                        value = current_position * exec_price
+                        fee = max(value * commission_pct, min_commission) + value * (_st + transfer_fee_pct)
+                        current_capital += value - fee
+                        current_position = 0.0
+                        pending_risk_exit = False
                 else:
                     pending_risk_exit = True  # R5: 跌停挡住止损,意图不消失
             elif current_position < 0 and ((use_stop_loss and price >= entry_price * (1 + stop_loss_pct)) or \
@@ -370,12 +404,14 @@ class VectorizedBacktestEngine:
                     exit_reason = 1 if (use_stop_loss and price >= entry_price * (1 + stop_loss_pct)) else (2 if (use_take_profit and price <= entry_price * (1 - take_profit_pct)) else 3)
                     exec_price = price * (1.0 + slippage_pct)
                     if limit_up is not None and limit_up[i] == limit_up[i] and exec_price > limit_up[i]:
-                        exec_price = limit_up[i]
-                    value = abs(current_position) * exec_price
-                    fee = max(value * commission_pct, min_commission) + value * transfer_fee_pct
-                    current_capital -= value + fee
-                    current_position = 0.0
-                    pending_risk_exit = False
+                        pending_risk_exit = True
+                        exit_reason = 0
+                    else:
+                        value = abs(current_position) * exec_price
+                        fee = max(value * commission_pct, min_commission) + value * transfer_fee_pct
+                        current_capital -= value + fee
+                        current_position = 0.0
+                        pending_risk_exit = False
                 else:
                     pending_risk_exit = True
             # signal exits (previously a -1 signal never closed a long here;
@@ -383,57 +419,65 @@ class VectorizedBacktestEngine:
             if current_position > 0 and signal == -1 and (can_sell is None or can_sell[i]) and (bar_day is None or bar_day[i] > buy_day):
                 exec_price = price * (1.0 - slippage_pct)
                 if limit_down is not None and limit_down[i] == limit_down[i] and exec_price < limit_down[i]:
-                    exec_price = limit_down[i]
-                value = current_position * exec_price
-                fee = max(value * commission_pct, min_commission) + value * (stamp_tax_pct + transfer_fee_pct)
-                current_capital += value - fee
-                current_position = 0.0
-                exit_reason = 4
+                    pass  # limit-blocked: pending logic below retries
+                else:
+                    _st = stamp_rates[i] if stamp_rates is not None else stamp_tax_pct
+                    value = current_position * exec_price
+                    fee = max(value * commission_pct, min_commission) + value * (_st + transfer_fee_pct)
+                    current_capital += value - fee
+                    current_position = 0.0
+                    exit_reason = 4
             elif current_position < 0 and signal == 1 and (can_buy is None or can_buy[i]) and (bar_day is None or bar_day[i] > buy_day):
                 exec_price = price * (1.0 + slippage_pct)
                 if limit_up is not None and limit_up[i] == limit_up[i] and exec_price > limit_up[i]:
-                    exec_price = limit_up[i]
-                value = abs(current_position) * exec_price
-                fee = max(value * commission_pct, min_commission) + value * transfer_fee_pct
-                current_capital -= value + fee
-                current_position = 0.0
-                exit_reason = 4
+                    pass
+                else:
+                    value = abs(current_position) * exec_price
+                    fee = max(value * commission_pct, min_commission) + value * transfer_fee_pct
+                    current_capital -= value + fee
+                    current_position = 0.0
+                    exit_reason = 4
             elif current_position == 0 and exit_reason == 0:  # one txn/bar: no same-bar re-entry after any exit
                 if signal == 1 and (can_buy is None or can_buy[i]):
                     exec_price = price * (1.0 + slippage_pct)
-                    if limit_up is not None and limit_up[i] == limit_up[i] and exec_price > limit_up[i]:
-                        exec_price = limit_up[i]
+                    _lb = limit_up is not None and limit_up[i] == limit_up[i] and exec_price > limit_up[i]
                     budget = current_capital * position_size
                     shares = budget / (exec_price * (1.0 + commission_pct + transfer_fee_pct))
                     if shares * exec_price * commission_pct < min_commission:
                         shares = (budget - min_commission) / (exec_price * (1.0 + transfer_fee_pct)) if budget > min_commission else 0.0
                     shares = (lot_size + np.floor((shares - lot_size) / lot_step) * lot_step) if (lot_size > 1 and shares >= lot_size) else (0.0 if lot_size > 1 else shares)
-                    if shares <= 0:
+                    if _lb:
+                        shares = 0.0
+                    if shares <= 0 and not _lb:
                         unaffordable = True
                     value = shares * exec_price
                     fee = (max(value * commission_pct, min_commission) + value * transfer_fee_pct) if shares > 0 else 0.0
                     current_position = shares
                     current_capital -= value + fee
-                    entry_price = exec_price
-                    buy_day = bar_day[i] if bar_day is not None else i
+                    if shares > 0:
+                        entry_price = exec_price
+                        buy_day = bar_day[i] if bar_day is not None else i
                     holding_days = 0
                 elif signal == -1 and allow_short and (can_sell is None or can_sell[i]):
                     exec_price = price * (1.0 - slippage_pct)
-                    if limit_down is not None and limit_down[i] == limit_down[i] and exec_price < limit_down[i]:
-                        exec_price = limit_down[i]
+                    _lb = limit_down is not None and limit_down[i] == limit_down[i] and exec_price < limit_down[i]
+                    _st = stamp_rates[i] if stamp_rates is not None else stamp_tax_pct
                     budget = current_capital * position_size
-                    shares = budget / (exec_price * (1.0 + commission_pct + stamp_tax_pct + transfer_fee_pct))
+                    shares = budget / (exec_price * (1.0 + commission_pct + _st + transfer_fee_pct))
                     if shares * exec_price * commission_pct < min_commission:
-                        shares = (budget - min_commission) / (exec_price * (1.0 + stamp_tax_pct + transfer_fee_pct)) if budget > min_commission else 0.0
+                        shares = (budget - min_commission) / (exec_price * (1.0 + _st + transfer_fee_pct)) if budget > min_commission else 0.0
                     shares = (lot_size + np.floor((shares - lot_size) / lot_step) * lot_step) if (lot_size > 1 and shares >= lot_size) else (0.0 if lot_size > 1 else shares)
-                    if shares <= 0:
+                    if _lb:
+                        shares = 0.0
+                    if shares <= 0 and not _lb:
                         unaffordable = True
                     value = shares * exec_price
-                    fee = (max(value * commission_pct, min_commission) + value * (stamp_tax_pct + transfer_fee_pct)) if shares > 0 else 0.0
+                    fee = (max(value * commission_pct, min_commission) + value * (_st + transfer_fee_pct)) if shares > 0 else 0.0
                     current_position = -shares
                     current_capital += value - fee
-                    entry_price = exec_price
-                    buy_day = bar_day[i] if bar_day is not None else i
+                    if shares > 0:
+                        entry_price = exec_price
+                        buy_day = bar_day[i] if bar_day is not None else i
                     holding_days = 0
             if signal != 0.0 and exit_reason == 0 and ((current_position > 0 and signal == -1) or (current_position < 0 and signal == 1) or (current_position == 0 and signal != 0.0)):
                 if not unaffordable and not (current_position == 0 and signal == -1 and not allow_short):
@@ -505,7 +549,9 @@ class VectorizedBacktestEngine:
                 cm.commission_pct, cm.slippage_pct, sl_pct, tp_pct, max_hp,
                 cm.min_commission, cm.stamp_tax_pct, cm.transfer_fee_pct,
                 cm.allow_short, float(cm.lot_size), cm.effective_lot_step, _cb, _cs,
-                self._bar_days(data), _lu, _ld
+                self._bar_days(data), _lu, _ld,
+                stamp_tax_rates_for_dates(self._bar_dates(data),
+                                          cm.stamp_tax_pct)
             )
 
             result = data.copy()
@@ -515,6 +561,16 @@ class VectorizedBacktestEngine:
             result['exit_reason'] = exit_reasons
             result['holding_periods'] = holding_periods
             result['cumulative_returns'] = np.cumprod(1.0 + returns) - 1.0
+            # Stop/take semantics: triggered AND filled on the same
+            # bar's close (price_col). Intraday gaps through the stop
+            # are NOT modelled; fills can be optimistic vs a real
+            # stop order. Labelled, not hidden.
+            result.attrs['stop_semantics'] = (
+                'close-triggered close-fill; intraday gap-through-stop '
+                'not modelled')
+            result.attrs['exit_reason_legend'] = {
+                0: 'none', 1: 'stop_loss(close)', 2: 'take_profit(close)',
+                3: 'max_holding', 4: 'signal'}
 
             return result
 
@@ -580,7 +636,9 @@ class VectorizedBacktestEngine:
                 position_size, cm.commission_pct, cm.slippage_pct,
                 float(prev_signal), cm.min_commission, cm.stamp_tax_pct,
                 cm.transfer_fee_pct, cm.allow_short, float(cm.lot_size),
-                cm.effective_lot_step, float(prev_equity or 0.0), float(init_pending), limit_up, limit_down)
+                cm.effective_lot_step, float(prev_equity or 0.0), float(init_pending), limit_up, limit_down,
+                stamp_tax_rates_for_dates(self._bar_dates(data),
+                                          cm.stamp_tax_pct))
             self._last_state = (end_cash, end_pos, end_buy_day, end_pending)
             # 构建结果DataFrame
             result = data.copy()
@@ -690,22 +748,32 @@ class ParallelBacktestEngine:
 
     def optimize_strategy_parameters(self, data: pd.DataFrame, strategy_func: Callable,
                                      param_grid: Dict[str, List], optimization_metric: str = 'sharpe_ratio',
-                                     cv_folds: int = 5) -> Dict[str, Any]:
-        """
-        策略参数优化
+                                     cv_folds: int = 5, purge_bars: int = 5) -> Dict[str, Any]:
+        """Walk-forward parameter selection.
 
-        Args:
-            data: 回测数据
-            strategy_func: 策略函数
-            param_grid: 参数网格
-            optimization_metric: 优化指标
-            cv_folds: 交叉验证折数
-
-        Returns:
-            Dict: 优化结果
+        Fixes vs the old implementation:
+        - win_rate was accepted as a metric but always scored 0.0
+          (fake optimisation: every combo tied, first combo "won").
+        - OOS folds were re-run from zero on the test slice alone:
+          strategy warmup (indicators) restarted at the fold boundary
+          and position/cash discontinuity fabricated fold returns.
+          Now each fold runs causally from the start through the test
+          end and only the test-segment returns are scored, so warmup
+          and holdings carry across the boundary.
+        - No purge: the last `purge_bars` train bars (whose labels /
+          holding overlap the test window) are excluded from the
+          train score segment.
+        - Expanding train folds overlap, so averaging fold scores
+          double-counts early bars. Train score is computed on the
+          union segment [0, last_train_end-purge) once per combo
+          (each bar counted once), not as a mean of overlapping folds.
+        Selection basis stays TRAIN only; OOS is reported, never used
+        to pick params (that would be test-selection leakage).
         """
         if optimization_metric not in ('sharpe_ratio','total_return','max_drawdown','calmar_ratio','win_rate'):
             raise ValueError(f"unknown optimization_metric: {optimization_metric!r}")
+        if purge_bars < 0:
+            raise ValueError("purge_bars must be >= 0")
         try:
             from itertools import product
             param_names = list(param_grid.keys())
@@ -714,84 +782,99 @@ class ParallelBacktestEngine:
                 dict(zip(param_names, combo))
                 for combo in product(*param_values)
             ]
-
             self.logger.info(f"开始参数优化 - 参数组合数: {len(param_combinations)}")
-
-            # 严格时间序列前向交叉验证（Walk-Forward, 不shuffle）
             fold_size = len(data) // (cv_folds + 1)
             if fold_size < 2:
                 self.logger.error(f"数据量不足，无法进行{cv_folds}折交叉验证")
-                return {
-                    'best_params': None,
-                    'best_score': None,
-                    'all_results': [],
-                    'optimization_metric': optimization_metric
-                }
-
+                return {'best_params': None, 'best_score': None,
+                        'all_results': [],
+                        'optimization_metric': optimization_metric}
             optimization_results = []
-
             for params in param_combinations:
-                fold_scores = []      # train scores: SELECTION basis
-                test_scores = []      # OOS scores: report only, never select
-
+                test_scores = []
+                train_score = None
+                # One causal run per combo over the full sample: fold
+                # segments are sliced from it (warmup/position carry).
+                try:
+                    full = self.vectorized_engine.run_vectorized_backtest(
+                        strategy_func(data, **params))
+                except Exception as e:
+                    self.logger.warning(f"参数组合 {params} 失败: {e}")
+                    continue
+                if len(full) != len(data):
+                    self.logger.warning(
+                        f"参数组合 {params}: strategy_func 改变行数 "
+                        f"{len(data)}->{len(full)}, 跳过(无法对齐折段)")
+                    continue
+                last_train_end = cv_folds * fold_size
+                train_seg = full.iloc[:max(0, last_train_end - purge_bars)]
+                if len(train_seg) >= 2:
+                    train_score = self._calculate_optimization_metric(
+                        train_seg, optimization_metric)
                 for fold in range(1, cv_folds + 1):
-                    train_end = fold * fold_size
-                    test_start = train_end
+                    test_start = fold * fold_size
                     test_end = min(test_start + fold_size, len(data))
-
                     if test_end <= test_start:
                         break
-
-                    train_data = data.iloc[:train_end]
-                    test_data = data.iloc[test_start:test_end]
-
-                    try:
-                        # Select params on TRAIN folds; scoring selection on
-                        # test folds is test-selection leakage (best_score
-                        # was the picked OOS score, optimistically biased).
-                        tr = self.vectorized_engine.run_vectorized_backtest(
-                            strategy_func(train_data, **params))
-                        fold_scores.append(self._calculate_optimization_metric(
-                            tr, optimization_metric))
-                        te = self.vectorized_engine.run_vectorized_backtest(
-                            strategy_func(test_data, **params))
-                        test_scores.append(self._calculate_optimization_metric(
-                            te, optimization_metric))
-
-                    except Exception as e:
-                        self.logger.warning(
-                            f"参数组合 {params} 在fold {fold} 失败: {e}")
+                    # purge gap between train end (=test_start) label
+                    # horizon and scored OOS bars
+                    seg_start = min(test_start + purge_bars, test_end)
+                    if test_end - seg_start < 1:
                         continue
-
-                if fold_scores:
-                    avg_score = np.mean(fold_scores)
-                    std_score = np.std(fold_scores)
-
+                    test_seg = full.iloc[seg_start:test_end]
+                    test_scores.append(self._calculate_optimization_metric(
+                        test_seg, optimization_metric))
+                if train_score is not None:
                     optimization_results.append({
                         'params': params,
-                        'score': avg_score,
-                        'score_std': std_score,
-                        'fold_scores': fold_scores,
-                        'test_score': float(np.mean(test_scores)) if test_scores else None,
+                        'score': float(train_score),
+                        'score_std': float(np.std(test_scores))
+                        if len(test_scores) > 1 else 0.0,
+                        'fold_scores': test_scores,
+                        'test_score': float(np.mean(test_scores))
+                        if test_scores else None,
                         'test_fold_scores': test_scores,
+                        'purge_bars': purge_bars,
+                        'selection_basis': 'train_union_segment',
                     })
-
-            # 排序并返回最佳参数
             optimization_results.sort(key=lambda x: x['score'], reverse=True)
-
             best_result = optimization_results[0] if optimization_results else None
-
             return {
                 'best_params': best_result['params'] if best_result else None,
                 'best_score': best_result['score'] if best_result else None,
                 'best_test_score': best_result.get('test_score') if best_result else None,
                 'all_results': optimization_results,
-                'optimization_metric': optimization_metric
+                'optimization_metric': optimization_metric,
+                'purge_bars': purge_bars,
             }
-
         except Exception as e:
             self.logger.error(f"参数优化失败: {e}")
             raise
+
+    @staticmethod
+    def _closed_trade_win_rate(result: pd.DataFrame) -> float:
+        """Win rate over CLOSED trades (position -> flat transitions),
+        PnL = equity change from the bar before entry to exit bar.
+        No closed trades -> 0.0 with no fake wins. Open positions at
+        segment end are not counted as wins/losses."""
+        if 'position' not in result.columns or 'capital' not in result.columns:
+            return 0.0
+        pos = result['position'].astype(float).values
+        eq = result['capital'].astype(float).values
+        wins = losses = 0
+        entry_eq = None
+        for i in range(len(pos)):
+            prev = pos[i - 1] if i > 0 else 0.0
+            if prev == 0 and pos[i] != 0:
+                entry_eq = eq[i - 1] if i > 0 else eq[i]
+            elif prev != 0 and pos[i] == 0 and entry_eq is not None:
+                if eq[i] > entry_eq:
+                    wins += 1
+                elif eq[i] < entry_eq:
+                    losses += 1
+                entry_eq = None
+        total = wins + losses
+        return wins / total if total else 0.0
 
     def _calculate_optimization_metric(self, result: pd.DataFrame, metric: str) -> float:
         """计算优化指标"""
@@ -814,9 +897,13 @@ class ParallelBacktestEngine:
                 return -_rm.max_drawdown(returns.values)  # 负值供最大化
             elif metric == 'calmar_ratio':
                 return _rm.calmar_ratio(returns.values)
+            elif metric == 'win_rate':
+                return self._closed_trade_win_rate(result)
             else:
-                return 0.0
+                raise ValueError(f"unknown optimization metric: {metric!r}")
 
+        except ValueError:
+            raise  # unknown metric must not silently score 0 (fake tie)
         except Exception as e:
             self.logger.error(f"计算优化指标失败: {e}")
             return 0.0

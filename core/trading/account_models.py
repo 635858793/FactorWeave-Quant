@@ -268,6 +268,16 @@ class Account:
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> 'Account':
         """从字典创建"""
+        # metadata is persisted as a JSON string in SQLite; restore
+        # the dict type on load (round-trip fidelity).
+        _metadata = data.get('metadata', {})
+        if isinstance(_metadata, str):
+            try:
+                import json as _json
+                _parsed = _json.loads(_metadata) if _metadata else {}
+                _metadata = _parsed if isinstance(_parsed, dict) else {}
+            except (ValueError, TypeError):
+                _metadata = {}
         return cls(
             account_id=data['account_id'],
             account_name=data['account_name'],
@@ -287,7 +297,7 @@ class Account:
             risk_level=data.get('risk_level', 'normal'),
             margin_ratio=data.get('margin_ratio', 0.0),
             maintenance_margin=data.get('maintenance_margin', 0.0),
-            metadata=data.get('metadata', {}),
+            metadata=_metadata,
             institution_name=data.get('institution_name', ''),
             institution_type=InstitutionType(data.get('institution_type', InstitutionType.BROKER.value)),
             trading_interface_type=TradingInterfaceType(data.get('trading_interface_type', TradingInterfaceType.MOCK.value)),

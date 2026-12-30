@@ -33,9 +33,8 @@ from unittest.mock import MagicMock
 
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 
-# 隔离重型 DB 依赖 (同 R255 模式: tests/test_r255_trading_mode.py:59-60, 88-89)
-sys.modules['core.trading.order_repository'] = MagicMock(name='order_repository_mock')
-sys.modules['core.trading.account_repository'] = MagicMock(name='account_repository_mock')
+# 批次10 污染治理: 不再模块级 mock order/account_repository —— 真实模块可导入,
+# 旧 mock 在收集期污染同进程后续文件 (r255 isinstance 拿到 MagicMock 类身份分裂)
 
 import pandas as pd
 import pytest

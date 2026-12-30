@@ -21,7 +21,9 @@ from pathlib import Path
 
 logger = logger.bind(module=__name__)
 
-MAIN_DATABASE_PATH = str(Path("data/factorweave_analytics.duckdb").resolve())
+from core.paths import data_path as _data_path
+# 原 Path(...).resolve() 按 import 时 cwd 解析，从仓库外启动即指错库
+MAIN_DATABASE_PATH = str(_data_path("data", "factorweave_analytics.duckdb"))
 
 
 class StockMetadataEnhancer:
@@ -474,7 +476,7 @@ class StockMetadataEnhancer:
 
             logger.info(f"查询缺少行业信息的股票...")
 
-            from ..duckdb_manager import get_connection_manager
+            from ..database.duckdb_manager import get_connection_manager
 
             manager = get_connection_manager()
 

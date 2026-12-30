@@ -2826,8 +2826,14 @@ class ProfessionalBacktestWidget(QWidget):
             raise RuntimeError(f"无法获取股票 {stock_code} 的数据，请检查网络连接或稍后重试")
 
     def _get_fallback_stock_data(self, stock_code: str, period: str) -> pd.DataFrame:
-        """从备用数据源获取股票数据"""
-        import yfinance as yf
+        """从备用数据源获取股票数据（yfinance，已声明于 requirements-gui.txt）"""
+        try:
+            import yfinance as yf
+        except ImportError as e:
+            raise RuntimeError(
+                "备用数据源不可用：未安装 yfinance"
+                "（pip install -r requirements-gui.txt），且主数据源已失败"
+            ) from e
 
         period_map = {
             "1w": "1mo", "2w": "1mo", "1m": "1mo", "3m": "3mo",

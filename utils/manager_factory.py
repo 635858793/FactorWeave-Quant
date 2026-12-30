@@ -451,109 +451,37 @@ class ManagerFactory:
         return get_unified_data_manager()
 
     def _create_simple_industry_manager(self):
-        """创建简化版行业管理器"""
-        try:
-            logger.info("开始创建简化版行业管理器")
+        """真实 IndustryManager 不可用时的诚实占位：所有查询返回空、
+        update 返回 False 并报错，绝不编造行业/成分股冒充真实数据。"""
+        logger.error("真实行业管理器不可用，返回空数据占位（不使用演示/假数据）")
 
-            class SimpleIndustryManager:
-                def __init__(self):
-                    self.industries = {
-                        # 提供基本的行业数据
-                        "BK0001": "银行",
-                        "BK0002": "保险",
-                        "BK0003": "证券",
-                        "BK0004": "房地产",
-                        "BK0005": "互联网",
-                        "BK0006": "软件开发",
-                        "BK0007": "电子信息",
-                        "BK0008": "生物医药",
-                        "BK0009": "新能源",
-                        "BK0010": "汽车制造"
-                    }
+        class UnavailableIndustryManager:
+            is_available = False
 
-                    # 记录简化版管理器初始化
-                    logger.info(
-                        f"简化版行业管理器初始化成功 - 行业数量: {len(self.industries)}")
+            def get_industry(self, code: str):
+                logger.error(f"行业管理器不可用，无法获取行业信息: {code}")
+                return None
 
-                def get_industry(self, code: str):
-                    """获取行业信息"""
-                    try:
-                        result = self.industries.get(code, '未知行业')
-                        logger.debug(
-                            f"获取行业信息 - 代码: {code}, 结果: {result}")
-                        return result
-                    except Exception as e:
-                        logger.error(
-                            f"获取行业信息失败 - 代码: {code}, 错误: {e}")
-                        return '未知行业'
+            def update_industry_data(self, *args, **kwargs):
+                logger.error("行业管理器不可用，更新行业数据失败")
+                return False
 
-                def update_industry_data(self):
-                    """更新行业数据（简化版不执行实际更新）"""
-                    logger.info("简化版管理器跳过更新行业数据")
-                    return True
+            def get_industry_list(self, source: str = "default") -> list:
+                logger.error("行业管理器不可用，行业列表为空")
+                return []
 
-                def get_industry_list(self, source: str = "default") -> list:
-                    """获取行业列表"""
-                    try:
-                        result = [{"code": k, "name": v, "source": source}
-                                  for k, v in self.industries.items()]
-                        logger.debug(f"获取行业列表成功 - 数量: {len(result)}")
-                        return result
-                    except Exception as e:
-                        logger.error(f"获取行业列表失败: {e}")
-                        return []
+            def get_industry_stocks(self, industry_code: str, source: str = "default") -> list:
+                logger.error(f"行业管理器不可用，行业成分股为空: {industry_code}")
+                return []
 
-                def get_industry_stocks(self, industry_code: str, source: str = "default") -> list:
-                    """获取行业股票（简化版返回示例数据）"""
-                    try:
-                        # 返回一些示例股票数据
-                        example_stocks = [
-                            {"code": "000001", "name": "平安银行",
-                                "industry": industry_code},
-                            {"code": "600036", "name": "招商银行",
-                                "industry": industry_code},
-                            {"code": "000002", "name": "万科A",
-                                "industry": industry_code}
-                        ]
-                        logger.debug(
-                            f"获取行业股票成功 - 行业: {industry_code}, 数量: {len(example_stocks)}")
-                        return example_stocks
-                    except Exception as e:
-                        logger.error(
-                            f"获取行业股票失败 - 行业: {industry_code}, 错误: {e}")
-                        return []
+            def get_industry_stocks_batch(self, industry_codes, source: str = "default") -> dict:
+                logger.error("行业管理器不可用，批量行业成分股为空")
+                return {code: [] for code in industry_codes}
 
-            simple_manager = SimpleIndustryManager()
+            def get_supported_sources(self) -> list:
+                return []
 
-            logger.info(f"简化版行业管理器创建成功 - 类型: SimpleIndustryManager")
-
-            return simple_manager
-
-        except Exception as e:
-            # 最后的保险措施
-            try:
-                logger.error(f"创建简化版行业管理器失败: {e}")
-            except Exception:
-                logger.info(f"创建简化版行业管理器失败: {e}")
-
-            # 返回最基本的管理器
-            class MinimalIndustryManager:
-                def __init__(self):
-                    self.industries = {}
-
-                def get_industry(self, code: str):
-                    return '未知行业'
-
-                def update_industry_data(self):
-                    return False
-
-                def get_industry_list(self, source: str = "default"):
-                    return []
-
-                def get_industry_stocks(self, industry_code: str, source: str = "default"):
-                    return []
-
-            return MinimalIndustryManager()
+        return UnavailableIndustryManager()
 
 # 全局管理器工厂实例
 _factory_instance: Optional[ManagerFactory] = None

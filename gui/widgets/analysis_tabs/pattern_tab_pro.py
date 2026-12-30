@@ -518,7 +518,9 @@ class AnalysisThread(QThread):
                     'pattern_prediction': pattern_prediction,
                     'trend_prediction': trend_prediction,
                     'price_prediction': price_prediction,
-                    'ai_model_used': True,
+                    'ai_model_used': bool(pattern_prediction.get('real_model_used')),
+                    'score': pattern_prediction.get('score'),
+                    'confidence_calibrated': pattern_prediction.get('confidence_calibrated', False),
                     'timestamp': datetime.now().isoformat()
                 }
 
@@ -530,7 +532,11 @@ class AnalysisThread(QThread):
                 except ImportError:
                     predictions['model_display_name'] = predictions['model_type']
 
-                logger.info(f"AnalysisThread: AI预测完成: {predictions['direction']}, 置信度: {predictions['confidence']:.2f}")
+                _conf = predictions.get('confidence')
+                logger.info(f"AnalysisThread: 预测完成: {predictions['direction']}, "
+                            f"置信度: {_conf:.2f}" if _conf is not None else
+                            f"AnalysisThread: 预测完成: {predictions['direction']}, "
+                            f"score(未校准): {predictions.get('score')}")
                 return predictions
 
             else:
@@ -2777,7 +2783,9 @@ class PatternAnalysisTabPro(BaseAnalysisTab):
                     'pattern_prediction': pattern_prediction,
                     'trend_prediction': trend_prediction,
                     'price_prediction': price_prediction,
-                    'ai_model_used': True,
+                    'ai_model_used': bool(pattern_prediction.get('real_model_used')),
+                    'score': pattern_prediction.get('score'),
+                    'confidence_calibrated': pattern_prediction.get('confidence_calibrated', False),
                     'timestamp': datetime.now().isoformat()
                 }
 
@@ -3547,11 +3555,10 @@ class PatternAnalysisTabPro(BaseAnalysisTab):
                 layout.addWidget(rec_desc)
 
         except Exception as e:
-            import traceback
-            from PyQt5.QtWidgets import QMessageBox
-            error_msg = f"加载统计数据失败: {str(e)}\n{traceback.format_exc()}"
-            logger.error(error_msg)
-            QMessageBox.warning(dialog, "错误", error_msg)
+            logger.error(f"加载统计数据失败: {e}", exc_info=True)
+            from core.utils.user_error import show_user_error
+            show_user_error(dialog, "错误", e,
+                            context="加载统计数据失败:", level="warning")
 
         close_btn = QPushButton("关闭")
         close_btn.clicked.connect(dialog.accept)
@@ -4568,6 +4575,13 @@ class PatternAnalysisTabPro(BaseAnalysisTab):
                 base_confidence = predictions.get('confidence', 0)
 
             confidence = predictions.get('confidence', base_confidence)
+            # 未校准 score 不冒充置信度百分比
+            _score = predictions.get('score')
+            confidence_text = (f"{confidence*100:.1f}%"
+                               if isinstance(confidence, (int, float))
+                               else f"未校准 score={_score}")
+            if not isinstance(confidence, (int, float)):
+                confidence = 0  # 仅供下方风险等级粗分, 不展示为置信度
             model_type = predictions.get('model_type', 'N/A')
 
             # 获取中文模型名称
@@ -4665,7 +4679,7 @@ class PatternAnalysisTabPro(BaseAnalysisTab):
 
 {direction_color} 核心预测结果
 ┌─────────────────────────────────────────────┐
-│  预测方向: {direction:<15} 置信度: {confidence*100:.1f}% 
+│  预测方向: {direction:<15} 置信度: {confidence_text} 
 │  风险等级: {risk_color} {risk_level:<12} 预测周期: {prediction_horizon}天 
 │  使用模型: {model_display_name:<20} 
 └─────────────────────────────────────────────┘
@@ -4681,9 +4695,9 @@ class PatternAnalysisTabPro(BaseAnalysisTab):
 
  详细分析
 ┌─────────────────────────────────────────────┐
-│  形态信号: {pattern_pred.get('direction', 'N/A'):<8} 置信度: {pattern_pred.get('confidence', 0)*100:.1f}% 
-│  趋势信号: {trend_pred.get('direction', 'N/A'):<8} 置信度: {trend_pred.get('confidence', 0)*100:.1f}% 
-│  价格信号: {price_pred.get('direction', 'N/A'):<8} 置信度: {price_pred.get('confidence', 0)*100:.1f}% 
+│  形态信号: {pattern_pred.get('direction', 'N/A'):<8} 置信度: {pattern_pred.get('confidence') if pattern_pred.get('confidence') is not None else '未校准'} 
+│  趋势信号: {trend_pred.get('direction', 'N/A'):<8} 置信度: {trend_pred.get('confidence') if trend_pred.get('confidence') is not None else '未校准'} 
+│  价格信号: {price_pred.get('direction', 'N/A'):<8} 置信度: {price_pred.get('confidence') if price_pred.get('confidence') is not None else '未校准'} 
 └─────────────────────────────────────────────┘
 
  模型绩效{model_missing_hint}

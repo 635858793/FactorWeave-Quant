@@ -10,9 +10,10 @@ services:
       - HIKYUU_API_KEY=${HIKYUU_API_KEY:?set HIKYUU_API_KEY in environment}
       - HOST=0.0.0.0
       - PORT=8000
+      - FACTOR_TENANT_DB=/app/data/tenants.sqlite
     volumes:
-      - ./data:/app/data
-      - ./logs:/app/logs
+      - backend-data:/app/data
+      - backend-logs:/app/logs
     restart: unless-stopped
     mem_limit: 4g
     pids_limit: 512
@@ -41,6 +42,10 @@ services:
 
 
 
+
+volumes:
+  backend-data:
+  backend-logs:
 
 networks:
   hikyuu-network:

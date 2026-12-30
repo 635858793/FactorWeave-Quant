@@ -44,7 +44,7 @@ class TestFinancialStoreTableNameConsistency(unittest.TestCase):
         mgr.duckdb_available = True
         mgr.duckdb_operations = MagicMock()
         mgr.duckdb_operations.insert_dataframe = MagicMock(
-            return_value=MagicMock(success=True))
+            return_value=MagicMock(success=True, rows_inserted=1, error_message=None))
         mgr.table_manager = MagicMock()
         mgr.asset_manager = MagicMock()
         mgr.asset_manager.get_database_path = MagicMock(return_value="/tmp/financial.db")
@@ -144,7 +144,7 @@ class TestFundamentalStoreTableNameConsistency(unittest.TestCase):
         dl.table_manager = MagicMock()
         dl.duckdb_operations = MagicMock()
         dl.duckdb_operations.insert_dataframe = MagicMock(
-            return_value=MagicMock(success=True))
+            return_value=MagicMock(success=True, rows_inserted=1, error_message=None))
         return dl
 
     def test_financial_statement_uses_ensured_table_name(self):
@@ -189,10 +189,11 @@ class TestFundamentalStoreTableNameConsistency(unittest.TestCase):
         self.assertEqual(insert_kwargs["table_name"], "analyst_ratings")
 
     def test_unknown_data_type_returns_early(self):
-        """未知 data_type 直接返回，不建表不插入"""
+        """未知 data_type fail-closed 抛 ValueError，不建表不插入 (旧静默返回=假成功)"""
         dl = self._make_downloader()
 
-        asyncio.run(dl._store_fundamental_data_to_duckdb({"x": 1}, "000001", "unknown_type"))
+        with self.assertRaises(ValueError):
+            asyncio.run(dl._store_fundamental_data_to_duckdb({"x": 1}, "000001", "unknown_type"))
 
         dl.table_manager.ensure_table_exists.assert_not_called()
         dl.duckdb_operations.insert_dataframe.assert_not_called()

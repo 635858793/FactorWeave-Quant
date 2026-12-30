@@ -206,10 +206,10 @@ class TestCancelOrderUsesAccountCache(unittest.TestCase):
         executor = _make_executor()
         executor.repository.get_order.return_value = _make_core_order()
 
-        fake_account_iface = MagicMock()
+        fake_account_iface = MagicMock(); fake_account_iface.is_simulated = True; fake_account_iface.is_real_broker = False
         fake_account_iface.cancel_order.return_value = ExecutionResult(
             order_id='O_R256_001', status=ExecutionStatus.SUCCESS, message='ok')
-        fake_asset_iface = MagicMock()
+        fake_asset_iface = MagicMock(); fake_asset_iface.is_simulated = True; fake_asset_iface.is_real_broker = False
         fake_asset_iface.cancel_order.return_value = ExecutionResult(
             order_id='O_R256_001', status=ExecutionStatus.SUCCESS, message='ok')
 
@@ -220,7 +220,7 @@ class TestCancelOrderUsesAccountCache(unittest.TestCase):
              patch.object(OrderExecutor, '_unfreeze_order_funds', return_value=None):
             result = executor.cancel_order('O_R256_001')
 
-        self.assertEqual(result.status, ExecutionStatus.SUCCESS)
+        self.assertEqual(result.status, ExecutionStatus.SIMULATED)  # 模拟撤单显式标记
         mock_account_lookup.assert_called_once()
         fake_account_iface.cancel_order.assert_called_once_with('O_R256_001')
         fake_asset_iface.cancel_order.assert_not_called()
@@ -230,7 +230,7 @@ class TestCancelOrderUsesAccountCache(unittest.TestCase):
         executor = _make_executor()
         executor.repository.get_order.return_value = _make_core_order()
 
-        fake_asset_iface = MagicMock()
+        fake_asset_iface = MagicMock(); fake_asset_iface.is_simulated = True; fake_asset_iface.is_real_broker = False
         fake_asset_iface.cancel_order.return_value = ExecutionResult(
             order_id='O_R256_001', status=ExecutionStatus.SUCCESS, message='ok')
 
@@ -241,7 +241,7 @@ class TestCancelOrderUsesAccountCache(unittest.TestCase):
              patch.object(OrderExecutor, '_unfreeze_order_funds', return_value=None):
             result = executor.cancel_order('O_R256_001')
 
-        self.assertEqual(result.status, ExecutionStatus.SUCCESS)
+        self.assertEqual(result.status, ExecutionStatus.SIMULATED)  # 模拟撤单显式标记
         mock_account_lookup.assert_called_once()
         mock_asset_lookup.assert_called_once_with(AssetType.FUTURES)
         fake_asset_iface.cancel_order.assert_called_once_with('O_R256_001')

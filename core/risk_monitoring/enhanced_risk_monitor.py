@@ -168,6 +168,8 @@ class EnhancedRiskMonitor:
         self.alert_queue = queue.Queue()
 
         self._current_positions = []
+        self._total_assets = None  # 集中度分母(总资产含现金, 批次7)
+        self._cash = None
 
         self._alert_history = {}
         self._alert_history_lock = threading.Lock()
@@ -1191,12 +1193,12 @@ class EnhancedRiskMonitor:
         if not positions:
             return 0.0
 
-        total_value = sum(pos['quantity'] * pos['price'] for pos in positions)
-        if total_value == 0:
+        total_value = sum(abs(pos['quantity'] * pos['price']) for pos in positions)
+        # 分母用总资产(含现金); 未知时退持仓市值并明示口径差异
+        denom = self._total_assets if getattr(self, '_total_assets', None) else total_value
+        if not denom:
             return 0.0
-
-        # 计算最大持仓比例
-        max_position_ratio = max(pos['quantity'] * pos['price'] / total_value for pos in positions)
+        max_position_ratio = max(abs(pos['quantity'] * pos['price']) / denom for pos in positions)
 
         # 集中度风险评分（最大持仓比例越高，风险越大）
         return min(max_position_ratio * 2, 1.0)
@@ -1302,16 +1304,19 @@ class EnhancedRiskMonitor:
             # 检查持仓集中度规则
             positions = data.get('positions', [])
             if positions:
-                total_value = sum(pos['quantity'] * pos['price'] for pos in positions)
-                if total_value > 0:
-                    max_position_ratio = max(pos['quantity'] * pos['price'] / total_value for pos in positions)
-                    if max_position_ratio > 0.5:  # 单一持仓超过50%
+                from core.quant_rules import risk_limits as _rl
+                _lim = _rl('live')
+                total_value = sum(abs(pos['quantity'] * pos['price']) for pos in positions)
+                denom = data.get('total_assets') or getattr(self, '_total_assets', None) or total_value
+                if denom > 0:
+                    max_position_ratio = max(abs(pos['quantity'] * pos['price']) / denom for pos in positions)
+                    if max_position_ratio > _lim['max_single_position_ratio']:
                         violations.append({
                             'rule': 'concentration_limit',
                             'message': f'单一持仓比例过高: {max_position_ratio:.1%}',
                             'severity': 'HIGH'
                         })
-                    elif max_position_ratio > 0.3:  # 单一持仓超过30%
+                    elif max_position_ratio > _lim['concentration_warn_ratio']:
                         warnings.append({
                             'rule': 'concentration_warning',
                             'message': f'单一持仓比例较高: {max_position_ratio:.1%}',
@@ -1393,44 +1398,80 @@ class EnhancedRiskMonitor:
                     'severity': 'HIGH'
                 })
 
-            if stock_code and quantity > 0 and price > 0:
+            # 方向: 平仓(sell/cover)豁免集中度与单笔金额拦截 (批次7);
+            # 超卖核验由执行器平仓通道负责, 此处不重复拦卖出。
+            _side = ''
+            if isinstance(order, dict):
+                _side = str(order.get('order_type', order.get('side', ''))).lower()
+            else:
+                _ot = getattr(order, 'order_type', getattr(order, 'side', ''))
+                _side = str(getattr(_ot, 'value', _ot)).lower()
+            _closing = _side in ('sell', 'cover', 'close', 'close_long', 'close_short', 'reduce')
+
+            if stock_code and quantity > 0 and price > 0 and not _closing:
+                from core.quant_rules import risk_limits as _rl
+                _lim = _rl('live')
                 order_value = price * quantity
                 current_positions = self._current_positions or []
-                total_current_value = sum(
-                    p.get('quantity', 0) * p.get('price', 0)
-                    for p in current_positions
-                )
 
-                if total_current_value > 0:
-                    new_position_value = order_value
-                    for p in current_positions:
-                        pos_code = p.get('stock_code', p.get('symbol', ''))
-                        if pos_code == stock_code:
-                            new_position_value = p.get('quantity', 0) * p.get('price', 0) + order_value
-                            break
+                def _signed_value(pos):
+                    v = float(pos.get('quantity', 0) or 0) * float(pos.get('price', 0) or 0)
+                    return -abs(v) if str(pos.get('side', 'long')).lower() == 'short' else abs(v)
 
-                    total_after = total_current_value + order_value
-                    concentration_ratio = new_position_value / total_after if total_after > 0 else 1.0
-
-                    MAX_CONCENTRATION = self.config.get('max_concentration', 0.5)
-                    CONCENTRATION_WARN = self.config.get('concentration_warn', 0.3)
-
-                    if concentration_ratio > MAX_CONCENTRATION:
+                existing_value = sum(_signed_value(pos) for pos in current_positions
+                                     if pos.get('stock_code', pos.get('symbol', '')) == stock_code)
+                # 开空(short)投后权重为负, 按绝对敞口计集中度
+                delta = -order_value if _side == 'short' else order_value
+                post_value = existing_value + delta
+                # 分母=总资产(含现金): 优先同步的总资产, 其次现金+持仓市值,
+                # 最后订单自带 total_assets/cash。首笔交易同样检查
+                # (旧版 total_current_value>0 才查, 首笔全仓不拦)。
+                denom = getattr(self, '_total_assets', None)
+                if not denom:
+                    cash = getattr(self, '_cash', None)
+                    if cash is None and isinstance(order, dict):
+                        cash = order.get('cash')
+                    if cash is not None:
+                        denom = float(cash) + sum(abs(_signed_value(pos))
+                                                  for pos in current_positions)
+                if not denom and isinstance(order, dict):
+                    denom = order.get('total_assets')
+                if not denom and current_positions:
+                    # 总资产未知时用分母下界(持仓市值+本单金额, 现金至少
+                    # 覆盖本单)算集中度上界, 保守不放行 (旧口径同此但
+                    # 首笔不查且限额50%)
+                    denom = sum(abs(_signed_value(pos))
+                                for pos in current_positions) + order_value
+                max_conc = float(self.config.get(
+                    'max_concentration', _lim['max_single_position_ratio']))
+                warn_conc = float(self.config.get(
+                    'concentration_warn', _lim['concentration_warn_ratio']))
+                if denom and denom > 0:
+                    concentration_ratio = abs(post_value) / float(denom)
+                    if concentration_ratio > max_conc:
                         violations.append({
                             'rule': 'concentration_limit',
-                            'message': '单一持仓集中度过高: {:.1%}'.format(concentration_ratio),
+                            'message': '投后单一持仓集中度过高: {:.1%} (限额{:.0%}, 分母总资产)'.format(
+                                concentration_ratio, max_conc),
                             'severity': 'HIGH'
                         })
-                    elif concentration_ratio > CONCENTRATION_WARN:
+                    elif concentration_ratio > warn_conc:
                         warnings.append({
                             'rule': 'concentration_warning',
-                            'message': '单一持仓集中度较高: {:.1%}'.format(concentration_ratio),
+                            'message': '投后单一持仓集中度较高: {:.1%}'.format(concentration_ratio),
                             'severity': 'MEDIUM'
                         })
+                else:
+                    warnings.append({
+                        'rule': 'concentration_unknown',
+                        'message': '总资产/现金未知, 集中度未核验(不得冒充已通过)',
+                        'severity': 'MEDIUM'
+                    })
 
-                MAX_SINGLE_ORDER_VALUE = self.config.get('max_single_order_value', 10_000_000)
-                ORDER_VALUE_WARN = self.config.get('order_value_warn', 5_000_000)
-
+                MAX_SINGLE_ORDER_VALUE = float(self.config.get(
+                    'max_single_order_value', _lim['max_single_order_value']))
+                ORDER_VALUE_WARN = float(self.config.get(
+                    'order_value_warn', _lim['order_value_warn']))
                 if order_value > MAX_SINGLE_ORDER_VALUE:
                     violations.append({
                         'rule': 'order_value_limit',
@@ -1469,8 +1510,12 @@ class EnhancedRiskMonitor:
                 'error_code': 'ENHANCED_RISK_CHECK_FAILED'
             }
 
-    def update_portfolio_positions(self, positions: list) -> None:
+    def update_portfolio_positions(self, positions: list,
+                                   total_assets: float = None,
+                                   cash: float = None) -> None:
         self._current_positions = positions
+        self._total_assets = float(total_assets) if total_assets else None
+        self._cash = float(cash) if cash is not None else None
 
 
     def cleanup(self):

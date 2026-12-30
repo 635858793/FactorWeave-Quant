@@ -1008,7 +1008,7 @@ class ChartWidget(QWidget, BaseMixin, UIMixin, RenderingMixin, IndicatorMixin,
             if isinstance(data, dict):
                 # 处理监控数据
                 timestamp = data.get('timestamp')
-                if timestamp:
+                if timestamp is not None:
                     # 存储回测监控数据
                     if not hasattr(self, '_backtest_metrics'):
                         self._backtest_metrics = []
@@ -1018,10 +1018,11 @@ class ChartWidget(QWidget, BaseMixin, UIMixin, RenderingMixin, IndicatorMixin,
                     if len(self._backtest_metrics) > 1000:
                         self._backtest_metrics = self._backtest_metrics[-1000:]
                     
-                    logger.debug(f"添加监控数据: {timestamp}, 指标数量: {len(data)}, 累计数据: {len(self._backtest_metrics)}")
-
-                    # 绘制回测结果图表
-                    self._draw_backtest_charts()
+                    # Throttled redraw: _draw_backtest_charts is O(n)
+                    # over the whole buffer, so redrawing on every
+                    # add_data made streaming O(n^2). Coalesce bursts
+                    # into at most one redraw per 100ms.
+                    self._schedule_backtest_redraw()
 
                 else:
                     logger.warning("监控数据缺少timestamp字段")
@@ -1035,6 +1036,27 @@ class ChartWidget(QWidget, BaseMixin, UIMixin, RenderingMixin, IndicatorMixin,
                 self.update()
             except Exception as fallback_e:
                 logger.error(f"降级更新失败: {fallback_e}")
+
+    def _schedule_backtest_redraw(self):
+        """Coalesce add_data bursts: one redraw per 100ms max."""
+        timer = getattr(self, '_backtest_redraw_timer', None)
+        if timer is None:
+            timer = QTimer(self)
+            timer.setSingleShot(True)
+            timer.setInterval(100)
+            timer.timeout.connect(self._flush_backtest_redraw)
+            self._backtest_redraw_timer = timer
+            self._backtest_redraw_count = 0
+        self._backtest_redraw_pending = True
+        if not timer.isActive():
+            timer.start()
+
+    def _flush_backtest_redraw(self):
+        if getattr(self, '_backtest_redraw_pending', False):
+            self._backtest_redraw_pending = False
+            self._backtest_redraw_count = getattr(
+                self, '_backtest_redraw_count', 0) + 1
+            self._draw_backtest_charts()
 
     def _draw_backtest_charts(self):
         """绘制回测结果图表（收益率曲线、回撤曲线等）"""

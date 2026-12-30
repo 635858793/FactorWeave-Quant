@@ -367,6 +367,9 @@ class StrategyFactory:
             self.logger.debug(f"动态导入策略类: {class_path}")
 
             # 分离模块和类名
+            from core.strategy.strategy_database import is_allowed_class_path
+            if not is_allowed_class_path(class_path):
+                self.logger.error(f'拒绝非白名单 class_path: {class_path}'); return None
             module_path, class_name = class_path.rsplit('.', 1)
 
             # 导入模块

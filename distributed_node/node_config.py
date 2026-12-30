@@ -11,6 +11,24 @@ from pathlib import Path
 from typing import Optional, Dict, Any
 from loguru import logger
 
+_WEAK_KEYS = frozenset({
+    "password", "123456", "admin", "test", "letmein", "qwerty",
+    "test-key", "changeme", "change-me", "example", "placeholder",
+    "your-key", "your_key", "secret", "node-key",
+})
+
+
+def is_strong_api_key(key) -> bool:
+    """批次4: 节点 API key 强度门槛 (此前任意非空弱 key 放行)。"""
+    if not isinstance(key, str) or len(key) < 16:
+        return False
+    lowered = key.lower()
+    if lowered in _WEAK_KEYS:
+        return False
+    return not any(s in lowered for s in
+                   ("your-", "your_", "change-me", "changeme",
+                    "example", "placeholder"))
+
 
 @dataclass
 class NodeConfig:
@@ -60,97 +78,38 @@ class NodeConfig:
             self.capabilities = self._detect_capabilities()
 
     def _detect_capabilities(self) -> list:
-        """
-        自动检测节点支持的功能
-
-        注意：分布式节点与主程序一起部署，共享相同代码库
-        因此直接检测本地模块即可
-        """
+        """只宣称真实现的能力: 节点执行器仅 data_import 真跑,
+        analysis/backtest/optimization 是 NotImplemented 降级。
+        旧实现按 import 到 pandas/scipy/sklearn 就宣称一堆能力,
+        主控据此派任务全 degraded。"""
         capabilities = []
-
-        # 基础功能（所有节点都支持）
-        capabilities.append("data_fetch")  # 数据获取
-        capabilities.append("data_process")  # 数据处理
-
-        # 检测分析能力
         try:
-            import pandas as pd
-            import numpy as np
-            capabilities.append("analysis")  # 技术分析
-            capabilities.append("indicator_calc")  # 指标计算
-        except ImportError:
-            pass
-
-        # 检测回测能力（检测系统内置回测引擎）
-        try:
-            from backtest import UnifiedBacktestEngine
-            capabilities.append("backtest")
-            capabilities.append("backtest_builtin")
-            logger.debug("检测到系统内置回测引擎 (UnifiedBacktestEngine)")
-        except ImportError:
-            logger.debug("未检测到系统内置回测引擎")
-
-        # 检测优化能力
-        try:
-            from scipy import optimize
-            capabilities.append("optimization")  # 参数优化
-            capabilities.append("genetic_algorithm")  # 遗传算法
-        except ImportError:
-            pass
-
-        # 检测机器学习能力
-        try:
-            import sklearn
-            capabilities.append("machine_learning")  # 机器学习
-            capabilities.append("model_training")  # 模型训练
-        except ImportError:
-            pass
-
-        # 检测深度学习能力
-        try:
-            import torch
-            capabilities.append("deep_learning")  # 深度学习
-            capabilities.append("neural_network")  # 神经网络
-        except ImportError:
-            try:
-                import tensorflow
-                capabilities.append("deep_learning")
-                capabilities.append("neural_network")
-            except ImportError:
-                pass
-
-        # 检测GPU加速能力
-        try:
-            import torch
-            if torch.cuda.is_available():
-                capabilities.append("gpu_acceleration")  # GPU加速
-                capabilities.append("cuda_compute")  # CUDA计算
+            from core.real_data_provider import RealDataProvider  # noqa
+            capabilities.append("data_import")
         except Exception:
             pass
-
-        # 检测数据导入能力
-        try:
-            import akshare
-            capabilities.append("data_import")  # 数据导入
-            capabilities.append("stock_data")  # 股票数据
-        except ImportError:
-            pass
-
-        # 检测数据库能力
-        try:
-            import duckdb
-            capabilities.append("duckdb_storage")  # DuckDB存储
-        except ImportError:
-            pass
-
-        try:
-            import sqlite3
-            capabilities.append("sqlite_storage")  # SQLite存储
-        except ImportError:
-            pass
-
-        logger.info(f"节点能力检测完成，支持功能: {capabilities}")
+        logger.info(f"节点能力 (真实现): {capabilities}")
         return capabilities
+
+    def persist_node_id(self) -> str:
+        """node_id 持久化到 data_dir/node_id (0600): 重启后同一
+        节点重注册更新地址, 不每次生成新 id 在主控堆僵尸节点。"""
+        id_file = Path(os.getenv(
+            'NODE_ID_FILE', str(Path(self.data_dir) / 'node_id')))
+        try:
+            if id_file.exists():
+                saved = id_file.read_text(encoding='utf-8').strip()
+                if saved:
+                    self.node_id = saved
+                    return saved
+            id_file.parent.mkdir(parents=True, exist_ok=True)
+            fd = os.open(id_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, 'w', encoding='utf-8') as f:
+                f.write(self.node_id)
+            os.chmod(id_file, 0o600)
+        except Exception as e:
+            logger.warning(f"node_id 持久化失败: {e}")
+        return self.node_id
 
     @classmethod
     def load_from_file(cls, config_file: str) -> 'NodeConfig':
@@ -175,7 +134,7 @@ class NodeConfig:
         return cls(
             node_id=os.getenv('NODE_ID', ''),
             node_name=os.getenv('NODE_NAME', 'Distributed Node'),
-            host=os.getenv('NODE_HOST', '0.0.0.0'),
+            host=os.getenv('NODE_HOST', '127.0.0.1'),  # 批次4 默认回环
             port=int(os.getenv('NODE_PORT', '8900')),
             api_key=os.getenv('NODE_API_KEY'),
             master_host=os.getenv('MASTER_HOST', 'localhost'),
@@ -193,20 +152,29 @@ class NodeConfig:
         )
 
     def save_to_file(self, config_file: str):
-        """保存配置到文件"""
+        """保存配置到文件 (批次4: api_key 明文不落盘, 文件 0600)。
+
+        密钥只经环境变量 NODE_API_KEY 注入; 配置文件里写 null 占位,
+        避免密钥随配置备份/共享外泄。
+        """
         config_path = Path(config_file)
         config_path.parent.mkdir(parents=True, exist_ok=True)
-
         try:
-            with open(config_path, 'w', encoding='utf-8') as f:
-                json.dump(asdict(self), f, indent=2, ensure_ascii=False)
-            logger.info(f"配置已保存到: {config_file}")
+            data = asdict(self)
+            data["api_key"] = None
+            fd = os.open(config_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, 'w', encoding='utf-8') as f:
+                json.dump(data, f, indent=2, ensure_ascii=False)
+            os.chmod(config_path, 0o600)
+            logger.info(f"配置已保存到: {config_file} (api_key 未落盘)")
         except Exception as e:
             logger.error(f"保存配置文件失败: {e}")
 
     def to_dict(self) -> Dict[str, Any]:
-        """转换为字典"""
-        return asdict(self)
+        """转换为字典 (api_key 脱敏, 不外泄)"""
+        data = asdict(self)
+        data["api_key"] = "***" if self.api_key else None
+        return data
 
 
 # 全局配置实例

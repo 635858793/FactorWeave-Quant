@@ -47,7 +47,9 @@ def test_training_features_causal_and_delegated():
     df = _ohlcv()
     full = fe.extract_training_features(df, horizon=5)
     trunc = fe.extract_training_features(df.iloc[:200], horizon=5)
-    pd.testing.assert_frame_equal(full.iloc[:195], trunc)
+    # warmup rows dropped (no fabricated fillna samples); causal:
+    # truncated run equals the same-index prefix of the full run
+    pd.testing.assert_frame_equal(full.iloc[:len(trunc)], trunc)
     # 内嵌实现已改调用统一库
     import inspect
     from core.services.model_training_service import ModelTrainingService

@@ -7,16 +7,22 @@ import asyncio
 from fastapi.testclient import TestClient
 import sys
 import pytest
-pytest.importorskip('web.backend')  # R5: web/仅index.html,收集不中断
+try:
+    import web.backend  # noqa
+    _HAS_BACKEND=True
+except Exception:
+    _HAS_BACKEND=False
+pytestmark=pytest.mark.skipif(not _HAS_BACKEND,reason='web.backend不存在(仅index.html), 无后端可测')
 import os
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
-from web.backend.main import app
-from web.backend.websocket_manager import websocket_manager
-
-
-client = TestClient(app)
+if _HAS_BACKEND:
+    from web.backend.main import app
+    from web.backend.websocket_manager import websocket_manager
+    client = TestClient(app)
+else:
+    app=None; websocket_manager=None; client=None
 
 
 def test_websocket_stats_endpoint():

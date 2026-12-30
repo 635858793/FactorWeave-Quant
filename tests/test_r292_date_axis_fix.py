@@ -225,8 +225,9 @@ class TestIncrementalFillKdata:
         db_df = self._db_df()
         new_df = pd.DataFrame({
             'datetime': pd.to_datetime(['2024-08-14 15:00:00']),
-            'open': [9.0], 'high': [10.0], 'low': [8.0], 'close': [9.5],
-            'volume': [999],
+            # 与 DB 08-14 行同值: 纯同日不同时去重 (值不同走 corrected 修正落库)
+            'open': [2.0], 'high': [3.0], 'low': [1.5], 'close': [2.5],
+            'volume': [200],
         })
         with patch.object(udm, '_fetch_kdata_from_tet',
                           return_value=(new_df, 'tet_plugin')), \

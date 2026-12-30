@@ -26,10 +26,15 @@ class SignalGenerator:
         kdata['signal'] = 0
 
         try:
+            # strategy_params 必须传到引擎 (旧版收了参数直接丢弃, 回测恒默认参数)
             signals, exec_info = self._engine.execute_strategy(
-                strategy, kdata, use_cache=True, save_to_db=False
+                strategy, kdata, use_cache=True, save_to_db=False,
+                params=strategy_params or None
             )
-            if exec_info.get('success') and signals:
+            if not exec_info.get('success'):
+                raise RuntimeError(
+                    f"策略信号生成失败: {strategy}: {exec_info.get('error_message')}")
+            if signals:
                 for s in signals:
                     if s.timestamp in kdata.index:
                         sig_val = s.signal_type.value.lower() if hasattr(s.signal_type, 'value') else str(s.signal_type).lower()

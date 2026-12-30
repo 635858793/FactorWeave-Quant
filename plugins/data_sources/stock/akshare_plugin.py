@@ -126,7 +126,7 @@ class AKSharePlugin(IDataSourcePlugin):
         Returns:
             List[str]: 支持的复权类型 ['qfq', 'hfq', 'none', 'both']
         """
-        return ['qfq', 'hfq', 'none', 'both']
+        return ['qfq', 'hfq', 'none']
 
     def get_capabilities(self) -> Dict[str, Any]:
         """获取插件能力"""
@@ -217,7 +217,7 @@ class AKSharePlugin(IDataSourcePlugin):
 
             # 简单测试：获取一条数据
             self.logger.info("AkShare插件测试连接...")
-            test_df = ak.stock_sector_fund_flow_rank()
+            test_df = (getattr(ak, "stock_fund_flow_sector_rank_em", None) or ak.stock_sector_fund_flow_rank)()
 
             if test_df is not None and not test_df.empty:
                 self.logger.info("AkShare插件连接测试成功")
@@ -330,7 +330,7 @@ class AKSharePlugin(IDataSourcePlugin):
             time.sleep(1.5)  # 保守延迟
 
             # 调用AKShare API
-            raw_data = ak.stock_sector_fund_flow_rank()
+            raw_data = (getattr(ak, "stock_fund_flow_sector_rank_em", None) or ak.stock_sector_fund_flow_rank)()
 
             if raw_data is None or raw_data.empty:
                 self.logger.warning("AKShare未返回板块资金流数据")
@@ -580,13 +580,10 @@ class AKSharePlugin(IDataSourcePlugin):
             )
             def fetch_kline_data():
                 # 复权类型映射
-                adjustment_map = {
-                    'qfq': 'qfq',   # 前复权
-                    'hfq': 'hfq',   # 后复权
-                    'none': '',     # 不复权
-                    'both': 'qfq'   # 默认前复权
-                }
-                adjust = adjustment_map.get(adjustment, '')
+                adjustment_map = {'qfq': 'qfq', 'hfq': 'hfq', 'none': ''}
+                if adjustment not in adjustment_map:
+                    raise ValueError(f"AKShare未知复权类型: {adjustment!r}")
+                adjust = adjustment_map[adjustment]
 
                 # 分钟线走东方财富分钟行情接口（period参数为'1'/'5'/'15'/'30'/'60'）
                 if period in ('1', '5', '15', '30', '60'):
@@ -600,7 +597,7 @@ class AKSharePlugin(IDataSourcePlugin):
                         adjust=adjust  # 分钟线支持''/qfq/hfq
                     )
 
-                return ak.stock_zh_a_hist(
+                return (getattr(ak, "stock_zh_a_hist_em", None) or ak.stock_zh_a_hist)(
                     symbol=symbol_clean,
                     period=period,
                     start_date=ak_start_date,
@@ -649,6 +646,8 @@ class AKSharePlugin(IDataSourcePlugin):
             for col in numeric_cols:
                 if col in df.columns:
                     df[col] = pd.to_numeric(df[col], errors='coerce')
+            if 'volume' in df.columns:
+                df['volume'] = df['volume'] * 100  # akshare 成交量为手 -> 股
 
             # 限制数据条数（如果指定了count）
             if count and len(df) > count:
@@ -882,7 +881,7 @@ class AKSharePlugin(IDataSourcePlugin):
             start_time = time.time()
 
             # 尝试获取少量数据进行健康检查
-            test_data = ak.stock_sector_fund_flow_rank()
+            test_data = (getattr(ak, "stock_fund_flow_sector_rank_em", None) or ak.stock_sector_fund_flow_rank)()
 
             response_time = (time.time() - start_time) * 1000  # 转换为毫秒
 

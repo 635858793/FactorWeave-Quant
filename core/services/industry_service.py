@@ -47,156 +47,55 @@ class IndustryService(CacheableService, ConfigurableService):
         self._last_update_time = None
 
     def _do_initialize(self) -> None:
-        """初始化行业服务"""
+        """初始化行业服务。真管理器不可用时保持 None，查询返回空并报错，
+        绝不编造行业/成分股数据冒充真实数据。"""
+        self._manager_error = None
         try:
-            # 检查导入状态
             if not IMPORT_SUCCESS or get_industry_manager is None:
-                logger.warning("get_industry_manager 导入失败，使用备用模式")
-                self._create_fallback_manager()
+                self._mark_manager_unavailable("get_industry_manager 导入失败")
                 return
-            
-            # 添加健康检查和重试机制
             self._industry_manager = self._get_industry_manager_with_retry()
-            
-            if self._industry_manager:
-                logger.info("Industry service initialized successfully")
-                
-                # 验证服务可用性
-                if self._validate_service_health():
-                    logger.info("Industry service health check passed")
-                else:
-                    logger.warning("Industry service health check failed, using fallback mode")
-                    self._create_fallback_manager()
-            else:
-                logger.warning("Failed to get industry manager, using fallback mode")
-                self._create_fallback_manager()
-
+            if self._industry_manager is None:
+                self._mark_manager_unavailable("无法获取真实行业管理器")
+                return
+            logger.info("Industry service initialized with real manager")
         except Exception as e:
-            logger.error(f"Failed to initialize industry service: {e}")
-            self._create_fallback_manager()
+            self._mark_manager_unavailable(f"行业服务初始化失败: {e}")
+
+    def _mark_manager_unavailable(self, reason: str) -> None:
+        self._industry_manager = None
+        self._manager_error = reason
+        logger.error(f"行业数据不可用: {reason}（返回空数据，不使用演示/假数据）")
 
     def _get_industry_manager_with_retry(self, max_retries: int = 3, retry_delay: float = 1.0) -> 'IndustryManager':
         """带重试机制的行业管理器获取"""
-        import time
-        
         last_error = None
         for attempt in range(max_retries):
             try:
-                logger.debug(f"Attempting to get industry manager (attempt {attempt + 1}/{max_retries})")
                 manager = get_industry_manager()
-                
-                # 验证管理器的基本功能
                 if self._validate_manager_basic_function(manager):
-                    logger.info(f"Industry manager obtained successfully on attempt {attempt + 1}")
                     return manager
-                else:
-                    logger.warning(f"Industry manager validation failed on attempt {attempt + 1}")
-                    last_error = "Manager validation failed"
-                    
+                last_error = "Manager validation failed"
             except Exception as e:
                 last_error = str(e)
                 logger.warning(f"Failed to get industry manager on attempt {attempt + 1}: {e}")
-                
                 if attempt < max_retries - 1:
                     time.sleep(retry_delay)
-                    retry_delay *= 1.5  # 指数退避
-        
+                    retry_delay *= 1.5
         logger.error(f"Failed to get industry manager after {max_retries} attempts. Last error: {last_error}")
         return None
 
     def _validate_manager_basic_function(self, manager) -> bool:
-        """验证管理器基本功能"""
-        try:
-            # 验证基本方法是否存在
-            required_methods = ['get_industry_list', 'update_industry_data']
-            for method in required_methods:
-                if not hasattr(manager, method):
-                    logger.warning(f"Industry manager missing required method: {method}")
-                    return False
-            
-            # 测试基本功能
-            test_result = manager.get_industry_list()
-            if not isinstance(test_result, list):
-                logger.warning(f"Industry manager get_industry_list() returned unexpected type: {type(test_result)}")
-                return False
-                
-            return True
-            
-        except Exception as e:
-            logger.warning(f"Industry manager basic function validation failed: {e}")
+        """验证管理器基本功能（只验接口存在，不触发更新等副作用）"""
+        if getattr(manager, 'is_available', True) is False:
+            logger.error("行业管理器为不可用占位，拒绝当作真实管理器")
             return False
-
-    def _validate_service_health(self) -> bool:
-        """验证服务健康状态"""
-        try:
-            # 测试基本功能
-            industries = self.get_industry_list()
-            if len(industries) == 0:
-                logger.warning("Industry service health check: no industries returned")
+        required_methods = ['get_industry_list', 'get_industry_stocks', 'update_industry_data']
+        for method in required_methods:
+            if not hasattr(manager, method):
+                logger.warning(f"Industry manager missing required method: {method}")
                 return False
-            
-            # 测试更新功能
-            update_success = self.update_industry_data()
-            if not update_success:
-                logger.warning("Industry service health check: update failed")
-                return False
-                
-            return True
-            
-        except Exception as e:
-            logger.warning(f"Industry service health check failed: {e}")
-            return False
-
-    def _create_fallback_manager(self) -> None:
-        """创建备用行业管理器"""
-        try:
-            # 创建一个简单的备用管理器
-            class FallbackIndustryManager:
-                def __init__(self):
-                    self.industry_data = {}
-
-                def get_industry_list(self, source="eastmoney"):
-                    """获取行业列表"""
-                    return [
-                        {"code": "BK0001", "name": "银行", "source": source},
-                        {"code": "BK0002", "name": "保险", "source": source},
-                        {"code": "BK0003", "name": "证券", "source": source},
-                        {"code": "BK0004", "name": "房地产", "source": source},
-                        {"code": "BK0005", "name": "互联网", "source": source},
-                        {"code": "BK0006", "name": "软件开发", "source": source},
-                        {"code": "BK0007", "name": "电子信息", "source": source},
-                        {"code": "BK0008", "name": "生物医药", "source": source},
-                        {"code": "BK0009", "name": "新能源", "source": source},
-                        {"code": "BK0010", "name": "汽车制造", "source": source},
-                    ]
-
-                def get_industry_stocks(self, industry_code, source="eastmoney"):
-                    """获取行业股票"""
-                    # 返回一些示例股票
-                    return [
-                        {"code": "000001", "name": "平安银行",
-                            "industry": industry_code},
-                        {"code": "600036", "name": "招商银行",
-                            "industry": industry_code},
-                        {"code": "000002", "name": "万科A",
-                            "industry": industry_code},
-                    ]
-
-                def update_industry_data(self, source="eastmoney"):
-                    """更新行业数据"""
-                    logger.info(
-                        f"Updating industry data from {source} (fallback mode)")
-                    return True
-
-                def get_supported_sources(self):
-                    """获取支持的数据源"""
-                    return ["eastmoney", "sina", "tencent"]
-
-            self._industry_manager = FallbackIndustryManager()
-            logger.info("Created fallback industry manager")
-
-        except Exception as e:
-            logger.error(f"Failed to create fallback industry manager: {e}")
+        return True
 
     def get_industry_list(self, source: str = "eastmoney") -> List[Dict[str, Any]]:
         """
@@ -234,7 +133,7 @@ class IndustryService(CacheableService, ConfigurableService):
 
                 return industries if industries else []
             else:
-                logger.warning("Industry manager not available")
+                logger.error(f"行业管理器不可用: {getattr(self, '_manager_error', None)}")
                 return []
 
         except Exception as e:
@@ -269,7 +168,7 @@ class IndustryService(CacheableService, ConfigurableService):
 
                 return stocks if stocks else []
             else:
-                logger.warning("Industry manager not available")
+                logger.error(f"行业管理器不可用: {getattr(self, '_manager_error', None)}")
                 return []
 
         except Exception as e:
@@ -319,7 +218,7 @@ class IndustryService(CacheableService, ConfigurableService):
 
                 return result
             else:
-                logger.warning("Industry manager not available")
+                logger.error(f"行业管理器不可用: {getattr(self, '_manager_error', None)}")
                 return {industry_code: [] for industry_code in industry_codes}
 
         except Exception as e:
@@ -362,7 +261,7 @@ class IndustryService(CacheableService, ConfigurableService):
 
                 return success
             else:
-                logger.warning("Industry manager not available")
+                logger.error(f"行业管理器不可用: {getattr(self, '_manager_error', None)}")
                 return False
 
         except Exception as e:
@@ -381,12 +280,12 @@ class IndustryService(CacheableService, ConfigurableService):
         try:
             if self._industry_manager:
                 return self._industry_manager.get_supported_sources()
-            else:
-                return ["eastmoney", "sina", "tencent"]
+            logger.error(f"行业管理器不可用，无法获取支持数据源: {getattr(self, '_manager_error', None)}")
+            return []
 
         except Exception as e:
             logger.error(f"Failed to get supported sources: {e}")
-            return ["eastmoney"]
+            return []
 
     def search_industries(self, keyword: str) -> List[Dict[str, Any]]:
         """

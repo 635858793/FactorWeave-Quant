@@ -208,18 +208,12 @@ class VWAPMeanReversionStrategy:
         # 应用流动性过滤
         df['is_liquid'] = self.apply_liquidity_filter(df)
         
-        # 生成信号
-        # 买入信号：价格低于VWAP超过阈值 且 流动性充足
-        df['buy_signal'] = (
-            (df['vwap_deviation'] < -self.deviation_threshold) &
-            df['is_liquid']
-        )
-        
-        # 卖出信号：价格高于VWAP超过阈值 且 流动性充足
-        df['sell_signal'] = (
-            (df['vwap_deviation'] > self.deviation_threshold) &
-            df['is_liquid']
-        )
+        # 同bar成交防护: 当根 close/vwap 收盘后才知道, 信号须滞后一根,
+        # 回测在信号根收盘成交才不算未来函数 (旧版同根信号同根成交)。
+        dev = df['vwap_deviation'].shift(1)
+        liquid = df['is_liquid'].shift(1).fillna(False).astype(bool)
+        df['buy_signal'] = (dev < -self.deviation_threshold) & liquid
+        df['sell_signal'] = (dev > self.deviation_threshold) & liquid
         
         # 统计信号
         buy_count = df['buy_signal'].sum()
