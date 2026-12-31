@@ -297,6 +297,9 @@ class IDataSourcePlugin(IPlugin):
             # 连接中，返回现有的 Future
             return self._connection_future
 
+        if getattr(self, '_executor', None) is None:
+            # cleanup 后真重建执行器再连,不报假成功
+            self._executor = ThreadPoolExecutor(max_workers=2)
         # 启动新的连接任务
         self.plugin_state = PluginLifecycle.CONNECTING
         logger.info(f"[{self.__class__.__name__}] 启动异步连接...")
@@ -316,6 +319,7 @@ class IDataSourcePlugin(IPlugin):
             # 默认实现：调用test_connection
             result = self.test_connection()
             if result:
+                self._probe_ok_at = datetime.now()
                 self.plugin_state = PluginLifecycle.CONNECTED
                 logger.info(f"[{self.__class__.__name__}] 连接成功")
             else:
@@ -343,10 +347,12 @@ class IDataSourcePlugin(IPlugin):
             from core.cache_freshness import is_fresh_dt
             return is_fresh_dt(_probe, 300)
         _ic = getattr(self, 'is_connected', None)
-        # 子类探活新鲜度实现优先;基类默认未验证不冒充
-        if callable(_ic) and type(self).is_connected is not getattr(type(self), 'is_connected', None):
-            pass
-        return True
+        if callable(_ic):
+            try:
+                return _ic() is True  # 真调用子类探活,不无条件就绪
+            except Exception:
+                return False
+        return False  # 无探针未验证不冒充就绪
 
     def wait_until_ready(self, timeout: float = 30.0) -> bool:
         """
@@ -378,7 +384,10 @@ class IDataSourcePlugin(IPlugin):
             return False
 
     def cleanup(self) -> None:
-        """强制释放线程池资源"""
+        """强制释放线程池资源;置终态防cleanup后假连接成功"""
+        self.plugin_state = PluginLifecycle.INACTIVE
+        self._connection_future = None
+        self._probe_ok_at = None
         try:
             if hasattr(self, '_executor') and self._executor is not None:
                 self._executor.shutdown(wait=True, cancel_futures=True)

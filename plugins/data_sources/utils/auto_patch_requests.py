@@ -53,7 +53,7 @@ def get_global_session():
     """
     global _GLOBAL_SESSION
     
-    if _GLOBAL_SESSION is None and AUTO_PATCH_CONFIG.get('enable_connection_pool', True):
+    if _GLOBAL_SESSION is None and __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(AUTO_PATCH_CONFIG.get('enable_connection_pool', True), default=True):
         _GLOBAL_SESSION = requests.Session()
         
         # 配置重试策略

@@ -48,7 +48,7 @@ def _src_ts(obj, *keys):
             v = obj.get(k) if hasattr(obj,'get') else None
         except Exception:
             v = None
-        if v in (None,'',0):
+        if v in (None,'',0) or isinstance(v,bool):
             continue
         try:
             if isinstance(v,(int,float)):
@@ -235,18 +235,25 @@ class MiniQMTPlugin(StandardDataSourcePlugin):
                 self.logger.warning("miniQMT未连接或空订阅,拒绝(不假成功)")
                 return False
 
-            ok_any = False
+            if len(self._callbacks) + len(set(symbols)) > 5000:
+                self.last_error = '订阅标的超上限5000'; return False
+            _failed = []
             for symbol in symbols:
+                if symbol in self._subscriptions and 'quote' in self._subscriptions[symbol]:
+                    cbs = self._callbacks.setdefault(symbol, [])
+                    if callback not in cbs:
+                        cbs.append(callback)
+                    continue  # 迭代127: 已订阅幂等不叠加远端订阅
                 seq = self._xtdata.subscribe_quote(
                     stock_code=symbol,
                     period='tick',
                     callback=self._on_quote_update
                 )
-                # xtquant:成功返回订阅序号(>=0 int),失败为负数/None
-                if seq is None or (isinstance(seq, (int, float)) and seq < 0):
+                # xtquant:成功返回订阅序号(>=0 int);字符串/bool不算回执
+                if isinstance(seq, bool) or not isinstance(seq, int) or seq < 0:
                     self.logger.error(f"miniQMT订阅被拒 {symbol}: {seq!r}")
+                    _failed.append(symbol)
                     continue
-                ok_any = True
                 cbs = self._callbacks.setdefault(symbol, [])
                 if callback not in cbs:
                     cbs.append(callback)
@@ -254,9 +261,10 @@ class MiniQMTPlugin(StandardDataSourcePlugin):
                 if 'quote' not in subs:
                     subs.append('quote')
 
-            if ok_any and not self._push_running:
+            if not _failed and not self._push_running:
                 self._start_push_thread()
-            return ok_any
+            self.last_subscribe_failed = _failed
+            return not _failed
 
         except Exception as e:
             self.logger.error(f"订阅实时数据失败: {e}")
@@ -270,15 +278,23 @@ class MiniQMTPlugin(StandardDataSourcePlugin):
                 return False
             known = [s for s in symbols
                      if s in self._subscriptions or s in self._callbacks]
-            if not known:
-                return False
+            if not known or len(known) != len(set(symbols)):
+                if known:
+                    self.logger.warning(f"退订含未知symbol: {set(symbols)-set(known)}")
+                else:
+                    return False
+            _ok = len(known) == len(set(symbols))
             for symbol in known:
+                if symbol in self._subscriptions and not self._xtdata:
+                    self.logger.error(f"退订时未连接,远端可能残留: {symbol}")
+                    _ok = False
+                    continue
                 if self._xtdata and symbol in self._subscriptions:
                     # 远端抛错则保留本地登记,不假装已退订
                     self._xtdata.unsubscribe_quote(symbol, 'tick')
                     del self._subscriptions[symbol]
                 self._callbacks.pop(symbol, None)
-            return True
+            return _ok
 
         except Exception as e:
             self.logger.error(f"取消订阅实时数据失败: {e}")
@@ -294,7 +310,7 @@ class MiniQMTPlugin(StandardDataSourcePlugin):
             # 从缓存获取(读时判TTL, 过期回源)
             if self.config.enable_cache and symbol in self._quote_cache:
                 _fetched, _val = self._quote_cache[symbol]
-                if _val and is_fresh_dt(_fetched, self.config.cache_ttl):
+                if _val and is_fresh_dt(_fetched, self.config.cache_ttl) and self._quote_source_fresh(_val):
                     return dict(_val)
                 del self._quote_cache[symbol]
 
@@ -309,6 +325,9 @@ class MiniQMTPlugin(StandardDataSourcePlugin):
             if not _empty:
                 _src = quote_data.get(symbol, quote_data) if isinstance(quote_data, dict) else quote_data
                 quote_dict = self._convert_quote_to_dict(_src, symbol)
+                if quote_dict and not self._quote_source_fresh(quote_dict):
+                    self.last_error = f"miniQMT源时间陈旧/未知拒绝冒充实时: {symbol}"
+                    return None
                 if quote_dict:
                     if self.config.enable_cache:
                         self._quote_cache[symbol] = (datetime.now(), quote_dict); self._cap_cache(self._quote_cache)
@@ -321,6 +340,21 @@ class MiniQMTPlugin(StandardDataSourcePlugin):
             self.last_error = str(e)
             self.logger.error(f"获取实时行情失败: {symbol}, {e}")
             return None
+
+    @staticmethod
+    def _quote_source_fresh(q, max_age=60):
+        # 迭代127: 按源时间判龄,抓取新鲜不掩盖源陈旧
+        if not isinstance(q, dict) or q.get('stale_unknown'):
+            return False
+        _ts = q.get('timestamp')
+        if _ts is None:
+            return False
+        try:
+            _dt = _ts if isinstance(_ts, datetime) else datetime.fromisoformat(str(_ts).replace('Z', '+00:00'))
+            _age = (datetime.now(_dt.tzinfo) - _dt).total_seconds()
+        except Exception:
+            return False
+        return -5 <= _age <= max_age
 
     @staticmethod
     def _cap_cache(cache, cap=512):

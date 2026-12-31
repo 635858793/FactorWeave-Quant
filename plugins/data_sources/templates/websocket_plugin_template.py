@@ -225,7 +225,7 @@ class WebSocketPluginTemplate(BasePluginTemplate):
         self.subscriptions: Dict[str, List[str]] = {}  # channel -> [symbols]
 
         # 消息队列
-        self.message_queue = Queue()
+        self.message_queue = Queue(maxsize=1000)  # 有界防模板复制后无界积压
 
         # 回调注册
         self.callbacks: Dict[str, List[Callable]] = {}  # channel -> [callbacks]
@@ -394,23 +394,28 @@ class WebSocketPluginTemplate(BasePluginTemplate):
             symbol: 交易对
             callback: 数据回调函数
         """
-        # 记录订阅
+        # 先发送成功后登记:消息None/未连接/发送失败不报假成功不留本地记录
+        subscribe_message = self._build_subscribe_message(channel, symbol)
+        if not subscribe_message:
+            self.logger.warning(f"订阅消息未实现/为空拒绝假成功: {channel}/{symbol}")
+            return False
+        if not self._send_to_connection('main', subscribe_message):
+            return False
         if channel not in self.subscriptions:
             self.subscriptions[channel] = []
-
         if symbol not in self.subscriptions[channel]:
+            if len(self.subscriptions[channel]) >= 10000:
+                self.logger.error("订阅数超上限拒绝登记")
+                return False
             self.subscriptions[channel].append(symbol)
-
-        # 注册回调
         if callback:
             if channel not in self.callbacks:
                 self.callbacks[channel] = []
-            self.callbacks[channel].append(callback)
-
-        # 发送订阅消息
-        subscribe_message = self._build_subscribe_message(channel, symbol)
-        if subscribe_message:
-            return self._send_to_connection('main', subscribe_message)
+            if callback not in self.callbacks[channel]:
+                if len(self.callbacks[channel]) >= 100:
+                    self.logger.error("回调数超上限拒绝登记")
+                    return False
+                self.callbacks[channel].append(callback)
         return True
 
     @abstractmethod
@@ -437,14 +442,15 @@ class WebSocketPluginTemplate(BasePluginTemplate):
             channel: 频道
             symbol: 交易对
         """
-        # 移除订阅记录
+        unsubscribe_message = self._build_unsubscribe_message(channel, symbol)
+        if not unsubscribe_message:
+            self.logger.warning(f"退订消息未实现/为空拒绝假成功: {channel}/{symbol}")
+            return False
+        if not self._send_to_connection('main', unsubscribe_message):
+            return False  # 远端未确认保留本地记录待重试
         if channel in self.subscriptions and symbol in self.subscriptions[channel]:
             self.subscriptions[channel].remove(symbol)
-
-        # 发送取消订阅消息
-        unsubscribe_message = self._build_unsubscribe_message(channel, symbol)
-        if unsubscribe_message:
-            self._send_to_connection('main', unsubscribe_message)
+        return True
 
     @abstractmethod
     def _build_unsubscribe_message(self, channel: str, symbol: str) -> Optional[str]:

@@ -159,6 +159,10 @@ class PluginInfo:
     screenshots: List[str] = None
     def __post_init__(self):
         if self.screenshots is None: self.screenshots=[]
+        # 迭代121: 服务端 "false" 不得真值冒充已验证/精选
+        from core.bool_parsing import strict_bool
+        self.verified = strict_bool(self.verified, default=False)
+        self.featured = strict_bool(self.featured, default=False)
     readme: str = ''
     changelog: str = ''
     verified: bool = False
@@ -214,12 +218,10 @@ class PluginMarketAPI:
         Returns:
             插件列表和总数
         """
-        params = {
-            'q': query,
-            'sort': sort_by,
-            'page': page,
-            'per_page': per_page
-        }
+        page=page if isinstance(page,int) and not isinstance(page,bool) and page>0 else 1
+        per_page=per_page if isinstance(per_page,int) and not isinstance(per_page,bool) and per_page>0 else 20
+        params = {'q': str(query)[:200], 'sort': sort_by if sort_by in ('popularity','rating','updated','name') else 'popularity',
+                  'page': min(page,10000), 'per_page': min(per_page,100)}
 
         if category:
             params['category'] = category.value
@@ -231,8 +233,11 @@ class PluginMarketAPI:
             response.raise_for_status()
 
             data = response.json()
-            plugins = [PluginInfo.from_dict(item) for item in data['plugins']]
-            return plugins, data['total']
+            _items=data.get('plugins') if isinstance(data,dict) else None
+            if not isinstance(_items,list): raise Exception('插件市场响应格式无效')
+            plugins = [PluginInfo.from_dict(item) for item in _items[:100] if isinstance(item,dict)]
+            _total=data.get('total')
+            return plugins, _total if isinstance(_total,int) and not isinstance(_total,bool) and _total>=0 else len(plugins)
 
         except requests.RequestException as e:
             raise Exception(f"搜索插件失败: {e}")
@@ -312,7 +317,7 @@ class PluginMarketAPI:
             response = self.session.post(f"{self.base_url}/{_urlquote(str(plugin_id),safe="")}/rate", json=data, timeout=15, allow_redirects=False)
             response.raise_for_status()
 
-            return response.json()['success']
+            return __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool((response.json() or {}).get('success'))
 
         except requests.RequestException as e:
             raise Exception(f"评分失败: {e}")
@@ -338,7 +343,7 @@ class PluginMarketAPI:
             response = self.session.post(f"{self.base_url}/{_urlquote(str(plugin_id),safe="")}/report", json=data, timeout=15, allow_redirects=False)
             response.raise_for_status()
 
-            return response.json()['success']
+            return __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool((response.json() or {}).get('success'))
 
         except requests.RequestException as e:
             raise Exception(f"举报失败: {e}")
@@ -628,7 +633,9 @@ class PluginMarket:
         # 从API获取数据
         plugins, total = self.api.search_plugins(**kwargs)
 
-        # 缓存结果
+        # 空结果不入正缓存,防上游瞬时空响应毒化5分钟
+        if not plugins:
+            return plugins, total
         import copy as _c
         self.cache[cache_key] = {
             'data': _c.deepcopy((plugins, total)),
@@ -658,7 +665,8 @@ class PluginMarket:
         # 从API获取数据
         plugin_info = self.api.get_plugin_details(plugin_id)
 
-        # 缓存结果
+        if plugin_info is None:
+            return None
         import copy as _c
         self.cache[cache_key] = {
             'data': _c.deepcopy(plugin_info),
@@ -684,7 +692,8 @@ class PluginMarket:
 
         # 从API获取数据
         plugins = self.api.get_featured_plugins()
-
+        if not plugins:
+            return plugins
         # 缓存结果
         import copy as _c
         self.cache[cache_key] = {
@@ -744,6 +753,7 @@ class PluginMarket:
 
         if os.path.exists(self.plugins_dir):
             for item in os.listdir(self.plugins_dir):
+            if item.startswith('.'): continue
                 plugin_dir = os.path.join(self.plugins_dir, item)
                 if os.path.isdir(plugin_dir):
                     # 检查是否有plugin.json文件
@@ -780,7 +790,7 @@ class PluginMarket:
         Returns:
             缓存键
         """
-        key_data = f"{operation}:{json.dumps(params, sort_keys=True)}"
+        key_data = f"{operation}:{json.dumps(params, sort_keys=True, default=lambda o: getattr(o,'value',str(o)))}"
         return hashlib.md5(key_data.encode(), usedforsecurity=False).hexdigest()
 
     def _is_cache_valid(self, timestamp: datetime, max_age: int = 300) -> bool:

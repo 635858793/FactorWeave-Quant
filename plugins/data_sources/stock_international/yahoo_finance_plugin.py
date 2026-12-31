@@ -447,7 +447,7 @@ class YahooFinanceDataSourcePlugin(IDataSourcePlugin):
 
     def get_default_config(self) -> Dict[str, Any]:
         """获取默认配置"""
-        return self._config.copy()
+        import copy as _c; return _c.deepcopy(self._config)
 
     def validate_config(self, config: Dict[str, Any]) -> bool:
         """验证配置"""
@@ -511,6 +511,7 @@ class YahooFinanceDataSourcePlugin(IDataSourcePlugin):
             return symbols
         except Exception as e:
             logger.warning(f"Yahoo Finance: 获取可用股票列表失败: {e}")
+            self.last_error = str(e)
             return []
 
     def create_config_widget(self, parent: Optional[QWidget] = None) -> QWidget:
@@ -746,4 +747,5 @@ class YahooFinanceDataSourcePlugin(IDataSourcePlugin):
             return result
         except Exception as e:
             logger.error(f"获取实时行情失败: {e}")
+            self.last_error = str(e)
             return []

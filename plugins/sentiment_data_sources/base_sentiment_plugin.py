@@ -242,13 +242,17 @@ class BaseSentimentPlugin(ISentimentDataSource):
                     error_message=f'unsupported_kwargs:{sorted(kwargs)}',
                     update_time=datetime.now())
             _en = getattr(self, 'is_enabled', None)
-            if callable(_en) and not _en():
+            _enabled = _en() if callable(_en) else (True if _en is None else __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(_en))
+            if not _enabled:
                 # 禁用后缓存不得继续交付旧成功结果
                 self.cache.pop('sentiment_data', None)
                 return SentimentResponse(success=False, data=[],
                     composite_score=None, error_message='plugin_disabled',
                     update_time=datetime.now())
-            if use_cache and self._is_cache_valid() and self.cache.get('sentiment_data'):
+            _cache_on = __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(use_cache) and __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool((getattr(self,'config',{}) or {}).get('enable_cache', True), default=True)
+            if not _cache_on:
+                self.cache.pop('sentiment_data', None)
+            if _cache_on and self._is_cache_valid() and self.cache.get('sentiment_data'):
                 import copy as _copy
                 _out = _copy.deepcopy(self.cache['sentiment_data'])
                 _out.cache_used = True
@@ -276,9 +280,10 @@ class BaseSentimentPlugin(ISentimentDataSource):
                     self.cache.pop('sentiment_data', None)
                     return response
                 self._last_fetch_ok_at = datetime.now()
-                import copy as _copy
-                self.cache['sentiment_data'] = _copy.deepcopy(response)
-                self.last_update = datetime.now()
+                if _cache_on:
+                    import copy as _copy
+                    self.cache['sentiment_data'] = _copy.deepcopy(response)
+                    self.last_update = datetime.now()
             else:
                 self.cache.pop('sentiment_data', None)
             return response
@@ -353,8 +358,17 @@ class BaseSentimentPlugin(ISentimentDataSource):
     def validate_config(self, config: Dict[str, Any]) -> bool:
         """验证配置"""
         try:
-            required_fields = ["cache_timeout", "retry_times", "request_timeout"]
-            return all(field in config for field in required_fields)
+            import math as _math
+            for _f in ("cache_timeout", "request_timeout"):
+                _v = config.get(_f)
+                if isinstance(_v, bool) or not isinstance(_v, (int, float)) or not _math.isfinite(_v) or _v <= 0:
+                    return False
+            _r = config.get("retry_times")
+            if isinstance(_r, bool) or not isinstance(_r, int) or not (0 <= _r <= 10):
+                return False
+            if 'enable_cache' in config and not isinstance(config['enable_cache'], bool):
+                return False
+            return True
         except Exception:
             return False
 

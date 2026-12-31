@@ -127,7 +127,7 @@ class MovingAverageTrendStrategy(BaseStrategy):
 
         # 趋势强度
         trend_strength = abs(price_change) / (volatility + 0.01)
-        confidence = min(0.9, max(0.1, trend_strength / 2))
+        confidence = (min(0.9, max(0.0, trend_strength / 2)) if __import__('math').isfinite(trend_strength / 2) else 0.0)  # 迭代127: NaN不钳地板/Inf不钳满格
 
         return confidence
 
@@ -235,7 +235,7 @@ class BreakoutStrategy(BaseStrategy):
         price_change = abs(recent_data['close'].iloc[-1] -
                            recent_data['close'].iloc[0]) / recent_data['close'].iloc[0]
 
-        confidence = min(0.9, max(0.1, (volume_ratio * price_change) / 3))
+        confidence = (min(0.9, max(0.0, (volume_ratio * price_change) / 3)) if __import__('math').isfinite((volume_ratio * price_change) / 3) else 0.0)  # 迭代127: NaN不钳地板/Inf不钳满格
         return confidence
 
     def get_required_columns(self) -> List[str]:
@@ -337,7 +337,7 @@ class MomentumStrategy(BaseStrategy):
         momentum_strength = abs(_m)
         rsi_extreme = min(_r, 100 - _r) / 50
 
-        confidence = min(0.9, max(0.1, (momentum_strength + rsi_extreme) / 2))
+        confidence = (min(0.9, max(0.0, (momentum_strength + rsi_extreme) / 2)) if __import__('math').isfinite((momentum_strength + rsi_extreme) / 2) else 0.0)  # 迭代127: NaN不钳地板/Inf不钳满格
         return confidence
 
     def get_required_columns(self) -> List[str]:
@@ -479,9 +479,8 @@ class AdaptiveTrendStrategy(BaseStrategy):
         trend_strength = abs(recent_data['trend_strength'].iloc[-1])
         trend_consistency = self._calculate_trend_consistency(recent_data)
 
-        confidence = min(
-            0.9, max(0.1, (trend_strength + trend_consistency) / 2))
-        return confidence
+        _v = (trend_strength + trend_consistency) / 2
+        return min(0.9, max(0.0, _v)) if __import__('math').isfinite(_v) else 0.0
 
     def _calculate_trend_consistency(self, data: pd.DataFrame) -> float:
         """计算趋势一致性"""

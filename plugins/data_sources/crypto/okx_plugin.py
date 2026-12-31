@@ -43,6 +43,15 @@ from core.cache_freshness import is_fresh_ts
 logger = logger.bind(module=__name__)
 
 
+
+def _empty_error_df(obj=None, msg=None):
+    """空表带错误标记:故障/无数据不冒充正常空结果。"""
+    df = pd.DataFrame()
+    _e = msg or getattr(obj, 'last_error', None) or 'empty_or_unavailable'
+    df.attrs.update({'error': str(_e), 'degraded': True, 'stale': True})
+    return df
+
+
 class OKXPlugin(HTTPAPIPluginTemplate):
     """
     OKX加密货币数据源插件（生产级）
@@ -256,7 +265,7 @@ class OKXPlugin(HTTPAPIPluginTemplate):
             params = {'instType': inst_type}
             response = self._request('GET', endpoint, params=params)
 
-            if response and str(response.get('code')) == '0' and isinstance(response.get('data'),list):
+            if response and str(response.get('code')) == '0' and isinstance(response.get('data'),list) and response.get('data'):
                 if not isinstance(self._instruments_info,dict): self._instruments_info={}
                 if not isinstance(self._instruments_info_time,dict): self._instruments_info_time={}
                 self._instruments_info[_key] = __import__('copy').deepcopy(response)
@@ -287,7 +296,7 @@ class OKXPlugin(HTTPAPIPluginTemplate):
             instruments_info = self.get_instruments_info(inst_type)
 
             if not instruments_info or 'data' not in instruments_info:
-                return pd.DataFrame()
+                return _empty_error_df(self)
 
             symbols_data = [
                 {
@@ -303,13 +312,16 @@ class OKXPlugin(HTTPAPIPluginTemplate):
                 for inst in instruments_info['data']
             ]
 
+            if not symbols_data:
+                self.last_error = 'symbols_empty'
+                return _empty_error_df(self)
             df = pd.DataFrame(symbols_data)
             self.logger.info(f"获取OKX交易对列表成功，共 {len(df)} 个交易对")
             return df
 
         except Exception as e:
             self.logger.error(f"获取交易对列表失败: {e}")
-            return pd.DataFrame()
+            return _empty_error_df(self)
 
     def get_kdata(
         self,
@@ -335,14 +347,16 @@ class OKXPlugin(HTTPAPIPluginTemplate):
         try:
             # 转换周期
             interval_mapping = self.config.get('interval_mapping', {})
-            okx_interval = interval_mapping.get(interval, '1D')
+            okx_interval = interval_mapping.get(interval)
+            if okx_interval is None:
+                raise ValueError(f'unsupported_interval:{interval}')
 
             # 构建请求参数
             endpoint = self.config['api_endpoints']['candles']
             params = {
                 'instId': symbol.upper(),
                 'bar': okx_interval,
-                'limit': str(min(limit, 300))  # OKX限制最大300
+                'limit': str(min(limit if isinstance(limit,int) and not isinstance(limit,bool) and limit>0 else 0, 300))  # OKX限制最大300
             }
 
             # OKX时间参数格式为毫秒时间戳
@@ -355,11 +369,11 @@ class OKXPlugin(HTTPAPIPluginTemplate):
             response = self._request('GET', endpoint, params=params)
 
             if not response or response.get('code') != '0':
-                return pd.DataFrame()
+                return _empty_error_df(self)
 
             data = response.get('data', [])
             if not data:
-                return pd.DataFrame()
+                return _empty_error_df(self)
 
             # 转换为DataFrame
             # OKX返回格式: [ts, open, high, low, close, vol, volCcy, volCcyQuote, confirm]
@@ -390,7 +404,7 @@ class OKXPlugin(HTTPAPIPluginTemplate):
 
         except Exception as e:
             self.logger.error(f"获取K线数据失败 {symbol}: {e}")
-            return pd.DataFrame()
+            return _empty_error_df(self)
 
     def get_24hr_ticker(self, inst_type: str = 'SPOT') -> pd.DataFrame:
         """
@@ -409,11 +423,11 @@ class OKXPlugin(HTTPAPIPluginTemplate):
             response = self._request('GET', endpoint, params=params)
 
             if not response or response.get('code') != '0':
-                return pd.DataFrame()
+                return _empty_error_df(self)
 
             data = response.get('data', [])
             if not data:
-                return pd.DataFrame()
+                return _empty_error_df(self)
 
             df = pd.DataFrame(data)
 
@@ -451,7 +465,7 @@ class OKXPlugin(HTTPAPIPluginTemplate):
 
         except Exception as e:
             self.logger.error(f"获取24小时统计数据失败: {e}")
-            return pd.DataFrame()
+            return _empty_error_df(self)
 
     def get_real_time_price(self, symbols: Optional[List[str]] = None) -> pd.DataFrame:
         """
@@ -478,14 +492,14 @@ class OKXPlugin(HTTPAPIPluginTemplate):
                         df['price'] = pd.to_numeric(df['price'], errors='coerce')
                         return df
 
-                return pd.DataFrame()
+                return _empty_error_df(self)
             else:
                 # 多个交易对，使用24hr ticker
                 return self.get_24hr_ticker()
 
         except Exception as e:
             self.logger.error(f"获取实时价格失败: {e}")
-            return pd.DataFrame()
+            return _empty_error_df(self)
 
     def get_market_depth(self, symbol: str, limit: int = 100) -> Dict[str, Any]:
         """
@@ -502,17 +516,19 @@ class OKXPlugin(HTTPAPIPluginTemplate):
             endpoint = self.config['api_endpoints']['books']
             params = {
                 'instId': symbol.upper(),
-                'sz': str(min(limit, 400))  # OKX限制
+                'sz': str(min(limit if isinstance(limit,int) and not isinstance(limit,bool) and limit>0 else 0, 400))  # OKX限制
             }
 
             response = self._request('GET', endpoint, params=params)
 
             if not response or response.get('code') != '0':
-                return {}
+                self.last_error = getattr(self, 'last_error', None) or 'depth_unavailable'
+                return {'error': self.last_error, 'degraded': True}
 
             data = response.get('data', [])
             if not data:
-                return {}
+                self.last_error = getattr(self, 'last_error', None) or 'depth_unavailable'
+                return {'error': self.last_error, 'degraded': True}
 
             depth_item = data[0]
             depth_data = {
@@ -524,16 +540,18 @@ class OKXPlugin(HTTPAPIPluginTemplate):
 
             if not depth_data['bids'] or not depth_data['asks'] or any(
                     not (p_ == p_ and abs(p_) != float('inf') and p_ > 0 and q_ == q_ and abs(q_) != float('inf') and q_ >= 0)
-                    for p_, q_ in depth_data['bids'] + depth_data['asks']):
+                    for p_, q_ in depth_data['bids'] + depth_data['asks']) or (depth_data['bids'] and depth_data['asks'] and depth_data['bids'][0][0] >= depth_data['asks'][0][0]):
                 self.logger.error(f"{symbol} 盘口空/非有限,不报成功")
                 self.last_error = 'empty_or_nonfinite_depth'
-                return {}
+                self.last_error = getattr(self, 'last_error', None) or 'depth_unavailable'
+                return {'error': self.last_error, 'degraded': True}
             self.logger.info(f"获取 {symbol} 市场深度成功")
             return depth_data
 
         except Exception as e:
             self.logger.error(f"获取市场深度失败 {symbol}: {e}")
-            return {}
+            self.last_error = getattr(self, 'last_error', None) or 'depth_unavailable'
+            return {'error': self.last_error, 'degraded': True}
 
     def get_recent_trades(self, symbol: str, limit: int = 100) -> pd.DataFrame:
         """
@@ -550,17 +568,17 @@ class OKXPlugin(HTTPAPIPluginTemplate):
             endpoint = self.config['api_endpoints']['trades']
             params = {
                 'instId': symbol.upper(),
-                'limit': str(min(limit, 500))
+                'limit': str(min(limit if isinstance(limit,int) and not isinstance(limit,bool) and limit>0 else 0, 500))
             }
 
             response = self._request('GET', endpoint, params=params)
 
             if not response or response.get('code') != '0':
-                return pd.DataFrame()
+                return _empty_error_df(self)
 
             data = response.get('data', [])
             if not data:
-                return pd.DataFrame()
+                return _empty_error_df(self)
 
             df = pd.DataFrame(data)
 
@@ -580,7 +598,7 @@ class OKXPlugin(HTTPAPIPluginTemplate):
 
         except Exception as e:
             self.logger.error(f"获取最近成交失败 {symbol}: {e}")
-            return pd.DataFrame()
+            return _empty_error_df(self)
 
     def fetch_data(
         self,

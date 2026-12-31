@@ -28,6 +28,7 @@ import json
 from typing import Dict, List, Optional, Any
 from datetime import datetime, timedelta
 import pandas as pd
+import numpy as np
 from loguru import logger
 
 # 导入模板基类
@@ -40,6 +41,15 @@ from plugins.data_sources.templates.websocket_plugin_template import WebSocketPl
 from core.plugin_types import PluginType, AssetType, DataType
 
 logger = logger.bind(module=__name__)
+
+
+
+def _empty_error_df(obj=None, msg=None):
+    """空表带错误标记:故障/无数据不冒充正常空结果。"""
+    df = pd.DataFrame()
+    _e = msg or getattr(obj, 'last_error', None) or 'empty_or_unavailable'
+    df.attrs.update({'error': str(_e), 'degraded': True, 'stale': True})
+    return df
 
 
 class BinancePlugin(HTTPAPIPluginTemplate):
@@ -261,7 +271,7 @@ class BinancePlugin(HTTPAPIPluginTemplate):
             endpoint = self.config['api_endpoints']['exchange_info']
             response = self._request('GET', endpoint)
 
-            if isinstance(response,dict) and isinstance(response.get('symbols'),list) and not response.get('code'):
+            if isinstance(response,dict) and isinstance(response.get('symbols'),list) and response.get('symbols') and not response.get('code'):
                 self._exchange_info = __import__('copy').deepcopy(response)
                 self._exchange_info_time = current_time
                 self.last_error = None
@@ -286,7 +296,7 @@ class BinancePlugin(HTTPAPIPluginTemplate):
             exchange_info = self.get_exchange_info()
 
             if not exchange_info or 'symbols' not in exchange_info:
-                return pd.DataFrame()
+                return _empty_error_df(self)
 
             symbols_data = [
                 {
@@ -302,13 +312,16 @@ class BinancePlugin(HTTPAPIPluginTemplate):
                 if symbol_info['status'] == 'TRADING'
             ]
 
+            if not symbols_data:
+                self.last_error = 'binance_symbols_empty'
+                return _empty_error_df(self)
             df = pd.DataFrame(symbols_data)
             self.logger.info(f"获取币安交易对列表成功，共 {len(df)} 个交易对")
             return df
 
         except Exception as e:
             self.logger.error(f"获取交易对列表失败: {e}")
-            return pd.DataFrame()
+            return _empty_error_df(self)
 
     def get_kdata(
         self,
@@ -334,14 +347,16 @@ class BinancePlugin(HTTPAPIPluginTemplate):
         try:
             # 转换周期
             interval_mapping = self.config.get('interval_mapping', {})
-            binance_interval = interval_mapping.get(interval, '1d')
+            binance_interval = interval_mapping.get(interval)
+            if binance_interval is None:
+                raise ValueError(f'unsupported_interval:{interval}')
 
             # 构建请求参数
             endpoint = self.config['api_endpoints']['klines']
             params = {
                 'symbol': symbol.upper(),
                 'interval': binance_interval,
-                'limit': min(limit, 1000)  # 币安限制最大1000
+                'limit': min(limit if isinstance(limit,int) and not isinstance(limit,bool) and limit>0 else 0, 1000)  # 币安限制最大1000
             }
 
             # 添加时间范围
@@ -354,7 +369,7 @@ class BinancePlugin(HTTPAPIPluginTemplate):
             response = self._request('GET', endpoint, params=params)
 
             if not response:
-                return pd.DataFrame()
+                return _empty_error_df(self)
 
             # 转换为DataFrame
             df = pd.DataFrame(response, columns=[
@@ -381,7 +396,7 @@ class BinancePlugin(HTTPAPIPluginTemplate):
 
         except Exception as e:
             self.logger.error(f"获取K线数据失败 {symbol}: {e}")
-            return pd.DataFrame()
+            return _empty_error_df(self)
 
     def get_24hr_ticker(self, symbol: Optional[str] = None) -> pd.DataFrame:
         """
@@ -403,7 +418,7 @@ class BinancePlugin(HTTPAPIPluginTemplate):
             response = self._request('GET', endpoint, params=params)
 
             if not response:
-                return pd.DataFrame()
+                return _empty_error_df(self)
 
             # 确保数据是列表格式
             if isinstance(response, dict):
@@ -444,7 +459,7 @@ class BinancePlugin(HTTPAPIPluginTemplate):
 
         except Exception as e:
             self.logger.error(f"获取24小时统计数据失败: {e}")
-            return pd.DataFrame()
+            return _empty_error_df(self)
 
     def get_real_time_price(self, symbols: Optional[List[str]] = None) -> pd.DataFrame:
         """
@@ -470,7 +485,7 @@ class BinancePlugin(HTTPAPIPluginTemplate):
             response = self._request('GET', endpoint, params=params)
 
             if not response:
-                return pd.DataFrame()
+                return _empty_error_df(self)
 
             # 确保数据是列表格式
             if isinstance(response, dict):
@@ -495,7 +510,7 @@ class BinancePlugin(HTTPAPIPluginTemplate):
 
         except Exception as e:
             self.logger.error(f"获取实时价格失败: {e}")
-            return pd.DataFrame()
+            return _empty_error_df(self)
 
     def get_market_depth(self, symbol: str, limit: int = 100) -> Dict[str, Any]:
         """
@@ -512,7 +527,7 @@ class BinancePlugin(HTTPAPIPluginTemplate):
             endpoint = self.config['api_endpoints']['depth']
             params = {
                 'symbol': symbol.upper(),
-                'limit': min(limit, 5000)  # 币安限制
+                'limit': min(limit if isinstance(limit,int) and not isinstance(limit,bool) and limit>0 else 0, 5000)  # 币安限制
             }
 
             response = self._request('GET', endpoint, params=params)
@@ -539,6 +554,7 @@ class BinancePlugin(HTTPAPIPluginTemplate):
 
         except Exception as e:
             self.logger.error(f"获取市场深度失败 {symbol}: {e}")
+            self.last_error = str(e)
             return {}
 
     def get_recent_trades(self, symbol: str, limit: int = 500) -> pd.DataFrame:
@@ -556,30 +572,33 @@ class BinancePlugin(HTTPAPIPluginTemplate):
             endpoint = self.config['api_endpoints']['trades']
             params = {
                 'symbol': symbol.upper(),
-                'limit': min(limit, 1000)
+                'limit': min(limit if isinstance(limit,int) and not isinstance(limit,bool) and limit>0 else 0, 1000)
             }
 
             response = self._request('GET', endpoint, params=params)
 
             if not response:
-                return pd.DataFrame()
+                return _empty_error_df(self)
 
             df = pd.DataFrame(response)
 
             if df.empty:
-                return df
-
-            # 数据类型转换
+                return _empty_error_df(self)
             df['time'] = pd.to_datetime(df['time'], unit='ms')
             df['price'] = pd.to_numeric(df['price'], errors='coerce')
             df['qty'] = pd.to_numeric(df['qty'], errors='coerce')
+            _bad=~(np.isfinite(df['price'])&(df['price']>0)&np.isfinite(df['qty'])&(df['qty']>=0))
+            if _bad.any():
+                df=df[~_bad].copy(); df.attrs['partial']=True; df.attrs['dropped_nonfinite']=int(_bad.sum())
+            if df.empty:
+                return _empty_error_df(self)
 
             self.logger.info(f"获取 {symbol} 最近成交成功，共 {len(df)} 条")
             return df
 
         except Exception as e:
             self.logger.error(f"获取最近成交失败 {symbol}: {e}")
-            return pd.DataFrame()
+            return _empty_error_df(self)
 
     def fetch_data(
         self,

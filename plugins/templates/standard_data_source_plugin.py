@@ -609,7 +609,7 @@ class StandardDataSourcePlugin(IDataSourcePlugin, ABC):
                 is_healthy=is_healthy,
                 message=message,
                 details={
-                    "connection_status": self.is_connected(),
+                    "connection_status": _conn,
                     "stats": self._stats.copy(),
                     "quality_stats": self._quality_stats.copy(),
                     "issues": health_issues,
@@ -627,8 +627,9 @@ class StandardDataSourcePlugin(IDataSourcePlugin, ABC):
     def _create_cached_health_result(self) -> HealthCheckResult:
         """创建缓存的健康检查结果:回读上次实测结论,不以连接标志冒充健康"""
         last = getattr(self, "_last_health_result", None)
+        _conn = self.is_connected()
         return HealthCheckResult(
-            is_healthy=bool(last.is_healthy) if last is not None else False,
+            is_healthy=bool(last.is_healthy) and _conn is True if last is not None else False,
             message=(last.message + " (缓存)") if last is not None else "未实测,无缓存健康结论",
             details={
                 "cached": True,
