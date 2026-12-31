@@ -160,7 +160,7 @@ class BusinessStateProvider(StateProvider):
         if cache_key in self._cache:
             expiry_time = self._cache_expiry.get(cache_key)
             if expiry_time and current_time < expiry_time:
-                return self._cache[cache_key]
+                return __import__('copy').deepcopy(self._cache[cache_key])
 
         # 从业务逻辑获取状态
         try:
@@ -174,10 +174,9 @@ class BusinessStateProvider(StateProvider):
                 pass
 
             if state:
-                self._cache[cache_key] = state
+                self._cache[cache_key] = __import__('copy').deepcopy(state)
                 self._cache_expiry[cache_key] = current_time + self._cache_duration
-
-            return state
+            return __import__('copy').deepcopy(state) if state is not None else None
         except Exception as e:
             logger.error(f"获取业务状态失败 ({entity_type}:{entity_id}): {e}")
             return None

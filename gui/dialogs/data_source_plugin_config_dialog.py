@@ -646,6 +646,10 @@ class DataSourcePluginConfigDialog(BaseDialog):
                 config_manager = get_data_source_config_manager()
                 db_entry = config_manager.get_plugin_config(self.source_id)
                 if db_entry:
+                    _raw = db_entry.get('enabled') if isinstance(db_entry, dict) else None
+                    self._db_enabled = (_raw if isinstance(_raw, bool)
+                                        else (_raw.strip().lower() in ('true', '1', 'yes') if isinstance(_raw, str)
+                                              else (_raw == 1 if isinstance(_raw, (int, float)) else None)))
                     logger.info(f"从数据库加载到插件配置: {self.source_id}")
                 else:
                     logger.info(f"数据库中未找到插件配置: {self.source_id}")
@@ -981,7 +985,7 @@ class DataSourcePluginConfigDialog(BaseDialog):
 
             self.host_edit.setText(host)
             self.port_spin.setValue(port)
-            self.use_ssl_check.setChecked(conn.get("use_ssl", True))
+            self.use_ssl_check.setChecked(__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(conn.get("use_ssl", True)))
             self.timeout_spin.setValue(conn.get("timeout", 30))
 
             # 认证配置
@@ -1012,14 +1016,14 @@ class DataSourcePluginConfigDialog(BaseDialog):
             monitoring = config.get("monitoring", {})
             self.health_interval_spin.setValue(monitoring.get("health_interval", 30))
             self.health_timeout_spin.setValue(monitoring.get("health_timeout", 10))
-            self.enable_auto_check.setChecked(monitoring.get("enable_auto_check", True))
+            self.enable_auto_check.setChecked(__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(monitoring.get("enable_auto_check", True)))
 
             # 高级配置
             advanced = config.get("advanced", {})
-            self.enable_cache_check.setChecked(advanced.get("enable_cache", True))
+            self.enable_cache_check.setChecked(__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(advanced.get("enable_cache", True)))
             self.cache_ttl_spin.setValue(advanced.get("cache_ttl", 300))
             self.max_cache_size_spin.setValue(advanced.get("max_cache_size", 100))
-            self.enable_rate_limit_check.setChecked(advanced.get("enable_rate_limit", False))
+            self.enable_rate_limit_check.setChecked(__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(advanced.get("enable_rate_limit", False)))
             self.requests_per_second_spin.setValue(advanced.get("requests_per_second", 10))
             self.burst_size_spin.setValue(advanced.get("burst_size", 20))
 
@@ -1203,6 +1207,8 @@ class DataSourcePluginConfigDialog(BaseDialog):
                 router.source_metrics[self.source_id] = router.source_metrics[self.source_id].__class__()
                 self.update_metrics()
                 QMessageBox.information(self, "重置成功", "性能指标已重置。")
+            else:
+                QMessageBox.warning(self, "重置失败", f"无该数据源指标记录: {self.source_id}")
 
         except Exception as e:
             show_user_error(self, "重置失败", e, context='重置性能指标失败:', level='critical')
@@ -1247,7 +1253,9 @@ class DataSourcePluginConfigDialog(BaseDialog):
                 routing = config.get("routing", {})
                 priority = int(routing.get("priority", 5))
                 weight = float(routing.get("weight", 50)) / 50.0  # 将百分比粗略映射到[0,2]
-                enabled = True
+                enabled = getattr(self, '_db_enabled', None)
+                if enabled is None:
+                    raise RuntimeError("数据源启用状态未知(DB无条目/查询失败),拒绝保存防复活已禁用源")
 
                 # 获取线程池配置
                 advanced = config.get("advanced", {})
@@ -1301,7 +1309,9 @@ class DataSourcePluginConfigDialog(BaseDialog):
                 routing = config.get("routing", {})
                 priority = int(routing.get("priority", 5))
                 weight = float(routing.get("weight", 50)) / 50.0
-                enabled = True
+                enabled = getattr(self, '_db_enabled', None)
+                if enabled is None:
+                    raise RuntimeError("数据源启用状态未知(DB无条目/查询失败),拒绝保存防复活已禁用源")
                 # 获取线程池配置
                 advanced = config.get("advanced", {})
                 max_pool_size = advanced.get("max_pool_size", 5)
@@ -2007,6 +2017,8 @@ class DataSourcePluginConfigDialog(BaseDialog):
                             # 测试获取股票数量
                             try:
                                 count = api.get_security_count(0)  # 获取深圳市场股票数量
+                                if not isinstance(count, int) or isinstance(count, bool) or count <= 0:
+                                    raise ValueError(f"证券数量非法: {count!r}")
                                 end_time = time.time()
                                 response_time = int((end_time - start_time) * 1000)
 

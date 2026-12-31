@@ -247,12 +247,14 @@ class DistributedNodeMonitorDialog(BaseDialog):
                 self.nodes_table.setItem(row, 3, QTableWidgetItem(node.get('node_type', 'N/A')))
 
                 # CPU使用率
-                cpu_usage = node.get('cpu_usage_percent', 0)
-                self.nodes_table.setItem(row, 4, QTableWidgetItem(f"{cpu_usage:.1f}%"))
+                cpu_usage = node.get('cpu_usage_percent')
+                self.nodes_table.setItem(row, 4, QTableWidgetItem(
+                    f"{cpu_usage:.1f}%" if isinstance(cpu_usage,(int,float)) and not isinstance(cpu_usage,bool) and cpu_usage==cpu_usage else "--"))
 
                 # 内存使用率
-                mem_usage = node.get('memory_usage_percent', 0)
-                self.nodes_table.setItem(row, 5, QTableWidgetItem(f"{mem_usage:.1f}%"))
+                mem_usage = node.get('memory_usage_percent')
+                self.nodes_table.setItem(row, 5, QTableWidgetItem(
+                    f"{mem_usage:.1f}%" if isinstance(mem_usage,(int,float)) and not isinstance(mem_usage,bool) and mem_usage==mem_usage else "--"))
 
                 # 当前任务数
                 current_tasks = node.get('current_tasks', 0)

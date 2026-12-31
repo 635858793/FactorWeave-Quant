@@ -132,16 +132,16 @@ class IntervalStatDialog(BaseDialog):
 
         # 基础统计指标
         basic_stats = [
-            ("开盘价", self.stat_data.get('开盘价', 0)),
-            ("收盘价", self.stat_data.get('收盘价', 0)),
-            ("最高价", self.stat_data.get('最高价', 0)),
-            ("最低价", self.stat_data.get('最低价', 0)),
-            ("均价", self.stat_data.get('均价', 0)),
-            ("涨跌幅(%)", self.stat_data.get('涨跌幅(%)', 0)),
-            ("最大回撤(%)", self.stat_data.get('最大回撤(%)', 0)),
-            ("振幅均值(%)", self.stat_data.get('振幅均值(%)', 0)),
-            ("振幅最大(%)", self.stat_data.get('振幅最大(%)', 0)),
-            ("区间波动率(年化%)", self.stat_data.get('区间波动率(年化%)', 0)),
+            ("开盘价", self.stat_data.get('开盘价')),
+            ("收盘价", self.stat_data.get('收盘价')),
+            ("最高价", self.stat_data.get('最高价')),
+            ("最低价", self.stat_data.get('最低价')),
+            ("均价", self.stat_data.get('均价')),
+            ("涨跌幅(%)", self.stat_data.get('涨跌幅(%)')),
+            ("最大回撤(%)", self.stat_data.get('最大回撤(%)')),
+            ("振幅均值(%)", self.stat_data.get('振幅均值(%)')),
+            ("振幅最大(%)", self.stat_data.get('振幅最大(%)')),
+            ("区间波动率(年化%)", self.stat_data.get('区间波动率(年化%)')),
         ]
 
         table.setRowCount(len(basic_stats))
@@ -154,6 +154,8 @@ class IntervalStatDialog(BaseDialog):
                     formatted_value = f"{value:.2f}"
                 else:
                     formatted_value = f"{value:.4f}"
+            elif value is None:
+                formatted_value = '--'
             else:
                 formatted_value = str(value)
 
@@ -201,14 +203,14 @@ class IntervalStatDialog(BaseDialog):
         trade_table.setHorizontalHeaderLabels(["指标", "数值"])
 
         trade_stats = [
-            ("阳线天数", self.stat_data.get('阳线天数', 0)),
-            ("阴线天数", self.stat_data.get('阴线天数', 0)),
-            ("阳线比例(%)", self.stat_data.get('阳线比例(%)', 0)),
-            ("阴线比例(%)", self.stat_data.get('阴线比例(%)', 0)),
-            ("最大连续阳线", self.stat_data.get('最大连续阳线', 0)),
-            ("最大连续阴线", self.stat_data.get('最大连续阴线', 0)),
-            ("开盘上涨次数", self.stat_data.get('开盘上涨次数', 0)),
-            ("开盘下跌次数", self.stat_data.get('开盘下跌次数', 0)),
+            ("阳线天数", self.stat_data.get('阳线天数')),
+            ("阴线天数", self.stat_data.get('阴线天数')),
+            ("阳线比例(%)", self.stat_data.get('阳线比例(%)')),
+            ("阴线比例(%)", self.stat_data.get('阴线比例(%)')),
+            ("最大连续阳线", self.stat_data.get('最大连续阳线')),
+            ("最大连续阴线", self.stat_data.get('最大连续阴线')),
+            ("开盘上涨次数", self.stat_data.get('开盘上涨次数')),
+            ("开盘下跌次数", self.stat_data.get('开盘下跌次数')),
         ]
 
         trade_table.setRowCount(len(trade_stats))
@@ -240,14 +242,14 @@ class IntervalStatDialog(BaseDialog):
         volume_table.setHorizontalHeaderLabels(["指标", "数值"])
 
         volume_stats = [
-            ("成交量均值", self.stat_data.get('成交量均值', 0)),
-            ("成交量总和", self.stat_data.get('成交量总和', 0)),
-            ("最大成交量", self.stat_data.get('最大成交量', 0)),
-            ("最小成交量", self.stat_data.get('最小成交量', 0)),
-            ("最大单日涨幅(%)", self.stat_data.get('最大单日涨幅(%)', 0)),
-            ("最大单日跌幅(%)", self.stat_data.get('最大单日跌幅(%)', 0)),
-            ("最大单日振幅(%)", self.stat_data.get('最大单日振幅(%)', 0)),
-            ("最大跳空缺口", self.stat_data.get('最大跳空缺口', 0)),
+            ("成交量均值", self.stat_data.get('成交量均值')),
+            ("成交量总和", self.stat_data.get('成交量总和')),
+            ("最大成交量", self.stat_data.get('最大成交量')),
+            ("最小成交量", self.stat_data.get('最小成交量')),
+            ("最大单日涨幅(%)", self.stat_data.get('最大单日涨幅(%)')),
+            ("最大单日跌幅(%)", self.stat_data.get('最大单日跌幅(%)')),
+            ("最大单日振幅(%)", self.stat_data.get('最大单日振幅(%)')),
+            ("最大跳空缺口", self.stat_data.get('最大跳空缺口')),
         ]
 
         volume_table.setRowCount(len(volume_stats))
@@ -260,6 +262,8 @@ class IntervalStatDialog(BaseDialog):
                     formatted_value = f"{value:,.0f}"
                 else:
                     formatted_value = f"{value:.2f}"
+            elif value is None:
+                formatted_value = '--'
             else:
                 formatted_value = str(value)
 

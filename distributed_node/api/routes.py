@@ -45,6 +45,9 @@ def _rate_limit_ok(client_ip: str) -> bool:
             for ip in [k for k, v in _rate_store.items()
                        if not v or now - v[-1] >= RATE_LIMIT_WINDOW]:
                 del _rate_store[ip]
+            while len(_rate_store) > 10000:  # 窗口内轮换IP硬上限,淘汰最旧
+                _oldest = min(_rate_store, key=lambda k: _rate_store[k][-1] if _rate_store[k] else 0)
+                del _rate_store[_oldest]
         hits = [t for t in _rate_store.get(client_ip, [])
                 if now - t < RATE_LIMIT_WINDOW]
         if len(hits) >= RATE_LIMIT_MAX:
@@ -140,13 +143,16 @@ _task_executor: TaskExecutor = None
 _node_start_time = datetime.now()
 
 
+_executor_lock = threading.Lock()
 def get_task_executor() -> TaskExecutor:
-    """获取任务执行器（依赖注入）"""
     global _task_executor
     if _task_executor is None:
-        config = get_node_config()
-        _task_executor = TaskExecutor(config)
-        _task_executor.start_scheduler()
+        with _executor_lock:
+            if _task_executor is None:
+                config = get_node_config()
+                _ex = TaskExecutor(config)
+                _ex.start_scheduler()
+                _task_executor = _ex
     return _task_executor
 
 
@@ -173,7 +179,7 @@ async def health_check(api_key: str = Depends(verify_api_key), executor: TaskExe
     config = get_node_config()
 
     # 获取系统资源使用情况
-    cpu_percent = psutil.cpu_percent(interval=None)
+    cpu_percent = psutil.cpu_percent(interval=0.05)  # interval=None首调恒0冒充空闲
     memory = psutil.virtual_memory()
     memory_percent = memory.percent
 
@@ -183,8 +189,11 @@ async def health_check(api_key: str = Depends(verify_api_key), executor: TaskExe
     # 获取任务统计
     stats = executor.get_statistics()
 
-    # 判断节点状态
-    if cpu_percent > config.max_cpu_percent or memory_percent > 90:
+    _sched = getattr(executor, '_scheduler_task', None)
+    _stopping = getattr(executor, '_stopping', False)
+    if _stopping or _sched is None or _sched.done():
+        status = "unavailable"
+    elif cpu_percent > config.max_cpu_percent or memory_percent > 90:
         status = "overloaded"
     elif stats["active_tasks"] >= config.max_workers:
         status = "busy"
@@ -201,7 +210,7 @@ async def health_check(api_key: str = Depends(verify_api_key), executor: TaskExe
         completed_tasks=stats["total_executed"],
         failed_tasks=stats["total_failed"],
         uptime_seconds=uptime,
-        last_heartbeat=datetime.now(),
+        last_heartbeat=getattr(executor, 'last_heartbeat', None),  # 无真实心跳记录不编造刚刚
         capabilities=config.capabilities or []
     )
 
@@ -229,6 +238,8 @@ async def execute_task(
     except DuplicateTaskError as e:
         raise HTTPException(status_code=409, detail=str(e)) from e
     except TaskQueueFullError as e:
+        raise HTTPException(status_code=503, detail=str(e)) from e
+    except RuntimeError as e:
         raise HTTPException(status_code=503, detail=str(e)) from e
     except ValueError as e:
         raise HTTPException(status_code=422, detail=str(e)) from e

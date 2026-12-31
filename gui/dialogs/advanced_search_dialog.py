@@ -116,27 +116,27 @@ class SearchWorker(QThread):
                 return False
 
             # 价格范围筛选
-            if params.get('price_min') and (stock['price'] is None or stock['price'] < params['price_min']):
+            if params.get('price_min') and (stock['price'] is None or stock['price'] != stock['price'] or abs(stock['price'])==float('inf') or stock['price'] < params['price_min']):
                 return False
-            if params.get('price_max') and (stock['price'] is None or stock['price'] > params['price_max']):
+            if params.get('price_max') and (stock['price'] is None or stock['price'] != stock['price'] or abs(stock['price'])==float('inf') or stock['price'] > params['price_max']):
                 return False
 
             # 市值范围筛选
-            if params.get('market_cap_min') and (stock['market_cap'] is None or stock['market_cap'] < params['market_cap_min']):
+            if params.get('market_cap_min') and (stock['market_cap'] is None or stock['market_cap'] != stock['market_cap'] or abs(stock['market_cap'])==float('inf') or stock['market_cap'] < params['market_cap_min']):
                 return False
-            if params.get('market_cap_max') and (stock['market_cap'] is None or stock['market_cap'] > params['market_cap_max']):
+            if params.get('market_cap_max') and (stock['market_cap'] is None or stock['market_cap'] != stock['market_cap'] or abs(stock['market_cap'])==float('inf') or stock['market_cap'] > params['market_cap_max']):
                 return False
 
             # 成交量范围筛选
-            if params.get('volume_min') and (stock['volume'] is None or stock['volume'] < params['volume_min']):
+            if params.get('volume_min') and (stock['volume'] is None or stock['volume'] != stock['volume'] or abs(stock['volume'])==float('inf') or stock['volume'] < params['volume_min']):
                 return False
-            if params.get('volume_max') and (stock['volume'] is None or stock['volume'] > params['volume_max']):
+            if params.get('volume_max') and (stock['volume'] is None or stock['volume'] != stock['volume'] or abs(stock['volume'])==float('inf') or stock['volume'] > params['volume_max']):
                 return False
 
             # 换手率范围筛选
-            if params.get('turnover_min') and (stock['turnover_rate'] is None or stock['turnover_rate'] < params['turnover_min']):
+            if params.get('turnover_min') and (stock['turnover_rate'] is None or stock['turnover_rate'] != stock['turnover_rate'] or abs(stock['turnover_rate'])==float('inf') or stock['turnover_rate'] < params['turnover_min']):
                 return False
-            if params.get('turnover_max') and (stock['turnover_rate'] is None or stock['turnover_rate'] > params['turnover_max']):
+            if params.get('turnover_max') and (stock['turnover_rate'] is None or stock['turnover_rate'] != stock['turnover_rate'] or abs(stock['turnover_rate'])==float('inf') or stock['turnover_rate'] > params['turnover_max']):
                 return False
 
             return True
@@ -490,11 +490,16 @@ class AdvancedSearchDialog(BaseDialog):
             # 执行搜索
             results = self.stock_service.perform_advanced_search(conditions)
 
-            # 更新进度条到 100%
+            # 源失败/partial 不得报「共找到 N 只」冒充无命中/完整结果
+            _err = getattr(self.stock_service, 'last_advanced_search_error', None)
+            if _err and not results:
+                self._on_search_error(str(_err))
+                return
             self.progress_bar.setValue(100)
-
-            # 处理搜索结果
             self._on_search_completed(results)
+            if _err:
+                self.result_label.setText(
+                    f"共找到 {len(results)} 只股票（部分数据缺失: {_err}）")
 
         except Exception as e:
             logger.error(f"Real search failed: {e}")

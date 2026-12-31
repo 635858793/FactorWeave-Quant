@@ -39,9 +39,13 @@ class AdjPriceMomentumStrategy:
         self.top_n = top_n
 
     def set_parameters(self, **kwargs):
+        import math
         for key, value in kwargs.items():
-            if hasattr(self, key):
-                setattr(self, key, value)
+            if key not in {'lookback_period','top_n'}: raise ValueError(f'未知参数:{key}')
+            if isinstance(value,bool) and key!='use_turnover_filter': raise ValueError(f'参数须数值:{key}')
+            if key=='use_turnover_filter' and not isinstance(value,bool): raise ValueError('use_turnover_filter须bool')
+            if isinstance(value,(int,float)) and not math.isfinite(value): raise ValueError(f'参数非有限:{key}')
+            setattr(self, key, value)
 
     def validate_data(self, df):
         return self.validate_adj_data(df)

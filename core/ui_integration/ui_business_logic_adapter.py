@@ -488,7 +488,7 @@ class UIBusinessLogicAdapter(QObject):
             expiry_time = self._cache_expiry.get(cache_key)
             if expiry_time and current_time < expiry_time:
                 self._cache_stale[cache_key] = False
-                return self._cache[cache_key]
+                return __import__('copy').deepcopy(self._cache[cache_key])
         try:
             data = fetch_func()
             if data is None:
@@ -498,17 +498,18 @@ class UIBusinessLogicAdapter(QObject):
                 # 不静默清零也不让旧行冒充新鲜(空终态口径待主人定版)
                 self._cache_stale[cache_key] = True
                 self.last_fetch_error = 'empty_result_after_nonempty'
-                return self._cache[cache_key]
-            self._cache[cache_key] = data
+                return __import__('copy').deepcopy(self._cache[cache_key])
+            self._cache[cache_key] = __import__('copy').deepcopy(data)
             self._cache_expiry[cache_key] = current_time + self._cache_duration
             self._cache_stale[cache_key] = False
             self.last_fetch_error = None
-            return data
+            return __import__('copy').deepcopy(data)
         except Exception as e:
             logger.error(f"获取数据失败 ({cache_key}): {e}")
             self._cache_stale[cache_key] = True
             self.last_fetch_error = str(e)
-            return self._cache.get(cache_key)
+            _old=self._cache.get(cache_key)
+            return __import__('copy').deepcopy(_old) if _old is not None else None
 
     def _fetch_task_status(self, task_manager) -> Optional[List[Dict[str, Any]]]:
         """获取任务状态数据"""

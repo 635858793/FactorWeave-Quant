@@ -195,10 +195,7 @@ class EnhancedPluginMarketDialog(BaseDialog):
         )
 
         self.setup_ui()
-        try:
-            self.plugin_market.downloader.download_completed.connect(self._on_download_completed)
-            self.plugin_market.downloader.download_failed.connect(self._on_download_failed)
-        except Exception: pass
+        self._downloader=None
         self.load_initial_data()
 
     def setup_ui(self):
@@ -497,7 +494,10 @@ class EnhancedPluginMarketDialog(BaseDialog):
         if not getattr(info,'sha256',None):
             QMessageBox.warning(self,"安装失败","市场未提供SHA-256校验值, 已拒绝安装(防篡改)");return
         self.status_label.setText(f"正在下载 {plugin_name}...")
-        self.plugin_market.download_plugin(info)
+        self._downloader=self.plugin_market.download_plugin(info)
+        self._downloader.download_completed.connect(lambda fp,_n=plugin_name: self._on_download_completed(_n,fp))
+        self._downloader.download_failed.connect(lambda err,_n=plugin_name: self._on_download_failed(_n,err))
+        self._downloader.start()
     def _on_download_completed(self, plugin_id, file_path):
         info=next((x for x in self.current_plugins if x.metadata.name==plugin_id),None)
         ok=self.plugin_market.install_plugin(file_path,expected_sha256=getattr(info,'sha256',None))
@@ -547,9 +547,13 @@ class EnhancedPluginMarketDialog(BaseDialog):
                     row, 2, QTableWidgetItem(f"{type_icon} {type_display}"))
 
                 # 状态
-                status = "已启用" if instance else "已禁用"
+                _en=metadata.get('enabled') if isinstance(metadata,dict) else None
+                if _en is None: _en=getattr(instance,'enabled',None)
+                from core.bool_parsing import strict_bool as _sb
+                _enabled=_sb(_en,False) if _en is not None else False
+                status = "已启用" if _enabled else "已禁用"
                 status_item = QTableWidgetItem(status)
-                if instance:
+                if _enabled:
                     status_item.setForeground(QColor("#28a745"))  # 绿色
                 else:
                     status_item.setForeground(QColor("#dc3545"))  # 红色
@@ -563,9 +567,9 @@ class EnhancedPluginMarketDialog(BaseDialog):
                 btn_layout = QHBoxLayout(btn_widget)
                 btn_layout.setContentsMargins(4, 4, 4, 4)
 
-                enable_btn = QPushButton("启用" if not instance else "禁用")
+                enable_btn = QPushButton("启用" if not _enabled else "禁用")
                 enable_btn.setMaximumWidth(60)
-                if instance:
+                if _enabled:
                     enable_btn.setStyleSheet("background-color: #ffc107; color: #000;")
                 else:
                     enable_btn.setStyleSheet("background-color: #28a745; color: #fff;")

@@ -137,12 +137,12 @@ class NodeHealth(BaseModel):
     node_id: str
     node_name: str
     status: str = "unknown"  # 缺失不补健康
-    cpu_percent: float = 0.0
-    memory_percent: float = 0.0
-    active_tasks: int = 0
-    completed_tasks: int = 0
-    failed_tasks: int = 0
-    uptime_seconds: float = 0.0
+    cpu_percent: Optional[float] = Field(default=None, ge=0, le=100)
+    memory_percent: Optional[float] = Field(default=None, ge=0, le=100)
+    active_tasks: Optional[int] = Field(default=None, ge=0)
+    completed_tasks: Optional[int] = Field(default=None, ge=0)
+    failed_tasks: Optional[int] = Field(default=None, ge=0)
+    uptime_seconds: Optional[float] = Field(default=None, ge=0)
     last_heartbeat: datetime = None  # 缺失不补刚刚心跳
     capabilities: List[str] = Field(default_factory=list)
 
@@ -165,12 +165,12 @@ class NodeHealth(BaseModel):
 
 class NodeRegistration(BaseModel):
     """节点注册信息"""
-    node_id: str
-    node_name: str
-    host: str
-    port: int
-    capabilities: List[str] = Field(default_factory=list)
-    max_workers: int = 4
+    node_id: str = Field(min_length=1, max_length=128)
+    node_name: str = Field(min_length=1, max_length=128)
+    host: str = Field(min_length=1, max_length=255)
+    port: int = Field(ge=1, le=65535)
+    capabilities: List[str] = Field(default_factory=list, max_length=64)
+    max_workers: int = Field(default=4, ge=1, le=256)
 
     class Config:
         json_schema_extra = {

@@ -437,11 +437,13 @@ class DistributedServiceMonitorDialog(BaseDialog):
 
                 self.nodes_table.setItem(row, 3, QTableWidgetItem(node.get('node_type', 'N/A')))
 
-                cpu_usage = node.get('cpu_usage_percent', 0)
-                self.nodes_table.setItem(row, 4, QTableWidgetItem(f"{cpu_usage:.1f}%"))
+                cpu_usage = node.get('cpu_usage_percent')
+                self.nodes_table.setItem(row, 4, QTableWidgetItem(
+                    f"{cpu_usage:.1f}%" if isinstance(cpu_usage,(int,float)) and not isinstance(cpu_usage,bool) and cpu_usage==cpu_usage else "--"))
 
-                mem_usage = node.get('memory_usage_percent', 0)
-                self.nodes_table.setItem(row, 5, QTableWidgetItem(f"{mem_usage:.1f}%"))
+                mem_usage = node.get('memory_usage_percent')
+                self.nodes_table.setItem(row, 5, QTableWidgetItem(
+                    f"{mem_usage:.1f}%" if isinstance(mem_usage,(int,float)) and not isinstance(mem_usage,bool) and mem_usage==mem_usage else "--"))
 
                 current_tasks = node.get('current_tasks', 0)
                 self.nodes_table.setItem(row, 6, QTableWidgetItem(str(current_tasks)))
@@ -508,7 +510,7 @@ class DistributedServiceMonitorDialog(BaseDialog):
             self.tasks_table.setRowCount(len(all_tasks))
 
             for row, task in enumerate(all_tasks):
-                self.tasks_table.setItem(row, 0, QTableWidgetItem(task.get('task_id', 'N/A')[:8] + '...'))
+                _id_item=QTableWidgetItem(str(task.get('task_id','N/A'))[:8]+'...'); _id_item.setData(Qt.UserRole, task.get('task_id')); self.tasks_table.setItem(row, 0, _id_item)
                 self.tasks_table.setItem(row, 1, QTableWidgetItem(task.get('task_name', task.get('task_type', 'N/A'))))
                 self.tasks_table.setItem(row, 2, QTableWidgetItem(task.get('task_type', 'N/A')))
 
@@ -733,7 +735,7 @@ class DistributedServiceMonitorDialog(BaseDialog):
             return
 
         row = selected_rows[0].row()
-        task_id = self.tasks_table.item(row, 0).text()
+        _item=self.tasks_table.item(row, 0); task_id=_item.data(Qt.UserRole) or _item.text().removesuffix('...')
 
         reply = QMessageBox.question(
             self, "确认", f"确定要取消任务 {task_id} 吗？",
@@ -759,7 +761,7 @@ class DistributedServiceMonitorDialog(BaseDialog):
             return
 
         row = selected_rows[0].row()
-        task_id = self.tasks_table.item(row, 0).text()
+        _item=self.tasks_table.item(row, 0); task_id=_item.data(Qt.UserRole) or _item.text().removesuffix('...')
 
         try:
             success = self.distributed_service.retry_task(task_id)

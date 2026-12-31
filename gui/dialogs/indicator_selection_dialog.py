@@ -95,7 +95,7 @@ class ParameterWidget(QFrame):
 
         elif self.param_def.type == ParameterType.BOOLEAN:
             self.input_widget = QCheckBox()
-            self.input_widget.setChecked(bool(self.param_def.default_value))
+            self.input_widget.setChecked(__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(self.param_def.default_value,False))
 
         elif self.param_def.type == ParameterType.STRING:
             self.input_widget = QLineEdit()
@@ -148,7 +148,7 @@ class ParameterWidget(QFrame):
         elif isinstance(self.input_widget, QDoubleSpinBox):
             self.input_widget.setValue(float(value))
         elif isinstance(self.input_widget, QCheckBox):
-            self.input_widget.setChecked(bool(value))
+            self.input_widget.setChecked(__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(value,False))
         elif isinstance(self.input_widget, QLineEdit):
             self.input_widget.setText(str(value))
         elif isinstance(self.input_widget, QComboBox):
@@ -676,7 +676,7 @@ class IndicatorSelectionDialog(BaseDialog):
 
     def get_selected_indicators(self):
         """获取选中的指标配置"""
-        return self.selected_indicators.copy()
+        return __import__('copy').deepcopy(self.selected_indicators)
 
 
 if __name__ == "__main__":

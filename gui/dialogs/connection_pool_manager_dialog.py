@@ -588,6 +588,8 @@ class ConnectionPoolHistoryWidget(QWidget):
         }
         self.history_data.append(record)
         
+        while self.history_table.rowCount() >= 1000:
+            self.history_table.removeRow(0)
         row = self.history_table.rowCount()
         self.history_table.insertRow(row)
         

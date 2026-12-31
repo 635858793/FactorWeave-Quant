@@ -105,8 +105,12 @@ class ConverterDialog(BaseDialog):
                 self.output_value.setText("请选择单位")
                 return
 
+            _type0 = self.type_combo.currentText()
+            if _type0 != "温度" and value < 0:
+                self.output_value.setText("该量不能为负")
+                return
             if value == 0 and from_unit == to_unit:
-                self.output_value.setText("0.000000")
+                self.output_value.setText("0")
                 return
 
             # 转换系数
@@ -174,7 +178,8 @@ class ConverterDialog(BaseDialog):
                     base_value = value * factors[current_type][from_unit]
                     result = base_value / factors[current_type][to_unit]
 
-            self.output_value.setText(f"{result:.6f}")
+            # .6g:小量不显示假零(1e-9 不再 0.000000)
+            self.output_value.setText(f"{result:.6g}")
 
         except Exception as e:
             error_msg = str(e) if str(e) else "转换计算错误"
@@ -191,6 +196,8 @@ class ConverterDialog(BaseDialog):
         else:  # 摄氏度
             celsius = value
 
+        if celsius < -273.15:
+            raise ValueError("低于绝对零度")
         # 再转换为目标单位
         if to_unit == "华氏度":
             return celsius * 9/5 + 32

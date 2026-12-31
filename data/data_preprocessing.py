@@ -62,6 +62,16 @@ def _clean_repeat_strings_series(series: pd.Series, context: str = "") -> pd.Ser
         logger.error(f"{context}Series字符串清理失败: {e}")
         return series
 
+def _sym_col_of(df):
+    return next((c for c in ('symbol','code','stock_code','ts_code')
+                 if c in df.columns and df[c].nunique(dropna=True)>1), None)
+
+def _validate_label_params(period, threshold):
+    if isinstance(period,bool) or not isinstance(period,int) or not 1<=period<=250:
+        raise ValueError('标签周期须1..250正整数,拒绝同bar/过去标签')
+    if isinstance(threshold,bool) or not isinstance(threshold,(int,float)) or threshold!=threshold or threshold in (float('inf'),float('-inf')) or threshold<0:
+        raise ValueError('threshold须有限非负')
+
 def optimize_data_quality(df):
     """
     优化数据质量，处理缺失值和异常值
@@ -78,12 +88,35 @@ def optimize_data_quality(df):
     # Causal fill only: forward-fill. Full-sample mean fill leaks the
     # future into every bar; 0-fill fabricates prices. Leading NaNs stay
     # NaN so downstream warmup handling sees them.
-    df_clean = df_clean.ffill()
+    # 价格列不填:停牌NaN close变陈旧价会冒充真实价格进回测。
+    _price_cols = [c for c in ('open', 'high', 'low', 'close', 'volume')
+                   if c in df_clean.columns]
+    _fill_cols = [c for c in df_clean.columns if c not in _price_cols]
+    _filled = int(df_clean[_fill_cols].isna().sum().sum()) if _fill_cols else 0
+    _sc = _sym_col_of(df_clean)
+    if _fill_cols:
+        if _sc:
+            df_clean[_fill_cols] = df_clean.groupby(_sc,sort=False)[_fill_cols].ffill()
+        else:
+            df_clean[_fill_cols] = df_clean[_fill_cols].ffill()
+    df_clean.attrs = dict(getattr(df_clean, 'attrs', {}) or {})
+    df_clean.attrs['filled_cells'] = _filled
+    if _filled:
+        df_clean.attrs['degraded'] = True
 
-    # 处理异常值
+    # 处理异常值:因果滚动钳位(全样本均值±3σ含未来泄漏),计数披露
+    _clipped = 0
     for col in df_clean.select_dtypes(include=[np.number]).columns:
-        if col not in ['open', 'high', 'low', 'close', 'volume']:  # 不处理原始价格数据
-            df_clean[col] = detect_and_handle_outliers(df_clean[col])
+        if col not in ['open', 'high', 'low', 'close', 'volume']:
+            _before = df_clean[col].copy()
+            if _sc:
+                df_clean[col] = df_clean.groupby(_sc,sort=False)[col].transform(detect_and_handle_outliers)
+            else:
+                df_clean[col] = detect_and_handle_outliers(df_clean[col])
+            _clipped += int((_before != df_clean[col]).sum())
+    df_clean.attrs['clipped_cells'] = _clipped
+    if _clipped:
+        df_clean.attrs['degraded'] = True
 
     return df_clean
 
@@ -98,19 +131,17 @@ def detect_and_handle_outliers(series, n_sigmas=3.0):
     返回:
         Series: 处理后的Series
     """
-    # 计算均值和标准差
-    mean = series.mean()
-    std = series.std()
-
-    # 定义上下界
-    lower_bound = mean - n_sigmas * std
-    upper_bound = mean + n_sigmas * std
-
-    # 替换异常值为边界值
+    # 因果滚动统计:只用历史窗口,不让未来决定历史钳位值
+    _win = min(60, len(series)) or 1
+    _mean = series.expanding(min_periods=2).mean().shift(1)
+    _std = series.expanding(min_periods=2).std().shift(1)
+    lower_bound = _mean - n_sigmas * _std
+    upper_bound = _mean + n_sigmas * _std
     series_clean = series.copy()
-    series_clean.loc[series < lower_bound] = lower_bound
-    series_clean.loc[series > upper_bound] = upper_bound
-
+    _lo = lower_bound.notna() & (series < lower_bound)
+    _hi = upper_bound.notna() & (series > upper_bound)
+    series_clean.loc[_lo] = lower_bound[_lo]
+    series_clean.loc[_hi] = upper_bound[_hi]
     return series_clean
 
 def reduce_noise_with_filtering(df, columns=None, window=5, method='ewm'):
@@ -134,6 +165,10 @@ def reduce_noise_with_filtering(df, columns=None, window=5, method='ewm'):
         columns = [col for col in df.select_dtypes(include=[np.number]).columns
                    if col not in ['open', 'high', 'low', 'close', 'volume', 'target']]
 
+    if method not in ('sma', 'ewm', 'kalman', 'savgol'):
+        raise ValueError(f"未知滤波方法拒绝静默无操作: {method!r}")
+    if isinstance(window, bool) or not isinstance(window, int) or window <= 0:
+        raise ValueError(f"window须正整数: {window!r}")
     # 应用相应的滤波方法
     for col in columns:
         if method == 'sma':  # 简单移动平均
@@ -143,15 +178,18 @@ def reduce_noise_with_filtering(df, columns=None, window=5, method='ewm'):
             df_filtered[col] = df[col].ewm(span=window, adjust=False).mean()
         elif method == 'kalman':  # 简化的卡尔曼滤波
             df_filtered[col] = simple_kalman_filter(df[col])
-        elif method == 'savgol':  # Savitzky-Golay多项式滤波
-            from scipy.signal import savgol_filter
-            win_len = max(window, 3)
-            if win_len % 2 == 0:
-                win_len += 1
-            df_filtered[col] = savgol_filter(df[col].ffill().values, window_length=min(win_len, len(df) - 1), polyorder=2)
+        elif method == 'savgol':
+            raise ValueError('savgol居中窗口含未来bar,回测特征禁用;改用ewm/sma因果滤波')
 
     # 对滤波后产生的缺失值进行处理
-    df_filtered = df_filtered.ffill()
+    _price=[c for c in ('open','high','low','close','volume') if c in df_filtered.columns]
+    _fill=[c for c in df_filtered.columns if c not in _price]
+    _n = int(df_filtered[_fill].isna().sum().sum()) if _fill else 0
+    if _fill: df_filtered[_fill]=df_filtered[_fill].ffill()
+    df_filtered.attrs = dict(getattr(df_filtered, 'attrs', {}) or {})
+    df_filtered.attrs['filled_cells'] = _n
+    if _n:
+        df_filtered.attrs['degraded'] = True
 
     return df_filtered
 
@@ -198,9 +236,13 @@ def prepare_features_and_labels(df, future_period=5, threshold=0.015):
     返回:
         DataFrame, list: 处理后的DataFrame和特征列表
     """
-    df = df.copy()  # never mutate the caller's frame
-    # 创建未来收益率
-    df['future_return'] = df['close'].shift(-future_period) / df['close'] - 1
+    _validate_label_params(future_period, threshold)
+    df = df.copy()
+    _sc = _sym_col_of(df)
+    if _sc:
+        df['future_return'] = df.groupby(_sc,sort=False)['close'].shift(-future_period) / df['close'] - 1
+    else:
+        df['future_return'] = df['close'].shift(-future_period) / df['close'] - 1
 
     # 定义标签生成函数
     def create_target(x):
@@ -219,8 +261,7 @@ def prepare_features_and_labels(df, future_period=5, threshold=0.015):
     # 创建一个副本保存未处理过的完整数据
     df_complete = df.copy()
 
-    # 对最近的future_period天的数据特殊处理
-    latest_dates = df.index[-future_period:]
+    latest_dates = df.index[-future_period:] if not _sc else df.groupby(_sc,sort=False).tail(future_period).index
 
     # Latest bars have no observable label yet: target stays NaN (marked
     # is_latest below for prediction). Fabricating 0=hold labels poisoned
@@ -228,8 +269,10 @@ def prepare_features_and_labels(df, future_period=5, threshold=0.015):
 
     # Causal fill only (full-sample mean fill leaks the future).
     feature_fill = [c for c in df.columns
-                    if c not in ('target', 'future_return')]
-    df[feature_fill] = df[feature_fill].ffill()
+                    if c not in ('target', 'future_return', 'open', 'high',
+                                 'low', 'close', 'volume')]  # 价格列不ffill冒充现价
+    if feature_fill:
+        df[feature_fill] = df.groupby(_sc,sort=False)[feature_fill].ffill() if _sc else df[feature_fill].ffill()
 
     # 选择特征列，排除标签和原始价格数据
     feature_columns = [col for col in df.columns if col not in [
@@ -238,7 +281,7 @@ def prepare_features_and_labels(df, future_period=5, threshold=0.015):
     # 增加一个标记，指示哪些行是最新的数据点（可能没有实际标签）
     df['is_latest'] = False
     if len(latest_dates) > 0:
-        df.loc[latest_dates, 'is_latest'] = True
+        df.loc[df.index.isin(latest_dates), 'is_latest'] = True
 
     return df, feature_columns
 
@@ -324,14 +367,11 @@ def preprocess_data(df):
         ohlc_cols = ['open', 'high', 'low', 'close']
         ohlc_mask = result[ohlc_cols].notna().all(axis=1)
 
-        low_gt_high_mask = ohlc_mask & (result['high'] < result['low'])
-        if low_gt_high_mask.any():
-            hl_swapped = result.loc[low_gt_high_mask, ['low', 'high']].values
-            result.loc[low_gt_high_mask, 'high'] = hl_swapped[:, 0]
-            result.loc[low_gt_high_mask, 'low'] = hl_swapped[:, 1]
-
-        result.loc[ohlc_mask, 'high'] = result.loc[ohlc_mask, ['high', 'open', 'close']].max(axis=1)
-        result.loc[ohlc_mask, 'low'] = result.loc[ohlc_mask, ['low', 'open', 'close']].min(axis=1)
+        _bad = ohlc_mask & ((result['high'] < result['low']) | (result['high'] < result[['open','close']].max(axis=1)) | (result['low'] > result[['open','close']].min(axis=1)))
+        if _bad.any():
+            warnings.warn(f'坏OHLC {int(_bad.sum())}行置NaN不静默修复')
+            result.loc[_bad, ohlc_cols] = np.nan
+            result.attrs['bad_ohlc_rows']=int(_bad.sum())
 
     # 添加基本计算列
     if 'high' in result.columns and 'low' in result.columns:
@@ -396,10 +436,11 @@ def create_features_targets(df, target_type='regression', lookahead_periods=5, t
     返回:
         (DataFrame, Series): 特征DataFrame和目标Series
     """
+    _validate_label_params(lookahead_periods, threshold)
+    if target_type not in ('regression','classification'):
+        raise ValueError(f'未知target_type拒绝静默分类: {target_type}')
     if df.empty:
         return pd.DataFrame(), pd.Series()
-
-    # 创建特征DataFrame
     features = df.copy()
 
     # 从features中排除不应该用作特征的列
@@ -416,8 +457,12 @@ def create_features_targets(df, target_type='regression', lookahead_periods=5, t
     # 创建目标变量
     if 'close' in df.columns:
         # 未来收益率
-        future_returns = df['close'].pct_change(
-            lookahead_periods).shift(-lookahead_periods)
+        _sc = _sym_col_of(df)
+        if _sc:
+            _g = df.groupby(_sc,sort=False)['close']
+            future_returns = _g.pct_change(lookahead_periods).groupby(df[_sc],sort=False).shift(-lookahead_periods)
+        else:
+            future_returns = df['close'].pct_change(lookahead_periods).shift(-lookahead_periods)
 
         if target_type == 'regression':
             # 回归目标 - 直接使用未来收益率
@@ -542,15 +587,7 @@ def balance_samples(X, y):
         X_resampled = np.vstack(X_resampled_parts)
         y_resampled = np.concatenate(y_resampled_parts)
 
-        # 恢复时序特性
-        if original_index is not None:
-            # 创建新的时间索引
-            new_index = pd.date_range(
-                start=original_index[0],
-                periods=len(X_resampled),
-                freq=pd.infer_freq(original_index)
-            )
-            X_resampled = pd.DataFrame(X_resampled, index=new_index)
+        # 不编造时间索引:重采样行无真实日期,保留整数索引明示
 
         # 评估采样结果
         resampled_counts = Counter(y_resampled)
@@ -579,5 +616,4 @@ def balance_samples(X, y):
 
     except Exception as e:
         logger.info(f"重采样过程出错: {e}")
-        # 发生错误时返回原始数据
-        return X, y
+        raise RuntimeError(f"样本平衡失败,不以原数据冒充已平衡: {e}") from e

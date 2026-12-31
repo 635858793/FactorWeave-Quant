@@ -69,13 +69,47 @@ class NodeConfig:
 
     def __post_init__(self):
         """初始化后处理"""
+        # 字符串"false"/非法值不得启用自动注册(fail-closed)
+        try:
+            from core.bool_parsing import strict_bool as _sb
+            self.auto_register = _sb(self.auto_register, default=False) \
+                if not isinstance(self.auto_register, bool) else self.auto_register
+        except Exception:
+            self.auto_register = self.auto_register is True
+        # 数值范围校验(迭代109:max_workers=0任务永不执行,负数Semaphore抛错)
+        import math as _m
+        for _k,_lo,_hi in (('port',1,65535),('master_port',1,65535),
+                           ('max_workers',1,256),('task_timeout',1,86400),
+                           ('heartbeat_interval',1,3600),
+                           ('max_memory_mb',64,1048576)):
+            _v=getattr(self,_k)
+            if isinstance(_v,bool) or not isinstance(_v,int) or not (_lo<=_v<=_hi):
+                raise ValueError(f'{_k}须整数[{_lo},{_hi}]: {_v!r}')
+        if isinstance(self.max_cpu_percent,bool) or \
+                not isinstance(self.max_cpu_percent,(int,float)) or \
+                not _m.isfinite(float(self.max_cpu_percent)) or \
+                not (0<float(self.max_cpu_percent)<=100):
+            raise ValueError(f'max_cpu_percent须(0,100]: {self.max_cpu_percent!r}')
+        self._explicit_node_id = bool(self.node_id) or bool(os.getenv('NODE_ID'))
+        if os.getenv('NODE_ID'):
+            self.node_id = os.getenv('NODE_ID')
+        self.node_id_persisted = False
         if not self.node_id:
             import uuid
-            self.node_id = str(uuid.uuid4())[:8]
+            self.node_id = uuid.uuid4().hex[:16]
 
-        # 如果未指定能力，自动检测
+        # 能力只广告真实现:配置声明与实测求交,analysis/backtest等未实现不广告误派任务
+        _detected = self._detect_capabilities()
         if self.capabilities is None:
-            self.capabilities = self._detect_capabilities()
+            self.capabilities = _detected
+        else:
+            if isinstance(self.capabilities, (str, bytes)) or not isinstance(self.capabilities, (list, tuple)):
+                raise ValueError(f"capabilities须为列表: {self.capabilities!r}")
+            _claimed = [str(c) for c in self.capabilities]
+            _dropped = [c for c in _claimed if c not in _detected]
+            if _dropped:
+                logger.warning(f"配置声明未实现能力已剔除不广告: {_dropped}")
+            self.capabilities = [c for c in _claimed if c in _detected]
 
     def _detect_capabilities(self) -> list:
         """只宣称真实现的能力: 节点执行器仅 data_import 真跑,
@@ -92,23 +126,29 @@ class NodeConfig:
         return capabilities
 
     def persist_node_id(self) -> str:
-        """node_id 持久化到 data_dir/node_id (0600): 重启后同一
-        节点重注册更新地址, 不每次生成新 id 在主控堆僵尸节点。"""
+        """node_id 持久化:显式ID优先于文件;原子写;失败标persisted=False。"""
         id_file = Path(os.getenv(
             'NODE_ID_FILE', str(Path(self.data_dir) / 'node_id')))
         try:
-            if id_file.exists():
+            if not getattr(self, '_explicit_node_id', False) and id_file.exists():
                 saved = id_file.read_text(encoding='utf-8').strip()
                 if saved:
                     self.node_id = saved
+                    self.node_id_persisted = True
                     return saved
             id_file.parent.mkdir(parents=True, exist_ok=True)
-            fd = os.open(id_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            _tmp = id_file.with_name(f'node_id.{os.getpid()}.tmp')
+            fd = os.open(_tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
             with os.fdopen(fd, 'w', encoding='utf-8') as f:
                 f.write(self.node_id)
+            os.replace(_tmp, id_file)
             os.chmod(id_file, 0o600)
         except Exception as e:
             logger.warning(f"node_id 持久化失败: {e}")
+            self.node_id_persisted = False
+            self.node_id_persist_error = str(e)
+            return self.node_id
+        self.node_id_persisted = True
         return self.node_id
 
     @classmethod
@@ -119,14 +159,28 @@ class NodeConfig:
             try:
                 with open(config_path, 'r', encoding='utf-8') as f:
                     data = json.load(f)
+                if not isinstance(data, dict):
+                    raise ValueError("配置须为JSON对象")
+                import dataclasses as _dc
+                _known = {f.name for f in _dc.fields(cls)}
+                _unknown = sorted(set(data) - _known)
+                if _unknown:
+                    # 未知字段告警并保留已知字段,不得整份丢弃
+                    # 致 auto_register:false 复活为默认True
+                    logger.warning(f"配置含未知字段已忽略: {_unknown}")
                 logger.info(f"从文件加载配置: {config_file}")
-                return cls(**data)
+                _cfg = cls(**{k: v for k, v in data.items() if k in _known})
+                if _unknown:
+                    _cfg.config_unknown_fields = _unknown
+                return _cfg
             except Exception as e:
                 logger.error(f"加载配置文件失败: {e}")
-                return cls()
+                _cfg = cls(auto_register=False)  # 损坏fail-closed不复活注册
+                _cfg.config_load_error = str(e)
+                return _cfg
         else:
-            logger.warning(f"配置文件不存在: {config_file}，使用默认配置")
-            return cls()
+            logger.warning(f"配置文件不存在: {config_file}，fail-closed不自动注册")
+            _cfg=cls(auto_register=False); _cfg.config_load_error='config_missing'; return _cfg
 
     @classmethod
     def load_from_env(cls) -> 'NodeConfig':
@@ -162,13 +216,15 @@ class NodeConfig:
         try:
             data = asdict(self)
             data["api_key"] = None
-            fd = os.open(config_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            _tmp = config_path.with_name(f"{config_path.name}.{os.getpid()}.tmp")
+            fd = os.open(_tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
             with os.fdopen(fd, 'w', encoding='utf-8') as f:
                 json.dump(data, f, indent=2, ensure_ascii=False)
+            os.replace(_tmp, config_path)  # 原子替换,崩溃不留半份配置
             os.chmod(config_path, 0o600)
-            logger.info(f"配置已保存到: {config_file} (api_key 未落盘)")
+            logger.info(f"配置已保存到: {config_file} (api_key 未落盘)"); return True
         except Exception as e:
-            logger.error(f"保存配置文件失败: {e}")
+            logger.error(f"保存配置文件失败: {e}"); return False
 
     def to_dict(self) -> Dict[str, Any]:
         """转换为字典 (api_key 脱敏, 不外泄)"""

@@ -64,8 +64,13 @@ def add_basic_indicators(df: pd.DataFrame) -> pd.DataFrame:
         result['volume_ratio'] = result['volume'] / result['volume_ma5']
 
     # Q23: warmup NaNs stay NaN (see advanced_indicators); fillna(0)
-    # fabricated MA/RSI=0 readings. ffill only.
-    result = result.ffill()
+    # fabricated MA/RSI=0 readings. ffill indicator cols only —
+    # OHLCV原列保留NaN,停牌close不得变陈旧价冒充真实价格。
+    _price_cols = [c for c in ('open', 'high', 'low', 'close', 'volume')
+                   if c in result.columns]
+    _ind_cols = [c for c in result.columns if c not in _price_cols]
+    if _ind_cols:
+        result[_ind_cols] = result[_ind_cols].ffill()
 
     return result
 

@@ -2082,7 +2082,7 @@ class MiddlePanel(BasePanel):
 
     def get_chart_data(self) -> Optional[Dict[str, Any]]:
         """获取图表数据"""
-        return self._chart_data
+        return __import__('copy').deepcopy(self._chart_data)
 
     def _show_stat_dialog(self, interval):
         """显示区间统计对话框"""
@@ -2291,3 +2291,4 @@ class MiddlePanel(BasePanel):
 
         except Exception as e:
             logger.error(f"Failed to dispose middle panel: {e}")
+            raise  # 释放失败上抛,基类不置终态可重试

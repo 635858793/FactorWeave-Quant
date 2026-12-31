@@ -22,6 +22,14 @@ from PyQt5.QtWidgets import (
 from PyQt5.QtCore import Qt, pyqtSignal, QTimer
 from PyQt5.QtGui import QFont, QIcon
 from core.utils.user_error import show_user_error
+from gui.dialogs.base_dialog import BaseDialog
+from core.services.ai_prediction_service import AIPredictionService
+from dataclasses import dataclass, field as _dc_field
+
+@dataclass
+class AIPredictionConfig:
+    """AI预测配置(对话框本地默认值, 真实配置经config_manager读写)"""
+    options: Dict[str, Any] = _dc_field(default_factory=dict)
 
 logger = logger
 
@@ -494,7 +502,7 @@ class AIPredictionConfigDialog(BaseDialog):
         try:
             # 模型配置
             model_config = self.current_configs.get('model_config', {})
-            self.model_enabled.setChecked(model_config.get('enabled', True))
+            self.model_enabled.setChecked((model_config.get('enabled') is True or (isinstance(model_config.get('enabled'),(int,float)) and not isinstance(model_config.get('enabled'),bool) and model_config.get('enabled')==1) or (isinstance(model_config.get('enabled'),str) and model_config.get('enabled').strip().lower() in ('true','1'))))
 
             model_type = model_config.get('model_type', 'ensemble')
             index = self.model_type.findData(model_type)  # Use findData to match the value
@@ -518,28 +526,28 @@ class AIPredictionConfigDialog(BaseDialog):
 
             # 特征配置
             feature_config = self.current_configs.get('feature_config', {})
-            self.technical_indicators.setChecked(feature_config.get('technical_indicators', True))
-            self.pattern_features.setChecked(feature_config.get('pattern_features', True))
-            self.volume_features.setChecked(feature_config.get('volume_features', True))
-            self.price_features.setChecked(feature_config.get('price_features', True))
-            self.volatility_features.setChecked(feature_config.get('volatility_features', True))
+            self.technical_indicators.setChecked(__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(feature_config.get('technical_indicators', True)))
+            self.pattern_features.setChecked(__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(feature_config.get('pattern_features', True)))
+            self.volume_features.setChecked(__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(feature_config.get('volume_features', True)))
+            self.price_features.setChecked(__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(feature_config.get('price_features', True)))
+            self.volatility_features.setChecked(__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(feature_config.get('volatility_features', True)))
 
             # 缓存配置
             cache_config = self.current_configs.get('cache_config', {})
-            self.enable_cache.setChecked(cache_config.get('enable_cache', True))
+            self.enable_cache.setChecked(__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(cache_config.get('enable_cache', True)))
             self.cache_ttl.setValue(cache_config.get('cache_ttl', 300))
             self.max_cache_size.setValue(cache_config.get('max_cache_size', 1000))
 
             # 日志配置
             logging_config = self.current_configs.get('logging', {})
-            self.log_predictions.setChecked(logging_config.get('log_predictions', True))
+            self.log_predictions.setChecked(__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(logging_config.get('log_predictions', True)))
 
             log_level = logging_config.get('log_level', 'INFO')
             index = self.log_level.findText(log_level)
             if index >= 0:
                 self.log_level.setCurrentIndex(index)
 
-            self.detailed_errors.setChecked(logging_config.get('detailed_errors', True))
+            self.detailed_errors.setChecked(__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(logging_config.get('detailed_errors', True)))
 
             self.status_label.setText("配置已加载")
 
@@ -606,9 +614,17 @@ class AIPredictionConfigDialog(BaseDialog):
             configs = self.collect_configs_from_ui()
 
             # 保存每个配置段
-            for key, value in configs.items():
-                self.config_manager.update_config(key, value, "UI用户")
-                self.config_changed.emit(key, value)
+            _applied = []
+            try:
+                for key, value in configs.items():
+                    if self.config_manager.update_config(key, value, "UI用户") is False:
+                        raise RuntimeError(f"配置段保存被拒: {key}")
+                    _applied.append(key)
+            except Exception:
+                self.status_label.setText(f"部分配置已应用: {_applied}, 其余失败")
+                raise
+            for key in _applied:
+                self.config_changed.emit(key, configs[key])
 
             self.status_label.setText("配置已保存并应用")
             self.load_history()  # 刷新历史记录

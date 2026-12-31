@@ -916,7 +916,10 @@ class UnifiedIndicatorService:
 
     def enable_cache(self, enabled: bool = True) -> None:
         """启用或禁用缓存"""
-        self._cache_enabled = enabled
+        from core.bool_parsing import strict_bool
+        self._cache_enabled = strict_bool(enabled)
+        if not self._cache_enabled:
+            self._calculation_cache.clear(); self._indicators_cache.clear(); self._patterns_cache.clear()
         logger.info(f"指标缓存已{'启用' if enabled else '禁用'}")
 
     def _generate_cache_key(self, indicator_name: str, parameters: Dict[str, Any],
@@ -1005,8 +1008,8 @@ class UnifiedIndicatorService:
 
     def get_indicator(self, name: str) -> Optional[Dict[str, Any]]:  # 无lru_cache:None/禁用/改公式不得永久毒化
         """获取指标定义 - 支持英文名和中文显示名查找"""
-        if name in self._indicators_cache:
-            return self._indicators_cache[name]
+        if self._cache_enabled and name in self._indicators_cache:
+            import copy as _c; return _c.deepcopy(self._indicators_cache[name])
 
         try:
             cursor = self.conn.cursor()
@@ -1155,8 +1158,8 @@ class UnifiedIndicatorService:
 
     def get_pattern(self, name: str) -> Optional[Dict[str, Any]]:
         """获取形态定义 - 支持中文名称和英文名称查询"""
-        if name in self._patterns_cache:
-            return self._patterns_cache[name]
+        if self._cache_enabled and name in self._patterns_cache:
+            import copy as _c; return _c.deepcopy(self._patterns_cache[name])
 
         try:
             cursor = self.conn.cursor()
@@ -1376,9 +1379,14 @@ class UnifiedIndicatorService:
                 data_hash = self._get_data_hash(df)
                 _reg = ",".join(f"{k}:{self._plugin_priorities.get(k)}" for k, _ in self._get_sorted_plugins())
                 cache_key = self._generate_cache_key(name, params, data_hash, plugin_id=_reg)
-                if cache_key in self._calculation_cache:
-                    logger.debug(f"指标缓存命中: {name}")
-                    return self._calculation_cache[cache_key].copy()
+                _ent = self._calculation_cache.get(cache_key)
+                if _ent is not None:
+                    import time as _t
+                    _ts,_df = _ent if isinstance(_ent,tuple) else (0,_ent)
+                    if _t.time()-_ts <= self._cache_ttl_seconds:
+                        logger.debug(f"指标缓存命中: {name}")
+                        return _df.copy()
+                    self._calculation_cache.pop(cache_key,None)
 
             # 按优先级尝试插件
             for plugin_id, plugin_adapter in self._get_sorted_plugins():
@@ -1411,7 +1419,10 @@ class UnifiedIndicatorService:
 
                         # 缓存结果
                         if self._cache_enabled:
-                            self._calculation_cache[cache_key] = result_df.copy()
+                            import time as _t
+                            self._calculation_cache[cache_key] = (_t.time(), result_df.copy())
+                            while len(self._calculation_cache) > max(1,self._max_cache_size):
+                                self._calculation_cache.pop(next(iter(self._calculation_cache)),None)
 
                         logger.info(f" 插件指标计算成功: {plugin_id}.{name}")
                         return result_df

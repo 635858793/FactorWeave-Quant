@@ -58,7 +58,7 @@ class Position:
     @property
     def market_value(self) -> float:
         """市值"""
-        return self.quantity * self.current_price
+        return -self.quantity * self.current_price if self.position_type==PositionType.SHORT else self.quantity * self.current_price
 
     def update_price(self, new_price: float):
         """更新当前价格"""
@@ -104,6 +104,7 @@ class TradingEngine:
         self.current_symbol: Optional[str] = None
         self.current_kdata: Optional[pd.DataFrame] = None
         self.positions: Dict[str, Position] = {}
+        self.cash_balance = None  # None=未设现金账本,不冒充无限已核验
         self.signals: List[TradingSignal] = []
 
         # 当前资产类型
@@ -294,15 +295,18 @@ class TradingEngine:
 
             if data_manager:
                 kdata = data_manager.get_kdata(symbol, period, count)
+                self.last_kdata_error = None if kdata is not None and len(kdata) else 'empty_kdata'
                 if symbol == self.current_symbol:
                     self.current_kdata = kdata
                 return kdata
             else:
                 logger.error("无法获取统一数据管理器")
+                self.last_kdata_error = 'data_manager_unavailable'
                 return pd.DataFrame()
 
         except Exception as e:
             logger.error(f"加载K线数据失败: {e}")
+            self.last_kdata_error = str(e)
             return pd.DataFrame()
 
     def add_signal(self, signal: TradingSignal):
@@ -319,7 +323,7 @@ class TradingEngine:
                 return False
 
             # 添加信号
-            self.signals.append(signal)
+            self.signals.append(__import__('copy').deepcopy(signal))
 
             # 发送信号事件
             from .events import SignalGeneratedEvent
@@ -387,8 +391,9 @@ class TradingEngine:
                     return False
                 return self._execute_buy(signal)
             else:
-                logger.info(f"持有信号，无需执行: {signal}")
-                return True
+                logger.warning(f"未知信号类型拒绝假成功: {signal.signal_type}")
+                self.last_signal_error = f'unknown_signal_type:{signal.signal_type}'
+                return False
 
         except Exception as e:
             logger.error(f"执行交易信号失败: {e}")
@@ -405,6 +410,8 @@ class TradingEngine:
             # 计算交易成本
             cost = self._calculate_cost(price, volume, is_buy=True, asset_type=asset_type)
             total_cost = price * volume + cost
+            _cover_qty = min(volume, self.positions[symbol].quantity) if symbol in self.positions and self.positions[symbol].position_type==PositionType.SHORT else 0
+            if self.cash_balance is not None and total_cost > self.cash_balance: return False
 
             # 更新仓位
             if symbol in self.positions:
@@ -446,7 +453,8 @@ class TradingEngine:
                     current_price=price
                 )
 
-            # 发布交易执行事件
+            if self.cash_balance is not None: self.cash_balance -= total_cost
+            if symbol in self.positions: self.positions[symbol].update_price(price)
             self._publish_trade_executed_event(signal, "buy", volume, price)
 
             logger.info(f"执行买入: {symbol} {volume}@{price}")
@@ -469,7 +477,8 @@ class TradingEngine:
                 return False
 
             position = self.positions[symbol]
-
+            if position.position_type == PositionType.SHORT:
+                logger.warning('普通SELL不得当cover,须CLOSE_SHORT'); return False
             if position.quantity < volume:
                 logger.warning(f"持仓不足，无法卖出: {symbol} 持仓{position.quantity} 卖出{volume}")
                 return False
@@ -488,6 +497,8 @@ class TradingEngine:
             position.quantity -= volume
             if position.quantity == 0:
                 position.position_type = PositionType.EMPTY
+            position.update_price(price)
+            if self.cash_balance is not None: self.cash_balance += price*volume-cost
 
             # 发布交易执行事件
             self._publish_trade_executed_event(signal, "sell", volume, price, realized_pnl)
@@ -528,10 +539,22 @@ class TradingEngine:
         import math
         if not signal.symbol:
             return False
-        if not math.isfinite(float(signal.price)) or signal.price <= 0:
+        if isinstance(signal.price, bool) or not isinstance(signal.price,(int,float)) or not math.isfinite(signal.price) or signal.price <= 0:
             return False
-        if not math.isfinite(float(signal.volume)) or signal.volume <= 0:
+        if isinstance(signal.volume, bool) or not isinstance(signal.volume,(int,float)) or not math.isfinite(signal.volume) or signal.volume <= 0:
             return False
+        _conf = getattr(signal, 'confidence', None)
+        if _conf is not None and (isinstance(_conf,bool) or not isinstance(_conf,(int,float)) or not math.isfinite(_conf) or not (0 <= _conf <= 1)):
+            return False
+        _ts = getattr(signal, 'timestamp', None)
+        if _ts is not None:
+            try:
+                from datetime import datetime as _dt
+                _now = _dt.now(_ts.tzinfo) if getattr(_ts,'tzinfo',None) else _dt.now()
+                if (_ts - _now).total_seconds() > 60:
+                    return False
+            except Exception:
+                return False
 
         # 验证最小交易单位
         asset_type = signal.asset_type if signal.asset_type else self.current_asset_type
@@ -550,16 +573,18 @@ class TradingEngine:
         # 获取资产类型的最大仓位限制
         max_single_position = self.max_single_positions.get(asset_type, self.max_single_position)
 
-        # 检查单个股票仓位限制
-        if signal.symbol in self.positions:
-            position = self.positions[signal.symbol]
-            if signal.signal_type in self._BUY_SIGNAL_TYPES:
-                new_value = (position.quantity + signal.volume) * signal.price
-                if new_value > max_single_position:
-                    logger.warning(f"超过单个{asset_type.value}最大仓位限制: {new_value}")
-                    return False
+        # 检查单个股票仓位限制(新标的首次买入同样受限,不只查存量)
+        if signal.signal_type in self._BUY_SIGNAL_TYPES:
+            _existing_qty = self.positions[signal.symbol].quantity if signal.symbol in self.positions else 0
+            new_value = (_existing_qty + signal.volume) * signal.price
+            if new_value > max_single_position:
+                logger.warning(f"超过单个{asset_type.value}最大仓位限制: {new_value}")
+                return False
 
-        # 检查总仓位限制
+        import math as _m
+        if any(isinstance(pos.market_value,bool) or not isinstance(pos.market_value,(int,float)) or not _m.isfinite(pos.market_value) for pos in self.positions.values()):
+            logger.warning("持仓市值非有限,敞口未知拒绝开仓")
+            return False
         total_value = sum(pos.market_value for pos in self.positions.values())
         if signal.signal_type in self._BUY_SIGNAL_TYPES:
             new_total = total_value + signal.volume * signal.price
@@ -614,13 +639,19 @@ class TradingEngine:
         Args:
             prices: 股票代码到价格的映射
         """
-        try:
-            for symbol, position in self.positions.items():
-                if symbol in prices:
-                    position.update_price(prices[symbol])
-
-        except Exception as e:
-            logger.error(f"更新持仓价格失败: {e}")
+        import math as _m
+        _failed = []
+        for symbol, position in self.positions.items():
+            if symbol in prices:
+                _p = prices[symbol]
+                if isinstance(_p,bool) or not isinstance(_p,(int,float)) or not _m.isfinite(_p) or _p <= 0:
+                    _failed.append(symbol); continue
+                try:
+                    position.update_price(_p)
+                except Exception as e:
+                    _failed.append(symbol); logger.error(f"更新持仓价格失败 {symbol}: {e}")
+        self.last_update_prices_failed = _failed
+        return not _failed
 
     def get_position(self, symbol: str) -> Optional[Position]:
         """
@@ -632,11 +663,12 @@ class TradingEngine:
         Returns:
             持仓信息，如果没有持仓则返回None
         """
-        return self.positions.get(symbol)
+        _p=self.positions.get(symbol)
+        return __import__('copy').deepcopy(_p) if _p is not None else None
 
     def get_all_positions(self) -> Dict[str, Position]:
-        """获取所有持仓"""
-        return self.positions.copy()
+        """获取所有持仓(深副本)"""
+        return __import__('copy').deepcopy(self.positions)
 
     def get_portfolio_value(self) -> float:
         """获取组合总市值"""
@@ -670,7 +702,7 @@ class TradingEngine:
         # 按时间倒序排列
         signals = sorted(signals, key=lambda x: x.timestamp, reverse=True)
 
-        return signals[:limit]
+        return __import__('copy').deepcopy(signals[:limit]) if isinstance(limit,int) and not isinstance(limit,bool) and limit > 0 else []
 
     def cleanup(self):
         """清理资源"""

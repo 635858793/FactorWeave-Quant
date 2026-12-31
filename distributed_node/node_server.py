@@ -65,8 +65,14 @@ def register_with_master(config: NodeConfig) -> bool:
             logger.info(f"向主控节点注册成功: {config.node_name} ({config.node_id})")
             return True
         elif response.status_code == 409:
-            logger.warning(f"节点已存在于主控: {config.node_name}")
-            return True
+            # 409可能残留旧地址/能力,未核对不得报成功串绑
+            try: _body = response.json()
+            except Exception: _body = {}
+            _node = _body.get('node', _body) if isinstance(_body,dict) else {}
+            if _node.get('node_id')==config.node_id and int(_node.get('port',-1))==int(config.port):
+                return True
+            logger.warning(f"节点409冲突且身份未核对一致,拒绝报成功: {config.node_name}")
+            return False
         else:
             logger.warning(f"向主控节点注册失败: HTTP {response.status_code} - {response.text}")
             return False
@@ -106,7 +112,13 @@ def _heartbeat_loop(config: NodeConfig, stop_event):
                 resp = requests.post(
                     f"{base}/api/v1/nodes/register", json=payload,
                     headers=headers, timeout=10)
-                registered = resp.status_code in (200, 201, 409)
+                if resp.status_code == 409:
+                    try: _b = resp.json()
+                    except Exception: _b = {}
+                    _n = _b.get('node', _b) if isinstance(_b,dict) else {}
+                    registered = _n.get('node_id')==config.node_id and int(_n.get('port',-1))==int(config.port)
+                else:
+                    registered = resp.status_code in (200, 201)
                 if registered:
                     logger.info("向主控注册成功 (心跳线程)")
                     backoff = 2.0
@@ -127,8 +139,12 @@ def _heartbeat_loop(config: NodeConfig, stop_event):
                           "capabilities": config.capabilities or []},
                     headers=headers, timeout=10)
                 if resp.status_code == 404:
-                    registered = False  # 主控已忘掉本节点, 重新注册
-                    continue
+                    registered = False
+                    stop_event.wait(backoff); backoff=min(backoff*2,60.0); continue
+                if resp.status_code in (401,403):
+                    # 凭据问题紧重试不自愈:长退避
+                    registered=False; logger.error(f"心跳鉴权失败 HTTP {resp.status_code},长退避")
+                    stop_event.wait(300); continue
                 if resp.status_code != 200:
                     logger.warning(f"心跳失败 HTTP {resp.status_code}")
         except Exception as e:
@@ -215,6 +231,11 @@ def start_server(config: NodeConfig = None, debug: bool = False):
     logger.info("="*80)
     
     config.persist_node_id()
+    if config.auto_register and not getattr(config, 'node_id_persisted', False):
+        # 未落盘每重启新ID堆僵尸节点:拒绝自动注册,明示ephemeral降级
+        logger.error("node_id未落盘,拒绝自动注册(ephemeral),请修复data_dir写权限")
+        config.auto_register = False
+        config.ephemeral = True
     # 注册+心跳后台线程 (重试/周期), 不再只注册一次
     import threading
     _stop = threading.Event()
@@ -274,6 +295,7 @@ if __name__ == "__main__":
         config.node_name = args.node_name
     if args.log_level:
         config.log_level = args.log_level
+    config.__post_init__()  # CLI覆盖后复跑校验
     
     # 启动服务器
     start_server(config, debug=args.debug)

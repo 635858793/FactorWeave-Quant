@@ -78,6 +78,13 @@ class CrosshairConfig:
     use_gpu_rendering: bool = True
     cache_labels: bool = True
 
+    def __post_init__(self):
+        # max_fps=0时_start_animation除零直抛,负数timer行为未定义(迭代109)
+        import math as _m
+        if isinstance(self.max_fps,bool) or not isinstance(self.max_fps,(int,float)) \
+                or not _m.isfinite(float(self.max_fps)) or float(self.max_fps)<=0:
+            raise ValueError(f'max_fps须有限正数: {self.max_fps!r}')
+
 class GPUCrosshairEngine(QObject):
     """GPU加速十字光标引擎"""
 
@@ -423,7 +430,7 @@ class GPUCrosshairEngine(QObject):
         self._animation_start_state = self._current_state.copy()
 
         if not self._animation_timer.isActive():
-            frame_interval = int(1000 / self._config.max_fps)  # ms
+            frame_interval = max(1, int(1000 / max(1.0, float(self._config.max_fps))))  # ms
             self._animation_timer.start(frame_interval)
 
     def _start_fade_animation(self):
@@ -501,12 +508,12 @@ class GPUCrosshairEngine(QObject):
         return self._current_state.copy()
 
     def get_config(self) -> CrosshairConfig:
-        """获取配置"""
-        return self._config
+        """获取配置(副本)"""
+        return __import__('copy').deepcopy(self._config)
 
     def update_config(self, config: CrosshairConfig):
         """更新配置"""
-        self._config = config
+        self._config = __import__('copy').deepcopy(config)
         # 清除缓存
         self._render_cache.clear()
         self._coord_transform_cache.clear()

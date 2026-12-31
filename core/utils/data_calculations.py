@@ -44,15 +44,15 @@ def calculate_change_pct(current: Union[float, pd.Series],
         if isinstance(current, pd.Series) or isinstance(previous, pd.Series):
             # 向量化计算
             result = (current - previous) / previous
-            return result.fillna(0.0)
+            return result  # 未知保持NaN不编造0中性
         else:
             # 标量计算
             if previous == 0 or pd.isna(previous) or pd.isna(current):
-                return 0.0
+                return None  # 未知不编造0涨跌
             return (current - previous) / previous
     except Exception as e:
         logger.error(f"计算涨跌幅失败: {e}")
-        return 0.0 if not isinstance(current, pd.Series) else pd.Series([0.0] * len(current))
+        return None if not isinstance(current, pd.Series) else pd.Series([float('nan')] * len(current), index=current.index)
 
 def calculate_amplitude(high: Union[float, pd.Series],
                         low: Union[float, pd.Series],
@@ -72,15 +72,15 @@ def calculate_amplitude(high: Union[float, pd.Series],
         if isinstance(high, pd.Series) or isinstance(low, pd.Series) or isinstance(prev_close, pd.Series):
             # 向量化计算
             result = (high - low) / prev_close
-            return result.fillna(0.0)
+            return result  # 未知保持NaN不编造0中性
         else:
             # 标量计算
             if prev_close == 0 or pd.isna(prev_close):
-                return 0.0
+                return None
             return (high - low) / prev_close
     except Exception as e:
         logger.error(f"计算振幅失败: {e}")
-        return 0.0 if not isinstance(high, pd.Series) else pd.Series([0.0] * len(high))
+        return None if not isinstance(high, pd.Series) else pd.Series([float('nan')] * len(high), index=high.index)
 
 def calculate_turnover_rate(volume: Union[int, pd.Series],
                             total_shares: Union[int, pd.Series]) -> Union[float, pd.Series]:
@@ -98,15 +98,15 @@ def calculate_turnover_rate(volume: Union[int, pd.Series],
         if isinstance(volume, pd.Series) or isinstance(total_shares, pd.Series):
             # 向量化计算
             result = volume / total_shares
-            return result.fillna(0.0)
+            return result  # 未知保持NaN不编造0中性
         else:
             # 标量计算
             if total_shares == 0 or pd.isna(total_shares) or pd.isna(volume):
-                return 0.0
+                return None
             return volume / total_shares
     except Exception as e:
         logger.error(f"计算换手率失败: {e}")
-        return 0.0 if not isinstance(volume, pd.Series) else pd.Series([0.0] * len(volume))
+        return None if not isinstance(volume, pd.Series) else pd.Series([float('nan')] * len(volume), index=volume.index)
 
 def calculate_vwap(high: pd.Series, low: pd.Series, close: pd.Series,
                    volume: pd.Series) -> pd.Series:
@@ -123,19 +123,29 @@ def calculate_vwap(high: pd.Series, low: pd.Series, close: pd.Series,
         VWAP序列
     """
     try:
-        # 典型价格
-        typical_price = (high + low + close) / 3
-
-        # 累计成交量加权价格
-        cumulative_volume_price = (typical_price * volume).cumsum()
-        cumulative_volume = volume.cumsum()
-
-        # VWAP
-        vwap = cumulative_volume_price / cumulative_volume
-        return vwap.ffill()
+        _h = pd.to_numeric(high, errors='coerce').astype(float)
+        _l = pd.to_numeric(low, errors='coerce').astype(float)
+        _c = pd.to_numeric(close, errors='coerce').astype(float)
+        _v = pd.to_numeric(volume, errors='coerce').astype(float)
+        _valid = (np.isfinite(_h) & np.isfinite(_l) & np.isfinite(_c)
+                  & np.isfinite(_v) & (_h > 0) & (_l > 0) & (_c > 0) & (_v >= 0))
+        typical_price = (_h + _l + _c) / 3
+        _tpv = (typical_price * _v).where(_valid)
+        _vol = _v.where(_valid)
+        if isinstance(close.index, pd.DatetimeIndex):
+            # 按交易日重置累计,跨日拼接不混口径
+            _day = close.index.normalize()
+            cumulative_volume_price = _tpv.groupby(_day).cumsum()
+            cumulative_volume = _vol.groupby(_day).cumsum()
+        else:
+            cumulative_volume_price = _tpv.cumsum()
+            cumulative_volume = _vol.cumsum()
+        vwap = cumulative_volume_price / cumulative_volume.replace(0, np.nan)
+        # 无效bar及其后同日累计未知:NaN不ffill冒充真实零价/旧价
+        return vwap.where(_valid & np.isfinite(vwap.astype(float)))
     except Exception as e:
         logger.error(f"计算VWAP失败: {e}")
-        return pd.Series([0.0] * len(close), index=close.index)
+        return pd.Series([np.nan] * len(close), index=close.index)
 
 def calculate_moving_average(data: pd.Series, window: int,
                              method: str = 'simple') -> pd.Series:
@@ -480,11 +490,11 @@ def calculate_volatility(returns: pd.Series, window: int = 20,
             # 假设252个交易日
             volatility = volatility * np.sqrt(252)
 
-        return volatility.fillna(0.0)
+        return volatility  # 未知保持NaN不编造0中性
 
     except Exception as e:
         logger.error(f"计算波动率失败: {e}")
-        return pd.Series([0.0] * len(returns), index=returns.index)
+        return pd.Series([float('nan')] * len(returns), index=returns.index)  # 失败未知不编造0波动/夏普
 
 def calculate_sharpe_ratio(returns: pd.Series, risk_free_rate: float = 0.03,
                            window: int = 252) -> pd.Series:
@@ -509,11 +519,11 @@ def calculate_sharpe_ratio(returns: pd.Series, risk_free_rate: float = 0.03,
         rolling_std = excess_returns.rolling(window=window).std()
 
         sharpe_ratio = (rolling_mean / rolling_std) * np.sqrt(252)  # 年化
-        return sharpe_ratio.fillna(0.0)
+        return sharpe_ratio  # 未知保持NaN不编造0中性
 
     except Exception as e:
         logger.error(f"计算夏普比率失败: {e}")
-        return pd.Series([0.0] * len(returns), index=returns.index)
+        return pd.Series([float('nan')] * len(returns), index=returns.index)  # 失败未知不编造0波动/夏普
 
 def calculate_max_drawdown(cumulative_returns: pd.Series) -> Dict[str, float]:
     """

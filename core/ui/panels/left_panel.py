@@ -2058,6 +2058,7 @@ class LeftPanel(BasePanel):
 
         except Exception as e:
             logger.error(f"Error disposing LeftPanel resources: {e}")
+            raise  # 释放失败上抛,基类不置终态可重试
 
     # 事件处理方法
     def on_stock_selected(self, event) -> None:
