@@ -1227,7 +1227,7 @@ class EnhancedDataImportWidget(QWidget):
                 logger.debug("预创建了progress_label组件") if logger else None
 
             if not hasattr(self, 'predictions_count_label'):
-                self.predictions_count_label = QLabel("0")
+                self.predictions_count_label = QLabel("未接入")
                 logger.debug("预创建了predictions_count_label组件") if logger else None
 
             if not hasattr(self, 'time_saved_label'):
@@ -1235,27 +1235,27 @@ class EnhancedDataImportWidget(QWidget):
                 logger.debug("预创建了time_saved_label组件") if logger else None
 
             if not hasattr(self, 'accuracy_label'):
-                self.accuracy_label = QLabel("0.0")
+                self.accuracy_label = QLabel("未接入")
                 logger.debug("预创建了accuracy_label组件") if logger else None
 
             if not hasattr(self, 'active_tuning_label'):
-                self.active_tuning_label = QLabel("0")
+                self.active_tuning_label = QLabel("未接入")
                 logger.debug("预创建了active_tuning_label组件") if logger else None
 
             if not hasattr(self, 'completed_tuning_label'):
-                self.completed_tuning_label = QLabel("0")
+                self.completed_tuning_label = QLabel("未接入")
                 logger.debug("预创建了completed_tuning_label组件") if logger else None
 
             if not hasattr(self, 'total_improvement_label'):
-                self.total_improvement_label = QLabel("0.0")
+                self.total_improvement_label = QLabel("未接入")
                 logger.debug("预创建了total_improvement_label组件") if logger else None
 
             if not hasattr(self, 'discovered_nodes_label'):
-                self.discovered_nodes_label = QLabel("0")
+                self.discovered_nodes_label = QLabel("未接入")
                 logger.debug("预创建了discovered_nodes_label组件") if logger else None
 
             if not hasattr(self, 'available_nodes_label'):
-                self.available_nodes_label = QLabel("0")
+                self.available_nodes_label = QLabel("未接入")
                 logger.debug("预创建了available_nodes_label组件") if logger else None
 
             # 确保配置控件存在
@@ -2331,15 +2331,15 @@ class EnhancedDataImportWidget(QWidget):
         ai_layout = QGridLayout(ai_group)
 
         ai_layout.addWidget(QLabel("预测次数:"), 0, 0)
-        self.predictions_count_label = QLabel("0")
+        self.predictions_count_label = QLabel("未接入")
         ai_layout.addWidget(self.predictions_count_label, 0, 1)
 
         ai_layout.addWidget(QLabel("节省时间:"), 1, 0)
-        self.time_saved_label = QLabel("0")
+        self.time_saved_label = QLabel("未接入")
         ai_layout.addWidget(self.time_saved_label, 1, 1)
 
         ai_layout.addWidget(QLabel("准确性"), 2, 0)
-        self.accuracy_label = QLabel("0")
+        self.accuracy_label = QLabel("未接入")
         ai_layout.addWidget(self.accuracy_label, 2, 1)
 
         layout.addWidget(ai_group)
@@ -2349,15 +2349,15 @@ class EnhancedDataImportWidget(QWidget):
         tuner_layout = QGridLayout(tuner_group)
 
         tuner_layout.addWidget(QLabel("活跃任务:"), 0, 0)
-        self.active_tuning_label = QLabel("0")
+        self.active_tuning_label = QLabel("未接入")
         tuner_layout.addWidget(self.active_tuning_label, 0, 1)
 
         tuner_layout.addWidget(QLabel("完成任务:"), 1, 0)
-        self.completed_tuning_label = QLabel("0")
+        self.completed_tuning_label = QLabel("未接入")
         tuner_layout.addWidget(self.completed_tuning_label, 1, 1)
 
         tuner_layout.addWidget(QLabel("总体改进:"), 2, 0)
-        self.total_improvement_label = QLabel("0")
+        self.total_improvement_label = QLabel("未接入")
         tuner_layout.addWidget(self.total_improvement_label, 2, 1)
 
         layout.addWidget(tuner_group)
@@ -2375,15 +2375,15 @@ class EnhancedDataImportWidget(QWidget):
         nodes_layout = QGridLayout(nodes_group)
 
         nodes_layout.addWidget(QLabel("发现节点:"), 0, 0)
-        self.discovered_nodes_label = QLabel("0")
+        self.discovered_nodes_label = QLabel("未接入")
         nodes_layout.addWidget(self.discovered_nodes_label, 0, 1)
 
         nodes_layout.addWidget(QLabel("可用节点:"), 1, 0)
-        self.available_nodes_label = QLabel("0")
+        self.available_nodes_label = QLabel("未接入")
         nodes_layout.addWidget(self.available_nodes_label, 1, 1)
 
         nodes_layout.addWidget(QLabel("分布式任"), 2, 0)
-        self.distributed_tasks_label = QLabel("0")
+        self.distributed_tasks_label = QLabel("未接入")
         nodes_layout.addWidget(self.distributed_tasks_label, 2, 1)
 
         layout.addWidget(nodes_group)
@@ -3851,7 +3851,7 @@ class EnhancedDataImportWidget(QWidget):
                     else:
                         # 检查缓存是否有效
                         current_time = time.time()
-                        if current_time - self._ip_stats_cache_time < self._ip_stats_cache_ttl:
+                        if __import__('core.cache_freshness', fromlist=['is_fresh_ts']).is_fresh_ts(self._ip_stats_cache_time, self._ip_stats_cache_ttl, now=current_time):
                             # 使用缓存数据
                             if self._ip_stats_cache:
                                 self.ip_monitor.update_ip_stats(self._ip_stats_cache)
@@ -5357,7 +5357,16 @@ class EnhancedDataImportWidget(QWidget):
                 if success:
                     QMessageBox.information(self, "成功", "任务停止成功")
                 else:
-                    QMessageBox.warning(self, "失败", "任务停止失败")
+                    _st = None
+                    try:
+                        _r = self.import_engine.get_task_status(task_id)
+                        _st = getattr(getattr(_r, 'status', None), 'value', None)
+                    except Exception:
+                        pass
+                    if _st == 'cancelling':
+                        QMessageBox.information(self, "取消中", "已请求停止，等待任务确认退出")
+                    else:
+                        QMessageBox.warning(self, "失败", "任务停止失败")
                 self.refresh_task_list()
 
             worker.finished.connect(on_finished)

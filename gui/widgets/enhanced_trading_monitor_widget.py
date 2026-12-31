@@ -95,15 +95,16 @@ class RealTimeChart(QWidget):
         """更新图表数据"""
         if not MATPLOTLIB_AVAILABLE:
             # 更新文本显示
-            text = f"""
-实时数据:
-总资产: {portfolio_data.get('total_assets', 0):.2f}
-可用资金: {portfolio_data.get('available_cash', 0):.2f}
-市值: {portfolio_data.get('market_value', 0):.2f}
-总盈亏: {portfolio_data.get('total_profit_loss', 0):.2f}
-盈亏比例: {portfolio_data.get('total_profit_loss_pct', 0):.2%}
-更新时间: {datetime.now().strftime('%H:%M:%S')}
-"""
+            def _fmt(k, pct=False):
+                v = portfolio_data.get(k)
+                import math as _m
+                if isinstance(v,bool) or not isinstance(v,(int,float)) or not _m.isfinite(v):
+                    return '--'
+                return f"{v:.2%}" if pct else f"{v:.2f}"
+            text = (f"实时数据:\n总资产: {_fmt('total_assets')}\n可用资金: {_fmt('available_cash')}\n"
+                    f"市值: {_fmt('market_value')}\n总盈亏: {_fmt('total_profit_loss')}\n"
+                    f"盈亏比例: {_fmt('total_profit_loss_pct', True)}\n"
+                    f"更新时间: {portfolio_data.get('updated_at') or '--'}")
             self.text_display.setText(text)
             return
 
@@ -111,8 +112,11 @@ class RealTimeChart(QWidget):
         current_time = datetime.now()
         self.dates.append(current_time)
 
-        # 计算收益率
-        total_return = portfolio_data.get('total_profit_loss_pct', 0) / 100
+        _pct = portfolio_data.get('total_profit_loss_pct')
+        import math as _m
+        if isinstance(_pct,bool) or not isinstance(_pct,(int,float)) or not _m.isfinite(_pct):
+            return  # 缺失/NaN不追加假0污染曲线
+        total_return = _pct  # 与文本区:.2%同口径(小数)
         self.returns.append(total_return)
 
         # 计算回撤（简化）
@@ -440,7 +444,7 @@ class PositionMonitorWidget(QWidget):
 
         self.total_positions_label = QLabel("0")
         self.total_market_value_label = QLabel("0.00")
-        self.total_pnl_label = QLabel("0.00")
+        self.total_pnl_label = QLabel("--")  # 未接入不编造资产 (迭代112)
         self.total_pnl_pct_label = QLabel("0.00%")
 
         summary_layout.addRow("持仓数量:", self.total_positions_label)
@@ -527,10 +531,10 @@ class RiskMonitorWidget(QWidget):
         risk_group = QGroupBox("风险指标")
         risk_layout = QFormLayout(risk_group)
 
-        self.max_drawdown_label = QLabel("0.00%")
-        self.var_label = QLabel("0.00")
-        self.sharpe_ratio_label = QLabel("0.00")
-        self.volatility_label = QLabel("0.00%")
+        self.max_drawdown_label = QLabel("N/A（未评估）")
+        self.var_label = QLabel("N/A（未评估）")
+        self.sharpe_ratio_label = QLabel("N/A（未评估）")
+        self.volatility_label = QLabel("N/A（未评估）")
 
         risk_layout.addRow("最大回撤:", self.max_drawdown_label)
         risk_layout.addRow("VaR (95%):", self.var_label)
@@ -543,10 +547,10 @@ class RiskMonitorWidget(QWidget):
         limit_group = QGroupBox("风险限制")
         limit_layout = QFormLayout(limit_group)
 
-        self.position_limit_label = QLabel("10")
-        self.single_position_limit_label = QLabel("30%")
-        self.daily_loss_limit_label = QLabel("5%")
-        self.leverage_ratio_label = QLabel("1.0")
+        self.position_limit_label = QLabel("未接入真实限额")
+        self.single_position_limit_label = QLabel("未接入真实限额")
+        self.daily_loss_limit_label = QLabel("未接入真实限额")
+        self.leverage_ratio_label = QLabel("未接入真实限额")
 
         limit_layout.addRow("最大持仓数:", self.position_limit_label)
         limit_layout.addRow("单仓位限制:", self.single_position_limit_label)
@@ -584,19 +588,19 @@ class RiskMonitorWidget(QWidget):
 
         # 检查持仓数量
         if len(portfolio.positions) > 10:
-            warnings.append("持仓数量超过限制")
+            warnings.append("持仓数量超过本地参考阈值10（非真实限额）")
 
         # 检查单仓位比例
         total_value = portfolio.total_assets
         for position in portfolio.positions:
             position_pct = (position.market_value / total_value) * 100 if total_value > 0 else 0
             if position_pct > 30:
-                warnings.append(f"{position.symbol} 仓位过重 ({position_pct:.1f}%)")
+                warnings.append(f"{position.symbol} 仓位过重 ({position_pct:.1f}%, 本地参考阈值30%)")
 
         # 检查日损失
         daily_pnl_pct = portfolio.total_profit_loss_pct
         if daily_pnl_pct < -5:
-            warnings.append(f"日损失超限 ({daily_pnl_pct:.1f}%)")
+            warnings.append(f"日损失超过本地参考阈值5% ({daily_pnl_pct:.1f}%)")
 
         # 检查可用资金
         cash_ratio = (portfolio.available_cash / portfolio.total_assets) * 100 if portfolio.total_assets > 0 else 0
@@ -653,10 +657,10 @@ class PerformanceAnalysisWidget(QWidget):
         metrics_group = QGroupBox("收益指标")
         metrics_layout = QFormLayout(metrics_group)
 
-        self.total_return_label = QLabel("0.00%")
-        self.annual_return_label = QLabel("0.00%")
-        self.monthly_return_label = QLabel("0.00%")
-        self.daily_return_label = QLabel("0.00%")
+        self.total_return_label = QLabel("--")
+        self.annual_return_label = QLabel("--")
+        self.monthly_return_label = QLabel("--")
+        self.daily_return_label = QLabel("--")
 
         metrics_layout.addRow("总收益率:", self.total_return_label)
         metrics_layout.addRow("年化收益率:", self.annual_return_label)
@@ -688,10 +692,10 @@ class PerformanceAnalysisWidget(QWidget):
         self.total_trades_label = QLabel("0")
         self.win_trades_label = QLabel("0")
         self.lose_trades_label = QLabel("0")
-        self.win_rate_label = QLabel("0.00%")
-        self.avg_win_label = QLabel("0.00")
-        self.avg_lose_label = QLabel("0.00")
-        self.profit_factor_label = QLabel("0.00")
+        self.win_rate_label = QLabel("--")
+        self.avg_win_label = QLabel("--")
+        self.avg_lose_label = QLabel("--")
+        self.profit_factor_label = QLabel("--")
 
         stats_layout.addRow("总交易数:", self.total_trades_label)
         stats_layout.addRow("盈利交易:", self.win_trades_label)
@@ -746,19 +750,27 @@ class PerformanceAnalysisWidget(QWidget):
         tab_widget.addTab(tab, "策略对比")
 
     def update_performance_data(self, portfolio: Portfolio, trade_history: List[TradeRecord]):
-        """更新性能数据"""
-        # 更新收益指标
-        initial_capital = Decimal('100000')  # 假设初始资金
-        total_return = (portfolio.total_assets - initial_capital) / initial_capital * 100
+        """更新性能数据:本金/天数取真实口径,缺失显--不假设编造"""
+        # 总收益:盈亏/(总资产-盈亏)=盈亏/投入本金,分母非正未评估
+        _pnl = float(portfolio.total_profit_loss)
+        _base = float(portfolio.total_assets) - _pnl
+        total_return = (_pnl / _base * 100) if _base > 0 else None
+        self.total_return_label.setText(f"{total_return:.2f}%" if total_return is not None else "--")
+        # 年化/月/日:以最早交易到现在的真实天数复利折算,不足1天未评估
+        _days = None
+        if trade_history:
+            _first = min((t.timestamp for t in trade_history if getattr(t, 'timestamp', None)), default=None)
+            if _first is not None:
+                _days = (datetime.now() - _first).total_seconds() / 86400.0
+        def _fold(period_days):
+            if total_return is None or not _days or _days < 1 or total_return <= -100:
+                return None
+            return ((1 + total_return / 100.0) ** (period_days / _days) - 1) * 100
+        for _lab, _pd in ((self.annual_return_label, 365), (self.monthly_return_label, 30),
+                          (self.daily_return_label, 1)):
+            _v = _fold(_pd)
+            _lab.setText(f"{_v:.2f}%" if _v is not None else "--")
 
-        self.total_return_label.setText(f"{total_return:.2f}%")
-
-        # 简化的年化收益率计算
-        days_elapsed = 30  # 假设运行了30天
-        annual_return = (total_return / days_elapsed) * 365 if days_elapsed > 0 else 0
-        self.annual_return_label.setText(f"{annual_return:.2f}%")
-
-        # 更新收益曲线
         portfolio_data = {
             'total_assets': portfolio.total_assets,
             'available_cash': portfolio.available_cash,
@@ -768,19 +780,36 @@ class PerformanceAnalysisWidget(QWidget):
         }
         self.return_chart.update_data(portfolio_data)
 
-        # 更新交易统计
+        # 交易统计:按标的FIFO买卖配对闭合笔数,买入腿不计亏损
         if trade_history:
-            total_trades = len(trade_history)
-            win_trades = sum(1 for t in trade_history if t.action == 'SELL' and hasattr(t, 'profit') and t.profit > 0)
-            lose_trades = total_trades - win_trades
-            win_rate = (win_trades / total_trades) * 100 if total_trades > 0 else 0
-
-            self.total_trades_label.setText(str(total_trades))
-            self.win_trades_label.setText(str(win_trades))
-            self.lose_trades_label.setText(str(lose_trades))
-            self.win_rate_label.setText(f"{win_rate:.2f}%")
-
-            # 交易分布分析
+            from collections import defaultdict, deque
+            _queues = defaultdict(deque)
+            _profits = []
+            for _t in sorted(trade_history, key=lambda x: x.timestamp):
+                _act = str(getattr(_t, 'action', '')).upper()
+                if _act in ('BUY', 'OPEN_LONG'):
+                    _queues[_t.symbol].append([_t.quantity, _t.price])
+                elif _act in ('SELL', 'CLOSE_LONG'):
+                    _rem = _t.quantity
+                    _q = _queues[_t.symbol]
+                    while _rem > 0 and _q:
+                        _lot = _q[0]
+                        _take = min(_rem, _lot[0])
+                        _profits.append((_t.price - _lot[1]) * _take)
+                        _lot[0] -= _take; _rem -= _take
+                        if _lot[0] <= 0:
+                            _q.popleft()
+            _wins = [x for x in _profits if x > 0]
+            _losses = [x for x in _profits if x < 0]
+            self.total_trades_label.setText(str(len(_profits)))
+            self.win_trades_label.setText(str(len(_wins)))
+            self.lose_trades_label.setText(str(len(_losses)))
+            self.win_rate_label.setText(
+                f"{len(_wins) / len(_profits) * 100:.2f}%" if _profits else "--")
+            self.avg_win_label.setText(f"{sum(_wins) / len(_wins):.2f}" if _wins else "--")
+            self.avg_lose_label.setText(f"{sum(_losses) / len(_losses):.2f}" if _losses else "--")
+            self.profit_factor_label.setText(
+                f"{sum(_wins) / abs(sum(_losses)):.2f}" if _losses else "--")
             distribution_text = f"""
 交易时间分布:
 - 上午 (09:30-11:30): {sum(1 for t in trade_history if 9 <= t.timestamp.hour < 12)} 笔
@@ -788,8 +817,8 @@ class PerformanceAnalysisWidget(QWidget):
 - 其他时间: {sum(1 for t in trade_history if t.timestamp.hour < 9 or t.timestamp.hour >= 15)} 笔
 
 交易类型分布:
-- 买入: {sum(1 for t in trade_history if t.action == 'BUY')} 笔
-- 卖出: {sum(1 for t in trade_history if t.action == 'SELL')} 笔
+- 买入: {sum(1 for t in trade_history if str(t.action).upper() in ('BUY', 'OPEN_LONG'))} 笔
+- 卖出: {sum(1 for t in trade_history if str(t.action).upper() in ('SELL', 'CLOSE_LONG'))} 笔
 """
             self.trade_distribution_text.setText(distribution_text)
 
@@ -856,9 +885,9 @@ class EnhancedTradingMonitorWidget(QWidget):
         overview_layout = QGridLayout(overview_group)
 
         # 资产信息
-        self.total_assets_label = QLabel("100,000.00")
-        self.available_cash_label = QLabel("100,000.00")
-        self.market_value_label = QLabel("0.00")
+        self.total_assets_label = QLabel("--")  # 未接入不编造资产 (迭代112)
+        self.available_cash_label = QLabel("--")  # 未接入不编造资产 (迭代112)
+        self.market_value_label = QLabel("--")  # 未接入不编造资产 (迭代112)
         self.total_pnl_label = QLabel("0.00")
 
         overview_layout.addWidget(QLabel("总资产:"), 0, 0)
@@ -938,6 +967,8 @@ class EnhancedTradingMonitorWidget(QWidget):
     def _update_all_data(self):
         """更新所有数据"""
         if not self.trading_service:
+            for _l in (self.total_assets_label,self.available_cash_label,self.market_value_label,self.total_pnl_label):
+                _l.setText("--")
             return
 
         try:
@@ -945,6 +976,8 @@ class EnhancedTradingMonitorWidget(QWidget):
             portfolio = self.trading_service.get_portfolio()
 
             if portfolio is None:
+                for _l in (self.total_assets_label,self.available_cash_label,self.market_value_label,self.total_pnl_label):
+                    _l.setText("--")
                 return
 
             # 更新总览信息
@@ -981,6 +1014,8 @@ class EnhancedTradingMonitorWidget(QWidget):
 
         except Exception as e:
             logger.error(f"更新数据失败: {e}")
+            for _l in (self.total_assets_label,self.available_cash_label,self.market_value_label,self.total_pnl_label):
+                _l.setText("--")  # 刷新失败不保留陈旧数值冒充当前
             import traceback
             logger.error(f"详细错误信息: {traceback.format_exc()}")
 

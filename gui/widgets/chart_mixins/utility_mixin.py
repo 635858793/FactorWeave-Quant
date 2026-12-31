@@ -212,10 +212,8 @@ class UtilityMixin:
                         return date_val.strftime(fmt)
                 except Exception:
                     pass
-                # 最后的兜底方案：使用索引位置生成相对日期
-                base_date = datetime(2024, 1, 1)
-                actual_date = base_date + timedelta(days=idx)
-                return actual_date.strftime(fmt)
+                # 日期不可解析:诚实标序号,不编造2024年日期轴
+                return f"第{idx}根K线"
         except Exception:
             return f"第{idx}根K线"
 

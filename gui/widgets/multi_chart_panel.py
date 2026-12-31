@@ -369,7 +369,8 @@ class MultiChartPanel(QWidget):
     def set_stock_list(self, stock_list: List[Dict[str, Any]]):
         """设置股票列表"""
         try:
-            self.stock_list = stock_list or []
+            import copy as _copy
+            self.stock_list = _copy.deepcopy(stock_list) if stock_list else []
             self.logger.debug(f"股票列表已更新，共 {len(self.stock_list)} 只股票")
         except Exception as e:
             self.logger.error(f"设置股票列表失败: {e}")
@@ -385,7 +386,8 @@ class MultiChartPanel(QWidget):
     def set_indicators(self, indicators: List[Dict[str, Any]]):
         """设置技术指标"""
         try:
-            self.current_indicators = indicators or []
+            import copy as _copy
+            self.current_indicators = _copy.deepcopy(indicators) if indicators else []
 
             # 更新所有图表的指标
             for row in range(len(self.chart_widgets)):
@@ -403,12 +405,13 @@ class MultiChartPanel(QWidget):
     def update_chart_data(self, row: int, col: int, stock_code: str):
         """更新指定图表的数据"""
         try:
-            if not self.data_manager:
-                self.logger.error("数据管理器未初始化，无法更新图表")
-                return
-
             chart_info = self.chart_widgets[row][col]
             chart = chart_info['chart']
+            if not self.data_manager:
+                self.logger.error("数据管理器未初始化，无法更新图表")
+                chart.clear(); chart_info['stock_code'] = None
+                chart_info['title'].setText(f"{stock_code} (数据管理器未初始化)")
+                return
 
             # 获取K线数据
             kdata = self._get_kdata_from_manager(stock_code)
@@ -432,10 +435,18 @@ class MultiChartPanel(QWidget):
                 self.chart_updated.emit(stock_code, {'kdata': kdata})
             else:
                 self.logger.warning(f"获取股票 {stock_code} 的K线数据失败或数据为空")
+                chart.clear()  # 旧图不得冒充新股
+                chart_info['stock_code'] = None
                 chart_info['title'].setText(f"{stock_code} (无数据)")
 
         except Exception as e:
             self.logger.error(f"更新图表数据失败: {e}", exc_info=True)
+            try:
+                _ci = self.chart_widgets[row][col]
+                _ci['chart'].clear(); _ci['stock_code'] = None
+                _ci['title'].setText(f"{stock_code} (加载失败)")
+            except Exception:
+                pass
 
     def _get_kdata_from_manager(self, stock_code: str):
         """从数据管理器获取K线数据，适配不同类型的数据管理器"""

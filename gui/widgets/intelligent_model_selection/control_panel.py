@@ -365,7 +365,7 @@ class IntelligentModelControlPanel(QWidget):
             }
             
             self.current_config = config
-            self.config_changed.emit(config)
+            self.config_changed.emit(__import__('copy').deepcopy(config))
             logger.debug(f"配置已更新: {config}")
             
         except Exception as e:
@@ -506,7 +506,7 @@ class IntelligentModelControlPanel(QWidget):
     
     def get_current_config(self) -> Dict[str, Any]:
         """获取当前配置"""
-        return self.current_config.copy()
+        return __import__('copy').deepcopy(self.current_config)
     
     def export_config(self, file_path: str):
         """导出配置到文件"""

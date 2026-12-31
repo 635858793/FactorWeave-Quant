@@ -983,7 +983,7 @@ class SignalMixin:
             if hasattr(artist, 'set_visible'):
                 try:
                     artist.set_visible(False)
-                    return True
+                    return False  # 仅隐藏降级,未真移除保留引用待重试
                 except Exception as e:
                     logger.debug(f"signal_mixin: {e}")
 
@@ -991,7 +991,7 @@ class SignalMixin:
             if hasattr(artist, 'set_alpha'):
                 try:
                     artist.set_alpha(0)
-                    return True
+                    return False
                 except Exception as e:
                     logger.debug(f"signal_mixin: {e}")          
 
@@ -1010,12 +1010,15 @@ class SignalMixin:
                 return
 
             # 清除旧信号
+            _kept = []
             for artist in getattr(self, '_signal_artists', []):
                 try:
-                    self._safe_remove_artist(artist)
+                    if not self._safe_remove_artist(artist):
+                        _kept.append(artist)
                 except Exception as e:
+                    _kept.append(artist)
                     logger.debug(f"signal_mixin: {e}")
-            self._signal_artists = []
+            self._signal_artists = _kept
 
             if not signals:
                 self.canvas.draw_idle()
@@ -1397,12 +1400,15 @@ class SignalMixin:
             return
         
         if self._pattern_signal_artists:
+            _kept = []
             for artist in self._pattern_signal_artists[:]:
                 try:
-                    self._safe_remove_artist(artist)
+                    if not self._safe_remove_artist(artist):
+                        _kept.append(artist)
                 except Exception as e:
+                    _kept.append(artist)
                     logger.debug(f"signal_mixin: {e}")
-        self._pattern_signal_artists = []
+            self._pattern_signal_artists = _kept
     
     def _adjust_axis_limits(self, unique_indices: list, kdata):
         """调整坐标轴范围以包含所有信号"""

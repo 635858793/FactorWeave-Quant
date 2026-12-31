@@ -11,6 +11,7 @@
 """
 
 from loguru import logger
+from core.cache_freshness import is_fresh_dt
 import time
 import json
 import numpy as np
@@ -861,11 +862,12 @@ class ModelPerformancePanel(QWidget):
         try:
             self.current_time = datetime.now()
 
-            self._update_real_performance_data()
+            _got = self._update_real_performance_data()
 
             self._update_ui_display()
 
-            self.last_update_label.setText(f"最后更新: {self.current_time.strftime('%H:%M:%S')}")
+            if _got:
+                self.last_update_label.setText(f"最后更新: {self.current_time.strftime('%H:%M:%S')}")
 
         except Exception as e:
             logger.error(f"更新性能数据失败: {e}")
@@ -895,7 +897,7 @@ class ModelPerformancePanel(QWidget):
                 'memory': 0,
                 'cpu': 0,
                 'gpu': 0,
-                'status': 'running'
+                'status': 'unknown'  # 服务存在≠有真实指标,不得假running
             }
             self.performance_history[model] = deque(maxlen=100)
 
@@ -959,23 +961,13 @@ class ModelPerformancePanel(QWidget):
             from core.services.ai_selection_integration_service import get_ai_selection_service
             service = get_ai_selection_service()
             if not service:
-                for model_name, model_data in self.models_data.items():
-                    if model_data['status'] != 'running':
-                        continue
-                    self.performance_history[model_name].append({
-                        'timestamp': self.current_time,
-                        'accuracy': model_data['accuracy'],
-                        'latency': model_data['latency'],
-                        'throughput': model_data['throughput'],
-                        'memory': model_data['memory'],
-                        'cpu': model_data['cpu'],
-                        'gpu': model_data['gpu']
-                    })
-                return
+                return False  # 无真实样本不入历史
 
             self._update_overall_status()
+            return False  # 未取到真实指标,不刷更新时间
         except Exception as e:
             logger.warning(f"获取真实性能数据失败: {e}")
+            return False
     
     def _generate_anomaly(self, model_name: str):
         """记录真实异常事件"""
@@ -1196,7 +1188,7 @@ class ModelPerformancePanel(QWidget):
                 if time_item:
                     try:
                         anomaly_time = datetime.strptime(time_item.text(), '%H:%M:%S').time()
-                        if (current_time - datetime.combine(datetime.today(), anomaly_time)).total_seconds() < 300:  # 5分钟内
+                        if is_fresh_dt(datetime.combine(datetime.today(), anomaly_time), 300, now=current_time):  # 5分钟内
                             recent_anomalies.append(row)
                     except Exception:
                         pass

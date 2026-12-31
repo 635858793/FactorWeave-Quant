@@ -1743,6 +1743,8 @@ class AlertsPanel(QWidget):
                 'level': level,
                 'message': message
             })
+            if len(self.alerts) > 50:
+                del self.alerts[:-50]
         except RuntimeError as e:
             if "wrapped C/C++ object" in str(e):
                 pass
@@ -1778,25 +1780,25 @@ class AlertsPanel(QWidget):
                 
                 self.layout().insertWidget(2, self.risk_group)
             
-            var_95 = risk_metrics.get('var_95', 0)
-            self.var_label.setText(f"{var_95:.2%}")
+            var_95 = risk_metrics.get('var_95')
+            self.var_label.setText(f"{var_95:.2%}" if isinstance(var_95, (int, float)) else "N/A (未评估)")
             self.var_label.setStyleSheet("color: #ef4444; font-weight: bold;")
             
-            cvar_95 = risk_metrics.get('cvar_95', 0)
-            self.cvar_label.setText(f"{cvar_95:.2%}")
+            cvar_95 = risk_metrics.get('cvar_95')
+            self.cvar_label.setText(f"{cvar_95:.2%}" if isinstance(cvar_95, (int, float)) else "N/A (未评估)")
             self.cvar_label.setStyleSheet("color: #ef4444; font-weight: bold;")
             
-            max_drawdown = risk_metrics.get('max_drawdown', 0)
-            self.max_drawdown_label.setText(f"{max_drawdown:.2%}")
+            max_drawdown = risk_metrics.get('max_drawdown')
+            self.max_drawdown_label.setText(f"{max_drawdown:.2%}" if isinstance(max_drawdown, (int, float)) else "N/A (未评估)")
             self.max_drawdown_label.setStyleSheet("color: #f59e0b; font-weight: bold;")
             
-            volatility = risk_metrics.get('volatility', 0)
-            self.volatility_label.setText(f"{volatility:.2%}")
+            volatility = risk_metrics.get('volatility')
+            self.volatility_label.setText(f"{volatility:.2%}" if isinstance(volatility, (int, float)) else "N/A (未评估)")
             self.volatility_label.setStyleSheet("color: #3b82f6; font-weight: bold;")
             
-            sharpe_ratio = risk_metrics.get('sharpe_ratio', 0)
-            self.sharpe_label.setText(f"{sharpe_ratio:.3f}")
-            sharpe_color = "#10b981" if sharpe_ratio > 1.0 else "#f59e0b" if sharpe_ratio > 0 else "#ef4444"
+            sharpe_ratio = risk_metrics.get('sharpe_ratio')
+            self.sharpe_label.setText(f"{sharpe_ratio:.3f}" if isinstance(sharpe_ratio, (int, float)) else "N/A (未评估)")
+            sharpe_color = "#10b981" if isinstance(sharpe_ratio,(int,float)) and sharpe_ratio > 1.0 else "#f59e0b" if isinstance(sharpe_ratio,(int,float)) and sharpe_ratio > 0 else "#ef4444"
             self.sharpe_label.setStyleSheet(f"color: {sharpe_color}; font-weight: bold;")
             
         except RuntimeError as e:
@@ -2720,9 +2722,12 @@ class ProfessionalBacktestWidget(QWidget):
 
             period_to_stock_service = {
                 'tick': 'tick', '5m': '5m', '15m': '15m', '30m': '30m',
-                '60分钟': '60m', '1d': 'D', '1w': 'W', '1M': 'M'
+                '60m': '60m', '1d': 'D', '1w': 'W', '1M': 'M'
             }
-            stock_period = period_to_stock_service.get(period_internal, 'D')
+            stock_period = period_to_stock_service.get(period_internal)
+            if stock_period is None:
+                logger.warning(f"未知基准周期 {period!r},拒绝默认日线冒充")
+                return None
             benchmark_data = stock_service.get_kdata(benchmark_code, period=stock_period, count=days)
 
             if benchmark_data is None or benchmark_data.empty:
@@ -2749,9 +2754,15 @@ class ProfessionalBacktestWidget(QWidget):
         try:
             # 检查缓存
             cache_key = f"{stock_code}_{period}"
-            if cache_key in self.stock_data_cache:
-                logger.info(f"使用缓存的股票数据: {cache_key}")
-                return self.stock_data_cache[cache_key].copy()  # R6: no shared mutation
+            _hit = self.stock_data_cache.get(cache_key)
+            if _hit is not None:
+                import time as _t
+                _ts,_df = _hit if isinstance(_hit,tuple) else (0,_hit)
+                _a=getattr(_df,'attrs',{}) or {}
+                from core.cache_freshness import is_fresh_ts as _fresh
+                if _fresh(_ts, 300) and not (_a.get('partial') or _a.get('degraded') or _a.get('is_degraded') or _a.get('stale') or _a.get('error')):
+                    return _df.copy()
+                self.stock_data_cache.pop(cache_key,None)
 
             stock_service = self._get_stock_service()
 
@@ -2775,8 +2786,10 @@ class ProfessionalBacktestWidget(QWidget):
                 'tick': 'tick', '5m': '5m', '15m': '15m', '30m': '30m',
                 '60m': '60m', '1d': 'D', '1w': 'W', '1M': 'M'
             }
-            stock_period = period_to_stock_service.get(period_internal, 'D')
-            
+            stock_period = period_to_stock_service.get(period_internal)
+            if stock_period is None:
+                raise RuntimeError(f"未知K线周期 {period!r},拒绝默认日线冒充")
+
             # 使用线程池实现超时控制
             from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
             
@@ -2801,20 +2814,30 @@ class ProfessionalBacktestWidget(QWidget):
             if close_col is None:
                 raise RuntimeError(f"股票数据缺少价格列")
 
-            price_data = kdata[close_col]
-            if hasattr(price_data, 'fillna'):
-                price_data = price_data.ffill()
-
+            # NaN/非正close不得ffill陈旧价进信号成交:剔除并披露,不入正缓存
+            _close_num = pd.to_numeric(kdata[close_col], errors='coerce')
+            _bad = int((_close_num.isna() | (_close_num <= 0)).sum())
             kdata = kdata.copy()
-            kdata['close'] = price_data
+            if _bad:
+                kdata = kdata[_close_num.notna() & (_close_num > 0)].copy()
+                if kdata.empty:
+                    raise RuntimeError(f"股票 {stock_code} K线close全为缺失/非正")
+                kdata.attrs = dict(getattr(kdata, 'attrs', {}) or {})
+                kdata.attrs['dropped_bad_close_bars'] = _bad
+                kdata.attrs['degraded'] = True
+                logger.warning(f"{stock_code}: 剔除{_bad}根close缺失/非正K线,不ffill陈旧价")
+            kdata['close'] = pd.to_numeric(kdata[close_col], errors='coerce')
 
-            # 缓存股票数据
+            _a=getattr(kdata,'attrs',{}) or {}
+            if _a.get('partial') or _a.get('degraded') or _a.get('is_degraded') or _a.get('stale') or _a.get('error'):
+                logger.warning(f"降级K线不入回测缓存: {stock_code}")
+                return kdata.copy()
             with self.cache_lock:
                 if len(self.stock_data_cache) >= self.cache_max_size:
                     # 清理最旧的缓存
                     oldest_key = next(iter(self.stock_data_cache))
                     del self.stock_data_cache[oldest_key]
-                self.stock_data_cache[cache_key] = kdata.copy()
+                import time as _t; self.stock_data_cache[cache_key] = (_t.time(), kdata.copy())
 
             logger.info(f"成功获取股票数据: {stock_code}, {len(kdata)}条记录")
             return kdata.copy()
@@ -2838,14 +2861,30 @@ class ProfessionalBacktestWidget(QWidget):
                 "（pip install -r requirements-gui.txt），且主数据源已失败"
             ) from e
 
-        period_map = {
-            "1w": "1mo", "2w": "1mo", "1m": "1mo", "3m": "3mo",
-            "6m": "6mo", "1y": "1y", "2y": "2y", "5y": "5y"
+        # period是UI频率(日线/周线/分钟线),须映射yfinance interval而非回望期;
+        # 未知频率 fail-closed,不拿日线冒充周/月/分钟线
+        _freq_map = {
+            '日线': ('2y', '1d'), '1d': ('2y', '1d'), 'D': ('2y', '1d'),
+            '周线': ('5y', '1wk'), '1w': ('5y', '1wk'), 'W': ('5y', '1wk'),
+            '月线': ('max', '1mo'), '1M': ('max', '1mo'), 'M': ('max', '1mo'),
+            '5分钟': ('60d', '5m'), '5m': ('60d', '5m'),
+            '15分钟': ('60d', '15m'), '15m': ('60d', '15m'),
+            '30分钟': ('60d', '30m'), '30m': ('60d', '30m'),
+            '60分钟': ('2y', '60m'), '60m': ('2y', '60m'),
         }
-        yf_period = period_map.get(period, "1y")
-
-        ticker = yf.Ticker(f"{stock_code}.SS" if stock_code.startswith('6') else f"{stock_code}.SZ")
-        data = ticker.history(period=yf_period)
+        if period not in _freq_map:
+            raise RuntimeError(f"备用数据源不支持周期 {period!r},拒绝默认日线冒充")
+        yf_period, yf_interval = _freq_map[period]
+        _code = str(stock_code).strip()
+        if _code.startswith(('6', '9')) and not _code.startswith('920'):
+            _suffix = '.SS'
+        elif _code.startswith(('0', '3')):
+            _suffix = '.SZ'
+        else:
+            # 北交所920xxx/8/4开头yfinance后缀不可靠,不拼.SZ冒充深市
+            raise RuntimeError(f"备用数据源不支持该市场代码 {_code},拒绝拼错后缀取数")
+        ticker = yf.Ticker(f"{_code}{_suffix}")
+        data = ticker.history(period=yf_period, interval=yf_interval)
 
         if data is None or data.empty:
             raise RuntimeError("备用数据源返回空数据")
@@ -2860,7 +2899,10 @@ class ProfessionalBacktestWidget(QWidget):
             'Volume': 'volume'
         })
 
-        logger.info(f"备用数据源获取成功: {len(data)}条记录")
+        data.attrs['degraded'] = True
+        data.attrs['source'] = 'yfinance_fallback'
+        data.attrs['fallback_period'] = yf_period
+        logger.warning(f"备用数据源降级取数(yfinance {yf_period}/{yf_interval},口径与主源可能不一致): {len(data)}条")
         return data
 
     def _generate_strategy_signals(self, kdata: pd.DataFrame, strategy_name: str) -> pd.Series:
@@ -2888,13 +2930,13 @@ class ProfessionalBacktestWidget(QWidget):
                     _code = str(kdata[_c].iloc[0]); break
             _close_col = 'close' if 'close' in kdata.columns else kdata.columns[0]
             import hashlib as _hl
-            _fp = _hl.sha256(pd.util.hash_pandas_object(
-                kdata[_close_col], index=True).values.tobytes()).hexdigest()[:16]
+            _cols=[c for c in kdata.columns if str(kdata[c].dtype)!='object']
+            _fp = _hl.sha256((str(_cols)+str(sorted((kdata.attrs or {}).items(),key=lambda x:str(x[0])))).encode()
+                + pd.util.hash_pandas_object(kdata[_cols], index=True).values.tobytes()).hexdigest()[:16]
             cache_key = (f"{strategy_name}_v{strategy_version}_bt{backtest_threshold}"
                          f"_live{live_threshold}_{_code}_{len(kdata)}_{_fp}")
-            if cache_key in self.signal_cache:
-                logger.info(f"使用缓存的策略信号: {cache_key}")
-                return self.signal_cache[cache_key].copy()
+            # GUI层不缓存信号:硬编码版本/阈值键在策略参数/代码变更后串旧信号,
+            # 空信号降级也会被永久缓存;引擎层缓存已含参数+代码指纹
 
             from core.strategy.base_strategy import SignalType
             from core.strategy.strategy_engine import get_strategy_engine
@@ -2918,7 +2960,10 @@ class ProfessionalBacktestWidget(QWidget):
             # 构建时间戳到索引的映射，处理timestamp可能不在index中的情况
             timestamp_to_idx = {ts: i for i, ts in enumerate(kdata.index)}
             
+            _dropped_signals = 0
             for signal in signals_list:
+                if signal.timestamp not in timestamp_to_idx:
+                    _dropped_signals += 1
                 if signal.timestamp in timestamp_to_idx:
                     idx = timestamp_to_idx[signal.timestamp]
                     if signal.signal_type == SignalType.BUY:
@@ -2928,16 +2973,14 @@ class ProfessionalBacktestWidget(QWidget):
                     else:  # HOLD
                         signals.iloc[idx] = 0.0
 
+            if _dropped_signals:
+                # 时间戳错位信号静默丢弃=全/部分HOLD假绩效,拒绝回测
+                raise RuntimeError(
+                    f"信号时间戳错位丢弃 {_dropped_signals}/{len(signals_list)},拒绝回测")
+            signals.attrs['signal_coverage'] = 1.0
             # 验证信号格式
             signals = self._validate_signals(signals, kdata)
 
-            # 缓存策略信号
-            with self.cache_lock:
-                if len(self.signal_cache) >= self.cache_max_size:
-                    # 清理最旧的缓存
-                    oldest_key = next(iter(self.signal_cache))
-                    del self.signal_cache[oldest_key]
-                self.signal_cache[cache_key] = signals.copy()
 
             logger.info(f"生成策略信号成功: {strategy_name}, {len(signals_list)}个信号, 耗时: {execution_info['execution_time']:.3f}s")
             return signals
@@ -2953,8 +2996,9 @@ class ProfessionalBacktestWidget(QWidget):
                 "• 策略模块配置错误\n\n"
                 "建议：稍后重试或联系技术支持。"
             )
-            # 返回默认信号（全0）
-            return pd.Series(0.0, index=kdata.index, dtype=float)
+            raise RuntimeError(f"策略模块不可用,拒绝全0信号回测: {e}") from e
+        except RuntimeError:
+            raise
         except Exception as e:
             logger.error(f"生成策略信号失败: {e}")
             QMessageBox.warning(
@@ -2963,8 +3007,7 @@ class ProfessionalBacktestWidget(QWidget):
                 "策略执行过程中发生错误，回测将使用默认策略（无交易信号）。\n\n"
                 "建议：检查策略参数是否正确，或尝试使用其他策略。"
             )
-            # 返回默认信号（全0）
-            return pd.Series(0.0, index=kdata.index, dtype=float)
+            raise RuntimeError(f"策略执行失败,拒绝全0信号回测: {e}") from e
 
     def _validate_signals(self, signals: pd.Series, kdata: pd.DataFrame) -> pd.Series:
         """验证信号格式"""
@@ -2983,10 +3026,9 @@ class ProfessionalBacktestWidget(QWidget):
             if not pd.api.types.is_numeric_dtype(signals):
                 raise ValueError("信号值必须为数值类型")
 
-            # 验证信号索引
+            # 验证信号索引:错位不fill0洗成无信号
             if not signals.index.equals(kdata.index):
-                logger.warning("信号索引与数据索引不一致，尝试对齐...")
-                signals = signals.reindex(kdata.index, fill_value=0.0)
+                raise ValueError("信号索引与数据索引不一致,拒绝回测")
 
             # 验证信号长度
             if len(signals) != len(kdata):
@@ -2995,14 +3037,9 @@ class ProfessionalBacktestWidget(QWidget):
             # 验证信号值范围
             invalid_values = signals[(signals != 1) & (signals != 0) & (signals != -1)]
             if len(invalid_values) > 0:
-                logger.warning(f"发现{len(invalid_values)}个无效信号值，将被限制在[-1, 1]范围内")
-                signals = signals.clip(-1, 1)
-
-            # 检查 NaN 值
+                raise ValueError(f"发现{len(invalid_values)}个无效信号值,拒绝clip洗白回测")
             if signals.isna().any():
-                nan_count = signals.isna().sum()
-                logger.warning(f"发现{nan_count}个 NaN 信号值，将被替换为 0")
-                signals = signals.fillna(0.0)
+                raise ValueError(f"发现{signals.isna().sum()}个NaN信号,拒绝fill0回测")
 
             logger.info("信号格式验证通过")
             return signals
@@ -3023,39 +3060,41 @@ class ProfessionalBacktestWidget(QWidget):
             # 验证必需字段
             required_fields = ['total_return', 'max_drawdown', 'sharpe_ratio']
             for field in required_fields:
-                if field not in results:
-                    logger.warning(f"缺少必需字段: {field}，将使用默认值 0.0")
-                    results[field] = 0.0
+                if field not in results or results[field] is None:
+                    logger.warning(f"缺少必需字段: {field},记未评估不补0")
+                    results[field] = None
+                    results['degraded'] = True
 
             # 验证数值字段
             numeric_fields = ['total_return', 'max_drawdown', 'sharpe_ratio', 'volatility', 'win_rate', 'profit_factor']
             for field in numeric_fields:
                 if field in results:
                     value = results[field]
-                    if pd.isna(value) or np.isinf(value):
-                        logger.warning(f"字段{field}包含无效值: {value}，将使用默认值 0.0")
-                        results[field] = 0.0
+                    if value is None or (isinstance(value, (int, float)) and not np.isfinite(value)):
+                        logger.warning(f"字段{field}未评估/非有限: {value},不补0")
+                        results[field] = None
+                        results['degraded'] = True
                     elif not isinstance(value, (int, float)):
                         logger.warning(f"字段{field}类型错误: {type(value)}，将转换为 float")
                         results[field] = float(value)
 
             # 验证收益率范围
-            if 'total_return' in results:
+            if results.get('total_return') is not None:
                 if results['total_return'] < -1.0 or results['total_return'] > 10.0:
-                    logger.warning(f"收益率异常: {results['total_return']:.2%}，将被限制在[-100%, 1000%]范围内")
-                    results['total_return'] = max(-1.0, min(10.0, results['total_return']))
+                    logger.warning(f"收益率异常: {results['total_return']:.2%},保留原值标degraded不clip")
+                    results['degraded'] = True
 
             # 验证夏普比率范围
-            if 'sharpe_ratio' in results:
+            if results.get('sharpe_ratio') is not None:
                 if results['sharpe_ratio'] < -10.0 or results['sharpe_ratio'] > 10.0:
-                    logger.warning(f"夏普比率异常: {results['sharpe_ratio']}，将被限制在[-10, 10]范围内")
-                    results['sharpe_ratio'] = max(-10.0, min(10.0, results['sharpe_ratio']))
+                    logger.warning(f"夏普比率异常: {results['sharpe_ratio']},保留原值标degraded不clip")
+                    results['degraded'] = True
 
             # 验证最大回撤范围
-            if 'max_drawdown' in results:
+            if results.get('max_drawdown') is not None:
                 if results['max_drawdown'] < -1.0 or results['max_drawdown'] > 0.0:
                     logger.warning(f"最大回撤异常: {results['max_drawdown']:.2%}，将被限制在[-100%, 0%]范围内")
-                    results['max_drawdown'] = max(-1.0, min(0.0, results['max_drawdown']))
+                    results['degraded'] = True  # 保留原值不clip
 
             # 验证交易记录
             if 'trades' in results:
@@ -3838,12 +3877,14 @@ class ProfessionalBacktestWidget(QWidget):
             if not results:
                 return
             
-            # 提取风险指标
-            var_95 = results.get('var_95', 0) or 0
-            cvar_95 = results.get('cvar_95', 0) or 0
-            max_drawdown = results.get('max_drawdown', 0) or 0
-            volatility = results.get('volatility', 0) or 0
-            sharpe_ratio = results.get('sharpe_ratio', 0) or 0
+            # 提取风险指标:缺失/非有限记None未评估,填0会一边假报警一边假安全
+            import math as _m
+            def _fin(k):
+                _v = results.get(k)
+                return float(_v) if isinstance(_v, (int, float)) and not isinstance(_v, bool) and _m.isfinite(_v) else None
+            var_95 = _fin('var_95'); cvar_95 = _fin('cvar_95')
+            max_drawdown = _fin('max_drawdown'); volatility = _fin('volatility')
+            sharpe_ratio = _fin('sharpe_ratio')
             
             new_metrics = {
                 'var_95': var_95,
@@ -3869,18 +3910,21 @@ class ProfessionalBacktestWidget(QWidget):
     def _check_critical_alerts(self, results: Dict):
         """检查关键预警（备用方案）"""
         try:
-            max_dd = results.get('max_drawdown', 0) or 0
+            import math as _m
+            _dd = results.get('max_drawdown')
+            max_dd = float(_dd) if isinstance(_dd, (int, float)) and _m.isfinite(_dd) else None
             dd_threshold = abs(self.risk_thresholds.get('max_drawdown', -0.20))
-            if max_dd < -dd_threshold:
+            if max_dd is not None and max_dd < -dd_threshold:
                 self.alerts_panel.add_alert('critical', f"最大回撤 {abs(max_dd):.1%} 超过 {dd_threshold:.1%}")
-            elif max_dd < -(dd_threshold / 2):
+            elif max_dd is not None and max_dd < -(dd_threshold / 2):
                 self.alerts_panel.add_alert('warning', f"最大回撤 {abs(max_dd):.1%} 超过 {dd_threshold/2:.1%}")
 
-            sharpe = results.get('sharpe_ratio', 0) or 0
+            _sh = results.get('sharpe_ratio')
+            sharpe = float(_sh) if isinstance(_sh, (int, float)) and _m.isfinite(_sh) else None
             sharpe_threshold = self.risk_thresholds.get('sharpe_ratio', 0.5)
-            if sharpe < 0:
+            if sharpe is not None and sharpe < 0:
                 self.alerts_panel.add_alert('critical', f"夏普比率 {sharpe:.2f} 为负")
-            elif sharpe < sharpe_threshold:
+            elif sharpe is not None and sharpe < sharpe_threshold:
                 self.alerts_panel.add_alert('warning', f"夏普比率 {sharpe:.2f} 低于 {sharpe_threshold:.2f}")
         except Exception as e:
             logger.error(f"检查关键预警失败: {e}")
@@ -3894,8 +3938,8 @@ class ProfessionalBacktestWidget(QWidget):
                 return
             
             # 检查VaR预警
-            var_95 = self.risk_metrics.get('var_95', 0)
-            if var_95 < self.risk_thresholds['var_95']:
+            var_95 = self.risk_metrics.get('var_95')
+            if var_95 is not None and var_95 < self.risk_thresholds['var_95']:
                 alert_msg = f"⚠️ VaR(95%)风险预警: {var_95:.2%} < {self.risk_thresholds['var_95']:.2%}"
                 if alert_msg not in self.risk_alerts:
                     self.risk_alerts.append(alert_msg)
@@ -3903,8 +3947,8 @@ class ProfessionalBacktestWidget(QWidget):
                         self.alerts_panel.add_alert('critical', alert_msg)
             
             # 检查最大回撤预警
-            max_drawdown = self.risk_metrics.get('max_drawdown', 0)
-            if max_drawdown < self.risk_thresholds['max_drawdown']:
+            max_drawdown = self.risk_metrics.get('max_drawdown')
+            if max_drawdown is not None and max_drawdown < self.risk_thresholds['max_drawdown']:
                 alert_msg = f"⚠️ 最大回撤风险预警: {max_drawdown:.2%} < {self.risk_thresholds['max_drawdown']:.2%}"
                 if alert_msg not in self.risk_alerts:
                     self.risk_alerts.append(alert_msg)
@@ -3912,8 +3956,8 @@ class ProfessionalBacktestWidget(QWidget):
                         self.alerts_panel.add_alert('critical', alert_msg)
             
             # 检查波动率预警
-            volatility = self.risk_metrics.get('volatility', 0)
-            if volatility > self.risk_thresholds['volatility']:
+            volatility = self.risk_metrics.get('volatility')
+            if volatility is not None and volatility > self.risk_thresholds['volatility']:
                 alert_msg = f"⚠️ 波动率风险预警: {volatility:.2%} > {self.risk_thresholds['volatility']:.2%}"
                 if alert_msg not in self.risk_alerts:
                     self.risk_alerts.append(alert_msg)
@@ -3921,8 +3965,8 @@ class ProfessionalBacktestWidget(QWidget):
                         self.alerts_panel.add_alert('warning', alert_msg)
             
             # 检查夏普比率预警
-            sharpe_ratio = self.risk_metrics.get('sharpe_ratio', 0)
-            if sharpe_ratio < self.risk_thresholds['sharpe_ratio']:
+            sharpe_ratio = self.risk_metrics.get('sharpe_ratio')
+            if sharpe_ratio is not None and sharpe_ratio < self.risk_thresholds['sharpe_ratio']:
                 alert_msg = f"⚠️ 夏普比率风险预警: {sharpe_ratio:.3f} < {self.risk_thresholds['sharpe_ratio']:.3f}"
                 if alert_msg not in self.risk_alerts:
                     self.risk_alerts.append(alert_msg)

@@ -3360,8 +3360,11 @@ class SmartRecommendationPanel(QWidget):
                 if behavior_data:
                     # 步骤 3: 训练模型
                     # 调用模型训练器进行训练
-                    self.model_trainer.train(user_id, behavior_data)
-                    logger.info("推荐模型训练完成")
+                    _job = self.model_trainer.train(user_id, behavior_data)
+                    if not _job:
+                        logger.error("推荐模型训练未启动(无job)")
+                    else:
+                        logger.info(f"推荐模型训练完成 job={_job}")
                 else:
                     logger.warning("没有可用的训练数据")
             except Exception as e:
@@ -3645,6 +3648,8 @@ class SmartRecommendationPanel(QWidget):
         }
 
         self.feedback_history.append(feedback_data)
+        if len(self.feedback_history) > 1000:
+            del self.feedback_history[:-1000]
         self.feedback_submitted.emit(feedback_type, feedback_data)
 
         logger.info(f"提交反馈: {feedback_type}, 评分: {rating}")

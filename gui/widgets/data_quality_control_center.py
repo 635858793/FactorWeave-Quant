@@ -150,12 +150,12 @@ class QualityScoreGauge(QWidget):
 
     def set_score(self, score):
         """设置评分; None=未评估未知态"""
-        self.score = None if score is None else max(0.0, min(1.0, score))
+        self.score = max(0.0, min(1.0, float(score))) if isinstance(score,(int,float)) and score==score and abs(score)!=float('inf') else None  # NaN=未评估不钳满分
         self.update()
 
     def set_target(self, target: float):
         """设置目标评分"""
-        self.target_score = max(0.0, min(1.0, target))
+        self.target_score = max(0.0, min(1.0, float(target))) if isinstance(target,(int,float)) and target==target and abs(target)!=float('inf') else 0.8
         self.update()
 
     def paintEvent(self, event):
@@ -1228,7 +1228,7 @@ class DataQualityControlCenter(QWidget):
     def get_filtered_issues(self) -> List[QualityIssue]:
         """获取当前过滤的问题列表"""
         # 这是一个简化实现，实际应该根据当前过滤条件返回
-        return self.quality_issues
+        import copy as _c; return _c.deepcopy(self.quality_issues)
 
     def start_quality_scan(self):
         """开始质量扫描"""
@@ -1337,7 +1337,7 @@ class DataQualityControlCenter(QWidget):
     def get_filtered_rules(self) -> List[QualityRule]:
         """获取当前过滤的规则列表"""
         # 这是一个简化实现，实际应该根据当前过滤条件返回
-        return self.quality_rules
+        import copy as _c; return _c.deepcopy(self.quality_rules)
 
     def delete_quality_rule(self):
         """删除质量规则"""

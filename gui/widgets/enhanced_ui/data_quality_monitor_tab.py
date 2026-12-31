@@ -73,6 +73,7 @@ from core.services.quality_report_generator import QualityReportGenerator
 from core.plugin_types import DataType
 from gui.widgets.enhanced_ui.data_quality_monitor_tab_real_data import get_real_data_provider
 from core.utils.user_error import show_user_error
+from core.cache_freshness import is_fresh_age
 
 # 导入ModernMetricCard和ModernPerformanceChart
 try:
@@ -164,15 +165,15 @@ class QualityTrendChart:
             timestamps = pd.date_range(end=datetime.now(), periods=24, freq='H')
 
             # 使用传入的 quality_data 计算当前质量分数，避免调用可能获取锁的方法
+            import math as _m
             _vals = [v for v in (quality_data or {}).values()
-                     if isinstance(v, (int, float))]
-            # Unknown quality -> NaN line (gap), not a fake 0.85 trend.
-            # (Single current value repeated is labelled as current,
-            # not history: no history store is wired up.)
+                     if isinstance(v, (int, float)) and not isinstance(v, bool)
+                     and _m.isfinite(v)]
+            # 无历史存储:只画当前点,其余NaN,不把当前分复制成24h趋势
             current_score = sum(_vals) / len(_vals) if _vals else None
-            quality_scores = np.full(
-                24, current_score if current_score is not None else np.nan)
-            quality_scores = np.clip(quality_scores, 0, 1)
+            quality_scores = np.full(24, np.nan)
+            if current_score is not None:
+                quality_scores[-1] = min(1.0, max(0.0, current_score))
 
             first_frame = self.quality_trend_line is None
 
@@ -189,7 +190,7 @@ class QualityTrendChart:
                 self.quality_trend_line.set_data(timestamps, quality_scores)
 
             # 使用默认异常数量（避免调用可能获取锁的方法）
-            anomaly_counts = np.zeros(24, dtype=int)
+            anomaly_counts = np.full(24, np.nan)  # 异常历史未知,不画零异常
 
             # 增量更新异常数量统计图
             if self.anomaly_bar is None:
@@ -204,10 +205,10 @@ class QualityTrendChart:
             # 使用默认数据源健康度（避免调用可能获取锁的方法）
             sources_data = [{'name': 'System(当前)' if current_score is not None
                              else '未接入',
-                             'score': current_score or 0.0}]
+                             'score': current_score}]
             sources = [s['name'].rsplit('.', 1)[-1] if '.' in s['name'] else s['name'] for s in sources_data[:30]]
-            health_scores = [s['score'] for s in sources_data[:30]]
-            colors = ['#27AE60' if s >= 0.9 else '#F39C12' if s >= 0.8 else '#E74C3C' for s in health_scores]
+            health_scores = [s['score'] if s['score'] is not None else float('nan') for s in sources_data[:30]]
+            colors = ['#95A5A6' if s != s else '#27AE60' if s >= 0.9 else '#F39C12' if s >= 0.8 else '#E74C3C' for s in health_scores]
 
             # 增量更新数据源健康度图
             if self.source_bars is None:
@@ -1135,8 +1136,9 @@ class DataQualityMonitorTab(QWidget):
                 name_item.setText(source['name'])
 
             # 连接状态
-            status_text = "已连接" if source['connected'] else "断开"
-            status_color = "#27AE60" if source['connected'] else "#E74C3C"
+            _conn = source.get('connected')
+            status_text = "已连接" if _conn is True else "断开" if _conn is False else "未知"
+            status_color = "#27AE60" if _conn is True else "#E74C3C" if _conn is False else "#95A5A6"
             status_item = self.sources_table.item(row, 1)
             if status_item is None:
                 status_item = QTableWidgetItem(status_text)
@@ -1178,7 +1180,8 @@ class DataQualityMonitorTab(QWidget):
                     value_item.setText(value_text)
 
             # 最后更新时间
-            last_update = datetime.now().strftime("%H:%M:%S")
+            _lu = source.get('last_update')
+            last_update = _lu.strftime('%H:%M:%S') if hasattr(_lu, 'strftime') else str(_lu) if _lu else '--'
             update_item = self.sources_table.item(row, 6)
             if update_item is None:
                 update_item = QTableWidgetItem(last_update)
@@ -1609,16 +1612,22 @@ class DataQualityMonitorTab(QWidget):
                 cache_item = self._cache_items[cache_key]
                 elapsed = (datetime.now() - cache_item['timestamp']).total_seconds()
                 
-                if elapsed < ttl:
+                if is_fresh_age(elapsed, ttl):
                     self.cache_hits += 1
-                    return cache_item['data']
+                    return __import__('copy').deepcopy(cache_item['data'])
                 else:
                     # 缓存过期，删除
                     del self._cache_items[cache_key]
         
-        # 获取新数据（在锁外部执行，避免死锁）
+        # 获取新数据（在锁外部执行，避免死锁）;失败标志线程局部防并发串扰
         self.cache_misses += 1
+        import threading as _th
+        if not hasattr(self, '_fetch_local'):
+            self._fetch_local = _th.local()
+        self._fetch_local.failed = False  # 只用线程局部,共享标志并发竞态(迭代109)
         data = fetch_func()
+        if getattr(self._fetch_local, 'failed', False):
+            return __import__('copy').deepcopy(data)  # 故障空结果不入缓存毒化,下次重试
         
         # 使用锁保护缓存写入
         with self._cache_lock:
@@ -1628,7 +1637,7 @@ class DataQualityMonitorTab(QWidget):
                 'ttl': ttl
             }
         
-        return data
+        return __import__('copy').deepcopy(data)
 
     # ==================== 真实数据处理方法 ====================
 
@@ -1636,20 +1645,26 @@ class DataQualityMonitorTab(QWidget):
         """获取真实质量指标（带缓存）"""
         def fetch():
             try:
-                return self.real_data_provider.get_quality_metrics()
+                _r = self.real_data_provider.get_quality_metrics()
+                if getattr(self.real_data_provider, 'last_quality_error', None):
+                    self._fetch_local.failed = True
+                return _r
             except Exception as e:
                 _get_logger().exception(f"获取真实质量指标失败: {e}")
-                return {}
+                self._fetch_local.failed = True; return {}
         return self._get_cached_data('quality_metrics', fetch)
 
     def _get_real_data_sources_quality(self) -> List[Dict[str, Any]]:
         """获取真实数据源质量（带缓存）"""
         def fetch():
             try:
-                return self.real_data_provider.get_data_sources_quality()
+                _r = self.real_data_provider.get_data_sources_quality()
+                if getattr(self.real_data_provider, 'last_sources_error', None):
+                    self._fetch_local.failed = True
+                return _r
             except Exception as e:
                 _get_logger().error(f"获取数据源质量失败: {e}")
-                return []
+                self._fetch_local.failed = True; return []
         return self._get_cached_data('data_sources_quality', fetch)
 
     def _get_real_datatypes_quality(self) -> List[Dict[str, Any]]:
@@ -1659,7 +1674,7 @@ class DataQualityMonitorTab(QWidget):
                 return self.real_data_provider.get_datatypes_quality()
             except Exception as e:
                 _get_logger().error(f"获取数据类型质量失败: {e}")
-                return []
+                self._fetch_local.failed = True; return []
         return self._get_cached_data('datatypes_quality', fetch)
 
     def _get_real_anomaly_stats(self) -> Dict[str, int]:
@@ -1669,7 +1684,7 @@ class DataQualityMonitorTab(QWidget):
                 return self.real_data_provider.get_anomaly_stats()
             except Exception as e:
                 _get_logger().error(f"获取异常统计失败: {e}")
-                return {}
+                self._fetch_local.failed = True; return {}
         return self._get_cached_data('anomaly_stats', fetch)
 
     def _get_real_anomaly_records(self) -> List[Dict[str, Any]]:
@@ -1681,7 +1696,7 @@ class DataQualityMonitorTab(QWidget):
                 return _r
             except Exception as e:
                 _get_logger().error(f"获取异常记录失败: {e}")
-                self._anomaly_fetch_error = str(e)
+                self._anomaly_fetch_error = str(e); self._fetch_local.failed = True
                 return []
         return self._get_cached_data('anomaly_records', fetch)
 
@@ -1695,13 +1710,14 @@ class DataQualityMonitorTab(QWidget):
             current_metrics = self.real_data_provider.get_quality_metrics()
 
             # 计算总体质量分数
+            import math as _m
             _vals = [v for v in (current_metrics or {}).values()
-                     if isinstance(v, (int, float))]
+                     if isinstance(v, (int, float)) and not isinstance(v, bool)
+                     and _m.isfinite(v)]
             current_score = sum(_vals) / len(_vals) if _vals else None
-            scores = np.full(periods, current_score
-                             if current_score is not None else np.nan)
-            scores = np.clip(scores, 0, 1)
-
+            scores = np.full(periods, np.nan)  # 无历史:仅末点当前值
+            if current_score is not None and periods:
+                scores[-1] = min(1.0, max(0.0, current_score))
             return scores
         except Exception as e:
             _get_logger().error(f"获取质量历史分数失败: {e}")
@@ -1714,22 +1730,11 @@ class DataQualityMonitorTab(QWidget):
             _import_pandas_numpy()
             
             # 从真实数据获取当前异常统计
-            stats = self.real_data_provider.get_anomaly_stats()
-            today_anomalies = stats.get('today_anomalies', 0)
-
-            # 平均每小时异常数
-            avg_per_hour = today_anomalies / 24 if today_anomalies > 0 else 0
-
-            # 生成历史数据（基于平均值的泊松分布）
-            if avg_per_hour > 0:
-                counts = np.full(periods, int(np.ceil(avg_per_hour)), dtype=int)
-            else:
-                counts = np.zeros(periods, dtype=int)
-
-            return counts
+            # 无逐时历史存储:未知NaN,不把今日总数摊成24格/全零
+            return np.full(periods, np.nan)
         except Exception as e:
             _get_logger().error(f"获取异常历史数量失败: {e}")
-            return np.zeros(periods, dtype=int)
+            return np.full(periods, np.nan)
 
     def _calculate_quality_distribution(self) -> Dict[str, float]:
         """计算质量分布"""
@@ -1741,14 +1746,21 @@ class DataQualityMonitorTab(QWidget):
             # 合并所有评分
             all_scores = []
             for source in sources:
-                if source.get('connected') and source.get('score') is not None:
+                if __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(source.get('connected')) and source.get('score') is not None:
                     all_scores.append(source['score'])
             for datatype in datatypes:
                 if datatype.get('score') is not None:
                     all_scores.append(datatype['score'])
 
+            import math as _m
+            _unknown = sum(1 for s in all_scores
+                           if isinstance(s, bool) or not isinstance(s, (int, float))
+                           or not _m.isfinite(s))
+            all_scores = [s for s in all_scores
+                          if isinstance(s, (int, float)) and not isinstance(s, bool)
+                          and _m.isfinite(s)]
             if not all_scores:
-                return {'优秀': 0, '良好': 0, '一般': 0, '较差': 0}
+                return {'优秀': 0, '良好': 0, '一般': 0, '较差': 0, '未知': _unknown}
 
             # 分类统计
             excellent = sum(1 for s in all_scores if s >= 0.95)
@@ -1762,11 +1774,12 @@ class DataQualityMonitorTab(QWidget):
                 '优秀': (excellent / total * 100) if total > 0 else 0,
                 '良好': (good / total * 100) if total > 0 else 0,
                 '一般': (fair / total * 100) if total > 0 else 0,
-                '较差': (poor / total * 100) if total > 0 else 0
+                '较差': (poor / total * 100) if total > 0 else 0,
+                '未知': _unknown
             }
         except Exception as e:
             _get_logger().error(f"计算质量分布失败: {e}")
-            return {'优秀': 0, '良好': 0, '一般': 0, '较差': 0}
+            return {'优秀': 0, '良好': 0, '一般': 0, '较差': 0, '未知': 100}
 
     def _create_cache_overview_panel(self) -> QWidget:
         """创建缓存概览面板 - 使用表格加颜色展示（支持统一缓存管理器）"""
@@ -2226,7 +2239,7 @@ class DataQualityMonitorTab(QWidget):
                 except Exception as e:
                     _get_logger().warning(f"获取SmartDataCache统计失败: {e}")
 
-            return data
+            return __import__('copy').deepcopy(data)
 
         except Exception as e:
             _get_logger().error(f"后台缓存数据收集失败: {e}")
@@ -2567,6 +2580,12 @@ class DataQualityMonitorTab(QWidget):
             self.cache_misses = 0
             self.cache_size = 0
             self.io_operations = 0
+            with self._cache_lock:
+                self._cache_items.clear()
+            _prov = getattr(self, 'real_data_provider', None)
+            if _prov is not None:
+                _prov._sources_cache = None
+                _prov._cache_time = None
 
             try:
                 from core.containers import get_service_container
@@ -2725,7 +2744,7 @@ class DataQualityMonitorTab(QWidget):
             for row, source in enumerate(sources):
                 name = source.get('name', '')
                 source_type = source.get('type', '')
-                connected = source.get('connected', False)
+                connected = source.get('connected')
                 score = source.get('score')
 
                 # 数据源名称
@@ -2737,9 +2756,9 @@ class DataQualityMonitorTab(QWidget):
                 self.datasource_table.setItem(row, 1, type_item)
 
                 # 状态
-                status = "连接" if connected else "断开"
+                status = "连接" if connected is True else "断开" if connected is False else "未知"
                 status_item = QTableWidgetItem(status)
-                status_item.setForeground(QColor("green") if connected else QColor("red"))
+                status_item.setForeground(QColor("green") if connected is True else QColor("red") if connected is False else QColor("gray"))
                 self.datasource_table.setItem(row, 2, status_item)
 
                 # 连接质量（基于评分）
@@ -2800,7 +2819,7 @@ class DataQualityMonitorTab(QWidget):
             for row, source in enumerate(filtered_sources):
                 name = source.get('name', '')
                 source_type = source.get('type', '')
-                connected = source.get('connected', False)
+                connected = source.get('connected')
                 score = source.get('score')
 
                 name_item = QTableWidgetItem(name)
@@ -2809,9 +2828,9 @@ class DataQualityMonitorTab(QWidget):
                 type_item = QTableWidgetItem(source_type)
                 self.datasource_table.setItem(row, 1, type_item)
 
-                status = "连接" if connected else "断开"
+                status = "连接" if connected is True else "断开" if connected is False else "未知"
                 status_item = QTableWidgetItem(status)
-                status_item.setForeground(QColor("green") if connected else QColor("red"))
+                status_item.setForeground(QColor("green") if connected is True else QColor("red") if connected is False else QColor("gray"))
                 self.datasource_table.setItem(row, 2, status_item)
 
                 quality = ("未接入" if score is None else
@@ -2833,7 +2852,8 @@ class DataQualityMonitorTab(QWidget):
                     else "未接入")
                 self.datasource_table.setItem(row, 6, error_item)
 
-                last_update = datetime.now().strftime("%H:%M:%S")
+                _lu = source.get('last_update')
+                last_update = _lu.strftime('%H:%M:%S') if hasattr(_lu, 'strftime') else str(_lu) if _lu else '--'
                 update_item = QTableWidgetItem(last_update)
                 self.datasource_table.setItem(row, 7, update_item)
 
@@ -3541,8 +3561,8 @@ class DataQualityMonitorTab(QWidget):
             
             # 关闭线程池 - 使用非阻塞关闭，避免卡顿
             if hasattr(self, 'executor') and self.executor:
-                self.executor.shutdown(wait=False)  # 改为非阻塞关闭
-                logger.debug("数据质量监控线程池已关闭")
+                self.executor.shutdown(wait=False, cancel_futures=True)
+                logger.debug("数据质量监控线程池已请求关闭(在跑任务未确认)")
             
             # 清理图表资源 - 优化清理速度
             if hasattr(self, 'quality_chart') and self.quality_chart:

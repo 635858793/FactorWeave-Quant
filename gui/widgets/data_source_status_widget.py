@@ -86,10 +86,10 @@ class StatusUpdateWorker(QThread):
                         'name': plugin_info.name if plugin_info else source_id,
                         'status': 'healthy' if health_result.is_healthy else 'error',
                         'last_update': datetime.now(),
-                        'response_time': getattr(health_result, 'response_time', 0.0),
+                        'response_time': getattr(health_result, 'response_time', None),
                         'health_score': 1.0 if health_result.is_healthy else 0.0,
                         'total_requests': adapter_stats.get('total_requests', 0),
-                        'success_rate': adapter_stats.get('success_rate', 0.0),
+                        'success_rate': adapter_stats.get('success_rate'),
                         'error_count': adapter_stats.get('error_count', 0)
                     }
 
@@ -106,10 +106,10 @@ class StatusUpdateWorker(QThread):
                         'name': source_id,
                         'status': 'error',
                         'last_update': datetime.now(),
-                        'response_time': 0.0,
+                        'response_time': None,
                         'health_score': 0.0,
-                        'total_requests': 0,
-                        'success_rate': 0.0,
+                        'total_requests': None,
+                        'success_rate': None,
                         'error_count': 1,
                         'error_message': str(e)
                     }
@@ -720,7 +720,7 @@ class DataSourceStatusWidget(QWidget):
                             try:
                                 info = source_info.get('info', {})
                                 stats = source_info.get('statistics', {})
-                                health_status = source_info.get('health_status', False)
+                                health_status = __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(source_info.get('health_status', False))
 
                                 name = info.get('name', source_id)
 
@@ -816,7 +816,8 @@ class DataSourceStatusWidget(QWidget):
         try:
             # 查找对应的行
             for row in range(self.status_table.rowCount()):
-                if self.status_table.item(row, 0) and self.status_table.item(row, 0).text() == data['name']:
+                _it=self.status_table.item(row,0)
+                if _it and (_it.data(256)==source_id or _it.text() in (source_id,data.get('name'))):
                     # 更新状态
                     health_score = data['health_score']
                     if health_score > 0.7:
@@ -832,11 +833,12 @@ class DataSourceStatusWidget(QWidget):
                     self.status_table.setItem(row, 1, status_item)
 
                     # 更新响应时间
-                    response_time = f"{data['avg_response_time']:.1f}ms"
+                    _rt = data.get('avg_response_time', data.get('response_time'))
+                    response_time = f"{_rt:.1f}ms" if isinstance(_rt,(int,float)) and _rt==_rt else "--"
                     self.status_table.setItem(row, 2, QTableWidgetItem(response_time))
 
-                    # 更新成功率
-                    success_rate = f"{data['success_rate']:.1%}"
+                    _sr = data.get('success_rate')
+                    success_rate = f"{_sr:.1%}" if isinstance(_sr,(int,float)) and _sr==_sr else "--"
                     self.status_table.setItem(row, 3, QTableWidgetItem(success_rate))
 
                     # 最后检查: 用真实请求时间, 无则未检查, 不编造 now
@@ -889,8 +891,8 @@ class DataSourceStatusWidget(QWidget):
                 error_count += metric.total_requests - int(metric.total_requests * metric.success_rate)
 
             # 计算平均值
-            avg_response_time = (total_response_time / total_requests) if total_requests > 0 else 0
-            success_rate = (total_successes / total_requests * 100) if total_requests > 0 else 0
+            avg_response_time = (total_response_time / total_requests) if total_requests > 0 else None
+            success_rate = (total_successes / total_requests * 100) if total_requests > 0 else None
 
             # 更新卡片
             self.total_sources_card.update_value(str(total_sources))
@@ -899,10 +901,10 @@ class DataSourceStatusWidget(QWidget):
                 "#6c757d" if total_sources == 0 else "#28a745" if healthy_sources == total_sources else "#ffc107"
             )
             self.total_requests_card.update_value(str(total_requests))
-            self.avg_response_time_card.update_value(f"{avg_response_time:.1f}")
+            self.avg_response_time_card.update_value(f"{avg_response_time:.1f}" if avg_response_time is not None else "--")
             self.success_rate_card.update_value(
-                f"{success_rate:.1f}",
-                "#28a745" if success_rate >= 95 else "#ffc107" if success_rate >= 80 else "#dc3545"
+                f"{success_rate:.1f}" if success_rate is not None else "--",
+                "#6c757d" if success_rate is None else "#28a745" if success_rate >= 95 else "#ffc107" if success_rate >= 80 else "#dc3545"
             )
             self.error_count_card.update_value(
                 str(error_count),
@@ -926,7 +928,7 @@ class DataSourceStatusWidget(QWidget):
                     metric = metrics.get(source_id)
 
                     # 数据源名称
-                    self.status_table.setItem(row, 0, QTableWidgetItem(plugin_info.name))
+                    _ni=QTableWidgetItem(plugin_info.name); _ni.setData(256,source_id); self.status_table.setItem(row, 0, _ni)
 
                     # 状态
                     if metric and metric.health_score > 0.7:
@@ -950,7 +952,8 @@ class DataSourceStatusWidget(QWidget):
                     self.status_table.setItem(row, 3, QTableWidgetItem(success_rate))
 
                     # 最后检查时间
-                    last_check = datetime.now().strftime("%H:%M:%S")
+                    _lrt = getattr(metric, 'last_request_time', None) if metric else None
+                    last_check = str(_lrt) if _lrt else "未检查"
                     self.status_table.setItem(row, 4, QTableWidgetItem(last_check))
 
                 except Exception as e:
@@ -1123,6 +1126,8 @@ class DataSourceStatusWidget(QWidget):
 
                 except Exception as e:
                     logger.error(f"检查数据源 {source_id} 健康状态失败: {str(e)}")
+                    if self.source_status.get(source_id)!='error':
+                        self.source_status[source_id]='error'; self.status_changed.emit(source_id,'error')
                     self.add_notification("error", f"检查数据源 {source_id} 健康状态失败: {sanitize(e)}", source_id)
 
         except Exception as e:

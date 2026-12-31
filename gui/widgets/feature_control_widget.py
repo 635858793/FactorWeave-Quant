@@ -182,7 +182,7 @@ class FeatureConfigDialog(QDialog):
 
     def get_config_updates(self) -> Dict[str, Any]:
         """获取配置更新"""
-        return self.config_updates
+        import copy as _c; return _c.deepcopy(self.config_updates)
 
 
 class FeatureControlWidget(QWidget):

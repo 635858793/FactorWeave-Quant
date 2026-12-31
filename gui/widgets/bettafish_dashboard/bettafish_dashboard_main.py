@@ -207,7 +207,7 @@ class BettaFishDashboard(QWidget):
         self.system_status_label = QLabel("● 系统状态：检查中...")
         self.system_status_label.setStyleSheet("color: gray; font-weight: bold;")
 
-        self.last_update_label = QLabel(f"\u6700\u540e\u66f4\u65b0\uff1a{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+        self.last_update_label = QLabel("最后更新：尚未更新")
 
         self.data_source_label = QLabel("● 数据源：检查中...")
         self.data_source_label.setStyleSheet("color: gray; font-weight: bold;")

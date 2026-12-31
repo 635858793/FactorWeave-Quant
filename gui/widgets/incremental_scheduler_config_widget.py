@@ -417,9 +417,9 @@ class IncrementalSchedulerConfigWidget(QWidget):
                 symbols_count = task.get('symbols_count', 0)
                 self.task_table.setItem(row, 3, QTableWidgetItem(str(symbols_count)))
                 
-                status_text = "启用" if task.get('enabled', False) else "禁用"
+                status_text = "启用" if __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(task.get('enabled', False),default=False) else "禁用"
                 status_item = QTableWidgetItem(status_text)
-                if task.get('enabled', False):
+                if __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(task.get('enabled', False),default=False):
                     status_item.setForeground(QColor("#27ae60"))
                 else:
                     status_item.setForeground(QColor("#e74c3c"))
@@ -592,7 +592,7 @@ class IncrementalSchedulerConfigWidget(QWidget):
         if task_id and self.scheduler:
             try:
                 task = self.tasks.get(task_id, {})
-                current_enabled = task.get('enabled', False)
+                current_enabled = __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(task.get('enabled', False),default=False)
                 
                 if current_enabled:
                     ok = self.scheduler.disable_task(task_id)
@@ -624,7 +624,10 @@ class IncrementalTaskDialog(QDialog):
         self.existing_task: Optional[Dict[str, Any]] = None
         
         if task_id and scheduler:
-            tasks = scheduler.get_all_tasks()
+            try:
+                tasks = scheduler.get_all_tasks()
+            except Exception as e:
+                logger.error(f"加载已有任务失败: {e}"); tasks = []
             for task in tasks:
                 if task.get('task_id') == task_id:
                     self.existing_task = task
@@ -735,7 +738,7 @@ class IncrementalTaskDialog(QDialog):
             
             self.incremental_days_spin.setValue(self.existing_task.get('incremental_days', 7))
             self.gap_threshold_spin.setValue(self.existing_task.get('gap_threshold', 30))
-            self.enabled_cb.setChecked(self.existing_task.get('enabled', True))
+            self.enabled_cb.setChecked((self.existing_task.get('enabled') is True or (isinstance(self.existing_task.get('enabled'),(int,float)) and not isinstance(self.existing_task.get('enabled'),bool) and self.existing_task.get('enabled')==1) or (isinstance(self.existing_task.get('enabled'),str) and self.existing_task.get('enabled').strip().lower() in ('true','1'))))
     
     def _on_accept(self):
         """确认保存"""

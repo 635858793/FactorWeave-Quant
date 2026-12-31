@@ -395,7 +395,7 @@ class CacheStatsWorker(QRunnable):
         Returns:
             缓存统计数据
         """
-        return self.stats_data
+        import copy as _c; return _c.deepcopy(self.stats_data)
 
     def cancel(self):
         """取消请求"""

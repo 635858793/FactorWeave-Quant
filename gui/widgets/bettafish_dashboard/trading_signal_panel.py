@@ -87,8 +87,8 @@ class TradingSignalPanel(QWidget):
         title_layout.addWidget(title_label)
         
         # 状态指示器
-        self.status_label = QLabel("● 实时监控")
-        self.status_label.setStyleSheet("color: green; font-weight: bold;")
+        self.status_label = QLabel("● 未连接")
+        self.status_label.setStyleSheet("color: gray; font-weight: bold;")
         title_layout.addWidget(self.status_label)
         
         layout.addWidget(title_frame)
@@ -193,9 +193,9 @@ class TradingSignalPanel(QWidget):
         success_group = QGroupBox("信号占比统计")
         success_layout = QGridLayout(success_group)
         
-        self.success_rate_label = QLabel("0.0%")
-        self.accuracy_label = QLabel("0.0%")
-        self.profit_rate_label = QLabel("0.0%")
+        self.success_rate_label = QLabel("暂无数据")
+        self.accuracy_label = QLabel("暂无数据")
+        self.profit_rate_label = QLabel("暂无数据")
         
         success_layout.addWidget(QLabel("已确认占比:"), 0, 0)
         success_layout.addWidget(self.success_rate_label, 0, 1)
@@ -247,16 +247,35 @@ class TradingSignalPanel(QWidget):
             self._signals_data = []
 
     def _update_signals(self):
-        """更新信号数据"""
+        """更新信号数据: 失败/空不保留旧数据冒充实时(迭代72)"""
         try:
             if self._bettafish_agent and hasattr(self._bettafish_agent, 'get_trading_signals'):
                 agent_signals = self._bettafish_agent.get_trading_signals()
-                if agent_signals:
-                    self._signals_data = agent_signals
-
+                self._signals_data = agent_signals or []
+                self._last_refresh_error = None
+                self._data_stale = False
+                if hasattr(self, 'status_label'):
+                    self.status_label.setText("● 实时监控" if agent_signals else "● 暂无数据")
+                    self.status_label.setStyleSheet(
+                        "color: green; font-weight: bold;" if agent_signals
+                        else "color: orange; font-weight: bold;")
+            else:
+                self._signals_data = []
+                self._data_stale = True
+                self._last_refresh_error = 'agent_not_connected'
+                if hasattr(self, 'status_label'):
+                    self.status_label.setText("● 未连接")
+                    self.status_label.setStyleSheet("color: gray; font-weight: bold;")
             self._update_display()
         except Exception as e:
             logger.error(f"更新信号数据失败: {e}")
+            self._signals_data = []
+            self._data_stale = True
+            self._last_refresh_error = str(e)
+            if hasattr(self, 'status_label'):
+                self.status_label.setText("● 刷新失败")
+                self.status_label.setStyleSheet("color: red; font-weight: bold;")
+            self._update_display()
 
     def _update_display(self):
         """更新显示"""
@@ -390,7 +409,7 @@ class TradingSignalPanel(QWidget):
 
     def get_signals_data(self) -> List[Dict[str, Any]]:
         """获取信号数据"""
-        return self._signals_data
+        return __import__('copy').deepcopy(self._signals_data)
 
     def closeEvent(self, event):
         """关闭事件"""

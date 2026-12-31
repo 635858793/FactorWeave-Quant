@@ -121,6 +121,8 @@ class ZoomMixin:
         if x1 > x0:
             # 左→右：放大
             self._zoom_history.append(self.price_ax.get_xlim())
+            if len(self._zoom_history) > 100:
+                del self._zoom_history[:-100]
             self.price_ax.set_xlim(x0, x1)
             # 新增：缩放后纵向自适应（不超出边界，自动居中）
             ymin = getattr(self, '_ymin', None)
@@ -217,6 +219,8 @@ class ZoomMixin:
         left = xdata - (xdata - cur_xlim[0]) * scale_factor
         right = xdata + (cur_xlim[1] - xdata) * scale_factor
         self._zoom_history.append(cur_xlim)
+        if len(self._zoom_history) > 100:
+            del self._zoom_history[:-100]
         self.price_ax.set_xlim(left, right)
         self._limit_xlim()
         self.canvas.draw_idle()

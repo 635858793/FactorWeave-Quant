@@ -109,10 +109,12 @@ class LoguruLogWidget(QWidget):
         def qt_sink(message):
             """Qt专用sink函数"""
             if _self._processing:
+                _self.dropped_log_count = getattr(_self, 'dropped_log_count', 0) + 1
                 return
             _self._processing = True
             try:
                 if _self.is_paused:
+                    _self.dropped_log_count = getattr(_self, 'dropped_log_count', 0) + 1
                     return
                     
                 record = message.record
@@ -184,8 +186,9 @@ class LoguruLogWidget(QWidget):
             # 获取过滤后的日志
             filtered_logs = []
             for log_entry in self.all_logs:
-                # 级别过滤
-                if level_filter != "全部" and log_entry['level'] != level_filter:
+                # 级别过滤:选INFO含WARNING/ERROR(层级而非精确匹配藏错误)
+                _rank = {'DEBUG': 10, 'INFO': 20, 'SUCCESS': 25, 'WARNING': 30, 'ERROR': 40, 'CRITICAL': 50}
+                if level_filter != "全部" and _rank.get(log_entry['level'], 20) < _rank.get(level_filter, 0):
                     continue
                 
                 # 文本搜索
@@ -194,8 +197,11 @@ class LoguruLogWidget(QWidget):
                 
                 filtered_logs.append(log_entry)
             
-            # 生成HTML内容
+            # 生成HTML内容(暂停/重入丢弃数明示)
             html_content = self.generate_html_content(filtered_logs)
+            _dropped = getattr(self, 'dropped_log_count', 0)
+            if _dropped:
+                html_content = f'<div style="color:#ffaa00">暂停/重入期间丢弃 {_dropped} 条日志(未记录)</div>' + html_content
             
             # 保存滚动位置
             scrollbar = self.log_display.verticalScrollBar()
@@ -312,6 +318,7 @@ class LoguruLogWidget(QWidget):
     def export_as_text(self, file_path):
         """导出为文本格式"""
         with open(file_path, 'w', encoding='utf-8') as f:
+            f.write(f"# 全量导出(忽略当前过滤);暂停/重入丢弃 {getattr(self,'dropped_log_count',0)} 条未记录\n")
             for log_entry in self.all_logs:
                 f.write(f"[{log_entry['formatted_time']}] [{log_entry['level']}] {log_entry['message']}\n")
 

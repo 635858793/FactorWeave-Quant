@@ -313,11 +313,17 @@ class SentimentMonitorPanel(QWidget):
     def _update_sentiment_data(self):
         """更新舆情数据"""
         try:
+            _fresh = False
             if self._bettafish_agent and hasattr(self._bettafish_agent, 'get_sentiment_analysis'):
                 sentiment_data = self._bettafish_agent.get_sentiment_analysis()
                 if sentiment_data:
-                    self._sentiment_data.update(sentiment_data)
+                    self._sentiment_data = dict(sentiment_data)
                     self._sentiment_data['_data_loaded'] = True
+                    _fresh = True
+                else:
+                    self._sentiment_data = {'_data_loaded': False}
+            else:
+                self._sentiment_data = {'_data_loaded': False}
 
             self._update_gauges()
 
@@ -328,10 +334,14 @@ class SentimentMonitorPanel(QWidget):
 
             self._check_sentiment_alerts()
 
-            self.sentiment_update.emit(self._sentiment_data)
-
+            self._data_stale = not _fresh
+            self._last_refresh_error = None if _fresh else 'no_sentiment_data'
+            if _fresh:
+                self.sentiment_update.emit(self._sentiment_data)
         except Exception as e:
             logger.error(f"更新舆情数据失败: {e}")
+            self._sentiment_data = {'_data_loaded': False}
+            self._data_stale = True; self._last_refresh_error = str(e)
 
     def _update_gauges(self):
         """更新舆情仪表盘"""

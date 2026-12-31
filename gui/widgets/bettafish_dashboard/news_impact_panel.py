@@ -224,10 +224,10 @@ class NewsImpactPanel(QWidget):
         # 统计指标
         self.impact_stats = {
             'total_news': QLabel("0"),
-            'positive_impact': QLabel("0%"),
-            'negative_impact': QLabel("0%"),
-            'neutral_impact': QLabel("0%"),
-            'avg_impact_time': QLabel("0分钟")
+            'positive_impact': QLabel("暂无数据"),
+            'negative_impact': QLabel("暂无数据"),
+            'neutral_impact': QLabel("暂无数据"),
+            'avg_impact_time': QLabel("暂无数据")
         }
         
         # 添加统计标签
@@ -307,11 +307,16 @@ class NewsImpactPanel(QWidget):
         """更新新闻数据"""
         try:
             # 从BettaFish Agent获取新闻数据
+            _fresh = False
             if self._bettafish_agent:
-                # 模拟从Agent获取数据（实际实现中应调用Agent的方法）
                 news_data = self._bettafish_agent.get_news_analysis()
                 if news_data:
-                    self._news_data.update(news_data)
+                    self._news_data = dict(news_data)  # 替换不合并旧键
+                    _fresh = True
+                else:
+                    self._news_data = {}
+            else:
+                self._news_data = {}
             
             # 更新最新新闻列表
             self._update_recent_news()
@@ -333,11 +338,14 @@ class NewsImpactPanel(QWidget):
             # 检查新闻告警
             self._check_news_alerts()
             
-            # 发出更新信号
-            self.news_update.emit(self._news_data)
-            
+            self._data_stale = not _fresh
+            self._last_refresh_error = None if _fresh else 'no_news_data'
+            if _fresh:
+                self.news_update.emit(self._news_data)
         except Exception as e:
             logger.error(f"更新新闻数据失败: {e}")
+            self._news_data = {}
+            self._data_stale = True; self._last_refresh_error = str(e)
 
     def _update_recent_news(self):
         """更新最新新闻列表"""
