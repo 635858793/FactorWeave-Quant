@@ -5,6 +5,7 @@
 """
 
 import numpy as np
+import math
 from datetime import datetime
 from typing import Dict, Any, List, Optional, Tuple
 from dataclasses import dataclass
@@ -514,15 +515,15 @@ class ModelSelectionStrategy:
     
     def _normalize_score(self, score: float) -> float:
         """标准化评分"""
-        return max(0, min(1, score))
+        return max(0, min(1, score)) if math.isfinite(score) else 0.0
     
     def _calculate_speed_score(self, model_type: str, criteria: SelectionCriteria) -> float:
         """计算速度评分"""
         # 基于模型类型和延迟要求的评分
         latency = self._estimate_latency(model_type)
         
-        if criteria.latency_requirement <= 0:
-            return 1.0
+        if not math.isfinite(criteria.latency_requirement) or criteria.latency_requirement <= 0:
+            return 0.0  # NaN延迟要求不钳满分
         
         speed_ratio = criteria.latency_requirement / max(latency, 1)
         return min(1.0, speed_ratio)

@@ -117,6 +117,8 @@ class QueryParams:
     end_date: Optional[datetime] = None
     count: Optional[int] = None
     asset_type: Optional['AssetType'] = None
+    adjustment: Optional[str] = None  # none/qfq/hfq;此前无此字段,缓存键贴标签但取数不传(错价缓存)
+    data_source: Optional[str] = None
     _validation_errors: list = None
 
     def __post_init__(self):
@@ -142,6 +144,13 @@ class QueryParams:
         valid_periods = [p.value for p in Period]
         if self.period not in valid_periods:
             self._validation_errors.append(f"无效的周期参数: '{original_period}' -> '{self.period}'")
+            return False
+
+        if self.adjustment is not None and self.adjustment not in ('none', 'qfq', 'hfq'):
+            self._validation_errors.append(f"无效的复权类型: {self.adjustment}")
+            return False
+        if self.data_source is not None and (not isinstance(self.data_source, str) or not self.data_source.strip()):
+            self._validation_errors.append(f"无效的数据源: {self.data_source!r}")
             return False
 
         if self.asset_type is not None:

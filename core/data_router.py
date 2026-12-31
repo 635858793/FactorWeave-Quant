@@ -302,6 +302,7 @@ class DataRouter:
         """注册数据源"""
         with self._router_lock:
             self._data_sources[source_info.source] = source_info
+            self._route_cache.clear()  # 源变更失效路由缓存,禁用源不继续被选
 
         logger.info(f"注册数据源: {source_info.source.value}")
 
@@ -310,6 +311,7 @@ class DataRouter:
         with self._router_lock:
             if source in self._data_sources:
                 del self._data_sources[source]
+                self._route_cache.clear()
                 logger.info(f"注销数据源: {source.value}")
 
     def update_source_health(self, source: DataSource, is_available: bool,
@@ -343,6 +345,7 @@ class DataRouter:
                     else alpha * new_success_rate + (1 - alpha) * source_info.success_rate
                 )
                 source_info.health_samples += 1
+            self._route_cache.clear()
 
         logger.debug(f"更新数据源健康状态: {source.value}, 可用: {is_available}")
 
@@ -432,7 +435,8 @@ class DataRouter:
             return False
 
         created_at = datetime.fromisoformat(result.metadata['created_at'])
-        return (datetime.now() - created_at).total_seconds() < ttl_seconds
+        _age = (datetime.now() - created_at).total_seconds()
+        return -60 <= _age < ttl_seconds  # 未来时间戳负年龄不得永生新鲜(容忍60s时钟偏差)
 
     def _filter_candidate_sources(self, asset_type: AssetType,
                                   data_type: DataType) -> List[DataSource]:

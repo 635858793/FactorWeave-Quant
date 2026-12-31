@@ -9,15 +9,35 @@ import pandas as pd
 from abc import ABC, abstractmethod
 from typing import Dict, Any, List, Optional, Union, Tuple
 import asyncio
+import copy as _copy
+import time as _time
 from datetime import datetime
 from dataclasses import dataclass
 
 # 导入必要的数据模型
 from .models import StockInfo, KlineData, MarketData, QueryParams
+from core.cache_freshness import is_fresh_ts
 
 
 # 废弃的DataManager类已删除，功能已集成到UnifiedDataManager
 # 请使用: from core.services.unified_data_manager import UnifiedDataManager
+
+
+
+def _valid_market_dict(d):
+    """指数行情核心字段缺失/非有限/非正不得编0价盖now。"""
+    import math as _m
+    if not isinstance(d, dict) or not d.get('date'):
+        return False
+    for _k in ('open','high','low','close'):
+        _v = d.get(_k)
+        if not isinstance(_v,(int,float)) or isinstance(_v,bool) or not _m.isfinite(_v) or _v <= 0:
+            return False
+    for _k in ('volume','amount'):
+        _v = d.get(_k)
+        if _v is not None and (not isinstance(_v,(int,float)) or isinstance(_v,bool) or not _m.isfinite(_v) or _v < 0):
+            return False
+    return True
 
 
 class BaseRepository(ABC):
@@ -89,8 +109,12 @@ class StockRepository(BaseRepository):
         """获取股票基本信息"""
         try:
             # 先检查缓存
-            if stock_code in self._stock_cache:
-                return self._stock_cache[stock_code]
+            _hit = self._stock_cache.get(stock_code)
+            if _hit is not None:
+                _info, _ts = _hit if isinstance(_hit, tuple) else (_hit, 0)
+                if is_fresh_ts(_ts, 900):  # 估值/市值15分钟TTL,不陈旧冒充新鲜
+                    return _copy.deepcopy(_info)
+                del self._stock_cache[stock_code]
 
             if not self.is_connected():
                 self.connect()
@@ -124,8 +148,9 @@ class StockRepository(BaseRepository):
             )
 
             # 缓存结果
-            self._stock_cache[stock_code] = stock_info
-            return stock_info
+            while len(self._stock_cache) >= getattr(self,'_MAX_CACHE_SIZE',5000): self._stock_cache.pop(next(iter(self._stock_cache)),None)
+            self._stock_cache[stock_code] = (stock_info, _time.time())
+            return _copy.deepcopy(stock_info)
 
         except Exception as e:
             self.logger.error(
@@ -286,7 +311,15 @@ class StockRepository(BaseRepository):
             try:
                 raw = get_list_fn(keyword=keyword_lower)
                 if raw is not None and (not hasattr(raw, 'empty') or not raw.empty):
-                    return self._normalize_to_records(raw)
+                    # 上游可能忽略keyword返全量:后过滤,不拿全池冒充搜索结果
+                    recs = self._normalize_to_records(raw)
+                    def _hit(r):
+                        if hasattr(r, 'get'):
+                            c = r.get('code', '') or r.get('symbol', ''); n = r.get('name', '')
+                        else:
+                            c = getattr(r, 'code', ''); n = getattr(r, 'name', '')
+                        return keyword_lower in str(c).lower() or keyword_lower in str(n).lower()
+                    return [r for r in recs if _hit(r)]
             except TypeError:
                 pass
 
@@ -355,7 +388,15 @@ class StockRepository(BaseRepository):
                     return raw_all
                 if 'market' in raw_all.columns:
                     return raw_all[raw_all['market'].astype(str).str.lower() == market_lower]
-                return raw_all
+                # 无 market 列不得原样返回全池冒充已过滤: 按代码前缀推导
+                _code_col = 'code' if 'code' in raw_all.columns else ('symbol' if 'symbol' in raw_all.columns else None)
+                if _code_col is None:
+                    self.last_stock_list_error = 'market_filter_unapplied:no_market_or_code_column'
+                    return raw_all.iloc[0:0]
+                from core.quant_rules import infer_market as _infer
+                _mask = raw_all[_code_col].map(
+                    lambda c: (_infer(str(c)) or '').lower() == market_lower)
+                return raw_all[_mask]
             if isinstance(raw_all, list) and len(raw_all) > 500:
                 records = []
                 for item in raw_all:
@@ -398,10 +439,13 @@ class StockRepository(BaseRepository):
             if not self.data_manager.update_stock(stock_code, data):
                 return False
             if stock_code in self._stock_cache:
-                cached = self._stock_cache[stock_code]
+                _c = self._stock_cache[stock_code]
+                cached = _c[0] if isinstance(_c, tuple) else _c
                 for key, value in data.items():
                     if hasattr(cached, key):
                         setattr(cached, key, value)
+                while len(self._stock_cache) >= getattr(self,'_MAX_CACHE_SIZE',5000) and stock_code not in self._stock_cache: self._stock_cache.pop(next(iter(self._stock_cache)),None)
+                self._stock_cache[stock_code] = (cached, _time.time())
             return True
 
         except Exception as e:
@@ -498,10 +542,11 @@ class StockRepository(BaseRepository):
                                     if x.industry and il in x.industry.lower()]
                         if filtered:
                             return filtered
-                        # 上游确按行业过滤但 industry 字段为空时保留原结果
+                        # industry全空无法证明上游真过滤,全池不得冒充行业结果;落到全量后过滤
                         if all(not x.industry for x in converted):
-                            return converted
-                        return filtered
+                            self.last_industry_error = 'industry_unverifiable'
+                        else:
+                            return filtered
                 except TypeError:
                     pass
 
@@ -510,6 +555,7 @@ class StockRepository(BaseRepository):
             return [s for s in all_stocks if s.industry and industry_lower in s.industry.lower()]
 
         except Exception as e:
+            self.last_industry_error = str(e)
             self.logger.error(f"按行业获取股票失败: {e}")
             return []
 
@@ -521,6 +567,7 @@ class StockRepository(BaseRepository):
             elif isinstance(raw, list):
                 items = raw
             else:
+                self.last_convert_error = f'未知股票列表类型: {type(raw).__name__}'
                 return []
 
             stock_list = []
@@ -543,8 +590,10 @@ class StockRepository(BaseRepository):
                         industry=getattr(item, 'industry', None),
                         sector=getattr(item, 'sector', None)
                     ))
+            self.last_convert_error = None
             return stock_list
-        except Exception:
+        except Exception as e:
+            self.last_convert_error = str(e)
             return []
 
     def get_stocks_by_market(self, market: str) -> List[StockInfo]:
@@ -568,6 +617,7 @@ class KlineRepository(BaseRepository):
         self._cache = {}  # 本地回退缓存
         self._unified_cache = None
         self._cache_namespace = 'kline_repository'
+        self._connected_state = False
         self._init_unified_cache()
 
     def _init_unified_cache(self) -> None:
@@ -604,13 +654,19 @@ class KlineRepository(BaseRepository):
                         except Exception as dm_e:
                             self.logger.warning(f" 无法创建备用统一数据管理器: {dm_e}")
 
+                    self._connected_state = True
                     return True
                 except Exception as e:
                     self.logger.warning(f" 无法获取AssetService，降级到传统模式: {e}")
 
-            # 如果AssetService可用，优先使用
-            if self.asset_service is not None:
+            # 如果AssetService可用，优先使用(须真TET接口,通用data_manager不冒充)
+            if self.asset_service is not None and callable(
+                    getattr(self.asset_service, 'get_historical_data', None)):
+                self._connected_state = True
                 return True
+            if self.asset_service is not None:
+                self.logger.warning("asset_service无get_historical_data,非TET接口不算连接")
+                self.asset_service = None
 
             # 降级到统一数据管理器
             if self.data_manager is None:
@@ -625,21 +681,34 @@ class KlineRepository(BaseRepository):
                     self.logger.error(f" 创建DataManager失败: {dm_e}")
                     # fallback 空管理器不算真连接(与 MarketRepository 一致, 批次10)
                     self._create_fallback_data_manager()
+                    self._connected_state = False
                     return False
 
-            return True
+            self._connected_state = not isinstance(
+                self.data_manager, (FallbackDataManager, MinimalDataManager))
+            return self._connected_state
         except Exception as e:
             self.logger.error(f"Failed to connect kline repository: {e}")
             self._create_fallback_data_manager()
+            self._connected_state = False
             return False
 
     def disconnect(self) -> int:
-        """断开连接:清统一命名空间实际键+本地,返清除数,失败-1"""
-        return self.clear_cache()
+        """断开连接:清缓存+清连接态,返清除数,失败-1"""
+        _r = self.clear_cache()
+        if not (isinstance(_r, (int, float)) and _r < 0):
+            self._connected_state = False
+        return _r
 
     def is_connected(self) -> bool:
-        """检查连接状态（TET模式优先）"""
-        return self.asset_service is not None or self.data_manager is not None
+        """显式连接态:fallback/minimal降级管理器不算连接"""
+        if not getattr(self, '_connected_state', False):
+            return False
+        if self.asset_service is not None and callable(
+                getattr(self.asset_service, 'get_historical_data', None)):
+            return True
+        return self.data_manager is not None and not isinstance(
+            self.data_manager, (FallbackDataManager, MinimalDataManager))
 
     def _create_fallback_data_manager(self) -> None:
         """创建备用数据管理器"""
@@ -677,7 +746,7 @@ class KlineRepository(BaseRepository):
             asset_type = params.asset_type if params.asset_type is not None else AssetType.STOCK_A
 
             # 生成缓存键（包含资产类型）
-            cache_key = f"{asset_type.value}_{params.stock_code}_{params.period}_{params.start_date}_{params.end_date}_{params.count}"
+            cache_key = f"{asset_type.value}_{params.stock_code}_{params.period}_{params.start_date}_{params.end_date}_{params.count}_{getattr(params,'adjustment',None)}_{getattr(params,'data_source',None)}"
 
             # 检查缓存
             if getattr(self, '_unified_cache', None) is not None:
@@ -686,7 +755,9 @@ class KlineRepository(BaseRepository):
                 cached_data = None
             if cached_data is not None:
                 _cdf = getattr(cached_data, 'data', None)
+                _ca = getattr(_cdf,'attrs',{}) or {} if _cdf is not None else {}
                 if _cdf is not None and not getattr(_cdf, 'empty', True) \
+                        and not (_ca.get('partial') or _ca.get('degraded') or _ca.get('is_degraded') or _ca.get('stale') or _ca.get('error') or _ca.get('complete') is False) \
                         and self._kline_df_quality_ok(_cdf):
                     self.logger.debug(f"缓存命中: {params.stock_code} ({asset_type.value})")
                     return cached_data
@@ -709,7 +780,9 @@ class KlineRepository(BaseRepository):
                         start_date=params.start_date,
                         end_date=params.end_date,
                         count=params.count,
-                        period=params.period
+                        period=params.period,
+                        provider=getattr(params, 'data_source', None),
+                        adjustment=getattr(params, 'adjustment', None),
                     )
 
                     if kline_df is not None and not kline_df.empty:
@@ -722,6 +795,11 @@ class KlineRepository(BaseRepository):
                     kline_df = None
 
             # 如果TET模式失败，降级到传统DataManager
+            if (kline_df is None or (hasattr(kline_df, 'empty') and kline_df.empty)) \
+                    and getattr(params, 'data_source', None):
+                # 指定数据源未取到不得静默换源交付并按指定源缓存
+                self.logger.error(f"指定数据源取数失败拒绝换源: {params.stock_code} source={params.data_source}")
+                return None
             if kline_df is None or (hasattr(kline_df, 'empty') and kline_df.empty):
                 self.logger.info(f"降级到传统模式: {params.stock_code} ({asset_type.value})")
 
@@ -755,11 +833,16 @@ class KlineRepository(BaseRepository):
                         params.stock_code,
                         params.period,
                         params.count or 365,
-                        asset_type=asset_type  # 传递资产类型
+                        asset_type=asset_type,  # 传递资产类型
+                        adjustment=getattr(params, 'adjustment', None),
                     )
                     if kline_df is not None:
                         self.logger.info(f"传统模式获取成功: {params.stock_code} ({asset_type.value}) | 数据源: DataManager | 记录数: {len(kline_df)}")
                 except TypeError:
+                    if getattr(params, 'adjustment', None) not in (None, 'none'):
+                        # 指定复权而实现不支持:拒绝拿未复权价冒充并缓存
+                        self.logger.error(f"取数实现不支持复权参数拒绝交付: {params.stock_code} adjustment={params.adjustment}")
+                        return None
                     # 某些旧实现可能不支持asset_type参数，降级到仅传递基本参数
                     try:
                         kline_df = dm_get_kdata(
@@ -776,6 +859,49 @@ class KlineRepository(BaseRepository):
             if kline_df is None or getattr(kline_df, 'empty', True):
                 return None
 
+            # 交付/缓存前校验标的/周期/复权与请求一致,错票错周期错复权不贴请求标签
+            _sym_col = next((c for c in ('symbol', 'code', 'stock_code') if c in kline_df.columns), None)
+            if _sym_col is not None:
+                _syms = {str(v).strip().split('.')[0].split('_')[0] for v in kline_df[_sym_col].dropna().unique()}
+                if _syms and _syms != {str(params.stock_code).strip().split('.')[0].split('_')[0]}:
+                    self.logger.error(f"K线标的不一致拒绝交付: 请求{params.stock_code} 实际{_syms}")
+                    return None
+            _per_col = next((c for c in ('period', 'frequency', 'freq') if c in kline_df.columns), None)
+            if _per_col is not None:
+                from core.plugin_types import Period as _Period
+                _pers = {_Period.normalize(str(v).strip()) for v in kline_df[_per_col].dropna().unique() if str(v).strip()}
+                if _pers and _Period.normalize(str(params.period)) not in _pers:
+                    self.logger.error(f"K线周期不一致拒绝交付: 请求{params.period} 实际{_pers}")
+                    return None
+            _req_adj = getattr(params, 'adjustment', None)
+            if _req_adj is not None and 'adj_type' in kline_df.columns:
+                _adjs = {str(v).strip().lower() or 'none' for v in kline_df['adj_type'].dropna().unique()}
+                if _adjs and _adjs != {_req_adj}:
+                    self.logger.error(f"K线复权口径不一致拒绝交付: 请求{_req_adj} 实际{_adjs}")
+                    return None
+
+            # 回退路径不传日期范围(迭代72): 交付/缓存前按请求范围过滤校验,
+            # 范围外数据不得按范围键缓存冒充请求区间
+            if params.start_date or params.end_date:
+                _col = next((c for c in ('datetime','date','trade_date','time')
+                             if c in kline_df.columns), None)
+                if _col is None:
+                    self.logger.error(f"K线无日期列无法校验范围,拒绝交付: {params.stock_code}")
+                    return None
+                import pandas as _pd
+                _dates = _pd.to_datetime(kline_df[_col], errors='coerce')
+                _mask = _dates.notna()
+                if params.start_date:
+                    _mask &= _dates >= _pd.to_datetime(params.start_date)
+                if params.end_date:
+                    _mask &= _dates <= _pd.to_datetime(params.end_date) + _pd.Timedelta(days=1) - _pd.Timedelta(seconds=1)
+                kline_df = kline_df[_mask].copy()
+                if kline_df.empty:
+                    self.logger.warning(f"K线过滤后不在请求范围: {params.stock_code}")
+                    return None
+            if params.count and len(kline_df) > params.count:
+                kline_df = kline_df.tail(params.count).copy()
+
             # 转换为KlineData对象
             kline_data = KlineData(
                 stock_code=params.stock_code,
@@ -786,8 +912,14 @@ class KlineRepository(BaseRepository):
                 count=params.count
             )
 
-            # 缓存结果
-            if getattr(self, '_unified_cache', None) is not None:
+            # 缓存结果:partial/degraded/stale/error/数量不足不入正缓存
+            _ka = getattr(kline_df,'attrs',{}) or {}
+            _short = bool(params.count and len(kline_df) < params.count and not (params.start_date or params.end_date))
+            if _short:
+                kline_df.attrs['partial'] = True
+            if getattr(self, '_unified_cache', None) is not None and not (
+                    _ka.get('partial') or _ka.get('degraded') or _ka.get('is_degraded')
+                    or _ka.get('stale') or _ka.get('error') or _ka.get('complete') is False or _short):
                 from datetime import timedelta
                 self._unified_cache.set(cache_key, kline_data, ttl=timedelta(minutes=5), namespace=getattr(self, '_cache_namespace', 'kline_repository'))
             return kline_data
@@ -814,10 +946,15 @@ class KlineRepository(BaseRepository):
                     self.last_latest_price_error = _df.attrs.get('error') or 'stale'
                     return None
                 _price = float(_df.iloc[-1]['close'])
-                if not (_price > 0):
+                import math as _math
+                if not (_math.isfinite(_price) and _price > 0):
+                    self.last_latest_price_error = 'non_finite_price'
                     return None
                 # 无戳时按日期列做4天年龄门,旧收盘不冒充最新价
                 _col = 'datetime' if 'datetime' in _df.columns else ('date' if 'date' in _df.columns else None)
+                if _col is None:
+                    self.last_latest_price_error = 'no_date_column'  # 无日期无法验新鲜度,陈旧收盘不冒充最新价
+                    return None
                 if _col:
                     import pandas as _pd
                     _age = (_pd.Timestamp.now() - _pd.to_datetime(_df[_col]).max()).total_seconds()/86400
@@ -840,44 +977,25 @@ class KlineRepository(BaseRepository):
                 self.logger.error("股票代码和周期不能为空")
                 return False
 
-            # 真键 {asset}_{code}_{period}_{start}_{end}_{count}:扫实际键匹配,不猜default_
+            # 落盘前先质检(迭代72: 此前先落盘后质检,坏数据已持久化;
+            # 且同一份数据灌所有范围缓存,范围元数据与内容错配)
+            if data is None or getattr(data, 'empty', True) \
+                    or not self._kline_df_quality_ok(data):
+                self.logger.warning(f"K线更新质量门未过,拒绝落盘: {stock_code}")
+                return False
+            if not hasattr(self.data_manager, 'update_kline') \
+                    or not self.data_manager.update_kline(stock_code, period, data):
+                self.logger.warning(f"K线落库无回执,拒绝报更新成功: {stock_code}")
+                return False
+            # 匹配缓存直接失效,下次按各自范围重拉,不整表替换
             _keys = [k for k in self._actual_cache_keys()
                      if f"_{stock_code}_{period}_" in k]
-            if _keys:
-                # 缓存注入不落库不得报更新成功
-                if not hasattr(self.data_manager, 'update_kline') or not self.data_manager.update_kline(stock_code, period, data):
-                    self.logger.warning(f"K线落库无回执,拒绝只改缓存报成功: {stock_code}")
+            for _k in _keys:
+                if not self._delete_cache_key(_k):
+                    self.logger.error(f"K线缓存失效失败: {_k}")
                     return False
-                if data is None or getattr(data, 'empty', True) \
-                        or not self._kline_df_quality_ok(data):
-                    self.logger.warning(f"K线更新质量门未过,拒绝注入缓存: {stock_code}")
-                    return False
-                for _k in _keys:
-                    _existing = None
-                    uc = getattr(self, '_unified_cache', None)
-                    if uc is not None:
-                        _existing = uc.get(_k, namespace=getattr(self, '_cache_namespace', 'kline_repository'))
-                    if _existing is None:
-                        _existing = self._cache.get(_k)
-                    if _existing is None:
-                        return False
-                    _existing.data = data
-                    if uc is not None:
-                        from datetime import timedelta as _td
-                        if not uc.set(_k, _existing, ttl=_td(minutes=5),
-                                      namespace=getattr(self, '_cache_namespace', 'kline_repository')):
-                            self.logger.error(f"K线缓存更新写入失败: {_k}")
-                            return False
-                    else:
-                        self._cache[_k] = _existing
-                self.logger.debug(f"K线数据已更新（缓存{len(_keys)}键）: {stock_code} {period}")
-                return True
-
-            if hasattr(self.data_manager, 'update_kline'):
-                return self.data_manager.update_kline(stock_code, period, data)
-            else:
-                self.logger.warning("数据管理器不支持update_kline方法")
-                return False
+            self.logger.debug(f"K线数据已更新（失效缓存{len(_keys)}键）: {stock_code} {period}")
+            return True
 
         except Exception as e:
             self.logger.error(f"更新K线数据失败: {e}")
@@ -1071,7 +1189,21 @@ class MarketRepository(BaseRepository):
             # 从数据管理器获取市场数据
             market_dict = self.data_manager.get_market_data(index_code, date)
             if not market_dict:
+                self.last_market_data_error = 'empty'
                 return None
+            if not _valid_market_dict(market_dict) or market_dict.get('volume') is None or market_dict.get('amount') is None:
+                self.last_market_data_error = 'invalid_fields'
+                self.logger.error(f"指数行情字段缺失/非法,拒绝编0价: {index_code}")
+                return None
+            if market_dict.get('index_code') and str(market_dict['index_code']) != str(index_code):
+                self.last_market_data_error='index_code_mismatch'; return None
+            try:
+                _d=market_dict['date']; _d=_d if isinstance(_d,datetime) else datetime.fromisoformat(str(_d))
+                if (_d.replace(tzinfo=None)-datetime.now()).total_seconds() > 86400:
+                    self.last_market_data_error='future_date'; return None
+            except Exception:
+                self.last_market_data_error='invalid_date'; return None
+            self.last_market_data_error = None
 
             # 转换为MarketData对象
             market_data = MarketData(
@@ -1091,6 +1223,7 @@ class MarketRepository(BaseRepository):
             return market_data
 
         except Exception as e:
+            self.last_market_data_error = str(e)
             self.logger.error(
                 f"Failed to get market data for {index_code}: {e}")
             return None
@@ -1101,9 +1234,12 @@ class MarketRepository(BaseRepository):
             if not self.is_connected():
                 self.connect()
 
-            return self.data_manager.get_market_indices()
+            _idx = self.data_manager.get_market_indices()
+            self.last_market_indices_error = None
+            return _idx
 
         except Exception as e:
+            self.last_market_indices_error = str(e)
             self.logger.error(f"Failed to get market indices: {e}")
             return []
 
@@ -1205,9 +1341,13 @@ class MarketRepository(BaseRepository):
                 return []
 
             result = []
-            for item in raw_data:
+            _dropped = 0
+            for item in raw_data or []:
                 if isinstance(item, MarketData):
                     result.append(item)
+                elif hasattr(item, 'get') and not _valid_market_dict(item):
+                    _dropped += 1
+                    continue
                 elif hasattr(item, 'get'):
                     result.append(MarketData(
                         date=item.get('date', datetime.now()),
@@ -1222,9 +1362,12 @@ class MarketRepository(BaseRepository):
                         change=item.get('change'),
                         change_pct=item.get('change_pct')
                     ))
+            self.last_market_range_error = f'dropped_invalid:{_dropped}' if _dropped else None
+            self.last_market_range_dropped = _dropped
             return result
 
         except Exception as e:
+            self.last_market_range_error = str(e)
             self.logger.error(f"获取时间段市场数据失败: {e}")
             return []
 

@@ -288,3 +288,4 @@ class ThemeCoordinator(BaseCoordinator):
             
         except Exception as e:
             logger.error(f"Failed to dispose theme coordinator: {e}")
+            raise  # 释放失败上抛,基类不置终态可重试

@@ -245,7 +245,7 @@ class DuckDBConnectionPool:
         status = self.get_pool_status()
         logger.info(f"连接池状态 - {status}")
 
-    def dispose(self, close_connections: bool = True):
+    def dispose(self, close_connections: bool = True) -> bool:
         """
         销毁连接池，释放所有连接
 
@@ -257,13 +257,13 @@ class DuckDBConnectionPool:
                 self.pool.dispose()
                 logger.info("连接池已销毁，所有连接已关闭")
             else:
-                # 只是解除引用，不关闭连接（用于fork场景）
                 self.pool.dispose(_close=False)
                 logger.info("连接池已解除引用（连接未关闭）")
+            return True
         except Exception as e:
-            logger.error(f"销毁连接池失败: {e}")
+            logger.error(f"销毁连接池失败: {e}"); return False
 
-    def recreate(self):
+    def recreate(self) -> bool:
         """
         重新创建连接池
 
@@ -271,9 +271,9 @@ class DuckDBConnectionPool:
         """
         try:
             self.pool.recreate()
-            logger.info("连接池已重新创建")
+            logger.info("连接池已重新创建"); return True
         except Exception as e:
-            logger.error(f"重新创建连接池失败: {e}")
+            logger.error(f"重新创建连接池失败: {e}"); return False
 
     def health_check(self) -> bool:
         """

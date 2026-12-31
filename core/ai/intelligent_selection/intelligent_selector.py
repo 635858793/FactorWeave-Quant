@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from .market_detector import MarketStateDetector, MarketState
 from .performance_evaluator import ModelPerformanceEvaluator, ModelPerformance
 from .enhanced_model_evaluator import EnhancedModelEvaluator, EnhancedModelMetrics, EnhancedModelPerformance
+from .performance_evaluator import ModelMetrics
 from .selection_strategy import ModelSelectionStrategy, ModelSelection, SelectionCriteria
 from .fusion_engine import (
     PredictionFusionEngine, ModelPrediction, EnsemblePredictionResult,
@@ -22,6 +23,7 @@ from .fusion_engine import (
 )
 from .config.selector_config import IntelligentSelectorConfig
 from .config.model_profiles import ModelProfile, MarketCondition
+from core.cache_freshness import is_fresh_dt
 
 TF_DL_AVAILABLE = False
 try:
@@ -668,7 +670,7 @@ class IntelligentModelSelector:
         Returns:
             模型状态信息字典
         """
-        return self.model_initialization_status.copy()
+        return __import__('copy').deepcopy(self.model_initialization_status)
     
     def release_model(self, model_type: str) -> bool:
         """
@@ -721,16 +723,19 @@ class IntelligentModelSelector:
                 'prediction_type': request.prediction_type,
                 'user_preferences': request.user_preferences,
                 'constraints': request.constraints,
+                'config_version': getattr(self.config, 'version', None),
+                'enable_fusion': getattr(self.config, 'enable_fusion', None),
+                'initialized_models': sorted(self.initialized_models.keys()),
             }
             cache_key = self._generate_cache_key(cache_data, 'selection')
             _entry = self.selection_cache.get(cache_key)
             if _entry is not None:
                 _age = (datetime.now() - _entry['timestamp']).total_seconds()
-                if _age < getattr(self.config, 'cache_ttl', 300):
+                if -60 <= _age < getattr(self.config, 'cache_ttl', 300):
                     logger.info("命中缓存，直接返回结果")
                     self.statistics['cache_hits'] += 1
                     # 不刷timestamp冒充新鲜:原结果时点保留,年龄可查
-                    _result = _entry['result']
+                    import copy as _copy; _result = _copy.deepcopy(_entry['result'])
                     try:
                         _result.from_cache = True
                         _result.cache_age_seconds = _age
@@ -844,24 +849,26 @@ class IntelligentModelSelector:
                                 cv=TimeSeriesSplit(n_splits=n_splits, gap=1), scoring='neg_mean_squared_error'
                             )
                             performance_score = float(np.mean(scores))
+                            if not np.isfinite(performance_score):
+                                raise ValueError('CV score non-finite')  # NaN不得钳制成满分
                             adjusted_score = max(0.0, min(1.0, 1.0 / (1.0 + abs(performance_score))))
                             logger.info(f"[性能评估] {model_type} 使用 cross_val_score, "
                                         f"n_splits={n_splits}, raw_score={performance_score:.4f}, "
                                         f"adjusted={adjusted_score:.4f}")
                             real_metrics = ModelMetrics(
-                                accuracy=0.0,  # CV MSE变换非准确率, 不冒充
-                                precision=0.0,
-                                recall=0.0,
-                                f1_score=0.0,
-                                mape=0.0,
-                                sharpe_ratio=0.0,
+                                accuracy=None,  # CV MSE变换非准确率,未测不填0
+                                precision=None,
+                                recall=None,
+                                f1_score=None,
+                                mape=None,
+                                sharpe_ratio=None,
                                 timestamp=datetime.now()
                             )
                             return ModelPerformance(
                                 model_type=model_type,
                                 metrics=real_metrics,
                                 composite_score=adjusted_score,
-                                reliability_score=0.0,  # 无稳定性实测, 不编造
+                                reliability_score=None,  # 无稳定性实测,未评估
                                 sample_size=len(X_cv),
                                 evaluation_timestamp=datetime.now()
                             )
@@ -1003,8 +1010,8 @@ class IntelligentModelSelector:
         if 'weights' in user_preferences:
             user_weights = user_preferences['weights']
             for criterion, weight in user_weights.items():
-                if criterion in weights and isinstance(weight, (int, float)):
-                    weights[criterion] = max(0.0, min(1.0, weight))
+                if criterion in weights and isinstance(weight, (int, float)) and not isinstance(weight, bool) and weight==weight and abs(weight)!=float('inf'):
+                    weights[criterion] = max(0.0, min(1.0, weight))  # NaN权重不clamp成满权重
         
         # 归一化权重
         total_weight = sum(weights.values())
@@ -1222,11 +1229,25 @@ class IntelligentModelSelector:
             return 0.0
     
     def _generate_cache_key(self, data: Dict[str, Any], prediction_type: str) -> str:
-        """生成缓存键"""
+        """生成缓存键:DataFrame全量指纹(repr截断中间行会串键)"""
         import hashlib
-        
-        # 全量内容哈希:hash()进程随机且str截断会串键;时效由TTL管,不用小时桶
-        key_str = prediction_type + '|' + repr(sorted(data.items(), key=lambda kv: str(kv[0])))
+        def _fp(v):
+            try:
+                import pandas as _pd
+                if isinstance(v, _pd.DataFrame):
+                    _h = _pd.util.hash_pandas_object(v, index=True).values.tobytes()
+                    return ('df', list(map(str, v.columns)), [str(d) for d in v.dtypes], hashlib.sha256(_h).hexdigest())
+                if isinstance(v, _pd.Series):
+                    _h = _pd.util.hash_pandas_object(v, index=True).values.tobytes()
+                    return ('series', str(v.name), str(v.dtype), hashlib.sha256(_h).hexdigest())
+            except Exception:
+                pass
+            if isinstance(v, dict):
+                return {str(k): _fp(x) for k, x in sorted(v.items(), key=lambda kv: str(kv[0]))}
+            if isinstance(v, (list, tuple)):
+                return [_fp(x) for x in v]
+            return repr(v)
+        key_str = prediction_type + '|' + repr(_fp(data))
         return hashlib.sha256(key_str.encode()).hexdigest()
     
     def _update_statistics(self, start_time: datetime, success: bool):
@@ -1303,15 +1324,17 @@ class IntelligentModelSelector:
         t_start = time.perf_counter()
 
         if features is None or not isinstance(features, np.ndarray):
-            logger.error("[AI预测] 输入特征为 None 或非 numpy 数组")
-            return self._fallback_predict(np.atleast_2d(features) if features is not None else np.zeros((1, 1)))
+            self.last_predict_degraded = 'invalid_input'
+            raise ValueError("[AI预测] 输入特征为 None 或非 numpy 数组,拒绝启发式冒充预测")
 
         features = np.atleast_2d(features).astype(np.float32)
         n_samples = features.shape[0]
         logger.info(f"[AI预测] 开始 | 特征={features.shape} | 样本数={n_samples}")
 
+        _degraded = []
         if np.any(np.isnan(features)) or np.any(np.isinf(features)):
-            logger.warning("[AI预测] 输入包含 NaN 或 Inf，已替换为 0")
+            logger.warning("[AI预测] 输入包含 NaN 或 Inf，已替换为 0并标降级")
+            _degraded.append('nonfinite_input_zero_filled')
             features = np.nan_to_num(features, nan=0.0, posinf=0.0, neginf=0.0)
 
         if self.initialized_models:
@@ -1322,30 +1345,41 @@ class IntelligentModelSelector:
                         p = model.predict(features)
                         p = np.atleast_1d(np.asarray(p, dtype=np.float32))
                         if len(p) != n_samples:
-                            logger.warning(f"[AI预测] {name} 输出形状 {p.shape} 与输入样本数 {n_samples} 不匹配，已截断/填充至一致")
-                            if len(p) > n_samples:
-                                p = p[:n_samples]
-                            else:
-                                p = np.pad(p, (0, n_samples - len(p)), 'edge')
+                            # 截断/填充编造样本预测:形状不符模型整路剔除并标降级
+                            _degraded.append(f'output_shape_mismatch_excluded:{name}')
+                            logger.warning(f"[AI预测] {name} 输出形状 {p.shape} 与样本数 {n_samples} 不匹配,整路剔除")
+                            continue
                         preds.append(p)
                     except Exception as exc:
+                        _degraded.append(f'model_failed:{name}')
                         logger.warning(f"[AI预测] 模型 {name} 预测失败: {exc}")
             if preds:
-                predictions = np.mean(np.column_stack(preds), axis=1)
+                _stack = np.column_stack(preds)
+                if not np.isfinite(_stack).all():
+                    _degraded.append('nonfinite_model_output')
+                    _stack = np.where(np.isfinite(_stack), _stack, np.nan)
+                    predictions = np.nanmean(_stack, axis=1)
+                    if not np.isfinite(predictions).all():
+                        self.last_predict_degraded = 'nonfinite_output'
+                        raise RuntimeError("[AI预测] 模型输出全非有限,拒绝返回NaN预测")
+                else:
+                    predictions = np.mean(_stack, axis=1)
+                self.last_predict_degraded = ('partial:' + ','.join(_degraded)) if _degraded else None
             else:
-                predictions = self._fallback_predict(features)
+                self.last_predict_degraded = 'all_models_failed'
+                raise RuntimeError("[AI预测] 全部模型预测失败,拒绝线性启发式冒充模型预测")
         else:
-            predictions = self._fallback_predict(features)
+            self.last_predict_degraded = 'no_initialized_model'
+            raise RuntimeError("[AI预测] 无已初始化模型,拒绝线性启发式冒充模型预测")
 
         logger.info(f"[AI预测] 完成 | 耗时={time.perf_counter()-t_start:.4f}s | range=[{predictions.min():.4f}, {predictions.max():.4f}]")
 
         return predictions
 
     def _fallback_predict(self, features: np.ndarray) -> np.ndarray:
-        if features.ndim == 2:
-            weights = np.ones(features.shape[1]) / features.shape[1]
-            return np.clip(features @ weights * 0.1, -1, 1)
-        return np.zeros(len(features))
+        # 已废弃:无模型时启发式线性值冒充预测,统一 fail-closed
+        self.last_predict_degraded = 'fallback_disabled'
+        raise RuntimeError("[AI预测] 无可用模型,拒绝启发式冒充预测")
 
     def intelligent_predict(self, 
                           prediction_type: str, 
@@ -1372,8 +1406,13 @@ class IntelligentModelSelector:
             if not processed_data:
                 return self._fallback_prediction(prediction_type, data)
             
-            # 2. 生成缓存键
-            cache_key = self._generate_cache_key(processed_data, prediction_type)
+            # 2. 生成缓存键(含constraints指纹,不同约束不串预测)
+            import hashlib as _hl, json as _json
+            _cfp = _hl.sha256(_json.dumps(kwargs, sort_keys=True, default=str).encode()).hexdigest()[:12]
+            _mfp = _hl.sha256(_json.dumps(
+                [getattr(self.config,'version',None), getattr(self.config,'enable_fusion',None),
+                 sorted(self.initialized_models.keys())], default=str).encode()).hexdigest()[:12]
+            cache_key = self._generate_cache_key(processed_data, prediction_type) + f"_{_cfp}_{_mfp}"
             
             # 3. 检查缓存
             if self.config.enable_cache and self._is_cache_valid(cache_key):
@@ -1482,8 +1521,13 @@ class IntelligentModelSelector:
             
             final_prediction = prediction_dict
             
-            # 9. 缓存结果
-            if self.config.enable_cache:
+            # 9. 只缓存无fallback/degraded的完整预测
+            _indiv = final_prediction.get('individual_predictions') or []
+            _degraded = bool(final_prediction.get('degraded')
+                             or any((p or {}).get('using_fallback') for p in _indiv)
+                             or getattr(selection_result, 'degraded', False))
+            final_prediction['degraded'] = _degraded
+            if self.config.enable_cache and not _degraded:
                 self._cache_result(cache_key, final_prediction)
             
             # 10. 更新统计
@@ -1532,12 +1576,13 @@ class IntelligentModelSelector:
         cache_time = cache_entry.get('timestamp', datetime.min)
         
         # 检查是否过期
-        return (datetime.now() - cache_time).total_seconds() < self.config.cache_ttl
+        return is_fresh_dt(cache_time, self.config.cache_ttl)
     
     def _get_cached_result(self, cache_key: str) -> Optional[Dict[str, Any]]:
         """获取缓存结果"""
         if cache_key in self.selection_cache:
-            return self.selection_cache[cache_key].get('result')
+            import copy as _c
+            return _c.deepcopy(self.selection_cache[cache_key].get('result'))
         return None
     
     def _get_available_models(self, prediction_type: str, data: Dict[str, Any]) -> List[str]:
@@ -1574,14 +1619,15 @@ class IntelligentModelSelector:
     
     def _cache_result(self, cache_key: str, result: Dict[str, Any]):
         """缓存结果"""
-        if len(self.selection_cache) >= self.config.max_cache_size:
+        if cache_key not in self.selection_cache and len(self.selection_cache) >= self.config.max_cache_size:
             # 清除最旧的缓存
             oldest_key = min(self.selection_cache.keys(), 
                            key=lambda k: self.selection_cache[k]['timestamp'])
             del self.selection_cache[oldest_key]
         
+        import copy as _c
         self.selection_cache[cache_key] = {
-            'result': result,
+            'result': _c.deepcopy(result),
             'timestamp': datetime.now()
         }
     

@@ -1835,6 +1835,26 @@ class AssetSeparatedDatabaseManager:
             with self._write_lock:
                 with self.duckdb_manager.get_connection(self._ensure_database_exists(asset_type)) as conn:
                     self._ensure_monitor_latest_table(conn)
+                    conn.execute("BEGIN TRANSACTION")
+                    try:
+                        self._record_quality_rows(conn, rows)
+                        conn.execute("COMMIT")
+                    except Exception:
+                        try:
+                            conn.execute("ROLLBACK")
+                        except Exception:
+                            pass
+                        raise
+            self.last_quality_write_error = None
+        except Exception as write_error:
+            self.last_quality_write_error = str(write_error)
+            logger.error(f"质量分双写失败整批回滚: {write_error}")
+
+    def _record_quality_rows(self, conn, rows) -> None:
+        from datetime import date
+        if True:
+            if True:
+                if True:
                     for r in rows:
                         monitor_id = f"{r['symbol']}_{r['source']}_{date.today().isoformat()}_{r['freq']}"
                         conn.execute(
@@ -1862,8 +1882,7 @@ class AssetSeparatedDatabaseManager:
                              round(r['completeness'], 4) if r.get('completeness') is not None else None,
                              f"Records: {r['records']}, Quality: {r['score']:.2f}"]
                         ).fetchall()
-        except Exception as write_error:
-            logger.debug(f"质量分写库失败: {write_error}")
+        # 异常上抛由调用方回滚,不吞错
 
     def _evaluate_and_record_quality(self, data: pd.DataFrame, asset_type: AssetType) -> float:
         """兼容入口:逐股评估+记录,返回最低股质量分(门控看最差股)。"""
@@ -1961,7 +1980,7 @@ class AssetSeparatedDatabaseManager:
             config_mgr = get_config_manager()
             data_cfg = config_mgr.get('data')
             if isinstance(data_cfg, dict):
-                return bool(data_cfg.get('reject_low_quality_kline', True))  # 默认拦截fail-closed
+                return __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(data_cfg.get('reject_low_quality_kline', True), default=True)  # 字符串false不误启用;歧义默认拦截
         except Exception:
             pass
         return True  # 配置异常fail-closed
@@ -3280,7 +3299,8 @@ class AssetSeparatedDatabaseManager:
 
     def load_kline_data(self, symbol: str, asset_type: AssetType,
                         start_date=None, end_date=None,
-                        frequency: Optional[str] = None) -> pd.DataFrame:
+                        frequency: Optional[str] = None,
+                        adjustment: Optional[str] = None) -> pd.DataFrame:
         """从数据库加载K线数据（DB优先架构：DuckDB有数据时直查，避免直调插件走网络）
 
         R254 修复：新增K线 DB 优先读方法，供 UniPluginDataManager 的 K 线 DB 优先分支使用。
@@ -3319,6 +3339,11 @@ class AssetSeparatedDatabaseManager:
                 if frequency:
                     conditions.append("frequency = ?")
                     params.append(frequency)
+                if adjustment:
+                    _adj = str(adjustment).lower()
+                    _adj = {'forward':'qfq','backward':'hfq','front':'qfq','back':'hfq'}.get(_adj,_adj)
+                    conditions.append("LOWER(COALESCE(adj_type,'none')) = ?")
+                    params.append(_adj)
                 if start_date is not None:
                     conditions.append("timestamp >= ?")
                     params.append(pd.Timestamp(start_date))
@@ -3513,11 +3538,11 @@ class AssetSeparatedDatabaseManager:
     #          EastMoneyPlugin, AKSharePlugin, FreeStockDBPlugin, DataMissingManager 等)
     # 业务资源: DuckDB 连接池 + _asset_databases + _database_info + _table_schemas
     # ========================================================================
-    def dispose(self) -> None:
+    def dispose(self) -> bool:
         """R237 HVD-237-B-001: 4 链 dispose 入口 (R78 铁律 #6 幂等短路)"""
         # 幂等短路: 已 dispose 则直接返回 (R78 铁律 #6)
         if getattr(self, '_disposed', False):
-            return
+            return True
         try:
             # 4 链依次执行 (R236-B 模板)
             self.shutdown()
@@ -3529,9 +3554,9 @@ class AssetSeparatedDatabaseManager:
                 f"AssetSeparatedDatabaseManager.dispose 异常: {e}",
                 exc_info=True,
             )
-        finally:
-            # 无论成败, 标记 _disposed = True (R78 铁律 #6)
-            self._disposed = True
+            return False
+        self._disposed = True
+        return True
 
     def shutdown(self) -> None:
         """R237 HVD-237-B-001: shutdown - 业务数据清空 (R234 业务锁内清空)"""
@@ -3547,6 +3572,7 @@ class AssetSeparatedDatabaseManager:
                 f"AssetSeparatedDatabaseManager.shutdown 异常: {e}",
                 exc_info=True,
             )
+            raise
 
     def close(self) -> None:
         """R237 HVD-237-B-001: close - 子组件引用释放 + DuckDB 连接池关闭"""
@@ -3564,6 +3590,7 @@ class AssetSeparatedDatabaseManager:
                 f"AssetSeparatedDatabaseManager.close 异常: {e}",
                 exc_info=True,
             )
+            raise
 
     def cleanup(self) -> None:
         """R237 HVD-237-B-001: cleanup - 资源引用置 None + 单例重置"""
@@ -3585,6 +3612,7 @@ class AssetSeparatedDatabaseManager:
                 f"AssetSeparatedDatabaseManager.cleanup 异常: {e}",
                 exc_info=True,
             )
+            raise
 
 
 # 全局实例
@@ -3608,24 +3636,24 @@ def initialize_asset_database_manager(config: Optional[AssetDatabaseConfig] = No
     global _asset_db_manager
 
     with _manager_lock:
-        if _asset_db_manager is not None:
-            _asset_db_manager.close_all_connections()
-
+        if _asset_db_manager is not None and _asset_db_manager.dispose() is False:
+            raise RuntimeError('旧资产数据库管理器释放未确认,拒绝覆盖单例')
         _asset_db_manager = AssetSeparatedDatabaseManager(config)
         logger.info("AssetSeparatedDatabaseManager 已初始化")
 
         return _asset_db_manager
 
 
-def cleanup_asset_database_manager():
-    """清理资产数据库管理器"""
+def cleanup_asset_database_manager() -> bool:
+    """清理资产数据库管理器;释放未确认保留单例返False(共享池由cleanup_duckdb_manager收尾)。"""
     global _asset_db_manager
-
     with _manager_lock:
         if _asset_db_manager is not None:
-            _asset_db_manager.close_all_connections()
+            if _asset_db_manager.dispose() is False:
+                logger.error("AssetSeparatedDatabaseManager清理未完成,保留单例"); return False
             _asset_db_manager = None
             logger.info("AssetSeparatedDatabaseManager 已清理")
+        return True
 
 
 def get_asset_separated_database_manager() -> AssetSeparatedDatabaseManager:

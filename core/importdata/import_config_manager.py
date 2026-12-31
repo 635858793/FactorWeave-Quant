@@ -426,8 +426,8 @@ class ImportConfigManager:
                 if not config:
                     logger.error(f"数据源不存在: {name}")
                     return False
-
-                # 更新配置
+                import copy as _copy
+                _snap = _copy.deepcopy(config)
                 for key, value in kwargs.items():
                     if hasattr(config, key):
                         setattr(config, key, value)
@@ -445,12 +445,16 @@ class ImportConfigManager:
                         datetime.now().isoformat(),
                         name
                     ))
-
+                    if cursor.rowcount == 0:
+                        self._data_sources[name] = _snap
+                        logger.error(f"更新数据源零行已回滚: {name}")
+                        return False
                 logger.info(f"更新数据源配置: {name}")
                 return True
-
         except Exception as e:
-            logger.error(f"更新数据源配置失败 {name}: {e}")
+            if '_snap' in locals():
+                self._data_sources[name] = _snap
+            logger.error(f"更新数据源配置失败已回滚 {name}: {e}")
             return False
 
     def remove_data_source(self, name: str) -> bool:
@@ -461,7 +465,10 @@ class ImportConfigManager:
                 with db.get_connection() as conn:
                     cursor = conn.cursor()
                     cursor.execute("DELETE FROM data_sources WHERE name = ?", (name,))
-
+                    _deleted = cursor.rowcount
+                if name not in self._data_sources and not _deleted:
+                    logger.warning(f"删除数据源不存在: {name}")
+                    return False
                 if name in self._data_sources:
                     del self._data_sources[name]
 
@@ -535,8 +542,8 @@ class ImportConfigManager:
                 if not task:
                     logger.error(f"导入任务不存在: {task_id}")
                     return False
-
-                # 更新配置
+                import copy as _copy
+                _snap = _copy.deepcopy(task)
                 for key, value in kwargs.items():
                     if hasattr(task, key):
                         setattr(task, key, value)
@@ -556,12 +563,16 @@ class ImportConfigManager:
                         task.updated_at,
                         task_id
                     ))
-
+                    if cursor.rowcount == 0:
+                        self._tasks[task_id] = _snap
+                        logger.error(f"更新导入任务零行已回滚: {task_id}")
+                        return False
                 logger.info(f"更新导入任务: {task_id}")
                 return True
-
         except Exception as e:
-            logger.error(f"更新导入任务失败 {task_id}: {e}")
+            if '_snap' in locals():
+                self._tasks[task_id] = _snap
+            logger.error(f"更新导入任务失败已回滚 {task_id}: {e}")
             return False
 
     def remove_import_task(self, task_id: str) -> bool:
@@ -600,6 +611,20 @@ class ImportConfigManager:
                     cursor = conn.cursor()
                     now = datetime.now().isoformat()
 
+                    # 终态守卫:DB已终态时陈旧RUNNING进度不得覆盖(崩溃恢复假重跑)
+                    _row = cursor.execute(
+                        "SELECT progress FROM import_progress WHERE task_id=?",
+                        (progress.task_id,)).fetchone()
+                    if _row:
+                        try:
+                            _old_status = json.loads(_row[0]).get('status')
+                        except Exception:
+                            _old_status = None
+                        _new_status = getattr(progress.status, 'value', str(progress.status))
+                        if _old_status in ('completed','partial','failed','cancelled') \
+                                and _new_status not in ('completed','partial','failed','cancelled'):
+                            logger.warning(f"导入进度终态守卫拒绝覆盖: {progress.task_id} {_old_status}->{_new_status}")
+                            return False
                     cursor.execute("""
                         INSERT INTO import_progress 
                         (task_id, progress, updated_at)
@@ -613,8 +638,8 @@ class ImportConfigManager:
                         now
                     ))
 
-                    self._progress[progress.task_id] = progress
-
+                # commit 成功(上下文退出)后才写内存,失败不留假终态
+                self._progress[progress.task_id] = progress
                 return True
 
         except Exception as e:
@@ -812,30 +837,65 @@ class ImportConfigManager:
             return False
 
     def import_config(self, file_path: str) -> bool:
-        """导入配置"""
+        """导入配置: 先全量校验,零项拒绝,逐项查回执,失败回滚内存并标partial"""
+        import copy as _copy
+        _snap_sources = _copy.deepcopy(self._data_sources)
+        _snap_tasks = _copy.deepcopy(self._tasks)
         try:
             with open(file_path, 'r', encoding='utf-8') as f:
                 config_data = json.load(f)
-
-            # 导入数据源配置
-            for name, data in config_data.get('data_sources', {}).items():
-                data=dict(data); existing=self._data_sources.get(name)
-                for k in ('api_key','api_secret'):
-                    if data.get(k)=='***REDACTED***':
-                        data[k]=getattr(existing,k,None) if existing else None
-                config = DataSourceConfig.from_dict(data)
-                self.add_data_source(config)
-
-            # 导入任务配置
-            for task_id, data in config_data.get('import_tasks', {}).items():
-                config = ImportTaskConfig.from_dict(data)
-                self.add_import_task(config)
-
-            logger.info(f"配置导入成功: {file_path}")
+            if not isinstance(config_data, dict):
+                self.last_import_result = {'success': False, 'error': 'not_a_dict'}
+                return False
+            _sources = config_data.get('data_sources') or {}
+            _tasks = config_data.get('import_tasks') or {}
+            if not isinstance(_sources, dict) or not isinstance(_tasks, dict):
+                self.last_import_result = {'success': False, 'error': 'bad_section_type'}
+                return False
+            if not _sources and not _tasks:
+                logger.error("导入配置为空,拒绝报成功")
+                self.last_import_result = {'success': False, 'error': 'empty_config',
+                                           'imported': 0, 'failed': []}
+                return False
+            # 先全量解析校验,任一坏项不开始写入
+            _parsed_sources = []
+            for name, data in _sources.items():
+                data = dict(data); existing = self._data_sources.get(name)
+                for k in ('api_key', 'api_secret'):
+                    if data.get(k) == '***REDACTED***':
+                        data[k] = getattr(existing, k, None) if existing else None
+                _parsed_sources.append(DataSourceConfig.from_dict(data))
+            _parsed_tasks = [ImportTaskConfig.from_dict(dict(d))
+                             for d in _tasks.values()]
+            _failed = []
+            _imported = 0
+            for config in _parsed_sources:
+                if self.add_data_source(config):
+                    _imported += 1
+                else:
+                    _failed.append(f"data_source:{config.name}")
+            for config in _parsed_tasks:
+                if self.add_import_task(config):
+                    _imported += 1
+                else:
+                    _failed.append(f"import_task:{getattr(config, 'task_id', '?')}")
+            self.last_import_result = {
+                'success': not _failed, 'imported': _imported, 'failed': _failed,
+                'partial': bool(_failed and _imported)}
+            if _failed:
+                # 内存回滚;DB已写项无法在此层事务回滚,partial 明示待对账
+                self._data_sources = _snap_sources
+                self._tasks = _snap_tasks
+                logger.error(f"配置导入部分失败已回滚内存: {_failed}")
+                return False
+            logger.info(f"配置导入成功: {file_path} 共{_imported}项")
             return True
-
         except Exception as e:
-            logger.error(f"配置导入失败: {e}")
+            self._data_sources = _snap_sources
+            self._tasks = _snap_tasks
+            self.last_import_result = {'success': False, 'error': str(e),
+                                       'partial': True}
+            logger.error(f"配置导入失败已回滚内存: {e}")
             return False
 
 

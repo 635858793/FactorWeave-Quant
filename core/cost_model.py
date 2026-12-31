@@ -19,6 +19,8 @@ see resolve_cost_model().
 """
 from __future__ import annotations
 
+from core.bool_parsing import strict_bool
+
 from dataclasses import dataclass, replace
 from typing import Any, Dict, Optional, Tuple
 
@@ -77,17 +79,20 @@ class CostModel:
     lot_step: int = None               # increment above min (主板100/科创1/北交1); None=lot_size
 
     def __post_init__(self) -> None:
+        object.__setattr__(self, 'allow_short', strict_bool(self.allow_short))
         for name in ("commission_pct", "stamp_tax_pct", "slippage_pct",
                      "transfer_fee_pct"):
             v = getattr(self, name)
             if isinstance(v, bool) or not (0.0 <= float(v) < 1.0):
                 raise ValueError(f"{name} must be in [0, 1): {v!r}")
+            object.__setattr__(self, name, float(v))
         # NaN comparisons are False, so check finiteness explicitly:
         # CostModel(min_commission=nan) used to be accepted.
         import math
         if not math.isfinite(float(self.min_commission)) \
                 or float(self.min_commission) < 0:
             raise ValueError(f"min_commission must be finite >= 0: {self.min_commission!r}")
+        object.__setattr__(self, 'min_commission', float(self.min_commission))
         if isinstance(self.lot_size, bool) or int(self.lot_size) != self.lot_size or int(self.lot_size) < 0:
             raise ValueError(f"lot_size must be a non-negative int: {self.lot_size!r}")
         if self.lot_step is not None and (isinstance(self.lot_step, bool) or int(self.lot_step) != self.lot_step

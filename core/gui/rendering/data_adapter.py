@@ -23,6 +23,18 @@ from .pyqtgraph_engine import ChartType
 from ...events.event_bus import EventBus
 
 
+
+def _df_fingerprint(data):
+    import hashlib as _hl
+    try:
+        import pandas as _pd
+        if isinstance(data, _pd.DataFrame):
+            return _hl.sha256((repr(list(map(str,data.columns)))+repr([str(d) for d in data.dtypes])).encode()
+                + _pd.util.hash_pandas_object(data, index=True).values.tobytes()).hexdigest()
+    except Exception:
+        pass
+    return _hl.sha256(repr(data).encode()).hexdigest()
+
 class DataFormat(Enum):
     """数据格式枚举"""
     OHLC = "ohlc"  # 开高低收
@@ -239,13 +251,9 @@ class DataAdapter:
                 return None
                 
             # 检查缓存
-            if hasattr(data, 'to_numpy'):
-                cache_key = f"normalize_{hash(data.to_numpy().tobytes())}_{target_schema}"
-            else:
-                cache_key = f"normalize_{hash(str(data))}_{target_schema}"
+            cache_key = f"normalize_{_df_fingerprint(data)}_{target_schema}"
             if cache_key in self.cache:
-                logger.debug("从缓存获取标准化数据")
-                return self.cache[cache_key]
+                return self.cache[cache_key].copy()
                 
             schema = self.schemas[target_schema]
             
@@ -267,11 +275,11 @@ class DataAdapter:
                 
                 # 缓存结果
                 if quality_report.is_valid:
-                    self.cache[cache_key] = normalized_df
+                    self.cache[cache_key] = normalized_df.copy()
                 else:
                     logger.warning(f"数据标准化后验证失败: {quality_report.errors}")
                     
-            return normalized_df
+            return normalized_df.copy() if normalized_df is not None else None
             
         except Exception as e:
             logger.error(f"标准化数据失败: {e}")
@@ -725,8 +733,19 @@ class DataAdapter:
                 # 删除包含缺失值的行
                 cleaned_data = cleaned_data.dropna()
             elif strategy == 'fill_forward':
-                # 前向填充
-                cleaned_data = cleaned_data.ffill()
+                # 前向填充(价格列除外,防陈旧价冒充真实close)+披露计数
+                _price_cols = {'open', 'high', 'low', 'close', 'volume'}
+                _fill_cols = [c for c in cleaned_data.columns
+                              if c not in _price_cols]
+                _filled = int(cleaned_data[_fill_cols].isna().sum().sum()) \
+                    if _fill_cols else 0
+                if _fill_cols:
+                    cleaned_data[_fill_cols] = cleaned_data[_fill_cols].ffill()
+                cleaned_data.attrs = dict(
+                    getattr(cleaned_data, 'attrs', {}) or {})
+                cleaned_data.attrs['filled_cells'] = _filled
+                if _filled:
+                    cleaned_data.attrs['degraded'] = True
             elif strategy == 'fill_mean':
                 # 均值填充（数值列）
                 numeric_cols = cleaned_data.select_dtypes(include=[np.number]).columns

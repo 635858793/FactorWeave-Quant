@@ -654,8 +654,15 @@ class EnhancedAsyncManager:
         logger.info(f"任务完成: {task.metadata.name} ({execution_time:.2f}s)")
 
     async def _handle_task_error(self, task: AsyncTask, error: Exception):
-        """处理任务错误"""
+        """处理任务错误;已取消任务不复活重试/不覆盖取消意图"""
         task.error = error
+        if task.status == TaskStatus.CANCELLING or task.metadata.task_id in self._cancelled_ids:
+            task.status = TaskStatus.CANCELLED
+            self.resource_manager.release_resources(task.metadata.task_id)
+            if self.persistence:
+                self.persistence.update_task_status(task.metadata.task_id, task.status, error=error)
+            logger.info(f"已取消任务异常落CANCELLED不重试: {task.metadata.name}")
+            return
 
         # 检查是否需要重试
         if task.metadata.retry_count < task.metadata.max_retries:
@@ -700,6 +707,10 @@ class EnhancedAsyncManager:
             )
 
     async def _handle_task_timeout(self, task: AsyncTask):
+        if task.status == TaskStatus.CANCELLING or task.metadata.task_id in self._cancelled_ids:
+            task.status = TaskStatus.CANCELLED
+            self.resource_manager.release_resources(task.metadata.task_id)
+            return
         if not asyncio.iscoroutinefunction(task.func):
             # 同步线程不可强杀:超时结果未知,禁止自动重试重复副作用
             task.status = TaskStatus.FAILED
@@ -825,7 +836,7 @@ class EnhancedAsyncManager:
                     if task_id in self.active_tasks:
                         self.active_tasks[task_id].status = TaskStatus.CANCELLING
                     logger.info(f"任务取消已请求(运行中未确认): {task_id}")
-                    return True
+                    return False  # 未确认不报取消成功,与stop_task口径一致
                 del self.task_futures[task_id]
 
             # 更新任务状态

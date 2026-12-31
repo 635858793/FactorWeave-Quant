@@ -54,8 +54,11 @@ class OrderIntent:
     def __post_init__(self):
         if self.side not in ("buy", "sell"):
             raise ValueError(f"side must be buy/sell: {self.side!r}")
-        if not (self.quantity > 0):
-            raise ValueError(f"quantity must be > 0: {self.quantity!r}")
+        import math as _m
+        if isinstance(self.quantity,bool) or not isinstance(self.quantity,(int,float)) or not _m.isfinite(self.quantity) or not (self.quantity > 0):
+            raise ValueError(f"quantity must be finite > 0: {self.quantity!r}")
+        if self.price is not None and (isinstance(self.price,bool) or not isinstance(self.price,(int,float)) or not _m.isfinite(self.price) or self.price <= 0):
+            raise ValueError(f"price must be finite > 0: {self.price!r}")
 
 
 @dataclass(frozen=True)
@@ -122,6 +125,10 @@ def classify_interface(interface) -> ExecutionStatus:
     return ExecutionStatus.NOT_SUBMITTED
 
 
+def _raise_qty(order):
+    raise ValueError(f"order_quantity缺失/非法拒绝编造1: {getattr(order,'order_quantity',None)!r}")
+
+
 def receipt_for_result(order, result) -> ExecutionReceipt:
     """批次4 生产接线: legacy ExecutionResult → ExecutionReceipt。
 
@@ -135,7 +142,7 @@ def receipt_for_result(order, result) -> ExecutionReceipt:
         side=("sell" if str(getattr(getattr(order, "order_type", None),
                                      "value", "")).lower() in ("sell", "short")
               else "buy"),
-        quantity=float(getattr(order, "order_quantity", 0) or 1),
+        quantity=float(getattr(order, "order_quantity", 0) or 0) or _raise_qty(order),
         price=(float(order.order_price)
                if getattr(order, "order_price", None) else None),
         source=str(getattr(order, "strategy_id", "order_service")),

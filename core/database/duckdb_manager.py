@@ -574,65 +574,75 @@ class DuckDBConnectionPool:
         2. 执行CHECKPOINT（将WAL合并到主文件）
         3. 关闭所有连接
         """
+        _failed = []
         try:
             logger.info(f"关闭DuckDB连接池: {self.database_path}")
             logger.info(f"   活跃连接: {self._active_connections}/{self._total_connections}")
 
             with self._lock:
                 # 1. 关闭池中的连接（带checkpoint）
-                closed_from_pool = 0
+                closed_from_pool = 0; _closed_ids=set()
                 while not self._pool.empty():
                     try:
                         conn = self._pool.get_nowait()
                         # 提交事务
                         try:
                             conn.commit()
-                        except Exception:
-                            pass  # 可能没有活跃事务
+                        except Exception as _ce:
+                            _failed.append(f'commit:{_ce}')
 
                         # 执行checkpoint（合并WAL）
                         try:
                             conn.execute("CHECKPOINT")
                             logger.debug(f"   Checkpoint完成")
                         except Exception as e:
-                            logger.warning(f"   ⚠️ Checkpoint失败: {e}")
+                            _failed.append(f"checkpoint:{e}"); logger.warning(f"   ⚠️ Checkpoint失败: {e}")
 
                         # 关闭连接
-                        conn.close()
+                        conn.close(); _closed_ids.add(id(conn))
                         closed_from_pool += 1
                     except Empty:
                         break
                     except Exception as e:
+                        _failed.append(f'pool_close:{e}')
                         logger.error(f"   ❌ 关闭连接失败: {e}")
 
                 # 2. 关闭所有记录的连接
                 closed_from_registry = 0
                 for conn_id, conn in list(self._all_connections.items()):
+                    if id(conn) in _closed_ids:
+                        self._connection_info[conn_id].is_active = False
+                        del self._all_connections[conn_id]
+                        continue
                     try:
                         # 提交事务
                         try:
                             conn.commit()
-                        except Exception:
-                            pass
-
-                        # Checkpoint
+                        except Exception as _ce:
+                            _failed.append(f'commit:{conn_id}:{_ce}')
                         try:
                             conn.execute("CHECKPOINT")
-                        except Exception:
-                            pass
+                        except Exception as _ke:
+                            _failed.append(f'checkpoint:{conn_id}:{_ke}')
 
                         # 关闭
                         conn.close()
                         self._connection_info[conn_id].is_active = False
+                        del self._all_connections[conn_id]
                         closed_from_registry += 1
                     except Exception as e:
+                        _failed.append(f'close:{conn_id}:{e}')
                         logger.error(f"   ❌ 关闭连接 {conn_id} 失败: {e}")
 
-                self._active_connections = 0
+                self._active_connections = sum(1 for _i in self._connection_info.values() if _i.is_active)
                 logger.info(f"   已关闭连接: 池={closed_from_pool}, 注册={closed_from_registry}")
-
+            if _failed:
+                logger.error(f"DuckDB连接池关闭未完成: {_failed}")
+                return False
+            return True
         except Exception as e:
             logger.error(f"关闭连接时出错: {e}")
+            return False
 
 
 class DuckDBConnectionManager:
@@ -694,14 +704,18 @@ class DuckDBConnectionManager:
         try:
             with self._lock:
                 self._default_config = config
-                # 重建已存在的池，让新配置立即生效
+                _apply_failed=False
                 for db_path in list(self._pools.keys()):
                     try:
-                        self._pools[db_path].close_all_connections()
+                        _r=self._pools[db_path].close_all_connections()
+                        if _r is False: raise RuntimeError('旧连接池关闭未确认')
                         del self._pools[db_path]
                         logger.info(f"应用新配置，已移除旧连接池: {db_path}")
                     except Exception as e:
-                        logger.error(f"移除旧连接池失败 {db_path}: {e}")
+                        _apply_failed=True; logger.error(f"移除旧连接池失败 {db_path}: {e}")
+            if _apply_failed:
+                logger.error("DuckDB默认配置应用未完成:旧池关闭失败保留")
+                return False
             logger.info(
                 f"DuckDB 默认配置已应用: memory_limit={config.memory_limit}, "
                 f"threads={config.threads}, compression={config.compression}")
@@ -790,32 +804,42 @@ class DuckDBConnectionManager:
 
         return results
 
-    def close_all_pools(self):
-        """关闭所有连接池"""
+    def close_all_pools(self) -> bool:
+        """关闭所有连接池; 失败池保留可重试, 全成才报关闭完成"""
+        _failed = []
         with self._lock:
-            for db_path, pool in self._pools.items():
+            for db_path, pool in list(self._pools.items()):
                 try:
-                    pool.close_all_connections()
+                    _r=pool.close_all_connections()
+                    if _r is False: raise RuntimeError('连接池关闭未确认')
+                    del self._pools[db_path]
                     logger.info(f"连接池已关闭: {db_path}")
                 except Exception as e:
+                    _failed.append(db_path)
                     logger.error(f"关闭连接池失败 {db_path}: {e}")
 
-            self._pools.clear()
-
+        if _failed:
+            logger.error(f"DuckDB连接池关闭未完成,失败保留: {_failed}")
+            return False
         logger.info("所有DuckDB连接池已关闭")
+        return True
 
-    def remove_pool(self, database_path: str):
+    def remove_pool(self, database_path: str) -> bool:
         """移除指定的连接池"""
         database_path = str(Path(database_path).resolve())
 
         with self._lock:
             if database_path in self._pools:
                 try:
-                    self._pools[database_path].close_all_connections()
+                    _r=self._pools[database_path].close_all_connections()
+                    if _r is False: raise RuntimeError('连接池关闭未确认')
                     del self._pools[database_path]
                     logger.info(f"连接池已移除: {database_path}")
+                    return True
                 except Exception as e:
                     logger.error(f"移除连接池失败 {database_path}: {e}")
+                    return False
+            return True
 
     def restart_pool(self, database_path: str, pool_size: int = 10,
                     config: Optional[DuckDBConfig] = None) -> bool:
@@ -839,11 +863,13 @@ class DuckDBConnectionManager:
                 # 关闭并移除旧的连接池
                 if database_path in self._pools:
                     try:
-                        self._pools[database_path].close_all_connections()
+                        _r=self._pools[database_path].close_all_connections()
+                        if _r is False: raise RuntimeError('连接池关闭未确认')
                         del self._pools[database_path]
                         logger.info(f"旧连接池已关闭: {database_path}")
                     except Exception as e:
                         logger.error(f"关闭旧连接池失败: {e}")
+                        return False
 
                 # 创建新的连接池
                 pool_config = config or self._default_config
@@ -891,7 +917,8 @@ class DuckDBConnectionManager:
             with self._lock:
                 for db_path in db_paths:
                     try:
-                        self._pools[db_path].close_all_connections()
+                        _r=self._pools[db_path].close_all_connections()
+                        if _r is False: raise RuntimeError('连接池关闭未确认')
                         del self._pools[db_path]
                     except Exception as e:
                         logger.error(f"重建前关闭旧连接池失败 {db_path}（下次 get_pool 自愈）: {e}")
@@ -963,6 +990,9 @@ def cleanup_duckdb_manager():
 
     with _manager_lock:
         if _connection_manager is not None:
-            _connection_manager.close_all_pools()
+            if _connection_manager.close_all_pools() is False:
+                logger.error("DuckDB连接管理器清理未完成,保留单例可重试")
+                return False
             _connection_manager = None
             logger.info("DuckDB连接管理器已清理")
+        return True

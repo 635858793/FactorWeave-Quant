@@ -162,7 +162,7 @@ class MainWindowCoordinator(BaseCoordinator):
 
     @property
     def _current_stock_data(self) -> Dict[str, Any]:
-        return self._current_asset_data
+        return __import__('copy').deepcopy(self._current_asset_data)
 
     @_current_stock_data.setter
     def _current_stock_data(self, value: Dict[str, Any]):
@@ -683,50 +683,39 @@ class MainWindowCoordinator(BaseCoordinator):
                 setattr(self, attr, None)
 
     def _do_dispose(self) -> None:
-        """清理资源"""
-        try:
-            if hasattr(self, '_resize_debounce_timer'):
-                self._resize_debounce_timer.stop()
-            if hasattr(self, '_message_timer'):
-                self._message_timer.stop()
-
-            if self._event_coordinator:
-                self._event_coordinator.dispose()
-                self._event_coordinator = None
-
-            self._cleanup_dialogs()
-            if self._dialog_coordinator:
-                self._dialog_coordinator.dispose()
-                self._dialog_coordinator = None
-
-            if self._panel_coordinator:
-                self._panel_coordinator.dispose()
-                self._panel_coordinator = None
-
-            if self._theme_coordinator:
-                self._theme_coordinator.dispose()
-                self._theme_coordinator = None
-
-            if 'performance_dashboard' in self._panels:
-                self._panels['performance_dashboard'].dispose()
-
-            if self._optimization_dashboard is not None:
+        """清理资源;分段隔离,失败保留引用汇总上抛。"""
+        _errors=[]
+        for _t in ('_resize_debounce_timer','_message_timer'):
+            try:
+                if hasattr(self,_t): getattr(self,_t).stop()
+            except Exception as e: _errors.append(f"{_t}:{e}")
+        for _name in ('_event_coordinator','_dialog_coordinator','_panel_coordinator','_theme_coordinator'):
+            _obj=getattr(self,_name,None)
+            if _obj:
                 try:
-                    self._optimization_dashboard.close()
-                    self._optimization_dashboard.deleteLater()
-                except Exception as e:
-                    logger.warning(f"清理优化仪表盘异常: {e}")
+                    if _obj.dispose() is False: raise RuntimeError('dispose False')
+                    setattr(self,_name,None)
+                except Exception as e: _errors.append(f"{_name}:{e}")
+            if _name=='_event_coordinator':
+                try: self._cleanup_dialogs()
+                except Exception as e: _errors.append(f"cleanup_dialogs:{e}")
+        if 'performance_dashboard' in self._panels:
+            try:
+                if self._panels['performance_dashboard'].dispose() is False: raise RuntimeError('dispose False')
+            except Exception as e: _errors.append(f"performance_dashboard:{e}")
+        if self._optimization_dashboard is not None:
+            try:
+                self._optimization_dashboard.close(); self._optimization_dashboard.deleteLater()
                 self._optimization_dashboard = None
-
-            self._save_window_config()
-
-            if self._main_window:
-                self._main_window.close()
-
-            logger.info("Main window coordinator disposed")
-
-        except Exception as e:
-            logger.error(f"Failed to dispose main window coordinator: {e}")
+            except Exception as e: _errors.append(f"optimization_dashboard:{e}")
+        try: self._save_window_config()
+        except Exception as e: _errors.append(f"save_config:{e}")
+        if self._main_window:
+            try:
+                if self._main_window.close() is False: raise RuntimeError('close False')
+            except Exception as e: _errors.append(f"main_window:{e}")
+        if _errors: raise RuntimeError(f"MainWindow dispose未完成: {_errors}")
+        logger.info("Main window coordinator disposed")
 
     # 文件菜单方法
     def _on_new_file(self) -> None:
@@ -2227,6 +2216,11 @@ FactorWeave-Quant  {_ver}
 
             if filepath:
                 report = monitor.export_report(filepath)
+                if not report or report.get('_exported') is not True:
+                    show_user_error(self._main_window, "错误",
+                                    Exception(report.get('_export_error', '导出失败') if report else '导出失败'),
+                                    context='无法导出性能报告:', level='warning')
+                    return
                 QMessageBox.information(
                     self._main_window,
                     "成功",

@@ -761,12 +761,13 @@ class DataSourceRouter:
     def get_source_metrics(self, source_id: str) -> Optional[DataSourceMetrics]:
         """获取数据源指标"""
         with self._lock:
-            return self.metrics.get(source_id)
+            _m = self.metrics.get(source_id)
+            return __import__('copy').deepcopy(_m) if _m is not None else None
 
     def get_all_metrics(self) -> Dict[str, DataSourceMetrics]:
         """获取所有数据源指标"""
         with self._lock:
-            return self.metrics.copy()
+            return __import__('copy').deepcopy(self.metrics)
 
     def get_circuit_breaker_state(self, source_id: str) -> Optional[CircuitBreakerState]:
         """获取熔断器状态"""
@@ -879,7 +880,8 @@ class DataSourceRouter:
                     profile = risk_manager.get_source_risk_profile(sid, days=7)
                     avg = profile.get('average_quality_score')
                     if avg is not None:
-                        scores[sid] = max(0.0, min(1.0, float(avg)))  # 画像分本就是0-1,除100会把实测源压到~0
+                        import math as _m
+                        if _m.isfinite(float(avg)): scores[sid] = max(0.0, min(1.0, float(avg)))
                 except Exception as source_error:
                     logger.debug(f"获取数据源 {sid} 质量画像失败: {source_error}")
         except Exception as e:
@@ -1050,24 +1052,42 @@ class DataSourceRouter:
             except Exception as e:
                 logger.error(f"健康检查工作线程异常: {str(e)}")
 
-    def stop_health_check(self) -> None:
-        """停止健康检查"""
+    def stop_health_check(self) -> bool:
+        """停止健康检查; join后查活,仍活返False保留引用。"""
         if self._health_check_thread:
             self._health_check_stop_event.set()
             self._health_check_thread.join(timeout=5)
+            if self._health_check_thread.is_alive():
+                logger.error("健康检查线程超时未停止,保留引用")
+                return False
+            self._health_check_thread = None
             logger.info("健康检查线程已停止")
+        return True
 
-    def shutdown(self) -> None:
-        """关闭路由器"""
+    def shutdown(self) -> bool:
+        """关闭路由器: 先逐源disconnect查回执,失败保留该源返False。"""
         logger.info("DataSourceRouter正在关闭...")
-        self.stop_health_check()
-
+        _ok = self.stop_health_check()
         with self._lock:
-            self.data_sources.clear()
-            self.metrics.clear()
-            self.circuit_breakers.clear()
-
+            for _sid, _src in list(self.data_sources.items()):
+                _disc = getattr(_src, 'disconnect', None)
+                try:
+                    if callable(_disc) and _disc() is False:
+                        logger.error(f"数据源断开未确认,保留: {_sid}")
+                        _ok = False
+                        continue
+                except Exception as e:
+                    logger.error(f"数据源断开异常,保留: {_sid}: {e}")
+                    _ok = False
+                    continue
+                del self.data_sources[_sid]
+                self.metrics.pop(_sid, None)
+                self.circuit_breakers.pop(_sid, None)
+        if not _ok:
+            logger.error("DataSourceRouter关闭未完成")
+            return False
         logger.info("DataSourceRouter已关闭")
+        return True
 
 
 # 导出的公共接口

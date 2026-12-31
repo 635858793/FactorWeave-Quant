@@ -14,6 +14,7 @@ from datetime import datetime
 
 from ..data.models import StockInfo, QueryParams
 from ..data.data_access import DataAccess
+from core.cache_freshness import is_fresh_ts
 
 class StockManager:
     """股票管理器"""
@@ -211,7 +212,7 @@ class StockManager:
         try:
             import time as _time
             _fresh = (self._industry_cache and self._industry_cache_at
-                      and _time.time() - self._industry_cache_at < 3600)
+                      and is_fresh_ts(self._industry_cache_at, 3600))
             if not _fresh:
                 stock_list = self.data_access.get_stock_list()
                 industries = set()

@@ -373,6 +373,12 @@ class FieldMappingEngine:
         'change_pct', 'symbol', 'code', 'data_source', 'frequency',
         'vwap', 'turnover'})
 
+    def _cache_put(self, key, result):
+        import copy as _c
+        if key not in self._mapping_cache and len(self._mapping_cache) >= 512:
+            self._mapping_cache.pop(next(iter(self._mapping_cache)), None)
+        self._mapping_cache[key] = _c.deepcopy(result)
+
     def _map_single_field(self, column_name: str, column_data: pd.Series,
                           base_mapping: Dict[str, str],
                           custom_rules: List[FieldMappingRule],
@@ -397,12 +403,12 @@ class FieldMappingEngine:
               getattr(r, 'target_field', None), getattr(r, 'priority', None),
               str(getattr(r, 'field_type', ''))) for r in (custom_rules or [])],
             str(getattr(column_data, 'dtype', '')),
-            [str(v) for v in list(column_data.head(3))],
+            [str(v) for v in list(column_data.head(100))],
             [str(v) for v in list(column_data.tail(3))],
         )).encode()).hexdigest()[:16]
         cache_key = f"{data_type}_{column_name}_{len(column_data)}_{_sig}"
         if cache_key in self._mapping_cache:
-            return self._mapping_cache[cache_key]
+            import copy as _c; return _c.deepcopy(self._mapping_cache[cache_key])
 
         # 1. 精确匹配（基础映射）
         if column_name in base_mapping:
@@ -413,7 +419,7 @@ class FieldMappingEngine:
                 match_type="exact",
                 field_type=self.type_detector.detect_field_type(column_name, column_data)
             )
-            self._mapping_cache[cache_key] = result
+            self._cache_put(cache_key, result)
             return result
 
         # 2. 自定义规则匹配
@@ -427,7 +433,7 @@ class FieldMappingEngine:
                         match_type="custom",
                         field_type=rule.field_type
                     )
-                    self._mapping_cache[cache_key] = result
+                    self._cache_put(cache_key, result)
                     return result
 
         # 2.5 标准名直通
@@ -436,7 +442,7 @@ class FieldMappingEngine:
                 source_field=column_name, target_field=column_name,
                 score=1.0, match_type="exact",
                 field_type=self.type_detector.detect_field_type(column_name, column_data))
-            self._mapping_cache[cache_key] = result
+            self._cache_put(cache_key, result)
             return result
 
         # 3. 模糊匹配 (置信度门槛: 低相似不改名, 保留原名)
@@ -453,7 +459,7 @@ class FieldMappingEngine:
                 match_type="fuzzy",
                 field_type=self.type_detector.detect_field_type(column_name, column_data)
             )
-            self._mapping_cache[cache_key] = result
+            self._cache_put(cache_key, result)
             return result
 
         # 4. 基于数据内容推断

@@ -13,6 +13,7 @@ from typing import Dict, Any, Optional, List, Union, Callable, Tuple, Set
 from datetime import datetime, date, timedelta
 from dataclasses import dataclass, field
 from enum import Enum
+import copy
 import pandas as pd
 import numpy as np
 from abc import ABC, abstractmethod
@@ -26,6 +27,7 @@ from .asset_database_manager import get_asset_database_manager
 from .asset_type_identifier import get_asset_type_identifier
 from .data_router import DataSource
 from .quant_rules import validate_sql_identifier as _ident
+from core.cache_freshness import is_fresh_dt
 
 def _esc(v):
     return str(v).replace("'", "''")
@@ -318,7 +320,7 @@ class CrossAssetQueryEngine:
 
             _ok = bool(getattr(result, 'success', False)) and not getattr(result, 'errors', None)
             self._update_query_stats(request.query_type.value, _ok, execution_time)
-            if _ok:
+            if _ok and getattr(result,'total_records',0):
                 self._cache_result(cache_key, result)
 
             logger.info(f"跨资产查询完成: {request.query_type.value}, {result.total_records} 条记录, {execution_time:.2f}ms")
@@ -665,12 +667,12 @@ class CrossAssetQueryEngine:
             if dataclasses.is_dataclass(v):
                 return {k: _norm(x) for k, x in dataclasses.asdict(v).items()}
             if isinstance(v, dict):
-                return {str(k): _norm(x) for k, x in sorted(v.items(), key=lambda kv: str(kv[0]))}
+                return {'__dict__': [[type(k).__name__, str(k), _norm(x)] for k, x in sorted(v.items(), key=lambda kv: (type(kv[0]).__name__, str(kv[0])))]}
             if isinstance(v, (list, tuple)):
-                return [_norm(x) for x in v]
-            if hasattr(v, 'value'):
-                return v.value
-            return str(v)
+                return {'__seq__': type(v).__name__, 'items': [_norm(x) for x in v]}
+            if hasattr(v, 'value') and hasattr(v, 'name'):
+                return {'__enum__': type(v).__name__, 'value': _norm(v.value)}
+            return {'__type__': type(v).__name__, 'value': repr(v)}
         payload = _norm(request)
         # parallel_execution不影响结果语义,剔除避免无谓miss
         payload.pop('parallel_execution', None)
@@ -684,8 +686,8 @@ class CrossAssetQueryEngine:
                 cached_result, timestamp = self._query_cache[cache_key]
 
                 # 检查缓存是否过期
-                if (datetime.now() - timestamp).total_seconds() < self._cache_ttl_seconds:
-                    return cached_result
+                if is_fresh_dt(timestamp, self._cache_ttl_seconds):
+                    return copy.deepcopy(cached_result)
                 else:
                     # 删除过期缓存
                     del self._query_cache[cache_key]
@@ -695,7 +697,8 @@ class CrossAssetQueryEngine:
     def _cache_result(self, cache_key: str, result: QueryResult):
         """缓存查询结果"""
         with self._engine_lock:
-            self._query_cache[cache_key] = (result, datetime.now())
+            if getattr(result,'total_records',0):
+                self._query_cache[cache_key] = (copy.deepcopy(result), datetime.now())
 
             # 限制缓存大小
             if len(self._query_cache) > 100:

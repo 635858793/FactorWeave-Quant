@@ -38,7 +38,11 @@ class DataAccess:
 
         # 初始化各个仓库 - 传入UniPluginDataManager
         self.stock_repo = StockRepository(data_manager, uni_plugin_manager)
-        self.kline_repo = KlineRepository(asset_service=data_manager, uni_plugin_manager=uni_plugin_manager)
+        # 通用data_manager不是AssetService(TET),只有真TET接口才传asset_service
+        _asset = data_manager if callable(getattr(data_manager, 'get_historical_data', None)) else None
+        self.kline_repo = KlineRepository(asset_service=_asset, uni_plugin_manager=uni_plugin_manager)
+        if _asset is None and data_manager is not None:
+            self.kline_repo.data_manager = data_manager
         self.market_repo = MarketRepository(data_manager, uni_plugin_manager)
 
         # 连接状态
@@ -66,17 +70,18 @@ class DataAccess:
             self.logger.error(f"Failed to connect data access layer: {e}")
             return False
 
-    def disconnect(self) -> None:
-        """断开所有数据源连接"""
-        try:
-            self.stock_repo.disconnect()
-            self.kline_repo.disconnect()
-            self.market_repo.disconnect()
-            self._connected = False
-            self.logger.info("Data access layer disconnected")
-
-        except Exception as e:
-            self.logger.error(f"Failed to disconnect data access layer: {e}")
+    def disconnect(self) -> bool:
+        """断开所有数据源连接;任一失败保留连接态返False。"""
+        _errors=[]
+        for _name,_repo in (('stock',self.stock_repo),('kline',self.kline_repo),('market',self.market_repo)):
+            try:
+                _r=_repo.disconnect()
+                if _r is False or (isinstance(_r,(int,float)) and _r<0): raise RuntimeError(f'disconnect {_r}')
+            except Exception as e: _errors.append(f"{_name}:{e}")
+        if _errors:
+            self.logger.error(f"Data access disconnect未完成: {_errors}"); return False
+        self._connected = False
+        self.logger.info("Data access layer disconnected"); return True
 
     def is_connected(self) -> bool:
         """检查连接状态"""
@@ -206,11 +211,13 @@ class DataAccess:
             count=count,
             asset_type=asset_type
         )
-        kline_data = self.kline_repo.get_kline_data(params)
+        try:
+            kline_data = self.kline_repo.get_kline_data(params)
+        except Exception as e:
+            _df=pd.DataFrame(); _df.attrs['error']=str(e); return _df
         if kline_data and kline_data.data is not None:
-            return kline_data.data
-
-        return pd.DataFrame()
+            return kline_data.data.copy(deep=True)
+        _df=pd.DataFrame(); _df.attrs['error']='empty'; return _df
 
     # 市场数据相关方法
     def get_market_data(self, index_code: str, date: Optional[datetime] = None) -> Optional[MarketData]:
@@ -271,14 +278,16 @@ class DataAccess:
                 )
                 
                 if fundamental_data:
+                    self.last_fundamental_error = None
                     self.logger.info(f"成功获取股票 {stock_code} 的基本面数据")
                     return fundamental_data
 
-            # 如果UniPluginDataManager不可用或没有数据，返回空字典
+            self.last_fundamental_error = 'empty'
             self.logger.warning(f"无法获取股票 {stock_code} 的基本面数据")
             return {}
 
         except Exception as e:
+            self.last_fundamental_error = str(e)
             self.logger.error(f"获取股票 {stock_code} 的基本面数据失败: {e}")
             return {}
 
@@ -340,9 +349,9 @@ class DataAccess:
             self.stock_repo._stock_cache.clear()
             self.kline_repo._cache.clear()
             self.market_repo._market_cache.clear()
-            self.logger.info("All caches cleared")
+            self.logger.info("All caches cleared"); return True
         except Exception as e:
-            self.logger.error(f"Failed to clear cache: {e}")
+            self.logger.error(f"Failed to clear cache: {e}"); return False
 
     def get_cache_stats(self) -> Dict[str, int]:
         """获取缓存统计信息"""

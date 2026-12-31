@@ -26,6 +26,18 @@ from ...events.event_bus import EventBus
 from ...events.types import Event, EventType
 
 
+
+def _df_fingerprint(data):
+    import hashlib as _hl
+    try:
+        import pandas as _pd
+        if isinstance(data, _pd.DataFrame):
+            return _hl.sha256((repr(list(map(str,data.columns)))+repr([str(d) for d in data.dtypes])).encode()
+                + _pd.util.hash_pandas_object(data, index=True).values.tobytes()).hexdigest()
+    except Exception:
+        pass
+    return _hl.sha256(repr(data).encode()).hexdigest()
+
 class OptimizationStrategy(Enum):
     """优化策略枚举"""
     LAZY_LOADING = "lazy_loading"
@@ -60,6 +72,23 @@ class PerformanceConfig:
     # 实时优化
     realtime_buffer_size: int = 1000  # 实时缓冲大小
     adaptive_quality: bool = True  # 自适应质量
+
+    def __post_init__(self):
+        # max_fps=0除零被except吞成恒渲染节流恒失效,负数永不节流;
+        # sampling_rate/max_data_points/memory_limit同理(迭代109)
+        import math as _m
+        for _k in ('max_fps','render_throttle_ms','max_data_points',
+                   'batch_size','memory_limit_mb','cache_size',
+                   'cache_ttl_seconds','realtime_buffer_size'):
+            _v=getattr(self,_k)
+            if isinstance(_v,bool) or not isinstance(_v,(int,float)) \
+                    or not _m.isfinite(float(_v)) or float(_v)<=0:
+                raise ValueError(f'{_k}须有限正数: {_v!r}')
+        for _k in ('sampling_rate','cleanup_threshold'):
+            _v=getattr(self,_k)
+            if isinstance(_v,bool) or not isinstance(_v,(int,float)) \
+                    or not _m.isfinite(float(_v)) or not (0<float(_v)<=2):
+                raise ValueError(f'{_k}须有限(0,2]: {_v!r}')
 
 
 @dataclass 
@@ -282,7 +311,7 @@ class ChartPerformanceOptimizer:
             
         except Exception as e:
             logger.error(f"获取缓冲大小失败: {e}")
-            return 0
+            return -1  # 查询失败未知,不冒充空缓冲
             
     def clear_chart_buffer(self, chart_id: str):
         """清空图表数据缓冲"""
@@ -371,19 +400,15 @@ class ChartPerformanceOptimizer:
     def _apply_cache_optimization(self, chart_id: str, data: Any) -> Any:
         """应用缓存优化"""
         try:
-            if hasattr(data, 'to_numpy'):
-                cache_key = f"{chart_id}_{hash(data.to_numpy().tobytes())}"
-            else:
-                cache_key = f"{chart_id}_{hash(str(data))}"
+            cache_key = f"{chart_id}_{_df_fingerprint(data)}"
             
             # 检查缓存
             if cache_key in self.cache:
-                # 更新缓存时间戳
-                self.cache_timestamps[cache_key] = datetime.now()
+                # 不滑动过期:命中不刷新入缓存时间
                 self._cache_hits = getattr(self, '_cache_hits', 0) + 1
                 _tot = self._cache_hits + getattr(self, '_cache_misses', 0)
                 self.metrics.cache_hit_rate = self._cache_hits / _tot if _tot else 0.0
-                return self.cache[cache_key]
+                _v=self.cache[cache_key]; return _v.copy() if hasattr(_v,'copy') else _v
                 
             # 添加到缓存
             if len(self.cache) >= self.config.cache_size:
@@ -392,7 +417,8 @@ class ChartPerformanceOptimizer:
             self._cache_misses = getattr(self, '_cache_misses', 0) + 1
             _tot = getattr(self, '_cache_hits', 0) + self._cache_misses
             self.metrics.cache_hit_rate = getattr(self, '_cache_hits', 0) / _tot if _tot else 0.0
-            self.cache[cache_key] = data
+            import copy as _c
+            self.cache[cache_key] = data.copy() if hasattr(data,'copy') else _c.deepcopy(data)
             self.cache_timestamps[cache_key] = datetime.now()
             
             return data
@@ -496,6 +522,8 @@ class ChartPerformanceOptimizer:
     def _start_monitoring(self):
         """启动性能监控"""
         try:
+            if self.monitoring_thread is not None and self.monitoring_thread.is_alive():
+                return False
             if not self.is_monitoring:
                 self.is_monitoring = True
                 self.monitoring_thread = threading.Thread(target=self._monitoring_loop, daemon=True)
@@ -505,14 +533,19 @@ class ChartPerformanceOptimizer:
             logger.error(f"启动性能监控失败: {e}")
             
     def _stop_monitoring(self):
-        """停止性能监控"""
+        """停止性能监控;未确认返False保留线程"""
         try:
             self.is_monitoring = False
             if self.monitoring_thread:
                 self.monitoring_thread.join(timeout=1.0)
-                
+                if self.monitoring_thread.is_alive():
+                    logger.warning("性能监控线程仍存活,停止未确认")
+                    return False
+                self.monitoring_thread = None
+            return True
         except Exception as e:
             logger.error(f"停止性能监控失败: {e}")
+            return False
             
     def _monitoring_loop(self):
         """监控循环"""

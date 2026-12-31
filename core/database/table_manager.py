@@ -985,7 +985,7 @@ class DynamicTableManager:
             import time as _time
             _age = _time.time() - self._table_cache_ts.get(cache_key, 0)
             _ttl = 300 if self._table_cache[cache_key] else 30
-            if _age < _ttl:
+            if -60 <= _age < _ttl:
                 return self._table_cache[cache_key]
             self._table_cache.pop(cache_key, None)
 
@@ -1037,7 +1037,7 @@ class DynamicTableManager:
             table_name = self.generate_table_name(table_type, plugin_name, period)
 
             # 检查表是否已存在
-            if self.table_exists(database_path, table_name):
+            if self.table_exists(database_path, table_name, raise_on_error=True):
                 return table_name
 
             # 表不存在，创建表
@@ -1069,7 +1069,7 @@ class DynamicTableManager:
             table_name = self.generate_table_name(table_type, plugin_name, period)
 
             # 检查表是否已存在
-            if self.table_exists(database_path, table_name):
+            if self.table_exists(database_path, table_name, raise_on_error=True):
                 logger.info(f"表已存在: {table_name}")
                 return True
 

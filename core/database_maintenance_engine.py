@@ -335,6 +335,8 @@ class DatabaseMaintenanceEngine:
             _scan(result)
             _bad = [x for x in _subs if x.get('status') in
                     ('failed', 'issues_found', 'error', 'not_implemented', 'unknown')]
+            if _subs:
+                task.progress = (len(_subs) - len(_bad)) / len(_subs) * 100
             if _subs and len(_bad) == len(_subs):
                 task.status = MaintenanceStatus.FAILED
                 task.error_message = f"全部子项失败/未实现 ({len(_bad)}/{len(_subs)})"
@@ -343,7 +345,7 @@ class DatabaseMaintenanceEngine:
                 task.error_message = f"部分子项失败 ({len(_bad)}/{len(_subs)})"
             else:
                 task.status = MaintenanceStatus.COMPLETED
-            task.progress = 100.0
+                task.progress = 100.0
 
             logger.info(f"维护任务执行完成: {task.task_id}")
 
@@ -530,13 +532,19 @@ class DatabaseMaintenanceEngine:
             return {'status': 'unknown', 'score': 0.0}
 
         valid_reports = [r for r in health_reports if 'error' not in r]
+        failed_count = len(health_reports) - len(valid_reports)
         if not valid_reports:
-            return {'status': 'error', 'score': 0.0}
+            return {'status': 'error', 'score': 0.0,
+                    'database_count': len(health_reports),
+                    'failed_count': failed_count}
 
-        avg_score = sum(r.get('performance_score', 0) for r in valid_reports) / len(valid_reports)
+        # 失败库计入分母(0分),不得剔除后报 excellent 掩盖失败
+        avg_score = sum(r.get('performance_score', 0) for r in valid_reports) / len(health_reports)
         total_issues = sum(len(r.get('issues', [])) for r in valid_reports)
 
-        if avg_score >= 90 and total_issues == 0:
+        if failed_count:
+            status = 'fair' if avg_score >= 60 else 'poor'
+        elif avg_score >= 90 and total_issues == 0:
             status = 'excellent'
         elif avg_score >= 80 and total_issues <= 2:
             status = 'good'
@@ -549,7 +557,8 @@ class DatabaseMaintenanceEngine:
             'status': status,
             'score': avg_score,
             'total_issues': total_issues,
-            'database_count': len(valid_reports)
+            'database_count': len(health_reports),
+            'failed_count': failed_count
         }
 
     def _execute_performance_analysis(self, task: MaintenanceTask) -> Dict[str, Any]:
@@ -656,8 +665,6 @@ class DatabaseMaintenanceEngine:
                     'error': str(e),
                     'status': 'failed'
                 })
-
-        task.progress = 100.0
 
         return {
             'vacuum_results': vacuum_results,
@@ -889,7 +896,9 @@ class DatabaseMaintenanceEngine:
     def get_maintenance_history(self, limit: int = 100) -> List[Dict[str, Any]]:
         """获取维护历史"""
         with self._engine_lock:
-            history = self._maintenance_history[-limit:]
+            history = (self._maintenance_history[-limit:]
+                       if isinstance(limit, int) and not isinstance(limit, bool)
+                       and limit > 0 else [])
 
         return [task.to_dict() for task in history]
 

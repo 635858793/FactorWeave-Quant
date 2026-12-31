@@ -145,7 +145,9 @@ class SecurityMiddleware:
                             for v in pd_.values()))
                     if rows > 1000000:  # 组合上限1M,此前>200k回1致越大越便宜
                         return 1
-                    return max(1, -(-rows // 5000))
+                    # select_stocks含逐股解释计算,行数因子更密(迭代102)
+                    _div = 1000 if path == "/api/ai/select_stocks" else 5000
+                    return max(1, -(-rows // _div))
             except Exception:
                 return 1
             return 1
@@ -160,7 +162,13 @@ class SecurityMiddleware:
                             n = max(n, len(v))
                 # hybrid stock_codes 上限500不截断50; recommend省略候选评估全部(≤200)
                 if path == "/api/hybrid/recommendation":
-                    return max(1, -(-min(n, 500) // 10))
+                    _ctx = data.get("context") if isinstance(data, dict) else None
+                    _ctx_units = 0
+                    try:
+                        _ctx_units = len(json.dumps(_ctx, default=str)) // 65536
+                    except Exception:
+                        _ctx_units = 0
+                    return max(1, -(-min(n, 500) // 10)) + min(_ctx_units, 32)
                 if n == 0:
                     return 20  # 省略候选=评估全部策略上限200
                 return max(1, -(-min(n, 50) // 10))

@@ -84,6 +84,7 @@ class PersonalizedSelectionCriteria:
     experience_level: InvestmentExperience
     confidence_threshold: float
     degraded: bool = False
+    excluded_industries: List[str] = field(default_factory=list)
 
 
 @dataclass
@@ -214,7 +215,7 @@ class PersonalizedStockSelectionEngine:
         try:
             # 先检查缓存
             if user_id in self._investment_profiles:
-                return self._investment_profiles[user_id]
+                return __import__('copy').deepcopy(self._investment_profiles[user_id])
                 
             # 从数据库加载
             with self._db_instance.get_connection() as conn:
@@ -244,7 +245,7 @@ class PersonalizedStockSelectionEngine:
                     
                     # 缓存到内存
                     self._investment_profiles[user_id] = profile
-                    return profile
+                    return __import__('copy').deepcopy(profile)
                     
             # 如果不存在，创建默认画像
             return self._create_default_profile(user_id)
@@ -332,7 +333,10 @@ class PersonalizedStockSelectionEngine:
                 ))
                 
                 # 更新缓存
-                self._investment_profiles[profile.user_id] = profile
+                import copy as _c
+                self._investment_profiles[profile.user_id] = _c.deepcopy(profile)
+                while len(self._investment_profiles)>512:
+                    self._investment_profiles.pop(next(iter(self._investment_profiles)),None)
                 logger.info(f"投资画像已保存: {profile.user_id}")
                 return True
                 
@@ -348,10 +352,38 @@ class PersonalizedStockSelectionEngine:
                 logger.error(f"用户投资画像不存在: {user_id}")
                 return False
                 
-            # 更新字段
+            # 更新字段:白名单+范围校验,未知键整批拒绝不静默忽略
+            _allowed = {'risk_tolerance_score', 'investment_horizon',
+                        'preferred_industries', 'excluded_industries',
+                        'investment_style', 'preferred_stock_count',
+                        'max_position_size', 'rebalance_frequency',
+                        'investment_experience'}
+            _unknown = set(updates) - _allowed
+            if _unknown:
+                logger.error(f"画像更新未知/只读字段拒绝: {_unknown}")
+                return False
+            import math as _m
             for key, value in updates.items():
-                if hasattr(profile, key):
-                    setattr(profile, key, value)
+                if key in ('risk_tolerance_score', 'max_position_size'):
+                    if isinstance(value, bool) or not isinstance(value, (int, float)) or not _m.isfinite(value) or not (0 <= value <= 1):
+                        logger.error(f"画像字段{key}须0..1有限数"); return False
+                elif key in ('investment_horizon', 'preferred_stock_count'):
+                    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+                        logger.error(f"画像字段{key}须正整数"); return False
+                elif key in ('preferred_industries', 'excluded_industries'):
+                    if not isinstance(value, list) or not all(isinstance(x, str) for x in value):
+                        logger.error(f"画像字段{key}须字符串列表"); return False
+                    value = list(value)
+                elif key in ('investment_style', 'rebalance_frequency'):
+                    if not isinstance(value, str) or not value.strip():
+                        logger.error(f"画像字段{key}须非空字符串"); return False
+                elif key == 'investment_experience':
+                    if not isinstance(value, InvestmentExperience):
+                        try:
+                            value = InvestmentExperience(value)
+                        except Exception:
+                            logger.error("investment_experience非法"); return False
+                setattr(profile, key, value)
                     
             profile.updated_at = datetime.now()
             profile.profile_source = 'user_set'
@@ -397,7 +429,8 @@ class PersonalizedStockSelectionEngine:
                 base_criteria=base_criteria,
                 personalized_weights=personalized_weights,
                 preferred_stocks=self._get_preferred_stocks(user_id, profile),
-                excluded_stocks=profile.excluded_industries,
+                excluded_stocks=[],  # 行业名不是股票代码
+                excluded_industries=list(profile.excluded_industries),
                 industry_adjustments=industry_adjustments,
                 risk_adjustments=risk_adjustments,
                 experience_level=profile.investment_experience,
@@ -426,7 +459,7 @@ class PersonalizedStockSelectionEngine:
                 base_criteria=base_criteria,
                 personalized_weights={},
                 preferred_stocks=[],
-                excluded_stocks=_excluded,
+                excluded_stocks=[], excluded_industries=_excluded,
                 industry_adjustments={},
                 risk_adjustments={},
                 experience_level=InvestmentExperience.INTERMEDIATE,
@@ -481,6 +514,8 @@ class PersonalizedStockSelectionEngine:
                     if factor in ["dividend_yield", "earnings_stability"]:
                         adjusted_weight *= 1.3
                         
+                if not (isinstance(adjusted_weight,(int,float)) and not isinstance(adjusted_weight,bool) and adjusted_weight==adjusted_weight and abs(adjusted_weight)!=float('inf')):
+                    continue  # 非有限权重剔除,不钳制成满权重1.0
                 weights[factor] = max(0.0, min(1.0, adjusted_weight))
                 
             # 归一化权重
@@ -492,7 +527,7 @@ class PersonalizedStockSelectionEngine:
             
         except Exception as e:
             logger.error(f"计算个性化权重失败: {e}")
-            return base_criteria.technical_indicators if base_criteria else {}
+            return dict(base_criteria.technical_indicators) if base_criteria else {}  # 副本,防活引用毒化
             
     def _calculate_industry_adjustments(self, profile: InvestmentProfile) -> Dict[str, float]:
         """计算行业权重调整"""
@@ -626,6 +661,9 @@ class PersonalizedStockSelectionEngine:
             }
             
             self._selection_history[user_id].append(session_data)
+            del self._selection_history[user_id][:-100]
+            while len(self._selection_history)>512:
+                self._selection_history.pop(next(iter(self._selection_history)),None)
             
             # 记录到用户行为学习器
             if self.behavior_learner:
@@ -833,7 +871,7 @@ class PersonalizedStockSelectionEngine:
                 successful_styles = learning_progress['successful_styles']
                 if len(successful_styles) >= 3:
                     recent_styles = [s for s in successful_styles 
-                                   if (datetime.now() - datetime.fromisoformat(s['timestamp'])).days <= 30]
+                                   if 0 <= (datetime.now() - datetime.fromisoformat(s['timestamp'])).days <= 30]
                     if recent_styles:
                         avg_rating = np.mean([s['rating'] for s in recent_styles])
                         if avg_rating >= 4.0:
@@ -877,7 +915,7 @@ class PersonalizedStockSelectionEngine:
                 
             # 排序并返回
             recommendations.sort(key=lambda x: x['priority'], reverse=True)
-            return recommendations[:limit]
+            return recommendations[:(limit if isinstance(limit,int) and not isinstance(limit,bool) and limit>0 else 0)]
             
         except Exception as e:
             logger.error(f"获取个性化推荐失败: {e}")
@@ -1011,11 +1049,12 @@ class PersonalizedStockSelectionEngine:
             # 计算各种统计指标
             stats = {
                 'total_selections': len(profile.feedback_history),
-                'acceptance_rate': 0.0,
-                'average_rating': 0.0,
+                'acceptance_rate': None,
+                'average_rating': None,
+                'assessed': bool(profile.feedback_history),
                 'top_performing_industries': [],
                 'style_performance': {},
-                'learning_progress': profile.learning_progress,
+                'learning_progress': __import__('copy').deepcopy(profile.learning_progress),
                 'profile_updated': profile.updated_at.isoformat()
             }
             
