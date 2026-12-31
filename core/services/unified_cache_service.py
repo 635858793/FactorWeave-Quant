@@ -20,6 +20,9 @@ def get_unified_cache_service(service_container=None):
     if container.is_registered(CacheService):
         return container.resolve(CacheService)
     else:
-        return CacheService(service_container=container)
+        _inst = CacheService(service_container=container)
+        try: container.register_instance(CacheService, _inst)
+        except Exception: pass
+        return _inst
 
 __all__ = ['CacheService', 'get_unified_cache_service']

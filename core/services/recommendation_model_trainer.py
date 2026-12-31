@@ -79,13 +79,12 @@ class SVDModelWrapper:
                     item_vector = self.svd_model.components_.T[item_idx]
                     prediction = np.dot(user_vector, item_vector)[0]
                     
-                    prediction = max(0, min(1, prediction))
-                    predictions.append(prediction)
+                    predictions.append(float(max(0, min(1, prediction))) if np.isfinite(prediction) else float('nan'))  # NaN不clamp满分
                 else:
-                    predictions.append(0.5)
+                    predictions.append(float('nan'))  # 冷启动未评估,不补中性0.5
             else:
-                # 如果用户或物品不在训练数据中，返回默认评分
-                predictions.append(0.5)
+                # 冷启动未评估,不补中性0.5冒充真实预测
+                predictions.append(float('nan'))
         
         return np.array(predictions)
 
@@ -131,11 +130,10 @@ class NMFModelWrapper:
                 prediction = np.dot(W, H[:, item_idx])[0]
                 
                 # 确保评分在合理范围内
-                prediction = max(0, min(1, prediction))
-                predictions.append(prediction)
+                predictions.append(float(max(0, min(1, prediction))) if np.isfinite(prediction) else float('nan'))  # NaN不clamp满分
             else:
-                # 如果用户或物品不在训练数据中，返回默认评分
-                predictions.append(0.5)
+                # 冷启动未评估,不补中性0.5冒充真实预测
+                predictions.append(float('nan'))
         
         return np.array(predictions)
 
@@ -535,7 +533,7 @@ class RecommendationModelTrainer:
             logger.error(traceback.format_exc())
             return False
 
-    async def train_model(self, model_id: str, config: ModelConfig = None) -> str:
+    async def train_model(self, model_id: str, config: ModelConfig = None, wait: bool = False) -> str:
         """训练模型"""
         try:
             if not config:
@@ -551,10 +549,17 @@ class RecommendationModelTrainer:
             )
 
             self.training_jobs[job_id] = job
-
-            # 异步执行训练
-            asyncio.create_task(self._execute_training_job(job))
-
+            # 代次守卫:同模型旧任务晚完成不覆盖新模型
+            if not hasattr(self, '_model_generation'):
+                self._model_generation = {}
+            self._model_generation[model_id] = self._model_generation.get(model_id, 0) + 1
+            job._generation = self._model_generation[model_id]
+            if wait:
+                await self._execute_training_job(job)
+                if job.status != TrainingStatus.COMPLETED:
+                    raise RuntimeError(job.error_message or f'训练未完成: {job.status}')
+            else:
+                job._task = asyncio.create_task(self._execute_training_job(job))
             logger.info(f"训练任务已创建: {job_id}")
             return job_id
 
@@ -617,10 +622,15 @@ class RecommendationModelTrainer:
             job.progress = 0.9
 
             # 保存模型
-            model_path = await self._save_model(job.model_config.model_id, model)
+            model_path = await self._save_model(job.model_config.model_id, model, job.job_id)
             job.model_path = model_path
 
-            # 更新模型注册
+            # 代次守卫:已被更新任务取代则不注册覆盖
+            if getattr(job, '_generation', None) != getattr(self, '_model_generation', {}).get(job.model_config.model_id):
+                job.status = TrainingStatus.FAILED
+                job.error_message = '已被更新的训练任务取代,结果不注册'
+                job.completed_at = datetime.now()
+                return
             self.models[job.model_config.model_id] = model
 
             # 记录性能
@@ -650,6 +660,11 @@ class RecommendationModelTrainer:
 
             logger.info(f"模型训练完成: {job.model_config.model_id}")
 
+        except asyncio.CancelledError:
+            job.status = TrainingStatus.FAILED
+            job.error_message = '训练任务被取消'
+            job.completed_at = datetime.now()
+            raise
         except Exception as e:
             job.status = TrainingStatus.FAILED
             job.error_message = str(e)
@@ -763,9 +778,15 @@ class RecommendationModelTrainer:
             return pd.DataFrame()
 
     def _calculate_metrics(self, y_true: np.ndarray, y_pred: np.ndarray, metrics: List[str]) -> Dict[str, float]:
-        """计算评估指标"""
+        """计算评估指标(仅有限配对;冷启动/NaN预测不计入,coverage披露)"""
         try:
             results = {}
+            _yt = np.asarray(y_true, dtype=float); _yp = np.asarray(y_pred, dtype=float)
+            _ok = np.isfinite(_yt) & np.isfinite(_yp)
+            results['coverage'] = float(_ok.mean()) if len(_ok) else 0.0
+            if not _ok.any():
+                return results
+            y_true, y_pred = _yt[_ok], _yp[_ok]
 
             for metric in metrics:
                 if metric == 'rmse':
@@ -792,7 +813,7 @@ class RecommendationModelTrainer:
             logger.error(f"计算评估指标失败: {e}")
             return {}
 
-    async def _save_model(self, model_id: str, model: Any) -> str:
+    async def _save_model(self, model_id: str, model: Any, job_id: str = None) -> str:
         """保存模型"""
         try:
             import os
@@ -801,8 +822,9 @@ class RecommendationModelTrainer:
             os.makedirs(self.model_save_path, exist_ok=True)
 
             # 生成文件路径
-            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-            model_path = f"{self.model_save_path}/{model_id}_{timestamp}.pkl"
+            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+            _suffix = f"_{job_id}" if job_id else ""
+            model_path = f"{self.model_save_path}/{model_id}_{timestamp}{_suffix}.pkl"
 
             # 保存模型
             joblib.dump(model, model_path)
@@ -814,10 +836,18 @@ class RecommendationModelTrainer:
             logger.error(f"保存模型失败: {e}")
             raise
 
-    def load_model(self, model_path: str) -> Any:
-        """加载模型"""
+    def load_model(self, model_path: str, model_id: str = None) -> Any:
+        """加载模型;给model_id时注册为当前模型(换版),否则仅返回对象。"""
         try:
+            from pathlib import Path as _P
+            _p=_P(model_path).resolve(); _base=_P(self.model_save_path).resolve()
+            if _base not in _p.parents: raise ValueError('模型路径不在自有目录拒绝反序列化')
             model = joblib.load(model_path)
+            if model_id:
+                if not hasattr(self, '_model_generation'):
+                    self._model_generation = {}
+                self._model_generation[model_id] = self._model_generation.get(model_id, 0) + 1
+                self.models[model_id] = model
             logger.info(f"模型已加载: {model_path}")
             return model
         except Exception as e:
@@ -1005,16 +1035,18 @@ class RecommendationModelTrainer:
                 return None  # 未知交互类型无标签定义,不编造0.5
             score = base_scores[interaction.interaction_type]
 
-            # 考虑交互时长
+            import math as _m
+            # 考虑交互时长(NaN时长此前min(2,nan)=2最大加成)
             if interaction.duration:
-                duration_factor = min(2.0, interaction.duration / 60)  # 最多2倍
+                if not _m.isfinite(float(interaction.duration)) or interaction.duration < 0:
+                    return None
+                duration_factor = min(2.0, interaction.duration / 60)
                 score *= duration_factor
-
-            # 考虑用户评分
             if interaction.rating:
+                if not _m.isfinite(float(interaction.rating)):
+                    return None
                 score = (score + interaction.rating) / 2
-
-            return min(1.0, score)
+            return min(1.0, score) if _m.isfinite(score) else None
 
         except Exception as e:
             logger.error(f"计算隐式评分失败: {e}")
@@ -1047,13 +1079,19 @@ class RecommendationModelTrainer:
             interaction_mapping = {
                 'view': 1, 'like': 2, 'share': 3, 'bookmark': 4, 'comment': 5
             }
-            data['interaction_type_encoded'] = data['interaction_type'].map(interaction_mapping).fillna(0)
+            _unknown_i = int((~data['interaction_type'].isin(interaction_mapping)).sum())
+            if _unknown_i:
+                self.last_unknown_categories = getattr(self, 'last_unknown_categories', 0) + _unknown_i
+            data['interaction_type_encoded'] = data['interaction_type'].map(interaction_mapping).fillna(-1)  # 未知独立编码不与合法混同
 
             # 内容类型编码
             item_type_mapping = {
                 'stock': 1, 'indicator': 2, 'strategy': 3, 'news': 4, 'research': 5, 'portfolio': 6
             }
-            data['item_type_encoded'] = data['item_type'].map(item_type_mapping).fillna(0)
+            _unknown_t = int((~data['item_type'].isin(item_type_mapping)).sum())
+            if _unknown_t:
+                self.last_unknown_categories = getattr(self, 'last_unknown_categories', 0) + _unknown_t
+            data['item_type_encoded'] = data['item_type'].map(item_type_mapping).fillna(-1)
 
             # 删除原始分类列
             data = data.drop(['interaction_type', 'item_type'], axis=1)
@@ -1062,7 +1100,8 @@ class RecommendationModelTrainer:
 
         except Exception as e:
             logger.error(f"特征工程失败: {e}")
-            return data
+            self.last_feature_error = str(e)
+            raise  # 半成品不得继续训练
 
     def _update_training_stats(self, success: bool, duration: float):
         """更新训练统计"""
@@ -1084,11 +1123,11 @@ class RecommendationModelTrainer:
 
     def get_training_job_status(self, job_id: str) -> Optional[TrainingJob]:
         """获取训练任务状态"""
-        return self.training_jobs.get(job_id)
+        return __import__('copy').deepcopy(self.training_jobs.get(job_id))
 
     def get_model_performance_history(self, model_id: str) -> List[ModelPerformance]:
         """获取模型性能历史"""
-        return self.model_performances.get(model_id, [])
+        return __import__('copy').deepcopy(self.model_performances.get(model_id, []))
 
     def get_training_statistics(self) -> Dict[str, Any]:
         """获取训练统计信息"""
@@ -1139,7 +1178,10 @@ class RecommendationModelTrainer:
             model_id = list(self.model_configs.keys())[0]
             
             from utils.async_utils import run_async_blocking
-            return run_async_blocking(self.train_model(model_id), timeout=60)
+            if behavior_data:
+                logger.warning("behavior_data 未接入训练数据准备,本次按既有训练数据训练,不冒充行为数据训练")
+            # 同步入口等待终态,失败抛错,不在子任务被取消时假报完成
+            return run_async_blocking(self.train_model(model_id, wait=True), timeout=600)
                 
         except Exception as e:
             logger.error(f"训练推荐模型失败: {e}")

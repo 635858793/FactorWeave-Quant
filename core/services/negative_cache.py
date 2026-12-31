@@ -5,14 +5,15 @@
 """
 import threading
 import time
+import math
 
 
 class NegativeCache:
     def __init__(self, default_ttl: float = 60.0, max_entries: int = 5000):
         self._expiry = {}
         self._reasons = {}
-        self.default_ttl = default_ttl
-        self.max_entries = max_entries
+        self.default_ttl = default_ttl if isinstance(default_ttl,(int,float)) and not isinstance(default_ttl,bool) and math.isfinite(default_ttl) and default_ttl>0 else 60.0
+        self.max_entries = max_entries if isinstance(max_entries,int) and not isinstance(max_entries,bool) and max_entries>0 else 5000
         self._lock = threading.Lock()
 
     def add(self, key, ttl: float = None, reason: str = "empty_or_error"):
@@ -24,7 +25,9 @@ class NegativeCache:
                 while len(self._expiry) >= self.max_entries:
                     oldest = min(self._expiry, key=self._expiry.get)
                     del self._expiry[oldest]; self._reasons.pop(oldest, None)
-            self._expiry[key] = time.monotonic() + (self.default_ttl if ttl is None else ttl)
+            _ttl=self.default_ttl if ttl is None else ttl
+            if isinstance(_ttl,bool) or not isinstance(_ttl,(int,float)) or not math.isfinite(_ttl) or _ttl<=0: return
+            self._expiry[key] = time.monotonic() + _ttl
             self._reasons[key] = reason
 
     def reason(self, key):

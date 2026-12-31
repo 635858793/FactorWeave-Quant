@@ -433,6 +433,8 @@ class QualityReportGenerator:
             residuals = y - np.polyval(coeffs, x)
             dof=max(len(y)-2,1)
             std_error = float(np.sqrt(np.sum(residuals**2)/dof))
+            if not np.isfinite(predicted_score) or not np.isfinite(std_error):
+                return None, None  # NaN预测不clamp成满分1.0
             predicted_score = max(0.0, min(1.0, float(predicted_score)))
             half=stats.norm.ppf(0.975)*std_error
             confidence_interval=(max(0.0,predicted_score-half),min(1.0,predicted_score+half))

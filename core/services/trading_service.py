@@ -7,6 +7,8 @@
 """
 
 import asyncio
+import copy
+import math
 import threading
 import time
 import uuid
@@ -209,8 +211,11 @@ class Portfolio:
         self.total_cost = Decimal(sum(pos.cost_price * pos.quantity for pos in self.positions.values()))
 
         # 计算持仓市值，确保使用Decimal
+        # 现价×数量优先:旧market_value在加减仓后陈旧不得优先
         positions_value = Decimal(sum(
-            pos.market_value or (pos.current_price or pos.cost_price) * pos.quantity
+            (pos.current_price * pos.quantity if pos.current_price is not None
+             else (pos.market_value if pos.market_value is not None
+                   else pos.cost_price * pos.quantity))
             for pos in self.positions.values()
         ))
         # total_market_value 只含持仓市值;现金在 total_assets 中另加,
@@ -339,8 +344,13 @@ class TradingService(BaseService, ModeAwareMixin):
             mode: 交易模式
             **config: 模式相关配置
         """
+        if 'commission_rate' in config:
+            _cr = config['commission_rate']
+            if isinstance(_cr, bool) or not isinstance(_cr, (int, float)) or not math.isfinite(_cr) or not (0 <= _cr <= 0.01):
+                raise ValueError(f"commission_rate须为[0,0.01]有限数: {_cr!r}")
         _prev_context = self._current_mode_context
         _prev_config = self._mode_config
+        _prev_trading_config = dict(self._trading_config)
         self._current_mode_context = ModeContext(
             mode=mode,
             config=config,
@@ -372,6 +382,7 @@ class TradingService(BaseService, ModeAwareMixin):
         if not _sync_ok:
             self._current_mode_context = _prev_context
             self._mode_config = _prev_config
+            self._trading_config = _prev_trading_config
             raise RuntimeError(
                 f"交易模式同步到 OrderExecutor 失败, 已回退原模式: {mode.value}")
 
@@ -460,17 +471,27 @@ class TradingService(BaseService, ModeAwareMixin):
             with self._order_lock:
                 if client_order_id:
                     seen=getattr(self,'_idem_seen',None)
-                    if seen is None: seen=self._idem_seen={}
+                    if seen is None:
+                        from collections import OrderedDict as _OD
+                        seen=self._idem_seen=_OD()
                     if str(client_order_id) in seen:
                         oid,fp=seen[str(client_order_id)]
-                        if fp!=fingerprint: return False, "client_order_id conflict: payload differs"
-                        return True, oid
+                        if oid not in self._orders:
+                            del seen[str(client_order_id)]  # 旧单已清,不得假幂等命中
+                        elif fp!=fingerprint: return False, "client_order_id conflict: payload differs"
+                        else:
+                            seen.move_to_end(str(client_order_id))
+                            return True, oid
                 order_id=str(uuid.uuid4())
                 order = TradingOrder(order_id=order_id,symbol=symbol,symbol_name=symbol_name,order_type=order_type,side=side,quantity=int(quantity),price=price)
                 if client_order_id:
                     self._idem_seen[str(client_order_id)]=(order_id,fingerprint)
+                    while len(self._idem_seen)>10000: self._idem_seen.popitem(last=False)
                 self._orders[order_id] = order
                 self._active_orders[order_id] = order
+                if len(self._orders)>10000:
+                    for _oid in [k for k in self._orders if k not in self._active_orders][:len(self._orders)-10000]:
+                        del self._orders[_oid]
                 self._trading_metrics.total_orders += 1
                 self._trading_metrics.active_orders += 1
 
@@ -648,7 +669,14 @@ class TradingService(BaseService, ModeAwareMixin):
                     return False, "portfolio not initialized"
                 if order.side==OrderSide.BUY and trade_amount+commission>pf.cash:
                     return False, "insufficient cash"
-                pf.cash += (-(trade_amount+commission) if order.side==OrderSide.BUY else (trade_amount-commission))
+                import copy as _copy
+                _snap = (pf.cash, _copy.deepcopy(self._positions), _copy.deepcopy(self._trading_metrics),
+                         order.filled_quantity, order.filled_price, order.commission, order.status,
+                         order.filled_time, dict(self._active_orders))
+                _new_cash = pf.cash + (-(trade_amount+commission) if order.side==OrderSide.BUY else (trade_amount-commission))
+                if not _new_cash.is_finite():
+                    return False, "cash would become non-finite"
+                pf.cash = _new_cash
 
                 # 更新订单
                 order.filled_quantity = order.quantity
@@ -664,9 +692,21 @@ class TradingService(BaseService, ModeAwareMixin):
                 self._trading_metrics.active_orders = len(self._active_orders)
                 self._trading_metrics.total_volume += trade_amount
                 self._trading_metrics.total_commission += commission
-
-            # 更新持仓
-            self._update_position_from_trade(order, filled_price, commission)
+                if not self._update_position_from_trade(order, filled_price, commission):
+                    (pf.cash, self._positions, self._trading_metrics,
+                     order.filled_quantity, order.filled_price, order.commission,
+                     order.status, order.filled_time, self._active_orders) = _snap
+                    return False, "position update failed, rolled back"
+                pf.positions = self._positions
+                try:
+                    pf._recalculate()
+                except Exception as _re:
+                    (pf.cash, self._positions, self._trading_metrics,
+                     order.filled_quantity, order.filled_price, order.commission,
+                     order.status, order.filled_time, self._active_orders) = _snap
+                    pf.positions = self._positions
+                    logger.error(f"组合重算失败已回滚成交: {_re}")
+                    return False, "portfolio recalculate failed, rolled back"
 
             # 发布事件失败不得把已成交翻成失败
             try:
@@ -684,7 +724,7 @@ class TradingService(BaseService, ModeAwareMixin):
             logger.error(f"Failed to execute order: {e}")
             return False, f"Order execution failed: {e}"
 
-    def _update_position_from_trade(self, order: TradingOrder, filled_price: Decimal, commission: Decimal):
+    def _update_position_from_trade(self, order: TradingOrder, filled_price: Decimal, commission: Decimal) -> bool:
         """从交易更新持仓"""
         try:
             with self._position_lock:
@@ -692,6 +732,8 @@ class TradingService(BaseService, ModeAwareMixin):
                     if order.side == OrderSide.BUY:
                         position = Position(symbol=order.symbol,symbol_name=order.symbol_name,quantity=order.quantity,
                             cost_price=(filled_price*order.quantity+commission)/order.quantity,
+                            current_price=filled_price,
+                            market_value=filled_price*order.quantity,
                             available_quantity=0, buy_date=datetime.now().date())
                         self._positions[order.symbol] = position
                         self._trading_metrics.total_positions += 1
@@ -707,6 +749,7 @@ class TradingService(BaseService, ModeAwareMixin):
                         if position.available_quantity is None: position.available_quantity=position.quantity
                         position.quantity = new_quantity
                         position.buy_date=datetime.now().date()
+                        position.update_market_data(filled_price)
 
                     elif order.side == OrderSide.SELL:
                         position.quantity -= order.quantity
@@ -716,6 +759,8 @@ class TradingService(BaseService, ModeAwareMixin):
                         if position.quantity <= 0:
                             del self._positions[order.symbol]
                             self._trading_metrics.total_positions -= 1
+                        else:
+                            position.update_market_data(filled_price)
 
             try:
                 _pos = self._positions.get(order.symbol)
@@ -725,23 +770,27 @@ class TradingService(BaseService, ModeAwareMixin):
             except Exception as _e:
                 logger.warning(f"PositionUpdatedEvent发布失败: {_e}")
 
+            return True
         except Exception as e:
             logger.error(f"Failed to update position from trade: {e}")
+            return False
 
     def get_order(self, order_id: str) -> Optional[TradingOrder]:
         """获取订单信息"""
         with self._order_lock:
-            return self._orders.get(order_id)
+            _o = self._orders.get(order_id)
+            return copy.deepcopy(_o) if _o is not None else None
 
     def get_active_orders(self) -> List[TradingOrder]:
         """获取活跃订单"""
         with self._order_lock:
-            return list(self._active_orders.values())
+            return copy.deepcopy(list(self._active_orders.values()))
 
     def get_position(self, symbol: str) -> Optional[Position]:
         """获取持仓信息"""
         with self._position_lock:
-            return self._positions.get(symbol)
+            _pos = self._positions.get(symbol)
+            return copy.deepcopy(_pos) if _pos is not None else None
 
     def _get_current_price(self, stock_code: str, stock_name: str) -> Decimal:
         """
@@ -786,7 +835,7 @@ class TradingService(BaseService, ModeAwareMixin):
     def get_all_positions(self) -> Dict[str, Position]:
         """获取所有持仓"""
         with self._position_lock:
-            return self._positions.copy()
+            return copy.deepcopy(self._positions)
 
     def update_market_data(self, symbol: str, price: Decimal):
         """更新市场数据"""
@@ -802,8 +851,7 @@ class TradingService(BaseService, ModeAwareMixin):
     def get_trading_metrics(self) -> TradingMetrics:
         """获取交易指标"""
         with self._service_lock:
-            self._trading_metrics.last_update = datetime.now()
-            return self._trading_metrics
+            return copy.deepcopy(self._trading_metrics)  # 读不刷时间,陈旧不冒充新鲜
 
     def get_performance_stats(self) -> Dict[str, Any]:
         """
@@ -859,24 +907,38 @@ class TradingService(BaseService, ModeAwareMixin):
             return {"status": "error", "error": str(e)}
 
     def _do_dispose(self) -> None:
-        """清理资源"""
-        try:
-            logger.info("Disposing TradingService resources...")
-
-            with self._order_lock:
-                self._orders.clear()
-                self._active_orders.clear()
-
-            with self._position_lock:
-                self._positions.clear()
-
-            with self._portfolio_lock:
-                self._portfolios.clear()
-
-            logger.info("TradingService disposed successfully")
-
-        except Exception as e:
-            logger.error(f"Error disposing TradingService: {e}")
+        """清理资源: 先断开全部券商接口查回执, 失败上抛(基类据此不置DISPOSED可重试);
+        不得先抹订单/持仓记录而券商连接仍活。"""
+        logger.info("Disposing TradingService resources...")
+        errors = []
+        with self._ctp_lock:
+            for _aid, _iface in list(self._ctp_interfaces.items()):
+                try:
+                    if _iface.disconnect() is False:
+                        errors.append(f'CTP交易接口断开未确认:{_aid}')
+                    else:
+                        del self._ctp_interfaces[_aid]
+                except Exception as e:
+                    errors.append(f'CTP交易接口断开异常:{_aid}:{e}')
+            for _aid, _iface in list(self._ctp_market_interfaces.items()):
+                try:
+                    if _iface.disconnect() is False:
+                        errors.append(f'CTP行情接口断开未确认:{_aid}')
+                    else:
+                        del self._ctp_market_interfaces[_aid]
+                except Exception as e:
+                    errors.append(f'CTP行情接口断开异常:{_aid}:{e}')
+        if errors:
+            raise RuntimeError(f"TradingService dispose未完成: {errors}")
+        with self._order_lock:
+            self._orders.clear()
+            self._active_orders.clear()
+            if getattr(self,'_idem_seen',None) is not None: self._idem_seen.clear()
+        with self._position_lock:
+            self._positions.clear()
+        with self._portfolio_lock:
+            self._portfolios.clear()
+        logger.info("TradingService disposed successfully")
 
     def get_trade_history(self, limit: int = 50) -> List[TradeRecord]:
         """
@@ -896,8 +958,10 @@ class TradingService(BaseService, ModeAwareMixin):
                     key=lambda x: x.timestamp,
                     reverse=True
                 )
+                if isinstance(limit, bool) or not isinstance(limit, int) or limit < 0:
+                    raise ValueError(f"limit须为非负整数: {limit!r}")
                 self.last_query_error = None
-                return sorted_history[:limit]
+                return copy.deepcopy(sorted_history[:limit])
 
         except Exception as e:
             self.last_query_error = str(e)
@@ -919,7 +983,7 @@ class TradingService(BaseService, ModeAwareMixin):
                                 for r in self._trade_history):
                     logger.debug(f"交易记录已存在,跳过重复添加: order_id={_oid}")
                     return
-                self._trade_history.append(trade_record)
+                self._trade_history.append(copy.deepcopy(trade_record))
 
                 # 限制历史记录数量，避免内存过度使用
                 max_history_size = 1000
@@ -968,14 +1032,11 @@ class TradingService(BaseService, ModeAwareMixin):
                 self._positions.clear()
                 self._trading_metrics.total_positions = 0
 
-                # 更新投资组合
-                portfolio = self.get_portfolio()
-                if portfolio:
-                    portfolio.total_market_value = Decimal('0')
-                    portfolio.total_cost = Decimal('0')
-                    portfolio.total_profit_loss = Decimal('0')
-                    portfolio.total_profit_loss_ratio = 0.0
-                    portfolio._recalculate()
+                # 更新存储组合本体(get_portfolio是deepcopy,改它不落存储)
+                with self._portfolio_lock:
+                    for portfolio in self._portfolios.values():
+                        portfolio.positions.clear()
+                        portfolio._recalculate()
 
                 logger.info(f"已清空所有持仓: {', '.join(positions_info)}")
                 return True, f"已清空 {len(positions_info)} 个本地持仓记录（未下卖单、未动现金，非真实平仓）"
@@ -1036,12 +1097,14 @@ class TradingService(BaseService, ModeAwareMixin):
             with self._portfolio_lock:
                 target_id = portfolio_id or self._default_portfolio_id
 
-                # 如果组合不存在，创建默认组合
+                # 未知组合不自动生成10万假资金;默认组合仅初始化/显式创建
                 if target_id not in self._portfolios:
-                    self._create_default_portfolio(target_id)
+                    self.last_query_error = f'portfolio_not_found:{target_id}'
+                    return None
 
                 self.last_query_error = None
-                return self._portfolios.get(target_id)
+                import copy as _copy
+                return _copy.deepcopy(self._portfolios.get(target_id))  # 活引用隔离
 
         except Exception as e:
             self.last_query_error = str(e)
@@ -1082,7 +1145,8 @@ class TradingService(BaseService, ModeAwareMixin):
         try:
             with self._portfolio_lock:
                 self.last_query_error = None
-                return self._portfolios.copy()
+                import copy as _copy
+                return _copy.deepcopy(self._portfolios)
 
         except Exception as e:
             self.last_query_error = str(e)
@@ -1113,10 +1177,10 @@ class TradingService(BaseService, ModeAwareMixin):
                     
                     # 返回策略状态信息
                     return {
-                        'state': 'configured' if config.enabled else 'disabled',
+                        'state': 'configured' if __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(config.enabled) else 'disabled',
                         'strategy_id': strategy_id,
                         'plugin_type': config.plugin_type,
-                        'enabled': config.enabled,
+                        'enabled': __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(config.enabled),
                         'created_at': config.created_at.isoformat(),
                         'updated_at': config.updated_at.isoformat(),
                         'last_run': None,  # 可以后续扩展为实际的上次运行时间
@@ -1199,16 +1263,28 @@ class TradingService(BaseService, ModeAwareMixin):
                 return False, f"CTP交易接口登录失败: {account_id}，请检查账户配置"
             
             ctp_market_interface = CTPMarketInterface(config, self._event_bus)
-            
+            _market_ok = False
             if not ctp_market_interface.connect():
                 logger.warning(f"CTP行情接口连接失败: {account_id}，将继续使用交易接口")
+            elif not ctp_market_interface.login():
+                logger.warning(f"CTP行情接口登录失败: {account_id}，将继续使用交易接口")
+                ctp_market_interface.disconnect()
             else:
-                if not ctp_market_interface.login():
-                    logger.warning(f"CTP行情接口登录失败: {account_id}，将继续使用交易接口")
-            
+                _market_ok = True
+
             with self._ctp_lock:
+                # 重连先断旧会话,防旧已登录会话泄漏且disconnect只断新者
+                for _reg in (self._ctp_interfaces, self._ctp_market_interfaces):
+                    _old = _reg.pop(account_id, None)
+                    if _old is not None and _old.disconnect() is False:
+                        _reg[account_id] = _old
+                        ctp_interface.disconnect()
+                        if _market_ok:
+                            ctp_market_interface.disconnect()
+                        return False, f"CTP旧会话断开未确认,拒绝重连覆盖: {account_id}"
                 self._ctp_interfaces[account_id] = ctp_interface
-                self._ctp_market_interfaces[account_id] = ctp_market_interface
+                if _market_ok:
+                    self._ctp_market_interfaces[account_id] = ctp_market_interface
 
             # R255-P0 双实例打通: 将已登录的 CTP 实例注入 OrderExecutor 账户缓存,
             # 下单路径复用本实例, 不再由 OrderExecutor 新建独立 CTP 接口 (避免
@@ -1219,12 +1295,17 @@ class TradingService(BaseService, ModeAwareMixin):
                     self._service_container, 'try_resolve', self._service_container.resolve)
                 order_executor = resolve_oe(OrderExecutor)
                 if order_executor is not None:
-                    order_executor.set_trading_interface(ctp_interface, account_id=account_id)
-                    logger.info(f"CTP交易接口已注入 OrderExecutor: {account_id}")
+                    if order_executor.set_trading_interface(ctp_interface, account_id=account_id) is False:
+                        logger.warning(f"CTP接口注入被拒绝(degraded): {account_id}")
+                    else:
+                        logger.info(f"CTP交易接口已注入 OrderExecutor: {account_id}")
             except Exception as e:
                 logger.warning(f"注入 CTP 接口到 OrderExecutor 失败(不影响连接): {e}")
 
             env_type = "SimNow模拟环境" if is_simulation else "实盘环境"
+            if not _market_ok:
+                logger.warning(f"CTP交易已连接但行情未连接(degraded): {account_id}")
+                return True, f"CTP交易接口连接成功但行情未连接(degraded): {account_id} ({env_type})"
             logger.info(f"CTP账户连接成功: {account_id} ({env_type})")
             return True, f"CTP账户连接成功: {account_id} ({env_type})"
             
@@ -1246,15 +1327,21 @@ class TradingService(BaseService, ModeAwareMixin):
             with self._ctp_lock:
                 was_connected = (account_id in self._ctp_interfaces
                                  or account_id in self._ctp_market_interfaces)
+                _disc_errors = []
                 if account_id in self._ctp_interfaces:
-                    ctp_interface = self._ctp_interfaces[account_id]
-                    ctp_interface.disconnect()
-                    del self._ctp_interfaces[account_id]
+                    if self._ctp_interfaces[account_id].disconnect() is False:
+                        _disc_errors.append('CTP交易接口断开未确认')
+                    else:
+                        del self._ctp_interfaces[account_id]
 
                 if account_id in self._ctp_market_interfaces:
-                    ctp_market_interface = self._ctp_market_interfaces[account_id]
-                    ctp_market_interface.disconnect()
-                    del self._ctp_market_interfaces[account_id]
+                    if self._ctp_market_interfaces[account_id].disconnect() is False:
+                        _disc_errors.append('CTP行情接口断开未确认')
+                    else:
+                        del self._ctp_market_interfaces[account_id]
+                if _disc_errors:
+                    # 未确认断开保留注册表引用可重试,不报已断开
+                    return False, f"CTP断开未确认,保留引用待重试: {_disc_errors}"
 
             # 同步注销注入 OrderExecutor 的同一实例,否则下单路径
             # 仍复用已断开接口(禁用复活)
@@ -1290,8 +1377,20 @@ class TradingService(BaseService, ModeAwareMixin):
         """
         try:
             with self._ctp_lock:
-                trading_connected = account_id in self._ctp_interfaces
-                market_connected = account_id in self._ctp_market_interfaces
+                def _real_connected(_iface):
+                    if _iface is None:
+                        return False
+                    _v = getattr(_iface, 'is_connected', None)
+                    if callable(_v):
+                        try:
+                            return bool(_v())
+                        except Exception:
+                            return False
+                    if isinstance(_v, bool):
+                        return _v
+                    return bool(getattr(_iface, '_logged_in', False))
+                trading_connected = _real_connected(self._ctp_interfaces.get(account_id))
+                market_connected = _real_connected(self._ctp_market_interfaces.get(account_id))
                 
                 return {
                     'account_id': account_id,

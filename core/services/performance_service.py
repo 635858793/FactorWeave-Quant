@@ -135,6 +135,11 @@ class PerformanceService(BaseService):
     def _do_initialize(self) -> None:
         """初始化性能服务"""
         try:
+            # dispose后复活:清关停事件与活跃标志,否则线程永不重启
+            # 却报monitoring_active假活跃(迭代109)
+            self._shutdown_event.clear()
+            self._monitoring_active = False
+            self._optimization_active = False
             # 初始化统一监控器
             self._unified_monitor = UnifiedPerformanceMonitor()
             logger.info("UnifiedPerformanceMonitor initialized")
@@ -168,22 +173,19 @@ class PerformanceService(BaseService):
         try:
             # 停止所有线程
             self._shutdown_event.set()
+            self._monitoring_active = False
+            self._optimization_active = False
 
-            if self._monitor_thread and self._monitor_thread.is_alive():
-                self._monitor_thread.join(timeout=5)
-                logger.info("Monitor thread stopped")
-
-            if self._optimizer_thread and self._optimizer_thread.is_alive():
-                self._optimizer_thread.join(timeout=5)
-                logger.info("Optimizer thread stopped")
-
-            # 清理监控器
-            if self._unified_monitor:
-                self._unified_monitor = None
-
-            # 清理资源管理器
-            if self._resource_manager:
-                self._resource_manager = None
+            for _th in (self._monitor_thread, self._optimizer_thread):
+                if _th and _th.is_alive(): _th.join(timeout=5)
+            if any(_th and _th.is_alive() for _th in (self._monitor_thread, self._optimizer_thread)):
+                raise RuntimeError('性能服务线程未真停')
+            for _name in ('_unified_monitor','_resource_manager'):
+                _obj=getattr(self,_name,None)
+                if _obj:
+                    _m=getattr(_obj,'stop',None) or getattr(_obj,'dispose',None)
+                    if _m and _m() is False: raise RuntimeError(f'{_name}停止未确认')
+                    setattr(self,_name,None)
 
             # 停止内存跟踪
             if tracemalloc.is_tracing():
@@ -194,6 +196,7 @@ class PerformanceService(BaseService):
 
         except Exception as e:
             logger.error(f"Error disposing PerformanceService: {e}")
+            raise  # 释放失败上抛,基类不置终态可重试
 
     def _initialize_default_thresholds(self) -> None:
         """初始化默认性能阈值"""
@@ -282,6 +285,7 @@ class PerformanceService(BaseService):
                 if optimizations:
                     with self._metrics_lock:
                         self._optimizations.extend(optimizations)
+                        del self._optimizations[:-1000]
 
                     # 触发优化事件
                     self._event_bus.publish("performance.optimization_completed",
@@ -324,7 +328,7 @@ class PerformanceService(BaseService):
             }
         except Exception as e:
             logger.error(f"Error collecting system metrics: {e}")
-            return {}
+            return {"error": str(e)}  # 采集失败不得假零健康(迭代109)
 
     def _collect_memory_metrics(self) -> Dict[str, Any]:
         """收集内存详细指标"""
@@ -358,7 +362,7 @@ class PerformanceService(BaseService):
             return metrics
         except Exception as e:
             logger.error(f"Error collecting memory metrics: {e}")
-            return {}
+            return {"error": str(e)}
 
     def _collect_disk_metrics(self) -> Dict[str, Any]:
         """收集磁盘指标"""
@@ -401,14 +405,9 @@ class PerformanceService(BaseService):
             return metrics
         except Exception as e:
             logger.error(f"Error collecting disk metrics: {e}")
-            return {
-                "usage": {
-                    "total": 0.0,
-                    "used": 0.0,
-                    "free": 0.0,
-                    "percent": 0.0
-                }
-            }
+            return {"error": str(e), "usage": {
+                    "total": None, "used": None, "free": None,
+                    "percent": None}}  # 采集失败编0%假健康(迭代109)
 
     def _collect_network_metrics(self) -> Dict[str, Any]:
         """收集网络指标"""
@@ -429,7 +428,7 @@ class PerformanceService(BaseService):
             return metrics
         except Exception as e:
             logger.error(f"Error collecting network metrics: {e}")
-            return {}
+            return {"error": str(e)}
 
     def _collect_application_metrics(self) -> Dict[str, Any]:
         """收集应用性能指标"""
@@ -470,6 +469,15 @@ class PerformanceService(BaseService):
 
 
 
+    def _calculate_dynamic_thresholds(self, thresholds):
+        """动态阈值:无实测依据不编造调整,返回配置阈值深拷贝。
+
+        迭代109:此方法此前不存在,_check_thresholds恒AttributeError
+        被except吞,性能告警永不触发。
+        """
+        return {k: dict(v) if isinstance(v, dict) else v
+                for k, v in (thresholds or {}).items()}
+
     def _check_thresholds(self, metrics: Dict[str, Any]) -> None:
         """检查性能阈值并生成警报"""
         try:
@@ -479,11 +487,18 @@ class PerformanceService(BaseService):
             current_time = datetime.now()
             new_alerts = []
 
-            # 动态阈值计算 - 基于历史数据调整阈值
+            # 采集失败/缺失不得填0假安全:跳过并记degraded(迭代109)
+            _sys = metrics.get("system", {}) or {}
+            if _sys.get("error") or _sys.get("cpu_usage") is None \
+                    or _sys.get("memory_usage") is None:
+                self.last_threshold_error = str(
+                    _sys.get("error") or "system metrics missing")
+                logger.error(f"性能指标采集失败,阈值检查未评估: {self.last_threshold_error}")
+                return
+            self.last_threshold_error = None
             adjusted_thresholds = self._calculate_dynamic_thresholds(thresholds)
-
             # 检查CPU阈值
-            cpu_usage = metrics.get("system", {}).get("cpu_usage", 0)
+            cpu_usage = _sys.get("cpu_usage")
             if cpu_usage > adjusted_thresholds["cpu_usage"]["critical"]:
                 alert = PerformanceAlert(
                     alert_id=f"cpu_critical_{int(current_time.timestamp())}",
@@ -506,7 +521,7 @@ class PerformanceService(BaseService):
                 new_alerts.append(alert)
 
             # 检查内存阈值
-            memory_usage = metrics.get("system", {}).get("memory_usage", 0)
+            memory_usage = _sys.get("memory_usage")
             if memory_usage > adjusted_thresholds["memory_usage"]["critical"]:
                 alert = PerformanceAlert(
                     alert_id=f"memory_critical_{int(current_time.timestamp())}",
@@ -532,6 +547,11 @@ class PerformanceService(BaseService):
             if new_alerts:
                 with self._alerts_lock:
                     self._alerts.extend(new_alerts)
+                    # 容量上限(迭代109:resolved永不删长驻无界);
+                    # 优先淘汰已resolved,仍超限淘汰最旧
+                    if len(self._alerts) > 1000:
+                        self._alerts = [a for a in self._alerts
+                                        if not a.resolved][-1000:]
 
                 # 触发警报事件
                 for alert in new_alerts:
@@ -624,7 +644,7 @@ class PerformanceService(BaseService):
     def _optimize_memory_usage(self, metrics: Dict[str, Any]) -> Optional[OptimizationResult]:
         """优化内存使用"""
         try:
-            memory_usage = metrics.get("system", {}).get("memory_usage", 0)
+            memory_usage = _sys.get("memory_usage")
 
             if memory_usage > 80:
                 # 实施内存优化策略
@@ -722,9 +742,48 @@ class PerformanceService(BaseService):
             ]
 
     def update_config(self, config_updates: Dict[str, Any]) -> None:
-        """更新配置"""
+        """更新配置(白名单+范围校验,非法拒绝保留旧配置,迭代109:
+        此前裸合并,interval<=0忙循环/部分thresholds致告警恒失效)"""
+        import math as _math
+        if not isinstance(config_updates, dict):
+            raise ValueError("config_updates须dict")
+        _allowed = {"monitoring_interval", "optimization_interval",
+                    "alert_thresholds", "auto_optimization", "max_history_hours"}
+        _unknown = set(config_updates) - _allowed
+        if _unknown:
+            raise ValueError(f"未知配置键拒绝: {sorted(_unknown)}")
+        for _k in ("monitoring_interval", "optimization_interval",
+                   "max_history_hours"):
+            if _k in config_updates:
+                _v = config_updates[_k]
+                if isinstance(_v, bool) or not isinstance(_v, (int, float)) \
+                        or not _math.isfinite(float(_v)) or float(_v) <= 0:
+                    raise ValueError(f"{_k}须有限正数: {_v!r}")
+        if "auto_optimization" in config_updates and \
+                not isinstance(config_updates["auto_optimization"], bool):
+            raise ValueError("auto_optimization须bool")
         with self._config_lock:
-            self._config.update(config_updates)
+            _merged = dict(self._config)
+            for _k, _v in config_updates.items():
+                if _k == "alert_thresholds":
+                    if not isinstance(_v, dict):
+                        raise ValueError("alert_thresholds须dict")
+                    _th = {kk: dict(vv) for kk, vv in
+                           self._config.get("alert_thresholds", {}).items()}
+                    for _mk, _mv in _v.items():
+                        if not isinstance(_mv, dict) or not _mv:
+                            raise ValueError(f"alert_thresholds.{_mk}须非空dict")
+                        for _lk, _lv in _mv.items():
+                            if isinstance(_lv, bool) or \
+                                    not isinstance(_lv, (int, float)) or \
+                                    not _math.isfinite(float(_lv)):
+                                raise ValueError(
+                                    f"alert_thresholds.{_mk}.{_lk}须有限数")
+                        _th.setdefault(_mk, {}).update(_mv)
+                    _merged[_k] = _th
+                else:
+                    _merged[_k] = _v
+            self._config = _merged
         logger.info(f"PerformanceService configuration updated: {config_updates}")
 
     def generate_performance_report(self, hours: int = 24) -> Dict[str, Any]:
@@ -748,19 +807,19 @@ class PerformanceService(BaseService):
             "current_metrics": current_metrics,
             "statistics": {
                 "cpu": {
-                    "avg": statistics.mean(cpu_values) if cpu_values else 0,
-                    "max": max(cpu_values) if cpu_values else 0,
-                    "min": min(cpu_values) if cpu_values else 0
+                    "avg": statistics.mean(cpu_values) if cpu_values else None, "samples": len(cpu_values),
+                    "max": max(cpu_values) if cpu_values else None,
+                    "min": min(cpu_values) if cpu_values else None
                 },
                 "memory": {
-                    "avg": statistics.mean(memory_values) if memory_values else 0,
-                    "max": max(memory_values) if memory_values else 0,
-                    "min": min(memory_values) if memory_values else 0
+                    "avg": statistics.mean(memory_values) if memory_values else None, "samples": len(memory_values),
+                    "max": max(memory_values) if memory_values else None,
+                    "min": min(memory_values) if memory_values else None
                 }
             },
             "active_alerts": len(self.get_active_alerts()),
             "optimizations": len(self.get_optimization_history(hours)),
-            "health_status": "healthy" if self._initialized else "unhealthy"
+            "health_status": ("healthy" if (self._initialized and cpu_values and memory_values) else "unverified" if self._initialized else "unhealthy")
         }
 
         return report
@@ -774,8 +833,8 @@ class PerformanceService(BaseService):
             health_data = {
                 "monitoring_active": self._monitoring_active,
                 "optimization_active": self._optimization_active,
-                "current_cpu": current_metrics.get("system", {}).get("cpu_usage", 0),
-                "current_memory": current_metrics.get("system", {}).get("memory_usage", 0),
+                "current_cpu": current_metrics.get("system", {}).get("cpu_usage"),
+                "current_memory": current_metrics.get("system", {}).get("memory_usage"),
                 "active_alerts_count": len(active_alerts),
                 "critical_alerts": len([a for a in active_alerts if a.severity == "critical"])
             }

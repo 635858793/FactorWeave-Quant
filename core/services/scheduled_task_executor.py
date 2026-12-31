@@ -13,96 +13,27 @@ from PyQt5.QtCore import QObject, pyqtSignal, QTimer
 from loguru import logger
 
 from core.importdata.import_config_manager import ImportConfigManager
+from core.services import cron_match
 
 
 class CronParser:
-    """Cron表达式解析器（简化版）"""
+    """Cron解析:统一委托 cron_match 单一语义源"""
+
+    @staticmethod
+    def _match_field(value, field_expr, lo, hi):
+        return cron_match.field_matches(value, field_expr, lo, hi)
 
     @staticmethod
     def is_valid(cron_expr: str) -> bool:
-        """验证Cron表达式是否有效"""
-        try:
-            parts = cron_expr.strip().split()
-            if len(parts) != 5:
-                return False
-            ranges=[(0,59),(0,23),(1,31),(1,12),(0,7)]
-            for expr,(lo,hi) in zip(parts,ranges):
-                for item in expr.split(','):
-                    base=item
-                    if '/' in item:
-                        base,step=item.rsplit('/',1)
-                        if not step.isdigit() or int(step)<=0: return False
-                    if base=='*': continue
-                    if '-' in base:
-                        a,b=base.split('-',1)
-                        if not(a.isdigit() and b.isdigit() and lo<=int(a)<=int(b)<=hi): return False
-                    elif not(base.isdigit() and lo<=int(base)<=hi): return False
-            return True
-        except Exception:
-            return False
+        return cron_match.is_valid(cron_expr)
 
     @staticmethod
     def should_execute(cron_expr: str, last_executed: Optional[datetime], now: datetime) -> bool:
-        """判断当前时间是否应该执行"""
-        try:
-            parts = cron_expr.strip().split()
-            if len(parts) != 5:
-                return False
-
-            minute_expr, hour_expr, day_expr, month_expr, weekday_expr = parts
-
-            if not CronParser._match_field(now.minute, minute_expr, 0, 59):
-                return False
-            if not CronParser._match_field(now.hour, hour_expr, 0, 23):
-                return False
-            if not CronParser._match_field(now.day, day_expr, 1, 31):
-                return False
-            if not CronParser._match_field(now.month, month_expr, 1, 12):
-                return False
-            # 标准cron星期:0/7=周日,1=周一..6=周六;weekday()周一=0不可直接匹配
-            _dow = now.isoweekday() % 7
-            if not (CronParser._match_field(_dow, weekday_expr, 0, 7) or (_dow == 0 and CronParser._match_field(7, weekday_expr, 0, 7))):
-                return False
-
-            if last_executed:
-                if last_executed.year == now.year and last_executed.month == now.month and last_executed.day == now.day:
-                    if last_executed.hour == now.hour and last_executed.minute == now.minute:
-                        return False
-
-            return True
-
-        except Exception as e:
-            logger.error(f"Cron匹配失败: {e}")
+        if not cron_match.matches(cron_expr, now):
             return False
-
-    @staticmethod
-    def _match_field(value: int, expr: str, min_val: int, max_val: int) -> bool:
-        """匹配单个字段"""
-        if expr == '*':
-            return True
-
-        if ',' in expr:
-            values = [int(v.strip()) for v in expr.split(',')]
-            return value in values
-
-        if '/' in expr:
-            if expr.startswith('*/'):
-                step = int(expr[2:])
-                return value % step == 0
-            else:
-                range_part, step_part = expr.split('/')
-                step = int(step_part)
-                if range_part == '*':
-                    return value % step == 0
-                else:
-                    start, end = map(int, range_part.split('-'))
-                    return start <= value <= end and (value - start) % step == 0
-
-        if '-' in expr:
-            start, end = map(int, expr.split('-'))
-            return start <= value <= end
-
-        return value == int(expr)
+        if last_executed and last_executed.replace(second=0, microsecond=0) == now.replace(second=0, microsecond=0):
+            return False
+        return True
 
 
 class ScheduledTaskExecutor(QObject):
@@ -119,6 +50,8 @@ class ScheduledTaskExecutor(QObject):
         self.running = False
         self.check_timer: Optional[QTimer] = None
         self.last_executed: Dict[str, datetime] = {}
+        self._last_check: Optional[datetime] = None
+        self.missed_runs: List[Dict] = []
         self._lock = threading.Lock()
 
         logger.info("定时任务执行器初始化完成")
@@ -177,6 +110,8 @@ class ScheduledTaskExecutor(QObject):
             disabled_count = 0
             no_cron_count = 0
             now = datetime.now()
+            _prev_check = self._last_check
+            _any_fail=False
 
             for task in tasks:
                 checked_count += 1
@@ -190,9 +125,34 @@ class ScheduledTaskExecutor(QObject):
                     continue
 
                 scheduled_count += 1
-                if self._should_execute(task.schedule_cron, task.task_id, now):
-                    self._execute_task(task.task_id)
+                # 补跑窗口:上次检查后至现在逐分钟判,定时器漂移跨过命中分钟不丢失
+                _due = None
+                if _prev_check is not None:
+                    _t = _prev_check.replace(second=0, microsecond=0) + timedelta(minutes=1)
+                    _cap = now - timedelta(hours=24)
+                    if _t < _cap:
+                        logger.warning(f"定时检查间隔超过24h,更早漏跑不补: {task.task_id}")
+                        _t = _cap.replace(second=0, microsecond=0)
+                    while _t <= now:
+                        if self._should_execute(task.schedule_cron, task.task_id, _t):
+                            _due = _t; break
+                        _t += timedelta(minutes=1)
+                elif self._should_execute(task.schedule_cron, task.task_id, now):
+                    _due = now
+                if _due is not None:
+                    if _due.replace(second=0, microsecond=0) < now.replace(second=0, microsecond=0):
+                        self.missed_runs.append({'task_id': task.task_id, 'scheduled_at': _due.isoformat(),
+                                                 'detected_at': now.isoformat()})
+                        logger.warning(f"定时任务漏跑补执行: {task.task_id} 应于{_due}执行")
+                    try:
+                        _ok=self._execute_task(task.task_id)
+                    except Exception:
+                        _ok=False
+                    if _ok:
+                        with self._lock: self.last_executed[task.task_id] = _due
+                    else: _any_fail=True
 
+            if not _any_fail: self._last_check = now
             if scheduled_count > 0:
                 logger.info(f"定时任务检查: 共{checked_count}个任务, {scheduled_count}个定时任务, {disabled_count}个已禁用, {no_cron_count}个无定时配置")
 

@@ -453,18 +453,31 @@ class IntegratedSignalAggregatorService(CacheableService, ConfigurableService):
             logger.error(f" 获取信号统计失败: {e}")
             return {}
 
-    def set_signal_weights(self, weights: Dict[str, float]):
-        """设置信号权重"""
+    def set_signal_weights(self, weights: Dict[str, float]) -> bool:
+        """设置信号权重:整批有限校验,失败返False不毒化聚合"""
         try:
-            self.signal_aggregator.signal_weights.update(weights)
+            import math as _math
+            if not isinstance(weights, dict) or not weights:
+                return False
+            for _k, _v in weights.items():
+                if isinstance(_v, bool) or not isinstance(_v, (int, float)) or not _math.isfinite(float(_v)) or float(_v) < 0:
+                    logger.error(f" 信号权重非法拒绝整批: {_k}={_v!r}")
+                    return False
+            self.signal_aggregator.signal_weights.update({k: float(v) for k, v in weights.items()})
             logger.info(f" 信号权重已更新: {weights}")
+            return True
         except Exception as e:
             logger.error(f" 设置信号权重失败: {e}")
+            self.last_weights_error = str(e)
+            return False
 
-    def add_custom_detector(self, name: str, detector):
+    def add_custom_detector(self, name: str, detector) -> bool:
         """添加自定义信号检测器"""
         try:
             self.detector_registry.register_detector(name, detector)
             logger.info(f" 自定义检测器 {name} 已注册")
+            return True
         except Exception as e:
             logger.error(f" 注册自定义检测器失败: {e}")
+            self.last_detector_error = str(e)
+            return False

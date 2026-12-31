@@ -50,6 +50,7 @@ class TrainingDataset:
     feature_columns: List[str]
     label_column: str = "label"
     metadata: Dict[str, Any] = field(default_factory=dict)
+    persisted: bool = False  # 落盘回读确认后才True,不冒充已保存
 
 
 class TrainingDataCollector:
@@ -165,13 +166,14 @@ class TrainingDataCollector:
             feature_columns=list(feature_columns)
         )
         
-        # 缓存数据集
-        self._dataset_cache[dataset_id] = dataset
-        
-        # 保存到磁盘
-        await self._save_dataset(dataset)
-        
-        logger.info(f"训练数据收集完成: {len(samples)} 个样本，{len(feature_columns)} 个特征")
+        # 保存到磁盘(回读确认),缓存存副本防调用方毒化
+        dataset.persisted = await self._save_dataset(dataset)
+        import copy as _c
+        self._dataset_cache[dataset_id] = (_c.deepcopy(dataset), datetime.now())
+        while len(self._dataset_cache) > 8: self._dataset_cache.pop(next(iter(self._dataset_cache)))
+        if not dataset.persisted:
+            logger.error("训练数据落盘失败,数据集未持久化(persisted=False)")
+        logger.info(f"训练数据收集完成: {len(samples)} 个样本，{len(feature_columns)} 个特征, persisted={dataset.persisted}")
         
         return dataset
     
@@ -308,9 +310,11 @@ class TrainingDataCollector:
             samples=samples,created_at=datetime.now(),updated_at=datetime.now(),
             feature_columns=sorted(feature_columns),
             metadata={'basis':'panel_multi_date','stride':stride,'label_horizon_bars':20})
-        self._dataset_cache[dataset.dataset_id]=dataset
-        await self._save_dataset(dataset)
-        logger.info(f"面板训练数据收集完成: {len(samples)} 样本")
+        dataset.persisted = await self._save_dataset(dataset)
+        import copy as _c
+        self._dataset_cache[dataset.dataset_id]=(_c.deepcopy(dataset), datetime.now())
+        while len(self._dataset_cache) > 8: self._dataset_cache.pop(next(iter(self._dataset_cache)))
+        logger.info(f"面板训练数据收集完成: {len(samples)} 样本, persisted={dataset.persisted}")
         return dataset
 
     async def _calculate_features(self, price_data: pd.DataFrame) -> Dict[str, float]:
@@ -342,17 +346,25 @@ class TrainingDataCollector:
         try:
             fundamental_data = await self._data_manager.get_fundamental_data(stock_code)
             if fundamental_data:
-                return {
-                    'market_cap': float(fundamental_data.get('market_cap', 0.0)),
-                    'pe_ratio': float(fundamental_data.get('pe_ratio', 0.0)),
-                    'pb_ratio': float(fundamental_data.get('pb_ratio', 0.0)),
-                    'roe': float(fundamental_data.get('roe', 0.0))
-                }
+                # 缺失字段不填0冒充真实基本面, 只返真有字段
+                out = {}
+                for _k in ('market_cap', 'pe_ratio', 'pb_ratio', 'roe'):
+                    _v = fundamental_data.get(_k)
+                    if _v is None:
+                        continue
+                    try:
+                        _f = float(_v)
+                    except (TypeError, ValueError):
+                        continue
+                    if _f == _f and abs(_f) != float('inf'):
+                        out[_k] = _f
+                return out
             return {}
-        except Exception:
+        except Exception as e:
+            self.last_fundamental_error = str(e)
             return {}
     
-    async def _save_dataset(self, dataset: TrainingDataset) -> None:
+    async def _save_dataset(self, dataset: TrainingDataset) -> bool:
         """保存数据集到磁盘（分块写入，降低内存峰值）"""
         try:
             samples = dataset.samples
@@ -373,6 +385,9 @@ class TrainingDataCollector:
             feature_columns_sorted = sorted(all_feature_keys)
             all_columns = base_columns + feature_columns_sorted
 
+            if total_samples == 0:
+                # 空集也写空CSV(仅表头),load不因文件缺失返None与完成矛盾
+                pd.DataFrame(columns=all_columns).to_csv(file_path, index=False, encoding='utf-8-sig')
             for chunk_start in range(0, total_samples, chunk_size):
                 chunk_end = min(chunk_start + chunk_size, total_samples)
                 data_rows = []
@@ -417,10 +432,17 @@ class TrainingDataCollector:
             with open(metadata_path, 'w', encoding='utf-8') as f:
                 json.dump(metadata, f, ensure_ascii=False, indent=2)
 
+            # 回读校验:文件与元数据均在才算落盘
+            if not (file_path.exists() and metadata_path.exists()):
+                logger.error(f"数据集落盘回读缺失: {file_path}")
+                return False
             logger.info(f"数据集已保存: {file_path} ({total_samples} 个样本, {len(feature_columns_sorted)} 个特征列)")
+            return True
 
         except Exception as e:
             logger.error(f"保存数据集失败: {e}")
+            self.last_save_error = str(e)
+            return False
     
     async def load_dataset(self, dataset_id: str) -> Optional[TrainingDataset]:
         """加载数据集
@@ -431,9 +453,13 @@ class TrainingDataCollector:
         Returns:
             训练数据集
         """
-        # 检查缓存
-        if dataset_id in self._dataset_cache:
-            return self._dataset_cache[dataset_id]
+        # 检查缓存(TTL过期不冒充新鲜,存/返深拷贝)
+        _entry = self._dataset_cache.get(dataset_id)
+        if _entry is not None:
+            _ds, _at = _entry if isinstance(_entry, tuple) else (_entry, None)
+            if _at is not None and datetime.now() - _at <= self._cache_ttl:
+                return __import__('copy').deepcopy(_ds)
+            del self._dataset_cache[dataset_id]
         
         try:
             # 加载元数据
@@ -485,9 +511,10 @@ class TrainingDataCollector:
                 metadata=metadata.get('metadata', {})
             )
             
-            # 缓存数据集
-            self._dataset_cache[dataset_id] = dataset
-            
+            dataset.persisted = True
+            import copy as _c
+            self._dataset_cache[dataset_id] = (_c.deepcopy(dataset), datetime.now())
+            while len(self._dataset_cache) > 8: self._dataset_cache.pop(next(iter(self._dataset_cache)))
             logger.info(f"数据集已加载: {len(samples)} 个样本")
             
             return dataset

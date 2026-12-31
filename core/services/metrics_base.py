@@ -11,6 +11,7 @@ Metrics基类 - 统一Metrics接口
 
 from typing import Any, Dict
 from dataclasses import dataclass, asdict
+import copy as _copy
 
 
 @dataclass
@@ -45,11 +46,11 @@ class MetricsBase:
 
     def values(self):
         """返回所有指标值"""
-        return [v for k, v in self.__dict__.items() if not k.startswith('_')]
+        return [_copy.deepcopy(v) for k, v in self.__dict__.items() if not k.startswith('_')]
 
     def items(self):
         """返回所有指标项"""
-        return [(k, v) for k, v in self.__dict__.items() if not k.startswith('_')]
+        return [(k, _copy.deepcopy(v)) for k, v in self.__dict__.items() if not k.startswith('_')]
 
     def to_dict(self) -> Dict[str, Any]:
         """转换为字典"""
@@ -58,7 +59,7 @@ class MetricsBase:
             return asdict(self)
         except TypeError:
             # 否则手动转换
-            return {k: v for k, v in self.__dict__.items() if not k.startswith('_')}
+            return {k: _copy.deepcopy(v) for k, v in self.__dict__.items() if not k.startswith('_')}
 
     def update(self, **kwargs):
         """批量更新指标"""
@@ -100,16 +101,16 @@ def add_dict_interface(metrics_class):
         try:
             return asdict(self)
         except TypeError:
-            return {k: v for k, v in self.__dict__.items() if not k.startswith('_')}
+            return {k: _copy.deepcopy(v) for k, v in self.__dict__.items() if not k.startswith('_')}
 
     def keys(self):
         return [k for k in self.__dict__.keys() if not k.startswith('_')]
 
     def values(self):
-        return [v for k, v in self.__dict__.items() if not k.startswith('_')]
+        return [_copy.deepcopy(v) for k, v in self.__dict__.items() if not k.startswith('_')]
 
     def items(self):
-        return [(k, v) for k, v in self.__dict__.items() if not k.startswith('_')]
+        return [(k, _copy.deepcopy(v)) for k, v in self.__dict__.items() if not k.startswith('_')]
 
     # 添加方法到类
     metrics_class.__getitem__ = __getitem__

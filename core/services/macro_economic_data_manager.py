@@ -24,6 +24,7 @@ import duckdb
 from core.data_source_extensions import IDataSourcePlugin
 from core.data_standardization_engine import DataStandardizationEngine
 from core.data_validator import DataValidator
+from core.cache_freshness import is_fresh_ts, is_fresh_age
 
 logger = logger.bind(module=__name__)
 
@@ -107,7 +108,7 @@ class EconomicIndicator:
     # 质量信息
     is_preliminary: bool = False         # 是否为初值
     is_revised: bool = False             # 是否为修订值
-    confidence_level: float = 1.0        # 置信度
+    confidence_level: float = None        # 置信度: 缺失=None未评估,不编造满分
 
     # 时间信息
     created_at: datetime = field(default_factory=datetime.now)
@@ -133,6 +134,10 @@ class IndicatorCorrelation:
     confidence_interval: Tuple[float, float] = (0.0, 0.0)  # 置信区间
 
     calculated_at: datetime = field(default_factory=datetime.now)
+    country: str = ''
+    frequency: str = ''
+    data_version: int = 0
+    persisted: bool = False
 
 
 class MacroEconomicDataManager:
@@ -158,6 +163,7 @@ class MacroEconomicDataManager:
         # 缓存管理
         self._indicator_cache: Dict[str, List[EconomicIndicator]] = {}
         self._correlation_cache: Dict[str, IndicatorCorrelation] = {}
+        self._macro_data_version = 0
         self._cache_ts = {}
         self._cache_ttl = 3600
         self.last_error = None
@@ -190,7 +196,7 @@ class MacroEconomicDataManager:
                 revision INTEGER DEFAULT 0,
                 is_preliminary BOOLEAN DEFAULT FALSE,
                 is_revised BOOLEAN DEFAULT FALSE,
-                confidence_level DOUBLE DEFAULT 1.0,
+                confidence_level DOUBLE,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                 updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                 UNIQUE(indicator_type, country, period, revision)
@@ -203,6 +209,9 @@ class MacroEconomicDataManager:
                 id INTEGER PRIMARY KEY,
                 indicator1 VARCHAR(50) NOT NULL,
                 indicator2 VARCHAR(50) NOT NULL,
+                country VARCHAR(10) NOT NULL DEFAULT '',
+                frequency VARCHAR(20) DEFAULT '',
+                data_version INTEGER DEFAULT 0,
                 correlation_coefficient DOUBLE NOT NULL,
                 p_value DOUBLE NOT NULL,
                 sample_size INTEGER NOT NULL,
@@ -214,7 +223,7 @@ class MacroEconomicDataManager:
                 confidence_interval_lower DOUBLE,
                 confidence_interval_upper DOUBLE,
                 calculated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                UNIQUE(indicator1, indicator2, correlation_type, lag_periods, start_date, end_date)
+                UNIQUE(indicator1, indicator2, country, frequency, correlation_type, lag_periods, start_date, end_date)
             );
             """
 
@@ -236,6 +245,11 @@ class MacroEconomicDataManager:
                 "ALTER TABLE economic_indicators ADD COLUMN IF NOT EXISTS "
                 "release_date_estimated BOOLEAN DEFAULT FALSE")
             self.duckdb_manager.execute(create_correlations_table)
+            for _col, _typ in (('country', "VARCHAR(10) DEFAULT ''"),
+                               ('frequency', "VARCHAR(20) DEFAULT ''"),
+                               ('data_version', 'INTEGER DEFAULT 0')):
+                self.duckdb_manager.execute(
+                    f"ALTER TABLE indicator_correlations ADD COLUMN IF NOT EXISTS {_col} {_typ}")
             self.duckdb_manager.execute(create_indicators_index)
             self.duckdb_manager.execute(create_correlations_index)
 
@@ -248,6 +262,8 @@ class MacroEconomicDataManager:
         """注册宏观数据源插件"""
         try:
             self.macro_plugins[plugin_id] = plugin
+            self._macro_data_version += 1
+            self._correlation_cache.clear(); self._indicator_cache.clear()
             logger.info(f"宏观数据源插件已注册: {plugin_id}")
         except Exception as e:
             logger.error(f"注册宏观数据源插件失败: {plugin_id}, {e}")
@@ -265,20 +281,24 @@ class MacroEconomicDataManager:
         防止用后来修订值回测过去（未来函数）。
         """
         try:
-            cache_key = (f"{indicator_type.value}_{country}_{start_date.date()}_{end_date.date()}"
+            cache_key = (f"{indicator_type.value}_{country}_{start_date.isoformat()}_{end_date.isoformat()}"
                          f"_{frequency.value if frequency else 'any'}"
-                         f"_{as_of.date() if as_of else 'latest'}")
+                         f"_{as_of.isoformat() if as_of else 'latest'}")
             import time as _time
-            if cache_key in self._indicator_cache and _time.time()-self._cache_ts.get(cache_key,0) < self._cache_ttl:
-                return self._indicator_cache[cache_key]
+            if cache_key in self._indicator_cache and is_fresh_ts(self._cache_ts.get(cache_key,0), self._cache_ttl):
+                import copy as _c
+                return _c.deepcopy(self._indicator_cache[cache_key])  # PIT缓存不外泄活引用
 
             indicators = await self._query_indicators_from_db(
                 indicator_type, country, start_date, end_date, frequency)
 
-            if not indicators or self._need_data_update(indicators, end_date):
+            _need_update = (not indicators) or self._need_data_update(indicators, end_date)
+            _fetched = False
+            if _need_update:
                 new_indicators = await self._fetch_indicators_from_sources(
                     indicator_type, country, start_date, end_date, frequency)
                 if new_indicators:
+                    _fetched = True
                     await self._save_indicators_to_db(new_indicators)
                     # 落库后重查，拿到 revision/vintage 处理后的真实记录
                     indicators = await self._query_indicators_from_db(
@@ -293,10 +313,14 @@ class MacroEconomicDataManager:
                 self.last_error = None
             else:
                 self.last_error = self.last_query_error
-            if indicators:  # 空结果不入缓存防永久毒化
+            if indicators and not (_need_update and not _fetched):
+                # 空/partial-stale(需更新未补齐)不入缓存防毒化
                 import time as _time
-                self._indicator_cache[cache_key] = indicators
+                import copy as _c
+                self._indicator_cache[cache_key] = _c.deepcopy(indicators)
                 self._cache_ts[cache_key] = _time.time()
+                while len(self._indicator_cache) > 256:
+                    _old = next(iter(self._indicator_cache)); del self._indicator_cache[_old]; self._cache_ts.pop(_old, None)
             logger.info(f"经济指标获取完成: {indicator_type.value}-{country} {len(indicators)} 条"
                         + (f"（as_of={as_of.date()} PIT 过滤）" if as_of else ""))
             return indicators
@@ -416,17 +440,27 @@ class MacroEconomicDataManager:
                 release_date = item.get('release_date')
                 if isinstance(release_date, str):
                     release_date = datetime.fromisoformat(release_date)
+                _val=item['value']
+                if isinstance(_val,bool): raise ValueError('value bool')
+                _val=float(_val)
+                if _val!=_val or abs(_val)==float('inf'): raise ValueError('value nonfinite')
+                _conf=item.get('confidence_level', None)
+                if _conf is not None:
+                    if isinstance(_conf,bool): raise ValueError('confidence bool')
+                    _conf=float(_conf)
+                    if _conf!=_conf or abs(_conf)==float('inf') or not (0<=_conf<=1):
+                        raise ValueError('confidence invalid')
                 indicators.append(EconomicIndicator(
                     indicator_type=indicator_type, country=country,
-                    value=float(item['value']), period=item['period'],
+                    value=_val, period=item['period'],
                     frequency=IndicatorFrequency(item.get('frequency', 'monthly')),
                     unit=item.get('unit', ''), source=item.get('source', ''),
                     release_date=release_date,
-                    release_date_estimated=bool(item.get('release_date_estimated', False)),
+                    release_date_estimated=__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(item.get('release_date_estimated', False)),
                     revision=int(item.get('revision', 0)),
-                    is_preliminary=bool(item.get('is_preliminary', False)),
-                    is_revised=bool(item.get('is_revised', False)),
-                    confidence_level=float(item.get('confidence_level', 1.0)),
+                    is_preliminary=__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(item.get('is_preliminary', False)),
+                    is_revised=__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(item.get('is_revised', False)),
+                    confidence_level=_conf,
                 ))
             except Exception as e:
                 logger.warning(f"跳过无法转换的宏观记录 {item.get('period')}: {e}")
@@ -483,7 +517,8 @@ class MacroEconomicDataManager:
                      ind.period, ind.frequency.value, ind.unit, ind.source,
                      release_date, estimated, revision, ind.is_preliminary, is_revised,
                      ind.confidence_level, now, now])
-            self._indicator_cache.clear()
+            self._indicator_cache.clear(); self._correlation_cache.clear()
+            self._macro_data_version += 1
             logger.info(f"宏观指标落库: 新增 {inserted} / 修订 {revised} / 未变 {unchanged}")
         except Exception as e:
             logger.error(f"保存经济指标到数据库失败: {e}")
@@ -502,7 +537,7 @@ class MacroEconomicDataManager:
             time_diff = datetime.now() - latest_indicator.updated_at
 
             # 如果最后更新时间超过缓存TTL，需要更新
-            if time_diff > self.cache_ttl:
+            if not is_fresh_age(time_diff.total_seconds(), self.cache_ttl):
                 return True
 
             # 检查数据是否覆盖到结束日期
@@ -538,7 +573,7 @@ class MacroEconomicDataManager:
 
     async def calculate_indicator_correlation(self, indicator1: EconomicIndicatorType, indicator2: EconomicIndicatorType,
                                               country: str, start_date: datetime, end_date: datetime,
-                                              correlation_type: str = "pearson", lag_periods: int = 0) -> Optional[IndicatorCorrelation]:
+                                              correlation_type: str = "pearson", lag_periods: int = 0, frequency=None, as_of=None) -> Optional[IndicatorCorrelation]:
         """
         计算指标相关性
 
@@ -558,14 +593,18 @@ class MacroEconomicDataManager:
             logger.info(f"计算指标相关性: {indicator1.value} vs {indicator2.value} ({country})")
 
             # 检查缓存
-            cache_key = f"{indicator1.value}_{indicator2.value}_{country}_{correlation_type}_{lag_periods}_{start_date.date()}_{end_date.date()}"
+            _srcs = ','.join(sorted(self.macro_plugins.keys()))
+            cache_key = (f"{indicator1.value}_{indicator2.value}_{country}_{correlation_type}_{lag_periods}"
+                         f"_{start_date.date()}_{end_date.date()}_f{frequency.value if frequency else 'any'}"
+                         f"_asof{as_of.isoformat() if as_of else 'latest'}_v{self._macro_data_version}_src{_srcs}")
             import time as _time
-            if cache_key in self._correlation_cache and _time.time()-self._cache_ts.get('c:'+cache_key,0) < self._cache_ttl:
-                return self._correlation_cache[cache_key]
+            if cache_key in self._correlation_cache and is_fresh_ts(self._cache_ts.get('c:'+cache_key,0), self._cache_ttl):
+                import copy as _c
+                return _c.deepcopy(self._correlation_cache[cache_key])
 
             # 获取两个指标的数据
-            data1 = await self.get_economic_indicator(indicator1, country, start_date, end_date)
-            data2 = await self.get_economic_indicator(indicator2, country, start_date, end_date)
+            data1 = await self.get_economic_indicator(indicator1, country, start_date, end_date, frequency=frequency, as_of=as_of)
+            data2 = await self.get_economic_indicator(indicator2, country, start_date, end_date, frequency=frequency, as_of=as_of)
 
             if not data1 or not data2:
                 logger.warning(f"指标数据不足，无法计算相关性")
@@ -605,6 +644,10 @@ class MacroEconomicDataManager:
                 logger.error(f"不支持的相关性类型: {correlation_type}")
                 return None
 
+            import math as _math
+            if not (_math.isfinite(correlation_coef) and _math.isfinite(p_value)):
+                logger.warning("相关性为NaN/Inf(常数序列?),不缓存不落库")
+                return None
             # 计算置信区间
             confidence_interval = self._calculate_confidence_interval(correlation_coef, len(merged_df))
 
@@ -619,15 +662,21 @@ class MacroEconomicDataManager:
                 correlation_type=correlation_type,
                 lag_periods=lag_periods,
                 is_significant=p_value < 0.05,
-                confidence_interval=confidence_interval
+                confidence_interval=confidence_interval,
+                country=country,
+                frequency=frequency.value if frequency else '',
+                data_version=self._macro_data_version
             )
 
             # 保存到数据库
-            await self._save_correlation_to_db(correlation)
+            correlation.persisted = await self._save_correlation_to_db(correlation)
 
             # 更新缓存
-            self._correlation_cache[cache_key] = correlation
+            import copy as _c
+            self._correlation_cache[cache_key] = _c.deepcopy(correlation)
             import time as _time; self._cache_ts['c:'+cache_key] = _time.time()
+            while len(self._correlation_cache) > 256:
+                _old = next(iter(self._correlation_cache)); del self._correlation_cache[_old]; self._cache_ts.pop('c:'+_old, None)
 
             logger.info(f"相关性计算完成: {correlation_coef:.4f} (p={p_value:.4f})")
             return correlation
@@ -677,8 +726,8 @@ class MacroEconomicDataManager:
     def _calculate_confidence_interval(self, correlation: float, sample_size: int, confidence_level: float = 0.95) -> Tuple[float, float]:
         """计算相关系数的置信区间"""
         try:
-            if sample_size < 4:
-                return (correlation, correlation)
+            if sample_size < 4 or not np.isfinite(correlation) or abs(correlation) >= 1:
+                return (None, None)  # 样本不足/退化不冒充零宽确定区间
 
             # Fisher变换
             z = 0.5 * np.log((1 + correlation) / (1 - correlation))
@@ -700,40 +749,34 @@ class MacroEconomicDataManager:
 
         except Exception as e:
             logger.error(f"计算置信区间失败: {e}")
-            return (correlation, correlation)
+            return (None, None)
 
-    async def _save_correlation_to_db(self, correlation: IndicatorCorrelation):
-        """保存相关性到数据库"""
+    async def _save_correlation_to_db(self, correlation: IndicatorCorrelation) -> bool:
+        """保存相关性;失败返False。先按country删同键再插,防旧唯一约束跨国覆盖。"""
         try:
-            insert_query = """
-            INSERT OR REPLACE INTO indicator_correlations
-            (indicator1, indicator2, correlation_coefficient, p_value, sample_size,
-             start_date, end_date, correlation_type, lag_periods, is_significant,
-             confidence_interval_lower, confidence_interval_upper, calculated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """
-
-            params = [
-                correlation.indicator1.value,
-                correlation.indicator2.value,
-                correlation.correlation_coefficient,
-                correlation.p_value,
-                correlation.sample_size,
-                correlation.time_period[0],
-                correlation.time_period[1],
-                correlation.correlation_type,
-                correlation.lag_periods,
-                correlation.is_significant,
-                correlation.confidence_interval[0],
-                correlation.confidence_interval[1],
-                correlation.calculated_at
-            ]
-
-            self.duckdb_manager.execute(insert_query, params)
-            logger.debug(f"相关性已保存到数据库")
-
+            self.duckdb_manager.execute(
+                "DELETE FROM indicator_correlations WHERE indicator1=? AND indicator2=? "
+                "AND COALESCE(country,'')=? AND COALESCE(frequency,'')=? AND correlation_type=? "
+                "AND lag_periods=? AND start_date=? AND end_date=?",
+                [correlation.indicator1.value, correlation.indicator2.value,
+                 correlation.country, correlation.frequency, correlation.correlation_type,
+                 correlation.lag_periods, correlation.time_period[0], correlation.time_period[1]])
+            self.duckdb_manager.execute(
+                "INSERT INTO indicator_correlations (indicator1, indicator2, country, frequency, "
+                "data_version, correlation_coefficient, p_value, sample_size, start_date, end_date, "
+                "correlation_type, lag_periods, is_significant, confidence_interval_lower, "
+                "confidence_interval_upper, calculated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                [correlation.indicator1.value, correlation.indicator2.value, correlation.country,
+                 correlation.frequency, correlation.data_version,
+                 correlation.correlation_coefficient, correlation.p_value, correlation.sample_size,
+                 correlation.time_period[0], correlation.time_period[1], correlation.correlation_type,
+                 correlation.lag_periods, correlation.is_significant,
+                 correlation.confidence_interval[0], correlation.confidence_interval[1],
+                 correlation.calculated_at])
+            return True
         except Exception as e:
             logger.error(f"保存相关性到数据库失败: {e}")
+            return False
 
     def get_indicator_summary(self, country: str = None) -> Dict[str, Any]:
         """获取指标数据摘要"""
@@ -796,6 +839,7 @@ class MacroEconomicDataManager:
         try:
             self._indicator_cache.clear()
             self._correlation_cache.clear()
+            self._cache_ts.clear()
             logger.info("宏观经济数据缓存已清理")
         except Exception as e:
             logger.error(f"清理缓存失败: {e}")

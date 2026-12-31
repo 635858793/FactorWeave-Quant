@@ -61,8 +61,8 @@ class LegacyDataSourceAdapter(IDataSourcePlugin):
             version="1.0.0",
             description=f"传统{self.source_id}数据源的适配器",
             author="FactorWeave-Quant Team",
-            supported_asset_types=self._asset_type_mapping.get(self.source_id, [AssetType.STOCK_A]),
-            supported_data_types=self._supported_data_types,
+            supported_asset_types=list(self._asset_type_mapping.get(self.source_id, [AssetType.STOCK_A])),
+            supported_data_types=list(self._supported_data_types),
             capabilities={
                 "markets": ["SH", "SZ"],
                 "frequencies": ["1m", "5m", "15m", "30m", "60m", "D", "W", "M"],
@@ -171,6 +171,7 @@ class LegacyDataSourceAdapter(IDataSourcePlugin):
                 logger.debug(f"传统数据源 {self.source_id} 不支持获取股票列表")
                 return []
         except Exception as e:
+            self.last_error = str(e)
             logger.error(f"传统数据源 {self.source_id} 获取资产列表异常: {e}")
             return []
 

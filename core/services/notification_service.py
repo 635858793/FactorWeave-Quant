@@ -122,12 +122,9 @@ class AlertMessage:
     @property
     def is_expired(self) -> bool:
         """检查消息是否过期"""
-        if self.status in [AlertStatus.DELIVERED, AlertStatus.SUPPRESSED]:
-            return False
-
-        # 24小时后过期
-        expiry_time = self.created_time + timedelta(hours=24)
-        return datetime.now() > expiry_time
+        # 终态7天过期可清理, 不永生无界 (迭代112)
+        _hours = 24*7 if self.status in [AlertStatus.DELIVERED, AlertStatus.SUPPRESSED] else 24
+        return datetime.now() > self.created_time + timedelta(hours=_hours)
 
 
 @dataclass
@@ -247,6 +244,7 @@ class NotificationService(BaseService):
 
         # 去重管理
         self._sent_cache: Dict[str, datetime] = {}  # 发送缓存用于去重
+        self._inflight_dedup: set = set()  # 在途预留防TOCTOU双发 (迭代112)
         self._dedup_window = timedelta(minutes=5)  # 去重时间窗口
         self._dedup_lock = threading.RLock()
         self._dedup_config = {
@@ -393,6 +391,10 @@ class NotificationService(BaseService):
                 self._channels["default_dingtalk"] = dingtalk_channel
                 self._channels["default_desktop"] = desktop_channel
                 self._channels["default_sound"] = sound_channel
+                self._channels["default_sms"] = NotificationChannel(
+                    channel_id="default_sms", name="默认短信",
+                    notification_type=NotificationType.SMS,
+                    config={}, enabled=False)  # 无provider,诚实禁用不假发
 
             logger.info(f"✓ Default notification channels initialized ({len(self._channels)} channels)")
 
@@ -502,7 +504,8 @@ class NotificationService(BaseService):
             db = get_alert_config_database()
             rules = db.load_alert_rules()
             
-            with self._rule_lock:
+            _new_rules = {}
+            if True:
                 for rule_data in rules:
                     # 转换 AlertRule 数据对象
                     rule = AlertRule(
@@ -514,8 +517,8 @@ class NotificationService(BaseService):
                         threshold_value=rule_data.threshold_value,
                         alert_level=self._parse_alert_level(rule_data.priority),
                         channels=self._get_channels_from_settings(rule_data),
-                        enabled=rule_data.enabled,
-                        cooldown_minutes=rule_data.silence_period,
+                        enabled=__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(rule_data.enabled),
+                        cooldown_minutes=max(1, -(-int(rule_data.silence_period or 0)//60)) if (rule_data.silence_period or 0)>0 else 5,
                         metadata={
                             'email_recipients': rule_data.email_recipients,
                             'sms_recipients': rule_data.sms_recipients,
@@ -524,7 +527,9 @@ class NotificationService(BaseService):
                             'message_template': rule_data.message_template
                         }
                     )
-                    self._alert_rules[rule.rule_id] = rule
+                    _new_rules[rule.rule_id] = rule
+            with self._rule_lock:
+                self._alert_rules = _new_rules  # 原子替换,已删规则不幽灵触发
             
             logger.info(f"✓ 从数据库加载了 {len(rules)} 条告警规则")
             
@@ -563,13 +568,13 @@ class NotificationService(BaseService):
         """根据规则设置获取通知渠道列表"""
         channels = []
         if rule_data.desktop_notification:
-            channels.append("desktop")
+            channels.append("default_desktop")
         if rule_data.sound_notification:
-            channels.append("sound")
+            channels.append("default_sound")
         if rule_data.email_notification:
             channels.append("default_email")
         if rule_data.sms_notification:
-            channels.append("sms")
+            channels.append("default_sms")
         if rule_data.webhook_notification:
             channels.append("default_webhook")
         if rule_data.dingtalk_notification:
@@ -624,6 +629,9 @@ class NotificationService(BaseService):
                 self._pending_messages.clear()
             for m in dropped:
                 m.status = AlertStatus.FAILED
+                _dk=(m.metadata or {}).get('_dedup_key')
+                if _dk:
+                    with self._dedup_lock: self._inflight_dedup.discard(_dk)
                 self._add_to_history(m, success=False, error_message="stopped before send")
             if dropped:
                 with self._service_lock:
@@ -727,12 +735,12 @@ class NotificationService(BaseService):
     def get_channel(self, channel_id: str) -> Optional[NotificationChannel]:
         """获取通知渠道"""
         with self._channel_lock:
-            return self._channels.get(channel_id)
+            return __import__('copy').deepcopy(self._channels.get(channel_id))
 
     def get_all_channels(self) -> List[NotificationChannel]:
         """获取所有通知渠道"""
         with self._channel_lock:
-            return list(self._channels.values())
+            return __import__('copy').deepcopy(list(self._channels.values()))
 
     # 警报规则管理接口
 
@@ -785,7 +793,7 @@ class NotificationService(BaseService):
     def get_alert_rule(self, rule_id: str) -> Optional[AlertRule]:
         """获取警报规则"""
         with self._rule_lock:
-            return self._alert_rules.get(rule_id)
+            return __import__('copy').deepcopy(self._alert_rules.get(rule_id))
 
     def get_all_alert_rules(self, enabled_only: bool = False) -> List[AlertRule]:
         """获取所有警报规则"""
@@ -793,7 +801,7 @@ class NotificationService(BaseService):
             rules = list(self._alert_rules.values())
             if enabled_only:
                 rules = [rule for rule in rules if rule.enabled]
-            return rules
+            return __import__('copy').deepcopy(rules)
 
     # 消息发送接口
 
@@ -802,7 +810,8 @@ class NotificationService(BaseService):
                           template_id: Optional[str] = None,
                           variables: Optional[Dict[str, Any]] = None,
                           notification_config: Optional[Dict[str, Any]] = None,
-                          metadata: Optional[Dict[str, Any]] = None) -> str:
+                          metadata: Optional[Dict[str, Any]] = None,
+                          rule_id: str = "manual") -> str:
         """入队通知,返回message_id(入队不代表送达);metadata并入notification_config"""
         if metadata:
             notification_config = {**(notification_config or {}), 'metadata': metadata}
@@ -824,7 +833,7 @@ class NotificationService(BaseService):
 
             message = AlertMessage(
                 message_id=message_id,
-                rule_id="manual",
+                rule_id=rule_id,
                 alert_level=alert_level,
                 title=title,
                 content=content,
@@ -843,10 +852,20 @@ class NotificationService(BaseService):
                 self._add_to_history(message, success=False, error_message="duplicate suppressed")
                 return message_id
 
-            # 添加到发送队列
+            # 添加到发送队列: pending上限真执行 (迭代112)
             with self._message_lock:
+                if len(self._pending_messages) >= int(self._notification_config.get('max_pending_messages',1000)):
+                    _dk = message.metadata.get('_dedup_key')
+                    if _dk:
+                        with self._dedup_lock: self._inflight_dedup.discard(_dk)
+                    logger.error("通知待发队列已满拒绝入队不无界增长")
+                    return ""
                 self._messages[message_id] = message
                 self._pending_messages.append(message)
+                while len(self._messages) > 10000:
+                    _old_id = next(iter(self._messages))
+                    if _old_id == message_id: break
+                    self._messages.pop(_old_id, None)
 
             logger.info(f"Notification queued: {message_id}")
             return message_id
@@ -897,6 +916,24 @@ class NotificationService(BaseService):
                         'message_template': rule.metadata.get('message_template', '')
                     })
 
+                # URL随消息走,不改全局渠道config/enabled防复活禁用与跨规则错发;
+                # 规则自带URL的默认渠道视为本条可用(发送时用临时副本)
+                def _usable_ch(c):
+                    ch = self.get_channel(c)
+                    if not ch:
+                        return False
+                    if ch.enabled:
+                        return True
+                    if c == 'default_webhook' and notification_config.get('webhook_url'):
+                        return True
+                    if c == 'default_dingtalk' and notification_config.get('dingtalk_webhook_url'):
+                        return True
+                    return False
+                _usable = [c for c in rule.channels if _usable_ch(c)]
+                if not _usable:
+                    logger.error(f"Alert rule {rule_id} 无可用渠道,不入队不进冷却: {rule.channels}")
+                    self.last_alert_error = f"no usable channel: {rule.channels}"
+                    return None
                 message_id = self.send_notification(
                     title=title,
                     content=content,
@@ -908,13 +945,11 @@ class NotificationService(BaseService):
                         "threshold": str(rule.threshold_value),
                         "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                     },
-                    notification_config=notification_config
+                    notification_config=notification_config,
+                    rule_id=rule_id
                 )
-                if message_id:
-                    _msg = self._messages.get(message_id)
-                    if _msg is None or _msg.status != AlertStatus.SUPPRESSED:
-                        rule.last_triggered = datetime.now()
-                        rule.trigger_count += 1
+                # 冷却/计数改到至少一渠道 sent 回执后记(见 _send_message_internal),
+                # 入队即记会吞掉全渠道失败的告警一个冷却周期
                 return message_id or None
 
         except Exception as e:
@@ -924,18 +959,26 @@ class NotificationService(BaseService):
     def _evaluate_rule_condition(self, rule: AlertRule, value: Any):
         """评估规则条件:True/False/None(未评估:异常或未知条件)。"""
         try:
-            if rule.condition == RuleCondition.GREATER_THAN:
-                return float(value) > float(rule.threshold_value)
-            elif rule.condition == RuleCondition.LESS_THAN:
-                return float(value) < float(rule.threshold_value)
+            import math as _m
+            if rule.condition in (RuleCondition.GREATER_THAN, RuleCondition.LESS_THAN):
+                _v,_t=float(value),float(rule.threshold_value)
+                if not (_m.isfinite(_v) and _m.isfinite(_t)):
+                    self.last_unknown_count=getattr(self,'last_unknown_count',0)+1
+                    self.last_evaluate_error='non_finite_metric_or_threshold'
+                    return None
+                return _v>_t if rule.condition==RuleCondition.GREATER_THAN else _v<_t
+            elif False:
+                pass
             elif rule.condition == RuleCondition.EQUAL:
                 return str(value) == str(rule.threshold_value)
             elif rule.condition == RuleCondition.NOT_EQUAL:
                 return str(value) != str(rule.threshold_value)
-            elif rule.condition == RuleCondition.CONTAINS:
-                return str(rule.threshold_value) in str(value)
-            elif rule.condition == RuleCondition.NOT_CONTAINS:
-                return str(rule.threshold_value) not in str(value)
+            elif rule.condition in (RuleCondition.CONTAINS, RuleCondition.NOT_CONTAINS):
+                if not str(rule.threshold_value):
+                    self.last_unknown_count=getattr(self,'last_unknown_count',0)+1
+                    return None  # 空阈值恒真/恒假不冒充评估
+                _hit=str(rule.threshold_value) in str(value)
+                return _hit if rule.condition==RuleCondition.CONTAINS else not _hit
 
             self.last_unknown_count = getattr(self, 'last_unknown_count', 0) + 1
             self.last_evaluate_error = f'unknown_condition:{rule.condition}'
@@ -973,6 +1016,7 @@ class NotificationService(BaseService):
             if hasattr(message, 'source') and message.source:
                 dedup_parts.append(message.source)
             
+            dedup_parts.append(','.join(sorted(str(c) for c in (message.channels or []))))
             dedup_key = "_".join(str(p) for p in dedup_parts)
 
             with self._dedup_lock:
@@ -992,11 +1036,11 @@ class NotificationService(BaseService):
                 for key in expired_keys:
                     del self._sent_cache[key]
 
-                if dedup_key in self._sent_cache:
-                    last_sent = self._sent_cache[dedup_key]
-                    logger.debug(f"Duplicate message detected: {dedup_key}, last sent at {last_sent}")
+                if dedup_key in self._sent_cache or dedup_key in self._inflight_dedup:
+                    logger.debug(f"Duplicate message detected: {dedup_key}")
                     return True
-                # 入队时不写去重缓存:未送达/失败/清队列后重发不得被抑制
+                # 在途原子预留防双发; 终态失败释放, 成功转已发送 (迭代112)
+                self._inflight_dedup.add(dedup_key)
                 message.metadata['_dedup_key'] = dedup_key
             return False
 
@@ -1008,18 +1052,23 @@ class NotificationService(BaseService):
                                 max_cache_size: int = None, use_content_hash: bool = None,
                                 ignore_level: bool = None) -> None:
         """配置去重参数"""
+        from core.bool_parsing import strict_bool as _sb
         with self._dedup_lock:
             if enabled is not None:
-                self._dedup_config["enabled"] = enabled
+                self._dedup_config["enabled"] = _sb(enabled, default=False)
             if window_minutes is not None:
+                if isinstance(window_minutes,bool) or not isinstance(window_minutes,int) or not 0<=window_minutes<=10080:
+                    raise ValueError('window_minutes无效')
                 self._dedup_config["window_minutes"] = window_minutes
                 self._dedup_window = timedelta(minutes=window_minutes)
             if max_cache_size is not None:
+                if isinstance(max_cache_size,bool) or not isinstance(max_cache_size,int) or not 1<=max_cache_size<=1000000:
+                    raise ValueError('max_cache_size无效')
                 self._dedup_config["max_cache_size"] = max_cache_size
             if use_content_hash is not None:
-                self._dedup_config["use_content_hash"] = use_content_hash
+                self._dedup_config["use_content_hash"] = _sb(use_content_hash, default=False)
             if ignore_level is not None:
-                self._dedup_config["ignore_level"] = ignore_level
+                self._dedup_config["ignore_level"] = _sb(ignore_level, default=False)
             
             logger.info(f"Deduplication config updated: {self._dedup_config}")
 
@@ -1042,6 +1091,16 @@ class NotificationService(BaseService):
 
             for channel_id in message.channels:
                 channel = self.get_channel(channel_id)
+                _msg_url = None
+                if channel_id == 'default_webhook':
+                    _msg_url = (message.metadata or {}).get('webhook_url')
+                elif channel_id == 'default_dingtalk':
+                    _msg_url = (message.metadata or {}).get('dingtalk_webhook_url')
+                if channel and _msg_url:
+                    import copy as _copy
+                    channel = _copy.deepcopy(channel)
+                    channel.config = {**(channel.config or {}), 'webhook_url': _msg_url}
+                    channel.enabled = True  # 仅本条临时副本,不复活全局禁用渠道
                 if not channel or not channel.enabled:
                     message.channel_results[channel_id] = {
                         'status': 'skipped', 'error': '渠道不存在或已禁用',
@@ -1077,7 +1136,17 @@ class NotificationService(BaseService):
                     if _dk:
                         with self._dedup_lock:
                             self._sent_cache[_dk] = datetime.now()
-                    self._notification_stats.total_sent += 1
+                            if not (failed_channels and message.retry_count < message.max_retries):
+                                self._inflight_dedup.discard(_dk)
+                    _first_success = not getattr(message, '_counted_sent', False)
+                    if _first_success:
+                        message._counted_sent = True
+                        self._notification_stats.total_sent += 1
+                    _rule = self._alert_rules.get(message.rule_id)
+                    if _rule is not None and not getattr(message, '_counted_trigger', False):
+                        message._counted_trigger = True
+                        _rule.last_triggered = datetime.now()
+                        _rule.trigger_count += 1
                     # 分类统计按实际成功渠道逐个计(同类型多渠道不去重)
                     for t in succeeded_types:
                         attr = {NotificationType.EMAIL: 'email_sent',
@@ -1109,9 +1178,13 @@ class NotificationService(BaseService):
                 self._add_to_history(message, success=False, error_message="所有渠道发送失败")
                 if message.retry_count < message.max_retries:
                     with self._message_lock:
-                        self._pending_messages.append(message)
+                        if len(self._pending_messages) < int(self._notification_config.get('max_pending_messages',1000)):
+                            self._pending_messages.append(message)
                     logger.warning(f"Message failed, will retry: {message.message_id}")
                 else:
+                    _dk = message.metadata.get('_dedup_key')
+                    if _dk:
+                        with self._dedup_lock: self._inflight_dedup.discard(_dk)
                     logger.error(f"Message failed permanently: {message.message_id}")
                 return False
 
@@ -1201,7 +1274,8 @@ class NotificationService(BaseService):
             from_name = config.get('from_name', 'FactorWeave-Quant 系统')
             
             # 获取收件人（从消息元数据或渠道配置）
-            to_emails = message.metadata.get('email_recipients', config.get('to_emails', ''))
+            to_emails = (message.metadata.get('_email_refused')
+                         or message.metadata.get('email_recipients', config.get('to_emails', '')))
             if isinstance(to_emails, str):
                 to_emails = [email.strip() for email in to_emails.split(',') if email.strip()]
             
@@ -1237,7 +1311,10 @@ class NotificationService(BaseService):
 
                 if refused:
                     logger.error(f"Email partially refused: {sorted(refused)}")
+                    # 重试只发被拒收件人,已成功者不重复收(迭代72)
+                    message.metadata['_email_refused'] = sorted(refused)
                     return False
+                message.metadata.pop('_email_refused', None)
                 logger.info(f"Email notification sent: {message.title} to {len(to_emails)} recipients")
                 return True
             else:
@@ -1339,7 +1416,7 @@ class NotificationService(BaseService):
             webhook_url = message.metadata.get('dingtalk_webhook_url', config.get('webhook_url', ''))
             secret = config.get('secret', '')
             at_mobiles = config.get('at_mobiles', [])
-            is_at_all = config.get('is_at_all', False)
+            is_at_all = __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(config.get('is_at_all', False))
             
             if not webhook_url:
                 logger.warning("DingTalk webhook URL not specified")
@@ -1363,14 +1440,15 @@ class NotificationService(BaseService):
             # 计算签名（如果有密钥）
             timestamp = str(int(time.time() * 1000))
             if secret:
-                secret_enc = secret.encode('utf-8')
-                string_to_sign = f'{timestamp}\n{json.dumps(dingtalk_message)}'
-                string_to_sign_enc = string_to_sign.encode('utf-8')
-                hmac_code = hmac.new(secret_enc, string_to_sign_enc, digestmod=hashlib.sha256).digest()
-                sign = base64.b64encode(hmac_code).decode('utf-8')
-                
-                dingtalk_message["timestamp"] = timestamp
-                dingtalk_message["sign"] = sign
+                # 钉钉签名串 timestamp\nsecret,放 URL query(迭代72: 此前签消息体恒拒签)
+                import urllib.parse as _up
+                string_to_sign = f'{timestamp}\n{secret}'
+                hmac_code = hmac.new(secret.encode('utf-8'),
+                                     string_to_sign.encode('utf-8'),
+                                     digestmod=hashlib.sha256).digest()
+                sign = _up.quote_plus(base64.b64encode(hmac_code).decode('utf-8'))
+                _sep = '&' if '?' in webhook_url else '?'
+                webhook_url = f"{webhook_url}{_sep}timestamp={timestamp}&sign={sign}"
             
             # 发送HTTP POST请求
             data = json.dumps(dingtalk_message).encode('utf-8')
@@ -1682,18 +1760,17 @@ class NotificationService(BaseService):
     def get_message(self, message_id: str) -> Optional[AlertMessage]:
         """获取消息"""
         with self._message_lock:
-            return self._messages.get(message_id)
+            return __import__('copy').deepcopy(self._messages.get(message_id))
 
     def get_pending_messages(self) -> List[AlertMessage]:
         """获取待发送消息"""
         with self._message_lock:
-            return list(self._pending_messages)
+            return __import__('copy').deepcopy(list(self._pending_messages))
 
     def get_notification_stats(self) -> NotificationStats:
         """获取通知统计"""
         with self._service_lock:
-            self._notification_stats.last_update = datetime.now()
-            return self._notification_stats
+            return __import__('copy').deepcopy(self._notification_stats)  # 读时不盖新鲜戳,副本防毒化
 
     def _add_to_history(self, message: AlertMessage, success: bool = True, error_message: str = None):
         """添加通知到历史记录"""
@@ -1763,7 +1840,7 @@ class NotificationService(BaseService):
             # 按时间倒序排列，返回最新的记录
             records.sort(key=lambda x: x.created_time, reverse=True)
             
-            return records[:limit]
+            return records[:(limit if isinstance(limit,int) and not isinstance(limit,bool) and limit>0 else 0)]
             
         except Exception as e:
             logger.error(f"Failed to get notification history: {e}")
@@ -1962,6 +2039,7 @@ class NotificationService(BaseService):
             self._stop_processing.set()
             if self._processing_thread and self._processing_thread.is_alive():
                 self._processing_thread.join(timeout=5)
+            if self._processing_thread and self._processing_thread.is_alive(): raise RuntimeError('通知处理线程未真停')
 
             # 清理资源
             with self._channel_lock:
@@ -1984,6 +2062,7 @@ class NotificationService(BaseService):
 
         except Exception as e:
             logger.error(f"Error disposing NotificationService: {e}")
+            raise  # 释放失败上抛,基类不置终态可重试
 
 _global_notification_service = None
 _global_notification_service_lock = threading.Lock()

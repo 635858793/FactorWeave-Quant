@@ -261,8 +261,9 @@ class PerformanceBaselineService(BaseService):
             for service_name in test_services:
                 try:
                     start_time = time.time()
-                    # 这里需要根据实际的服务注册情况来解析
-                    # 暂时使用简单的检查
+                    _svc = container.resolve_by_name(service_name) if container else None
+                    if _svc is None:
+                        raise LookupError(f"service not registered: {service_name}")
                     resolution_time = time.time() - start_time
 
                     metrics.append(PerformanceMetric(
@@ -412,9 +413,6 @@ class PerformanceBaselineService(BaseService):
             datetime.now() - self._current_benchmark.timestamp
         ).total_seconds()
 
-        self._current_benchmark.success = success
-        self._current_benchmark.error_message = error_message
-
         # 收集所有指标
         all_metrics = []
         all_metrics.extend(self.collect_startup_metrics())
@@ -423,9 +421,18 @@ class PerformanceBaselineService(BaseService):
         all_metrics.extend(self.collect_cpu_metrics())
 
         self._current_benchmark.metrics = all_metrics
+        _err_metrics = [m.name for m in all_metrics if '_error' in m.name]
+        if _err_metrics and success:
+            success = False
+            error_message = (error_message or '') + f" error metrics: {_err_metrics}"
+        self._current_benchmark.success = success
+        self._current_benchmark.error_message = error_message
 
-        # 保存到数据库
-        self._save_benchmark(self._current_benchmark)
+        # 保存到数据库:失败不得报成功
+        if not self._save_benchmark(self._current_benchmark):
+            self._current_benchmark.success = False
+            self._current_benchmark.error_message = (
+                (self._current_benchmark.error_message or '') + " save_failed").strip()
 
         # 设置为当前基准
         completed_benchmark = self._current_benchmark
@@ -482,7 +489,7 @@ class PerformanceBaselineService(BaseService):
             logger.error(f"Error collecting system info: {e}")
             return {'error': str(e)}
 
-    def _save_benchmark(self, benchmark: PerformanceBenchmark) -> None:
+    def _save_benchmark(self, benchmark: PerformanceBenchmark) -> bool:
         """保存基准到数据库"""
         try:
             db = UnifiedSQLiteAccess.get_instance(str(self._db_path))
@@ -519,9 +526,10 @@ class PerformanceBaselineService(BaseService):
                     ))
 
             logger.info(f"Benchmark {benchmark.id} saved to database")
-
+            return True
         except Exception as e:
             logger.error(f"Failed to save benchmark {benchmark.id}: {e}")
+            return False
 
     def _load_latest_baseline(self) -> None:
         """加载最新的基准"""
@@ -590,7 +598,7 @@ class PerformanceBaselineService(BaseService):
                 baseline_id="none",
                 current_id=current_benchmark.id,
                 improvements=[],
-                regressions=[],
+                regressions=["baseline unavailable: no baseline benchmark"],
                 metric_changes={}
             )
 
@@ -610,7 +618,7 @@ class PerformanceBaselineService(BaseService):
             if baseline_value != 0:
                 change_percent = ((current_value - baseline_value) / baseline_value) * 100
             else:
-                change_percent = 0.0
+                change_percent = None  # 基线0变化率未评估,不假无变化
 
             metric_changes[metric_name] = {
                 'baseline_value': baseline_value,
@@ -621,23 +629,27 @@ class PerformanceBaselineService(BaseService):
             # 判断改进或回退（针对特定指标）
             if 'time' in metric_name.lower() or 'duration' in metric_name.lower():
                 # 时间类指标：减少是改进
-                if change_percent < -5:  # 改进超过5%
+                if change_percent is not None and change_percent < -5:  # 改进超过5%
                     improvements.append(f"{metric_name}: {change_percent:.1f}% faster")
-                elif change_percent > 5:  # 回退超过5%
+                elif change_percent is not None and change_percent > 5:  # 回退超过5%
                     regressions.append(f"{metric_name}: {change_percent:.1f}% slower")
             elif 'memory' in metric_name.lower():
                 # 内存类指标：减少是改进
-                if change_percent < -5:
+                if change_percent is not None and change_percent < -5:
                     improvements.append(f"{metric_name}: {change_percent:.1f}% less memory")
-                elif change_percent > 5:
+                elif change_percent is not None and change_percent > 5:
                     regressions.append(f"{metric_name}: {change_percent:.1f}% more memory")
             elif 'cpu' in metric_name.lower():
                 # CPU类指标：减少是改进
-                if change_percent < -5:
+                if change_percent is not None and change_percent < -5:
                     improvements.append(f"{metric_name}: {change_percent:.1f}% less CPU")
-                elif change_percent > 5:
+                elif change_percent is not None and change_percent > 5:
                     regressions.append(f"{metric_name}: {change_percent:.1f}% more CPU")
 
+        for _missing in sorted(set(baseline_metrics) - set(current_metrics)):
+            regressions.append(f"{_missing}: missing in current")
+            metric_changes[_missing] = {'baseline_value': baseline_metrics[_missing],
+                                        'current_value': None, 'change_percent': None}
         return PerformanceComparison(
             baseline_id=self._baseline_benchmark.id,
             current_id=current_benchmark.id,

@@ -213,7 +213,7 @@ class PredictionTrackingService(BaseService):
 
             logger.info(f"加载了 {len(self._accuracy_statistics)} 个现有准确性统计")
         except Exception as e:
-            logger.warning(f"加载现有准确性统计失败: {e}")
+            self._statistics_load_failed=True; logger.warning(f"加载现有准确性统计失败: {e}")
 
     def _load_existing_records(self, limit: int = 500) -> None:
         """加载近期的预测记录以便UI可以立即显示历史数据"""
@@ -250,7 +250,7 @@ class PredictionTrackingService(BaseService):
 
             logger.info(f"加载了 {len(self._prediction_records)} 条历史预测记录")
         except Exception as e:
-            logger.warning(f"加载历史预测记录失败: {e}")
+            self._records_load_failed=True; logger.warning(f"加载历史预测记录失败: {e}")
 
     def record_prediction(self, model_version_id: str, prediction_type: str,
                          prediction_result: Dict[str, Any],
@@ -283,11 +283,10 @@ class PredictionTrackingService(BaseService):
                 'calculated_at': None
             }
 
+            record_data['prediction_result']=__import__('copy').deepcopy(prediction_result)
+            self._save_prediction_to_database(record_data)
             with self._record_lock:
                 self._prediction_records[record_id] = record_data
-
-            # 保存到数据库
-            self._save_prediction_to_database(record_data)
 
             # 发布事件
             self._event_bus.publish("prediction.recorded",
@@ -362,11 +361,14 @@ class PredictionTrackingService(BaseService):
                 record['accuracy'] = accuracy
                 record['calculated_at'] = datetime.now().isoformat()
 
-            # 更新数据库
-            self._update_prediction_accuracy_in_database(record_id, actual_result, accuracy)
-
-            # 更新统计
-            self._update_statistics(record)
+            try:
+                self._update_prediction_accuracy_in_database(record_id, actual_result, accuracy)
+                if getattr(self,'_statistics_load_failed',False): raise RuntimeError('统计加载失败禁止回写覆盖')
+                self._update_statistics(record)
+            except Exception:
+                with self._record_lock:
+                    record['actual_result']=None; record['accuracy']=None; record['calculated_at']=None
+                raise
 
             # 发布事件
             self._event_bus.publish("prediction.accuracy_updated",
@@ -633,5 +635,5 @@ class PredictionTrackingService(BaseService):
             # 按时间倒序排序
             records.sort(key=lambda x: x['prediction_time'], reverse=True)
             
-            return records[:limit]
+            return records[:(limit if isinstance(limit,int) and not isinstance(limit,bool) and limit>0 else 0)]
 

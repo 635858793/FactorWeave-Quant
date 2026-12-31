@@ -31,6 +31,25 @@ from ..services.task_scheduler import TaskScheduler, ScheduledTask, TaskType, Ta
 from ..strategy.lifecycle_manager import StrategyLifecycleManager, LifecycleStage, StrategyInstance
 
 
+
+def _inner_result_status(result):
+    """内层失败不得计COMPLETED满足依赖"""
+    if result is False:
+        return 'failed'
+    if result is None or result == "" or (result == 0 and not isinstance(result, bool)):
+        return 'failed'  # 空回执不得计COMPLETED满足依赖(与task_scheduler对齐)
+    if isinstance(result, dict):
+        if result.get('success') is False:
+            return 'failed'
+        _st = str(result.get('status', '')).lower()
+        if _st in ('failed', 'error', 'partial', 'degraded', 'not_implemented',
+                   'unknown', 'pending', 'running'):
+            return 'failed'
+        if _st == 'cancelled':
+            return 'cancelled'
+    return None
+
+
 class ServiceLifecycleState(Enum):
     """服务生命周期状态"""
     UNREGISTERED = "unregistered"
@@ -214,17 +233,17 @@ class LifecycleService(BaseService):
             # 等待监控线程结束
             if self._monitor_thread and self._monitor_thread.is_alive():
                 self._monitor_thread.join(timeout=5)
-                logger.info("Monitor thread stopped")
+            if self._monitor_thread and self._monitor_thread.is_alive(): raise RuntimeError('monitor线程未真停')
 
             if self._health_check_thread and self._health_check_thread.is_alive():
                 self._health_check_thread.join(timeout=5)
-                logger.info("Health check thread stopped")
+            if self._health_check_thread and self._health_check_thread.is_alive(): raise RuntimeError('health线程未真停')
 
             # 停止任务执行线程
             if hasattr(self, '_task_execution_thread') and self._task_execution_thread and self._task_execution_thread.is_alive():
                 self._task_execution_active = False
                 self._task_execution_thread.join(timeout=5)
-                logger.info("Task execution thread stopped")
+            if hasattr(self,'_task_execution_thread') and self._task_execution_thread and self._task_execution_thread.is_alive(): raise RuntimeError('task线程未真停')
 
             # 关闭线程池
             if self._executor:
@@ -233,16 +252,21 @@ class LifecycleService(BaseService):
 
             # 清理任务调度器
             if self._task_scheduler:
+                _m=getattr(self._task_scheduler,'stop',None) or getattr(self._task_scheduler,'dispose',None)
+                if _m and _m() is False: raise RuntimeError('task_scheduler停止未确认')
                 self._task_scheduler = None
 
             # 清理策略生命周期管理器
             if self._strategy_lifecycle_manager:
+                _m=getattr(self._strategy_lifecycle_manager,'stop',None) or getattr(self._strategy_lifecycle_manager,'dispose',None)
+                if _m and _m() is False: raise RuntimeError('strategy_lifecycle停止未确认')
                 self._strategy_lifecycle_manager = None
 
             logger.info("LifecycleService disposed successfully")
 
         except Exception as e:
             logger.error(f"Error disposing LifecycleService: {e}")
+            raise  # 释放失败上抛,基类不置终态可重试
 
     def _start_monitoring(self) -> None:
         """启动监控线程"""
@@ -369,7 +393,14 @@ class LifecycleService(BaseService):
             try:
                 result = fut.result()
                 current_task.result = result
-                current_task.status = TaskStatus.COMPLETED
+                _inner = _inner_result_status(result)
+                if _inner == 'cancelled':
+                    current_task.status = TaskStatus.CANCELLED
+                elif _inner:
+                    current_task.status = TaskStatus.FAILED
+                    current_task.error = '任务内层失败'
+                else:
+                    current_task.status = TaskStatus.COMPLETED
                 current_task.completed_at = datetime.now()
                 logger.info(f"Task {current_task.name} ({task_id}) completed successfully")
             except Exception as e:
@@ -457,7 +488,11 @@ class LifecycleService(BaseService):
 
             if getattr(task,'cancel_requested',False):
                 task.status=TaskStatus.CANCELLED; task.completed_at=datetime.now(); return None
-            task.status = TaskStatus.COMPLETED
+            _inner = _inner_result_status(result)
+            task.status = (TaskStatus.CANCELLED if _inner == 'cancelled'
+                           else TaskStatus.FAILED if _inner else TaskStatus.COMPLETED)
+            if _inner:
+                task.error = '任务内层失败'
             task.result = result
             task.completed_at = datetime.now()
 
@@ -518,9 +553,12 @@ class LifecycleService(BaseService):
                             task.status = TaskStatus.FAILED
                             task.error = str(future.exception())
                         else:
-                            if task.status != TaskStatus.COMPLETED:  # 可能已在_run_task中设置
-                                task.status = TaskStatus.COMPLETED
-                                task.result = future.result()
+                            if task.status == TaskStatus.RUNNING:
+                                _r = future.result()
+                                _inner = _inner_result_status(_r)
+                                task.status = (TaskStatus.CANCELLED if _inner == 'cancelled'
+                                               else TaskStatus.FAILED if _inner else TaskStatus.COMPLETED)
+                                task.result = _r
 
                         if not task.completed_at:
                             task.completed_at = datetime.now()
@@ -600,10 +638,11 @@ class LifecycleService(BaseService):
 
             logger.info(f"Attempting to restart service {service_name} (attempt {managed_service.restart_attempts})")
 
-            # 停止服务
-            self._stop_service(service_name)
-
-            # 等待一段时间
+            # 停止服务(迭代71: 停止未确认禁止重启防双实例)
+            if not self._stop_service(service_name):
+                managed_service.state = ServiceLifecycleState.ERROR
+                logger.error(f"Restart aborted, stop unconfirmed: {service_name}")
+                return False
             time.sleep(2)
 
             # 重新启动
@@ -706,9 +745,12 @@ class LifecycleService(BaseService):
             if not managed_service.instance:
                 managed_service.instance = managed_service.service_type()
 
-            # 初始化服务
+            # 初始化服务(迭代71: initialize返False置ERROR不标RUNNING)
             if hasattr(managed_service.instance, 'initialize'):
-                managed_service.instance.initialize()
+                if managed_service.instance.initialize() is False:
+                    managed_service.state = ServiceLifecycleState.ERROR
+                    logger.error(f"Service initialize failed: {service_name}")
+                    return False
 
             # 更新状态
             managed_service.state = ServiceLifecycleState.RUNNING
@@ -764,7 +806,10 @@ class LifecycleService(BaseService):
 
             # 停止服务
             if managed_service.instance and hasattr(managed_service.instance, 'dispose'):
-                managed_service.instance.dispose()
+                if managed_service.instance.dispose() is False:
+                    managed_service.state = ServiceLifecycleState.ERROR
+                    logger.error(f"Service dispose unconfirmed: {service_name}")
+                    return False
 
             managed_service.state = ServiceLifecycleState.STOPPED
 
@@ -823,8 +868,8 @@ class LifecycleService(BaseService):
             reverse=True
         )
 
-        for service_name, _ in sorted_services:
-            self.stop_service(service_name)
+        _failed=[n for n,_ in sorted_services if self.stop_service(n) is False]
+        if _failed: raise RuntimeError(f"托管服务停止未确认: {_failed}")
 
     def submit_task(self,
                     name: str,

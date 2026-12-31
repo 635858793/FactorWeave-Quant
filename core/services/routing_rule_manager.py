@@ -23,6 +23,7 @@ from loguru import logger
 from core.plugin_types import AssetType, DataType
 from core.services.intelligent_data_router import RoutingStrategy, RoutingRule
 from core.services.config_service import ConfigService
+from core.cache_freshness import is_fresh_dt
 
 logger = logger.bind(module=__name__)
 
@@ -155,7 +156,10 @@ class RoutingRuleConfig:
     def matches(self, context: Dict[str, Any]) -> bool:
         """检查规则是否匹配给定上下文"""
         try:
-            if not self.enabled or not self.conditions:
+            from core.bool_parsing import strict_bool as _sb
+            try: _en=_sb(self.enabled)
+            except Exception: _en=False
+            if not _en or not self.conditions:
                 return False
 
             results = []
@@ -232,7 +236,8 @@ class RoutingRuleManager:
         self.templates: Dict[str, RuleTemplate] = {}
 
         # 规则缓存
-        self._rule_cache: Dict[str, List[RoutingRuleConfig]] = {}
+        from collections import OrderedDict as _OD
+        self._rule_cache = _OD()  # key->(ts, rules) 有界
         self._cache_ttl = timedelta(minutes=5)
         self._last_cache_update = datetime.now()
 
@@ -372,7 +377,7 @@ class RoutingRuleManager:
                         quality_weight=rule_data.get('quality_weight', 0.4),
                         speed_weight=rule_data.get('speed_weight', 0.3),
                         availability_weight=rule_data.get('availability_weight', 0.3),
-                        enabled=rule_data.get('enabled', True)
+                        enabled=(rule_data.get('enabled') is True or rule_data.get('enabled') == 1 or str(rule_data.get('enabled')).lower() in ('true','1'))
                     )
 
                     self.rules[rule_id] = rule_config
@@ -393,6 +398,14 @@ class RoutingRuleManager:
                     logger.warning(f"规则已存在: {rule_config.rule_id}")
                     return False
 
+                import copy as _cp; rule_config=_cp.deepcopy(rule_config)
+                from core.bool_parsing import strict_bool as _sb
+                try: rule_config.enabled=_sb(rule_config.enabled)
+                except Exception: return False
+                import math as _m
+                for _f in ('priority','min_success_rate','quality_weight','speed_weight','availability_weight'):
+                    _v=getattr(rule_config,_f,None)
+                    if _v is not None and (isinstance(_v,bool) or not isinstance(_v,(int,float)) or not _m.isfinite(_v)): return False
                 rule_config.created_at = datetime.now()
                 rule_config.updated_at = datetime.now()
 
@@ -422,9 +435,17 @@ class RoutingRuleManager:
                 rule_config = self.rules[rule_id]
                 import copy as _copy
                 _snapshot = _copy.deepcopy(rule_config)
+                _allowed={'name','description','enabled','priority','conditions','condition_logic','target_sources','min_success_rate','quality_weight','speed_weight','availability_weight'}
                 for field, value in updates.items():
-                    if hasattr(rule_config, field):
-                        setattr(rule_config, field, value)
+                    if field not in _allowed:
+                        self.rules[rule_id]=_snapshot; return False
+                    if field=='enabled':
+                        from core.bool_parsing import strict_bool as _sb
+                        try: value=_sb(value)
+                        except Exception: self.rules[rule_id]=_snapshot; return False
+                    if isinstance(value,float) and not __import__('math').isfinite(value):
+                        self.rules[rule_id]=_snapshot; return False
+                    setattr(rule_config, field, __import__('copy').deepcopy(value))
                 rule_config.updated_at = datetime.now()
                 if not self._save_rule_to_config(rule_config):
                     self.rules[rule_id] = _snapshot
@@ -465,7 +486,9 @@ class RoutingRuleManager:
     def get_rule(self, rule_id: str) -> Optional[RoutingRuleConfig]:
         """获取指定规则"""
         try:
-            return self.rules.get(rule_id)
+            import copy as _c
+            _r = self.rules.get(rule_id)
+            return _c.deepcopy(_r) if _r is not None else None
         except Exception as e:
             logger.error(f"获取规则失败: {e}")
             return None
@@ -480,12 +503,12 @@ class RoutingRuleManager:
 
             # 按优先级排序
             rules.sort(key=lambda x: x.priority)
-
-            return rules
+            import copy as _c
+            return _c.deepcopy(rules)  # 活规则不外泄,外部改不经落盘生效
 
         except Exception as e:
             logger.error(f"列出规则失败: {e}")
-            return []
+            raise  # 故障不冒充无规则
 
     def find_matching_rules(self, context: Dict[str, Any]) -> List[RoutingRuleConfig]:
         """查找匹配的规则"""
@@ -495,8 +518,13 @@ class RoutingRuleManager:
 
             # 检查缓存
             cache_key = self._generate_cache_key(context)
-            if cache_key in self._rule_cache and self._is_cache_valid():
-                return self._rule_cache[cache_key]
+            _ent = self._rule_cache.get(cache_key)
+            if _ent is not None:
+                if is_fresh_dt(_ent[0], self._cache_ttl):
+                    self._rule_cache.move_to_end(cache_key)
+                    import copy as _c
+                    return _c.deepcopy(_ent[1])
+                del self._rule_cache[cache_key]  # 过期即删不只存不命中
 
             matching_rules = []
             _match_error = False
@@ -514,14 +542,17 @@ class RoutingRuleManager:
             matching_rules.sort(key=lambda x: x.priority)
 
             if not _match_error:
-                self._rule_cache[cache_key] = matching_rules
+                import copy as _c2
+                self._rule_cache[cache_key] = (datetime.now(), _c2.deepcopy(matching_rules))
+                while len(self._rule_cache) > 256: self._rule_cache.popitem(last=False)
 
             # 更新统计
             evaluation_time = time.time() - start_time
             self._update_evaluation_stats(True, evaluation_time)
 
             logger.debug(f"找到 {len(matching_rules)} 个匹配规则")
-            return matching_rules
+            import copy as _c
+            return _c.deepcopy(matching_rules)
 
         except Exception as e:
             logger.error(f"查找匹配规则失败: {e}")
@@ -675,6 +706,10 @@ class RoutingRuleManager:
             }
 
             rules_data = import_data.get('rules', {})
+            if not rules_data:
+                # 空导入不报0/0冒充完成
+                return {'success_count': 0, 'error_count': 1,
+                        'errors': ['导入数据无rules,空导入拒绝']}
 
             for rule_id, rule_dict in rules_data.items():
                 try:
@@ -712,7 +747,7 @@ class RoutingRuleManager:
                         quality_weight=rule_dict.get('quality_weight', 0.4),
                         speed_weight=rule_dict.get('speed_weight', 0.3),
                         availability_weight=rule_dict.get('availability_weight', 0.3),
-                        enabled=rule_dict.get('enabled', True)
+                        enabled=(rule_dict.get('enabled') is True or rule_dict.get('enabled') == 1 or str(rule_dict.get('enabled')).lower() in ('true','1'))
                     )
 
                     # 验证规则
@@ -724,8 +759,15 @@ class RoutingRuleManager:
 
                     # 创建或更新规则
                     if overwrite and rule_id in self.rules:
+                        _old_rule = self.rules[rule_id]
                         self.rules[rule_id] = rule_config
-                        self._save_rule_to_config(rule_config)
+                        if self._save_rule_to_config(rule_config):
+                            import_result['success_count'] += 1
+                        else:
+                            self.rules[rule_id] = _old_rule  # 落盘失败回滚防分叉
+                            import_result['error_count'] += 1
+                            import_result['errors'].append(
+                                f"覆盖规则 {rule_id} 落盘失败,已回滚")
                     else:
                         if self.create_rule(rule_config):
                             import_result['success_count'] += 1
@@ -795,11 +837,12 @@ class RoutingRuleManager:
 
         except Exception as e:
             logger.error(f"生成缓存键失败: {e}")
-            return "default"
+            import uuid as _uuid
+            return f"uncacheable:{_uuid.uuid4().hex}"  # 异常不共键default串规则
 
     def _is_cache_valid(self) -> bool:
         """检查缓存是否有效"""
-        return datetime.now() - self._last_cache_update < self._cache_ttl
+        return is_fresh_dt(self._last_cache_update, self._cache_ttl)
 
     def _clear_cache(self):
         """清除缓存"""
@@ -867,17 +910,17 @@ class RoutingRuleManager:
         except Exception as e:
             logger.error(f"启动规则监控失败: {e}")
 
-    def stop_monitoring(self):
-        """停止规则监控"""
+    def stop_monitoring(self) -> bool:
+        """停止规则监控;未真停返False。"""
         try:
             self._monitoring_active = False
             if self._monitor_thread:
                 self._monitor_thread.join(timeout=5)
-
-            logger.info("路由规则监控已停止")
-
+            if self._monitor_thread and self._monitor_thread.is_alive():
+                logger.error("路由规则监控线程未真停"); return False
+            logger.info("路由规则监控已停止"); return True
         except Exception as e:
-            logger.error(f"停止规则监控失败: {e}")
+            logger.error(f"停止规则监控失败: {e}"); return False
 
     def _monitoring_loop(self):
         """监控循环"""

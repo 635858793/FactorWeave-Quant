@@ -12,6 +12,7 @@ from ..containers import ServiceContainer
 from ..events import EventBus
 from ..enums import PluginStatus
 from .base_service import BaseService
+from core.bool_parsing import strict_bool, is_valid_bool_value
 from ..trading.trading_mode import TradingMode, ModeContext
 from loguru import logger
 import traceback
@@ -88,10 +89,12 @@ class StrategyConfig:
     strategy_id: str
     plugin_type: str  # 'factorweave', 'backtrader', 'custom'
     parameters: Dict[str, Any]
-    enabled: bool = True
+    enabled: bool = False  # 缺失不得默认启用复活
     created_at: datetime = field(default_factory=datetime.now)
     updated_at: datetime = field(default_factory=datetime.now)
     metadata: Dict[str, Any] = field(default_factory=dict)
+    def __post_init__(self):
+        self.enabled = strict_bool(self.enabled)
     # 分组和标签（从metadata中提取的便捷字段）
     @property
     def group(self) -> str:
@@ -99,7 +102,7 @@ class StrategyConfig:
     
     @property
     def tags(self) -> List[str]:
-        return self.metadata.get('tags', [])
+        return list(self.metadata.get('tags', []) or [])
 
 
 @dataclass
@@ -227,7 +230,8 @@ class StrategyService(BaseService):
         # 插件生命周期管理
         self._plugin_cleanup_interval = 300  # 插件清理间隔（秒）
         self._plugin_idle_timeout = 3600  # 插件空闲超时（秒）
-        self._cleanup_timer = None  # 清理定时器
+        self._cleanup_timer = None
+        self._cleanup_stop_event = threading.Event()
 
         # 服务状态 - 基于系统资源的动态并发控制
         self._max_concurrent_backtests = 3
@@ -517,7 +521,7 @@ class StrategyService(BaseService):
                         conn.execute(upsert, (
                             key[0], config.strategy_id, config.plugin_type,
                             json.dumps(config.parameters, ensure_ascii=False),
-                            bool(config.enabled),
+                            strict_bool(config.enabled),
                             config.created_at.isoformat(),
                             config.updated_at.isoformat(),
                             json.dumps(config.metadata, ensure_ascii=False)))
@@ -531,8 +535,9 @@ class StrategyService(BaseService):
                             conn.execute(
                                 "UPDATE strategies SET is_active = 0 "
                                 "WHERE id = ?", (key[1],))
-                        except Exception:
-                            pass  # 无 strategies 表时不影响删除
+                        except Exception as _de:
+                            if 'no such table' not in str(_de).lower() and 'does not exist' not in str(_de).lower():
+                                raise  # 锁/schema错误回滚,不假删除后重启复活
                     conn.commit()
                 except Exception:
                     try:
@@ -554,6 +559,11 @@ class StrategyService(BaseService):
 
     def _load_strategy_configs(self) -> None:
         """从数据库加载策略配置，发布策略配置加载完成事件"""
+        self._load_degraded = False
+        self._load_error = None
+        self._load_at = datetime.now()
+        self._load_skipped_rows = 0
+        self._load_default_generated = False
         try:
             try:
                 database_service = self._get_database_service()
@@ -597,14 +607,26 @@ class StrategyService(BaseService):
                                 strategy_id=rec["strategy_id"],
                                 plugin_type=rec["plugin_type"],
                                 parameters=parameters,
-                                enabled=bool(rec.get("enabled", True)),
+                                enabled=(rec.get("enabled") is True or rec.get("enabled") == 1 or str(rec.get("enabled")).lower() in ("true","1")),  # 缺失/字符串false不复活启用
                                 created_at=_dt(rec["created_at"]),
                                 updated_at=_dt(rec["updated_at"]),
                                 metadata=metadata)
                             self._strategy_configs[
                                 self._key(owner_id, rec["strategy_id"])] = strategy_config
                         except Exception as e_row:
-                            # 单行损坏只跳过该行, 不拖垮整表加载
+                            # 单行损坏只跳过该行, 不拖垮整表加载; 但须标降级,
+                            # 且该 id 不得被 strategies 活跃行重建为启用副本
+                            self._load_skipped_rows += 1
+                            self._load_degraded = True
+                            _bad_id = None
+                            try:
+                                _bad_id = str(self._row_dict(
+                                    self._CONFIG_COLUMNS, row).get("strategy_id"))
+                            except Exception:
+                                pass
+                            if _bad_id and _bad_id != "None":
+                                self.__dict__.setdefault(
+                                    '_load_skipped_ids', set()).add(_bad_id)
                             logger.warning(f"跳过损坏的策略配置行: {e_row}")
                     
                     logger.info(f"从 strategy_configs 表加载到 {len(self._strategy_configs)} 个策略配置")
@@ -641,8 +663,10 @@ class StrategyService(BaseService):
                     
                     parameters = metadata.get('parameters', {})
                     
-                    # 跳过已存在的策略
-                    if self._key(None, strategy_id) in self._strategy_configs:
+                    # 跳过已存在的策略(跨所有 owner 查,防租户禁用被启用副本遮蔽;
+                    # 损坏行跳过的 id 同样不得重建启用)
+                    if (any(k[1] == strategy_id for k in self._strategy_configs)
+                            or strategy_id in getattr(self, '_load_skipped_ids', set())):
                         logger.info(f"策略 {strategy_name} (ID: {strategy_id}) 已存在配置，跳过")
                         continue
                     
@@ -679,10 +703,14 @@ class StrategyService(BaseService):
                     self._generate_default_strategies()
                     
             except Exception as e_db:
-                logger.warning(f"从数据库加载策略配置失败，生成默认策略: {e_db}")
+                logger.warning(f"从数据库加载策略配置失败，生成禁用默认策略: {e_db}")
+                self._load_degraded = True
+                self._load_error = str(e_db)
                 self._generate_default_strategies()
         except Exception as e_container:
-            logger.warning(f"获取服务容器失败，生成默认策略: {e_container}")
+            logger.warning(f"获取服务容器失败，生成禁用默认策略: {e_container}")
+            self._load_degraded = True
+            self._load_error = str(e_container)
             self._generate_default_strategies()
             
         logger.info(f"已加载 {len(self._strategy_configs)} 个策略配置")
@@ -692,7 +720,11 @@ class StrategyService(BaseService):
         from ..events.event_bus import get_event_bus
         event_bus = get_event_bus()
         event_bus.publish(StrategyConfigsLoadedEvent(
-            config_count=len(self._strategy_configs)
+            config_count=len(self._strategy_configs),
+            degraded=bool(getattr(self, '_load_degraded', False)),
+            load_error=getattr(self, '_load_error', None),
+            default_generated=bool(getattr(self, '_load_default_generated', False)),
+            skipped_rows=int(getattr(self, '_load_skipped_rows', 0) or 0),
         ))
 
     def _generate_default_strategies(self) -> None:
@@ -748,7 +780,9 @@ class StrategyService(BaseService):
             logger.info(f"为插件 {plugin_type} 设置默认参数: {default_params}")
             
             # 创建默认策略配置
+            self._load_default_generated = True
             metadata = {
+                'degraded_default': True,
                 'name': f"默认 {plugin_type} 策略",
                 'description': f"默认 {plugin_type} 策略",
                 'author': 'system',
@@ -757,11 +791,13 @@ class StrategyService(BaseService):
             }
             
             # 直接创建策略配置
+            # 默认策略一律禁用生成(迭代72): 加载失败/无配置不得凭空启用交易策略
             default_config = self.create_strategy_config(
                 strategy_id=strategy_id,
                 plugin_type=plugin_type,
                 parameters=default_params,
-                metadata=metadata
+                metadata=metadata,
+                enabled=False
             )
             
             if default_config:
@@ -776,7 +812,15 @@ class StrategyService(BaseService):
     def register_strategy_plugin(self, plugin_type: str, plugin_factory: Callable[[], IStrategyPlugin]) -> bool:
         """注册策略插件工厂"""
         try:
+            _replacing = plugin_type in self._plugin_factories
             self._plugin_factories[plugin_type] = plugin_factory
+            if _replacing:
+                # 重注册清旧信息缓存+旧实例池,旧工厂产物不得冒充新版
+                self._plugin_info_cache.pop(plugin_type, None)
+                for _inst in self._plugin_instance_pool.pop(plugin_type, []):
+                    if hasattr(_inst, 'destroy') and _inst.destroy() is False:
+                        self.last_unregister_error = f'{plugin_type}: old pool destroy unconfirmed'
+                    self._instance_last_used.pop(id(_inst), None)
             logger.info(f"策略插件工厂已注册: {plugin_type}")
             return True
 
@@ -785,23 +829,35 @@ class StrategyService(BaseService):
             return False
 
     def unregister_strategy_plugin(self, plugin_type: str) -> bool:
-        """注销策略插件工厂"""
+        """注销策略插件工厂: 先确认销毁再删工厂,失败保留可重试收尾"""
         try:
-            if plugin_type in self._plugin_factories:
-                del self._plugin_factories[plugin_type]
-
-                # 清理相关的插件实例
-                plugins_to_remove = [pid for pid, plugin in self._strategy_plugins.items()
-                                     if pid.startswith(f"{plugin_type}_")]
-                for plugin_id in plugins_to_remove:
-                    del self._strategy_plugins[plugin_id]
-
-                logger.info(f"策略插件工厂已注销: {plugin_type}")
-                return True
-            else:
+            _tomb = self.__dict__.setdefault('_unregister_tombstones', set())
+            if plugin_type not in self._plugin_factories and plugin_type not in _tomb:
                 logger.warning(f"策略插件工厂不存在: {plugin_type}")
                 return False
-
+            plugins_to_remove = [pid for pid, plugin in self._strategy_plugins.items()
+                                 if pid.startswith(f"{plugin_type}_")]
+            for plugin_id in plugins_to_remove:
+                _pi = self._strategy_plugins[plugin_id]
+                if hasattr(_pi.plugin, 'destroy') and _pi.plugin.destroy() is False:
+                    _tomb.add(plugin_type)
+                    self.last_unregister_error = f'{plugin_id}: destroy unconfirmed'
+                    logger.error(f"插件销毁未确认,保留工厂与实例可重试: {plugin_id}")
+                    return False
+                del self._strategy_plugins[plugin_id]
+            for _inst in list(self._plugin_instance_pool.get(plugin_type, [])):
+                if hasattr(_inst, 'destroy') and _inst.destroy() is False:
+                    _tomb.add(plugin_type)
+                    self.last_unregister_error = f'{plugin_type}: pool destroy unconfirmed'
+                    return False
+                self._plugin_instance_pool[plugin_type].remove(_inst)
+                self._instance_last_used.pop(id(_inst), None)
+            self._plugin_instance_pool.pop(plugin_type, None)
+            self._plugin_info_cache.pop(plugin_type, None)
+            self._plugin_factories.pop(plugin_type, None)
+            _tomb.discard(plugin_type)
+            logger.info(f"策略插件工厂已注销: {plugin_type}")
+            return True
         except Exception as e:
             logger.error(f"注销策略插件工厂失败: {e}")
             return False
@@ -815,6 +871,9 @@ class StrategyService(BaseService):
         try:
             if plugin_type not in self._plugin_factories:
                 logger.error(f"策略插件类型不存在: {plugin_type}")
+                return None
+            if len(self._strategy_plugins) >= 512:
+                logger.error("策略插件登记超512上限拒绝创建")
                 return None
 
             # 生成插件ID
@@ -845,12 +904,22 @@ class StrategyService(BaseService):
             logger.error(f"创建策略插件实例失败: {e}")
             return None
 
+    def _release_strategy_plugin(self, plugin) -> None:
+        """优化循环用完归还:摘登记+回实例池,不累积1小时"""
+        if plugin is None:
+            return
+        for _pid, _info in list(self._strategy_plugins.items()):
+            if _info.plugin is plugin:
+                del self._strategy_plugins[_pid]
+                self._return_to_instance_pool(_info.plugin_type, plugin)
+                return
+
     def get_strategy_plugin_info(self, plugin_type: str) -> Optional[Dict[str, Any]]:
         """获取策略插件信息"""
         try:
             # 先从缓存获取，避免重复创建实例
             if plugin_type in self._plugin_info_cache:
-                return self._plugin_info_cache[plugin_type]
+                return __import__('copy').deepcopy(self._plugin_info_cache[plugin_type])
 
             if plugin_type not in self._plugin_factories:
                 logger.error(f"策略插件类型不存在: {plugin_type}")
@@ -862,8 +931,8 @@ class StrategyService(BaseService):
                 plugin = self._plugin_factories[plugin_type]()
                 plugin_info = plugin.plugin_info
                 # 缓存插件信息
-                self._plugin_info_cache[plugin_type] = plugin_info
-                return plugin_info
+                self._plugin_info_cache[plugin_type] = __import__('copy').deepcopy(plugin_info)
+                return __import__('copy').deepcopy(plugin_info)
             finally:
                 # 释放临时插件资源
                 if plugin and hasattr(plugin, 'destroy'):
@@ -1001,7 +1070,8 @@ class StrategyService(BaseService):
                                plugin_type: str,
                                parameters: Dict[str, Any],
                                metadata: Optional[Dict[str, Any]] = None,
-                               owner_id: Optional[str] = None) -> bool:
+                               owner_id: Optional[str] = None,
+                               enabled: bool = False) -> bool:
         """创建策略配置; DB 持久化失败回滚内存并返回 False(不假成功)。"""
         try:
             if not self._valid_id(strategy_id):
@@ -1021,7 +1091,7 @@ class StrategyService(BaseService):
             if plugin_type not in self._plugin_factories:
                 logger.error(f"策略插件类型不存在: {plugin_type}")
                 return False
-            _meta = dict(metadata or {})
+            _meta = __import__('copy').deepcopy(metadata or {})
             if _owner is not None:
                 _meta['owner_id'] = _owner
             else:
@@ -1034,7 +1104,8 @@ class StrategyService(BaseService):
                 _meta['tags'] = _tags
             config = StrategyConfig(
                 strategy_id=strategy_id, plugin_type=plugin_type,
-                parameters=dict(parameters), metadata=_meta)
+                parameters=__import__('copy').deepcopy(parameters), metadata=_meta,
+                enabled=strict_bool(enabled))
             if not self._config_within_cap(config):
                 logger.warning(f"策略配置单项超过 {self.MAX_CONFIG_BYTES} 字节上限")
                 return False
@@ -1044,9 +1115,13 @@ class StrategyService(BaseService):
                 return False
             from ..events import StrategyConfigCreatedEvent
             from ..events.event_bus import get_event_bus
-            get_event_bus().publish(StrategyConfigCreatedEvent(
+            try:
+                get_event_bus().publish(StrategyConfigCreatedEvent(
                 strategy_id=strategy_id, plugin_type=plugin_type,
                 parameters=parameters))
+            except Exception as _pe:  # 已落盘,发布失败不翻转成败防重试双写
+                self.last_publish_error = str(_pe)
+                logger.warning(f'策略配置事件发布失败(已落盘): {_pe}')
             logger.info(f"策略配置已创建: {strategy_id}")
             return True
         except Exception as e:
@@ -1074,11 +1149,13 @@ class StrategyService(BaseService):
             _old = (_copy.deepcopy(config.parameters), config.enabled,
                     _copy.deepcopy(config.metadata), config.updated_at)
             if parameters is not None:
-                config.parameters.update(parameters)
+                config.parameters.update(__import__('copy').deepcopy(parameters))
             if enabled is not None:
-                config.enabled = enabled
+                if not is_valid_bool_value(enabled):
+                    return False  # 歧义enabled拒绝,不真值强转
+                config.enabled = strict_bool(enabled)
             if metadata is not None:
-                _meta = dict(metadata)
+                _meta = __import__('copy').deepcopy(metadata)
                 _meta.pop('owner_id', None)  # owner 由复合键定, 不可经 metadata 改
                 if 'tags' in _meta:
                     _tags = self._clean_tags(_meta['tags'])
@@ -1098,9 +1175,13 @@ class StrategyService(BaseService):
                 return False
             from ..events import StrategyConfigUpdatedEvent
             from ..events.event_bus import get_event_bus
-            get_event_bus().publish(StrategyConfigUpdatedEvent(
+            try:
+                get_event_bus().publish(StrategyConfigUpdatedEvent(
                 strategy_id=strategy_id, parameters=config.parameters,
                 enabled=config.enabled, metadata=config.metadata))
+            except Exception as _pe:  # 已落盘,发布失败不翻转成败防重试双写
+                self.last_publish_error = str(_pe)
+                logger.warning(f'策略配置事件发布失败(已落盘): {_pe}')
             logger.info(f"策略配置已更新: {strategy_id}")
             return True
         except Exception as e:
@@ -1120,8 +1201,12 @@ class StrategyService(BaseService):
             self._cleanup_strategy_tasks(strategy_id)
             from ..events import StrategyConfigDeletedEvent
             from ..events.event_bus import get_event_bus
-            get_event_bus().publish(StrategyConfigDeletedEvent(
+            try:
+                get_event_bus().publish(StrategyConfigDeletedEvent(
                 strategy_id=strategy_id))
+            except Exception as _pe:  # 已落盘,发布失败不翻转成败防重试双写
+                self.last_publish_error = str(_pe)
+                logger.warning(f'策略配置事件发布失败(已落盘): {_pe}')
             logger.info(f"策略配置已删除: {strategy_id}")
             return True
         except Exception as e:
@@ -1129,16 +1214,28 @@ class StrategyService(BaseService):
             return False
 
     def get_strategy_config(self, strategy_id: str, owner_id: Optional[str] = None) -> Optional[StrategyConfig]:
-        """获取策略配置"""
-        return self._config_by_id(strategy_id, owner_id)
+        """获取策略配置(副本,外部改enabled/parameters不毒化权威状态)"""
+        _c = self._config_by_id(strategy_id, owner_id)
+        return __import__('copy').deepcopy(_c) if _c is not None else None
 
     def get_all_strategy_configs(self) -> List[StrategyConfig]:
-        """获取所有策略配置"""
-        return list(self._strategy_configs.values())
+        """获取所有策略配置(副本)"""
+        return __import__('copy').deepcopy(list(self._strategy_configs.values()))
+
+
+    @staticmethod
+    def _prune_tasks(tasks, cap=128):
+        """任务表有界(迭代102): 终态任务保留最近cap个,运行中不淘汰。"""
+        _term = {'completed', 'failed', 'cancelled'}
+        _done = [k for k, t in tasks.items()
+                 if str(getattr(getattr(t, 'status', None), 'value',
+                                getattr(t, 'status', ''))).lower() in _term]
+        for _k in _done[:max(0, len(_done) - cap)]:
+            tasks.pop(_k, None)
 
     def get_all_backtest_tasks(self) -> Dict[str, BacktestTask]:
-        """获取所有回测任务"""
-        return self._backtest_tasks.copy()
+        """获取所有回测任务(深副本,外部改状态/结果不毒化)"""
+        return __import__('copy').deepcopy(self._backtest_tasks)
 
     def _clone_strategy_config_locked(self, source_strategy_id: str, new_strategy_id: str, owner_id: Optional[str] = None) -> bool:
         """克隆策略配置"""
@@ -1157,7 +1254,8 @@ class StrategyService(BaseService):
                 strategy_id=new_strategy_id,
                 plugin_type=source_config.plugin_type,
                 parameters=__import__('copy').deepcopy(source_config.parameters),
-                metadata=__import__('copy').deepcopy(source_config.metadata)
+                metadata=__import__('copy').deepcopy(source_config.metadata),
+                enabled=False  # 克隆默认禁用,禁用策略不得克隆复活
             )
 
             if not self._valid_id(new_strategy_id):
@@ -1190,6 +1288,9 @@ class StrategyService(BaseService):
                            mode: TradingMode = TradingMode.BACKTEST) -> str:
         """运行回测"""
         try:
+            if mode != TradingMode.BACKTEST:
+                # 此前LIVE/PAPER建BACKTEST上下文双轨不一致:诚实拒绝
+                raise ValueError(f"run_backtest仅支持BACKTEST模式,收到{mode.value}")
             if self._config_by_id(strategy_id) is None:
                 raise ValueError(f"策略配置不存在: {strategy_id}")
 
@@ -1206,12 +1307,13 @@ class StrategyService(BaseService):
 
             backtest_task = BacktestTask(
                 task_id=task_id,
-                strategy_config=self._config_by_id(strategy_id),
-                market_data=market_data,
-                context=context
+                strategy_config=__import__('copy').deepcopy(self._config_by_id(strategy_id)),
+                market_data=__import__('copy').deepcopy(market_data),
+                context=__import__('copy').deepcopy(context)
             )
 
             
+            self._prune_tasks(self._backtest_tasks)
             self._backtest_tasks[task_id] = backtest_task
 
             # 创建模式上下文并传递给策略
@@ -1258,7 +1360,7 @@ class StrategyService(BaseService):
 
         except Exception as e:
             logger.error(f"启动回测失败: {e}, 策略ID: {strategy_id}, 错误类型: {type(e).__name__}")
-            logger.error(f"回测请求上下文: market_data={market_data.symbol}, context={context.symbol} - {context.start_date} 至 {context.end_date}")
+            logger.error(f"回测请求上下文: market_data={getattr(market_data,'symbol',None)}, context={getattr(context,'symbol',None)}")
             raise
 
     async def _execute_backtest(self, task_id: str, mode_context: ModeContext = None) -> None:
@@ -1306,6 +1408,7 @@ class StrategyService(BaseService):
             for plugin_id, plugin_info in self._strategy_plugins.items():
                 if plugin_info.plugin is plugin:
                     plugin_info.status = PluginStatus.RUNNING
+                    backtest_task._plugin_id = plugin_id
                     break
             
             # 补全缺失的必填参数
@@ -1373,7 +1476,6 @@ class StrategyService(BaseService):
             logger.debug(f"计算策略性能: {strategy_id}")
             performance = self._performance_from_signals(
                 backtest_task.market_data, backtest_task.context, signals)
-            backtest_task.progress = 1.0
             logger.debug(f"性能计算完成: {strategy_id}, 性能指标: {performance}")
             
             # 更新插件状态为IDLE
@@ -1388,16 +1490,14 @@ class StrategyService(BaseService):
                 return
             # 保存结果
             backtest_task.result = performance
+            backtest_task.progress = 1.0
             backtest_task.status = BacktestStatus.COMPLETED
             backtest_task.completed_at = datetime.now()
 
             # 计算执行时间
             execution_time = (backtest_task.completed_at - backtest_task.started_at).total_seconds()
             
-            # 缓存性能结果
-            cache_key = f"{strategy_id}_{task_id}_{hash(str(backtest_task.strategy_config.parameters))}"
-            if len(self._performance_cache)>=128: self._performance_cache.pop(next(iter(self._performance_cache)),None)
-            self._performance_cache[cache_key] = performance
+            # 性能缓存键含task_id永不命中(幽灵缓存)已删除,不再写入
 
             logger.info(f"回测任务完成: {task_id}, 策略: {strategy_id}, 执行时间: {execution_time:.2f}秒, 信号数量: {len(signals)}")
             
@@ -1445,7 +1545,9 @@ class StrategyService(BaseService):
                 logger.warning(f"发布策略错误事件失败: {event_error}")
 
         finally:
-            # 清理运行中的任务
+            _own = self._strategy_plugins.get(getattr(backtest_task, '_plugin_id', None))
+            if _own is not None and _own.status == PluginStatus.RUNNING:
+                _own.status = PluginStatus.IDLE  # 只复位本任务插件,不串扰并发回测
             if task_id in self._running_backtests:
                 del self._running_backtests[task_id]
                 logger.debug(f"清理运行中的回测任务: {task_id}")
@@ -1461,21 +1563,35 @@ class StrategyService(BaseService):
         if 'code' not in df.columns:
             df['code'] = market_data.symbol
         sig = pd.Series(0.0, index=df.index, dtype=float)
-        if isinstance(signals, pd.Series):
-            sig = signals.reindex(df.index).fillna(0.0).astype(float)
-        elif isinstance(signals, pd.DataFrame) and 'signal' in signals.columns:
-            sig = signals['signal'].reindex(df.index).fillna(0.0).astype(float)
+        if isinstance(signals, (pd.Series, pd.DataFrame)):
+            _raw = signals if isinstance(signals, pd.Series) else signals.get('signal')
+            if _raw is None:
+                raise RuntimeError('信号DataFrame缺signal列,绩效不可用')
+            _vals = pd.to_numeric(_raw, errors='coerce')
+            if _vals.isna().any() or not _vals.map(lambda x: x == x and abs(x) != float('inf')).all():
+                raise RuntimeError('信号含NaN/Inf,故障不得填0冒充无交易')
+            _overlap = _raw.index.intersection(df.index)
+            if len(df) and len(_overlap) / len(df) < 0.5:
+                raise RuntimeError(f'信号索引覆盖不足 {len(_overlap)}/{len(df)},错位不得填0')
+            _coverage = (len(_overlap) / len(df)) if len(df) else 0.0
+            sig = _vals.reindex(df.index).fillna(0.0).astype(float)
         else:
-            for item in (signals or []):
+            _items = list(signals or [])
+            _dropped = 0
+            for item in _items:
                 ts = item.get('timestamp') if isinstance(item, dict) else getattr(item, 'timestamp', None)
                 st = item.get('signal_type') if isinstance(item, dict) else getattr(item, 'signal_type', None)
                 if ts is None or ts not in sig.index:
+                    _dropped += 1
                     continue
                 name = str(getattr(st, 'name', st)).lower()
                 if 'buy' in name or name in ('1', '1.0', 'long'):
                     sig.loc[ts] = 1.0
                 elif 'sell' in name or name in ('-1', '-1.0', 'short'):
                     sig.loc[ts] = -1.0
+            if _items and _dropped / len(_items) > 0.5:
+                raise RuntimeError(f'列表信号时间戳丢弃 {_dropped}/{len(_items)},错位不得填0')
+            _coverage = (1.0 - _dropped / len(_items)) if _items else 1.0
         df['signal'] = sig.values
         capital = float(getattr(context, 'initial_capital', 100000) or 100000)
         result = UnifiedBacktestEngine(
@@ -1487,6 +1603,8 @@ class StrategyService(BaseService):
         equity = pd.Series(result['equity_curve']).astype(float)
         if len(equity) == 0:
             raise RuntimeError('统一引擎净值曲线为空，绩效不可用')
+        if not equity.map(lambda x: x == x and abs(x) != float('inf')).all() or not (capital == capital and abs(capital) != float('inf')) or capital <= 0:
+            raise RuntimeError('净值/初始资金含NaN/Inf,绩效不可用不落COMPLETED')
         drawdown = equity / equity.cummax() - 1.0
         trades = result.get('trades') or []
         pnls = []
@@ -1513,7 +1631,11 @@ class StrategyService(BaseService):
             end_date=dates[-1] if dates else context.end_date,
             equity_curve=equity, drawdown_curve=drawdown,
             metadata={'source': 'unified_engine_signals',
-                      'warnings': result.get('warnings', [])})
+                      'signal_coverage': _coverage,
+                      'degraded': _coverage < 1.0,
+                      'warnings': list(result.get('warnings', []) or []) + (
+                          [f'信号覆盖率{_coverage:.1%},缺口段按HOLD填充,绩效降级']
+                          if _coverage < 1.0 else [])})
 
     def _calculate_equity_curves(self, market_data: StandardMarketData,
                                   context: StrategyContext,
@@ -1579,7 +1701,7 @@ class StrategyService(BaseService):
             return None
 
         task = self._backtest_tasks[task_id]
-        return task.result
+        return __import__('copy').deepcopy(task.result)
 
     def cancel_backtest(self, task_id: str) -> bool:
         """取消回测. Unknown or already-terminal task -> False
@@ -1636,7 +1758,8 @@ class StrategyService(BaseService):
             return status_list
         except Exception as e:
             logger.error(f"获取批量回测状态失败: {e}")
-            return []
+            self.last_query_error=str(e)
+            return [{'task_id':tid,'status':'error','progress':None,'error_message':str(e),'assessed':False} for tid in task_ids]
 
     def cancel_batch_backtest(self, task_ids: List[str]) -> bool:
         """取消批量回测"""
@@ -1675,12 +1798,13 @@ class StrategyService(BaseService):
 
             optimization_task = OptimizationTask(
                 task_id=task_id,
-                strategy_config=self._config_by_id(strategy_id),
-                optimization_params=optimization_params,
-                market_data=market_data,
-                context=context
+                strategy_config=__import__('copy').deepcopy(self._config_by_id(strategy_id)),
+                optimization_params=__import__('copy').deepcopy(optimization_params),
+                market_data=__import__('copy').deepcopy(market_data),
+                context=__import__('copy').deepcopy(context)
             )
 
+            self._prune_tasks(self._optimization_tasks)
             self._optimization_tasks[task_id] = optimization_task
 
             # 启动优化任务（带超时控制）
@@ -1768,7 +1892,7 @@ class StrategyService(BaseService):
                 optimization_task.completed_at = datetime.now()
                 logger.info(f"优化任务已取消(结果丢弃): {task_id}")
                 return
-            if optimization_task.best_parameters is None:
+            if not optimization_task.best_parameters:
                 optimization_task.status = OptimizationStatus.FAILED
                 optimization_task.error_message = '优化全部迭代失败, 无最佳参数'
                 optimization_task.completed_at = datetime.now()
@@ -1830,7 +1954,10 @@ class StrategyService(BaseService):
                                         target_metric: str) -> None:
         """网格搜索优化"""
         # 生成参数组合
-        param_combinations = self._generate_parameter_combinations(param_ranges)
+        _mi = optimization_task.optimization_params.get('max_iterations', 1000)
+        if isinstance(_mi,bool) or not isinstance(_mi,int) or not 1<=_mi<=10000:
+            raise ValueError('max_iterations须1..10000整数')
+        param_combinations = self._generate_parameter_combinations(param_ranges, _mi)
         total_combinations = len(param_combinations)
 
         best_score = float('-inf')
@@ -1874,7 +2001,7 @@ class StrategyService(BaseService):
                         best_params = params.copy()
                         best_performance = performance
                 else:
-                    self.logger.warning(f"参数组合 {params} 初始化失败")
+                    logger.warning(f"参数组合 {params} 初始化失败")
 
                 # 更新进度
                 optimization_task.progress = (i + 1) / total_combinations
@@ -1885,7 +2012,9 @@ class StrategyService(BaseService):
 
             except Exception as e:
                 logger.warning(f"优化迭代失败: {e}")
-                continue
+            finally:
+                self._release_strategy_plugin(locals().get('plugin'))
+                plugin = None
 
         # 保存最佳结果
         optimization_task.best_parameters = best_params
@@ -1897,6 +2026,8 @@ class StrategyService(BaseService):
                                           target_metric: str) -> None:
         """随机搜索优化"""
         max_iterations = optimization_task.optimization_params.get('max_iterations', 100)
+        if isinstance(max_iterations,bool) or not isinstance(max_iterations,int) or not 1<=max_iterations<=10000:
+            raise ValueError('max_iterations须1..10000整数')
 
         best_score = float('-inf')
         best_params = None
@@ -1942,7 +2073,7 @@ class StrategyService(BaseService):
                         best_params = params.copy()
                         best_performance = performance
                 else:
-                    self.logger.warning(f"参数组合 {params} 初始化失败")
+                    logger.warning(f"参数组合 {params} 初始化失败")
 
                 # 更新进度
                 optimization_task.progress = (i + 1) / max_iterations
@@ -1953,7 +2084,9 @@ class StrategyService(BaseService):
 
             except Exception as e:
                 logger.warning(f"优化迭代失败: {e}")
-                continue
+            finally:
+                self._release_strategy_plugin(locals().get('plugin'))
+                plugin = None
 
         # 保存最佳结果
         optimization_task.best_parameters = best_params
@@ -1967,6 +2100,8 @@ class StrategyService(BaseService):
         from core.optimization import BayesianOptimizer, ParameterSpec, OptParameterType, AcquisitionFunction
 
         max_iterations = optimization_task.optimization_params.get('max_iterations', 50)
+        if isinstance(max_iterations,bool) or not isinstance(max_iterations,int) or not 1<=max_iterations<=10000:
+            raise ValueError('max_iterations须1..10000整数')
 
         specs = []
         for key in sorted(param_ranges.keys()):
@@ -1986,9 +2121,8 @@ class StrategyService(BaseService):
                 specs.append(ParameterSpec(key, OptParameterType.CONTINUOUS, bounds=(0.0, 1.0)))
 
         if not specs:
-            optimization_task.best_parameters = {}
+            optimization_task.best_parameters = None  # 空规格未评估,上层判FAILED不报COMPLETED
             optimization_task.best_performance = None
-            optimization_task.progress = 1.0
             return
 
         iteration = [0]
@@ -2010,6 +2144,7 @@ class StrategyService(BaseService):
                         'iteration': iteration[0], 'parameters': kwargs.copy(),
                         'performance': None, 'score': None,
                         'status': 'unevaluated', 'error': str(_sig_err)})
+                    self._release_strategy_plugin(plugin)
                     return float('-inf')
                 performance = self._performance_from_signals(
                     optimization_task.market_data, optimization_task.context, _sigs)
@@ -2024,8 +2159,10 @@ class StrategyService(BaseService):
                 })
                 optimization_task.progress = iteration[0] / max_iterations
                 # 未评估给GP最差惩罚, 不当真实0分学习
+                self._release_strategy_plugin(plugin)
                 return score if score is not None else float('-inf')
 
+            self._release_strategy_plugin(plugin)
             return float('-inf')
 
         n_init = max(5, max_iterations // 5)
@@ -2050,8 +2187,7 @@ class StrategyService(BaseService):
         if best_entry:
             optimization_task.best_parameters = best_entry['parameters']
             optimization_task.best_performance = best_entry['performance']
-
-        optimization_task.progress = 1.0
+            optimization_task.progress = 1.0
 
     def _normalize_params(self, params: Dict[str, Any], param_ranges: Dict[str, Any]) -> np.ndarray:
         """将参数字典归一化为 [0, 1] 区间向量"""
@@ -2082,7 +2218,11 @@ class StrategyService(BaseService):
         sorted_keys = sorted(param_ranges.keys())
         for idx, key in enumerate(sorted_keys):
             pr = param_ranges[key]
-            v = max(0.0, min(1.0, float(vec[idx])))
+            import math as _math
+            _raw = float(vec[idx])
+            if not _math.isfinite(_raw):
+                raise ValueError(f"GP参数向量非有限拒绝钳成上界: {key}={_raw!r}")
+            v = max(0.0, min(1.0, _raw))
             if isinstance(pr, dict):
                 lo = pr.get('min', 0)
                 hi = pr.get('max', 1)
@@ -2168,39 +2308,41 @@ class StrategyService(BaseService):
 
         return adjusted
 
-    def _generate_parameter_combinations(self, param_ranges: Dict[str, Any]) -> List[Dict[str, Any]]:
-        """生成参数组合"""
-        combinations = []
-
-        # 简化实现：为每个参数生成几个值
+    def _generate_parameter_combinations(self, param_ranges: Dict[str, Any], max_combinations: int = 1000) -> List[Dict[str, Any]]:
+        """生成参数组合: 先算术计数封顶, 禁全物化后才发现超限 (迭代112)"""
+        import itertools, math
+        if isinstance(max_combinations,bool) or not isinstance(max_combinations,int) or not 1<=max_combinations<=100000:
+            raise ValueError('max_combinations无效')
+        if not isinstance(param_ranges, dict) or len(param_ranges)>32:
+            raise ValueError('参数维度过多或类型无效')
         param_values = {}
+        total = 1
         for param_name, param_range in param_ranges.items():
             if isinstance(param_range, dict):
-                min_val = param_range.get('min', 1)
-                max_val = param_range.get('max', 10)
-                step = param_range.get('step', 1)
-                
-                # 修复：处理浮点数参数
+                min_val = param_range.get('min', 1); max_val = param_range.get('max', 10); step = param_range.get('step', 1)
+                for _v in (min_val, max_val, step):
+                    if isinstance(_v,bool) or not isinstance(_v,(int,float)) or not math.isfinite(float(_v)):
+                        raise ValueError(f'参数{param_name}范围须有限数值')
+                if step <= 0 or max_val < min_val:
+                    raise ValueError(f'参数{param_name}步长须正且max>=min')
+                count = int(math.floor((float(max_val)-float(min_val))/float(step) + 1e-9)) + 1
+                if count > max_combinations:
+                    raise ValueError(f'参数{param_name}单维取值{count}超上限{max_combinations}')
                 if isinstance(min_val, float) or isinstance(max_val, float) or isinstance(step, float):
-                    # 使用numpy.arange处理浮点数
-                    import numpy as np
-                    # 生成浮点数序列，然后转换为列表
-                    param_values[param_name] = np.arange(min_val, max_val + step / 2, step).tolist()
+                    param_values[param_name] = [min_val + i*step for i in range(count)]
                 else:
-                    # 整数参数使用range
                     param_values[param_name] = list(range(min_val, max_val + 1, step))
             elif isinstance(param_range, list):
-                param_values[param_name] = param_range
-
-        # 生成笛卡尔积
-        import itertools
-        keys = list(param_values.keys())
-        values = list(param_values.values())
-
-        for combination in itertools.product(*values):
-            combinations.append(dict(zip(keys, combination)))
-
-        return combinations
+                if not param_range or len(param_range) > max_combinations:
+                    raise ValueError(f'参数{param_name}候选为空或超上限')
+                param_values[param_name] = list(param_range)
+            else:
+                raise ValueError(f'参数{param_name}范围类型无效')
+            total *= len(param_values[param_name])
+            if total > max_combinations:
+                raise ValueError(f'参数组合总数超max_iterations上限{max_combinations},拒绝全物化')
+        keys = list(param_values.keys()); values = list(param_values.values())
+        return [dict(zip(keys, c)) for c in itertools.product(*values)] if keys else [{}]
 
     def _generate_random_parameters(self, param_ranges: Dict[str, Any]) -> Dict[str, Any]:
         """生成随机参数"""
@@ -2274,9 +2416,9 @@ class StrategyService(BaseService):
 
         task = self._optimization_tasks[task_id]
         return {
-            'best_parameters': task.best_parameters,
-            'best_performance': task.best_performance,
-            'optimization_history': task.optimization_history,
+            'best_parameters': __import__('copy').deepcopy(task.best_parameters),
+            'best_performance': __import__('copy').deepcopy(task.best_performance),
+            'optimization_history': __import__('copy').deepcopy(task.optimization_history),
             # 全量数据选参无 OOS 复评: 样本内最优必须明示
             'evaluation_scope': 'in_sample',
             'oos_validated': False,
@@ -2329,8 +2471,8 @@ class StrategyService(BaseService):
                 'task_id': task_id,
                 'strategy_id': task.strategy_config.strategy_id,
                 'status': task.status.value,
-                'best_params': task.best_parameters,
-                'best_metric_value': (task.best_performance or {}).get(task.optimization_params.get('target_metric', 'total_return')),
+                'best_params': __import__('copy').deepcopy(task.best_parameters),
+                'best_metric_value': getattr(task.best_performance, task.optimization_params.get('target_metric', 'total_return'), None),
                 'evaluation_scope': 'in_sample',
                 'oos_validated': False,
                 'target_metric': task.optimization_params.get('target_metric', 'total_return'),
@@ -2348,22 +2490,10 @@ class StrategyService(BaseService):
             return None
 
     def apply_strategy_parameters(self, strategy_id: str, parameters: Dict[str, Any]) -> bool:
-        """应用策略参数"""
-        try:
-            if strategy_id not in self._strategy_configs:
-                logger.error(f"策略配置不存在: {strategy_id}")
-                return False
-
-            # 更新策略配置的参数
-            strategy_config = self._config_by_id(strategy_id)
-            strategy_config.parameters.update(parameters)
-
-            logger.info(f"成功应用参数到策略 {strategy_id}: {parameters}")
-            return True
-
-        except Exception as e:
-            logger.error(f"应用策略参数失败: {e}")
+        """应用策略参数: 走统一更新通道(复合键查找+持久化回滚)"""
+        if not isinstance(parameters, dict):
             return False
+        return self.update_strategy_config(strategy_id, parameters=parameters)
 
     # 策略评估服务
     def evaluate_strategy_performance(self, strategy_id: str, owner_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
@@ -2516,9 +2646,12 @@ class StrategyService(BaseService):
 
     def get_service_status(self) -> Dict[str, Any]:
         """获取服务状态"""
+        _degraded = bool(getattr(self, '_load_degraded', False))
         return {
             'service_name': 'StrategyService',
-            'status': 'running',
+            'status': 'degraded' if _degraded else 'running',
+            'load_error': getattr(self, '_load_error', None),
+            'load_skipped_rows': getattr(self, '_load_skipped_rows', 0),
             'plugin_types_count': len(self._plugin_factories),
             'strategy_configs_count': len(self._strategy_configs),
             'active_backtests': len(self._running_backtests),
@@ -2526,7 +2659,7 @@ class StrategyService(BaseService):
             'total_backtest_tasks': len(self._backtest_tasks),
             'total_optimization_tasks': len(self._optimization_tasks),
             'performance_cache_size': len(self._performance_cache),
-            'last_update': datetime.now().isoformat()
+            'last_update': getattr(self, '_load_at', None).isoformat() if getattr(self, '_load_at', None) else None
         }
 
     def get_performance_metrics(self) -> Dict[str, Any]:
@@ -3085,19 +3218,32 @@ class StrategyService(BaseService):
         if path is None or not path.exists(): return
         try:
             data=json.loads(path.read_text(encoding='utf-8'))
+            _bad = 0
             for r in data.get('templates',[]):
-                r={k:v for k,v in r.items() if k in StrategyTemplate.__dataclass_fields__}
-                for k in ('created_at','updated_at'):
-                    if isinstance(r.get(k),str): r[k]=datetime.fromisoformat(r[k])
-                r['is_builtin']=False; t=StrategyTemplate(**r)
-                _k=self._key(t.owner_id, t.template_id)
-                if _k not in self._strategy_templates: self._strategy_templates[_k]=t
+                try:
+                    r={k:v for k,v in r.items() if k in StrategyTemplate.__dataclass_fields__}
+                    for k in ('created_at','updated_at'):
+                        if isinstance(r.get(k),str): r[k]=datetime.fromisoformat(r[k])
+                    r['is_builtin']=False; t=StrategyTemplate(**r)
+                    if not self._valid_id(t.template_id) or not isinstance(t.default_parameters, dict):
+                        raise ValueError('模板行不合法')
+                    _k=self._key(t.owner_id, t.template_id)
+                    if _k not in self._strategy_templates: self._strategy_templates[_k]=t
+                except Exception as _e:
+                    _bad += 1; logger.warning(f"跳过坏模板行: {_e}")
             for r in data.get('groups',[]):
-                r={k:v for k,v in r.items() if k in StrategyGroup.__dataclass_fields__}
-                if isinstance(r.get('created_at'),str): r['created_at']=datetime.fromisoformat(r['created_at'])
-                r['is_builtin']=False; g=StrategyGroup(**r)
-                _k=self._key(g.owner_id, g.group_id)
-                if _k not in self._strategy_groups: self._strategy_groups[_k]=g
+                try:
+                    r={k:v for k,v in r.items() if k in StrategyGroup.__dataclass_fields__}
+                    if isinstance(r.get('created_at'),str): r['created_at']=datetime.fromisoformat(r['created_at'])
+                    r['is_builtin']=False; g=StrategyGroup(**r)
+                    if not self._valid_id(g.group_id):
+                        raise ValueError('分组行不合法')
+                    _k=self._key(g.owner_id, g.group_id)
+                    if _k not in self._strategy_groups: self._strategy_groups[_k]=g
+                except Exception as _e:
+                    _bad += 1; logger.warning(f"跳过坏分组行: {_e}")
+            if _bad:
+                self._load_degraded = True; self._load_error = f'模板/分组坏行{_bad}条已跳过,部分加载'
         except Exception as e:
             logger.error(f"加载自定义模板/分组失败(保留内置): {e}")
 
@@ -3136,10 +3282,7 @@ class StrategyService(BaseService):
         k = self._key(None, item_id)
         if k in store:
             return k
-        for kk in store:  # 本地/管理员: 任一租户同 id 取首个(本地优先已在上)
-            if kk[1] == item_id:
-                return kk
-        return None
+        return None  # owner=None只认本地项,不串到首个同ID租户(管理员须显式传owner)
 
     def _config_by_id(self, strategy_id, owner_id=None):
         k = self._find_key(self._strategy_configs, strategy_id, owner_id)
@@ -3147,13 +3290,14 @@ class StrategyService(BaseService):
 
     def get_all_templates(self, owner_id: Optional[str] = None) -> List[StrategyTemplate]:
         with self.__dict__.setdefault('_template_lock', threading.RLock()):
-            return [t for t in list(self._strategy_templates.values())
-                    if self._visible(owner_id, t)]
+            return __import__('copy').deepcopy(
+                [t for t in list(self._strategy_templates.values())
+                 if self._visible(owner_id, t)])
 
     def get_template(self, template_id: str, owner_id: Optional[str] = None) -> Optional[StrategyTemplate]:
         k = self._find_key(self._strategy_templates, template_id, owner_id, builtin_fallback=True)
         t = self._strategy_templates.get(k) if k is not None else None
-        return t if t is not None and self._visible(owner_id, t) else None
+        return __import__('copy').deepcopy(t) if t is not None and self._visible(owner_id, t) else None
 
     def get_templates_by_category(self, category: str, owner_id: Optional[str] = None) -> List[StrategyTemplate]:
         return [t for t in self.get_all_templates(owner_id) if t.category == category]
@@ -3163,6 +3307,7 @@ class StrategyService(BaseService):
                 if any(tag in t.tags for tag in tags)]
     
     def create_template(self, template: StrategyTemplate, owner_id: Optional[str] = None) -> bool:
+        template = __import__('copy').deepcopy(template)
         with self.__dict__.setdefault('_template_lock', threading.RLock()):
             """创建新模板"""
             try:
@@ -3199,6 +3344,7 @@ class StrategyService(BaseService):
                 return False
     
     def update_template(self, template_id: str, template: StrategyTemplate, owner_id: Optional[str] = None) -> bool:
+        template = __import__('copy').deepcopy(template)
         with self.__dict__.setdefault('_template_lock', threading.RLock()):
             """更新模板"""
             try:
@@ -3262,6 +3408,34 @@ class StrategyService(BaseService):
             if not template:
                 logger.warning(f"模板 {template_id} 不存在")
                 return None
+            if template.plugin_type not in self._plugin_factories:
+                logger.warning(f"模板插件类型不存在: {template.plugin_type}")
+                return None
+            if not isinstance(template.default_parameters, dict):
+                return None
+            import math as _math
+            def _finite_params(v):
+                if isinstance(v, bool) or v is None or isinstance(v, str):
+                    return True
+                if isinstance(v, (int, float)):
+                    return _math.isfinite(v)
+                if isinstance(v, dict):
+                    return all(_finite_params(x) for x in v.values())
+                if isinstance(v, (list, tuple)):
+                    return all(_finite_params(x) for x in v)
+                return True
+            if not _finite_params(template.default_parameters):
+                logger.warning("模板参数含非有限数值,拒绝套用")
+                return None
+            _now = datetime.now()
+            _tpl_age_days = None
+            for _ts in (template.created_at, template.updated_at):
+                if isinstance(_ts, datetime):
+                    _age = (_now - _ts).total_seconds()
+                    if _age < -60:
+                        logger.warning("模板时间戳在未来,拒绝套用")
+                        return None
+                    _tpl_age_days = max(_tpl_age_days or 0, _age / 86400)
             # 生成策略ID
             if not strategy_id:
                 strategy_id = f"{template.template_id}_{int(datetime.now().timestamp()*1000)}_{__import__('secrets').token_hex(4)}"
@@ -3271,10 +3445,12 @@ class StrategyService(BaseService):
                 strategy_id=strategy_id,
                 plugin_type=template.plugin_type,
                 parameters=__import__('copy').deepcopy(template.default_parameters),
-                enabled=True,
+                enabled=False,  # 套用模板默认禁用,须显式启用
                 created_at=datetime.now(),
                 updated_at=datetime.now(),
                 metadata={
+                    "template_age_days": _tpl_age_days,
+                    "template_stale": (_tpl_age_days is None or _tpl_age_days > 365),
                     "template_id": template.template_id,
                     "template_name": template.name,
                     "description": template.description,
@@ -3310,6 +3486,8 @@ class StrategyService(BaseService):
                 'tags': template.tags,
                 'category': template.category,
                 'is_builtin': template.is_builtin,
+                'created_at': template.created_at.isoformat() if isinstance(template.created_at, datetime) else None,
+                'updated_at': template.updated_at.isoformat() if isinstance(template.updated_at, datetime) else None,
                 'exported_at': datetime.now().isoformat()
             }
             
@@ -3341,6 +3519,9 @@ class StrategyService(BaseService):
                 parameter_descriptions=template_dict.get('parameter_descriptions', {}),
                 tags=template_dict.get('tags', []),
                 category=template_dict.get('category', 'general'),
+                # 保留原始时间;缺失记epoch标年龄未知,不洗白成新模板
+                created_at=(datetime.fromisoformat(template_dict['created_at']) if template_dict.get('created_at') else datetime.min),
+                updated_at=(datetime.fromisoformat(template_dict['updated_at']) if template_dict.get('updated_at') else datetime.min),
                 is_builtin=False
             )
             
@@ -3425,15 +3606,17 @@ class StrategyService(BaseService):
     
     def get_all_groups(self, owner_id: Optional[str] = None) -> List[StrategyGroup]:
         with self.__dict__.setdefault('_template_lock', threading.RLock()):
-            return [g for g in list(self._strategy_groups.values())
-                    if self._visible(owner_id, g)]
+            return __import__('copy').deepcopy(
+                [g for g in list(self._strategy_groups.values())
+                 if self._visible(owner_id, g)])
 
     def get_group(self, group_id: str, owner_id: Optional[str] = None) -> Optional[StrategyGroup]:
         k = self._find_key(self._strategy_groups, group_id, owner_id, builtin_fallback=True)
         g = self._strategy_groups.get(k) if k is not None else None
-        return g if g is not None and self._visible(owner_id, g) else None
+        return __import__('copy').deepcopy(g) if g is not None and self._visible(owner_id, g) else None
 
     def create_group(self, group: StrategyGroup, owner_id: Optional[str] = None) -> bool:
+        group = __import__('copy').deepcopy(group)
         with self.__dict__.setdefault('_template_lock', threading.RLock()):
             """创建新分组"""
             try:
@@ -3467,6 +3650,7 @@ class StrategyService(BaseService):
                 return False
     
     def update_group(self, group_id: str, group: StrategyGroup, owner_id: Optional[str] = None) -> bool:
+        group = __import__('copy').deepcopy(group)
         with self.__dict__.setdefault('_template_lock', threading.RLock()):
             """更新分组"""
             try:
@@ -3496,7 +3680,10 @@ class StrategyService(BaseService):
                 return False
     
     def delete_group(self, group_id: str, owner_id: Optional[str] = None) -> bool:
-        with self.__dict__.setdefault('_template_lock', threading.RLock()):
+        # 锁序 config->template(迭代102: 与assign持config查group一致防死锁;
+        # 原只持template迭代改configs与并发add_tags丢更新)
+        with self.__dict__.setdefault('_config_lock', threading.RLock()), \
+                self.__dict__.setdefault('_template_lock', threading.RLock()):
             """删除分组"""
             try:
                 _k = self._find_key(self._strategy_groups, group_id, owner_id)
@@ -3555,7 +3742,11 @@ class StrategyService(BaseService):
             return False
         return True
 
-    def assign_strategy_to_group(self, strategy_id: str, group_id: str, owner_id: Optional[str] = None) -> bool:
+    def assign_strategy_to_group(self, *a, **kw):
+        with self.__dict__.setdefault('_config_lock', threading.RLock()):
+            return self._assign_strategy_to_group_locked(*a, **kw)
+
+    def _assign_strategy_to_group_locked(self, strategy_id: str, group_id: str, owner_id: Optional[str] = None) -> bool:
         """将策略分配到分组(持久化失败回滚并报失败)。"""
         try:
             _k = self._find_key(self._strategy_configs, strategy_id, owner_id)
@@ -3577,12 +3768,21 @@ class StrategyService(BaseService):
             logger.error(f"分配策略到分组失败: {e}")
             return False
 
-    def get_strategies_by_group(self, group_id: str, owner_id: Optional[str] = None) -> List[StrategyConfig]:
-        """获取指定分组下的所有策略"""
-        return [config for config in self._strategy_configs.values()
-                if config.group == group_id and self._config_visible(owner_id, config)]
+    def get_strategies_by_group(self, *a, **kw):
+        with self.__dict__.setdefault('_config_lock', threading.RLock()):
+            return self._get_strategies_by_group_locked(*a, **kw)
 
-    def add_strategy_tags(self, strategy_id: str, tags: List[str], owner_id: Optional[str] = None) -> bool:
+    def _get_strategies_by_group_locked(self, group_id: str, owner_id: Optional[str] = None) -> List[StrategyConfig]:
+        """获取指定分组下的所有策略"""
+        return __import__('copy').deepcopy(
+            [config for config in self._strategy_configs.values()
+             if config.group == group_id and self._config_visible(owner_id, config)])
+
+    def add_strategy_tags(self, *a, **kw):
+        with self.__dict__.setdefault('_config_lock', threading.RLock()):
+            return self._add_strategy_tags_locked(*a, **kw)
+
+    def _add_strategy_tags_locked(self, strategy_id: str, tags: List[str], owner_id: Optional[str] = None) -> bool:
         """为策略添加标签(tags 数量/长度上限, 持久化失败回滚)。"""
         try:
             _clean = self._clean_tags(tags)
@@ -3612,7 +3812,11 @@ class StrategyService(BaseService):
             logger.error(f"添加策略标签失败: {e}")
             return False
 
-    def remove_strategy_tags(self, strategy_id: str, tags: List[str], owner_id: Optional[str] = None) -> bool:
+    def remove_strategy_tags(self, *a, **kw):
+        with self.__dict__.setdefault('_config_lock', threading.RLock()):
+            return self._remove_strategy_tags_locked(*a, **kw)
+
+    def _remove_strategy_tags_locked(self, strategy_id: str, tags: List[str], owner_id: Optional[str] = None) -> bool:
         """从策略移除标签(持久化失败回滚并报失败)。"""
         try:
             _clean = self._clean_tags(tags)
@@ -3635,15 +3839,25 @@ class StrategyService(BaseService):
             logger.error(f"移除策略标签失败: {e}")
             return False
 
-    def get_strategies_by_tags(self, tags: List[str], match_all: bool = False, owner_id: Optional[str] = None) -> List[StrategyConfig]:
+    def get_strategies_by_tags(self, *a, **kw):
+        with self.__dict__.setdefault('_config_lock', threading.RLock()):
+            return self._get_strategies_by_tags_locked(*a, **kw)
+
+    def _get_strategies_by_tags_locked(self, tags: List[str], match_all: bool = False, owner_id: Optional[str] = None) -> List[StrategyConfig]:
         """按标签获取策略(match_all=True 须全部命中)。"""
         if match_all:
-            return [config for config in self._strategy_configs.values()
-                    if self._config_visible(owner_id, config) and all(tag in config.tags for tag in tags)]
-        return [config for config in self._strategy_configs.values()
-                if self._config_visible(owner_id, config) and any(tag in config.tags for tag in tags)]
+            return __import__('copy').deepcopy(
+                [config for config in self._strategy_configs.values()
+                 if self._config_visible(owner_id, config) and all(tag in config.tags for tag in tags)])
+        return __import__('copy').deepcopy(
+            [config for config in self._strategy_configs.values()
+             if self._config_visible(owner_id, config) and any(tag in config.tags for tag in tags)])
 
-    def get_all_tags(self, owner_id: Optional[str] = None) -> List[str]:
+    def get_all_tags(self, *a, **kw):
+        with self.__dict__.setdefault('_config_lock', threading.RLock()):
+            return self._get_all_tags_locked(*a, **kw)
+
+    def _get_all_tags_locked(self, owner_id: Optional[str] = None) -> List[str]:
         """获取所有使用过的标签"""
         all_tags = set()
         for config in self._strategy_configs.values():
@@ -3651,7 +3865,11 @@ class StrategyService(BaseService):
                 all_tags.update(config.tags)
         return sorted(list(all_tags))
 
-    def get_tag_statistics(self, owner_id: Optional[str] = None) -> Dict[str, int]:
+    def get_tag_statistics(self, *a, **kw):
+        with self.__dict__.setdefault('_config_lock', threading.RLock()):
+            return self._get_tag_statistics_locked(*a, **kw)
+
+    def _get_tag_statistics_locked(self, owner_id: Optional[str] = None) -> Dict[str, int]:
         """获取标签使用统计"""
         tag_stats = {}
         for config in self._strategy_configs.values():
@@ -3661,7 +3879,11 @@ class StrategyService(BaseService):
                 tag_stats[tag] = tag_stats.get(tag, 0) + 1
         return tag_stats
 
-    def batch_update_strategy_group(self, strategy_ids: List[str], group_id: str, owner_id: Optional[str] = None) -> int:
+    def batch_update_strategy_group(self, *a, **kw):
+        with self.__dict__.setdefault('_config_lock', threading.RLock()):
+            return self._batch_update_strategy_group_locked(*a, **kw)
+
+    def _batch_update_strategy_group_locked(self, strategy_ids: List[str], group_id: str, owner_id: Optional[str] = None) -> int:
         """批量更新策略分组。返回更新数; -1=校验/持久化失败(全量回滚)。
 
         数量上限 MAX_BATCH_IDS, 超限整批拒绝不部分写入。
@@ -3694,7 +3916,11 @@ class StrategyService(BaseService):
             logger.error(f"批量更新策略分组失败: {e}")
             return -1
 
-    def batch_add_strategy_tags(self, strategy_ids: List[str], tags: List[str], owner_id: Optional[str] = None) -> int:
+    def batch_add_strategy_tags(self, *a, **kw):
+        with self.__dict__.setdefault('_config_lock', threading.RLock()):
+            return self._batch_add_strategy_tags_locked(*a, **kw)
+
+    def _batch_add_strategy_tags_locked(self, strategy_ids: List[str], tags: List[str], owner_id: Optional[str] = None) -> int:
         """批量为策略添加标签。返回更新数; -1=校验/持久化失败(全量回滚)。"""
         try:
             _clean = self._clean_tags(tags)
@@ -3733,37 +3959,36 @@ class StrategyService(BaseService):
         """清理资源"""
         try:
             # 取消所有运行中的任务
-            for task_id in list(self._running_backtests.keys()):
-                self.cancel_backtest(task_id)
-
-            for task_id in list(self._running_optimizations.keys()):
-                self.cancel_optimization(task_id)
+            _failed=[t for t in list(self._running_backtests.keys()) if self.cancel_backtest(t) is False]
+            _failed += [t for t in list(self._running_optimizations.keys()) if self.cancel_optimization(t) is False]
+            if _failed: raise RuntimeError(f"任务取消未确认: {_failed}")
 
             # 停止插件清理定时器
-            self._stop_plugin_cleanup_timer()
+            if self._stop_plugin_cleanup_timer() is False: raise RuntimeError('插件清理定时器未真停')
 
             # 清理插件实例
-            for plugin_id, plugin_info in self._strategy_plugins.items():
-                # 调用插件的销毁方法（如果有）
-                if hasattr(plugin_info.plugin, 'destroy'):
-                    try:
-                        plugin_info.plugin.destroy()
-                    except Exception as e:
-                        logger.error(f"调用插件销毁方法失败 {plugin_id}: {e}")
-                # 更新插件状态
+            _destroy_failed=[]
+            for plugin_id, plugin_info in list(self._strategy_plugins.items()):
+                try:
+                    if hasattr(plugin_info.plugin, 'destroy') and plugin_info.plugin.destroy() is False:
+                        raise RuntimeError('destroy False')
+                except Exception as e:
+                    _destroy_failed.append(plugin_id); logger.error(f"调用插件销毁方法失败 {plugin_id}: {e}"); continue
                 plugin_info.status = PluginStatus.DESTROYED
-            self._strategy_plugins.clear()
+                del self._strategy_plugins[plugin_id]
+            if _destroy_failed: raise RuntimeError(f"插件销毁未确认保留: {_destroy_failed}")
 
             super()._do_dispose()
             logger.info("Strategy service disposed")
 
         except Exception as e:
             logger.error(f"Failed to dispose strategy service: {e}")
+            raise  # 释放失败上抛,基类不置终态可重试
 
     def _start_plugin_cleanup_timer(self) -> None:
         """启动插件清理定时器"""
         def cleanup_timer_func():
-            while True:
+            while not self._cleanup_stop_event.is_set():
                 try:
                     self._cleanup_idle_plugins()
                 except Exception as e:
@@ -3771,18 +3996,23 @@ class StrategyService(BaseService):
                 finally:
                     # 等待指定的清理间隔
                     import time
-                    time.sleep(self._plugin_cleanup_interval)
+                    self._cleanup_stop_event.wait(self._plugin_cleanup_interval)
         
         # 创建并启动后台线程
+        self._cleanup_stop_event.clear()
         self._cleanup_timer = threading.Thread(target=cleanup_timer_func, daemon=True)
         self._cleanup_timer.start()
         logger.info(f"插件清理定时器已启动，清理间隔: {self._plugin_cleanup_interval}秒")
 
-    def _stop_plugin_cleanup_timer(self) -> None:
-        """停止插件清理定时器"""
-        if self._cleanup_timer:
-            # 守护线程会自动退出，无需手动停止
-            logger.info("插件清理定时器已停止")
+    def _stop_plugin_cleanup_timer(self) -> bool:
+        """停止插件清理定时器;未真停返False。"""
+        if not self._cleanup_timer: return True
+        self._cleanup_stop_event.set()
+        self._cleanup_timer.join(timeout=5)
+        if self._cleanup_timer.is_alive():
+            logger.error("插件清理定时器未真停"); return False
+        self._cleanup_timer = None
+        logger.info("插件清理定时器已停止"); return True
 
     def _update_plugin_last_used(self, plugin: IStrategyPlugin) -> None:
         """更新插件的最后使用时间"""
@@ -3826,13 +4056,16 @@ class StrategyService(BaseService):
                 logger.info(f"清理空闲插件: {plugin_id}，状态: {plugin_info.status.value}，创建时间: {plugin_info.created_at}，最后使用时间: {plugin_info.last_used_at}")
                 
                 # 调用插件的销毁方法（如果有）
+                _destroyed = True
                 if hasattr(plugin_info.plugin, 'destroy'):
                     try:
-                        plugin_info.plugin.destroy()
+                        _destroyed = plugin_info.plugin.destroy() is not False
                     except Exception as e:
+                        _destroyed = False
                         logger.error(f"调用插件销毁方法失败 {plugin_id}: {e}")
-                
-                # 更新插件状态并从字典中移除
+                if not _destroyed:
+                    logger.error(f"插件销毁未确认保留待清理: {plugin_id}")
+                    continue
                 plugin_info.status = PluginStatus.DESTROYED
                 del self._strategy_plugins[plugin_id]
             

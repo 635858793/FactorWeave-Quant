@@ -15,6 +15,7 @@ from datetime import datetime
 from PyQt5.QtCore import QObject, pyqtSignal
 
 # 导入插件数据库模型
+from core.cache_freshness import is_fresh_ts
 from db.models.plugin_models import (
     PluginDatabaseManager, PluginRecord, PluginStatus, PluginType
 )
@@ -131,11 +132,11 @@ class PluginDatabaseService(QObject):
         """获取插件状态（优先从缓存）"""
         try:
             _ts = self._status_cache_time.get(plugin_name, 0)
-            if plugin_name in self._status_cache and datetime.now().timestamp() - _ts < 30:
-                return self._status_cache[plugin_name]
+            if plugin_name in self._status_cache and is_fresh_ts(_ts, 30):
+                return __import__('copy').deepcopy(self._status_cache[plugin_name])
             status = self.db_manager.get_plugin_status(plugin_name)
             if status:
-                self._status_cache[plugin_name] = status
+                self._status_cache[plugin_name] = __import__('copy').deepcopy(status)
                 self._status_cache_time[plugin_name] = datetime.now().timestamp()
             return status
         except Exception as e:
@@ -150,8 +151,9 @@ class PluginDatabaseService(QObject):
             # 检查缓存是否有效
             if (not force_refresh and
                 self._plugins_cache and
-                    current_time - self._cache_timestamp < self._cache_ttl):
-                return self._plugins_cache
+                    is_fresh_ts(self._cache_timestamp, self._cache_ttl, now=current_time)):
+                import copy as _c
+                return _c.deepcopy(self._plugins_cache)
 
             # 从数据库获取
             plugin_records = self.db_manager.get_all_plugins()
@@ -200,7 +202,7 @@ class PluginDatabaseService(QObject):
                 except Exception as e:
                     logger.error(f"插件状态坏行 {plugin.get('name')}: {e}")
                     raise
-            return plugins
+            return __import__('copy').deepcopy(plugins)  # 首返与缓存隔离
         except Exception as e:
             logger.error(f"获取所有插件信息失败: {e}")
             raise  # 假空触发同步全禁用,同步须中止
@@ -255,7 +257,7 @@ class PluginDatabaseService(QObject):
             )
         except Exception as e:
             logger.error(f"获取性能指标失败: {e}")
-            return []
+            raise  # 故障不冒充无指标
 
     def sync_plugin_statuses(self, plugin_manager) -> Dict[str, bool]:
         """同步插件状态到数据库 - 增强版本，确保数据库与真实插件状态一致"""
@@ -330,10 +332,11 @@ class PluginDatabaseService(QObject):
                                 # 需要启动插件
                                 logger.info(f"插件 {plugin_name} 应该启用但未运行，尝试启用")
                         elif current_db_status == PluginStatus.DISABLED:
-                            # 插件应该是禁用的，检查是否真的已停止
                             if actual_runtime_status in [PluginStatus.ENABLED, PluginStatus.LOADED]:
-                                # 需要停止插件
                                 logger.info(f"插件 {plugin_name} 应该禁用但在运行，尝试禁用")
+                                _dis = getattr(plugin_manager, 'disable_plugin', None)
+                                if callable(_dis) and _dis(plugin_name):
+                                    actual_runtime_status = self._determine_actual_status(plugin_name, plugin_manager)
                     else:
                         # 对于其他状态（如LOADED、UNLOADED、ERROR），更新为实际状态
                         actual_status = actual_runtime_status
@@ -360,7 +363,7 @@ class PluginDatabaseService(QObject):
             logger.error(f"同步插件状态失败: {e}")
             import traceback
             logger.error(traceback.format_exc())
-            return {}
+            raise  # 故障不冒充无插件需同步
 
     def _determine_actual_status(self, plugin_name: str, plugin_manager) -> PluginStatus:
         """确定插件的实际状态"""
@@ -460,7 +463,7 @@ class PluginDatabaseService(QObject):
             }
         except Exception as e:
             logger.error(f"获取远程管理数据失败: {e}")
-            return {}
+            return {'error': str(e), 'degraded': True}
 
     def save_plugin_config_json(self, plugin_name: str, config: Dict[str, Any], config_type: str = 'user') -> bool:
         try:
@@ -478,7 +481,7 @@ class PluginDatabaseService(QObject):
             return self.db_manager.load_unified_plugin_config(plugin_name, config_type=config_type)
         except Exception as e:
             logger.error(f"读取插件配置失败: {plugin_name}, 错误: {e}")
-            return None
+            raise  # 故障与无配置不可混,不得以空配置初始化
 
 # 全局服务实例
 _plugin_db_service = None

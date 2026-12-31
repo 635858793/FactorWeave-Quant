@@ -112,7 +112,7 @@ class ProgressDatabase:
     def __init__(self, db_path: str = "data/factorweave_system.sqlite"):
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._init_database()
 
     def _init_database(self):
@@ -284,8 +284,9 @@ class ProgressDatabase:
                 db = UnifiedSQLiteAccess.get_instance(str(self.db_path))
                 with db.get_connection() as conn:
                     conn.execute('DELETE FROM progress_checkpoints WHERE task_id = ?', (task_id,))
-                    conn.execute('DELETE FROM task_progress WHERE task_id = ?', (task_id,))
-                    return True
+                    _c=conn.execute('DELETE FROM task_progress WHERE task_id = ?', (task_id,))
+                    self.active_progress.pop(task_id,None)
+                    return _c.rowcount>0
 
         except Exception as e:
             logger.error(f"删除任务进度失败: {e}")
@@ -300,7 +301,7 @@ class ProgressDatabase:
                     cursor = conn.execute('SELECT task_id FROM task_progress')
                     task_ids = [row['task_id'] for row in cursor.fetchall()]
 
-                    return [self.load_progress(task_id) for task_id in task_ids if self.load_progress(task_id)]
+                    return [x for x in (self.load_progress(t) for t in task_ids) if x]
 
         except Exception as e:
             logger.error(f"获取所有任务进度失败: {e}")
@@ -341,6 +342,14 @@ class ProgressDatabase:
             logger.error(f"清理旧进度记录失败: {e}")
             return 0
 
+def _mgr_locked(fn):
+    from functools import wraps
+    @wraps(fn)
+    def _wrap(self,*a,**k):
+        with self._mgr_lock:
+            return fn(self,*a,**k)
+    return _wrap
+
 class ProgressPersistenceManager(QObject):
     """进度持久化管理器"""
 
@@ -353,6 +362,7 @@ class ProgressPersistenceManager(QObject):
         super().__init__(parent)
         self.db = ProgressDatabase(db_path)
         self.active_progress: Dict[str, TaskProgress] = {}
+        self._mgr_lock = threading.RLock()
 
         # 自动保存定时器 - 延迟初始化
         self.auto_save_timer = None
@@ -380,6 +390,7 @@ class ProgressPersistenceManager(QObject):
             self.cleanup_timer.timeout.connect(self._cleanup_old_progress)
             self.cleanup_timer.start(24 * 60 * 60 * 1000)  # 每24小时清理一次
 
+    @_mgr_locked
     def create_task_progress(self, task_id: str, task_name: str, task_type: str,
                              total_items: int = 0) -> TaskProgress:
         """创建任务进度"""
@@ -402,19 +413,20 @@ class ProgressPersistenceManager(QObject):
                 current_item=""
             )
 
-            if task_id in self.active_progress:
+            if task_id in self.active_progress or self.load_progress(task_id) is not None:
                 raise ValueError(f"任务进度已存在,拒绝覆盖: {task_id}")
             self.active_progress[task_id] = progress
             if not self.save_progress(task_id):
                 del self.active_progress[task_id]
                 raise IOError("任务进度保存失败,未创建")
             logger.info(f"创建任务进度: {task_id}")
-            return progress
+            return __import__('copy').deepcopy(progress)
 
         except Exception as e:
             logger.error(f"创建任务进度失败: {e}")
             raise
 
+    @_mgr_locked
     def update_progress(self, task_id: str, processed_items: int = None,
                         failed_items: int = None, current_phase: str = None,
                         current_item: str = None, metadata: dict = None) -> bool:
@@ -425,6 +437,11 @@ class ProgressPersistenceManager(QObject):
                 return False
 
             progress = self.active_progress[task_id]
+            if progress.status in (ProgressStatus.COMPLETED,ProgressStatus.FAILED,ProgressStatus.CANCELLED):
+                return False
+            for _v in (processed_items,failed_items):
+                if _v is not None and (isinstance(_v,bool) or not isinstance(_v,int) or _v<0 or (progress.total_items>0 and _v>progress.total_items)):
+                    return False
             progress.updated_at = datetime.now().isoformat()
 
             if processed_items is not None:
@@ -446,10 +463,8 @@ class ProgressPersistenceManager(QObject):
             if progress.total_items > 0:
                 progress.progress_percentage = (progress.processed_items / progress.total_items) * 100
 
-            # 估算剩余时间
             self._estimate_remaining_time(progress)
-
-            return True
+            return self.save_progress(task_id)
 
         except Exception as e:
             logger.error(f"更新任务进度失败: {e}")
@@ -472,7 +487,7 @@ class ProgressPersistenceManager(QObject):
                 current_item=progress.current_item,
                 processed_count=progress.processed_items,
                 total_count=progress.total_items,
-                data_snapshot=data_snapshot or {},
+                data_snapshot=__import__('copy').deepcopy(data_snapshot or {}),
                 status=progress.status
             )
 
@@ -482,6 +497,8 @@ class ProgressPersistenceManager(QObject):
             if len(progress.checkpoints) > 50:
                 progress.checkpoints = progress.checkpoints[-50:]
 
+            if not self.save_progress(task_id):
+                progress.checkpoints.remove(checkpoint); return None
             self.checkpoint_created.emit(task_id, checkpoint_id)
             logger.info(f"创建检查点: {checkpoint_id}")
 
@@ -535,13 +552,14 @@ class ProgressPersistenceManager(QObject):
 
             return {
                 'task_progress': progress.to_dict(),
-                'checkpoint_data': checkpoint.data_snapshot
+                'checkpoint_data': __import__('copy').deepcopy(checkpoint.data_snapshot)
             }
 
         except Exception as e:
             logger.error(f"从检查点恢复失败: {e}")
             return None
 
+    @_mgr_locked
     def save_progress(self, task_id: str) -> bool:
         """保存任务进度"""
         try:
@@ -563,21 +581,27 @@ class ProgressPersistenceManager(QObject):
             logger.error(f"保存任务进度失败: {e}")
             return False
 
+    @_mgr_locked
     def load_progress(self, task_id: str) -> Optional[TaskProgress]:
         """加载任务进度"""
         try:
             progress = self.db.load_progress(task_id)
-
+            _cur = self.active_progress.get(task_id)
+            _term = (ProgressStatus.COMPLETED,ProgressStatus.FAILED,ProgressStatus.CANCELLED)
+            if _cur is not None and (_cur.status in _term or progress is None
+                    or str(getattr(_cur,'updated_at','')) >= str(getattr(progress,'updated_at',''))):
+                return __import__('copy').deepcopy(_cur)
             if progress:
                 self.active_progress[task_id] = progress
                 self.progress_loaded.emit(task_id, progress.to_dict())
-
-            return progress
+                return __import__('copy').deepcopy(progress)
+            return None
 
         except Exception as e:
             logger.error(f"加载任务进度失败: {e}")
             return None
 
+    @_mgr_locked
     def complete_task(self, task_id: str, success: bool = False) -> bool:
         """完成任务"""
         try:
@@ -593,21 +617,27 @@ class ProgressPersistenceManager(QObject):
             if progress.status in (ProgressStatus.COMPLETED, ProgressStatus.FAILED,
                                    ProgressStatus.CANCELLED):
                 return False  # 终态不可覆盖
+            import copy as _copy
+            _snap = _copy.deepcopy(progress)
             progress.status = ProgressStatus.COMPLETED if success else ProgressStatus.FAILED
             progress.updated_at = datetime.now().isoformat()
-
             if success:
                 progress.progress_percentage = 100.0
                 progress.current_phase = "已完成"
             else:
                 progress.current_phase = "执行失败"
-
-            return self.save_progress(task_id)
+            if not self.save_progress(task_id):
+                # 迭代71: 终态落盘失败回滚,防重启列为可恢复
+                self.active_progress[task_id] = _snap
+                logger.error(f"完成终态落盘失败已回滚: {task_id}")
+                return False
+            return True
 
         except Exception as e:
             logger.error(f"完成任务失败: {e}")
             return False
 
+    @_mgr_locked
     def cancel_task(self, task_id: str) -> bool:
         """取消任务"""
         try:
@@ -618,11 +648,16 @@ class ProgressPersistenceManager(QObject):
             if progress.status in (ProgressStatus.COMPLETED, ProgressStatus.FAILED,
                                    ProgressStatus.CANCELLED):
                 return False  # 终态不可覆盖
+            import copy as _copy
+            _snap = _copy.deepcopy(progress)
             progress.status = ProgressStatus.CANCELLED
             progress.updated_at = datetime.now().isoformat()
             progress.current_phase = "已取消"
-
-            return self.save_progress(task_id)
+            if not self.save_progress(task_id):
+                self.active_progress[task_id] = _snap
+                logger.error(f"取消终态落盘失败已回滚: {task_id}")
+                return False
+            return True
 
         except Exception as e:
             logger.error(f"取消任务失败: {e}")

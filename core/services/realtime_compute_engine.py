@@ -32,6 +32,14 @@ from core.events.event_bus import EventBus, TickDataEvent, RealtimeDataEvent
 logger = logger.bind(module=__name__)
 
 
+@dataclass
+class IndicatorUpdateEvent:
+    """指标更新事件(迭代101: 此前未定义, 算出指标后发布必NameError)"""
+    indicator_id: str
+    indicator_value: Any
+    event_type: str = 'indicator_update'
+
+
 class IndicatorType(Enum):
     """技术指标类型"""
     MA = "ma"                    # 移动平均线
@@ -141,25 +149,21 @@ class EMAProcessor(StreamProcessor):
         self.ema_value = None
 
     def calculate(self) -> Optional[Dict[str, float]]:
+        # 纯读:由缓冲确定性重算,重复读不漂移
         try:
-            if not self.data_buffer:
+            if len(self.data_buffer) < self.period:
                 return None
-
-            current_price = float(self.data_buffer[-1].get('price', 0))
-
-            if self.ema_value is None:
-                # 初始化EMA
-                if len(self.data_buffer) >= self.period:
-                    df = self.get_dataframe()
-                    prices = df['price'].astype(float)
-                    self.ema_value = prices.tail(self.period).mean()
-                else:
-                    return None
-            else:
-                # 更新EMA
-                self.ema_value = self.alpha * current_price + (1 - self.alpha) * self.ema_value
-
-            return {'ema': round(self.ema_value, 4)}
+            import math
+            prices=[]
+            for d in self.data_buffer:
+                v=float(d.get('price'))
+                if not math.isfinite(v) or v<=0: return None
+                prices.append(v)
+            ema=sum(prices[:self.period])/self.period
+            for v in prices[self.period:]:
+                ema=self.alpha*v+(1-self.alpha)*ema
+            self.ema_value=ema
+            return {'ema': round(ema, 4)}
 
         except Exception as e:
             logger.error(f"EMA计算失败: {self.symbol}, {e}")
@@ -194,7 +198,7 @@ class MACDProcessor(StreamProcessor):
                 signalperiod=self.signal_period
             )
 
-            if np.isnan(macd_line[-1]) or np.isnan(macd_signal[-1]) or np.isnan(macd_histogram[-1]):
+            if not (np.isfinite(macd_line[-1]) and np.isfinite(macd_signal[-1]) and np.isfinite(macd_histogram[-1])):
                 return None
 
             return {
@@ -227,7 +231,7 @@ class RSIProcessor(StreamProcessor):
             prices = df['price'].astype(float).values
             rsi_values = talib.RSI(prices, timeperiod=self.period)
 
-            if np.isnan(rsi_values[-1]):
+            if not np.isfinite(rsi_values[-1]):
                 return None
 
             return {'rsi': round(rsi_values[-1], 2)}
@@ -264,7 +268,7 @@ class BOLLProcessor(StreamProcessor):
                 nbdevdn=self.std_dev
             )
 
-            if np.isnan(upper_band[-1]) or np.isnan(middle_band[-1]) or np.isnan(lower_band[-1]):
+            if not (np.isfinite(upper_band[-1]) and np.isfinite(middle_band[-1]) and np.isfinite(lower_band[-1])):
                 return None
 
             return {
@@ -300,10 +304,12 @@ class VWAPProcessor(StreamProcessor):
             total_pv = (prices * volumes).sum()
             total_volume = volumes.sum()
 
-            if total_volume == 0:
+            if not np.isfinite(total_volume) or total_volume <= 0 or not np.isfinite(total_pv):
                 return None
 
             vwap = total_pv / total_volume
+            if not np.isfinite(vwap):
+                return None
 
             return {'vwap': round(vwap, 4)}
 
@@ -328,9 +334,13 @@ class CustomFormulaProcessor(StreamProcessor):
             result = self.formula_func(df)
 
             if isinstance(result, dict):
-                return result
+                import math as _m
+                _clean = {k: v for k, v in result.items()
+                          if not isinstance(v,(int,float)) or _m.isfinite(v)}
+                return _clean or None
             elif isinstance(result, (int, float)):
-                return {'value': round(float(result), 4)}
+                import math as _m
+                return {'value': round(float(result), 4)} if _m.isfinite(result) else None
             else:
                 return None
 
@@ -501,11 +511,25 @@ class RealtimeComputeEngine:
             if not symbol:
                 return
 
-            # 准备数据
+            import math
+            try: _p=float(tick_data.get('price'))
+            except Exception: _p=float('nan')
+            if not math.isfinite(_p) or _p<=0:
+                self.last_error='invalid_tick_price'; return
+            try: _v=float(tick_data.get('volume', 0) or 0)
+            except Exception: _v=float('nan')
+            if not math.isfinite(_v) or _v < 0:
+                self.last_error='invalid_tick_volume'; return
+            _ts = tick_data.get('timestamp') or datetime.now()
+            if isinstance(_ts, str):
+                try: _ts = datetime.fromisoformat(_ts)
+                except Exception: self.last_error='invalid_tick_timestamp'; return
+            if not isinstance(_ts, datetime) or (_ts - datetime.now(_ts.tzinfo)).total_seconds() > 60:
+                self.last_error='invalid_tick_timestamp'; return
             data_point = {
-                'timestamp': tick_data.get('timestamp', datetime.now()),
-                'price': float(tick_data.get('price', 0)),
-                'volume': float(tick_data.get('volume', 0)),
+                'timestamp': _ts,
+                'price': _p,
+                'volume': _v,
                 'type': tick_data.get('type', 'unknown')
             }
 
@@ -524,13 +548,31 @@ class RealtimeComputeEngine:
             if not symbol:
                 return
 
-            # 准备数据
+            import math
+            try: _p=float(realtime_data.get('last_price'))
+            except Exception: _p=float('nan')
+            if not math.isfinite(_p) or _p<=0:
+                self.last_error='invalid_realtime_price'; return
+            try:
+                _v=float(realtime_data.get('total_volume', 0) or 0)
+                _bid=float(realtime_data.get('bid_price1', 0) or 0)
+                _ask=float(realtime_data.get('ask_price1', 0) or 0)
+            except Exception:
+                self.last_error='invalid_realtime_fields'; return
+            if not all(math.isfinite(x) and x >= 0 for x in (_v,_bid,_ask)):
+                self.last_error='invalid_realtime_fields'; return
+            _ts = realtime_data.get('timestamp') or datetime.now()
+            if isinstance(_ts, str):
+                try: _ts = datetime.fromisoformat(_ts)
+                except Exception: self.last_error='invalid_realtime_timestamp'; return
+            if not isinstance(_ts, datetime) or (_ts - datetime.now(_ts.tzinfo)).total_seconds() > 60:
+                self.last_error='invalid_realtime_timestamp'; return
             data_point = {
-                'timestamp': realtime_data.get('timestamp', datetime.now()),
-                'price': float(realtime_data.get('last_price', 0)),
-                'volume': float(realtime_data.get('total_volume', 0)),
-                'bid_price': float(realtime_data.get('bid_price1', 0)),
-                'ask_price': float(realtime_data.get('ask_price1', 0))
+                'timestamp': _ts,
+                'price': _p,
+                'volume': _v,
+                'bid_price': _bid,
+                'ask_price': _ask
             }
 
             # 更新相关指标
@@ -636,10 +678,14 @@ class RealtimeComputeEngine:
                 result = processor.calculate()
 
                 if result:
+                    _ts=None
+                    try: _ts=processor.data_buffer[-1].get('timestamp')
+                    except Exception: pass
+                    if not isinstance(_ts, datetime): _ts=processor.last_update or datetime.now()
                     return IndicatorValue(
                         symbol=symbol,
                         indicator_type=config.indicator_type,
-                        timestamp=datetime.now(),
+                        timestamp=_ts,
                         values=result,
                         params=config.params,
                         calculation_time=datetime.now()

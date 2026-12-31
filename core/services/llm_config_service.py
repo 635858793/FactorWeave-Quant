@@ -74,7 +74,7 @@ class LLMConfig:
             temperature=data.get('temperature', 0.7),
             max_tokens=data.get('max_tokens', 2000),
             timeout=data.get('timeout', 30),
-            enabled=data.get('enabled', True),
+            enabled=(data.get('enabled') is True or data.get('enabled') == 1 or str(data.get('enabled')).lower() in ('true','1')),
             proxy=data.get('proxy'),
             extra_params=data.get('extra_params', {})
         )
@@ -246,45 +246,45 @@ class LLMConfigService(ConfigurableService):
 
         except Exception as e:
             logger.warning(f"LLMConfigService _do_dispose 失败: {e}")
+            raise  # 释放失败上抛,基类不置终态可重试
 
     def _load_configs(self) -> None:
         """从数据库加载配置"""
         try:
             configs_dict = self._config_manager.get_all_configs()
             
-            self._configs.clear()
+            _new={}
             for provider_str, config_data in configs_dict.items():
-                try:
-                    provider = LLMProvider(provider_str)
-                    self._configs[provider] = LLMConfig.from_dict(config_data)
-                except Exception as e:
-                    logger.warning(f"加载 {provider_str} 配置失败: {e}")
-            
+                provider = LLMProvider(provider_str)
+                _new[provider] = LLMConfig.from_dict(config_data)
             current_provider_str = self._config_manager.get_current_provider()
-            if current_provider_str:
-                self._current_provider = LLMProvider(current_provider_str)
+            _cur=LLMProvider(current_provider_str) if current_provider_str else None
+            if _cur is not None and _cur not in _new: raise ValueError('当前提供商配置缺失')
+            self._configs=_new; self._current_provider=_cur
                 
         except Exception as e:
             logger.error(f"从数据库加载LLM配置失败: {e}")
 
     def get_provider_info(self, provider: LLMProvider) -> Optional[LLMProviderInfo]:
-        """获取提供商信息"""
-        return self.PROVIDER_INFO.get(provider)
+        """获取提供商信息(副本)"""
+        _i=self.PROVIDER_INFO.get(provider)
+        return __import__('copy').deepcopy(_i) if _i is not None else None
 
     def get_all_providers(self) -> List[LLMProviderInfo]:
         """获取所有提供商信息"""
-        return list(self.PROVIDER_INFO.values())
+        return __import__('copy').deepcopy(list(self.PROVIDER_INFO.values()))
 
     def get_config(self, provider: LLMProvider) -> Optional[LLMConfig]:
-        """获取指定提供商的配置"""
-        return self._configs.get(provider)
+        """获取指定提供商的配置(副本,改enabled/base_url须走set_config落盘)"""
+        _c=self._configs.get(provider)
+        return __import__('copy').deepcopy(_c) if _c is not None else None
 
     def set_config(self, config: LLMConfig) -> None:
         """设置提供商配置"""
         config_dict = config.to_dict()
         
         if self._config_manager.save_config(config_dict):
-            self._configs[config.provider] = config
+            self._configs[config.provider] = __import__('copy').deepcopy(config)
             logger.info(f"已更新 {config.provider.value} 配置")
         else:
             raise Exception(f"保存 {config.provider.value} 配置失败")
@@ -307,8 +307,7 @@ class LLMConfigService(ConfigurableService):
     def set_current_provider(self, provider: LLMProvider) -> None:
         """设置当前使用的提供商"""
         if provider not in self._configs:
-            logger.warning(f"提供商 {provider.value} 未配置")
-            return
+            raise ValueError(f"提供商 {provider.value} 未配置,未切换")
         
         if self._config_manager.set_current_provider(provider.value):
             self._current_provider = provider
@@ -320,7 +319,8 @@ class LLMConfigService(ConfigurableService):
         """获取当前配置"""
         if not self._current_provider:
             return None
-        return self._configs.get(self._current_provider)
+        _c=self._configs.get(self._current_provider)
+        return __import__('copy').deepcopy(_c) if _c is not None else None
 
     def test_connection(self, provider: LLMProvider) -> Dict[str, Any]:
         """测试连接"""
@@ -337,8 +337,8 @@ class LLMConfigService(ConfigurableService):
             _extra = getattr(config, 'extra_params', None) or {}
             validate_base_url(
                 config.base_url,
-                allow_custom=bool(isinstance(_extra, dict)
-                                  and _extra.get('allow_custom_base_url')))
+                allow_custom=(isinstance(_extra, dict)
+                                  and __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(_extra.get('allow_custom_base_url'))))
             if provider == LLMProvider.OPENAI:
                 return self._test_openai_connection(config)
             elif provider == LLMProvider.ANTHROPIC:

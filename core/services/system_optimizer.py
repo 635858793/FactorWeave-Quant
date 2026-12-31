@@ -25,7 +25,7 @@ from core.config import ConfigManager
 from core.events import EventBus
 from core.performance.unified_monitor import UnifiedPerformanceMonitor
 
-from utils.manager_factory import get_config_manager
+from utils.manager_factory import get_config_manager, get_performance_monitor
 
 logger = logger.bind(module=__name__)
 
@@ -98,10 +98,15 @@ class OptimizationResult:
         return self.end_time - self.start_time
 
     @property
-    def success_rate(self) -> float:
+    def status(self) -> str:
+        # 清理/优化有失败项不得报全完成
+        return 'partial' if self.errors else 'completed'
+
+    @property
+    def success_rate(self):
         if self.total_files_scanned == 0:
-            return 0.0
-        return (self.total_files_scanned - len(self.errors)) / self.total_files_scanned
+            return None  # 零样本未评估,不编造0
+        return max(0.0, (self.total_files_scanned - len(self.errors)) / self.total_files_scanned)
 
 
 class SystemOptimizerService(AsyncBaseService):
@@ -179,6 +184,7 @@ class SystemOptimizerService(AsyncBaseService):
 
         except Exception as e:
             logger.error(f"系统优化器服务清理失败: {e}")
+            raise  # 释放失败上抛,基类不置终态可重试
 
     async def _load_configuration(self) -> None:
         """加载配置"""
@@ -216,9 +222,13 @@ class SystemOptimizerService(AsyncBaseService):
         result = getattr(event_data, 'result', None)
         if result:
             self._optimization_history.append(result)
+            if len(self._optimization_history) > 500:
+                del self._optimization_history[:-500]
             logger.info(f"系统优化完成，耗时: {result.duration}")
             if self._status_callback:
-                self._status_callback("优化完成")
+                _errs = getattr(result, 'errors', []) or []
+                self._status_callback(
+                    f"优化部分完成（{len(_errs)}项失败）" if _errs else "优化完成")
 
     def _on_optimization_error(self, event_data) -> None:
         """优化错误事件处理"""
@@ -243,17 +253,17 @@ class SystemOptimizerService(AsyncBaseService):
     @property
     def optimization_config(self) -> OptimizationConfig:
         """获取优化配置"""
-        return self._optimization_config
+        return __import__('copy').deepcopy(self._optimization_config)
 
     @property
     def optimization_history(self) -> List[OptimizationResult]:
         """获取优化历史"""
-        return self._optimization_history.copy()
+        return __import__('copy').deepcopy(self._optimization_history)
 
     @property
     def current_result(self) -> Optional[OptimizationResult]:
         """获取当前优化结果"""
-        return self._current_result
+        return __import__('copy').deepcopy(self._current_result)
 
     async def analyze_system(self) -> Dict[str, Any]:
         """分析系统状态"""
@@ -512,7 +522,7 @@ class SystemOptimizerService(AsyncBaseService):
                                        )
 
                 logger.info(f"系统优化完成，耗时: {self._current_result.duration}")
-                return self._current_result
+                return __import__('copy').deepcopy(self._current_result)
 
         except Exception as e:
             # 发送优化错误事件

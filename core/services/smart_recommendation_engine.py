@@ -303,6 +303,8 @@ class SmartRecommendationEngine:
 
         # 状态管理
         self._model_trained = False
+        self._model_version = 0
+        self._data_version = 0
         self._training_active = False
         self._training_thread = None
         self._lock = threading.RLock()
@@ -316,6 +318,10 @@ class SmartRecommendationEngine:
         }
 
         logger.info("智能推荐引擎初始化完成")
+
+    def _bump_data_version(self):
+        self._data_version = getattr(self, '_data_version', 0) + 1
+        self.recommendation_cache.clear()
 
     def add_user_interaction(self, interaction: UserInteraction):
         """添加用户交互记录"""
@@ -451,6 +457,8 @@ class SmartRecommendationEngine:
             # 标记需要重新训练
             self._model_trained = False
             
+            self._profile_version = getattr(self, '_profile_version', 0) + 1
+            self._bump_data_version()
             return loaded_count
             
         except Exception as e:
@@ -601,7 +609,7 @@ class SmartRecommendationEngine:
     def get_user_profile(self, user_id: str) -> Optional[UserProfile]:
         """获取用户画像"""
         try:
-            return self.user_profiles.get(user_id)
+            return __import__('copy').deepcopy(self.user_profiles.get(user_id))
         except Exception as e:
             logger.error(f"获取用户画像失败: {e}")
             return None
@@ -635,6 +643,10 @@ class SmartRecommendationEngine:
                         setattr(profile, field, value)
 
                 profile.last_updated = datetime.now()
+                self._profile_version = getattr(self, '_profile_version', 0) + 1
+                self.recommendation_cache = {
+                    k: v for k, v in getattr(self, 'recommendation_cache', {}).items()
+                    if not k.startswith(f"{user_id}_")}
 
                 # 重新计算特征向量
                 self._compute_user_features(profile)
@@ -660,7 +672,7 @@ class SmartRecommendationEngine:
                 recommendation_type = asset_type_to_recommendation_type(asset_type)
 
             # 检查缓存
-            cache_key = f"{user_id}_{recommendation_type}_{count}"
+            cache_key = f"{user_id}_{recommendation_type}_{count}_p{getattr(self, '_profile_version', 0)}_m{getattr(self,'_model_version',0)}_d{getattr(self,'_data_version',0)}"
             cached_recommendations = self._get_cached_recommendations(cache_key)
 
             if cached_recommendations:
@@ -677,8 +689,8 @@ class SmartRecommendationEngine:
             # 生成推荐
             recommendations = await self._generate_recommendations(user_id, recommendation_type, count)
 
-            # 缓存结果(空结果不缓存,防cache_size虚高与旧空遮蔽新数据)
-            if recommendations:
+            # 只缓存完整ok: partial/degraded命中不得洗成ok(迭代72)
+            if recommendations and not self._subroute_errors:
                 self._cache_recommendations(cache_key, recommendations)
 
             # 更新统计
@@ -749,7 +761,7 @@ class SmartRecommendationEngine:
             logger.info(f"去重后推荐数量: {len(recommendations)}")
 
             # 限制数量
-            recommendations = recommendations[:count]
+            recommendations = recommendations[:(count if isinstance(count,int) and not isinstance(count,bool) and count>0 else 0)]
             logger.info(f"最终推荐数量: {len(recommendations)}")
 
             return recommendations
@@ -907,7 +919,7 @@ class SmartRecommendationEngine:
 
             _filtered = [i for i in popular_items
                          if not recommendation_type or i.item_type == recommendation_type]
-            for item in _filtered[:count]:
+            for item in _filtered[:(count if isinstance(count,int) and not isinstance(count,bool) and count>0 else 0)]:
 
                 # 修复：计算热度分数，如果热度为0则使用基础分数0.5
                 heat_value = item.view_count + item.like_count * 2 + item.share_count * 3
@@ -1097,8 +1109,9 @@ class SmartRecommendationEngine:
                 self._training_active = False
                 return
             self._model_trained = True
+            self._model_version = getattr(self, '_model_version', 0) + 1
+            self.recommendation_cache.clear()
             self._training_active = False
-
             logger.info("推荐模型训练完成")
 
         except Exception as e:
@@ -1134,8 +1147,8 @@ class SmartRecommendationEngine:
                 elif interaction.interaction_type == 'bookmark':
                     score = 1.2
 
-                # 考虑交互时长
-                if interaction.duration:
+                import math as _m
+                if interaction.duration and _m.isfinite(float(interaction.duration)) and interaction.duration > 0:
                     score *= min(2.0, interaction.duration / 60)  # 最多2倍权重
 
                 matrix_data[user_id][item_id] += score
@@ -1258,7 +1271,12 @@ class SmartRecommendationEngine:
 
             # 归一化:分母=全部正偏好权重(原分子分母同为命中和,比值恒1再/10封顶0.1,
             # 阈值0.1严格大于致内容路恒空)
-            _pref_total = sum(v for v in user_preferences.values() if v and v > 0)
+            import math as _m
+            # 分子分母同一有限集合, NaN偏好不进分子钳成满相似
+            if not _m.isfinite(similarity_score):
+                similarity_score = 0.0
+            _pref_total = sum(v for v in user_preferences.values()
+                              if isinstance(v,(int,float)) and _m.isfinite(v) and v > 0)
             if _pref_total > 0:
                 similarity_score = min(1.0, similarity_score / _pref_total)
             else:
@@ -1311,7 +1329,7 @@ class SmartRecommendationEngine:
                 # 检查是否过期
                 if recommendations and recommendations[0].expires_at:
                     if datetime.now() < recommendations[0].expires_at:
-                        return recommendations
+                        return __import__('copy').deepcopy(recommendations)
                     else:
                         del self.recommendation_cache[cache_key]
 
@@ -1326,10 +1344,10 @@ class SmartRecommendationEngine:
         try:
             # 设置过期时间
             expires_at = datetime.now() + self.cache_ttl
-            for rec in recommendations:
+            _copy=__import__('copy').deepcopy(recommendations)
+            for rec in _copy:
                 rec.expires_at = expires_at
-
-            self.recommendation_cache[cache_key] = recommendations
+            self.recommendation_cache[cache_key] = _copy
 
         except Exception as e:
             logger.error(f"缓存推荐失败: {e}")
@@ -1380,43 +1398,62 @@ class SmartRecommendationEngine:
         except Exception as e:
             logger.error(f"清除缓存失败: {e}")
 
-    def save_model(self, file_path: str):
-        """保存推荐模型"""
+    def save_model(self, file_path: str) -> bool:
+        """保存推荐模型,返回是否真落盘;带版本元数据。"""
         try:
+            if self.user_item_matrix is None or getattr(self.user_item_matrix, 'empty', True):
+                logger.error("无已训练模型矩阵,拒绝保存空模型")
+                return False
+            import hashlib
+            _hash = hashlib.sha256(
+                str(sorted(map(str, self.user_item_matrix.index))).encode()
+                + str(sorted(map(str, self.user_item_matrix.columns))).encode()
+                + str(len(self.interactions)).encode()).hexdigest()[:16]
             model_data = {
                 'user_item_matrix': self.user_item_matrix,
                 'user_similarity_matrix': self.user_similarity_matrix,
                 'content_similarity_matrix': self.content_similarity_matrix,
                 'svd_model': self.svd_model,
-                'tfidf_vectorizer': self.tfidf_vectorizer
+                'tfidf_vectorizer': self.tfidf_vectorizer,
+                '_meta': {'version': getattr(self, '_model_version', 0),
+                          'trained_at': datetime.now().isoformat(),
+                          'data_hash': _hash,
+                          'interactions': len(self.interactions)},
             }
-
             with open(file_path, 'wb') as f:
                 pickle.dump(model_data, f)
-
             logger.info(f"推荐模型已保存: {file_path}")
-
+            return True
         except Exception as e:
             logger.error(f"保存推荐模型失败: {e}")
+            return False
 
-    def load_model(self, file_path: str):
-        """加载推荐模型"""
+    def load_model(self, file_path: str) -> bool:
+        """加载推荐模型;空/缺矩阵不报已训练,成功换版清缓存。"""
         try:
             with open(file_path, 'rb') as f:
                 model_data = safe_load(f)
-
-            self.user_item_matrix = model_data.get('user_item_matrix')
+            if not isinstance(model_data, dict):
+                raise ValueError('模型文件格式错误')
+            _m = model_data.get('user_item_matrix')
+            if _m is None or getattr(_m, 'empty', True):
+                logger.error("模型文件无用户-物品矩阵,拒绝标记已训练")
+                self._model_trained = False
+                return False
+            self.user_item_matrix = _m
             self.user_similarity_matrix = model_data.get('user_similarity_matrix')
             self.content_similarity_matrix = model_data.get('content_similarity_matrix')
             self.svd_model = model_data.get('svd_model')
             self.tfidf_vectorizer = model_data.get('tfidf_vectorizer')
-
+            self._model_meta = model_data.get('_meta')
             self._model_trained = True
-
-            logger.info(f"推荐模型已加载: {file_path}")
-
+            self._model_version = getattr(self, '_model_version', 0) + 1
+            self.recommendation_cache.clear()
+            logger.info(f"推荐模型已加载: {file_path} meta={self._model_meta}")
+            return True
         except Exception as e:
             logger.error(f"加载推荐模型失败: {e}")
+            return False
 
     def cleanup(self):
         """清理资源"""

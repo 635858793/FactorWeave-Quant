@@ -670,6 +670,12 @@ class SecurityService(BaseService):
 
                     return False, None, set()
 
+                # 权限/锁定复核(迭代102: 签发后降权/锁号旧令牌不续命)
+                with self._credentials_lock:
+                    _cred = self._credentials.get(user_id)
+                    if _cred is None or _cred.is_locked:
+                        return False, None, set()
+                    permissions = set(_cred.permissions)
                 return True, user_id, permissions
 
         except jwt.ExpiredSignatureError:
@@ -890,6 +896,10 @@ class SecurityService(BaseService):
                 ]
 
                 # 检查是否为暴力破解
+                if len(self._failed_attempts) > 10000:
+                    for _u in [u for u, ts in self._failed_attempts.items()
+                               if not ts or max(ts) <= cutoff]:
+                        self._failed_attempts.pop(_u, None)
                 if len(self._failed_attempts[username]) >= self._config["max_failed_attempts"]:
                     self._record_security_event(
                         EventType.BRUTE_FORCE_DETECTED,
@@ -1064,8 +1074,7 @@ class SecurityService(BaseService):
     def get_metrics(self) -> SecurityMetrics:
         """获取安全服务指标"""
         with self._service_lock:
-            self._security_metrics.last_update = datetime.now()
-            return self._security_metrics
+            return __import__('copy').deepcopy(self._security_metrics)  # 读时不盖新鲜戳,副本防毒化
 
     @property
     def metrics(self) -> Dict[str, Any]:
@@ -1093,13 +1102,15 @@ class SecurityService(BaseService):
     def get_security_events(self, limit: int = 100,
                             threat_level: Optional[ThreatLevel] = None) -> List[SecurityEvent]:
         """获取安全事件"""
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
+            return []
         with self._event_lock:
             events = list(self._security_events)
 
             if threat_level:
                 events = [e for e in events if e.threat_level == threat_level]
 
-            return events[-limit:]
+            return __import__('copy').deepcopy(events[-limit:])
 
     def get_active_sessions(self) -> Dict[str, Dict[str, Any]]:
         """获取活跃会话"""
@@ -1190,6 +1201,7 @@ class SecurityService(BaseService):
 
         except Exception as e:
             logger.error(f"Error disposing SecurityService: {e}")
+            raise  # 释放失败上抛,基类不置终态可重试
 
 
 # 装饰器函数
