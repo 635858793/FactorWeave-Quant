@@ -30,12 +30,9 @@ from datetime import datetime
 from .base_dialog import BaseDialog
 from core.utils.user_error import show_user_error
 
-try:
-    from croniter import croniter
-    CRONITER_AVAILABLE = True
-except ImportError:
-    CRONITER_AVAILABLE = False
-    logger.warning("croniter 未安装，Cron表达式验证功能受限")
+# Cron 验证/预览与执行器共用同一语义源,禁止 croniter 另一套口径
+from core.services import cron_match
+CRONITER_AVAILABLE = True  # 兼容旧引用名:现为统一语义源可用
 
 
 class ScheduledTaskDialog(BaseDialog):
@@ -415,56 +412,14 @@ class ScheduledTaskDialog(BaseDialog):
         self.cron_edit.setText(cron_expr)
 
     def _validate_cron(self, cron_expr: str) -> tuple:
-        """验证Cron表达式"""
-        if not cron_expr or not cron_expr.strip():
-            return False, "表达式为空"
-        
-        parts = cron_expr.strip().split()
-        if len(parts) != 5:
-            return False, f"需要5个字段，当前有{len(parts)}个"
-        
-        if CRONITER_AVAILABLE:
-            try:
-                croniter(cron_expr)
-                return True, ""
-            except ValueError as e:
-                return False, str(e)
-        else:
-            field_ranges = [
-                (0, 59, "分钟"),
-                (0, 23, "小时"),
-                (1, 31, "日"),
-                (1, 12, "月"),
-                (0, 6, "周"),
-            ]
-            
-            for i, (min_val, max_val, name) in enumerate(field_ranges):
-                part = parts[i]
-                if part == "*":
-                    continue
-                try:
-                    if "/" in part:
-                        base, step = part.split("/")
-                        if base != "*" and (int(base) < min_val or int(base) > max_val):
-                            return False, f"{name}字段范围应为{min_val}-{max_val}"
-                        if int(step) < 1:
-                            return False, f"{name}字段步长应大于0"
-                    elif "-" in part:
-                        start, end = part.split("-")
-                        if int(start) < min_val or int(end) > max_val or int(start) > int(end):
-                            return False, f"{name}字段范围应为{min_val}-{max_val}"
-                    elif "," in part:
-                        for val in part.split(","):
-                            if int(val) < min_val or int(val) > max_val:
-                                return False, f"{name}字段范围应为{min_val}-{max_val}"
-                    else:
-                        val = int(part)
-                        if val < min_val or val > max_val:
-                            return False, f"{name}字段范围应为{min_val}-{max_val}"
-                except ValueError:
-                    return False, f"{name}字段格式错误"
-            
+        """验证Cron表达式(与执行器同一语义源)"""
+        try:
+            cron_match.parse(cron_expr)
+            if not cron_match.has_match(cron_expr):
+                return False, "表达式无真实命中时刻(如2月31日),保存后永不执行"
             return True, ""
+        except ValueError as e:
+            return False, str(e)
 
     def _cron_to_human_readable(self, cron_expr: str) -> str:
         """将Cron表达式转换为人类可读的描述"""
@@ -534,14 +489,16 @@ class ScheduledTaskDialog(BaseDialog):
         return f"自定义: {cron_expr}"
 
     def _get_next_run_times(self, cron_expr: str, count: int = 3) -> list:
-        """获取接下来几次执行时间"""
-        if not CRONITER_AVAILABLE or not cron_expr:
+        """接下来几次执行时间(与执行器同一语义源)"""
+        if not cron_expr:
             return []
-        
         try:
-            cron = croniter(cron_expr, datetime.now())
-            return [cron.get_next(datetime) for _ in range(count)]
-        except (ValueError, KeyError) as e:
+            out, t = [], datetime.now()
+            for _ in range(count):
+                t = cron_match.next_time(cron_expr, t)
+                out.append(t)
+            return out
+        except ValueError as e:
             logger.debug(f"Cron表达式解析失败: {cron_expr}, {e}")
             return []
 

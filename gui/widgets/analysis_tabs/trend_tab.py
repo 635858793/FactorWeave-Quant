@@ -425,18 +425,18 @@ class TrendAnalysisTab(BaseAnalysisTab):
         advanced_layout = QVBoxLayout(advanced_group)
 
         self.enable_prediction_cb = QCheckBox("启用趋势预测")
-        self.enable_prediction_cb.setChecked(self.advanced_options.get('enable_prediction', True))
+        self.enable_prediction_cb.setChecked(__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(self.advanced_options.get('enable_prediction', True), True))
         self.enable_prediction_cb.stateChanged.connect(self._on_advanced_option_changed)
         advanced_layout.addWidget(self.enable_prediction_cb)
 
         self.enable_alerts_cb = QCheckBox("启用趋势预警")
-        self.enable_alerts_cb.setChecked(self.advanced_options.get('enable_alerts', True))
+        self.enable_alerts_cb.setChecked(__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(self.advanced_options.get('enable_alerts', True), True))
         self.enable_alerts_cb.stateChanged.connect(self._on_advanced_option_changed)
         advanced_layout.addWidget(self.enable_alerts_cb)
 
         self.auto_update_cb = QCheckBox("自动更新分析")
         self.advanced_options.setdefault('auto_update', True)
-        self.auto_update_cb.setChecked(self.advanced_options.get('auto_update', True))
+        self.auto_update_cb.setChecked(__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(self.advanced_options.get('auto_update', True), True))
         self.auto_update_cb.stateChanged.connect(self._on_advanced_option_changed)
         advanced_layout.addWidget(self.auto_update_cb)
 
@@ -780,16 +780,17 @@ class TrendAnalysisTab(BaseAnalysisTab):
             if value is None or value == '' or (isinstance(value, str) and value.strip() == ''):
                 return False
 
-        # 检查数值字段是否有效
-        numeric_fields = ['strength', 'confidence']
-        for field in numeric_fields:
+        import math as _math
+        for field in ('strength', 'confidence'):
             value = trend_data.get(field)
-            if isinstance(value, str):
-                try:
-                    float(value.replace('%', ''))
-                except (ValueError, AttributeError):
-                    return False
-
+            if isinstance(value, bool):
+                return False
+            try:
+                _v = float(value.replace('%', '')) if isinstance(value, str) else float(value)
+            except (ValueError, AttributeError, TypeError):
+                return False
+            if not _math.isfinite(_v) or not (0 <= _v <= 100):
+                return False
         return True
 
     def _analyze_price_trend_advanced(self, algorithm, period, threshold):
@@ -1598,29 +1599,20 @@ class TrendAnalysisTab(BaseAnalysisTab):
         processed_results = []
         for result in valid_results:
             # 安全获取并格式化strength
-            strength_val = result.get('strength', 0)
-            if isinstance(strength_val, (int, float)):
-                strength_str = f"{strength_val:.2f}%" if strength_val != 0 else "0.00%"
-            else:
-                strength_str = str(strength_val) if '%' in str(strength_val) else f"{float(str(strength_val).replace('%', '') or 0):.2f}%"
-
-            # 安全获取并格式化confidence
-            confidence_val = result.get('confidence', 0)
-            if isinstance(confidence_val, (int, float)):
-                confidence_str = f"{confidence_val:.2f}"  # 未校准评分非百分比
-            else:
-                confidence_str = f"{float(str(confidence_val).replace('%', '') or 0):.2f}"
-
-            # 安全获取并格式化target_price
-            target_price_val = result.get('target_price', 0)
-            if isinstance(target_price_val, (int, float)):
-                target_price_str = f"{target_price_val:.2f}" if target_price_val != 0 else "--"
-            else:
+            def _num(v, suffix=''):
+                # 缺失/None/NaN/空串统一--,不显0.00掩盖未评估
                 try:
-                    target_price_str = f"{float(str(target_price_val).replace('￥', '').replace(',', '')) or 0:.2f}"
-                except (ValueError, TypeError) as e:
-                    logger.debug(f"目标价格转换失败: {target_price_val}, {e}")
-                    target_price_str = str(target_price_val) if str(target_price_val).strip() else "--"
+                    if v is None or (isinstance(v, str) and not v.strip()):
+                        return '--'
+                    f = float(str(v).replace('%', '').replace('￥', '').replace(',', ''))
+                except (ValueError, TypeError):
+                    return '--'
+                return f"{f:.2f}{suffix}" if f == f else '--'
+            strength_str = _num(result.get('strength'), '%')
+            confidence_str = _num(result.get('confidence'))  # 未校准评分非百分比
+            _tp = result.get('target_price')
+            target_price_str = _num(_tp) if not (
+                isinstance(_tp, (int, float)) and _tp == 0) else '--'
 
             # 安全获取并格式化duration
             duration_val = result.get('duration', 0)
@@ -1743,7 +1735,7 @@ class TrendAnalysisTab(BaseAnalysisTab):
  趋势预测报告
 ================
 
-当前价格: {predictions.get('current_price', 'N/A'):.2f}
+当前价格: {predictions.get('current_price') if isinstance(predictions.get('current_price'),(int,float)) else 'N/A'}
 预测周期: {predictions.get('prediction_horizon', 'N/A')}
 
 预测情景:
@@ -1753,8 +1745,8 @@ class TrendAnalysisTab(BaseAnalysisTab):
         for scenario_name, scenario in scenarios.items():
             text += f"""
 {scenario_name.upper()}情景:
-- 情景权重(未校准): {scenario.get('scenario_weight', 0):.2f}
-- 目标价: {scenario.get('target_price', 0):.2f}
+- 情景权重(未校准): {scenario.get('scenario_weight') if isinstance(scenario.get('scenario_weight'),(int,float)) else '--'}
+- 目标价: {scenario.get('target_price') if isinstance(scenario.get('target_price'),(int,float)) else '--'}
 - 描述: {scenario.get('description', '')}
 """
 

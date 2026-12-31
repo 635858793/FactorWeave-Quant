@@ -435,16 +435,17 @@ class PatternAnalysisTab(PatternAnalysisTabPro):
                             final_results = {
                                 'period': self.period,
                                 'total_signals': len([p for p in self.patterns if p.get('signal_type') != 'neutral']),
-                                'successful_signals': pattern_stats.get('successful_count', 0),
-                                'success_rate': pattern_stats.get('success_rate', 0.0),
-                                'avg_return': risk_metrics.get('总收益率', 0.0),
-                                'max_drawdown': abs(risk_metrics.get('最大回撤', 0.0)),
-                                'sharpe_ratio': risk_metrics.get('夏普比率', 0.0),
+                                'successful_signals': pattern_stats.get('successful_count'),
+                                'success_rate': pattern_stats.get('success_rate'),
+                                'avg_return': risk_metrics.get('总收益率'),
+                                'max_drawdown': (abs(risk_metrics['最大回撤']) if isinstance(risk_metrics.get('最大回撤'), (int,float)) else None),
+                                'sharpe_ratio': risk_metrics.get('夏普比率'),
                                 'total_patterns': len(self.patterns),
                                 'pattern_breakdown': pattern_stats.get('pattern_breakdown', {}),
                                 'generated_time': datetime.now().isoformat(),
                                 'backtest_method': 'professional_engine',
-                                'data_quality': 'real_pattern_recognition'
+                                'data_quality': 'real_pattern_recognition' if __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(pattern_stats.get('assessed')) else 'unevaluated',
+                                'unevaluable_count': pattern_stats.get('unevaluable_count')
                             }
 
                             # 保存回测结果到 BacktestResultManager
@@ -566,11 +567,11 @@ class PatternAnalysisTab(PatternAnalysisTabPro):
                 final_results = {
                     'period': period,
                     'total_signals': len([p for p in patterns if p.get('signal_type') != 'neutral']),
-                    'successful_signals': pattern_stats.get('successful_count', 0),
-                    'success_rate': pattern_stats.get('success_rate', 0.0),
-                    'avg_return': risk_metrics.get('总收益率', 0.0),
-                    'max_drawdown': abs(risk_metrics.get('最大回撤', 0.0)),
-                    'sharpe_ratio': risk_metrics.get('夏普比率', 0.0),
+                    'successful_signals': pattern_stats.get('successful_count'),
+                    'success_rate': pattern_stats.get('success_rate'),
+                    'avg_return': risk_metrics.get('总收益率'),
+                    'max_drawdown': (abs(risk_metrics['最大回撤']) if isinstance(risk_metrics.get('最大回撤'), (int,float)) else None),
+                    'sharpe_ratio': risk_metrics.get('夏普比率'),
                     'total_patterns': len(patterns),
                     'pattern_breakdown': pattern_stats.get('pattern_breakdown', {}),
                     'generated_time': datetime.now().isoformat(),
@@ -721,11 +722,14 @@ class PatternAnalysisTab(PatternAnalysisTabPro):
         """计算形态有效性统计 - 基于真实价格变动"""
         try:
             if not patterns or signal_data is None or signal_data.empty:
-                return {'successful_count': 0, 'success_rate': 0.0, 'pattern_breakdown': {}}
+                return {'successful_count': None, 'success_rate': None, 'pattern_breakdown': {},
+                        'total_valid_patterns': 0, 'unevaluable_count': len(patterns or []),
+                        'assessed': False}
 
             pattern_breakdown = {}
             successful_count = 0
             total_valid_patterns = 0
+            unevaluable_count = 0
 
             # 获取信号数据的索引映射
             original_indices = self.current_kdata.index.tolist() if hasattr(self, 'current_kdata') and self.current_kdata is not None else []
@@ -740,34 +744,22 @@ class PatternAnalysisTab(PatternAnalysisTabPro):
 
                 if signal_type.lower() == 'neutral':
                     continue
-
+                _known = signal_type.lower() in ['buy', 'bullish', '买入', 'sell', 'bearish', '卖出']
+                mapped_index = index_mapping.get(pattern_index)
+                if not _known or mapped_index is None or mapped_index + 5 >= len(signal_data):
+                    unevaluable_count += 1
+                    continue
+                entry_price = signal_data.iloc[mapped_index]['close']
+                exit_price = signal_data.iloc[mapped_index + 5]['close']
+                if not entry_price:
+                    unevaluable_count += 1
+                    continue
                 total_valid_patterns += 1
-
-                # 基于真实价格变动评估形态有效性
-                is_successful = False
-
-                # 检查形态索引是否在信号数据中
-                if pattern_index in index_mapping:
-                    mapped_index = index_mapping[pattern_index]
-                    
-                    # 确保有足够的数据来评估形态效果
-                    if mapped_index + 5 < len(signal_data):
-                        # 获取形态出现时的价格
-                        entry_price = signal_data.iloc[mapped_index]['close']
-                        
-                        # 获取5个交易日后的价格
-                        exit_price = signal_data.iloc[mapped_index + 5]['close']
-                        
-                        # 计算价格变动
-                        price_change = (exit_price - entry_price) / entry_price
-                        
-                        # 根据信号类型判断是否成功
-                        if signal_type.lower() in ['buy', 'bullish', '买入']:
-                            # 买入信号：价格上涨为成功
-                            is_successful = price_change > 0
-                        elif signal_type.lower() in ['sell', 'bearish', '卖出']:
-                            # 卖出信号：价格下跌为成功
-                            is_successful = price_change < 0
+                price_change = (exit_price - entry_price) / entry_price
+                if signal_type.lower() in ['buy', 'bullish', '买入']:
+                    is_successful = price_change > 0
+                else:
+                    is_successful = price_change < 0
 
                 if is_successful:
                     successful_count += 1
@@ -789,19 +781,22 @@ class PatternAnalysisTab(PatternAnalysisTabPro):
                 if count > 0:
                     pattern_breakdown[pattern_type]['avg_confidence'] /= count
 
-            success_rate = successful_count / total_valid_patterns if total_valid_patterns > 0 else 0.0
-
+            success_rate = successful_count / total_valid_patterns if total_valid_patterns > 0 else None
             return {
-                'successful_count': successful_count,
+                'successful_count': successful_count if total_valid_patterns else None,
                 'success_rate': success_rate,
                 'pattern_breakdown': pattern_breakdown,
-                'total_valid_patterns': total_valid_patterns
+                'total_valid_patterns': total_valid_patterns,
+                'unevaluable_count': unevaluable_count,
+                'assessed': total_valid_patterns > 0
             }
 
         except Exception as e:
             if True:  # 使用Loguru日志
                 logger.error(f" 计算形态有效性失败: {e}")
-            return {'successful_count': 0, 'success_rate': 0.0, 'pattern_breakdown': {}}
+            return {'successful_count': None, 'success_rate': None, 'pattern_breakdown': {},
+                    'total_valid_patterns': 0, 'unevaluable_count': len(patterns or []),
+                    'assessed': False, 'error': str(e)}
 
     def _run_simplified_backtest(self, patterns, signal_data, period):
         """简化回测逻辑（当专业引擎不可用时）"""
@@ -815,9 +810,9 @@ class PatternAnalysisTab(PatternAnalysisTabPro):
             # 基于真实数据计算收益
             if signal_data is None or signal_data.empty:
                 # 如果没有信号数据，使用默认值
-                avg_return = 0.0
-                max_drawdown = 0.0
-                sharpe_ratio = 0.0
+                avg_return = None
+                max_drawdown = None
+                sharpe_ratio = None
             else:
                 # 计算实际收益
                 returns = []
@@ -856,7 +851,7 @@ class PatternAnalysisTab(PatternAnalysisTabPro):
                         max_drawdown = drawdown
                 
                 # 计算平均收益
-                avg_return = np.mean(returns) if returns else 0.0
+                avg_return = float(np.mean(returns)) if returns else None
                 
                 # 计算夏普比率
                 if returns:
@@ -867,8 +862,8 @@ class PatternAnalysisTab(PatternAnalysisTabPro):
             simplified_results = {
                 'period': period,
                 'total_signals': pattern_stats.get('total_valid_patterns', 0),
-                'successful_signals': pattern_stats.get('successful_count', 0),
-                'success_rate': pattern_stats.get('success_rate', 0.0),
+                'successful_signals': pattern_stats.get('successful_count'),
+                'success_rate': pattern_stats.get('success_rate'),
                 'avg_return': avg_return,
                 'max_drawdown': max_drawdown,
                 'sharpe_ratio': sharpe_ratio,
@@ -876,7 +871,8 @@ class PatternAnalysisTab(PatternAnalysisTabPro):
                 'pattern_breakdown': pattern_stats.get('pattern_breakdown', {}),
                 'generated_time': datetime.now().isoformat(),
                 'backtest_method': 'simplified',
-                'data_quality': 'real_pattern_recognition'
+                'data_quality': 'real_pattern_recognition' if pattern_stats.get('assessed') else 'unevaluated',
+                'unevaluable_count': pattern_stats.get('unevaluable_count')
             }
 
             # 保存简化回测结果到 BacktestResultManager
@@ -955,7 +951,7 @@ class PatternAnalysisTab(PatternAnalysisTabPro):
                 except Exception:
                     time_str = generated_time
             else:
-                time_str = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+                time_str = '未知时间'
 
             # 获取回测方法和数据质量信息
             backtest_method = backtest_results.get('backtest_method', 'unknown')
@@ -973,12 +969,12 @@ class PatternAnalysisTab(PatternAnalysisTabPro):
  识别形态: {total_patterns} 个
  有效信号: {backtest_results.get('total_signals', 0)} 个
  成功信号: {backtest_results.get('successful_signals', 0)} 个
- 成功率: {backtest_results.get('success_rate', 0):.2%}
+ 成功率: {f"{backtest_results['success_rate']:.2%}" if isinstance(backtest_results.get('success_rate'), (int, float)) and backtest_results['success_rate']==backtest_results['success_rate'] and abs(backtest_results['success_rate'])!=float('inf') else '未评估'}
 
  收益指标:
- 平均收益: {backtest_results.get('avg_return', 0):+.2%}
- 最大回撤: {backtest_results.get('max_drawdown', 0):.2%}
- 夏普比率: {backtest_results.get('sharpe_ratio', 0):.2f}
+ 平均收益: {f"{backtest_results['avg_return']:+.2%}" if isinstance(backtest_results.get('avg_return'), (int, float)) and backtest_results['avg_return']==backtest_results['avg_return'] and abs(backtest_results['avg_return'])!=float('inf') else '未评估'}
+ 最大回撤: {f"{backtest_results['max_drawdown']:.2%}" if isinstance(backtest_results.get('max_drawdown'), (int, float)) else '未评估'}
+ 夏普比率: {f"{backtest_results['sharpe_ratio']:.2f}" if isinstance(backtest_results.get('sharpe_ratio'), (int, float)) else '未评估'}
 
  数据质量:
  回测引擎: {self._get_method_description(backtest_method)}

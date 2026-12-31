@@ -839,7 +839,7 @@ class OrderManagementDialog(BaseDialog):
             cancelled = len([o for o in self.orders if o.order_status == OrderStatus.CANCELLED])
             rejected = len([o for o in self.orders if o.order_status == OrderStatus.REJECTED])
 
-            fill_rate = (filled / total * 100) if total > 0 else 0
+            fill_rate = (filled / total * 100) if total > 0 else None
 
             if hasattr(self, 'total_orders_label'):
                 self.total_orders_label.setText(str(total))
@@ -850,7 +850,7 @@ class OrderManagementDialog(BaseDialog):
             if hasattr(self, 'rejected_orders_label'):
                 self.rejected_orders_label.setText(str(rejected))
             if hasattr(self, 'fill_rate_label'):
-                self.fill_rate_label.setText(f"{fill_rate:.1f}%")
+                self.fill_rate_label.setText(f"{fill_rate:.1f}%" if fill_rate is not None else "--")
 
         except Exception as e:
             logger.error(f"更新订单统计失败: {e}")
@@ -860,24 +860,35 @@ class OrderManagementDialog(BaseDialog):
         try:
             self.status_label.setText("正在刷新分析...")
 
-            # 执行分析
+            # 执行分析: 失败/空清旧值显未评估, 不保留陈旧值报刷新完成; 缺键显--
+            def _fmt(v, fmt):
+                return format(v, fmt) if isinstance(v, (int, float)) and v == v else "--"
             execution_analysis = self.order_service.analyze_orders(period="day")
-            if execution_analysis:
-                self.avg_execution_time_label.setText(f"{execution_analysis.get('avg_execution_time', 0):.2f}秒")
-                self.avg_fill_ratio_label.setText(f"{execution_analysis.get('avg_fill_ratio', 0):.2%}")
-                self.total_filled_value_label.setText(f"{execution_analysis.get('filled_value', 0):.2f}")
-                self.total_commission_label.setText(f"{execution_analysis.get('total_commission', 0):.2f}")
-
-            # 滑点分析
+            if execution_analysis and not execution_analysis.get('error') and execution_analysis.get('assessed', True):
+                self.avg_execution_time_label.setText(_fmt(execution_analysis.get('avg_execution_time'), '.2f') + "秒")
+                self.avg_fill_ratio_label.setText(_fmt(execution_analysis.get('avg_fill_ratio'), '.2%'))
+                self.total_filled_value_label.setText(_fmt(execution_analysis.get('filled_value'), '.2f'))
+                self.total_commission_label.setText(_fmt(execution_analysis.get('total_commission'), '.2f'))
+            else:
+                for _l in (self.avg_execution_time_label, self.avg_fill_ratio_label,
+                           self.total_filled_value_label, self.total_commission_label):
+                    _l.setText("--")
             slippage_analysis = self.order_service.analyze_slippage(period="day")
-            if slippage_analysis:
-                self.avg_slippage_label.setText(f"{slippage_analysis.get('avg_slippage', 0):.4f}")
-                self.max_slippage_label.setText(f"{slippage_analysis.get('max_slippage', 0):.4f}")
-                self.min_slippage_label.setText(f"{slippage_analysis.get('min_slippage', 0):.4f}")
-                self.positive_slippage_count_label.setText(str(slippage_analysis.get('positive_slippage_count', 0)))
-                self.negative_slippage_count_label.setText(str(slippage_analysis.get('negative_slippage_count', 0)))
-
-            self.status_label.setText("分析刷新完成")
+            if slippage_analysis and not slippage_analysis.get('error') and slippage_analysis.get('assessed', True):
+                self.avg_slippage_label.setText(_fmt(slippage_analysis.get('avg_slippage'), '.4f'))
+                self.max_slippage_label.setText(_fmt(slippage_analysis.get('max_slippage'), '.4f'))
+                self.min_slippage_label.setText(_fmt(slippage_analysis.get('min_slippage'), '.4f'))
+                self.positive_slippage_count_label.setText(str(slippage_analysis.get('positive_slippage_count', '--')))
+                self.negative_slippage_count_label.setText(str(slippage_analysis.get('negative_slippage_count', '--')))
+            else:
+                for _l in (self.avg_slippage_label, self.max_slippage_label,
+                           self.min_slippage_label, self.positive_slippage_count_label,
+                           self.negative_slippage_count_label):
+                    _l.setText("--")
+            if (execution_analysis and not execution_analysis.get('error')) or (slippage_analysis and not slippage_analysis.get('error')):
+                self.status_label.setText("分析刷新完成")
+            else:
+                self.status_label.setText("分析未评估: 无数据或分析失败")
 
         except Exception as e:
             logger.error(f"刷新分析失败: {e}")
@@ -893,14 +904,14 @@ class OrderManagementDialog(BaseDialog):
             self.status_label.setText("正在分析订单执行路径...")
             path_analysis = self.order_service.analyze_order_path(self.current_order.order_id)
 
-            if path_analysis:
+            if path_analysis and not path_analysis.get('error') and __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(path_analysis.get('assessed'), default=True):
                 message = f"订单执行路径分析:\n\n"
                 message += f"创建时间: {path_analysis.get('create_time', '-')}\n"
                 message += f"提交时间: {path_analysis.get('submit_time', '-')}\n"
                 message += f"完成时间: {path_analysis.get('completion_time', '-')}\n"
-                message += f"总耗时: {path_analysis.get('total_duration', 0):.2f} 秒\n"
-                message += f"提交耗时: {path_analysis.get('submit_duration', 0):.2f} 秒\n"
-                message += f"执行耗时: {path_analysis.get('execution_duration', 0):.2f} 秒\n"
+                message += f"总耗时: {path_analysis.get('total_duration') if isinstance(path_analysis.get('total_duration'),(int,float)) else '--'} 秒\n"
+                message += f"提交耗时: {path_analysis.get('submit_duration') if isinstance(path_analysis.get('submit_duration'),(int,float)) else '--'} 秒\n"
+                message += f"执行耗时: {path_analysis.get('execution_duration') if isinstance(path_analysis.get('execution_duration'),(int,float)) else '--'} 秒\n"
                 message += f"状态变化次数: {len(path_analysis.get('status_changes', []))}\n"
                 message += f"成交记录数: {len(path_analysis.get('fills', []))}"
 
@@ -925,14 +936,14 @@ class OrderManagementDialog(BaseDialog):
             self.status_label.setText("正在分析订单成本...")
             cost_analysis = self.order_service.analyze_order_cost(self.current_order.order_id)
 
-            if cost_analysis:
+            if cost_analysis and not cost_analysis.get('error') and __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(cost_analysis.get('assessed'), default=True):
                 message = f"订单成本分析:\n\n"
-                message += f"订单价值: {cost_analysis.get('order_value', 0):.2f}\n"
-                message += f"成交价值: {cost_analysis.get('filled_value', 0):.2f}\n"
-                message += f"手续费: {cost_analysis.get('commission', 0):.2f}\n"
-                message += f"滑点成本: {cost_analysis.get('slippage_cost', 0):.2f}\n"
-                message += f"总成本: {cost_analysis.get('total_cost', 0):.2f}\n"
-                message += f"成本比例: {cost_analysis.get('cost_ratio', 0):.4f}"
+                message += f"订单价值: {cost_analysis.get('order_value') if isinstance(cost_analysis.get('order_value'),(int,float)) else '--'}\n"
+                message += f"成交价值: {cost_analysis.get('filled_value') if isinstance(cost_analysis.get('filled_value'),(int,float)) else '--'}\n"
+                message += f"手续费: {cost_analysis.get('commission') if isinstance(cost_analysis.get('commission'),(int,float)) else '--'}\n"
+                message += f"滑点成本: {cost_analysis.get('slippage_cost') if isinstance(cost_analysis.get('slippage_cost'),(int,float)) else '--'}\n"
+                message += f"总成本: {cost_analysis.get('total_cost') if isinstance(cost_analysis.get('total_cost'),(int,float)) else '--'}\n"
+                message += f"成本比例: {cost_analysis.get('cost_ratio') if isinstance(cost_analysis.get('cost_ratio'),(int,float)) else '--'}"
 
                 QMessageBox.information(self, '订单成本分析', message)
                 self.status_label.setText("分析完成")
@@ -951,12 +962,12 @@ class OrderManagementDialog(BaseDialog):
             self.status_label.setText("正在分析订单时间特征...")
             timing_analysis = self.order_service.analyze_order_timing(period="day")
 
-            if timing_analysis:
+            if timing_analysis and not timing_analysis.get('error') and __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(timing_analysis.get('assessed'), default=True):
                 message = f"订单时间特征分析:\n\n"
                 message += f"总订单数: {timing_analysis.get('total_orders', 0)}\n"
-                message += f"平均等待时间: {timing_analysis.get('avg_waiting_time', 0):.2f} 秒\n"
-                message += f"最大等待时间: {timing_analysis.get('max_waiting_time', 0):.2f} 秒\n"
-                message += f"最小等待时间: {timing_analysis.get('min_waiting_time', 0):.2f} 秒\n"
+                message += f"平均等待时间: {timing_analysis.get('avg_waiting_time') if isinstance(timing_analysis.get('avg_waiting_time'),(int,float)) else '--'} 秒\n"
+                message += f"最大等待时间: {timing_analysis.get('max_waiting_time') if isinstance(timing_analysis.get('max_waiting_time'),(int,float)) else '--'} 秒\n"
+                message += f"最小等待时间: {timing_analysis.get('min_waiting_time') if isinstance(timing_analysis.get('min_waiting_time'),(int,float)) else '--'} 秒\n"
 
                 most_active_hour = timing_analysis.get('most_active_hour', {})
                 if most_active_hour:
@@ -990,11 +1001,14 @@ class OrderManagementDialog(BaseDialog):
             if risk_analysis and not risk_analysis.get('error'):
                 message = f"订单风险分析:\n\n"
                 message += f"风险等级: {risk_analysis.get('risk_level', '-')}\n"
-                message += f"风险评分: {risk_analysis.get('risk_score', 0):.2f}\n\n"
-                message += f"市场风险: {risk_analysis.get('market_risk', 0):.2f}\n"
-                message += f"执行风险: {risk_analysis.get('execution_risk', 0):.2f}\n"
-                message += f"流动性风险: {risk_analysis.get('liquidity_risk', 0):.2f}\n"
-                message += f"集中度风险: {risk_analysis.get('concentration_risk', 0):.2f}\n\n"
+                def _fmt_risk(_k):
+                    _v = risk_analysis.get(_k)
+                    return f"{_v:.2f}" if isinstance(_v, (int, float)) and not isinstance(_v, bool) else "--"
+                message += f"风险评分: {_fmt_risk('risk_score')}\n\n"
+                message += f"市场风险: {_fmt_risk('market_risk')}\n"
+                message += f"执行风险: {_fmt_risk('execution_risk')}\n"
+                message += f"流动性风险: {_fmt_risk('liquidity_risk')}\n"
+                message += f"集中度风险: {_fmt_risk('concentration_risk')}\n\n"
                 message += f"风险因子: {', '.join(risk_analysis.get('risk_factors', []))}"
 
                 QMessageBox.information(self, '订单风险分析', message)

@@ -1305,7 +1305,8 @@ class ValidationCurveDialog(QDialog):
             history_text = QTextEdit()
             history_text.setReadOnly(True)
             lines = [
-                f"Epoch {entry.get('epoch')}: Loss={entry.get('loss'):.5f}"
+                f"Epoch {entry.get('epoch')}: Loss={entry['loss']:.5f}" if isinstance(entry.get('loss'), (int, float))
+                else f"Epoch {entry.get('epoch')}: Loss=未评估"
                 for entry in history
             ]
             history_text.setPlainText("\n".join(lines))

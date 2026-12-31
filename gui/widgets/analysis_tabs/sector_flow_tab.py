@@ -82,10 +82,10 @@ class SectorFlowTab(SectorFlowTabPro):
             processed_item = {
                 'rank': str(data.get('rank', '')),
                 'sector': str(data.get('sector', '')),
-                'net_inflow': f"{data.get('net_inflow', 0):.0f}",
-                'inflow_intensity': f"{data.get('inflow_intensity', 0):.2f}",
-                'activity': f"{data.get('activity', 0):.2f}",
-                'change_pct': f"{data.get('change_pct', 0):.2f}%",
+                'net_inflow': ('%.0f' % data['net_inflow']) if isinstance(data.get('net_inflow'),(int,float)) and data['net_inflow']==data['net_inflow'] else '--',
+                'inflow_intensity': ('%.2f' % data['inflow_intensity']) if isinstance(data.get('inflow_intensity'),(int,float)) and data['inflow_intensity']==data['inflow_intensity'] else '--',
+                'activity': ('%.2f' % data['activity']) if isinstance(data.get('activity'),(int,float)) and data['activity']==data['activity'] else '--',
+                'change_pct': ('%.2f%%' % data['change_pct']) if isinstance(data.get('change_pct'),(int,float)) and data['change_pct']==data['change_pct'] else '--',
                 'leading_stock': str(data.get('leading_stock', '')),
                 'status': str(data.get('status', ''))
             }
@@ -105,7 +105,7 @@ class SectorFlowTab(SectorFlowTabPro):
                 'direction': str(data.get('direction', '')),
                 'outflow_sector': str(data.get('outflow_sector', '')),
                 'inflow_sector': str(data.get('inflow_sector', '')),
-                'amount': f"{data.get('amount', 0):.0f}",
+                'amount': ('%.0f' % data['amount']) if isinstance(data.get('amount'),(int,float)) and data['amount']==data['amount'] else '--',
                 'strength': str(data.get('strength', '')),
                 'time': str(data.get('time', ''))
             }
@@ -126,9 +126,9 @@ class SectorFlowTab(SectorFlowTabPro):
                 'time': str(data.get('time', '')),
                 'sector': str(data.get('sector', '')),
                 'money_type': str(data.get('money_type', '')),
-                'amount': f"{data.get('amount', 0):.0f}",
+                'amount': ('%.0f' % data['amount']) if isinstance(data.get('amount'),(int,float)) and data['amount']==data['amount'] else '--',
                 'direction': str(data.get('direction', '')),
-                'confidence': f"{data.get('confidence', 0):.2f}",
+                'confidence': ('%.2f' % data['confidence']) if isinstance(data.get('confidence'),(int,float)) and data['confidence']==data['confidence'] else '--',
                 'impact': str(data.get('impact', ''))
             }
             processed_data.append(processed_item)
@@ -147,7 +147,7 @@ class SectorFlowTab(SectorFlowTabPro):
                 'time': str(data.get('time', '')),
                 'sector': str(data.get('sector', '')),
                 'event': str(data.get('event', '')),
-                'amount': f"{data.get('amount', 0):.0f}",
+                'amount': ('%.0f' % data['amount']) if isinstance(data.get('amount'),(int,float)) and data['amount']==data['amount'] else '--',
                 'impact': str(data.get('impact', '')),
                 'status': str(data.get('status', ''))
             }
@@ -169,15 +169,18 @@ class SectorFlowTab(SectorFlowTabPro):
         active_sectors = len(
             [data for data in ranking_data if data.get('activity', 0) > 0.6])
 
-        # 更新显示
-        if hasattr(self, 'inflow_label'):
-            self.inflow_label.setText(f"{total_inflow/10000:.2f}亿")
-        if hasattr(self, 'outflow_label'):
-            self.outflow_label.setText(f"{total_outflow/10000:.2f}亿")
-        if hasattr(self, 'net_label'):
-            self.net_label.setText(f"{net_inflow/10000:.2f}亿")
-        if hasattr(self, 'active_label'):
-            self.active_label.setText(f"{active_sectors}个")
+        # 更新显示(两组控件名都写,防键名错位永不刷新停在假0)
+        for _attr, _txt in (
+                ('inflow_label', f"{total_inflow/10000:.2f}亿"),
+                ('total_inflow_label', f"{total_inflow/10000:.2f}亿"),
+                ('outflow_label', f"{total_outflow/10000:.2f}亿"),
+                ('total_outflow_label', f"{total_outflow/10000:.2f}亿"),
+                ('net_label', f"{net_inflow/10000:.2f}亿"),
+                ('net_flow_label', f"{net_inflow/10000:.2f}亿"),
+                ('active_label', f"{active_sectors}个"),
+                ('activity_label', f"{active_sectors}个")):
+            if hasattr(self, _attr):
+                getattr(self, _attr).setText(_txt)
 
     # 保持向后兼容的方法
     def analyze_sector_flow(self):
@@ -241,22 +244,22 @@ class SectorFlowTab(SectorFlowTabPro):
         stats_layout = QHBoxLayout(stats_group)
 
         # 总流入
-        self.total_inflow_label = QLabel("0.00亿")
+        self.total_inflow_label = QLabel("--")
         stats_layout.addWidget(QLabel("总流入:"))
         stats_layout.addWidget(self.total_inflow_label)
 
         # 总流出
-        self.total_outflow_label = QLabel("0.00亿")
+        self.total_outflow_label = QLabel("--")
         stats_layout.addWidget(QLabel("总流出:"))
         stats_layout.addWidget(self.total_outflow_label)
 
         # 净流入
-        self.net_flow_label = QLabel("0.00亿")
+        self.net_flow_label = QLabel("--")
         stats_layout.addWidget(QLabel("净流入:"))
         stats_layout.addWidget(self.net_flow_label)
 
         # 活跃度
-        self.activity_label = QLabel("中等")
+        self.activity_label = QLabel("--")
         stats_layout.addWidget(QLabel("活跃度:"))
         stats_layout.addWidget(self.activity_label)
 

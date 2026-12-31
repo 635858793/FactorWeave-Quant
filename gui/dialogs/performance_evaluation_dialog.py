@@ -583,17 +583,11 @@ class PerformanceEvaluationDialog(BaseDialog):
             return {}
 
     def simulate_evaluation(self, settings):
-        """模拟评估过程"""
-        try:
-            # 创建定时器模拟评估进度
-            self.evaluation_timer = QTimer(self)
-            self.evaluation_timer.timeout.connect(
-                self.update_evaluation_progress)
-            self.evaluation_progress = 0
-            self.evaluation_timer.start(100)  # 每100ms更新一次
-
-        except Exception as e:
-            self.logger.error(f"模拟评估失败: {e}")
+        """评估引擎不可用:不跑假进度条冒充真实工作"""
+        self.logger.warning("性能评估引擎不可用,simulate_evaluation 不生成假进度")
+        self.status_label.setText("评估引擎不可用")
+        self.progress_bar.setVisible(False)
+        QMessageBox.warning(self, "未完成", "性能评估引擎不可用，未生成评估结果。")
 
     def update_evaluation_progress(self):
         """更新评估进度"""

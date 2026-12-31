@@ -95,26 +95,35 @@ class GlobalFontManager(QObject):
         Args:
             size: 字体大小（像素）
         """
-        # 验证字体大小范围
+        # 验证字体大小范围(NaN比较恒False须先挡)
+        import math as _math
+        if isinstance(size, bool) or not isinstance(size, (int, float)) or not _math.isfinite(float(size)):
+            logger.warning(f"字体大小非法拒绝: {size!r}")
+            return False
         if size < self.min_font_size or size > self.max_font_size:
             logger.warning(f"字体大小超出范围: {size}，范围: {self.min_font_size}-{self.max_font_size}")
-            return
+            return False
         
         self.current_font_size = size
         
         # 应用到应用程序
         app = QApplication.instance()
+        self.font_applied = False
         if app:
             font = app.font()
             font.setPointSizeF(self.current_font_size)
             app.setFont(font)
+            self.font_applied = True
             logger.info(f"应用程序字体大小已设置为: {self.current_font_size}")
+        else:
+            logger.warning("无QApplication:字体大小仅保存偏好,未应用")
         
         # 保存设置
         self._save_settings()
         
         # 发送信号
         self.font_size_changed.emit(self.current_font_size)
+        return self.font_applied
     
     def get_font_size(self) -> float:
         """获取当前字体大小

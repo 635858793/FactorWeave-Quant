@@ -466,17 +466,18 @@ class PortfolioDialog(BaseDialog):
 
             for i, (name, portfolio) in enumerate(self.portfolios.items()):
                 self.portfolio_list.setItem(i, 0, QTableWidgetItem(name))
+                _tv = portfolio.get('total_value')
                 self.portfolio_list.setItem(i, 1, QTableWidgetItem(
-                    f"{portfolio.get('total_value', 0):,.2f}"))
+                    f"{_tv:,.2f}" if isinstance(_tv, (int, float)) else "未评估"))
 
-                total_return = portfolio.get('total_return', 0)
-                return_text = f"{total_return * 100:.2f}%"
+                total_return = portfolio.get('total_return')
+                return_text = f"{total_return * 100:.2f}%" if isinstance(total_return, (int, float)) else "未评估"
                 return_item = QTableWidgetItem(return_text)
 
                 # 设置颜色
-                if total_return > 0:
+                if isinstance(total_return, (int, float)) and total_return > 0:
                     return_item.setBackground(Qt.red)
-                elif total_return < 0:
+                elif isinstance(total_return, (int, float)) and total_return < 0:
                     return_item.setBackground(Qt.green)
 
                 self.portfolio_list.setItem(i, 2, return_item)
@@ -511,58 +512,68 @@ class PortfolioDialog(BaseDialog):
             holdings = self.current_portfolio.get('holdings', [])
             self.holdings_table.setRowCount(len(holdings))
 
-            # 权重分母须为全部持仓市值（此前用累计值，首行恒100%）
-            total_value = sum((h.get('quantity', 0) or 0) * (h.get('current_price', 0) or 0) for h in holdings)
+            # 缺价持仓不按0估值冒充全损:汇总只含已评估并明示未评估数
+            def _priced(h):
+                _p = h.get('current_price')
+                return isinstance(_p,(int,float)) and not isinstance(_p,bool) and _p == _p and _p > 0
+            def _costed(h):
+                _c = h.get('cost_price'); _q = h.get('quantity')
+                return (isinstance(_c,(int,float)) and not isinstance(_c,bool)
+                        and _c == _c and abs(_c) != float('inf') and _c > 0
+                        and isinstance(_q,(int,float)) and not isinstance(_q,bool)
+                        and _q == _q and abs(_q) != float('inf'))
+            _unpriced = sum(1 for h in holdings if not _priced(h) or not _costed(h))
+            total_value = sum(h['quantity'] * h['current_price'] for h in holdings if _priced(h) and _costed(h))
             total_cost = 0
             _acc_value = 0
 
             for i, holding in enumerate(holdings):
                 code = holding.get('code', '')
                 name = holding.get('name', '')
-                quantity = holding.get('quantity', 0)
-                cost_price = holding.get('cost_price', 0)
-                current_price = holding.get('current_price', 0)
+                quantity = holding.get('quantity')
+                cost_price = holding.get('cost_price')
+                current_price = holding.get('current_price')
+                _ok = _priced(holding) and _costed(holding)
+                market_value = quantity * current_price if _ok else None
+                cost_value = quantity * cost_price if _costed(holding) else None
+                profit = (market_value - cost_value) if _ok else None
+                profit_rate = (profit / cost_value * 100) if (_ok and cost_value > 0) else None
 
-                market_value = quantity * current_price
-                cost_value = quantity * cost_price
-                profit = market_value - cost_value
-                profit_rate = (profit / cost_value *
-                               100) if cost_value > 0 else 0
-
-                _acc_value += market_value
-                total_cost += cost_value
+                _acc_value += market_value or 0
+                if _ok:
+                    total_cost += cost_value  # 汇总同口径:只含已评估持仓
 
                 self.holdings_table.setItem(i, 0, QTableWidgetItem(code))
                 self.holdings_table.setItem(i, 1, QTableWidgetItem(name))
                 self.holdings_table.setItem(
-                    i, 2, QTableWidgetItem(str(quantity)))
+                    i, 2, QTableWidgetItem(str(quantity) if quantity is not None else "--"))
                 self.holdings_table.setItem(
-                    i, 3, QTableWidgetItem(f"{cost_price:.2f}"))
+                    i, 3, QTableWidgetItem(f"{cost_price:.2f}" if _costed(holding) else "--"))
                 self.holdings_table.setItem(
-                    i, 4, QTableWidgetItem(f"{current_price:.2f}"))
+                    i, 4, QTableWidgetItem(f"{current_price:.2f}" if _ok else "--"))
                 self.holdings_table.setItem(
-                    i, 5, QTableWidgetItem(f"{market_value:.2f}"))
+                    i, 5, QTableWidgetItem(f"{market_value:.2f}" if _ok else "--"))
                 self.holdings_table.setItem(
-                    i, 6, QTableWidgetItem(f"{cost_value:.2f}"))
+                    i, 6, QTableWidgetItem(f"{cost_value:.2f}" if cost_value is not None else "--"))
                 self.holdings_table.setItem(
-                    i, 7, QTableWidgetItem(f"{profit:.2f}"))
+                    i, 7, QTableWidgetItem(f"{profit:.2f}" if _ok else "--"))
                 self.holdings_table.setItem(
-                    i, 8, QTableWidgetItem(f"{profit_rate:.2f}%"))
+                    i, 8, QTableWidgetItem(f"{profit_rate:.2f}%" if profit_rate is not None else "--"))
 
-                weight = (market_value / total_value *
-                          100) if total_value > 0 else 0
+                weight = (market_value / total_value * 100) if (_ok and total_value > 0) else None
                 self.holdings_table.setItem(
-                    i, 9, QTableWidgetItem(f"{weight:.2f}%"))
+                    i, 9, QTableWidgetItem(f"{weight:.2f}%" if weight is not None else "--"))
 
             # 更新汇总信息
             total_profit = total_value - total_cost
             total_return = (total_profit / total_cost *
-                            100) if total_cost > 0 else 0
+                            100) if total_cost > 0 else None
 
-            self.total_value_label.setText(f"总市值: {total_value:,.2f}")
+            self.total_value_label.setText(f"总市值: {total_value:,.2f}" + (f"（{_unpriced}只缺价未评估）" if _unpriced else ""))
             self.total_cost_label.setText(f"总成本: {total_cost:,.2f}")
-            self.total_profit_label.setText(f"总盈亏: {total_profit:,.2f}")
-            self.total_return_label.setText(f"总收益率: {total_return:.2f}%")
+            self.total_profit_label.setText(f"总盈亏: {total_profit:,.2f}" + ("（不含缺价）" if _unpriced else ""))
+            self.total_return_label.setText(
+                f"总收益率: {total_return:.2f}%" if total_return is not None else "总收益率: --")
 
         except Exception as e:
             self.logger.error(f"更新持仓显示失败: {e}")

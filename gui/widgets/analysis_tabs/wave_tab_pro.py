@@ -488,11 +488,12 @@ class WaveAnalysisTabPro(BaseAnalysisTab):
     def _calculate_wave_confidence(self, start_extreme, end_extreme, amplitude, precision, high_prices, low_prices):
         """波浪未校准评分:仅振幅/斐波那契证据,无常数底座;precision为用户参数不计证据"""
         confidence = 0.0
-
+        if not (isinstance(amplitude,(int,float,np.floating)) and np.isfinite(amplitude)):
+            return 0.0  # NaN振幅无证据不钳满分
         price_range = np.max(high_prices) - np.min(low_prices)
         if price_range > 0:
             relative_amplitude = amplitude / (price_range / np.min(low_prices) if np.min(low_prices) > 0 else 1)
-            amplitude_score = min(relative_amplitude * 10, 0.3)
+            amplitude_score = min(relative_amplitude * 10, 0.3) if np.isfinite(relative_amplitude) else 0.0
             confidence += amplitude_score
 
         fib_ratios = self.elliott_config['fibonacci_ratios']
@@ -501,7 +502,7 @@ class WaveAnalysisTabPro(BaseAnalysisTab):
                 confidence += 0.15
                 break
 
-        confidence = max(0.0, min(0.95, confidence))
+        confidence = max(0.0, min(0.95, confidence)) if np.isfinite(confidence) else 0.0
 
         return confidence
 

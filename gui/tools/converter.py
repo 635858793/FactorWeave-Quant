@@ -209,17 +209,21 @@ class Converter(QDialog):
             factors = self._conversion_factors.get(current_type, {})
 
             if current_type == "温度":
-                # 温度转换需要特殊处理
+                if from_unit not in ("摄氏度", "华氏度", "开尔文") or to_unit not in ("摄氏度", "华氏度", "开尔文"):
+                    self.output_value.setText("不支持的单位")
+                    return
                 result = self._convert_temperature(value, from_unit, to_unit)
             else:
-                # 其他单位的标准转换
-                from_factor = factors.get(from_unit, 1.0)
-                to_factor = factors.get(to_unit, 1.0)
-
-                if isinstance(from_factor, (int, float)) and isinstance(to_factor, (int, float)):
+                if from_unit not in factors or to_unit not in factors:
+                    self.output_value.setText("不支持的单位")  # 未知单位不默认因子1假换算
+                    return
+                from_factor = factors[from_unit]
+                to_factor = factors[to_unit]
+                if isinstance(from_factor, (int, float)) and isinstance(to_factor, (int, float)) and to_factor:
                     result = value * from_factor / to_factor
                 else:
-                    result = 0.0
+                    self.output_value.setText("不支持的单位")
+                    return
 
             # 格式化结果
             if abs(result) >= 1000000 or (abs(result) < 0.001 and result != 0):

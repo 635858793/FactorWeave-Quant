@@ -754,6 +754,8 @@ class HotspotAnalysisTab(BaseAnalysisTab):
                         # 获取各种资金流数据
                         main_inflow = self._parse_flow_value(row.get('今日主力净流入-净额', row.get('主力净流入-净额', 0)))
                         retail_inflow = self._parse_flow_value(row.get('今日散户净流入-净额', row.get('散户净流入-净额', 0)))
+                        if main_inflow is None or retail_inflow is None:
+                            continue
                         total_inflow = main_inflow + retail_inflow
 
                         # 计算流入强度
@@ -831,9 +833,9 @@ class HotspotAnalysisTab(BaseAnalysisTab):
             elif isinstance(value, (int, float)):
                 return float(value)
             else:
-                return 0.0
+                return None
         except Exception:
-            return 0.0
+            return None
 
     def _analyze_capital_flow_from_rankings(self):
         """从板块排行数据分析资金流向（降级估算路径, R254-P2 显式标注'估算'）"""
@@ -1105,7 +1107,7 @@ class HotspotAnalysisTab(BaseAnalysisTab):
         self.hotspot_count_label.setText("0")
         self.leading_count_label.setText("0")
         self.theme_count_label.setText("0")
-        self.market_heat_label.setText("中等")
+        self.market_heat_label.setText("--")
         self.market_heat_label.setStyleSheet(
             "QLabel { font-size: 18px; font-weight: bold; color: #ffc107; }")
 

@@ -373,8 +373,9 @@ class AnalysisThread(QThread):
             pattern['end_index'] = pattern.get('index', 0)
 
         # 检查和修正置信度
-        if not isinstance(pattern['confidence'], (int, float)):
-            pattern['confidence'] = 0  # 缺失不补0.5冒充中等置信
+        import math as _m
+        if isinstance(pattern['confidence'], bool) or not isinstance(pattern['confidence'], (int, float)) or not _m.isfinite(pattern['confidence']):
+            pattern['confidence'] = 0; pattern['confidence_degraded']=True
         elif pattern['confidence'] < 0 or pattern['confidence'] > 1:
             pattern['confidence'] = max(0, min(pattern['confidence'], 1))
 
@@ -603,7 +604,8 @@ class AnalysisThread(QThread):
                 confidence = 0.55
 
             return {
-                'direction': direction,
+                'direction': direction, 'degraded': True,
+                'fallback_reason': '形态后备分析',
                 'confidence': None, 'score': float(confidence), 'confidence_calibrated': False,
                 'model_type': 'pattern_analysis',
                 'model_display_name': '形态分析',
@@ -790,7 +792,7 @@ class AnalysisThread(QThread):
 
             # 生成历史分析摘要
             total_patterns = len(patterns)
-            _sr=[p['success_rate'] for p in patterns if isinstance(p.get('success_rate'),(int,float))]
+            _sr=[p['success_rate'] for p in patterns if isinstance(p.get('success_rate'),(int,float)) and p['success_rate']==p['success_rate'] and abs(p['success_rate'])!=float('inf')]
             avg_success = float(np.mean(_sr)) if _sr else None
             most_frequent = max(historical_data['pattern_frequency'].items(), key=lambda x: x[1]) if historical_data['pattern_frequency'] else ('无', 0)
 
@@ -983,11 +985,10 @@ class ProfessionalScanThread(QThread):
     def _format_results(self, all_patterns, high_quality_patterns):
         """格式化结果，确保兼容性"""
         timestamp = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+        pattern_start=None
         if hasattr(self, 'pattern_tab') and self.pattern_tab is not None:
-            try:
-                timestamp = self.pattern_tab._get_pattern_start_date()
-            except Exception:
-                pass
+            try: pattern_start = self.pattern_tab._get_pattern_start_date()
+            except Exception: pass
         
         return {
             'patterns': high_quality_patterns if high_quality_patterns else all_patterns,
@@ -996,7 +997,7 @@ class ProfessionalScanThread(QThread):
             'message': f'专业扫描完成，发现{len(high_quality_patterns)}个高质量形态' if high_quality_patterns else f'未发现高质量形态，显示所有{len(all_patterns)}个检测结果',
             'total_patterns': len(all_patterns),
             'high_quality_count': len(high_quality_patterns),
-            'timestamp': timestamp
+            'timestamp': timestamp, 'pattern_start_date': pattern_start
         }
 
 
@@ -2170,38 +2171,40 @@ class PatternAnalysisTabPro(BaseAnalysisTab):
             total_days = len(backtest_result) if hasattr(backtest_result, '__len__') else 0
             
             # 收益指标
-            total_return = 0
+            total_return = None
             if 'total_return' in backtest_result.columns and not backtest_result['total_return'].empty:
-                total_return = backtest_result['total_return'].iloc[-1] if not backtest_result.empty else 0
+                total_return = backtest_result['total_return'].iloc[-1]
             
             # 风险指标
-            max_drawdown = risk_metrics.get('max_drawdown', 0)
-            volatility = risk_metrics.get('volatility', 0)
+            max_drawdown = risk_metrics.get('max_drawdown')
+            volatility = risk_metrics.get('volatility')
             
             # 风险调整收益
-            sharpe_ratio = risk_metrics.get('sharpe_ratio', 0)
-            sortino_ratio = risk_metrics.get('sortino_ratio', 0)
-            calmar_ratio = risk_metrics.get('calmar_ratio', 0)
+            sharpe_ratio = risk_metrics.get('sharpe_ratio')
+            sortino_ratio = risk_metrics.get('sortino_ratio')
+            calmar_ratio = risk_metrics.get('calmar_ratio')
             
             # 交易统计
-            win_rate = risk_metrics.get('win_rate', 0)
+            win_rate = risk_metrics.get('win_rate')
             total_trades = risk_metrics.get('total_trades', 0)
             winning_trades = risk_metrics.get('winning_trades', 0)
             losing_trades = risk_metrics.get('losing_trades', 0)
-            profit_factor = risk_metrics.get('profit_factor', 0)
-            avg_win = risk_metrics.get('avg_win', 0)
-            avg_loss = risk_metrics.get('avg_loss', 0)
+            profit_factor = risk_metrics.get('profit_factor')
+            avg_win = risk_metrics.get('avg_win')
+            avg_loss = risk_metrics.get('avg_loss')
             
             # Alpha/Beta
-            alpha = risk_metrics.get('alpha', 0)
-            beta = risk_metrics.get('beta', 1.0)
+            alpha = risk_metrics.get('alpha')
+            beta = risk_metrics.get('beta')
             
             # 形态分析
             pattern_count = pattern_analysis.get('pattern_count', 0)
             total_signals = pattern_analysis.get('total_signals', 0)
-            successful_signals = pattern_analysis.get('successful_signals', 0)
-            pattern_success_rate = pattern_analysis.get('success_rate', 0)
+            successful_signals = pattern_analysis.get('successful_signals')
+            pattern_success_rate = pattern_analysis.get('success_rate')
             
+            def _fmt(v, spec):
+                return format(v, spec) if isinstance(v, (int, float)) else '未评估'
             # 构建专业回测结果文本
             result_text = f"""━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 形态分析专业回测报告
@@ -2213,36 +2216,36 @@ class PatternAnalysisTabPro(BaseAnalysisTab):
    回测期间: {total_days} 个交易日
    分析形态: {pattern_count} 个
    有效信号: {total_signals} 个
-   成功信号: {successful_signals} 个
+   成功信号: {successful_signals if successful_signals is not None else '未评估'} 个
 
 📈 收益指标
-   总收益率: {total_return:+.2%}
-   年化收益率: {total_return * 365 / total_days:+.2%} (估算)
+   总收益率: {_fmt(total_return, '+.2%')}
+   年化收益率: {_fmt(total_return * 365 / total_days, '+.2%') if isinstance(total_return,(int,float)) and total_days else '未评估'} (估算)
 
 📉 风险指标
-   波动率: {volatility:.2%}
-   最大回撤: {max_drawdown:.2%}
+   波动率: {_fmt(volatility, '.2%')}
+   最大回撤: {_fmt(max_drawdown, '.2%')}
    
 风险调整收益
-   夏普比率: {sharpe_ratio:.3f}
-   Sortino比率: {sortino_ratio:.3f}
-   Calmar比率: {calmar_ratio:.3f}
+   夏普比率: {_fmt(sharpe_ratio, '.3f')}
+   Sortino比率: {_fmt(sortino_ratio, '.3f')}
+   Calmar比率: {_fmt(calmar_ratio, '.3f')}
 
 交易统计
    总交易次数: {total_trades}次
    盈利交易: {winning_trades}次
    亏损交易: {losing_trades}次
-   胜率: {win_rate:.1%}
-   盈亏比: {profit_factor:.2f}:1
+   胜率: {_fmt(win_rate, '.1%')}
+   盈亏比: {_fmt(profit_factor, '.2f')}
 
 形态效果
-   形态成功率: {pattern_success_rate:.1%}
-   平均盈利: {avg_win:.2f}
-   平均亏损: {avg_loss:.2f}
+   形态成功率: {_fmt(pattern_success_rate, '.1%')}
+   平均盈利: {_fmt(avg_win, '.2f')}
+   平均亏损: {_fmt(avg_loss, '.2f')}
 
 基准表现
-   Alpha: {alpha:.3f}
-   Beta: {beta:.3f}
+   Alpha: {_fmt(alpha, '.3f')}
+   Beta: {_fmt(beta, '.3f')}
 
 专业回测完成 | 生成时间: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"""
@@ -2947,6 +2950,22 @@ class PatternAnalysisTabPro(BaseAnalysisTab):
             # 简单的技术分析预测
             close_prices = self.current_kdata['close'].values
             current_price = close_prices[-1]
+            _ma5v = np.mean(close_prices[-5:]) if len(close_prices) >= 5 else current_price
+            _ma10v = np.mean(close_prices[-10:]) if len(close_prices) >= 10 else current_price
+            if not all(np.isfinite([current_price, _ma5v, _ma10v])) or current_price <= 0:
+                _unk = {'direction': None, 'degraded': True, 'insufficient_data': True,
+                        'confidence': None, 'score': None}
+                return {
+                    'model_type': '规则模型', 'direction': None,
+                    'degraded': True, 'insufficient_data': True,
+                    'confidence': None, 'score': None, 'confidence_calibrated': False,
+                    'target_range': {'low': None, 'high': None},
+                    'pattern_prediction': dict(_unk),
+                    'trend_prediction': dict(_unk),
+                    'price_prediction': {**_unk, 'current_price': None,
+                                         'target_low': None, 'target_high': None},
+                    'ai_model_used': False,
+                    'fallback_reason': '价格/均线非有限,不得包装成震荡判断'}
 
             # 计算移动平均线
             ma5 = np.mean(close_prices[-5:]) if len(close_prices) >= 5 else current_price
@@ -2956,18 +2975,18 @@ class PatternAnalysisTabPro(BaseAnalysisTab):
             if current_price > ma5 > ma10:
                 direction = '上涨'
                 confidence = 0.65
-                target_low = current_price * 1.01
-                target_high = current_price * 1.05
+                target_low = None
+                target_high = None
             elif current_price < ma5 < ma10:
                 direction = '下跌'
                 confidence = 0.65
-                target_low = current_price * 0.95
-                target_high = current_price * 0.99
+                target_low = None
+                target_high = None
             else:
                 direction = '震荡'
                 confidence = 0.5
-                target_low = current_price * 0.98
-                target_high = current_price * 1.02
+                target_low = None
+                target_high = None
 
             # 构造后备预测结果
             predictions = {
@@ -2975,6 +2994,8 @@ class PatternAnalysisTabPro(BaseAnalysisTab):
                 'prediction_horizon': self.prediction_days.value() if hasattr(self, 'prediction_days') else 5,
                 'confidence': None, 'score': float(confidence), 'confidence_calibrated': False,
                 'direction': direction,
+                'degraded': True,
+                'fallback_reason': '规则后备:目标区间未评估',
                 'target_range': {
                     'low': target_low,
                     'high': target_high
@@ -3048,7 +3069,7 @@ class PatternAnalysisTabPro(BaseAnalysisTab):
         risk_distribution = {}
         category_distribution = {}
         for pattern in patterns:
-            risk = pattern.get('risk_level') or 'medium'
+            risk = pattern.get('risk_level') or 'unknown'
             risk_distribution[risk] = risk_distribution.get(risk, 0) + 1
             category = (pattern.get('category')
                         or pattern.get('pattern_category')
@@ -3073,11 +3094,11 @@ class PatternAnalysisTabPro(BaseAnalysisTab):
 
             for pattern in patterns:
                 confidence = _pattern_score(pattern)
-                success_rate = pattern.get('success_rate', 0.0)
+                success_rate = pattern.get('success_rate')
                 signal_type = pattern.get('signal_type', 'neutral')
 
                 # 高评分预警
-                if confidence > 0.8 and success_rate > 0.7:
+                if confidence > 0.8 and success_rate is not None and success_rate > 0.7:
                     alert = {
                         'type': 'high_confidence',
                         'level': 'high',
@@ -3107,7 +3128,7 @@ class PatternAnalysisTabPro(BaseAnalysisTab):
                     alerts.append(alert)
 
                 # 风险预警
-                elif pattern.get('risk_level') == 'high' or (confidence > 0.6 and success_rate < 0.4):
+                elif pattern.get('risk_level') == 'high' or (confidence > 0.6 and success_rate is not None and success_rate < 0.4):
                     alert = {
                         'type': 'risk_warning',
                         'level': 'warning',
@@ -3614,10 +3635,13 @@ class PatternAnalysisTabPro(BaseAnalysisTab):
                 
                 for i, rec in enumerate(recommendations):
                     rec_table.setItem(i, 0, QTableWidgetItem(rec.get('pattern_type', '')))
-                    rec_table.setItem(i, 1, QTableWidgetItem(f"{rec.get('success_rate', 0):.1f}%"))
-                    rec_table.setItem(i, 2, QTableWidgetItem(f"{rec.get('average_return', 0):+.2f}%"))
-                    rec_table.setItem(i, 3, QTableWidgetItem(str(rec.get('total_signals', 0))))
-                    rec_table.setItem(i, 4, QTableWidgetItem(f"{rec.get('recommendation_score', 0):.3f}"))
+                    # 缺字段显N/A不假零(迭代109)
+                    _sr, _ar, _rs = (rec.get('success_rate'), rec.get('average_return'),
+                                     rec.get('recommendation_score'))
+                    rec_table.setItem(i, 1, QTableWidgetItem(f"{_sr:.1f}%" if isinstance(_sr,(int,float)) else "N/A"))
+                    rec_table.setItem(i, 2, QTableWidgetItem(f"{_ar:+.2f}%" if isinstance(_ar,(int,float)) else "N/A"))
+                    rec_table.setItem(i, 3, QTableWidgetItem(str(rec.get('total_signals', 'N/A'))))
+                    rec_table.setItem(i, 4, QTableWidgetItem(f"{_rs:.3f}" if isinstance(_rs,(int,float)) else "N/A"))
                     
                     for col in range(5):
                         item = rec_table.item(i, col)
@@ -4487,15 +4511,15 @@ class PatternAnalysisTabPro(BaseAnalysisTab):
                 logger.warning("对象没有stats_label属性")
                 return
 
-            total_patterns = statistics.get('total_patterns', 0)
-            avg_confidence = statistics.get('avg_confidence', 0)
+            total_patterns = statistics.get('total_patterns')
+            avg_confidence = statistics.get('avg_confidence')
             high_confidence_count = statistics.get('high_confidence_count', 0)
             pattern_types = statistics.get('pattern_types', {})
 
             # 格式化统计信息
             stats_text = f"""
 统计信息: 
-总形态数: {total_patterns} | 平均未校准评分: {avg_confidence:.2f} | 高评分: {high_confidence_count}
+总形态数: {total_patterns if total_patterns is not None else '未知'} | 平均未校准评分: {f'{avg_confidence:.2f}' if avg_confidence is not None else '未评估'} | 高评分: {high_confidence_count}
 """
 
             if pattern_types:

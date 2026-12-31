@@ -135,17 +135,20 @@ class WebGPUStatusDialog(BaseDialog):
                     if caps is not None:
                         gpu_info = {
                             'name': caps.adapter_name or '未知',
-                            'memory_mb': caps.memory_mb or 0,
+                            'memory_mb': caps.memory_mb,
                             'features': caps.webgpu_features or [],
                         }
                 self.gpu_name_label.setText(gpu_info.get('name', '未知'))
-                self.gpu_memory_label.setText(f"{gpu_info.get('memory_mb', 0)} MB")
+                _mm = gpu_info.get('memory_mb')
+                self.gpu_memory_label.setText(
+                    f"{_mm} MB" if isinstance(_mm, (int, float)) and _mm > 0 else "未知")
                 self.gpu_features_label.setText(", ".join(gpu_info.get('features', [])) or "无")
 
                 # 获取性能指标
                 stats = webgpu_manager._performance_stats
-                avg_time = stats.get('average_render_time', 0.0)
-                self.render_time_label.setText(f"{avg_time:.3f}s")
+                avg_time = stats.get('average_render_time') or 0.0
+                self.render_time_label.setText(
+                    f"{avg_time:.3f}s" if avg_time > 0 else "N/A（无样本）")
                 self.fps_label.setText(f"{1.0/avg_time:.1f}" if avg_time > 0 else "N/A")
                 self.fallback_count_label.setText(str(stats.get('fallback_triggered', 0)))
 
@@ -158,7 +161,7 @@ class WebGPUStatusDialog(BaseDialog):
                 self.backend_label.setText("matplotlib")
                 self.renderer_label.setText("传统渲染器")
                 self.gpu_name_label.setText("未知")
-                self.gpu_memory_label.setText("0 MB")
+                self.gpu_memory_label.setText("未知")
                 self.gpu_features_label.setText("无")
                 self.render_time_label.setText("N/A")
                 self.fps_label.setText("N/A")

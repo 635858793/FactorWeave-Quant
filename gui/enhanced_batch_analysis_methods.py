@@ -14,6 +14,7 @@ from backtest.unified_backtest_engine import UnifiedBacktestEngine
 from core.services.stock_service import StockService
 from core.services.strategy_service import StrategyService
 from core.utils.user_error import show_user_error
+from core.cache_freshness import is_fresh_ts
 
 class EnhancedBatchAnalysisMixin:
     """增强版批量分析功能混入类"""
@@ -393,9 +394,9 @@ class EnhancedBatchAnalysisMixin:
         if cache_key in self._kline_cache:
             cached_data, cached_time = self._kline_cache[cache_key]
             import time
-            if time.time() - cached_time < timeout:
+            if is_fresh_ts(cached_time, timeout):
                 logger.debug(f"使用缓存K线数据: {stock_code}")
-                return cached_data
+                return cached_data.copy() if hasattr(cached_data, 'copy') else cached_data
 
         try:
             from core.containers import get_service_container
@@ -406,8 +407,10 @@ class EnhancedBatchAnalysisMixin:
                 if stock_service and hasattr(stock_service, 'get_kline_data'):
                     data = stock_service.get_kline_data(stock_code, period, count)
                     import time
-                    if data is not None and not (hasattr(data, 'empty') and data.empty):
+                    _a=getattr(data,'attrs',{}) or {}
+                    if data is not None and not (hasattr(data, 'empty') and data.empty) and not (_a.get('partial') or _a.get('degraded') or _a.get('is_degraded') or _a.get('stale') or _a.get('error')):
                         self._kline_cache[cache_key] = (data.copy() if hasattr(data, 'copy') else data, time.time())
+                        while len(self._kline_cache) > 128: self._kline_cache.pop(next(iter(self._kline_cache)))
                     return data
         except Exception as e:
             logger.warning(f"获取K线数据失败: {stock_code}: {str(e)}")
@@ -427,18 +430,32 @@ class EnhancedBatchAnalysisMixin:
                         stock_service = service_container.resolve(StockService)
 
                         if stock_service and hasattr(stock_service, 'get_kline_data'):
-                            start_date = self.enhanced_batch_analysis_config.get('start_date', '2024-01-01')
-                            end_date = self.enhanced_batch_analysis_config.get('end_date', '2024-12-31')
+                            start_date = self.enhanced_batch_analysis_config.get('start_date')
+                            end_date = self.enhanced_batch_analysis_config.get('end_date')
+                            if not start_date or not end_date:
+                                raise ValueError('批量回测未配置起止日期,拒绝用硬编码区间冒充所选区间')
                             initial_capital = self.enhanced_batch_analysis_config.get('initial_capital', 100000)
                             commission = self.enhanced_batch_analysis_config.get('commission', 0.003)
                             slippage = self.enhanced_batch_analysis_config.get('slippage', 0.001)
 
                             try:
+                                from datetime import date as _date
+                                _sd = _date.fromisoformat(str(start_date)[:10])
+                                _ed = _date.fromisoformat(str(end_date)[:10])
+                                if _ed < _sd:
+                                    raise ValueError(f'结束日期 {_ed} 早于开始日期 {_sd}')
+                                # 按区间长度取足K线(交易日约占自然日0.7,留预热缓冲),再真裁剪
+                                _need = int((_date.today() - _sd).days * 0.75) + 120
                                 kline_data = self._get_cached_kline_data(
                                     stock['code'],
                                     period='D',
-                                    count=250
+                                    count=max(250, min(_need, 8000))
                                 )
+                                _coverage = None
+                                if kline_data is not None and len(kline_data) > 0:
+                                    kline_data, _coverage = self._crop_kline_to_range(kline_data, _sd, _ed)
+                                    if kline_data is None or len(kline_data) == 0:
+                                        raise ValueError(f'所选区间 {_sd}~{_ed} 内无K线数据,拒绝用区间外数据冒充')
 
                                 if kline_data is not None and len(kline_data) > 0:
                                     # 创建模式上下文 (使用面板配置的真实起止日期, H2)
@@ -490,7 +507,10 @@ class EnhancedBatchAnalysisMixin:
                                                 'total_trades': total_trades,
                                                 'final_capital': final_capital,
                                                 'initial_capital': initial_capital,
-                                                'analysis_time': time.strftime("%Y-%m-%d %H:%M:%S")
+                                                'analysis_time': time.strftime("%Y-%m-%d %H:%M:%S"),
+                                                'coverage': _coverage,
+                                                'degraded': bool(_coverage and _coverage.get('partial')),
+                                                'signal_basis': 'generic_name_rule_not_strategy_config',
                                             }
                                             self._publish_batch_analysis_event(analysis_result)
                                             return analysis_result
@@ -500,12 +520,15 @@ class EnhancedBatchAnalysisMixin:
                                                 'stock_code': stock['code'],
                                                 'stock_name': stock['name'],
                                                 'strategy': strategy,
-                                                'return_rate': metrics.get('total_return', 0),
-                                                'sharpe_ratio': metrics.get('sharpe_ratio', 0),
-                                                'max_drawdown': abs(metrics.get('max_drawdown', 0)),
-                                                'win_rate': metrics.get('win_rate', 0),
-                                                'total_trades': metrics.get('total_trades', 0),
-                                                'analysis_time': time.strftime("%Y-%m-%d %H:%M:%S")
+                                                'return_rate': metrics.get('total_return'),
+                                                'sharpe_ratio': metrics.get('sharpe_ratio'),
+                                                'max_drawdown': (abs(metrics['max_drawdown']) if metrics.get('max_drawdown') is not None else None),
+                                                'win_rate': metrics.get('win_rate'),
+                                                'total_trades': metrics.get('total_trades'),
+                                                'analysis_time': time.strftime("%Y-%m-%d %H:%M:%S"),
+                                                'coverage': _coverage,
+                                                'degraded': bool(_coverage and _coverage.get('partial')),
+                                                'signal_basis': 'generic_name_rule_not_strategy_config',
                                             }
                                             self._publish_batch_analysis_event(analysis_result)
                                             return analysis_result
@@ -528,11 +551,11 @@ class EnhancedBatchAnalysisMixin:
                 'stock_code': stock['code'],
                 'stock_name': stock['name'],
                 'strategy': strategy,
-                'return_rate': 0,
-                'sharpe_ratio': 0,
-                'max_drawdown': 0,
-                'win_rate': 0,
-                'total_trades': 0,
+                'return_rate': None,
+                'sharpe_ratio': None,
+                'max_drawdown': None,
+                'win_rate': None,
+                'total_trades': None,
                 'analysis_time': time.strftime("%Y-%m-%d %H:%M:%S"),
                 'error': str(e)
             }
@@ -554,54 +577,91 @@ class EnhancedBatchAnalysisMixin:
         except Exception as e:
             logger.warning(f"发布事件失败: {str(e)}")
 
+    def _crop_kline_to_range(self, data, start_date, end_date):
+        """按所选起止日期真裁剪K线,返回(裁剪后数据,覆盖披露);无日期列 fail-closed。"""
+        import pandas as pd
+        df = data.copy()
+        date_col = next((c for c in ('date', 'datetime', 'time', 'trade_date', '日期') if c in df.columns), None)
+        if date_col is not None:
+            dates = pd.to_datetime(df[date_col], errors='coerce')
+        elif isinstance(df.index, pd.DatetimeIndex):
+            dates = pd.Series(df.index, index=df.index)
+        else:
+            raise ValueError('K线无日期列/时间索引,无法按所选区间裁剪,拒绝用最新数据冒充历史区间')
+        if dates.isna().all():
+            raise ValueError('K线日期全部不可解析,拒绝回测')
+        mask = (dates.dt.date >= start_date) & (dates.dt.date <= end_date)
+        cropped = df[mask].copy()
+        if len(cropped) == 0:
+            return cropped, {'requested_start': str(start_date), 'requested_end': str(end_date),
+                             'actual_start': None, 'actual_end': None, 'bars': 0, 'partial': True}
+        actual_start = dates[mask].min().date()
+        actual_end = dates[mask].max().date()
+        # 起点晚于所选开始>10自然日或终点早于所选结束>10自然日视为覆盖不足
+        partial = (actual_start - start_date).days > 10 or (end_date - actual_end).days > 10
+        return cropped, {'requested_start': str(start_date), 'requested_end': str(end_date),
+                         'actual_start': str(actual_start), 'actual_end': str(actual_end),
+                         'bars': int(len(cropped)), 'partial': bool(partial)}
+
     def _generate_technical_signals(self, data, strategy):
-        """根据策略生成技术信号"""
+        """按策略名称的通用技术规则生成信号,指标由OHLCV真算;未知策略 fail-closed,
+        不以动量信号冒充所选策略。结果须以 signal_basis 披露非策略配置执行。"""
+        import numpy as np
         import pandas as pd
         data = data.copy()
         if not isinstance(strategy, str):
-            # StrategyConfig dataclass has no __contains__: "MA" in strategy
-            # raised TypeError, swallowed upstream into empty results.
             meta = getattr(strategy, 'metadata', {}) or {}
             strategy = str(meta.get('name') or getattr(strategy, 'plugin_type', '')
                            or getattr(strategy, 'strategy_id', '') or strategy)
+        if 'close' not in data.columns:
+            raise ValueError('K线缺close列,无法生成信号')
+        close = pd.to_numeric(data['close'], errors='coerce')
+        if close.notna().sum() < 30:
+            raise ValueError(f'有效收盘价仅{int(close.notna().sum())}根,不足以计算指标信号')
+        signal = pd.Series(0, index=data.index, dtype=float)
 
-        if "MACD" not in strategy and ("MA" in strategy or "均线" in strategy):  # MACD含MA, 先排除防走均线分支
-            data['signal'] = 0
-            if 'ma5' in data.columns and 'ma20' in data.columns:
-                data.loc[data['ma5'] > data['ma20'], 'signal'] = 1
-                data.loc[data['ma5'] < data['ma20'], 'signal'] = -1
-
+        if "MACD" not in strategy and ("MA" in strategy or "均线" in strategy):
+            ma5 = close.rolling(5).mean()
+            ma20 = close.rolling(20).mean()
+            signal[ma5 > ma20] = 1
+            signal[ma5 < ma20] = -1
+            signal[ma20.isna()] = 0
         elif "MACD" in strategy:
-            data['signal'] = 0
-            if 'macd' in data.columns and 'macd_signal' in data.columns:  # 原查signal恒真(mac d_signal缺失KeyError被吞)
-                data.loc[data['macd'] > data['macd_signal'], 'signal'] = 1
-                data.loc[data['macd'] < data['macd_signal'], 'signal'] = -1
-
+            ema12 = close.ewm(span=12, adjust=False).mean()
+            ema26 = close.ewm(span=26, adjust=False).mean()
+            macd = ema12 - ema26
+            macd_signal = macd.ewm(span=9, adjust=False).mean()
+            signal[macd > macd_signal] = 1
+            signal[macd < macd_signal] = -1
+            signal.iloc[:35] = 0  # 预热期不产信号
         elif "RSI" in strategy:
-            data['signal'] = 0
-            if 'rsi' in data.columns:
-                data.loc[data['rsi'] < 30, 'signal'] = 1
-                data.loc[data['rsi'] > 70, 'signal'] = -1
-
+            delta = close.diff()
+            gain = delta.clip(lower=0).ewm(alpha=1/14, adjust=False).mean()
+            loss = (-delta.clip(upper=0)).ewm(alpha=1/14, adjust=False).mean()
+            rsi = 100 - 100 / (1 + gain / loss.replace(0, np.nan))
+            signal[rsi < 30] = 1
+            signal[rsi > 70] = -1
+            signal[rsi.isna()] = 0
         elif "KDJ" in strategy:
-            data['signal'] = 0
-            if 'kdj_k' in data.columns and 'kdj_d' in data.columns:
-                data.loc[data['kdj_k'] > data['kdj_d'], 'signal'] = 1
-                data.loc[data['kdj_k'] < data['kdj_d'], 'signal'] = -1
-
-        elif "布林" in strategy:
-            data['signal'] = 0
-            if 'bb_upper' in data.columns and 'bb_lower' in data.columns:
-                data.loc[data['close'] < data['bb_lower'], 'signal'] = 1
-                data.loc[data['close'] > data['bb_upper'], 'signal'] = -1
-
+            if not {'high', 'low'}.issubset(data.columns):
+                raise ValueError('KDJ信号需high/low列,数据缺失拒绝全零信号冒充')
+            low9 = pd.to_numeric(data['low'], errors='coerce').rolling(9).min()
+            high9 = pd.to_numeric(data['high'], errors='coerce').rolling(9).max()
+            rsv = (close - low9) / (high9 - low9).replace(0, np.nan) * 100
+            k = rsv.ewm(alpha=1/3, adjust=False).mean()
+            d = k.ewm(alpha=1/3, adjust=False).mean()
+            signal[k > d] = 1
+            signal[k < d] = -1
+            signal[k.isna() | d.isna()] = 0
+        elif "布林" in strategy or "BOLL" in strategy.upper():
+            mid = close.rolling(20).mean()
+            std = close.rolling(20).std()
+            signal[close < mid - 2 * std] = 1
+            signal[close > mid + 2 * std] = -1
+            signal[mid.isna()] = 0
         else:
-            data['signal'] = 0
-            if len(data) > 20:
-                data.loc[data['close'] > data['close'].shift(1), 'signal'] = 1
-                data.loc[data['close'] < data['close'].shift(1), 'signal'] = -1
-
-        data['signal'] = data['signal'].fillna(0)
+            raise ValueError(f'策略 {strategy!r} 无可执行的通用技术规则,拒绝以动量信号冒充该策略回测')
+        data['signal'] = signal.fillna(0)
         return data
 
     def _generate_improved_mock_result(self, stock, strategy):
