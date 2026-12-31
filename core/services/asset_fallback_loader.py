@@ -356,7 +356,7 @@ class AssetFallbackLoader:
         """获取加密货币资产列表"""
         try:
             # 1. 如果启用 API，尝试从外部 API 获取
-            if self.crypto_api_config.get('enabled', False):
+            if __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(self.crypto_api_config.get('enabled', False), default=False):
                 crypto_list = self._fetch_crypto_from_api()
                 if crypto_list is not None and not crypto_list.empty:
                     crypto_list['asset_type'] = asset_type.value
@@ -972,7 +972,7 @@ class AssetFallbackLoader:
         """
         try:
             if asset_type == AssetType.CRYPTO:
-                if self.crypto_api_config.get('enabled', False):
+                if __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(self.crypto_api_config.get('enabled', False), default=False):
                     crypto_data = self._fetch_crypto_from_api()
                     if crypto_data is not None and not crypto_data.empty:
                         logger.info(f"成功从 API 获取 {asset_type.value} 资产数据: {len(crypto_data)} 条")

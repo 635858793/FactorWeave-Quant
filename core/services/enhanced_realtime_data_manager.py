@@ -43,6 +43,7 @@ from core.database.duckdb_manager import get_connection_manager
 logger = logger.bind(module=__name__)
 
 from core.paths import data_path as _data_path
+from core.cache_freshness import is_fresh_dt, is_fresh_age
 MAIN_DATABASE_PATH = str(_data_path("data", "factorweave_analytics.duckdb"))
 
 
@@ -127,31 +128,32 @@ class EnhancedRealtimeDataManager:
 
         logger.info("EnhancedRealtimeDataManager 初始化完成，集成 TET 框架，启用 Level-2 缓存和智能降级策略")
 
-    async def register_realtime_plugin(self, plugin_id: str, plugin: IDataSourcePlugin):
-        """
-        注册实时数据源插件
-        注意：实际上应该通过原有的PluginCenter自动发现和注册，这个方法主要用于兼容性
-        """
-        logger.info(f"实时数据源插件 '{plugin_id}' 注册请求，建议通过PluginCenter自动发现")
-
-        # 检查插件是否已在TET框架中注册
+    async def register_realtime_plugin(self, plugin_id: str, plugin: IDataSourcePlugin) -> bool:
+        """注册实时插件: 回执真实, 同ID异对象拒绝串绑, 禁用拒绝 (迭代112)"""
+        if not isinstance(plugin_id,str) or not plugin_id.strip() or plugin is None:
+            logger.error("实时插件注册参数无效拒绝"); return False
+        _en = getattr(plugin, 'enabled', None)
+        if _en is not None:
+            from core.bool_parsing import strict_bool as _sb
+            if not _sb(_en, default=False):
+                logger.error(f"禁用实时插件拒绝注册: {plugin_id}"); return False
+        _existing = self.realtime_plugins.get(plugin_id)
+        if _existing is not None and _existing is not plugin:
+            logger.error(f"同ID异对象拒绝串绑: {plugin_id}"); return False
         if self.uni_plugin_manager and hasattr(self.uni_plugin_manager, 'plugin_center'):
             plugin_center = self.uni_plugin_manager.plugin_center
-            if plugin_id in plugin_center.data_source_plugins:
-                logger.info(f"插件 '{plugin_id}' 已在TET框架中注册")
-            else:
-                # 通过PluginCenter注册
+            _center_existing = plugin_center.data_source_plugins.get(plugin_id)
+            if _center_existing is not None and _center_existing is not plugin:
+                logger.error(f"PluginCenter同ID异对象拒绝本地覆盖分叉: {plugin_id}"); return False
+            if _center_existing is None:
                 success = plugin_center._register_data_source_plugin(plugin_id, plugin)
-                if success:
-                    logger.info(f"插件 '{plugin_id}' 已通过PluginCenter注册到TET框架")
-                else:
-                    logger.warning(f"插件 '{plugin_id}' 注册到TET框架失败")
+                if not success:
+                    logger.error(f"插件 '{plugin_id}' 注册到TET框架失败,本地不半应用"); return False
         else:
-            logger.warning(f"UniPluginManager 为空，跳过TET框架注册")
-
-        # 同时注册到本地插件表
+            logger.warning("UniPluginManager 为空,仅本地注册 (local-only)")
         self.realtime_plugins[plugin_id] = plugin
         logger.info(f"插件 '{plugin_id}' 已注册到实时数据管理器")
+        return True
 
     async def subscribe_realtime_data(self, symbols: List[str], data_types: List[DataType], asset_type: AssetType, source_plugin_id: Optional[str] = None):
         """
@@ -165,17 +167,22 @@ class EnhancedRealtimeDataManager:
         logger.warning(f"[REALTIME_SUB] 当前 realtime_plugins 状态: {list(self.realtime_plugins.keys()) if self.realtime_plugins else 'EMPTY'}")
         logger.warning(f"[REALTIME_SUB] uni_plugin_manager 状态: {self.uni_plugin_manager is not None}")
 
+        if not symbols or not data_types:
+            raise ValueError("空订阅不报成功:symbols/data_types不能为空")
         errors = []
-        for data_type in data_types:
-            for symbol in symbols:
-                try:
+        done = []  # (plugin_id, symbol) 已成功项,失败时回滚防孤儿订阅
+        try:
+            for data_type in data_types:
+                for symbol in symbols:
                     if source_plugin_id and source_plugin_id in self.realtime_plugins:
                         await self._subscribe_with_callback(symbol, data_type, asset_type, source_plugin_id)
+                        done.append((source_plugin_id, symbol))
                         logger.info(f"通过指定插件 {source_plugin_id} 成功订阅 {symbol} 的 {data_type.value} 数据")
                     elif self.realtime_plugins:
                         default_plugin_id = self._select_default_plugin(data_type)
                         if default_plugin_id:
                             await self._subscribe_with_callback(symbol, data_type, asset_type, default_plugin_id)
+                            done.append((default_plugin_id, symbol))
                             logger.info(f"通过默认插件 {default_plugin_id} 成功订阅 {symbol} 的 {data_type.value} 数据")
                         else:
                             error_msg = f"没有可用的插件来订阅 {symbol} 的 {data_type.value} 数据"
@@ -185,13 +192,27 @@ class EnhancedRealtimeDataManager:
                         error_msg = f"没有可用的插件来订阅 {symbol} 的 {data_type.value} 数据"
                         logger.error(error_msg)
                         errors.append(error_msg)
-
-                except (RuntimeError, AttributeError) as e:
-                    # Callback 模式失败直接抛出异常，不吞掉
-                    raise
+        except (RuntimeError, AttributeError):
+            self._rollback_subscriptions(done)
+            raise
 
         if errors:
+            self._rollback_subscriptions(done)
             raise RuntimeError(f"订阅失败: {'; '.join(errors)}")
+
+    def _rollback_subscriptions(self, done) -> None:
+        """部分订阅失败回滚已成功项,防孤儿订阅继续推送。"""
+        by_plugin = {}
+        for plugin_id, symbol in done:
+            by_plugin.setdefault(plugin_id, []).append(symbol)
+        for plugin_id, syms in by_plugin.items():
+            plugin = self.realtime_plugins.get(plugin_id)
+            unsub = getattr(plugin, 'unsubscribe_realtime_data', None)
+            if unsub is not None:
+                try:
+                    unsub(list(dict.fromkeys(syms)))
+                except Exception as e:
+                    logger.error(f"订阅回滚退订失败 {plugin_id}: {e}")
 
     async def _maintain_realtime_subscription(
         self,
@@ -758,7 +779,8 @@ class EnhancedRealtimeDataManager:
         从DuckDB或其他历史数据库中查询
         """
         logger.info(f"从历史数据源获取tick数据: {symbol} 从 {start_time} 到 {end_time}")
-
+        if start_time is None or end_time is None or end_time < start_time:
+            _e=pd.DataFrame(); _e.attrs['error']='invalid_time_window'; _e.attrs['degraded']=True; return _e
         try:
             manager = get_connection_manager()
             query = """
@@ -776,11 +798,10 @@ class EnhancedRealtimeDataManager:
                 return result_df
             else:
                 logger.warning(f"未找到 {symbol} 在指定时间范围的tick数据")
-                return pd.DataFrame()
-
+                _e=pd.DataFrame(); _e.attrs['error']='no_data'; _e.attrs['degraded']=True; return _e
         except Exception as e:
             logger.error(f"获取tick历史数据失败: {e}")
-            return pd.DataFrame()
+            _e=pd.DataFrame(); _e.attrs['error']=str(e); _e.attrs['degraded']=True; return _e
 
     def get_order_book(self, symbol: str, timestamp: datetime, depth: int = 10) -> Dict[str, Any]:
         """
@@ -803,44 +824,71 @@ class EnhancedRealtimeDataManager:
                 result = conn.execute(query, [symbol, timestamp.isoformat()]).fetchone()
 
             if result is not None:
-                return {
-                    "symbol": result['symbol'],
-                    "timestamp": result['timestamp'],
-                    "bids": json.loads(result['bids']) if isinstance(result['bids'], str) else result['bids'],
-                    "asks": json.loads(result['asks']) if isinstance(result['asks'], str) else result['asks'],
-                    "source": result['source']
-                }
+                if isinstance(depth,bool) or not isinstance(depth,int) or depth<=0: raise ValueError('depth须正整数')
+                _sym,_ts,_bids,_asks,_src = (result['symbol'],result['timestamp'],result['bids'],result['asks'],result['source']) if isinstance(result,dict) else result[:5]
+                _bids=json.loads(_bids) if isinstance(_bids,str) else _bids
+                _asks=json.loads(_asks) if isinstance(_asks,str) else _asks
+                from datetime import datetime as _dt
+                _tsdt=_ts if isinstance(_ts,_dt) else _dt.fromisoformat(str(_ts))
+                _req=timestamp if isinstance(timestamp,_dt) else _dt.fromisoformat(str(timestamp))
+                _age=(_req.replace(tzinfo=None)-_tsdt.replace(tzinfo=None)).total_seconds()
+                return {"symbol":_sym,"timestamp":_ts,"bids":list(_bids or [])[:depth],"asks":list(_asks or [])[:depth],
+                        "source":_src,"age_seconds":_age,"stale":_age>300,"degraded":_age>300}
             else:
                 logger.warning(f"未找到 {symbol} 在 {timestamp} 的订单簿数据")
-                return {}
-
+                return {'error':'no_data','degraded':True}
         except Exception as e:
             logger.error(f"获取订单簿历史数据失败: {e}")
-            return {}
+            return {'error':str(e),'degraded':True}
 
     async def unsubscribe_realtime_data(self, symbols: List[str], data_types: List[DataType], source_plugin_id: Optional[str] = None):
-        """取消订阅实时数据"""
+        """取消订阅:逐插件真退订查回执,成功才翻本地状态;空参报错。"""
         logger.info(f"取消订阅实时数据: {symbols}, 类型: {data_types}, 插件: {source_plugin_id}")
+        if not symbols or not data_types:
+            raise ValueError("空退订不报成功:symbols/data_types不能为空")
 
-        for plugin_id in self.realtime_plugins:
+        if source_plugin_id and source_plugin_id not in self.realtime_plugins:
+            raise ValueError(f"未知插件退订拒绝假成功: {source_plugin_id}")
+        errors = []
+        _matched=False
+        for plugin_id, plugin in list(self.realtime_plugins.items()):
             if source_plugin_id and plugin_id != source_plugin_id:
                 continue
-
-            # 停止订阅
-            for data_type in data_types:
-                subscription_key = f"{plugin_id}_{data_type.value}"
-                if subscription_key in self.subscription_status.get(plugin_id, {}):
-                    self.subscription_status[plugin_id][subscription_key] = False
-                    logger.info(f"已停止插件 {plugin_id} 的 {data_type.value} 数据订阅")
+            _matched=True
+            keys = [f"{plugin_id}_{dt.value}" for dt in data_types
+                    if self.subscription_status.get(plugin_id, {}).get(f"{plugin_id}_{dt.value}")]
+            if not keys:
+                # 本地已False但远端可能残留:仍调远端退订核回执
+                keys=[f"{plugin_id}_{dt.value}" for dt in data_types]
+            unsub = getattr(plugin, 'unsubscribe_realtime_data', None)
+            if unsub is None:
+                errors.append(f"插件 {plugin_id} 无退订方法,远端订阅可能残留")
+                continue
+            try:
+                ok = unsub(list(symbols))
+            except Exception as e:
+                errors.append(f"插件 {plugin_id} 退订异常: {e}")
+                continue
+            from core.bool_parsing import strict_bool as _sb
+            if not _sb(ok):
+                errors.append(f"插件 {plugin_id} 退订返回非真: {ok!r}")
+                continue
+            for subscription_key in keys:
+                self.subscription_status[plugin_id][subscription_key] = False
+                logger.info(f"已停止插件 {plugin_id} 的 {subscription_key} 数据订阅")
+        if errors:
+            raise RuntimeError(f"退订未完全成功: {'; '.join(errors)}")
 
     def get_subscription_status(self) -> Dict[str, Dict[str, bool]]:
-        """获取订阅状态"""
-        return self.subscription_status.copy()
+        """获取订阅状态(副本,防外部改动污染)"""
+        return {k: dict(v) for k, v in self.subscription_status.items()}
 
     def get_buffered_data(self, symbol: str, limit: int = 100) -> List[Dict]:
         """获取缓冲的数据"""
         buffer = self.data_buffers.get(symbol, deque())
-        return list(buffer)[-limit:] if buffer else []
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
+            return []
+        return __import__('copy').deepcopy(list(buffer)[-limit:]) if buffer else []
 
     def _flush_buffered_data(self, symbol: str, keep_last: int = 10) -> None:
         """
@@ -875,7 +923,7 @@ class EnhancedRealtimeDataManager:
             
             for symbol, timestamp in self._cache_timestamps.items():
                 age = (current_time - timestamp).total_seconds()
-                if age > self._cache_ttl_seconds:
+                if not is_fresh_age(age, self._cache_ttl_seconds):
                     expired_count += 1
                 else:
                     valid_count += 1
@@ -929,9 +977,10 @@ class EnhancedRealtimeDataManager:
             
             polling_info[symbol] = {
                 'last_poll': last_poll.isoformat(),
-                'seconds_ago': time_since_last,
+                'seconds_ago': max(0.0,time_since_last),
+                'clock_skew': time_since_last < -60,
                 'current_interval': interval,
-                'next_poll_in': max(0, interval - time_since_last)
+                'next_poll_in': min(interval, max(0, interval - max(0.0,time_since_last)))
             }
         
         return {
@@ -965,7 +1014,7 @@ class EnhancedRealtimeDataManager:
 
     # ========== Level-2 数据缓存管理方法 ==========
     
-    def _get_cached_level2_data(self, symbol: str) -> Optional[Dict]:
+    def _get_cached_level2_data(self, symbol: str, plugin_id: str = '') -> Optional[Dict]:
         """
         获取缓存的 Level-2 数据
         
@@ -975,6 +1024,7 @@ class EnhancedRealtimeDataManager:
         Returns:
             缓存的数据，如果缓存不存在或已过期则返回 None
         """
+        symbol = f"{plugin_id}:{symbol}"
         with self._cache_lock:
             if symbol not in self._level2_cache:
                 return None
@@ -985,7 +1035,7 @@ class EnhancedRealtimeDataManager:
                 return None
             
             age = (datetime.now() - timestamp).total_seconds()
-            if age > self._cache_ttl_seconds:
+            if not is_fresh_age(age, self._cache_ttl_seconds):
                 # 缓存过期，清理
                 logger.debug(f"缓存过期：{symbol}, 年龄：{age:.2f}s")
                 del self._level2_cache[symbol]
@@ -994,9 +1044,10 @@ class EnhancedRealtimeDataManager:
             
             # 缓存有效
             logger.debug(f"缓存命中：{symbol}, 年龄：{age:.2f}s")
-            return self._level2_cache[symbol]
+            import copy as _c
+            return _c.deepcopy(self._level2_cache[symbol])
     
-    def _set_cached_level2_data(self, symbol: str, data: Dict):
+    def _set_cached_level2_data(self, symbol: str, data: Dict, plugin_id: str = ''):
         """
         设置缓存的 Level-2 数据
         
@@ -1004,8 +1055,19 @@ class EnhancedRealtimeDataManager:
             symbol: 股票代码
             data: Level-2 数据
         """
+        symbol = f"{plugin_id}:{symbol}"
+        # 源时间陈旧/未知不入正缓存
+        _ts = data.get('timestamp') if isinstance(data,dict) else None
+        if data.get('stale_unknown') or _ts is None:
+            return
+        try:
+            if not is_fresh_dt(_ts, self._cache_ttl_seconds*10):
+                return
+        except Exception:
+            return
         with self._cache_lock:
-            self._level2_cache[symbol] = data
+            import copy as _c
+            self._level2_cache[symbol] = _c.deepcopy(data)
             self._cache_timestamps[symbol] = datetime.now()
             logger.debug(f"缓存更新：{symbol}")
     
@@ -1063,7 +1125,7 @@ class EnhancedRealtimeDataManager:
                     # 标准化并处理数据
                     await self._process_level2_data(plugin_id, symbol, initial_data)
                     # 更新缓存
-                    self._set_cached_level2_data(symbol, initial_data)
+                    self._set_cached_level2_data(symbol, initial_data, plugin_id)
                     logger.info(f"✅ 初始数据获取成功：{symbol}")
                 else:
                     logger.warning(f"⚠️ 初始数据为空：{symbol}")
@@ -1158,12 +1220,12 @@ class EnhancedRealtimeDataManager:
                     # 确保间隔不小于最小值
                     interval = max(interval, min_interval)
                     
-                    if last_poll and (current_time - last_poll).total_seconds() < interval:
+                    if last_poll and is_fresh_dt(last_poll, interval, now=current_time):
                         # 还没到轮询时间
                         continue
                     
                     # 检查缓存是否有效
-                    cached_data = self._get_cached_level2_data(symbol)
+                    cached_data = self._get_cached_level2_data(symbol, plugin_id)
                     if cached_data:
                         # 缓存有效，跳过本次轮询
                         logger.debug(f"缓存有效，跳过轮询：{symbol}")
@@ -1178,7 +1240,7 @@ class EnhancedRealtimeDataManager:
                             data = plugin.get_level2_data(symbol)
                             if data:
                                 # 更新缓存
-                                self._set_cached_level2_data(symbol, data)
+                                self._set_cached_level2_data(symbol, data, plugin_id)
                                 # 处理数据
                                 await self._process_level2_data(plugin_id, symbol, data)
                                 # 重置轮询间隔和错误计数（成功）

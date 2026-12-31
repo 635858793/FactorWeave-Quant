@@ -10,6 +10,7 @@
 """
 
 import asyncio
+from core.cache_freshness import is_fresh_dt
 import time
 import threading
 from collections import defaultdict, deque
@@ -205,7 +206,7 @@ class DatabaseMonitoringService(BaseService):
             # 获取最近的查询记录
             recent_queries = [
                 q for q in self._database_service._query_metrics.values()
-                if q.end_time and (datetime.now() - q.end_time).total_seconds() < 300  # 最近5分钟
+                if q.end_time and is_fresh_dt(q.end_time, 300)  # 最近5分钟
             ]
             
             if not recent_queries:
@@ -232,7 +233,7 @@ class DatabaseMonitoringService(BaseService):
         try:
             recent_queries = [
                 q for q in self._database_service._query_metrics.values()
-                if q.end_time and (datetime.now() - q.end_time).total_seconds() < 300
+                if q.end_time and is_fresh_dt(q.end_time, 300)
             ]
             
             if not recent_queries:
@@ -326,6 +327,7 @@ class DatabaseMonitoringService(BaseService):
             
             with self._alert_lock:
                 self._performance_alerts.append(alert)
+                del self._performance_alerts[:-1000]  # 容量上限(迭代109)
                 
             logger.warning(f"性能告警 [{severity.upper()}]: {message}")
             

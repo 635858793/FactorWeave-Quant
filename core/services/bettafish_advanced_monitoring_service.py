@@ -244,7 +244,8 @@ class SMSAlertChannel(ExternalAlertChannel):
                 async with session.post(f"https://{host}/", headers=headers, data=payload) as response:
                     if response.status == 200:
                         result = await response.json()
-                        if result.get("Response", {}).get("SendStatusSet", [{}])[0].get("Code") == "Ok":
+                        _ss=result.get("Response", {}).get("SendStatusSet", []) or []
+                        if _ss and all((x or {}).get("Code")=="Ok" for x in _ss):
                             logger.info(f"SMS sent successfully via Tencent Cloud for {len(self.to_numbers)} recipients")
                             return True
                         else:
@@ -373,7 +374,7 @@ class BettaFishAdvancedMonitoringService(BettaFishMonitoringService):
         """初始化外部告警渠道"""
         try:
             # 邮件告警
-            if config.get("email", {}).get("enabled", False):
+            if __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(config.get("email", {}).get("enabled", False), default=False):
                 email_config = config["email"]
                 email_channel = EmailAlertChannel(
                     smtp_server=email_config["smtp_server"],
@@ -386,7 +387,7 @@ class BettaFishAdvancedMonitoringService(BettaFishMonitoringService):
                 self.register_external_alert_channel(email_channel)
             
             # 短信告警
-            if config.get("sms", {}).get("enabled", False):
+            if __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(config.get("sms", {}).get("enabled", False), default=False):
                 sms_config = config["sms"]
                 sms_channel = SMSAlertChannel(
                     api_key=sms_config["api_key"],
@@ -397,7 +398,7 @@ class BettaFishAdvancedMonitoringService(BettaFishMonitoringService):
                 self.register_external_alert_channel(sms_channel)
             
             # Webhook告警
-            if config.get("webhook", {}).get("enabled", False):
+            if __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(config.get("webhook", {}).get("enabled", False), default=False):
                 webhook_config = config["webhook"]
                 webhook_channel = WebhookAlertChannel(
                     webhook_url=webhook_config["webhook_url"],
@@ -421,8 +422,12 @@ class BettaFishAdvancedMonitoringService(BettaFishMonitoringService):
             for channel in self.external_alert_channels:
                 tasks.append(channel.send_alert(alert))
             
-            # 等待所有通知发送完成
-            await asyncio.gather(*tasks, return_exceptions=True)
+            _res=await asyncio.gather(*tasks, return_exceptions=True)
+            _fails=[r for r in _res if isinstance(r, Exception) or r is not True]
+            self.last_external_alert_delivered=len(_res)-len(_fails)
+            self.last_external_alert_failed=len(_fails)
+            self.last_external_alert_error=str(_fails[0]) if _fails else None
+            if _fails: logger.error(f"external alert delivery failed {len(_fails)}/{len(_res)}: {_fails[0]}")
     
     async def _check_all_components(self):
         """检查所有组件健康状态"""
@@ -470,8 +475,11 @@ class BettaFishAdvancedMonitoringService(BettaFishMonitoringService):
         """分析指标趋势"""
         try:
             # 提取数据点
-            timestamps = [md.timestamp for md in historical_data]
-            values = [md.value for md in historical_data]
+            import math, copy as _copy
+            historical_data=_copy.deepcopy(list(historical_data))
+            _pairs=[(md.timestamp, md.value) for md in historical_data if isinstance(md.value,(int,float)) and not isinstance(md.value,bool) and math.isfinite(float(md.value))]
+            if len(_pairs)<2: return None
+            timestamps=[x[0] for x in _pairs]; values=[float(x[1]) for x in _pairs]
             
             # 计算时间序列的线性趋势
             # 将时间转换为数值（小时）
@@ -994,7 +1002,7 @@ class BettaFishAdvancedMonitoringService(BettaFishMonitoringService):
     
     def _chart_update_loop(self):
         """图表更新循环"""
-        while self._monitoring_active and not self._shutdown_event.is_set():
+        while getattr(self,'_chart_monitoring_active',False) and not self._shutdown_event.is_set():
             try:
                 # 更新所有图表
                 self._update_all_charts()
@@ -1014,6 +1022,9 @@ class BettaFishAdvancedMonitoringService(BettaFishMonitoringService):
         
         if self.chart_update_thread and self.chart_update_thread.is_alive():
             return
+        # 直接重启时清停机事件,否则新线程立即退出却报started(假启动)
+        self._shutdown_event.clear()
+        self._chart_monitoring_active = True
         
         # 初始化图表
         self._initialize_charts()
@@ -1028,13 +1039,17 @@ class BettaFishAdvancedMonitoringService(BettaFishMonitoringService):
         
         logger.info("BettaFish chart monitoring started")
     
-    def stop_chart_monitoring(self):
-        """停止图表监控"""
+    def stop_chart_monitoring(self) -> bool:
+        """停止图表监控;未确认停止返False保留引用可重试,不假报stopped"""
         if not self.chart_update_thread or not self.chart_update_thread.is_alive():
-            return
+            return True
         
+        self._chart_monitoring_active=False
         self._shutdown_event.set()
         self.chart_update_thread.join(timeout=10)
+        if self.chart_update_thread.is_alive():
+            logger.warning("BettaFish chart monitoring stop unconfirmed, thread still alive")
+            return False
         
         # 保存图表
         if self.visualization_config["enabled"]:
@@ -1046,6 +1061,7 @@ class BettaFishAdvancedMonitoringService(BettaFishMonitoringService):
                     logger.error(f"Failed to save final chart {chart_name}: {e}")
         
         logger.info("BettaFish chart monitoring stopped")
+        return True
     
     def start_monitoring(self):
         """启动性能监控"""
@@ -1055,13 +1071,11 @@ class BettaFishAdvancedMonitoringService(BettaFishMonitoringService):
         # 启动图表监控
         self.start_chart_monitoring()
     
-    def stop_monitoring(self):
-        """停止性能监控"""
-        # 停止图表监控
-        self.stop_chart_monitoring()
-        
-        # 调用父类方法
-        super().stop_monitoring()
+    def stop_monitoring(self) -> bool:
+        """停止性能监控;任一未确认返False"""
+        _chart_ok = self.stop_chart_monitoring()
+        _super = super().stop_monitoring()
+        return bool(_chart_ok) and (_super is not False)
     
     def get_performance_trends(self, component: Optional[str] = None, 
                              metric: Optional[str] = None) -> List[PerformanceTrend]:
@@ -1076,7 +1090,7 @@ class BettaFishAdvancedMonitoringService(BettaFishMonitoringService):
         if metric:
             trends = [t for t in trends if t.metric_name == metric]
         
-        return trends
+        return __import__('copy').deepcopy(trends)
     
     def get_anomaly_detection_results(self, component: Optional[str] = None, 
                                     metric: Optional[str] = None) -> List[AnomalyDetectionResult]:
@@ -1091,7 +1105,7 @@ class BettaFishAdvancedMonitoringService(BettaFishMonitoringService):
         if metric:
             results = [r for r in results if r.metric_name == metric]
         
-        return results
+        return __import__('copy').deepcopy(results)
     
     async def shutdown(self):
         """关闭监控服务"""

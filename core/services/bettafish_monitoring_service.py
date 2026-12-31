@@ -188,17 +188,19 @@ class BettaFishMonitoringService:
         self.logger.info("BettaFish performance monitoring started")
     
     def stop_monitoring(self):
-        """停止性能监控"""
+        """停止性能监控;未确认返False保留线程"""
         if not self._monitoring_active:
-            return
-        
+            return not (self._monitor_thread and self._monitor_thread.is_alive())
         self._monitoring_active = False
         self._shutdown_event.set()
-        
         if self._monitor_thread and self._monitor_thread.is_alive():
             self._monitor_thread.join(timeout=10)
-        
+            if self._monitor_thread.is_alive():
+                self.logger.warning("BettaFish监控线程仍存活,停止未确认")
+                return False
+            self._monitor_thread = None
         self.logger.info("BettaFish performance monitoring stopped")
+        return True
     
     def _monitoring_loop(self):
         """监控主循环"""
@@ -224,8 +226,7 @@ class BettaFishMonitoringService:
                 # 计算循环时间
                 loop_time = time.time() - start_time
                 sleep_time = max(0, self.monitoring_config["check_interval"] - loop_time)
-                
-                time.sleep(sleep_time)
+                self._shutdown_event.wait(timeout=sleep_time)
                 
             except Exception as e:
                 self.logger.error(f"监控循环异常: {e}")
@@ -241,6 +242,7 @@ class BettaFishMonitoringService:
             for component in components:
                 try:
                     health = self._check_component_health_sync(component)
+                    self.component_health[component] = health
                     self._record_health_metric(component, health)
                 except Exception as e:
                     self.logger.error(f"检查组件 {component} 健康状态失败: {e}")
@@ -260,6 +262,7 @@ class BettaFishMonitoringService:
             for component in components:
                 try:
                     health = await self._check_component_health(component)
+                    self.component_health[component] = health
                     self._record_health_metric(component, health)
                 except Exception as e:
                     self.logger.error(f"检查组件 {component} 健康状态失败: {e}")
@@ -334,7 +337,7 @@ class BettaFishMonitoringService:
                 health = self.component_health[component_name]
 
                 # 检查响应时间阈值
-                if "response_time" in thresholds:
+                if "response_time" in thresholds and health.response_time is not None:
                     warning_threshold = thresholds["response_time"]["warning"]
                     critical_threshold = thresholds["response_time"]["critical"]
                     if health.response_time >= critical_threshold:
@@ -371,7 +374,7 @@ class BettaFishMonitoringService:
         """同步创建性能告警（不触发异步回调/通知）"""
         try:
             alert_key = f"{component}_{metric_name}_{severity.value}"
-            alert_id = f"alert_{int(time.time())}_{hash(alert_key) % 10000}"
+            import uuid as _uuid; alert_id = f"alert_{_uuid.uuid4().hex}"
             alert = Alert(
                 alert_id=alert_id,
                 severity=severity,
@@ -405,7 +408,12 @@ class BettaFishMonitoringService:
             
             for alert_id in expired_alerts:
                 del self.active_alerts[alert_id]
-                
+            # 同步清理须一并裁history,否则过期重建致无界增长
+            self.alert_history = [
+                a for a in self.alert_history if a.timestamp > expiry_threshold]
+            if len(self.alert_history) > 5000:
+                del self.alert_history[:-5000]
+            
         except Exception as e:
             self.logger.error(f"同步清理过期告警失败: {e}")
 
@@ -624,7 +632,7 @@ class BettaFishMonitoringService:
         """
         metric = PerformanceMetric(
             name=f"{component_name}_health_status",
-            value=1.0 if health.status == ComponentStatus.HEALTHY else 0.0,
+            value={ComponentStatus.HEALTHY: 1.0, ComponentStatus.DEGRADED: 0.5}.get(health.status, 0.0),
             metric_type=MetricType.GAUGE,
             timestamp=datetime.now(),
             component=component_name,
@@ -633,6 +641,8 @@ class BettaFishMonitoringService:
         
         self._store_metric(metric)
         
+        if health.response_time is None:
+            return
         # 记录响应时间指标
         response_time_metric = PerformanceMetric(
             name=f"{component_name}_response_time",
@@ -702,19 +712,19 @@ class BettaFishMonitoringService:
             
             # 计算平均响应时间
             response_times = [health.response_time for health in self.component_health.values() 
-                            if health.response_time > 0]
-            avg_response_time = statistics.mean(response_times) if response_times else 0
+                            if health.response_time is not None and health.response_time > 0]
+            avg_response_time = statistics.mean(response_times) if response_times else None
             
             # 计算错误率
             total_requests = sum(health.success_count + health.error_count 
                                for health in self.component_health.values())
             total_errors = sum(health.error_count for health in self.component_health.values())
-            error_rate = (total_errors / total_requests * 100) if total_requests > 0 else 0
+            error_rate = (total_errors / total_requests * 100) if total_requests > 0 else None
             
             return {
                 "healthy_components": healthy_components,
                 "total_components": total_components,
-                "component_health_ratio": (healthy_components / total_components * 100) if total_components > 0 else 0,
+                "component_health_ratio": (healthy_components / total_components * 100) if total_components > 0 else None,
                 "average_response_time": avg_response_time,
                 "total_error_rate": error_rate,
                 "active_alerts": len([a for a in self.active_alerts.values() if not a.resolved])
@@ -779,7 +789,7 @@ class BettaFishMonitoringService:
             alert_key = f"{component}_{metric_name}_{severity.value}"
             
             # 创建告警
-            alert_id = f"alert_{int(time.time())}_{hash(alert_key) % 10000}"
+            import uuid as _uuid; alert_id = f"alert_{_uuid.uuid4().hex}"
             alert = Alert(
                 alert_id=alert_id,
                 severity=severity,
@@ -821,7 +831,7 @@ class BettaFishMonitoringService:
                 
                 # 检查是否在冷却期内
                 time_diff = (datetime.now() - existing_alert.timestamp).total_seconds()
-                if time_diff < (self.monitoring_config["alert_cooldown_minutes"] * 60):
+                if -60 <= time_diff < (self.monitoring_config["alert_cooldown_minutes"] * 60):  # 未来戳不抑制新告警
                     return existing_alert
         
         return None
@@ -969,6 +979,7 @@ class BettaFishMonitoringService:
         try:
             if alert_id in self.active_alerts:
                 alert = self.active_alerts[alert_id]
+                if alert.resolved or alert.acknowledged: return False
                 alert.acknowledged = True
                 alert.actions_taken.append(f"acknowledged_by_{user or 'system'}")
                 self.logger.info(f"Alert {alert_id} acknowledged by {user or 'system'}")
@@ -984,6 +995,7 @@ class BettaFishMonitoringService:
         try:
             if alert_id in self.active_alerts:
                 alert = self.active_alerts[alert_id]
+                if alert.resolved: return False
                 alert.resolved = True
                 alert.resolution_time = datetime.now()
                 if resolution_note:
@@ -1013,16 +1025,15 @@ class BettaFishMonitoringService:
         
         # 排除已解决的告警
         alerts = [alert for alert in alerts if not alert.resolved]
-        
-        return alerts
+        return __import__('copy').deepcopy(alerts)
     
     def get_component_health(self, component_name: str) -> Optional[ComponentHealth]:
         """获取组件健康状态"""
-        return self.component_health.get(component_name)
+        return __import__('copy').deepcopy(self.component_health.get(component_name))
     
     def get_all_component_health(self) -> Dict[str, ComponentHealth]:
         """获取所有组件健康状态"""
-        return self.component_health.copy()
+        return __import__('copy').deepcopy(self.component_health)
     
     def get_performance_metrics(self, component: str, metric_name: str, 
                               hours: int = 1) -> List[PerformanceMetric]:
@@ -1036,7 +1047,7 @@ class BettaFishMonitoringService:
                 if metric.timestamp > cutoff_time
             ]
             
-            return sorted(metrics, key=lambda m: m.timestamp)
+            return __import__('copy').deepcopy(sorted(metrics, key=lambda m: m.timestamp))
             
         except Exception as e:
             self.logger.error(f"Failed to get performance metrics: {e}")
@@ -1111,7 +1122,9 @@ class BettaFishMonitoringService:
             self.logger.info("Shutting down BettaFish monitoring service...")
             
             # 停止监控
-            self.stop_monitoring()
+            if self.stop_monitoring() is False:
+                self.logger.warning("监控未确认停止,保留状态不清理不报complete")
+                return False
             
             # 生成最终报告
             final_report = self.generate_performance_report()
@@ -1123,9 +1136,10 @@ class BettaFishMonitoringService:
             self.component_health.clear()
             
             self.logger.info("BettaFish monitoring service shutdown complete")
-            
+            return True
         except Exception as e:
             self.logger.error(f"Error during shutdown: {e}")
+            return False
 
 
 # 全局监控服务实例

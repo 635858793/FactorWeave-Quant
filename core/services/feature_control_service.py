@@ -9,7 +9,7 @@ import json
 from loguru import logger
 import time
 from typing import Dict, Any, List, Optional
-from dataclasses import dataclass, asdict
+from dataclasses import dataclass, asdict, replace as _dc_replace
 from enum import Enum
 import os
 
@@ -58,7 +58,9 @@ class FeatureControlService:
         self.status_change_listeners = []
         
         # 配置文件目录
-        os.makedirs(os.path.dirname(config_path), exist_ok=True)
+        _dir = os.path.dirname(config_path)
+        if _dir:
+            os.makedirs(_dir, exist_ok=True)
         
         # 加载配置
         self._load_feature_configs()
@@ -174,11 +176,17 @@ class FeatureControlService:
                     if feature_name in saved_configs:
                         saved_config_data = saved_configs[feature_name]
                         # 保持默认值，但覆盖保存的设置
-                        self.features[feature_name] = FeatureConfig(
-                            **default_config.__dict__,
+                        _cfg = saved_config_data.get("config", {})
+                        if not isinstance(_cfg, dict):
+                            _cfg = {}
+                        _lu = saved_config_data.get("last_updated", time.time())
+                        if isinstance(_lu, bool) or not isinstance(_lu, (int, float)):
+                            _lu = time.time()
+                        self.features[feature_name] = _dc_replace(
+                            default_config,
                             status=FeatureStatus(saved_config_data.get("status", default_config.status.value)),
-                            config={**default_config.config, **saved_config_data.get("config", {})},
-                            last_updated=saved_config_data.get("last_updated", time.time())
+                            config={**default_config.config, **_cfg},
+                            last_updated=float(_lu)
                         )
                     else:
                         self.features[feature_name] = default_config
@@ -202,10 +210,15 @@ class FeatureControlService:
         try:
             config_data = {}
             for name, feature in self.features.items():
-                config_data[name] = asdict(feature)
-            
-            with open(self.config_path, 'w', encoding='utf-8') as f:
+                _d = asdict(feature)
+                _d['level'] = feature.level.value
+                _d['status'] = feature.status.value
+                config_data[name] = _d
+            # 原子写:序列化失败不得截断原配置
+            _tmp = f"{self.config_path}.{os.getpid()}.tmp"
+            with open(_tmp, 'w', encoding='utf-8') as f:
                 json.dump(config_data, f, indent=2, ensure_ascii=False)
+            os.replace(_tmp, self.config_path)
             return True
 
         except Exception as e:
@@ -313,11 +326,11 @@ class FeatureControlService:
     
     def get_feature_config(self, feature_name: str) -> Optional[FeatureConfig]:
         """获取功能配置"""
-        return self.features.get(feature_name)
+        return __import__('copy').deepcopy(self.features.get(feature_name))
     
     def get_all_features(self) -> Dict[str, FeatureConfig]:
         """获取所有功能配置"""
-        return self.features.copy()
+        return __import__('copy').deepcopy(self.features)
     
     def get_enabled_features(self) -> List[str]:
         """获取已启用的功能列表"""
@@ -373,24 +386,24 @@ class FeatureControlService:
         
         feature = self.features[feature_name]
         old_config = feature.config.copy()
-        
-        # 更新配置
+        old_updated = feature.last_updated
         feature.config.update(config_updates)
         feature.last_updated = time.time()
-        
-        # 保存配置
-        return self._save_feature_configs()
-        
-        # 检查是否需要重启
+        if not self._save_feature_configs():
+            # 迭代71: 保存失败回滚内存,不假生效重启回退
+            feature.config = old_config
+            feature.last_updated = old_updated
+            self.logger.error(f"Feature {feature_name} config save failed, rolled back")
+            return False
         if feature.require_restart:
             self.logger.info(f"Feature {feature_name} config updated, restart required")
-        
         self.logger.info(f"Feature {feature_name} config updated by {user_id or 'system'}")
         return True
     
     def register_status_change_listener(self, listener_func):
         """注册状态变更监听器"""
-        self.status_change_listeners.append(listener_func)
+        if listener_func not in self.status_change_listeners and len(self.status_change_listeners) < 128:
+            self.status_change_listeners.append(listener_func)
     
     def _notify_status_change(self, feature_name: str, old_status: FeatureStatus, 
                             new_status: FeatureStatus, user_id: str = None):
@@ -418,26 +431,30 @@ class FeatureControlService:
     
     def reset_to_defaults(self, feature_name: str = None, user_id: str = None):
         """重置为默认配置"""
+        _snapshot = {n: (f.status, f.last_updated) for n, f in self.features.items()}
         if feature_name:
-            # 重置单个功能
             if feature_name in self.features:
                 feature = self.features[feature_name]
                 feature.status = FeatureStatus.ENABLED if feature.enabled_by_default else FeatureStatus.DISABLED
                 feature.last_updated = time.time()
                 self.logger.info(f"Feature {feature_name} reset to defaults by {user_id or 'system'}")
         else:
-            # 重置所有功能
             for name, feature in self.features.items():
                 feature.status = FeatureStatus.ENABLED if feature.enabled_by_default else FeatureStatus.DISABLED
                 feature.last_updated = time.time()
             self.logger.info(f"All features reset to defaults by {user_id or 'system'}")
-        
-        # 保存配置
-        return self._save_feature_configs()
+        if not self._save_feature_configs():
+            # 保存失败回滚内存,禁用不在内存复活
+            for n, (st, lu) in _snapshot.items():
+                if n in self.features:
+                    self.features[n].status = st; self.features[n].last_updated = lu
+            self.logger.error("Feature reset保存失败已回滚")
+            return False
+        return True
     
     def get_user_preferences(self, user_id: str) -> Dict[str, Any]:
         """获取用户偏好设置"""
-        return self.user_overrides.get(user_id, {})
+        return __import__('copy').deepcopy(self.user_overrides.get(user_id, {}))
     
     def set_user_preferences(self, user_id: str, preferences: Dict[str, Any]):
         """设置用户偏好"""

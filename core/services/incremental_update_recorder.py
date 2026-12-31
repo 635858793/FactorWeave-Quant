@@ -211,11 +211,12 @@ class IncrementalUpdateRecorder:
             task_id=task_id,
             task_name=task_name,
             update_type=update_type,
-            symbols=symbols,
+            symbols=list(symbols or []),
             date_range=date_range,
             strategy=strategy,
             status=UpdateStatus.PENDING,
-            created_at=datetime.now()
+            created_at=datetime.now(),
+            total_symbols=len(symbols or [])
         )
 
         self._active_tasks[task_id] = task
@@ -251,6 +252,9 @@ class IncrementalUpdateRecorder:
             return False
 
         task = self._active_tasks[task_id]
+        if task.status not in (UpdateStatus.PENDING, UpdateStatus.PAUSED):
+            logger.error(f"start_task状态非法: {task_id} {task.status}")
+            return False
         task.status = UpdateStatus.RUNNING
         task.started_at = datetime.now()
 
@@ -298,8 +302,19 @@ class IncrementalUpdateRecorder:
         if task_id not in self._active_tasks:
             logger.error(f"Task not found: {task_id}")
             return False
-
         task = self._active_tasks[task_id]
+        if task.status not in (UpdateStatus.RUNNING, UpdateStatus.PAUSED):
+            logger.error(f"update_task_progress状态非法: {task_id} {task.status}")
+            return False
+        import math as _m
+        for _v in (completed_symbols,success_symbols,failed_symbols,skipped_symbols,actual_records):
+            if isinstance(_v,bool) or not isinstance(_v,int) or _v < 0:
+                return False
+        if isinstance(progress,bool) or not isinstance(progress,(int,float)) or not _m.isfinite(progress) or not (0 <= progress <= 100):
+            return False
+        _total=int(getattr(task,'total_symbols',0) or len(task.symbols or []))
+        if _total and (completed_symbols>_total or success_symbols+failed_symbols+skipped_symbols>_total):
+            return False
         task.completed_symbols = completed_symbols
         task.success_symbols = success_symbols
         task.failed_symbols = failed_symbols
@@ -345,10 +360,26 @@ class IncrementalUpdateRecorder:
             return False
 
         task = self._active_tasks[task_id]
+        if task.status != UpdateStatus.RUNNING:
+            # PENDING/PAUSED/终态不得直接COMPLETED(终态覆盖/未启动假完成)
+            logger.error(f"complete_task状态非法: {task_id} {task.status}")
+            return False
+        _total = int(getattr(task, 'total_symbols', 0) or len(task.symbols or []))
+        _accounted = int(getattr(task,'success_symbols',0) or 0) + int(getattr(task,'skipped_symbols',0) or 0)
+        if _total > 0 and _accounted < _total and not getattr(task, 'failed_symbols', 0):
+            logger.error(f"complete_task覆盖不足: {_accounted}/{_total} 不得COMPLETED")
+            task.status = UpdateStatus.PARTIAL if _accounted else UpdateStatus.FAILED
+            task.completed_at = datetime.now()
+            task.progress = (_accounted / _total * 100.0) if _total else 0.0
+            self._save_active_task(task)
+            self._save_to_history(task, execution_time)
+            del self._active_tasks[task_id]
+            return False
         if getattr(task, 'failed_symbols', 0):
             logger.error(f"complete_task拒绝: failed_symbols={task.failed_symbols} 不得COMPLETED")
             task.status = UpdateStatus.FAILED if not getattr(task, 'success_symbols', 0) else UpdateStatus.PARTIAL if hasattr(UpdateStatus, 'PARTIAL') else UpdateStatus.FAILED
             task.completed_at = datetime.now()
+            self._save_active_task(task)  # 终态落active表,不停留RUNNING
             self._save_to_history(task, execution_time)
             del self._active_tasks[task_id]
             return False
@@ -358,7 +389,7 @@ class IncrementalUpdateRecorder:
         task.actual_records = new_records_count
         task.progress = 100.0
 
-        # Move from active tasks to history
+        self._save_active_task(task)
         self._save_to_history(task, execution_time)
         del self._active_tasks[task_id]
 
@@ -395,13 +426,16 @@ class IncrementalUpdateRecorder:
             return False
 
         task = self._active_tasks[task_id]
+        if task.status in (UpdateStatus.COMPLETED, UpdateStatus.PARTIAL,
+                           UpdateStatus.FAILED, UpdateStatus.CANCELLED):
+            logger.error(f"fail_task终态不可覆盖: {task_id} {task.status}")
+            return False
         task.status = UpdateStatus.FAILED
         task.completed_at = datetime.now()
-        task.progress = 100.0
         task.error_messages["general"] = error_message
 
-        # Move from active tasks to history
         execution_time = (task.completed_at - task.created_at).total_seconds() if task.completed_at else 0
+        self._save_active_task(task)
         self._save_to_history(task, execution_time)
         del self._active_tasks[task_id]
 
@@ -411,7 +445,7 @@ class IncrementalUpdateRecorder:
             task_name=task.task_name,
             update_type=task.update_type.value,
             action="failed",
-            progress=100.0,
+            progress=task.progress,
             error_message=error_message
         ))
 
@@ -433,6 +467,9 @@ class IncrementalUpdateRecorder:
             return False
 
         task = self._active_tasks[task_id]
+        if task.status != UpdateStatus.RUNNING:
+            logger.error(f"pause_task状态非法: {task_id} {task.status}")
+            return False
         task.status = UpdateStatus.PAUSED
 
         self._save_active_task(task)
@@ -459,7 +496,9 @@ class IncrementalUpdateRecorder:
         Returns:
             UpdateTask object or None if not found
         """
-        return self._active_tasks.get(task_id)
+        import copy as _copy
+        _t = self._active_tasks.get(task_id)
+        return _copy.deepcopy(_t) if _t is not None else None
 
     def get_all_active_tasks(self) -> List[UpdateTask]:
         """
@@ -468,7 +507,8 @@ class IncrementalUpdateRecorder:
         Returns:
             List of active UpdateTask objects
         """
-        return list(self._active_tasks.values())
+        import copy as _copy
+        return _copy.deepcopy(list(self._active_tasks.values()))
 
     def get_task_history(
         self,
@@ -490,8 +530,10 @@ class IncrementalUpdateRecorder:
             List of UpdateHistoryItem objects
         """
         query = """
-        SELECT * FROM incremental_update_history
-        WHERE 1=1
+        SELECT id, task_id, task_name, update_type, symbols, date_range, result,
+               new_records_count, success_count, failed_count, skipped_count,
+               error_messages, execution_time, created_at, updated_at
+        FROM incremental_update_history WHERE 1=1
         """
 
         params = []
@@ -516,19 +558,19 @@ class IncrementalUpdateRecorder:
 
         history_items = []
         for row in results:
+            _status = 'unknown'
+            try:
+                _res = ast.literal_eval(row[6]) if isinstance(row[6],str) else {}
+                if isinstance(_res,dict): _status = str(_res.get('status') or 'unknown')
+            except Exception: pass
+            _created = row[13]
+            if isinstance(_created,str): _created = datetime.fromisoformat(_created)
             history_item = UpdateHistoryItem(
-                id=row[0],
-                task_name=row[2],
-                update_type=row[3],
+                id=row[0], task_name=row[2], update_type=row[3],
                 symbols_count=len(ast.literal_eval(row[4])),
-                success_count=row[7],
-                failed_count=row[8],
-                skipped_count=row[9],
-                new_records_count=row[6],
-                execution_time=row[11],
-                created_at=datetime.fromisoformat(row[12]),
-                status="completed"
-            )
+                success_count=row[8], failed_count=row[9], skipped_count=row[10],
+                new_records_count=row[7], execution_time=row[12],
+                created_at=_created, status=_status)
             history_items.append(history_item)
 
         return history_items
@@ -614,7 +656,8 @@ class IncrementalUpdateRecorder:
         Returns:
             List of UpdateTask objects
         """
-        return [task for task in self._active_tasks.values() if task.status == status]
+        import copy as _c
+        return _c.deepcopy([t for t in self._active_tasks.values() if t.status == status])
 
     def delete_update_record(self, task_id: str) -> bool:
         """按 task_id 删除历史与活动记录,返回是否真删到行"""
@@ -628,6 +671,8 @@ class IncrementalUpdateRecorder:
                     conn.execute(f"DELETE FROM {table} WHERE task_id = ?", (task_id,))
                     deleted += int(before)
             conn.commit()
+        if self._active_tasks.pop(task_id, None) is not None:
+            deleted += 1  # 内存同步删,防下次save复活
         return deleted > 0
 
     def clean_old_tasks(self, days: int = 30) -> int:
@@ -709,14 +754,15 @@ class IncrementalUpdateRecorder:
         date_range_json = str(task.date_range)
         result_json = str({
             'completed_symbols': task.completed_symbols,
-            'actual_records': task.actual_records
+            'actual_records': task.actual_records,
+            'status': task.status.value if hasattr(task.status,'value') else str(task.status)
         })
         error_messages_json = str(task.error_messages)
 
         with self.db_manager.get_connection(self.db_path) as conn:
             conn.execute(query, (
                 task.task_id, task.task_name, task.update_type.value, symbols_json,
-                date_range_json, result_json, task.new_records_count,
+                date_range_json, result_json, int(getattr(task, 'new_records_count', task.actual_records) or 0),
                 task.success_symbols, task.failed_symbols, task.skipped_symbols,
                 error_messages_json, execution_time, task.created_at, datetime.now()
             ))

@@ -53,14 +53,16 @@ class AlertMessage:
             "message": self.message,
             "source": self.source,
             "timestamp": self.timestamp.isoformat(),
-            "metadata": self.metadata,
+            "metadata": __import__("copy").deepcopy(self.metadata),
             "is_resolved": self.is_resolved,
             "resolution_time": self.resolution_time.isoformat() if self.resolution_time else None
         }
 
     def get_fingerprint(self) -> str:
         """获取告警指纹用于去重"""
-        content = f"{self.category}:{self.message}:{self.source}"
+        _md=self.metadata or {}
+        _key={k:_md.get(k) for k in ('symbol','account_id','rule_id','stock_code') if k in _md}
+        content = f"{self.level.value}:{self.category}:{self.message}:{self.source}:{sorted(_key.items())}" 
         return hashlib.md5(content.encode(), usedforsecurity=False).hexdigest()
 
 
@@ -103,6 +105,12 @@ class AlertDeduplicationService:
             config: 去重配置
         """
         self.config = config or DeduplicationConfig()
+        import math as _m
+        if isinstance(self.config.time_window_minutes,bool) or not isinstance(self.config.time_window_minutes,(int,float)) or not _m.isfinite(self.config.time_window_minutes) or self.config.time_window_minutes<=0: raise ValueError('time_window_minutes须正数')
+        if isinstance(self.config.max_duplicates,bool) or not isinstance(self.config.max_duplicates,int) or self.config.max_duplicates<1: raise ValueError('max_duplicates须>=1')
+        for _lv,_w in (self.config.level_weights or {}).items():
+            if isinstance(_w,bool) or not isinstance(_w,(int,float)) or not _m.isfinite(_w) or not (0<=_w<=1): raise ValueError('level_weights须有限[0,1]')
+        self._disposed=False
         self.logger = logger.bind(module="AlertDeduplicationService")
 
         # 告警存储
@@ -142,6 +150,7 @@ class AlertDeduplicationService:
             AlertMessage: 如果是新告警则返回告警对象，如果被去重则返回None
         """
         with self._lock:
+            if getattr(self,'_disposed',False): raise RuntimeError('告警去重服务已dispose拒绝复活')
             # 创建告警消息
             alert_id = self._generate_alert_id(level, category, message, source)
             alert = AlertMessage(
@@ -150,7 +159,7 @@ class AlertDeduplicationService:
                 category=category,
                 message=message,
                 source=source,
-                metadata=metadata or {}
+                metadata=__import__('copy').deepcopy(metadata) if metadata else {}
             )
 
             # 检查是否需要去重
@@ -168,7 +177,7 @@ class AlertDeduplicationService:
             self._dedup_stats["active_alerts"] += 1
 
             self.logger.info(f"新告警: {alert.level.value} - {alert.category} - {alert.message}")
-            return alert
+            return __import__('copy').deepcopy(alert)
 
     def resolve_alert(self, alert_id: str) -> bool:
         """
@@ -183,6 +192,7 @@ class AlertDeduplicationService:
         with self._lock:
             if alert_id in self._alerts:
                 alert = self._alerts[alert_id]
+                if alert.is_resolved: return False
                 alert.is_resolved = True
                 alert.resolution_time = datetime.now()
 
@@ -215,7 +225,7 @@ class AlertDeduplicationService:
             if category:
                 alerts = [alert for alert in alerts if alert.category == category]
 
-            return sorted(alerts, key=lambda x: x.timestamp, reverse=True)
+            return __import__('copy').deepcopy(sorted(alerts, key=lambda x: x.timestamp, reverse=True))
 
     def get_alert_history(self, hours: int = 24) -> List[AlertMessage]:
         """
@@ -227,13 +237,16 @@ class AlertDeduplicationService:
         Returns:
             List[AlertMessage]: 历史告警列表
         """
+        import math as _m
+        if isinstance(hours,bool) or not isinstance(hours,(int,float)) or not _m.isfinite(hours) or hours < 0:
+            raise ValueError(f'hours非法: {hours!r}')
         cutoff_time = datetime.now() - timedelta(hours=hours)
 
         with self._lock:
             history = [alert for alert in self._alert_history
                        if alert.timestamp >= cutoff_time]
 
-            return sorted(history, key=lambda x: x.timestamp, reverse=True)
+            return __import__('copy').deepcopy(sorted(history, key=lambda x: x.timestamp, reverse=True))
 
     def get_statistics(self) -> Dict[str, Any]:
         """
@@ -318,7 +331,7 @@ class AlertDeduplicationService:
         # 低级别告警更容易被去重
         fingerprint = alert.get_fingerprint()
         level_weight = self.config.level_weights.get(alert.level, 0.5)
-        max_allowed = int(self.config.max_duplicates * level_weight)
+        max_allowed = max(1,int(self.config.max_duplicates * level_weight))
 
         similar_count = sum(1 for existing_alert in self._alerts.values()
                             if (existing_alert.get_fingerprint() == fingerprint and
@@ -341,7 +354,9 @@ class AlertDeduplicationService:
     def _start_cleanup_timer(self) -> None:
         """启动清理定时器"""
         def cleanup():
+            if getattr(self,'_disposed',False): return
             self._cleanup_expired_alerts()
+            if getattr(self,'_disposed',False): return
             # 重新设置定时器
             self._cleanup_timer = threading.Timer(300, cleanup)  # 5分钟清理一次
             self._cleanup_timer.daemon = True
@@ -357,18 +372,33 @@ class AlertDeduplicationService:
             cutoff_time = datetime.now() - timedelta(hours=24)
             expired_ids = []
 
+            _unresolved_cutoff=datetime.now()-timedelta(days=7)
             for alert_id, alert in self._alerts.items():
-                if alert.timestamp < cutoff_time and alert.is_resolved:
+                if (alert.timestamp < cutoff_time and alert.is_resolved) or alert.timestamp < _unresolved_cutoff:
                     expired_ids.append(alert_id)
 
             for alert_id in expired_ids:
-                del self._alerts[alert_id]
+                _a = self._alerts.pop(alert_id)
+                if _a.is_resolved:
+                    self._dedup_stats["resolved_alerts"] = max(0,self._dedup_stats["resolved_alerts"]-1)
+                else:
+                    self._dedup_stats["active_alerts"] = max(0,self._dedup_stats["active_alerts"]-1)
+            _hist_cut = datetime.now() - timedelta(days=7)
+            from collections import deque as _dq
+            self._alert_history = _dq((a for a in self._alert_history if a.timestamp >= _hist_cut), maxlen=10000)
+            while len(self._alerts) > 10000:
+                _old = min(self._alerts.values(), key=lambda a: a.timestamp)
+                if self._alerts.pop(_old.id, None) is None:
+                    break  # 无进展保护防持锁死循环 (迭代112)
+                _k = "resolved_alerts" if _old.is_resolved else "active_alerts"
+                self._dedup_stats[_k] = max(0, self._dedup_stats[_k]-1)
 
             if expired_ids:
                 self.logger.info(f"清理了 {len(expired_ids)} 个过期告警")
 
     def dispose(self) -> None:
         """清理资源"""
+        self._disposed=True
         if self._cleanup_timer:
             self._cleanup_timer.cancel()
 
@@ -391,9 +421,10 @@ def get_alert_deduplication_service(config: DeduplicationConfig = None) -> Alert
     """
     global _alert_deduplication_service
 
-    if _alert_deduplication_service is None:
+    if _alert_deduplication_service is None or getattr(_alert_deduplication_service,'_disposed',False):
         _alert_deduplication_service = AlertDeduplicationService(config)
-
+    elif config is not None and config is not _alert_deduplication_service.config:
+        raise ValueError('告警去重服务已初始化,新config不一致拒绝静默忽略')
     return _alert_deduplication_service
 
 

@@ -37,6 +37,7 @@ class FeatureEngineer:
         self.config = config or {}
         self.selected_features: List[str] = []
         self.feature_importance: Dict[str, float] = {}
+        self.last_selection_error = None
         
         self._momentum_features = [
             'rsi', 'momentum', 'roc', 'stochastic_k', 'stochastic_d',
@@ -344,14 +345,17 @@ class FeatureEngineer:
         键名/口径与原内嵌实现一致。
         """
         features: Dict[str, float] = {}
+        _missing = []
         if price_data is None or len(price_data) == 0 or 'close' not in price_data.columns:
+            self.last_missing_features = ['all']
             return features
         close = price_data['close'].astype(float)
         current_price = float(close.iloc[-1])
         for window in (5, 10, 20, 60):
             sma = close.rolling(window=window).mean()
             last = float(sma.iloc[-1]) if len(sma) else float('nan')
-            features[f'price_sma{window}_ratio'] = current_price / last if last == last and last != 0 else 1.0
+            features[f'price_sma{window}_ratio'] = current_price / last if last == last and last != 0 else float('nan')
+            if not (last == last and last != 0): _missing.append(f'price_sma{window}_ratio')
         rsi = self._calculate_rsi(close, 14)
         if len(rsi) and rsi.iloc[-1] == rsi.iloc[-1]:
             features['rsi_14'] = float(rsi.iloc[-1])
@@ -360,23 +364,31 @@ class FeatureEngineer:
             signal_line = macd_line.ewm(span=9).mean()
             features['macd_signal'] = 1.0 if macd_line.iloc[-1] > signal_line.iloc[-1] else 0.0
         else:
-            features['macd_signal'] = 0.0
+            features['macd_signal'] = float('nan'); _missing.append('macd_signal')
         for window in (5, 10, 20):
             mom = close.pct_change(window)
-            features[f'momentum_{window}d'] = float(mom.iloc[-1]) if len(mom) and mom.iloc[-1] == mom.iloc[-1] else 0.0
+            features[f'momentum_{window}d'] = float(mom.iloc[-1]) if len(mom) and mom.iloc[-1] == mom.iloc[-1] else float('nan')
+            if not (len(mom) and mom.iloc[-1] == mom.iloc[-1]): _missing.append(f'momentum_{window}d')
         returns = close.pct_change().dropna()
         for window in (20, 60):
             vol = returns.tail(window).std() * np.sqrt(252)
-            features[f'volatility_{window}d'] = float(vol) if vol == vol else 0.0
+            features[f'volatility_{window}d'] = float(vol) if vol == vol else float('nan')
+            if vol != vol: _missing.append(f'volatility_{window}d')
         if 'volume' in price_data.columns:
             volume_sma_20 = price_data['volume'].astype(float).rolling(window=20).mean()
             last = float(volume_sma_20.iloc[-1]) if len(volume_sma_20) else float('nan')
             current_volume = float(price_data['volume'].iloc[-1])
-            features['volume_ratio'] = current_volume / last if last == last and last != 0 else 1.0
+            features['volume_ratio'] = current_volume / last if last == last and last != 0 else float('nan')
+            if not (last == last and last != 0): _missing.append('volume_ratio')
+        if len(price_data) < 20:
+            features['price_position'] = float('nan'); _missing.append('price_position')
         if len(price_data) >= 20:
             recent_high = float(close.tail(20).max())
             recent_low = float(close.tail(20).min())
-            features['price_position'] = (current_price - recent_low) / (recent_high - recent_low) if recent_high > recent_low else 0.5
+            features['price_position'] = (current_price - recent_low) / (recent_high - recent_low) if recent_high > recent_low else float('nan')
+            if not recent_high > recent_low: _missing.append('price_position')
+        self.last_missing_features = _missing
+        self.last_feature_degraded = bool(_missing)
         return features
 
     def select_features(
@@ -407,8 +419,11 @@ class FeatureEngineer:
         elif method == "mutual_info":
             selected = self._select_by_mutual_info(X, y, n_features)
         else:
-            logger.warning(f"未知特征选择方法: {method}，返回所有特征")
-            selected = list(X.columns)
+            # 未知方法不得以全特征冒充选择成功
+            self.selected_features = []
+            self.last_selection_error = f'unknown_method:{method}'
+            raise ValueError(f"未知特征选择方法: {method}")
+        self.last_selection_error = None
         
         self.selected_features = selected
         logger.info(f"特征选择完成，选中 {len(selected)} 个特征")
@@ -420,6 +435,7 @@ class FeatureEngineer:
         
         try:
             rf = RandomForestClassifier(n_estimators=100, random_state=42, n_jobs=-1)
+            self.last_fillna_cells = int(X.isna().sum().sum())
             rf.fit(X.fillna(0), y)
             
             importances = pd.Series(rf.feature_importances_, index=X.columns)
@@ -429,12 +445,19 @@ class FeatureEngineer:
             
             return list(importances.head(n).index)
         except Exception as e:
-            logger.warning(f"特征重要性计算失败: {e}")
-            return list(X.columns[:n])
+            # 失败不得以前n列冒充重要性选中
+            self.selected_features = []; self.feature_importance = {}
+            self.last_selection_error = str(e)
+            raise RuntimeError(f"特征重要性计算失败: {e}") from e
     
     def _select_by_correlation(self, X: pd.DataFrame, y: pd.Series, n: int) -> List[str]:
         """基于与目标相关性选择"""
-        correlations = X.corrwith(y).abs().sort_values(ascending=False)
+        correlations = X.corrwith(y).abs()
+        correlations = correlations[np.isfinite(correlations)].sort_values(ascending=False)
+        if correlations.empty:
+            self.selected_features = []; self.feature_importance = {}
+            self.last_selection_error = 'no_finite_correlation'
+            raise RuntimeError("特征相关性无有限值,拒绝冒充选中")
         self.feature_importance = correlations.to_dict()
         return list(correlations.head(n).index)
     
@@ -443,13 +466,15 @@ class FeatureEngineer:
         from sklearn.feature_selection import mutual_info_classif
         
         try:
+            self.last_fillna_cells = int(X.isna().sum().sum())
             mi_scores = mutual_info_classif(X.fillna(0), y, random_state=42)
             mi_series = pd.Series(mi_scores, index=X.columns).sort_values(ascending=False)
             self.feature_importance = mi_series.to_dict()
             return list(mi_series.head(n).index)
         except Exception as e:
-            logger.warning(f"互信息计算失败: {e}")
-            return list(X.columns[:n])
+            self.selected_features = []; self.feature_importance = {}
+            self.last_selection_error = str(e)
+            raise RuntimeError(f"互信息计算失败: {e}") from e
     
     def get_feature_names(self, feature_types: Optional[List[FeatureType]] = None) -> List[str]:
         """获取所有可用特征名"""

@@ -270,7 +270,8 @@ class CloudSyncManager:
 
     def add_sync_callback(self, callback: Callable):
         """添加同步回调"""
-        self.sync_callbacks.append(callback)
+        if callback not in self.sync_callbacks and len(self.sync_callbacks) < 128:
+            self.sync_callbacks.append(callback)
 
     def start_sync(self) -> bool:
         """启动自动同步;旧线程未真停时拒绝启动,防双循环。"""
@@ -322,8 +323,8 @@ class CloudSyncManager:
         if not self.last_sync_time:
             return True
 
-        elapsed = datetime.now() - self.last_sync_time
-        return elapsed.total_seconds() >= self.config.sync_interval
+        elapsed = (datetime.now() - self.last_sync_time).total_seconds()
+        return elapsed < -60 or elapsed >= self.config.sync_interval  # 未来戳立即到期
 
     def _auto_sync(self):
         """自动同步"""
@@ -524,7 +525,7 @@ class CloudSyncManager:
         if not isinstance(payload, dict) or not payload:
             raise ValueError("submit_upload_task 需要非空真实 payload")
         task = SyncTask(
-            task_id=f"upload_{resource_type}_{resource_id}_{int(time.time())}",
+            task_id=f"upload_{resource_type}_{resource_id}_{__import__('uuid').uuid4().hex[:12]}",
             task_type="upload",
             resource_type=resource_type,
             resource_id=resource_id,
@@ -538,7 +539,7 @@ class CloudSyncManager:
     def submit_download_task(self, resource_type: str, resource_id: str = "all") -> str:
         """提交下载任务"""
         task = SyncTask(
-            task_id=f"download_{resource_type}_{resource_id}_{int(time.time())}",
+            task_id=f"download_{resource_type}_{resource_id}_{__import__('uuid').uuid4().hex[:12]}",
             task_type="download",
             resource_type=resource_type,
             resource_id=resource_id

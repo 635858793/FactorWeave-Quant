@@ -93,11 +93,15 @@ class RuleCondition:
                 return float(current_value) >= float(self.threshold_value)
             elif self.operator == "<=":
                 return float(current_value) <= float(self.threshold_value)
-            elif self.operator == "==":
-                return current_value == self.threshold_value
-            elif self.operator == "!=":
-                return current_value != self.threshold_value
+            elif self.operator in ("==", "!="):
+                import math as _m2
+                try:
+                    _a,_b=float(current_value),float(self.threshold_value)
+                    if not (_m2.isfinite(_a) and _m2.isfinite(_b)): return None
+                except (TypeError,ValueError): pass
+                return (current_value == self.threshold_value) if self.operator=="==" else (current_value != self.threshold_value)
             elif self.operator == "contains":
+                if not str(self.threshold_value): return None
                 return str(self.threshold_value) in str(current_value)
             elif self.operator == "matches":
                 return bool(re.match(str(self.threshold_value), str(current_value)))
@@ -112,7 +116,20 @@ class RuleCondition:
             return None
 
         try:
-            values = [float(v) for v in historical_values] + [float(current_value)]
+            # 引擎历史带时间戳且已含当前值(迭代102: 此前再append当前值
+            # 尾部两点相等,increasing/decreasing恒不触发);按窗口截取
+            if historical_values and isinstance(historical_values[-1], (tuple, list)) \
+                    and len(historical_values[-1]) == 2:
+                from datetime import datetime as _dt, timedelta as _td
+                _now = historical_values[-1][0]
+                _win = _td(minutes=max(0, int(self.time_window_minutes or 0)))
+                _vals = [v for ts, v in historical_values
+                         if isinstance(ts, _dt) and _now - _win <= ts <= _now]
+                if len(_vals) < 2:
+                    return None
+                values = [float(v) for v in _vals]
+            else:
+                values = [float(v) for v in historical_values] + [float(current_value)]
             import math as _math
             if not all(_math.isfinite(v) for v in values):
                 return None
@@ -123,6 +140,7 @@ class RuleCondition:
                 return all(a > b for a, b in zip(values, values[1:]))
             elif self.operator == "stable":
                 threshold = float(self.threshold_value)
+                if not _math.isfinite(threshold) or threshold < 0: return None
                 return all(abs(a - b) <= threshold for a, b in zip(values, values[1:]))
             else:
                 return None
@@ -137,12 +155,11 @@ class RuleCondition:
 
             if self.operator == "regex":
                 return bool(re.search(pattern, value))
-            elif self.operator == "contains_all":
-                keywords = pattern.split(",")
-                return all(keyword.strip() in value for keyword in keywords)
-            elif self.operator == "contains_any":
-                keywords = pattern.split(",")
-                return any(keyword.strip() in value for keyword in keywords)
+            elif self.operator in ("contains_all","contains_any"):
+                keywords = [k.strip() for k in pattern.split(",") if k.strip()]
+                if not keywords: return None
+                return (all(k in value for k in keywords) if self.operator=="contains_all"
+                        else any(k in value for k in keywords))
             else:
                 return None
         except Exception:
@@ -285,10 +302,14 @@ class RuleAction:
     def _format_message(self, alert_context: Dict[str, Any]) -> str:
         """格式化消息"""
         if not self.template:
-            return json.dumps(alert_context, ensure_ascii=False, indent=2)
-
+            return json.dumps(alert_context, ensure_ascii=False, indent=2,
+                              default=str)
         try:
-            return self.template.format(**alert_context)
+            _ns = dict(alert_context)
+            if isinstance(_ns.get('metrics'), dict):
+                for _k, _v in _ns['metrics'].items():
+                    _ns.setdefault(_k, _v)
+            return self.template.format(**_ns)
         except KeyError as e:
             logger.warning(f"模板格式化失败，缺少参数: {e}")
             return str(alert_context)
@@ -319,15 +340,29 @@ class AlertRule:
 
     def should_execute(self) -> bool:
         """判断是否应该执行规则"""
-        if not self.enabled:
+        from core.bool_parsing import strict_bool as _sb
+        try:
+            if not _sb(self.enabled): return False
+        except Exception:
             return False
+        import math as _m
+        if (isinstance(self.cooldown_minutes,bool) or not isinstance(self.cooldown_minutes,(int,float))
+                or not _m.isfinite(self.cooldown_minutes) or self.cooldown_minutes < 0
+                or isinstance(self.max_executions_per_hour,bool)
+                or not isinstance(self.max_executions_per_hour,(int,float))
+                or not _m.isfinite(self.max_executions_per_hour)
+                or self.max_executions_per_hour <= 0):
+            return False  # NaN/非法冷却上限不等于无冷却无上限
 
         now = datetime.now()
 
         # 检查冷却时间
-        if (self.last_execution and
-                now - self.last_execution < timedelta(minutes=self.cooldown_minutes)):
-            return False
+        if self.last_execution:
+            _age=(now-self.last_execution).total_seconds()
+            if _age < -60:
+                self.last_execution=None  # 未来时间按过期,不抑制告警
+            elif _age < self.cooldown_minutes*60:
+                return False
 
         # 检查每小时执行次数限制
         current_hour = now.hour
@@ -409,9 +444,15 @@ class AlertRule:
             except Exception as e:
                 logger.error(f"动作执行失败: {e}")
 
-        # 标记已执行
+        if success_count == 0:
+            # 全失败不标记已执行(不进冷却抑制重试),不报已触发
+            self.last_action_error = (
+                f'all_{len(self.actions)}_actions_failed')
+            logger.error(f"规则 {self.name} 告警动作全失败,不进冷却可重试")
+            return False
+        self.last_action_error = None
+        self.last_execution_degraded = success_count < len(self.actions)
         self.mark_executed()
-
         logger.info(f"规则 {self.name} 触发告警，执行了 {success_count}/{len(self.actions)} 个动作")
         return True
 
@@ -441,10 +482,14 @@ class AlertRuleEngine:
         # 监控状态
         self._monitoring = False
         self._monitor_task = None
+        self._monitor_thread = None
+        self._monitor_event_loop = None
         self._monitor_interval = 60  # 秒
 
         # 指标数据缓存
         self._metrics_cache: Dict[str, Any] = {}
+        self._metrics_ts: Dict[str, Any] = {}
+        self.metrics_max_age_seconds = 300
         self._historical_cache: Dict[str, List[Any]] = {}
         self._cache_lock = threading.RLock()
 
@@ -469,6 +514,22 @@ class AlertRuleEngine:
         Returns:
             bool: 添加是否成功
         """
+        if not getattr(rule, 'conditions', None) or not getattr(rule, 'actions', None):
+            self.logger.error(f"空条件/空动作规则拒绝添加: {getattr(rule,'rule_id',None)}")
+            return False
+        rule = __import__('copy').deepcopy(rule)
+        from core.bool_parsing import strict_bool as _sb3
+        import math as _m3
+        try: rule.enabled = _sb3(rule.enabled)
+        except Exception: return False
+        if (not isinstance(rule.cooldown_minutes,(int,float)) or isinstance(rule.cooldown_minutes,bool)
+                or not _m3.isfinite(rule.cooldown_minutes) or rule.cooldown_minutes < 0
+                or not isinstance(rule.max_executions_per_hour,(int,float))
+                or isinstance(rule.max_executions_per_hour,bool)
+                or not _m3.isfinite(rule.max_executions_per_hour)
+                or rule.max_executions_per_hour <= 0):
+            self.logger.error(f"规则冷却/上限非法拒绝添加: {rule.rule_id}")
+            return False
         with self._rule_lock:
             if rule.rule_id in self._rules:
                 self.logger.warning(f"规则 {rule.rule_id} 已存在，将被覆盖")
@@ -509,7 +570,8 @@ class AlertRuleEngine:
             Optional[AlertRule]: 规则对象
         """
         with self._rule_lock:
-            return self._rules.get(rule_id)
+            _r=self._rules.get(rule_id)
+            return __import__('copy').deepcopy(_r) if _r is not None else None
 
     def list_rules(self, enabled_only: bool = False) -> List[AlertRule]:
         """
@@ -527,7 +589,7 @@ class AlertRuleEngine:
             if enabled_only:
                 rules = [rule for rule in rules if rule.enabled]
 
-            return sorted(rules, key=lambda x: x.created_at, reverse=True)
+            return __import__('copy').deepcopy(sorted(rules, key=lambda x: x.created_at, reverse=True))
 
     def update_metrics(self, metrics: Dict[str, Any]) -> None:
         """
@@ -537,15 +599,23 @@ class AlertRuleEngine:
             metrics: 指标数据
         """
         with self._cache_lock:
-            # 更新当前指标
-            self._metrics_cache.update(metrics)
+            _now = datetime.now()
+            # 指标键数上限防任意键无界增长
+            for _k in list(metrics):
+                if _k not in self._metrics_cache and len(self._metrics_cache) >= 512:
+                    _old = min(self._metrics_ts, key=lambda k: self._metrics_ts[k]) if self._metrics_ts else None
+                    if _old is not None:
+                        self._metrics_cache.pop(_old,None); self._metrics_ts.pop(_old,None); self._historical_cache.pop(_old,None)
+            self._metrics_cache.update(__import__('copy').deepcopy(metrics))
+            for _k in metrics: self._metrics_ts[_k] = _now
 
             # 更新历史数据
             for metric_name, value in metrics.items():
                 if metric_name not in self._historical_cache:
                     self._historical_cache[metric_name] = []
 
-                self._historical_cache[metric_name].append(value)
+                self._historical_cache[metric_name].append(
+                    (datetime.now(), __import__('copy').deepcopy(value)))
 
                 # 限制历史数据长度
                 if len(self._historical_cache[metric_name]) > 100:
@@ -565,35 +635,52 @@ class AlertRuleEngine:
             self.update_metrics(metrics)
 
         triggered_rules = []
-
+        # 锁内快照、锁外执行(迭代102: 持threading锁跨await网络IO阻塞
+        # add/remove/list;指标活引用传给动作可被篡改)
         with self._rule_lock:
-            for rule in self._rules.values():
-                try:
+            _rules = list(self._rules.values())
+        with self._cache_lock:
+            _now = datetime.now()
+            _max_age = getattr(self,'metrics_max_age_seconds',300)
+            _stale = [k for k,ts in self._metrics_ts.items()
+                      if not (0 <= (_now-ts).total_seconds() <= _max_age)]
+            for _k in _stale:
+                self._metrics_cache.pop(_k,None); self._metrics_ts.pop(_k,None)
+            _metrics = __import__('copy').deepcopy(self._metrics_cache)
+            _historical = __import__('copy').deepcopy(self._historical_cache)
+        for rule in _rules:
+            _claimed = False
+            try:
+                with self._rule_lock:
+                    if self._rules.get(rule.rule_id) is not rule:
+                        continue  # 快照后已删除/替换,禁用后不发
+                    from core.bool_parsing import strict_bool as _sb2
+                    try:
+                        if not _sb2(rule.enabled): continue
+                    except Exception: continue
+                    if getattr(rule,'_eval_inflight',False):
+                        continue  # 并发评估防双发绕冷却/上限
+                    rule._eval_inflight = True; _claimed = True
                     self._stats["total_evaluations"] += 1
-
-                    # 评估规则
-                    if await rule.evaluate_and_execute(self._metrics_cache, self._historical_cache):
-                        triggered_rules.append(rule.rule_id)
+                if await rule.evaluate_and_execute(_metrics, _historical):
+                    triggered_rules.append(rule.rule_id)
+                    with self._rule_lock:
                         self._stats["triggered_alerts"] += 1
-
-                        # 发送到去重服务
-                        if self.dedup_service:
-                            self.dedup_service.process_alert(
-                                level=rule.level,
-                                category=rule.category,
-                                message=f"规则 {rule.name} 触发告警",
-                                source="AlertRuleEngine",
-                                metadata={
-                                    "rule_id": rule.rule_id,
-                                    "rule_name": rule.name,
-                                    "metrics": self._metrics_cache
-                                }
-                            )
-
-                except Exception as e:
+                    if self.dedup_service:
+                        self.dedup_service.process_alert(
+                            level=rule.level, category=rule.category,
+                            message=f"规则 {rule.name} 触发告警",
+                            source="AlertRuleEngine",
+                            metadata={"rule_id": rule.rule_id,
+                                      "rule_name": rule.name,
+                                      "metrics": __import__('copy').deepcopy(_metrics)})
+            except Exception as e:
+                with self._rule_lock:
                     self._stats["failed_evaluations"] += 1
-                    self.logger.error(f"规则 {rule.rule_id} 评估失败: {e}")
-
+                self.logger.error(f"规则 {rule.rule_id} 评估失败: {e}")
+            finally:
+                if _claimed:
+                    with self._rule_lock: rule._eval_inflight = False
         return triggered_rules
 
     def start(self, monitor_interval: int = 60) -> None:
@@ -623,28 +710,54 @@ class AlertRuleEngine:
                 try:
                     loop = asyncio.new_event_loop()
                     asyncio.set_event_loop(loop)
+                    self._monitor_event_loop = loop
                     self._monitor_task = loop.create_task(self._monitor_loop())
                     loop.run_forever()
                 except Exception as e:
                     self.logger.error(f"监控线程启动失败: {e}")
+                finally:
+                    try:
+                        loop.close()
+                    except Exception:
+                        pass
 
             self._monitor_thread = threading.Thread(target=run_monitor, daemon=True)
             self._monitor_thread.start()
+            self._monitor_thread.join(timeout=0.2)
+            if not self._monitor_thread.is_alive():
+                self._monitoring = False
+                self._monitor_thread = None
+                raise RuntimeError('告警监控线程启动即退出')
 
         self.logger.info(f"告警规则引擎已启动，监控间隔: {monitor_interval}秒")
 
-    def stop(self) -> None:
-        """停止监控"""
-        if not self._monitoring:
-            return
-
+    def stop(self) -> bool:
+        """停止监控; 跨线程用call_soon_threadsafe停loop并join查活,仍活返False。"""
+        if not self._monitoring and self._monitor_thread is None:
+            return True
         self._monitoring = False
-
-        if self._monitor_task:
-            self._monitor_task.cancel()
-            self._monitor_task = None
-
+        _loop = getattr(self, '_monitor_event_loop', None)
+        if _loop is not None and _loop.is_running():
+            def _shutdown():
+                if self._monitor_task:
+                    self._monitor_task.cancel()
+                _loop.stop()
+            _loop.call_soon_threadsafe(_shutdown)
+        elif self._monitor_task:
+            try:
+                self._monitor_task.cancel()
+            except Exception:
+                pass
+        if self._monitor_thread is not None:
+            self._monitor_thread.join(timeout=5)
+            if self._monitor_thread.is_alive():
+                self.logger.error("告警规则引擎监控线程超时未停止,保留引用")
+                return False
+            self._monitor_thread = None
+        self._monitor_task = None
+        self._monitor_event_loop = None
         self.logger.info("告警规则引擎已停止")
+        return True
 
     async def _monitor_loop(self) -> None:
         """监控循环"""
@@ -705,20 +818,32 @@ class AlertRuleEngine:
                    (来自 db.models.alert_config_models.AlertRule)
         """
         try:
+            _new = {}
+            converted_count = 0
+            for rule_data in rules:
+                try:
+                    business_rule = self._convert_db_rule_to_business_rule(rule_data)
+                    if business_rule:
+                        _new[business_rule.rule_id] = business_rule
+                        converted_count += 1
+                    else:
+                        raise ValueError('convert returned None')
+                except Exception as e:
+                    self.logger.error(f"转换规则失败 {getattr(rule_data, 'name', 'unknown')}: {e}")
+                    _old_id = str(getattr(rule_data,'id',''))
+                    with self._rule_lock:
+                        if _old_id in self._rules:
+                            _new[_old_id] = self._rules[_old_id]  # 转换失败保留旧规则不消失
+                    continue
             with self._rule_lock:
-                self._rules.clear()
-                converted_count = 0
-
-                for rule_data in rules:
-                    try:
-                        business_rule = self._convert_db_rule_to_business_rule(rule_data)
-                        if business_rule:
-                            self._rules[business_rule.rule_id] = business_rule
-                            converted_count += 1
-                    except Exception as e:
-                        self.logger.error(f"转换规则失败 {getattr(rule_data, 'name', 'unknown')}: {e}")
-                        continue
-
+                for _rid,_r in _new.items():
+                    _old = self._rules.get(_rid)
+                    if _old is not None and _old is not _r:
+                        _r.last_execution = _old.last_execution
+                        _r.execution_count = _old.execution_count
+                        _r.last_reset_hour = _old.last_reset_hour
+                        _r.unknown_evaluations = getattr(_old,'unknown_evaluations',0)
+                self._rules = _new
                 self._update_stats()
                 self.logger.info(f"热加载同步完成: 成功转换 {converted_count}/{len(rules)} 条规则")
 
@@ -764,7 +889,9 @@ class AlertRuleEngine:
                 "==": "==",
                 "!=": "!="
             }
-            operator = operator_map.get(rule_data.operator, ">")
+            if rule_data.operator not in operator_map:
+                raise ValueError(f"未知告警operator拒绝改语义: {rule_data.operator!r}")
+            operator = operator_map[rule_data.operator]
 
             condition = RuleCondition(
                 condition_type=RuleConditionType.THRESHOLD,
@@ -776,28 +903,29 @@ class AlertRuleEngine:
             )
 
             actions = []
-            if rule_data.desktop_notification or rule_data.sound_notification:
+            from core.bool_parsing import strict_bool as _sb4
+            if _sb4(rule_data.desktop_notification) or _sb4(rule_data.sound_notification):
                 actions.append(RuleAction(
                     action_type=RuleActionType.LOG,
                     target="internal",
                     template=rule_data.message_template or "{rule_name} 触发告警: {metric_name} {operator} {threshold_value}"
                 ))
 
-            if rule_data.email_notification:
+            if _sb4(rule_data.email_notification):
                 actions.append(RuleAction(
                     action_type=RuleActionType.EMAIL,
                     target=rule_data.email_recipients or "default",
                     template=rule_data.message_template
                 ))
 
-            if rule_data.webhook_notification:
+            if _sb4(rule_data.webhook_notification):
                 actions.append(RuleAction(
                     action_type=RuleActionType.WEBHOOK,
                     target=rule_data.webhook_url or "default",
                     template=rule_data.message_template
                 ))
 
-            if rule_data.dingtalk_notification:
+            if _sb4(rule_data.dingtalk_notification):
                 actions.append(RuleAction(
                     action_type=RuleActionType.WEBHOOK,
                     target=rule_data.dingtalk_webhook_url or "default_dingtalk",
@@ -819,9 +947,12 @@ class AlertRuleEngine:
                 actions=actions,
                 level=level,
                 category=category,
-                enabled=rule_data.enabled,
-                cooldown_minutes=rule_data.silence_period // 60 if rule_data.silence_period > 0 else 5,
-                max_executions_per_hour=rule_data.max_alerts,
+                enabled=_sb4(rule_data.enabled),
+                cooldown_minutes=(max(1,-(-int(rule_data.silence_period)//60))
+                                  if rule_data.silence_period and rule_data.silence_period > 0 else 5),
+                max_executions_per_hour=(rule_data.max_alerts if isinstance(rule_data.max_alerts,(int,float))
+                                         and not isinstance(rule_data.max_alerts,bool)
+                                         and rule_data.max_alerts > 0 else (_ for _ in ()).throw(ValueError('max_alerts须正数'))),
                 created_at=datetime.fromisoformat(rule_data.created_at) if rule_data.created_at else datetime.now(),
                 updated_at=datetime.fromisoformat(rule_data.updated_at) if rule_data.updated_at else datetime.now()
             )

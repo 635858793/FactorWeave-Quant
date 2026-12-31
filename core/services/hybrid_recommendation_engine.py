@@ -10,6 +10,9 @@
 """
 
 import asyncio
+import hashlib
+from core.cache_freshness import is_fresh_ts
+import math
 import json
 import secrets
 import time
@@ -251,7 +254,7 @@ class RecommendationFusionEngine:
             # 共识度调整
             agents_consensus = signal.get('agents_consensus', {})
             if agents_consensus:
-                _vals=[v for v in agents_consensus.values() if isinstance(v,(int,float))]
+                _vals=[v for v in agents_consensus.values() if isinstance(v,(int,float)) and not isinstance(v,bool) and math.isfinite(v)]
                 consensus_score = sum(_vals) / len(_vals) if _vals else 0.0
             else:
                 consensus_score = 0.0  # 无共识数据不编造
@@ -260,7 +263,7 @@ class RecommendationFusionEngine:
             final_score = base_score * confidence * risk_factor * (0.5 + 0.5 * consensus_score)
             
             # 确保分数在0-1范围内
-            return max(0.0, min(1.0, final_score))
+            return max(0.0, min(1.0, final_score)) if math.isfinite(final_score) else 0.0
             
         except Exception as e:
             logger.error(f"计算BettaFish信号分数失败: {e}")
@@ -375,7 +378,7 @@ class ResultComparisonAnalyzer:
             analysis_report = {
                 'consistency_score': consistency_score,
                 'stock_differences': stock_diff,
-                'score_distribution': score_diff,
+                'score_distribution': score_distribution,
                 'analysis_timestamp': datetime.now(),
                 'recommendation_count': {
                     'traditional': len(traditional_recs),
@@ -471,11 +474,15 @@ class ResultComparisonAnalyzer:
             traditional_scores = [rec.get('score', 0) for rec in traditional_recs]
             bettafish_scores = [rec.get('score', 0) for rec in bettafish_recs]
             
+            import math as _m
+            traditional_scores = [float(s) for s in traditional_scores
+                                  if isinstance(s,(int,float)) and _m.isfinite(s)]
+            bettafish_scores = [float(s) for s in bettafish_scores
+                                if isinstance(s,(int,float)) and _m.isfinite(s)]
             if not traditional_scores or not bettafish_scores:
-                return {
-                    'traditional': {'mean': 0, 'std': 0, 'min': 0, 'max': 0},
-                    'bettafish': {'mean': 0, 'std': 0, 'min': 0, 'max': 0}
-                }
+                _none_stats = {'mean': None, 'std': None, 'min': None, 'max': None}
+                return {'traditional': dict(_none_stats), 'bettafish': dict(_none_stats),
+                        'degraded': True, 'error': 'empty_or_nonfinite_scores'}
                 
             # 计算统计量
             import numpy as np
@@ -497,10 +504,9 @@ class ResultComparisonAnalyzer:
             
         except Exception as e:
             logger.error(f"分析分数分布失败: {e}")
-            return {
-                'traditional': {'mean': 0, 'std': 0, 'min': 0, 'max': 0},
-                'bettafish': {'mean': 0, 'std': 0, 'min': 0, 'max': 0}
-            }
+            _none_stats = {'mean': None, 'std': None, 'min': None, 'max': None}
+            return {'traditional': dict(_none_stats), 'bettafish': dict(_none_stats),
+                    'degraded': True, 'error': str(e)}
 
 
 class HybridRecommendationEngine(BaseService):
@@ -768,9 +774,9 @@ class HybridRecommendationEngine(BaseService):
             else:
                 _status = 'ok'
             _degraded = _status in ('partial', 'degraded', 'error')
-            self._results[request_id]={'owner_id':owner,'expires':time.time()+600,'result':{'user_id':user_id,'recommendations':hybrid_recommendations,'processing_time':processing_time,'timestamp':completion_event.timestamp,'status':_status,'degraded':bool(_degraded),'errors':_errors,'source_status':_source_status,'data_available':_has_items,'traditional_count':len(traditional_result or []),'bettafish_count':len(bettafish_result or [])}}
+            self._results[request_id]={'owner_id':owner,'expires':time.time()+600,'result':{'user_id':user_id,'recommendations':hybrid_recommendations,'processing_time':processing_time,'timestamp':completion_event.timestamp,'status':_status,'degraded':bool(_degraded),'errors':_errors,'source_status':_source_status,'data_available':_has_items,'traditional_count':(None if _source_status.get('traditional') in ('error','unavailable') else len(traditional_result or [])),'bettafish_count':(None if _source_status.get('bettafish') in ('error','unavailable') else len(bettafish_result or []))}}
             # prune expired
-            now=time.time(); self._results={k:v for k,v in self._results.items() if v['expires']>now}
+            self._prune_results()
             self.event_bus.publish(completion_event)
             
             # 更新性能监控 (HVD-240-P0-005: record_metric 是同步方法 performance_monitor.py:283, await 会 TypeError)
@@ -796,7 +802,8 @@ class HybridRecommendationEngine(BaseService):
                           'status':'error','degraded':True,
                           'errors':[{'source':'hybrid','message':str(e)}],
                           'source_status':{},'data_available':False,
-                          'traditional_count':0,'bettafish_count':0}}
+                          'traditional_count':None,'bettafish_count':None}}
+            self._prune_results()
             error_event = HybridRecommendationErrorEvent(
                 event.request_id, e, {'user_id': event.user_id}
             )
@@ -826,9 +833,7 @@ class HybridRecommendationEngine(BaseService):
             # 转换为字典格式
             result = [self._convert_recommendation_to_dict(rec) for rec in recommendations]
             
-            # 缓存结果(空不缓存)
-            if result:
-                await self._cache_traditional_recommendations(user_id, context, stock_codes or [], result)
+            # 先判状态再缓存: partial/degraded入缓存后命中会被洗成ok
             _eng_status = getattr(self.traditional_engine, 'last_recommendation_status', None)
             if _eng_status == 'error' and not result:
                 return result, 'error', getattr(
@@ -836,6 +841,8 @@ class HybridRecommendationEngine(BaseService):
             if _eng_status in ('partial', 'degraded_popular_fallback'):
                 return result, 'degraded', getattr(
                     self.traditional_engine, 'last_recommendation_error', None)
+            if result:
+                await self._cache_traditional_recommendations(user_id, context, stock_codes or [], result)
             return result, ('ok' if result else 'empty'), None
             
         except Exception as e:
@@ -865,13 +872,13 @@ class HybridRecommendationEngine(BaseService):
             # 转换为字典格式
             result = [self._convert_signal_to_dict(signal) for signal in signals]
             
-            if result:
-                await self._cache_bettafish_signals(user_id, stock_codes or [], result)
             _bf_err = getattr(self.bettafish_agent, 'last_signal_error', None)
             if _bf_err and not result:
                 return result, 'error', _bf_err
             if _bf_err:
                 return result, 'degraded', _bf_err
+            if result:
+                await self._cache_bettafish_signals(user_id, stock_codes or [], result)
             return result, ('ok' if result else 'empty'), None
             
         except Exception as e:
@@ -927,7 +934,7 @@ class HybridRecommendationEngine(BaseService):
             请求ID
         """
         request_id = secrets.token_urlsafe(24)
-        _now=time.time(); self.pending_requests={k:v for k,v in self.pending_requests.items() if _now-v.get('created',0)<3600}
+        _now=time.time(); self.pending_requests={k:v for k,v in self.pending_requests.items() if is_fresh_ts(v.get('created',0),3600,now=_now)}
         if len(self.pending_requests)>=1000: raise RuntimeError('too many pending recommendations')
         if owner_id is not None and sum(1 for v in self.pending_requests.values() if v.get('owner_id')==owner_id)>=50:
             raise RuntimeError('too many pending recommendations for tenant')  # R5 per-tenant cap
@@ -945,6 +952,15 @@ class HybridRecommendationEngine(BaseService):
         
         return request_id
         
+
+    def _prune_results(self, cap=1000):
+        """结果表有界(迭代102: 错误路径此前只写不清理持续失败无界)。"""
+        _now = time.time()
+        self._results = {k: v for k, v in self._results.items()
+                         if isinstance(v, dict) and v.get('expires', 0) > _now}
+        while len(self._results) > cap:
+            self._results.pop(next(iter(self._results)))
+
     async def get_recommendation_by_request_id(self, request_id: str, timeout: int = 30, owner_id: Optional[str] = None) -> Optional[Dict]:
         """
         根据请求ID获取推荐结果
@@ -957,9 +973,11 @@ class HybridRecommendationEngine(BaseService):
             推荐结果字典，如果超时则返回None
         """
         stored=self._results.get(request_id)
+        if stored and stored.get('expires',0) <= time.time():
+            self._results.pop(request_id, None); stored = None
         if stored and stored['expires']>time.time():
             if owner_id is not None and stored.get('owner_id') != owner_id: return None  # R5 legacy结果仅legacy可读
-            return stored['result']
+            return __import__('copy').deepcopy(stored['result'])
         _pend=self.pending_requests.get(request_id)
         if owner_id is not None and _pend is not None and _pend.get('owner_id') != owner_id:
             return None  # R5 等待路径同样查owner
@@ -970,15 +988,20 @@ class HybridRecommendationEngine(BaseService):
         if result_event:
             _stored=self._results.get(request_id)
             if _stored and _stored['expires']>time.time():
-                if owner_id is None or _stored.get('owner_id') == owner_id:
-                    return _stored['result']
+                if owner_id is not None and _stored.get('owner_id') != owner_id:
+                    return None  # owner不匹配不得落入拼结果绕校验
+                return __import__('copy').deepcopy(_stored['result'])
+            # 无stored:状态未知如实降级,不洗白成ok/empty
             return {
                 'user_id': result_event.user_id,
-                'recommendations': result_event.hybrid_recommendations,
+                'recommendations': __import__('copy').deepcopy(
+                    result_event.hybrid_recommendations),
                 'processing_time': result_event.processing_time,
                 'timestamp': result_event.timestamp,
-                'status': 'ok' if result_event.hybrid_recommendations else 'empty',
-                'degraded': False, 'errors': [], 'source_status': {},
+                'status': 'unknown', 'degraded': True,
+                'errors': [{'source': 'result_store',
+                            'message': 'result_not_stored_or_expired'}],
+                'source_status': {},
                 'data_available': bool(result_event.hybrid_recommendations),
             }
         else:
@@ -1112,7 +1135,7 @@ class HybridRecommendationEngine(BaseService):
                     'level': cache_metrics.level.value,
                     'operation_count': cache_metrics.operation_count,
                     'error_count': cache_metrics.error_count,
-                    'error_rate': cache_metrics.error_count / cache_metrics.operation_count if cache_metrics.operation_count > 0 else 0,
+                    'error_rate': cache_metrics.error_count / cache_metrics.operation_count if cache_metrics.operation_count > 0 else None,
                     'last_error': cache_metrics.last_error,
                     'last_update': cache_metrics.last_update.isoformat() if cache_metrics.last_update else None
                 }
@@ -1238,33 +1261,22 @@ class HybridRecommendationEngine(BaseService):
             return f"hybrid_rec_fallback_{user_id}_{int(time.time())}"
             
     def _generate_fusion_cache_key(self, traditional_result: List[Dict], bettafish_result: List[Dict]) -> str:
-        """
-        生成融合结果缓存键
-        
-        Args:
-            traditional_result: 传统推荐结果
-            bettafish_result: BettaFish信号结果
-            
-        Returns:
-            融合缓存键
-        """
+        """融合缓存键:完整内容类型化哈希(同代码不同分数/理由不得撞键)。"""
         try:
-            # 创建用于生成键的内容
-            key_content = {
-                'traditional': sorted([rec.get('stock_code', '') for rec in traditional_result]),
-                'bettafish': sorted([rec.get('stock_code', '') for rec in bettafish_result])
-            }
-            
-            # 生成MD5哈希作为键
-            key_string = json.dumps(key_content, sort_keys=True)
-            cache_key = hashlib.md5(key_string.encode(), usedforsecurity=False).hexdigest()
-            
-            return f"fusion_{cache_key}"
-            
+            def norm(v):
+                if isinstance(v, dict):
+                    return ['dict', [[type(k).__name__, str(k), norm(x)] for k, x in sorted(v.items(), key=lambda kv: (type(kv[0]).__name__, str(kv[0])))]]
+                if isinstance(v, (list, tuple)):
+                    return [type(v).__name__, [norm(x) for x in v]]
+                return [type(v).__name__, repr(v)]
+            payload = norm({'traditional': traditional_result, 'bettafish': bettafish_result,
+                            'fusion_version': getattr(self.fusion_algorithm, 'version', '')})
+            raw = json.dumps(payload, sort_keys=True, ensure_ascii=False)
+            return 'fusion_' + hashlib.sha256(raw.encode()).hexdigest()
         except Exception as e:
             logger.error(f"生成融合缓存键失败: {e}")
-            return f"fusion_fallback_{int(time.time())}"
-            
+            return f"fusion_fallback_{int(time.time()*1000)}"
+
     async def _update_cache_metrics(self, cache_name: str, operation: str, success: bool, error: str = None) -> None:
         """
         更新缓存指标
@@ -1472,7 +1484,11 @@ class HybridRecommendationEngine(BaseService):
             _failed = sum(1 for r in _results if isinstance(r, BaseException))
             _warmed = len(_results) - _failed
             logger.info(f"缓存预热完成，成功 {_warmed} 失败 {_failed}")
-            return {"success": _failed == 0 and _warmed > 0,
+            _trunc_u = max(0, len(user_ids) - 10); _trunc_s = max(0, len(stock_codes) - 20)
+            return {"success": _failed == 0 and _warmed > 0 and not _trunc_u and not _trunc_s,
+                    "partial": bool(_failed or _trunc_u or _trunc_s),
+                    "requested_users": len(user_ids), "requested_stocks": len(stock_codes),
+                    "truncated_users": _trunc_u, "truncated_stocks": _trunc_s,
                     "warmed_users": _warmed, "failed_users": _failed,
                     "warmed_stocks": len(stock_codes[:20]) if _warmed else 0}
         except Exception as e:
@@ -1491,9 +1507,8 @@ class HybridRecommendationEngine(BaseService):
         
         current_time = time.time()
         
-        if self._popular_users_cache and (current_time - self._popular_users_cache_time) < self._cache_ttl:
-            logger.debug(f"使用缓存的热门用户数据")
-            return self._popular_users_cache
+        if self._popular_users_cache and 0 <= (current_time - self._popular_users_cache_time) < self._cache_ttl:
+            import copy as _c; return _c.deepcopy(list(self._popular_users_cache))
         
         try:
             if self._database_service is None:
@@ -1501,25 +1516,33 @@ class HybridRecommendationEngine(BaseService):
                 return []
             
             try:
-                user_activity_sql = """
-                    SELECT 
-                        strategy_id as user_id,
-                        COUNT(*) as order_count,
-                        MAX(create_time) as last_activity
-                    FROM orders
-                    WHERE create_time >= datetime('now', '-30 days')
-                    GROUP BY strategy_id
-                    ORDER BY order_count DESC, last_activity DESC
-                    LIMIT 20
-                """
-                
-                user_activity_result = self._database_service.fetch_all(user_activity_sql)
+                # 订单按资产分池{asset}_orders,查默认池恒空假0:遍历聚合
+                from core.plugin_types import AssetType as _AT
+                from datetime import datetime as _dt, timedelta as _td
+                _cutoff = (_dt.now() - _td(days=30)).isoformat()
+                _agg = {}; _failed_pools = 0
+                for _a in _AT:
+                    try:
+                        _rows = self._database_service.fetch_all(
+                            "SELECT strategy_id as user_id, COUNT(*) as order_count,"
+                            " MAX(create_time) as last_activity FROM orders"
+                            " WHERE create_time >= ? GROUP BY strategy_id",
+                            [_cutoff], pool_name=f"{_a.value.lower()}_orders")
+                    except Exception:
+                        _failed_pools += 1; continue
+                    for _r in _rows or []:
+                        _u = _r.get('user_id')
+                        if _u:
+                            _agg[_u] = _agg.get(_u, 0) + (_r.get('order_count') or 0)
+                user_activity_result = [
+                    {'user_id': u, 'order_count': c}
+                    for u, c in sorted(_agg.items(), key=lambda x: -x[1])[:20]]
                 
                 if user_activity_result and len(user_activity_result) > 0:
                     popular_users = [row['user_id'] for row in user_activity_result]
-                    self._popular_users_cache = popular_users
+                    self._popular_users_cache = list(popular_users)
                     self._popular_users_cache_time = current_time
-                    logger.info(f"从数据库查询到 {len(popular_users)} 个热门用户")
+                    self.last_popular_degraded = _failed_pools > 0
                     return popular_users
                 else:
                     logger.info("数据库中暂无用户活动数据")
@@ -1544,9 +1567,9 @@ class HybridRecommendationEngine(BaseService):
         
         current_time = time.time()
         
-        if self._popular_stocks_cache and (current_time - self._popular_stocks_cache_time) < self._cache_ttl:
+        if self._popular_stocks_cache and 0 <= (current_time - self._popular_stocks_cache_time) < self._cache_ttl:
             logger.debug(f"使用缓存的热门股票数据")
-            return self._popular_stocks_cache
+            import copy as _c; return _c.deepcopy(list(self._popular_stocks_cache))
         
         try:
             if self._database_service is None:
@@ -1554,24 +1577,35 @@ class HybridRecommendationEngine(BaseService):
                 return []
             
             try:
-                stock_activity_sql = """
-                    SELECT 
-                        stock_code,
-                        SUM(fill_quantity) as total_volume,
-                        COUNT(*) as trade_count
-                    FROM order_fills
-                    WHERE fill_time >= datetime('now', '-30 days')
-                    GROUP BY stock_code
-                    ORDER BY (total_volume * 0.6 + trade_count * 0.4) DESC
-                    LIMIT 20
-                """
-                
-                stock_activity_result = self._database_service.fetch_all(stock_activity_sql)
+                from core.plugin_types import AssetType as _AT
+                from datetime import datetime as _dt, timedelta as _td
+                _cutoff = (_dt.now() - _td(days=30)).isoformat()
+                _agg = {}; _failed_pools = 0
+                for _a in _AT:
+                    try:
+                        _rows = self._database_service.fetch_all(
+                            "SELECT stock_code, SUM(fill_quantity) as total_volume,"
+                            " COUNT(*) as trade_count FROM order_fills"
+                            " WHERE fill_time >= ? GROUP BY stock_code",
+                            [_cutoff], pool_name=f"{_a.value.lower()}_orders")
+                    except Exception:
+                        _failed_pools += 1; continue
+                    for _r in _rows or []:
+                        _c = _r.get('stock_code')
+                        if _c:
+                            _v, _n = _agg.get(_c, (0, 0))
+                            _agg[_c] = (_v + (_r.get('total_volume') or 0),
+                                        _n + (_r.get('trade_count') or 0))
+                stock_activity_result = [
+                    {'stock_code': c, 'total_volume': v, 'trade_count': n}
+                    for c, (v, n) in sorted(
+                        _agg.items(), key=lambda x: -(x[1][0] * 0.6 + x[1][1] * 0.4))[:20]]
                 
                 if stock_activity_result and len(stock_activity_result) > 0:
                     popular_stocks = [row['stock_code'] for row in stock_activity_result]
-                    self._popular_stocks_cache = popular_stocks
+                    self._popular_stocks_cache = list(popular_stocks)
                     self._popular_stocks_cache_time = current_time
+                    self.last_popular_degraded = _failed_pools > 0
                     logger.info(f"从数据库查询到 {len(popular_stocks)} 个热门股票")
                     return popular_stocks
                 else:
@@ -1624,32 +1658,32 @@ class HybridRecommendationEngine(BaseService):
                 main_keys = await self.main_cache.get_keys()
                 for key in main_keys:
                     if pattern in key:
-                        await self.main_cache.delete(key)
-                        invalidated_count += 1
+                        if await self.main_cache.delete(key) is not False:
+                            invalidated_count += 1
                         
             # 失效传统推荐缓存
             if self.traditional_cache:
                 traditional_keys = await self.traditional_cache.get_keys()
                 for key in traditional_keys:
                     if pattern in key:
-                        await self.traditional_cache.delete(key)
-                        invalidated_count += 1
+                        if await self.traditional_cache.delete(key) is not False:
+                            invalidated_count += 1
                         
             # 失效BettaFish缓存
             if self.bettafish_cache:
                 bettafish_keys = await self.bettafish_cache.get_keys()
                 for key in bettafish_keys:
                     if pattern in key:
-                        await self.bettafish_cache.delete(key)
-                        invalidated_count += 1
+                        if await self.bettafish_cache.delete(key) is not False:
+                            invalidated_count += 1
                         
             # 失效融合缓存
             if self.fusion_cache:
                 fusion_keys = await self.fusion_cache.get_keys()
                 for key in fusion_keys:
                     if pattern in key:
-                        await self.fusion_cache.delete(key)
-                        invalidated_count += 1
+                        if await self.fusion_cache.delete(key) is not False:
+                            invalidated_count += 1
                         
             logger.info(f"根据模式 '{pattern}' 失效了 {invalidated_count} 个缓存项")
             
@@ -1657,7 +1691,7 @@ class HybridRecommendationEngine(BaseService):
             
         except Exception as e:
             logger.error(f"缓存失效失败: {e}")
-            return 0
+            return -1
             
     async def _optimize_cache_performance(self) -> Dict[str, Any]:
         """
@@ -1752,8 +1786,8 @@ class HybridRecommendationEngine(BaseService):
                     'level': metrics.level.value,
                     'operations': metrics.operation_count,
                     'errors': metrics.error_count,
-                    'error_rate': metrics.error_count / metrics.operation_count if metrics.operation_count > 0 else 0,
-                    'hit_rate': 1 - (metrics.error_count / metrics.operation_count if metrics.operation_count > 0 else 1),
+                    'error_rate': metrics.error_count / metrics.operation_count if metrics.operation_count > 0 else None,
+                    'hit_rate': None,  # 无命中/未命中计数,不以1-error冒充
                     'last_update': metrics.last_update.isoformat() if metrics.last_update else None
                 }
                 
@@ -1775,7 +1809,7 @@ class HybridRecommendationEngine(BaseService):
             # 计算总体统计
             stats['summary']['total_operations'] = total_ops
             stats['summary']['total_errors'] = total_errors
-            stats['summary']['overall_hit_rate'] = (total_ops - total_errors) / total_ops if total_ops > 0 else 0.0
+            stats['summary']['overall_hit_rate'] = None  # 无命中计数未评估
             
             # 添加配置信息
             stats['cache_config'] = {
@@ -1863,6 +1897,7 @@ class HybridRecommendationEngine(BaseService):
             optimization_result = {
                 'suggestions': [],
                 'applied_changes': [],
+                'proposed_changes': [],
                 'performance_impact': {}
             }
             
@@ -1877,7 +1912,7 @@ class HybridRecommendationEngine(BaseService):
                 hit_rate = cache_stats['hit_rate']
                 error_rate = cache_stats['error_rate']
                 
-                if hit_rate < 0.4:
+                if hit_rate is not None and hit_rate < 0.4:
                     # 低命中率，建议增加缓存大小
                     current_size = getattr(self.cache_config, f"{cache_name}_cache_size")
                     suggested_size = int(current_size * 1.5)  # 增加50%
@@ -1889,7 +1924,7 @@ class HybridRecommendationEngine(BaseService):
                         'reason': f'命中率较低 ({hit_rate:.2%})，建议增加缓存大小'
                     })
                     
-                if error_rate > 0.03:
+                if error_rate is not None and error_rate > 0.03:
                     # 高错误率，建议检查实现
                     optimization_result['suggestions'].append({
                         'cache': cache_name,
@@ -1902,8 +1937,8 @@ class HybridRecommendationEngine(BaseService):
             # 暂时只返回建议，不自动应用
             for suggestion in optimization_result['suggestions']:
                 if 'suggested_size' in suggestion:
-                    # 模拟应用更改
-                    optimization_result['applied_changes'].append({
+                    # 只提议不应用,不冒充已生效
+                    optimization_result['proposed_changes'].append({
                         'type': 'cache_size_increase',
                         'cache': suggestion['cache'],
                         'old_value': suggestion['current_size'],

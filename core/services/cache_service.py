@@ -111,7 +111,8 @@ class CacheEntry(Generic[T]):
         """检查是否过期"""
         if self.ttl is None:
             return False
-        return datetime.now() - self.created_at > self.ttl
+        _age = datetime.now() - self.created_at
+        return _age > self.ttl or _age < -timedelta(seconds=60)
 
     def get_created_timestamp(self) -> float:
         """获取创建时间戳，用于FIFO排序"""
@@ -248,9 +249,13 @@ class MemoryCache:
 
             self._stats.hits += 1
             v=entry.value
+            if v is None or isinstance(v,(str,bytes,int,float,bool)):
+                return v
             try:
-                import copy as _c; return _c.deepcopy(v) if isinstance(v,(list,dict,set)) else (v.copy(deep=True) if hasattr(v,'copy') and type(v).__name__=='DataFrame' else v)
-            except Exception: return v
+                import copy as _c
+                return v.copy(deep=True) if type(v).__name__ in ('DataFrame','Series') else _c.deepcopy(v)
+            except Exception:
+                return None  # 拷贝失败不返活引用毒化缓存
 
     def set(self, key: str, value: Any, ttl: Optional[timedelta] = None) -> bool:
         """设置缓存值,返回是否真存入"""
@@ -264,16 +269,23 @@ class MemoryCache:
                 size = len(str(value))
 
             # 创建缓存条目
+            # 存副本:生产者事后原地修改不毒化缓存
+            try:
+                import copy as _c
+                _stored = value if value is None or isinstance(value,(str,bytes,int,float,bool)) else (
+                    value.copy(deep=True) if type(value).__name__ in ('DataFrame','Series') else _c.deepcopy(value))
+            except Exception:
+                return False
             entry = CacheEntry(
                 key=key,
-                value=value,
+                value=_stored,
                 ttl=ttl if ttl is not None else self.config.default_ttl,
                 size=size
             )
 
             if size > self.config.max_memory_mb*1024*1024:
                 return False  # single entry exceeds budget: not cached
-            self._evict_if_needed(size)
+            self._evict_if_needed(size, replacing_key=key)
 
             # 添加到缓存
             if key in self._cache:
@@ -313,11 +325,13 @@ class MemoryCache:
             self._stats.entry_count = 0
             self._stats.clears += 1
 
-    def _evict_if_needed(self, new_entry_size: int) -> None:
-        """根据需要驱逐条目"""
-        # 检查大小限制
-        while (len(self._cache) >= self.config.max_size or
-               self._stats.total_size + new_entry_size > self.config.max_memory_mb * 1024 * 1024):
+    def _evict_if_needed(self, new_entry_size: int, replacing_key=None) -> None:
+        """根据需要驱逐条目;同键更新扣旧条目,不幽灵驱逐无辜键"""
+        _old = self._cache.get(replacing_key) if replacing_key is not None else None
+        _eff_len = len(self._cache) - (1 if _old is not None else 0)
+        _eff_size = self._stats.total_size - (_old.size if _old is not None else 0)
+        while (_eff_len >= self.config.max_size or
+               _eff_size + new_entry_size > self.config.max_memory_mb * 1024 * 1024):
 
             if not self._cache:
                 break
@@ -338,11 +352,18 @@ class MemoryCache:
                 # 默认LRU
                 key_to_evict = next(iter(self._cache))
 
+            if key_to_evict == replacing_key:
+                # 候选只剩被更新键本身:其旧值将被替换,无需驱逐
+                _rest = [k for k in self._cache if k != replacing_key]
+                if not _rest:
+                    break
+                key_to_evict = _rest[0]
             entry = self._cache[key_to_evict]
             del self._cache[key_to_evict]
 
             self._stats.total_size -= entry.size
             self._stats.evictions += 1
+            _eff_len -= 1; _eff_size -= entry.size
 
     def cleanup_expired(self) -> int:
         """清理过期条目"""
@@ -353,16 +374,13 @@ class MemoryCache:
                 if entry.is_expired():
                     expired_keys.append(key)
 
-            for key in expired_keys:
-                self.delete(key)
-
-            return len(expired_keys)
+            return sum(1 for key in expired_keys if self.delete(key))
 
     def get_stats(self) -> CacheStats:
         """获取统计信息"""
         with self._lock:
             self._stats.entry_count = len(self._cache)
-            return self._stats
+            return __import__('copy').deepcopy(self._stats)
 
 
 class DiskCache:
@@ -389,7 +407,17 @@ class DiskCache:
         try:
             if index_path.exists():
                 with open(index_path, 'r') as f:
-                    self._index = json.load(f)
+                    _loaded = json.load(f)
+                # 毒化索引自愈(迭代102): 非dict条目隔离丢弃,不整盘失效
+                if isinstance(_loaded, dict):
+                    self._index = {k: v for k, v in _loaded.items()
+                                   if isinstance(k, str) and isinstance(v, dict)}
+                    if len(self._index) != len(_loaded):
+                        logger.warning(
+                            f"DiskCache索引坏条目丢弃 {len(_loaded)-len(self._index)} 条")
+                        self._save_index()
+                else:
+                    self._index = {}
         except Exception as e:
             logger.warning(f"Failed to load disk cache index: {e}")
             try: index_path.replace(index_path.with_suffix('.json.corrupt'))
@@ -401,8 +429,19 @@ class DiskCache:
         """保存索引,返回是否真落盘(失败不得报成功,重启会丢/复活)"""
         index_path = self.cache_dir / "index.json"
         try:
+            _merged = {}
+            try:
+                if index_path.exists():
+                    _disk = json.load(open(index_path))
+                    if isinstance(_disk,dict):
+                        _merged = {k:v for k,v in _disk.items() if isinstance(v,dict)}
+            except Exception:
+                _merged = {}
+            for _dk in getattr(self,'_index_deleted',set()):
+                _merged.pop(_dk,None)
+            _merged.update(self._index)
             _tmp=index_path.with_name(f'index.json.{__import__("os").getpid()}.tmp')
-            with open(_tmp,'w') as f: json.dump(self._index,f)
+            with open(_tmp,'w') as f: json.dump(_merged,f)
             _tmp.replace(index_path)
             return True
         except Exception as e:
@@ -417,6 +456,8 @@ class DiskCache:
                 return None
 
             entry_info = self._index[key]
+            if not isinstance(entry_info, dict):
+                self.delete(key); self._stats.misses += 1; return None
 
             # 检查是否过期(ttl=0立即过期;时间戳损坏不交付)
             if entry_info.get('ttl') is not None:
@@ -425,7 +466,7 @@ class DiskCache:
                     _ttl_s = float(entry_info['ttl'])
                 except Exception:
                     self.delete(key); self._stats.misses += 1; return None
-                if _ttl_s != _ttl_s or datetime.now() - created_at > timedelta(seconds=_ttl_s):
+                if _ttl_s != _ttl_s or not (-timedelta(seconds=60) <= datetime.now() - created_at <= timedelta(seconds=_ttl_s)):
                     self.delete(key)
                     self._stats.misses += 1
                     return None
@@ -460,16 +501,21 @@ class DiskCache:
         with self._lock:
             cache_path = self._get_cache_path(key)
 
+            _old_info = self._index.get(key)
+            _old_bytes = None
+            if _old_info is not None and cache_path.exists():
+                try: _old_bytes = cache_path.read_bytes()
+                except Exception: _old_bytes = None
             try:
                 # 写入文件
-                _tmp=cache_path.with_suffix('.tmp')
+                _tmp=cache_path.with_name(cache_path.name+f'.{__import__("os").getpid()}.tmp')
                 with open(_tmp,'wb') as f: pickle.dump(value,f)
                 _tmp.replace(cache_path)
 
                 # 获取文件大小
                 size = cache_path.stat().st_size
 
-                # 更新索引
+                self.__dict__.setdefault('_index_deleted',set()).discard(key)
                 self._index[key] = {
                     'created_at': datetime.now().isoformat(),
                     'last_accessed': datetime.now().isoformat(),
@@ -479,17 +525,51 @@ class DiskCache:
                 }
 
                 self._stats.sets += 1
-                self._stats.total_size = sum(int(v.get('size',0)) for v in self._index.values())
+                self._stats.total_size = sum(int(v.get('size',0)) for v in self._index.values() if isinstance(v, dict))
                 self._stats.entry_count = len(self._index)
                 # disk budget eviction (LRU by last_accessed)
                 _budget=self.config.max_memory_mb*1024*1024
+                if size > _budget:
+                    # 超预算拒绝不得销毁旧有效值
+                    if _old_info is not None:
+                        self._index[key] = _old_info
+                        if _old_bytes is not None:
+                            try: cache_path.write_bytes(_old_bytes)
+                            except Exception: pass
+                    else:
+                        self._index.pop(key,None)
+                        try: cache_path.unlink()
+                        except Exception: pass
+                    self.last_set_degraded = True
+                    logger.error(f"单条缓存超预算拒绝写入: {key}")
+                    return False
+                _max_n = self.config.max_size
+                while isinstance(_max_n,int) and not isinstance(_max_n,bool) and _max_n>0 and len(self._index)>_max_n:
+                    _old=min((k for k in self._index if k!=key),key=lambda k:self._index[k].get('last_accessed',''),default=None)
+                    if _old is None: break
+                    if not self.delete(_old):
+                        self.last_set_degraded = True
+                        break
                 while self._stats.total_size>_budget and len(self._index)>1:
                     _old=min((k for k in self._index if k!=key),key=lambda k:self._index[k].get('last_accessed',''),default=None)
                     if _old is None: break
-                    self.delete(_old)
+                    if not self.delete(_old):
+                        self.last_set_degraded = True
+                        break
 
                 if not self._save_index():
-                    return False  # 索引未落盘=不耐久,不报成功
+                    # 索引未落盘回滚:恢复旧值,不销毁旧有效缓存
+                    if _old_info is not None:
+                        self._index[key] = _old_info
+                        if _old_bytes is not None:
+                            try: cache_path.write_bytes(_old_bytes)
+                            except Exception: pass
+                    else:
+                        self._index.pop(key, None)
+                        try: cache_path.unlink()
+                        except Exception: pass
+                    self._stats.entry_count = len(self._index)
+                    return False
                 return key in self._index and cache_path.exists()
 
             except Exception as e:
@@ -514,11 +594,17 @@ class DiskCache:
                 self._stats.total_size -= entry_info.get('size', 0)
                 self._stats.deletes += 1
 
-                # 删除索引
                 del self._index[key]
+                self.__dict__.setdefault('_index_deleted',set()).add(key)
                 self._stats.entry_count = len(self._index)
 
-                return self._save_index()  # 索引未落盘重启复活,不报删除成功
+                if not self._save_index():
+                    # 文件已删但索引未落盘: 保留内存索引标待对账,重启幽灵索引
+                    # get 时文件缺失会清理;不报删除成功
+                    self._index[key] = entry_info
+                    self._stats.entry_count = len(self._index)
+                    return False
+                return True
 
             except Exception as e:
                 logger.error(f"Failed to delete disk cache {key}: {e}")
@@ -528,15 +614,28 @@ class DiskCache:
         """清空缓存,返回是否真清空(单文件失败/索引未落盘不报成功)"""
         with self._lock:
             _ok = True
-            for cache_file in self.cache_dir.glob("*.cache"):
-                try: cache_file.unlink()
+            _old_index = dict(self._index)
+            # 只删本实例索引内的文件,共享目录时不误删其他实例缓存留幽灵索引
+            for _key in list(_old_index):
+                _f = self._get_cache_path(_key)
+                try:
+                    if _f.exists(): _f.unlink()
                 except Exception as e:
-                    _ok = False; logger.error(f"Failed to clear disk cache file {cache_file}: {e}")
+                    _ok = False; logger.error(f"Failed to clear disk cache file {_f}: {e}")
+            if not _ok:
+                # 有文件没删掉:保留索引与文件一致,不清内存冒充已清空
+                return False
+            self.__dict__.setdefault('_index_deleted',set()).update(_old_index.keys())
             self._index.clear()
+            if not self._save_index():
+                # 索引未落盘:恢复内存索引待对账(get 时文件缺失自清理),不报成功
+                self._index = _old_index
+                self._stats.entry_count = len(self._index)
+                return False
             self._stats.total_size = 0
             self._stats.entry_count = 0
             self._stats.clears += 1
-            return _ok and self._save_index()
+            return True
 
     def cleanup_expired(self) -> int:
         """清理过期条目"""
@@ -548,23 +647,30 @@ class DiskCache:
                     try:
                         created_at = datetime.fromisoformat(entry_info['created_at'])
                         _ttl_s = float(entry_info['ttl'])
-                        _exp = _ttl_s != _ttl_s or datetime.now() - created_at > timedelta(seconds=_ttl_s)
+                        _exp = _ttl_s != _ttl_s or not (-timedelta(seconds=60) <= datetime.now() - created_at <= timedelta(seconds=_ttl_s))
                     except Exception:
                         _exp = True
                     if _exp:
                         expired_keys.append(key)
 
-            for key in expired_keys:
-                self.delete(key)
-
-            return len(expired_keys)
+            return sum(1 for key in expired_keys if self.delete(key))
 
     def get_stats(self) -> CacheStats:
         """获取统计信息"""
         with self._lock:
             self._stats.entry_count = len(self._index)
-            return self._stats
+            return __import__('copy').deepcopy(self._stats)
 
+
+
+def _ns_key(namespace, key):
+    """命名空间键编码:长度前缀防 a 与 a:b 前缀串号/碰撞"""
+    ns = str(namespace)
+    return f"{len(ns)}:{ns}:{key}"
+
+def _ns_prefix(namespace):
+    ns = str(namespace)
+    return f"{len(ns)}:{ns}:"
 
 class CacheService(BaseService):
     """
@@ -798,8 +904,9 @@ class CacheService(BaseService):
         """
         start_time = time.time()
         namespace = namespace or self._default_namespace
-        namespaced_key = f"{namespace}:{key}"
+        namespaced_key = _ns_key(namespace, key)
 
+        # get纯读不驱逐(驱逐只在set)
         try:
             self._record_access_pattern(namespaced_key)
 
@@ -819,10 +926,16 @@ class CacheService(BaseService):
                             _info=self._l2_cache._index.get(namespaced_key,{})
                             if _info.get('ttl') is not None:
                                 _age=(datetime.now()-datetime.fromisoformat(_info['created_at'])).total_seconds()
-                                _rem=timedelta(seconds=max(0.0,float(_info['ttl'])-_age))
+                                _rem=timedelta(seconds=min(float(_info['ttl']),max(0.0,float(_info['ttl'])-_age))) if _age >= -60 else timedelta(seconds=0)
                         except Exception:
                             _rem=timedelta(seconds=0)
-                        self._l1_cache.set(namespaced_key, value, _rem)
+                        import copy as _c
+                        try:
+                            _promoted = value.copy(deep=True) if type(value).__name__ in ('DataFrame','Series') else _c.deepcopy(value)
+                        except Exception:
+                            _promoted = None
+                        if _promoted is not None:
+                            self._l1_cache.set(namespaced_key, _promoted, _rem)
 
                     self._update_metrics(CacheLevel.L2_DISK, CacheOperation.GET, True, start_time)
                     return value
@@ -852,8 +965,10 @@ class CacheService(BaseService):
         """
         start_time = time.time()
         namespace = namespace or self._default_namespace
-        namespaced_key = f"{namespace}:{key}"
-        priority = max(0, min(10, priority))
+        namespaced_key = _ns_key(namespace, key)
+        import math as _m
+        priority = (max(0, min(10, priority)) if isinstance(priority, (int, float))
+                    and not isinstance(priority, bool) and _m.isfinite(priority) else 5)
         if isinstance(ttl, (int, float)) and not isinstance(ttl, bool):
             ttl = timedelta(seconds=float(ttl))  # 秒数口径统一,防int TTL恒miss
         elif ttl is not None and not isinstance(ttl, timedelta):
@@ -866,8 +981,18 @@ class CacheService(BaseService):
                     ttl = _ns.default_ttl
 
         try:
+            with self._namespace_lock:
+                _ns_meta = self._namespaces.get(namespace)
+                _max = _ns_meta.max_size if _ns_meta else None
+            if _max and _max > 0:
+                _prefix = _ns_prefix(namespace)
+                _actual_ns = [k for k in self._actual_keys() if k.startswith(_prefix)]
+                while namespaced_key not in _actual_ns and len(_actual_ns) >= _max:
+                    _victim = sorted(_actual_ns)[0]
+                    if not self.delete(_victim[len(_prefix):], namespace=namespace):
+                        break
+                    _actual_ns.remove(_victim)
             self._record_access_pattern(namespaced_key)
-
             stored = False
             self.last_set_degraded = False
             if level in (CacheLevel.L3_DISTRIBUTED, CacheLevel.L4_PERSISTENT):
@@ -878,6 +1003,7 @@ class CacheService(BaseService):
                 if stored and self._l2_cache and namespaced_key in getattr(self._l2_cache,'_index',{}):
                     if not self._l2_cache.delete(namespaced_key):
                         self.last_set_degraded = True
+                        stored = False  # 旧L2可复活,不得报全量成功
                         logger.error(f"L2旧值失效失败,L1过期后可能复活: {namespaced_key}")
                 self._update_metrics(CacheLevel.L1_MEMORY, CacheOperation.SET, stored and not self.last_set_degraded, start_time)
             elif level == CacheLevel.L2_DISK and self._l2_cache:
@@ -886,6 +1012,7 @@ class CacheService(BaseService):
                     self._l1_cache.delete(namespaced_key)
                 self._update_metrics(CacheLevel.L2_DISK, CacheOperation.SET, stored, start_time)
             else:
+                ok1 = False
                 if self._l1_cache:
                     ok1 = bool(self._l1_cache.set(namespaced_key, value, ttl))
                     stored = stored or ok1
@@ -898,6 +1025,11 @@ class CacheService(BaseService):
                     stored = stored or ok2
                     self._update_metrics(CacheLevel.L2_DISK, CacheOperation.SET, ok2, start_time)
 
+            if level in (CacheLevel.L1_MEMORY, CacheLevel.L2_DISK) and stored \
+                    and ((level == CacheLevel.L1_MEMORY and not self._l1_cache)
+                         or (level == CacheLevel.L2_DISK and not self._l2_cache)):
+                self.last_set_degraded = True
+                stored = False  # 请求层不可用只写其他层,不报请求层成功
             if stored:
                 with self._namespace_lock:
                     if namespace not in self._namespaces:
@@ -928,7 +1060,7 @@ class CacheService(BaseService):
         """
         start_time = time.time()
         namespace = namespace or self._default_namespace
-        namespaced_key = f"{namespace}:{key}"
+        namespaced_key = _ns_key(namespace, key)
         success = False
 
         try:
@@ -1038,7 +1170,7 @@ class CacheService(BaseService):
 
         except Exception as e:
             logger.error(f"Error getting cache size: {e}")
-            return 0
+            return None  # 未知不冒充空缓存
 
     def get_stats(self, level: Optional[CacheLevel] = None) -> Dict[str, Any]:
         """
@@ -1105,7 +1237,7 @@ class CacheService(BaseService):
                 key_frequencies[key] = len(access_times)
 
             sorted_keys = sorted(key_frequencies.items(), key=lambda x: x[1], reverse=True)
-            return [key for key, freq in sorted_keys[:limit]]
+            return [key for key, freq in sorted_keys[:(limit if isinstance(limit,int) and not isinstance(limit,bool) and limit>0 else 0)]]
 
     def get_cold_keys(self, limit: int = 10) -> List[str]:
         """获取冷键列表"""
@@ -1116,7 +1248,7 @@ class CacheService(BaseService):
                 key_frequencies[key] = len(access_times)
 
             sorted_keys = sorted(key_frequencies.items(), key=lambda x: x[1])
-            return [key for key, freq in sorted_keys[:limit]]
+            return [key for key, freq in sorted_keys[:(limit if isinstance(limit,int) and not isinstance(limit,bool) and limit>0 else 0)]]
 
     def _record_access_pattern(self, key: str) -> None:
         """记录访问模式"""
@@ -1126,7 +1258,10 @@ class CacheService(BaseService):
         try:
             with self._pattern_lock:
                 current_time = datetime.now()
-
+                if key not in self._access_patterns and len(self._access_patterns) >= 10000:
+                    _oldest = next(iter(self._access_patterns))
+                    del self._access_patterns[_oldest]
+                    self._hot_keys.discard(_oldest); self._cold_keys.discard(_oldest)
                 # 记录访问时间
                 self._access_patterns[key].append(current_time)
 
@@ -1220,6 +1355,31 @@ class CacheService(BaseService):
                 logger.error(f"Error in persistence loop: {e}")
                 self._shutdown_event.wait(60)
 
+
+    def _actual_keys(self):
+        _actual = set()
+        if self._l1_cache:
+            _actual |= set(getattr(self._l1_cache, '_cache', {}) or {})
+        if self._l2_cache:
+            _actual |= set(getattr(self._l2_cache, '_index', {}) or {})
+        return _actual
+
+    def _reconcile_registry(self):
+        """登记表对账(迭代102): 自然过期/驱逐后幽灵键摘除,统计不虚高。"""
+        if not self._l1_cache and not self._l2_cache:
+            return
+        _actual = self._actual_keys()
+        with self._namespace_lock:
+            for _ns in self._namespaces.values():
+                _ns.keys &= _actual
+                for _g in list(_ns.groups):
+                    _ns.groups[_g] &= _actual
+                    if not _ns.groups[_g]:
+                        del _ns.groups[_g]
+        with self._service_lock:
+            for _pr in list(self._priority_queue):
+                self._priority_queue[_pr] &= _actual
+
     def _perform_cleanup(self) -> None:
         """执行清理"""
         try:
@@ -1232,6 +1392,7 @@ class CacheService(BaseService):
             if self._l2_cache:
                 cleaned_l2 = self._l2_cache.cleanup_expired()
 
+            self._reconcile_registry()
             if cleaned_l1 > 0 or cleaned_l2 > 0:
                 logger.debug(f"Cleaned up {cleaned_l1} L1 entries and {cleaned_l2} L2 entries")
 
@@ -1354,7 +1515,7 @@ class CacheService(BaseService):
 
             # L2持久缓存停机保留,不主动清空(清缓存走显式运维动作)
             if self._l2_cache:
-                self._l2_cache._save_index()
+                if self._l2_cache._save_index() is False: raise RuntimeError('L2缓存索引落盘失败')
 
             # 清理访问模式
             with self._pattern_lock:
@@ -1366,6 +1527,7 @@ class CacheService(BaseService):
 
         except Exception as e:
             logger.error(f"Error disposing CacheService: {e}")
+            raise  # 释放失败上抛,基类不置终态可重试
 
     @property
     def metrics(self) -> Dict[str, Any]:
@@ -1425,7 +1587,10 @@ class CacheService(BaseService):
                     name=name,
                     max_size=max_size,
                     default_ttl=default_ttl,
-                    priority=max(0, min(10, priority)),
+                    priority=(max(0, min(10, priority))
+                              if isinstance(priority, (int, float))
+                              and not isinstance(priority, bool)
+                              and __import__('math').isfinite(priority) else 5),
                     description=description
                 )
 
@@ -1467,16 +1632,17 @@ class CacheService(BaseService):
         """
         try:
             with self._namespace_lock:
-                _prefix = f"{name}:"
+                _prefix = _ns_prefix(name)
                 _actual = set()
                 if self._l1_cache:
                     _actual |= {k for k in getattr(self._l1_cache, '_cache', {}) if k.startswith(_prefix)}
                 if self._l2_cache:
                     _actual |= {k for k in getattr(self._l2_cache, '_index', {}) if k.startswith(_prefix)}
-                _registered = self._namespaces[name].keys if name in self._namespaces else set()
+                if name in self._namespaces:
+                    self._namespaces[name].keys &= _actual  # 幽灵键摘除
                 result = []
-                for ns_key in (_registered | _actual):
-                    original = ns_key.split(":", 1)[1] if ":" in ns_key else ns_key
+                for ns_key in _actual:
+                    original = ns_key[len(_prefix):] if ns_key.startswith(_prefix) else ns_key
                     result.append(original)
                 return result
         except Exception as e:
@@ -1499,7 +1665,7 @@ class CacheService(BaseService):
                 return False
 
             with self._namespace_lock:
-                _prefix = f"{name}:"
+                _prefix = _ns_prefix(name)
                 _actual = set()
                 if self._l1_cache:
                     _actual |= {k for k in getattr(self._l1_cache, '_cache', {}) if k.startswith(_prefix)}
@@ -1555,7 +1721,7 @@ class CacheService(BaseService):
                 return {
                     "name": ns_meta.name,
                     "created_at": ns_meta.created_at.isoformat(),
-                    "key_count": len(ns_meta.keys),
+                    "key_count": len([k for k in self._actual_keys() if k.startswith(_ns_prefix(name))]),
                     "group_count": len(ns_meta.groups),
                     "groups": {g: len(keys) for g, keys in ns_meta.groups.items()},
                     "priority": ns_meta.priority,
@@ -1590,7 +1756,7 @@ class CacheService(BaseService):
         try:
             with self._namespace_lock:
                 # 重启后登记表为空但L2实际键仍在:按前缀扫实际键,不报0假清空
-                _prefix = f"{name}:"
+                _prefix = _ns_prefix(name)
                 _actual = set()
                 if self._l1_cache:
                     _actual |= {k for k in getattr(self._l1_cache, '_cache', {}) if k.startswith(_prefix)}
@@ -1663,7 +1829,7 @@ class CacheService(BaseService):
                         value = self._l2_cache.get(namespaced_key)
 
                     if value is not None:
-                        original_key = namespaced_key.split(":", 1)[1] if ":" in namespaced_key else namespaced_key
+                        original_key = namespaced_key[len(_ns_prefix(namespace)):] if namespaced_key.startswith(_ns_prefix(namespace)) else namespaced_key
                         result[original_key] = value
 
                 return result
@@ -1760,7 +1926,7 @@ class CacheService(BaseService):
 
         except Exception as e:
             logger.error(f"Error evicting by priority: {e}")
-            return 0
+            return -1
 
     def get_unified_stats(self) -> Dict[str, Any]:
         """
@@ -1857,7 +2023,7 @@ class CacheService(BaseService):
             total_misses = l1_stats.get('misses', 0) + l2_stats.get('misses', 0)
             total_requests = total_hits + total_misses
 
-            hit_rate = (total_hits / total_requests) if total_requests > 0 else 0
+            hit_rate = (total_hits / total_requests) if total_requests > 0 else None  # 零请求命中率未知
             entry_count = l1_stats.get('entry_count', 0) + l2_stats.get('entry_count', 0)
             max_size = self._l1_config.max_size + self._l2_config.max_size
 
@@ -1877,11 +2043,9 @@ class CacheService(BaseService):
         except Exception as e:
             logger.error(f"Error getting statistics: {e}")
             return {
-                'utilization': 0,
-                'hit_rate': 0,
-                'total_hits': 0,
-                'total_misses': 0,
-                'entry_count': 0
+                'utilization': None, 'hit_rate': None, 'total_hits': None,
+                'total_misses': None, 'entry_count': None,
+                'assessed': False, 'error': str(e),
             }
 
     def load_config_from_db(self, config_name: str = 'default') -> bool:
@@ -1933,19 +2097,42 @@ class CacheService(BaseService):
             return False
 
     def update_config(self, config: Dict[str, Any]) -> bool:
-        """动态更新缓存配置"""
+        """动态更新缓存配置(整批校验后原子应用, 非法不半应用)"""
         try:
+            import math as _m
+            _unknown=set(config)-{'strategy','max_size','max_size_l2','default_ttl_minutes'}
+            if _unknown:
+                raise ValueError(f'未知缓存配置键: {sorted(_unknown)}')
+            _strategy = None
+            if 'strategy' in config:
+                _strategy = CacheStrategy[str(config['strategy']).upper()]
+            for _k in ('max_size', 'max_size_l2'):
+                if _k in config:
+                    _v = config[_k]
+                    if isinstance(_v, bool) or not isinstance(_v, int) or _v <= 0:
+                        raise ValueError(f"{_k}非法: {_v!r}")
+            if 'default_ttl_minutes' in config:
+                _t = config['default_ttl_minutes']
+                if isinstance(_t, bool) or not isinstance(_t, (int, float)) or not _m.isfinite(_t) or _t <= 0:
+                    raise ValueError(f"default_ttl_minutes非法: {_t!r}")
             if 'max_size' in config and self._l1_cache:
                 self._l1_cache._max_size = config['max_size']
                 self._l1_config.max_size = config['max_size']
             if 'max_size_l2' in config and self._l2_cache:
                 self._l2_config.max_size = config['max_size_l2']
-            if 'strategy' in config:
-                strategy = CacheStrategy[config['strategy'].upper()]
-                self._l1_config.strategy = strategy
-                self._l2_config.strategy = strategy
+                self._l2_cache._max_size = config['max_size_l2']
+            if _strategy is not None:
+                self._l1_config.strategy = _strategy
+                self._l2_config.strategy = _strategy
             if 'default_ttl_minutes' in config:
                 self._l1_config.default_ttl = timedelta(minutes=config['default_ttl_minutes'])
+                self._l2_config.default_ttl = timedelta(minutes=config['default_ttl_minutes'])
+            # 缩容立即驱逐超限(登记表对账在get/put,此处清幽灵键)
+            for _cache,_cfg in ((self._l1_cache,self._l1_config),(self._l2_cache,self._l2_config)):
+                _store=getattr(_cache,'_cache',None) or getattr(_cache,'cache',None)
+                if isinstance(_store,dict):
+                    while len(_store)>_cfg.max_size:
+                        _store.pop(next(iter(_store)),None)
             
             logger.info(f"缓存配置已动态更新: {config}")
             return True

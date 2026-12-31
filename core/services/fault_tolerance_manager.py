@@ -84,7 +84,8 @@ class HealthMonitor:
         
     def add_health_callback(self, callback: Callable[[str, HealthStatus, HealthMetrics], None]):
         """添加健康状态变化回调"""
-        self.health_callbacks.append(callback)
+        if callback not in self.health_callbacks and len(self.health_callbacks) < 128:
+            self.health_callbacks.append(callback)
     
     def start_monitoring(self):
         """开始健康监控"""
@@ -97,20 +98,19 @@ class HealthMonitor:
         self.monitor_thread.start()
         logger.info("健康监控已启动")
     
-    def stop_monitoring(self):
-        """停止健康监控"""
+    def stop_monitoring(self) -> bool:
+        """停止健康监控;未真停返False。"""
         if not self.monitoring_active:
-            return
-            
-        self.monitoring_active = False
+            return True
         self.stop_event.set()
-        
         if self.monitor_thread and self.monitor_thread.is_alive():
             self.monitor_thread.join(timeout=5.0)
-        
-        logger.info("健康监控已停止")
+        if self.monitor_thread and self.monitor_thread.is_alive():
+            logger.error("健康监控线程未真停"); return False
+        self.monitoring_active = False
+        logger.info("健康监控已停止"); return True
 
-    def dispose(self) -> None:
+    def dispose(self) -> bool:
         """释放资源 (HVD-241-P0-C-4, R78 4 链标准)
 
         Why: 无 dispose 方法 (R241-C 子智能体 100% 确认); stop_monitoring 已具备
@@ -119,16 +119,17 @@ class HealthMonitor:
         TDD: tests/test_r241_p0c_dispose_chains_tools_cache.py T11
         """
         if getattr(self, '_disposed', False):
-            return
+            return True
         try:
-            self.stop_monitoring()
+            if self.stop_monitoring() is False: return False
             self.health_callbacks = []
             self.health_history = defaultdict(lambda: deque(maxlen=100))
             self._disposed = True
             logger.info("HealthMonitor disposed")
         except Exception as e:
             logger.warning(f"HealthMonitor dispose 失败: {e}")
-            self._disposed = True
+            return False
+        return True
     
     def _monitor_loop(self):
         """监控循环"""
@@ -453,6 +454,8 @@ class RecoveryEngine:
                 plan_id = f"{recovery_plan.failure_event.node_id}_{recovery_plan.failure_event.timestamp.timestamp()}"
                 self.active_recoveries[plan_id] = recovery_plan
                 self.recovery_history.append(recovery_plan)
+                if len(self.recovery_history) > 500:
+                    del self.recovery_history[:-500]
             
             logger.info(f"开始执行恢复计划: {plan_id}")
             
@@ -552,17 +555,16 @@ class FaultToleranceManager:
             logger.error(f"启动故障容错管理失败: {e}")
             self.enabled = False
     
-    def stop(self):
-        """停止故障容错管理"""
+    def stop(self) -> bool:
+        """停止故障容错管理;子监控未真停返False。"""
         try:
+            if self.health_monitor.stop_monitoring() is False: return False
             self.enabled = False
-            self.health_monitor.stop_monitoring()
-            logger.info("故障容错管理已停止")
-            
+            logger.info("故障容错管理已停止"); return True
         except Exception as e:
-            logger.error(f"停止故障容错管理失败: {e}")
+            logger.error(f"停止故障容错管理失败: {e}"); return False
 
-    def dispose(self) -> None:
+    def dispose(self) -> bool:
         """释放资源 (HVD-241-P0-C-4, R78 4 链标准)
 
         Why: 无 dispose 方法 (R241-C 子智能体 100% 确认); stop() 已具备全部能力
@@ -570,15 +572,16 @@ class FaultToleranceManager:
         TDD: tests/test_r241_p0c_dispose_chains_tools_cache.py T10
         """
         if getattr(self, '_disposed', False):
-            return
+            return True
         try:
-            self.stop()
+            if self.stop() is False: return False
             self.enabled = False
             self._disposed = True
             logger.info("FaultToleranceManager disposed")
         except Exception as e:
             logger.warning(f"FaultToleranceManager dispose 失败: {e}")
-            self._disposed = True
+            return False
+        return True
     
     def update_node_health(self, node_id: str, metrics: HealthMetrics):
         """更新节点健康状态"""

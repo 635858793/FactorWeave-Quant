@@ -73,7 +73,7 @@ class ErrorHandler:
 
     def get_error_history(self):
         """获取错误历史"""
-        return self.error_history
+        return __import__('copy').deepcopy(self.error_history)
 
 # 重试管理器
 class RetryManager:
@@ -503,15 +503,18 @@ class ChartService(CacheableService, ConfigurableService):
                     continue
 
                 if indicator.startswith('MA') and not indicator.startswith('MACD'):
-                    period = 5
                     try:
                         period = int(indicator[2:]) if len(indicator) > 2 else 5
+                        if period <= 0:
+                            raise ValueError(period)
                     except ValueError:
-                        logger.warning(f"Cannot parse period from indicator: {indicator}")
-                        period = 5
-                    
-                    indicator_names.append('MA')
-                    indicator_params['MA'] = {'timeperiod': period}
+                        logger.warning(f"非法MA周期跳过不默认5: {indicator}")
+                        indicators_data[indicator] = None
+                        continue
+                    # 按周期分别算:旧版MA5/MA20共键'MA'后者覆写同序列
+                    _ma = kline_data['close'].rolling(period).mean()
+                    indicators_data[indicator] = [
+                        float(v) if pd.notna(v) else None for v in _ma]
                     continue
 
                 if indicator == 'MACD':
@@ -549,45 +552,36 @@ class ChartService(CacheableService, ConfigurableService):
                             continue
 
                         if indicator.startswith('MA') and not indicator.startswith('MACD'):
-                            period = 5
-                            try:
-                                period = int(indicator[2:]) if len(indicator) > 2 else 5
-                            except ValueError:
-                                period = 5
-                            
-                            if 'MA' in result_df.columns:
-                                ma_values = result_df['MA'].values
-                                indicators_data[indicator] = np.nan_to_num(ma_values, nan=0.0).tolist()
-                            continue
+                            continue  # 已按周期直算
 
                         if indicator == 'MACD':
                             if all(col in result_df.columns for col in ['MACD', 'MACDSignal', 'MACDHist']):
                                 indicators_data['MACD'] = {
-                                    'DIF': np.nan_to_num(result_df['MACD'].values, nan=0.0).tolist(),
-                                    'DEA': np.nan_to_num(result_df['MACDSignal'].values, nan=0.0).tolist(),
-                                    'MACD': np.nan_to_num(result_df['MACDHist'].values, nan=0.0).tolist()
+                                    'DIF': [float(v) if pd.notna(v) else None for v in result_df['MACD'].values],
+                                    'DEA': [float(v) if pd.notna(v) else None for v in result_df['MACDSignal'].values],
+                                    'MACD': [float(v) if pd.notna(v) else None for v in result_df['MACDHist'].values]
                                 }
                             continue
 
                         if indicator == 'RSI':
                             if 'RSI' in result_df.columns:
                                 rsi_values = result_df['RSI'].values
-                                indicators_data[indicator] = np.nan_to_num(rsi_values, nan=50.0).tolist()
+                                indicators_data[indicator] = [float(v) if pd.notna(v) else None for v in rsi_values]  # warmup不填中性50
                             continue
 
                         if indicator == 'BOLL':
                             if all(col in result_df.columns for col in ['BBMiddle', 'BBUpper', 'BBLower']):
                                 indicators_data['BOLL'] = {
-                                    'UPPER': np.nan_to_num(result_df['BBUpper'].values, nan=0.0).tolist(),
-                                    'MID': np.nan_to_num(result_df['BBMiddle'].values, nan=0.0).tolist(),
-                                    'LOWER': np.nan_to_num(result_df['BBLower'].values, nan=0.0).tolist()
+                                    'UPPER': [float(v) if pd.notna(v) else None for v in result_df['BBUpper'].values],
+                                    'MID': [float(v) if pd.notna(v) else None for v in result_df['BBMiddle'].values],
+                                    'LOWER': [float(v) if pd.notna(v) else None for v in result_df['BBLower'].values]
                                 }
                             continue
 
                         for col in result_df.columns:
                             if col not in ['open', 'high', 'low', 'close', 'volume', 'datetime']:
                                 if col not in indicators_data:
-                                    indicators_data[col] = np.nan_to_num(result_df[col].values, nan=0.0).tolist()
+                                    indicators_data[col] = [float(v) if pd.notna(v) else None for v in result_df[col].values]
 
                 except Exception as e:
                     logger.error(f"Failed to calculate indicators using unified service: {e}")
@@ -602,7 +596,7 @@ class ChartService(CacheableService, ConfigurableService):
                             if isinstance(result, pd.DataFrame):
                                 for col in result.columns:
                                     if col not in ['open', 'high', 'low', 'close', 'volume', 'datetime']:
-                                        indicators_data[col] = np.nan_to_num(result[col].values, nan=0.0).tolist()
+                                        indicators_data[col] = [float(v) if pd.notna(v) else None for v in result[col].values]
                         except Exception as ie:
                             logger.error(f"Failed to calculate indicator {indicator}: {ie}")
 

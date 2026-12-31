@@ -109,6 +109,10 @@ class AssetService:
             else:
                 logger.warning(f" TET模式未启用，降级到传统模式: {symbol}")
 
+            if provider or kwargs.get('adjustment') not in (None, 'none'):
+                # TET未启用时传统路径无法保证指定源/复权,拒绝静默换口径交付
+                raise ValueError(f"指定数据源/复权需TET管道: provider={provider} adjustment={kwargs.get('adjustment')}")
+            kwargs.pop('adjustment', None)
             # 降级到专用服务
             if asset_type in self.asset_service_mapping:
                 service = self.asset_service_mapping[asset_type]
@@ -207,8 +211,12 @@ class AssetService:
                             asset_type=asset_type,
                             data_type=DataType.REAL_TIME_QUOTE
                         )
-                        if data is not None and not data.empty:
+                        if data is not None and not getattr(data,'empty',True):
                             result[symbol] = data.iloc[-1].to_dict()
+                        else:
+                            result[symbol] = None
+                    else:
+                        result[symbol] = None
 
                 except Exception as e:
                     self.logger.warning(f"获取 {symbol} 实时数据失败: {e}")
@@ -218,7 +226,8 @@ class AssetService:
 
         except Exception as e:
             self.logger.error(f"获取实时数据失败: {e}")
-            return {}
+            self.last_query_error=str(e)
+            return {s: None for s in symbols}
 
     def get_market_list(self, asset_type: AssetType = None) -> List[Dict[str, Any]]:
         """
@@ -289,7 +298,7 @@ class AssetService:
                         'name': row_dict.get('name', row_dict.get('名称', '')),
                         'asset_type': asset_type.value,
                         'market': row_dict.get('market', row_dict.get('市场', '')),
-                        'status': 'active'
+                        'status': str(row_dict.get('status', row_dict.get('状态', 'unknown')) or 'unknown')
                     })
             elif isinstance(raw_data, list):
                 for item in raw_data:
@@ -299,7 +308,7 @@ class AssetService:
                             'name': item.get('name', item.get('名称', '')),
                             'asset_type': asset_type.value,
                             'market': item.get('market', item.get('市场', '')),
-                            'status': 'active'
+                            'status': str(item.get('status', item.get('状态', 'unknown')) or 'unknown')
                         })
 
         except Exception as e:

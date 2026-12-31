@@ -105,7 +105,7 @@ class ConfigService(BaseService):
 
         # SQLite相关
         self._db_path = DB_PATH
-        self._db_lock = threading.Lock()
+        self._db_lock = threading.RLock()
 
         # 初始化配置存储
         self._initialize_storage()
@@ -244,7 +244,7 @@ class ConfigService(BaseService):
                     self._config_data = json.load(f)
                 logger.info(f"从文件加载配置成功: {self._config_file}")
             else:
-                self._config_data = self._default_config.copy()
+                import copy as _c; self._config_data = _c.deepcopy(self._default_config)
                 self._save_config_to_file()
                 logger.info("使用默认配置并保存到文件")
         except Exception as e:
@@ -262,7 +262,7 @@ class ConfigService(BaseService):
                 cursor.execute('SELECT key, value, type FROM app_config')
                 rows = cursor.fetchall()
 
-                self._config_data = self._default_config.copy()
+                import copy as _c; self._config_data = _c.deepcopy(self._default_config)
 
                 for key, value, value_type in rows:
                     try:
@@ -289,6 +289,7 @@ class ConfigService(BaseService):
 
                     except Exception as e:
                         logger.warning(f"解析配置项失败 {key}: {e}")
+                        self._load_degraded=True; self.last_load_error=str(e)
 
                 logger.info("从SQLite加载配置成功")
 
@@ -317,20 +318,24 @@ class ConfigService(BaseService):
             if key in target and isinstance(target[key], dict) and isinstance(value, dict):
                 self._merge_config(target[key], value)
             else:
-                target[key] = value
+                target[key] = __import__('copy').deepcopy(value)
 
-    def cleanup(self):
-        """清理资源;加载降级时禁止默认配置回写覆盖原配置"""
+    def cleanup(self) -> bool:
+        """清理资源;保存失败返False并留last_save_error,不报完成。"""
         try:
             if self._load_degraded:
                 logger.warning("配置加载曾降级,跳过退出回写防覆盖原配置")
-            else:
-                self._save_config()
-
+                return False
+            if not self._save_config():
+                self.last_save_error = 'cleanup保存配置失败'
+                logger.error("配置服务清理保存失败,变更可能丢失")
+                return False
             logger.info("配置服务资源清理完成")
-
+            return True
         except Exception as e:
+            self.last_save_error = str(e)
             logger.error(f"配置服务清理失败: {e}")
+            return False
 
     def _do_dispose(self) -> None:
         """释放配置服务资源 (HVD-241-P1-C, 2026-08-02)
@@ -343,7 +348,9 @@ class ConfigService(BaseService):
         """
         try:
             # 保存配置 (幂等: 重复 dispose 由 BaseService.dispose _disposed 短路)
-            self.cleanup()
+            _ok = self.cleanup()
+            if not _ok:
+                raise RuntimeError('ConfigService dispose 保存未成功')
 
             # 解除外部引用
             self._qt_object = None
@@ -352,6 +359,7 @@ class ConfigService(BaseService):
 
         except Exception as e:
             logger.warning(f"ConfigService _do_dispose 失败: {e}")
+            raise  # 释放失败上抛,基类不置终态可重试
 
     # 向后兼容性方法
     def get(self, key: str, default: Any = None) -> Any:
@@ -376,7 +384,7 @@ class ConfigService(BaseService):
                 else:
                     return default
 
-            return value
+            return __import__('copy').deepcopy(value)
 
         except Exception as e:
             logger.error(f"获取配置失败 '{key}': {e}")
@@ -390,10 +398,10 @@ class ConfigService(BaseService):
             所有配置的字典
         """
         try:
-            return self._config_data.copy()
+            return __import__('copy').deepcopy(self._config_data)
         except Exception as e:
             logger.error(f"获取所有配置失败: {e}")
-            return {}
+            raise  # 空配置不得被消费者覆盖保存
 
     def set(self, key: str, value: Any, save: bool = True) -> bool:
         """
@@ -408,35 +416,27 @@ class ConfigService(BaseService):
             是否成功设置
         """
         try:
+            # 内存修改+保存+回滚同一临界区,防并发set被回滚/后落盘覆盖
             with self._db_lock:
                 keys = key.split('.')
                 config = self._config_data
-
                 for k in keys[:-1]:
                     if k not in config:
                         config[k] = {}
                     config = config[k]
-
-                old_value = config.get(keys[-1])
+                old_value = __import__('copy').deepcopy(config.get(keys[-1]))
+                value=__import__('copy').deepcopy(value)
                 config[keys[-1]] = value
-
-            if save:
-                _saved = (self._save_config_to_sqlite(key, value)
-                          if self._use_sqlite
-                          else self._save_config_to_file())
-                if not _saved:
-                    # Roll back in-memory value: reporting success
-                    # while persistence failed is fake save.
-                    with self._db_lock:
-                        _cfg = self._config_data
-                        for _k in keys[:-1]:
-                            _cfg = _cfg.get(_k, {})
+                if save:
+                    _saved = (self._save_config_to_sqlite(key, value)
+                              if self._use_sqlite else self._save_config_to_file())
+                    if not _saved:
                         if old_value is None:
-                            _cfg.pop(keys[-1], None)
+                            config.pop(keys[-1], None)
                         else:
-                            _cfg[keys[-1]] = old_value
-                    logger.error(f"配置保存失败已回滚: {key}")
-                    return False
+                            config[keys[-1]] = old_value
+                        logger.error(f"配置保存失败已回滚: {key}")
+                        return False
 
             # 发送变更信号
             if old_value != value:
@@ -476,10 +476,12 @@ class ConfigService(BaseService):
             db = UnifiedSQLiteAccess.get_instance(self._db_path)
             with db.get_connection() as conn:
                 cursor = conn.cursor()
+                cursor.execute("DELETE FROM app_config WHERE key LIKE ? ESCAPE '\\'", (key.replace('\\','\\\\').replace('%','\\%').replace('_','\\_')+'.%',))
                 cursor.execute('''
-                    INSERT OR REPLACE INTO app_config (key, value, type, updated_at) 
+                    INSERT OR REPLACE INTO app_config (key, value, type, updated_at)
                     VALUES (?, ?, ?, CURRENT_TIMESTAMP)
                 ''', (key, value_str, value_type))
+                conn.commit()
 
             return True
         except Exception as e:
@@ -498,6 +500,10 @@ class ConfigService(BaseService):
 
     def _save_all_config_to_sqlite(self):
         """保存所有配置到SQLite"""
+        with self._db_lock:
+            return self._save_all_config_to_sqlite_locked()
+
+    def _save_all_config_to_sqlite_locked(self):
         try:
             def flatten_dict(d, parent_key='', sep='.'):
                 """扁平化字典"""
@@ -510,7 +516,7 @@ class ConfigService(BaseService):
                         items.append((new_key, v))  # 空dict保留不丢弃
                 return dict(items)
 
-            flat_config = flatten_dict(self._config_data)
+            flat_config = flatten_dict(__import__('copy').deepcopy(self._config_data))
 
             operations = []
             for key, value in flat_config.items():

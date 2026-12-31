@@ -40,8 +40,28 @@ class BacktestResult:
     
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> 'BacktestResult':
-        """从字典创建实例"""
-        return cls(**data)
+        """从字典创建实例(严格校验,坏数据抛错不毒化)"""
+        import math as _m
+        if not isinstance(data, dict):
+            raise ValueError('BacktestResult data非dict')
+        _allowed = {'stock_code','stock_name','strategy_name','backtest_time','backtest_results','trades','duration','is_professional'}
+        _extra = set(data) - _allowed
+        if _extra:
+            raise ValueError(f'BacktestResult未知字段: {_extra}')
+        for _k in ('stock_code','strategy_name'):
+            if not isinstance(data.get(_k), str) or not data[_k]:
+                raise ValueError(f'BacktestResult {_k}非法')
+        for _k in ('backtest_time','duration'):
+            _v = data.get(_k)
+            if isinstance(_v,bool) or not isinstance(_v,(int,float)) or not _m.isfinite(_v) or _v < 0:
+                raise ValueError(f'BacktestResult {_k}非法: {_v!r}')
+        if not isinstance(data.get('backtest_results', {}), dict) or not isinstance(data.get('trades', []), list):
+            raise ValueError('BacktestResult results/trades类型非法')
+        from core.bool_parsing import strict_bool as _sb
+        return cls(stock_code=data['stock_code'], stock_name=str(data.get('stock_name','')),
+                   strategy_name=data['strategy_name'], backtest_time=float(data['backtest_time']),
+                   backtest_results=data.get('backtest_results',{}), trades=data.get('trades',[]),
+                   duration=float(data['duration']), is_professional=_sb(data.get('is_professional', False)))
 
 
 class BacktestResultManager:
@@ -80,7 +100,7 @@ class BacktestResultManager:
         
         logger.info("BacktestResultManager初始化完成")
 
-    def dispose(self) -> None:
+    def dispose(self) -> bool:
         """释放资源 (R239-P0-003, 2026-08-02)
 
         Why: 容器注册服务 (service_bootstrap.py:652-659), DuckDB 连接池引用
@@ -90,7 +110,7 @@ class BacktestResultManager:
         TDD: tests/test_r239_p0_dispose_chains.py
         """
         if getattr(self, '_disposed', False):
-            return
+            return True
         try:
             # HVD-241-P0-C: DuckDB 假修复块已删除 (R241-C 子智能体 + 主智能体交叉验证)
             # Why: 池级批量关闭方法是 DuckDBConnectionPool (duckdb_manager.py:550) 的能力,
@@ -118,7 +138,8 @@ class BacktestResultManager:
 
         except Exception as e:
             logger.warning(f"BacktestResultManager dispose 失败: {e}")
-            self._disposed = True
+            return False
+        return True
     
     def _init_duckdb(self) -> None:
         """初始化 DuckDB 连接和表结构"""
@@ -173,7 +194,7 @@ class BacktestResultManager:
         """执行 SQL 并返回结果"""
         conn = self._get_duckdb_connection()
         if not conn:
-            return None, None
+            raise RuntimeError('DuckDB connection unavailable')  # 不得(None,None)冒充写成功
         
         try:
             cursor = conn.cursor()
@@ -248,30 +269,40 @@ class BacktestResultManager:
         Args:
             result: 回测结果实例
         """
+        if getattr(self, '_disposed', False):
+            logger.error('BacktestResultManager已dispose,拒绝add复活')
+            return False
+        result = __import__('copy').deepcopy(result)
         with self._lock:
             if result.stock_code not in self._results:
                 self._results[result.stock_code] = []
             
             self._results[result.stock_code].append(result)
-            
+            self._results[result.stock_code].sort(key=lambda r: r.backtest_time)
             if len(self._results[result.stock_code]) > 10:
                 self._results[result.stock_code] = self._results[result.stock_code][-10:]
             
             _persisted = self._save_to_db(result)
         if not _persisted:
-            logger.error(f"回测结果落盘失败, 不发完成事件: {result.stock_code}")
+            with self._lock:
+                _lst = self._results.get(result.stock_code, [])
+                if result in _lst:
+                    _lst.remove(result)
+            logger.error(f"回测结果落盘失败已移出内存, 不发完成事件: {result.stock_code}")
             return False
-        self._event_bus.publish(AnalysisCompleteEvent(
-            stock_code=result.stock_code,
-            analysis_type="backtest",
-            results={
-                "backtest": {
+        try:
+            if self._event_bus is None:
+                raise RuntimeError('event bus disposed')
+            self._event_bus.publish(AnalysisCompleteEvent(
+                stock_code=result.stock_code,
+                analysis_type="backtest",
+                results={"backtest": {
                     "is_professional": result.is_professional,
-                    "results": result.backtest_results,
-                    "trades": result.trades
-                }
-            }
-        ))
+                    "results": __import__('copy').deepcopy(result.backtest_results),
+                    "trades": __import__('copy').deepcopy(result.trades)}}))
+        except Exception as _pe:  # 已落盘,发布失败不翻转成败防重试双份
+            self.last_publish_error = str(_pe)
+            logger.warning(f"回测完成事件发布失败(已落盘): {_pe}")
         
         logger.info(f"添加回测结果: {result.stock_code} - {result.strategy_name}")
         return True
@@ -306,10 +337,22 @@ class BacktestResultManager:
             logger.warning(f"保存到 DuckDB 失败，回退到 JSON: {e}")
             return self._save_to_json(result.stock_code)
     
+    def _safe_persistence_path(self, stock_code: str):
+        import re as _re
+        code = str(stock_code or '')
+        if not _re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]*', code) or '..' in code:
+            return None
+        base = os.path.realpath(self._persistence_dir)
+        path = os.path.realpath(os.path.join(base, f"{code}.json"))
+        return path if os.path.dirname(path) == base else None
+
     def _save_to_json(self, stock_code: str) -> bool:
         """保存到 JSON 文件（后备方案）"""
         try:
-            file_path = os.path.join(self._persistence_dir, f"{stock_code}.json")
+            file_path = self._safe_persistence_path(stock_code)
+            if file_path is None:
+                logger.error(f"股票代码含路径字符拒绝写文件: {stock_code!r}")
+                return False
             lock_path = file_path + ".lock"
             
             lock = FileLock(lock_path, timeout=10)
@@ -338,7 +381,7 @@ class BacktestResultManager:
         """
         with self._lock:
             if stock_code in self._results and self._results[stock_code]:
-                return self._results[stock_code][-1]
+                return __import__('copy').deepcopy(self._results[stock_code][-1])
             return None
     
     def get_results(self, stock_code: str) -> List[BacktestResult]:
@@ -351,7 +394,7 @@ class BacktestResultManager:
             回测结果列表
         """
         with self._lock:
-            return list(self._results.get(stock_code, []))
+            return __import__('copy').deepcopy(list(self._results.get(stock_code, [])))
     
     def clear_results(self, stock_code: Optional[str] = None) -> bool:
         """清空回测结果
@@ -359,17 +402,24 @@ class BacktestResultManager:
         Args:
             stock_code: 股票代码，如果为None则清空所有结果
         """
+        if getattr(self, '_disposed', False):
+            return False
         ok = True
         with self._lock:
+            import copy as _copy
+            _snap = _copy.deepcopy(self._results)
             if stock_code:
-                if stock_code in self._results:
-                    del self._results[stock_code]
                 ok = self._delete_from_db(stock_code) and ok
                 ok = self._delete_persistence_file(stock_code) and ok
+                if ok:
+                    self._results.pop(stock_code, None)
             else:
-                self._results.clear()
                 ok = self._delete_all_from_db() and ok
                 ok = self._delete_all_persistence_files() and ok
+                if ok:
+                    self._results.clear()
+            if not ok:
+                self._results = _snap  # 删除失败恢复内存,防界面清空重启复活不一致
         logger.info(f"清空回测结果: {stock_code if stock_code else '所有'} ok={ok}")
         return ok
     
@@ -409,15 +459,19 @@ class BacktestResultManager:
         """
         with self._lock:
             if stock_code in self._results and 0 <= result_index < len(self._results[stock_code]):
+                _removed = self._results[stock_code][result_index]
                 del self._results[stock_code][result_index]
                 # 同步 DB: 旧只写 JSON, 重启从 DB 加载已删结果复活
                 ok = True
                 if self._duckdb_available:
                     remaining=list(self._results[stock_code])
                     ok = self._delete_from_db(stock_code) and ok
-                    for r in remaining:
-                        ok = self._save_to_db(r) and ok
+                    if ok:  # 删失败再回写=重复/复活,禁止
+                        for r in remaining:
+                            ok = self._save_to_db(r) and ok
                 ok = self._save_to_json(stock_code) and ok
+                if not ok:
+                    self._results[stock_code].insert(result_index, _removed)
                 logger.info(f"删除回测结果: {stock_code} 第{result_index}条 ok={ok}")
                 return ok
             logger.warning(f"删除回测结果失败: {stock_code} 索引{result_index}无效")
@@ -429,14 +483,20 @@ class BacktestResultManager:
         d=result.backtest_results if isinstance(result.backtest_results,dict) else {}
         for k in keys:
             if k in d and d[k] is not None:
-                try: return float(d[k])
+                if isinstance(d[k], bool): continue
+                try:
+                    _v=float(d[k])
+                    if _v==_v and abs(_v)!=float('inf'): return _v
                 except (TypeError,ValueError): pass
         for sec,ks in nested:
             sub=d.get(sec)
             if isinstance(sub,dict):
                 for k in ks:
                     if k in sub and sub[k] is not None:
-                        try: return float(sub[k])
+                        if isinstance(sub[k], bool): continue
+                        try:
+                            _v=float(sub[k])
+                            if _v==_v and abs(_v)!=float('inf'): return _v
                         except (TypeError,ValueError): pass
         return None
 
@@ -478,9 +538,11 @@ class BacktestResultManager:
         Returns:
             (过滤后的回测结果列表, 总结果数)
         """
-        if page < 1:
+        if getattr(self, '_disposed', False):
+            return [], 0
+        if isinstance(page,bool) or not isinstance(page,int) or page < 1:
             page = 1
-        if page_size < 1:
+        if isinstance(page_size,bool) or not isinstance(page_size,int) or page_size < 1:
             page_size = 10
         if page_size > 1000:
             page_size = 1000
@@ -515,14 +577,13 @@ class BacktestResultManager:
                 params.append(stock_code)
             
             if strategy_name:
-                conditions.append("strategy_name LIKE ?")
-                params.append(f"%{strategy_name}%")
-            
-            if start_time:
+                conditions.append("strategy_name LIKE ? ESCAPE '\\'")
+                params.append("%" + strategy_name.replace('\\','\\\\').replace('%','\\%').replace('_','\\_') + "%")
+            if start_time is not None:
                 conditions.append("backtest_time >= ?")
                 params.append(datetime.datetime.fromtimestamp(start_time))
             
-            if end_time:
+            if end_time is not None:
                 conditions.append("backtest_time <= ?")
                 params.append(datetime.datetime.fromtimestamp(end_time))
             
@@ -543,7 +604,7 @@ class BacktestResultManager:
                         strategy_name=row_dict.get('strategy_name', ''), backtest_time=bt_timestamp,
                         backtest_results=backtest_results, trades=trades,
                         duration=float(row_dict.get('duration', 0)),
-                        is_professional=bool(row_dict.get('is_professional', False))))
+                        is_professional=__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(row_dict.get('is_professional', False))))
             results=[r for r in results if self._matches(r,min_return,max_return,min_success_rate,max_success_rate)]
             total=len(results); offset=(page-1)*page_size
             results=results[offset:offset+page_size]
@@ -571,9 +632,9 @@ class BacktestResultManager:
                     for result in self._results[sc]:
                         if strategy_name and strategy_name not in result.strategy_name:
                             continue
-                        if start_time and result.backtest_time < start_time:
+                        if start_time is not None and result.backtest_time < start_time:
                             continue
-                        if end_time and result.backtest_time > end_time:
+                        if end_time is not None and result.backtest_time > end_time:
                             continue
                         
                         if not self._matches(result,min_return,max_return,min_success_rate,max_success_rate):
@@ -587,7 +648,7 @@ class BacktestResultManager:
             end = start + page_size
             paginated_results = all_results[start:end]
             
-            return paginated_results, total
+            return __import__('copy').deepcopy(paginated_results), total
     
     def export_results(self, 
                     file_path: str, 
@@ -610,7 +671,9 @@ class BacktestResultManager:
             page=2
             while len(results)<total:
                 batch,_=self.get_filtered_results(**filter_params,page=page,page_size=1000)
-                if not batch: break
+                if not batch:
+                    logger.error(f'导出分页中断 {len(results)}/{total},不报完整成功')
+                    return False
                 results.extend(batch); page+=1
             
             export_data = [result.to_dict() for result in results]
@@ -636,85 +699,82 @@ class BacktestResultManager:
             logger.error(f"导出回测结果失败: {e}")
             return False
     
-    def load_results(self) -> None:
-        """从 DuckDB 加载回测结果到内存"""
+    def load_results(self) -> bool:
+        """从 DuckDB 加载回测结果到内存; 空结果清旧,失败标degraded不清冒充"""
+        if getattr(self, '_disposed', False):
+            return False
         if not self._duckdb_available:
-            self._load_from_json()
-            return
-        
+            return self._load_from_json()
         try:
             import datetime
             select_sql = f"""SELECT * FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY stock_code ORDER BY backtest_time DESC) AS _rn FROM {self._TABLE_NAME}) WHERE _rn<=10 ORDER BY stock_code, backtest_time ASC"""
             columns, data = self._execute_sql(select_sql)
-            
-            if columns and data:
-                stock_results: Dict[str, List[BacktestResult]] = {}
-                
-                for row in data:
-                    row_dict = dict(zip(columns, row))
-                    backtest_results = json.loads(row_dict['backtest_results']) if row_dict.get('backtest_results') else {}
-                    trades = json.loads(row_dict['trades']) if row_dict.get('trades') else []
-                    
-                    bt_time = row_dict['backtest_time']
-                    if isinstance(bt_time, datetime.datetime):
-                        bt_timestamp = bt_time.timestamp()
-                    else:
-                        bt_timestamp = float(bt_time)
-                    
-                    backtest_result = BacktestResult(
-                        stock_code=row_dict['stock_code'],
-                        stock_name=row_dict.get('stock_name', ''),
-                        strategy_name=row_dict.get('strategy_name', ''),
-                        backtest_time=bt_timestamp,
-                        backtest_results=backtest_results,
-                        trades=trades,
-                        duration=float(row_dict.get('duration', 0)),
-                        is_professional=bool(row_dict.get('is_professional', False))
-                    )
-                    
-                    sc = row_dict['stock_code']
-                    if sc not in stock_results:
-                        stock_results[sc] = []
-                    stock_results[sc].append(backtest_result)
-                
-                for sc, results_list in stock_results.items():
-                    # 已按时间升序且每股<=10; 旧 DESC+[-10:] 取到最旧10条
-                    stock_results[sc] = sorted(results_list,key=lambda r:r.backtest_time)[-10:]
-                
-                with self._lock:
-                    self._results = stock_results
-                
-                logger.info(f"从 DuckDB 加载回测结果: {len(self._results)} 个股票")
+            stock_results: Dict[str, List[BacktestResult]] = {}
+            for row in (data or []):
+                row_dict = dict(zip(columns, row))
+                backtest_results = json.loads(row_dict['backtest_results']) if row_dict.get('backtest_results') else {}
+                trades = json.loads(row_dict['trades']) if row_dict.get('trades') else []
+                bt_time = row_dict['backtest_time']
+                bt_timestamp = bt_time.timestamp() if isinstance(bt_time, datetime.datetime) else float(bt_time)
+                stock_results.setdefault(row_dict['stock_code'], []).append(BacktestResult(
+                    stock_code=row_dict['stock_code'], stock_name=row_dict.get('stock_name', ''),
+                    strategy_name=row_dict.get('strategy_name', ''), backtest_time=bt_timestamp,
+                    backtest_results=backtest_results, trades=trades,
+                    duration=float(row_dict.get('duration', 0) or 0),
+                    is_professional=__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(row_dict.get('is_professional', False))))
+            for sc in stock_results:
+                stock_results[sc] = sorted(stock_results[sc], key=lambda r: r.backtest_time)[-10:]
+            with self._lock:
+                self._results = stock_results  # 空也替换,旧内存不得冒充当前
+            self.last_load_error = None
+            logger.info(f"从 DuckDB 加载回测结果: {len(self._results)} 个股票")
+            return True
         except Exception as e:
+            self.last_load_error = str(e)
             logger.warning(f"从 DuckDB 加载失败，回退到 JSON: {e}")
-            self._load_from_json()
-    
-    def _load_from_json(self) -> None:
-        """从 JSON 文件加载回测结果（后备）"""
+            return self._load_from_json()
+
+    def _load_from_json(self) -> bool:
+        """从 JSON 加载; 单文件损坏隔离其余继续,失败清单留痕,原子替换"""
+        if getattr(self, '_disposed', False):
+            return False
+        loaded: Dict[str, List[BacktestResult]] = {}
+        failures = []
         try:
-            for filename in os.listdir(self._persistence_dir):
-                if filename.endswith('.json'):
-                    stock_code = filename[:-5]
-                    file_path = os.path.join(self._persistence_dir, filename)
-                    lock_path = file_path + ".lock"
-                    
-                    lock = FileLock(lock_path, timeout=10)
-                    with lock:
-                        with open(file_path, 'r', encoding='utf-8') as f:
-                            results_dict = json.load(f)
-                            results = [BacktestResult.from_dict(data) for data in results_dict]
-                            
-                            with self._lock:
-                                self._results[stock_code] = results
-            
-            logger.info(f"从 JSON 加载回测结果: {len(self._results)} 个股票")
+            filenames = os.listdir(self._persistence_dir)
         except Exception as e:
+            self.last_load_error = str(e)
             logger.error(f"加载回测结果失败: {e}")
-    
+            return False
+        for filename in filenames:
+            if not filename.endswith('.json'):
+                continue
+            stock_code = filename[:-5]
+            file_path = os.path.join(self._persistence_dir, filename)
+            try:
+                with FileLock(file_path + ".lock", timeout=10):
+                    with open(file_path, 'r', encoding='utf-8') as f:
+                        results_dict = json.load(f)
+                _items = [BacktestResult.from_dict(d) for d in results_dict]
+                if any(r.stock_code != stock_code for r in _items):
+                    raise ValueError(f'文件内stock_code与文件名不一致: {filename}')
+                loaded[stock_code] = sorted(_items, key=lambda r: r.backtest_time)[-10:]
+            except Exception as e:
+                failures.append(filename)
+                logger.error(f"回测结果文件损坏跳过: {filename}: {e}")
+        with self._lock:
+            self._results = loaded
+        self.last_load_failures = failures
+        logger.info(f"从 JSON 加载回测结果: {len(loaded)} 个股票, 损坏{len(failures)}")
+        return not failures
+
     def _delete_persistence_file(self, stock_code: str) -> bool:
         """删除指定股票的持久化文件"""
         try:
-            file_path = os.path.join(self._persistence_dir, f"{stock_code}.json")
+            file_path = self._safe_persistence_path(stock_code)
+            if file_path is None:
+                logger.error(f"股票代码含路径字符拒绝删文件: {stock_code!r}")
+                return False
             if os.path.exists(file_path):
                 os.remove(file_path)
                 logger.debug(f"删除回测结果文件: {file_path}")

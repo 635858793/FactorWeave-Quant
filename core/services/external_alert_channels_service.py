@@ -107,7 +107,7 @@ class EmailAlertChannel(ExternalAlertChannel):
         self.password = password
         self.from_email = from_email
         self.from_name = from_name
-        self.to_emails = to_emails or []
+        self.to_emails = [to_emails] if isinstance(to_emails,str) and to_emails else list(to_emails or [])
         self.use_tls = use_tls
 
     def get_channel_name(self) -> str:
@@ -275,7 +275,7 @@ class WebhookAlertChannel(ExternalAlertChannel):
         self.method = method.upper()
         self.headers = headers or {}
         self.timeout = timeout
-        self.retry_count = retry_count
+        self.retry_count = max(1, int(retry_count)) if isinstance(retry_count,(int,float)) and retry_count==retry_count else 1
 
     def get_channel_name(self) -> str:
         return "Webhook"
@@ -317,12 +317,13 @@ class WebhookAlertChannel(ExternalAlertChannel):
                             allow_redirects=False,
                             timeout=aiohttp.ClientTimeout(total=self.timeout)
                         ) as response:
-                            if response.status == 200:
+                            if 200 <= response.status < 300:
                                 logger.info(f"Webhook告警发送成功: {alert.alert_id}")
                                 return True
-                            else:
-                                logger.warning(f"Webhook返回错误状态: {response.status}")
+                            logger.warning(f"Webhook返回错误状态: {response.status}")
+                            if response.status < 500 or attempt >= self.retry_count - 1:
                                 return False
+                            await asyncio.sleep(1)
                 except Exception as e:
                     if attempt < self.retry_count - 1:
                         logger.warning(f"Webhook发送失败，重试 {attempt + 1}/{self.retry_count}: {e}")
@@ -478,12 +479,18 @@ class ExternalAlertManager:
             channel: 告警渠道
             config: 渠道配置
         """
+        # 迭代71: 配置保存失败不注册,防重启消失/不一致
+        if config and not self._save_channel_config(channel.get_channel_name(), config):
+            logger.error(f"注册告警渠道失败(配置未落盘): {channel.get_channel_name()}")
+            self.last_register_error = channel.get_channel_name()
+            return False
+        # 同名替换防重复发送(热重载对账)
+        self._channels = [c for c in self._channels if c.get_channel_name() != channel.get_channel_name()]
         self._channels.append(channel)
         if config:
             self._channel_configs[channel.get_channel_name()] = config
-            # 保存配置
-            self._save_channel_config(channel.get_channel_name(), config)
         logger.info(f"注册告警渠道: {channel.get_channel_name()}")
+        return True
 
     def unregister_channel(self, channel_name: str):
         """
@@ -492,12 +499,15 @@ class ExternalAlertManager:
         Args:
             channel_name: 渠道名称
         """
-        self._channels = [c for c in self._channels if c.get_channel_name() != channel_name]
+        # 迭代71: 持久化删除成功才删内存,防重启复活
         if channel_name in self._channel_configs:
+            if not self._delete_channel_config(channel_name):
+                logger.error(f"注销告警渠道失败(配置未删): {channel_name}")
+                return False
             del self._channel_configs[channel_name]
-            # 删除配置
-            self._delete_channel_config(channel_name)
+        self._channels = [c for c in self._channels if c.get_channel_name() != channel_name]
         logger.info(f"注销告警渠道: {channel_name}")
+        return True
 
     def is_channel_enabled(self, channel_type: str) -> bool:
         """
@@ -529,10 +539,10 @@ class ExternalAlertManager:
             渠道名称
         """
         type_to_name = {
-            'email': 'email',
-            'sms': 'sms',
-            'webhook': 'webhook',
-            'dingtalk': 'dingtalk'
+            'email': '邮件',
+            'sms': '短信',
+            'webhook': 'Webhook',
+            'dingtalk': '钉钉'
         }
         return type_to_name.get(channel_type)
 
@@ -548,9 +558,15 @@ class ExternalAlertManager:
             try:
                 channel_type = self._get_channel_type_by_name(channel_name)
                 if channel_type:
-                    self._config_persistence.save_channel_config(channel_type, config)
+                    return self._config_persistence.save_channel_config(channel_type, config) is not False
+                return False
             except Exception as e:
                 logger.error(f"保存渠道配置失败: {e}")
+                return False
+        # 无持久化:仅内存,重启即丢,必须显式标记不得假装落盘
+        self.last_persistence_warning = f"not_persisted:{channel_name}"
+        logger.warning(f"外部告警渠道配置仅内存未落盘: {channel_name}")
+        return True
 
     def _delete_channel_config(self, channel_name: str):
         """
@@ -563,9 +579,14 @@ class ExternalAlertManager:
             try:
                 channel_type = self._get_channel_type_by_name(channel_name)
                 if channel_type:
-                    self._config_persistence.delete_channel_config(channel_type)
+                    return self._config_persistence.delete_channel_config(channel_type) is not False
+                return False
             except Exception as e:
                 logger.error(f"删除渠道配置失败: {e}")
+                return False
+        self.last_persistence_warning = f"delete_not_persisted:{channel_name}"
+        logger.warning(f"外部告警渠道配置删除仅内存: {channel_name}")
+        return True
 
     def _get_channel_type_by_name(self, channel_name: str) -> Optional[str]:
         """
@@ -578,10 +599,10 @@ class ExternalAlertManager:
             渠道类型
         """
         name_to_type = {
-            'email': 'email',
-            'sms': 'sms',
-            'webhook': 'webhook',
-            'dingtalk': 'dingtalk'
+            '邮件': 'email', 'email': 'email',
+            '短信': 'sms', 'sms': 'sms',
+            'Webhook': 'webhook', 'webhook': 'webhook',
+            '钉钉': 'dingtalk', 'dingtalk': 'dingtalk'
         }
         return name_to_type.get(channel_name)
 
@@ -592,21 +613,41 @@ class ExternalAlertManager:
         Returns:
             是否加载成功
         """
-        if not self._config_persistence:
+        if not getattr(self, '_config_persistence', None):
+            self.last_load_result = {'registered': 0, 'failed': ['no_persistence']}
             return False
 
         try:
             configs = self._config_persistence.load_all_configs()
+            if getattr(self._config_persistence, 'last_load_error', None):
+                logger.error(f"加载渠道配置失败: {self._config_persistence.last_load_error}")
+                self.last_load_result = {'registered': 0, 'failed': ['load_error']}
+                return False
+            if configs is None:
+                self.last_load_result = {'registered': 0, 'failed': ['no_configs']}
+                return False
 
-            # 根据配置创建渠道
+            # 对账重载:配置中已删除的渠道同步注销内存,防删后继续发送
+            _want_names = {self._get_channel_name_by_type(t) for t in configs}
+            self._channels = [c for c in getattr(self, '_channels', []) if c.get_channel_name() in _want_names]
+            self._channel_configs = {k: v for k, v in getattr(self, '_channel_configs', {}).items()
+                                     if k in _want_names}
+            _ok = 0; _fail = []
             for channel_type, config in configs.items():
-                self._create_channel_from_config(channel_type, config)
-
-            logger.info(f"加载外部告警渠道配置成功: {list(configs.keys())}")
+                if self._create_channel_from_config(channel_type, config):
+                    _ok += 1
+                else:
+                    _fail.append(channel_type)
+            self.last_load_result = {'registered': _ok, 'failed': _fail}
+            if _fail:
+                logger.error(f"外部告警渠道部分加载失败: ok={_ok} failed={_fail}")
+                return False
+            logger.info(f"加载外部告警渠道配置成功: {list(configs.keys())} 注册{_ok}")
             return True
 
         except Exception as e:
             logger.error(f"加载所有渠道配置失败: {e}")
+            self.last_load_result = {'registered': 0, 'failed': [str(e)]}
             return False
 
     def _create_channel_from_config(self, channel_type: str, config: Dict[str, Any]):
@@ -627,9 +668,9 @@ class ExternalAlertManager:
                     from_email=config.get('from_email', ''),
                     from_name=config.get('from_name', 'BettaFish监控系统'),
                     to_emails=config.get('to_emails', []),
-                    use_tls=config.get('use_tls', True)
+                    use_tls=__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(config.get('use_tls', True), default=True)
                 )
-                self.register_channel(channel, config)
+                return self.register_channel(channel, config)
 
             elif channel_type == 'sms':
                 channel = SMSAlertChannel(
@@ -640,7 +681,7 @@ class ExternalAlertManager:
                     to_numbers=config.get('to_numbers', []),
                     sign_name=config.get('sign_name', 'BettaFish')
                 )
-                self.register_channel(channel, config)
+                return self.register_channel(channel, config)
 
             elif channel_type == 'webhook':
                 channel = WebhookAlertChannel(
@@ -650,19 +691,22 @@ class ExternalAlertManager:
                     retry_count=config.get('retry_count', 3),
                     headers=config.get('headers', {})
                 )
-                self.register_channel(channel, config)
+                return self.register_channel(channel, config)
 
             elif channel_type == 'dingtalk':
                 channel = DingTalkAlertChannel(
                     webhook_url=config.get('webhook_url', ''),
                     secret=config.get('secret', ''),
                     at_mobiles=config.get('at_mobiles', []),
-                    is_at_all=config.get('is_at_all', False)
+                    is_at_all=__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(config.get('is_at_all', False))
                 )
-                self.register_channel(channel, config)
+                return self.register_channel(channel, config)
 
+            logger.error(f"未知告警渠道类型: {channel_type}")
+            return False
         except Exception as e:
             logger.error(f"根据配置创建渠道失败 [{channel_type}]: {e}")
+            return False
 
     async def send_alert(self, alert: AlertMessage) -> Dict[str, bool]:
         """
@@ -731,7 +775,7 @@ class ExternalAlertManager:
 
     def get_channel_configs(self) -> Dict[str, Dict[str, Any]]:
         """获取渠道配置"""
-        return self._channel_configs.copy()
+        return __import__('copy').deepcopy(self._channel_configs)
 
 
 # 全局实例

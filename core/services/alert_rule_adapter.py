@@ -24,6 +24,29 @@ def dict_to_db_rule(data: Dict[str, Any]):
                     return src[k]
         return default
 
+    def _strict_bool(v, default=False):
+        if v is None:
+            return default
+        if isinstance(v, bool):
+            return v
+        if isinstance(v, str):
+            return v.strip().lower() in ("true", "1", "yes", "on")
+        if isinstance(v, (int, float)):
+            return v == 1
+        return default
+
+    def _finite_float(v, default=0.0):
+        import math
+        try:
+            f = float(v)
+        except (TypeError, ValueError):
+            raise ValueError(f"阈值非法: {v!r}")
+        if not math.isfinite(f):
+            raise ValueError(f"阈值非有限: {v!r}")
+        return f
+
+    if data.get("id") and pick("enabled") is None:
+        raise ValueError("编辑已有告警规则缺失enabled,拒绝默认启用复活")
     name = str(pick("name", default="") or "").strip()
     if not name:
         raise ValueError("告警规则名称不能为空")
@@ -32,22 +55,22 @@ def dict_to_db_rule(data: Dict[str, Any]):
         name=name,
         rule_type=pick("rule_type", "type", default="系统资源"),
         priority=pick("priority", default="中"),
-        enabled=bool(pick("enabled", default=True)),
+        enabled=_strict_bool(pick("enabled", default=True)),
         description=pick("description", default="") or "",
         metric_name=pick("metric_name", "metric_type", default="") or "",
         operator=pick("operator", default=">"),
-        threshold_value=float(pick("threshold_value", default=0) or 0),
+        threshold_value=_finite_float(pick("threshold_value", default=0)),
         threshold_unit=pick("threshold_unit", default="%"),
         duration=int(pick("duration", default=60) or 60),
         check_interval=int(pick("check_interval", default=60) or 60),
         silence_period=int(pick("silence_period", default=300) or 300),
         max_alerts=int(pick("max_alerts", default=10) or 10),
-        email_notification=bool(pick("email_notification", "email_notify", default=False)),
-        sms_notification=bool(pick("sms_notification", "sms_notify", default=False)),
-        webhook_notification=bool(pick("webhook_notification", "webhook_notify", default=False)),
-        dingtalk_notification=bool(pick("dingtalk_notification", "dingtalk_notify", default=False)),
-        desktop_notification=bool(pick("desktop_notification", "desktop_notify", default=True)),
-        sound_notification=bool(pick("sound_notification", "sound_notify", default=False)),
+        email_notification=_strict_bool(pick("email_notification", "email_notify", default=False)),
+        sms_notification=_strict_bool(pick("sms_notification", "sms_notify", default=False)),
+        webhook_notification=_strict_bool(pick("webhook_notification", "webhook_notify", default=False)),
+        dingtalk_notification=_strict_bool(pick("dingtalk_notification", "dingtalk_notify", default=False)),
+        desktop_notification=_strict_bool(pick("desktop_notification", "desktop_notify", default=True)),
+        sound_notification=_strict_bool(pick("sound_notification", "sound_notify", default=False)),
         email_recipients=pick("email_recipients", default="") or "",
         sms_recipients=pick("sms_recipients", default="") or "",
         webhook_url=pick("webhook_url", default="") or "",

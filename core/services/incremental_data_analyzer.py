@@ -554,8 +554,11 @@ class IncrementalDataAnalyzer:
                 latest_date = await self._get_latest_date(symbol)
                 days_since_latest = (end_date - latest_date).days if latest_date else float('inf')
 
-                # Priority scoring
-                if days_since_latest > 7:
+                # Priority scoring(未来日期=数据异常,最高优先核查)
+                if days_since_latest < -1:
+                    priority = 1
+                    reason = "Latest date in future (data anomaly)"
+                elif days_since_latest > 7:
                     priority = 1  # High priority
                     reason = "Data is more than 7 days old"
                 elif days_since_latest > 3:

@@ -33,6 +33,7 @@ except ImportError:
 
 # R240-P0: CWE-918 SSRF 防御接入 (节点健康检查 sink L397/473)
 from core.security.url_validator import SSRFBlockedError, assert_safe_url as _uv_assert
+from core.cache_freshness import is_fresh_dt
 
 
 def _assert_node_url_safe(url: str) -> bool:
@@ -64,7 +65,7 @@ def _expire_stale_node(node: "NodeInfo", now: Optional[datetime] = None) -> bool
         return False
     now = now or datetime.now()
     hb = node.last_heartbeat
-    if hb is not None and (now - hb).total_seconds() <= NODE_HEARTBEAT_TTL_SECONDS:
+    if hb is not None and is_fresh_dt(hb, NODE_HEARTBEAT_TTL_SECONDS, now=now):
         return False
     logger.warning(
         f"节点 {node.node_id} 心跳过期 (last={hb}), {node.status} -> inactive")
@@ -167,7 +168,8 @@ class NodeDiscovery:
 
     def add_discovery_callback(self, callback: Callable[[NodeInfo], None]):
         """添加节点发现回调"""
-        self.callbacks.append(callback)
+        if callback not in self.callbacks and len(self.callbacks) < 128:
+            self.callbacks.append(callback)
 
     def start_discovery(self):
         """开始节点发现"""
@@ -447,18 +449,15 @@ class DistributedTaskScheduler:
             if node is None:
                 return False
             host = str(payload.get('host') or '').strip()
-            if host and not any(ch in host for ch in '/@:?#[] \\') \
-                    and len(host) <= 253:
-                node.ip_address = host
+            if 'host' in payload and (not host or any(ch in host for ch in '/@:?#[] \\') or len(host)>253): return False
+            if host: node.ip_address = host
             port = payload.get('port')
-            if isinstance(port, int) and not isinstance(port, bool) \
-                    and 1 <= port <= 65535:
-                node.port = port
+            if 'port' in payload and not (isinstance(port,int) and not isinstance(port,bool) and 1<=port<=65535): return False
+            if isinstance(port,int): node.port = port
             caps = payload.get('capabilities')
-            if isinstance(caps, list) and len(caps) <= 32 and all(
-                    isinstance(c, str) and len(c) <= 64 for c in caps):
-                node.capabilities = list(caps)
-            node.status = 'active'
+            if 'capabilities' in payload and not (isinstance(caps,list) and len(caps)<=32 and all(isinstance(c,str) and len(c)<=64 for c in caps)): return False
+            if isinstance(caps,list): node.capabilities = list(caps)
+            if node.status not in ('busy','overloaded'): node.status = 'active'
             node.last_heartbeat = datetime.now()
             return True
 
@@ -489,9 +488,9 @@ class DistributedTaskScheduler:
             if node_id in getattr(bridge, 'available_nodes', {}):
                 bridge.remove_node(node_id)
                 removed = True
-        cache = getattr(self, 'node_health_cache', None)
-        if isinstance(cache, dict):
-            cache.pop(node_id, None)
+        # 健康缓存在 bridge 上,清 service 自身属性是清了个寂寞
+        if bridge is not None and hasattr(bridge, '_invalidate_health'):
+            bridge._invalidate_health(node_id)
         if removed:
             logger.info(f"移除节点: {node_id}")
         return removed
@@ -531,7 +530,7 @@ class DistributedTaskScheduler:
                 'current_tasks': node.task_count,
                 'uptime_seconds': int(uptime_seconds),
                 'last_heartbeat': node.last_heartbeat,
-                'capabilities': node.capabilities
+                'capabilities': __import__('copy').deepcopy(node.capabilities)
             })
         return nodes_status
 
@@ -677,7 +676,7 @@ class DistributedTaskScheduler:
                         'success': True,
                         'response_time': round(response_time, 2),
                         'node_status': node_status,
-                        'capabilities': node.capabilities
+                        'capabilities': __import__('copy').deepcopy(node.capabilities)
                     }
                 else:
                     node.status = 'inactive'
@@ -716,6 +715,9 @@ class DistributedTaskScheduler:
                      | set(self.running_tasks)
                      | {t.task_id for t in self.completed_tasks})
             if task.task_id in known:
+                _exist=next((t for t in list(self.task_queue)+list(self.running_tasks.values())+list(self.completed_tasks) if t.task_id==task.task_id),None)
+                if _exist is not None and (_exist.task_type!=task.task_type or _exist.task_data!=task.task_data):
+                    raise ValueError(f'重复task_id payload不一致拒绝: {task.task_id}')
                 logger.warning(f"重复 task_id 忽略: {task.task_id}")
                 return task.task_id
             self.task_queue.append(task)
@@ -756,7 +758,13 @@ class DistributedTaskScheduler:
             if suitable_task:
                 self._assign_task_to_node(suitable_task, node)
 
-        # Fallback机制：如果队列中还有任务但没有可用节点，fallback到本地执行
+        # capability mismatch: wait max 60s then local fallback (not forever pending)
+        if self.task_queue and available_nodes:
+            _now=datetime.now()
+            _stale=[t for t in list(self.task_queue) if (_now-t.created_time).total_seconds()>60]
+            for task in _stale:
+                logger.warning(f"能力不匹配超60s本地执行: {task.task_id}")
+                self._execute_task_locally(task)
         if self.task_queue and not available_nodes:
             logger.warning(f"没有可用远程节点，将{len(self.task_queue)}个任务fallback到本地执行")
             for task in list(self.task_queue):  # 使用list()复制避免迭代中修改
@@ -839,17 +847,19 @@ class DistributedTaskScheduler:
 
             self.task_queue.remove(task)
             self.running_tasks[task.task_id] = task
-
-            # 提交到线程池执行
-            future = self.executor.submit(
-                self._execute_task_on_node, task, node)
+            node.task_count=(node.task_count or 0)+1
+            try:
+                future = self.executor.submit(self._execute_task_on_node, task, node)
+            except Exception:
+                node.task_count=max(0,node.task_count-1); raise
 
             logger.info(f"任务 {task.task_id} 已分配给节点 {node.node_id}")
 
         except Exception as e:
             logger.error(f"分配任务失败: {e}")
-            task.status = "failed"
-            task.error_message = str(e)
+            task.status = "failed"; task.error_message = str(e)
+            self.running_tasks.pop(task.task_id,None)
+            if task not in self.completed_tasks: self.completed_tasks.append(task)
 
     def _execute_task_on_node(self, task: DistributedTask, node: NodeInfo):
         """在节点上执行任务 - 使用HTTP Bridge真正分布式执行"""
@@ -950,7 +960,7 @@ class DistributedTaskScheduler:
                     task.status = "completed"
                     task.result = result
                 task.end_time = datetime.now()
-                self.running_tasks.pop(task.task_id, None)
+                if self.running_tasks.pop(task.task_id, None) is not None and node.node_id in self.nodes: node.task_count=max(0,(node.task_count or 0)-1)
                 if task not in self.completed_tasks:
                     self.completed_tasks.append(task)
                 del self.completed_tasks[:-500]  # 历史限长
@@ -974,7 +984,7 @@ class DistributedTaskScheduler:
                 task.status = "cancelled" if task.cancel_requested else ("timeout_unknown" if task.result_unknown else "failed")
                 task.error_message = str(e)
                 task.end_time = datetime.now()
-                self.running_tasks.pop(task.task_id, None)
+                if self.running_tasks.pop(task.task_id, None) is not None and node.node_id in self.nodes: node.task_count=max(0,(node.task_count or 0)-1)
                 if task not in self.completed_tasks:
                     self.completed_tasks.append(task)
                 del self.completed_tasks[:-500]
@@ -1123,12 +1133,20 @@ class DistributedTaskScheduler:
                         "is_mock": False
                     }
 
-                price_data = kdata[close_col].copy()
-                if hasattr(price_data, 'fillna'):
-                    price_data = price_data.ffill()
-
+                # NaN/非正close不得ffill陈旧价:剔除并在结果披露degraded
+                _close_num = pd.to_numeric(kdata[close_col], errors='coerce')
+                _bad = int((_close_num.isna() | (_close_num <= 0)).sum())
                 kdata = kdata.copy()
-                kdata['close'] = price_data
+                if _bad:
+                    kdata = kdata[_close_num.notna() & (_close_num > 0)].copy()
+                    if kdata.empty:
+                        return {
+                            "task_type": "backtest", "stock_code": stock_code,
+                            "strategy": strategy, "status": "invalid_data",
+                            "message": "K线close全为缺失/非正",
+                            "processed_by": node.node_id, "is_mock": False,
+                        }
+                kdata['close'] = pd.to_numeric(kdata[close_col], errors='coerce')
                 kdata['signal'] = 0
 
                 strategy_params = task.task_data.get("strategy_params", {})
@@ -1158,6 +1176,8 @@ class DistributedTaskScheduler:
                     "strategy": strategy,
                     "period": period,
                     "status": "completed",
+                    "degraded": _bad > 0,
+                    "dropped_bad_close_bars": _bad,
                     "processed_by": node.node_id,
                     "is_mock": False,
                     "result": {
@@ -1337,10 +1357,14 @@ class DistributedService:
             self._registry_server.shutdown()
             self._registry_server.server_close()
             self._registry_server = None
+        _exec_alive=False
         try:
             self.task_scheduler.executor.shutdown(wait=False, cancel_futures=True)
+            _ethreads=list(getattr(self.task_scheduler.executor,'_threads',[]) or [])
+            for _th in _ethreads: _th.join(timeout=2)
+            _exec_alive=any(_th.is_alive() for _th in _ethreads)
         except Exception:
-            pass
+            _exec_alive=True
         _alive=False
         if hasattr(self, 'schedule_thread') and self.schedule_thread is not None:
             self.schedule_thread.join(timeout=5)
@@ -1348,8 +1372,8 @@ class DistributedService:
         _disc=getattr(self.node_discovery,'discovery_thread',None)
         if _disc is not None and _disc.is_alive():
             _alive=True
-        if _alive:
-            logger.warning("分布式服务停止未完成: 线程仍存活")
+        if _alive or _exec_alive:
+            logger.warning("分布式服务停止未完成: 线程/在跑任务仍存活")
             return False
         logger.info("分布式服务已停止")
         return True
@@ -1494,17 +1518,17 @@ class DistributedService:
         """获取任务状态"""
         # 检查运行中的任务
         if task_id in self.task_scheduler.running_tasks:
-            return self.task_scheduler.running_tasks[task_id]
+            return __import__("copy").deepcopy(self.task_scheduler.running_tasks[task_id])
 
         # 检查已完成的任务
         for task in self.task_scheduler.completed_tasks:
             if task.task_id == task_id:
-                return task
+                return __import__("copy").deepcopy(task)
 
         # 检查待处理的任务
         for task in self.task_scheduler.task_queue:
             if task.task_id == task_id:
-                return task
+                return __import__("copy").deepcopy(task)
 
         return None
 
@@ -1567,23 +1591,20 @@ class DistributedService:
             return False
 
     def find_task_by_partial_id(self, partial_id: str) -> Optional[DistributedTask]:
-        """根据部分任务ID查找完整任务（用于UI交互）"""
-        # 在运行中任务中查找
+        """部分ID查找: 空/歧义拒绝选错任务, 返快照非活对象 (迭代112)"""
+        if not isinstance(partial_id,str) or not partial_id.strip() or partial_id.endswith('...'):
+            return None
+        _matches=[]
         for task_id, task in self.task_scheduler.running_tasks.items():
-            if task_id.startswith(partial_id):
-                return task
-
-        # 在已完成任务中查找
+            if task_id.startswith(partial_id): _matches.append(task)
         for task in self.task_scheduler.completed_tasks:
-            if task.task_id.startswith(partial_id):
-                return task
-
-        # 在队列任务中查找
+            if task.task_id.startswith(partial_id): _matches.append(task)
         for task in self.task_scheduler.task_queue:
-            if task.task_id.startswith(partial_id):
-                return task
-
-        return None
+            if task.task_id.startswith(partial_id): _matches.append(task)
+        _uniq={t.task_id:t for t in _matches}
+        if len(_uniq)!=1:
+            return None
+        import copy as _c; return _c.deepcopy(next(iter(_uniq.values())))
 
     def cancel_task(self, task_id: str) -> bool:
         """取消任务（支持部分ID匹配）"""
@@ -1670,7 +1691,7 @@ class DistributedService:
             new_task = DistributedTask(
                 task_id=str(uuid.uuid4()),
                 task_type=original_task.task_type,
-                task_data=original_task.task_data.copy(),
+                task_data=__import__("copy").deepcopy(original_task.task_data),
                 priority=original_task.priority
             )
             new_task.task_name = getattr(original_task, 'task_name', original_task.task_type) + " (重试)"
@@ -1693,7 +1714,8 @@ class DistributedService:
     def get_nodes_info(self) -> List[NodeInfo]:
         """获取所有节点信息"""
         self.task_scheduler._expire_stale_nodes()
-        return list(self.task_scheduler.nodes.values())
+        import copy as _c
+        return _c.deepcopy(list(self.task_scheduler.nodes.values()))
 
     def get_service_status(self) -> Dict[str, Any]:
         """获取服务状态"""

@@ -86,7 +86,8 @@ class AlertRuleHotLoader(BaseService):
 
     def _calculate_rule_hash(self, rule: AlertRule) -> str:
         """计算规则哈希值"""
-        rule_data = f"{rule.name}_{rule.metric_name}_{rule.operator}_{rule.threshold_value}_{rule.enabled}_{rule.updated_at}"
+        _d = rule.__dict__ if hasattr(rule,'__dict__') else {}
+        rule_data = repr(sorted((str(k),repr(v)) for k,v in _d.items()))
         return hashlib.md5(rule_data.encode(), usedforsecurity=False).hexdigest()
 
     def start(self):
@@ -151,17 +152,17 @@ class AlertRuleHotLoader(BaseService):
                     for rule_id in changes['deleted']:
                         logger.info(f"检测到删除规则: ID {rule_id}")
 
-                # 更新缓存
-                self._update_rules_cache(current_rules)
-
-                # 调用回调函数
+                # 回调全部成功后才提交缓存,失败保留旧哈希下轮重试
+                _cb_ok = True
                 for callback in self._update_callbacks:
                     try:
                         callback(current_rules)
                     except Exception as e:
-                        logger.error(f"执行规则更新回调失败: {e}")
-
-                        self._last_check_time = time.time()
+                        _cb_ok = False
+                        logger.error(f"执行规则更新回调失败,保留旧缓存待重试: {e}")
+                if _cb_ok:
+                    self._update_rules_cache(current_rules)
+                self._last_check_time = time.time()
 
         except Exception as e:
             logger.error(f"检查规则变化失败: {e}")
@@ -244,12 +245,13 @@ class AlertRuleHotLoader(BaseService):
             logger.debug(f"移除规则更新回调: {callback.__name__}")
 
     def get_cached_rules(self) -> List[AlertRule]:
-        """获取缓存的规则"""
-        return list(self._rules_cache.values())
+        """获取缓存的规则(副本)"""
+        return __import__('copy').deepcopy(list(self._rules_cache.values()))
 
     def get_rule_by_id(self, rule_id: int) -> Optional[AlertRule]:
-        """根据ID获取规则"""
-        return self._rules_cache.get(rule_id)
+        """根据ID获取规则(副本)"""
+        _r=self._rules_cache.get(rule_id)
+        return __import__('copy').deepcopy(_r) if _r is not None else None
 
     def force_reload(self) -> bool:
         """强制重新加载规则"""
@@ -263,13 +265,18 @@ class AlertRuleHotLoader(BaseService):
             # 记录强制重载
             logger.info(f"强制重新加载完成，共 {len(rules)} 个规则")
 
-            # 调用回调函数
+            # 调用回调函数: 任一失败=下游未同步,不得报热加载成功
+            _cb_fail=0
             for callback in self._update_callbacks:
                 try:
-                    callback(rules)
+                    callback(__import__('copy').deepcopy(rules))
                 except Exception as e:
+                    _cb_fail+=1
                     logger.error(f"执行强制重载回调失败: {e}")
-
+            self.last_reload_callback_failures=_cb_fail
+            if _cb_fail:
+                logger.error(f"强制重载下游未同步 {_cb_fail} 个回调")
+                return False
             logger.info(f" 强制重新加载了 {len(rules)} 个告警规则")
             return True
         except Exception as e:

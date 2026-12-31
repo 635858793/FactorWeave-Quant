@@ -77,7 +77,14 @@ class GPUAccelerationConfig:
     @classmethod
     def from_dict(cls, config_dict: Dict[str, Any]) -> 'GPUAccelerationConfig':
         """从字典创建配置"""
-        return cls(**{k: v for k, v in config_dict.items() if hasattr(cls, k)})
+        from core.bool_parsing import strict_bool as _sb
+        _bool_fields = ('enabled','auto_detect','enable_profiling','auto_fallback_on_error')
+        _kw = {}
+        for k, v in (config_dict or {}).items():
+            if not hasattr(cls, k):
+                continue
+            _kw[k] = _sb(v) if k in _bool_fields else v
+        return cls(**_kw)
     
     @classmethod
     def from_file(cls, config_path: Union[str, Path]) -> 'GPUAccelerationConfig':
@@ -178,11 +185,13 @@ class GPUAccelerationManager(BaseService):
                 return
             
             try:
+                self._disposed=False
                 self._status = GPUAccelerationStatus.INITIALIZING
                 start_time = time.time()
                 
-                # 加载配置
-                self._load_config()
+                # 加载配置(显式update_config后不重载覆盖)
+                if not getattr(self, '_config_explicit', False):
+                    self._load_config()
                 
                 # 检查是否启用GPU加速
                 if not self._config.enabled:
@@ -235,11 +244,11 @@ class GPUAccelerationManager(BaseService):
                 self._metrics["error_count"] += 1
                 self._metrics["last_error"] = str(e)
     
-    def dispose(self) -> None:
+    def dispose(self) -> bool:
         """释放GPU加速管理器资源"""
         with self._lock:
             if self._disposed:
-                return
+                return True
             
             try:
                 # 释放WebGPU上下文
@@ -252,13 +261,15 @@ class GPUAccelerationManager(BaseService):
                 self._active_gpu = None
                 self._gpu_detector = None
                 
-                self._disposed = True
+                self._disposed = True; self._initialized=False
                 self._status = GPUAccelerationStatus.DISABLED
                 
                 logger.info("GPU加速管理器资源已释放")
                 
             except Exception as e:
                 logger.error(f"释放GPU加速管理器资源失败: {e}")
+                return False
+        return True
     
     def _load_config(self) -> None:
         """加载GPU加速配置"""
@@ -348,15 +359,15 @@ class GPUAccelerationManager(BaseService):
     
     def get_status(self) -> GPUAccelerationStatus:
         """获取GPU加速状态"""
-        return self._status
+        return __import__('copy').deepcopy(self._status)
     
     def get_gpu_info(self) -> List[GPUInfo]:
         """获取GPU信息列表"""
-        return self._gpu_info.copy()
+        return __import__('copy').deepcopy(self._gpu_info)
     
     def get_active_gpu(self) -> Optional[GPUInfo]:
         """获取活动GPU信息"""
-        return self._active_gpu
+        return __import__('copy').deepcopy(self._active_gpu)
     
     def is_gpu_available(self) -> bool:
         """检查GPU是否可用"""
@@ -404,7 +415,7 @@ class GPUAccelerationManager(BaseService):
                 self._performance_stats["errors"] += 1
             
             # 如果启用自动降级，使用CPU重试
-            if self._config.auto_fallback_on_error:
+            if False:  # 已执行函数抛错不整函数重试防副作用翻倍
                 logger.info("使用CPU降级执行任务")
                 _t0 = time.time()
                 try:
@@ -421,11 +432,13 @@ class GPUAccelerationManager(BaseService):
         """更新配置"""
         with self._lock:
             if isinstance(config, dict):
-                self._config = GPUAccelerationConfig.from_dict(config)
+                # 迭代101: 合并现有配置, 且重初始化不得从文件重载覆盖刚更新值
+                from dataclasses import asdict as _asdict
+                _merged = {**_asdict(self._config), **config}
+                self._config = GPUAccelerationConfig.from_dict(_merged)
             else:
                 self._config = config
-            
-            # 如果已初始化，重新初始化
+            self._config_explicit = True
             if self._initialized:
                 self.dispose()
                 self.initialize()
@@ -442,6 +455,6 @@ class GPUAccelerationManager(BaseService):
                 "gpu_available": self.is_gpu_available(),
                 "degraded": not self.is_gpu_available(),
                 "execution_mode": "gpu" if self.is_gpu_available() else "cpu_fallback",
-                "performance_stats": self._performance_stats,
+                "performance_stats": __import__('copy').deepcopy(self._performance_stats),
                 "config": self._config.to_dict() if self._config else None
             }

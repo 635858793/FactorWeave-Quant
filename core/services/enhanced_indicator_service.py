@@ -66,6 +66,9 @@ class IndicatorResult:
     metadata: Dict[str, Any] = field(default_factory=dict)
     computation_time: float = 0.0
     error_message: Optional[str] = None
+    symbol: Optional[str] = None  # 标的标识,历史不得跨股混合
+    data_fingerprint: Optional[str] = None
+    data_as_of: Optional[str] = None  # 数据时点,非计算时间
 
 
 class EnhancedIndicatorService:
@@ -280,7 +283,8 @@ class EnhancedIndicatorService:
     def calculate_indicator(self, 
                           indicator_name: str,
                           data: Union[pd.DataFrame, Dict[str, np.ndarray]],
-                          parameters: Optional[Dict[str, Any]] = None) -> IndicatorResult:
+                          parameters: Optional[Dict[str, Any]] = None,
+                          symbol: Optional[str] = None) -> IndicatorResult:
         """计算单个指标
         
         Args:
@@ -326,15 +330,30 @@ class EnhancedIndicatorService:
             computation_time = (datetime.now() - start_time).total_seconds()
             
             # 构建结果
+            import hashlib as _hl
+            _symbol = symbol or (data.attrs.get('symbol') if isinstance(data, pd.DataFrame) else None)
+            _as_of = None
+            _fp_src = ''
+            if isinstance(data, pd.DataFrame):
+                _fp_src = f"{data.shape}|{list(data.columns)}|{data.index[0] if len(data) else ''}|{data.index[-1] if len(data) else ''}"
+                _as_of = str(data.index[-1]) if len(data) else None
+                for _c in ('date', 'datetime', 'time'):
+                    if _c in data.columns and len(data):
+                        _as_of = str(data[_c].iloc[-1]); break
+            _fingerprint = _hl.sha256(_fp_src.encode()).hexdigest()[:16] if _fp_src else None
             indicator_result = IndicatorResult(
                 name=indicator_name,
                 timestamp=datetime.now(),
                 data=result,
-                computation_time=computation_time
+                computation_time=computation_time,
+                symbol=_symbol,
+                data_fingerprint=_fingerprint,
+                data_as_of=_as_of
             )
-            
-            # 缓存结果
-            cache_key = f"{indicator_name}_{hash(str(sorted(params.items())))}"
+
+            # 缓存结果:键含标的+数据指纹+参数哈希,不同股票/数据集不混合
+            _param_hash = _hl.sha256(repr(sorted(params.items())).encode()).hexdigest()[:12]
+            cache_key = f"{indicator_name}_{_symbol or 'unknown'}_{_fingerprint or 'nofp'}_{_param_hash}"
             self._results_cache[cache_key].append(indicator_result)
             
             # 重置错误计数
@@ -530,7 +549,7 @@ class EnhancedIndicatorService:
                 
         return results
         
-    def get_indicator_history(self, indicator_name: str, limit: int = 50) -> List[IndicatorResult]:
+    def get_indicator_history(self, indicator_name: str, limit: int = 50, symbol: Optional[str] = None) -> List[IndicatorResult]:
         """获取指标计算历史"""
         cache_key_prefix = f"{indicator_name}_"
         
@@ -539,11 +558,12 @@ class EnhancedIndicatorService:
             
             for cache_key, result_queue in self._results_cache.items():
                 if cache_key.startswith(cache_key_prefix):
-                    matching_results.extend(list(result_queue))
+                    matching_results.extend(
+                        r for r in result_queue if symbol is None or getattr(r, 'symbol', None) == symbol)
                     
             # 按时间排序，取最新的limit个
             matching_results.sort(key=lambda x: x.timestamp, reverse=True)
-            return matching_results[:limit]
+            return matching_results[:(limit if isinstance(limit,int) and not isinstance(limit,bool) and limit>0 else 0)]
             
     def get_error_statistics(self) -> Dict[str, int]:
         """获取错误统计"""

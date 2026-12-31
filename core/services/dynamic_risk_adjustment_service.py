@@ -49,6 +49,9 @@ class AdjustmentRule:
     enabled: bool = True
     cooldown_period: int = 300  # 冷却时间（秒）
     last_triggered: Optional[datetime] = None
+    def __post_init__(self):
+        from core.bool_parsing import strict_bool as _sb
+        self.enabled = _sb(self.enabled)
 
 
 @dataclass
@@ -82,7 +85,13 @@ class DynamicRiskAdjustmentEngine:
     """动态风险参数调整引擎"""
     
     def __init__(self, initial_params: Dict[str, float] = None):
-        # 初始参数
+        import copy as _copy, math as _m
+        if initial_params is not None:
+            if not isinstance(initial_params, dict) or any(
+                    isinstance(v,bool) or not isinstance(v,(int,float)) or not _m.isfinite(v)
+                    for v in initial_params.values()):
+                raise ValueError(f"initial_params非法: {initial_params!r}")
+            initial_params = _copy.deepcopy(initial_params)
         self.base_params = initial_params or {
             'risk_budget_multiplier': 1.0,
             'position_limit_multiplier': 1.0,
@@ -387,6 +396,10 @@ class DynamicRiskAdjustmentEngine:
             successful_adjustments = 0
             
             for rule in triggered_rules:
+                if not getattr(rule, 'enabled', False):
+                    logger.warning(f"调整规则已禁用,拒绝执行不复活: {rule.name}")
+                    continue
+                _snapshot = self.current_params.copy()
                 try:
                     # 执行调整动作
                     rule_adjustments = rule.action(market_conditions)
@@ -396,11 +409,26 @@ class DynamicRiskAdjustmentEngine:
                     # 应用调整: action 返回的是绝对目标值(基于 current 计算),
                     # 直接赋值; 原 *= 使 stop_loss_adjustment(初值0)恒不生效、
                     # 乘数类二次相乘过冲。非有限值拒绝应用不污染参数。
+                    _applied = 0
+                    _bounds = {'risk_budget_multiplier': (0.0, 2.0),
+                               'position_limit_multiplier': (0.0, 2.0),
+                               'stop_loss_adjustment': (-0.5, 0.5),
+                               'hedge_ratio_adjustment': (-1.0, 1.0),
+                               'market_regime_adjustment': (0.0, 2.0),
+                               'volatility_threshold': (0.0, 1.0),
+                               'correlation_threshold': (0.0, 1.0),
+                               'liquidity_threshold': (0.0, 1.0)}
                     for param, value in rule_adjustments.items():
                         if param in self.current_params:
-                            if not (isinstance(value, (int, float)) and math.isfinite(value)):
+                            if isinstance(value, bool) or not (isinstance(value, (int, float)) and math.isfinite(value)):
                                 raise ValueError(f"调整值非有限: {param}={value!r}")
+                            _lo, _hi = _bounds.get(param, (-1.0, 2.0))
+                            if not (_lo <= float(value) <= _hi):
+                                raise ValueError(f"调整值越界: {param}={value!r} not in [{_lo},{_hi}]")
                             self.current_params[param] = float(value)
+                            _applied += 1
+                    if _applied == 0:
+                        raise ValueError("调整全为未知参数,零应用不计成功")
                     
                     total_adjustments.update(rule_adjustments)
                     
@@ -411,7 +439,8 @@ class DynamicRiskAdjustmentEngine:
                     logger.info(f"执行调整规则: {rule.name}, 调整: {rule_adjustments}")
                     
                 except Exception as e:
-                    logger.error(f"执行调整规则 {rule.name} 失败: {e}")
+                    self.current_params = _snapshot  # 原子回滚,不半应用
+                    logger.error(f"执行调整规则 {rule.name} 失败已回滚: {e}")
             
             # 记录调整历史
             performance_impact = self._calculate_performance_impact(performance_metrics)
@@ -516,7 +545,12 @@ class DynamicRiskAdjustmentEngine:
                 if i < len(predictions):
                     # 预测值代表调整幅度
                     adjustment = predictions[i]
-                    optimal_adjustments[param_name] = max(0.1, min(10.0, 1.0 + adjustment))
+                    # 迭代101: NaN预测此前被钳成10倍最大调整
+                    import math as _m
+                    if isinstance(adjustment, bool) or not _m.isfinite(float(adjustment)):
+                        logger.error(f"动态风险模型预测非有限拒绝整组调整: {param_name}={adjustment!r}")
+                        return None
+                    optimal_adjustments[param_name] = max(0.1, min(10.0, 1.0 + float(adjustment)))
             
             return optimal_adjustments
             
@@ -631,6 +665,8 @@ class DynamicRiskAdjustmentEngine:
     
     def enable_rule(self, rule_name: str, enabled: bool = True):
         """启用/禁用规则"""
+        from core.bool_parsing import strict_bool as _sb
+        enabled = _sb(enabled)
         for rule in self.adjustment_rules:
             if rule.name == rule_name:
                 rule.enabled = enabled
@@ -654,8 +690,8 @@ class DynamicRiskAdjustmentEngine:
                         'timestamp': adj.timestamp.isoformat(),
                         'strategy': adj.strategy.value,
                         'trigger': adj.trigger.value,
-                        'before_params': adj.before_params,
-                        'after_params': adj.after_params,
+                        'before_params': __import__('copy').deepcopy(adj.before_params),
+                        'after_params': __import__('copy').deepcopy(adj.after_params),
                         'performance_impact': adj.performance_impact,
                         'success': adj.success,
                         'notes': adj.notes
@@ -703,6 +739,10 @@ class DynamicRiskAdjustmentEngine:
     
     def load_state(self, filepath: str):
         """加载状态"""
+        import copy as _copy
+        _snap = (_copy.deepcopy(self.base_params), _copy.deepcopy(self.current_params),
+                 self.current_strategy, getattr(self,'learning_rate',0.01),
+                 _copy.deepcopy(self.adjustment_history), _copy.deepcopy(self.performance_history))
         try:
             with open(filepath, 'rb') as f:
                 state_data = safe_load(f)
@@ -749,4 +789,7 @@ class DynamicRiskAdjustmentEngine:
             logger.info(f"动态风险调整状态已从 {filepath} 加载")
             
         except Exception as e:
-            logger.error(f"加载状态失败: {e}")
+            (self.base_params, self.current_params, self.current_strategy,
+             self.learning_rate, self.adjustment_history,
+             self.performance_history) = _snap
+            logger.error(f"加载状态失败已回滚: {e}")

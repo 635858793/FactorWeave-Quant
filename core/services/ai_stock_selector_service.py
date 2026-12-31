@@ -37,6 +37,9 @@ class AIStockSelector:
         self.model = None
         self.feature_importance = None
         self.is_trained = False
+        self.last_selection_error = None
+        self.degraded = False
+        self.degraded_reason = None
         
         # 初始化模型
         self._init_model()
@@ -54,9 +57,11 @@ class AIStockSelector:
             else:
                 logger.warning(f"未知的模型类型: {self.model_type}，使用因子筛选模式")
                 self.model = None
+                self.degraded = True; self.degraded_reason = f'unknown_model_type:{self.model_type}'
         except Exception as e:
             logger.error(f"初始化模型失败: {e}")
             self.model = None
+            self.degraded = True; self.degraded_reason = str(e)
 
     def _init_ml_model(self):
         """初始化机器学习模型"""
@@ -67,6 +72,7 @@ class AIStockSelector:
             if not _sklearn_modules:
                 logger.warning("sklearn 不可用，使用因子筛选模式")
                 self.model = None
+                self.degraded = True; self.degraded_reason = 'sklearn_unavailable'
                 return
             
             sklearn_ensemble = _sklearn_modules.get('ensemble')
@@ -88,6 +94,7 @@ class AIStockSelector:
             
             logger.warning("无法初始化 RandomForestClassifier，使用因子筛选模式")
             self.model = None
+            self.degraded = True; self.degraded_reason = 'model_unavailable_factor_fallback'
         except Exception as e:
             logger.error(f"初始化机器学习模型失败: {e}")
             self.model = None
@@ -136,6 +143,7 @@ class AIStockSelector:
         except ImportError:
             logger.warning("TensorFlow 未安装，使用因子筛选模式")
             self.model = None
+            self.degraded = True; self.degraded_reason = 'tensorflow_unavailable'
         except Exception as e:
             logger.error(f"初始化深度学习模型失败: {e}")
             self.model = None
@@ -239,67 +247,52 @@ class AIStockSelector:
         """
         df = self._kdata_preprocess(stock_data, context="AI选股")
         if df is None or df.empty:
+            self.last_selection_error = 'empty_input'
             return []
-        
-        # 行业筛选
-        if 'industry' in criteria and criteria['industry']:
-            df = df[df['industry'] == criteria['industry']]
-        
-        # 市值筛选
-        if '市值_min' in criteria:
-            if 'market_cap' in df.columns:
-                df = df[df['market_cap'] >= criteria['市值_min']]
-        if '市值_max' in criteria:
-            if 'market_cap' in df.columns:
-                df = df[df['market_cap'] <= criteria['市值_max']]
-        
-        # PE筛选
-        if 'pe_min' in criteria:
-            if 'pe' in df.columns:
-                df = df[df['pe'] >= criteria['pe_min']]
-        if 'pe_max' in criteria:
-            if 'pe' in df.columns:
-                df = df[df['pe'] <= criteria['pe_max']]
-        
-        # PB筛选
-        if 'pb_min' in criteria:
-            if 'pb' in df.columns:
-                df = df[df['pb'] >= criteria['pb_min']]
-        if 'pb_max' in criteria:
-            if 'pb' in df.columns:
-                df = df[df['pb'] <= criteria['pb_max']]
-        
-        # ROE筛选
-        if 'roe_min' in criteria:
-            if 'roe' in df.columns:
-                df = df[df['roe'] >= criteria['roe_min']]
-        if 'roe_max' in criteria:
-            if 'roe' in df.columns:
-                df = df[df['roe'] <= criteria['roe_max']]
-        
-        # 如果模型已训练，使用模型预测
+        self.last_selection_error = None
+        _known={'industry','市值_min','市值_max','pe_min','pe_max','pb_min','pb_max','roe_min','roe_max','threshold'}
+        _unknown=set(criteria or {})-_known
+        if _unknown:
+            self.last_selection_error=f'unknown_criteria:{sorted(_unknown)}'
+            raise ValueError(f"未知选股条件不得静默忽略: {sorted(_unknown)}")
+        if self.model_type in ('ml','dl') and (self.model is None or not self.is_trained):
+            self.degraded=True
+            self.degraded_reason=self.degraded_reason or 'model_untrained_factor_fallback'
+            logger.warning(f"模型未训练/不可用,降级因子筛选(degraded): {self.degraded_reason}")
+        # 指定筛选列缺失不得静默跳过冒充已过滤
+        _filters = [('industry','industry','eq'), ('市值_min','market_cap','ge'),
+                    ('市值_max','market_cap','le'), ('pe_min','pe','ge'),
+                    ('pe_max','pe','le'), ('pb_min','pb','ge'),
+                    ('pb_max','pb','le'), ('roe_min','roe','ge'),
+                    ('roe_max','roe','le')]
+        for _crit, _col, _op in _filters:
+            if _crit not in criteria or criteria[_crit] in (None, ''):
+                continue
+            if _col not in df.columns:
+                self.last_selection_error = f'missing_filter_column:{_col}'
+                raise ValueError(f"选股条件 {_crit} 需要列 {_col},数据缺失拒绝假过滤")
+            _vals = df[_col] if _op == 'eq' else pd.to_numeric(df[_col], errors='coerce')
+            if _op == 'eq': df = df[_vals == criteria[_crit]]
+            elif _op == 'ge': df = df[_vals >= criteria[_crit]]
+            else: df = df[_vals <= criteria[_crit]]
         if self.model is not None and self.is_trained:
             try:
-                # 提取特征列
-                feature_columns = [col for col in df.columns if col not in ['code', 'name', 'industry']]
-                if feature_columns:
-                    X = df[feature_columns].fillna(0)
-                    
-                    # 预测
-                    proba = self.predict(X)
-                    
-                    # 设置阈值
-                    threshold = criteria.get('threshold', 0.5)
-                    
-                    # 筛选
-                    df = df.copy()
-                    df['prediction'] = proba
-                    df = df[df['prediction'] >= threshold]
-                    
-                    logger.info(f"模型预测: 从 {len(stock_data)} 只股票中筛选出 {len(df)} 只")
+                feature_columns = [c for c in df.select_dtypes(include='number').columns
+                                   if c not in ('code',)]
+                if not feature_columns:
+                    raise RuntimeError("无数值特征列,模型预测不可用")
+                X = df[feature_columns]
+                if X.isna().any().any() or not np.isfinite(X.to_numpy(dtype=float)).all():
+                    raise RuntimeError("特征含缺失/Inf,拒绝填0冒充完整特征预测")
+                proba = np.asarray(self.predict(X), dtype=float)
+                if len(proba) != len(df) or not np.isfinite(proba).all():
+                    raise RuntimeError("模型预测长度/有限性异常")
+                df = df.copy(); df['prediction'] = proba
+                df = df[df['prediction'] >= criteria.get('threshold', 0.5)]
             except Exception as e:
-                logger.error(f"模型预测失败: {e}")
-        
+                # 模型失败不得返规则结果冒充模型选股
+                self.last_selection_error = str(e)
+                raise RuntimeError(f"模型选股失败: {e}") from e
         return df['code'].tolist() if 'code' in df.columns else []
 
     def explain_selection(
@@ -317,7 +310,7 @@ class AIStockSelector:
         """
         try:
             if self.model_type == 'factor':
-                return "满足多因子筛选条件"
+                return "因子筛选模式:按给定筛选条件过滤(无模型解释)"
             
             elif self.model_type == 'ml' and self.is_trained:
                 # 尝试使用高级可解释性工具
@@ -377,11 +370,10 @@ class AIStockSelector:
                 return "基于深度学习模型的选股分析：模型通过多层神经网络学习股票特征，预测该股票具有投资价值"
             
             else:
-                return "满足多因子筛选条件"
-                
+                return f"模型未训练/不可用,无模型解释(degraded={getattr(self,'degraded',True)}:{getattr(self,'degraded_reason',None)})"
         except Exception as e:
             logger.error(f"生成选股解释失败: {e}")
-            return "满足多因子筛选条件"
+            return f"解释生成失败,无可用解释: {e}"
     
     def _format_explanation(
         self,
@@ -414,7 +406,7 @@ class AIStockSelector:
             
         except Exception as e:
             logger.warning(f"格式化解释失败: {e}")
-            return f"股票 {stock_code} 满足选股条件"
+            return f"股票 {stock_code} 解释格式化失败,无可用解释"
 
     def _kdata_preprocess(self, df: pd.DataFrame, context="分析") -> pd.DataFrame:
         """K线数据预处理"""

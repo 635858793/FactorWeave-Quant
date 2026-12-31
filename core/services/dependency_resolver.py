@@ -115,6 +115,10 @@ class DependencyResolver:
 
     def detect_circular_dependencies(self) -> List[CircularDependency]:
         """检测循环依赖"""
+        with self._lock:
+            return self._detect_circular_locked()
+
+    def _detect_circular_locked(self) -> List[CircularDependency]:
         circular_deps = []
         visited = set()
         rec_stack = set()
@@ -174,7 +178,11 @@ class DependencyResolver:
         return cycles
 
     def get_initialization_order(self) -> List[Type]:
-        """获取初始化顺序（拓扑排序）"""
+        """获取初始化顺序（拓扑排序）:有环显式报错不静默截断"""
+        with self._lock:
+            return self._initialization_order_locked()
+
+    def _initialization_order_locked(self) -> List[Type]:
         in_degree = defaultdict(int)
 
         # 计算入度
@@ -195,6 +203,9 @@ class DependencyResolver:
                     if in_degree[dependent] == 0:
                         queue.append(dependent)
 
+        if len(order) != len(self._dependency_graph):
+            _missing = [t.__name__ for t in self._dependency_graph if t not in order]
+            raise ValueError(f"依赖图有环/不可达,初始化顺序不完整: {_missing}")
         # 设置初始化顺序
         for i, service_type in enumerate(order):
             if service_type in self._dependency_graph:
@@ -222,6 +233,10 @@ class DependencyResolver:
 
     def export_dependency_graph(self) -> Dict[str, Any]:
         """导出依赖图"""
+        with self._lock:
+            return self._export_graph_locked()
+
+    def _export_graph_locked(self) -> Dict[str, Any]:
         export_data = {
             'metadata': {
                 'total_services': len(self._dependency_graph),

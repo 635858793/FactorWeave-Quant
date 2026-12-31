@@ -6,6 +6,8 @@
 完全重构以符合15个核心服务的架构精简目标。
 """
 import asyncio
+import copy
+import re
 import threading
 from concurrent.futures import ThreadPoolExecutor
 import time
@@ -39,6 +41,7 @@ from ..containers import ServiceContainer, get_service_container
 # from ..plugin_types import AssetType  # 延迟导入，避免循环依赖
 from .metrics_base import add_dict_interface
 import numpy as np
+from core.cache_freshness import is_fresh_dt
 
 
 def _serialize_for_json(value: Any) -> Any:
@@ -163,6 +166,56 @@ class DatabaseMetrics:
     last_update: datetime = field(default_factory=datetime.now)
 
 
+_WRITE_VERBS={'INSERT','UPDATE','DELETE','CREATE','ALTER','DROP','REPLACE','MERGE','TRUNCATE','COPY','GRANT','REVOKE','VACUUM','ANALYZE','REINDEX','ATTACH','DETACH','SET','RESET','CALL','DO','LOCK'}
+_READ_VERBS={'SELECT','VALUES','SHOW','DESCRIBE','DESC'}
+_NONDET=('RANDOM','RAND','UUID','GEN_RANDOM_UUID','NOW','CURRENT_TIMESTAMP','CURRENT_DATE','CURRENT_TIME','LOCALTIMESTAMP','CLOCK_TIMESTAMP','STATEMENT_TIMESTAMP','TRANSACTION_TIMESTAMP','TIMEOFDAY','NEXTVAL','CURRVAL')
+def classify_sql(sql):
+    """Return (is_write, returns_rows, cacheable). Unknown fail-closed as write."""
+    if not isinstance(sql,str) or not sql.strip(): return (True,False,False)
+    # strip comments, blank string literals
+    t=re.sub(r"/\*.*?\*/",' ',sql,flags=re.S)
+    t=re.sub(r"--[^\n]*",' ',t)
+    t=re.sub(r"'(?:[^']|'')*'", "''", t)
+    t=re.sub(r'"(?:[^"]|"")*"','""',t)
+    # tokens with paren depth
+    toks=[]; depth=0
+    for m in re.finditer(r'\(|\)|[A-Za-z_][A-Za-z0-9_]*|=',t):
+        x=m.group(0).upper()
+        if x=='(': depth+=1; continue
+        if x==')': depth=max(0,depth-1); continue
+        toks.append((x,depth))
+    words=[w for w,d in toks]
+    if not words: return (True,False,False)
+    first=words[0]
+    nondet=any(w in _NONDET for w in words)
+    if first=='WITH':
+        main=None
+        for w,d in toks[1:]:
+            if d==0 and (w in _WRITE_VERBS or w in _READ_VERBS):
+                main=w; break
+        if main is None: return (True,False,False)
+        first=main
+        # data-modifying CTE body also write
+        if any(d>0 and w in ('INSERT','UPDATE','DELETE','MERGE') for w,d in toks):
+            return (True, main in _READ_VERBS, False)
+    if first in _WRITE_VERBS: return (True,False,False)
+    if first=='PRAGMA':
+        # assignment / state-changing pragmas are writes; reads return rows but never cache
+        return ('=' in words, True, False)
+    if first=='EXPLAIN':
+        inner=[w for w in words[1:] if w not in ('QUERY','PLAN','ANALYZE','VERBOSE','COSTS','BUFFERS','FORMAT','TEXT','JSON','XML','YAML')]
+        # EXPLAIN ANALYZE actually executes
+        if 'ANALYZE' in words and any(w in _WRITE_VERBS for w in inner): return (True,True,False)
+        return (False,True,False)
+    if first in _READ_VERBS:
+        # SELECT ... INTO creates table (but INTO in e.g. string already blanked)
+        if first=='SELECT' and 'INTO' in words: return (True,False,False)
+        return (False,True,not nondet)
+    if first in ('BEGIN','COMMIT','ROLLBACK','END','SAVEPOINT','RELEASE'):
+        return (True,False,False)
+    return (True,True,False)  # unknown: commit/invalidate, try fetch rows
+
+
 class DatabaseConnection:
     """数据库连接包装器"""
 
@@ -181,8 +234,7 @@ class DatabaseConnection:
         self.query_count += 1
 
         try:
-            sql_upper = sql.strip().upper()
-            is_select = sql_upper.startswith('SELECT') or sql_upper.startswith('PRAGMA') or sql_upper.startswith('EXPLAIN')
+            _is_write, is_select, _cacheable = classify_sql(sql)
             
             if self.db_type == DatabaseType.DUCKDB:
                 if parameters is not None:
@@ -194,8 +246,8 @@ class DatabaseConnection:
                 else:
                     result = self.connection.execute(sql)
                 
-                # 对于 SELECT 查询，将元组列表转换为字典列表
-                if is_select and result is not None:
+                _returning = 'RETURNING' in sql.upper()
+                if (is_select or _returning) and result is not None and getattr(result,'description',None) is not None:
                     # 尝试使用 fetchdf 获取 DataFrame 并转换为字典列表
                     try:
                         df = result.fetchdf()
@@ -221,6 +273,15 @@ class DatabaseConnection:
                             logger.warning(f"Alternative conversion failed: {e2}, returning raw result")
                             return result.fetchall()
                 else:
+                    # 写路径返回影响行数(DuckDB DML结果首行首列为count),
+                    # 零行守卫才可判定;此前恒None致终态订单经缓存复活
+                    try:
+                        _rows = result.fetchall() if result is not None else []
+                        if _rows and isinstance(_rows[0], (list, tuple)) and len(_rows[0]) == 1 \
+                                and isinstance(_rows[0][0], int):
+                            return _rows[0][0]
+                    except Exception:
+                        pass
                     return None
             elif self.db_type == DatabaseType.SQLITE:
                 cursor = self.connection.cursor()
@@ -228,7 +289,11 @@ class DatabaseConnection:
                     result = cursor.execute(sql, parameters)
                 else:
                     result = cursor.execute(sql)
-                return result.fetchall() if is_select else None
+                if (is_select or 'RETURNING' in sql.upper()) and result.description is not None:
+                    cols = [c[0] for c in result.description]
+                    return [dict(zip(cols, row)) for row in result.fetchall()]
+                # 写路径返回rowcount供零行守卫判定
+                return result.rowcount if isinstance(result.rowcount, int) and result.rowcount >= 0 else None
         except Exception as e:
             logger.error(f"Query execution failed: {e}")
             raise
@@ -446,7 +511,8 @@ class DatabaseService(BaseService):
         self._transaction_lock = threading.RLock()
 
         # 查询缓存和指标
-        self._query_cache: Dict[str, Tuple[Any, datetime]] = {}
+        self._query_cache: Dict[str, Tuple[Any, datetime, int]] = {}
+        self._cache_generation: Dict[str,int] = {}
         self._query_metrics: Dict[str, QueryMetrics] = {}
         self._query_counter = 0
         self._query_lock = threading.RLock()
@@ -950,10 +1016,8 @@ class DatabaseService(BaseService):
         query_id = str(uuid.uuid4())
         start_time = datetime.now()
 
-        # 检测是否为写操作
-        sql_upper = sql.strip().upper()
-        is_write_operation = any(sql_upper.startswith(prefix) for prefix in 
-                                ['INSERT', 'UPDATE', 'DELETE', 'CREATE', 'ALTER', 'DROP', 'REPLACE'])
+        is_write_operation, _returns_rows, _cacheable = classify_sql(sql)
+        _gen = self._cache_generation.get(pool_name,0)
 
         try:
             with self._query_lock:
@@ -961,7 +1025,7 @@ class DatabaseService(BaseService):
                 self._query_counter += 1
 
             # 检查查询缓存（仅针对读操作）
-            if self._config["enable_query_cache"] and not is_write_operation:
+            if self._config["enable_query_cache"] and _cacheable:
                 cache_key = self._generate_query_cache_key(sql, parameters, pool_name)
                 cached_result = self._get_from_query_cache(cache_key)
                 if cached_result is not None:
@@ -977,14 +1041,10 @@ class DatabaseService(BaseService):
                     # A write invalidates cached reads for this pool;
                     # otherwise a pre-insert empty SELECT is served
                     # from cache for the whole TTL (stale accounts).
-                    prefix = f"{pool_name}:"
-                    for _k in [k for k in self._query_cache
-                               if k.startswith(prefix)]:
-                        del self._query_cache[_k]
+                    self._invalidate_query_cache(pool_name)
                     logger.debug(f"事务已提交: {sql[:100]}...")
 
-                # 对于读操作，获取所有结果（避免游标在连接归还后失效）
-                if not is_write_operation:
+                if _returns_rows and result is not None:
                     if hasattr(result, 'fetchall'):
                         # 游标对象，获取所有结果
                         result = result.fetchall()
@@ -993,8 +1053,8 @@ class DatabaseService(BaseService):
                         result = list(result)
 
                 # 更新缓存（仅针对读操作）
-                if self._config["enable_query_cache"] and not is_write_operation:
-                    self._update_query_cache(cache_key, result)
+                if self._config["enable_query_cache"] and _cacheable and result:
+                    self._update_query_cache(cache_key, result, generation=_gen, pool_name=pool_name)
 
                 # 记录指标
                 execution_time = (datetime.now() - start_time).total_seconds()
@@ -1004,7 +1064,8 @@ class DatabaseService(BaseService):
                     start_time=start_time,
                     end_time=datetime.now(),
                     execution_time=execution_time,
-                    rows_affected=len(result) if result else 0,
+                    rows_affected=(result if isinstance(result, int)
+                                   else len(result) if result else 0),
                     success=True
                 )
 
@@ -1181,6 +1242,7 @@ class DatabaseService(BaseService):
             elif connection.db_type == DatabaseType.SQLITE:
                 connection.connection.commit()
 
+            self._invalidate_query_cache(pool_name)
             # 更新事务指标
             transaction_metrics.end_time = datetime.now()
             transaction_metrics.success = True
@@ -1256,45 +1318,48 @@ class DatabaseService(BaseService):
             logger.error(f"Query in transaction {transaction_id} failed: {e}")
             raise
 
-    def _generate_query_cache_key(self, sql: str, parameters: Optional[Union[Dict[str, Any], List[Any]]], pool_name: str = "") -> str:
-        """生成查询缓存键 (pool-scoped: same SQL on another pool
-        must not share a cached result)."""
-        import hashlib
-
-        key_data = sql
-        if parameters:
-            if isinstance(parameters, dict):
-                param_str = str(sorted(parameters.items()))
+    def _invalidate_query_cache(self, pool_name: str = "") -> None:
+        with self._query_lock:
+            if pool_name:
+                self._cache_generation[pool_name]=self._cache_generation.get(pool_name,0)+1
+                prefix=f"{pool_name}:"
+                for k in [k for k in self._query_cache if k.startswith(prefix)]:
+                    del self._query_cache[k]
             else:
-                param_str = str(parameters)
-            key_data += param_str
+                for k in list(self._cache_generation): self._cache_generation[k]+=1
+                self._query_cache.clear()
 
-        return f"{pool_name}:" + hashlib.md5(key_data.encode(), usedforsecurity=False).hexdigest()
+    def _generate_query_cache_key(self, sql: str, parameters=None, pool_name: str = "") -> str:
+        import hashlib
+        def norm(v):
+            if isinstance(v,dict): return ('dict',tuple((type(k).__name__,str(k),norm(x)) for k,x in sorted(v.items(),key=lambda kv:str(kv[0]))))
+            if isinstance(v,(list,tuple)): return (type(v).__name__,tuple(norm(x) for x in v))
+            return (type(v).__name__,repr(v))
+        key_data=repr((sql,norm(parameters)))
+        return f"{pool_name}:" + hashlib.sha256(key_data.encode()).hexdigest()
 
     def _get_from_query_cache(self, cache_key: str) -> Optional[Any]:
-        """从查询缓存获取结果"""
-        if cache_key in self._query_cache:
-            result, timestamp = self._query_cache[cache_key]
-
-            # 检查TTL
-            if (datetime.now() - timestamp).total_seconds() < self._config["cache_ttl"]:
-                return result
-            else:
-                # 清理过期缓存
+        with self._query_lock:
+            if cache_key in self._query_cache:
+                result, timestamp, gen = self._query_cache[cache_key]
+                pool=cache_key.split(':',1)[0]
+                if gen != self._cache_generation.get(pool,0):
+                    del self._query_cache[cache_key]; return None
+                if is_fresh_dt(timestamp, self._config["cache_ttl"]):
+                    return copy.deepcopy(result)
                 del self._query_cache[cache_key]
-
         return None
 
-    def _update_query_cache(self, cache_key: str, result: Any) -> None:
-        """更新查询缓存"""
-        self._query_cache[cache_key] = (result, datetime.now())
-
-        # 限制缓存大小
-        if len(self._query_cache) > 1000:
-            # 删除最旧的缓存项
-            oldest_key = min(self._query_cache.keys(),
-                             key=lambda k: self._query_cache[k][1])
-            del self._query_cache[oldest_key]
+    def _update_query_cache(self, cache_key: str, result: Any, generation=None, pool_name: str="") -> None:
+        if not result: return
+        with self._query_lock:
+            pool=pool_name or cache_key.split(':',1)[0]
+            if generation is not None and generation != self._cache_generation.get(pool,0):
+                return  # write happened during read: don't refill stale
+            self._query_cache[cache_key] = (copy.deepcopy(result), datetime.now(), self._cache_generation.get(pool,0))
+            if len(self._query_cache) > 1000:
+                oldest_key = min(self._query_cache.keys(), key=lambda k: self._query_cache[k][1])
+                del self._query_cache[oldest_key]
 
     def _checkpoint_loop(self) -> None:
         """检查点循环"""
@@ -1456,9 +1521,9 @@ class DatabaseService(BaseService):
     def get_database_metrics(self) -> DatabaseMetrics:
         """获取数据库服务指标"""
         with self._service_lock:
-            self._metrics.last_update = datetime.now()
-            self._metrics.database_connections = sum(len(pool) for pool in self._connection_pools.values())
-            return self._metrics
+            _m = __import__('copy').deepcopy(self._metrics)
+            _m.database_connections = sum(len(pool) for pool in self._connection_pools.values())
+            return _m  # 读时不盖新鲜戳
 
     def create_adaptive_manager(self, pool_name: str, config: dict) -> 'Optional[AdaptiveConnectionPoolManager]':
         """为指定连接池创建自适应管理器
@@ -1485,7 +1550,7 @@ class DatabaseService(BaseService):
             
             pool_config = config_manager.load_adaptive_pool_config(pool_name)
             
-            if not pool_config.get('enabled', False):
+            if not __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(pool_config.get('enabled', False), default=False):
                 logger.info(f"连接池 {pool_name} 未启用自适应管理")
                 return None
             
@@ -1545,11 +1610,11 @@ class DatabaseService(BaseService):
         Returns:
             所有自适应管理器的字典
         """
-        return self._adaptive_managers.copy()
+        return __import__('copy').deepcopy(self._adaptive_managers)
 
     def get_pool_metrics(self, pool_name: str) -> Optional[ConnectionMetrics]:
         """获取连接池指标"""
-        return self._pool_metrics.get(pool_name)
+        return __import__('copy').deepcopy(self._pool_metrics.get(pool_name))
 
     def get_query_history(self, limit: int = 100) -> List[QueryMetrics]:
         """获取查询历史"""
@@ -1559,12 +1624,12 @@ class DatabaseService(BaseService):
                 key=lambda q: q.start_time,
                 reverse=True
             )
-            return sorted_queries[:limit]
+            return sorted_queries[:(limit if isinstance(limit,int) and not isinstance(limit,bool) and limit>0 else 0)]
 
     def clear_query_cache(self) -> int:
         """清理查询缓存"""
         cleared_count = len(self._query_cache)
-        self._query_cache.clear()
+        self._invalidate_query_cache()
         logger.info(f"Cleared {cleared_count} query cache entries")
         return cleared_count
 
@@ -1606,11 +1671,15 @@ class DatabaseService(BaseService):
         try:
             logger.info("Disposing DatabaseService resources...")
 
-            # 关闭所有连接
-            for pool_name, pool in self._connection_pools.items():
-                for connection in pool:
-                    connection.close()
-                pool.clear()
+            _errors=[]
+            for pool_name, pool in list(self._connection_pools.items()):
+                for connection in list(pool):
+                    try:
+                        if connection.close() is False: raise RuntimeError('close False')
+                        pool.remove(connection)
+                    except Exception as _e: _errors.append(f"{pool_name}:{_e}")
+                if not pool: del self._connection_pools[pool_name]
+            if _errors: raise RuntimeError(f"DatabaseService dispose未完成: {_errors}")
 
             # 清理缓存
             self._query_cache.clear()
@@ -1623,6 +1692,7 @@ class DatabaseService(BaseService):
 
         except Exception as e:
             logger.error(f"Error disposing DatabaseService: {e}")
+            raise  # 释放失败上抛,基类不置终态可重试
 
     def _initialize_ai_tables(self) -> None:
         """初始化AI选股相关数据表"""
@@ -2283,8 +2353,14 @@ class DatabaseService(BaseService):
                 }
             ]
             
-            # 插入默认策略（如果不存在）
+            # 插入默认策略:任一默认已存在即视为已播种,删除单个不复活
             with self.get_connection("analytics_duckdb") as conn:
+                _ids=[s["id"] for s in default_strategies]
+                _ph=','.join('?' for _ in _ids)
+                _any=conn.execute(f"SELECT id FROM ai_strategies WHERE id IN ({_ph}) LIMIT 1", tuple(_ids))
+                if _any:
+                    logger.debug("默认AI策略已播种,跳过")
+                    return
                 for strategy in default_strategies:
                     # 检查策略是否已存在
                     check_sql = "SELECT id FROM ai_strategies WHERE id = ?"
@@ -2682,12 +2758,16 @@ class DatabaseService(BaseService):
                 return {
                     'total': total,
                     'active': active,
-                    'active_rate': (active / total) if total > 0 else 0.0
+                    # 无数据源时活跃率未知,不得编0冒充全不活跃
+                    'active_rate': (active / total) if total > 0 else None,
+                    'empty': total == 0,
                 }
-            return {'total': 0, 'active': 0, 'active_rate': 0.0}
+            return {'total': None, 'active': None, 'active_rate': None,
+                    'assessed': False, 'error': 'no_result'}
         except Exception as e:
             logger.error(f"获取数据源统计失败: {e}")
-            return {'total': 0, 'active': 0, 'active_rate': 0.0}
+            return {'total': None, 'active': None, 'active_rate': None,
+                    'assessed': False, 'error': str(e)}
 
     def _create_user_interactions_table(self) -> None:
         """创建用户交互表"""
@@ -2871,49 +2951,25 @@ class DatabaseService(BaseService):
         return strategy_id
 
     def update_ai_strategy(self, strategy_id: str, strategy_data: Dict[str, Any]) -> bool:
-        """
-        更新AI选股策略
-        
-        Args:
-            strategy_id: 策略ID
-            strategy_data: 策略数据
-            
-        Returns:
-            是否更新成功
-        """
-        sql = """
-        UPDATE ai_strategies SET
-            name = ?,
-            description = ?,
-            strategy_type = ?,
-            parameters = ?,
-            weight_config = ?,
-            risk_config = ?,
-            performance_metrics = ?,
-            tags = ?,
-            status = ?,
-            updated_at = CURRENT_TIMESTAMP
-        WHERE id = ?
-        RETURNING id
-        """
-
-        params = (
-            strategy_data.get('name', ''),
-            strategy_data.get('description', ''),
-            strategy_data.get('strategy_type', 'comprehensive'),
-            json.dumps(strategy_data.get('parameters', {})),
-            json.dumps(strategy_data.get('weight_config', {})),
-            json.dumps(strategy_data.get('risk_config', {})),
-            json.dumps(strategy_data.get('performance_metrics', {})),
-            strategy_data.get('tags', ''),
-            strategy_data.get('status', 'draft'),
-            strategy_id
-        )
-        
+        """部分更新:只改传入字段,软删(is_active=false)不可改,缺字段不清空"""
+        _fields = {'name':None,'description':None,'strategy_type':None,
+                   'parameters':json.dumps,'weight_config':json.dumps,
+                   'risk_config':json.dumps,'performance_metrics':json.dumps,
+                   'tags':None,'status':None}
+        _sets=[]; _params=[]
+        for _k,_enc in _fields.items():
+            if _k in strategy_data:
+                _sets.append(f"{_k} = ?")
+                _params.append(_enc(strategy_data[_k]) if _enc else strategy_data[_k])
+        if not _sets:
+            logger.warning(f"AI strategy update no fields: {strategy_id}")
+            return False
+        sql = (f"UPDATE ai_strategies SET {', '.join(_sets)}, "
+               "updated_at = CURRENT_TIMESTAMP WHERE id = ? AND is_active = TRUE RETURNING id")
         with self.get_connection("analytics_duckdb") as conn:
-            rows = conn.execute(sql, params).fetchall()
+            rows = conn.execute(sql, tuple(_params+[strategy_id]))
         if not rows:
-            logger.warning(f"AI strategy not found, update no-op: {strategy_id}")
+            logger.warning(f"AI strategy not found/inactive, update no-op: {strategy_id}")
             return False
         logger.info(f"Updated AI strategy: {strategy_id}")
         return True
@@ -2971,7 +3027,7 @@ class DatabaseService(BaseService):
         """
 
         with self.get_connection("analytics_duckdb") as conn:
-            rows = conn.execute(sql, (strategy_id,)).fetchall()
+            rows = conn.execute(sql, (strategy_id,))
         if not rows:
             logger.warning(f"AI strategy not found/active, delete no-op: {strategy_id}")
             return False
@@ -3142,6 +3198,35 @@ class DatabaseService(BaseService):
             result['selection_reason'] = json.loads(result['selection_reason']) if result['selection_reason'] else {}
             
         return results
+
+    def get_selection_history_by_date_range(self, start_date, end_date,
+                                            strategy_type: str = '',
+                                            limit: int = 20):
+        """按组聚合查询历史(统计为整组真值);strategy_type经ai_strategies过滤。
+        返回 (rows, truncated):多取一组判截断,不以截断行冒充整组。"""
+        sql = """
+        SELECT SUBSTR(r.id, 1, 36) as result_id, r.strategy_id,
+               MIN(r.selection_date) as selection_date,
+               COUNT(*) as stock_count, AVG(r.score) as avg_score,
+               MIN(r.score) as min_score, MAX(r.score) as max_score,
+               MAX(s.strategy_type) as strategy_type
+        FROM ai_selection_results r
+        LEFT JOIN ai_strategies s ON s.id = r.strategy_id
+        WHERE r.selection_date BETWEEN ? AND ?
+        """
+        params = [start_date.isoformat(), end_date.isoformat()]
+        if strategy_type:
+            sql += " AND s.strategy_type = ?"
+            params.append(strategy_type)
+        sql += """
+        GROUP BY SUBSTR(r.id, 1, 36), r.strategy_id
+        ORDER BY selection_date DESC LIMIT ?
+        """
+        params.append(int(limit) + 1)
+        with self.get_connection("analytics_duckdb") as conn:
+            rows = conn.execute(sql, tuple(params))
+        rows = list(rows or [])
+        return rows[:(limit if isinstance(limit,int) and not isinstance(limit,bool) and limit>0 else 0)], len(rows) > limit
 
     def get_selection_result_by_result_id(self, result_id: str) -> List[Dict[str, Any]]:
         """
@@ -3688,7 +3773,7 @@ class DatabaseService(BaseService):
             sql += f" LIMIT {limit}"
         
         with self.get_connection("analytics_duckdb") as conn:
-            rows = conn.execute(sql).fetchall()
+            rows = conn.execute(sql)
         
         results = []
         for row in rows:
@@ -3765,7 +3850,7 @@ class DatabaseService(BaseService):
             json.dumps(profile_data.get('custom_constraints', {})),
             json.dumps(profile_data.get('performance_history', {})),
             json.dumps(profile_data.get('feedback_data', {})),
-            profile_data.get('is_active', True)
+            (profile_data.get('is_active') is True or profile_data.get('is_active') == 1 or str(profile_data.get('is_active')).lower() in ('true','1'))
         )
         
         with self.get_connection("analytics_duckdb") as conn:
@@ -3886,6 +3971,7 @@ class DatabaseService(BaseService):
                 metadata = excluded.metadata,
                 class_path = excluded.class_path,
                 updated_at = CURRENT_TIMESTAMP
+            WHERE strategies.is_active = 1
             """
 
             with self.get_connection("strategy_sqlite") as conn:
@@ -3900,9 +3986,21 @@ class DatabaseService(BaseService):
                     json.dumps(metadata),  # 存储完整的metadata字典
                     f"{strategy_class.__module__}.{strategy_class.__name__}"
                 ))
+                # ON CONFLICT更新时lastrowid是上一插入ID,按name回查真ID
+                cursor.execute("SELECT id, is_active FROM strategies WHERE name = ?", (metadata['name'],))
+                _row = cursor.fetchone()
+                if _row is not None:
+                    _act = _row[1] if not isinstance(_row, dict) else _row.get('is_active')
+                    from core.bool_parsing import strict_bool as _sb2
+                    try: _act_ok = _sb2(_act)
+                    except Exception: _act_ok = False
+                    if not _act_ok:
+                        conn.rollback()
+                        raise IOError(f"策略已禁用拒绝重注册复活: {metadata['name']}")
                 conn.commit()
-
-                strategy_id = cursor.lastrowid
+                if not _row:
+                    raise RuntimeError(f"策略注册后回查不到: {metadata['name']}")
+                strategy_id = _row[0] if not isinstance(_row, dict) else _row['id']
                 logger.info(f"策略注册成功: {metadata['name']} (ID: {strategy_id})")
                 return strategy_id
 
@@ -4023,9 +4121,17 @@ class DatabaseService(BaseService):
             是否保存成功
         """
         try:
+            if not isinstance(parameters, dict):
+                logger.error("策略参数非dict拒绝保存")
+                return False
             with self.get_connection("strategy_sqlite") as conn:
                 cursor = conn.cursor()
-
+                cursor.execute("SELECT 1 FROM strategies WHERE id = ?", (strategy_id,))
+                if not cursor.fetchone():
+                    logger.error(f"策略不存在拒绝存参数: {strategy_id}")
+                    return False
+                # 全量替换:已移除参数不得残留(空dict=清空)
+                cursor.execute("DELETE FROM strategy_parameters WHERE strategy_id = ?", (strategy_id,))
                 for param_name, param_value in parameters.items():
                     param_type = type(param_value).__name__
                     param_value_str = self._serialize_value(param_value)
@@ -4251,6 +4357,11 @@ class DatabaseService(BaseService):
 
                 for strategy_data in strategies_data:
                     try:
+                        from core.strategy.strategy_database import is_allowed_class_path as _allowed_cp
+                        _cp = strategy_data.get('class_path','') or ''
+                        if _cp and not _allowed_cp(_cp):
+                            logger.warning(f"拒绝非白名单 class_path: {_cp}")
+                            continue
                         sql = """
                         INSERT INTO strategies (name, strategy_type, version, author, description, category, metadata, class_path, is_active)
                         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -4262,7 +4373,6 @@ class DatabaseService(BaseService):
                             category = excluded.category,
                             metadata = excluded.metadata,
                             class_path = excluded.class_path,
-                            is_active = excluded.is_active,
                             updated_at = CURRENT_TIMESTAMP
                         """
                         cursor.execute(sql, (
@@ -4274,8 +4384,22 @@ class DatabaseService(BaseService):
                             strategy_data.get('category', ''),
                             json.dumps(strategy_data.get('metadata', {})),
                             strategy_data['class_path'],
-                            strategy_data.get('is_active', True)
+                            (1 if strategy_data.get('is_active', True) is True or strategy_data.get('is_active', True) == 1 or str(strategy_data.get('is_active', True)).lower() in ('true','1') else 0)
                         ))
+                        _params = strategy_data.get('parameters')
+                        if _params is not None:
+                            if not isinstance(_params, dict):
+                                raise ValueError('parameters须dict')
+                            cursor.execute("SELECT id FROM strategies WHERE name=?", (strategy_data['name'],))
+                            _row = cursor.fetchone()
+                            _sid = _row[0] if _row else None
+                            if _sid is not None:
+                                cursor.execute("DELETE FROM strategy_parameters WHERE strategy_id=?", (_sid,))
+                                for _pn, _pv in _params.items():
+                                    _val = _pv.get('value') if isinstance(_pv, dict) else _pv
+                                    _pt = (_pv.get('type') if isinstance(_pv, dict) else None) or type(_val).__name__
+                                    cursor.execute("INSERT INTO strategy_parameters (strategy_id, param_name, param_value, param_type) VALUES (?,?,?,?)",
+                                                   (_sid, _pn, json.dumps(_val), _pt))
                         success_count += 1
                     except Exception as e:
                         logger.warning(f"导入策略失败: {strategy_data.get('name', 'unknown')} - {e}")
@@ -4286,7 +4410,8 @@ class DatabaseService(BaseService):
 
         except Exception as e:
             logger.error(f"批量导入策略失败: {e}")
-            return 0
+            self.last_import_strategies_error = str(e)
+            return -1  # 故障与导入0个区分
 
     def export_strategies(self, strategy_ids: Optional[List[int]] = None) -> List[Dict[str, Any]]:
         """
@@ -4329,7 +4454,8 @@ class DatabaseService(BaseService):
                     'updated_at': result_dict['updated_at'],
                     'is_active': result_dict['is_active'],
                     'metadata': self._safe_json_parse(result_dict['metadata']),
-                    'class_path': result_dict['class_path']
+                    'class_path': result_dict['class_path'],
+                    'parameters': self.get_strategy_parameters(result_dict['id'])
                 })
 
             logger.info(f"策略导出成功: {len(strategies)}个策略")
@@ -4337,7 +4463,8 @@ class DatabaseService(BaseService):
 
         except Exception as e:
             logger.error(f"导出策略失败: {e}")
-            return []
+            self.last_export_strategies_error = str(e)
+            return None  # 故障与导出0个区分
 
     def cleanup_old_data(self, days: int = 30) -> int:
         """
@@ -4350,14 +4477,33 @@ class DatabaseService(BaseService):
             清理的记录数
         """
         try:
-            cutoff_date = datetime.now() - timedelta(days=days)
-
-            sql = "DELETE FROM strategy_executions WHERE execution_time < ?"
+            # 与 strategy_database.cleanup_old_data 同口径(迭代109):
+            # 新行本地naive带T,存量UTC空格格式,分段cutoff;孤儿信号回收
+            from datetime import timezone as _tz
+            _cutoff_local = (datetime.now() - timedelta(days=days)).isoformat()
+            _cutoff_utc = (datetime.now(_tz.utc) - timedelta(days=days)).strftime('%Y-%m-%d %H:%M:%S')
+            _expired = ("((execution_time LIKE '%T%' AND execution_time < ?) "
+                        "OR (execution_time NOT LIKE '%T%' AND execution_time < ?))")
+            sql = f"DELETE FROM strategy_executions WHERE {_expired}"
 
             with self.get_connection("strategy_sqlite") as conn:
                 cursor = conn.cursor()
-                cursor.execute(sql, (cutoff_date,))
+                # 先删信号明细再删执行:存量表未必有FK CASCADE,靠级联会留孤儿;
+                # 信号表存在但删除故障时不得继续删执行制造孤儿并报成功
+                _has_signals = cursor.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' "
+                    "AND name='strategy_signals'").fetchone()
+                if _has_signals:
+                    cursor.execute(
+                        "DELETE FROM strategy_signals WHERE execution_id IN "
+                        f"(SELECT id FROM strategy_executions WHERE {_expired})",
+                        (_cutoff_local, _cutoff_utc))
+                cursor.execute(sql, (_cutoff_local, _cutoff_utc))
                 deleted_count = cursor.rowcount
+                if _has_signals:
+                    cursor.execute(
+                        "DELETE FROM strategy_signals WHERE execution_id NOT IN "
+                        "(SELECT id FROM strategy_executions)")
                 conn.commit()
 
             logger.info(f"清理旧数据成功: 删除了{deleted_count}条记录")
@@ -4365,7 +4511,8 @@ class DatabaseService(BaseService):
 
         except Exception as e:
             logger.error(f"清理旧数据失败: {e}")
-            return 0
+            self.last_cleanup_error = str(e)
+            return -1  # 故障与清理0条区分
 
     def get_database_stats(self) -> Dict[str, Any]:
         """

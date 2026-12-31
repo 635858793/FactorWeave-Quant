@@ -494,7 +494,7 @@ class AnnouncementParser:
             total_sentiment_words = positive_count + negative_count
 
             if total_sentiment_words == 0:
-                return 0.0, "中性"
+                return None, "未知"  # 无情绪词证据不报中性0.0
 
             # 计算情绪分数
             sentiment_score = (positive_count - negative_count) / total_sentiment_words
