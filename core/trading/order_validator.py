@@ -4,6 +4,7 @@
 负责订单有效性验证
 """
 
+import math
 from loguru import logger
 from datetime import datetime, time
 from typing import Dict, Any, Optional
@@ -67,19 +68,19 @@ class OrderValidator:
                 return result
 
             # 2. 交易时间验证（可选，可配置）
-            if self._config.get('validate_trading_time', False):
+            if __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(self._config.get('validate_trading_time', False), default=False):
                 result = self._validate_trading_time()
                 if not result.passed:
                     return result
 
             # 3. 订单价值限制验证（可选，可配置）
-            if self._config.get('validate_order_value', True):
+            if __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(self._config.get('validate_order_value', True), default=True):
                 result = self._validate_order_value_limit(request)
                 if not result.passed:
                     return result
 
             # 4. 单日最大亏损熔断 (R269-D1, 默认开启)
-            if self._config.get('validate_daily_loss', True):
+            if __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(self._config.get('validate_daily_loss', True), default=True):
                 result = self._validate_daily_loss_limit(request)
                 if not result.passed:
                     return result
@@ -134,12 +135,13 @@ class OrderValidator:
                     order_type=order.order_type, order_category=order.order_category,
                     order_price=order.order_price, order_quantity=order.order_quantity,
                     account_id=getattr(order, 'account_id', 'default'),
-                    metadata=dict(getattr(order, 'metadata', None) or {}))
-                if self._config.get('validate_order_value', True):
+                    metadata={**dict(getattr(order, 'metadata', None) or {}),
+                              '_self_order_id': getattr(order, 'order_id', None)})
+                if __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(self._config.get('validate_order_value', True), default=True):
                     result = self._validate_order_value_limit(_req)
                     if not result.passed:
                         return result
-                if self._config.get('validate_daily_loss', True):
+                if __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(self._config.get('validate_daily_loss', True), default=True):
                     result = self._validate_daily_loss_limit(_req)
                     if not result.passed:
                         return result
@@ -163,13 +165,24 @@ class OrderValidator:
 
     def _validate_basic_params(self, request: OrderRequest) -> ValidationResult:
         """验证基础参数"""
-        # 验证订单数量
-        if request.order_quantity < self._config['min_order_quantity']:
+        if isinstance(request.order_quantity, bool) or not isinstance(request.order_quantity, int):
+            return ValidationResult(passed=False, message="订单数量须为真整数", error_code="INVALID_QUANTITY")
+        if isinstance(request.order_price, bool) or not isinstance(request.order_price, (int, float)) or not math.isfinite(request.order_price):
+            return ValidationResult(passed=False, message="订单价格须为有限数", error_code="INVALID_PRICE")
+        if request.stop_price is not None and (isinstance(request.stop_price, bool) or not isinstance(request.stop_price, (int, float)) or not math.isfinite(request.stop_price)):
+            return ValidationResult(passed=False, message="止损价格须为有限数", error_code="INVALID_STOP_PRICE")
+        # 验证订单数量: 100股整手仅A/B股开仓;美股/加密/期权/平仓碎股最小1
+        _at = str(getattr(request.asset_type, 'value', request.asset_type)).lower()
+        _side = str(getattr(request.order_type, 'value', request.order_type)).lower()
+        _min_q = self._config['min_order_quantity'] if (
+            _at in ('stock_a', 'stock_b', 'a_share', 'b_share')
+            and _side in ('buy', 'short', 'open_long', 'open_short')) else 1
+        if request.order_quantity < _min_q:
             return ValidationResult(
                 passed=False,
-                message=f"订单数量 {request.order_quantity} 小于最小值 {self._config['min_order_quantity']}",
+                message=f"订单数量 {request.order_quantity} 小于最小值 {_min_q}",
                 error_code="INVALID_QUANTITY",
-                details={'min_quantity': self._config['min_order_quantity']}
+                details={'min_quantity': _min_q}
             )
 
         if request.order_quantity > self._config['max_order_quantity']:
@@ -217,6 +230,15 @@ class OrderValidator:
 
     def _validate_order_basic_params(self, order: Order) -> ValidationResult:
         """验证订单基础参数"""
+        if isinstance(order.order_quantity, bool) or not isinstance(order.order_quantity, int):
+            return ValidationResult(passed=False, message="订单数量须为真整数", error_code="INVALID_QUANTITY")
+        if isinstance(order.filled_quantity, bool) or not isinstance(order.filled_quantity, int):
+            return ValidationResult(passed=False, message="已成交数量须为真整数", error_code="INVALID_FILLED_QUANTITY")
+        for _v, _n in ((order.order_price, '订单价格'), (order.filled_price, '成交价'), (order.commission, '佣金')):
+            if isinstance(_v, bool) or not isinstance(_v, (int, float)) or not math.isfinite(_v) or _v < 0:
+                return ValidationResult(passed=False, message=f"{_n}须为有限非负数", error_code="INVALID_PRICE")
+        if order.stop_price is not None and (isinstance(order.stop_price, bool) or not isinstance(order.stop_price, (int, float)) or not math.isfinite(order.stop_price) or order.stop_price <= 0):
+            return ValidationResult(passed=False, message="止损价格须为有限正数", error_code="INVALID_STOP_PRICE")
         # 验证订单数量
         if order.order_quantity <= 0:
             return ValidationResult(
@@ -267,11 +289,31 @@ class OrderValidator:
 
         return ValidationResult(passed=True)
 
+    def set_executor(self, executor) -> None:
+        """注入OrderExecutor单源模式(TradingService.set_mode同步executor)"""
+        self._executor_ref = executor
+
     def _is_live(self, request) -> bool:
         meta = getattr(request, 'metadata', None) or {}
-        return bool(self._config.get('live_mode')
-                    or meta.get('trading_mode') == 'live'
-                    or meta.get('live_mode'))
+        if self._config.get('live_mode') or meta.get('trading_mode') == 'live' or meta.get('live_mode'):
+            return True
+        # 单源:executor当前模式(此前无人置live_mode/metadata,实盘恒被当paper降级)
+        _ex = getattr(self, '_executor_ref', None)
+        if _ex is None and self.service_container is not None:
+            try:
+                from core.trading.order_executor import OrderExecutor
+                _ex = self.service_container.try_resolve(OrderExecutor)
+            except Exception:
+                # 模式未知不得当paper降级放行熔断/平仓豁免,fail-closed按live
+                return True
+        if _ex is None:
+            return False
+        try:
+            _mode = str(_ex.get_trading_mode()).lower()
+        except Exception:
+            return True
+        # 未知模式字符串同样fail-closed,只有明确paper/simulated才降级
+        return _mode not in ('paper', 'simulated', 'simulation', 'mock', 'backtest')
 
     def _account_manager(self):
         if not self.service_container:
@@ -305,8 +347,13 @@ class OrderValidator:
             return not self._is_live(request)
         side = str(getattr(request.order_type, 'value', request.order_type)).lower()
         want_short = side == 'cover'
+        import math as _m
+        _total = 0
         for pos in positions:
             if getattr(pos, 'stock_code', None) != request.stock_code:
+                continue
+            _pat, _rat = getattr(pos,'asset_type',None), getattr(request,'asset_type',None)
+            if _pat is not None and _rat is not None and str(getattr(_pat,'value',_pat)).lower() != str(getattr(_rat,'value',_rat)).lower():
                 continue
             pos_side = str(getattr(getattr(pos, 'side', None), 'value',
                                    getattr(pos, 'side', 'long'))).lower()
@@ -314,10 +361,11 @@ class OrderValidator:
                 continue
             avail = getattr(pos, 'available_quantity', None)
             if avail is None:
-                # 可用量未知:live 不假设全可卖(fail-closed),paper 保留旧口径
                 avail = 0 if self._is_live(request) else getattr(pos, 'quantity', 0)
-            return request.order_quantity <= int(avail or 0)
-        return False
+            if isinstance(avail,bool) or not isinstance(avail,(int,float)) or not _m.isfinite(float(avail)):
+                return False  # 可用量非有限不豁免
+            _total += int(avail)
+        return request.order_quantity <= _total if _total > 0 else False
 
     def _validate_order_value_limit(self, request: OrderRequest) -> ValidationResult:
         """投后权重检查: 分母总资产(含现金), 单股+总仓单源限额 (批次7)。
@@ -348,11 +396,12 @@ class OrderValidator:
             if account is None:
                 return _unavail(f"账户不存在: {account_id}", "ACCOUNT_NOT_FOUND")
             total_assets = float(getattr(account, 'total_assets', 0) or 0)
-            if total_assets <= 0:
-                total_assets = (float(getattr(account, 'balance', 0) or 0)
-                                + float(getattr(account, 'market_value', 0) or 0))
-            if total_assets <= 0:
-                return _unavail("账户总资产未知/为零, 无法核验仓位限额",
+            if not math.isfinite(total_assets) or total_assets <= 0:
+                _bal = float(getattr(account, 'balance', 0) or 0)
+                _mv = float(getattr(account, 'market_value', 0) or 0)
+                total_assets = _bal + _mv if math.isfinite(_bal) and math.isfinite(_mv) else float('nan')
+            if not math.isfinite(total_assets) or total_assets <= 0:
+                return _unavail("账户总资产非有限/未知/为零, 无法核验仓位限额",
                     "TOTAL_ASSETS_UNKNOWN")
             order_value = request.order_price * request.order_quantity
             side = str(getattr(request.order_type, 'value', request.order_type)).lower()
@@ -361,6 +410,8 @@ class OrderValidator:
 
             def _signed(pos):
                 v = float(getattr(pos, 'market_value', 0) or 0)
+                if not math.isfinite(v):
+                    return float('nan')  # 非有限市值不得隐形,下行比率有限门拦截
                 if not v:
                     v = float(getattr(pos, 'quantity', 0) or 0) * float(
                         getattr(pos, 'current_price', 0) or getattr(pos, 'open_price', 0) or 0)
@@ -377,14 +428,19 @@ class OrderValidator:
             # L10 在途委托未成交余量计入(卖单不抵扣)
             _pend_single = _pend_total = 0.0
             try:
-                from core.trading.order_repository import OrderRepository
+                from core.trading.order_repository import OrderRepository, get_order_repository
                 _repo = (self.service_container.try_resolve(OrderRepository)
                          if self.service_container else None)
+                if _repo is None:
+                    _repo = get_order_repository(self.service_container, self.event_bus)  # 与执行器同一单例,不静默跳过在途敞口
                 if _repo is not None:
+                    _self_id = (getattr(request, 'metadata', None) or {}).get('_self_order_id')
                     for _o in _repo.get_active_orders(account_id) or []:
+                        if _self_id and getattr(_o, 'order_id', None) == _self_id:
+                            continue  # submit复检本单已落库PENDING,不得与order_value双计
                         _st = str(getattr(_o.order_status, 'value',
                                           _o.order_status)).lower()
-                        if _st not in ('submitted', 'partially_filled'):
+                        if _st not in ('pending', 'submitted', 'partially_filled'):  # pending在途同样计敞口
                             continue
                         _sd = str(getattr(_o.order_type, 'value',
                                           _o.order_type)).lower()
@@ -395,6 +451,9 @@ class OrderValidator:
                                 - int(_o.filled_quantity or 0))
                         if _rem <= 0 or not _o.order_price:
                             continue
+                        if not math.isfinite(float(_o.order_price)):
+                            return _unavail("在途委托价格非有限, 无法核验仓位限额",
+                                            "PENDING_ORDERS_UNKNOWN")
                         _v = _rem * float(_o.order_price)
                         if _sd == 'short':
                             _v = -_v
@@ -408,7 +467,12 @@ class OrderValidator:
             existing_single = sum(_signed(pos) for pos in positions
                                   if getattr(pos, 'stock_code', None) == request.stock_code) + _pend_single
             post_single_ratio = abs(existing_single + delta) / total_assets
-            max_single = self._config.get('max_position_ratio') or lim['max_single_position_ratio']
+            max_single = self._config.get('max_position_ratio')
+            if max_single is None:
+                max_single = lim['max_single_position_ratio']
+            if (not math.isfinite(post_single_ratio) or not math.isfinite(max_single)
+                    or not math.isfinite(existing_single)):
+                return _unavail("仓位比率非有限, 无法核验仓位限额", "POSITION_RATIO_UNKNOWN")
             if post_single_ratio > max_single:
                 return ValidationResult(
                     passed=False,
@@ -420,6 +484,8 @@ class OrderValidator:
                              'total_assets': total_assets})
             post_total_ratio = (sum(abs(_signed(pos)) for pos in positions)
                                 + _pend_total + order_value) / total_assets
+            if not math.isfinite(post_total_ratio):
+                return _unavail("总仓位比率非有限, 无法核验仓位限额", "POSITION_RATIO_UNKNOWN")
             if post_total_ratio > lim['max_total_position_ratio']:
                 return ValidationResult(
                     passed=False,
@@ -449,16 +515,22 @@ class OrderValidator:
         short_book = {}
         realized = 0.0
         unknown = False
-        for order in sorted(orders, key=lambda o: getattr(o, 'create_time', None) or start_of_day):
+        def _when(o):
+            return (getattr(o, 'fill_time', None) or getattr(o, 'filled_time', None)
+                    or getattr(o, 'update_time', None) or getattr(o, 'create_time', None)
+                    or start_of_day)
+        for order in sorted(orders, key=_when):
             side = getattr(order, 'order_type', None)
             side = str(getattr(side, 'value', side)).lower()
-            code = getattr(order, 'stock_code', '')
+            _at = getattr(order, 'asset_type', None)
+            code = (str(getattr(_at, 'value', _at)), getattr(order, 'stock_code', ''))
             qty = float(getattr(order, 'filled_quantity', 0) or 0)
             price = float(getattr(order, 'filled_price', 0) or 0)
             commission = float(getattr(order, 'commission', 0) or 0)
             if qty <= 0 or price <= 0:
                 continue
-            when = getattr(order, 'create_time', None)
+            when = (getattr(order, 'fill_time', None) or getattr(order, 'filled_time', None)
+                    or getattr(order, 'update_time', None) or getattr(order, 'create_time', None))
             is_today = when is not None and when >= start_of_day
             if side == 'buy':
                 book = long_book.setdefault(code, [0.0, 0.0])
@@ -511,10 +583,14 @@ class OrderValidator:
         try:
             if self._effective_closing(request):
                 return ValidationResult(passed=True)
-            threshold = self._config.get('max_daily_loss_ratio') \
-                or risk_limits('live')['max_daily_loss_ratio']
-            if not threshold or threshold <= 0:
-                return ValidationResult(passed=True)
+            threshold = self._config.get('max_daily_loss_ratio')
+            if threshold is None:
+                threshold = risk_limits('live')['max_daily_loss_ratio']
+            if isinstance(threshold, bool) or not isinstance(threshold, (int, float)) or not math.isfinite(threshold) or threshold <= 0:
+                if live:
+                    return ValidationResult(passed=False, message="日亏损阈值非有限,拒绝开仓",
+                                            error_code="DAILY_LOSS_THRESHOLD_INVALID")
+                return ValidationResult(passed=True, details={'warning': '日亏损阈值非有限(paper降级未核验)'})
 
             def _unavailable(msg, code):
                 if live:
@@ -530,16 +606,25 @@ class OrderValidator:
                 return _unavailable(f"账户不存在/管理器不可用: {request.account_id}",
                                     "ACCOUNT_NOT_FOUND")
             total_assets = float(getattr(account, 'total_assets', 0) or 0)
-            if total_assets <= 0:
-                total_assets = (float(getattr(account, 'balance', 0) or 0)
-                                + float(getattr(account, 'market_value', 0) or 0))
-            if total_assets <= 0:
-                return _unavailable("账户总资产未知/为零, 无法核验单日亏损",
+            if not math.isfinite(total_assets) or total_assets <= 0:
+                _bal = float(getattr(account, 'balance', 0) or 0)
+                _mv = float(getattr(account, 'market_value', 0) or 0)
+                total_assets = _bal + _mv if math.isfinite(_bal) and math.isfinite(_mv) else float('nan')
+            if not math.isfinite(total_assets) or total_assets <= 0:
+                return _unavailable("账户总资产非有限/未知/为零, 无法核验单日亏损",
                                     "TOTAL_ASSETS_UNKNOWN")
 
             meta = getattr(account, 'metadata', None) or {}
             day_start = meta.get('day_start_equity') or meta.get('prev_total_assets')
+            _ds_date = str(meta.get('day_start_date') or '')
             if day_start:
+                from core.quant_rules import market_now as _mn
+                if _ds_date != _mn().strftime('%Y-%m-%d'):
+                    # 无日期/非当日的日初权益永不过期会恒熔断或恒掩盖亏损,弃用
+                    day_start = None  # 陈旧日初权益弃用,改已实现口径
+            if day_start:
+                if not math.isfinite(float(day_start)) or float(day_start) <= 0:
+                    return _unavailable("日初权益非有限, 无法核验单日亏损", "DAY_START_EQUITY_UNKNOWN")
                 daily_pnl = total_assets - float(day_start)
                 pnl_source = 'equity_change'
                 unknown_cost = False
@@ -554,12 +639,29 @@ class OrderValidator:
                 from core.quant_rules import market_now
                 now = market_now().replace(tzinfo=None)
                 start_of_day = now.replace(hour=0, minute=0, second=0, microsecond=0)
-                # 全历史已成交建成本账 (成本结转), 只计今日平仓盈亏
-                orders = repo.query_orders(OrderQuery(
-                    account_id=request.account_id,
-                    order_statuses=[OrderStatus.FILLED],
-                    start_time=None, end_time=now,
-                ), raise_on_error=True)
+                # 两阶段增量取数:先今日更新的成交找平仓标的,无平仓则
+                # 已实现=0不扫全历史;有则只按标的拉历史建成本账。
+                # 此前每次开仓全历史深分页重建,O(n^2)物化。
+                _statuses = [OrderStatus.FILLED, OrderStatus.PARTIALLY_FILLED,
+                             OrderStatus.CANCELLED, OrderStatus.EXPIRED]
+                _today = repo.iter_orders(OrderQuery(
+                    account_id=request.account_id, order_statuses=_statuses,
+                    end_time=now, updated_since=start_of_day))
+                _close_codes = []
+                for _o in _today:
+                    _side = str(getattr(getattr(_o, 'order_type', None), 'value',
+                                        getattr(_o, 'order_type', ''))).lower()
+                    _when = (getattr(_o, 'fill_time', None) or getattr(_o, 'filled_time', None)
+                             or getattr(_o, 'update_time', None) or getattr(_o, 'create_time', None))
+                    if (_side in ('sell', 'cover') and float(getattr(_o, 'filled_quantity', 0) or 0) > 0
+                            and _when is not None and _when >= start_of_day
+                            and _o.stock_code not in _close_codes):
+                        _close_codes.append(_o.stock_code)
+                orders = []
+                for _code in _close_codes:
+                    orders.extend(repo.iter_orders(OrderQuery(
+                        account_id=request.account_id, order_statuses=_statuses,
+                        stock_code=_code, end_time=now)))
                 daily_pnl, unknown_cost = self._realized_pnl_today(orders, start_of_day)
                 pnl_source = 'realized_cost_carryover'
                 filled_count = len(orders)
@@ -572,6 +674,8 @@ class OrderValidator:
                     'daily_pnl': daily_pnl, 'pnl_source': pnl_source})
             _denom = float(day_start) if day_start else total_assets
             loss_ratio = abs(daily_pnl) / _denom if _denom > 0 else 1.0
+            if not math.isfinite(daily_pnl) or not math.isfinite(loss_ratio):
+                return _unavailable("单日盈亏非有限, 无法核验熔断", "DAILY_PNL_UNKNOWN")
             if loss_ratio > threshold:
                 logger.warning(
                     f"单日亏损熔断: 账户{request.account_id} 当日盈亏 {daily_pnl:.2f} "
@@ -608,16 +712,50 @@ class OrderValidator:
 
         return ValidationResult(passed=True)
 
-    def update_config(self, config: Dict[str, Any]):
-        """更新配置"""
-        self._config.update(config)
-        logger.info(f"订单验证器配置已更新: {config}")
+    def update_config(self, config: Dict[str, Any]) -> bool:
+        """更新配置: 白名单+有限/范围校验,非法整批拒绝不半应用(NaN不得关停限额熔断)"""
+        import copy as _copy
+        if not isinstance(config, dict):
+            logger.error("验证器配置须为dict,拒绝更新"); return False
+        _num = {'min_order_quantity': (0, None), 'max_order_quantity': (0, None),
+                'min_order_price': (0, None), 'max_order_price': (0, None),
+                'max_position_ratio': (0, 1), 'max_daily_loss_ratio': (0, 1),
+                'max_order_value_ratio': (0, 1)}
+        _bool = {'live_mode', 'validate_order_value', 'validate_daily_loss',
+                 'validate_trading_time'}
+        _new = {}
+        for k, v in config.items():
+            if k in _num:
+                if v is None and k.startswith('max_') and 'ratio' in k:
+                    _new[k] = None; continue
+                if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v):
+                    logger.error(f"验证器配置{k}非有限,拒绝整批更新: {v!r}"); return False
+                lo, hi = _num[k]
+                if v < lo or (hi is not None and v > hi) or (k.startswith('max_') and v == 0 and 'ratio' not in k):
+                    logger.error(f"验证器配置{k}超范围,拒绝整批更新: {v!r}"); return False
+                _new[k] = v
+            elif k in _bool:
+                if not isinstance(v, bool):
+                    logger.error(f"验证器配置{k}须为bool,拒绝更新"); return False
+                _new[k] = v
+            elif k == 'trading_hours':
+                if not isinstance(v, dict) or not all(isinstance(v.get(x), time) for x in ('start', 'end')):
+                    logger.error("trading_hours须含time型start/end,拒绝更新"); return False
+                _new[k] = _copy.deepcopy(v)
+            else:
+                logger.error(f"验证器未知配置键{k},拒绝整批更新"); return False
+        _merged = {**self._config, **_new}
+        if _merged['min_order_quantity'] > _merged['max_order_quantity'] or _merged['min_order_price'] > _merged['max_order_price']:
+            logger.error("验证器配置min>max,拒绝整批更新"); return False
+        self._config = _merged
+        logger.info(f"订单验证器配置已更新: {list(_new)}")
+        return True
 
     def _validate_futures_order(self, order: Order) -> ValidationResult:
         """验证期货订单"""
         try:
             # 验证保证金比例
-            if order.margin_ratio < 0 or order.margin_ratio > 1:
+            if isinstance(order.margin_ratio, bool) or not isinstance(order.margin_ratio, (int, float)) or not math.isfinite(order.margin_ratio) or order.margin_ratio < 0 or order.margin_ratio > 1:
                 return ValidationResult(
                     passed=False,
                     message=f"保证金比例 {order.margin_ratio} 必须在0到1之间",
@@ -626,7 +764,7 @@ class OrderValidator:
                 )
 
             # 验证合约乘数
-            if order.contract_multiplier <= 0:
+            if isinstance(order.contract_multiplier, bool) or not isinstance(order.contract_multiplier, (int, float)) or not math.isfinite(order.contract_multiplier) or order.contract_multiplier <= 0:
                 return ValidationResult(
                     passed=False,
                     message=f"合约乘数 {order.contract_multiplier} 必须大于0",
@@ -649,7 +787,7 @@ class OrderValidator:
         """验证期权订单"""
         try:
             # 验证行权价
-            if not order.strike_price or order.strike_price <= 0:
+            if not order.strike_price or isinstance(order.strike_price, bool) or not isinstance(order.strike_price, (int, float)) or not math.isfinite(order.strike_price) or order.strike_price <= 0:
                 return ValidationResult(
                     passed=False,
                     message=f"期权必须有行权价，当前行权价: {order.strike_price}",

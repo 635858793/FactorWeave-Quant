@@ -271,6 +271,9 @@ class R237P2EventHandlers:
             logger.warning("[R237P2] 已 dispose, 跳过 subscribe_all")
             return 0
 
+        if getattr(self, '_subscribed', None):
+            return len(self._subscribed)  # 重复订阅不泄漏首套
+        self._event_bus = event_bus; self._subscribed=[]
         success_count = 0
         for event_name, handler_name in _SUBSCRIPTION_REGISTRY.items():
             handler = getattr(self, handler_name, None)
@@ -279,19 +282,27 @@ class R237P2EventHandlers:
                 continue
             try:
                 event_bus.subscribe(event_name, handler)
-                success_count += 1
+                self._subscribed.append((event_name,handler)); success_count += 1
             except Exception as e:
                 logger.error(f"[R237P2] 订阅 {event_name} 失败: {e}", exc_info=True)
 
         logger.info(f"[R237P2] 业务方订阅完成: {success_count}/{len(_SUBSCRIPTION_REGISTRY)}")
         return success_count
 
-    def dispose(self) -> None:
-        """R78 铁律 #6 dispose 幂等"""
+    def dispose(self) -> bool:
+        """退订全部订阅;失败保留返False。"""
         if self._disposed:
-            return
+            return True
+        _bus=getattr(self,'_event_bus',None); _errors=[]
+        for _name,_h in list(getattr(self,'_subscribed',[])):
+            try:
+                if _bus is None: raise RuntimeError('event_bus缺失')
+                _bus.unsubscribe(_name,_h); self._subscribed.remove((_name,_h))
+            except Exception as e: _errors.append(f"{_name}:{e}")
+        if _errors:
+            logger.error(f"[R237P2] dispose未完成: {_errors}"); return False
         self._disposed = True
-        logger.info("[R237P2] dispose 完成")
+        logger.info("[R237P2] dispose 完成"); return True
 
 
 def register_r237_p2_handlers(event_bus: EventBus, main_window_coordinator: Any = None) -> R237P2EventHandlers:

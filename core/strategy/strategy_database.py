@@ -1,3 +1,4 @@
+from core.bool_parsing import strict_bool
 from loguru import logger
 #!/usr/bin/env python3
 """
@@ -42,6 +43,8 @@ class StrategyDatabaseManager:
         self._database_service = database_service
         self._pool_name = "strategy_sqlite"
         self._lock = threading.RLock()
+        self._writes_since_cleanup = 0
+        self.last_cleanup_error = None
 
         self._init_database()
         self.logger.info("策略数据库管理器初始化完成，使用DatabaseService连接池")
@@ -190,8 +193,12 @@ class StrategyDatabaseManager:
 
                 # 检查策略是否已存在
                 cursor.execute(
-                    'SELECT id FROM strategies WHERE name = ?', (strategy_name,))
+                    'SELECT id, is_active FROM strategies WHERE name = ?', (strategy_name,))
                 existing = cursor.fetchone()
+                if existing and not existing['is_active']:
+                    self.logger.warning(f"已禁用策略重注册拒绝: {strategy_name}")
+                    self.last_register_disabled = strategy_name
+                    raise ValueError(f"策略已禁用,拒绝重注册: {strategy_name}")
 
                 if existing:
                     # 更新现有策略
@@ -207,7 +214,7 @@ class StrategyDatabaseManager:
                         metadata.get('author', ''),
                         metadata.get('description', ''),
                         metadata.get('category', ''),
-                        json.dumps(metadata),
+                        json.dumps(metadata, allow_nan=False),
                         class_path,
                         strategy_id
                     ))
@@ -225,13 +232,23 @@ class StrategyDatabaseManager:
                         metadata.get('author', ''),
                         metadata.get('description', ''),
                         metadata.get('category', ''),
-                        json.dumps(metadata),
+                        json.dumps(metadata, allow_nan=False),
                         class_path
                     ))
                     strategy_id = cursor.lastrowid
                     self.logger.info(
                         f"注册新策略: {strategy_name} (ID: {strategy_id})")
 
+                _params = metadata.get('parameters')
+                if isinstance(_params, dict) and (_params or metadata.get('clear_parameters') is True):
+                    cursor.execute('DELETE FROM strategy_parameters WHERE strategy_id=?',(strategy_id,))
+                    for _pn,_pv in _params.items():
+                        _val=_pv.get('value') if isinstance(_pv,dict) else _pv
+                        _pt=(_pv.get('type') if isinstance(_pv,dict) else None) or type(_val).__name__
+                        cursor.execute("INSERT INTO strategy_parameters (strategy_id,param_name,param_value,param_type,description,min_value,max_value) VALUES (?,?,?,?,?,?,?)",
+                            (strategy_id,_pn,self._serialize_value(_val),_pt,(_pv.get('description','') if isinstance(_pv,dict) else ''),
+                             self._serialize_value(_pv.get('min_value')) if isinstance(_pv,dict) and _pv.get('min_value') is not None else None,
+                             self._serialize_value(_pv.get('max_value')) if isinstance(_pv,dict) and _pv.get('max_value') is not None else None))
                 return strategy_id
 
         except Exception as e:
@@ -281,12 +298,14 @@ class StrategyDatabaseManager:
                         }
 
                     strategy_info['parameters'] = parameters
+                    self.last_get_strategy_error = None
                     return strategy_info
 
                 return None
 
         except Exception as e:
             self.logger.error(f"获取策略信息失败 {strategy_name}: {e}")
+            self.last_get_strategy_error = str(e)
             return None
 
     def list_strategies(self, category: Optional[str] = None, strategy_type: Optional[str] = None) -> List[Dict[str, Any]]:
@@ -328,11 +347,13 @@ class StrategyDatabaseManager:
                         strategy_info['metadata'])
                     strategies.append(strategy_info)
 
+                self.last_list_strategies_error = None
                 return strategies
 
         except Exception as e:
             self.logger.error(f"列出策略失败: {e}")
-            return []
+            self.last_list_strategies_error = str(e)
+            return None  # 故障与真无策略[]区分
 
     def save_strategy_parameters(self, strategy_name: str, parameters: Dict[str, StrategyParameter]):
         """
@@ -348,10 +369,14 @@ class StrategyDatabaseManager:
 
                 # 获取策略ID
                 cursor.execute(
-                    'SELECT id FROM strategies WHERE name = ?', (strategy_name,))
+                    'SELECT id, is_active FROM strategies WHERE name = ?', (strategy_name,))
                 row = cursor.fetchone()
                 if not row:
                     raise ValueError(f"策略不存在: {strategy_name}")
+                if not row['is_active']:
+                    raise ValueError(f"已禁用策略拒绝改参数: {strategy_name}")
+                if not parameters:
+                    raise ValueError("空参数集拒绝整表替换删光参数")
 
                 strategy_id = row['id']
 
@@ -403,32 +428,44 @@ class StrategyDatabaseManager:
         Returns:
             执行记录ID
         """
+        import math as _m
+        success = strict_bool(success)
+        if isinstance(execution_time,bool) or not isinstance(execution_time,(int,float)) or not _m.isfinite(execution_time) or execution_time<0:
+            raise ValueError('execution_time非法')
+        from datetime import datetime as _dt, timedelta as _td
+        for _s in signals or []:
+            for _f in ('price','confidence'):
+                _v=getattr(_s,_f,None)
+                if _v is not None and (isinstance(_v,bool) or not isinstance(_v,(int,float)) or not _m.isfinite(_v)):
+                    raise ValueError(f'信号{_f}非有限拒绝落盘')
+            _ts=getattr(_s,'timestamp',None)
+            if _ts is not None and _ts > _dt.now(_ts.tzinfo)+_td(seconds=60):
+                raise ValueError('信号timestamp在未来拒绝落盘')
         try:
             with self._get_connection() as conn:
                 cursor = conn.cursor()
-
-                # 获取策略ID
                 cursor.execute(
-                    'SELECT id FROM strategies WHERE name = ?', (strategy_name,))
+                    'SELECT id, is_active FROM strategies WHERE name = ?', (strategy_name,))
                 row = cursor.fetchone()
                 if not row:
                     raise ValueError(f"策略不存在: {strategy_name}")
-
+                if not row['is_active']:
+                    raise ValueError(f"已禁用策略拒绝保存执行结果: {strategy_name}")
                 strategy_id = row['id']
-
                 # 插入执行记录
                 cursor.execute('''
-                    INSERT INTO strategy_executions 
-                    (strategy_id, data_hash, signals_count, execution_duration, success, error_message, performance_metrics)
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    INSERT INTO strategy_executions
+                    (strategy_id, execution_time, data_hash, signals_count, execution_duration, success, error_message, performance_metrics)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 ''', (
                     strategy_id,
+                    __import__('datetime').datetime.now().isoformat(),  # 与引擎本地naive同口径,不用UTC默认
                     data_hash,
                     len(signals),
                     execution_time,
                     success,
                     error_message,
-                    json.dumps(performance_metrics or {})
+                    json.dumps(performance_metrics or {}, allow_nan=False)
                 ))
 
                 execution_id = cursor.lastrowid
@@ -447,7 +484,7 @@ class StrategyDatabaseManager:
                             signal.stop_loss,
                             signal.take_profit,
                             json.dumps(signal.metadata if hasattr(
-                                signal, 'metadata') else {})
+                                signal, 'metadata') else {}, allow_nan=False)
                         ))
 
                     cursor.executemany('''
@@ -459,6 +496,19 @@ class StrategyDatabaseManager:
                 conn.commit()
                 self.logger.info(
                     f"保存执行结果: {strategy_name} (执行ID: {execution_id}, 信号数: {len(signals)})")
+                # 周期清理(迭代109:此前只有atexit关停调用,长驻进程
+                # executions+signals无界增长);每500次写入触发一次
+                with self._lock:
+                    self._writes_since_cleanup += 1
+                    _due = self._writes_since_cleanup >= 500
+                    if _due:
+                        self._writes_since_cleanup = 0
+                if _due:
+                    try:
+                        self.cleanup_old_data(30)
+                    except Exception as _ce:
+                        self.last_cleanup_error = str(_ce)
+                        self.logger.error(f"周期清理旧数据失败: {_ce}")
                 return execution_id
 
         except Exception as e:
@@ -501,24 +551,27 @@ class StrategyDatabaseManager:
                 if not self.validator.validate_strategy_data(strategy_data):
                     failure_count+=1; continue
                 class_path=strategy_data.get('class_path','') or ''
-                if class_path and not is_allowed_class_path(class_path):
+                if not class_path or not is_allowed_class_path(class_path):
                     self.logger.warning(f"拒绝非白名单 class_path: {class_path}")
                     failure_count+=1; continue
                 with self._get_connection() as conn:
                     cur=conn.cursor()
-                    cur.execute('SELECT id FROM strategies WHERE name=?',(strategy_data['name'],))
+                    cur.execute('SELECT id,is_active FROM strategies WHERE name=?',(strategy_data['name'],))
                     row=cur.fetchone()
                     vals=(strategy_data.get('strategy_type','CUSTOM'),strategy_data.get('version','1.0.0'),
                           strategy_data.get('author',''),strategy_data.get('description',''),
-                          strategy_data.get('category',''),json.dumps(strategy_data.get('metadata',{})),class_path)
+                          strategy_data.get('category',''),json.dumps(strategy_data.get('metadata',{}), allow_nan=False),class_path)
+                    if row and not (row['is_active'] if hasattr(row,'keys') else row[1]):
+                        raise ValueError('已禁用策略拒绝导入改写')
                     if row:
                         sid=row['id'] if hasattr(row,'keys') else row[0]
-                        cur.execute("UPDATE strategies SET strategy_type=?,version=?,author=?,description=?,category=?,metadata=?,class_path=?,is_active=1,updated_at=CURRENT_TIMESTAMP WHERE id=?",vals+(sid,))
+                        cur.execute("UPDATE strategies SET strategy_type=?,version=?,author=?,description=?,category=?,metadata=?,class_path=?,updated_at=CURRENT_TIMESTAMP WHERE id=?",vals+(sid,))  # 导入不复活已禁用
                     else:
-                        cur.execute("INSERT INTO strategies (name,strategy_type,version,author,description,category,metadata,class_path) VALUES (?,?,?,?,?,?,?,?)",(strategy_data['name'],)+vals)
+                        cur.execute("INSERT INTO strategies (name,strategy_type,version,author,description,category,metadata,class_path,is_active) VALUES (?,?,?,?,?,?,?,?,?)",(strategy_data['name'],)+vals+(1 if strict_bool(strategy_data.get('is_active', True)) else 0,))
                         sid=cur.lastrowid
-                    params=strategy_data.get('parameters') or {}
-                    if params:
+                    params=strategy_data.get('parameters')
+                    if params is not None and (params or strategy_data.get('clear_parameters') is True):
+                        if not isinstance(params,dict): raise ValueError('parameters须dict')
                         cur.execute('DELETE FROM strategy_parameters WHERE strategy_id=?',(sid,))
                         for pname,pv in params.items():
                             if isinstance(pv,dict):
@@ -562,7 +615,7 @@ class StrategyDatabaseManager:
                     cursor.execute(
                         '''SELECT id, name, strategy_type, version, author, description,
                               category, created_at, updated_at, is_active, metadata, class_path
-                           FROM strategies WHERE is_active = 1''')
+                           FROM strategies''')  # 导出含禁用:备份恢复不得丢禁用策略
 
                 strategies = cursor.fetchall()
                 exported_data = []
@@ -592,8 +645,9 @@ class StrategyDatabaseManager:
                     try:
                         strategy_data['metadata'] = json.loads(
                             strategy_data['metadata'])
-                    except (json.JSONDecodeError, TypeError):
+                    except (json.JSONDecodeError, TypeError) as _me:
                         strategy_data['metadata'] = {}
+                        strategy_data['metadata_error'] = str(_me)
 
                     exported_data.append(strategy_data)
 
@@ -602,7 +656,8 @@ class StrategyDatabaseManager:
 
         except Exception as e:
             self.logger.error(f"导出策略失败: {e}")
-            return []
+            self.last_export_error = str(e)
+            return None
 
     def export_strategy(self, strategy_name: str, output_path: Optional[str] = None) -> bool:
         """
@@ -652,6 +707,9 @@ class StrategyDatabaseManager:
         Returns:
             执行历史列表
         """
+        if isinstance(limit,bool) or not isinstance(limit,int) or limit<=0:
+            self.last_history_error='limit须正整数'; return None
+        limit=min(limit,10000)
         try:
             with self._get_connection() as conn:
                 cursor = conn.cursor()
@@ -660,7 +718,7 @@ class StrategyDatabaseManager:
                     SELECT e.*, s.name as strategy_name
                     FROM strategy_executions e
                     JOIN strategies s ON e.strategy_id = s.id
-                    WHERE s.name = ? AND s.is_active = 1
+                    WHERE s.name = ?
                     ORDER BY e.execution_time DESC
                     LIMIT ?
                 ''', (strategy_name, limit))
@@ -676,7 +734,8 @@ class StrategyDatabaseManager:
 
         except Exception as e:
             self.logger.error(f"获取执行历史失败 {strategy_name}: {e}")
-            return []
+            self.last_history_error = str(e)
+            return None
 
     def cleanup_old_data(self, days: int = 30):
         """
@@ -685,29 +744,43 @@ class StrategyDatabaseManager:
         Args:
             days: 保留天数
         """
-        try:
-            with self._get_connection() as conn:
-                cursor = conn.cursor()
-
-                # 删除旧的执行记录和信号
-                cursor.execute('''
-                    DELETE FROM strategy_executions 
-                    WHERE execution_time < datetime('now', '-{} days')
-                '''.format(days))
-
-                deleted_count = cursor.rowcount
-                conn.commit()
-
-                self.logger.info(f"清理旧数据完成: 删除 {deleted_count} 条执行记录")
-
-        except Exception as e:
-            self.logger.error(f"清理旧数据失败: {e}")
+        if isinstance(days,bool) or not isinstance(days,int) or days<0: raise ValueError('days须非负整数')
+        with self._get_connection() as conn:
+            cursor = conn.cursor()
+            # 新行本地naive带T,存量行DB默认CURRENT_TIMESTAMP为UTC空格
+            # 格式;单一字符串cutoff对两类行一提前一延迟约1-1.5天
+            # (迭代109),按格式分段cutoff各用同口径比较
+            from datetime import datetime as _dt, timedelta as _td, timezone as _tz
+            _cutoff_local = (_dt.now() - _td(days=days)).isoformat()
+            _cutoff_utc = (_dt.now(_tz.utc) - _td(days=days)).strftime('%Y-%m-%d %H:%M:%S')
+            _expired = ("((execution_time LIKE '%T%' AND execution_time < ?) "
+                        "OR (execution_time NOT LIKE '%T%' AND execution_time < ?))")
+            cursor.execute(
+                f"DELETE FROM strategy_signals WHERE execution_id IN "
+                f"(SELECT id FROM strategy_executions WHERE {_expired})",
+                (_cutoff_local, _cutoff_utc))
+            _sig_deleted = cursor.rowcount
+            cursor.execute(
+                f"DELETE FROM strategy_executions WHERE {_expired}",
+                (_cutoff_local, _cutoff_utc))
+            deleted_count = cursor.rowcount
+            # 孤儿信号(执行行已被旧版清理删掉)此前永不回收
+            cursor.execute(
+                "DELETE FROM strategy_signals WHERE execution_id NOT IN "
+                "(SELECT id FROM strategy_executions)")
+            _orphan_deleted = cursor.rowcount
+            conn.commit()
+            self.last_cleanup_error = None
+            self.logger.info(f"清理旧数据完成: 删除 {deleted_count} 条执行记录, {_sig_deleted} 条信号记录, {_orphan_deleted} 条孤儿信号")
+            return deleted_count
 
     def _serialize_value(self, value: Any) -> str:
         """序列化值"""
         if value is None:
             return ''
-        return json.dumps(value)
+        import math as _m
+        if isinstance(value,float) and not _m.isfinite(value): raise ValueError('参数非有限拒绝落盘')
+        return json.dumps(value, allow_nan=False)
 
     def _deserialize_value(self, value_str: str, param_type: str) -> Any:
         """反序列化值"""
@@ -719,18 +792,36 @@ class StrategyDatabaseManager:
 
             # 类型转换
             if param_type == 'int':
-                return int(value)
+                if isinstance(value, bool) or not isinstance(value, int):
+                    raise ValueError(f'int参数类型不符拒绝截断: {value!r}')
+                return value
             elif param_type == 'float':
-                return float(value)
+                import math as _m; _v=float(value)
+                if not _m.isfinite(_v): raise ValueError('参数非有限')
+                return _v
             elif param_type == 'bool':
-                return bool(value)
+                return strict_bool(value)
             elif param_type == 'str':
-                return str(value)
+                if not isinstance(value, str):
+                    raise ValueError(f'str参数类型不符: {value!r}')
+                return value
             else:
                 return value
 
         except (json.JSONDecodeError, ValueError, TypeError):
-            return value_str
+            # 旧裸值按类型严格解析,'false'不得真值启用;无法解析抛错不毒化
+            if param_type=='bool': return strict_bool(value_str)
+            if param_type=='int':
+                _v = int(value_str)
+                if str(_v) != value_str.strip():
+                    raise ValueError(f'int参数截断拒绝: {value_str!r}')
+                return _v
+            if param_type=='float':
+                import math as _m; _v=float(value_str)
+                if not _m.isfinite(_v): raise ValueError('参数非有限')
+                return _v
+            if param_type=='str': return value_str
+            raise ValueError(f'参数反序列化失败: {param_type}={value_str!r}')
 
     def get_database_stats(self) -> Dict[str, Any]:
         """获取数据库统计信息"""
@@ -772,7 +863,7 @@ class StrategyDatabaseManager:
 
         except Exception as e:
             self.logger.error(f"获取数据库统计失败: {e}")
-            return {}
+            return {'assessed': False, 'error': str(e)}
 
 # 全局单例实例
 _strategy_db_manager = None

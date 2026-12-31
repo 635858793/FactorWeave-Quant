@@ -167,6 +167,8 @@ class TimeFrame(Enum):
     DAY_1 = "1d"
     WEEK_1 = "1w"
     MONTH_1 = "1M"
+    DAILY = "1d"
+    INTRADAY = "intraday"
 
 @dataclass
 class ParameterDef:
@@ -283,8 +285,8 @@ class TradingPerformanceMetrics:
     robustness_score: float = 0.0
     parameter_sensitivity: float = 0.0
     overall_score: float = 0.0
-    total_return: float = 0.0
-    annual_return: float = 0.0
+    total_return: Optional[float] = None  # 未评估None不冒充零收益
+    annual_return: Optional[float] = None
     sharpe_ratio: Optional[float] = None  # 未计算为None,不编造0
     max_drawdown: Optional[float] = None
     win_rate: Optional[float] = None
@@ -565,7 +567,10 @@ class IStrategyPlugin(ABC, ModeAwareMixin):
             Tuple[bool, str]: (验证是否通过, 错误信息)
         """
         strategy_info = self.get_strategy_info()
-
+        _known = {pd.name for pd in strategy_info.parameters}
+        for _k in parameters:
+            if _k not in _known:
+                return False, f"Unknown parameter: {_k}"
         for param_def in strategy_info.parameters:
             param_name = param_def.name
 
@@ -574,13 +579,25 @@ class IStrategyPlugin(ABC, ModeAwareMixin):
 
             if param_name in parameters:
                 value = parameters[param_name]
-
-                # 类型检查
-                if not isinstance(value, param_def.type):
+                import math as _m
+                if param_def.type is bool:
+                    from core.bool_parsing import strict_bool as _sb
                     try:
-                        value = param_def.type(value)
-                    except (ValueError, TypeError):
-                        return False, f"Parameter '{param_name}' must be of type {param_def.type.__name__}"
+                        value = _sb(value)
+                    except Exception:
+                        return False, f"Parameter '{param_name}' must be bool"
+                    parameters[param_name] = value
+                elif isinstance(value, bool):
+                    return False, f"Parameter '{param_name}' bool not allowed"
+                elif param_def.type is int:
+                    if not isinstance(value, int):
+                        return False, f"Parameter '{param_name}' must be int (no truncation)"
+                elif param_def.type is float:
+                    if not isinstance(value, (int, float)) or not _m.isfinite(value):
+                        return False, f"Parameter '{param_name}' must be finite float"
+                    value = float(value); parameters[param_name] = value
+                elif not isinstance(value, param_def.type):
+                    return False, f"Parameter '{param_name}' must be of type {param_def.type.__name__}"
 
                 # 范围检查
                 if param_def.min_value is not None and value < param_def.min_value:
@@ -631,9 +648,13 @@ class StrategyPluginAdapter:
                 self.logger.error(f"参数验证失败: {error_msg}")
                 return False
 
-            # 初始化策略
             result = self.plugin.initialize_strategy(context, parameters)
-            self._last_activity = datetime.now()
+            from core.bool_parsing import strict_bool as _sb
+            result = _sb(result)
+            if result:
+                self._last_activity = datetime.now()
+            else:
+                self._error_count += 1
             return result
         except Exception as e:
             self._error_count += 1

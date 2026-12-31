@@ -1,3 +1,4 @@
+from core.bool_parsing import strict_bool
 from loguru import logger
 #!/usr/bin/env python3
 """
@@ -49,7 +50,8 @@ class StrategyRegistry:
         self._strategies: Dict[str, Type[BaseStrategy]] = {}
         self._metadata: Dict[str, Dict[str, Any]] = {}
         self._listeners: List[Callable] = []
-        self._tombstones = set()  # 注销墓碑:DB回载不得复活
+        from collections import OrderedDict as _OD
+        self._tombstones = _OD()  # 注销墓碑(有序有界):DB回载不得复活
         self.last_register_degraded = False
         self._lock = threading.RLock()
 
@@ -95,26 +97,42 @@ class StrategyRegistry:
                 if metadata is None:
                     metadata = self._extract_metadata(strategy_class)
                 else:
+                    metadata = __import__('copy').deepcopy(metadata)
                     # 如果提供了metadata但缺少strategy_type，尝试从策略类提取
                     if 'strategy_type' not in metadata:
                         extracted_metadata = self._extract_metadata(strategy_class)
                         metadata['strategy_type'] = extracted_metadata['strategy_type']
 
                 # 确保元数据包含必要信息
-                metadata.setdefault('name', strategy_name)
+                metadata['name'] = strategy_name  # 强制一致防注销查不到重启复活
                 metadata.setdefault('class_name', strategy_class.__name__)
                 metadata.setdefault('module', strategy_class.__module__)
                 metadata.setdefault(
                     'registered_at', datetime.now().isoformat())
 
                 prev_class = self._strategies.get(strategy_name)
+                if prev_class is not None and prev_class is not strategy_class:
+                    self.logger.error(f"同名策略已注册不同类拒绝静默覆盖: {strategy_name}")
+                    return False
                 prev_meta = self._metadata.get(strategy_name)
+                _was_tomb = strategy_name in self._tombstones
                 self._strategies[strategy_name] = strategy_class
                 self._metadata[strategy_name] = metadata
-                self._tombstones.discard(strategy_name)
+                self._tombstones.pop(strategy_name, None)
                 try:
                     self._ensure_database_service()
                     if self.database_service:
+                        _listed = self.database_service.list_strategies()
+                        if _listed is None:
+                            raise IOError('策略列表查询失败,禁用状态未知拒绝注册')
+                        for _info in _listed:
+                            if _info.get('name') == strategy_name:
+                                from core.bool_parsing import strict_bool as _sb
+                                try: _active = _sb(_info.get('is_active'))
+                                except Exception: _active = False
+                                if not _active:
+                                    raise IOError('策略已禁用,重注册不复活须显式启用')
+                                break
                         strategy_id = self.database_service.register_strategy(
                             strategy_class, metadata)
                         if not strategy_id:
@@ -131,6 +149,8 @@ class StrategyRegistry:
                     if prev_class is None:
                         self._strategies.pop(strategy_name, None)
                         self._metadata.pop(strategy_name, None)
+                        if _was_tomb:
+                            self._tombstones[strategy_name] = True  # 回滚恢复墓碑防DB复活
                     else:
                         self._strategies[strategy_name] = prev_class
                         self._metadata[strategy_name] = prev_meta
@@ -163,9 +183,14 @@ class StrategyRegistry:
                     self.logger.warning(f"策略不存在: {strategy_name}")
                     return False
 
+                if (strategy_name not in self._tombstones
+                        and len(self._tombstones) >= 8192):
+                    # 墓碑容量耗尽fail-closed:拒绝注销,不静默遗忘终态身份
+                    self.logger.error("策略墓碑容量耗尽(8192),拒绝注销防复活")
+                    return False
                 strategy_class = self._strategies.pop(strategy_name)
                 metadata = self._metadata.pop(strategy_name)
-                self._tombstones.add(strategy_name)
+                self._tombstones[strategy_name] = True
                 try:
                     self._ensure_database_service()
                     database_id = metadata.get('database_id')
@@ -229,6 +254,8 @@ class StrategyRegistry:
             策略元数据或None
         """
         with self._lock:
+            if strategy_name in self._tombstones and strategy_name not in self._strategies:
+                return None  # 已注销不从DB回载元数据复活
             metadata = self._metadata.get(strategy_name)
 
             if metadata is None:
@@ -236,15 +263,28 @@ class StrategyRegistry:
                 self._ensure_database_service()
                 if self.database_service:
                     # 先从数据库获取策略信息
-                    all_strategies = self.database_service.list_strategies()
+                    try:
+                        all_strategies = self.database_service.list_strategies(is_active=True)
+                    except TypeError:
+                        all_strategies = self.database_service.list_strategies()
                     if all_strategies is None:
                         self.last_db_error = getattr(
                             self.database_service, 'last_list_strategies_error', 'db_error')
                         return None
-                    # 查找匹配的策略
                     for strategy_info in all_strategies:
+                        # 一次全表扫描缓存全部元数据,list_strategies不再O(n^2)
+                        if strict_bool(strategy_info.get('is_active', True)) and strategy_info['name'] not in self._metadata:
+                            import copy as _c2
+                            _m = _c2.deepcopy(strategy_info.get('metadata', {}) or {})
+                            _m.update({'name': strategy_info['name'], 'version': strategy_info.get('version'),
+                                       'author': strategy_info.get('author'), 'description': strategy_info.get('description'),
+                                       'category': strategy_info.get('category'), 'database_id': strategy_info.get('id')})
+                            self._metadata[strategy_info['name']] = _m
                         if strategy_info['name'] == strategy_name:
-                            metadata = strategy_info.get('metadata', {})
+                            if not strict_bool(strategy_info.get('is_active', True)):
+                                return None  # DB 禁用不回载复活
+                            import copy as _c
+                            metadata = _c.deepcopy(strategy_info.get('metadata', {}) or {})
                             metadata.update({
                                 'name': strategy_info['name'],
                                 'version': strategy_info['version'],
@@ -258,7 +298,8 @@ class StrategyRegistry:
                 else:
                     self.logger.warning("DatabaseService不可用，无法从数据库获取策略元数据")
 
-            return metadata
+            import copy as _c
+            return _c.deepcopy(metadata) if metadata is not None else None
 
     def list_strategies(self, category: Optional[str] = None,
                         strategy_type: Optional[StrategyType] = None) -> List[str]:
@@ -288,11 +329,13 @@ class StrategyRegistry:
                             self.database_service, 'last_list_strategies_error', 'db_error')
                     else:
                         self.last_list_degraded = False
-                        all_strategies.update(s['name'] for s in db_strategies if s['name'] not in self._tombstones or s['name'] in self._strategies)
+                        all_strategies.update(s['name'] for s in db_strategies if strict_bool(s.get('is_active', True)) and (s['name'] not in self._tombstones or s['name'] in self._strategies))
                 else:
                     self.logger.warning("DatabaseService不可用，无法从数据库获取策略列表")
             except Exception as e:
                 self.logger.warning(f"从数据库获取策略列表失败: {e}")
+                self.last_list_degraded = True
+                self.last_db_error = str(e)
 
             # 过滤策略
             filtered_strategies = []
@@ -405,6 +448,8 @@ class StrategyRegistry:
 
         except Exception as e:
             self.logger.error(f"获取策略信息列表失败: {e}")
+            self.last_list_degraded = True
+            self.last_db_error = str(e)
             return []
 
     def add_listener(self, listener: Callable[[str, str, Dict[str, Any]], None]):
@@ -477,13 +522,16 @@ class StrategyRegistry:
                                 # 检查是否已注册
                                 strategy_name = getattr(
                                     obj, '_strategy_name', name)
+                                if strategy_name in getattr(self, '_tombstones', set()):
+                                    continue  # 注销墓碑不被自动发现复活
                                 if strategy_name not in self._strategies:
                                     metadata = self._extract_metadata(obj)
                                     if self.register(strategy_name, obj, metadata):
                                         discovered_count += 1
 
                     except Exception as e:
-                        self.logger.debug(f"导入模块失败 {py_file}: {e}")
+                        self.last_discover_failures = getattr(self, 'last_discover_failures', 0) + 1
+                        self.logger.warning(f"导入模块失败 {py_file}: {e}")
                         continue
 
             except Exception as e:
@@ -631,8 +679,10 @@ class StrategyRegistry:
             if not self.database_service:
                 return None
 
-            # 先从数据库查找策略
-            all_strategies = self.database_service.list_strategies()
+            try:
+                all_strategies = self.database_service.list_strategies(is_active=True)
+            except TypeError:
+                all_strategies = self.database_service.list_strategies()
             if all_strategies is None:
                 self.last_db_error = getattr(
                     self.database_service, 'last_list_strategies_error', 'db_error')
@@ -640,6 +690,8 @@ class StrategyRegistry:
             db_info = None
             for strategy_info in all_strategies:
                 if strategy_info['name'] == strategy_name:
+                    if not strict_bool(strategy_info.get('is_active', True)):
+                        return None
                     db_info = strategy_info
                     break
 
@@ -665,8 +717,12 @@ class StrategyRegistry:
 
             # 注册到内存
             metadata = db_info.get('metadata', {})
+            if isinstance(metadata,str):
+                import json as _j; metadata=_j.loads(metadata)
+            if not isinstance(metadata,dict): return None
+            import copy as _c
             self._strategies[strategy_name] = strategy_class
-            self._metadata[strategy_name] = metadata
+            self._metadata[strategy_name] = _c.deepcopy(metadata)
 
             self.logger.info(f"从数据库加载策略: {strategy_name}")
             return strategy_class
@@ -677,9 +733,10 @@ class StrategyRegistry:
 
     def _notify_listeners(self, event_type: str, strategy_name: str, metadata: Dict[str, Any]):
         """通知事件监听器"""
-        for listener in self._listeners:
+        import copy as _c
+        for listener in list(self._listeners):
             try:
-                listener(event_type, strategy_name, metadata)
+                listener(event_type, strategy_name, _c.deepcopy(metadata))
             except Exception as e:
                 self.logger.error(f"事件监听器执行失败 {listener}: {e}")
 
@@ -715,7 +772,7 @@ def register_strategy(strategy_name: str, metadata: Optional[Dict[str, Any]] = N
         strategy_class._strategy_name = strategy_name
 
         # 合并元数据
-        final_metadata = metadata or {}
+        import copy as _c; final_metadata = _c.deepcopy(metadata) if metadata else {}
         final_metadata['name'] = strategy_name
 
         # 尝试获取注册器
@@ -731,10 +788,14 @@ def register_strategy(strategy_name: str, metadata: Optional[Dict[str, Any]] = N
         except Exception:
             # 如果服务容器未初始化，将注册信息保存到待注册队列
             with _pending_registrations_lock:
+                _pending_registrations[:] = [r for r in _pending_registrations if r['strategy_name'] != strategy_name]
+                if len(_pending_registrations) >= 512:
+                    raise RuntimeError('待注册队列已满拒绝无界增长')
                 _pending_registrations.append({
                     'strategy_name': strategy_name,
                     'strategy_class': strategy_class,
-                    'metadata': final_metadata
+                    'metadata': final_metadata,
+                    'attempts': 0,
                 })
 
         return strategy_class
@@ -764,10 +825,13 @@ def process_pending_registrations():
                         registration['metadata']):
                         done += 1
                     else:
-                        remaining.append(registration)
+                        registration['attempts']=registration.get('attempts',0)+1
+                        if registration['attempts'] < 5: remaining.append(registration)
+                        else: logger.error(f"待注册超过5次进死信丢弃: {registration['strategy_name']}")
                 except Exception as e:
                     logger.error(f"注册策略失败 {registration['strategy_name']}: {e}")
-                    remaining.append(registration)
+                    registration['attempts']=registration.get('attempts',0)+1
+                    if registration['attempts'] < 5: remaining.append(registration)
             logger.info(f"待注册策略处理: 成功{done} 保留失败{len(remaining)}")
             _pending_registrations[:] = remaining
         except Exception as e:

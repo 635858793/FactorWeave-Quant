@@ -124,6 +124,13 @@ class XTPTradingInterface(TradingInterface):
         """
         try:
             logger.info(f"提交订单到XTP: {order.order_id}")
+            _bound = getattr(self, 'bound_account_id', None)
+            if _bound and getattr(order, 'account_id', None) and order.account_id != _bound:
+                return ExecutionResult(order_id=order.order_id, status=ExecutionStatus.FAILED,
+                                       message="订单账户与接口绑定账户不一致拒绝串号", error_code="ACCOUNT_MISMATCH")
+            if order.order_id in getattr(self, '_orders', {}):
+                return ExecutionResult(order_id=order.order_id, status=ExecutionStatus.FAILED,
+                                       message="同order_id已登记拒绝覆写重复报单", error_code="DUPLICATE_ORDER_ID")
 
             if not self._logged_in:
                 logger.error("未登录XTP账户")
@@ -147,7 +154,21 @@ class XTPTradingInterface(TradingInterface):
             exchange_order_id = self._generate_exchange_order_id(order)
 
             # 保存订单
-            self._orders[order.order_id] = order
+            _snap = __import__('copy').deepcopy(order)  # 快照防外部改写
+            _snap.metadata = {**(_snap.metadata or {}), 'simulated': True}
+            self._orders[order.order_id] = _snap
+            if len(self._orders) > 10000:
+                # 扫描淘汰全部终态/模拟单(迭代109:只看队头非终态即break,
+                # 模拟单恒SUBMITTED时超限后无界增长)
+                for _k in list(self._orders):
+                    if len(self._orders) <= 10000: break
+                    _v=self._orders[_k]
+                    _st=str(getattr(getattr(_v,'order_status',None),'value',getattr(_v,'order_status',''))).lower()
+                    _sim=__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool((getattr(_v,'metadata',None) or {}).get('simulated')) if not isinstance(_v,dict) else __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(_v.get('simulated'))
+                    if _st in ('filled','cancelled','canceled','rejected','expired','failed') or _sim:
+                        self._orders.pop(_k,None)
+                        for _eid,_oid in list(getattr(self,'_exchange_order_map',{}).items()):
+                            if _oid==_k: self._exchange_order_map.pop(_eid,None)
 
             logger.warning(f"XTP模拟报单（未真实下单）: {order.order_id} -> {exchange_order_id}")
 
@@ -192,6 +213,16 @@ class XTPTradingInterface(TradingInterface):
                 )
 
             if order_id in self._orders:
+                _o = self._orders[order_id]
+                if getattr(_o, 'is_completed', False):
+                    return ExecutionResult(order_id=order_id, status=ExecutionStatus.FAILED,
+                        message="订单已终态不可重复撤单", error_code="ORDER_COMPLETED")
+                try:
+                    from core.trading.order_models import OrderStatus as _OS
+                    _o.order_status = _OS.CANCELLED
+                except Exception as _e:
+                    return ExecutionResult(order_id=order_id, status=ExecutionStatus.FAILED,
+                        message=f"模拟撤单状态更新失败: {_e}", error_code="CANCEL_STATE_FAILED")
                 logger.warning(f"XTP模拟撤单（未真实撤单）: {order_id}")
                 return ExecutionResult(
                     order_id=order_id,
@@ -301,11 +332,17 @@ class XTPTradingInterface(TradingInterface):
 
                 service_container = get_service_container()
                 event_bus = service_container.try_resolve(EventBus) or get_event_bus()
-                account_manager = AccountManager(service_container, event_bus)
+                account_manager = service_container.try_resolve(AccountManager) or AccountManager(service_container, event_bus)
 
+                if getattr(self,'bound_account_id',None) and self.bound_account_id!=account_id:
+                    logger.warning("XTP绑定账户不一致拒绝本地资金冒充查询"); return None
                 fund_info = account_manager.get_fund_info(account_id)
                 if fund_info:
-                    logger.debug(f"通过AccountManager获取资金信息成功: {account_id}")
+                    import copy as _c
+                    fund_info = _c.deepcopy(fund_info)
+                    fund_info.metadata = {**(fund_info.metadata or {}),
+                        'source':'local_snapshot','stale':True,'margin_assessed':False}
+                    self.last_query_source='local_snapshot'; self.last_query_stale=True
                     return fund_info
 
                 account = account_manager.get_account(account_id)
@@ -322,9 +359,10 @@ class XTPTradingInterface(TradingInterface):
                         margin_used=0.0,
                         margin_available=account.available_balance,
                         maintenance_margin=account.maintenance_margin,
-                        update_time=datetime.now()
+                        update_time=account.update_time,
+                        metadata={'source':'local_snapshot','stale':True,'margin_assessed':False}
                     )
-                    logger.debug(f"从Account构建资金信息成功: {account_id}")
+                    self.last_query_source='local_snapshot'; self.last_query_stale=True
                     return fund_info
 
                 logger.warning(f"AccountManager中未找到账户: {account_id}")
@@ -359,10 +397,20 @@ class XTPTradingInterface(TradingInterface):
 
                 service_container = get_service_container()
                 event_bus = service_container.try_resolve(EventBus) or get_event_bus()
-                account_manager = AccountManager(service_container, event_bus)
+                account_manager = service_container.try_resolve(AccountManager) or AccountManager(service_container, event_bus)
 
+                if getattr(self,'bound_account_id',None) and self.bound_account_id!=account_id:
+                    logger.warning("XTP绑定账户不一致拒绝本地持仓冒充查询"); return None
                 positions = account_manager.get_account_positions(account_id)
-                logger.debug(f"通过AccountManager获取持仓信息: {account_id}, 数量: {len(positions)}")
+                for _p in positions or []:
+                    try:
+                        _p.metadata={**(_p.metadata or {}),'source':'local_snapshot','stale':True}
+                    except Exception:
+                        # stale标记失败不得返回无标记本地快照冒充实时(迭代109)
+                        logger.error("XTP本地持仓stale标记失败,拒绝返回")
+                        return None
+                self.last_query_source='local_snapshot'; self.last_query_stale=True
+                logger.debug(f"通过AccountManager获取本地持仓快照(stale): {account_id}, 数量: {len(positions)}")
                 return positions
 
             except ImportError as e:

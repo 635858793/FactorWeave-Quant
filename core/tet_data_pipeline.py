@@ -20,6 +20,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from .plugin_types import AssetType, DataType
 from .data_source_router import DataSourceRouter, RoutingRequest, RoutingStrategy
 from .data_source_extensions import IDataSourcePlugin, DataSourcePluginAdapter, HealthCheckResult
+from core.cache_freshness import is_fresh_dt
 # NOTE: FieldMappingEngine使用延迟导入避免循环依赖
 # from .data.field_mapping_engine import FieldMappingEngine
 
@@ -36,6 +37,7 @@ class StandardQuery:
     period: str = "D"
     market: Optional[str] = None
     provider: Optional[str] = None  # 指定数据源
+    source_plugin_id: Optional[str] = None  # 指定插件ID(与provider同义,优先)
     extra_params: Dict[str, Any] = field(default_factory=dict)
 
     # 路由相关参数
@@ -436,9 +438,11 @@ class TETDataPipeline:
             if not _was and not _ok:
                 return False
 
-            # 断开连接
+            # 断开连接(查回执,失败保留适配器tombstone可重试)
             if plugin_id in self._adapters:
-                self._adapters[plugin_id].disconnect()
+                if self._adapters[plugin_id].disconnect() is False:
+                    self.logger.error(f"适配器断开未确认,保留引用: {plugin_id}")
+                    return False
                 del self._adapters[plugin_id]
 
             # 清理引用
@@ -480,7 +484,7 @@ class TETDataPipeline:
             cached_result = self._get_from_cache(cache_key)
             if cached_result:
                 _src = (getattr(cached_result, 'source_info', None) or {}).get('provider')
-                _gate_src = query.provider or _src
+                _gate_src = query.source_plugin_id or query.provider or _src
                 if _gate_src and hasattr(self.router, 'is_data_source_available') \
                         and not self.router.is_data_source_available(_gate_src):
                     self._cache.pop(cache_key, None)
@@ -1449,6 +1453,8 @@ class TETDataPipeline:
             str(query.end_date or ""),
             query.market or "",
             query.provider or "",
+            query.source_plugin_id or "",
+            str(bool(query.fallback_enabled)),
             str(sorted((query.extra_params or {}).items()))
         ]
         return "|".join(key_parts)
@@ -1457,7 +1463,7 @@ class TETDataPipeline:
         """从缓存获取数据"""
         if cache_key in self._cache:
             data, timestamp = self._cache[cache_key]
-            if datetime.now() - timestamp < self._cache_ttl:
+            if is_fresh_dt(timestamp, self._cache_ttl):
                 return data
             else:
                 del self._cache[cache_key]
@@ -1541,22 +1547,33 @@ class TETDataPipeline:
         loop = asyncio.get_event_loop()
         return await loop.run_in_executor(self._executor, self.process, query)
 
-    def cleanup(self) -> None:
-        """清理资源"""
-        # 断开所有插件连接
-        for adapter in self._adapters.values():
+    def cleanup(self) -> bool:
+        """清理资源; 断开失败保留适配器返False,不报清理完成。"""
+        # 先停executor并查活:在跑process仍用适配器/回填缓存时不得拆适配器报完成
+        self._executor.shutdown(wait=False, cancel_futures=True)
+        _threads = list(getattr(self._executor, '_threads', []) or [])
+        for _th in _threads:
+            _th.join(timeout=5)
+        if any(_th.is_alive() for _th in _threads):
+            self.logger.error("TET executor停止未确认,清理未完成(适配器保留)")
+            return False
+        _failed = []
+        for _pid, adapter in list(self._adapters.items()):
             try:
-                adapter.disconnect()
+                if adapter.disconnect() is False:
+                    _failed.append(_pid)
+                else:
+                    del self._adapters[_pid]
+                    self._plugins.pop(_pid, None)
             except Exception as e:
                 self.logger.error(f"断开插件连接失败: {e}")
-
-        # 关闭线程池
-        self._executor.shutdown(wait=True)
-
-        # 清空缓存
+                _failed.append(_pid)
         self.clear_cache()
-
+        if _failed:
+            self.logger.error(f"TET数据管道清理未完成,失败适配器保留: {_failed}")
+            return False
         self.logger.info("TET数据管道已清理完成")
+        return True
 
 
 class HistoryDataStrategy:

@@ -110,7 +110,7 @@ def initialize_strategy_system(config: Optional[Dict[str, Any]] = None) -> Dict[
 
         # 自动发现外部策略
         discovery_config = strategy_config.get('discovery', {})
-        if discovery_config.get('auto_discover', True):
+        if __import__('core.bool_parsing', fromlist=['strict_bool']).strict_bool(discovery_config.get('auto_discover', True)):
             search_paths = discovery_config.get('paths', ['strategies'])
             discovered_count = registry.auto_discover_strategies(search_paths)
             logger.info(f"自动发现策略: {discovered_count}个")
@@ -287,9 +287,12 @@ def list_strategies(category: Optional[str] = None,
     """
     try:
         registry = get_strategy_registry()
-        return registry.list_strategies(category=category, strategy_type=strategy_type)
+        _r = registry.list_strategies(category=category, strategy_type=strategy_type)
+        list_strategies.last_error = None
+        return _r
     except Exception as e:
         logger.error(f"列出策略失败: {e}")
+        list_strategies.last_error = str(e)
         return []
 
 

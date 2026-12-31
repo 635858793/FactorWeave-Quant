@@ -22,6 +22,7 @@ import os
 import traceback
 
 from ..database.unified_sqlite_access import UnifiedSQLiteAccess
+from core.cache_freshness import is_fresh_dt
 
 
 def _build_data_source_router():
@@ -472,7 +473,9 @@ class UnifiedDataManager:
         try:
             config_service = self.service_container.get('config_service')
             if config_service:
-                self.cache_enabled = config_service.get('data.cache_enabled', True)
+                from core.bool_parsing import strict_bool as _sb
+                self.cache_enabled = _sb(
+                    config_service.get('data.cache_enabled', True), default=True)
                 logger.info(f"缓存启用状态: {self.cache_enabled}")
             else:
                 self.cache_enabled = True  # 配置服务不可用时默认启用缓存
@@ -745,7 +748,7 @@ class UnifiedDataManager:
         with lock:
             if cache_key in cache:
                 cached_data = cache[cache_key]
-                if (datetime.now() - cached_data['timestamp']).total_seconds() < ttl:
+                if -60 <= (datetime.now() - cached_data['timestamp']).total_seconds() < ttl:
                     logger.debug(f"[质量评分缓存] 命中缓存: {cache_key}")
                     # 分龄:把评估日期一并透出,读门据此判陈旧
                     dates = getattr(self, '_quality_score_dates', None)
@@ -1002,6 +1005,7 @@ class UnifiedDataManager:
         Returns:
             K线数据DataFrame
         """
+        self._stats['requests_total'] = self._stats.get('requests_total', 0) + 1
         try:
             # 缓存键包含资产类型，避免跨资产混淆
             cache_key = f"kdata_{asset_type.value}_{stock_code}_{period}_{count}_{adjustment}"
@@ -1009,7 +1013,10 @@ class UnifiedDataManager:
             # 1. 多级缓存检查（增强缓存策略）
             cached_data = self._get_cached_data(cache_key)
             if cached_data is not None and not cached_data.empty:
-                if self._quality_ok_df(cached_data, stock_code):
+                _ca = getattr(cached_data,'attrs',{}) or {}
+                if _ca.get('partial') or _ca.get('degraded') or _ca.get('is_degraded') or _ca.get('error') or _ca.get('complete') is False:
+                    logger.warning(f"缓存降级结果不交付,回源: {stock_code}")
+                elif self._quality_ok_df(cached_data, stock_code):
                     cached_data = cached_data.copy()
                     self._stamp_kdata_attrs(cached_data, count, period)  # 缓存命中重算age,不冻结stale
                     return cached_data
@@ -1061,6 +1068,7 @@ class UnifiedDataManager:
                                 persisted = True
                         except Exception as e:
                             logger.warning(f"补齐数据落库失败: {stock_code} - {e}")
+                        self._stamp_kdata_attrs(df, count, period)
                         if persisted:
                             self._cache_data(cache_key, df)
                             logger.info(f"插件补齐并落库成功: {stock_code} ({asset_type.value}), 来源={plugin_id}, 记录数={len(df)}")
@@ -1071,7 +1079,6 @@ class UnifiedDataManager:
                                 logger.warning(f"插件补齐数据质量门未过(score={q}),不交付: {stock_code}")
                                 _e=pd.DataFrame(); _e.attrs.update(error='quality_gate_rejected',stale=True); return _e
                             logger.warning(f"插件补齐成功但未落库: {stock_code}, 来源={plugin_id}, 记录数={len(df)} (不缓存, 下次重拉)")
-                        self._stamp_kdata_attrs(df, count, period)
                         df.attrs['persisted'] = persisted
                         return df
                 except Exception as e:
@@ -1267,7 +1274,7 @@ class UnifiedDataManager:
             check_key = f"{asset_type.value}|{stock_code}|{freq}|{adjustment}|{count}"
             now = datetime.now()
             last_check = self._kdata_incremental_checked.get(check_key)
-            if last_check and (now - last_check).total_seconds() < self._kdata_incremental_ttl:
+            if last_check and is_fresh_dt(last_check, self._kdata_incremental_ttl, now=now):
                 return None
             today = datetime.now().date()  # R3 TTL written only after fetch outcome
             # R287 P2-a：记录 (df, plugin_id) 元组，落库时透传真实成功源
@@ -1307,7 +1314,7 @@ class UnifiedDataManager:
             # 场景B：历史补齐（DB 条数 < count，且历史未耗尽）
             _exh = self._kdata_history_exhausted.get(check_key)
             _hist_honored = False
-            if len(db_df) < count and not (_exh and (now - _exh).total_seconds() < 86400):
+            if len(db_df) < count and not (_exh and is_fresh_dt(_exh, 86400, now=now)):
                 end_date = (earliest_ts - pd.Timedelta(days=1)).strftime('%Y%m%d')
                 logger.info(f"[增量更新-历史] {stock_code} {period} DB={len(db_df)}条 < count={count}，"
                             f"拉取 {end_date} 前的缺口历史")
@@ -1594,7 +1601,10 @@ class UnifiedDataManager:
             # 1. 检查缓存
             cached_data = self._get_cached_data(cache_key)
             if cached_data is not None and not cached_data.empty:
-                if self._quality_ok_df(cached_data, stock_code):
+                _ca = getattr(cached_data,'attrs',{}) or {}
+                if _ca.get('partial') or _ca.get('degraded') or _ca.get('is_degraded') or _ca.get('error') or _ca.get('complete') is False:
+                    logger.warning(f"缓存降级结果不交付,回源: {stock_code}")
+                elif self._quality_ok_df(cached_data, stock_code):
                     logger.debug(f"从缓存获取K线数据: {stock_code} (数据源: {data_source})")
                     cached_data = cached_data.copy()
                     self._stamp_kdata_attrs(cached_data, count, period)
@@ -1776,25 +1786,45 @@ class UnifiedDataManager:
     def _get_cached_data(self, cache_key: str) -> Optional[pd.DataFrame]:
         """L1 multi_cache -> L2 cache_manager; L2 命中回填 L1,
         两层 TTL 同口径 (旧实现 L2 命中不回填, L1/L2 长期不一致)。"""
+        if getattr(self, 'cache_enabled', True) is not True:
+            return None  # 禁用缓存开关真生效,不得只读不用
         try:
             if self.multi_cache:
                 cached_data = self.multi_cache.get(cache_key)
                 if cached_data is not None:
+                    self._stats['cache_hits'] = self._stats.get('cache_hits', 0) + 1
                     return cached_data
             if self.cache_manager:
                 cached_data = self.cache_manager.get(
                     cache_key, namespace='unified_data_manager')
-                if cached_data is not None and self.multi_cache:
-                    self.multi_cache.set(
-                        cache_key, cached_data, ttl=self._cache_ttl)
+                if cached_data is not None:
+                    self._stats['cache_hits'] = self._stats.get('cache_hits', 0) + 1
+                else:
+                    self._stats['cache_misses'] = self._stats.get('cache_misses', 0) + 1
+                # 不回填L1:剩余TTL未知,回填完整TTL会续命陈旧条目
                 return cached_data
+            self._stats['cache_misses'] = self._stats.get('cache_misses', 0) + 1
             return None
         except Exception as e:
             logger.warning(f"缓存获取失败: {e}")
             return None
 
+    def _invalidate_cache(self, pattern: str) -> bool:
+        """按代码失效相关缓存(真实键含代码段);失败返False。"""
+        _parts=[x for x in str(pattern).split('_') if x]
+        _code=_parts[1] if len(_parts)>1 else pattern
+        return self.clear_cache(stock_code=_code)
+
     def _cache_data(self, cache_key: str, data: pd.DataFrame):
-        """增强缓存存储 - 统一使用CacheService"""
+        """增强缓存存储;partial/degraded/error不入正缓存。"""
+        if getattr(self, 'cache_enabled', True) is not True:
+            return
+        _attrs=getattr(data,'attrs',{}) or {}
+        if (data is None or (hasattr(data,'empty') and data.empty)
+                or _attrs.get('partial') or _attrs.get('degraded') or _attrs.get('is_degraded')
+                or _attrs.get('stale') or _attrs.get('error') or _attrs.get('complete') is False
+                or _attrs.get('status') in ('degraded','error','partial','stale')):
+            return
         try:
             if self.multi_cache:
                 self.multi_cache.set(cache_key, data, ttl=self._cache_ttl)
@@ -1849,8 +1879,6 @@ class UnifiedDataManager:
                     if asset_list_df is not None and not asset_list_df.empty:
                         logger.debug(f"DuckDB数据库获取{asset_type_str}资产列表成功: {len(asset_list_df)} 个资产")
                         # 缓存结果
-                        if self.cache_enabled:
-                            self._cache_data(cache_key, asset_list_df)
                         return asset_list_df
                     else:
                         logger.info(f"📥 DuckDB中没有{asset_type_str}资产数据")
@@ -1904,8 +1932,6 @@ class UnifiedDataManager:
                     return legacy_assets
                 if not legacy_assets.empty:
                     logger.info(f"从传统数据源获取{asset_type_str}资产列表成功: {len(legacy_assets)} 个资产")
-                    if self.cache_enabled:
-                        self._cache_data(cache_key, legacy_assets)
                     return legacy_assets
             except Exception as e:
                 logger.warning(f"⚠️ 从传统数据源获取{asset_type_str}资产列表失败: {e}")
@@ -2240,7 +2266,8 @@ class UnifiedDataManager:
                 else:
                     val = data[0][0]
                     check_date = data[0][1] if len(data[0]) > 1 else None
-            score = max(0.0,min(100.0,float(val))) if pd.notna(val) and float(val)==float(val) else None
+            import math as _m
+            score = max(0.0,min(100.0,float(val))) if pd.notna(val) and _m.isfinite(float(val)) else None
             if score is not None:
                 cd = str(check_date)[:10] if check_date is not None and pd.notna(check_date) else ''
                 self._set_quality_score_to_cache(symbol, frequency, '', cd, score, asset_type=asset_type)
@@ -2631,11 +2658,16 @@ class UnifiedDataManager:
     def invalidate_stock_info_cache(self):
         """使股票信息缓存失效，下次调用 get_stock_info() 将重新加载全表"""
         self._stock_info_cache = None
+        self._stock_info_cache_at = None
         logger.debug("股票信息缓存已失效")
 
     def get_stock_info(self, stock_code: str) -> Optional[Dict[str, Any]]:
         """获取股票信息（带内存缓存，首次调用加载全表并 set_index('code')，后续 O(1) 查找）"""
         try:
+            import time as _t
+            _at = getattr(self, '_stock_info_cache_at', None)
+            if self._stock_info_cache is not None and (_at is None or _t.time() - _at > 3600 or _at - _t.time() > 60):
+                self._stock_info_cache = None  # 无TTL全表永生陈旧;1小时过期重载
             if self._stock_info_cache is None:
                 stock_list = self.get_stock_list()
                 if stock_list.empty:
@@ -2643,6 +2675,7 @@ class UnifiedDataManager:
                     return None  # 空池不缓存,防瞬时失败永久毒化
                 else:
                     self._stock_info_cache = stock_list.set_index('code')
+                    self._stock_info_cache_at = _t.time()
                     logger.debug(f"股票信息缓存已初始化，共 {len(self._stock_info_cache)} 条记录")
 
             if self._stock_info_cache.empty:
@@ -2848,11 +2881,12 @@ class UnifiedDataManager:
                     if _c in kdata.columns:
                         _dt = pd.to_datetime(kdata[_c].iloc[-1], errors='coerce')
                         break
-                if _dt is None or pd.isna(_dt) or (pd.Timestamp.now() - _dt).days > 4:
+                if _dt is None or pd.isna(_dt) or not (-1 <= (pd.Timestamp.now() - _dt).days <= 4):
                     logger.warning(f"最新价数据陈旧/无日期,不交付: {stock_code} as_of={_dt}")
                     return None
                 price = float(kdata['close'].iloc[-1])
-                return price if price > 0 else None
+                import math as _m
+                return price if (_m.isfinite(price) and price > 0) else None
             return None
         except Exception as e:
             logger.error(f"获取最新价格失败: {stock_code} - {e}")
@@ -2955,7 +2989,7 @@ class UnifiedDataManager:
                                 'industry': sectors.get('industry', []),
                                 'sector': asset_type_value,
                                 'list_date': sectors.get('list_date', []),
-                                'status': 'active',
+                                'status': sectors.get('status', ['unknown']*len(sectors)) if 'status' in sectors else 'unknown',
                                 'asset_type': asset_type_value
                             })
                             logger.info(f"从SectorDataService获取{asset_type_value}资产列表成功: {len(df)} 个")
@@ -3042,7 +3076,9 @@ class UnifiedDataManager:
                         df.attrs['partial'] = True
                         logger.warning(f"资产池覆盖不全 缺{df.attrs['markets_missing']},半池明示不冒充全量")
 
-                    if self.duckdb_available and hasattr(self, '_persist_fallback_data') and self._persist_fallback_data:
+                    if df.attrs.get('partial') or df.attrs.get('is_degraded') or df.attrs.get('error'):
+                        logger.warning("资产池partial/degraded不落正表,防半池盖新冒充全量")
+                    elif self.duckdb_available and hasattr(self, '_persist_fallback_data') and self._persist_fallback_data:
                         try:
                             # 同步上下文无running loop时create_task必失败被吞;
                             # 用线程跑并登记,失败留痕不假装已落库
@@ -3501,9 +3537,32 @@ class UnifiedDataManager:
             bool: 注册是否成功
         """
         try:
+            import math as _m
+            if not isinstance(plugin_id,str) or not plugin_id.strip() or adapter is None:
+                return False
+            if isinstance(priority,bool) or not isinstance(priority,int) or isinstance(weight,bool) or not isinstance(weight,(int,float)) or not _m.isfinite(weight) or weight<0:
+                logger.error(f"数据源priority/weight无效拒绝: {plugin_id}"); return False
+            _prev = self._registered_data_sources.get(plugin_id)
+            if _prev is not None and _prev.get('adapter') is not adapter:
+                logger.error(f"同ID异adapter拒绝串绑: {plugin_id}"); return False
             _pl = getattr(adapter, 'plugin', adapter)
-            if getattr(_pl, 'enabled', True) is False:
-                logger.warning(f"禁用插件拒绝注册到路由器: {plugin_id}")
+            _en = getattr(_pl, 'enabled', None)
+            _meta_en = None
+            for _src in (adapter, _pl):
+                _md = getattr(_src, 'metadata', None)
+                if isinstance(_md, dict) and 'enabled' in _md:
+                    _meta_en = _md.get('enabled'); break
+            def _strict(v):
+                return v is True or v == 1 and not isinstance(v, bool) or (isinstance(v, str) and v.strip().lower() in ('true','1','yes','on'))
+            # 严格启用: 缺失/None/'false'/0 一律不注册,元数据与实例任一明确禁用即拒
+            if _meta_en is not None and not _strict(_meta_en):
+                logger.warning(f"禁用插件拒绝注册到路由器(metadata): {plugin_id}={_meta_en!r}")
+                return False
+            if _en is not None and not _strict(_en):
+                logger.warning(f"禁用插件拒绝注册到路由器: {plugin_id}={_en!r}")
+                return False
+            if _en is None and _meta_en is None:
+                logger.warning(f"插件启用状态未知拒绝注册: {plugin_id}")
                 return False
             if not (hasattr(self, 'tet_pipeline') and self.tet_pipeline):
                 logger.warning("TET数据管道不可用，无法注册插件")
@@ -3527,7 +3586,10 @@ class UnifiedDataManager:
                 self.tet_pipeline._adapters[plugin_id] = adapter
                 logger.info(f" 插件 {plugin_id} 已注册到TET管道适配器字典")
             else:
-                logger.warning("TET管道缺少_adapters属性")
+                # 半应用回滚router, 不报成功 (迭代112)
+                try: router.unregister_data_source(plugin_id)
+                except Exception: pass
+                logger.error("TET管道缺少_adapters,回滚router注册"); return False
 
             # 如果适配器有对应的插件实例，也注册到_plugins字典
             if hasattr(adapter, 'plugin') and hasattr(self.tet_pipeline, '_plugins'):
@@ -3542,7 +3604,7 @@ class UnifiedDataManager:
                 'weight': weight,
                 'display_name': getattr(adapter, 'display_name', plugin_id),
                 'supported_assets': getattr(adapter, 'supported_assets', []),
-                'status': 'active'
+                'status': 'registered'
             }
             self._registered_data_sources[plugin_id] = plugin_info
             logger.info(f" 数据源 {plugin_id} 信息已记录")
@@ -3589,7 +3651,12 @@ class UnifiedDataManager:
         Returns:
             Dict[str, Dict[str, Any]]: 已注册的数据源信息
         """
-        return self._registered_data_sources.copy()
+        # 内层dict浅拷贝可改写登记表(迭代109);adapter引用保留,
+        # list/dict值复制
+        return {k: ({kk: (list(vv) if isinstance(vv, list) else
+                          dict(vv) if isinstance(vv, dict) else vv)
+                     for kk, vv in v.items()} if isinstance(v, dict) else v)
+                for k, v in self._registered_data_sources.items()}
 
     def get_configured_data_source_names(self) -> List[str]:
         """已配置/已注册数据源名称(未探活, 不代表可用)。"""
@@ -3618,7 +3685,12 @@ class UnifiedDataManager:
         Returns:
             Optional[Dict[str, Any]]: 数据源信息或None
         """
-        return self._registered_data_sources.get(plugin_id)
+        _v = self._registered_data_sources.get(plugin_id)
+        if not isinstance(_v, dict):
+            return _v
+        return {kk: (list(vv) if isinstance(vv, list) else
+                     dict(vv) if isinstance(vv, dict) else vv)
+                for kk, vv in _v.items()}
 
     def get_statistics(self) -> Dict[str, Any]:
         """
@@ -3763,18 +3835,58 @@ class UnifiedDataManager:
             self._register_request(request_id)
 
         try:
-            # 检查是否需要实时数据
-            # 示例策略恒返空data已废弃,走真实K线链
-            _df = self.get_kdata(code, period=freq or 'D')
+            # 起止日期真执行:不可解析 fail-closed,不标实时冒充;取足根数后按日期裁剪,
+            # 历史请求不得泄漏结束日之后数据。
+            _sd = self._coerce_date_bound(start_date)
+            _ed = self._coerce_date_bound(end_date)
+            if _sd and _ed and _ed.date() < _sd.date():
+                raise ValueError(f'结束日期 {_ed.date()} 早于开始日期 {_sd.date()}')
+            _count = 365
+            if _sd:
+                _count = max(365, min(int((datetime.now() - _sd).days * 0.75) + 120, 8000))
+            _df = self.get_kdata(code, period=freq or 'D', count=_count)
+            _type = 'realtime' if self._needs_realtime_data(end_date) else 'history'
             if _df is None or _df.empty:
                 self.last_stock_data_error = (_df.attrs.get('error') if _df is not None else 'no_data')
-                return {'type': 'realtime' if self._needs_realtime_data(end_date) else 'history',
-                        'data': [], 'error': self.last_stock_data_error}
-            return {'type': 'realtime' if self._needs_realtime_data(end_date) else 'history',
-                    'data': _df, 'error': None}
+                return {'type': _type, 'data': [], 'error': self.last_stock_data_error,
+                        'coverage': {'requested_start': str(_sd.date()) if _sd else None,
+                                     'requested_end': str(_ed.date()) if _ed else None,
+                                     'actual_start': None, 'actual_end': None, 'bars': 0, 'partial': True}}
+            _coverage = None
+            if _sd or _ed:
+                _date_col = next((c for c in ('date', 'datetime', 'time', 'trade_date', '日期') if c in _df.columns), None)
+                if _date_col is not None:
+                    _dates = pd.to_datetime(_df[_date_col], errors='coerce')
+                elif isinstance(_df.index, pd.DatetimeIndex):
+                    _dates = pd.Series(_df.index, index=_df.index)
+                else:
+                    raise ValueError('K线无日期列/时间索引,无法按所选区间裁剪,拒绝用最新数据冒充历史区间')
+                _mask = pd.Series(True, index=_df.index)
+                if _sd:
+                    _mask &= _dates.dt.date >= _sd.date()
+                if _ed:
+                    _mask &= _dates.dt.date <= _ed.date()
+                _df = _df[_mask].copy()
+                if _df.empty:
+                    self.last_stock_data_error = 'no_data_in_range'
+                    return {'type': _type, 'data': [], 'error': self.last_stock_data_error,
+                            'coverage': {'requested_start': str(_sd.date()) if _sd else None,
+                                         'requested_end': str(_ed.date()) if _ed else None,
+                                         'actual_start': None, 'actual_end': None, 'bars': 0, 'partial': True}}
+                _actual_start = _dates[_mask].min().date()
+                _actual_end = _dates[_mask].max().date()
+                _partial = bool((_sd and (_actual_start - _sd.date()).days > 10)
+                                or (_ed and (_ed.date() - _actual_end).days > 10))
+                _coverage = {'requested_start': str(_sd.date()) if _sd else None,
+                             'requested_end': str(_ed.date()) if _ed else None,
+                             'actual_start': str(_actual_start), 'actual_end': str(_actual_end),
+                             'bars': int(len(_df)), 'partial': _partial}
+            return {'type': _type, 'data': _df, 'error': None, 'coverage': _coverage,
+                    'degraded': bool(_coverage and _coverage.get('partial'))}
         except Exception as e:
             logger.error(f"Error fetching data for {code}: {e}")
-            return None
+            self.last_stock_data_error = str(e)
+            return {'type': 'history' if end_date else 'realtime', 'data': [], 'error': str(e)}
         finally:
             if request_id:
                 self._unregister_request(request_id)
@@ -3791,7 +3903,7 @@ class UnifiedDataManager:
             try:
                 end_date = datetime.strptime(end_date, "%Y-%m-%d").date()
             except ValueError:
-                return True
+                raise ValueError(f'结束日期不可解析: {end_date!r},拒绝标实时冒充')
 
         if isinstance(end_date, datetime):
             end_date = end_date.date()
@@ -4235,6 +4347,7 @@ class UnifiedDataManager:
                 if not ensured:
                     logger.warning("旧财报表迁移失败：统一新表创建失败，跳过合并（不阻断）")
                     return
+                _failed_tables = []
                 for legacy in legacy_tables:
                     try:
                         from ..quant_rules import validate_sql_identifier
@@ -4245,12 +4358,20 @@ class UnifiedDataManager:
                             f"ON CONFLICT (symbol, report_date, report_type) DO NOTHING",
                         )
                         if result is not None and not getattr(result, "success", True):
+                            _failed_tables.append(legacy)
                             logger.warning(
                                 f"旧财报表合并失败（列名不匹配等，R258 对齐列名）: {legacy} -> {ensured}")
                         else:
                             logger.info(f"旧财报表数据合并完成: {legacy} -> {ensured}")
                     except Exception as e:
+                        _failed_tables.append(legacy)
                         logger.warning(f"旧财报表合并异常（不阻断，R258 对齐列名）: {legacy}: {e}")
+                if _failed_tables:
+                    # 部分失败不置完成,下轮重试;状态可查,不冒充迁移完成
+                    self._financial_migration_failed_tables = list(_failed_tables)
+                    logger.warning(f"旧财报表迁移部分失败,下轮重试: {_failed_tables}")
+                    return
+                self._financial_migration_failed_tables = []
                 _financial_migration_done = True
             except Exception as e:
                 logger.warning(f"旧财报表迁移执行失败（不阻断）: {e}")
@@ -4375,7 +4496,7 @@ class UnifiedDataManager:
                 # R7 PIT: cache/DuckDB/TET paths have no vintage
                 # dimension; only the macro manager path honours as_of.
                 return self._get_macro_from_akshare(indicator, count, as_of=as_of)
-            cache_key = f"macro_{indicator}_{period}_{count}"
+            cache_key = f"macro_{indicator}_{period}_{count}_src{getattr(self, '_current_source', '')}"
 
             # 1. 多级缓存检查
             cached_data = self._get_cached_data(cache_key)
@@ -4394,7 +4515,7 @@ class UnifiedDataManager:
                             _age = (pd.Timestamp.now() - _latest).days
                     except Exception:
                         _age = None
-                    if _age is not None and _age <= 45:
+                    if _age is not None and -1 <= _age <= 45:
                         self._cache_data(cache_key, df)
                         self.last_macro_error = None
                         return df
@@ -5479,7 +5600,7 @@ class UnifiedDataManager:
                 'cache_size': self.multi_cache.get_statistics()['total_items'] if self.multi_cache else 0
             }
 
-    def clear_cache(self, stock_code: str = None, data_type: str = None) -> None:
+    def clear_cache(self, stock_code: str = None, data_type: str = None) -> bool:
         """
         清理缓存
 
@@ -5487,6 +5608,7 @@ class UnifiedDataManager:
             stock_code: 股票代码（可选，清理特定股票的缓存）
             data_type: 数据类型（可选，清理特定类型的缓存）
         """
+        _ok = True
         with self._cache_lock:
             if stock_code is None and data_type is None:
                 # 三层全清: 旧实现只清已弃用的 _data_cache 空壳,
@@ -5495,27 +5617,47 @@ class UnifiedDataManager:
                 self._cache_timestamps.clear()
                 if hasattr(self, '_quality_score_cache'):
                     self._quality_score_cache.clear()
-                _tet = getattr(self, 'tet_pipeline', None)
-                if _tet is not None and hasattr(_tet, 'clear_cache'):
-                    _tet.clear_cache()
-                _uni = getattr(self, '_uni_plugin_manager', None)
-                if _uni is not None and hasattr(_uni, 'clear_cache'):
-                    _uni.clear_cache()
+                for _layer in (getattr(self, 'tet_pipeline', None),
+                               getattr(self, '_uni_plugin_manager', None)):
+                    if _layer is not None and hasattr(_layer, 'clear_cache'):
+                        try:
+                            if _layer.clear_cache() is False:
+                                _ok = False
+                        except Exception:
+                            _ok = False
                 if self.multi_cache:
-                    self.multi_cache.clear()
+                    try:
+                        if self.multi_cache.clear() is False:
+                            _ok = False
+                    except Exception:
+                        _ok = False
                 if self.cache_manager:
-                    # 只清本命名空间, 不误清全站缓存
-                    if hasattr(self.cache_manager, 'clear_namespace'):
-                        self.cache_manager.clear_namespace(
-                            'unified_data_manager')
-                    elif hasattr(self.cache_manager, 'delete_namespace'):
-                        self.cache_manager.delete_namespace(
-                            'unified_data_manager')
-                logger.info("All cache cleared")
+                    try:
+                        # 只清本命名空间, 不误清全站缓存
+                        if hasattr(self.cache_manager, 'clear_namespace'):
+                            if self.cache_manager.clear_namespace(
+                                    'unified_data_manager') is False:
+                                _ok = False
+                        elif hasattr(self.cache_manager, 'delete_namespace'):
+                            if self.cache_manager.delete_namespace(
+                                    'unified_data_manager') is False:
+                                _ok = False
+                    except Exception:
+                        _ok = False
+                if _ok:
+                    logger.info("All cache cleared")
+                else:
+                    logger.error("Cache clear incomplete: some layers failed")
             else:
                 keys = set(self._data_cache) | set(self._cache_timestamps)
                 if self.multi_cache:
                     keys |= set(getattr(self.multi_cache, '_cache', {}))
+                if self.cache_manager and hasattr(self.cache_manager, 'get_namespace_keys'):
+                    try:
+                        keys |= set(self.cache_manager.get_namespace_keys(
+                            'unified_data_manager') or [])
+                    except Exception:
+                        _ok = False
                 keys_to_remove = [
                     k for k in keys
                     if (not stock_code or stock_code in k)
@@ -5524,14 +5666,23 @@ class UnifiedDataManager:
                     self._data_cache.pop(key, None)
                     self._cache_timestamps.pop(key, None)
                     if self.multi_cache:
-                        self.multi_cache.delete(key)
+                        try:
+                            if self.multi_cache.delete(key) is False:
+                                _ok = False
+                        except Exception:
+                            _ok = False
                     if self.cache_manager:
                         try:
-                            self.cache_manager.delete(
-                                key, namespace='unified_data_manager')
+                            if self.cache_manager.delete(
+                                    key, namespace='unified_data_manager') is False:
+                                _ok = False
                         except Exception:
-                            pass
-                logger.info(f"Cleared {len(keys_to_remove)} cache entries")
+                            _ok = False
+                if _ok:
+                    logger.info(f"Cleared {len(keys_to_remove)} cache entries")
+                else:
+                    logger.error(f"Cache clear incomplete for {len(keys_to_remove)} entries")
+        return _ok
 
     def _submit_request(self, request: DataRequest) -> None:
         """提交请求到线程池"""
@@ -5871,7 +6022,8 @@ class UnifiedDataManager:
             for plugin_id, plugin_instance, metadata in data_source_plugins:
                 try:
                     # 检查插件是否启用
-                    is_enabled = metadata.get('enabled', True)
+                    _raw_en = metadata.get('enabled', getattr(plugin_instance, 'enabled', None))
+                    is_enabled = _raw_en is True or (_raw_en == 1 and not isinstance(_raw_en, bool)) or (isinstance(_raw_en, str) and _raw_en.strip().lower() in ('true','1','yes','on'))
                     if not is_enabled:
                         logger.debug(f"⏭️ 跳过禁用的插件: {plugin_id}")
                         continue
@@ -6219,6 +6371,7 @@ class UnifiedDataManager:
                 if success:
                     logger.info(f"股票信息已添加到DuckDB: {stock_code}")
                     self._cache_data(cache_key, stock_data)
+                    self.invalidate_stock_info_cache()  # 读路径全表缓存同步失效,新股可查
                     return True
                 else:
                     logger.warning(f"DuckDB添加失败，尝试SQLite: {stock_code}")
@@ -6249,6 +6402,7 @@ class UnifiedDataManager:
 
                 logger.info(f"股票信息已添加到SQLite: {stock_code}")
                 self._cache_data(cache_key, stock_data)
+                self.invalidate_stock_info_cache()
                 return True
 
             logger.error("数据库不可用，无法添加股票信息")
@@ -6273,8 +6427,9 @@ class UnifiedDataManager:
                     logger.info(f"股票信息已在DuckDB更新: {stock_code}")
                     cached_data = self._get_cached_data(cache_key)
                     if cached_data:
-                        cached_data.update(data)
+                        cached_data = dict(cached_data); cached_data.update(data)
                         self._cache_data(cache_key, cached_data)
+                    self.invalidate_stock_info_cache()  # 改股后读路径不返旧值
                     return True
 
             if self.db_access and self._db_lock:
@@ -6295,8 +6450,9 @@ class UnifiedDataManager:
                             logger.info(f"股票信息已在SQLite更新: {stock_code}")
                             cached_data = self._get_cached_data(cache_key)
                             if cached_data:
-                                cached_data.update(data)
+                                cached_data = dict(cached_data); cached_data.update(data)
                                 self._cache_data(cache_key, cached_data)
+                            self.invalidate_stock_info_cache()
                             return True
 
             logger.error("数据库不可用，无法更新股票信息")
@@ -6334,6 +6490,7 @@ class UnifiedDataManager:
 
             if deleted:
                 self._invalidate_cache(cache_key)
+                self.invalidate_stock_info_cache()  # 删股后读路径不得仍查到
                 return True
 
             logger.warning(f"股票未找到: {stock_code}")
@@ -6364,7 +6521,7 @@ class UnifiedDataManager:
                 success = result.success if hasattr(result, 'success') else bool(result)
                 if success:
                     logger.info(f"K线数据已添加到DuckDB: {stock_code} ({period}), {total_input} 条")
-                    self._cache_data(cache_key, data)
+                    self.clear_cache(stock_code=stock_code)  # 失效读键,孤儿键无人读
                     return True
 
             if self.db_access and self._db_lock:
@@ -6412,7 +6569,7 @@ class UnifiedDataManager:
                     )
                 else:
                     logger.info(f"K线数据已添加到SQLite: {stock_code} ({period}), {total_input} 条")
-                self._cache_data(cache_key, data)
+                self.clear_cache(stock_code=stock_code)
                 return True
 
             logger.error("数据库不可用，无法添加K线数据")
@@ -6585,8 +6742,9 @@ class UnifiedDataManager:
                     logger.info(f"行情数据已在DuckDB更新: {index_code} ({trade_date})")
                     cached_data = self._get_cached_data(cache_key)
                     if cached_data:
-                        cached_data.update(data)
+                        cached_data = dict(cached_data); cached_data.update(data)
                         self._cache_data(cache_key, cached_data)
+                    self.invalidate_stock_info_cache()  # 改股后读路径不返旧值
                     return True
 
             if self.db_access and self._db_lock:
@@ -6609,8 +6767,9 @@ class UnifiedDataManager:
                             logger.info(f"行情数据已在SQLite更新: {index_code} ({trade_date})")
                             cached_data = self._get_cached_data(cache_key)
                             if cached_data:
-                                cached_data.update(data)
+                                cached_data = dict(cached_data); cached_data.update(data)
                                 self._cache_data(cache_key, cached_data)
+                            self.invalidate_stock_info_cache()
                             return True
 
             logger.error("数据库不可用，无法更新行情数据")

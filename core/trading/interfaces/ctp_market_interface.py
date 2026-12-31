@@ -83,7 +83,7 @@ class MarketDataApi(CtpbeeApi if CTP_AVAILABLE else object):
     def on_contract(self, contract: ContractData) -> None:
         """合约信息回调"""
         try:
-            self._contracts[contract.local_symbol] = contract
+            self._contracts[contract.local_symbol] = __import__('copy').deepcopy(contract)
             if self.parent:
                 self.parent._on_contract_data(contract)
         except Exception as e:
@@ -94,8 +94,8 @@ class MarketDataApi(CtpbeeApi if CTP_AVAILABLE else object):
         pass
 
     def get_contract(self, local_symbol: str) -> Optional[ContractData]:
-        """获取合约信息"""
-        return self._contracts.get(local_symbol)
+        """获取合约信息(深拷贝,防改写内部表)"""
+        return __import__('copy').deepcopy(self._contracts.get(local_symbol))
 
 
 class CTPMarketInterface:
@@ -276,27 +276,26 @@ class CTPMarketInterface:
             self._logged_in = False
             return False
 
-    def disconnect(self):
-        """断开CTP行情连接"""
-        try:
-            logger.info("正在断开CTP行情连接...")
-
-            if self._app:
-                try:
-                    self._app.stop()
-                except Exception as e:
-                    logger.warning(f"停止CTP应用失败: {e}")
-
-            self._logged_in = False
-            self._connected = False
-            self._subscriptions.clear()
-            self._app = None
-            self._api = None
-
-            logger.info("CTP行情连接已断开")
-
-        except Exception as e:
-            logger.error(f"断开CTP行情连接失败: {e}")
+    def disconnect(self) -> bool:
+        """断开CTP行情连接; stop失败保留引用/订阅返False可重试。"""
+        logger.info("正在断开CTP行情连接...")
+        if self._app:
+            try:
+                if self._app.stop() is False:
+                    logger.error("停止CTP行情应用返回失败,保留引用待重试")
+                    return False
+            except Exception as e:
+                logger.error(f"停止CTP行情应用失败,保留引用待重试: {e}")
+                return False
+        self._logged_in = False
+        self._connected = False
+        self._subscriptions.clear()
+        with self._data_lock:
+            self._market_data.clear()
+        self._app = None
+        self._api = None
+        logger.info("CTP行情连接已断开")
+        return True
 
     def subscribe_quote(self, symbols: List[str]) -> bool:
         """
@@ -385,9 +384,25 @@ class CTPMarketInterface:
             CTPMarketData: 行情数据，如果不存在则返回 None
         """
         try:
+            if not self._logged_in:
+                return None
             with self._data_lock:
-                return self._market_data.get(symbol)
-
+                _q = self._market_data.get(symbol)
+            if _q is None:
+                return None
+            import math as _m
+            if isinstance(_q.last_price,bool) or not _m.isfinite(_q.last_price) or _q.last_price <= 0:
+                return None
+            _dt = getattr(_q,'datetime',None)
+            if _dt is None:
+                self.last_quote_stale = symbol
+                return None  # 无源时间不得冒充新鲜
+            _age = (datetime.now() - _dt).total_seconds()
+            if _age < -60 or _age > 300:
+                self.last_quote_stale = symbol
+                return None
+            import copy as _copy
+            return _copy.deepcopy(_q)
         except Exception as e:
             logger.error(f"获取CTP行情数据失败: {e}")
             return None
@@ -401,15 +416,34 @@ class CTPMarketInterface:
         """
         try:
             with self._data_lock:
-                return self._market_data.copy()
+                import copy as _copy
+                _now = datetime.now()
+                _out = {}
+                for _sym, _q in self._market_data.items():
+                    _dt = getattr(_q, 'datetime', None)
+                    _price = getattr(_q, 'last_price', None)
+                    if _dt is None or _price is None:
+                        continue
+                    try:
+                        _age = (_now - _dt).total_seconds()
+                        if _age < -60 or _age > 300:
+                            continue
+                        if not (float(_price) == float(_price)) or float(_price) <= 0:
+                            continue
+                    except Exception:
+                        continue
+                    _out[_sym] = _copy.deepcopy(_q)
+                return _out
 
         except Exception as e:
             logger.error(f"获取所有CTP行情数据失败: {e}")
+            self.last_quotes_error = str(e)
             return {}
 
     def get_contract(self, symbol: str) -> Optional[Any]:
         """获取合约信息"""
-        return self._contracts.get(symbol)
+        import copy as _copy
+        return _copy.deepcopy(self._contracts.get(symbol))
 
     def _validate_config(self) -> bool:
         """验证配置参数"""
@@ -495,6 +529,10 @@ class CTPMarketInterface:
                 datetime=tick.datetime
             )
 
+            import math as _m
+            if isinstance(tick.last_price,bool) or not isinstance(tick.last_price,(int,float)) or not _m.isfinite(tick.last_price) or tick.last_price <= 0:
+                logger.warning(f"CTP tick价格非法丢弃: {tick.local_symbol} {tick.last_price!r}")
+                return
             with self._data_lock:
                 self._market_data[tick.local_symbol] = ctp_data
 
@@ -518,7 +556,7 @@ class CTPMarketInterface:
     def _on_contract_data(self, contract: ContractData):
         """处理合约信息"""
         try:
-            self._contracts[contract.local_symbol] = contract
+            self._contracts[contract.local_symbol] = __import__('copy').deepcopy(contract)
             logger.debug(f"收到合约信息: {contract.local_symbol}")
 
             if self.event_bus and EVENT_BUS_AVAILABLE:

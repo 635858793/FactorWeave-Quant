@@ -10,6 +10,7 @@ from enum import Enum
 from dataclasses import dataclass, field
 from typing import Dict, Any, Optional
 from datetime import datetime
+import copy as _copy
 
 
 class TradingMode(Enum):
@@ -193,27 +194,27 @@ class ModeContext:
     
     def get_config(self, key: str, default: Any = None) -> Any:
         """获取配置项"""
-        return self.config.get(key, default)
+        return _copy.deepcopy(self.config.get(key, default))  # 活引用防毒化
     
     def set_config(self, key: str, value: Any) -> None:
         """设置配置项"""
-        self.config[key] = value
+        self.config[key] = _copy.deepcopy(value)
     
     def get_metadata(self, key: str, default: Any = None) -> Any:
         """获取元数据"""
-        return self.metadata.get(key, default)
+        return _copy.deepcopy(self.metadata.get(key, default))
     
     def set_metadata(self, key: str, value: Any) -> None:
         """设置元数据"""
-        self.metadata[key] = value
+        self.metadata[key] = _copy.deepcopy(value)
     
     def to_dict(self) -> Dict[str, Any]:
         """转换为字典"""
         return {
             'mode': self.mode.value,
-            'config': self.config,
+            'config': _copy.deepcopy(self.config),
             'start_time': self.start_time.isoformat(),
-            'metadata': self.metadata
+            'metadata': _copy.deepcopy(self.metadata)
         }
     
     @classmethod
@@ -222,14 +223,14 @@ class ModeContext:
         mode = TradingMode(data['mode'])
         context = cls(
             mode=mode,
-            config=data.get('config', {}),
-            metadata=data.get('metadata', {})
+            config=_copy.deepcopy(data.get('config', {})),
+            metadata=_copy.deepcopy(data.get('metadata', {}))
         )
         if 'start_time' in data:
             try:
                 context.start_time = datetime.fromisoformat(data['start_time'])
-            except Exception:
-                pass
+            except Exception as e:
+                raise ValueError(f"start_time解析失败拒绝冒充新鲜上下文: {data['start_time']!r}") from e
         return context
 
 
@@ -246,14 +247,14 @@ class ModeAwareMixin:
     
     @property
     def mode_context(self) -> Optional[ModeContext]:
-        """获取模式上下文"""
-        return self._mode_context
+        """获取模式上下文(副本,外部改写不得毒化模式面)"""
+        return __import__('copy').deepcopy(self._mode_context)
     
     @mode_context.setter
     def mode_context(self, context: ModeContext) -> None:
         """设置模式上下文"""
-        self._mode_context = context
-        self._on_mode_changed(context)
+        self._mode_context = __import__('copy').deepcopy(context)
+        self._on_mode_changed(self._mode_context)
 
     def set_mode_context(self, context: ModeContext) -> None:
         """设置模式上下文（方法形式，兼容旧接口）"""

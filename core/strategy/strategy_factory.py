@@ -1,3 +1,4 @@
+from core.bool_parsing import strict_bool
 from loguru import logger
 """
 策略工厂 - 负责策略实例的创建和管理
@@ -64,7 +65,7 @@ class StrategyFactory:
             self.database_service = None
 
     def create_strategy(self, strategy_name: str, instance_name: str = None,
-                        **kwargs) -> Optional[BaseStrategy]:
+                        register: bool = True, **kwargs) -> Optional[BaseStrategy]:
         """创建策略实例
 
         Args:
@@ -97,16 +98,17 @@ class StrategyFactory:
                 # 创建策略实例
                 strategy = strategy_class(name=instance_name)
 
-                # 设置参数
                 param_count = 0
+                _rejected = []
                 for param_name, param_value in kwargs.items():
                     if strategy.set_parameter(param_name, param_value):
                         param_count += 1
-                        self.logger.debug(
-                            f"设置参数: {param_name} = {param_value}")
                     else:
-                        self.logger.warning(
-                            f"设置参数失败: {param_name} = {param_value}")
+                        _rejected.append(param_name)
+                if _rejected:
+                    self.logger.error(f"参数被拒拒绝创建(不以默认参数冒充): {_rejected}")
+                    self._creation_stats['failed_creations'] += 1
+                    return None
 
                 self.logger.info(f"成功设置 {param_count} 个参数")
 
@@ -118,8 +120,15 @@ class StrategyFactory:
                     self._creation_stats['failed_creations'] += 1
                     return None
 
-                # 缓存实例
-                self._instances[instance_name] = strategy
+                if register:
+                    _existing = self._instances.get(instance_name)
+                    if _existing is not None and str(getattr(getattr(_existing,'status',None),'value',getattr(_existing,'status',''))).lower() in ('running','active','paused'):
+                        self.logger.error(f"同名运行中实例拒绝覆盖: {instance_name}")
+                        return None
+                    if instance_name not in self._instances and len(self._instances) >= 512:
+                        self.logger.error("策略工厂登记实例超512上限拒绝")
+                        return None
+                    self._instances[instance_name] = strategy
 
                 # 更新统计
                 self._creation_stats['total_created'] += 1
@@ -158,7 +167,10 @@ class StrategyFactory:
                     return None
 
                 # 先从数据库查找策略
-                all_strategies = self.database_service.list_strategies()
+                try:
+                    all_strategies = self.database_service.list_strategies(is_active=True)
+                except TypeError:
+                    all_strategies = self.database_service.list_strategies()
                 if all_strategies is None:
                     self.logger.error(f"数据库故障, 策略列表不可用: {strategy_name}")
                     self._creation_stats['failed_database_loads'] += 1
@@ -169,6 +181,10 @@ class StrategyFactory:
                         strategy_info = s
                         break
 
+                if strategy_info and not strict_bool(strategy_info.get('is_active', True)):
+                    self.logger.error(f"策略已禁用拒绝回载: {strategy_name}")
+                    self._creation_stats['failed_database_loads'] += 1
+                    return None
                 if not strategy_info:
                     self.logger.error(f"数据库中未找到策略: {strategy_name}")
                     self._creation_stats['failed_database_loads'] += 1
@@ -203,14 +219,16 @@ class StrategyFactory:
                     self._creation_stats['failed_database_loads'] += 1
                     return None
                 param_count = 0
+                _rejected = []
                 for param_name, param_value in parameters.items():
                     if strategy.set_parameter(param_name, param_value):
                         param_count += 1
-                        self.logger.debug(
-                            f"应用数据库参数: {param_name} = {param_value}")
                     else:
-                        self.logger.warning(
-                            f"应用数据库参数失败: {param_name} = {param_value}")
+                        _rejected.append(param_name)
+                if _rejected:
+                    self.logger.error(f"数据库参数被拒拒绝加载: {_rejected}")
+                    self._creation_stats['failed_database_loads'] += 1
+                    return None
 
                 self.logger.info(f"成功应用 {param_count} 个数据库参数")
 
@@ -230,7 +248,10 @@ class StrategyFactory:
                     self._creation_stats['failed_database_loads'] += 1
                     return None
 
-                # 缓存实例
+                _existing = self._instances.get(instance_name)
+                if _existing is not None and str(getattr(getattr(_existing,'status',None),'value',getattr(_existing,'status',''))).lower() in ('running','active','paused'):
+                    self.logger.error(f"同名运行中实例拒绝覆盖: {instance_name}")
+                    return None
                 self._instances[instance_name] = strategy
 
                 # 更新统计
@@ -258,6 +279,7 @@ class StrategyFactory:
         Returns:
             策略名称到实例的映射
         """
+        loaded_strategies = {}
         try:
             self.logger.info(
                 f"开始从数据库批量加载策略: category={category}, type={strategy_type}")
@@ -265,6 +287,7 @@ class StrategyFactory:
             self._ensure_database_service()
             if not self.database_service:
                 self.logger.warning("DatabaseService不可用")
+                self.last_batch_load_error = 'database_service_unavailable'
                 return {}
 
             # 获取策略列表
@@ -277,6 +300,7 @@ class StrategyFactory:
                 return {}
             if not strategies_info:
                 self.logger.warning("数据库中没有找到匹配的策略")
+                self.last_batch_load_error = None
                 return {}
 
             # 如果需要按category过滤，在内存中过滤
@@ -286,7 +310,6 @@ class StrategyFactory:
             self.logger.info(f"找到 {len(strategies_info)} 个策略")
 
             # 批量创建策略实例
-            loaded_strategies = {}
             success_count = 0
             failed_count = 0
 
@@ -308,11 +331,15 @@ class StrategyFactory:
 
             self.logger.info(
                 f"批量加载完成: 成功 {success_count} 个, 失败 {failed_count} 个")
+            self.last_batch_load_error = (
+                f'failed_{failed_count}' if failed_count else None)
+            self.last_batch_load_failed = failed_count
             return loaded_strategies
 
         except Exception as e:
             self.logger.error(f"批量加载策略失败: {e}", exc_info=True)
-            return {}
+            self.last_batch_load_error = str(e)
+            return loaded_strategies  # 保留已加载部分,不冒充全空
 
     def save_strategy_to_database(self, instance_name: str) -> bool:
         """将策略实例保存到数据库
@@ -349,14 +376,16 @@ class StrategyFactory:
             # 注册策略到数据库
             strategy_id = self.database_service.register_strategy(
                 type(strategy), metadata)
-
-            # 保存参数
+            if not strategy_id:
+                self.logger.error("策略注册未返回ID, 保存失败不报成功")
+                return False
             parameters = {}
             if hasattr(strategy, 'parameters'):
                 for param_name, param in strategy.parameters.items():
                     parameters[param_name] = param
-
-            self.database_service.save_strategy_parameters(strategy_id, parameters)
+            if not self.database_service.save_strategy_parameters(strategy_id, parameters):
+                self.logger.error("策略参数保存失败, 不报保存成功")
+                return False
 
             self.logger.info(
                 f"策略保存到数据库成功: {instance_name} (ID: {strategy_id})")
@@ -404,14 +433,8 @@ class StrategyFactory:
             return None
 
     def get_strategy(self, instance_name: str) -> Optional[BaseStrategy]:
-        """获取策略实例
-
-        Args:
-            instance_name: 实例名称
-
-        Returns:
-            策略实例或None
-        """
+        """获取策略实例(共享语义:返回工厂登记的活实例,
+        调用方改参数/状态会影响后续取用,需隔离请自行deepcopy)"""
         with self._lock:
             return self._instances.get(instance_name)
 
@@ -496,23 +519,28 @@ class StrategyFactory:
                 # 创建新实例
                 cloned_strategy = strategy_class(name=target_instance_name)
 
-                # 复制参数
                 param_count = 0
+                _rejected = []
                 for param_name, param_value in parameters.items():
                     if cloned_strategy.set_parameter(param_name, param_value):
                         param_count += 1
                     else:
-                        self.logger.warning(
-                            f"克隆参数失败: {param_name} = {param_value}")
+                        _rejected.append(param_name)
+                if _rejected:
+                    self.logger.error(f"克隆参数被拒拒绝克隆: {_rejected}")
+                    return None
 
                 self.logger.debug(f"成功克隆 {param_count} 个参数")
 
                 # 复制元数据
-                cloned_strategy.metadata = source_strategy.metadata.copy()
+                cloned_strategy.metadata = __import__('copy').deepcopy(source_strategy.metadata)
                 cloned_strategy.metadata['cloned_from'] = source_instance_name
                 cloned_strategy.metadata['cloned_at'] = str(datetime.now())
 
-                # 缓存实例
+                _existing = self._instances.get(target_instance_name)
+                if _existing is not None and str(getattr(getattr(_existing,'status',None),'value',getattr(_existing,'status',''))).lower() in ('running','active','paused'):
+                    self.logger.error(f"克隆目标同名运行中拒绝覆盖: {target_instance_name}")
+                    return None
                 self._instances[target_instance_name] = cloned_strategy
 
                 self.logger.info(f"策略实例克隆成功: {target_instance_name}")
@@ -534,6 +562,16 @@ class StrategyFactory:
         """
         with self._lock:
             if instance_name in self._instances:
+                _inst = self._instances[instance_name]
+                if str(getattr(getattr(_inst,'status',None),'value',getattr(_inst,'status',''))).lower() in ('running','active','paused'):
+                    try:
+                        _stop=getattr(_inst,'stop',None) or getattr(_inst,'_stop_with_event',None)
+                        if _stop is None or _stop() is False:
+                            self.logger.error(f"运行中实例停止未确认拒绝移除: {instance_name}"); return False
+                        if str(getattr(getattr(_inst,'status',None),'value',getattr(_inst,'status',''))).lower() in ('running','active','paused'):
+                            self.logger.error(f"运行中实例停止后状态未迁移拒绝移除: {instance_name}"); return False
+                    except Exception as e:
+                        self.logger.error(f"运行中实例停止失败拒绝移除: {e}"); return False
                 del self._instances[instance_name]
                 self.logger.info(f"策略实例已移除: {instance_name}")
                 return True
@@ -576,11 +614,23 @@ class StrategyFactory:
             }
 
     def clear_instances(self):
-        """清空所有策略实例"""
+        """清空所有策略实例(运行中先停,停不掉保留)"""
         with self._lock:
-            count = len(self._instances)
-            self._instances.clear()
-            self.logger.info(f"已清空所有策略实例: {count} 个")
+            _keep = {}
+            for _name, _inst in list(self._instances.items()):
+                if str(getattr(getattr(_inst,'status',None),'value',getattr(_inst,'status',''))).lower() in ('running','active','paused'):
+                    try:
+                        _stop=getattr(_inst,'stop',None) or getattr(_inst,'_stop_with_event',None)
+                        if _stop is None or _stop() is False:
+                            _keep[_name] = _inst; continue
+                        if str(getattr(getattr(_inst,'status',None),'value',getattr(_inst,'status',''))).lower() in ('running','active','paused'):
+                            _keep[_name] = _inst; continue
+                    except Exception:
+                        _keep[_name] = _inst; continue
+            count = len(self._instances) - len(_keep)
+            self._instances = _keep
+            self.logger.info(f"已清空策略实例: {count} 个, 保留未停 {len(_keep)} 个")
+            return count
 
     def get_creation_stats(self) -> Dict[str, Any]:
         """获取创建统计信息"""
@@ -679,7 +729,8 @@ class StrategyFactory:
             return matching_strategies
         except Exception as e:
             self.logger.error(f"搜索策略失败: {e}")
-            return []
+            self.last_search_error = str(e)
+            raise
 
     def __len__(self) -> int:
         """返回活跃实例数量"""
@@ -692,9 +743,9 @@ class StrategyFactory:
             return instance_name in self._instances
 
     def __iter__(self):
-        """迭代器支持"""
+        """迭代器支持(快照,锁外迭代不串扰)"""
         with self._lock:
-            return iter(self._instances.values())
+            return iter(list(self._instances.values()))
 
 # 全局策略工厂实例
 _strategy_factory: Optional[StrategyFactory] = None
