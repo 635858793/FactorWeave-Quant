@@ -64,6 +64,11 @@ class MovingAverageTrendStrategy(BaseStrategy):
         long_period = self.get_parameter("long_period")
 
         if len(data) < long_period:
+            self.last_signal_error = 'insufficient_data'
+            return []
+        self.last_signal_error = None
+        if not np.isfinite(pd.to_numeric(data['close'], errors='coerce')).all():
+            self.last_signal_error = 'non_finite_close'
             return []
 
         close = data['close']
@@ -157,6 +162,11 @@ class BreakoutStrategy(BaseStrategy):
         min_breakout_pct = self.get_parameter("min_breakout_pct")
 
         if len(data) < lookback_period:
+            self.last_signal_error = 'insufficient_data'
+            return []
+        self.last_signal_error = None
+        if not np.isfinite(pd.to_numeric(data['close'], errors='coerce')).all():
+            self.last_signal_error = 'non_finite_close'
             return []
 
         close = data['close']
@@ -262,6 +272,11 @@ class MomentumStrategy(BaseStrategy):
 
         min_period = max(momentum_period, rsi_period)
         if len(data) < min_period:
+            self.last_signal_error = 'insufficient_data'
+            return []
+        self.last_signal_error = None
+        if not np.isfinite(pd.to_numeric(data['close'], errors='coerce')).all():
+            self.last_signal_error = 'non_finite_close'
             return []
 
         close = data['close']
@@ -277,7 +292,7 @@ class MomentumStrategy(BaseStrategy):
                 timestamp=data.index[i],
                 signal_type=SignalType.BUY,
                 price=c_vals[i],
-                confidence=self.calculate_confidence(data, i),
+                confidence=self.calculate_confidence(data, i, momentum, rsi),
                 strategy_name=self.name,
                 reason=f"动量向上({m_vals[i]:.3f})且RSI超卖({r_vals[i]:.1f})",
                 stop_loss=c_vals[i] * 0.95,
@@ -290,7 +305,7 @@ class MomentumStrategy(BaseStrategy):
                 timestamp=data.index[i],
                 signal_type=SignalType.SELL,
                 price=c_vals[i],
-                confidence=self.calculate_confidence(data, i),
+                confidence=self.calculate_confidence(data, i, momentum, rsi),
                 strategy_name=self.name,
                 reason=f"动量向下({m_vals[i]:.3f})且RSI超买({r_vals[i]:.1f})",
                 stop_loss=c_vals[i] * 1.05,
@@ -310,17 +325,17 @@ class MomentumStrategy(BaseStrategy):
         rs = gain / loss
         return 100 - (100 / (1 + rs))
 
-    def calculate_confidence(self, data: pd.DataFrame, signal_index: int) -> float:
-        """计算动量置信度"""
-        recent_data = data.iloc[max(0, signal_index-5):signal_index+1]
-
-        if len(recent_data) < 2:
-            return 0.0  # 样本不足未评估, 不托底中性置信
-
-        # 基于动量强度和RSI极值计算置信度
-        momentum_strength = abs(recent_data['momentum'].iloc[-1])
-        rsi_extreme = min(recent_data['rsi'].iloc[-1],
-                          100 - recent_data['rsi'].iloc[-1]) / 50
+    def calculate_confidence(self, data: pd.DataFrame, signal_index: int,
+                             momentum=None, rsi=None) -> float:
+        """计算动量置信度(用本轮真算数组,不读data陈旧同名列)"""
+        if signal_index < 1 or momentum is None or rsi is None:
+            return 0.0
+        import math as _math
+        _m = float(momentum.iloc[signal_index]); _r = float(rsi.iloc[signal_index])
+        if not (_math.isfinite(_m) and _math.isfinite(_r)):
+            return 0.0
+        momentum_strength = abs(_m)
+        rsi_extreme = min(_r, 100 - _r) / 50
 
         confidence = min(0.9, max(0.1, (momentum_strength + rsi_extreme) / 2))
         return confidence
@@ -354,6 +369,11 @@ class AdaptiveTrendStrategy(BaseStrategy):
         trend_strength_period = self.get_parameter("trend_strength_period")
 
         if len(data) < max(volatility_period, trend_strength_period):
+            self.last_signal_error = 'insufficient_data'
+            return signals
+        self.last_signal_error = None
+        if not np.isfinite(pd.to_numeric(data['close'], errors='coerce')).all():
+            self.last_signal_error = 'non_finite_close'
             return signals
 
         # 计算自适应指标

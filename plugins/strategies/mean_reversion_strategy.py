@@ -65,11 +65,12 @@ class MeanReversionStrategyPlugin(IStrategyPlugin):
             "strategy_type": "mean_reversion"
         }
         self._trade_history: List[TradeResult] = []
+        self._positions = {}
         self.logger = logger.bind(module=self.__class__.__name__)
     
     @property
     def plugin_info(self) -> Dict[str, Any]:
-        return self._plugin_info
+        return __import__('copy').deepcopy(self._plugin_info)
     
     def get_strategy_info(self) -> StrategyInfo:
         return StrategyInfo(
@@ -291,9 +292,14 @@ class MeanReversionStrategyPlugin(IStrategyPlugin):
     
     def execute_trade(self, signal: Signal, context: StrategyContext) -> TradeResult:
         try:
-            quantity = int(context.initial_capital * self._config.position_size_pct / signal.price) if self._config else 100
-            if quantity <= 0:
-                quantity = 100
+            if not self._config:
+                raise ValueError("策略未配置position_size_pct,拒绝编造数量")
+            import math as _m
+            if not (_m.isfinite(signal.price) and signal.price > 0):
+                raise ValueError(f"信号价格非法: {signal.price!r}")
+            quantity = int(context.initial_capital * self._config.position_size_pct / signal.price // 100) * 100
+            if quantity < 100:
+                raise ValueError("资金不足一手,拒绝强凑100股成交")
             
             trade_id = f"mean_reversion_{signal.symbol}_{int(signal.timestamp.timestamp())}"
             
@@ -341,100 +347,105 @@ class MeanReversionStrategyPlugin(IStrategyPlugin):
             )
     
     def update_position(self, trade_result: TradeResult, context: StrategyContext) -> Position:
+        """真实持仓簿:带符号数量,超平/不支持动作抛错,已实现盈亏累计"""
+        book = getattr(self, '_positions', None)
+        if book is None:
+            book = self._positions = {}
         symbol = trade_result.symbol
-        current_price = trade_result.price
-        
-        existing = next((p for p in [] if p.symbol == symbol), None)
-        quantity = trade_result.quantity if trade_result.action in [TradeAction.OPEN_LONG, TradeAction.OPEN_SHORT] else -trade_result.quantity
-        
-        return Position(
-            symbol=symbol,
-            quantity=abs(quantity),
-            avg_price=trade_result.price,
-            current_price=current_price,
-            market_value=current_price * abs(quantity),
-            unrealized_pnl=0,
-            realized_pnl=0,
-            timestamp=trade_result.timestamp,
-            metadata={}
-        )
-    
-    def calculate_performance(self, context: StrategyContext) -> TradingPerformanceMetrics:
-        if not self._trade_history:
-            return TradingPerformanceMetrics(
-                total_return=0,
-                annual_return=0,
-                sharpe_ratio=0,
-                max_drawdown=0,
-                win_rate=0,
-                profit_factor=0,
-                total_trades=0,
-                winning_trades=0,
-                losing_trades=0,
-                avg_win=0,
-                avg_loss=0,
-                start_date=datetime.now(),
-                end_date=datetime.now()
-            )
-        
-        returns = []
-        win_count = 0
-        total_trades = len(self._trade_history)
-        wins = []
-        losses = []
-        
-        for i in range(1, len(self._trade_history)):
-            curr = self._trade_history[i]
-            prev = self._trade_history[i - 1]
-            
-            if prev.action in [TradeAction.OPEN_LONG, TradeAction.OPEN_SHORT]:
-                pnl = (curr.price - prev.price) / prev.price
-                returns.append(pnl)
-                if pnl > 0:
-                    win_count += 1
-                    wins.append(pnl)
-                else:
-                    losses.append(pnl)
-        
-        if returns:
-            avg_return = np.mean(returns)
-            std_return = np.std(returns) if len(returns) > 1 else 0.01
-            sharpe = (avg_return / std_return * np.sqrt(252)) if std_return > 0 else 0
-            max_dd = min(returns) if returns else 0
-            annual_return = avg_return * 252
-            avg_win = np.mean(wins) if wins else 0
-            avg_loss = np.mean(losses) if losses else 0
-            profit_factor = abs(sum(wins) / sum(losses)) if losses and sum(losses) != 0 else 0
+        qty = trade_result.quantity
+        if isinstance(qty, bool) or not isinstance(qty, (int, float)) or qty <= 0:
+            raise ValueError(f"成交数量非法: {qty!r}")
+        price = trade_result.price
+        if isinstance(price, bool) or not isinstance(price, (int, float)) or price <= 0:
+            raise ValueError(f"成交价格非法: {price!r}")
+        pos = book.setdefault(symbol, {'quantity': 0.0, 'avg_price': 0.0, 'current_price': price, 'realized_pnl': 0.0})
+        cur = pos['quantity']
+        act = trade_result.action
+        if act == TradeAction.OPEN_LONG:
+            if cur < 0:
+                raise ValueError("空头持仓下开多须先平空,拒绝静默反手")
+            pos['avg_price'] = (pos['avg_price'] * cur + price * qty) / (cur + qty)
+            pos['quantity'] = cur + qty
+        elif act == TradeAction.OPEN_SHORT:
+            if cur > 0:
+                raise ValueError("多头持仓下开空须先平多,拒绝静默反手")
+            pos['avg_price'] = (pos['avg_price'] * (-cur) + price * qty) / ((-cur) + qty)
+            pos['quantity'] = cur - qty
+        elif act == TradeAction.CLOSE_LONG:
+            if cur <= 0 or qty > cur:
+                raise ValueError(f"平多超持仓: 持仓{cur} 平{qty}")
+            pos['realized_pnl'] += (price - pos['avg_price']) * qty
+            pos['quantity'] = cur - qty
+            if pos['quantity'] == 0:
+                pos['avg_price'] = 0.0
+        elif act == TradeAction.CLOSE_SHORT:
+            if cur >= 0 or qty > -cur:
+                raise ValueError(f"平空超持仓: 持仓{cur} 平{qty}")
+            pos['realized_pnl'] += (pos['avg_price'] - price) * qty
+            pos['quantity'] = cur + qty
+            if pos['quantity'] == 0:
+                pos['avg_price'] = 0.0
         else:
-            avg_return = 0
-            sharpe = 0
-            max_dd = 0
-            annual_return = 0
-            avg_win = 0
-            avg_loss = 0
-            profit_factor = 0
-        
-        win_rate = win_count / total_trades if total_trades > 0 else 0
-        
-        start_date = self._trade_history[0].timestamp if self._trade_history else datetime.now()
-        end_date = self._trade_history[-1].timestamp if self._trade_history else datetime.now()
-        
+            raise ValueError(f"不支持的持仓动作: {act!r},拒绝静默吞单")
+        pos['current_price'] = price
+        q = pos['quantity']
+        return Position(
+            symbol=symbol, quantity=q, avg_price=pos['avg_price'],
+            current_price=price, market_value=q * price,
+            unrealized_pnl=q * (price - pos['avg_price']) if q else 0.0,
+            realized_pnl=pos['realized_pnl'], timestamp=trade_result.timestamp,
+            metadata={'assessed': True})
+
+    def calculate_performance(self, context: StrategyContext) -> TradingPerformanceMetrics:
+        """按标的FIFO开平配对真算;无配对/无净值曲线指标未评估None,不编造全零"""
+        trades = list(self._trade_history or [])
+        from collections import defaultdict, deque
+        queues = defaultdict(deque)
+        profits = []
+        for tr in trades:
+            act = getattr(tr, 'action', None)
+            sym = getattr(tr, 'symbol', None)
+            qty = getattr(tr, 'quantity', 0) or 0
+            price = getattr(tr, 'price', 0) or 0
+            if act in (TradeAction.OPEN_LONG, TradeAction.OPEN_SHORT):
+                queues[(sym, act)].append([qty, price])
+            elif act in (TradeAction.CLOSE_LONG, TradeAction.CLOSE_SHORT):
+                open_act = TradeAction.OPEN_LONG if act == TradeAction.CLOSE_LONG else TradeAction.OPEN_SHORT
+                q = queues[(sym, open_act)]
+                remaining = qty
+                while remaining > 0 and q:
+                    lot = q[0]
+                    take = min(remaining, lot[0])
+                    if act == TradeAction.CLOSE_LONG:
+                        profits.append((price - lot[1]) * take)
+                    else:
+                        profits.append((lot[1] - price) * take)
+                    lot[0] -= take; remaining -= take
+                    if lot[0] <= 0:
+                        q.popleft()
+                if remaining > 0:
+                    raise ValueError(f"平仓无对应开仓配对: {sym} 超{remaining}")
+            else:
+                raise ValueError(f"未知交易动作: {act!r}")
+        wins = [p for p in profits if p > 0]
+        losses = [p for p in profits if p < 0]
+        flats = [p for p in profits if p == 0]
+        capital = getattr(context, 'initial_capital', None)
+        assessed = bool(profits)
         return TradingPerformanceMetrics(
-            total_return=sum(returns) if returns else 0,
-            annual_return=annual_return,
-            sharpe_ratio=sharpe,
-            max_drawdown=max_dd,
-            win_rate=win_rate,
-            profit_factor=profit_factor,
-            total_trades=total_trades,
-            winning_trades=win_count,
-            losing_trades=total_trades - win_count,
-            avg_win=avg_win,
-            avg_loss=avg_loss,
-            start_date=start_date,
-            end_date=end_date
-        )
-    
+            total_return=(sum(profits) / capital) if (assessed and capital) else None,
+            annual_return=None, sharpe_ratio=None, max_drawdown=None,
+            win_rate=(len(wins) / len(profits)) if assessed else None,
+            profit_factor=(sum(wins) / abs(sum(losses))) if losses else None,
+            total_trades=len(profits), winning_trades=len(wins),
+            losing_trades=len(losses),
+            avg_win=(sum(wins) / len(wins)) if wins else None,
+            avg_loss=(sum(losses) / len(losses)) if losses else None,
+            start_date=self._trade_history[0].timestamp if self._trade_history else context.start_date, end_date=self._trade_history[-1].timestamp if self._trade_history else context.end_date,
+            metadata={'assessed': assessed, 'pairing': 'fifo_per_symbol',
+                      'recorded_trades': len(trades), 'flat_trades': len(flats),
+                      'realized_pnl': sum(profits) if assessed else None})
+
     def cleanup(self) -> None:
         self._initialized = False
         self._config = None

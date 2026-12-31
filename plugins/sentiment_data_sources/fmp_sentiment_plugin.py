@@ -7,6 +7,7 @@ Financial Modeling Prep (FMP) 情绪数据源插件
 """
 
 import requests
+import math
 import os
 import numpy as np
 from datetime import datetime, timedelta
@@ -316,6 +317,9 @@ class FMPSentimentPlugin(BaseSentimentPlugin, ConfigurablePlugin):
                             latest_data = data[0]  # 获取最新数据
 
                             sentiment_score = latest_data.get('stocktwitsBullishPercent')
+                            if sentiment_score is not None and (not isinstance(sentiment_score,(int,float)) or isinstance(sentiment_score,bool) or sentiment_score!=sentiment_score or abs(sentiment_score)==float('inf')):
+                                self._safe_log("warning", f"FMP情绪分非有限,跳过 {symbol}: {sentiment_score!r}")
+                                break
                             if sentiment_score is None:
                                 # 缺字段不填50冒充中性实测,跳过该symbol
                                 self._safe_log("warning", f"FMP数据缺stocktwitsBullishPercent字段,跳过 {symbol}")
@@ -328,7 +332,7 @@ class FMPSentimentPlugin(BaseSentimentPlugin, ConfigurablePlugin):
                                 indicator_name=f"{symbol}社交情绪",
                                 value=round(float(sentiment_score), 2),
                                 status=status,
-                                change=(round(float(latest_data['change']), 2) if latest_data.get('change') is not None else None),
+                                change=(round(float(latest_data['change']), 2) if isinstance(latest_data.get('change'),(int,float)) and latest_data['change']==latest_data['change'] and abs(latest_data['change'])!=float('inf') else None),
                                 signal=signal,
                                 suggestion=f"{symbol}社交媒体情绪{status}，建议{signal}",
                                 timestamp=self._parse_data_date(latest_data.get('date')),
@@ -432,7 +436,7 @@ class FMPSentimentPlugin(BaseSentimentPlugin, ConfigurablePlugin):
         if not vals:
             return None
         composite_score = sum(vals) / len(vals)
-        return max(0.0, min(100.0, round(composite_score, 2)))
+        return max(0.0, min(100.0, round(composite_score, 2))) if math.isfinite(composite_score) else None
 
 # 插件工厂函数
 def create_fmp_sentiment_plugin() -> FMPSentimentPlugin:

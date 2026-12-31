@@ -106,6 +106,12 @@ if BACKTRADER_AVAILABLE:
             }
             self.trades.append(trade_info)
 
+else:
+    class BaseBacktraderStrategy:
+        """Backtrader未安装占位:可import,实例化诚实抛错不冒充可用"""
+        def __init__(self, *a, **k):
+            raise RuntimeError("backtrader未安装,策略不可用")
+
 
 class SMAStrategy(BaseBacktraderStrategy):
     """SMA交叉策略"""
@@ -542,45 +548,47 @@ class BacktraderStrategyPlugin(IStrategyPlugin):
         try:
             if not self.results or len(self.results) == 0:
                 return TradingPerformanceMetrics(
-                    total_return=0.0, annual_return=0.0, sharpe_ratio=0.0,
-                    max_drawdown=0.0, win_rate=0.0, profit_factor=0.0,
-                    total_trades=0, winning_trades=0, losing_trades=0,
-                    avg_win=0.0, avg_loss=0.0,
-                    start_date=context.start_date, end_date=context.end_date
+                    total_return=None, annual_return=None, sharpe_ratio=None,
+                    max_drawdown=None, win_rate=None, profit_factor=None,
+                    total_trades=len(getattr(self, 'trade_history', []) or []),
+                    winning_trades=0, losing_trades=0,
+                    avg_win=None, avg_loss=None,
+                    start_date=context.start_date, end_date=context.end_date,
+                    metadata={'assessed': False}
                 )
 
             strategy_result = self.results[0]
 
             # 获取分析结果
-            sharpe_ratio = 0.0
-            max_drawdown = 0.0
-            total_return = 0.0
+            sharpe_ratio = None
+            max_drawdown = None
+            total_return = None
 
             if hasattr(strategy_result.analyzers, 'sharpe'):
                 sharpe_analysis = strategy_result.analyzers.sharpe.get_analysis()
-                sharpe_ratio = sharpe_analysis.get('sharperatio', 0.0) or 0.0
+                sharpe_ratio = sharpe_analysis.get('sharperatio')
 
             if hasattr(strategy_result.analyzers, 'drawdown'):
                 drawdown_analysis = strategy_result.analyzers.drawdown.get_analysis()
-                max_drawdown = drawdown_analysis.get('max', {}).get('drawdown', 0.0) or 0.0
-                max_drawdown = abs(max_drawdown) / 100.0  # 转换为小数
+                _dd = drawdown_analysis.get('max', {}).get('drawdown')
+                max_drawdown = abs(_dd) / 100.0 if _dd is not None else None
 
             if hasattr(strategy_result.analyzers, 'returns'):
                 returns_analysis = strategy_result.analyzers.returns.get_analysis()
-                raw_total_return = returns_analysis.get('rtot', 0.0) or 0.0
+                raw_total_return = returns_analysis.get('rtot')
                 if hasattr(raw_total_return, 'iloc'):
-                    total_return = float(raw_total_return.iloc[0]) if len(raw_total_return) > 0 else 0.0
+                    total_return = float(raw_total_return.iloc[0]) if len(raw_total_return) > 0 else None
                 else:
-                    total_return = float(raw_total_return) if raw_total_return is not None else 0.0
+                    total_return = float(raw_total_return) if raw_total_return is not None else None
 
             # 交易分析
             total_trades = 0
             winning_trades = 0
             losing_trades = 0
-            win_rate = 0.0
-            avg_win = 0.0
-            avg_loss = 0.0
-            profit_factor = 0.0
+            win_rate = None
+            avg_win = None
+            avg_loss = None
+            profit_factor = None
 
             if hasattr(strategy_result.analyzers, 'trades'):
                 trades_analysis = strategy_result.analyzers.trades.get_analysis()
@@ -591,15 +599,16 @@ class BacktraderStrategyPlugin(IStrategyPlugin):
                 if total_trades > 0:
                     win_rate = winning_trades / total_trades
 
-                avg_win = trades_analysis.get('won', {}).get('pnl', {}).get('average', 0.0) or 0.0
-                avg_loss = abs(trades_analysis.get('lost', {}).get('pnl', {}).get('average', 0.0) or 0.0)
+                avg_win = trades_analysis.get('won', {}).get('pnl', {}).get('average')
+                _al = trades_analysis.get('lost', {}).get('pnl', {}).get('average')
+                avg_loss = abs(_al) if _al is not None else None
 
-                if avg_loss > 0:
+                if avg_loss and avg_win is not None and losing_trades:
                     profit_factor = (avg_win * winning_trades) / (avg_loss * losing_trades)
 
             return TradingPerformanceMetrics(
                 total_return=total_return,
-                annual_return=total_return,  # 简化计算
+                annual_return=None,  # 无年化口径不冒充总收益
                 sharpe_ratio=sharpe_ratio,
                 max_drawdown=max_drawdown,
                 win_rate=win_rate,
@@ -617,11 +626,13 @@ class BacktraderStrategyPlugin(IStrategyPlugin):
         except Exception as e:
             logger.error(f"Backtrader性能计算失败: {e}")
             return TradingPerformanceMetrics(
-                total_return=0.0, annual_return=0.0, sharpe_ratio=0.0,
-                max_drawdown=0.0, win_rate=0.0, profit_factor=0.0,
-                total_trades=0, winning_trades=0, losing_trades=0,
-                avg_win=0.0, avg_loss=0.0,
-                start_date=context.start_date, end_date=context.end_date
+                total_return=None, annual_return=None, sharpe_ratio=None,
+                max_drawdown=None, win_rate=None, profit_factor=None,
+                total_trades=len(getattr(self, 'trade_history', []) or []),
+                winning_trades=0, losing_trades=0,
+                avg_win=None, avg_loss=None,
+                start_date=context.start_date, end_date=context.end_date,
+                metadata={'assessed': False, 'error': str(e)}
             )
 
     def cleanup(self) -> None:

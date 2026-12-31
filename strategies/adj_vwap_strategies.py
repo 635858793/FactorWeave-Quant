@@ -52,6 +52,82 @@ from core.strategy_extensions import (
 
 
 # 绩效口径: 胜率按已实现盈亏, 完整回测走统一引擎。
+import math as _math
+import copy as _copy
+
+def _signal_action(signal):
+    if signal.signal_type in (SignalType.BUY, getattr(SignalType, 'STRONG_BUY', None)):
+        return TradeAction.OPEN_LONG
+    if signal.signal_type in (SignalType.SELL, getattr(SignalType, 'STRONG_SELL', None), getattr(SignalType, 'CLOSE_LONG', None)):
+        return TradeAction.CLOSE_LONG
+    return None
+
+def _valid_trade_inputs(signal, context):
+    for v in (signal.price, signal.volume, context.commission_rate, context.slippage):
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or not _math.isfinite(v):
+            return False
+    return signal.price > 0 and signal.volume > 0 and context.commission_rate >= 0 and context.slippage >= 0
+
+def _rejected(signal, action, msg):
+    return TradeResult(trade_id=str(uuid.uuid4()), symbol=signal.symbol,
+                       action=action or TradeAction.ADJUST, quantity=0,
+                       price=signal.price if isinstance(signal.price,(int,float)) and _math.isfinite(signal.price) else 0,
+                       timestamp=signal.timestamp, commission=0,
+                       status=TradeStatus.REJECTED, error_message=msg)
+
+def _apply_position(plugin, trade_result):
+    if trade_result.status not in (TradeStatus.FILLED, TradeStatus.PARTIALLY_FILLED, TradeStatus.SIMULATED):
+        raise ValueError(f"非成交状态不得更新持仓: {trade_result.status}")
+    if any(isinstance(v, bool) or not isinstance(v, (int, float)) or not _math.isfinite(v)
+           for v in (trade_result.price, trade_result.quantity)) or trade_result.price <= 0 or trade_result.quantity <= 0:
+        raise ValueError("成交价格/数量非法")
+    _applied = getattr(plugin, '_applied_trade_ids', None)
+    if not isinstance(_applied, dict):
+        from collections import OrderedDict as _OD
+        _applied = plugin._applied_trade_ids = _OD(
+            (t, True) for t in (_applied or []))
+    if trade_result.trade_id in _applied:
+        raise ValueError("trade_id重复,拒绝重复更新持仓")
+    symbol = trade_result.symbol
+    # 先校验再建仓:失败平仓先建零持仓会毒化后续卖出信号(volume=0)
+    if trade_result.action not in (TradeAction.OPEN_LONG, TradeAction.CLOSE_LONG):
+        raise ValueError(f"不支持的持仓动作: {trade_result.action}")
+    position = plugin.positions.get(symbol)
+    if trade_result.action == TradeAction.CLOSE_LONG and (
+            position is None or trade_result.quantity > position.quantity):
+        raise ValueError("卖出数量超过持仓,拒绝超卖")
+    if position is None:
+        position = Position(symbol=symbol, quantity=0, avg_price=0,
+                            current_price=trade_result.price, market_value=0,
+                            unrealized_pnl=0, realized_pnl=0,
+                            timestamp=trade_result.timestamp)
+        plugin.positions[symbol] = position
+    if trade_result.action == TradeAction.OPEN_LONG:
+        total_cost = position.avg_price * position.quantity + trade_result.price * trade_result.quantity
+        total_quantity = position.quantity + trade_result.quantity
+        position.avg_price = total_cost / total_quantity if total_quantity > 0 else 0
+        position.quantity = total_quantity
+    elif trade_result.action == TradeAction.CLOSE_LONG:
+        if trade_result.quantity > position.quantity:
+            raise ValueError("卖出数量超过持仓,拒绝超卖")
+        position.realized_pnl += (trade_result.price - position.avg_price) * trade_result.quantity
+        position.quantity -= trade_result.quantity
+        if position.quantity == 0:
+            position.avg_price = 0
+    else:
+        raise ValueError(f"不支持的持仓动作: {trade_result.action}")
+    position.current_price = trade_result.price
+    position.market_value = position.quantity * position.current_price
+    position.unrealized_pnl = (position.current_price - position.avg_price) * position.quantity
+    position.timestamp = trade_result.timestamp
+    _applied[trade_result.trade_id] = True
+    while len(_applied) > 100000:
+        _applied.popitem(last=False)
+    _comm = getattr(trade_result, 'commission', 0) or 0
+    if isinstance(_comm, (int, float)) and not isinstance(_comm, bool) and _math.isfinite(_comm):
+        plugin._applied_commission_total = getattr(plugin, '_applied_commission_total', 0.0) + float(_comm)
+    return _copy.deepcopy(position)
+
 class AdjMomentumPlugin(IStrategyPlugin):
     """复权价格动量策略插件 - ✅ 完整实现（推荐使用）"""
 
@@ -61,6 +137,7 @@ class AdjMomentumPlugin(IStrategyPlugin):
         self.context = None
         self.positions = {}  # symbol -> Position
         self.trades = []  # 交易记录
+        self.last_signal_error = None
         logger.info("初始化复权价格动量策略插件")
 
     @property
@@ -114,19 +191,21 @@ class AdjMomentumPlugin(IStrategyPlugin):
 
     def initialize_strategy(self, context: StrategyContext, parameters: Dict[str, Any]) -> bool:
         """初始化策略"""
+        if getattr(self, '_disposed', False):
+            logger.error("插件已cleanup拒绝复活初始化")
+            return False
         try:
-            self.context = context
-            self.positions = {}
-            self.trades = []
-
-            # 设置原始策略参数
             lookback_period = parameters.get('lookback_period', 20)
             top_n = parameters.get('top_n', 10)
-
+            if (isinstance(lookback_period,bool) or not isinstance(lookback_period,int) or not (1<=lookback_period<=250)
+                    or isinstance(top_n,bool) or not isinstance(top_n,int) or not (1<=top_n<=50)):
+                logger.error(f"参数非法拒绝初始化: lookback={lookback_period!r} top_n={top_n!r}")
+                return False
             self.original_strategy.set_parameters(
-                lookback_period=lookback_period,
-                top_n=top_n
-            )
+                lookback_period=lookback_period, top_n=top_n)
+            self.context = context
+            self.positions = {}; self.trades = []
+            from collections import OrderedDict as _OD; self._applied_trade_ids = _OD(); self._applied_commission_total = 0.0; self._disposed = False
 
             logger.info(f"策略初始化成功: lookback_period={lookback_period}, top_n={top_n}")
             return True
@@ -137,12 +216,17 @@ class AdjMomentumPlugin(IStrategyPlugin):
 
     def generate_signals(self, market_data: StandardMarketData, context: StrategyContext) -> List[Signal]:
         """生成交易信号"""
+        if getattr(self, '_disposed', False):
+            self.last_signal_error = 'disposed'
+            return []
+        self.last_signal_error = None
         try:
             # 转换为DataFrame
             df = market_data.to_dataframe()
 
             # 无复权价不假设adj=close(除权跳空污染动量),fail-closed
             if 'adj_close' not in df.columns or df['adj_close'].isnull().all():
+                self.last_signal_error = 'missing_adj_close'
                 logger.warning(f"缺adj_close,不发信号: {market_data.symbol}")
                 return []
 
@@ -152,6 +236,7 @@ class AdjMomentumPlugin(IStrategyPlugin):
 
             # 验证数据
             if not self.original_strategy.validate_data(df):
+                self.last_signal_error = 'validate_data_failed'
                 logger.warning(f"数据验证失败: {market_data.symbol}")
                 return []
 
@@ -159,6 +244,7 @@ class AdjMomentumPlugin(IStrategyPlugin):
             momentum = self.original_strategy.calculate_momentum(df)
 
             if momentum.empty or len(momentum) == 0:
+                self.last_signal_error = 'momentum_empty'
                 logger.warning(f"动量计算失败: {market_data.symbol}")
                 return []
 
@@ -166,6 +252,11 @@ class AdjMomentumPlugin(IStrategyPlugin):
             latest_momentum = momentum.iloc[-1]
             latest_price = df['close'].iloc[-1]
             latest_time = df.index[-1]
+            import math as _math
+            if not (_math.isfinite(float(latest_momentum)) and _math.isfinite(float(latest_price)) and float(latest_price) > 0):
+                self.last_signal_error = 'non_finite_momentum_or_price'
+                logger.warning(f"动量/价格非有限,不发信号: {market_data.symbol}")
+                return []
 
             signals = []
 
@@ -204,6 +295,7 @@ class AdjMomentumPlugin(IStrategyPlugin):
             return signals
 
         except Exception as e:
+            self.last_signal_error = str(e)
             logger.error(f"生成信号失败: {e}")
             import traceback
             logger.error(traceback.format_exc())
@@ -211,19 +303,42 @@ class AdjMomentumPlugin(IStrategyPlugin):
 
     def execute_trade(self, signal: Signal, context: StrategyContext) -> TradeResult:
         """执行交易"""
+        _action = _signal_action(signal)
         try:
+            if _action is None:
+                return _rejected(signal, None, f"信号类型不执行: {signal.signal_type}")
+            if getattr(self, '_disposed', False):
+                return _rejected(signal, _action, "插件已cleanup拒绝复活")
+            if not _valid_trade_inputs(signal, context):
+                return _rejected(signal, _action, "价格/数量/费率/滑点非法")
+            if _action == TradeAction.CLOSE_LONG:
+                _pos = self.positions.get(signal.symbol)
+                if _pos is None or signal.volume > _pos.quantity:
+                    return _rejected(signal, _action, "卖出超过持仓拒绝模拟成交")
+            if _action == TradeAction.OPEN_LONG:
+                _cap = getattr(context, 'initial_capital', None)
+                if _cap is not None and (isinstance(_cap,bool) or not isinstance(_cap,(int,float)) or not _math.isfinite(_cap) or _cap <= 0):
+                    return _rejected(signal, _action, "初始资金非法(NaN/非正)拒绝模拟成交")
+                if _cap is not None:
+                    _committed = 0.0
+                    for _t in getattr(self, 'trades', []):
+                        if getattr(_t, 'status', None) == TradeStatus.SIMULATED:
+                            _amt = _t.price * _t.quantity + (_t.commission or 0)
+                            _committed += _amt if _t.action == TradeAction.OPEN_LONG else -_amt
+                    _new_cost = signal.price * (1 + context.slippage) * signal.volume * (1 + context.commission_rate)
+                    if _committed + _new_cost > _cap:
+                        return _rejected(signal, _action, "累计占用超过初始资金拒绝模拟成交")
             trade_id = str(uuid.uuid4())
-
-            # 模拟交易执行
             commission = signal.price * signal.volume * context.commission_rate
             slippage = signal.price * context.slippage
-
-            actual_price = signal.price + slippage if signal.signal_type == SignalType.BUY else signal.price - slippage
+            actual_price = signal.price + slippage if _action == TradeAction.OPEN_LONG else signal.price - slippage
+            if actual_price <= 0:
+                return _rejected(signal, _action, "滑点后价格非正")
 
             trade_result = TradeResult(
                 trade_id=trade_id,
                 symbol=signal.symbol,
-                action=TradeAction.BUY if signal.signal_type == SignalType.BUY else TradeAction.SELL,
+                action=_action,
                 quantity=signal.volume,
                 price=actual_price,
                 timestamp=signal.timestamp,
@@ -231,75 +346,21 @@ class AdjMomentumPlugin(IStrategyPlugin):
                 status=TradeStatus.SIMULATED
             )
 
-            self.trades.append(trade_result)
+            import copy as _copy
+            self.trades.append(_copy.deepcopy(trade_result))
             logger.info(f"交易执行: {trade_result}")
 
             return trade_result
 
         except Exception as e:
             logger.error(f"交易执行失败: {e}")
-            return TradeResult(
-                trade_id=str(uuid.uuid4()),
-                symbol=signal.symbol,
-                action=TradeAction.BUY if signal.signal_type == SignalType.BUY else TradeAction.SELL,
-                quantity=0,
-                price=signal.price,
-                timestamp=signal.timestamp,
-                commission=0,
-                status=TradeStatus.REJECTED,
-                error_message=str(e)
-            )
+            return _rejected(signal, _action, str(e))
 
     def update_position(self, trade_result: TradeResult, context: StrategyContext) -> Position:
-        """更新持仓"""
-        try:
-            symbol = trade_result.symbol
-
-            # 获取或创建持仓
-            if symbol not in self.positions:
-                self.positions[symbol] = Position(
-                    symbol=symbol,
-                    quantity=0,
-                    avg_price=0,
-                    current_price=trade_result.price,
-                    market_value=0,
-                    unrealized_pnl=0,
-                    realized_pnl=0,
-                    timestamp=trade_result.timestamp
-                )
-
-            position = self.positions[symbol]
-
-            # 更新持仓
-            if trade_result.action == TradeAction.BUY:
-                # 买入：增加持仓
-                total_cost = position.avg_price * position.quantity + trade_result.price * trade_result.quantity
-                total_quantity = position.quantity + trade_result.quantity
-                position.avg_price = total_cost / total_quantity if total_quantity > 0 else 0
-                position.quantity = total_quantity
-
-            elif trade_result.action == TradeAction.SELL:
-                # 卖出：减少持仓
-                position.quantity -= trade_result.quantity
-                if position.quantity <= 0:
-                    # 完全平仓
-                    position.realized_pnl += (trade_result.price - position.avg_price) * trade_result.quantity
-                    position.quantity = 0
-                    position.avg_price = 0
-
-            # 更新市值和未实现盈亏
-            position.current_price = trade_result.price
-            position.market_value = position.quantity * position.current_price
-            position.unrealized_pnl = (position.current_price - position.avg_price) * position.quantity
-            position.timestamp = trade_result.timestamp
-
-            logger.info(f"持仓更新: {position}")
-
-            return position
-
-        except Exception as e:
-            logger.error(f"更新持仓失败: {e}")
-            return self.positions.get(trade_result.symbol, None)
+        """更新持仓:失败抛错,不返旧持仓冒充成功"""
+        if getattr(self, '_disposed', False):
+            raise RuntimeError('策略已cleanup,拒绝重建持仓复活')
+        return _apply_position(self, trade_result)
 
     def calculate_performance(self, context: StrategyContext) -> TradingPerformanceMetrics:
         """计算策略性能"""
@@ -322,12 +383,15 @@ class AdjMomentumPlugin(IStrategyPlugin):
                 )
 
             # 计算总收益
-            total_pnl = sum(pos.realized_pnl + pos.unrealized_pnl for pos in self.positions.values())
-            total_return = total_pnl / context.initial_capital
+            total_pnl = sum(pos.realized_pnl + pos.unrealized_pnl for pos in self.positions.values()) - getattr(self, '_applied_commission_total', 0.0)
+            _cap = context.initial_capital
+            if isinstance(_cap,bool) or not isinstance(_cap,(int,float)) or not _math.isfinite(_cap) or _cap <= 0:
+                raise ValueError(f"initial_capital非法: {_cap!r}")
+            total_return = total_pnl / _cap
 
             # 计算年化收益
             days = (context.end_date - context.start_date).days
-            annual_return = ((1 + total_return) ** (365 / days) - 1) if days > 0 and total_return > -1 else 0
+            annual_return = ((1 + total_return) ** (365 / days) - 1) if days > 0 and total_return == total_return and total_return > -1 else None  # 爆仓/NaN年化未评估不掩盖
 
             # 胜率按已实现盈亏持仓计 (买入即胜是假胜率, 已删)
             _realized = [pos.realized_pnl for pos in self.positions.values()
@@ -343,7 +407,7 @@ class AdjMomentumPlugin(IStrategyPlugin):
             avg_loss = sum(losing_pnls) / len(losing_pnls) if losing_pnls else None
 
             # 盈亏比
-            profit_factor = abs(avg_win / avg_loss) if avg_win is not None and avg_loss else None
+            profit_factor = (sum(winning_pnls) / abs(sum(losing_pnls))) if winning_pnls and losing_pnls else None
 
             metrics = TradingPerformanceMetrics(
                 total_return=total_return,
@@ -368,13 +432,13 @@ class AdjMomentumPlugin(IStrategyPlugin):
         except Exception as e:
             logger.error(f"性能计算失败: {e}")
             return TradingPerformanceMetrics(
-                total_return=0.0,
-                annual_return=0.0,
+                total_return=None,  # 异常未评估不冒充零收益
+                annual_return=None,
                 sharpe_ratio=None,
                 max_drawdown=None,
                 win_rate=None,
                 profit_factor=None,
-                total_trades=0,
+                total_trades=len(getattr(self,'trades',[])),
                 winning_trades=0,
                 losing_trades=0,
                 avg_win=None,
@@ -386,8 +450,8 @@ class AdjMomentumPlugin(IStrategyPlugin):
     def cleanup(self) -> None:
         """清理资源"""
         logger.info("清理策略资源")
-        self.positions.clear()
-        self.trades.clear()
+        self.positions.clear(); self.trades.clear()
+        from collections import OrderedDict as _OD; self._applied_trade_ids = _OD(); self._applied_commission_total = 0.0; self._disposed = True
 
     def _is_winning_trade(self, trade: TradeResult) -> bool:
         """单笔成交无已平仓盈亏字段, 不可判胜负 (假胜率已删)"""
@@ -407,7 +471,6 @@ class AdjMomentumPlugin(IStrategyPlugin):
         return None
 
 
-# 绩效口径: 胜率按已实现盈亏, 完整回测走统一引擎。
 class VWAPReversionPlugin(IStrategyPlugin):
     """VWAP均值回归策略插件"""
 
@@ -418,6 +481,7 @@ class VWAPReversionPlugin(IStrategyPlugin):
         self.positions = {}
         self.trades = []
         self.position_day_count = 0
+        self.last_signal_error = None
         logger.info("初始化VWAP均值回归策略插件")
 
     @property
@@ -480,23 +544,27 @@ class VWAPReversionPlugin(IStrategyPlugin):
 
     def initialize_strategy(self, context: StrategyContext, parameters: Dict[str, Any]) -> bool:
         """初始化策略"""
+        if getattr(self, '_disposed', False):
+            logger.error("插件已cleanup拒绝复活初始化")
+            return False
         try:
-            self.context = context
-            self.positions = {}
-            self.trades = []
-            self.position_day_count = 0
-
-            # 设置原始策略参数
             deviation_threshold = parameters.get('deviation_threshold', 0.02)
             hold_period = parameters.get('hold_period', 3)
             min_turnover_rate = parameters.get('min_turnover_rate', 0.5)
-
+            import math as _m
+            if (isinstance(deviation_threshold,bool) or not isinstance(deviation_threshold,(int,float))
+                    or not _m.isfinite(deviation_threshold) or not (0<deviation_threshold<=1)
+                    or isinstance(hold_period,bool) or not isinstance(hold_period,int) or not (1<=hold_period<=20)
+                    or isinstance(min_turnover_rate,bool) or not isinstance(min_turnover_rate,(int,float))
+                    or not _m.isfinite(min_turnover_rate) or not (0.1<=min_turnover_rate<=10)):
+                logger.error("参数非法拒绝初始化")
+                return False
             self.original_strategy.set_parameters(
-                deviation_threshold=deviation_threshold,
-                hold_period=hold_period,
-                use_turnover_filter=True,
-                min_turnover_rate=min_turnover_rate
-            )
+                deviation_threshold=deviation_threshold, hold_period=hold_period,
+                use_turnover_filter=True, min_turnover_rate=min_turnover_rate)
+            self.context = context
+            self.positions = {}; self.trades = []; self.position_day_count = 0
+            from collections import OrderedDict as _OD; self._applied_trade_ids = _OD(); self._applied_commission_total = 0.0; self._disposed = False
 
             logger.info(f"策略初始化成功: deviation={deviation_threshold:.1%}, " +
                         f"hold_period={hold_period}, min_turnover={min_turnover_rate}%")
@@ -508,6 +576,10 @@ class VWAPReversionPlugin(IStrategyPlugin):
 
     def generate_signals(self, market_data: StandardMarketData, context: StrategyContext) -> List[Signal]:
         """生成交易信号"""
+        if getattr(self, '_disposed', False):
+            self.last_signal_error = 'disposed'
+            return []
+        self.last_signal_error = None
         try:
             # 转换为DataFrame
             df = market_data.to_dataframe()
@@ -517,13 +589,16 @@ class VWAPReversionPlugin(IStrategyPlugin):
                 if 'amount' in df.columns and 'volume' in df.columns:
                     df['vwap'] = df['amount'] / df['volume'].replace(0, pd.NA)
                 else:
+                    self.last_signal_error = 'missing_vwap'
                     logger.warning(f"缺vwap且无amount/volume,不发信号: {market_data.symbol}")
                     return []
             # 无换手率不假设流动性充足,fail-closed
             if 'turnover_rate' not in df.columns:
+                self.last_signal_error = 'missing_turnover_rate'
                 logger.warning(f"缺turnover_rate,不发信号: {market_data.symbol}")
                 return []
             if 'high' not in df.columns or 'low' not in df.columns:
+                self.last_signal_error = 'missing_high_low'
                 logger.warning(f"缺high/low,不编造OHLC: {market_data.symbol}")
                 return []
 
@@ -533,6 +608,7 @@ class VWAPReversionPlugin(IStrategyPlugin):
 
             # 验证数据
             if not self.original_strategy.validate_vwap_data(df):
+                self.last_signal_error = 'validate_vwap_data_failed'
                 logger.warning(f"VWAP数据验证失败: {market_data.symbol}")
                 return []
 
@@ -540,16 +616,23 @@ class VWAPReversionPlugin(IStrategyPlugin):
             deviation = self.original_strategy.calculate_vwap_deviation(df)
 
             if deviation.empty:
+                self.last_signal_error = 'deviation_empty'
                 logger.warning(f"偏离度计算失败: {market_data.symbol}")
                 return []
 
             # 同bar防护: 用上一根已收盘偏离生成信号, 最新根价格执行
             if len(deviation) < 2:
+                self.last_signal_error = 'insufficient_bars'
                 return []
             latest_deviation = deviation.iloc[-2]
             latest_price = df['close'].iloc[-1]
             latest_time = df.index[-1]
             latest_turnover_rate = df['turnover_rate'].iloc[-2]
+            import math as _math
+            if not (_math.isfinite(float(latest_deviation)) and _math.isfinite(float(latest_price)) and float(latest_price) > 0 and _math.isfinite(float(latest_turnover_rate))):
+                self.last_signal_error = 'non_finite_deviation_or_price'
+                logger.warning(f"偏离/价格/换手非有限,不发信号: {market_data.symbol}")
+                return []
 
             # 流动性检查
             if latest_turnover_rate < self.original_strategy.min_turnover_rate:
@@ -593,6 +676,7 @@ class VWAPReversionPlugin(IStrategyPlugin):
             return signals
 
         except Exception as e:
+            self.last_signal_error = str(e)
             logger.error(f"生成信号失败: {e}")
             import traceback
             logger.error(traceback.format_exc())
@@ -600,16 +684,42 @@ class VWAPReversionPlugin(IStrategyPlugin):
 
     def execute_trade(self, signal: Signal, context: StrategyContext) -> TradeResult:
         """执行交易（复用AdjMomentumPlugin的实现）"""
+        _action = _signal_action(signal)
         try:
+            if _action is None:
+                return _rejected(signal, None, f"信号类型不执行: {signal.signal_type}")
+            if getattr(self, '_disposed', False):
+                return _rejected(signal, _action, "插件已cleanup拒绝复活")
+            if not _valid_trade_inputs(signal, context):
+                return _rejected(signal, _action, "价格/数量/费率/滑点非法")
+            if _action == TradeAction.CLOSE_LONG:
+                _pos = self.positions.get(signal.symbol)
+                if _pos is None or signal.volume > _pos.quantity:
+                    return _rejected(signal, _action, "卖出超过持仓拒绝模拟成交")
+            if _action == TradeAction.OPEN_LONG:
+                _cap = getattr(context, 'initial_capital', None)
+                if _cap is not None and (isinstance(_cap,bool) or not isinstance(_cap,(int,float)) or not _math.isfinite(_cap) or _cap <= 0):
+                    return _rejected(signal, _action, "初始资金非法(NaN/非正)拒绝模拟成交")
+                if _cap is not None:
+                    _committed = 0.0
+                    for _t in getattr(self, 'trades', []):
+                        if getattr(_t, 'status', None) == TradeStatus.SIMULATED:
+                            _amt = _t.price * _t.quantity + (_t.commission or 0)
+                            _committed += _amt if _t.action == TradeAction.OPEN_LONG else -_amt
+                    _new_cost = signal.price * (1 + context.slippage) * signal.volume * (1 + context.commission_rate)
+                    if _committed + _new_cost > _cap:
+                        return _rejected(signal, _action, "累计占用超过初始资金拒绝模拟成交")
             trade_id = str(uuid.uuid4())
             commission = signal.price * signal.volume * context.commission_rate
             slippage = signal.price * context.slippage
-            actual_price = signal.price + slippage if signal.signal_type == SignalType.BUY else signal.price - slippage
+            actual_price = signal.price + slippage if _action == TradeAction.OPEN_LONG else signal.price - slippage
+            if actual_price <= 0:
+                return _rejected(signal, _action, "滑点后价格非正")
 
             trade_result = TradeResult(
                 trade_id=trade_id,
                 symbol=signal.symbol,
-                action=TradeAction.BUY if signal.signal_type == SignalType.BUY else TradeAction.SELL,
+                action=_action,
                 quantity=signal.volume,
                 price=actual_price,
                 timestamp=signal.timestamp,
@@ -617,68 +727,20 @@ class VWAPReversionPlugin(IStrategyPlugin):
                 status=TradeStatus.SIMULATED
             )
 
-            self.trades.append(trade_result)
+            import copy as _copy
+            self.trades.append(_copy.deepcopy(trade_result))
             logger.info(f"交易执行: {trade_result}")
             return trade_result
 
         except Exception as e:
             logger.error(f"交易执行失败: {e}")
-            return TradeResult(
-                trade_id=str(uuid.uuid4()),
-                symbol=signal.symbol,
-                action=TradeAction.BUY if signal.signal_type == SignalType.BUY else TradeAction.SELL,
-                quantity=0,
-                price=signal.price,
-                timestamp=signal.timestamp,
-                commission=0,
-                status=TradeStatus.REJECTED,
-                error_message=str(e)
-            )
+            return _rejected(signal, _action, str(e))
 
     def update_position(self, trade_result: TradeResult, context: StrategyContext) -> Position:
-        """更新持仓（复用AdjMomentumPlugin的实现）"""
-        # 与AdjMomentumPlugin相同的逻辑
-        try:
-            symbol = trade_result.symbol
-
-            if symbol not in self.positions:
-                self.positions[symbol] = Position(
-                    symbol=symbol,
-                    quantity=0,
-                    avg_price=0,
-                    current_price=trade_result.price,
-                    market_value=0,
-                    unrealized_pnl=0,
-                    realized_pnl=0,
-                    timestamp=trade_result.timestamp
-                )
-
-            position = self.positions[symbol]
-
-            if trade_result.action == TradeAction.BUY:
-                total_cost = position.avg_price * position.quantity + trade_result.price * trade_result.quantity
-                total_quantity = position.quantity + trade_result.quantity
-                position.avg_price = total_cost / total_quantity if total_quantity > 0 else 0
-                position.quantity = total_quantity
-
-            elif trade_result.action == TradeAction.SELL:
-                position.quantity -= trade_result.quantity
-                if position.quantity <= 0:
-                    position.realized_pnl += (trade_result.price - position.avg_price) * trade_result.quantity
-                    position.quantity = 0
-                    position.avg_price = 0
-
-            position.current_price = trade_result.price
-            position.market_value = position.quantity * position.current_price
-            position.unrealized_pnl = (position.current_price - position.avg_price) * position.quantity
-            position.timestamp = trade_result.timestamp
-
-            logger.info(f"持仓更新: {position}")
-            return position
-
-        except Exception as e:
-            logger.error(f"更新持仓失败: {e}")
-            return self.positions.get(trade_result.symbol, None)
+        """更新持仓:失败抛错,不返旧持仓冒充成功"""
+        if getattr(self, '_disposed', False):
+            raise RuntimeError('策略已cleanup,拒绝重建持仓复活')
+        return _apply_position(self, trade_result)
 
     def calculate_performance(self, context: StrategyContext) -> TradingPerformanceMetrics:
         """计算策略性能（复用AdjMomentumPlugin的实现）"""
@@ -701,11 +763,14 @@ class VWAPReversionPlugin(IStrategyPlugin):
                     end_date=context.end_date
                 )
 
-            total_pnl = sum(pos.realized_pnl + pos.unrealized_pnl for pos in self.positions.values())
-            total_return = total_pnl / context.initial_capital
+            total_pnl = sum(pos.realized_pnl + pos.unrealized_pnl for pos in self.positions.values()) - getattr(self, '_applied_commission_total', 0.0)
+            _cap = context.initial_capital
+            if isinstance(_cap,bool) or not isinstance(_cap,(int,float)) or not _math.isfinite(_cap) or _cap <= 0:
+                raise ValueError(f"initial_capital非法: {_cap!r}")
+            total_return = total_pnl / _cap
 
             days = (context.end_date - context.start_date).days
-            annual_return = ((1 + total_return) ** (365 / days) - 1) if days > 0 and total_return > -1 else 0
+            annual_return = ((1 + total_return) ** (365 / days) - 1) if days > 0 and total_return == total_return and total_return > -1 else None  # 爆仓/NaN年化未评估不掩盖
 
             _realized = [pos.realized_pnl for pos in self.positions.values()
                          if pos.realized_pnl != 0]
@@ -736,13 +801,13 @@ class VWAPReversionPlugin(IStrategyPlugin):
         except Exception as e:
             logger.error(f"性能计算失败: {e}")
             return TradingPerformanceMetrics(
-                total_return=0.0,
-                annual_return=0.0,
+                total_return=None,  # 异常未评估不冒充零收益
+                annual_return=None,
                 sharpe_ratio=None,
                 max_drawdown=None,
                 win_rate=None,
                 profit_factor=None,
-                total_trades=0,
+                total_trades=len(getattr(self,'trades',[])),
                 winning_trades=0,
                 losing_trades=0,
                 avg_win=None,
@@ -754,8 +819,8 @@ class VWAPReversionPlugin(IStrategyPlugin):
     def cleanup(self) -> None:
         """清理资源"""
         logger.info("清理策略资源")
-        self.positions.clear()
-        self.trades.clear()
+        self.positions.clear(); self.trades.clear()
+        from collections import OrderedDict as _OD; self._applied_trade_ids = _OD(); self._applied_commission_total = 0.0; self._disposed = True
 
 
 # 使用示例
