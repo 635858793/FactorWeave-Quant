@@ -7,6 +7,7 @@ VIX恐慌指数插件
 """
 
 import numpy as np
+import math
 import os
 from datetime import datetime, timedelta
 from typing import Dict, Any, List, Optional
@@ -454,9 +455,9 @@ class VIXSentimentPlugin(BaseSentimentPlugin, ConfigurablePlugin):
                         current_price = meta.get('regularMarketPrice')
                         previous_close = meta.get('previousClose')
 
-                        if current_price:
+                        if isinstance(current_price,(int,float)) and not isinstance(current_price,bool) and current_price==current_price and abs(current_price)!=float('inf') and current_price>0:
                             vix_value = float(current_price)
-                            change = float(current_price - previous_close) if previous_close else 0.0
+                            change = float(current_price - previous_close) if isinstance(previous_close,(int,float)) and previous_close==previous_close and abs(previous_close)!=float('inf') else None  # 缺失/NaN不补0
 
                             # 基础VIX指标
                             vix_sentiment = self._convert_vix_to_sentiment(vix_value)
@@ -467,16 +468,19 @@ class VIXSentimentPlugin(BaseSentimentPlugin, ConfigurablePlugin):
                                 indicator_name="市场恐慌指数",
                                 value=round(vix_sentiment, 2),
                                 status=vix_status,
-                                change=round(change, 2),
+                                change=(round(change, 2) if change is not None else None),
                                 signal=vix_signal,
                                 suggestion=f"VIX当前{vix_value:.2f}，市场情绪{vix_status}",
-                                timestamp=datetime.now(),
+                                timestamp=(datetime.fromtimestamp(meta['regularMarketTime'])
+                                           if meta.get('regularMarketTime') else datetime.fromtimestamp(0)),  # 缺源时间标epoch陈旧,不盖now冒充新鲜
                                 source="VIX-Yahoo",
-                                score=0.95,
+                                score=0.95,  # 未校准规则权重,非置信概率
                                 metadata={
                                     'raw_vix': vix_value,
                                     'previous_close': previous_close,
-                                    'data_source': 'Yahoo Finance'
+                                    'data_source': 'Yahoo Finance',
+                                    'score_basis': 'uncalibrated_rule_weight',
+                                    'timestamp_basis': 'regularMarketTime' if meta.get('regularMarketTime') else 'received_at_unknown_source_time',
                                 }
                             )
                             sentiment_data.append(main_indicator)
@@ -548,7 +552,7 @@ class VIXSentimentPlugin(BaseSentimentPlugin, ConfigurablePlugin):
 
                         if price:
                             vix_value = float(price)
-                            change_value = float(change) if change else 0.0
+                            change_value = float(change) if change else None
 
                             # 基础VIX指标
                             vix_sentiment = self._convert_vix_to_sentiment(vix_value)
@@ -559,15 +563,17 @@ class VIXSentimentPlugin(BaseSentimentPlugin, ConfigurablePlugin):
                                 indicator_name="市场恐慌指数",
                                 value=round(vix_sentiment, 2),
                                 status=vix_status,
-                                change=round(change_value, 2),
+                                change=(round(change_value, 2) if change_value is not None else None),
                                 signal=vix_signal,
                                 suggestion=f"VIX当前{vix_value:.2f}，市场情绪{vix_status}",
                                 timestamp=datetime.now(),
                                 source="VIX-AlphaVantage",
-                                score=0.90,
+                                score=0.90,  # 未校准规则权重,非置信概率
                                 metadata={
                                     'raw_vix': vix_value,
-                                    'data_source': 'AlphaVantage'
+                                    'data_source': 'AlphaVantage',
+                                    'score_basis': 'uncalibrated_rule_weight',
+                                    'timestamp_basis': 'received_at_unknown_source_time',
                                 }
                             )
                             sentiment_data.append(main_indicator)
@@ -634,8 +640,10 @@ class VIXSentimentPlugin(BaseSentimentPlugin, ConfigurablePlugin):
             return "现金为王"
 
     def _convert_vix_to_sentiment(self, vix_value: float) -> float:
-        """将VIX值转换为情绪分数"""
-        invert_sentiment = self.get_config("invert_sentiment", True)
+        """将VIX值转换为情绪分数(NaN/非正拒绝,不clamp满分)"""
+        if not isinstance(vix_value,(int,float)) or isinstance(vix_value,bool) or vix_value!=vix_value or abs(vix_value)==float('inf') or vix_value<=0:
+            raise ValueError(f"VIX值无效: {vix_value!r}")
+        invert_sentiment = __import__('core.bool_parsing', fromlist=['strict_bool']).strict_bool(self.get_config("invert_sentiment", True))  # 字符串'false'不反转
         sentiment_scale = self.get_config("sentiment_scale", "logarithmic")
 
         if sentiment_scale == "logarithmic":
@@ -734,7 +742,7 @@ class VIXSentimentPlugin(BaseSentimentPlugin, ConfigurablePlugin):
         else:
             return None  # 零权重无数据不补中性50
 
-        return max(0.0, min(100.0, round(composite_score, 2)))
+        return max(0.0, min(100.0, round(composite_score, 2))) if math.isfinite(composite_score) else None
 
 # 插件工厂函数
 def create_vix_sentiment_plugin() -> VIXSentimentPlugin:

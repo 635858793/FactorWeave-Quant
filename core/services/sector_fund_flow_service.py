@@ -202,8 +202,7 @@ class SectorFundFlowService(QObject):
                 if _cached is not None and not _cached.empty:
                     logger.info(f"📦 使用缓存的板块资金流排行数据: {indicator}")
                     _cached = _cached.copy()
-                    _cached.attrs['status'] = 'ok'
-                    _cached.attrs['source'] = 'cache'
+                    _cached.attrs.setdefault('status','ok'); _cached.attrs['source']='cache'
                     return _cached
 
             logger.info(f"获取板块资金流排行数据: {indicator}")
@@ -215,8 +214,8 @@ class SectorFundFlowService(QObject):
                 # 数据标准化处理
                 df = self._standardize_sector_flow_data(df)
 
-                # 更新缓存
-                self._update_cache(cache_key, df)
+                if df.attrs.get('status') not in ('degraded','error') and not df.attrs.get('partial'):
+                    self._update_cache(cache_key, df)
 
                 logger.info(f"板块资金流排行数据获取成功: {len(df)} 条记录")
                 self.data_updated.emit({'type': 'sector_flow_rank', 'data': df})
@@ -877,11 +876,12 @@ class SectorFundFlowService(QObject):
             'not_implemented': ['sector_flow_history', 'concept_flow_history'],
         }
 
-    def _real_cache_size(self) -> int:
+    def _real_cache_size(self):
+        # 查询失败返None(未知),不冒充空缓存0
         if not self.config.enable_cache or self._unified_cache is None:
             return 0
         try:
             keys = self._unified_cache.get_namespace_keys(self._cache_namespace)
             return len(keys or [])
         except Exception:
-            return 0
+            return None

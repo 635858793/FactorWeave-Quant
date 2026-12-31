@@ -118,13 +118,19 @@ class RealtimeWriteConfigPanel(QGroupBox):
 
     def set_config(self, config: Dict[str, Any]):
         """设置配置"""
+        from core.bool_parsing import strict_bool as _sb
+        _vals=(int(config.get('batch_size',100)),int(config.get('concurrency',4)),int(config.get('timeout',300)),
+               _sb(config.get('enable_memory_monitor',True),True),_sb(config.get('enable_performance_monitor',True),True),_sb(config.get('enable_quality_monitor',True),True),config.get('write_strategy'))
         with self.config_lock:
-            self.batch_size_spinbox.setValue(config.get('batch_size', 100))
-            self.concurrency_spinbox.setValue(config.get('concurrency', 4))
-            self.timeout_spinbox.setValue(config.get('timeout', 300))
-            self.enable_memory_monitor.setChecked(config.get('enable_memory_monitor', True))
-            self.enable_performance_monitor.setChecked(config.get('enable_performance_monitor', True))
-            self.enable_quality_monitor.setChecked(config.get('enable_quality_monitor', True))
+            _ws=[self.batch_size_spinbox,self.concurrency_spinbox,self.timeout_spinbox,self.enable_memory_monitor,self.enable_performance_monitor,self.enable_quality_monitor,self.write_strategy_combo]
+            for w in _ws: w.blockSignals(True)
+            try:
+                self.batch_size_spinbox.setValue(_vals[0]); self.concurrency_spinbox.setValue(_vals[1]); self.timeout_spinbox.setValue(_vals[2])
+                self.enable_memory_monitor.setChecked(_vals[3]); self.enable_performance_monitor.setChecked(_vals[4]); self.enable_quality_monitor.setChecked(_vals[5])
+                if _vals[6] and self.write_strategy_combo.findText(str(_vals[6]))>=0: self.write_strategy_combo.setCurrentText(str(_vals[6]))
+            finally:
+                for w in _ws: w.blockSignals(False)
+        self.on_config_changed()
 
 
 class RealtimeWriteControlPanel(QGroupBox):
@@ -189,11 +195,13 @@ class RealtimeWriteControlPanel(QGroupBox):
     def set_paused(self, is_paused: bool):
         """设置暂停状态"""
         self.pause_btn.setEnabled(not is_paused and self.is_running)
-        self.resume_btn.setEnabled(is_paused)
-
-        if is_paused:
-            self.stats_label.setText("已暂停")
-            self.stats_label.setStyleSheet("color: orange; font-weight: bold;")
+        self.resume_btn.setEnabled(is_paused and self.is_running)
+        if is_paused and self.is_running:
+            self.stats_label.setText("已暂停"); self.stats_label.setStyleSheet("color: orange; font-weight: bold;")
+        elif self.is_running:
+            self.stats_label.setText("运行中"); self.stats_label.setStyleSheet("color: blue; font-weight: bold;")
+        else:
+            self.stats_label.setText("已停止"); self.stats_label.setStyleSheet("color: gray; font-weight: bold;")
 
     def update_stats(self, stats: Dict[str, Any]):
         """更新统计信息"""
@@ -930,7 +938,7 @@ class RealtimeWriteMonitoringWidget(QWidget):
             self.pool_status_label.setText(display_text)
 
             # 同步UI默认值（仅在首次或变更时）
-            if max_size and self.pool_size_spin.value() != max_size:
+            if max_size and not self.pool_size_spin.hasFocus() and self.pool_size_spin.value() != max_size:
                 self.pool_size_spin.setValue(max_size)
 
             # 修复：加载数据库连接池大小配置和使用统计

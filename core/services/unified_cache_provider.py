@@ -86,8 +86,10 @@ class UnifiedCacheProvider:
         Returns:
             SmartDataCacheAdapter实例
         """
-        cache_key = f"smart_cache:{namespace}"
+        cache_key = f"smart_cache:{namespace}:{sorted(kwargs.items())!r}"
         
+        if cache_key not in self._adapters and len(self._adapters) >= 256:
+            raise RuntimeError("缓存适配器数超上限256,拒绝新命名空间")
         if cache_key not in self._adapters:
             self._adapters[cache_key] = create_smart_cache_adapter(
                 self.get_cache_service(),
@@ -109,8 +111,10 @@ class UnifiedCacheProvider:
         Returns:
             StrategyCacheAdapter实例
         """
-        cache_key = f"strategy_cache:{namespace}"
+        cache_key = f"strategy_cache:{namespace}:{sorted(kwargs.items())!r}"
         
+        if cache_key not in self._adapters and len(self._adapters) >= 256:
+            raise RuntimeError("缓存适配器数超上限256,拒绝新命名空间")
         if cache_key not in self._adapters:
             self._adapters[cache_key] = create_strategy_cache_adapter(
                 self.get_cache_service(),
@@ -132,8 +136,10 @@ class UnifiedCacheProvider:
         Returns:
             AsyncIOManagerAdapter实例
         """
-        cache_key = f"async_io:{namespace}"
+        cache_key = f"async_io:{namespace}:{sorted(kwargs.items())!r}"
         
+        if cache_key not in self._adapters and len(self._adapters) >= 256:
+            raise RuntimeError("缓存适配器数超上限256,拒绝新命名空间")
         if cache_key not in self._adapters:
             self._adapters[cache_key] = create_async_io_adapter(
                 self.get_cache_service(),

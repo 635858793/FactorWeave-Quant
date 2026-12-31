@@ -118,6 +118,8 @@ class EnhancedModelEvaluator:
                 model_type, prediction_results, actual_results
             )
             
+            if task_type not in ('classification','regression'):
+                raise ValueError(f'未知task_type拒绝静默按回归: {task_type}')
             # 增强评估
             if task_type == 'classification':
                 enhanced_metrics = self._evaluate_classification(
@@ -155,7 +157,8 @@ class EnhancedModelEvaluator:
             classification_metrics = {}
             
             # 混淆矩阵
-            cm = confusion_matrix(y_true, y_pred)
+            cm = confusion_matrix(y_true, y_pred, labels=[0,1])
+            if cm.shape!=(2,2): raise ValueError(f'分类标签非二分类: {cm.shape}')
             tn, fp, fn, tp = cm.ravel()
             
             # 计算分类指标
@@ -166,10 +169,10 @@ class EnhancedModelEvaluator:
             classification_metrics['false_negative'] = int(fn)
             
             # 特异性和敏感度
-            specificity = tn / (tn + fp) if (tn + fp) > 0 else 0.0
-            sensitivity = tp / (tp + fn) if (tp + fn) > 0 else 0.0
-            classification_metrics['specificity'] = float(specificity)
-            classification_metrics['sensitivity'] = float(sensitivity)
+            specificity = tn / (tn + fp) if (tn + fp) > 0 else None
+            sensitivity = tp / (tp + fn) if (tp + fn) > 0 else None
+            classification_metrics['specificity'] = float(specificity) if specificity is not None else None
+            classification_metrics['sensitivity'] = float(sensitivity) if sensitivity is not None else None
             
             # 平衡准确率
             balanced_acc = balanced_accuracy_score(y_true, y_pred)
@@ -241,11 +244,7 @@ class EnhancedModelEvaluator:
             r2 = r2_score(y_true, y_pred)
             regression_metrics['r2_score'] = float(r2)
             
-            # 调整R²分数
-            n = len(y_true)
-            p = 1  # 假设只有一个特征
-            adjusted_r2 = 1 - (1 - r2) * (n - 1) / (n - p - 1) if n > p + 1 else r2
-            regression_metrics['adjusted_r2_score'] = float(adjusted_r2)
+            regression_metrics['adjusted_r2_score'] = None  # 特征数未知不硬编码p=1编造
             
             # 均方根误差
             mse = mean_squared_error(y_true, y_pred)
@@ -253,8 +252,10 @@ class EnhancedModelEvaluator:
             regression_metrics['rmse'] = float(rmse)
             
             # 均方百分比误差
-            mape = np.mean(np.abs((y_true - y_pred) / y_true)) * 100
-            regression_metrics['mape'] = float(mape)
+            _mask=np.isfinite(y_true)&np.isfinite(y_pred)&(y_true!=0)
+            mape = np.mean(np.abs((y_true[_mask] - y_pred[_mask]) / y_true[_mask])) * 100 if _mask.any() else None
+            regression_metrics['mape'] = float(mape) if mape is not None else None
+            regression_metrics['mape_excluded']=int((~_mask).sum())
             
             # 中位数绝对误差
             medae = median_absolute_error(y_true, y_pred)

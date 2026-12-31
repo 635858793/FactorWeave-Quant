@@ -60,6 +60,8 @@ class RealTimeMetrics:
     execution_time: Optional[float]
     memory_usage: Optional[float]
     cpu_usage: Optional[float]
+    returns_coverage: Optional[float] = None
+    degraded: bool = False
 
 @dataclass
 class AlertMessage:
@@ -97,17 +99,24 @@ class RealTimeBacktestMonitor:
         # 数据存储
         self.metrics_history: List[RealTimeMetrics] = []
         self.alerts_history: List[AlertMessage] = []
-        self.data_queue = queue.Queue()
+        self.data_queue = queue.Queue(maxsize=10000)
+        self.dropped_data_count = 0
 
         # 监控状态
         self.is_monitoring = False
         self.monitor_thread = None
+        self._stop_event = threading.Event(); self._stop_event.set()
+        self._generation = 0
+        self.last_store_error = None
+        self.last_start_error = None
 
         # 预警阈值
         self.alert_thresholds = self._initialize_alert_thresholds()
 
         # 数据库连接
         self.db_path = Path("data/backtest_monitor.sqlite")
+        import uuid as _uuid
+        self.run_id = _uuid.uuid4().hex[:16]
         self._initialize_database()
 
         # 图表配置
@@ -186,9 +195,17 @@ class RealTimeBacktestMonitor:
                         recommendation TEXT
                     )
                 """)
+                for _t in ('metrics_history', 'alerts_history'):
+                    _cols = [r[1] for r in conn.execute(f"PRAGMA table_info({_t})")]
+                    if 'run_id' not in _cols:
+                        conn.execute(f"ALTER TABLE {_t} ADD COLUMN run_id TEXT")
 
+            self.last_store_error = None
+            return True
         except Exception as e:
             logger.error(f"初始化数据库失败: {e}")
+            self.last_store_error = str(e)
+            return False
 
     def _initialize_chart_config(self) -> Dict[str, Any]:
         """初始化图表配置"""
@@ -216,18 +233,20 @@ class RealTimeBacktestMonitor:
             **kwargs: 回测参数
         """
         try:
-            if self.is_monitoring:
-                logger.warning("监控已在运行中")
-                return
-
-            # 如果有旧的线程还在运行，先停止它
-            if self.monitor_thread and self.monitor_thread.is_alive():
-                logger.info("停止旧的监控线程")
-                self.stop_monitoring()
-
+            if self.is_monitoring or (self.monitor_thread and self.monitor_thread.is_alive()):
+                logger.warning("监控已在运行/旧线程未停,拒绝双开")
+                self.last_start_error = 'already_running_or_stopping'
+                return False
+            self._generation += 1
+            _gen = self._generation
+            self._stop_event = threading.Event()
+            _stop = self._stop_event
             self.is_monitoring = True
             self.metrics_history.clear()
             self.alerts_history.clear()
+            try:
+                while True: self.data_queue.get_nowait()
+            except Exception: pass
 
             logger.info(
                 f"开始实时监控 - 级别: {self.monitoring_level.value}")
@@ -235,7 +254,7 @@ class RealTimeBacktestMonitor:
             # 启动监控线程
             self.monitor_thread = threading.Thread(
                 target=self._monitor_loop,
-                args=(backtest_engine, data),
+                args=(backtest_engine, data, _gen, _stop),
                 kwargs=kwargs,
                 daemon=False,  # 改为非守护线程，确保可以正确停止
                 name=f"BacktestMonitor-{threading.get_ident()}"
@@ -243,58 +262,31 @@ class RealTimeBacktestMonitor:
             self.monitor_thread.start()
 
             logger.info(f"实时监控已启动 - 线程ID: {self.monitor_thread.ident}")
-
+            self.last_start_error = None
+            return True
         except Exception as e:
             logger.error(f"启动监控失败: {e}")
             self.is_monitoring = False
+            self.last_start_error = str(e)
+            return False
 
-    def stop_monitoring(self):
-        """停止监控"""
-        try:
-            logger.info("正在停止监控...")
-            self.is_monitoring = False
-
-            # 安全检查：确保 monitor_thread 不为 None
-            if self.monitor_thread is None:
-                logger.info("监控线程对象为 None，无需停止")
-                return
-
-            # 保存线程引用，避免竞态条件
-            thread_to_stop = self.monitor_thread
+    def stop_monitoring(self, timeout: float = 10.0) -> bool:
+        """停止监控;超时保留线程引用并返False,不得假报已停止/复活双开。"""
+        self._stop_event.set()
+        self.is_monitoring = False
+        thread_to_stop = self.monitor_thread
+        if thread_to_stop is None or not thread_to_stop.is_alive():
             self.monitor_thread = None
-
-            # 检查线程是否存活
-            try:
-                if not thread_to_stop.is_alive():
-                    logger.info(f"监控线程已结束 - 线程ID: {thread_to_stop.ident}")
-                    return
-            except (AttributeError, Exception) as e:
-                logger.warning(f"检查线程状态失败: {e}")
-                return
-
-            logger.info(f"等待监控线程结束 - 线程ID: {thread_to_stop.ident}")
-
-            # 检查是否是当前线程
-            current_thread = threading.current_thread()
-            if thread_to_stop is current_thread:
-                logger.info("当前线程为监控线程，跳过 join 操作")
-            else:
-                # 等待线程结束
-                thread_to_stop.join(timeout=10.0)
-
-                # 再次检查线程状态
-                try:
-                    if thread_to_stop.is_alive():
-                        logger.warning(f"监控线程未能在10秒内结束 - 线程ID: {thread_to_stop.ident}")
-                    else:
-                        logger.info("监控线程已正常结束")
-                except (AttributeError, Exception) as e:
-                    logger.warning(f"检查线程状态失败: {e}")
-
-            logger.info("监控已停止")
-
-        except Exception as e:
-            logger.error(f"停止监控失败: {e}")
+            return True
+        if thread_to_stop is threading.current_thread():
+            return False
+        thread_to_stop.join(timeout=timeout)
+        if thread_to_stop.is_alive():
+            logger.warning("监控线程未在超时内结束,保留引用拒绝重启")
+            return False
+        self.monitor_thread = None
+        logger.info("监控已停止")
+        return True
 
     def __enter__(self):
         """上下文管理器入口"""
@@ -307,14 +299,28 @@ class RealTimeBacktestMonitor:
     def get_latest_metrics(self) -> Optional[RealTimeMetrics]:
         """获取最新的监控指标"""
         if self.metrics_history:
-            return self.metrics_history[-1]
+            return __import__('copy').deepcopy(self.metrics_history[-1])
         return None
 
-    def get_data_queue(self) -> queue.Queue:
-        """获取数据队列，用于实时数据获取"""
-        return self.data_queue
+    def get_data_queue(self):
+        """只返 put-only 代理:直握本体可 get()/clear() 抽走UI数据"""
+        outer = self
+        class _PutOnly:
+            def put(self, item, *a, **k): return outer.put_data(item)
+            def put_nowait(self, item): return outer.put_data(item)
+            def qsize(self): return outer.data_queue.qsize()
+        return _PutOnly()
 
-    def _monitor_loop(self, backtest_engine: Any, data: pd.DataFrame, **kwargs):
+    def put_data(self, item) -> bool:
+        """向监控队列投递数据;满时计数丢弃不无界增长"""
+        try:
+            self.data_queue.put_nowait(item)
+            return True
+        except queue.Full:
+            self.dropped_data_count += 1
+            return False
+
+    def _monitor_loop(self, backtest_engine: Any, data: pd.DataFrame, _gen=None, _stop=None, **kwargs):
         """监控循环"""
         thread_name = threading.current_thread().name
         logger.info(f"监控循环开始 - 线程: {thread_name}")
@@ -323,9 +329,8 @@ class RealTimeBacktestMonitor:
             chunk_size = max(100, len(data) // 100)  # 动态调整块大小
             processed_rows = 0
 
-            while self.is_monitoring and processed_rows < len(data):
-                # 检查停止信号（更频繁的检查）
-                if not self.is_monitoring:
+            while not (_stop and _stop.is_set()) and processed_rows < len(data):
+                if _stop and _stop.is_set():
                     logger.info(f"收到停止信号，退出监控循环 - 线程: {thread_name}")
                     break
 
@@ -335,14 +340,15 @@ class RealTimeBacktestMonitor:
                 end_row = min(processed_rows + chunk_size, len(data))
                 chunk_data = data.iloc[:end_row].copy()
 
-                # 过滤掉 run_backtest 不支持的参数
-                filtered_kwargs = {
-                    k: v for k, v in kwargs.items()
-                    if k in ['signal_col', 'price_col', 'initial_capital', 'position_size',
-                             'commission_pct', 'slippage_pct', 'min_commission', 'stop_loss_pct',
-                             'take_profit_pct', 'max_holding_periods', 'enable_compound', 'benchmark_data']
-                    # 不包含 progress_callback，因为监控器有自己的进度逻辑，避免与引擎内部回调冲突
-                }
+                # 按引擎签名透传(allow_short/enforce_risk_limits/cost_model等不得静默丢弃);
+                # 未知参数拒绝,不在与请求不同的语义下运行
+                import inspect as _inspect
+                _params = _inspect.signature(backtest_engine.run_backtest).parameters
+                _accept_all = any(p.kind == _inspect.Parameter.VAR_KEYWORD for p in _params.values())
+                _unknown = [k for k in kwargs if k != 'progress_callback' and not _accept_all and k not in _params]
+                if _unknown:
+                    raise ValueError(f"监控回测未知参数拒绝静默丢弃: {_unknown}")
+                filtered_kwargs = {k: v for k, v in kwargs.items() if k != 'progress_callback'}
 
                 # 运行回测
                 result = backtest_engine.run_backtest(
@@ -352,18 +358,20 @@ class RealTimeBacktestMonitor:
                 progress_callback = kwargs.get('progress_callback')
                 if progress_callback and callable(progress_callback):
                     try:
-                        progress_callback(processed_rows, len(data), result)
+                        progress_callback(end_row, len(data), result)
                     except Exception as e:
                         logger.warning(f"进度回调失败: {e}")
 
-                # 再次检查停止信号
-                if not self.is_monitoring:
+                if _stop and _stop.is_set():
                     logger.info(f"收到停止信号，退出监控循环 - 线程: {thread_name}")
                     break
 
                 # 计算实时指标
                 metrics = self._calculate_real_time_metrics(result, start_time)
                 if metrics is None:
+                    self.failed_chunks = getattr(self, 'failed_chunks', 0) + 1
+                    self.last_monitor_error = f"chunk {processed_rows}-{end_row} 指标计算失败/无数据"
+                    logger.warning(self.last_monitor_error)
                     processed_rows = end_row
                     continue
 
@@ -376,7 +384,9 @@ class RealTimeBacktestMonitor:
 
                 # 更新历史记录
                 self.metrics_history.append(metrics)
-                self.alerts_history.extend(alerts)
+                self.alerts_history.extend(__import__('copy').deepcopy(alerts))
+                _maxp=self.chart_config.get('max_points',1000)
+                if len(self.alerts_history)>_maxp: self.alerts_history=self.alerts_history[-_maxp:]
 
                 # 限制历史记录长度
                 if len(self.metrics_history) > self.chart_config["max_points"]:
@@ -387,7 +397,7 @@ class RealTimeBacktestMonitor:
                     self.data_queue.put({
                         'type': 'metrics',
                         'data': metrics,
-                        'progress': processed_rows / len(data)
+                        'progress': end_row / len(data) if len(data) else 1.0
                     }, timeout=1.0)  # 添加超时避免阻塞
 
                     if alerts:
@@ -410,8 +420,10 @@ class RealTimeBacktestMonitor:
 
         except Exception as e:
             logger.error(f"监控循环异常: {e}")
+            self.last_monitor_error = str(e)
         finally:
-            self.is_monitoring = False
+            if _gen is None or _gen == self._generation:
+                self.is_monitoring = False
 
     def _calculate_real_time_metrics(self, backtest_result: Any, start_time: float) -> RealTimeMetrics:
         """计算实时指标"""
@@ -423,22 +435,26 @@ class RealTimeBacktestMonitor:
                 
                 # 计算累计收益
                 if 'returns' in result_df.columns and len(result_df) > 0:
-                    cumulative_series = (1 + result_df['returns']).cumprod()
-                    cumulative_return = cumulative_series.iloc[-1] - 1
+                    _rv = pd.to_numeric(result_df['returns'], errors='coerce')
+                    _rv = _rv[np.isfinite(_rv.astype(float))]
+                    cumulative_series = (1 + _rv).cumprod()
+                    cumulative_return = float(cumulative_series.iloc[-1] - 1) if len(_rv) else None
                 else:
                     cumulative_return = None
                 
                 # 计算当前回撤
                 current_drawdown = None
                 if 'returns' in result_df.columns and len(result_df) > 0:
-                    cumulative_series = (1 + result_df['returns']).cumprod()
+                    _rv2 = pd.to_numeric(result_df['returns'], errors='coerce')
+                    _rv2 = _rv2[np.isfinite(_rv2.astype(float))]
+                    cumulative_series = (1 + _rv2).cumprod()
                     running_max = cumulative_series.cummax()
                     current_drawdown = (
                         (cumulative_series.iloc[-1] - running_max.iloc[-1]) / running_max.iloc[-1]) if running_max.iloc[-1] != 0 else None
                 
                 # 从DataFrame计算其他指标
                 if 'position' in result_df.columns:
-                    position_count = int((result_df['position'] != 0).sum())
+                    _pos = pd.to_numeric(result_df['position'], errors='coerce'); position_count = int((np.isfinite(_pos.astype(float)) & (_pos != 0)).sum())
                 else:
                     position_count = None
                 
@@ -467,10 +483,19 @@ class RealTimeBacktestMonitor:
                 trade_stats = {'total_trades': None}  # 无成交明细未知,不报0笔
                 
             elif isinstance(backtest_result, dict):
-                # 如果是字典格式
                 result_df = backtest_result.get('backtest_result', pd.DataFrame())
                 risk_metrics = backtest_result.get('risk_metrics', None)
-                trade_stats = backtest_result.get('trade_statistics') or {'total_trades': None}
+                trade_stats = backtest_result.get('trade_statistics') or {
+                    'total_trades': backtest_result.get('total_trades')}
+                if risk_metrics is None and 'total_return' in backtest_result:
+                    # 统一引擎扁平结果契约
+                    from backtest.unified_backtest_engine import UnifiedRiskMetrics
+                    _g = lambda k: backtest_result.get(k)
+                    risk_metrics = UnifiedRiskMetrics(
+                        total_return=_g('total_return'), max_drawdown=_g('max_drawdown'),
+                        sharpe_ratio=_g('sharpe_ratio'), volatility=_g('volatility'),
+                        var_95=_g('var_95'), win_rate=_g('win_rate'),
+                        profit_factor=_g('profit_factor'))
                 
                 # 确保我们有所有必要的数据
                 if risk_metrics is None:
@@ -481,8 +506,10 @@ class RealTimeBacktestMonitor:
                 
                 # 计算累计收益
                 if 'returns' in result_df.columns and len(result_df) > 0:
-                    cumulative_series = (1 + result_df['returns']).cumprod()
-                    cumulative_return = cumulative_series.iloc[-1] - 1
+                    _rv = pd.to_numeric(result_df['returns'], errors='coerce')
+                    _rv = _rv[np.isfinite(_rv.astype(float))]
+                    cumulative_series = (1 + _rv).cumprod()
+                    cumulative_return = float(cumulative_series.iloc[-1] - 1) if len(_rv) else None
                 else:
                     cumulative_return = risk_metrics.total_return
                 
@@ -497,7 +524,7 @@ class RealTimeBacktestMonitor:
                 
                 # 仓位计数
                 if 'position' in result_df.columns:
-                    position_count = int((result_df['position'] != 0).sum())
+                    _pos = pd.to_numeric(result_df['position'], errors='coerce'); position_count = int((np.isfinite(_pos.astype(float)) & (_pos != 0)).sum())
                 else:
                     position_count = None
                     
@@ -505,7 +532,17 @@ class RealTimeBacktestMonitor:
                 logger.error(f"未知回测结果类型 {type(backtest_result)},不产出全零指标")
                 return None
 
-            # 性能指标
+            import math as _m
+            if latest_return is not None:
+                try: latest_return=float(latest_return)
+                except Exception: latest_return=None
+                if latest_return is not None and not _m.isfinite(latest_return): latest_return=None
+            _cov=None; _deg=False
+            try:
+                if 'returns' in result_df.columns and len(result_df):
+                    _all=pd.to_numeric(result_df['returns'],errors='coerce')
+                    _cov=float(np.isfinite(_all.astype(float)).mean()); _deg=_cov<1.0
+            except Exception: pass
             execution_time = time.time() - start_time
             memory_usage = self._get_memory_usage()
             cpu_usage = self._get_cpu_usage()
@@ -525,7 +562,7 @@ class RealTimeBacktestMonitor:
                 profit_factor=risk_metrics.profit_factor,
                 execution_time=execution_time,
                 memory_usage=memory_usage,
-                cpu_usage=cpu_usage
+                cpu_usage=cpu_usage, returns_coverage=_cov, degraded=_deg
             )
 
         except Exception as e:
@@ -598,7 +635,10 @@ class RealTimeBacktestMonitor:
                 category="数据质量", message=f"{metric_name} 未评估,无法判断预警",
                 metric_name=metric_name, current_value=None,
                 threshold_value=None, recommendation="检查指标计算链路")]
-        for level_name, threshold in thresholds.items():
+        for level_name in ('emergency','critical','warning'):
+            if level_name not in thresholds:
+                continue
+            threshold = thresholds[level_name]
             if condition_func(current_value, threshold):
                 level = AlertLevel(level_name)
 
@@ -656,12 +696,13 @@ class RealTimeBacktestMonitor:
             with db.get_connection() as conn:
                 conn.execute("""
                     INSERT INTO metrics_history (
-                        timestamp, current_return, cumulative_return, current_drawdown,
+                        run_id, timestamp, current_return, cumulative_return, current_drawdown,
                         max_drawdown, sharpe_ratio, volatility, var_95, position_count,
                         trade_count, win_rate, profit_factor, execution_time,
                         memory_usage, cpu_usage
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """, (
+                    self.run_id,
                     metrics.timestamp.isoformat(),
                     metrics.current_return,
                     metrics.cumulative_return,
@@ -678,15 +719,22 @@ class RealTimeBacktestMonitor:
                     metrics.memory_usage,
                     metrics.cpu_usage
                 ))
+                # 保留策略:30天+行数上限,防只增不删无限增长
+                conn.execute("DELETE FROM metrics_history WHERE timestamp < datetime('now','-30 days')")
+                conn.execute("DELETE FROM metrics_history WHERE id NOT IN (SELECT id FROM metrics_history ORDER BY id DESC LIMIT 100000)")
 
+            self.last_store_error = None
+            return True
         except Exception as e:
             logger.error(f"存储指标失败: {e}")
+            self.last_store_error = str(e)
+            return False
 
     def _store_alerts(self, alerts: List[AlertMessage]):
         """存储预警到数据库"""
         try:
             if not alerts:
-                return
+                return True
 
             db = UnifiedSQLiteAccess.get_instance(str(self.db_path), enable_foreign_keys=False)
             with db.get_connection() as conn:
@@ -705,13 +753,19 @@ class RealTimeBacktestMonitor:
                 ]
                 conn.executemany("""
                     INSERT INTO alerts_history (
-                        timestamp, level, category, message, metric_name,
+                        run_id, timestamp, level, category, message, metric_name,
                         current_value, threshold_value, recommendation
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                """, alert_data)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """, [(self.run_id,) + tuple(a) for a in alert_data])
+                conn.execute("DELETE FROM alerts_history WHERE timestamp < datetime('now','-30 days')")
+                conn.execute("DELETE FROM alerts_history WHERE id NOT IN (SELECT id FROM alerts_history ORDER BY id DESC LIMIT 50000)")
 
+            self.last_store_error = None
+            return True
         except Exception as e:
             logger.error(f"存储预警失败: {e}")
+            self.last_store_error = str(e)
+            return False
 
     def generate_real_time_dashboard(self, output_path: str = "reports/real_time_dashboard.html"):
         """生成实时仪表板"""
@@ -824,10 +878,12 @@ class RealTimeBacktestMonitor:
             for alert in self.alerts_history:
                 level = alert.level.value
                 alert_counts[level] = alert_counts.get(level, 0) + 1
+            self.last_alert_stats_error = None
             return alert_counts
 
-        except Exception:
-            return {}
+        except Exception as e:
+            self.last_alert_stats_error = str(e)
+            return {'error': str(e), 'assessed': False}
 
     def generate_performance_report(self, output_path: str = "reports/performance_report.html") -> str:
         """生成性能报告"""

@@ -945,13 +945,13 @@ class MarketStateMonitor(QWidget):
         trend_strength = market_data.get('trend_strength')
         self.trend_strength_label.setText(
             f"{trend_strength:.1%}（{_scope}）" if isinstance(trend_strength, (int, float)) else "N/A")
-        trend_strength = trend_strength if isinstance(trend_strength, (int, float)) else 0
+        _ts_valid = isinstance(trend_strength, (int, float)) and trend_strength == trend_strength
         
         trend_direction = market_data.get('trend_direction', 'unknown')
         direction_icon = "↗️" if trend_direction in ('upward','up') else "↘️" if trend_direction in ('downward','down') else "➡️"
         self.trend_direction_label.setText(f"方向: {direction_icon} {trend_direction}")
         
-        trend_stability = "稳定" if trend_strength > 0.6 else "不稳定" if trend_strength < 0.4 else "一般"
+        trend_stability = ("稳定" if trend_strength > 0.6 else "不稳定" if trend_strength < 0.4 else "一般") if _ts_valid else "未知"
         self.trend_stability_label.setText(f"稳定性: {trend_stability}")
         
         # 更新流动性
@@ -959,8 +959,8 @@ class MarketStateMonitor(QWidget):
         self.liquidity_level_label.setText(
             f"{liquidity:.1%}" if isinstance(liquidity, (int, float)) else "未接入")
         
-        volume = market_data.get('volume', 0)
-        volume_str = f"{volume:,}" if volume > 1000000 else f"{volume/1000:.0f}K"
+        volume = market_data.get('volume')
+        volume_str = (f"{volume:,}" if volume > 1000000 else f"{volume/1000:.0f}K") if isinstance(volume,(int,float)) and volume==volume else "未接入"
         self.volume_status_label.setText(f"成交量: {volume_str}")
         
         # 更新市场阶段
@@ -983,7 +983,7 @@ class MarketStateMonitor(QWidget):
         """更新详细表格"""
         # 更新波动率表格
         volatility_data = [
-            ("实时波动率", f"{market_data.get('volatility', 0):.2%}", self._get_status_text(market_data.get('volatility', 0), self.alert_thresholds['volatility_low'], self.alert_thresholds['volatility_high'])),
+            ("实时波动率", f"{market_data['volatility']:.2%}" if isinstance(market_data.get('volatility'),(int,float)) and market_data['volatility']==market_data['volatility'] else "未接入", self._get_status_text(market_data['volatility'], self.alert_thresholds['volatility_low'], self.alert_thresholds['volatility_high']) if isinstance(market_data.get('volatility'),(int,float)) and market_data['volatility']==market_data['volatility'] else "未知"),
             ("历史波动率", "未接入", "—"),
             ("隐含波动率", "未接入", "—"),
             ("波动率偏斜", "未接入", "—"),
@@ -998,7 +998,7 @@ class MarketStateMonitor(QWidget):
         # 更新趋势表格
         trend_data = [
             ("趋势方向", "未接入", "未接入", "未接入"),
-            ("趋势强度", f"{market_data.get('trend_strength', 0):.2f}", "未接入", "未接入"),
+            ("趋势强度", f"{market_data['trend_strength']:.2f}" if isinstance(market_data.get('trend_strength'),(int,float)) and market_data['trend_strength']==market_data['trend_strength'] else "未接入", "未接入", "未接入"),
             ("动量指标", "未接入", "未接入", "未接入"),
             ("支撑阻力", "未接入", "未接入", "未接入"),
             ("突破信号", "未接入", "未接入", "未接入"),
@@ -1013,7 +1013,7 @@ class MarketStateMonitor(QWidget):
         
         # 更新流动性指标
         liquidity_data = [
-            ("成交量", f"{market_data.get('volume', 0):,}", "正常"),
+            ("成交量", f"{market_data['volume']:,}" if isinstance(market_data.get('volume'),(int,float)) and market_data['volume']==market_data['volume'] else "未接入", "正常" if isinstance(market_data.get('volume'),(int,float)) and market_data['volume']==market_data['volume'] else "未知"),
             ("成交额", "未接入", "—"),
             ("换手率", "未接入", "—"),
             ("买卖价差", "未接入", "—"),

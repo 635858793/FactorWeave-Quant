@@ -35,6 +35,7 @@ from ..plugin_center import PluginCenter
 from ..tet_router_engine import TETRouterEngine
 from ..data_quality_risk_manager import DataQualityRiskManager
 from .metrics_base import add_dict_interface
+from core.cache_freshness import is_fresh_dt
 
 
 class DataAccessMode(Enum):
@@ -496,7 +497,7 @@ class DataService(BaseService):
             _d = response.data if response else None
             _cacheable = (response and response.error is None and _d is not None
                           and not (hasattr(_d, 'empty') and _d.empty)
-                          and not (response.metadata or {}).get('degraded'))
+                          and not (response.metadata or {}).get('degraded') and not (response.metadata or {}).get('stale'))
             if _cacheable and self._config["enable_cache"]:
                 self._update_cache(request, response)
 
@@ -552,14 +553,14 @@ class DataService(BaseService):
             cached_entry = self._unified_cache.get(cache_key, namespace=self._cache_namespace)
             if cached_entry is not None:
                 data, timestamp, quality = cached_entry
-                if datetime.now() - timestamp < ttl:
+                if is_fresh_dt(timestamp, ttl):
                     return DataResponse(
                         request_id=request.request_id,
                         data=data,
                         quality=quality,
                         cached=True,
                         timestamp=timestamp,
-                        metadata=self._cache_metadata.get(cache_key, {})
+                        metadata=(self._cache_metadata.get(cache_key, {}).get('meta', {}) if isinstance(self._cache_metadata.get(cache_key), dict) and 'meta' in self._cache_metadata.get(cache_key, {}) else {})
                     )
 
             return None
@@ -587,14 +588,18 @@ class DataService(BaseService):
 
                     # 使用TET引擎进行查询
                     if self._tet_engine:
+                        # StandardQuery无frequency/parameters字段(恒TypeError被吞全源失败);
+                        # 真传provider路由到该源,关TET内fallback防重复执行与健康误标
                         query = StandardQuery(
                             asset_type=request.asset_type,
                             data_type=request.data_type,
                             symbol=request.symbol,
                             start_date=request.start_date,
                             end_date=request.end_date,
-                            frequency=request.frequency,
-                            parameters=request.parameters
+                            period=request.frequency,
+                            provider=source_name,
+                            extra_params=dict(request.parameters or {}),
+                            fallback_enabled=False
                         )
 
                         result = self._tet_engine.execute_query(query)
@@ -611,12 +616,15 @@ class DataService(BaseService):
                             if _attrs.get('partial') or _attrs.get('degraded'):
                                 _meta['degraded'] = True
                                 _meta['partial'] = bool(_attrs.get('partial'))
+                            if _attrs.get('stale'):
+                                _meta['stale'] = True
+                                _meta['as_of'] = _attrs.get('as_of')
                             return DataResponse(
                                 request_id=request.request_id,
                                 data=result.data,
                                 metadata=_meta,
                                 quality=quality,
-                                source=source_name,
+                                source=(_meta.get('source') or _attrs.get('source') or source_name),
                                 timestamp=datetime.now()
                             )
                         logger.warning(
@@ -695,7 +703,7 @@ class DataService(BaseService):
             if not self._unified_cache.set(cache_key, cache_entry, ttl=ttl, namespace=self._cache_namespace):
                 logger.error(f"缓存写入失败,不登记: {cache_key}")
                 return
-            self._cache_metadata[cache_key] = response.metadata.copy()
+            self._cache_metadata[cache_key] = {'meta': response.metadata.copy(), 'ts': datetime.now()}
 
         except Exception as e:
             logger.error(f"Error updating cache: {e}")
@@ -711,11 +719,9 @@ class DataService(BaseService):
             str(request.end_date.date() if request.end_date else "")
         ]
 
-        # 添加参数到键中
         if request.parameters:
-            param_str = "_".join([f"{k}={v}" for k, v in sorted(request.parameters.items())])
-            key_parts.append(param_str)
-
+            import hashlib as _hl, json as _json
+            key_parts.append(_hl.sha256(_json.dumps(request.parameters, sort_keys=True, default=str).encode()).hexdigest())
         return "|".join(key_parts)
 
     def _cleanup_expired_cache(self) -> None:
@@ -801,7 +807,7 @@ class DataService(BaseService):
 
     def get_service_metrics(self) -> DataMetrics:
         """获取服务指标"""
-        return self._metrics
+        return __import__('copy').deepcopy(self._metrics)
 
     def get_cache_info(self) -> Dict[str, Any]:
         """获取缓存信息(大小扫实际键;零样本命中率 None 不冒充 0)"""
@@ -853,18 +859,14 @@ class DataService(BaseService):
         try:
             logger.info("Disposing DataService resources...")
 
-            # 停止线程池
-            if self._data_executor:
-                self._data_executor.shutdown(wait=True)
-                logger.info("Data executor shutdown")
-
-            if self._cache_executor:
-                self._cache_executor.shutdown(wait=True)
-                logger.info("Cache executor shutdown")
-
-            # 清理缓存:统一命名空间实际键一并失效,失败明示
+            _errors=[]
+            for _name,_ex in (('data',self._data_executor),('cache',self._cache_executor)):
+                if _ex:
+                    try: _ex.shutdown(wait=True)
+                    except Exception as _e: _errors.append(f"{_name}:{_e}")
             if self.clear_cache() < 0:
-                logger.error("DataService dispose缓存清空失败,统一缓存仍有残留")
+                _errors.append('clear_cache<0')
+            if _errors: raise RuntimeError(f"DataService dispose未完成: {_errors}")
             with self._cache_lock:
                 self._cache.clear()
 
@@ -878,6 +880,7 @@ class DataService(BaseService):
 
         except Exception as e:
             logger.error(f"Error disposing DataService: {e}")
+            raise  # 释放失败上抛,基类不置终态可重试
 
     @property
     def metrics(self) -> Dict[str, Any]:

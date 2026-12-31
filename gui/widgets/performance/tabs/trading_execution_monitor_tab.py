@@ -513,18 +513,18 @@ class ModernTradingExecutionMonitorTab(QWidget):
                                if stats.get('total_orders', 0) > 0 else 0)
 
                 execution_metrics = {
-                    '平均延迟': stats.get('avg_latency', 0),
-                    '成交率': stats.get('fill_rate', 0),
-                    '平均滑点': stats.get('avg_slippage', 0),
-                    '交易成本': stats.get('avg_cost', 0),
-                    '市场冲击': 0.0,
-                    '执行效率': 0.0,
-                    '订单完成率': stats.get('fill_rate', 0),
+                    '平均延迟': stats.get('avg_latency'),
+                    '成交率': stats.get('fill_rate'),
+                    '平均滑点': stats.get('avg_slippage'),
+                    '交易成本': stats.get('avg_cost'),
+                    '市场冲击': None,
+                    '执行效率': None,
+                    '订单完成率': stats.get('fill_rate'),
                     '部分成交率': partial_rate,
                     '撤单率': cancel_rate,
-                    'TWAP偏差': 0.0,
-                    'VWAP偏差': 0.0,
-                    '实施缺口': 0.0
+                    'TWAP偏差': None,
+                    'VWAP偏差': None,
+                    '实施缺口': None
                 }
 
                 self.update_execution_data(execution_metrics)

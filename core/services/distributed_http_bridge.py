@@ -497,11 +497,12 @@ class DistributedHTTPBridge:
     async def _probe_node_health(self, node: Dict[str, Any]) -> Optional[NodeHealth]:
         node_id = node['node_id']
 
-        # 检查缓存（30秒有效期）
-        if node_id in self.node_health_cache:
+        # 检查缓存（30秒有效期）;键含端点,同id换host不得复用旧健康
+        _ck = f"{node_id}@{node.get('host')}:{node.get('port')}"
+        if _ck in self.node_health_cache:
             import time as _time
-            if _time.monotonic() - self._health_fetched_at.get(node_id, 0.0) < 30:
-                return self.node_health_cache[node_id]
+            if _time.monotonic() - self._health_fetched_at.get(_ck, 0.0) < 30:
+                return __import__('copy').deepcopy(self.node_health_cache[_ck])
 
         # 请求健康状态
         url = f"http://{node['host']}:{node['port']}/api/v1/health"
@@ -516,17 +517,22 @@ class DistributedHTTPBridge:
             health = NodeHealth(**health_data)
 
             # 更新缓存
-            self.node_health_cache[node_id] = health
+            self.node_health_cache[_ck] = health
             import time as _time
-            self._health_fetched_at[node_id] = _time.monotonic()
+            self._health_fetched_at[_ck] = _time.monotonic()
+            while len(self.node_health_cache) > 512:
+                _old = next(iter(self.node_health_cache))
+                del self.node_health_cache[_old]; self._health_fetched_at.pop(_old, None)
 
-            return health
+            return __import__('copy').deepcopy(health)
 
         except Exception as e:
             logger.warning(f"获取节点健康状态失败 {node_id}: {e}")
-            # 从可用节点列表中移除
+            # 从可用节点列表中移除并失效健康缓存,防旧健康复活路由
             if node_id in self.available_nodes:
                 del self.available_nodes[node_id]
+            self.node_health_cache.pop(_ck, None)
+            self._health_fetched_at.pop(_ck, None)
             return None
 
     async def cancel_task(self, task_id: str, node_id: Optional[str] = None) -> Dict[str, Any]:
@@ -547,13 +553,27 @@ class DistributedHTTPBridge:
                     continue
                 resp.raise_for_status()
                 data = resp.json()
-                return data.get("data") or {"cancelled": bool(data.get("success")), "status": "unknown"}
+                _d = data.get("data")
+                if isinstance(_d, dict) and _d:
+                    _out = dict(_d)
+                    if 'cancelled' in _out:
+                        from core.bool_parsing import strict_bool as _sb
+                        _out['cancelled'] = _sb(_out.get('cancelled'))
+                    return _out
+                from core.bool_parsing import strict_bool as _sb
+                return {"cancelled": _sb(data.get("success")), "status": "unknown"}
             except Exception as e:
                 last = {"cancelled": False, "status": "unconfirmed", "reason": type(e).__name__}
         return last or {"cancelled": False, "status": "unconfirmed"}
 
+    def _invalidate_health(self, node_id: str):
+        for _k in [k for k in self.node_health_cache if k.split('@')[0] == node_id]:
+            del self.node_health_cache[_k]
+            self._health_fetched_at.pop(_k, None)
+
     def add_node(self, node_id: str, host: str, port: int, **kwargs):
         """添加节点"""
+        self._invalidate_health(node_id)  # 同id换端点旧健康失效
         self.available_nodes[node_id] = {
             'node_id': node_id,
             'host': host,
@@ -564,6 +584,7 @@ class DistributedHTTPBridge:
 
     def remove_node(self, node_id: str):
         """移除节点"""
+        self._invalidate_health(node_id)
         if node_id in self.available_nodes:
             del self.available_nodes[node_id]
             logger.info(f"移除节点: {node_id}")
@@ -573,8 +594,10 @@ class DistributedHTTPBridge:
         return len(self.available_nodes) > 0 and HTTP_AVAILABLE
 
     def get_available_nodes(self) -> List[Dict[str, Any]]:
-        """获取可用节点列表"""
-        return list(self.available_nodes.values())
+        """获取可用节点列表(深拷贝,剔除api_key)"""
+        import copy as _c
+        return [{k: _c.deepcopy(v) for k, v in n.items() if k != 'api_key'}
+                for n in self.available_nodes.values()]
 
     async def close(self):
         """关闭HTTP客户端"""

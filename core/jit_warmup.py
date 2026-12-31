@@ -148,10 +148,10 @@ class JITWarmupManager:
     # 业务影响: 1-2 业务方 (main.py 通过 get_jit_warmup_manager 调用, 启动期单例)
     # 业务资源: _warmed (Dict[str, float]) - 预热函数记录
     # ========================================================================
-    def dispose(self) -> None:
+    def dispose(self) -> bool:
         """R237 HVD-237-B-006: 4 链 dispose 入口 (R78 铁律 #6 幂等短路)"""
         if getattr(self, '_disposed', False):
-            return
+            return True
         try:
             self.shutdown()
             self.close()
@@ -161,8 +161,9 @@ class JITWarmupManager:
                 f"JITWarmupManager.dispose 异常: {e}",
                 exc_info=True,
             )
-        finally:
-            self._disposed = True
+            return False
+        self._disposed = True
+        return True
 
     def shutdown(self) -> None:
         """R237 HVD-237-B-006: shutdown - 业务数据清空 (_warmed dict)"""
@@ -174,6 +175,7 @@ class JITWarmupManager:
                 f"JITWarmupManager.shutdown 异常: {e}",
                 exc_info=True,
             )
+            raise
 
     def close(self) -> None:
         """R237 HVD-237-B-006: close - 资源引用释放 (无外部子组件, 主要清理 _DUMMY_MAP 不需要)"""
@@ -185,6 +187,7 @@ class JITWarmupManager:
                 f"JITWarmupManager.close 异常: {e}",
                 exc_info=True,
             )
+            raise
 
     def cleanup(self) -> None:
         """R237 HVD-237-B-006: cleanup - 单例重置 (R235 子智能体 B: 启动期单例清理)"""
@@ -197,6 +200,7 @@ class JITWarmupManager:
                 f"JITWarmupManager.cleanup 异常: {e}",
                 exc_info=True,
             )
+            raise
 
 
 def _make_array(fill: float, length: int = 5, shape=None):

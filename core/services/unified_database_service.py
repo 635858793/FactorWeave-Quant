@@ -20,6 +20,9 @@ def get_unified_database_service(service_container=None):
     if container.is_registered(DatabaseService):
         return container.resolve(DatabaseService)
     else:
-        return DatabaseService(service_container=container)
+        _inst = DatabaseService(service_container=container)
+        try: container.register_instance(DatabaseService, _inst)
+        except Exception: pass
+        return _inst
 
 __all__ = ['DatabaseService', 'get_unified_database_service']

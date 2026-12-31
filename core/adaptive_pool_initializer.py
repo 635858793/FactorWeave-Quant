@@ -169,7 +169,7 @@ def initialize_adaptive_pools_by_config() -> Optional[AdaptiveConnectionPoolMana
                 pool_config = config_manager.load_adaptive_pool_config(pool_name)
 
                 # 检查是否启用自适应
-                if not pool_config.get('enabled', False):
+                if not __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(pool_config.get('enabled', False)):
                     logger.info(f"连接池 {pool_name} 未启用自适应管理，使用固定配置")
                     continue
 

@@ -10,6 +10,9 @@ from PyQt5.QtCore import *
 from PyQt5.QtGui import *
 from datetime import datetime
 import json
+import html as _html
+from collections import deque
+import traceback
 import pandas as pd
 import matplotlib.pyplot as plt
 from PyQt5.QtCore import QMetaObject, Qt, Q_ARG
@@ -94,7 +97,7 @@ class LogWidget(QWidget):
             self.pause_scroll = False  # 显式初始化
             self.user_paused = False  # 新增：区分用户主动暂停
             self.popup_dialog = None   # 持有弹窗引用
-            self._all_logs = []        # 存储所有日志 (message, level, timestamp)
+            self._all_logs = deque(maxlen=1000)  # (entry_dict, level, timestamp) 有界
             self._structured_fields = set()  # 1. 在LogWidget.__init__中初始化结构化字段缓存
 
             # 初始化UI
@@ -201,6 +204,7 @@ class LogWidget(QWidget):
             layout.addLayout(toolbar_layout)
             if self.log_text is None:
                 self.log_text = QTextEdit()
+                self.log_text.document().setMaximumBlockCount(1000)
             self.log_text.setReadOnly(True)
             self.log_text.setLineWrapMode(QTextEdit.WidgetWidth)
             self.log_text.setContextMenuPolicy(Qt.CustomContextMenu)
@@ -223,6 +227,7 @@ class LogWidget(QWidget):
             error_msg = f"初始化UI失败,加载默认日志控件: {str(e)}"
             if self.log_text is None:
                 self.log_text = QTextEdit()
+                self.log_text.document().setMaximumBlockCount(1000)
                 self.log_text.setReadOnly(True)
                 self.log_text.setSizePolicy(
                     QSizePolicy.Expanding, QSizePolicy.Expanding)
@@ -279,14 +284,14 @@ class LogWidget(QWidget):
                 'level': level,
                 'message': message
             }
-            self._all_logs.append(log_entry)
+            self._all_logs.append((log_entry, level, timestamp))
 
             # 根据当前过滤器判断是否显示
             if not self._should_display(log_entry):
                 return
 
             color = self._get_level_color(level)
-            formatted_message = f'<span style="color: {color};"><b>[{level}]</b> {timestamp}: {message}</span>'
+            formatted_message = f'<span style="color: {color};"><b>[{_html.escape(str(level))}]</b> {timestamp}: {_html.escape(str(message))}</span>'
 
             if self.log_text:
                 self.log_text.append(formatted_message)
@@ -369,6 +374,7 @@ class LogWidget(QWidget):
             error_msg = f"清除日志失败: {str(e)}"
             if self.log_text is None:
                 self.log_text = QTextEdit()
+                self.log_text.document().setMaximumBlockCount(1000)
                 self.log_text.setReadOnly(True)
                 self.log_text.setSizePolicy(
                     QSizePolicy.Expanding, QSizePolicy.Expanding)
@@ -755,7 +761,7 @@ class LogWidget(QWidget):
                     "DEBUG": "#808080"
                 }.get(lvl.upper(), "#000000")
                 html_logs.append(
-                    f'<div style="text-align:left;color:{color};word-break:break-all;white-space:pre-wrap;width:100%;">[{ts}] [{lvl}] {json.dumps(msg, ensure_ascii=False)}</div>')
+                    f'<div style="text-align:left;color:{color};word-break:break-all;white-space:pre-wrap;width:100%;">[{ts}] [{lvl}] {_html.escape(json.dumps(msg, ensure_ascii=False))}</div>')
             else:
                 # 未结构化日志
                 if level_text != "全部":
@@ -890,7 +896,7 @@ def _get_popup_filtered_logs_html(self, level_combo, search_box):
         else:
             formatted_msg = str(msg)
 
-        html_log = f'<div style="color:{color};">[{ts}] [{lvl}] {formatted_msg}</div>'
+        html_log = f'<div style="color:{color};">[{ts}] [{lvl}] {_html.escape(formatted_msg)}</div>'
         filtered_logs.append(html_log)
 
     # 返回HTML

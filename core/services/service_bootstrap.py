@@ -1877,14 +1877,17 @@ class ServiceBootstrap:
             )
 
             # 调度重复任务（每5分钟检查一次，用于超时检测）
-            task_scheduler.schedule_recurring_task(
+            _scheduled = task_scheduler.schedule_recurring_task(
                 task_id='order_monitor_check',
                 name='订单监控检查',
                 function_name='check_orders',
                 task_data={},
                 interval_seconds=300  # 300秒 = 5分钟
             )
-
+            if not _scheduled:
+                logger.error("订单监控定时任务调度失败(可能同名终态任务残留)")
+                self.last_order_monitor_schedule_error = 'schedule_recurring_task failed'
+                return
             logger.info("订单监控定时任务已设置（每5分钟检查超时）")
 
         except Exception as e:

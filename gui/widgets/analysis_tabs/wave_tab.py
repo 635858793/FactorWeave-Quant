@@ -82,9 +82,9 @@ class WaveAnalysisTab(WaveAnalysisTabPro):
                 'type': str(wave.get('type', '')),
                 'start_date': str(wave.get('start', {}).get('date', '')),
                 'end_date': str(wave.get('end', {}).get('date', '')),
-                'amplitude': f"{wave.get('amplitude', 0)*100:.2f}%",
+                'amplitude': f"{wave['amplitude']*100:.2f}%" if isinstance(wave.get('amplitude'),(int,float)) and wave['amplitude']==wave['amplitude'] else '--',
                 'time': str(wave.get('time', '')),
-                'confidence': f"{wave.get('score', 0) or 0:.2f}",  # 未校准评分
+                'confidence': f"{wave['score']:.2f}" if isinstance(wave.get('score'),(int,float)) and wave['score']==wave['score'] else '--',  # 未校准评分,缺失不显0
                 'status': str(wave.get('status', ''))
             }
             processed_waves.append(processed_wave)
@@ -101,8 +101,8 @@ class WaveAnalysisTab(WaveAnalysisTabPro):
         for level in levels:
             processed_level = {
                 'type': str(level.get('type', '')),
-                'angle': f"{level.get('angle', 0):.1f}°",
-                'price': f"{level.get('price', 0):.2f}",
+                'angle': f"{level['angle']:.1f}°" if isinstance(level.get('angle'),(int,float)) and level['angle']==level['angle'] else '--',
+                'price': f"{level['price']:.2f}" if isinstance(level.get('price'),(int,float)) and level['price']==level['price'] and level['price']>0 else '--',
                 'time': str(level.get('time', '')),
                 'strength': str(level.get('strength', '')),
                 'status': str(level.get('status', ''))
@@ -120,7 +120,7 @@ class WaveAnalysisTab(WaveAnalysisTabPro):
         for level in levels:
             processed_level = {
                 'ratio': str(level.get('ratio', '')),
-                'price': f"{level.get('price', 0):.2f}",
+                'price': f"{level['price']:.2f}" if isinstance(level.get('price'),(int,float)) and level['price']==level['price'] and level['price']>0 else '--',
                 'type': str(level.get('type', '')),
                 'strength': str(level.get('strength', '')),
                 'validity': str(level.get('validity', ''))

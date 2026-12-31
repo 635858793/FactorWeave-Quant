@@ -197,7 +197,7 @@ class RiskAssessmentPanel(QWidget):
         self.risk_gauge = RiskGauge()
         overall_layout.addWidget(self.risk_gauge, alignment=Qt.AlignCenter)
         
-        self.risk_level_label = QLabel("低风险")
+        self.risk_level_label = QLabel("未评估")
         self.risk_level_label.setFont(QFont("Arial", 16, QFont.Bold))
         self.risk_level_label.setAlignment(Qt.AlignCenter)
         self.risk_level_label.setStyleSheet("color: green;")
@@ -210,12 +210,12 @@ class RiskAssessmentPanel(QWidget):
         summary_layout = QGridLayout(summary_group)
         
         # 各个风险指标
-        self.var_label = QLabel("0.00%")
-        self.max_drawdown_label = QLabel("0.00%")
-        self.sharpe_ratio_label = QLabel("0.00")
-        self.volatility_label = QLabel("0.00%")
-        self.correlation_label = QLabel("0.00")
-        self.concentration_label = QLabel("0.00%")
+        self.var_label = QLabel("暂无数据")
+        self.max_drawdown_label = QLabel("暂无数据")
+        self.sharpe_ratio_label = QLabel("暂无数据")
+        self.volatility_label = QLabel("暂无数据")
+        self.correlation_label = QLabel("暂无数据")
+        self.concentration_label = QLabel("暂无数据")
         
         summary_layout.addWidget(QLabel("VaR (95%):"), 0, 0)
         summary_layout.addWidget(self.var_label, 0, 1)
@@ -237,11 +237,11 @@ class RiskAssessmentPanel(QWidget):
         status_layout = QVBoxLayout(status_group)
         
         self.status_checks = {
-            "市场风险": QLabel("正常"),
-            "流动性风险": QLabel("正常"),
-            "信用风险": QLabel("正常"),
-            "操作风险": QLabel("正常"),
-            "集中度风险": QLabel("正常")
+            "市场风险": QLabel("未知"),
+            "流动性风险": QLabel("未知"),
+            "信用风险": QLabel("未知"),
+            "操作风险": QLabel("未知"),
+            "集中度风险": QLabel("未知")
         }
         
         for check_name, check_label in self.status_checks.items():
@@ -334,10 +334,10 @@ class RiskAssessmentPanel(QWidget):
         stats_group = QGroupBox("历史统计")
         stats_layout = QGridLayout(stats_group)
         
-        self.avg_risk_label = QLabel("0.0")
-        self.max_risk_label = QLabel("0.0")
-        self.min_risk_label = QLabel("0.0")
-        self.risk_trend_label = QLabel("平稳")
+        self.avg_risk_label = QLabel("暂无数据")
+        self.max_risk_label = QLabel("暂无数据")
+        self.min_risk_label = QLabel("暂无数据")
+        self.risk_trend_label = QLabel("暂无数据")
         
         stats_layout.addWidget(QLabel("平均风险:"), 0, 0)
         stats_layout.addWidget(self.avg_risk_label, 0, 1)
@@ -386,19 +386,26 @@ class RiskAssessmentPanel(QWidget):
     def _update_risk_data(self):
         """更新风险数据"""
         try:
+            _got = False
             if self._bettafish_agent and hasattr(self._bettafish_agent, 'get_risk_assessment'):
                 agent_risk = self._bettafish_agent.get_risk_assessment()
-                if agent_risk:
-                    self._risk_data = agent_risk
-
+                self._risk_data = agent_risk or {}
+                _got = bool(agent_risk)
+            else:
+                self._risk_data = {}
             if self._bettafish_agent and hasattr(self._bettafish_agent, 'get_risk_alerts'):
                 agent_alerts = self._bettafish_agent.get_risk_alerts()
-                if agent_alerts:
-                    self._risk_alerts = agent_alerts
-
+                self._risk_alerts = agent_alerts or []
+            else:
+                self._risk_alerts = []
+            self._data_stale = not _got
+            self._last_refresh_error = None if _got else 'no_risk_data'
             self._update_display()
         except Exception as e:
             logger.error(f"更新风险数据失败: {e}")
+            self._risk_data = {}; self._risk_alerts = []
+            self._data_stale = True; self._last_refresh_error = str(e)
+            self._update_display()
 
     def _update_display(self):
         """更新显示"""
@@ -534,11 +541,12 @@ class RiskAssessmentPanel(QWidget):
 
         if not self._risk_data.get('breakdown_available'):
             self.breakdown_chart.setText("风险分解未评估"); return
-        market_pct = self._risk_data.get('market_risk_pct') or 0
-        liquidity_pct = self._risk_data.get('liquidity_risk_pct') or 0
-        credit_pct = self._risk_data.get('credit_risk_pct') or 0
-        operational_pct = self._risk_data.get('operational_risk_pct') or 0
-        concentration_pct = self._risk_data.get('concentration_risk_pct') or 0
+        _pcts = [self._risk_data.get(k) for k in
+                 ('market_risk_pct', 'liquidity_risk_pct', 'credit_risk_pct',
+                  'operational_risk_pct', 'concentration_risk_pct')]
+        if any(not isinstance(v, (int, float)) or isinstance(v, bool) for v in _pcts):
+            self.breakdown_chart.setText("风险分解未评估(分项缺失)"); return
+        market_pct, liquidity_pct, credit_pct, operational_pct, concentration_pct = _pcts
 
         def bar_chart(value):
             blocks = min(20, int(value / 5))
@@ -635,11 +643,11 @@ class RiskAssessmentPanel(QWidget):
 
     def get_risk_data(self) -> Dict[str, Any]:
         """获取风险数据"""
-        return self._risk_data
+        return __import__('copy').deepcopy(self._risk_data)
 
     def get_risk_alerts(self) -> List[Dict[str, Any]]:
         """获取风险预警"""
-        return self._risk_alerts
+        return __import__('copy').deepcopy(self._risk_alerts)
 
     def closeEvent(self, event):
         """关闭事件"""

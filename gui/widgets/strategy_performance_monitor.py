@@ -92,7 +92,8 @@ class StrategyPerformanceMonitor(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.strategy_id = None
-        self.performance_history: List[Dict] = []
+        from collections import deque as _deque
+        self.performance_history = _deque(maxlen=50)
         self._event_subscription_ids: list = []
         self._setup_ui()
         self._setup_event_subscription()
@@ -116,12 +117,12 @@ class StrategyPerformanceMonitor(QWidget):
         metrics_group = QGroupBox("实时性能指标")
         metrics_layout = QGridLayout(metrics_group)
         
-        self.total_return_card = PerformanceCard("总收益率", "0.00%", 'return')
-        self.sharpe_card = PerformanceCard("夏普比率", "0.00", 'sharpe')
-        self.max_drawdown_card = PerformanceCard("最大回撤", "0.00%", 'drawdown')
-        self.win_rate_card = PerformanceCard("胜率", "0.0%", 'win_rate')
-        self.total_trades_card = PerformanceCard("总交易次数", "0")
-        self.profit_factor_card = PerformanceCard("盈亏比", "0.00")
+        self.total_return_card = PerformanceCard("总收益率", "--", 'return')
+        self.sharpe_card = PerformanceCard("夏普比率", "--", 'sharpe')
+        self.max_drawdown_card = PerformanceCard("最大回撤", "--", 'drawdown')
+        self.win_rate_card = PerformanceCard("胜率", "--", 'win_rate')
+        self.total_trades_card = PerformanceCard("总交易次数", "--")
+        self.profit_factor_card = PerformanceCard("盈亏比", "--")
         
         metrics_layout.addWidget(self.total_return_card, 0, 0)
         metrics_layout.addWidget(self.sharpe_card, 0, 1)
@@ -195,6 +196,8 @@ class StrategyPerformanceMonitor(QWidget):
     def _on_performance_updated(self, event: PerformanceUpdatedEvent):
         """处理性能更新事件"""
         try:
+            if self.strategy_id is not None and getattr(event, 'strategy_id', None) != self.strategy_id:
+                return  # 其他策略事件不刷本面板
             if event.performance:
                 self._update_metrics(event.performance)
                 self._add_to_history(event.performance)
@@ -211,24 +214,33 @@ class StrategyPerformanceMonitor(QWidget):
         """处理策略停止事件"""
         self.logger.info(f"策略 {event.strategy_id} 已停止")
     
+    @staticmethod
+    def _fmt(v, scale=1, digits=2, suffix=''):
+        import math as _m
+        if v is None or isinstance(v, bool) or not isinstance(v, (int, float)) or not _m.isfinite(v):
+            return '--'
+        return f"{v*scale:.{digits}f}{suffix}"
+
     def _update_metrics(self, metrics: TradingPerformanceMetrics):
-        """更新性能指标卡片"""
-        self.total_return_card.set_value(f"{metrics.total_return*100:.2f}%")
-        self.sharpe_card.set_value(f"{metrics.sharpe_ratio:.2f}")
-        self.max_drawdown_card.set_value(f"{metrics.max_drawdown*100:.2f}%")
-        self.win_rate_card.set_value(f"{metrics.win_rate*100:.1f}%")
+        """更新性能指标卡片:None未评估显--不假零"""
+        self.total_return_card.set_value(self._fmt(metrics.total_return, 100, 2, '%'))
+        self.sharpe_card.set_value(self._fmt(metrics.sharpe_ratio))
+        self.max_drawdown_card.set_value(self._fmt(metrics.max_drawdown, 100, 2, '%'))
+        self.win_rate_card.set_value(self._fmt(metrics.win_rate, 100, 1, '%'))
         self.total_trades_card.set_value(str(metrics.total_trades))
-        
-        profit_factor = self._calculate_profit_factor(metrics)
-        self.profit_factor_card.set_value(f"{profit_factor:.2f}")
+        self.profit_factor_card.set_value(self._fmt(self._calculate_profit_factor(metrics)))
     
-    def _calculate_profit_factor(self, metrics: TradingPerformanceMetrics) -> float:
-        """计算盈亏比"""
-        if metrics.profitable_trades == 0:
-            return 0.0
-        if metrics.losing_trades == 0:
-            return float('inf') if metrics.profitable_trades > 0 else 0.0
-        return metrics.profitable_trades / metrics.losing_trades
+    def _calculate_profit_factor(self, metrics: TradingPerformanceMetrics):
+        """盈亏比=盈利额/亏损额;无金额证据未评估None,不用笔数冒充不报inf"""
+        import math as _m
+        pf = getattr(metrics, 'profit_factor', None)
+        if isinstance(pf, (int, float)) and not isinstance(pf, bool) and _m.isfinite(pf):
+            return pf
+        aw, al = getattr(metrics, 'avg_win', None), getattr(metrics, 'avg_loss', None)
+        wt, lt = getattr(metrics, 'winning_trades', 0), getattr(metrics, 'losing_trades', 0)
+        if aw is not None and al not in (None, 0) and wt and lt:
+            return (aw * wt) / (abs(al) * lt)
+        return None
     
     def _add_to_history(self, metrics: TradingPerformanceMetrics):
         """添加性能记录到历史"""
@@ -247,21 +259,26 @@ class StrategyPerformanceMonitor(QWidget):
         self.history_table.insertRow(row)
         
         self.history_table.setItem(row, 0, QTableWidgetItem(record['timestamp'].strftime("%H:%M:%S")))
-        self.history_table.setItem(row, 1, QTableWidgetItem(f"{metrics.total_return*100:.2f}%"))
-        self.history_table.setItem(row, 2, QTableWidgetItem(f"{metrics.sharpe_ratio:.2f}"))
-        self.history_table.setItem(row, 3, QTableWidgetItem(f"{metrics.max_drawdown*100:.2f}%"))
-        self.history_table.setItem(row, 4, QTableWidgetItem(f"{metrics.win_rate*100:.1f}%"))
+        self.history_table.setItem(row, 1, QTableWidgetItem(self._fmt(metrics.total_return, 100, 2, '%')))
+        self.history_table.setItem(row, 2, QTableWidgetItem(self._fmt(metrics.sharpe_ratio)))
+        self.history_table.setItem(row, 3, QTableWidgetItem(self._fmt(metrics.max_drawdown, 100, 2, '%')))
+        self.history_table.setItem(row, 4, QTableWidgetItem(self._fmt(metrics.win_rate, 100, 1, '%')))
         self.history_table.setItem(row, 5, QTableWidgetItem(str(metrics.total_trades)))
-        self.history_table.setItem(row, 6, QTableWidgetItem(f"{self._calculate_profit_factor(metrics):.2f}"))
+        self.history_table.setItem(row, 6, QTableWidgetItem(self._fmt(self._calculate_profit_factor(metrics))))
         
         if self.history_table.rowCount() > 50:
             self.history_table.removeRow(0)
     
     def start_monitoring(self, strategy_id: str):
-        """开始监控指定策略"""
+        """开始监控指定策略:清卡防旧策略值冒充,停后重启重订"""
         self.strategy_id = strategy_id
         self.performance_history.clear()
         self.history_table.setRowCount(0)
+        for _c in (self.total_return_card, self.sharpe_card, self.max_drawdown_card,
+                   self.win_rate_card, self.total_trades_card, self.profit_factor_card):
+            _c.set_value('--')
+        if not self._event_subscription_ids:
+            self._setup_event_subscription()
         self.logger.info(f"开始监控策略: {strategy_id}")
     
     def stop_monitoring(self):
@@ -284,15 +301,15 @@ class StrategyPerformanceMonitor(QWidget):
         if not self.performance_history:
             return {}
         
-        returns = [r['total_return'] for r in self.performance_history]
-        sharpes = [r['sharpe_ratio'] for r in self.performance_history]
+        returns = [r['total_return'] for r in self.performance_history if r['total_return'] is not None]
+        sharpes = [r['sharpe_ratio'] for r in self.performance_history if r['sharpe_ratio'] is not None]
         
         return {
             'strategy_id': self.strategy_id,
             'total_records': len(self.performance_history),
-            'avg_return': sum(returns) / len(returns) if returns else 0,
-            'max_return': max(returns) if returns else 0,
-            'min_return': min(returns) if returns else 0,
-            'avg_sharpe': sum(sharpes) / len(sharpes) if sharpes else 0,
+            'avg_return': sum(returns) / len(returns) if returns else None,
+            'max_return': max(returns) if returns else None,
+            'min_return': min(returns) if returns else None,
+            'avg_sharpe': sum(sharpes) / len(sharpes) if sharpes else None,
             'monitoring_duration': (datetime.now() - self.performance_history[0]['timestamp']).total_seconds() if self.performance_history else 0
         }

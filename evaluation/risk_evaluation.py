@@ -448,7 +448,9 @@ class RiskEvaluator:
         """计算Beta系数"""
         covariance = np.cov(returns, benchmark_returns)[0, 1]
         benchmark_variance = np.var(benchmark_returns)
-        return covariance / benchmark_variance if benchmark_variance > 0 else 0
+        if not np.isfinite(covariance) or not np.isfinite(benchmark_variance) or benchmark_variance <= 0:
+            return float('nan')  # 未评估,不以0冒充无系统风险
+        return covariance / benchmark_variance
 
     def _determine_risk_level(self, value: float, thresholds: Dict[str, float]) -> RiskLevel:
         """确定风险等级"""
@@ -463,6 +465,8 @@ class RiskEvaluator:
 
     def _determine_beta_risk_level(self, beta: float) -> RiskLevel:
         """确定Beta风险等级"""
+        if beta is None or beta != beta or abs(beta) == float('inf'):
+            return RiskLevel.EXTREME  # 未评估按最高风险
         abs_beta = abs(beta - 1)
         if abs_beta <= 0.2:
             return RiskLevel.LOW
@@ -596,6 +600,8 @@ class RiskEvaluator:
         return recommendations.get(level, "需要进一步评估")
 
     def _get_beta_recommendation(self, level: RiskLevel, beta: float) -> str:
+        if beta is None or beta != beta or abs(beta) == float('inf'):
+            return "Beta未评估（数据含非有限值），系统性风险未知"
         if beta > 1.5:
             return "Beta过高，投资组合系统性风险较大，建议降低高Beta资产配置"
         elif beta < 0.5:

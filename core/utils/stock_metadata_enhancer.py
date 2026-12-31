@@ -13,6 +13,7 @@
 """
 
 import pandas as pd
+from core.cache_freshness import is_fresh_ts
 from typing import Dict, List, Optional, Any
 from loguru import logger
 import threading
@@ -178,7 +179,7 @@ class StockMetadataEnhancer:
         with self._cache_lock:
             if (self._stock_info_cache is not None and
                 self._stock_info_cache_time is not None and
-                    current_time - self._stock_info_cache_time < self._cache_ttl):
+                    is_fresh_ts(self._stock_info_cache_time, self._cache_ttl, now=current_time)):
                 # 缓存有效，直接返回
                 logger.debug(f"使用缓存的股票基本信息（缓存年龄: {int(current_time - self._stock_info_cache_time)}秒）")
                 return self._stock_info_cache.copy()  # 返回副本，避免外部修改
@@ -249,7 +250,7 @@ class StockMetadataEnhancer:
         with self._cache_lock:
             if (code in self._detailed_info_cache and
                 code in self._detailed_info_cache_time and
-                    current_time - self._detailed_info_cache_time[code] < self._detailed_cache_ttl):
+                    is_fresh_ts(self._detailed_info_cache_time[code], self._detailed_cache_ttl, now=current_time)):
                 # 缓存有效，直接返回
                 logger.debug(f"使用缓存的股票详细信息: {code}（缓存年龄: {int(current_time - self._detailed_info_cache_time[code])}秒）")
                 return self._detailed_info_cache[code].copy()  # 返回副本，避免外部修改

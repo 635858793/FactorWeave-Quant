@@ -53,6 +53,7 @@ class ExecutionResult:
             self.exchange_order_id = None
         else:
             self.exchange_order_id = str(self.exchange_order_id).strip()
+        self.simulated = __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(self.simulated)
         if self.simulated or self.details.get("simulated") is True:
             self.simulated = True
             self.details["simulated"] = True

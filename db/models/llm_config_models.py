@@ -214,9 +214,9 @@ class LLMConfigManager:
             _extra = config.get('extra_params') or {}
             validate_base_url(
                 config.get('base_url'),
-                allow_custom=bool(config.get('allow_custom_base_url')
+                allow_custom=__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(config.get('allow_custom_base_url'))
                                   or (isinstance(_extra, dict)
-                                      and _extra.get('allow_custom_base_url'))))
+                                      and __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(_extra.get('allow_custom_base_url'))))
 
             db = UnifiedSQLiteAccess.get_instance(self.db_path)
             with db.get_connection() as conn:

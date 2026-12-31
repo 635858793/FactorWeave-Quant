@@ -691,7 +691,13 @@ class SmartDataIntegration(QObject if PYQT5_AVAILABLE else object):
                 return cached_result.get('available', False)
             
             # 转换数据类型
-            dt = DataType.HISTORICAL_KLINE if data_type.lower() in ['historical', 'kline'] else DataType.REAL_TIME_QUOTE
+            _dt_map = {'historical': DataType.HISTORICAL_KLINE, 'kline': DataType.HISTORICAL_KLINE,
+                       'historical_kline': DataType.HISTORICAL_KLINE, 'real_time_quote': DataType.REAL_TIME_QUOTE,
+                       'quote': DataType.REAL_TIME_QUOTE, 'realtime': DataType.REAL_TIME_QUOTE}
+            dt = _dt_map.get(data_type.lower())
+            if dt is None:
+                if logger: logger.warning(f"未知data_type不压成行情检查: {data_type}")
+                return False
 
             # 转换日期范围
             parsed_date_range = None
@@ -754,13 +760,11 @@ class SmartDataIntegration(QObject if PYQT5_AVAILABLE else object):
                 'response_time_ms': (datetime.now() - start_time).total_seconds() * 1000
             }
             
-            # 存储到智能缓存
-            self._put_to_intelligent_cache(
-                cache_key, 
-                cache_data, 
-                optimal_source.name if optimal_source else 'unknown',
-                data_quality
-            )
+            # 仅available入智能缓存,missing/partial/error不毒化
+            if availability_info.status.value == 'available':
+                self._put_to_intelligent_cache(
+                    cache_key, cache_data,
+                    optimal_source.name if optimal_source else 'unknown', data_quality)
 
             # 更新检查时间
             check_key = f"{widget_id}_{symbol}_{data_type}"
@@ -870,7 +874,13 @@ class SmartDataIntegration(QObject if PYQT5_AVAILABLE else object):
             asset_type = identifier.identify_asset_type(symbol)
 
             # 转换数据类型
-            dt = DataType.HISTORICAL_KLINE if data_type.lower() in ['historical', 'kline'] else DataType.REAL_TIME_QUOTE
+            _dt_map = {'historical': DataType.HISTORICAL_KLINE, 'kline': DataType.HISTORICAL_KLINE,
+                       'historical_kline': DataType.HISTORICAL_KLINE, 'real_time_quote': DataType.REAL_TIME_QUOTE,
+                       'quote': DataType.REAL_TIME_QUOTE, 'realtime': DataType.REAL_TIME_QUOTE}
+            dt = _dt_map.get(data_type.lower())
+            if dt is None:
+                if logger: logger.warning(f"未知data_type不压成行情检查: {data_type}")
+                return False
 
             # 创建下载对话框
             dialog = DataDownloadDialog(symbol, asset_type.value, dt.value, parent_widget)
@@ -949,7 +959,13 @@ class SmartDataIntegration(QObject if PYQT5_AVAILABLE else object):
     def get_plugin_suggestions(self, symbol: str, data_type: str) -> List[Dict[str, Any]]:
         """获取插件建议"""
         try:
-            dt = DataType.HISTORICAL_KLINE if data_type.lower() in ['historical', 'kline'] else DataType.REAL_TIME_QUOTE
+            _dt_map = {'historical': DataType.HISTORICAL_KLINE, 'kline': DataType.HISTORICAL_KLINE,
+                       'historical_kline': DataType.HISTORICAL_KLINE, 'real_time_quote': DataType.REAL_TIME_QUOTE,
+                       'quote': DataType.REAL_TIME_QUOTE, 'realtime': DataType.REAL_TIME_QUOTE}
+            dt = _dt_map.get(data_type.lower())
+            if dt is None:
+                if logger: logger.warning(f"未知data_type不压成行情检查: {data_type}")
+                return False
             return self.data_missing_manager.suggest_data_sources(symbol, dt)
         except Exception as e:
             if logger:
@@ -1253,7 +1269,7 @@ class SmartDataIntegration(QObject if PYQT5_AVAILABLE else object):
                 cache_key = f"{symbol}_kline_daily"
                 if cache_key not in self.intelligent_cache:
                     self.thread_pool.submit(self._preload_data, symbol, "kline")
-                    preloaded_count += 1
+                    # _preload_data未接真实获取,不计已预加载
             
             return preloaded_count
             

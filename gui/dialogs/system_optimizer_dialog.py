@@ -430,6 +430,9 @@ class SystemOptimizerDialog(BaseDialog):
 
     def _start_optimization(self):
         """开始维护"""
+        if not getattr(self, '_service_ready', False):
+            self._log_message("维护服务尚未初始化完成,请稍后再试", "error") if hasattr(self, '_log_message') else None
+            return
         if self.worker and self.worker.isRunning():
             return
 
@@ -539,6 +542,12 @@ class SystemOptimizerDialog(BaseDialog):
 
     def _analyze_system(self):
         """分析系统 (async off UI thread with timeout)."""
+        if not getattr(self, '_service_ready', False):
+            self.analysis_text.clear()
+            self.analysis_text.append("维护服务尚未初始化完成,请稍后再试")
+            return
+        self._analyze_generation = getattr(self, '_analyze_generation', 0) + 1
+        _gen = self._analyze_generation
         self.analysis_text.clear()
         self.analysis_text.append("正在分析系统...")
         from gui.async_call_worker import run_async
@@ -552,6 +561,8 @@ class SystemOptimizerDialog(BaseDialog):
             return analysis, suggestions
 
         def _done(pair):
+            if _gen != getattr(self, '_analyze_generation', None):
+                return
             analysis, suggestions = pair
             text = f"""
 系统分析报告

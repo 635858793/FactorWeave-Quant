@@ -85,7 +85,7 @@ class IndicatorParamWidget(QWidget):
 
         elif param_type == 'bool':
             widget = QCheckBox()
-            widget.setChecked(default_value)
+            widget.setChecked(__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(default_value,False))
             widget.toggled.connect(
                 lambda v: self.param_changed.emit(
                     self.indicator_name, param_name, v)
@@ -148,7 +148,7 @@ class IndicatorParamWidget(QWidget):
                 elif isinstance(widget, QDoubleSpinBox):
                     widget.setValue(float(value))
                 elif isinstance(widget, QCheckBox):
-                    widget.setChecked(bool(value))
+                    widget.setChecked(__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(value,False))
                 elif isinstance(widget, QLineEdit):
                     widget.setText(str(value))
                 elif isinstance(widget, QComboBox):
@@ -166,7 +166,7 @@ class IndicatorParamWidget(QWidget):
                 elif isinstance(widget, QDoubleSpinBox):
                     widget.setValue(float(default_value))
                 elif isinstance(widget, QCheckBox):
-                    widget.setChecked(bool(default_value))
+                    widget.setChecked(__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(default_value,False))
                 elif isinstance(widget, QLineEdit):
                     widget.setText(str(default_value))
                 elif isinstance(widget, QComboBox):
@@ -377,7 +377,7 @@ class IndicatorParamsDialog(BaseDialog):
                 QMessageBox.warning(self, "未应用", "预设中无匹配指标参数，未应用任何参数")
                 return
             QMessageBox.information(
-                self, "成功", f"预设 '{preset_data.get('name', '未命名')}' 已加载，应用 {applied} 个指标参数")
+                self, "成功", f"预设 '{preset_data.get('name', '未命名')}' 已加载，应用 {applied} 个，失败 {len(getattr(self,'last_preset_failed',[]))} 个")
 
         except Exception as e:
             show_user_error(self, "错误", e, context='加载预设失败:', level='critical')
@@ -444,11 +444,12 @@ class IndicatorParamsDialog(BaseDialog):
                     params[indicator_name] = widget.widget().get_params()
             except Exception as e:
                 logger.error(f"获取参数失败 {indicator_name}: {e}")
+                raise RuntimeError(f'获取参数失败 {indicator_name}: {e}') from e
         return params
 
     def set_params(self, params: Dict[str, Dict[str, Any]]) -> int:
         """设置参数，返回实际应用的指标数"""
-        applied = 0
+        applied = 0; failed=[]
         for indicator_name, indicator_params in params.items():
             if indicator_name in self.param_widgets:
                 try:
@@ -458,7 +459,10 @@ class IndicatorParamsDialog(BaseDialog):
                     elif hasattr(widget, 'widget') and hasattr(widget.widget(), 'set_params'):
                         widget.widget().set_params(indicator_params); applied += 1
                 except Exception as e:
-                    logger.error(f"设置参数失败 {indicator_name}: {e}")
+                    logger.error(f"设置参数失败 {indicator_name}: {e}"); failed.append(indicator_name)
+            else: failed.append(indicator_name)
+        self.last_preset_failed=failed
+        if failed: logger.warning(f'预设部分应用失败: {failed}')
         return applied
 
 def main():

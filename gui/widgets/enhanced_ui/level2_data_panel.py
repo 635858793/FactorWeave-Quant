@@ -362,8 +362,8 @@ class HistoricalReplayDialog(QDialog):
     def _display_data(self, data: Dict):
         """显示数据"""
         timestamp = data.get('timestamp', '')
-        price = data.get('price', 0)
-        volume = data.get('volume', 0)
+        price = data.get('price')
+        volume = data.get('volume')
         tick_type = data.get('type', 'unknown')
 
         row = self.data_table.rowCount()
@@ -371,10 +371,10 @@ class HistoricalReplayDialog(QDialog):
 
         time_str = timestamp.split('T')[1][:8] if 'T' in timestamp else timestamp
         self.data_table.setItem(row, 0, QTableWidgetItem(time_str))
-        self.data_table.setItem(row, 1, QTableWidgetItem(f"{price:.2f}"))
-        self.data_table.setItem(row, 2, QTableWidgetItem(f"{volume:,}"))
+        self.data_table.setItem(row, 1, QTableWidgetItem(f"{price:.2f}" if isinstance(price,(int,float)) and price==price else "--"))
+        self.data_table.setItem(row, 2, QTableWidgetItem(f"{volume:,}" if isinstance(volume,(int,float)) and volume==volume else "--"))
 
-        direction = "↑" if tick_type == "buy" else "↓"
+        direction = "↑" if tick_type == "buy" else ("↓" if tick_type == "sell" else "--")
         self.data_table.setItem(row, 3, QTableWidgetItem(direction))
         self.data_table.setItem(row, 4, QTableWidgetItem(tick_type))
 
@@ -816,6 +816,19 @@ class Level2DataPanel(QWidget):
         """检查是否已订阅"""
         return symbol in self.subscribed_symbols
 
+
+    @staticmethod
+    def _source_time(data):
+        _ts = data.get('timestamp') or data.get('time') or data.get('datetime') if isinstance(data, dict) else None
+        if isinstance(_ts, datetime):
+            return _ts, False
+        if _ts:
+            try:
+                return datetime.fromisoformat(str(_ts).replace('Z', '+00:00')).replace(tzinfo=None), False
+            except Exception:
+                pass
+        return datetime.now(), True  # 无源时间:接收时刻+stale_unknown标记
+
     def _handle_realtime_data(self, event: RealtimeDataEvent):
         """处理Level-2实时数据"""
         try:
@@ -825,9 +838,9 @@ class Level2DataPanel(QWidget):
             if symbol != self.current_symbol:
                 return
 
-            self._last_data_at = datetime.now()
-            # 更新缓存
+            self._last_data_at, self._stale_unknown = self._source_time(data)
             self.level2_data_cache[symbol] = data
+            while len(self.level2_data_cache)>32: self.level2_data_cache.pop(next(iter(self.level2_data_cache)),None)
 
             # 保存历史数据
             self.historical_data.append(data)
@@ -860,6 +873,7 @@ class Level2DataPanel(QWidget):
 
             # 更新缓存
             if symbol not in self.tick_data_cache:
+                while len(self.tick_data_cache)>=32: self.tick_data_cache.pop(next(iter(self.tick_data_cache)),None)
                 self.tick_data_cache[symbol] = []
 
             self.tick_data_cache[symbol].append(data)
@@ -868,7 +882,7 @@ class Level2DataPanel(QWidget):
             if len(self.tick_data_cache[symbol]) > 100:
                 self.tick_data_cache[symbol].pop(0)
 
-            self._last_data_at = datetime.now()
+            self._last_data_at, self._stale_unknown = self._source_time(data)
             self._update_tick_display(data)
 
         except Exception as e:
@@ -885,8 +899,9 @@ class Level2DataPanel(QWidget):
 
             # 更新缓存
             self.order_book_cache[symbol] = data
+            while len(self.order_book_cache)>32: self.order_book_cache.pop(next(iter(self.order_book_cache)),None)
 
-            self._last_data_at = datetime.now()
+            self._last_data_at, self._stale_unknown = self._source_time(data)
             self._update_order_book_display(data)
 
         except Exception as e:
@@ -902,11 +917,11 @@ class Level2DataPanel(QWidget):
                 self.update_time_label.setText("数据时间: --（未收到行情）")
                 return
             _age = (datetime.now() - _at).total_seconds()
-            _stale = " ⚠已断流/陈旧" if _age > 10 else ""
+            _stale = " ⚠源时间异常(未来)" if _age < -60 else (" ⚠已断流/陈旧" if _age > 10 else ("（源时间未知）" if getattr(self, "_stale_unknown", False) else ""))
             self.update_time_label.setText(
                 f"数据时间: {_at.strftime('%H:%M:%S')}（{_age:.0f}秒前{_stale}）")
             self.update_time_label.setStyleSheet(
-                "color: #c0392b; font-weight: bold;" if _age > 10 else "")
+                "color: #c0392b; font-weight: bold;" if (_age > 10 or _age < -60) else "")
         except Exception as e:
             logger.error(f"更新显示失败: {e}")
 
@@ -914,16 +929,14 @@ class Level2DataPanel(QWidget):
         """更新Level-2数据显示"""
         try:
             # 更新基本信息
-            price = data.get('price', 0)
-            change = data.get('change', 0)
-            change_pct = data.get('change_pct', 0)
-            volume = data.get('volume', 0)
-            turnover = data.get('turnover', 0)
-
-            self.price_label.setText(f"{price:.2f}")
-            self.change_label.setText(f"{change:+.2f} ({change_pct:+.2f}%)")
-            self.volume_label.setText(f"{volume:,}")
-            self.turnover_label.setText(f"{turnover:,.0f}")
+            price = data.get('price'); change = data.get('change')
+            change_pct = data.get('change_pct'); volume = data.get('volume')
+            turnover = data.get('turnover')
+            _ok = lambda v: isinstance(v,(int,float)) and v == v and abs(v) != float('inf')
+            self.price_label.setText(f"{price:.2f}" if _ok(price) else "--")
+            self.change_label.setText(f"{change:+.2f} ({change_pct:+.2f}%)" if _ok(change) and _ok(change_pct) else "--")
+            self.volume_label.setText(f"{volume:,}" if _ok(volume) else "--")
+            self.turnover_label.setText(f"{turnover:,.0f}" if _ok(turnover) else "--")
 
             # 更新五档行情
             bids = data.get('bids', [])
@@ -935,8 +948,9 @@ class Level2DataPanel(QWidget):
                 if i < len(bids):
                     bid = bids[i]
                     self.level2_table.setItem(i, 0, QTableWidgetItem(f"买{i+1}"))
-                    self.level2_table.setItem(i, 1, QTableWidgetItem(f"{bid.get('volume', 0):,}"))
-                    self.level2_table.setItem(i, 2, QTableWidgetItem(f"{bid.get('price', 0):.2f}"))
+                    _bv, _bp = bid.get('volume'), bid.get('price')
+                    self.level2_table.setItem(i, 1, QTableWidgetItem(f"{_bv:,}" if _ok(_bv) else "--"))
+                    self.level2_table.setItem(i, 2, QTableWidgetItem(f"{_bp:.2f}" if _ok(_bp) and _bp > 0 else "--"))
                 else:
                     self.level2_table.setItem(i, 0, QTableWidgetItem(""))
                     self.level2_table.setItem(i, 1, QTableWidgetItem(""))
@@ -944,21 +958,22 @@ class Level2DataPanel(QWidget):
 
                 if i < len(asks):
                     ask = asks[i]
-                    self.level2_table.setItem(i, 3, QTableWidgetItem(f"{ask.get('price', 0):.2f}"))
-                    self.level2_table.setItem(i, 4, QTableWidgetItem(f"{ask.get('volume', 0):,}"))
+                    _av, _ap = ask.get('volume'), ask.get('price')
+                    self.level2_table.setItem(i, 3, QTableWidgetItem(f"{_ap:.2f}" if _ok(_ap) and _ap > 0 else "--"))
+                    self.level2_table.setItem(i, 4, QTableWidgetItem(f"{_av:,}" if _ok(_av) else "--"))
                 else:
                     self.level2_table.setItem(i, 3, QTableWidgetItem(""))
                     self.level2_table.setItem(i, 4, QTableWidgetItem(""))
 
                 # 计算买卖比例
                 if i < len(bids) and i < len(asks):
-                    bid_vol = bids[i].get('volume', 0)
-                    ask_vol = asks[i].get('volume', 0)
-                    if ask_vol > 0:
+                    bid_vol = bids[i].get('volume')
+                    ask_vol = asks[i].get('volume')
+                    if _ok(bid_vol) and _ok(ask_vol) and ask_vol > 0:
                         ratio = bid_vol / ask_vol
                         self.level2_table.setItem(i, 5, QTableWidgetItem(f"{ratio:.2f}"))
                     else:
-                        self.level2_table.setItem(i, 5, QTableWidgetItem("∞"))
+                        self.level2_table.setItem(i, 5, QTableWidgetItem("--"))
                 else:
                     self.level2_table.setItem(i, 5, QTableWidgetItem(""))
 
@@ -968,9 +983,9 @@ class Level2DataPanel(QWidget):
     def _update_tick_display(self, data: Dict):
         """更新Tick数据显示"""
         try:
-            timestamp = data.get('timestamp', '')
-            price = data.get('price', 0)
-            volume = data.get('volume', 0)
+            timestamp = data.get('timestamp', '') or ''
+            price = data.get('price')
+            volume = data.get('volume')
             tick_type = data.get('type', 'unknown')
 
             row = self.tick_table.rowCount()
@@ -978,10 +993,12 @@ class Level2DataPanel(QWidget):
 
             time_str = timestamp.split('T')[1][:8] if 'T' in timestamp else timestamp
             self.tick_table.setItem(0, 0, QTableWidgetItem(time_str))
-            self.tick_table.setItem(0, 1, QTableWidgetItem(f"{price:.2f}"))
-            self.tick_table.setItem(0, 2, QTableWidgetItem(f"{volume:,}"))
+            _okp = isinstance(price,(int,float)) and price == price and abs(price) != float('inf') and price > 0
+            _okv = isinstance(volume,(int,float)) and volume == volume and abs(volume) != float('inf')
+            self.tick_table.setItem(0, 1, QTableWidgetItem(f"{price:.2f}" if _okp else "--"))
+            self.tick_table.setItem(0, 2, QTableWidgetItem(f"{volume:,}" if _okv else "--"))
 
-            direction = "↑" if tick_type == "buy" else "↓"
+            direction = "↑" if tick_type == "buy" else "↓" if tick_type == "sell" else "--"
             self.tick_table.setItem(0, 3, QTableWidgetItem(direction))
             self.tick_table.setItem(0, 4, QTableWidgetItem(tick_type))
 
@@ -1003,23 +1020,30 @@ class Level2DataPanel(QWidget):
             for i in range(max(len(bids), len(asks))):
                 if i < len(bids):
                     bid = bids[i]
-                    self.order_book_table.setItem(i, 0, QTableWidgetItem(f"{bid.get('volume', 0):,}"))
+                    _bv = bid.get('volume')
+                    self.order_book_table.setItem(i, 0, QTableWidgetItem(f"{_bv:,}" if isinstance(_bv,(int,float)) and _bv==_bv else "--"))
                 else:
                     self.order_book_table.setItem(i, 0, QTableWidgetItem(""))
 
-                if i < len(bids) and i < len(asks):
-                    mid_price = (bids[i].get('price', 0) + asks[i].get('price', 0)) / 2
-                    self.order_book_table.setItem(i, 1, QTableWidgetItem(f"{mid_price:.2f}"))
-                elif i < len(bids):
-                    self.order_book_table.setItem(i, 1, QTableWidgetItem(f"{bids[i].get('price', 0):.2f}"))
-                elif i < len(asks):
-                    self.order_book_table.setItem(i, 1, QTableWidgetItem(f"{asks[i].get('price', 0):.2f}"))
+                _bp = bids[i].get('price') if i < len(bids) else None
+                _ap = asks[i].get('price') if i < len(asks) else None
+                _okb = isinstance(_bp,(int,float)) and _bp==_bp and abs(_bp)!=float('inf') and _bp>0
+                _oka = isinstance(_ap,(int,float)) and _ap==_ap and abs(_ap)!=float('inf') and _ap>0
+                if _okb and _oka:
+                    self.order_book_table.setItem(i, 1, QTableWidgetItem(f"{(_bp+_ap)/2:.2f}"))
+                elif _okb:
+                    self.order_book_table.setItem(i, 1, QTableWidgetItem(f"{_bp:.2f}"))
+                elif _oka:
+                    self.order_book_table.setItem(i, 1, QTableWidgetItem(f"{_ap:.2f}"))
+                elif i < len(bids) or i < len(asks):
+                    self.order_book_table.setItem(i, 1, QTableWidgetItem("--"))
                 else:
                     self.order_book_table.setItem(i, 1, QTableWidgetItem(""))
 
                 if i < len(asks):
                     ask = asks[i]
-                    self.order_book_table.setItem(i, 2, QTableWidgetItem(f"{ask.get('volume', 0):,}"))
+                    _av = ask.get('volume')
+                    self.order_book_table.setItem(i, 2, QTableWidgetItem(f"{_av:,}" if isinstance(_av,(int,float)) and _av==_av else "--"))
                 else:
                     self.order_book_table.setItem(i, 2, QTableWidgetItem(""))
 
@@ -1036,10 +1060,11 @@ class Level2DataPanel(QWidget):
             if not alerts:
                 return
 
-            price = data.get('price', 0)
-
+            price = data.get('price')
+            if not (isinstance(price,(int,float)) and price == price and abs(price) != float('inf') and price > 0):
+                return  # 缺价不触发预警
             for alert in alerts:
-                if not alert.get('enabled', True):
+                if not (alert.get('enabled') is True or (isinstance(alert.get('enabled'),(int,float)) and not isinstance(alert.get('enabled'),bool) and alert.get('enabled')==1) or (isinstance(alert.get('enabled'),str) and alert.get('enabled').strip().lower() in ('true','1'))):
                     continue
 
                 alert_type = alert.get('type')
@@ -1066,13 +1091,16 @@ class Level2DataPanel(QWidget):
                 return
 
             # 准备计算数据
-            calc_data = {
-                'bid_volume': data.get('bid_volume', 0),
-                'ask_volume': data.get('ask_volume', 0),
-                'bid_price': data.get('bid_price', 0),
-                'ask_price': data.get('ask_price', 0),
-                'total_volume': data.get('volume', 0)
-            }
+            calc_data = {k: data.get(src) for k, src in (
+                ('bid_volume','bid_volume'), ('ask_volume','ask_volume'),
+                ('bid_price','bid_price'), ('ask_price','ask_price'),
+                ('total_volume','volume'))}
+            if any(not (isinstance(v,(int,float)) and v == v and abs(v) != float('inf'))
+                   for v in calc_data.values()):
+                for row, (name, _f) in enumerate(self.custom_indicators.items()):
+                    self.custom_indicator_table.setItem(row, 0, QTableWidgetItem(name))
+                    self.custom_indicator_table.setItem(row, 1, QTableWidgetItem("--"))
+                return  # 缺字段不填0算指标
 
             self.custom_indicator_table.setRowCount(len(self.custom_indicators))
 
@@ -1275,7 +1303,7 @@ class Level2DataPanel(QWidget):
                     dialog.alert_table.setItem(row, 1, QTableWidgetItem(f"{alert.get('price', 0):.2f}"))
 
                     enable_check = QCheckBox()
-                    enable_check.setChecked(alert.get('enabled', True))
+                    enable_check.setChecked((alert.get('enabled') is True or (isinstance(alert.get('enabled'),(int,float)) and not isinstance(alert.get('enabled'),bool) and alert.get('enabled')==1) or (isinstance(alert.get('enabled'),str) and alert.get('enabled').strip().lower() in ('true','1'))))
                     dialog.alert_table.setCellWidget(row, 2, enable_check)
 
                     del_btn = QPushButton("删除")

@@ -6,6 +6,7 @@
 """
 
 import json
+from core.cache_freshness import is_fresh_dt
 from datetime import datetime, timedelta
 from typing import Dict, List, Optional, Any
 from pathlib import Path
@@ -347,6 +348,7 @@ class RiskRuleManager:
         alerts = []
         current_time = datetime.now()
         self.last_unknown_count = 0  # 每轮清零再计数, 不永久警告
+        self.last_capped_count = 0
 
         try:
             enabled_rules = self.get_all_rules(enabled_only=True)
@@ -354,33 +356,43 @@ class RiskRuleManager:
             for rule in enabled_rules:
                 # 检查是否需要检查这个规则
                 last_check = self._last_check_time.get(rule.id, datetime.min)
-                if (current_time - last_check).total_seconds() < rule.check_interval:
+                if is_fresh_dt(last_check, rule.check_interval, now=current_time):
                     continue
-
-                # 更新检查时间
-                self._last_check_time[rule.id] = current_time
 
                 # 检查规则条件(None=指标缺失/异常未知,计数告警不冒充无告警)
                 _cond = self._check_rule_condition(rule, risk_metrics)
                 if _cond is None:
+                    # unknown不更新成功检查时间,下轮立即重试,不进check_interval fail-open窗口
                     self.last_unknown_count = getattr(self, 'last_unknown_count', 0) + 1
                     logger.warning(f"风险规则 {rule.id} 指标 {rule.metric_name} 缺失/异常,未评估")
                     continue
+                self._last_check_time[rule.id] = current_time
                 if _cond:
                     # 检查静默期
                     if self._is_in_silence_period(rule):
                         continue
 
-                    # 检查最大告警次数
+                    # 检查最大告警次数( capped显式计数,不与真无告警混同)
                     if rule.trigger_count >= rule.max_alerts:
+                        self.last_capped_count = getattr(self, 'last_capped_count', 0) + 1
+                        logger.warning(f"风险规则 {rule.id} 已达最大告警次数,本次触发被抑制(capped)")
                         continue
 
                     # 生成告警
                     alert = self._create_alert(rule, risk_metrics)
                     if alert:
                         alerts.append(alert)
-                        self._save_alert(alert)
-                        self._update_rule_trigger_info(rule)
+                        if self._save_alert(alert):
+                            self._update_rule_trigger_info(rule)
+                        else:
+                            # 迭代71: 落盘失败不消耗静默/次数,标降级待重试
+                            alert.status = 'persist_failed'
+                            self.last_alert_persist_error = rule.id
+                            pending = self.__dict__.setdefault('_pending_alerts', [])
+                            if len(pending) < 1000:
+                                pending.append(alert)
+                            else:
+                                self.last_alert_persist_error = f'{rule.id}:pending_full'
 
             self.last_check_error = None
             return alerts
@@ -398,6 +410,16 @@ class RiskRuleManager:
                 return None
             metric_value = risk_metrics[rule.metric_name]
             threshold = rule.threshold_value
+            import math as _math
+            if isinstance(metric_value, bool) or isinstance(threshold, bool):
+                return None
+            try:
+                _mv, _th = float(metric_value), float(threshold)
+            except (TypeError, ValueError):
+                return None
+            if not (_math.isfinite(_mv) and _math.isfinite(_th)):
+                return None  # NaN/Inf未评估,不冒充已查未触发
+            metric_value, threshold = _mv, _th
 
             if rule.operator == ">":
                 return metric_value > threshold
@@ -412,7 +434,7 @@ class RiskRuleManager:
             elif rule.operator == "!=":
                 return abs(metric_value - threshold) >= 0.001
 
-            return False
+            return None  # 未知算子未评估,不冒充已查未触发
 
         except Exception as e:
             logger.error(f"检查规则条件失败: {e}")
@@ -530,6 +552,8 @@ class RiskRuleManager:
 
     def get_alerts(self, status: str = None, limit: int = 100) -> List[RiskAlert]:
         """获取告警记录"""
+        if isinstance(limit,bool) or not isinstance(limit,int) or not 1<=limit<=10000:
+            raise ValueError('limit须1..10000整数,LIMIT-1全量拒绝')
         try:
             db = UnifiedSQLiteAccess.get_instance(str(self.db_path))
             with db.get_connection() as conn:
@@ -595,14 +619,23 @@ class RiskRuleManager:
 
     def _row_to_rule(self, row) -> RiskRule:
         """将数据库行转换为RiskRule对象"""
+        # 列序与建表一致:19 dingtalk,20 template,21/22 recipients,23/24 urls,25-28 元数据
+        from core.bool_parsing import strict_bool as _sb
+        def _g(i, d=None):
+            return row[i] if len(row) > i else d
         return RiskRule(
-            id=row[0], name=row[1], rule_type=row[2], priority=row[3], enabled=bool(row[4]),
+            id=row[0], name=row[1], rule_type=row[2], priority=row[3], enabled=_sb(row[4]),
             description=row[5], metric_name=row[6], operator=row[7], threshold_value=row[8],
             threshold_unit=row[9], duration=row[10], check_interval=row[11], silence_period=row[12],
-            max_alerts=row[13], email_notification=bool(row[14]), sms_notification=bool(row[15]),
-            desktop_notification=bool(row[16]), sound_notification=bool(row[17]),
-            webhook_notification=bool(row[18]), message_template=row[19], created_at=row[20],
-            updated_at=row[21], last_triggered=row[22], trigger_count=row[23]
+            max_alerts=row[13], email_notification=_sb(row[14]), sms_notification=_sb(row[15]),
+            desktop_notification=_sb(row[16]), sound_notification=_sb(row[17]),
+            webhook_notification=_sb(row[18]), dingtalk_notification=_sb(_g(19, 0)),
+            message_template=_g(20, '') or '', email_recipients=_g(21, '') or '',
+            sms_recipients=_g(22, '') or '', webhook_url=_g(23, '') or '',
+            dingtalk_webhook_url=_g(24, '') or '',
+            created_at=_g(25, '') or '', updated_at=_g(26, '') or '',
+            last_triggered=_g(27, '') or '',
+            trigger_count=int(_g(28, 0) or 0) if str(_g(28, 0)).lstrip('-').isdigit() else 0
         )
 
     def _row_to_alert(self, row) -> RiskAlert:

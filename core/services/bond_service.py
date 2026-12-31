@@ -55,7 +55,7 @@ class BondService(CacheableService, ConfigurableService):
         cache_key = f"bond_list_{bond_type}_{market}"
         cached_result = self.get_from_cache(cache_key)
         if cached_result is not None:
-            return cached_result
+            return __import__('copy').deepcopy(cached_result)  # 缓存副本防毒化
         
         try:
             if self._unified_data_manager:
@@ -68,8 +68,11 @@ class BondService(CacheableService, ConfigurableService):
                     if bond_list and not df.attrs.get('partial') and not df.attrs.get('degraded'):
                         self.set_to_cache(cache_key, bond_list)
                     self._bond_list = bond_list
-                    self.last_error = None; self.last_list_degraded = False
-                    return bond_list
+                    _deg = bool(df.attrs.get('partial') or df.attrs.get('degraded') or df.attrs.get('error'))
+                    # partial/degraded透传:残缺列表不冒充完整(过滤后非空/为空同理)
+                    self.last_error = (df.attrs.get('error') or 'partial_bond_list') if _deg else None
+                    self.last_list_degraded = _deg
+                    return __import__('copy').deepcopy(bond_list)
                 self.last_error = (df.attrs.get('error') if df is not None else None) or 'empty_bond_list'
             else:
                 self.last_error = 'udm_unavailable'
@@ -99,7 +102,7 @@ class BondService(CacheableService, ConfigurableService):
                 _UDM._stamp_kdata_attrs(cached_result, count, period)
             except Exception:
                 pass
-            return cached_result
+            return __import__('copy').deepcopy(cached_result)  # 缓存副本防毒化
         
         if f'{bond_code}|{period}|{count}' in self._no_data_cache:
             _e = pd.DataFrame(); _e.attrs.update(error='negative_cached', stale=True)
@@ -114,9 +117,10 @@ class BondService(CacheableService, ConfigurableService):
                     asset_type='bond'
                 )
                 if df is not None and not df.empty:
-                    if not df.attrs.get('error') and not df.attrs.get('partial'):
+                    if not (df.attrs.get('error') or df.attrs.get('partial') or df.attrs.get('degraded') or df.attrs.get('is_degraded') or df.attrs.get('stale')):
                         self.set_to_cache(cache_key, df)
-                    self.last_error = None
+                    _a=df.attrs
+                    self.last_error = None if not (_a.get('partial') or _a.get('degraded') or _a.get('is_degraded') or _a.get('stale')) else 'degraded_kline'
                     return df
                 else:
                     self.last_error = (df.attrs.get('error') if df is not None else None) or 'empty_kline'
@@ -142,7 +146,7 @@ class BondService(CacheableService, ConfigurableService):
         cache_key = f"bond_info_{bond_code}"
         cached_result = self.get_from_cache(cache_key)
         if cached_result is not None:
-            return cached_result
+            return __import__('copy').deepcopy(cached_result)  # 缓存副本防毒化
         
         try:
             bond_list = self.get_bond_list()
@@ -191,18 +195,21 @@ class BondService(CacheableService, ConfigurableService):
         cache_key = f"yield_curve_{bond_type}"
         cached_result = self.get_from_cache(cache_key)
         if cached_result is not None:
-            return cached_result
+            return __import__('copy').deepcopy(cached_result)  # 缓存副本防毒化
         
         try:
             bonds = self.get_bond_list(bond_type=bond_type)
             if not bonds:
                 bonds = self._get_default_bond_list(bond_type)
             
+            _list_degraded = bool(getattr(self, 'last_list_degraded', False))
             yield_data = []
             for bond in bonds:
-                if bond.get('yield') is not None and bond.get('maturity') is not None \
+                _y, _m = bond.get('yield'), bond.get('maturity')
+                if _y is not None and _m is not None \
                         and bond.get('code') and bond.get('name') \
-                        and not (isinstance(bond.get('yield'), float) and bond['yield'] != bond['yield']):
+                        and isinstance(_y, (int, float)) and not isinstance(_y, bool) and _y == _y and abs(_y) != float('inf') \
+                        and isinstance(_m, (int, float)) and not isinstance(_m, bool) and _m == _m and abs(_m) != float('inf'):
                     yield_data.append({
                         'maturity': bond['maturity'],
                         'yield': bond['yield'],
@@ -214,7 +221,10 @@ class BondService(CacheableService, ConfigurableService):
             df = pd.DataFrame(yield_data)
             if not df.empty:
                 df = df.sort_values('maturity')
-                self.set_to_cache(cache_key, df)
+                if _list_degraded:
+                    df.attrs.update(partial=True, degraded=True)  # 局部变量判定,不靠共享last_error并发串扰
+                else:
+                    self.set_to_cache(cache_key, df)
             elif getattr(self, 'last_error', None):
                 df.attrs.update(error=self.last_error, stale=True)
             return df
@@ -248,6 +258,14 @@ class BondService(CacheableService, ConfigurableService):
                 latest = kline_df.iloc[-1]
                 bond_info = self.get_bond_info(bond_code)
                 _open = latest.get('open'); _close = latest.get('close')
+                import math as _math
+                if not (isinstance(_close, (int, float)) and not isinstance(_close, bool)
+                        and _math.isfinite(float(_close)) and float(_close) > 0):
+                    self.last_error = 'non_finite_bond_price'
+                    return None
+                if not (isinstance(_open, (int, float)) and not isinstance(_open, bool)
+                        and _math.isfinite(float(_open)) and float(_open) > 0):
+                    _open = None
                 return {
                     'code': bond_code,
                     'name': bond_info.get('name', bond_code) if bond_info else bond_code,
@@ -281,9 +299,11 @@ class BondService(CacheableService, ConfigurableService):
             
             start_price = oldest.get('close', 0)
             end_price = latest.get('close', 0)
-            
-            if start_price == 0:
-                return None
+            import math as _math
+            if not all(isinstance(v, (int, float)) and not isinstance(v, bool)
+                       and _math.isfinite(float(v)) and float(v) > 0
+                       for v in (start_price, end_price)):
+                return None  # NaN/Inf价格不产出NaN收益冒充成功
             
             total_return = (end_price - start_price) / start_price * 100
             bond_info = self.get_bond_info(bond_code)

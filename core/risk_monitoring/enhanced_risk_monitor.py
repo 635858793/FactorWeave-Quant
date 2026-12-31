@@ -17,6 +17,7 @@
 """
 
 import asyncio
+from core.cache_freshness import is_fresh_ts
 import json
 from datetime import datetime, timedelta
 from dataclasses import dataclass, field
@@ -422,15 +423,18 @@ class EnhancedRiskMonitor:
 
         if cache_key in self._prediction_cache:
             cached_result, timestamp = self._prediction_cache[cache_key]
-            if current_time - timestamp < self._cache_ttl:
-                return cached_result
+            if is_fresh_ts(timestamp, self._cache_ttl, now=current_time):
+                return __import__('copy').deepcopy(cached_result)
+            del self._prediction_cache[cache_key]  # 过期即删不无界
 
         return None
 
     def _cache_prediction(self, cache_key: str, result):
         """缓存预测结果"""
         import time
-        self._prediction_cache[cache_key] = (result, time.time())
+        if cache_key not in self._prediction_cache and len(self._prediction_cache) >= 512:
+            self._prediction_cache.pop(next(iter(self._prediction_cache)), None)
+        self._prediction_cache[cache_key] = (__import__('copy').deepcopy(result), time.time())
 
     def _predict_risk_trends(self, metrics: List[RiskMetric]) -> Dict[str, float]:
         """预测风险趋势"""
@@ -443,8 +447,13 @@ class EnhancedRiskMonitor:
             for metric in metrics:
                 # 使用AI服务预测未来风险值
 
-                # 生成缓存键
-                cache_key = f"risk_forecast_{metric.name}_{metric.value}"
+                _hist = self._get_metric_history(metric.name)
+                _mkt = self._get_market_conditions()
+                import hashlib as _hl, json as _json
+                _fp = _hl.sha256(_json.dumps(
+                    {'h': str(_hist)[-2000:], 'm': str(_mkt)},
+                    sort_keys=True, default=str).encode()).hexdigest()[:16]
+                cache_key = f"risk_forecast_{metric.name}_{metric.value}_{_fp}"
 
                 # 尝试从缓存获取结果
                 prediction_result = self._get_cached_prediction("RISK_FORECAST", cache_key)
@@ -456,13 +465,11 @@ class EnhancedRiskMonitor:
                         {
                             'metric_name': metric.name,
                             'current_value': metric.value,
-                            'historical_data': self._get_metric_history(metric.name),
-                            'market_conditions': self._get_market_conditions()
+                            'historical_data': _hist,
+                            'market_conditions': _mkt
                         }
                     )
-
-                    # 缓存结果
-                    if prediction_result:
+                    if prediction_result and prediction_result.get('success'):
                         self._cache_prediction(cache_key, prediction_result)
                 else:
                     # 使用缓存结果
@@ -906,7 +913,8 @@ class EnhancedRiskMonitor:
 
     def _should_update_thresholds(self) -> bool:
         """判断是否应该更新阈值"""
-        return (datetime.now() - self.last_threshold_update).total_seconds() > self.threshold_update_interval
+        _age = (datetime.now() - self.last_threshold_update).total_seconds()
+        return _age < -60 or _age > self.threshold_update_interval
 
     def _update_adaptive_thresholds(self, metrics: List[RiskMetric]):
         """更新自适应阈值"""
@@ -1195,6 +1203,16 @@ class EnhancedRiskMonitor:
                         'assessed': False, 'error': 'positions缺失,组合风险未评估'}
             portfolio_value = portfolio_data.get('portfolio_value', 0)
             positions = portfolio_data.get('positions', [])
+            import math as _m
+            def _fin(v):
+                return isinstance(v,(int,float)) and not isinstance(v,bool) and _m.isfinite(v)
+            if portfolio_value and not _fin(portfolio_value):
+                return {'risk_score': None, 'risk_level': 'UNKNOWN', 'assessed': False,
+                        'error': 'portfolio_value非有限,组合风险未评估'}
+            for _pos in positions or []:
+                if not _fin(_pos.get('quantity')) or not _fin(_pos.get('price')):
+                    return {'risk_score': None, 'risk_level': 'UNKNOWN', 'assessed': False,
+                            'error': '持仓数量/价格非有限,组合风险未评估'}
             if not positions:
                 if not portfolio_value:
                     return {'risk_score': None, 'risk_level': 'UNKNOWN', 'assessed': False,
@@ -1251,11 +1269,12 @@ class EnhancedRiskMonitor:
         if not positions:
             return 0.0
 
+        import math as _m
         total_value = sum(abs(pos['quantity'] * pos['price']) for pos in positions)
         # 分母只用本次评估总资产:读旧同步状态会跨账户跨时间串用稀释集中度
         denom = total_assets if total_assets else total_value
-        if not denom:
-            return 0.0
+        if not denom or not _m.isfinite(denom) or not _m.isfinite(total_value):
+            return 1.0  # 未知=最高风险,不冒充零集中
         max_position_ratio = max(abs(pos['quantity'] * pos['price']) / denom for pos in positions)
 
         # 集中度风险评分（最大持仓比例越高，风险越大）
@@ -1294,10 +1313,11 @@ class EnhancedRiskMonitor:
             return 0.0
         risks = []
         for pos in positions:
-            if pos.get('turnover_ratio') is not None:
-                risks.append(max(0.0, min(1.0, 1.0 - float(pos['turnover_ratio']))))
-            elif pos.get('volume'):
-                risks.append(max(0.0, min(1.0, 1.0 - float(pos['volume']) / 1e8)))
+            _tr, _vol = pos.get('turnover_ratio'), pos.get('volume')
+            if _tr is not None and float(_tr)==float(_tr) and abs(float(_tr))!=float('inf'):
+                risks.append(max(0.0, min(1.0, 1.0 - float(_tr))))
+            elif _vol and float(_vol)==float(_vol) and abs(float(_vol))!=float('inf'):
+                risks.append(max(0.0, min(1.0, 1.0 - float(_vol) / 1e8)))
             else:
                 risks.append(1.0)
         return float(max(risks))
@@ -1343,7 +1363,11 @@ class EnhancedRiskMonitor:
                 positions = []
             else:
                 positions = data['positions']
-            if data.get('portfolio_value') is None:
+            import math as _m
+            if data.get('portfolio_value') is None or not (
+                    isinstance(data.get('portfolio_value'), (int, float))
+                    and not isinstance(data.get('portfolio_value'), bool)
+                    and _m.isfinite(data['portfolio_value'])):
                 unknown.append('portfolio_value')
                 portfolio_value = None
             else:
@@ -1368,9 +1392,16 @@ class EnhancedRiskMonitor:
             if positions:
                 from core.quant_rules import risk_limits as _rl
                 _lim = _rl('live')
-                total_value = sum(abs(pos['quantity'] * pos['price']) for pos in positions)
-                denom = data.get('total_assets') or getattr(self, '_total_assets', None) or total_value
-                if total_value <= 0 or denom <= 0:
+                _bad = any(not (isinstance(pos.get('quantity'), (int, float))
+                                and not isinstance(pos.get('quantity'), bool)
+                                and _m.isfinite(pos['quantity'])
+                                and isinstance(pos.get('price'), (int, float))
+                                and not isinstance(pos.get('price'), bool)
+                                and _m.isfinite(pos['price'])) for pos in positions)
+                total_value = sum(abs(pos['quantity'] * pos['price']) for pos in positions) if not _bad else float('nan')
+                # 分母只认本次data,旧同步_total_assets跨账户串用禁用
+                denom = data.get('total_assets') or total_value
+                if _bad or not _m.isfinite(total_value) or not _m.isfinite(denom) or total_value <= 0 or denom <= 0:
                     # 持仓非空但市值全零/未知: 集中度未评估, 不得PASS
                     unknown.append('position_market_value')
                 else:
@@ -1455,14 +1486,17 @@ class EnhancedRiskMonitor:
                     'severity': 'HIGH'
                 })
 
-            if price <= 0:
+            import math as _math
+            if (isinstance(price, bool) or not isinstance(price, (int, float))
+                    or not _math.isfinite(price) or price <= 0):
                 violations.append({
                     'rule': 'invalid_price',
                     'message': '订单价格无效: {}'.format(price),
                     'severity': 'HIGH'
                 })
 
-            if quantity <= 0:
+            if (isinstance(quantity, bool) or not isinstance(quantity, (int, float))
+                    or not _math.isfinite(quantity) or quantity <= 0):
                 violations.append({
                     'rule': 'invalid_quantity',
                     'message': '订单数量无效: {}'.format(quantity),
@@ -1528,13 +1562,26 @@ class EnhancedRiskMonitor:
                     'max_concentration', _lim['max_single_position_ratio']))
                 warn_conc = float(self.config.get(
                     'concentration_warn', _lim['concentration_warn_ratio']))
+                if not (_math.isfinite(max_conc) and 0 < max_conc <= 1
+                        and _math.isfinite(warn_conc) and 0 <= warn_conc <= 1):
+                    violations.append({'rule': 'invalid_risk_config',
+                        'message': '集中度限额配置非有限/越界,拒绝放行', 'severity': 'HIGH'})
+                    max_conc, warn_conc = _lim['max_single_position_ratio'], _lim['concentration_warn_ratio']
+                if not _math.isfinite(existing_value) or not _math.isfinite(post_value):
+                    violations.append({'rule': 'position_value_unknown',
+                        'message': '同股持仓/在途敞口非有限,拒绝放行', 'severity': 'HIGH'})
+                _ord_acct = order.get('account_id') if isinstance(order, dict) else getattr(order, 'account_id', None)
+                _sync_acct = getattr(self, '_synced_account_id', None)
+                if _ord_acct and _sync_acct and str(_ord_acct) != str(_sync_acct):
+                    violations.append({'rule': 'account_mismatch',
+                        'message': '同步持仓账户与订单账户不一致,拒绝串号评估', 'severity': 'HIGH'})
                 if _price_unknown:
                     warnings.append({
                         'rule': 'concentration_unknown',
                         'message': '同股持仓价格未知(价0), 集中度未核验(不得冒充已通过)',
                         'severity': 'MEDIUM'
                     })
-                elif denom and denom > 0:
+                elif denom and _math.isfinite(float(denom)) and float(denom) > 0:
                     concentration_ratio = abs(post_value) / float(denom)
                     if concentration_ratio > max_conc:
                         violations.append({
@@ -1560,6 +1607,12 @@ class EnhancedRiskMonitor:
                     'max_single_order_value', _lim['max_single_order_value']))
                 ORDER_VALUE_WARN = float(self.config.get(
                     'order_value_warn', _lim['order_value_warn']))
+                if not (_math.isfinite(MAX_SINGLE_ORDER_VALUE) and MAX_SINGLE_ORDER_VALUE > 0
+                        and _math.isfinite(ORDER_VALUE_WARN) and ORDER_VALUE_WARN >= 0):
+                    violations.append({'rule': 'invalid_risk_config',
+                        'message': '单笔限额配置非有限/越界,拒绝放行', 'severity': 'HIGH'})
+                    MAX_SINGLE_ORDER_VALUE = _lim['max_single_order_value']
+                    ORDER_VALUE_WARN = _lim['order_value_warn']
                 if order_value > MAX_SINGLE_ORDER_VALUE:
                     violations.append({
                         'rule': 'order_value_limit',
@@ -1601,12 +1654,20 @@ class EnhancedRiskMonitor:
     def update_portfolio_positions(self, positions: list,
                                    total_assets: float = None,
                                    cash: float = None,
-                                   pending_orders: list = None) -> None:
-        self._current_positions = positions
+                                   pending_orders: list = None,
+                                   account_id: str = None) -> None:
+        import math as _m
+        self._current_positions = __import__('copy').deepcopy(positions)
         # L10 在途委托未成交余量敞口 [{stock_code, value(带符号)}]
-        self._pending_orders = pending_orders or []
-        self._total_assets = float(total_assets) if total_assets else None
-        self._cash = float(cash) if cash is not None else None
+        self._pending_orders = __import__('copy').deepcopy(pending_orders or [])
+        self._synced_account_id = account_id
+        self._total_assets = (float(total_assets) if total_assets
+                              and isinstance(total_assets, (int, float))
+                              and not isinstance(total_assets, bool)
+                              and _m.isfinite(total_assets) and total_assets > 0 else None)
+        self._cash = (float(cash) if cash is not None
+                      and isinstance(cash, (int, float)) and not isinstance(cash, bool)
+                      and _m.isfinite(cash) else None)
 
 
     def cleanup(self):

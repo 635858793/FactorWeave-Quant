@@ -153,7 +153,7 @@ class ConnectionPoolConfigManager:
     def is_auto_optimization_enabled(self) -> bool:
         """是否启用自动优化"""
         auto_config = self.config_service.get('auto_optimization', {})
-        return auto_config.get('enabled', True)
+        return __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(auto_config.get('enabled', True), default=True)
 
     def get_workload_type(self) -> str:
         """获取工作负载类型"""
@@ -203,7 +203,7 @@ class ConnectionPoolConfigManager:
         
         if pool_name in per_pool_config:
             pool_config = per_pool_config[pool_name]
-            if pool_config.get('enabled', False):
+            if __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(pool_config.get('enabled', False)):
                 return pool_config
             else:
                 return {'enabled': False}
@@ -235,11 +235,11 @@ class ConnectionPoolConfigManager:
         per_pool_config = self.config_service.get('adaptive_pool_per_pool', {})
         
         if pool_name in per_pool_config:
-            return per_pool_config[pool_name].get('enabled', False)
+            return __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(per_pool_config[pool_name].get('enabled', False))
         
         return False
 
     def is_adaptive_enabled(self) -> bool:
         """检查全局是否启用自适应管理（向后兼容）"""
         adaptive_config = self.config_service.get('adaptive_connection_pool', {})
-        return adaptive_config.get('enabled', True)
+        return __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(adaptive_config.get('enabled', True), default=True)

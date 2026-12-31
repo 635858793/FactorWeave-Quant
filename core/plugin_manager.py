@@ -701,8 +701,11 @@ class PluginManager:
             # 同步插件状态到数据库（新增/更新/删除孤儿）
             try:
                 sync_result = self.sync_db_with_real_plugins()
-                _ok_n = sum(1 for v in (sync_result or {}).values() if v)
-                logger.info(f"插件状态已同步到数据库，成功 {_ok_n}/{len(sync_result or {})} 项")
+                if not sync_result and getattr(self,'last_sync_error',None):
+                    logger.error(f"插件状态同步失败(降级): {self.last_sync_error}")
+                else:
+                    _ok_n = sum(1 for v in (sync_result or {}).values() if v)
+                    logger.info(f"插件状态已同步到数据库，成功 {_ok_n}/{len(sync_result or {})} 项")
             except Exception as e:
                 logger.error(f"同步插件状态到数据库失败: {e}")
 
@@ -1306,12 +1309,9 @@ class PluginManager:
                         stats_results[plugin_id] = stats
                     else:
                         stats_results[plugin_id] = {
-                            'total_requests': 0,
-                            'successful_requests': 0,
-                            'failed_requests': 0,
-                            'average_response_time': 0.0,
-                            'last_request_time': None,
-                            'uptime': 0.0
+                            'total_requests': None,'successful_requests': None,
+                            'failed_requests': None,'average_response_time': None,
+                            'last_request_time': None,'uptime': None,'assessed': False
                         }
 
                 except Exception as e:
@@ -1961,17 +1961,25 @@ class PluginManager:
             return False
 
     def _stop_instance(self, plugin_name, instance):
-        """真停用: disable/shutdown/cleanup 依次调用, 收集错误。"""
+        """真停用: disconnect+disable/shutdown+cleanup 依次调用并查回执, 收集错误。
+        只调 shutdown/cleanup 会漏掉只有 disconnect 的数据源插件, 连接/订阅幽灵存活。"""
         errors=[]
+        fn=getattr(instance,'disconnect',None)
+        if callable(fn):
+            try:
+                if fn() is False: errors.append('disconnect返回失败')
+            except Exception as e: errors.append(f"disconnect: {e}")
         for meth in ('disable','shutdown'):
             fn=getattr(instance,meth,None)
             if callable(fn):
-                try: fn()
+                try:
+                    if fn() is False: errors.append(f"{meth}返回失败")
                 except Exception as e: errors.append(f"{meth}: {e}")
                 break
         fn=getattr(instance,'cleanup',None)
         if callable(fn):
-            try: fn()
+            try:
+                if fn() is False: errors.append('cleanup返回失败')
             except Exception as e: errors.append(f"cleanup: {e}")
         for attr in ('enabled','_initialized','initialized','is_active'):
             if hasattr(instance,attr):
@@ -2008,6 +2016,14 @@ class PluginManager:
         instance=self.plugin_instances.get(plugin_name)
         if instance is not None:
             errors=self._stop_instance(plugin_name,instance)
+        if errors:
+            # 清理未确认: 保留注册表引用(tombstone)可重试/可见, 路由面已在_stop_instance注销;
+            # 先pop再报失败会让仍活的连接/线程成幽灵且不可重试。
+            if plugin_name in self.enhanced_plugins:
+                self.enhanced_plugins[plugin_name].status = PluginStatus.ERROR
+                self.enhanced_plugins[plugin_name].enabled = False
+            logger.error(f"插件卸载清理未确认,保留引用待重试 {plugin_name}: {errors}")
+            return False
         self.loaded_plugins.pop(plugin_name,None)
         self.plugin_instances.pop(plugin_name,None)
         self.plugin_metadata.pop(plugin_name,None)
@@ -2071,11 +2087,12 @@ class PluginManager:
         Returns:
             插件元数据或None
         """
-        return self.plugin_metadata.get(plugin_name)
+        _m = self.plugin_metadata.get(plugin_name)
+        return __import__('copy').deepcopy(_m) if _m is not None else None
 
     def get_all_plugin_metadata(self) -> Dict[str, Dict[str, Any]]:
         """获取所有插件元数据"""
-        return self.plugin_metadata.copy()
+        return __import__('copy').deepcopy(self.plugin_metadata)
 
     def is_plugin_loaded(self, plugin_name: str) -> bool:
         """
@@ -2372,18 +2389,21 @@ class PluginManager:
             logger.error(f"获取插件失败 {plugin_type}: {e}")
             return []
 
-    def cleanup(self) -> None:
+    def cleanup(self) -> bool:
+        """逐个卸载; 失败项保留引用可重试, 不无条件全清报完成。"""
         _failed = []
         for name in list(self.plugin_instances.keys()):
             if not self.unload_plugin(name):
                 _failed.append(name)
+        if _failed:
+            logger.error(f"插件管理器清理部分失败,失败项保留待重试: {_failed}")
+            return False
         for _n in list(self.loaded_plugins):
             sys.modules.pop(_n, None)
         self.loaded_plugins.clear(); self.plugin_instances.clear(); self.plugin_metadata.clear()
         self.enhanced_plugins.clear(); self.data_source_plugins.clear(); self.plugins_by_type.clear()
-        if _failed:
-            logger.error(f"插件管理器清理部分失败: {_failed}")
         logger.info("插件管理器清理完成")
+        return True
 
     def _resolve_udm(self):
         """只取已存在UDM实例(fallback或容器已注册),不为启停新构造"""
@@ -2420,8 +2440,7 @@ class PluginManager:
                 cfg=self.enhanced_plugins[plugin_name].config if plugin_name in self.enhanced_plugins else {}
                 # config 可能是元数据而非初始化配置; V2 插件从 DB 取
                 if self.db_service:
-                    try: cfg=self.db_service.get_plugin_config_json(plugin_name) or {}
-                    except Exception: cfg={}
+                    cfg=self.db_service.get_plugin_config_json(plugin_name) or {}  # 配置故障抛错,不以空配置重初始化
                 if plugin_instance.initialize(config=cfg) is False:
                     raise RuntimeError('插件重新初始化返回失败')
             if hasattr(plugin_instance, 'enable'):
@@ -2497,6 +2516,11 @@ class PluginManager:
                 if self.data_manager and hasattr(self.data_manager, 'unregister_plugin_data_source'):
                     try: self.data_manager.unregister_plugin_data_source(plugin_name)
                     except Exception: pass
+                for _m in ('disconnect','cleanup'):
+                    _fn = getattr(plugin_instance, _m, None)
+                    if callable(_fn):
+                        try: _fn()
+                        except Exception: pass
                 for _m in ('disable','shutdown'):
                     _fn = getattr(plugin_instance, _m, None)
                     if callable(_fn):
@@ -2541,19 +2565,48 @@ class PluginManager:
 
             plugin_instance = self.plugin_instances[plugin_name]
 
-            # 先停实例: disable失败时路由保持完整, 不留半状态
+            # 先停实例: disconnect+disable/shutdown+cleanup 全调并查回执,
+            # 只命中第一个会漏掉只有disconnect的数据源连接/订阅。
             stopped=False
-            for meth in ('disable','shutdown','cleanup'):
+            _stop_errors=[]
+            _fn=getattr(plugin_instance,'disconnect',None)
+            if callable(_fn):
+                stopped=True
+                try:
+                    if _fn() is False: _stop_errors.append('disconnect返回失败')
+                except Exception as _e: _stop_errors.append(f'disconnect异常:{_e}')
+            for meth in ('disable','shutdown'):
                 fn=getattr(plugin_instance,meth,None)
                 if callable(fn):
-                    if fn() is False:
-                        logger.error(f"插件{meth}()返回失败: {plugin_name}")
-                        if plugin_name in self.enhanced_plugins:
-                            self.enhanced_plugins[plugin_name].status = PluginStatus.ERROR
-                        return False
-                    stopped=True; break
+                    stopped=True
+                    try:
+                        if fn() is False: _stop_errors.append(f'{meth}返回失败')
+                    except Exception as _e: _stop_errors.append(f'{meth}异常:{_e}')
+                    break
+            _fn=getattr(plugin_instance,'cleanup',None)
+            if callable(_fn):
+                stopped=True
+                try:
+                    if _fn() is False: _stop_errors.append('cleanup返回失败')
+                except Exception as _e: _stop_errors.append(f'cleanup异常:{_e}')
+            if _stop_errors:
+                logger.error(f"插件停用未确认标ERROR: {plugin_name} {_stop_errors}")
+                # still unregister routing surfaces so it cannot be routed
+                try:
+                    _um=self._resolve_udm()
+                    if _um is not None and hasattr(_um,'unregister_data_source_plugin'): _um.unregister_data_source_plugin(plugin_name)
+                except Exception: pass
+                try:
+                    if self.data_manager and hasattr(self.data_manager,'unregister_plugin_data_source'): self.data_manager.unregister_plugin_data_source(plugin_name)
+                except Exception: pass
+                with self._data_source_lock: self.data_source_plugins.pop(plugin_name,None)
+                if plugin_name in self.plugin_metadata and isinstance(self.plugin_metadata[plugin_name],dict): self.plugin_metadata[plugin_name]['enabled']=False
+                if plugin_name in self.enhanced_plugins:
+                    self.enhanced_plugins[plugin_name].status = PluginStatus.ERROR
+                    self.enhanced_plugins[plugin_name].enabled = False
+                return False
             if not stopped:
-                logger.warning(f"插件无disable/shutdown/cleanup,仅标志位禁用: {plugin_name}")
+                logger.warning(f"插件无disconnect/disable/shutdown/cleanup,仅标志位禁用: {plugin_name}")
             # 再注销全部注册面: 路由器 + data_manager
             _unreg_errors = []
             try:
@@ -2687,10 +2740,8 @@ class PluginManager:
             # 返回基本统计信息
             return {
                 'status': self.get_plugin_status(plugin_name).value,
-                'memory_usage': 0,  # 可以通过系统监控获取
-                'cpu_usage': 0,
-                'response_time': 0,
-                'error_count': 0
+                'memory_usage': None,'cpu_usage': None,
+                'response_time': None,'error_count': None,'assessed': False
             }
 
         except Exception as e:
@@ -2926,6 +2977,7 @@ class PluginManager:
             return dbs.sync_plugin_statuses(self)
         except Exception as e:
             logger.error(f"同步插件状态到数据库失败: {e}")
+            self.last_sync_error = str(e)
             return {}
 
 # BasePlugin 类已移除 - 未被使用，请使用 IPlugin 接口

@@ -239,7 +239,11 @@ class AlgorithmAutoTuner:
                     try:
                         result = future.result()
                         task.result = result
-                        task.status = "completed"
+                        # no_data/unknown 结果不得标 completed
+                        _st = result.get('status') if isinstance(result, dict) else None
+                        task.status = _st if _st in ('no_data', 'unknown', 'failed', 'partial') else "completed"
+                        if task.status != "completed":
+                            failed_count += 1
                         task.end_time = datetime.now()
                         results.append(result)
                         if self.completion_callback:
@@ -258,11 +262,13 @@ class AlgorithmAutoTuner:
         finally:
             self.is_running = False
             self.task_queue.clear()
+            _completed = sum(1 for r in results
+                             if not (isinstance(r, dict) and r.get('status') in ('no_data', 'unknown', 'failed', 'partial')))
             self.last_batch_summary = {
-                'total': total_tasks, 'completed': len(results),
+                'total': total_tasks, 'completed': _completed,
                 'failed': failed_count,
-                'dropped': total_tasks - len(results) - failed_count,
-                'partial': len(results) < total_tasks,
+                'dropped': total_tasks - len(results),
+                'partial': _completed < total_tasks,
             }
 
         logger.info(f" 批量优化完成，成功 {len(results)}/{total_tasks} 个任务, 失败 {failed_count}")

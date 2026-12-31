@@ -38,6 +38,7 @@ def _import_theme_manager():
 # log_structured已替换为直接的logger调用
 from core.containers import get_service_container
 from core.utils.user_error import show_user_error
+from core.cache_freshness import is_fresh_ts
 
 def _trade_fee(amount, is_sell):
     """本地交易记录费用: CostModel 全口径 (佣金万2.5最低5元+印花0.05%仅卖+过户万0.1)。
@@ -104,7 +105,7 @@ class AnalysisProcessManager:
         self.current_index += 1
 
     def get_history(self):
-        return self.history
+        import copy as _c; return _c.deepcopy(self.history)
 
 
 class TradingWidget(QWidget):
@@ -1598,19 +1599,23 @@ class TradingWidget(QWidget):
         Args:
             params: 参数字典 {控件名: 值}
         """
+        results={}
         for name, value in params.items():
             control = self.param_controls.get(name)
-            if control is not None:
+            if control is None:
+                results[name]='unknown'; continue
+            try:
                 if hasattr(control, 'setValue'):
-                    try:
-                        control.setValue(value)
-                    except Exception:
-                        pass
+                    control.setValue(value)
+                    _got=control.value() if hasattr(control,'value') else value
+                    results[name]='ok' if _got==value else f'clamped:{_got!r}'
                 elif hasattr(control, 'setText'):
-                    try:
-                        control.setText(str(value))
-                    except Exception:
-                        pass
+                    control.setText(str(value)); results[name]='ok'
+                else: results[name]='unsupported'
+            except Exception as e:
+                results[name]=f'error:{e}'
+        self.last_set_parameters_result=results
+        return results
 
     def set_status_message(self, message: str, error: bool = False):
         """
@@ -1668,10 +1673,19 @@ class TradingWidget(QWidget):
                 return results
             params['stock'] = stock_code  # 保证后续都是字符串
             logger.info(f"准备回测股票:{stock_code}")
-            cache_key = f"{stock_code}_{params.get('period','D')}"
+            _period = params.get('period', 'D')
+            cache_key = (f"{stock_code}_{_period}_{params.get('start_date')}_"
+                         f"{params.get('end_date')}_{params.get('adjust', '')}")
             if not hasattr(self, '_kdata_cache'):
                 self._kdata_cache = {}
-            data = self._kdata_cache.get(cache_key)
+            import time as _time
+            _entry = self._kdata_cache.get(cache_key)
+            data = None
+            if isinstance(_entry, tuple) and len(_entry) == 2:
+                if is_fresh_ts(_entry[1], 300):  # 5分钟TTL,不无限复用陈旧
+                    data = _entry[0].copy() if hasattr(_entry[0],'copy') else __import__('copy').deepcopy(_entry[0])
+                else:
+                    del self._kdata_cache[cache_key]
             if data is None or data.empty:
                 # 通过服务容器获取股票数据（TET模式优先）
                 from core.services import AssetService
@@ -1683,26 +1697,63 @@ class TradingWidget(QWidget):
                 try:
                     asset_service = service_container.resolve(AssetService)
                     if asset_service:
+                        # 日期/复权必须真传真执行,不得只进缓存键冒充所请求口径
+                        _adj = params.get('adjust') or None
                         data = asset_service.get_historical_data(
                             symbol=stock_code,
                             asset_type=AssetType.STOCK_A,
-                            period='D'
+                            period=_period,
+                            start_date=params.get('start_date'),
+                            end_date=params.get('end_date'),
+                            adj_type=_adj,
                         )
                         if data is not None and not data.empty:
-                            self._kdata_cache[cache_key] = data
+                            _a=getattr(data,'attrs',{}) or {}
+                            if not (_a.get('partial') or _a.get('degraded') or _a.get('is_degraded') or _a.get('stale') or _a.get('error')):
+                                _a=getattr(data,'attrs',{}) or {}
+                                if not (_a.get('partial') or _a.get('degraded') or _a.get('is_degraded') or _a.get('stale') or _a.get('error')):
+                                    self._kdata_cache[cache_key] = (data.copy(), _time.time())
+                                    while len(self._kdata_cache) > 128:
+                                        self._kdata_cache.pop(next(iter(self._kdata_cache)))
                             logger.info(f" 分析缓存TET模式: {stock_code} | 记录数: {len(data)}")
                 except Exception as e:
                     logger.warning(f" 分析TET模式失败: {e}")
                     data = None
 
-                #  降级到StockService
-                if data is None or (hasattr(data, 'empty') and data.empty):
+                #  降级到StockService(不支持复权口径时拒绝冒充)
+                if (data is None or (hasattr(data, 'empty') and data.empty)) and params.get('adjust') in ('qfq', 'hfq'):
+                    logger.warning(f" StockService降级不支持复权口径{params.get('adjust')},拒绝以未复权数据冒充")
+                    data = None
+                elif data is None or (hasattr(data, 'empty') and data.empty):
                     stock_service = service_container.get_service(StockService)
                     if stock_service:
-                        data = stock_service.get_kdata(stock_code)
+                        try:
+                            data = stock_service.get_kdata(stock_code, period=_period)
+                        except TypeError:
+                            # 旧签名只支持日线: 非日线请求不得拿日线冒充
+                            data = stock_service.get_kdata(stock_code) if _period in ('D', '1d', 'daily') else None
                         if data is not None and not data.empty:
-                            self._kdata_cache[cache_key] = data
-                            logger.info(f" 分析缓存StockService: {stock_code} | 记录数: {len(data)}")
+                            # 按请求日期切片后再缓存,键与实际口径一致
+                            _sd, _ed = params.get('start_date'), params.get('end_date')
+                            if _sd or _ed:
+                                _idx = data['date'] if 'date' in data.columns else data.index
+                                _mask = [True] * len(data)
+                                import pandas as _pd
+                                _dates = _pd.to_datetime(_idx, errors='coerce')
+                                if _sd:
+                                    _mask = [m and (d >= _pd.to_datetime(_sd)) for m, d in zip(_mask, _dates)]
+                                if _ed:
+                                    _mask = [m and (d <= _pd.to_datetime(_ed)) for m, d in zip(_mask, _dates)]
+                                data = data[_mask]
+                            if data is not None and not data.empty:
+                                _a=getattr(data,'attrs',{}) or {}
+                            if not (_a.get('partial') or _a.get('degraded') or _a.get('is_degraded') or _a.get('stale') or _a.get('error')):
+                                _a=getattr(data,'attrs',{}) or {}
+                                if not (_a.get('partial') or _a.get('degraded') or _a.get('is_degraded') or _a.get('stale') or _a.get('error')):
+                                    self._kdata_cache[cache_key] = (data.copy(), _time.time())
+                                    while len(self._kdata_cache) > 128:
+                                        self._kdata_cache.pop(next(iter(self._kdata_cache)))
+                                logger.info(f" 分析缓存StockService: {stock_code} | 记录数: {len(data)}")
             if data is None or data.empty:
                 results['error'] = f"{stock_code}股票K线数据为空，无法分析"
                 self.set_status_message(results['error'], error=True)
@@ -2147,14 +2198,14 @@ class TradingWidget(QWidget):
 
     def _refresh_all_positions_prices(self):
         """定时批量刷新所有持仓的实时价格"""
-        if not self.current_positions:
-            return
+        if not self.current_positions or not self.isVisible():
+            return  # 隐藏标签页不逐持仓发网络请求(迭代109)
         try:
             for position in self.current_positions:
                 price = self._get_current_price(stock_code=position.get('stock_code'))
                 if price is not None:
                     position['current_price'] = price
-            self._update_position_table()
+            self._update_position_table(refetch=False)  # 不双倍取价
         except Exception as e:
             logger.error(f"批量刷新持仓价格失败: {e}")
 
@@ -2214,7 +2265,10 @@ class TradingWidget(QWidget):
                     )
                     if realtime_result is not None and not realtime_result.empty:
                         row = realtime_result.iloc[-1] if hasattr(realtime_result, 'iloc') else realtime_result
-                        return float(row.get('price', row.get('current_price', 0)))
+                        _p = row.get('price', row.get('current_price'))
+                        import math as _m
+                        if _p is not None and _m.isfinite(float(_p)) and float(_p) > 0:
+                            return float(_p)  # 缺价不返0写坏持仓现价(迭代109)
 
                 # 如果没有实时数据，使用最新的K线数据
                 kdata = data_manager.get_kdata(target_stock, period='D')
@@ -2313,22 +2367,27 @@ class TradingWidget(QWidget):
         except Exception as e:
             logger.error(f"记录交易失败: {str(e)}")
 
-    def _update_position_table(self):
+    def _update_position_table(self, refetch: bool = True):
         """更新持仓表格显示"""
         try:
             self.position_table.setRowCount(len(self.current_positions))
 
             for i, position in enumerate(self.current_positions):
-                current_price = self._get_current_price(stock_code=position['stock_code'])
+                current_price = (self._get_current_price(stock_code=position['stock_code'])
+                                 if refetch else position.get('current_price'))
                 if current_price is not None:
                     position['current_price'] = current_price
                 else:
                     current_price = position.get('current_price', 0)
 
-                if position['cost'] > 0 and current_price is not None:
-                    profit_loss = (current_price - position['cost']) / position['cost'] * 100
+                import math as _m
+                _cost = position.get('cost') or 0
+                if (isinstance(_cost,(int,float)) and _m.isfinite(_cost) and _cost > 0
+                        and isinstance(current_price,(int,float)) and _m.isfinite(current_price)
+                        and current_price > 0):
+                    profit_loss = (current_price - _cost) / _cost * 100
                 else:
-                    profit_loss = 0.0
+                    profit_loss = None  # 缺价显N/A, 不编造-100%
 
                 self.position_table.setItem(
                     i, 0, QTableWidgetItem(position['stock_code']))
@@ -2341,10 +2400,10 @@ class TradingWidget(QWidget):
                 self.position_table.setItem(
                     i, 4, QTableWidgetItem(f"{current_price:.2f}" if current_price else "N/A"))
 
-                profit_item = QTableWidgetItem(f"{profit_loss:.2f}%")
-                if profit_loss > 0:
+                profit_item = QTableWidgetItem(f"{profit_loss:.2f}%" if profit_loss is not None else "N/A")
+                if profit_loss is not None and profit_loss > 0:
                     profit_item.setForeground(QColor('red'))
-                elif profit_loss < 0:
+                elif profit_loss is not None and profit_loss < 0:
                     profit_item.setForeground(QColor('green'))
                 self.position_table.setItem(i, 5, profit_item)
 

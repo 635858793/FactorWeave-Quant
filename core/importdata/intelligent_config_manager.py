@@ -14,6 +14,7 @@
 """
 
 import json
+from core.cache_freshness import is_fresh_dt
 import numpy as np
 import pandas as pd
 from typing import Dict, List, Any, Optional, Tuple, Union
@@ -1220,15 +1221,15 @@ class IntelligentConfigManager(ImportConfigManager):
             if total_current_workers == 0:
                 return False
 
-            # 按比例调整
+            _ok = True
             for task in affected_tasks:
                 proportion = task.max_workers / total_current_workers
                 new_workers = max(1, int(target_workers * proportion))
-
-                self.update_import_task(task.task_id, max_workers=new_workers)
-                logger.info(f"调整任务 {task.task_id} 工作线程: {task.max_workers} -> {new_workers}")
-
-            return True
+                if not self.update_import_task(task.task_id, max_workers=new_workers):
+                    _ok = False; logger.error(f"调整任务落盘失败: {task.task_id}")
+                else:
+                    logger.info(f"调整任务 {task.task_id} 工作线程 -> {new_workers}")
+            return _ok
 
         except Exception as e:
             logger.error(f"解决资源冲突失败: {e}")
@@ -1240,17 +1241,16 @@ class IntelligentConfigManager(ImportConfigManager):
             resolution = conflict.suggested_resolution
             interval_minutes = resolution['interval_minutes']
 
-            # 错开调度时间
-            for i, config_id in enumerate(conflict.config_ids[1:], 1):  # 跳过第一个
+            _ok = True
+            for i, config_id in enumerate(conflict.config_ids[1:], 1):
                 task = self.get_import_task(config_id)
                 if task and task.schedule_cron:
-                    # 简单的时间错开（实际应该解析cron表达式）
-                    # 这里只是示例实现
                     new_cron = self._adjust_cron_schedule(task.schedule_cron, i * interval_minutes)
-                    self.update_import_task(config_id, schedule_cron=new_cron)
-                    logger.info(f"调整任务 {config_id} 调度时间: {task.schedule_cron} -> {new_cron}")
-
-            return True
+                    if new_cron is None:
+                        _ok = False; logger.error(f"调度无法自动调整(复杂/跨天): {config_id} {task.schedule_cron}")
+                    elif not self.update_import_task(config_id, schedule_cron=new_cron):
+                        _ok = False; logger.error(f"调整调度落盘失败: {config_id}")
+            return _ok
 
         except Exception as e:
             logger.error(f"解决调度冲突失败: {e}")
@@ -1275,17 +1275,16 @@ class IntelligentConfigManager(ImportConfigManager):
             if total_current_requests == 0:
                 return False
 
-            # 按比例调整批次大小
+            _ok = True
             for task in affected_tasks:
                 current_requests = len(task.symbols) * task.batch_size
                 proportion = current_requests / total_current_requests
                 target_task_requests = target_requests * proportion
                 new_batch_size = max(100, int(target_task_requests / len(task.symbols)))
 
-                self.update_import_task(task.task_id, batch_size=new_batch_size)
-                logger.info(f"调整任务 {task.task_id} 批次大小: {task.batch_size} -> {new_batch_size}")
-
-            return True
+                if not self.update_import_task(task.task_id, batch_size=new_batch_size):
+                    _ok = False; logger.error(f"调整批次落盘失败: {task.task_id}")
+            return _ok
 
         except Exception as e:
             logger.error(f"解决数据源冲突失败: {e}")
@@ -1391,20 +1390,22 @@ class IntelligentConfigManager(ImportConfigManager):
             'network_cost': len(config.symbols) * 0.001
         }
 
-    def _adjust_cron_schedule(self, cron_expr: str, offset_minutes: int) -> str:
-        """调整cron调度表达式"""
-        # 简化实现，实际应该使用cron解析库
+    def _adjust_cron_schedule(self, cron_expr: str, offset_minutes: int):
+        """分钟字段偏移并进位小时;复杂表达式/跨天返回None拒绝自动调整,不生成非法cron。"""
+        from core.services import cron_match
         parts = cron_expr.split()
-        if len(parts) >= 2:
-            try:
-                minute = int(parts[1])
-                new_minute = (minute + offset_minutes) % 60
-                parts[1] = str(new_minute)
-                return ' '.join(parts)
-            except ValueError:
-                pass
-
-        return cron_expr
+        if len(parts) != 5:
+            return None
+        try:
+            minute, hour = int(parts[0]), int(parts[1])
+        except ValueError:
+            return None  # 步长/列表等复杂字段不自动调整
+        total = hour * 60 + minute + int(offset_minutes)
+        if total >= 24 * 60 or total < 0:
+            return None  # 跨天需同步日/周字段,拒绝而非生成错误调度
+        parts[0], parts[1] = str(total % 60), str(total // 60)
+        new_expr = ' '.join(parts)
+        return new_expr if cron_match.is_valid(new_expr) and cron_match.has_match(new_expr) else None
 
     def _save_recommendations(self, config_id: str, recommendations: List[ConfigRecommendation]):
         """保存推荐到数据库"""
@@ -1588,7 +1589,7 @@ class IntelligentConfigManager(ImportConfigManager):
         """检查是否应该自动优化"""
         try:
             # 检查优化间隔
-            if (datetime.now() - self._last_auto_optimization).total_seconds() < self._auto_optimization_interval:
+            if is_fresh_dt(self._last_auto_optimization, self._auto_optimization_interval):
                 return False
 
             # 无实测基线/缺指标不自动改配置,不给乐观默认

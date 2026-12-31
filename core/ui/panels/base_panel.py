@@ -188,38 +188,34 @@ class BasePanel(QObject, ABC, metaclass=QObjectMeta):
         """检查是否已释放"""
         return self._disposed
 
-    def dispose(self) -> None:
-        """释放资源"""
+    def dispose(self) -> bool:
+        """释放资源;任一步失败不置终态、保留引用可重试,返False。"""
         if self._disposed:
-            return
-
+            return True
+        errors = []
         try:
-            # 释放子类资源
             self._do_dispose()
-
-            # 清理组件
-            for widget in self._widgets.values():
-                try:
-                    if hasattr(widget, 'deleteLater'):
-                        widget.deleteLater()
-                except Exception:
-                    pass
-
-            self._widgets.clear()
-
-            # 清理根框架
-            if self._root_frame:
-                try:
-                    self._root_frame.deleteLater()
-                except Exception:
-                    pass
-                self._root_frame = None
-
-            self._disposed = True
-            logger.info(f"{self.__class__.__name__} disposed")
-
         except Exception as e:
-            logger.error(f"Error disposing {self.__class__.__name__}: {e}")
+            errors.append(f"_do_dispose:{e}")
+        for _name, widget in list(self._widgets.items()):
+            try:
+                if hasattr(widget, 'deleteLater'):
+                    widget.deleteLater()
+                del self._widgets[_name]
+            except Exception as e:
+                errors.append(f"widget {_name}:{e}")
+        if self._root_frame:
+            try:
+                self._root_frame.deleteLater()
+                self._root_frame = None
+            except Exception as e:
+                errors.append(f"root_frame:{e}")
+        if errors:
+            logger.error(f"Error disposing {self.__class__.__name__}: {errors}")
+            return False
+        self._disposed = True
+        logger.info(f"{self.__class__.__name__} disposed")
+        return True
 
     def _do_dispose(self) -> None:
         """释放子类资源（子类可重写）"""

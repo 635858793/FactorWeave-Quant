@@ -10,6 +10,7 @@
 版本: 1.0
 """
 
+import copy
 import time
 import threading
 import psutil
@@ -34,6 +35,7 @@ class ThreadStatus(Enum):
     BLOCKED = "blocked"
     WAITING = "waiting"
     DEADLOCKED = "deadlocked"
+    UNKNOWN = "unknown"
 
 class ThreadPoolStatus(Enum):
     """线程池状态"""
@@ -41,6 +43,7 @@ class ThreadPoolStatus(Enum):
     BUSY = "busy"
     SATURATED = "saturated"
     BLOCKED = "blocked"
+    UNKNOWN = "unknown"
 
 @dataclass
 class ThreadMetrics:
@@ -77,14 +80,15 @@ class ThreadMetrics:
     task_queue_length: int = 0
     
     # 线程质量指标
-    thread_quality_score: float = 1.0
-    deadlock_risk_level: float = 0.0
-    thread_starvation_level: float = 0.0
-    load_balancing_efficiency: float = 1.0
+    thread_quality_score: float = None  # 未采集未评估
+    deadlock_risk_level: float = None
+    thread_starvation_level: float = None
+    load_balancing_efficiency: float = None
     
     # 状态信息
-    thread_status: ThreadStatus = ThreadStatus.IDLE
-    thread_pool_status: ThreadPoolStatus = ThreadPoolStatus.HEALTHY
+    thread_status: ThreadStatus = ThreadStatus.UNKNOWN
+    thread_pool_status: ThreadPoolStatus = ThreadPoolStatus.UNKNOWN
+    collection_error: str = None
     thread_alerts_active: List[str] = field(default_factory=list)
     
     # 预防性监控
@@ -447,6 +451,7 @@ class ThreadMonitor:
             logger.error(f"收集系统线程指标失败: {e}")
             self.stats['error_count'] += 1
             return {
+                'collection_error': str(e),
                 'total_threads_count': 0,
                 'active_threads_count': 0,
                 'daemon_threads_count': 0,
@@ -574,13 +579,17 @@ class ThreadMonitor:
         """计算线程质量指标"""
         try:
             metrics = self.thread_metrics
-            
+            if getattr(metrics,'collection_error',None) or not metrics.total_threads_count:
+                return {'thread_quality_score':None,'deadlock_risk_level':None,'thread_starvation_level':None,'load_balancing_efficiency':None,'concurrent_operations_per_second':None,'error':getattr(metrics,'collection_error',None) or 'no_data'}
             # 线程质量评分（基于CPU利用率、线程数等）
             cpu_score = 1.0 - metrics.cpu_utilization_percent
             thread_score = max(0.0, 1.0 - (metrics.active_threads_count / 100.0))
             pool_score = 1.0 - (metrics.thread_pool_active_count / max(1, metrics.thread_pool_size))
             
             quality_score = (cpu_score + thread_score + pool_score) / 3.0
+            import math as _m
+            if not _m.isfinite(quality_score):
+                quality_score = None  # NaN不得钳制成满分1.0
             
             # 死锁风险评估（基于线程竞争和等待情况）
             deadlock_risk = min(1.0, 
@@ -599,7 +608,7 @@ class ThreadMonitor:
                 load_balance_efficiency = None  # 无线程池未评估,不报满分
             
             return {
-                'thread_quality_score': max(0.0, min(1.0, quality_score)),
+                'thread_quality_score': (None if quality_score is None else max(0.0, min(1.0, quality_score))),
                 'deadlock_risk_level': deadlock_risk,
                 'thread_starvation_level': starvation_level,
                 'load_balancing_efficiency': (None if load_balance_efficiency is None else max(0.0, min(1.0, load_balance_efficiency))),
@@ -610,10 +619,10 @@ class ThreadMonitor:
             logger.error(f"计算线程质量指标失败: {e}")
             self.stats['error_count'] += 1
             return {
-                'thread_quality_score': 0.0,  # 算不出不报满分健康
-                'deadlock_risk_level': 1.0,
-                'thread_starvation_level': 1.0,
-                'load_balancing_efficiency': 0.0,
+                'thread_quality_score': None,  # 算不出未评估
+                'deadlock_risk_level': None,
+                'thread_starvation_level': None,
+                'load_balancing_efficiency': None,
                 'concurrent_operations_per_second': 0.0,
                 'error': str(e)
             }
@@ -621,7 +630,11 @@ class ThreadMonitor:
     def update_thread_status(self):
         """更新线程状态"""
         metrics = self.thread_metrics
-        
+        if getattr(metrics,'collection_error',None) or not metrics.total_threads_count:
+            metrics.thread_status = ThreadStatus.UNKNOWN
+            metrics.thread_pool_status = ThreadPoolStatus.UNKNOWN
+            metrics.thread_alerts_active = ['collection_failed']
+            return
         # 确定线程池状态
         if metrics.thread_pool_rejected_count > 0:
             metrics.thread_pool_status = ThreadPoolStatus.BLOCKED
@@ -633,9 +646,9 @@ class ThreadMonitor:
             metrics.thread_pool_status = ThreadPoolStatus.HEALTHY
         
         # 确定总体线程状态
-        if metrics.deadlock_risk_level > 0.8:
+        if (metrics.deadlock_risk_level or 0) > 0.8:
             metrics.thread_status = ThreadStatus.DEADLOCKED
-        elif metrics.thread_starvation_level > 0.8:
+        elif (metrics.thread_starvation_level or 0) > 0.8:
             metrics.thread_status = ThreadStatus.BLOCKED
         elif metrics.thread_pool_active_count > 0:
             metrics.thread_status = ThreadStatus.RUNNING
@@ -671,10 +684,10 @@ class ThreadMonitor:
         if metrics.thread_pool_queued_count > self.alert_thresholds['task_queue_max']:
             active_alerts.append("task_queue_overflow")
         
-        if metrics.deadlock_risk_level > self.alert_thresholds['deadlock_risk_max']:
+        if (metrics.deadlock_risk_level or 0) > self.alert_thresholds['deadlock_risk_max']:
             active_alerts.append("deadlock_risk")
         
-        if metrics.thread_starvation_level > self.alert_thresholds['thread_starvation_max']:
+        if (metrics.thread_starvation_level or 0) > self.alert_thresholds['thread_starvation_max']:
             active_alerts.append("thread_starvation")
         
         metrics.thread_alerts_active = active_alerts
@@ -711,6 +724,7 @@ class ThreadMonitor:
             webgpu_metrics = self.collect_webgpu_thread_metrics()
 
             # 迭代71: 先应用本轮原始指标再算派生质量,此前首轮默认满分/后续滞后一轮
+            if 'collection_error' not in system_metrics: self.thread_metrics.collection_error=None
             for key, value in system_metrics.items():
                 setattr(self.thread_metrics, key, value)
             for key, value in pool_metrics.items():
@@ -743,22 +757,25 @@ class ThreadMonitor:
             self.update_thread_status()
             
             # 保存历史记录
-            self.metrics_history.append(self.thread_metrics)
+            self.thread_metrics.timestamp=time.time(); self.metrics_history.append(copy.deepcopy(self.thread_metrics))
             
             # 触发指标回调
             for callback in self.metrics_callbacks:
                 try:
-                    callback(self.thread_metrics)
+                    callback(copy.deepcopy(self.thread_metrics))
                 except Exception as e:
                     logger.error(f"线程指标回调执行失败: {e}")
             
             logger.debug(f"线程指标收集完成: 活跃线程 {self.thread_metrics.active_threads_count}")
-            return self.thread_metrics
+            return __import__('copy').deepcopy(self.thread_metrics)
             
         except Exception as e:
             logger.error(f"收集线程指标失败: {e}")
             self.stats['error_count'] += 1
-            return self.thread_metrics
+            # 采集失败置collection_error,陈旧指标不冒充新鲜(迭代109)
+            try: self.thread_metrics.collection_error = str(e)
+            except Exception: pass
+            return copy.deepcopy(self.thread_metrics)
     
     def start_monitoring(self, interval: float = 1.0) -> bool:
         """开始线程监控"""
@@ -794,33 +811,36 @@ class ThreadMonitor:
             self.monitoring_active = False
             return False
     
-    def stop_monitoring(self):
-        """停止线程监控"""
+    def stop_monitoring(self) -> bool:
+        """停止线程监控;未真停返False。"""
         if not self.monitoring_active:
             logger.warning("线程监控未运行")
-            return
+            return True
         
         try:
             logger.info("停止线程监控...")
             
-            self.monitoring_active = False
             self.stop_event.set()
-            
             if self.monitor_thread and self.monitor_thread.is_alive():
                 self.monitor_thread.join(timeout=2.0)
-            
+            if self.monitor_thread and self.monitor_thread.is_alive():
+                logger.error("线程监控线程未真停"); return False
+            self.monitoring_active = False
             logger.info("线程监控已停止")
-            
+            return True
         except Exception as e:
             logger.error(f"停止线程监控失败: {e}")
+            return False
     
     def get_current_metrics(self) -> ThreadMetrics:
         """获取当前线程指标"""
-        return self.thread_metrics
+        return copy.deepcopy(self.thread_metrics)
     
     def get_metrics_history(self, count: int = 100) -> List[ThreadMetrics]:
         """获取历史线程指标"""
-        return list(self.metrics_history)[-count:]
+        if isinstance(count,bool) or not isinstance(count,int) or count<=0:
+            return []
+        return [copy.deepcopy(m) for m in list(self.metrics_history)[-count:]]
     
     def get_thread_usage_trend(self, count: int = 60) -> Dict[str, List[float]]:
         """获取线程使用趋势"""

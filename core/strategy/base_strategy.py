@@ -75,10 +75,10 @@ class StrategySignal:
             'price': float(self.price),
             'confidence': float(self.confidence),
             'score': float(self.confidence),
-            'confidence_calibrated': bool(self.confidence_calibrated),
+            'confidence_calibrated': __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(self.confidence_calibrated),  # 字符串false不冒充已校准
             'strategy_name': str(self.strategy_name),
             'reason': str(self.reason),
-            'metadata': self.metadata,
+            'metadata': __import__('copy').deepcopy(self.metadata),
             'stop_loss': float(self.stop_loss) if self.stop_loss is not None else None,
             'take_profit': float(self.take_profit) if self.take_profit is not None else None,
             'position_size': float(self.position_size) if self.position_size is not None else None
@@ -103,12 +103,24 @@ class StrategyParameter:
             if isinstance(value, bool) and self.param_type is not bool:
                 return False
             # 类型检查
-            if not isinstance(value, self.param_type):
-                if self.param_type in (int, float) and isinstance(value, (int, float)):
-                    value = self.param_type(value)
-                else:
+            if self.param_type is int:
+                if not isinstance(value,int) or isinstance(value,bool):
                     return False
+            elif self.param_type is float:
+                if not isinstance(value,(int,float)) or isinstance(value,bool):
+                    return False
+                value = float(value)
+            elif not isinstance(value, self.param_type):
+                return False
 
+            # 非有限拒绝:NaN与min/max比较恒False旧版穿透可启动
+            if isinstance(value, float):
+                import math as _m
+                if not _m.isfinite(value):
+                    return False
+            for _b in (self.min_value, self.max_value):
+                if _b is not None and (isinstance(_b,bool) or not isinstance(_b,(int,float)) or _b!=_b or abs(_b)==float('inf')):
+                    return False
             # 范围检查
             if self.min_value is not None and value < self.min_value:
                 return False
@@ -163,7 +175,7 @@ class BaseStrategy(ABC, ModeAwareMixin):
                 logger.debug(f"获取事件总线失败: {e}")
         return self._event_bus
 
-    def publish_event(self, event_type: str, data: Dict[str, Any]) -> None:
+    def publish_event(self, event_type: str, data: Dict[str, Any]) -> bool:
         """发布事件
 
         Args:
@@ -171,16 +183,24 @@ class BaseStrategy(ABC, ModeAwareMixin):
             data: 事件数据
         """
         if not EVENT_BUS_AVAILABLE:
-            return
-
+            self.last_publish_error = 'event_bus_unavailable'
+            return False
         bus = self._get_event_bus()
         if bus is None:
-            return
-
+            self.last_publish_error = 'event_bus_unavailable'
+            return False
         try:
-            bus.publish(f"strategy.{event_type}", **data)
+            _receipt = bus.publish(f"strategy.{event_type}", **data)
+            if _receipt is False or (isinstance(_receipt, dict) and (_receipt.get('errors') or _receipt.get('published') is False)):
+                self.last_publish_error = f"{event_type}: {_receipt['errors']} handler(s) failed"
+                logger.error(f"发布策略事件部分失败: {self.last_publish_error}")
+                return False
+            self.last_publish_error = None
+            return True
         except Exception as e:
-            logger.debug(f"发布策略事件失败: {e}")
+            self.last_publish_error = str(e)
+            logger.error(f"发布策略事件失败: {e}")
+            return False
 
     def subscribe_event(self, event_type: str, handler: Callable) -> str:
         """订阅事件
@@ -193,11 +213,13 @@ class BaseStrategy(ABC, ModeAwareMixin):
             订阅ID
         """
         subscription_id = str(uuid.uuid4())
-
+        bus = self._get_event_bus() if EVENT_BUS_AVAILABLE else None
+        if bus is None:
+            raise RuntimeError('事件总线不可用,订阅未建立,不冒充订阅成功')
+        bus.subscribe(f"strategy.{event_type}", handler)
         if event_type not in self._event_handlers:
             self._event_handlers[event_type] = []
         self._event_handlers[event_type].append((subscription_id, handler))
-
         return subscription_id
 
     def unsubscribe_event(self, subscription_id: str) -> bool:
@@ -210,8 +232,17 @@ class BaseStrategy(ABC, ModeAwareMixin):
             是否成功取消
         """
         for event_type, handlers in self._event_handlers.items():
-            for i, (sub_id, _) in enumerate(handlers):
+            for i, (sub_id, _h) in enumerate(handlers):
                 if sub_id == subscription_id:
+                    bus = self._get_event_bus() if EVENT_BUS_AVAILABLE else None
+                    if bus is None:
+                        return False  # 总线不可用不得假报取消成功
+                    if bus is not None:
+                        try:
+                            bus.unsubscribe(f"strategy.{event_type}", _h)
+                        except Exception as e:
+                            logger.error(f"取消订阅失败: {e}")
+                            return False
                     handlers.pop(i)
                     return True
         return False
@@ -269,6 +300,12 @@ class BaseStrategy(ABC, ModeAwareMixin):
 
     def _start_with_event(self) -> bool:
         """启动策略（带事件触发）"""
+        if self.status in (StrategyStatus.STOPPED, StrategyStatus.COMPLETED, StrategyStatus.ERROR):
+            logger.warning(f"终态策略拒绝直接复活启动: {self.name} {self.status}")
+            return False
+        if self.status == StrategyStatus.RUNNING:
+            logger.warning(f"策略已运行,拒绝重复启动假成功: {self.name}")
+            return False
         valid, errors = self.validate_parameters()
         if not valid:
             self._trigger_strategy_error_event(f"参数验证失败: {errors}")
@@ -280,6 +317,9 @@ class BaseStrategy(ABC, ModeAwareMixin):
 
     def _stop_with_event(self) -> bool:
         """停止策略（带事件触发）"""
+        if self.status in (StrategyStatus.COMPLETED, StrategyStatus.ERROR, StrategyStatus.STOPPED):
+            logger.warning(f"终态策略拒绝stop覆盖: {self.name} {self.status}")
+            return False
         self.status = StrategyStatus.STOPPED
         self._trigger_strategy_stopped_event()
         return True
@@ -290,14 +330,14 @@ class BaseStrategy(ABC, ModeAwareMixin):
         """添加策略参数"""
         self.parameters[name] = StrategyParameter(
             name=name,
-            value=value,
+            value=__import__('copy').deepcopy(value),
             param_type=param_type,
             description=description,
             min_value=min_value,
             max_value=max_value,
-            choices=choices,
+            choices=__import__('copy').deepcopy(choices),
             required=required,
-            default_value=value
+            default_value=__import__('copy').deepcopy(value)
         )
 
     def set_parameter(self, name: str, value: Any) -> bool:
@@ -307,7 +347,7 @@ class BaseStrategy(ABC, ModeAwareMixin):
 
         param = self.parameters[name]
         if param.validate(value):
-            param.value = value
+            param.value = float(value) if param.param_type is float else __import__('copy').deepcopy(value)
             self.last_updated = datetime.now()
             self._clear_cache()
             return True
@@ -316,12 +356,12 @@ class BaseStrategy(ABC, ModeAwareMixin):
     def get_parameter(self, name: str, default=None) -> Any:
         """获取参数值"""
         if name in self.parameters:
-            return self.parameters[name].value
-        return default
+            return __import__('copy').deepcopy(self.parameters[name].value)
+        return __import__('copy').deepcopy(default)
 
     def get_parameters_dict(self) -> Dict[str, Any]:
         """获取所有参数的字典"""
-        return {name: param.value for name, param in self.parameters.items()}
+        return {name: __import__('copy').deepcopy(param.value) for name, param in self.parameters.items()}
 
     def validate_parameters(self) -> Tuple[bool, List[str]]:
         """验证所有参数"""
@@ -362,7 +402,36 @@ class BaseStrategy(ABC, ModeAwareMixin):
 
         if len(data) == 0:
             errors.append("Data is empty")
-
+        else:
+            import numpy as _np
+            for col in required_columns:
+                if col in data.columns:
+                    _v = _np.asarray(data[col], dtype=float) if col in ('open','high','low','close','volume') else None
+                    if _v is not None:
+                        if not _np.all(_np.isfinite(_v)):
+                            errors.append(f"Column '{col}' has non-finite values")
+                        elif col != 'volume' and _np.any(_v <= 0):
+                            errors.append(f"Column '{col}' has non-positive prices")
+                        elif col == 'volume' and _np.any(_v < 0):
+                            errors.append("Column 'volume' has negative values")
+            if data.index.has_duplicates:
+                errors.append("Index has duplicates")
+            if not data.index.is_monotonic_increasing:
+                errors.append("Index is not monotonic increasing (乱序时间产生未来函数)")
+            import pandas as _pd2
+            if _pd2.api.types.is_integer_dtype(data.index) and not isinstance(data.index,_pd2.DatetimeIndex):
+                errors.append("Integer index is not a datetime index")
+            try:
+                import pandas as _pd
+                _idx = _pd.to_datetime(data.index, errors='coerce', format='mixed')
+                _valid = _idx[_idx.notna()]
+                if len(_valid) and (_valid > _pd.Timestamp.now()).any():
+                    errors.append("Index has future timestamps")
+                if _idx.isna().any() and len(_valid):
+                    errors.append(
+                        f"Index has {int(_idx.isna().sum())} unparseable timestamps")
+            except Exception as _e:
+                errors.append(f"Index timestamp check failed: {_e}")
         return len(errors) == 0, errors
 
     def get_strategy_info(self):
@@ -375,11 +444,11 @@ class BaseStrategy(ABC, ModeAwareMixin):
             parameter_defs.append(ParameterDef(
                 name=name,
                 type=param.param_type,
-                default_value=param.default_value if param.default_value is not None else param.value,
+                default_value=__import__('copy').deepcopy(param.default_value if param.default_value is not None else param.value),
                 description=param.description,
                 min_value=param.min_value,
                 max_value=param.max_value,
-                choices=param.choices,
+                choices=__import__('copy').deepcopy(param.choices),
                 required=param.required
             ))
 
@@ -409,7 +478,7 @@ class BaseStrategy(ABC, ModeAwareMixin):
             parameters=parameter_defs,
             supported_assets=[],
             time_frames=[],
-            tags=self.metadata.get('tags', []),
+            tags=__import__('copy').deepcopy(self.metadata.get('tags', [])),
             created_at=self.created_at,
             updated_at=self.last_updated
         )
@@ -424,24 +493,26 @@ class BaseStrategy(ABC, ModeAwareMixin):
                 'type': self.strategy_type.value,
                 'parameters': {
                     name: {
-                        'value': param.value,
+                        'value': __import__('copy').deepcopy(param.value),
                         'type': param.param_type.__name__,
                         'description': param.description,
                         'min_value': param.min_value,
                         'max_value': param.max_value,
-                        'choices': param.choices,
+                        'choices': __import__('copy').deepcopy(param.choices),
                         'required': param.required
                     }
                     for name, param in self.parameters.items()
                 },
-                'metadata': self.metadata,
+                'metadata': __import__('copy').deepcopy(self.metadata),
                 'created_at': self.created_at.isoformat(),
                 'last_updated': self.last_updated.isoformat()
             }
 
-            with open(filepath, 'w', encoding='utf-8') as f:
-                json.dump(config, f, indent=2, ensure_ascii=False)
-
+            _text = json.dumps(config, indent=2, ensure_ascii=False, allow_nan=False)
+            _tmp = str(filepath) + '.tmp'
+            with open(_tmp, 'w', encoding='utf-8') as f:
+                f.write(_text)
+            import os as _os; _os.replace(_tmp, filepath)
             return True
         except Exception as e:
             logger.info(f"Failed to save strategy config: {e}")
@@ -453,10 +524,29 @@ class BaseStrategy(ABC, ModeAwareMixin):
             with open(filepath, 'r', encoding='utf-8') as f:
                 config = json.load(f)
 
-            # 加载参数
+            if config.get('name') not in (None, self.name) or config.get('type') not in (None, self.strategy_type.value):
+                logger.warning(f"load_config策略身份不匹配拒绝: {config.get('name')}/{config.get('type')}")
+                return False
+            if not isinstance(config.get('metadata', {}), dict):
+                return False
+            # 加载参数:逐项校验原子应用,未知/非法不静默跳过报成功
+            if 'parameters' not in config or not isinstance(config.get('parameters'), dict):
+                logger.warning("load_config缺parameters段拒绝假成功"); return False
+            _required={n for n,p in self.parameters.items() if getattr(p,'required',False)}
+            if not _required.issubset(set(config['parameters'])):
+                logger.warning(f"load_config缺required参数: {_required-set(config['parameters'])}"); return False
+            _pending = {}
             for name, param_config in config.get('parameters', {}).items():
-                if name in self.parameters:
-                    self.parameters[name].value = param_config['value']
+                if name not in self.parameters:
+                    logger.warning(f"load_config未知参数拒绝: {name}")
+                    return False
+                _v = param_config.get('value') if isinstance(param_config, dict) else None
+                if not self.parameters[name].validate(_v):
+                    logger.warning(f"load_config参数非法拒绝: {name}={_v!r}")
+                    return False
+                _pending[name] = _v
+            for name, _v in _pending.items():
+                self.parameters[name].value = _v
 
             # 加载元数据
             self.metadata.update(config.get('metadata', {}))
@@ -472,11 +562,12 @@ class BaseStrategy(ABC, ModeAwareMixin):
     def get_cache_key(self, data: pd.DataFrame) -> str:
         """生成缓存键"""
         # 基于数据哈希和参数生成缓存键
+        _dims = f"{list(data.columns)}|{[str(d) for d in data.dtypes]}|{data.shape}|{data.index.dtype}|{list(data.index.astype(str))}"
         data_hash = hashlib.md5(
-            str(data.values.tobytes()).encode(), usedforsecurity=False).hexdigest()[:8]
+            (_dims + str(data.values.tobytes())).encode(), usedforsecurity=False).hexdigest()[:16]
         params_hash = hashlib.md5(
-            str(self.get_parameters_dict()).encode(), usedforsecurity=False).hexdigest()[:8]
-        return f"{self.name}_{data_hash}_{params_hash}"
+            str(self.get_parameters_dict()).encode(), usedforsecurity=False).hexdigest()
+        return f"{type(self).__module__}.{type(self).__qualname__}:{self.name}_{data_hash}_{params_hash}"
 
     def _clear_cache(self):
         """清空缓存"""

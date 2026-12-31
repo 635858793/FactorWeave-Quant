@@ -31,7 +31,11 @@ class TakeProfitStrategy(ABC):
         return getattr(self, f"_{key}", default)
     
     def set_param(self, key: str, value: Any) -> None:
-        """设置参数"""
+        if isinstance(value,(int,float)) and not isinstance(value,bool):
+            import math
+            if not math.isfinite(value): raise ValueError(f'{key}须有限')
+            if any(s in key for s in ('pct','ratio','loss','profit','lock')) and not (0 <= float(value) < 1):
+                raise ValueError(f'{key}比例须[0,1)')
         setattr(self, f"_{key}", value)
 
 class AdaptiveTakeProfit(TakeProfitStrategy):
@@ -65,6 +69,8 @@ class AdaptiveTakeProfit(TakeProfitStrategy):
     def calculate_profit_price(self, data: pd.DataFrame, current_price: float, 
                              position_info: Optional[Dict[str, Any]] = None) -> Optional[float]:
         """计算止盈价格; 无有效组件返回 None(调用方降级固定比例)"""
+        self.last_components = []
+        self.last_degraded = 'calculation_failed'
         try:
             if data is None or data.empty or not math.isfinite(current_price) or current_price <= 0:
                 return None

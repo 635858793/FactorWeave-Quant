@@ -569,8 +569,8 @@ class ChartWidget(QWidget, BaseMixin, UIMixin, RenderingMixin, IndicatorMixin,
                 self.clear_chart()
                 return
 
-            self.kdata = kdata
-            self.indicators = indicators or []
+            self.kdata = kdata.copy()
+            self.indicators = __import__('copy').deepcopy(indicators or [])
             self._is_updating = True
 
             # 确定是否启用渐进式加载
@@ -655,14 +655,14 @@ class ChartWidget(QWidget, BaseMixin, UIMixin, RenderingMixin, IndicatorMixin,
                     except Exception as e:
                         logger.warning(f"⚠️ datetime列验证失败: {e}")
 
-                self.current_kdata = kdata
+                self.current_kdata = kdata.copy()
                 if True:  # 使用Loguru日志
                     logger.info(
                         f"K线数据形状: {kdata.shape}, 列: {list(kdata.columns)}")
             elif isinstance(kdata, dict):
                 # 字典格式，尝试转换
                 if 'data' in kdata and isinstance(kdata['data'], pd.DataFrame):
-                    self.current_kdata = kdata['data']
+                    self.current_kdata = kdata['data'].copy()
                 else:
                     # 尝试将整个字典转换为DataFrame
                     try:

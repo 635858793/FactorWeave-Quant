@@ -349,7 +349,7 @@ class WebGPUManager:
             logger.warning("WebGPU管理器未初始化，无法获取兼容性报告")
             return None
 
-        return self._compatibility_report
+        return __import__('copy').deepcopy(self._compatibility_report)
 
     def get_recommendations(self) -> List[str]:
         """获取优化建议"""

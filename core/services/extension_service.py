@@ -215,9 +215,14 @@ class ExtensionService(BaseService):
                     metadata=metadata
                 )
 
-                self._extensions[extension_point].append(extension)
-                self._extension_metrics.total_extensions += 1
-                self._extension_metrics.active_extensions += 1
+                _lst=self._extensions[extension_point]
+                _replaced=any(e.name==name for e in _lst)
+                _lst[:]=[e for e in _lst if e.name!=name]
+                if len(_lst)>=512: return False
+                _lst.append(extension)
+                if not _replaced:
+                    self._extension_metrics.total_extensions += 1
+                    self._extension_metrics.active_extensions += 1
 
                 logger.info(f"Extension registered: {name} at {extension_point.value}")
                 return True
@@ -260,12 +265,17 @@ class ExtensionService(BaseService):
                     metadata=metadata
                 )
 
-                self._hooks[extension_point].append(hook)
+                _hl=self._hooks[extension_point]
+                _replaced=any(h.name==name for h in _hl)
+                _hl[:]=[h for h in _hl if h.name!=name]
+                if len(_hl)>=512: return False
+                _hl.append(hook)
                 # 按优先级排序
                 self._hooks[extension_point].sort(key=lambda h: h.priority, reverse=True)
 
-                self._extension_metrics.total_hooks += 1
-                self._extension_metrics.active_hooks += 1
+                if not _replaced:
+                    self._extension_metrics.total_hooks += 1
+                    self._extension_metrics.active_hooks += 1
 
                 logger.debug(f"Hook registered: {name} ({hook_type.value}) at {extension_point.value}")
                 return True
@@ -305,7 +315,7 @@ class ExtensionService(BaseService):
             # 执行扩展
             extensions = self._extensions.get(extension_point, [])
             for ext in extensions:
-                if not ext.enabled:
+                if ext.enabled is not True:
                     continue
 
                 try:
@@ -354,7 +364,7 @@ class ExtensionService(BaseService):
         """执行指定类型的钩子"""
         hooks = [
             h for h in self._hooks.get(extension_point, [])
-            if h.hook_type == hook_type and h.enabled
+            if h.hook_type == hook_type and h.enabled is True
         ]
 
         for hook in hooks:
@@ -379,23 +389,23 @@ class ExtensionService(BaseService):
         """获取扩展列表"""
         with self._lock:
             if extension_point:
-                return self._extensions.get(extension_point, []).copy()
+                import copy as _c; return _c.deepcopy(self._extensions.get(extension_point, []))
 
             all_extensions = []
             for exts in self._extensions.values():
                 all_extensions.extend(exts)
-            return all_extensions
+            import copy as _c; return _c.deepcopy(all_extensions)
 
     def get_hooks(self, extension_point: Optional[ExtensionPoint] = None) -> List[Hook]:
         """获取钩子列表"""
         with self._lock:
             if extension_point:
-                return self._hooks.get(extension_point, []).copy()
+                import copy as _c; return _c.deepcopy(self._hooks.get(extension_point, []))
 
             all_hooks = []
             for hooks in self._hooks.values():
                 all_hooks.extend(hooks)
-            return all_hooks
+            import copy as _c; return _c.deepcopy(all_hooks)
 
     def unregister_extension(self, name: str, extension_point: ExtensionPoint) -> bool:
         """注销扩展"""

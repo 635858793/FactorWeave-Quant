@@ -5,6 +5,7 @@
 技术/基本面/量价等多维度因子的综合信号系统。
 """
 
+from core.bool_parsing import strict_bool
 import numpy as np
 import pandas as pd
 from typing import Dict, Any, List, Optional, Tuple
@@ -64,6 +65,8 @@ class EnhancedSignal(BaseSignal):
             "ml_threshold": 0.6, "ml_weight": 0.2,
         }
         
+        if params and 'enable_ml' in params:
+            params = dict(params); params['enable_ml'] = strict_bool(params['enable_ml'])
         if params:
             unknown = set(params) - set(default_params)
             if unknown:
@@ -112,15 +115,25 @@ class EnhancedSignal(BaseSignal):
         try:
             features = self._prepare_ml_features(data)
             if features is None or len(features) == 0:
+                self.last_ml_error = 'ml_features_empty'
+                self.last_ml_degraded = True
                 return 0.0
             
             # 获取最后一个时间点的预测
             latest_features = features[-1:] if len(features) > 1 else features
             prediction = self.ml_model.predict_proba(latest_features)[:, 1]
             
+            import math as _m
+            _p = float(prediction[-1])
+            _thr = self.get_param("ml_threshold")
+            if not _m.isfinite(_p) or isinstance(_thr, bool) \
+                    or not isinstance(_thr, (int, float)) or not _m.isfinite(_thr):
+                self.last_ml_error = f'ml_prediction_non_finite:{_p!r}'
+                self.last_ml_degraded = True
+                return 0.0
             self.last_ml_error = None
             self.last_ml_degraded = False
-            return prediction[-1] if prediction[-1] > self.get_param("ml_threshold") else 0.0
+            return _p if _p > _thr else 0.0
             
         except Exception as e:
             self.last_ml_error = str(e)
@@ -167,9 +180,9 @@ class EnhancedSignal(BaseSignal):
     def clone(self) -> 'EnhancedSignal':
         """克隆增强信号实例"""
         cloned = EnhancedSignal(name=self.name)
-        cloned._params = self._params.copy()
-        cloned._cache = self._cache.copy()
-        cloned.signal_history = self.signal_history.copy()
+        cloned._params = __import__('copy').deepcopy(self._params)
+        cloned._cache = __import__('copy').deepcopy(self._cache)
+        cloned.signal_history = __import__('copy').deepcopy(self.signal_history)
         cloned.last_signal = self.last_signal
         cloned.market_regime = self.market_regime
         cloned.volatility = self.volatility
@@ -184,6 +197,9 @@ class EnhancedSignal(BaseSignal):
         from core.indicators.indicators_algorithm import calc_macd, calc_rsi
         n = len(data)
         close = data['close'].astype(float)
+        if not np.isfinite(close.values).all():
+            self.degraded = True; self.partial = True
+            self.last_error = 'non_finite_close'
         ma_fast = close.rolling(window=self.get_param("n_fast", 12)).mean()
         ma_slow = close.rolling(window=self.get_param("n_slow", 26)).mean()
         macd, macd_sig, _ = calc_macd(close, fast=self.get_param("n_fast", 12),
@@ -214,6 +230,8 @@ class EnhancedSignal(BaseSignal):
         final = base * (1 - ml_w) * mult
         if self.get_param("enable_ml") and self.ml_model and n:
             final[-1] += self._calculate_ml_signal(data) * ml_w
+            if getattr(self, 'last_ml_degraded', False):
+                self.degraded = True
         self._last_regime = ("bullish" if rel[-1] > ts else
                              "bearish" if rel[-1] < -ts else "neutral") if n and not np.isnan(rel[-1]) else "unknown"
         return final
@@ -247,16 +265,23 @@ class EnhancedSignal(BaseSignal):
             w = self.get_param("atr_period", 14)
             if len(returns) >= w:
                 v = returns.rolling(window=w).std().iloc[-1]
-                return float(v) if not pd.isna(v) else 0.0
-            return 0.0
-        except Exception:
-            return 0.0
+                if pd.isna(v):
+                    self.last_volatility_error = 'insufficient_returns'; return None
+                self.last_volatility_error = None
+                return float(v)
+            self.last_volatility_error = 'insufficient_returns'
+            return None
+        except Exception as e:
+            self.last_volatility_error = str(e)
+            return None
 
     def calculate_signal(self, data: pd.DataFrame) -> Dict[str, Any]:
         if data is None or data.empty:
             raise ValueError("EnhancedSignal: empty data")
         value = self._calculate(data)
-        return {"signal": value,
+        return {"signal": value, "degraded": bool(getattr(self, 'degraded', False)),
+                "last_error": getattr(self, 'last_error', None),
+                "volatility": self.volatility,
                 "info": {"current_signal": value, "timestamp": data.index[-1],
                          "data_points": len(data), "market_regime": self.market_regime,
                          "min_signal_strength": self.get_param("min_signal_strength")}}
@@ -271,12 +296,26 @@ class EnhancedSignal(BaseSignal):
     def calculate(self, data: pd.DataFrame, symbol: str = ""):
         """信号列表入口 (工厂 calculate_signals 走此路; 旧版继承基类
         _check_buy_signal 恒 None, enhanced 永远返回空列表)。只发状态跃迁。"""
+        self.last_error = None; self.degraded = False; self.partial = False
         if data is None or len(data) == 0:
+            self.last_error = 'insufficient_data'; self.degraded = True
             return []
-        series = self.calculate_signals_batch(data)
+        try:
+            series = self.calculate_signals_batch(data)
+        except Exception as e:
+            self.last_error = str(e); self.degraded = True
+            return []
+        import math as _m
         thr = float(self.get_param("min_signal_strength", 0.4))
+        if not _m.isfinite(thr):
+            self.last_error = 'invalid_threshold'; self.degraded = True
+            return []
+        if getattr(self, 'last_ml_degraded', False):
+            self.degraded = True
         out, state = [], 0
         for i, v in enumerate(series):
+            if v is None or not _m.isfinite(float(v)):
+                self.partial = True; continue
             cur = 1 if v >= thr else -1 if v <= -thr else 0
             if cur != 0 and cur != state:
                 out.append(Signal(symbol=symbol, timestamp=data.index[i],
@@ -292,7 +331,13 @@ class EnhancedSignal(BaseSignal):
         unknown = set(params) - set(self._params)
         if unknown:
             raise ValueError(f"EnhancedSignal 未知参数: {sorted(unknown)}")
+        import math as _m
         for key, value in params.items():
-            self._params[key] = value
-        if "ml_model_path" in params or "enable_ml" in params:
+            if isinstance(value,bool) and not isinstance(self._params.get(key),bool):
+                raise ValueError(f"EnhancedSignal 参数类型非法: {key}")
+            if isinstance(value,(int,float)) and not _m.isfinite(value):
+                raise ValueError(f"EnhancedSignal 参数非有限: {key}={value!r}")
+        for key, value in params.items():
+            self._params[key] = strict_bool(value) if key == 'enable_ml' else value
+        if ("ml_model_path" in params or "enable_ml" in params) and strict_bool(self._params.get('enable_ml')):
             self._load_ml_model()

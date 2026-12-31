@@ -6,6 +6,7 @@ from loguru import logger
 替换系统中分散的matplotlib实现，提供更好的性能和一致的用户体验。
 """
 
+import copy
 from typing import Dict, Any, Optional, List, Callable
 from PyQt5.QtCore import QObject, pyqtSignal, QTimer, QThread, pyqtSlot
 from PyQt5.QtWidgets import QWidget, QVBoxLayout
@@ -85,6 +86,8 @@ class ChartDataLoader(QThread):
                 try:
                     indicator_data = self._calculate_indicator(
                         kline_data, indicator)
+                    if not indicator_data:
+                        indicators_data.setdefault('_failed',[]).append(indicator)
                     indicators_data[indicator] = indicator_data
                 except Exception as e:
                     logger.warning(f"计算指标 {indicator} 失败: {e}")
@@ -107,13 +110,15 @@ class ChartDataLoader(QThread):
             logger.error(f"加载图表数据失败: {e}")
             self.error_occurred.emit(str(e))
 
-    def stop(self):
-        """停止加载"""
+    def stop(self) -> bool:
+        """停止加载;terminate后复查仍在跑返False不假停"""
         self._should_stop = True
         self.quit()
         self.wait(3000)  # 等待3秒
         if self.isRunning():
             self.terminate()
+            self.wait(3000)
+        return not self.isRunning()
 
     def _calculate_indicator(self, kline_data, indicator_name):
         """计算技术指标"""
@@ -336,6 +341,7 @@ class UnifiedChartService(QObject):
             self.cache = None
 
         self.data_loader = None
+        self._load_generation = 0
 
         self._charts = {}
 
@@ -403,12 +409,22 @@ class UnifiedChartService(QObject):
                 logger.warning(f"指标列表为空，将使用默认指标 ['MA']")
                 # indicators = ['MA']
 
-            cache_key = f"{stock_code}_{period}_{'-'.join(indicators or [])}"
+            self._load_generation += 1
+            _gen = self._load_generation
+            _ds = self.data_source
+            _src = (getattr(_ds, 'plugin_id', None) or getattr(_ds, 'name', None)
+                    or getattr(_ds, 'source_id', None)
+                    or (type(_ds).__qualname__ if _ds is not None else 'none'))
+            cache_key = f"{_src}_{stock_code}_{period}_{'-'.join(sorted(indicators or []))}"
             if self.cache:
                 cached_data = self.cache.get(cache_key, namespace="chart_service")
                 if cached_data:
                     logger.debug(f"从缓存获取图表数据: {stock_code}")
-                    self.chart_updated.emit(stock_code, cached_data)
+                    _cd=copy.deepcopy(cached_data)
+                    if isinstance(_cd,dict): _cd['from_cache']=True; _cd.setdefault('cached_at',_cd.get('_cached_at'))
+                    if self.data_loader and self.data_loader.isRunning(): self.data_loader.stop()
+                    if chart_id: self.update_chart(chart_id,_cd)
+                    self.chart_updated.emit(stock_code, _cd)
                     return
 
             # 停止之前的加载
@@ -423,11 +439,10 @@ class UnifiedChartService(QObject):
 
             # 连接信号
             self.data_loader.data_loaded.connect(
-                lambda data: self._on_data_loaded(data, cache_key, chart_id)
+                lambda data, _g=_gen: self._on_data_loaded(data, cache_key, chart_id, _g)
             )
-            self.data_loader.error_occurred.connect(self.error_occurred.emit)
-            self.data_loader.progress_updated.connect(
-                self.loading_progress.emit)
+            self.data_loader.error_occurred.connect(lambda msg,_g=_gen: self.error_occurred.emit(msg) if _g==self._load_generation else None)
+            self.data_loader.progress_updated.connect(lambda v,_g=_gen: self.loading_progress.emit(v) if _g==self._load_generation else None)
 
             # 开始加载
             logger.debug(f"启动数据加载线程: 股票={stock_code}, 指标={indicators}")
@@ -465,9 +480,12 @@ class UnifiedChartService(QObject):
             # 更新主题管理器
             self.theme_manager.set_theme(theme_name)
 
-            # 更新所有活跃图表
-            for chart_widget in self._charts.values():
-                chart_widget.apply_theme()
+            _fails=[]
+            for _cid,chart_widget in list(self._charts.items()):
+                try: chart_widget.apply_theme()
+                except Exception as _e: _fails.append(f'{_cid}:{_e}')
+            if _fails:
+                self.last_theme_errors=_fails; self.error_occurred.emit(f'主题部分应用失败: {_fails}')
 
         except Exception as e:
             logger.error(f"设置图表主题失败: {e}")
@@ -502,9 +520,10 @@ class UnifiedChartService(QObject):
 
     def clear_cache(self) -> None:
         """清空缓存"""
-        if self.cache:
-            self.cache.clear_namespace("chart_service")
-        logger.info("图表缓存已清空")
+        if not self.cache:
+            logger.warning("无缓存可清"); return False
+        self.cache.clear_namespace("chart_service")
+        logger.info("图表缓存已清空"); return True
 
     def get_cache_stats(self) -> Dict[str, Any]:
         """获取缓存统计信息"""
@@ -532,8 +551,10 @@ class UnifiedChartService(QObject):
             }
 
     @pyqtSlot(dict)
-    def _on_data_loaded(self, data: Dict[str, Any], cache_key: str = None, chart_id: str = None) -> None:
+    def _on_data_loaded(self, data: Dict[str, Any], cache_key: str = None, chart_id: str = None, _gen=None) -> None:
         """处理数据加载完成"""
+        if _gen is not None and _gen != getattr(self, '_load_generation', _gen):
+            return  # 旧请求结果丢弃,不覆盖新图表
         try:
             stock_code = data.get('stock_code', '')
             logger.info(
@@ -559,9 +580,16 @@ class UnifiedChartService(QObject):
                     logger.debug(f"指标 {indicator_name} 数据长度: {data_len}")
 
             _kd = data.get('kline_data')
-            if cache_key and self.cache and _kd is not None and not (hasattr(_kd,'empty') and _kd.empty) and not getattr(_kd,'attrs',{}).get('error'):
+            _attrs = getattr(_kd, 'attrs', {}) or {}
+            _failed_ind = (data.get('indicators_data') or {}).get('_failed')
+            if _failed_ind:
+                data['degraded'] = True; data['failed_indicators'] = _failed_ind
+            if cache_key and self.cache and _kd is not None and not (hasattr(_kd,'empty') and _kd.empty) and not any(_attrs.get(k) for k in ('error','degraded','partial','stale')) and not _failed_ind:
                 from datetime import timedelta
-                self.cache.set(cache_key, data, namespace="chart_service", ttl=timedelta(minutes=30))
+                data['_cached_at']=__import__('datetime').datetime.now().isoformat()
+                _period = data.get('period') or _attrs.get('period') or ''
+                _ttl=timedelta(seconds=60) if any(s in str(_period).lower() for s in ('min','1m','5m','15m','30m','60m','tick')) else timedelta(minutes=30)
+                self.cache.set(cache_key, copy.deepcopy(data), namespace="chart_service", ttl=_ttl)
 
             # 更新图表
             self.chart_updated.emit(stock_code, data)

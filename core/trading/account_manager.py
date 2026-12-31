@@ -7,9 +7,11 @@
 """
 
 from typing import Dict, List, Optional
-from datetime import datetime
+from datetime import datetime, timedelta
 from loguru import logger
 import threading
+import copy
+import math
 import time
 
 from core.trading.account_models import (
@@ -70,12 +72,18 @@ class AccountManager:
         """
         try:
             accounts = self.repository.get_accounts(raise_on_error=True)
-            
-            with self._account_lock:
-                self._accounts.clear()
+            positions = self.repository.get_positions(raise_on_error=True)
+            fund_infos = self.repository.get_all_fund_infos(raise_on_error=True)
+            with self._account_lock, self._position_lock, self._fund_info_lock:
+                self._accounts.clear(); self._positions.clear(); self._fund_infos.clear()
                 for account in accounts:
                     self._accounts[account.account_id] = account
-                    logger.debug(f"Loaded account: {account.account_id}")
+                for _p in positions:
+                    if _p.account_id in self._accounts:
+                        self._positions[_p.position_id] = _p
+                for _f in fund_infos:
+                    if _f.account_id in self._accounts:
+                        self._fund_infos[_f.account_id] = _f
 
             if accounts:
                 logger.info(f"✓ 从数据库成功加载了 {len(accounts)} 个账户")
@@ -90,7 +98,7 @@ class AccountManager:
         except Exception as e:
             logger.error(f"✗ 从数据库加载账户失败: {e}")
             logger.error("  账户管理器将使用空账户状态启动，数据库连接可能存在故障")
-            self.event_bus.publish('account_load_failed', error=str(e))
+            self._publish_safe('account_load_failed', error=str(e))
             return False
 
     def is_initialized(self) -> bool:
@@ -107,21 +115,22 @@ class AccountManager:
         Returns:
             bool: 是否刷新成功
         """
+        if getattr(self, '_shutdown', False):
+            logger.warning('账户管理器已关闭,拒绝写操作: refresh_accounts')
+            return False
         try:
+            accounts = self.repository.get_accounts(raise_on_error=True)
             with self._account_lock:
                 old_count = len(self._accounts)
-                accounts = self.repository.get_accounts(raise_on_error=True)
-                self._accounts.clear()
-                for account in accounts:
-                    self._accounts[account.account_id] = account
-
-                new_count = len(accounts)
+                self._accounts = self._merge_newer(
+                    self._accounts, {a.account_id: a for a in accounts})
+                new_count = len(self._accounts)
                 if old_count != new_count:
                     logger.info(f"✓ 账户数据已刷新: {old_count} -> {new_count} 个账户")
                 else:
                     logger.debug(f"✓ 账户数据已刷新: {new_count} 个账户")
 
-            self.event_bus.publish('accounts_refreshed', count=new_count)
+            self._publish_safe('accounts_refreshed', count=new_count)
             return True
 
         except Exception as e:
@@ -137,12 +146,20 @@ class AccountManager:
         Returns:
             bool: 是否刷新成功
         """
+        if getattr(self, '_shutdown', False):
+            logger.warning('账户管理器已关闭,拒绝写操作: refresh_account')
+            return False
         try:
             account = self.repository.get_account(account_id, raise_on_error=True)
             
             with self._account_lock:
                 if account:
-                    self._accounts[account_id] = account
+                    _old = self._accounts.get(account_id)
+                    if _old is not None:
+                        self._accounts[account_id] = self._merge_newer(
+                            {account_id:_old},{account_id:account})[account_id]
+                    else:
+                        self._accounts[account_id] = account
                     logger.debug(f"✓ 账户数据已刷新: {account_id}")
                     return True
                 else:
@@ -161,18 +178,24 @@ class AccountManager:
         Returns:
             bool: 是否刷新成功
         """
+        if getattr(self, '_shutdown', False):
+            logger.warning('账户管理器已关闭,拒绝写操作: refresh_positions')
+            return False
         try:
+            import time as _t; _snap=_t.time()
             positions = self.repository.get_positions(raise_on_error=True)
             
+            with self._account_lock:
+                _known=set(self._accounts)
+            _kept=[p for p in positions if p.account_id in _known]
+            if len(_kept)!=len(positions): logger.warning(f"刷新持仓过滤孤儿行 {len(positions)-len(_kept)} 条")
             with self._position_lock:
-                self._positions.clear()
-                for position in positions:
-                    self._positions[position.position_id] = position
-
-                count = len(positions)
+                # 迭代101: 锁外快照整表覆盖可抹掉刚落盘的变更, 按update_time合并保留较新
+                self._positions=self._merge_newer(self._positions,{p.position_id:p for p in _kept},_snap)
+                count = len(_kept)
                 logger.debug(f"✓ 持仓数据已刷新: {count} 条记录")
 
-            self.event_bus.publish('positions_refreshed', count=count)
+            self._publish_safe('positions_refreshed', count=count)
             return True
 
         except Exception as e:
@@ -185,18 +208,23 @@ class AccountManager:
         Returns:
             bool: 是否刷新成功
         """
+        if getattr(self, '_shutdown', False):
+            logger.warning('账户管理器已关闭,拒绝写操作: refresh_fund_infos')
+            return False
         try:
+            import time as _t; _snap=_t.time()
             fund_infos = self.repository.get_all_fund_infos(raise_on_error=True)
             
+            with self._account_lock:
+                _known=set(self._accounts)
+            _kept=[f for f in fund_infos if f.account_id in _known]
+            if len(_kept)!=len(fund_infos): logger.warning(f"刷新资金过滤孤儿行 {len(fund_infos)-len(_kept)} 条")
             with self._fund_info_lock:
-                self._fund_infos.clear()
-                for fund_info in fund_infos:
-                    self._fund_infos[fund_info.account_id] = fund_info
-
-                count = len(fund_infos)
+                self._fund_infos=self._merge_newer(self._fund_infos,{f.account_id:f for f in _kept},_snap)
+                count = len(_kept)
                 logger.debug(f"✓ 资金信息已刷新: {count} 条记录")
 
-            self.event_bus.publish('fund_infos_refreshed', count=count)
+            self._publish_safe('fund_infos_refreshed', count=count)
             return True
 
         except Exception as e:
@@ -209,6 +237,9 @@ class AccountManager:
         Returns:
             Dict[str, int]: 各类型数据的同步结果统计
         """
+        if getattr(self, '_shutdown', False):
+            logger.warning('账户管理器已关闭,拒绝写操作: sync_all_from_database')
+            return {'accounts': -1, 'positions': -1, 'fund_infos': -1, 'error': 'shutdown'}
         results = {
             'accounts': 0,
             'positions': 0,
@@ -216,32 +247,64 @@ class AccountManager:
         }
 
         try:
-            # 先全部取成功再替换内存, 任一失败保留旧数据不清空报成功
+            import time as _t; _snap=_t.time()
             accounts = self.repository.get_accounts(raise_on_error=True)
             positions = self.repository.get_positions(raise_on_error=True)
             fund_infos = self.repository.get_all_fund_infos(raise_on_error=True)
-            self._accounts.clear()
-            for account in accounts:
-                self._accounts[account.account_id] = account
-            results['accounts'] = len(accounts)
-            self._positions.clear()
-            for position in positions:
-                self._positions[position.position_id] = position
-            results['positions'] = len(positions)
-            self._fund_infos.clear()
-            for fund_info in fund_infos:
-                self._fund_infos[fund_info.account_id] = fund_info
-            results['fund_infos'] = len(fund_infos)
+            _na={a.account_id:a for a in accounts}
+            _np={p.position_id:p for p in positions if p.account_id in _na}
+            _nf={f.account_id:f for f in fund_infos if f.account_id in _na}
+            with self._account_lock, self._position_lock, self._fund_info_lock:
+                # 迭代101: 取数期间并发freeze已落盘时快照陈旧, 整表覆盖
+                # 会把内存打回未冻结致同一份钱冻两次。按update_time合并。
+                self._accounts=self._merge_newer(self._accounts,_na,_snap)
+                self._positions=self._merge_newer(self._positions,_np,_snap)
+                self._fund_infos=self._merge_newer(self._fund_infos,_nf,_snap)
+                _na,_np,_nf=self._accounts,self._positions,self._fund_infos
+            results['accounts']=len(_na); results['positions']=len(_np); results['fund_infos']=len(_nf)
 
             logger.info(f"✓ 全量数据同步完成: 账户{results['accounts']}个, 持仓{results['positions']}条, 资金{results['fund_infos']}条")
 
-            self.event_bus.publish('all_data_synced', results=results)
+            self._publish_safe('all_data_synced', results=results)
             return results
 
         except Exception as e:
             logger.error(f"✗ 全量数据同步失败: {e}")
             return {'accounts': -1, 'positions': -1, 'fund_infos': -1,
                     'error': str(e)}
+
+    def _publish_safe(self, event_name, **kwargs):
+        """落盘/内存提交后的通知发布:异常只记标记,不翻转已提交操作的成败,
+        防调用方误以为失败重试双计。返回发布回执或None。"""
+        try:
+            receipt = self.event_bus.publish(event_name, **kwargs)
+            if isinstance(receipt, dict) and (receipt.get('errors') or receipt.get('published') is False):
+                self.last_publish_error = f"{event_name}: published={receipt.get('published')} errors={receipt.get('errors')} deduplicated={receipt.get('deduplicated')}"
+            elif receipt is False:
+                self.last_publish_error = f"{event_name}: publish_rejected"
+            else:
+                self.last_publish_error = None
+            return receipt
+        except Exception as e:
+            self.last_publish_error = f"{event_name}: {e}"
+            logger.error(f"事件发布失败(操作已提交不翻转): {event_name}: {e}")
+            return None
+
+    @staticmethod
+    def _merge_newer(old: dict, new: dict, snapshot_ts: float = None) -> dict:
+        def _ts(o):
+            v = getattr(o, 'update_time', None) or getattr(o, 'updated_at', None)
+            try:
+                return v.timestamp() if hasattr(v, 'timestamp') else float(v or 0)
+            except Exception:
+                return 0.0
+        out = dict(new)
+        for k, v in (old or {}).items():
+            if k in out and _ts(v) > _ts(out[k]):
+                out[k] = v
+            elif k not in out and snapshot_ts is not None and _ts(v) > snapshot_ts:
+                out[k] = v  # 快照取数期间新建,不整表合并丢弃假空
+        return out
 
     def create_account(self, account: Account) -> bool:
         """创建账户
@@ -252,10 +315,30 @@ class AccountManager:
         Returns:
             bool: 是否创建成功
         """
+        if getattr(self, '_shutdown', False):
+            logger.warning('账户管理器已关闭,拒绝写操作: create_account')
+            return False
         try:
+            account=copy.deepcopy(account)  # 不改调用方对象
+            import math as _m
+            for _f in ('available_balance','total_balance','frozen_balance'):
+                _v = getattr(account, _f, None)
+                if _v is not None and (isinstance(_v,bool) or not isinstance(_v,(int,float)) or not _m.isfinite(_v)):
+                    logger.error(f"账户余额非法拒绝创建: {_f}")
+                    return False
             with self._account_lock:
                 if account.account_id in self._accounts:
                     logger.warning(f"账户已存在: {account.account_id}")
+                    return False
+                # 迭代101: 只查内存时DB已有账户被INSERT OR REPLACE整体
+                # 覆盖余额/凭据/归属。DB层查存在性与user_id。
+                try:
+                    _db_acct = self.repository.get_account(account.account_id, raise_on_error=True)
+                except Exception as _de:
+                    logger.error(f"创建账户前DB存在性查询失败拒绝: {_de}")
+                    return False
+                if _db_acct is not None:
+                    logger.warning(f"账户已存在于DB, 拒绝覆盖创建: {account.account_id}")
                     return False
 
                 if not account.institution_name:
@@ -265,16 +348,21 @@ class AccountManager:
                     logger.warning(f"账户未指定交易接口类型，将使用默认值: {account.account_id}")
                     account.trading_interface_type = TradingInterfaceType.MOCK
 
-                if not self.repository.save_account(account):
+                if not self._save_account_safe(account):
                     logger.error(f"保存账户到数据库失败: {account.account_id}")
                     return False
 
-                self._accounts[account.account_id] = account
+                self._accounts[account.account_id] = copy.deepcopy(account)
                 
                 logger.info(f"账户创建成功: {account.account_id}, 机构: {account.institution_name}, 交易接口: {account.trading_interface_type.value}")
 
-            self.event_bus.publish('account_created', account_id=account.account_id, account_name=account.account_name, institution_name=account.institution_name, trading_interface_type=account.trading_interface_type.value)
-
+            self._publish_safe('account_created', account_id=account.account_id, account_name=account.account_name, institution_name=account.institution_name, trading_interface_type=account.trading_interface_type.value)
+            if getattr(self, '_realtime_sync_enabled', False):
+                if not self.start_account_monitoring(account.account_id, getattr(self, '_monitor_interval_seconds', 30)):
+                    # 账户已落盘入内存,监控失败是降级不是创建失败:
+                    # 返False会让调用方重试撞"账户已存在"
+                    self.last_create_account_error = f"monitoring_start_failed:{account.account_id}"
+                    logger.error(f"新账户监控启动失败,实时同步覆盖不全(账户已创建): {account.account_id}")
             return True
 
         except Exception as e:
@@ -290,21 +378,51 @@ class AccountManager:
         Returns:
             bool: 是否更新成功
         """
+        if getattr(self, '_shutdown', False):
+            logger.warning('账户管理器已关闭,拒绝写操作: update_account')
+            return False
         try:
+            import math as _m
+            for _f in ('available_balance','total_balance','frozen_balance'):
+                _v = getattr(account, _f, None)
+                if _v is not None and (isinstance(_v,bool) or not isinstance(_v,(int,float)) or not _m.isfinite(_v)):
+                    logger.error(f"账户余额非法拒绝更新: {_f}")
+                    return False
             with self._account_lock:
                 if account.account_id not in self._accounts:
                     logger.warning(f"账户不存在: {account.account_id}")
                     return False
+                _cur = self._accounts[account.account_id]
+                if str(getattr(getattr(_cur,'status',None),'value',getattr(_cur,'status',''))).lower() == 'closed':
+                    logger.error(f"已关闭账户拒绝更新复活: {account.account_id}")
+                    return False
 
-                if not self.repository.save_account(account):
+                # 整行LWW防陈旧快照回滚资金:余额/市值/盈亏/metadata/
+                # user_id/create_time/status以内存现值为准合并,
+                # 配置字段才接受传入值(对话框快照不得抹冻结)
+                # 传入状态/余额与现值不同却被静默忽略返True=假成功,显式拒绝
+                for _f in ('status',):
+                    _iv=getattr(account,_f,None); _cv=getattr(_cur,_f,None)
+                    _iv=getattr(_iv,'value',_iv); _cv=getattr(_cv,'value',_cv)
+                    if _iv is not None and _iv != _cv:
+                        logger.error(f"update_account不接受{_f}变更须走专用方法: {account.account_id}")
+                        return False
+                _merged = copy.deepcopy(account)
+                for _f in ('balance','total_balance','available_balance','frozen_balance','market_value',
+                           'total_assets','profit_loss','profit_loss_ratio',
+                           'metadata','user_id','create_time','status',
+                           'trading_day','margin_ratio','maintenance_margin'):
+                    if hasattr(_cur, _f):
+                        setattr(_merged, _f, copy.deepcopy(getattr(_cur, _f)))
+                if not self._save_account_safe(_merged):
                     logger.error(f"保存账户到数据库失败: {account.account_id}")
                     return False
 
-                self._accounts[account.account_id] = account
+                self._accounts[account.account_id] = copy.deepcopy(_merged)
                 
                 logger.debug(f"账户信息更新成功: {account.account_id}")
 
-            self.event_bus.publish('account_updated', account_id=account.account_id, account_name=account.account_name)
+            self._publish_safe('account_updated', account_id=account.account_id, account_name=account.account_name)
 
             return True
 
@@ -323,7 +441,8 @@ class AccountManager:
             Account: 账户对象，不存在返回None
         """
         with self._account_lock:
-            return self._accounts.get(account_id)
+            _a = self._accounts.get(account_id)
+            return copy.deepcopy(_a) if _a is not None else None  # 活引用隔离,外部改动不毒化内部状态
 
     def query_accounts(self, query: AccountQuery) -> List[Account]:
         """
@@ -337,7 +456,7 @@ class AccountManager:
         """
         try:
             with self._account_lock:
-                accounts = list(self._accounts.values())
+                accounts = copy.deepcopy(list(self._accounts.values()))
 
                 if query.account_id:
                     accounts = [a for a in accounts if a.account_id == query.account_id]
@@ -358,8 +477,8 @@ class AccountManager:
                 elif query.sort_by == "balance":
                     accounts.sort(key=lambda x: x.balance, reverse=(query.sort_order == "desc"))
 
-                if query.limit:
-                    accounts = accounts[query.offset:query.offset + query.limit]
+                if query.limit is not None:
+                    accounts = accounts[max(0,query.offset):max(0,query.offset) + max(0, query.limit)] if query.offset >= 0 else []
 
                 self.last_query_error = None
                 return accounts
@@ -378,6 +497,9 @@ class AccountManager:
         Returns:
             bool: 是否删除成功
         """
+        if getattr(self, '_shutdown', False):
+            logger.warning('账户管理器已关闭,拒绝写操作: delete_account')
+            return False
         try:
             with self._account_lock:
                 if account_id not in self._accounts:
@@ -389,10 +511,18 @@ class AccountManager:
                     return False
 
                 del self._accounts[account_id]
+                # 级联清内存持仓/资金/监控,同ID重建不得继承旧仓旧资金
+                with self._position_lock:
+                    for _pid in [k for k, v in self._positions.items()
+                                 if getattr(v, 'account_id', None) == account_id]:
+                        del self._positions[_pid]
+                with self._fund_info_lock:
+                    self._fund_infos.pop(account_id, None)
+                self.stop_account_monitoring(account_id)
                 
                 logger.info(f"账户删除成功: {account_id}")
 
-            self.event_bus.publish('account_deleted', account_id=account_id)
+            self._publish_safe('account_deleted', account_id=account_id)
 
             return True
 
@@ -410,7 +540,13 @@ class AccountManager:
             bool: 是否创建成功
         """
         try:
+            if getattr(self, '_shutdown', False):
+                logger.warning("账户管理器已关闭,拒绝创建持仓"); return False
             with self._position_lock:
+                _acct = self._accounts.get(position.account_id)
+                if _acct is None or str(getattr(_acct.status,'value',_acct.status)).lower() in ('closed','frozen','inactive'):
+                    logger.warning(f"持仓账户不存在/状态异常拒绝创建: {position.account_id}")
+                    return False
                 if position.position_id in self._positions:
                     logger.warning(f"持仓已存在: {position.position_id}")
                     return False
@@ -419,11 +555,11 @@ class AccountManager:
                     logger.error(f"保存持仓到数据库失败: {position.position_id}")
                     return False
 
-                self._positions[position.position_id] = position
+                self._positions[position.position_id] = copy.deepcopy(position)
                 
                 logger.info(f"持仓创建成功: {position.position_id}")
 
-            self.event_bus.publish('position_created', position_id=position.position_id, account_id=position.account_id, stock_code=position.stock_code)
+            self._publish_safe('position_created', position_id=position.position_id, account_id=position.account_id, stock_code=position.stock_code)
 
             return True
 
@@ -441,20 +577,29 @@ class AccountManager:
             bool: 是否更新成功
         """
         try:
+            if getattr(self, '_shutdown', False):
+                logger.warning("账户管理器已关闭,拒绝更新持仓"); return False
             with self._position_lock:
+                _acct = self._accounts.get(position.account_id)
+                if _acct is None or str(getattr(_acct.status,'value',_acct.status)).lower() in ('closed','frozen','inactive'):
+                    logger.warning(f"持仓账户不存在/状态异常拒绝更新: {position.account_id}")
+                    return False
                 if position.position_id not in self._positions:
                     logger.warning(f"持仓不存在: {position.position_id}")
+                    return False
+                if self._positions[position.position_id].account_id != position.account_id:
+                    logger.warning("持仓更新不得变更account_id(移仓拒绝)")
                     return False
 
                 if not self.repository.save_position(position):
                     logger.error(f"保存持仓到数据库失败: {position.position_id}")
                     return False
 
-                self._positions[position.position_id] = position
+                self._positions[position.position_id] = copy.deepcopy(position)
                 
                 logger.debug(f"持仓信息更新成功: {position.position_id}")
 
-            self.event_bus.publish('position_updated', position_id=position.position_id, account_id=position.account_id, stock_code=position.stock_code)
+            self._publish_safe('position_updated', position_id=position.position_id, account_id=position.account_id, stock_code=position.stock_code)
 
             return True
 
@@ -473,7 +618,8 @@ class AccountManager:
             Position: 持仓对象，不存在返回None
         """
         with self._position_lock:
-            return self._positions.get(position_id)
+            _p = self._positions.get(position_id)
+            return copy.deepcopy(_p) if _p is not None else None
 
     def query_positions(self, query: PositionQuery) -> List[Position]:
         """
@@ -487,7 +633,7 @@ class AccountManager:
         """
         try:
             with self._position_lock:
-                positions = list(self._positions.values())
+                positions = copy.deepcopy(list(self._positions.values()))
 
                 if query.account_id:
                     positions = [p for p in positions if p.account_id == query.account_id]
@@ -508,8 +654,8 @@ class AccountManager:
                 elif query.sort_by == "market_value":
                     positions.sort(key=lambda x: x.market_value, reverse=(query.sort_order == "desc"))
 
-                if query.limit:
-                    positions = positions[query.offset:query.offset + query.limit]
+                if query.limit is not None:
+                    positions = positions[max(0,query.offset):max(0,query.offset) + max(0, query.limit)] if query.offset >= 0 else []
 
                 self.last_query_error = None
                 return positions
@@ -528,6 +674,9 @@ class AccountManager:
         Returns:
             bool: 是否删除成功
         """
+        if getattr(self, '_shutdown', False):
+            logger.warning('账户管理器已关闭,拒绝写操作: delete_position')
+            return False
         try:
             with self._position_lock:
                 if position_id not in self._positions:
@@ -542,7 +691,7 @@ class AccountManager:
                 
                 logger.info(f"持仓删除成功: {position_id}")
 
-            self.event_bus.publish('position_deleted', position_id=position_id)
+            self._publish_safe('position_deleted', position_id=position_id)
 
             return True
 
@@ -560,16 +709,26 @@ class AccountManager:
             bool: 是否更新成功
         """
         try:
+            if getattr(self, '_shutdown', False):
+                logger.warning("账户管理器已关闭,拒绝更新资金"); return False
+            _acct = self._accounts.get(fund_info.account_id)
+            if _acct is None or str(getattr(_acct.status,'value',_acct.status)).lower() in ('closed','frozen','inactive'):
+                logger.warning(f"资金信息账户不存在/状态异常拒绝: {fund_info.account_id}")
+                return False
+            _old_fund = self._fund_infos.get(fund_info.account_id)
+            if _old_fund is not None and getattr(fund_info,'update_time',None) is not None and getattr(_old_fund,'update_time',None) is not None and fund_info.update_time < _old_fund.update_time:
+                logger.warning("陈旧资金信息拒绝覆盖新数据")
+                return False
             with self._fund_info_lock:
                 if not self.repository.save_fund_info(fund_info):
                     logger.error(f"保存资金信息到数据库失败: {fund_info.account_id}")
                     return False
 
-                self._fund_infos[fund_info.account_id] = fund_info
+                self._fund_infos[fund_info.account_id] = copy.deepcopy(fund_info)
                 
                 logger.debug(f"资金信息更新成功: {fund_info.account_id}")
 
-            self.event_bus.publish('fund_updated', account_id=fund_info.account_id, total_assets=fund_info.total_assets)
+            self._publish_safe('fund_updated', account_id=fund_info.account_id, total_assets=fund_info.total_assets)
 
             return True
 
@@ -588,7 +747,8 @@ class AccountManager:
             FundInfo: 资金信息对象，不存在返回None
         """
         with self._fund_info_lock:
-            return self._fund_infos.get(account_id)
+            _f = self._fund_infos.get(account_id)
+            return copy.deepcopy(_f) if _f is not None else None
 
     def get_all_accounts(self) -> List[Account]:
         """
@@ -598,7 +758,7 @@ class AccountManager:
             List[Account]: 账户列表
         """
         with self._account_lock:
-            return list(self._accounts.values())
+            return copy.deepcopy(list(self._accounts.values()))
 
     def get_all_positions(self) -> List[Position]:
         """
@@ -608,7 +768,7 @@ class AccountManager:
             List[Position]: 持仓列表
         """
         with self._position_lock:
-            return list(self._positions.values())
+            return copy.deepcopy(list(self._positions.values()))
 
     def get_account_positions(self, account_id: str) -> List[Position]:
         """
@@ -621,7 +781,7 @@ class AccountManager:
             List[Position]: 持仓列表
         """
         with self._position_lock:
-            return [p for p in self._positions.values() if p.account_id == account_id]
+            return copy.deepcopy([p for p in self._positions.values() if p.account_id == account_id])
 
     def get_account_summary(self, account_id: str) -> Optional[Dict]:
         """
@@ -644,13 +804,19 @@ class AccountManager:
 
             # 1000轮2批次1: 汇总供 UI 展示, 密码/auth_code/software_key 脱敏,
             # 明文只经 repository 加密落盘链, 不进展示/导出面
-            _acct = {k: ('***' if v and any(s in k for s in
-                      ('password', 'auth_code', 'software_key')) else v)
-                     for k, v in account.to_dict().items()}
+            def _desens(obj):
+                _sens = ('password','auth_code','software_key','api_key','secret',
+                         'passphrase','private_key','token','credential','private')
+                if isinstance(obj, dict):
+                    return {k: ('***' if v and any(x in str(k).lower() for x in _sens)
+                                else _desens(v)) for k, v in obj.items()}
+                if isinstance(obj, (list, tuple)):
+                    return [_desens(v) for v in obj]
+                return obj
             summary = {
-                'account': _acct,
-                'positions': [p.to_dict() for p in positions],
-                'fund_info': fund_info.to_dict() if fund_info else None,
+                'account': _desens(account.to_dict()),
+                'positions': _desens([p.to_dict() for p in positions]),
+                'fund_info': _desens(fund_info.to_dict()) if fund_info else None,
                 'position_count': len(positions),
                 'total_market_value': sum(p.market_value for p in positions),
                 'total_profit_loss': sum(p.profit_loss for p in positions)
@@ -674,11 +840,19 @@ class AccountManager:
         Returns:
             Dict[str, bool]: 账户ID到保存结果的映射
         """
+        if getattr(self, '_shutdown', False):
+            logger.warning('账户管理器已关闭,拒绝写操作: save_accounts')
+            return {getattr(a, 'account_id', ''): False for a in (accounts or [])}
         try:
             results = {}
             
+            _seen=set()
             with self._account_lock:
                 for account in accounts:
+                    if account.account_id in _seen:
+                        results[account.account_id] = False
+                        continue
+                    _seen.add(account.account_id)
                     if account.account_id in self._accounts:
                         results[account.account_id] = self._update_account_internal(account)
                     else:
@@ -686,7 +860,7 @@ class AccountManager:
 
             success_count = sum(1 for result in results.values() if result)
             logger.info(f"批量保存账户完成: {success_count}/{len(accounts)} 成功")
-            self.event_bus.publish('accounts_saved', total=len(accounts), success=success_count)
+            self._publish_safe('accounts_saved', total=len(accounts), success=success_count)
             
             return results
 
@@ -704,17 +878,26 @@ class AccountManager:
         Returns:
             bool: 是否创建成功
         """
+        import math as _m
+        for _f in ('available_balance','total_balance','frozen_balance','balance','market_value','total_assets'):
+            _v = getattr(account, _f, None)
+            if _v is not None and (isinstance(_v, bool) or not isinstance(_v, (int, float)) or not _m.isfinite(_v)):
+                logger.error(f"账户余额非法拒绝创建: {_f}"); return False
+        # 批量保存不得绕过创建保护:DB已有账户拒绝覆盖创建
+        try:
+            if self.repository.get_account(account.account_id, raise_on_error=True) is not None:
+                logger.error(f"账户已存在于DB拒绝覆盖创建: {account.account_id}"); return False
+        except Exception as e:
+            logger.error(f"创建前DB查询失败拒绝: {e}"); return False
+        account = copy.deepcopy(account)  # 不改调用方对象/不存活引用
         if not account.institution_name:
             logger.warning(f"账户缺少机构名称: {account.account_id}")
-        
         if not account.trading_interface_type:
             logger.warning(f"账户未指定交易接口类型，将使用默认值: {account.account_id}")
             account.trading_interface_type = TradingInterfaceType.MOCK
-
-        if not self.repository.save_account(account):
+        if not self._save_account_safe(account):
             logger.error(f"保存账户到数据库失败: {account.account_id}")
             return False
-
         self._accounts[account.account_id] = account
         logger.info(f"账户创建成功: {account.account_id}, 机构: {account.institution_name}, 交易接口: {account.trading_interface_type.value}")
         return True
@@ -729,10 +912,25 @@ class AccountManager:
         Returns:
             bool: 是否更新成功
         """
-        if not self.repository.save_account(account):
+        import math as _m
+        for _f in ('available_balance','total_balance','frozen_balance','balance','market_value','total_assets'):
+            _v = getattr(account, _f, None)
+            if _v is not None and (isinstance(_v, bool) or not isinstance(_v, (int, float)) or not _m.isfinite(_v)):
+                logger.error(f"账户余额非法拒绝更新: {_f}"); return False
+        account = copy.deepcopy(account)
+        _cur = self._accounts.get(account.account_id)
+        if _cur is None:
+            logger.error(f"账户不存在拒绝整行更新: {account.account_id}"); return False
+        if str(getattr(getattr(_cur,'status',None),'value',getattr(_cur,'status',''))).lower() in ('closed','frozen','inactive'):
+            # 状态/余额以现值为准,批量保存不得复活冻结/关闭账户
+            for _f in ('status','balance','total_balance','available_balance','frozen_balance','market_value','total_assets','profit_loss','profit_loss_ratio','metadata','user_id','create_time','trading_day','margin_ratio','maintenance_margin'):
+                if hasattr(_cur,_f): setattr(account,_f,copy.deepcopy(getattr(_cur,_f)))
+        else:
+            for _f in ('balance','total_balance','available_balance','frozen_balance','market_value','total_assets','profit_loss','profit_loss_ratio','metadata','user_id','create_time','status','trading_day','margin_ratio','maintenance_margin'):
+                if hasattr(_cur,_f): setattr(account,_f,copy.deepcopy(getattr(_cur,_f)))
+        if not self._save_account_safe(account):
             logger.error(f"保存账户到数据库失败: {account.account_id}")
             return False
-
         self._accounts[account.account_id] = account
         logger.debug(f"账户更新成功: {account.account_id}")
         return True
@@ -745,23 +943,28 @@ class AccountManager:
             account_id: 账户ID
             interval_seconds: 监控间隔（秒）
         """
+        if getattr(self, '_shutdown', False):
+            logger.warning('账户管理器已关闭,拒绝写操作: start_account_monitoring')
+            return False
         try:
-            logger.info(f"启动账户监控: {account_id}, 间隔: {interval_seconds}秒")
-
+            if account_id not in self._accounts:
+                logger.warning(f"账户不存在,监控未启动: {account_id}")
+                return False
+            if isinstance(interval_seconds, bool) or not isinstance(interval_seconds, (int, float)) or not math.isfinite(interval_seconds) or interval_seconds <= 0:
+                return False
             from PyQt5.QtCore import QTimer
-
             if not hasattr(self, '_monitor_timers'):
                 self._monitor_timers = {}
-
-            if account_id in self._monitor_timers:
-                logger.warning(f"账户监控已存在: {account_id}")
+            _existing = self._monitor_timers.get(account_id)
+            if _existing is not None and _existing.isActive():
                 return True
-
             timer = QTimer()
             timer.timeout.connect(lambda: self._monitor_account_status(account_id))
-            timer.start(interval_seconds * 1000)
-
+            timer.start(max(1000,int(interval_seconds * 1000)))  # 零间隔忙循环防护,最小1秒
+            if not timer.isActive():
+                return False
             self._monitor_timers[account_id] = timer
+            self._monitor_interval_seconds = interval_seconds
             logger.info(f"账户监控已启动: {account_id}")
             return True
 
@@ -806,11 +1009,13 @@ class AccountManager:
             self.sync_account_positions(account_id)
 
             account = self.get_account(account_id)
+            if not account:
+                return
             new_status = account.status
 
             if old_status != new_status:
                 logger.info(f"账户状态变化: {account_id} {old_status} -> {new_status}")
-                self.event_bus.publish('account_status_changed', account_id=account_id, old_status=old_status.value if old_status else None, new_status=new_status.value if new_status else None)
+                self._publish_safe('account_status_changed', account_id=account_id, old_status=old_status.value if old_status else None, new_status=new_status.value if new_status else None)
 
         except Exception as e:
             logger.error(f"监控账户状态失败: {e}")
@@ -825,7 +1030,10 @@ class AccountManager:
         Returns:
             bool: 是否同步成功
         """
-        with self._fund_info_lock:
+        if getattr(self, '_shutdown', False):
+            logger.warning('账户管理器已关闭,拒绝写操作: sync_account_fund')
+            return False
+        with self._account_lock, self._fund_info_lock:  # 全局锁序 account->fund,防与delete互等
             return self._sync_fund_internal(account_id)
 
     def _sync_fund_internal(self, account_id: str) -> bool:
@@ -844,9 +1052,10 @@ class AccountManager:
                 logger.warning(f"无法获取交易接口: {account_id}")
                 return False
             # 与持仓同步对称: 未登录/模拟接口资金不得落盘真实账户
-            if getattr(trading_interface, 'is_simulated', False) is True:
-                logger.warning(f"模拟接口资金拒绝落盘真实账户: {account_id}")
-                self.last_sync_error = 'simulated_interface_fund_rejected'
+            if getattr(trading_interface, 'is_real_broker', False) is not True:
+                # 身份契约与OrderExecutor一致:模拟/未知接口资金不得落盘真实账户
+                logger.warning(f"非真实券商接口资金拒绝落盘真实账户: {account_id}")
+                self.last_sync_error = 'non_real_broker_fund_rejected'
                 return False
             if not getattr(trading_interface, '_logged_in', False):
                 logger.warning(f"交易接口未登录, 资金不同步: {account_id}")
@@ -858,22 +1067,33 @@ class AccountManager:
             if fund_info is None:
                 logger.warning(f"获取账户资金失败: {account_id}")
                 return False
+            _old_fund = self.get_fund_info(account_id)
             if not self.update_fund_info(fund_info):
                 logger.warning(f"资金信息落盘失败: {account_id}")
                 return False
-            # 回写账户余额字段, 否则风控读的 available/frozen 永不更新
+            # 回写内部账户余额字段(get_account是深拷贝,改它不回写=内存永久陈旧)
             with self._account_lock:
-                _snap = (account.available_balance, account.frozen_balance, account.balance,
-                         account.market_value, account.total_assets, account.update_time)
-                account.available_balance = fund_info.available_balance
-                account.frozen_balance = fund_info.frozen_balance
-                account.balance = fund_info.total_balance
-                account.market_value = fund_info.market_value
-                account.total_assets = fund_info.total_assets
-                account.update_time = datetime.now()
-                if not self.repository.save_account(account):
-                    (account.available_balance, account.frozen_balance, account.balance,
-                     account.market_value, account.total_assets, account.update_time) = _snap
+                _internal = self._accounts.get(account_id)
+                if _internal is None:
+                    logger.error(f"账户同步中消失: {account_id}"); return False
+                _snap = (_internal.available_balance, _internal.frozen_balance, _internal.balance,
+                         _internal.market_value, _internal.total_assets, _internal.update_time)
+                _internal.available_balance = fund_info.available_balance
+                _internal.frozen_balance = fund_info.frozen_balance
+                _internal.balance = fund_info.total_balance
+                _internal.market_value = fund_info.market_value
+                _internal.total_assets = fund_info.total_assets
+                _internal.update_time = getattr(fund_info,'update_time',None) or datetime.now()
+                if not self.repository.save_account(copy.deepcopy(_internal)):
+                    (_internal.available_balance, _internal.frozen_balance, _internal.balance,
+                     _internal.market_value, _internal.total_assets, _internal.update_time) = _snap
+                    # 资金已落盘而账户失败=部分应用: 回滚旧资金(无旧则清内存并标记)
+                    if _old_fund is not None:
+                        self.update_fund_info(_old_fund)
+                    else:
+                        with self._fund_info_lock:
+                            self._fund_infos.pop(account_id, None)
+                        self.last_sync_error = 'fund_persisted_account_failed_no_prior'
                     logger.error(f"账户余额回写落盘失败,已回滚: {account_id}")
                     return False
             logger.debug(f"账户资金同步成功: {account_id}")
@@ -893,7 +1113,10 @@ class AccountManager:
         Returns:
             bool: 是否同步成功
         """
-        with self._position_lock:
+        if getattr(self, '_shutdown', False):
+            logger.warning('账户管理器已关闭,拒绝写操作: sync_account_positions')
+            return False
+        with self._account_lock, self._position_lock:  # 全局锁序 account->position
             return self._sync_positions_internal(account_id)
 
     def _sync_positions_internal(self, account_id: str) -> bool:
@@ -912,9 +1135,9 @@ class AccountManager:
             if not trading_interface:
                 logger.warning(f"无法获取交易接口: {account_id}")
                 return False
-            if getattr(trading_interface, 'is_simulated', False) is True:
-                logger.warning(f"模拟接口持仓拒绝同步真实账户: {account_id}")
-                self.last_sync_error = 'simulated_interface_position_rejected'
+            if getattr(trading_interface, 'is_real_broker', False) is not True:
+                logger.warning(f"非真实券商接口持仓拒绝同步真实账户: {account_id}")
+                self.last_sync_error = 'non_real_broker_position_rejected'
                 return False
             if not getattr(trading_interface, '_logged_in', False):
                 logger.warning(f"交易接口未登录: {account_id}")
@@ -941,19 +1164,48 @@ class AccountManager:
                 return False
             seen_ids = set()
             for position in normalized:
+                if position.position_id in seen_ids:
+                    self.last_sync_error = f'券商持仓重复行拒绝同步:{position.position_id}'
+                    logger.error(self.last_sync_error)
+                    return False
                 seen_ids.add(position.position_id)
-                ok = (self.update_position(position) if self.get_position(position.position_id)
+            # 应用前快照:中途失败回滚,不留新旧混合快照
+            _snapshot = {pid: copy.deepcopy(pos) for pid, pos in self._positions.items()
+                         if pos.account_id == account_id}
+            def _rollback():
+                # 回滚逐项查返回值:失败不得静默,本地持仓可能已不一致待对账
+                _rb_fail = []
+                for pid in list(self._positions):
+                    if self._positions[pid].account_id == account_id and pid not in _snapshot:
+                        if not self.delete_position(pid):
+                            _rb_fail.append(pid)
+                for pid, pos in _snapshot.items():
+                    _ok = (self.update_position(copy.deepcopy(pos))
+                           if pid in self._positions
+                           else self.create_position(copy.deepcopy(pos)))
+                    if not _ok:
+                        _rb_fail.append(pid)
+                if _rb_fail:
+                    self.last_sync_error = f'持仓同步回滚失败待对账:{_rb_fail}'
+                    logger.error(self.last_sync_error)
+            for position in normalized:
+                _existing = self.get_position(position.position_id)
+                if _existing is not None:
+                    position.open_time = _existing.open_time  # 同步不重置开仓时间
+                ok = (self.update_position(position) if _existing
                       else self.create_position(position))
                 if not ok:
-                    self.last_sync_error = f'持仓落盘失败:{position.position_id}'
+                    self.last_sync_error = f'持仓落盘失败已回滚:{position.position_id}'
                     logger.error(self.last_sync_error)
+                    _rollback()
                     return False
             # 券商已无的本地持仓删除(含空仓清仓); 此前空列表报失败且旧持仓永驻。
             for pid, local in list(self._positions.items()):
                 if local.account_id == account_id and pid not in seen_ids:
                     if not self.delete_position(pid):
-                        self.last_sync_error = f'持仓删除失败:{pid}'
+                        self.last_sync_error = f'持仓删除失败已回滚:{pid}'
                         logger.error(self.last_sync_error)
+                        _rollback()
                         return False
             self.last_sync_error = None
             logger.debug(f"账户持仓同步成功: {account_id}, 数量: {len(normalized)}")
@@ -963,19 +1215,46 @@ class AccountManager:
             logger.error(f"同步账户持仓失败: {e}")
             return False
 
+    @staticmethod
+    def _finite_or_raise(v, default=0.0):
+        """券商金额归一:bool/非有限抛错拒绝,不毒化落盘;None取default。"""
+        import math as _m
+        if v is None:
+            return float(default)
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or not _m.isfinite(v):
+            raise ValueError(f"非有限/非法金额: {v!r}")
+        return float(v)
+
     def _normalize_broker_fund(self, account, raw) -> Optional[FundInfo]:
         """券商资金 dict/对象 -> FundInfo; error dict/缺失返回 None 不假成功。"""
         try:
             if isinstance(raw, FundInfo):
-                if (raw.metadata or {}).get('is_simulated'):
+                if raw.account_id and raw.account_id != account.account_id:
+                    logger.warning("资金对象账户不匹配拒绝归一")
                     return None
-                if (raw.metadata or {}).get('source') == 'local_snapshot':
-                    self.last_sync_error = 'local_snapshot_fund_rejected'
+                if __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool((raw.metadata or {}).get('is_simulated')):
                     return None
-                return raw
+                _md=raw.metadata or {}
+                if _md.get('source') == 'local_snapshot' or _md.get('stale') is True or str(_md.get('source','')).startswith('local'):
+                    self.last_sync_error = 'stale_or_local_fund_rejected'
+                    return None
+                for _f in ('total_balance','available_balance','frozen_balance',
+                           'market_value','total_assets','profit_loss','margin_used','margin_available','maintenance_margin'):
+                    self._finite_or_raise(getattr(raw, _f, None))
+                if any(getattr(raw,_f,0) < 0 for _f in ('total_balance','available_balance','frozen_balance','market_value','total_assets','margin_used','margin_available','maintenance_margin')):
+                    logger.warning("资金对象负字段拒绝归一"); return None
+                _ut=getattr(raw,'update_time',None)
+                if _ut is not None:
+                    try:
+                        _age=(datetime.now()-_ut).total_seconds()
+                    except Exception:
+                        return None
+                    if _age < -60 or _age > 900:
+                        self.last_sync_error='stale_fund_snapshot_rejected'; return None
+                import copy as _c; return _c.deepcopy(raw)
             if not isinstance(raw, dict) or raw.get('error'):
                 return None
-            if raw.get('is_simulated'):
+            if __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(raw.get('is_simulated')):
                 return None
             # 字段全缺失的空dict不得归一成零资金覆盖真实余额
             _fund_keys = ('total_assets', 'total_asset', 'total_balance',
@@ -983,22 +1262,33 @@ class AccountManager:
             if not any(raw.get(k) is not None for k in _fund_keys):
                 logger.warning("资金dict无任何资金字段, 拒绝归一为零资金")
                 return None
-            total = float(raw.get('total_assets', raw.get('total_asset',
-                                  raw.get('total_balance', 0))) or 0)
-            avail = float(raw.get('available_balance',
-                                  raw.get('available_cash', raw.get('cash', 0))) or 0)
-            frozen = float(raw.get('frozen_balance', raw.get('frozen_cash', 0)) or 0)
-            mv = float(raw.get('market_value', 0) or 0)
+            # 部分字段 dict 不得把缺失字段归零覆盖真实余额: 须含可用+总量/市值
+            _has_avail = any(raw.get(k) is not None for k in ('available_balance','available_cash','cash'))
+            _has_total = any(raw.get(k) is not None for k in ('total_assets','total_asset','total_balance'))
+            if not (_has_avail and (_has_total or raw.get('market_value') is not None)):
+                logger.warning("资金dict字段不全, 拒绝部分归一覆盖余额")
+                return None
+            if raw.get('account_id') and raw.get('account_id') != account.account_id:
+                return None
+            total = self._finite_or_raise(raw.get('total_assets', raw.get('total_asset',
+                                  raw.get('total_balance'))))
+            avail = self._finite_or_raise(raw.get('available_balance',
+                                  raw.get('available_cash', raw.get('cash'))))
+            frozen = self._finite_or_raise(raw.get('frozen_balance', raw.get('frozen_cash')))
+            mv = self._finite_or_raise(raw.get('market_value'))
+            if avail < 0 or frozen < 0 or mv < 0 or total < 0:
+                logger.warning("资金字段为负拒绝归一")
+                return None
             return FundInfo(
                 account_id=account.account_id,
-                total_balance=float(raw.get('total_balance', avail + frozen) or 0),
+                total_balance=self._finite_or_raise(raw.get('total_balance'), avail + frozen),
                 available_balance=avail, frozen_balance=frozen,
                 market_value=mv, total_assets=total or (avail + frozen + mv),
-                profit_loss=float(raw.get('profit_loss', 0) or 0),
-                profit_loss_ratio=float(raw.get('profit_loss_ratio', 0) or 0),
-                margin_used=float(raw.get('margin_used', 0) or 0),
-                margin_available=float(raw.get('margin_available', avail) or 0),
-                maintenance_margin=float(raw.get('maintenance_margin', 0) or 0),
+                profit_loss=self._finite_or_raise(raw.get('profit_loss')),
+                profit_loss_ratio=self._finite_or_raise(raw.get('profit_loss_ratio')),
+                margin_used=self._finite_or_raise(raw.get('margin_used')),
+                margin_available=self._finite_or_raise(raw.get('margin_available'), avail),
+                maintenance_margin=self._finite_or_raise(raw.get('maintenance_margin')),
                 update_time=datetime.now())
         except Exception as e:
             logger.warning(f"资金归一失败: {e}")
@@ -1008,7 +1298,37 @@ class AccountManager:
         """券商持仓 dict/对象 -> Position; 字段缺失返回 None 不编造。"""
         try:
             if isinstance(raw, Position):
-                return raw
+                if raw.account_id and raw.account_id != account.account_id:
+                    return None
+                _md = raw.metadata or {}
+                if _md.get('source') == 'local_snapshot' or _md.get('stale') is True or str(_md.get('source','')).startswith('local'):
+                    self.last_sync_error = 'stale_or_local_position_rejected'
+                    return None
+                if isinstance(raw.quantity, bool) or not isinstance(raw.quantity, int):
+                    raise ValueError(f'持仓量非法: {raw.quantity!r}')
+                if isinstance(raw.available_quantity, bool) or not isinstance(raw.available_quantity, int) or raw.available_quantity < 0 or raw.available_quantity > abs(raw.quantity):
+                    raise ValueError('可用量越界')
+                if not (raw.open_price and raw.open_price > 0):
+                    raise ValueError('成本价缺失/非法')
+                for _f in ('open_price','current_price','market_value','profit_loss'):
+                    self._finite_or_raise(getattr(raw, _f, None))
+                # 深拷贝防改写券商活对象;负量归一abs+side防空头被过滤假清仓
+                pos = copy.deepcopy(raw)
+                if pos.quantity < 0:
+                    pos.quantity = abs(pos.quantity)
+                    pos.side = PositionSide.SHORT
+                _now = datetime.now()
+                for _tf in ('open_time', 'update_time'):
+                    _tv = getattr(pos, _tf, None)
+                    if isinstance(_tv, datetime) and _tv > _now + timedelta(minutes=5):
+                        raise ValueError(f'{_tf}未来时间拒绝同步')
+                pos.account_id = account.account_id
+                _at = getattr(getattr(pos, 'asset_type', None), 'value',
+                              getattr(pos, 'asset_type', 'stock_a'))
+                _sd = getattr(getattr(pos, 'side', None), 'value',
+                              getattr(pos, 'side', 'long'))
+                pos.position_id = f"{account.account_id}:{_at}:{_sd}:{pos.stock_code}"
+                return pos
             if not isinstance(raw, dict):
                 logger.warning(f"未知持仓形态, 跳过: {type(raw)}")
                 return None
@@ -1016,34 +1336,78 @@ class AccountManager:
             if not code:
                 return None
             from core.plugin_types import AssetType
-            qty = int(raw.get('quantity', raw.get('volume', 0)) or 0)
+            _qty_raw = raw.get('quantity', raw.get('volume'))
+            if isinstance(_qty_raw, bool) or _qty_raw is None:
+                raise ValueError(f'持仓量非法: {_qty_raw!r}')
+            _qty_f = self._finite_or_raise(_qty_raw)
+            if _qty_f != int(_qty_f):
+                raise ValueError('持仓量非整数拒绝截断')
+            qty = int(_qty_f)
             _avail_raw = raw.get('available_quantity', raw.get('can_use_volume'))
             if _avail_raw is None:
                 logger.warning(f"持仓可用量缺失,按未知0处理不假设全可卖: {code}")
                 avail = 0
             else:
-                avail = int(_avail_raw or 0)
-            open_price = float(raw.get('avg_price', raw.get('open_price', 0)) or 0)
-            cur_price = float(raw.get('current_price', raw.get('last_price', open_price)) or 0)
+                if isinstance(_avail_raw, bool):
+                    raise ValueError('可用量非法')
+                _av_f = self._finite_or_raise(_avail_raw)
+                if _av_f != int(_av_f) or _av_f < 0 or _av_f > abs(qty):
+                    raise ValueError('可用量越界')
+                avail = int(_av_f)
+            open_price = self._finite_or_raise(raw.get('avg_price', raw.get('open_price')))
+            if open_price <= 0:
+                raise ValueError('成本价缺失拒绝编造0')
+            _cur_raw = raw.get('current_price', raw.get('last_price'))
+            _cur_unknown = _cur_raw is None
+            cur_price = self._finite_or_raise(_cur_raw, open_price)
             now = datetime.now()
+            _at_raw = raw.get('asset_type')
+            if _at_raw is None:
+                _asset_type = AssetType.STOCK_A
+            elif isinstance(_at_raw, AssetType):
+                _asset_type = _at_raw
+            else:
+                try:
+                    _asset_type = AssetType(str(_at_raw).lower())
+                except ValueError:
+                    raise ValueError(f'未知资产类型拒绝硬编码STOCK_A: {_at_raw!r}')
+            _side_raw = str(raw.get('side') or raw.get('position_side') or '').lower()
+            if _side_raw in ('short', 'sell', '空', '空头'):
+                _side = PositionSide.SHORT
+            elif _side_raw in ('long', 'buy', '多', '多头', ''):
+                _side = PositionSide.LONG if qty >= 0 else PositionSide.SHORT
+            else:
+                raise ValueError(f'未知持仓方向: {_side_raw!r}')
+            _open_time = raw.get('open_time')
+            if isinstance(_open_time, str):
+                try:
+                    _open_time = datetime.fromisoformat(_open_time)
+                except ValueError:
+                    _open_time = None
+            if not isinstance(_open_time, datetime):
+                _open_time = now
+            elif _open_time > now + timedelta(minutes=5):
+                raise ValueError('open_time未来时间拒绝同步')
             return Position(
-                position_id=f"{account.account_id}:{code}",
+                position_id=f"{account.account_id}:{_asset_type.value}:{_side.value}:{code}",
                 account_id=account.account_id,
-                asset_type=AssetType.STOCK_A,
+                asset_type=_asset_type,
                 stock_code=str(code),
                 stock_name=str(raw.get('stock_name', raw.get('name', '')) or ''),
-                side=PositionSide.LONG if qty >= 0 else PositionSide.SHORT,
+                side=_side,
                 quantity=abs(qty),
                 available_quantity=avail,
                 open_price=open_price,
                 current_price=cur_price,
-                market_value=float(raw.get('market_value', abs(qty) * cur_price) or 0),
+                market_value=self._finite_or_raise(raw.get('market_value'), abs(qty) * cur_price),
                 cost_price=open_price,
                 cost_value=abs(qty) * open_price,
-                profit_loss=float(raw.get('profit_loss', 0) or 0),
-                profit_loss_ratio=float(raw.get('profit_loss_ratio', 0) or 0),
-                open_time=now,
+                profit_loss=self._finite_or_raise(raw.get('profit_loss')),
+                profit_loss_ratio=self._finite_or_raise(raw.get('profit_loss_ratio')),
+                open_time=_open_time,
                 update_time=now,
+                metadata={'current_price_unknown': True,
+                          'price_source': 'cost_fallback'} if _cur_unknown else {},
             )
         except Exception as e:
             logger.warning(f"持仓归一失败, 跳过: {e}")
@@ -1086,16 +1450,50 @@ class AccountManager:
         elif account.account_type in ["期货账户", "期权账户"]:
             from core.plugin_types import AssetType
             asset_type = AssetType.FUTURES
-        else:
+        elif account.account_type in ["加密货币账户", "加密账户", "crypto"]:
             from core.plugin_types import AssetType
             asset_type = AssetType.CRYPTO
+        else:
+            logger.warning(f"未知账户类型拒绝默认CRYPTO接口: {account.account_type!r}")
+            return None
 
         # 经 OrderService 公开接口获取交易接口 (OrderService → OrderExecutor.get_trading_interface)
         try:
-            return order_service.get_trading_interface(asset_type)
+            _iface = order_service.get_trading_interface(asset_type)
+            _bound = getattr(_iface, 'bound_account_id', None) if _iface else None
+            if _iface is not None and getattr(_iface,'is_real_broker',False) is True and not _bound:
+                logger.warning(f"真实券商接口未绑定账户,拒绝同步防串号: {account.account_id}")
+                return None
+            if _bound and _bound != account.account_id:
+                logger.warning(f"交易接口绑定账户 {_bound} 与请求 {account.account_id} 不一致,拒绝串号同步")
+                return None
+            return _iface
         except Exception as e:
             logger.warning(f"获取账户交易接口失败: {account.account_id}, 错误: {e}")
             return None
+
+    @staticmethod
+    def _finite_amount(v, allow_zero=False, allow_negative=False):
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v):
+            return False
+        if allow_negative:
+            return True
+        return v >= 0 if allow_zero else v > 0
+
+    def _save_account_safe(self, account) -> bool:
+        # repository 抛异常时返False走各调用方回滚,防内存与DB分叉重试双冻
+        try:
+            return bool(self.repository.save_account(account))
+        except Exception as e:
+            logger.error(f"账户落盘异常: {e}")
+            self.last_save_account_error = str(e)
+            return False
+
+    @staticmethod
+    def _account_finite(account):
+        return all(isinstance(getattr(account, f, 0), (int, float)) and not isinstance(getattr(account, f, 0), bool)
+                   and math.isfinite(getattr(account, f, 0))
+                   for f in ('balance', 'available_balance', 'frozen_balance'))
 
     def freeze_cash(self, account_id: str, amount: float) -> bool:
         """
@@ -1108,33 +1506,39 @@ class AccountManager:
         Returns:
             bool: 是否冻结成功
         """
+        if getattr(self, '_shutdown', False):
+            logger.warning('账户管理器已关闭,拒绝写操作: freeze_cash')
+            return False
         try:
-            if amount <= 0:
-                logger.warning(f"冻结金额必须大于0: {amount}")
+            if not self._finite_amount(amount):
+                logger.warning(f"冻结金额须为有限正数: {amount}")
                 return False
 
             with self._account_lock:
                 account = self._accounts.get(account_id)
-                if not account:
-                    logger.warning(f"账户不存在: {account_id}")
+                if not account or not self._account_finite(account):
+                    logger.warning(f"账户不存在或余额非有限: {account_id}")
                     return False
-
+                if str(getattr(account.status,'value',account.status)).lower() in ('closed','inactive','frozen'):
+                    logger.warning(f"账户状态异常拒绝新增冻结: {account_id} {account.status}")
+                    return False
+                _snap = (account.available_balance, account.frozen_balance, account.update_time)
                 if account.available_balance < amount:
                     logger.warning(f"可用资金不足: 需要{amount:.2f}, 可用{account.available_balance:.2f}")
                     return False
 
                 account.available_balance -= amount
                 account.frozen_balance += amount
+                account.update_time = datetime.now()
 
-                if not self.repository.save_account(account):
-                    account.available_balance += amount
-                    account.frozen_balance -= amount
+                if not self._account_finite(account) or not self._save_account_safe(account):
+                    account.available_balance, account.frozen_balance, account.update_time = _snap
                     logger.error("冻结落盘失败,已回滚内存")
                     return False
                 logger.info(f"资金冻结成功: account={account_id}, amount={amount:.2f}, "
                             f"available={account.available_balance:.2f}, frozen={account.frozen_balance:.2f}")
 
-            self.event_bus.publish('cash_frozen', account_id=account_id, amount=amount,
+            self._publish_safe('cash_frozen', account_id=account_id, amount=amount,
                                    available_balance=account.available_balance,
                                    frozen_balance=account.frozen_balance)
             return True
@@ -1154,34 +1558,40 @@ class AccountManager:
         Returns:
             bool: 是否解冻成功
         """
+        if getattr(self, '_shutdown', False):
+            logger.warning('账户管理器已关闭,拒绝写操作: unfreeze_cash')
+            return False
         try:
-            if amount <= 0:
-                logger.warning(f"解冻金额必须大于0: {amount}")
+            if not self._finite_amount(amount):
+                logger.warning(f"解冻金额须为有限正数: {amount}")
                 return False
 
             with self._account_lock:
                 account = self._accounts.get(account_id)
-                if not account:
-                    logger.warning(f"账户不存在: {account_id}")
+                if not account or not self._account_finite(account):
+                    logger.warning(f"账户不存在或余额非有限: {account_id}")
                     return False
+                if str(getattr(account.status,'value',account.status)).lower() in ('closed','inactive'):
+                    logger.warning(f"账户状态异常拒绝资金操作: {account_id} {account.status}")
+                    return False
+                _snap = (account.available_balance, account.frozen_balance, account.update_time)
+                if account.frozen_balance + 1e-6 < amount:
+                    # 部分解冻不得报全额成功(迭代72): 账本不一致待对账,
+                    # 不动余额,禁止上层记全额释放
+                    logger.error(f"冻结资金不足拒绝解冻: 需要{amount:.2f}, 已冻结{account.frozen_balance:.2f}")
+                    return False
+                account.available_balance += amount
+                account.frozen_balance = max(0.0, account.frozen_balance - amount)
+                account.update_time = datetime.now()
 
-                _snap = (account.available_balance, account.frozen_balance)
-                if account.frozen_balance < amount:
-                    logger.warning(f"冻结资金不足: 需要解冻{amount:.2f}, 已冻结{account.frozen_balance:.2f}")
-                    account.available_balance += account.frozen_balance
-                    account.frozen_balance = 0.0
-                else:
-                    account.available_balance += amount
-                    account.frozen_balance -= amount
-
-                if not self.repository.save_account(account):
-                    account.available_balance, account.frozen_balance = _snap
+                if not self._save_account_safe(account):
+                    account.available_balance, account.frozen_balance, account.update_time = _snap
                     logger.error("解冻落盘失败,已回滚内存")
                     return False
                 logger.info(f"资金解冻成功: account={account_id}, amount={amount:.2f}, "
                             f"available={account.available_balance:.2f}, frozen={account.frozen_balance:.2f}")
 
-            self.event_bus.publish('cash_unfrozen', account_id=account_id, amount=amount,
+            self._publish_safe('cash_unfrozen', account_id=account_id, amount=amount,
                                    available_balance=account.available_balance,
                                    frozen_balance=account.frozen_balance)
             return True
@@ -1196,29 +1606,39 @@ class AccountManager:
 
         此前成交从不结算, 买入冻结永久泄漏、balance 虚高。
         """
+        if getattr(self, '_shutdown', False):
+            logger.warning('账户管理器已关闭,拒绝写操作: settle_frozen_cash')
+            return False
         try:
-            if reserved_slice < 0 or actual_cost < 0:
+            if not self._finite_amount(reserved_slice, allow_zero=True) or not self._finite_amount(actual_cost, allow_zero=True):
                 return False
             with self._account_lock:
                 account = self._accounts.get(account_id)
-                if not account:
-                    logger.warning(f"账户不存在: {account_id}")
+                if not account or not self._account_finite(account):
+                    logger.warning(f"账户不存在或余额非有限: {account_id}")
+                    return False
+                if str(getattr(account.status,'value',account.status)).lower() in ('closed','inactive'):
+                    logger.warning(f"账户状态异常拒绝资金操作: {account_id} {account.status}")
                     return False
                 _snap = (account.frozen_balance, account.available_balance, account.balance, account.update_time)
-                deduct = min(reserved_slice, account.frozen_balance)
-                if deduct < reserved_slice:
-                    logger.warning(
-                        f"冻结不足结算: 需{reserved_slice:.2f} 有{account.frozen_balance:.2f}")
-                account.frozen_balance -= deduct
+                if account.frozen_balance + 1e-6 < reserved_slice:
+                    # 冻结短缺不得转化为可用余额(迭代72)
+                    logger.error(
+                        f"冻结不足拒绝结算: 需{reserved_slice:.2f} 有{account.frozen_balance:.2f}")
+                    return False
+                if account.available_balance + reserved_slice - actual_cost < -1e-6:
+                    logger.error("结算将致可用余额为负,拒绝待对账不报成功")
+                    return False
+                account.frozen_balance = max(0.0, account.frozen_balance - reserved_slice)
                 account.available_balance += reserved_slice - actual_cost
                 account.balance -= actual_cost
                 account.update_time = datetime.now()
-                if not self.repository.save_account(account):
+                if not self._save_account_safe(account):
                     (account.frozen_balance, account.available_balance,
                      account.balance, account.update_time) = _snap
                     logger.error("结算落盘失败,已回滚内存")
                     return False
-            self.event_bus.publish('cash_settled', account_id=account_id,
+            self._publish_safe('cash_settled', account_id=account_id,
                                    reserved_slice=reserved_slice,
                                    actual_cost=actual_cost)
             return True
@@ -1237,13 +1657,20 @@ class AccountManager:
         Returns:
             bool: 是否更新成功
         """
+        if getattr(self, '_shutdown', False):
+            logger.warning('账户管理器已关闭,拒绝写操作: update_available_balance')
+            return False
         try:
+            if not self._finite_amount(delta, allow_negative=True):
+                return False
             with self._account_lock:
                 account = self._accounts.get(account_id)
-                if not account:
-                    logger.warning(f"账户不存在: {account_id}")
+                if not account or not self._account_finite(account):
+                    logger.warning(f"账户不存在或余额非有限: {account_id}")
                     return False
-
+                if str(getattr(account.status,'value',account.status)).lower() in ('closed','inactive'):
+                    logger.warning(f"账户状态异常拒绝资金操作: {account_id} {account.status}")
+                    return False
                 new_available = account.available_balance + delta
                 if new_available < 0:
                     logger.warning(f"更新后可用余额为负: account={account_id}, delta={delta:.2f}")
@@ -1254,7 +1681,7 @@ class AccountManager:
                 account.balance += delta
                 account.update_time = datetime.now()
 
-                if not self.repository.save_account(account):
+                if not self._save_account_safe(account):
                     account.available_balance, account.balance, account.update_time = _snap
                     logger.error("余额更新落盘失败,已回滚内存")
                     return False
@@ -1298,7 +1725,8 @@ class AccountManager:
             logger.debug(f"收到持仓更新事件: {account_id}")
 
     def _schedule_position_sync(self, account_id: str, delay_seconds: float = 0.5):
-        """调度持仓同步任务（带节流）- 性能优化版"""
+        if getattr(self, '_shutdown', False):
+            return
         try:
             with self._sync_lock:
                 now = time.time()
@@ -1306,8 +1734,13 @@ class AccountManager:
                 
                 if last_sync:
                     elapsed = now - last_sync
+                    if elapsed < -60 or elapsed != elapsed or elapsed == float('inf'):
+                        logger.warning(f"持仓同步时间戳异常(未来/非有限),按过期处理: {account_id}")
+                        elapsed = self._min_sync_interval
                     if elapsed < self._min_sync_interval:
-                        logger.debug(f"持仓同步节流: {account_id}, 距上次同步 {elapsed:.1f}秒")
+                        logger.debug(f"持仓同步节流登记尾随: {account_id}, 距上次同步 {elapsed:.1f}秒")
+                        self._pending_sync_accounts.add(account_id)
+                        self._trigger_batch_sync(max(0.1, self._min_sync_interval-elapsed))
                         return
                 
                 self._pending_sync_accounts.add(account_id)
@@ -1327,6 +1760,10 @@ class AccountManager:
 
     def _execute_pending_syncs(self):
         """执行待处理的持仓同步"""
+        if getattr(self,'_shutdown',False):
+            with self._sync_lock:
+                self._pending_sync_accounts.clear(); self._sync_timer=None
+            return
         try:
             with self._sync_lock:
                 accounts_to_sync = list(self._pending_sync_accounts)
@@ -1346,6 +1783,8 @@ class AccountManager:
 
     def enable_realtime_sync(self, interval_seconds: int = 30):
         """启用实时持仓同步"""
+        if getattr(self, '_shutdown', False):
+            logger.warning("账户管理器已关闭,拒绝启用实时同步"); return False
         try:
             if self._realtime_sync_enabled:
                 logger.warning("实时持仓同步已启用")
@@ -1396,9 +1835,14 @@ class AccountManager:
 
     def force_sync_all_positions(self) -> Dict[str, bool]:
         """强制同步所有账户持仓（线程安全）"""
-        with self._position_lock:
+        if getattr(self, '_shutdown', False):
+            logger.warning('账户管理器已关闭,拒绝写操作: force_sync_all_positions')
+            return {}
+        with self._account_lock:
+            _ids=list(self._accounts)
+        with self._account_lock, self._position_lock:
             results = {}
-            for account_id in self._accounts:
+            for account_id in _ids:
                 try:
                     results[account_id] = self._sync_positions_internal(account_id)
                     if results[account_id]:
@@ -1410,12 +1854,23 @@ class AccountManager:
 
     def shutdown(self):
         """关闭账户管理器"""
+        self._shutdown = True
+        try:
+            with self._sync_lock:
+                if self._sync_timer is not None:
+                    self._sync_timer.cancel(); self._sync_timer=None
+                self._pending_sync_accounts.clear()
+        except Exception:
+            pass
         try:
             self.disable_realtime_sync()
             try:
-                self.event_bus.unsubscribe('order_submitted_success', self._on_order_submitted)
-                self.event_bus.unsubscribe('order_cancelled', self._on_order_cancelled)
-                self.event_bus.unsubscribe('position_updated', self._on_position_updated)
+                for _ev, _fn in (('order_submitted_success', self._on_order_submitted),
+                                 ('order_cancelled', self._on_order_cancelled),
+                                 ('order_filled', self._on_order_cancelled),
+                                 ('order_partially_filled', self._on_order_cancelled),
+                                 ('position_updated', self._on_position_updated)):
+                    self.event_bus.unsubscribe(_ev, _fn)
             except Exception as e:
                 logger.error(f"取消事件订阅失败: {e}")
             logger.info("账户管理器已关闭")

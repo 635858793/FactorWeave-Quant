@@ -8,10 +8,19 @@
 
 import os
 import json
+import threading
 from typing import Dict, Any, Optional
 from pathlib import Path
 from loguru import logger
 
+
+def _locked(fn):
+    from functools import wraps
+    @wraps(fn)
+    def _w(self,*a,**k):
+        with self._lock:
+            return fn(self,*a,**k)
+    return _w
 
 class ExternalAlertConfigPersistence:
     """外部告警渠道配置持久化管理"""
@@ -37,8 +46,11 @@ class ExternalAlertConfigPersistence:
         self.backup_dir.mkdir(exist_ok=True)
 
         self.last_load_error = None
+        self._lock = threading.RLock()
+        self.last_load_degraded = False
         logger.info(f"外部告警渠道配置持久化初始化完成: {self.config_dir}")
 
+    @_locked
     def save_channel_config(self, channel_type: str, config: Dict[str, Any]) -> bool:
         """
         保存单个渠道配置
@@ -82,6 +94,7 @@ class ExternalAlertConfigPersistence:
             logger.error(f"加载渠道配置失败 [{channel_type}]: {e}")
             return None
 
+    @_locked
     def save_all_configs(self, configs: Dict[str, Dict[str, Any]]) -> bool:
         """
         保存所有渠道配置
@@ -103,6 +116,7 @@ class ExternalAlertConfigPersistence:
             logger.error(f"保存所有渠道配置失败: {e}")
             return False
 
+    @_locked
     def load_all_configs(self) -> Dict[str, Dict[str, Any]]:
         """
         加载所有渠道配置
@@ -119,18 +133,21 @@ class ExternalAlertConfigPersistence:
             if not isinstance(configs, dict):
                 raise ValueError("配置格式错误:必须是字典")
             self.last_load_error = None
+            self.last_load_degraded = False
             logger.debug(f"加载外部告警渠道配置成功: {list(configs.keys())}")
             return configs
         except json.JSONDecodeError as e:
             logger.error(f"配置文件JSON格式错误: {e}")
             restored = self._restore_from_backup()
-            self.last_load_error = None if restored else str(e)
+            self.last_load_degraded = bool(restored)
+            self.last_load_error = 'restored_from_backup_degraded' if restored else str(e)
             return restored
         except Exception as e:
             logger.error(f"加载所有渠道配置失败: {e}")
             self.last_load_error = str(e)
             return {}
 
+    @_locked
     def delete_channel_config(self, channel_type: str) -> bool:
         """
         删除单个渠道配置
@@ -186,6 +203,7 @@ class ExternalAlertConfigPersistence:
             logger.error(f"导出配置失败: {e}")
             return False
 
+    @_locked
     def import_config(self, import_path: str) -> bool:
         """
         从指定路径导入配置
@@ -213,7 +231,13 @@ class ExternalAlertConfigPersistence:
                 if new == '***' and old not in (None, '***'):
                     return old
                 return new
-            merged = {k: _merge(v, existing.get(k)) for k, v in configs.items()}
+            _valid = {'email', 'sms', 'webhook', 'dingtalk', 'desktop', 'sound'}
+            _bad = [k for k in configs if k not in _valid or not isinstance(configs[k], dict)]
+            if _bad:
+                logger.error(f"导入配置含未知渠道类型,拒绝整包: {_bad}")
+                return False
+            # 合并语义:导入单渠道不抹掉其他已存渠道
+            merged = {**existing, **{k: _merge(v, existing.get(k)) for k, v in configs.items()}}
             return self.save_all_configs(merged)
 
         except Exception as e:
@@ -222,10 +246,11 @@ class ExternalAlertConfigPersistence:
 
     @staticmethod
     def _redact(obj):
-        sensitive = ('password','secret','api_key','apikey','token','webhook_url','authorization','headers')
+        sensitive = ('password','secret','api_key','apikey','x-api-key','token','webhook_url','authorization','headers','cookie','credential','private_key')
         if isinstance(obj, dict):
-            return {k: ('***' if any(s in k.lower() for s in sensitive) and v else v)
-                    if not isinstance(v, (dict, list)) else ExternalAlertConfigPersistence._redact(v)
+            # 迭代101: 敏感键命中无论值类型整体脱敏, 嵌套headers.Cookie不得明文导出
+            return {k: ('***' if any(s in k.lower() for s in sensitive) and v
+                        else ExternalAlertConfigPersistence._redact(v))
                     for k, v in obj.items()}
         if isinstance(obj, list):
             return [ExternalAlertConfigPersistence._redact(x) for x in obj]

@@ -208,7 +208,7 @@ class EnvironmentService(BaseService):
             self._monitoring_enabled = False
             if self._monitor_thread and self._monitor_thread.is_alive():
                 self._monitor_thread.join(timeout=5)
-                logger.info("Environment monitor thread stopped")
+            if self._monitor_thread and self._monitor_thread.is_alive(): raise RuntimeError('环境监控线程未真停')
 
             # 清理集成模块
             self._integrated_modules.clear()
@@ -217,6 +217,7 @@ class EnvironmentService(BaseService):
 
         except Exception as e:
             logger.error(f"Error disposing EnvironmentService: {e}")
+            raise  # 释放失败上抛,基类不置终态可重试
 
     def detect_environment(self) -> Dict[str, Any]:
         """公共方法：检测环境信息"""
@@ -663,7 +664,7 @@ class EnvironmentService(BaseService):
 
     def get_environment_info(self) -> Optional[EnvironmentInfo]:
         """获取环境信息"""
-        return self._environment_info
+        return __import__('copy').deepcopy(self._environment_info)
 
     def get_current_environment(self) -> EnvironmentType:
         """获取当前环境类型"""
@@ -687,7 +688,7 @@ class EnvironmentService(BaseService):
     def get_system_requirements(self) -> Dict[str, SystemRequirement]:
         """获取系统要求"""
         with self._requirements_lock:
-            return self._system_requirements.copy()
+            return __import__('copy').deepcopy(self._system_requirements)
 
     def validate_requirements(self) -> Dict[str, bool]:
         """验证系统要求"""
@@ -762,7 +763,8 @@ class EnvironmentService(BaseService):
     def get_integrated_modules(self) -> Dict[str, Any]:
         """获取集成模块信息"""
         with self._integration_lock:
-            return self._integrated_modules.copy()
+            import copy as _c
+            return _c.deepcopy(self._integrated_modules)
 
     def add_health_check(self, name: str, check_func: Callable[[], bool]) -> None:
         """添加健康检查"""
@@ -802,7 +804,7 @@ class EnvironmentService(BaseService):
 
     def get_deployment_config(self) -> Optional[DeploymentConfig]:
         """获取部署配置"""
-        return self._deployment_config
+        return __import__('copy').deepcopy(self._deployment_config)
 
     def export_environment_info(self, file_path: str) -> bool:
         """导出环境信息"""
@@ -822,7 +824,9 @@ class EnvironmentService(BaseService):
                     for name, req in self._system_requirements.items()
                 },
                 "integration_status": self._integration_status,
-                "installed_packages": dict(list(self._installed_packages.items())[:50]),  # 限制数量
+                "installed_packages": dict(list(self._installed_packages.items())[:50]),
+                "installed_packages_total": len(self._installed_packages),
+                "installed_packages_truncated": len(self._installed_packages) > 50,
                 "environment_variables": self.get_all_environment_variables(include_sensitive=False),
                 "config_files": list(self._config_files.keys()),
                 "export_timestamp": datetime.now().isoformat()
@@ -850,8 +854,8 @@ class EnvironmentService(BaseService):
             health_data = {
                 "environment_detected": self._environment_info is not None,
                 "current_environment": self._current_environment.value,
-                "requirements_satisfaction_rate": (requirements_satisfied / total_requirements * 100) if total_requirements > 0 else 0,
-                "integration_success_rate": (integrations_active / total_integrations * 100) if total_integrations > 0 else 0,
+                "requirements_satisfaction_rate": (requirements_satisfied / total_requirements * 100) if total_requirements > 0 else None,
+                "integration_success_rate": (integrations_active / total_integrations * 100) if total_integrations > 0 else None,
                 "monitoring_active": self._monitoring_enabled and (
                     self._monitor_thread and self._monitor_thread.is_alive()
                 ),

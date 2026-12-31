@@ -46,6 +46,17 @@ class OptimizationConfig:
     early_stopping_rounds: int = 10
     random_seed: int = 42
     verbose: bool = True
+    def __post_init__(self):
+        from core.bool_parsing import strict_bool
+        self.verbose=strict_bool(self.verbose,False)
+        for _f in ('max_iterations','n_jobs','cv_folds','early_stopping_rounds'):
+            _v=getattr(self,_f)
+            if isinstance(_v,bool) or not isinstance(_v,int) or _v<1 or _v>100000:
+                raise ValueError(f'{_f}须1..100000整数')
+        if self.n_jobs!=1 or self.cv_folds!=1:
+            raise ValueError('n_jobs/cv_folds未实现,拒绝假配置')
+        if not isinstance(self.method,OptimizationMethod): raise ValueError('method无效')
+        if not isinstance(self.objective,OptimizationObjective): raise ValueError('objective无效')
 
 
 @dataclass
@@ -93,11 +104,28 @@ class ParameterGrid:
     def __init__(self, param_grid: Dict[str, Any]):
         self.param_grid = param_grid
     
-    def generate(self) -> List[Dict[str, Any]]:
-        """生成所有参数组合"""
+    def total_count(self, cap=100000):
+        total=1
+        for v in self.param_grid.values():
+            # count without expanding range/dict-range
+            if isinstance(v,range): n=len(v)
+            elif isinstance(v,dict) and 'start' in v and 'end' in v:
+                step=v.get('step',1)
+                if not step: raise ValueError('step不能为0')
+                n=len(range(v['start'],v['end'],step))
+            elif isinstance(v,dict) and 'values' in v: n=len(v['values'])
+            elif isinstance(v,list): n=len(v)
+            else: n=1
+            if n==0: return 0
+            total*=n
+            if total>cap: return total
+        return total
+    def generate(self, max_combinations=100000) -> List[Dict[str, Any]]:
+        total=self.total_count(max_combinations)
+        if total>max_combinations:
+            raise ValueError(f'参数组合{total}超上限{max_combinations},拒绝全物化')
         keys = list(self.param_grid.keys())
         values = [self._expand(v) for v in self.param_grid.values()]
-        
         combinations = list(product(*values))
         
         param_list = []
@@ -140,6 +168,9 @@ class StrategyParameterOptimizer:
     def __init__(self):
         self.logger = logger.bind(module=self.__class__.__name__)
         self._current_run: Optional[OptimizationRun] = None
+        import threading as _th
+        self._optimize_lock = _th.RLock()
+        self._rng = random.Random(42)
     
     def optimize(
         self,
@@ -178,10 +209,10 @@ class StrategyParameterOptimizer:
         self._current_run = run
         
         try:
-            random.seed(config.random_seed)
+            self._rng = random.Random(config.random_seed)  # 独立随机源,不污染全局
             
             if config.method == OptimizationMethod.GRID_SEARCH:
-                results = self._grid_search(objective_function, param_grid, run)
+                results = self._grid_search(objective_function, param_grid, run, config)
             elif config.method == OptimizationMethod.RANDOM_SEARCH:
                 results = self._random_search(objective_function, param_grid, config, run)
             elif config.method == OptimizationMethod.BAYESIAN:
@@ -189,9 +220,13 @@ class StrategyParameterOptimizer:
             else:
                 raise ValueError(f"不支持的优化方法: {config.method}")
             
+            import math as _math
+            _finite = [r for r in results if r.score is not None and _math.isfinite(r.score)]
+            _nonfinite = len(results) - len(_finite)
+            results = _finite
             run.results = results
             total = getattr(run, 'total_iterations', 0) or 0
-            failed = max(0, total - len(results)) if total else (0 if results else 1)
+            failed = (max(0, total - len(results)) if total else (0 if results else 1))
             run.failed_combinations = failed
             run.total_combinations = total
             if not results:
@@ -202,7 +237,7 @@ class StrategyParameterOptimizer:
                 run.error_message = f"{failed}/{total} 个参数组合失败,结果为部分集"
             else:
                 run.status = "completed"
-            run.progress = 1.0
+            run.progress = (len(results) / total) if total else (1.0 if results else 0.0)
             
             if results:
                 # Q8: every objective's score is oriented higher=better
@@ -236,11 +271,14 @@ class StrategyParameterOptimizer:
         self,
         objective_function: Callable,
         param_grid: Dict[str, Any],
-        run: OptimizationRun
+        run: OptimizationRun,
+        config=None
     ) -> List[OptimizationResult]:
-        """网格搜索"""
         grid = ParameterGrid(param_grid)
-        param_combinations = grid.generate()
+        _cap=config.max_iterations if config else 100000
+        if grid.total_count(_cap)>_cap:
+            raise ValueError(f'网格组合超max_iterations={_cap},拒绝执行')
+        param_combinations = grid.generate(_cap)
         
         run.total_iterations = len(param_combinations)
         results = []
@@ -310,28 +348,53 @@ class StrategyParameterOptimizer:
         n_samples: int
     ) -> List[Dict[str, Any]]:
         """生成随机参数组合"""
-        results = []
-        expanded_grid = ParameterGrid(param_grid).generate()
-        
-        if len(expanded_grid) <= n_samples:
-            return expanded_grid
-        
-        indices = random.sample(range(len(expanded_grid)), n_samples)
-        return [expanded_grid[i] for i in indices]
+        if isinstance(n_samples,bool) or not isinstance(n_samples,int) or n_samples<1 or n_samples>100000:
+            raise ValueError('n_samples无效')
+        grid=ParameterGrid(param_grid)
+        if grid.total_count(n_samples)<=n_samples:
+            return grid.generate(n_samples)
+        keys=list(param_grid.keys())
+        # 迭代112: range/等差dict索引访问, 单维大range不物化
+        def _dim(v):
+            if isinstance(v, range):
+                if len(v)==0: raise ValueError('参数维度为空')
+                return (len(v), lambda i, v=v: v[i])
+            if isinstance(v, dict) and {'start','end','step'} <= set(v):
+                _r=range(v['start'], v['end'], v['step'])
+                if len(_r)==0: raise ValueError('参数维度为空')
+                return (len(_r), lambda i, _r=_r: _r[i])
+            _e=grid._expand(v)
+            if not _e: raise ValueError('参数维度为空')
+            if len(_e)>1000000: raise ValueError('单维候选超上限')
+            return (len(_e), lambda i, _e=_e: _e[i])
+        dims=[_dim(v) for v in param_grid.values()]
+        seen=set(); out=[]
+        for _ in range(n_samples*20):
+            if len(out)>=n_samples: break
+            combo=tuple(get(self._rng.randrange(n)) for n,get in dims)
+            try:
+                if combo in seen: continue
+                seen.add(combo)
+            except TypeError: pass
+            out.append(dict(zip(keys,combo)))
+        return out
     
     @staticmethod
     def _expand_param_values(value):
-        """展开参数值，复用 ParameterGrid._expand 逻辑"""
+        """展开参数值; 大range只返首尾界供规格转换, 不全物化 (迭代112)"""
         if isinstance(value, list):
+            if len(value)>1000000: raise ValueError('单维候选超上限')
             return value
         elif isinstance(value, range):
-            return list(value)
+            if len(value)==0: return []
+            return list(value) if len(value)<=1000000 else [value[0], value[-1]]
         elif isinstance(value, dict):
             if 'start' in value and 'end' in value and 'step' in value:
-                return list(range(
-                    value['start'], value['end'], value.get('step', 1)
-                ))
+                _r=range(value['start'], value['end'], value.get('step', 1))
+                if len(_r)==0: return []
+                return list(_r) if len(_r)<=1000000 else [_r[0], _r[-1]]
             elif 'values' in value:
+                if len(value['values'])>1000000: raise ValueError('单维候选超上限')
                 return value['values']
         return [value]
 
@@ -343,7 +406,7 @@ class StrategyParameterOptimizer:
         for name, values in param_grid.items():
             expanded = self._expand_param_values(values)
             if not expanded:
-                continue
+                raise ValueError(f"参数维度 {name} 展开为空,拒绝静默丢维度报completed")
             all_numeric = all(isinstance(v, (int, float)) for v in expanded)
             if all_numeric and all(isinstance(v, int) for v in expanded):
                 specs.append(ParameterSpec(
@@ -421,10 +484,18 @@ class StrategyParameterOptimizer:
         """获取最佳参数组合"""
         if not self._current_run or not self._current_run.results:
             return []
+        if getattr(self._current_run, 'status', None) == 'failed':
+            return []  # failed终态不得交付best参数
+        import math as _math
+        _res = [r for r in self._current_run.results
+                if r.score is not None and _math.isfinite(r.score)]
+        if not _res:
+            return []
+
+        sorted_results = sorted(_res, key=lambda x: x.score, reverse=True)
         
-        sorted_results = sorted(self._current_run.results, key=lambda x: x.score, reverse=True)
-        
-        return [r.parameters for r in sorted_results[:n_top]]
+        import copy as _copy
+        return [_copy.deepcopy(r.parameters) for r in sorted_results[:n_top]]
     
     def get_optimization_report(self) -> Optional[Dict[str, Any]]:
         """获取优化报告"""
@@ -446,7 +517,8 @@ class StrategyParameterOptimizer:
         
         if run.best_result:
             report['best_score'] = run.best_result.score
-            report['best_parameters'] = run.best_result.parameters
+            import copy as _copy
+            report['best_parameters'] = _copy.deepcopy(run.best_result.parameters)
             report['best_metrics'] = {
                 'total_return': run.best_result.metrics.total_return,
                 'sharpe_ratio': run.best_result.metrics.sharpe_ratio,
@@ -617,7 +689,12 @@ class StrategyParameterOptimizer:
                 "daily_returns (None if unavailable), never compounded "
                 "from overlapping window returns")
 
+        from core.bool_parsing import strict_bool as _sb
+        anchored = _sb(anchored)
         total_bars = len(data)
+        _est_windows = max(0, (total_bars - train_size - test_size) // step_size + 1) if total_bars >= train_size + test_size else 0
+        if _est_windows > 500:
+            raise ValueError(f"walk_forward窗口数{_est_windows}超500预算,加大step_size")
         _oos_positions = set()
         start_idx = 0
         window_index = 0
@@ -744,24 +821,28 @@ class StrategyParameterOptimizer:
             return {}
 
         total_windows = len(windows)
-        profitable_windows = sum(
-            1 for w in windows if w.test_metrics.get("total_return", 0) > 0
-        )
-
-        sharpe_values = [w.test_metrics.get("sharpe", 0) for w in windows]
-        return_values = [w.test_metrics.get("total_return", 0) for w in windows]
-        max_dd_values = [w.test_metrics.get("max_drawdown", 0) for w in windows]
-        win_rate_values = [w.test_metrics.get("win_rate", 0) for w in windows]
-
-        avg_sharpe = sum(sharpe_values) / total_windows if total_windows > 0 else 0
-        avg_return = sum(return_values) / total_windows if total_windows > 0 else 0
-        avg_max_dd = sum(max_dd_values) / total_windows if total_windows > 0 else 0
-        avg_win_rate = sum(win_rate_values) / total_windows if total_windows > 0 else 0
+        import math as _m
+        def _valid(key):
+            return [float(w.test_metrics[key]) for w in windows
+                    if isinstance(w.test_metrics.get(key), (int, float))
+                    and not isinstance(w.test_metrics.get(key), bool)
+                    and _m.isfinite(float(w.test_metrics[key]))]
+        sharpe_values = _valid("sharpe")
+        return_values = _valid("total_return")
+        max_dd_values = _valid("max_drawdown")
+        win_rate_values = _valid("win_rate")
+        profitable_windows = sum(1 for v in return_values if v > 0)
+        def _avg(vals):
+            return sum(vals) / len(vals) if vals else None  # 缺失不填0进平均
+        avg_sharpe = _avg(sharpe_values)
+        avg_return = _avg(return_values)
+        avg_max_dd = _avg(max_dd_values)
+        avg_win_rate = _avg(win_rate_values)
 
         # Compounded OOS return and worst window DD: averages alone hide
         # both (avg DD understates the worst window; avg return is not
         # what sequential OOS windows earn).
-        overlapping = bool(results.get("overlapping_windows"))
+        overlapping = __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(results.get("overlapping_windows"))
         spliced_daily = None
         if overlapping:
             # Splice per OOS day: each date counted once (first window
@@ -789,15 +870,18 @@ class StrategyParameterOptimizer:
                 compounded_oos = compounded - 1.0
             else:
                 compounded_oos = None
-        else:
+        elif len(return_values) == total_windows:
             compounded = 1.0
             for v in return_values:
                 compounded *= (1.0 + v)
             compounded_oos = compounded - 1.0
+        else:
+            compounded_oos = None  # 有窗口缺失收益不复利冒充全程
         return {
             "total_windows": total_windows,
             "profitable_windows": profitable_windows,
-            "profitable_ratio": profitable_windows / total_windows if total_windows > 0 else 0,
+            "profitable_ratio": profitable_windows / len(return_values) if return_values else None,
+            "valid_counts": {"sharpe": len(sharpe_values), "total_return": len(return_values), "max_drawdown": len(max_dd_values), "win_rate": len(win_rate_values)},
             "avg_sharpe": avg_sharpe,
             "avg_total_return": avg_return,
             "compounded_oos_return": compounded_oos,
@@ -806,19 +890,19 @@ class StrategyParameterOptimizer:
                                  if spliced_daily else None),  # 无daily=None未评估,不冒充0
             "oos_daily_returns": spliced_daily,
             "avg_max_drawdown": avg_max_dd,
-            "worst_max_drawdown": max(max_dd_values) if max_dd_values else 0,
+            "worst_max_drawdown": max(max_dd_values) if max_dd_values else None,
             "avg_win_rate": avg_win_rate,
-            "min_sharpe": min(sharpe_values) if sharpe_values else 0,
-            "max_sharpe": max(sharpe_values) if sharpe_values else 0,
-            "min_return": min(return_values) if return_values else 0,
-            "max_return": max(return_values) if return_values else 0,
+            "min_sharpe": min(sharpe_values) if sharpe_values else None,
+            "max_sharpe": max(sharpe_values) if sharpe_values else None,
+            "min_return": min(return_values) if return_values else None,
+            "max_return": max(return_values) if return_values else None,
             "sharpe_std": self._calculate_std(sharpe_values),
             "return_std": self._calculate_std(return_values),
         }
 
-    def _calculate_std(self, values: List[float]) -> float:
+    def _calculate_std(self, values: List[float]):
         if not values:
-            return 0.0
+            return None
         mean = sum(values) / len(values)
         variance = sum((v - mean) ** 2 for v in values) / len(values)
         return variance ** 0.5
@@ -828,6 +912,10 @@ class StrategyParameterOptimizer:
         is_overfit = False
 
         train_sharpe = train_result.get('sharpe_ratio', 0)
+        import math as _m
+        if not isinstance(train_sharpe,(int,float)) or isinstance(train_sharpe,bool) or not _m.isfinite(train_sharpe):
+            return {'is_overfit': None, 'status': 'unevaluated',
+                    'warnings': ['训练Sharpe非有限,过拟合未评估']}
 
         if train_sharpe > 3.0:
             warnings.append(f'训练集Sharpe={train_sharpe:.2f}异常高，可能过拟合')
@@ -844,6 +932,8 @@ class StrategyParameterOptimizer:
             oos_sharpe = _agg.get('avg_sharpe')
             # Q15: OOS <= 0 (or missing) is the loudest overfit alarm;
             # the old `oos_sharpe > 0` guard silenced exactly that case.
+            if oos_sharpe is not None and (not isinstance(oos_sharpe,(int,float)) or isinstance(oos_sharpe,bool) or not _m.isfinite(oos_sharpe)):
+                warnings.append('样本外Sharpe非有限,无法验证过拟合'); is_overfit=True; oos_sharpe=None
             if oos_sharpe is None:
                 warnings.append('样本外Sharpe缺失，无法验证过拟合')
                 is_overfit = True
@@ -860,12 +950,18 @@ class StrategyParameterOptimizer:
                     warnings.append(f'样本外Sharpe退化{degradation:.0%}，可能存在过拟合')
             oos_return = _agg.get('compounded_oos_return',
                                   _agg.get('avg_total_return'))
-            if oos_return is not None and oos_return < 0:
+            if oos_return is not None and (not isinstance(oos_return,(int,float)) or isinstance(oos_return,bool) or not _m.isfinite(oos_return)):
+                warnings.append('样本外收益非有限,无法验证'); is_overfit=True
+            elif oos_return is not None and oos_return < 0:
                 warnings.append(
                     f'样本外复合收益={oos_return:.2%}<0，策略样本外亏损')
                 is_overfit = True
 
-        return {'is_overfit': is_overfit, 'warnings': warnings}
+        _evaluated = bool(walk_forward_result) or (train_bars > 0 and n_params > 0) or train_sharpe > 3.0
+        if not _evaluated:
+            return {'is_overfit': None, 'status': 'unevaluated',
+                    'warnings': ['无样本外/样本量信息,过拟合未评估']}
+        return {'is_overfit': is_overfit, 'status': 'evaluated', 'warnings': warnings}
 
 
 
@@ -887,7 +983,7 @@ def create_objective_function(
             if result and result.get('status') == 'completed':
                 metrics = result.get('metrics')
                 if metrics is None:
-                    return TradingPerformanceMetrics(0, 0, 0, 0, 0, 0, 0), float('-inf')
+                    raise RuntimeError('objective: completed but metrics missing')
                 
                 if objective == OptimizationObjective.MAXIMIZE_SHARPE:
                     score = metrics.sharpe_ratio
@@ -901,14 +997,13 @@ def create_objective_function(
                 elif objective == OptimizationObjective.MAXIMIZE_WIN_RATE:
                     score = metrics.win_rate
                 else:
-                    score = metrics.sharpe_ratio
+                    raise ValueError(f"未知优化目标拒绝静默回退Sharpe: {objective!r}")
                 
                 return metrics, score
             else:
-                return TradingPerformanceMetrics(0, 0, 0, 0, 0, 0, 0), float('-inf')
-                
+                raise RuntimeError(f"objective: backtest not completed: {result and result.get('status')}")
         except Exception as e:
             logger.error(f"目标函数执行失败: {e}")
-            return TradingPerformanceMetrics(0, 0, 0, 0, 0, 0, 0), float('-inf')
+            raise
     
     return objective_function

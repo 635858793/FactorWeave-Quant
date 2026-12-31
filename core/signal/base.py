@@ -74,8 +74,8 @@ class BaseSignal:
     def clone(self) -> 'BaseSignal':
         """克隆信号实例"""
         cloned = self.__class__(name=self.name)
-        cloned._params = self._params.copy()
-        cloned._cache = self._cache.copy()
+        cloned._params = __import__('copy').deepcopy(self._params)
+        cloned._cache = __import__('copy').deepcopy(self._cache)
         return cloned
 
     def calculate(self, data: pd.DataFrame, symbol: str = "") -> List[Signal]:
@@ -198,6 +198,11 @@ class BaseSignal:
             for i in range(1, n):
                 timestamp = data.index[i]
                 current_price = data['close'].iloc[i]
+                import math as _m
+                if not isinstance(current_price, (int, float)) or isinstance(current_price, bool) or not _m.isfinite(float(current_price)) or float(current_price) <= 0:
+                    self.degraded = True; self.partial = True
+                    self.last_error = 'non_finite_close'
+                    continue
                 
                 # 评估买入信号
                 buy_signal = self._check_buy_signal(data, indicators, i)
@@ -209,7 +214,7 @@ class BaseSignal:
                         price=current_price,
                         strength=buy_signal.get('strength') or 0.0,  # 缺失不补中性0.5
                         confidence=buy_signal.get('confidence') or 0.0,
-                        metadata=buy_signal.get('metadata', {}),
+                        metadata=__import__('copy').deepcopy(buy_signal.get('metadata', {})),
                         reason=buy_signal.get('reason', '')
                     ))
                 
@@ -223,7 +228,7 @@ class BaseSignal:
                         price=current_price,
                         strength=sell_signal.get('strength') or 0.0,  # 缺失不补中性0.5
                         confidence=sell_signal.get('confidence') or 0.0,
-                        metadata=sell_signal.get('metadata', {}),
+                        metadata=__import__('copy').deepcopy(sell_signal.get('metadata', {})),
                         reason=sell_signal.get('reason', '')
                     ))
                     
@@ -257,25 +262,25 @@ class BaseSignal:
         self._params[name] = value
 
     def get_param(self, name: str, default: Any = None) -> Any:
-        """获取参数"""
-        return self._params.get(name, default)
+        """获取参数(深拷贝防活引用毒化)"""
+        return __import__('copy').deepcopy(self._params.get(name, default))
 
     def get_params(self) -> Dict[str, Any]:
         """获取所有参数"""
-        return self._params.copy()
+        return __import__('copy').deepcopy(self._params)
 
     # 信号访问方法
     def get_buy_signals(self) -> List[Signal]:
         """获取所有买入信号"""
-        return self._buy_signals.copy()
+        return __import__('copy').deepcopy(self._buy_signals)
 
     def get_sell_signals(self) -> List[Signal]:
         """获取所有卖出信号"""
-        return self._sell_signals.copy()
+        return __import__('copy').deepcopy(self._sell_signals)
 
     def get_all_signals(self) -> List[Signal]:
         """获取所有信号"""
-        return self._buy_signals + self._sell_signals
+        return __import__('copy').deepcopy(self._buy_signals + self._sell_signals)
 
     # 兼容性方法 - 为了向下兼容
     def add_buy_signal(self, datetime):

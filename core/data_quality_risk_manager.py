@@ -554,7 +554,7 @@ class DataQualityRiskManager:
         total = self.risk_stats["total_assessments"]
 
         if total == 0:
-            return self.risk_stats
+            return dict(self.risk_stats)
 
         stats = self.risk_stats.copy()
         stats.update({

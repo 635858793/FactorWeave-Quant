@@ -458,15 +458,28 @@ class AccountManagementDialog(BaseDialog):
     def toggle_realtime_sync(self):
         """切换实时同步开关"""
         try:
+            # 迭代71: 按返回值更新UI,失败回滚复选框不假报已启用/禁用
             if self.realtime_sync_checkbox.isChecked():
                 interval = self.sync_interval_spin.value()
-                self.account_manager.enable_realtime_sync(interval_seconds=interval)
-                self.realtime_sync_checkbox.setText("实时同步: 开")
-                self.status_label.setText(f"实时持仓同步已启用，间隔 {interval} 秒")
+                if self.account_manager.enable_realtime_sync(interval_seconds=interval):
+                    self.realtime_sync_checkbox.setText("实时同步: 开")
+                    self.status_label.setText(f"实时持仓同步已启用，间隔 {interval} 秒")
+                else:
+                    self.realtime_sync_checkbox.blockSignals(True)
+                    self.realtime_sync_checkbox.setChecked(False)
+                    self.realtime_sync_checkbox.blockSignals(False)
+                    self.realtime_sync_checkbox.setText("实时同步: 关")
+                    self.status_label.setText("实时持仓同步启用失败,数据可能陈旧")
             else:
-                self.account_manager.disable_realtime_sync()
-                self.realtime_sync_checkbox.setText("实时同步: 关")
-                self.status_label.setText("实时持仓同步已禁用")
+                if self.account_manager.disable_realtime_sync():
+                    self.realtime_sync_checkbox.setText("实时同步: 关")
+                    self.status_label.setText("实时持仓同步已禁用")
+                else:
+                    self.realtime_sync_checkbox.blockSignals(True)
+                    self.realtime_sync_checkbox.setChecked(True)
+                    self.realtime_sync_checkbox.blockSignals(False)
+                    self.realtime_sync_checkbox.setText("实时同步: 开")
+                    self.status_label.setText("实时持仓同步禁用失败,监控仍在运行")
         except Exception as e:
             logger.error(f"切换实时同步失败: {e}")
             self.status_label.setText(f"操作失败: {str(e)}")

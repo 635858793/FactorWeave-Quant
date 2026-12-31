@@ -24,6 +24,7 @@
 日期: 2025-10-18
 """
 
+from core.bool_parsing import strict_bool
 import time
 import json
 from typing import Dict, List, Optional, Any, Callable
@@ -197,7 +198,7 @@ class CryptoUniversalPlugin(HTTPAPIPluginTemplate):
         try:
             enabled_exchanges = [
                 name for name, config in self.config['exchanges'].items()
-                if config.get('enabled', False)
+                if strict_bool(config.get('enabled', False))
             ]
 
             if not enabled_exchanges:
@@ -244,7 +245,10 @@ class CryptoUniversalPlugin(HTTPAPIPluginTemplate):
 
             response = self.session.get(base_url, timeout=10)
             self.logger.info(f"交易所 {exchange} HTTP {response.status_code}")
-            return True
+            # 403/451/429/500 不是连接成功: 假健康会让死源留在候选首位
+            _ok = response.status_code == 200
+            self._update_exchange_health(exchange, success=_ok)
+            return _ok
 
         except Exception as e:
             self.logger.error(f"交易所 {exchange} 连接测试失败: {e}")
@@ -280,19 +284,31 @@ class CryptoUniversalPlugin(HTTPAPIPluginTemplate):
         """
         strategy = self.config.get('routing_strategy', 'weighted_random')
 
-        # 如果指定了首选交易所且可用，使用它
-        if preferred_exchange and self._is_exchange_healthy(preferred_exchange):
-            return preferred_exchange
+        # 指定源: 启用即 honoured(未探活也打指定源, 不串扰到默认源);
+        # 已禁用指定源拒绝复活, 返回 None 让上层报失败
+        if preferred_exchange:
+            _cfg = self.config.get('exchanges', {}).get(preferred_exchange)
+            if _cfg and strict_bool(_cfg.get('enabled', False)):
+                return preferred_exchange
+            self.logger.error(f"指定交易所 {preferred_exchange} 未启用/无配置, 拒绝改道默认源")
+            return None
 
         # 获取可用的交易所列表
         available_exchanges = [
             name for name, config in self.config.get('exchanges', {}).items()
-            if config.get('enabled', False) and self._is_exchange_healthy(name)
+            if strict_bool(config.get('enabled', False)) and self._is_exchange_healthy(name)
         ]
 
         if not available_exchanges:
+            # 未探活的启用源可作 bootstrap 候选(取数结果会记健康);
+            # 全部已探活且不健康时返回 None, 禁止默认 binance 复活禁用/故障源
+            _unchecked = [n for n, c in self.config.get('exchanges', {}).items()
+                          if strict_bool(c.get('enabled', False))
+                          and not self._exchange_health.get(n, {}).get('last_check')]
+            if _unchecked:
+                return min(_unchecked, key=lambda x: self.config['exchanges'][x].get('priority', 999))
             self.logger.error("没有可用的交易所")
-            return 'binance'  # 默认返回binance
+            return None
 
         # 根据策略选择
         if strategy == 'priority':
@@ -323,7 +339,16 @@ class CryptoUniversalPlugin(HTTPAPIPluginTemplate):
     def _is_exchange_healthy(self, exchange: str) -> bool:
         """检查交易所是否健康"""
         health = self._exchange_health.get(exchange, {})
-        return health.get('available', False) and health.get('health_score', 0) > 0.3
+        if not (health.get('available', False) and health.get('health_score', 0) > 0.3): return False
+        _lc=health.get('last_check')
+        if _lc is None: return False
+        try:
+            from datetime import datetime as _dt
+            _age=(_dt.now()-_lc).total_seconds() if hasattr(_lc,'timestamp') else None
+            if _age is None:
+                import time as _t; _age=_t.time()-float(_lc)
+        except Exception: return False
+        return -60 <= _age <= 300
 
     def get_supported_asset_types(self) -> List[AssetType]:
         """获取支持的资产类型"""
@@ -350,27 +375,22 @@ class CryptoUniversalPlugin(HTTPAPIPluginTemplate):
         """
         try:
             if exchange:
+                _cfg = self.config.get('exchanges', {}).get(exchange)
+                if not _cfg or not strict_bool(_cfg.get('enabled', False)):
+                    self.last_error = f'exchange_not_enabled:{exchange}'
+                    return pd.DataFrame()
                 exchanges = [exchange]
             else:
                 exchanges = [
                     name for name, config in self.config['exchanges'].items()
-                    if config.get('enabled', False)
+                    if strict_bool(config.get('enabled', False))
                 ]
 
+            # 无逐交易所 symbols 真查询实现: 硬编码清单不得冒充各所活跃列表
+            self.last_error = 'symbol_list_not_implemented'
+            self.logger.error("交易对列表未接交易所API, 拒绝以硬编码清单冒充活跃列表")
+            return pd.DataFrame()
             all_symbols = []
-
-            for ex in exchanges:
-                # 这里需要调用各交易所的API获取交易对列表
-                # 简化处理，返回主要交易对
-                for symbol in self.major_symbols:
-                    all_symbols.append({
-                        'symbol': symbol,
-                        'exchange': ex,
-                        'base_asset': symbol[:3] if len(symbol) > 6 else symbol[:symbol.find('USDT')],
-                        'quote_asset': 'USDT',
-                        'status': 'active'
-                    })
-
             df = pd.DataFrame(all_symbols)
 
             # 去重
@@ -409,6 +429,9 @@ class CryptoUniversalPlugin(HTTPAPIPluginTemplate):
         """
         try:
             selected_exchange = self._select_exchange(symbol, exchange)
+            if selected_exchange is None:
+                self.last_error = 'no_available_exchange'
+                return pd.DataFrame()
             attempts = 0
             max_attempts = self.config.get('max_failover_attempts', 3)
 
@@ -421,18 +444,18 @@ class CryptoUniversalPlugin(HTTPAPIPluginTemplate):
                         selected_exchange, symbol, interval,
                         start_date, end_date, limit)
 
-                    # 更新健康状态
-                    self._update_exchange_health(selected_exchange, success=True)
-
                     if df is not None and not df.empty:
+                        self._update_exchange_health(selected_exchange, success=True)
                         return df
 
                     # 返回空数据也视为本次交易所不可用，尝试故障转移
                     self.logger.warning(f"从 {selected_exchange} 获取 {symbol} K线为空")
                     self._update_exchange_health(selected_exchange, success=False)
-                    if self.config.get('failover_enabled', True):
+                    if __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(self.config.get('failover_enabled', True), default=True):
                         attempts += 1
                         selected_exchange = self._select_exchange(symbol, None)
+                        if selected_exchange is None:
+                            break
                         self.logger.info(f"故障转移到 {selected_exchange}，尝试 {attempts}/{max_attempts}")
                     else:
                         break
@@ -442,9 +465,11 @@ class CryptoUniversalPlugin(HTTPAPIPluginTemplate):
                     self._update_exchange_health(selected_exchange, success=False)
 
                     # 尝试故障转移
-                    if self.config.get('failover_enabled', True):
+                    if __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(self.config.get('failover_enabled', True), default=True):
                         attempts += 1
                         selected_exchange = self._select_exchange(symbol, None)
+                        if selected_exchange is None:
+                            break
                         self.logger.info(f"故障转移到 {selected_exchange}，尝试 {attempts}/{max_attempts}")
                     else:
                         break
@@ -475,6 +500,9 @@ class CryptoUniversalPlugin(HTTPAPIPluginTemplate):
                 symbols = self.major_symbols
 
             selected_exchange = self._select_exchange(None, exchange)
+            if selected_exchange is None:
+                self.last_error = 'no_available_exchange'
+                return pd.DataFrame()
 
             # R275 扩展：真实价格获取（替代占位实现 price=0.0）
             self.logger.info(f"从 {selected_exchange} 获取实时价格")
@@ -596,6 +624,34 @@ class CryptoUniversalPlugin(HTTPAPIPluginTemplate):
             self._record_request(success=False)
             return None
 
+    @staticmethod
+    def _finalize_kline(df, start_date, end_date, limit):
+        """统一升序+区间裁剪+限量+覆盖披露:历史请求不拿区间外数据冒充。"""
+        if df is None or df.empty:
+            return df
+        df = df.sort_index()
+        if start_date is not None:
+            df = df[df.index >= pd.Timestamp(start_date)]
+        if end_date is not None:
+            df = df[df.index <= pd.Timestamp(end_date)]
+        partial = False
+        if start_date is not None and (df.empty or (df.index.min() - pd.Timestamp(start_date)).days > 2):
+            partial = True
+        if end_date is not None and (df.empty or (pd.Timestamp(end_date) - df.index.max()).days > 2):
+            partial = True
+        if limit and len(df) > int(limit):
+            df = df.tail(int(limit))
+            if start_date is not None:
+                partial = True  # 区间超限量被截断
+        df.attrs['partial'] = partial
+        df.attrs['coverage'] = {
+            'requested_start': str(start_date) if start_date else None,
+            'requested_end': str(end_date) if end_date else None,
+            'actual_start': str(df.index.min()) if len(df) else None,
+            'actual_end': str(df.index.max()) if len(df) else None,
+            'bars': int(len(df)), 'partial': partial}
+        return df
+
     def _fetch_kline_from_exchange(
         self, exchange: str, symbol: str, interval: str,
         start_date: Optional[datetime], end_date: Optional[datetime],
@@ -609,7 +665,12 @@ class CryptoUniversalPlugin(HTTPAPIPluginTemplate):
             return pd.DataFrame()
         endpoints = self.config.get('api_endpoints', {})
         iv_map = self._get_interval_mapping(exchange)
-        iv = iv_map.get(interval, iv_map.get('D', iv_map.get('1d')))
+        iv = iv_map.get(interval)
+        if iv is None:
+            self.logger.error(f"未知K线周期 {interval!r}({exchange}),拒绝静默降级日线")
+            _empty = pd.DataFrame()
+            _empty.attrs['error'] = f'unsupported_interval:{interval}'
+            return _empty
         sym = self._build_symbol(exchange, symbol)
 
         try:
@@ -630,7 +691,7 @@ class CryptoUniversalPlugin(HTTPAPIPluginTemplate):
                 for col in ['open', 'high', 'low', 'close', 'volume', 'quote_volume']:
                     df[col] = pd.to_numeric(df[col], errors='coerce')
                 df = df.set_index('datetime')
-                return df[['open', 'high', 'low', 'close', 'volume']]
+                return self._finalize_kline(df[['open', 'high', 'low', 'close', 'volume']], start_date, end_date, limit)
 
             elif exchange == 'okx':
                 params = {'instId': sym, 'bar': iv, 'limit': min(int(limit or 500), 300)}
@@ -649,7 +710,7 @@ class CryptoUniversalPlugin(HTTPAPIPluginTemplate):
                 for col in ['open', 'high', 'low', 'close', 'volume']:
                     df[col] = pd.to_numeric(df[col], errors='coerce')
                 df = df.set_index('datetime')
-                return df[['open', 'high', 'low', 'close', 'volume']]
+                return self._finalize_kline(df[['open', 'high', 'low', 'close', 'volume']], start_date, end_date, limit)
 
             elif exchange == 'coinbase':
                 params = {'granularity': int(iv)}
@@ -666,7 +727,7 @@ class CryptoUniversalPlugin(HTTPAPIPluginTemplate):
                 for col in ['open', 'high', 'low', 'close', 'volume']:
                     df[col] = pd.to_numeric(df[col], errors='coerce')
                 df = df.set_index('datetime')
-                return df[['open', 'high', 'low', 'close', 'volume']]
+                return self._finalize_kline(df[['open', 'high', 'low', 'close', 'volume']], start_date, end_date, limit)
 
             else:
                 self.logger.error(f"不支持的交易所: {exchange}")
@@ -718,8 +779,10 @@ class CryptoUniversalPlugin(HTTPAPIPluginTemplate):
 
         if success:
             health['success_count'] += 1
+            health['available'] = True
         else:
             health['failure_count'] += 1
+            health['available'] = False
 
         # 计算健康分数（简单的成功率）
         total = health['success_count'] + health['failure_count']

@@ -26,7 +26,7 @@ class AssetSearchWorker(QObject):
     """资产搜索工作线程"""
     
     # 信号定义
-    search_completed = pyqtSignal(list)  # 搜索完成信号，传递搜索结果
+    search_completed = pyqtSignal(object)  # (generation,search_text,asset_type,assets)
     error_occurred = pyqtSignal(str)     # 错误信号，传递错误信息
     
     def __init__(self, data_manager: UnifiedDataManager, asset_service: AssetService):
@@ -34,12 +34,17 @@ class AssetSearchWorker(QObject):
         self.data_manager = data_manager
         self.asset_service = asset_service
         self.is_searching = False
+        self._request_gen = 0
+        self._pending = None
         
     def search_assets(self, search_text: str, asset_type: AssetType) -> None:
-        """异步搜索资产"""
+        """异步搜索资产(忙时保留最新pending,旧结果代次作废)"""
+        self._request_gen += 1
+        _gen = self._request_gen
         if self.is_searching:
+            self._pending = (_gen, search_text, asset_type)
             return
-            
+
         self.is_searching = True
         logger.info(f"开始异步搜索资产: search_text={search_text}, asset_type={asset_type.value}")
         
@@ -61,7 +66,7 @@ class AssetSearchWorker(QObject):
                 
                 # 使用 QTimer 在主线程中发射信号
                 from PyQt5.QtCore import QCoreApplication
-                QCoreApplication.postEvent(self, pyqtEvent(0, assets))
+                QCoreApplication.postEvent(self, pyqtEvent(0, (_gen, search_text, asset_type.value, assets)))
             except Exception as e:
                 logger.error(f"资产搜索失败: {e}")
                 import traceback
@@ -69,6 +74,11 @@ class AssetSearchWorker(QObject):
                 QCoreApplication.postEvent(self, pyqtErrorEvent(0, str(e)))
             finally:
                 self.is_searching = False
+                if self._pending is not None:
+                    _pg, _pt, _pa = self._pending; self._pending = None
+                    # pending已是最新代次,直接续跑(不递增gen)
+                    self._request_gen = _pg - 1
+                    self.search_assets(_pt, _pa)
         
         # 自定义事件类，用于在主线程中处理搜索结果
         from PyQt5.QtCore import QEvent
@@ -133,12 +143,11 @@ class AssetSearchWorker(QObject):
                     logger.warning(f"DuckDB文件不存在: {db_path}")
                 else:
                     # 构建查询条件
-                    query_conditions = []
-                    query_conditions.append(f"asset_type = '{asset_type.value}'")
-                    
+                    query_conditions = ["asset_type = ?"]
+                    _params = [asset_type.value]
                     if search_text:
-                        search_condition = f"(symbol LIKE '%{search_text}%' OR name LIKE '%{search_text}%')"
-                        query_conditions.append(search_condition)
+                        query_conditions.append("(symbol LIKE ? OR name LIKE ?)")
+                        _like = f"%{search_text}%"; _params += [_like, _like]
                     
                     # 构建查询SQL
                     base_query = "SELECT symbol as code, name, market, industry, sector, asset_type, updated_at as update_time FROM asset_metadata"
@@ -158,7 +167,7 @@ class AssetSearchWorker(QObject):
                         
                         if 'asset_metadata' in table_names:
                             # 执行股票查询
-                            asset_df = conn.execute(query).df()
+                            asset_df = conn.execute(query, _params).df()
                             
                             if not asset_df.empty:
                                 # 转换为标准格式
@@ -461,9 +470,14 @@ class AssetSearchWorker(QObject):
         try:
             # 检查缓存
             cache_key = f"{asset_type.value}_all"
-            if cache_key in self.asset_cache:
-                self._display_search_results(self.asset_cache[cache_key])
-                return
+            _hit = self.asset_cache.get(cache_key)
+            if _hit:
+                import time as _t
+                _ts,_assets = _hit if isinstance(_hit,tuple) else (0,_hit)
+                from core.cache_freshness import is_fresh_ts as _fresh
+                if _fresh(_ts, 300):
+                    self._display_search_results(_assets); return
+                self.asset_cache.pop(cache_key,None)
             
             # 异步加载资产列表
             self.search_worker.search_assets("", asset_type)
@@ -497,16 +511,21 @@ class AssetSearchWorker(QObject):
         except Exception as e:
             logger.error(f"执行搜索失败: {e}")
     
-    @pyqtSlot(list)
-    def _on_search_completed(self, assets: List[Dict[str, Any]]) -> None:
-        """处理搜索完成"""
+    @pyqtSlot(object)
+    def _on_search_completed(self, payload) -> None:
+        """处理搜索完成(只认最新代次,按请求自带文本/类型入缓存)"""
         try:
-            logger.info(f"收到搜索完成信号，资产数量: {len(assets)}")
+            if isinstance(payload, tuple) and len(payload) == 4:
+                _gen, _text, _type, assets = payload
+                if _gen != getattr(self.search_worker, '_request_gen', _gen):
+                    return  # 旧查询结果丢弃,不冒充新查询
+            else:
+                _text, _type, assets = self.current_search_text, self.current_asset_type.value, payload
             self.search_results = assets
-            
-            # 缓存搜索结果
-            cache_key = f"{self.current_asset_type.value}_{self.current_search_text}"
-            self.asset_cache[cache_key] = assets
+            # 仅全量(_all)且非partial标记入缓存带TTL;搜索子集不冒充全量
+            if assets and not _text and not getattr(assets,'_partial',False):
+                import time as _t
+                self.asset_cache[f"{_type}_all"] = (_t.time(), assets)
             
             # 显示搜索结果
             logger.info(f"准备显示搜索结果，资产数量: {len(assets)}")
@@ -597,7 +616,7 @@ class AssetSearchWorker(QObject):
             # 如果搜索结果中没有，尝试从缓存中获取
             cache_key = f"{self.current_asset_type.value}_all"
             if cache_key in self.asset_cache:
-                for asset in self.asset_cache[cache_key]:
+                for asset in (self.asset_cache[cache_key][1] if isinstance(self.asset_cache[cache_key],tuple) else self.asset_cache[cache_key]):
                     if asset['display'] == self.selected_label.text():
                         return asset
             
@@ -624,7 +643,7 @@ class AssetSearchWorker(QObject):
             # 如果当前搜索结果中没有，尝试从缓存中加载
             cache_key = f"{self.current_asset_type.value}_all"
             if cache_key in self.asset_cache:
-                for asset in self.asset_cache[cache_key]:
+                for asset in (self.asset_cache[cache_key][1] if isinstance(self.asset_cache[cache_key],tuple) else self.asset_cache[cache_key]):
                     if asset['code'] == asset_code:
                         self.selected_label.setText(asset['display'])
                         self.asset_selected.emit(asset)

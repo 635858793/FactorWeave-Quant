@@ -96,7 +96,7 @@ class ProfessionalUISystem:
             theme: UI主题 ("dark" �?"light")
         """
         self.theme = UITheme.PROFESSIONAL_DARK if theme == "dark" else UITheme.PROFESSIONAL_LIGHT
-        self.data_queue = queue.Queue()
+        self.data_queue = queue.Queue(maxsize=10000)
         self.update_thread = None
         self.is_running = False
         # 纯Loguru架构，移除log_manager依赖
@@ -438,8 +438,8 @@ class ProfessionalUISystem:
                     unsafe_allow_html=True)
 
         if st.session_state.backtest_results:
-            latest_result = list(
-                st.session_state.backtest_results.values())[-1]
+            latest_result = st.session_state.backtest_results[
+                max(st.session_state.backtest_results.keys(), key=str)]
             risk_metrics = latest_result.get('risk_metrics', {})
 
             # 处理风险指标（可能是对象或字典）
@@ -450,42 +450,37 @@ class ProfessionalUISystem:
                 # 如果已经是字�?
                 metrics_dict = risk_metrics
 
-            # 收益指标
-            total_return = metrics_dict.get('total_return', 0)
-            annualized_return = metrics_dict.get('annualized_return', 0)
-
-            metric_class = "metric-success" if total_return >= 0 else "metric-error"
+            import math as _m
+            def _fmt(v, spec):
+                return format(v, spec) if isinstance(v,(int,float)) and not isinstance(v,bool) and _m.isfinite(v) else '--'
+            total_return = metrics_dict.get('total_return')
+            annualized_return = metrics_dict.get('annualized_return')
+            metric_class = "metric-success" if isinstance(total_return,(int,float)) and _m.isfinite(total_return) and total_return >= 0 else "metric-error"
             st.markdown(f'''
             <div class="metric-card {metric_class}">
                 <h4> 总收益率</h4>
-                <h2>{total_return:.2%}</h2>
-                <p>年化收益: {annualized_return:.2%}</p>
+                <h2>{_fmt(total_return, ".2%")}</h2>
+                <p>年化收益: {_fmt(annualized_return, ".2%")}</p>
             </div>
             ''', unsafe_allow_html=True)
-
-            # 风险指标
-            sharpe_ratio = metrics_dict.get('sharpe_ratio', 0)
-            max_drawdown = metrics_dict.get('max_drawdown', 0)
-
-            metric_class = "metric-success" if sharpe_ratio >= 1.0 else "metric-warning" if sharpe_ratio >= 0.5 else "metric-error"
+            sharpe_ratio = metrics_dict.get('sharpe_ratio')
+            max_drawdown = metrics_dict.get('max_drawdown')
+            metric_class = "metric-success" if isinstance(sharpe_ratio,(int,float)) and _m.isfinite(sharpe_ratio) and sharpe_ratio >= 1.0 else "metric-warning" if isinstance(sharpe_ratio,(int,float)) and _m.isfinite(sharpe_ratio) and sharpe_ratio >= 0.5 else "metric-error"
             st.markdown(f'''
             <div class="metric-card {metric_class}">
                 <h4> Sharpe比率</h4>
-                <h2>{sharpe_ratio:.3f}</h2>
-                <p>最大回撤: {max_drawdown:.2%}</p>
+                <h2>{_fmt(sharpe_ratio, ".3f")}</h2>
+                <p>最大回撤: {_fmt(max_drawdown, ".2%")}</p>
             </div>
             ''', unsafe_allow_html=True)
-
-            # 交易指标
-            win_rate = metrics_dict.get('win_rate', 0)
-            profit_factor = metrics_dict.get('profit_factor', 0)
-
-            metric_class = "metric-success" if win_rate >= 0.5 else "metric-warning" if win_rate >= 0.4 else "metric-error"
+            win_rate = metrics_dict.get('win_rate')
+            profit_factor = metrics_dict.get('profit_factor')
+            metric_class = "metric-success" if isinstance(win_rate,(int,float)) and _m.isfinite(win_rate) and win_rate >= 0.5 else "metric-warning" if isinstance(win_rate,(int,float)) and _m.isfinite(win_rate) and win_rate >= 0.4 else "metric-error"
             st.markdown(f'''
             <div class="metric-card {metric_class}">
                 <h4> 胜率</h4>
-                <h2>{win_rate:.2%}</h2>
-                <p>盈利因子: {profit_factor:.2f}</p>
+                <h2>{_fmt(win_rate, ".2%")}</h2>
+                <p>盈利因子: {_fmt(profit_factor, ".2f")}</p>
             </div>
             ''', unsafe_allow_html=True)
 
@@ -954,36 +949,43 @@ class ProfessionalUISystem:
         """获取当前预警信息"""
         alerts = []
 
-        if st.session_state.monitoring_data:
-            latest_data = st.session_state.monitoring_data[-1]
+        if not st.session_state.monitoring_data:
+            # 无数据=未评估,不得显示暂无预警冒充无风险
+            return [{'level': 'info', 'message': '监控数据未评估（暂无数据）',
+                     'timestamp': datetime.now()}]
+        latest_data = st.session_state.monitoring_data[-1]
+        _ts = latest_data.get('timestamp')
+        import math as _m
+        if _ts is None:
+            return [{'level': 'warning', 'message': '监控数据无时间戳,新鲜度未评估', 'timestamp': datetime.now()}]
+        try:
+            _age = (datetime.now() - _ts).total_seconds()
+        except Exception:
+            _age = None
+        if _age is None or _age < 0 or _age > 120:
+            return [{'level': 'warning', 'message': f'监控数据陈旧/时间异常(age={_age}),预警未评估', 'timestamp': _ts}]
 
-            # 检查回撤预警
-            drawdown = latest_data.get('current_drawdown', 0)
-            if drawdown > 0.1:  # 回撤超过10%
-                alerts.append({
-                    'level': 'critical' if drawdown > 0.2 else 'warning',
-                    'message': f'回撤过大: {drawdown:.2%}',
-                    'timestamp': datetime.now()
-                })
-
-            # 检查Sharpe比率预警
-            sharpe = latest_data.get('sharpe_ratio', 0)
-            if sharpe < 0:
-                alerts.append({
-                    'level': 'warning',
-                    'message': f'Sharpe比率为负: {sharpe:.3f}',
-                    'timestamp': datetime.now()
-                })
-
-            # 检查波动率预警
-            volatility = latest_data.get('volatility', 0)
-            if volatility > 0.3:  # 波动率超过30%
-                alerts.append({
-                    'level': 'warning',
-                    'message': f'波动率过高: {volatility:.2%}',
-                    'timestamp': datetime.now()
-                })
-
+        drawdown = latest_data.get('current_drawdown')
+        if isinstance(drawdown,(int,float)) and _m.isfinite(drawdown) and drawdown > 0.1:
+            alerts.append({
+                'level': 'critical' if drawdown > 0.2 else 'warning',
+                'message': f'回撤过大: {drawdown:.2%}',
+                'timestamp': _ts
+            })
+        sharpe = latest_data.get('sharpe_ratio')
+        if isinstance(sharpe,(int,float)) and _m.isfinite(sharpe) and sharpe < 0:
+            alerts.append({
+                'level': 'warning',
+                'message': f'Sharpe比率为负: {sharpe:.3f}',
+                'timestamp': _ts
+            })
+        volatility = latest_data.get('volatility')
+        if isinstance(volatility,(int,float)) and _m.isfinite(volatility) and volatility > 0.3:
+            alerts.append({
+                'level': 'warning',
+                'message': f'波动率过高: {volatility:.2%}',
+                'timestamp': _ts
+            })
         return alerts
 
     def _start_backtest(self, initial_capital: float, position_size: float,
@@ -997,12 +999,17 @@ class ProfessionalUISystem:
                 initial_capital, position_size, commission_pct,
                 professional_level, performance_level, monitoring_level)
 
-            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+            import uuid as _uuid
+            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f") + '_' + _uuid.uuid4().hex[:8]
             st.session_state.backtest_results[timestamp] = backtest_result
-
-            self._start_real_time_monitoring()
-
             if backtest_result.get('_error'):
+                st.session_state.monitor = None  # 失败不留旧monitor冒充本次
+            elif st.session_state.get('monitor') is not None:
+                self._start_real_time_monitoring()
+
+            if backtest_result.get('_monitor_error'):
+                st.warning(f"回测完成但实时监控未启动: {backtest_result.get('_monitor_error')}")
+            elif backtest_result.get('_error'):
                 st.warning(f"回测完成但存在问题: {backtest_result.get('_error')}")
             elif backtest_result.get('_warning'):
                 st.warning(backtest_result.get('_warning'))
@@ -1060,8 +1067,9 @@ class ProfessionalUISystem:
                     },
                     'trade_statistics': {
                         'total_trades': 0,
-                        'win_rate': 0.0,
-                        'profit_factor': 0.0
+                        'win_rate': None,
+                        'profit_factor': None,
+                        'assessed': False
                     },
                     '_warning': '无可用的回测数据，请先加载数据后重试'
                 }
@@ -1082,8 +1090,9 @@ class ProfessionalUISystem:
                     },
                     'trade_statistics': {
                         'total_trades': 0,
-                        'win_rate': 0.0,
-                        'profit_factor': 0.0
+                        'win_rate': None,
+                        'profit_factor': None,
+                        'assessed': False
                     },
                     '_warning': '数据缺少必需的signal或close列，请检查数据格式'
                 }
@@ -1099,10 +1108,11 @@ class ProfessionalUISystem:
                 commission_pct=commission_pct
             )
 
-            backtest_df = engine.results
+            backtest_df = engine.results.copy() if engine.results is not None else None
             if backtest_df is not None:
-                if 'signal' in backtest_df.columns and 'trades' not in backtest_df.columns:
-                    backtest_df['trades'] = backtest_df['signal']
+                if 'trades' not in backtest_df.columns:
+                    backtest_df['trades'] = np.nan  # 无真实成交记录未评估,不以signal冒充trades
+                    backtest_df.attrs['trades_assessed'] = False
             else:
                 backtest_df = pd.DataFrame()
 
@@ -1120,8 +1130,9 @@ class ProfessionalUISystem:
                 # unified-engine result made chart and metrics use different
                 # rules. Keep unified result; Ultra is perf benchmark only.
                 _ = opt_result
-                if 'signal' in backtest_df.columns and 'trades' not in backtest_df.columns:
-                    backtest_df['trades'] = backtest_df['signal']
+                if 'trades' not in backtest_df.columns:
+                    backtest_df['trades'] = np.nan
+                    backtest_df.attrs['trades_assessed'] = False
                 performance_metrics = {
                     'execution_time': perf_metrics.execution_time,
                     'memory_usage': perf_metrics.memory_usage,
@@ -1144,25 +1155,33 @@ class ProfessionalUISystem:
                 'profit_factor': risk_metrics.profit_factor
             }
 
+            _monitor_error = None
             try:
                 monitor = RealTimeBacktestMonitor(monitoring_level=mon_level)
-                monitor.start_monitoring(engine, data,
+                _started = monitor.start_monitoring(engine, data,
                                          initial_capital=initial_capital,
                                          position_size=position_size,
                                          commission_pct=commission_pct,
                                          signal_col=signal_col,
                                          price_col=price_col)
+                if _started is False:
+                    raise RuntimeError(getattr(monitor, 'last_start_error', None) or 'monitor_start_failed')
                 st.session_state.monitor = monitor
                 logger.info(f"RealTimeBacktestMonitor已启动，级别: {mon_level.value}")
             except Exception as e:
+                _monitor_error = str(e)
+                st.session_state.monitor = None
                 logger.warning(f"RealTimeBacktestMonitor启动失败: {e}")
 
-            return {
+            _result = {
                 'backtest_result': backtest_df,
                 'risk_metrics': risk_metrics,
                 'performance_metrics': performance_metrics,
                 'trade_statistics': trade_stats
             }
+            if _monitor_error:
+                _result['_monitor_error'] = _monitor_error
+            return _result
 
         except Exception as e:
             logger.error(f"运行回测失败: {e}")
@@ -1187,8 +1206,12 @@ class ProfessionalUISystem:
         """启动实时监控"""
         if self.is_running:
             return
-
-        self.is_running = True
+        if getattr(self, 'update_thread', None) is not None and self.update_thread.is_alive():
+            self.last_monitor_error = '旧监控线程未确认停止,拒绝双开'
+            return
+        if st.session_state.get('monitor') is None:
+            self.last_monitor_error = '无monitor,实时监控未启动'
+            return
 
         def monitoring_loop():
             """监控循环"""
@@ -1197,7 +1220,9 @@ class ProfessionalUISystem:
                     monitor = st.session_state.get('monitor')
                     if monitor is not None and monitor.is_monitoring:
                         latest_metrics = monitor.get_latest_metrics()
-                        if latest_metrics is not None:
+                        _last_ts = (st.session_state.monitoring_data[-1].get('timestamp')
+                                    if st.session_state.monitoring_data else None)
+                        if latest_metrics is not None and latest_metrics.timestamp != _last_ts:
                             monitoring_data = {
                                 'timestamp': latest_metrics.timestamp,
                                 'current_return': latest_metrics.current_return,
@@ -1219,26 +1244,48 @@ class ProfessionalUISystem:
 
                 except Exception as e:
                     logger.error(f"监控循环异常: {e}")
+                    self.is_running = False
+                    self.last_monitor_error = str(e)
                     break
 
         self.update_thread = threading.Thread(
             target=monitoring_loop, daemon=True)
-        self.update_thread.start()
+        try:
+            self.is_running = True
+            self.update_thread.start()
+            if not self.update_thread.is_alive():
+                self.is_running = False
+                raise RuntimeError('监控线程启动后立即退出')
+        except Exception as e:
+            self.is_running = False
+            self.last_monitor_error = str(e)
+            raise
 
     def _stop_monitoring(self):
-        """停止监控"""
+        """停止监控; 未确认停止保留引用并标停止中,不报已停止"""
         self.is_running = False
+        _ok = True
         if self.update_thread and self.update_thread.is_alive():
             self.update_thread.join(timeout=1)
+            if self.update_thread.is_alive():
+                _ok = False
+                logger.warning("监控线程未在超时内退出(停止中)")
 
         monitor = st.session_state.get('monitor')
         if monitor is not None and monitor.is_monitoring:
             try:
-                monitor.stop_monitoring()
-                logger.info("RealTimeBacktestMonitor已停止")
+                if monitor.stop_monitoring() is False:
+                    _ok = False
+                    logger.warning("RealTimeBacktestMonitor停止未确认(停止中)")
+                else:
+                    logger.info("RealTimeBacktestMonitor已停止")
             except Exception as e:
+                _ok = False
                 logger.warning(f"停止RealTimeBacktestMonitor失败: {e}")
-            st.session_state.monitor = None
+            if _ok:
+                st.session_state.monitor = None
+        self.monitor_stopping = not _ok
+        return _ok
 
     def run(self):
         """运行UI系统"""

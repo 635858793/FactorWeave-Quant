@@ -7,6 +7,7 @@ Exorde 情绪数据源插件
 """
 
 import requests
+import math
 import os
 import numpy as np
 from datetime import datetime, timedelta
@@ -505,7 +506,7 @@ class ExordeSentimentPlugin(BaseSentimentPlugin, ConfigurablePlugin):
         else:
             return None  # 权重为零无有效数据,不补中性
 
-        return max(0.0, min(100.0, round(composite_score, 2)))
+        return max(0.0, min(100.0, round(composite_score, 2))) if math.isfinite(composite_score) else None
 
 # 插件工厂函数
 def create_exorde_sentiment_plugin() -> ExordeSentimentPlugin:

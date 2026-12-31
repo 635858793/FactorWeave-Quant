@@ -3,6 +3,7 @@
 
 """
 from core.services.unified_data_manager import get_unified_data_manager
+from core.cache_freshness import is_fresh_dt
 数据缺失智能管理器
 负责检测数据缺失、分析原因、提供解决方案
 """
@@ -121,20 +122,24 @@ class DataMissingManager:
             asset_type = self.asset_identifier.identify_asset_type(symbol) if self.asset_identifier else AssetType.STOCK_A
 
             # 生成缓存键
-            cache_key = f"{symbol}_{asset_type.value}_{data_type.value}"
+            _dr = ""
+            if date_range:
+                _dr = f"_{date_range[0]}_{date_range[1]}"
+            cache_key = f"{symbol}_{asset_type.value}_{data_type.value}{_dr}"
 
             # 检查缓存
             if cache_key in self.availability_cache:
                 cached_info = self.availability_cache[cache_key]
                 # 如果缓存未过期（5分钟内），直接返回
-                if (datetime.now() - cached_info.last_check).total_seconds() < 300:
+                if is_fresh_dt(cached_info.last_check, 300):
                     return cached_info
 
             # 执行实际检查
             availability_info = self._perform_availability_check(symbol, asset_type, data_type, date_range)
 
-            # 更新缓存
-            self.availability_cache[cache_key] = availability_info
+            # 仅正结果入缓存;missing/partial/error不缓存防毒化与回调吞没
+            if availability_info.status in (DataAvailabilityStatus.AVAILABLE, DataAvailabilityStatus.OUTDATED):
+                self.availability_cache[cache_key] = availability_info
 
             # 如果数据缺失，触发回调
             if availability_info.status in [DataAvailabilityStatus.MISSING, DataAvailabilityStatus.PARTIAL]:
@@ -220,35 +225,28 @@ class DataMissingManager:
 
     def _check_data_range(self, symbol: str, asset_type: AssetType, data_type: DataType,
                           date_range: Optional[Tuple[datetime, datetime]]) -> Tuple[Optional[Tuple[datetime, datetime]], List[Tuple[datetime, datetime]]]:
-        """检查数据范围"""
-        try:
-            # 这里应该查询实际的数据库
-            # 为了演示，返回模拟结果
-
-            # 模拟：假设有部分数据
-            if symbol.startswith("00"):  # 深圳股票
-                available_start = datetime.now() - timedelta(days=30)
-                available_end = datetime.now() - timedelta(days=1)
-                available_range = (available_start, available_end)
-
-                # 如果请求的范围更大，计算缺失范围
-                missing_ranges = []
-                if date_range:
-                    req_start, req_end = date_range
-                    if req_start < available_start:
-                        missing_ranges.append((req_start, available_start))
-                    if req_end > available_end:
-                        missing_ranges.append((available_end, req_end))
-
-                return available_range, missing_ranges
-            else:
-                # 模拟：数据完全缺失
-                return None, [(datetime.now() - timedelta(days=365), datetime.now())]
-
-        except Exception as e:
-            if logger:
-                logger.error(f"检查数据范围失败: {e}")
-            return None, []
+        """真实查询DB覆盖范围;非K线类型无真实检查路径则抛错,不模拟判定"""
+        if data_type not in (DataType.HISTORICAL_KLINE,):
+            raise ValueError(f"数据可用性检查未接入类型: {data_type}")
+        df = self.db_manager.load_kline_data(symbol, asset_type)
+        if df is None or len(df) == 0:
+            req = date_range or (datetime.now() - timedelta(days=365), datetime.now())
+            return None, [req]
+        col = 'timestamp' if 'timestamp' in df.columns else ('date' if 'date' in df.columns else None)
+        if col is None:
+            raise ValueError("K线数据缺时间列,无法判定覆盖")
+        import pandas as _pd
+        ts = _pd.to_datetime(df[col], errors='coerce').dropna()
+        if ts.empty:
+            raise ValueError("K线时间列全部无效,无法判定覆盖")
+        avail = (ts.min().to_pydatetime(), ts.max().to_pydatetime())
+        missing = []
+        if date_range:
+            if date_range[0] < avail[0]:
+                missing.append((date_range[0], avail[0]))
+            if date_range[1] > avail[1]:
+                missing.append((avail[1], date_range[1]))
+        return avail, missing
 
     def _get_suggested_plugins(self, asset_type: AssetType, data_type: DataType) -> List[str]:
         """获取建议的插件"""
@@ -483,16 +481,17 @@ class DataMissingManager:
         except Exception as e:
             if logger:
                 logger.error(f"关闭数据缺失管理器失败: {e}")
+            raise
 
     # ========================================================================
     # R237 HVD-237-B-005: 4 链 dispose 治理 (R78 铁律)
     # 业务影响: 2-3 业务方 (smart_data_missing_widget, data_management_widget, smart_data_integration)
     # 业务资源: availability_cache / download_tasks / executor / callbacks
     # ========================================================================
-    def dispose(self) -> None:
+    def dispose(self) -> bool:
         """R237 HVD-237-B-005: 4 链 dispose 入口 (R78 铁律 #6 幂等短路)"""
         if getattr(self, '_disposed', False):
-            return
+            return True
         try:
             self.shutdown()
             self.close()
@@ -503,8 +502,9 @@ class DataMissingManager:
                     f"DataMissingManager.dispose 异常: {e}",
                     exc_info=True,
                 )
-        finally:
-            self._disposed = True
+            return False
+        self._disposed = True
+        return True
 
     def shutdown(self) -> None:
         """R237 HVD-237-B-005: shutdown - 业务数据清空 (availability_cache / download_tasks)"""
@@ -521,6 +521,7 @@ class DataMissingManager:
                     f"DataMissingManager.shutdown 异常: {e}",
                     exc_info=True,
                 )
+            raise
 
     def cleanup(self) -> None:
         """R237 HVD-237-B-005: cleanup - 回调列表清空 + 子组件引用置 None"""
@@ -543,6 +544,7 @@ class DataMissingManager:
                     f"DataMissingManager.cleanup 异常: {e}",
                     exc_info=True,
                 )
+            raise
 
 # 全局实例
 _data_missing_manager = None

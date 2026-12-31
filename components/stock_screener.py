@@ -2033,7 +2033,14 @@ class StockScreenerWidget(BaseAnalysisPanel):
                 # in-sample选择,得分非OOS证据
                 _valid = _fwd.notna()
                 y = (_fwd[_valid] > 0).astype(int)
-                selected, _ = enhanced_feature_selection(_num[_valid], y)
+                try:
+                    selected, _imp = enhanced_feature_selection(_num[_valid], y)
+                except Exception as _e:
+                    QMessageBox.warning(self, "特征选择失败", f"增强型特征选择失败,未执行选股: {_e}")
+                    return
+                if _imp is None:
+                    QMessageBox.warning(self, "特征选择失败", "特征重要性未评估,未执行选股")
+                    return
                 selected = [_num.columns[i] for i in selected
                             if _num.columns[i] != 'code']
             else:

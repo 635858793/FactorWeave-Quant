@@ -311,11 +311,16 @@ class DatabaseWriterThread(threading.Thread):
 
                 self.join(timeout=5.0)
 
-                self._flush_merge_buffer()
-                logger.debug(f"DatabaseWriterThread已停止，buffer已刷新")
+                if self.is_alive():
+                    # 线程仍活时并发flush与writer竞态:不刷,残留计数报未干净停止
+                    logger.warning("DatabaseWriterThread停止未确认,跳过并发flush")
+                else:
+                    self._flush_merge_buffer()
+                    logger.debug(f"DatabaseWriterThread已停止，buffer已刷新")
             except Exception as e:
                 logger.error(f"停止写入线程失败: {e}")
-                self._flush_merge_buffer()
+                if not self.is_alive():
+                    self._flush_merge_buffer()
         with self._merge_lock:
             _residual = sum(len(d) for v in self._merge_buffer.values() for d in v)
         # 队列未消费任务行数也是残留:超时未排空不得报干净停止

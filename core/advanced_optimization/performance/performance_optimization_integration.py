@@ -353,11 +353,13 @@ class PerformanceOptimizer:
     
     def get_current_parameters(self) -> RenderParameters:
         """获取当前渲染参数"""
-        return self.current_parameters
+        return __import__('copy').deepcopy(self.current_parameters)
     
     def get_adjustment_history(self, limit: int = 10) -> List[OptimizationFeedback]:
         """获取调整历史"""
-        return self.adjustment_history[-limit:] if limit > 0 else self.adjustment_history
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
+            return []
+        return __import__('copy').deepcopy(self.adjustment_history[-limit:])
     
     def get_optimization_stats(self) -> Dict[str, Any]:
         """获取优化统计"""

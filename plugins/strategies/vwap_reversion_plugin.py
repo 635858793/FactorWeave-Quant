@@ -111,7 +111,7 @@ class VWAPReversionPlugin(IStrategyPlugin):
     
     def get_strategy_info(self) -> StrategyInfo:
         """获取策略信息"""
-        return self._strategy_info
+        return __import__('copy').deepcopy(self._strategy_info)
     
     def initialize_strategy(self, context: StrategyContext, parameters: Dict[str, Any]) -> bool:
         """初始化策略"""
@@ -136,6 +136,7 @@ class VWAPReversionPlugin(IStrategyPlugin):
     
     def generate_signals(self, market_data: Union[StandardMarketData, pd.DataFrame], context: StrategyContext) -> List[Signal]:
         """生成交易信号"""
+        self.last_signal_error = None
         try:
             signals = []
             
@@ -153,6 +154,7 @@ class VWAPReversionPlugin(IStrategyPlugin):
             required_cols = ['vwap', 'close', 'turnover_rate']
             missing_cols = [col for col in required_cols if col not in df.columns]
             if missing_cols:
+                self.last_signal_error = f'missing_columns:{missing_cols}'
                 logger.error(f"数据缺少必需列: {missing_cols}, 股票: {symbol}")
                 return signals
             
@@ -164,8 +166,10 @@ class VWAPReversionPlugin(IStrategyPlugin):
             
             # 检查VWAP稳定性（跳过前20个数据点）
             vwap_stability_period = 20
-            if len(df) < vwap_stability_period:
+            if len(df) <= vwap_stability_period:
+                self.last_signal_error = 'insufficient_data'
                 logger.warning(f"数据长度不足 {vwap_stability_period} 个周期，VWAP可能不稳定: {len(df)}")
+                return signals
             
             # 计算偏离度
             df['vwap_deviation'] = (df['close'] - df['vwap']) / df['vwap']
@@ -185,6 +189,9 @@ class VWAPReversionPlugin(IStrategyPlugin):
 
             n = len(df)
             signals = []
+            if not np.isfinite(np.asarray(d_vals[vwap_stability_period:], dtype=float)).any():
+                self.last_signal_error = 'non_finite_deviation'
+                return signals
             buy_count = sell_count = hold_count = 0
 
             for i in range(vwap_stability_period, n):
@@ -258,21 +265,29 @@ class VWAPReversionPlugin(IStrategyPlugin):
             
             return signals
         except Exception as e:
+            self.last_signal_error = str(e)
             logger.error(f"生成信号失败: {e}")
             return []
     
     def execute_trade(self, signal: Signal, context: StrategyContext) -> TradeResult:
         """执行交易"""
         try:
-            # 创建交易结果
+            # 数量按资金10%整手算,买不起一手拒绝成交不强凑100股
+            import math as _m
+            if not (_m.isfinite(signal.price) and signal.price > 0):
+                raise ValueError(f"信号价格非法: {signal.price!r}")
+            _alloc = getattr(context, 'initial_capital', 0) or 0
+            quantity = int(_alloc * 0.1 / signal.price // 100) * 100
+            if quantity < 100:
+                raise ValueError(f"资金不足一手: alloc={_alloc} price={signal.price}")
             trade_result = TradeResult(
                 trade_id=f"trade_{datetime.now().timestamp()}_{signal.symbol}",
                 symbol=signal.symbol,
                 action=TradeAction.OPEN_LONG if signal.signal_type == SignalType.BUY else TradeAction.CLOSE_LONG,
-                quantity=100,  # 简化处理，实际应根据资金和风险计算
+                quantity=quantity,
                 price=signal.price,
                 timestamp=signal.timestamp,
-                commission=signal.price * 100 * context.commission_rate,
+                commission=signal.price * quantity * context.commission_rate,
                 status=TradeStatus.SIMULATED,
                 metadata={
                     'signal_strength': signal.strength,
@@ -299,79 +314,105 @@ class VWAPReversionPlugin(IStrategyPlugin):
             )
     
     def update_position(self, trade_result: TradeResult, context: StrategyContext) -> Position:
-        """更新持仓"""
-        try:
-            symbol = trade_result.symbol
-            
-            # 创建或更新持仓
-            if symbol not in self._positions:
-                self._positions[symbol] = {
-                    'quantity': 0,
-                    'avg_price': 0.0,
-                    'current_price': trade_result.price
-                }
-            
-            position_data = self._positions[symbol]
-            
-            if trade_result.action == TradeAction.OPEN_LONG:
-                # 开仓
-                total_cost = position_data['avg_price'] * position_data['quantity'] + trade_result.price * trade_result.quantity
-                total_quantity = position_data['quantity'] + trade_result.quantity
-                position_data['avg_price'] = total_cost / total_quantity if total_quantity > 0 else 0.0
-                position_data['quantity'] = total_quantity
-            elif trade_result.action == TradeAction.CLOSE_LONG:
-                # 平仓
-                position_data['quantity'] = max(0, position_data['quantity'] - trade_result.quantity)
-                if position_data['quantity'] == 0:
-                    position_data['avg_price'] = 0.0
-            
-            position_data['current_price'] = trade_result.price
-            
-            # 计算持仓信息
-            market_value = position_data['quantity'] * position_data['current_price']
-            unrealized_pnl = position_data['quantity'] * (position_data['current_price'] - position_data['avg_price'])
-            
-            # 创建持仓对象
-            position = Position(
-                symbol=symbol,
-                quantity=position_data['quantity'],
-                avg_price=position_data['avg_price'],
-                current_price=position_data['current_price'],
-                market_value=market_value,
-                unrealized_pnl=unrealized_pnl,
-                realized_pnl=0.0,  # 简化处理，实际应累加已平仓盈亏
-                timestamp=trade_result.timestamp
-            )
-            
-            logger.info(f"更新持仓成功: {symbol}, 持仓数量: {position.quantity}")
-            return position
-        except Exception as e:
-            logger.error(f"更新持仓失败: {e}")
-            raise
-    
+        """真实持仓簿:带符号数量,超平/不支持动作抛错,已实现盈亏累计"""
+        book = getattr(self, '_positions', None)
+        if book is None:
+            book = self._positions = {}
+        symbol = trade_result.symbol
+        qty = trade_result.quantity
+        if isinstance(qty, bool) or not isinstance(qty, (int, float)) or qty <= 0:
+            raise ValueError(f"成交数量非法: {qty!r}")
+        price = trade_result.price
+        if isinstance(price, bool) or not isinstance(price, (int, float)) or price <= 0:
+            raise ValueError(f"成交价格非法: {price!r}")
+        pos = book.setdefault(symbol, {'quantity': 0.0, 'avg_price': 0.0, 'current_price': price, 'realized_pnl': 0.0})
+        cur = pos['quantity']
+        act = trade_result.action
+        if act == TradeAction.OPEN_LONG:
+            if cur < 0:
+                raise ValueError("空头持仓下开多须先平空,拒绝静默反手")
+            pos['avg_price'] = (pos['avg_price'] * cur + price * qty) / (cur + qty)
+            pos['quantity'] = cur + qty
+        elif act == TradeAction.OPEN_SHORT:
+            if cur > 0:
+                raise ValueError("多头持仓下开空须先平多,拒绝静默反手")
+            pos['avg_price'] = (pos['avg_price'] * (-cur) + price * qty) / ((-cur) + qty)
+            pos['quantity'] = cur - qty
+        elif act == TradeAction.CLOSE_LONG:
+            if cur <= 0 or qty > cur:
+                raise ValueError(f"平多超持仓: 持仓{cur} 平{qty}")
+            pos['realized_pnl'] += (price - pos['avg_price']) * qty
+            pos['quantity'] = cur - qty
+            if pos['quantity'] == 0:
+                pos['avg_price'] = 0.0
+        elif act == TradeAction.CLOSE_SHORT:
+            if cur >= 0 or qty > -cur:
+                raise ValueError(f"平空超持仓: 持仓{cur} 平{qty}")
+            pos['realized_pnl'] += (pos['avg_price'] - price) * qty
+            pos['quantity'] = cur + qty
+            if pos['quantity'] == 0:
+                pos['avg_price'] = 0.0
+        else:
+            raise ValueError(f"不支持的持仓动作: {act!r},拒绝静默吞单")
+        pos['current_price'] = price
+        q = pos['quantity']
+        return Position(
+            symbol=symbol, quantity=q, avg_price=pos['avg_price'],
+            current_price=price, market_value=q * price,
+            unrealized_pnl=q * (price - pos['avg_price']) if q else 0.0,
+            realized_pnl=pos['realized_pnl'], timestamp=trade_result.timestamp,
+            metadata={'assessed': True})
+
     def calculate_performance(self, context: StrategyContext) -> TradingPerformanceMetrics:
-        """计算策略性能"""
-        try:
-            # 简化处理，实际应基于交易结果和持仓计算
-            return TradingPerformanceMetrics(
-                total_return=0.0,
-                annual_return=0.0,
-                sharpe_ratio=None,
-                max_drawdown=None,
-                win_rate=0.0,
-                profit_factor=0.0,
-                total_trades=len(self._trade_results),
-                winning_trades=0,
-                losing_trades=0,
-                avg_win=0.0,
-                avg_loss=0.0,
-                start_date=context.start_date,
-                end_date=context.end_date
-            )
-        except Exception as e:
-            logger.error(f"计算性能指标失败: {e}")
-            raise
-    
+        """按标的FIFO开平配对真算;无配对/无净值曲线指标未评估None,不编造全零"""
+        trades = list(self._trade_results or [])
+        from collections import defaultdict, deque
+        queues = defaultdict(deque)
+        profits = []
+        for tr in trades:
+            act = getattr(tr, 'action', None)
+            sym = getattr(tr, 'symbol', None)
+            qty = getattr(tr, 'quantity', 0) or 0
+            price = getattr(tr, 'price', 0) or 0
+            if act in (TradeAction.OPEN_LONG, TradeAction.OPEN_SHORT):
+                queues[(sym, act)].append([qty, price])
+            elif act in (TradeAction.CLOSE_LONG, TradeAction.CLOSE_SHORT):
+                open_act = TradeAction.OPEN_LONG if act == TradeAction.CLOSE_LONG else TradeAction.OPEN_SHORT
+                q = queues[(sym, open_act)]
+                remaining = qty
+                while remaining > 0 and q:
+                    lot = q[0]
+                    take = min(remaining, lot[0])
+                    if act == TradeAction.CLOSE_LONG:
+                        profits.append((price - lot[1]) * take)
+                    else:
+                        profits.append((lot[1] - price) * take)
+                    lot[0] -= take; remaining -= take
+                    if lot[0] <= 0:
+                        q.popleft()
+                if remaining > 0:
+                    raise ValueError(f"平仓无对应开仓配对: {sym} 超{remaining}")
+            else:
+                raise ValueError(f"未知交易动作: {act!r}")
+        wins = [p for p in profits if p > 0]
+        losses = [p for p in profits if p < 0]
+        flats = [p for p in profits if p == 0]
+        capital = getattr(context, 'initial_capital', None)
+        assessed = bool(profits)
+        return TradingPerformanceMetrics(
+            total_return=(sum(profits) / capital) if (assessed and capital) else None,
+            annual_return=None, sharpe_ratio=None, max_drawdown=None,
+            win_rate=(len(wins) / len(profits)) if assessed else None,
+            profit_factor=(sum(wins) / abs(sum(losses))) if losses else None,
+            total_trades=len(profits), winning_trades=len(wins),
+            losing_trades=len(losses),
+            avg_win=(sum(wins) / len(wins)) if wins else None,
+            avg_loss=(sum(losses) / len(losses)) if losses else None,
+            start_date=context.start_date, end_date=context.end_date,
+            metadata={'assessed': assessed, 'pairing': 'fifo_per_symbol',
+                      'recorded_trades': len(trades), 'flat_trades': len(flats),
+                      'realized_pnl': sum(profits) if assessed else None})
+
     def cleanup(self) -> None:
         """清理资源"""
         self._parameters = {}
@@ -391,17 +432,17 @@ class VWAPReversionPlugin(IStrategyPlugin):
             # 自定义验证逻辑
             if 'deviation_threshold' in parameters:
                 value = parameters['deviation_threshold']
-                if not isinstance(value, (int, float)) or value <= 0 or value > 0.1:
+                if isinstance(value, bool) or not isinstance(value, (int, float)) or value != value or abs(value) == float('inf') or value <= 0 or value > 0.1:
                     return False, "deviation_threshold必须是0-0.1之间的正数"
             
             if 'hold_period' in parameters:
                 value = parameters['hold_period']
-                if not isinstance(value, int) or value < 1 or value > 20:
+                if isinstance(value, bool) or not isinstance(value, int) or value < 1 or value > 20:
                     return False, "hold_period必须是1-20之间的整数"
             
             if 'min_turnover_rate' in parameters:
                 value = parameters['min_turnover_rate']
-                if not isinstance(value, (int, float)) or value < 0.1 or value > 10.0:
+                if isinstance(value, bool) or not isinstance(value, (int, float)) or value != value or abs(value) == float('inf') or value < 0.1 or value > 10.0:
                     return False, "min_turnover_rate必须是0.1-10.0之间的正数"
             
             return True, "参数验证通过"

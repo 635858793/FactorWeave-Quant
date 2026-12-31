@@ -19,6 +19,7 @@ class ExecutionBenchmarks:
 
     def calculate_twap(self, kdata: pd.DataFrame, start_time: datetime,
                        end_time: datetime) -> Optional[float]:
+        self.last_twap_degraded = None; self.last_twap_coverage = None
         """
         计算时间加权平均价格 (TWAP)
 
@@ -61,8 +62,11 @@ class ExecutionBenchmarks:
                 self.logger.warning("K线数据缺少价格字段")
                 return None
 
+            _total_bars = len(filtered_data)
             typical_prices = typical_prices[np.isfinite(typical_prices) & (typical_prices > 0)]
-            if typical_prices.empty:
+            self.last_twap_coverage = len(typical_prices)/_total_bars if _total_bars else 0.0
+            if typical_prices.empty or self.last_twap_coverage < 0.5:
+                self.last_twap_degraded = 'insufficient_coverage'
                 return None
             # 计算时间权重（假设每个K线时间段相等）
             twap = typical_prices.mean()
@@ -76,6 +80,7 @@ class ExecutionBenchmarks:
 
     def calculate_vwap(self, kdata: pd.DataFrame, start_time: datetime,
                        end_time: datetime) -> Optional[float]:
+        self.last_vwap_degraded = None; self.last_vwap_coverage = None
         """
         计算成交量加权平均价格 (VWAP)
 
@@ -111,8 +116,9 @@ class ExecutionBenchmarks:
 
             # 检查必要字段
             if 'volume' not in filtered_data.columns:
-                self.logger.warning("K线数据缺少成交量字段，使用TWAP替代")
-                return self.calculate_twap(kdata, start_time, end_time)
+                self.logger.warning("K线数据缺少成交量字段,VWAP未评估不以TWAP冒充")
+                self.last_vwap_degraded = 'missing_volume'
+                return None
 
             # 计算典型价格
             if all(col in filtered_data.columns for col in ['high', 'low', 'close']):
@@ -129,9 +135,16 @@ class ExecutionBenchmarks:
             # 过滤零成交量的数据
             valid_mask = (volumes > 0) & np.isfinite(volumes) & np.isfinite(typical_prices) & (typical_prices > 0)
             if not valid_mask.any():
-                self.logger.warning("所有数据成交量为零，使用TWAP替代")
-                return self.calculate_twap(kdata, start_time, end_time)
+                self.logger.warning("所有数据成交量为零,VWAP未评估不以TWAP冒充")
+                self.last_vwap_degraded = 'zero_volume'
+                return None
 
+            _pos_vol=volumes[(volumes>0)&np.isfinite(volumes)]
+            self.last_vwap_coverage = float(volumes[valid_mask].sum()/_pos_vol.sum()) if len(_pos_vol) and _pos_vol.sum()>0 else 0.0
+            self.last_vwap_bar_coverage = float(valid_mask.sum())/len(filtered_data) if len(filtered_data) else 0.0
+            if self.last_vwap_coverage < 0.5:
+                self.last_vwap_degraded = 'insufficient_coverage'
+                return None
             valid_prices = typical_prices[valid_mask]
             valid_volumes = volumes[valid_mask]
 
@@ -191,6 +204,7 @@ class ExecutionBenchmarks:
         """
         try:
             if not decision_price or not np.isfinite(decision_price) or decision_price <= 0 or not shares \
+                    or isinstance(shares, bool) or not np.isfinite(shares) or shares <= 0 \
                     or not np.isfinite(execution_price) or execution_price <= 0:
                 return {
                     'implementation_shortfall': None,
@@ -243,6 +257,8 @@ class ExecutionBenchmarks:
         """
         try:
             if not pre_trade_price or not np.isfinite(pre_trade_price) or pre_trade_price <= 0 or not avg_daily_volume \
+                    or isinstance(trade_volume, bool) or not np.isfinite(trade_volume) or trade_volume < 0 \
+                    or isinstance(avg_daily_volume, bool) or not np.isfinite(avg_daily_volume) or avg_daily_volume <= 0 \
                     or not np.isfinite(post_trade_price) or post_trade_price <= 0:
                 return {
                     'market_impact': None,
@@ -316,9 +332,20 @@ class ExecutionBenchmarks:
             twap = self.calculate_twap(kdata, start_time, end_time)
             vwap = self.calculate_vwap(kdata, start_time, end_time)
 
-            # 获取开高低收价格
-            first_row = kdata.iloc[0] if len(kdata) > 0 else None
-            last_row = kdata.iloc[-1] if len(kdata) > 0 else None
+            # 获取开高低收价格:与TWAP/VWAP同一时间窗,窗口外价格不污染基准
+            _win = kdata
+            for _tc in ('datetime','date','timestamp','time'):
+                if _tc in kdata.columns:
+                    _times = pd.to_datetime(kdata[_tc], errors='coerce')
+                    _win = kdata[(_times >= pd.Timestamp(start_time)) & (_times <= pd.Timestamp(end_time))].copy()
+                    _win = _win.assign(_t=_times[(_times >= pd.Timestamp(start_time)) & (_times <= pd.Timestamp(end_time))]).sort_values('_t')
+                    break
+            if _win is kdata and isinstance(kdata.index, pd.DatetimeIndex):
+                _win = kdata[(kdata.index >= pd.Timestamp(start_time)) & (kdata.index <= pd.Timestamp(end_time))].sort_index()
+            elif _win is kdata:
+                _win = kdata.iloc[0:0]  # 无时间轴不得拿全表冒充窗口基准
+            first_row = _win.iloc[0] if len(_win) > 0 else None
+            last_row = _win.iloc[-1] if len(_win) > 0 else None
 
             def _pos(v):
                 try:
@@ -328,8 +355,8 @@ class ExecutionBenchmarks:
                 return v if np.isfinite(v) and v > 0 else None
             open_price = _pos(first_row['open']) if first_row is not None and 'open' in first_row else None
             close_price = _pos(last_row['close']) if last_row is not None and 'close' in last_row else None
-            high_price = _pos(kdata['high'].max()) if 'high' in kdata.columns else None
-            low_price = _pos(kdata['low'].min()) if 'low' in kdata.columns else None
+            high_price = _pos(_win['high'].max()) if 'high' in _win.columns and len(_win) else None
+            low_price = _pos(_win['low'].min()) if 'low' in _win.columns and len(_win) else None
 
             result = {
                 'twap': twap,

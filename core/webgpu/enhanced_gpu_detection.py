@@ -21,6 +21,7 @@ from dataclasses import dataclass
 from enum import Enum
 from loguru import logger
 import json
+from core.cache_freshness import is_fresh_ts
 
 class PowerPreference(Enum):
     """GPU功耗偏好设置"""
@@ -692,7 +693,7 @@ class GPULoadBalancer:
             # 计算最近1分钟的平均负载
             history = self.load_history.get(gpu_id, [])
             if history:
-                recent_loads = [load for load, timestamp in history if time.time() - timestamp < 60]
+                recent_loads = [load for load, timestamp in history if is_fresh_ts(timestamp, 60)]
                 if recent_loads:
                     current_loads[gpu_id] = sum(recent_loads) / len(recent_loads)
                 else:

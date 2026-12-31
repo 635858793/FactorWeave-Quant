@@ -371,7 +371,8 @@ class UnifiedServiceContainer(ServiceContainer):
             report["status_summary"] = status_counts
             return report
 
-    def shutdown_all_services(self) -> None:
+    def shutdown_all_services(self) -> bool:
+        # 返回是否全部释放成功; 失败服务保留实例可重试,不报全完成
         """关闭所有服务"""
         logger.info("Shutting down all core services")
 
@@ -391,7 +392,9 @@ class UnifiedServiceContainer(ServiceContainer):
             logger.warning(
                 f"服务依赖图为空, 兜底按实例化逆序释放 {len(shutdown_order)} 个已实例化服务")
 
+        _failed = []
         for service_type in shutdown_order:
+            _svc_ok = True
             try:
                 # 兼容两种注册路径: register_core_service (走 _initialized_services)
                 # 与 bootstrap register_instance/resolve (走 _instances)
@@ -409,20 +412,33 @@ class UnifiedServiceContainer(ServiceContainer):
                                 method = getattr(service, method_name)
                                 if callable(method):
                                     logger.info(f"Disposing service {service_type.__name__} via {method_name}()")
-                                    method()
+                                    if method() is False:
+                                        _svc_ok = False; logger.error(f"✗ {service_type.__name__}.{method_name}() returned False")
                             except Exception as e:
+                                _svc_ok = False
                                 logger.error(f"✗ {service_type.__name__}.{method_name}() failed: {e}")
 
-                    self._initialized_services.discard(service_type)
-                    self._instances.pop(service_type, None)
-                    for _scope_instances in self._scoped_instances.values():
-                        _scope_instances.pop(service_type, None)
-                    self._update_service_status(service_type, ServiceStatus.DISPOSED)
-                    logger.info(f"✓ {service_type.__name__} disposed successfully")
+                    if _svc_ok:
+                        self._initialized_services.discard(service_type)
+                        self._instances.pop(service_type, None)
+                        for _scope_instances in self._scoped_instances.values():
+                            _scope_instances.pop(service_type, None)
+                        self._update_service_status(service_type, ServiceStatus.DISPOSED)
+                        logger.info(f"✓ {service_type.__name__} disposed successfully")
+                    else:
+                        # 释放失败保留实例与引用,可重试;状态标 ERROR 不冒充 DISPOSED
+                        _failed.append(service_type.__name__)
+                        self._update_service_status(service_type, ServiceStatus.ERROR)
+                        logger.error(f"✗ {service_type.__name__} dispose 未完成,已保留实例")
             except Exception as e:
+                _failed.append(service_type.__name__)
                 logger.error(f"✗ Failed to dispose {service_type.__name__}: {e}")
 
+        if _failed:
+            logger.error(f"Core services shutdown incomplete, failed: {_failed}")
+            return False
         logger.info("All core services shutdown completed")
+        return True
 
     def is_service_initialized(self, service_type: Type) -> bool:
         """检查服务是否已初始化"""

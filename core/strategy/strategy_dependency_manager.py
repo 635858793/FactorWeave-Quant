@@ -28,6 +28,30 @@ class StrategyDependency:
     description: str = ""
 
 
+def _parse_version(v):
+    try:
+        parts=str(v).strip().lstrip('v').split('.')
+        return tuple(int(''.join(c for c in p if c.isdigit()) or 0) for p in parts)
+    except Exception:
+        return None
+
+def _version_satisfies(version, requirement):
+    """支持 >=,<=,>,<,==,!=,~= 与逗号组合;未知格式fail-closed。"""
+    ver=_parse_version(version)
+    if ver is None: return False
+    for clause in str(requirement).split(','):
+        clause=clause.strip()
+        if not clause: continue
+        op='=='; rest=clause
+        for cand in ('>=','<=','==','!=','~=','>','<'):
+            if clause.startswith(cand): op=cand; rest=clause[len(cand):]; break
+        req=_parse_version(rest)
+        if req is None: return False
+        n=max(len(ver),len(req)); a=ver+(0,)*(n-len(ver)); b=req+(0,)*(n-len(req))
+        ok={'>=':a>=b,'<=':a<=b,'>':a>b,'<':a<b,'==':a==b,'!=':a!=b,'~=':a>=b and a[:max(1,len(req)-1)]==b[:max(1,len(req)-1)]}[op]
+        if not ok: return False
+    return True
+
 @dataclass
 class StrategyDependencyGraph:
     """策略依赖图"""
@@ -42,12 +66,13 @@ class StrategyDependencyGraph:
         with self._lock:
             if dependency.strategy_name not in self._dependencies:
                 self._dependencies[dependency.strategy_name] = []
-            
+            # 同三元组去重幂等,防图膨胀
+            self._dependencies[dependency.strategy_name]=[d for d in self._dependencies[dependency.strategy_name] if not (d.dependency_name==dependency.dependency_name and d.dependency_type==dependency.dependency_type)]
             self._dependencies[dependency.strategy_name].append(dependency)
             
             if dependency.dependency_name not in self._reverse_dependencies:
                 self._reverse_dependencies[dependency.dependency_name] = []
-            
+            self._reverse_dependencies[dependency.dependency_name]=[d for d in self._reverse_dependencies[dependency.dependency_name] if not (d.strategy_name==dependency.strategy_name and d.dependency_type==dependency.dependency_type)]
             self._reverse_dependencies[dependency.dependency_name].append(dependency)
             
             logger.debug(f"添加依赖: {dependency.strategy_name} -> {dependency.dependency_name}")
@@ -71,11 +96,11 @@ class StrategyDependencyGraph:
     
     def get_dependencies(self, strategy_name: str) -> List[StrategyDependency]:
         """获取策略的所有依赖"""
-        return self._dependencies.get(strategy_name, [])
+        return __import__('copy').deepcopy(self._dependencies.get(strategy_name, []))
     
     def get_dependents(self, strategy_name: str) -> List[StrategyDependency]:
         """获取依赖该策略的所有策略"""
-        return self._reverse_dependencies.get(strategy_name, [])
+        return __import__('copy').deepcopy(self._reverse_dependencies.get(strategy_name, []))
     
     def has_circular_dependency(self) -> Optional[List[str]]:
         """检测循环依赖
@@ -99,6 +124,13 @@ class StrategyDependencyGraph:
             path.append(node)
             
             for dep in self._dependencies.get(node, []):
+                if dep.version_requirement:
+                    _ver = getattr(self, '_strategy_versions', {}).get(dep.dependency_name) if hasattr(self,'_strategy_versions') else None
+                    # graph层无版本表时由manager层校验;此处仅当有表才判
+                    if _ver is not None and not _version_satisfies(_ver, dep.version_requirement):
+                        logger.warning(f"依赖版本不满足: {dep.dependency_name} {_ver} !~ {dep.version_requirement}")
+                if dep.dependency_type == DependencyType.CONFLICT:
+                    continue
                 result = dfs(dep.dependency_name, path)
                 if result:
                     return result
@@ -121,25 +153,30 @@ class StrategyDependencyGraph:
         Returns:
             Tuple[bool, List[str]]: (是否成功, 排序后的策略名称列表)
         """
-        in_degree = {strategy: 0 for strategy in self._dependencies.keys()}
-        
+        # 边 strategy->dependency:依赖先执行,入度=未满足依赖数;CONFLICT非执行边
+        nodes = set(self._dependencies.keys())
         for deps in self._dependencies.values():
             for dep in deps:
-                if dep.dependency_name in in_degree:
-                    in_degree[dep.dependency_name] += 1
-        
-        queue = [strategy for strategy, degree in in_degree.items() if degree == 0]
+                if dep.dependency_type != DependencyType.CONFLICT:
+                    nodes.add(dep.dependency_name)
+        in_degree = {n: 0 for n in nodes}
+        dependents = {n: [] for n in nodes}
+        for strategy, deps in self._dependencies.items():
+            for dep in deps:
+                if dep.dependency_type == DependencyType.CONFLICT:
+                    continue
+                if dep.dependency_name in in_degree and strategy in in_degree:
+                    in_degree[strategy] += 1
+                    dependents[dep.dependency_name].append(strategy)
+        queue = sorted([n for n, d in in_degree.items() if d == 0])
         result = []
-        
         while queue:
             current = queue.pop(0)
             result.append(current)
-            
-            for dep in self._dependencies.get(current, []):
-                if dep.dependency_name in in_degree:
-                    in_degree[dep.dependency_name] -= 1
-                    if in_degree[dep.dependency_name] == 0:
-                        queue.append(dep.dependency_name)
+            for nxt in dependents.get(current, []):
+                in_degree[nxt] -= 1
+                if in_degree[nxt] == 0:
+                    queue.append(nxt)
         
         if len(result) != len(in_degree):
             logger.error("拓扑排序失败：存在循环依赖")
@@ -157,13 +194,18 @@ class StrategyDependencyGraph:
             Tuple[bool, List[str]]: (是否成功, 执行顺序列表)
         """
         relevant_graph = StrategyDependencyGraph()
-        
         for strategy in strategy_names:
+            relevant_graph._dependencies.setdefault(strategy, [])
             for dep in self._dependencies.get(strategy, []):
                 if dep.dependency_name in strategy_names:
                     relevant_graph.add_dependency(dep)
-        
-        return relevant_graph.topological_sort()
+        ok, order = relevant_graph.topological_sort()
+        # 孤立策略也须在执行序中
+        if ok:
+            for n in strategy_names:
+                if n not in order:
+                    order.append(n)
+        return ok, order
     
     def validate_dependencies(self, strategy_names: List[str]) -> Tuple[bool, List[str]]:
         """验证依赖关系
@@ -195,7 +237,7 @@ class StrategyDependencyGraph:
         
         return len(errors) == 0, errors
     
-    def get_dependency_tree(self, strategy_name: str, level: int = 0) -> List[Tuple[int, str]]:
+    def get_dependency_tree(self, strategy_name: str, level: int = 0, _seen=None) -> List[Tuple[int, str]]:
         """获取依赖树
         
         Args:
@@ -205,11 +247,13 @@ class StrategyDependencyGraph:
         Returns:
             List[Tuple[int, str]]: (层级, 策略名称) 列表
         """
+        _seen = set() if _seen is None else _seen
+        if strategy_name in _seen:
+            return [(level, f"{strategy_name} (循环)")]
+        _seen = _seen | {strategy_name}
         result = [(level, strategy_name)]
-        
         for dep in self._dependencies.get(strategy_name, []):
-            result.extend(self.get_dependency_tree(dep.dependency_name, level + 1))
-        
+            result.extend(self.get_dependency_tree(dep.dependency_name, level + 1, _seen))
         return result
     
     def clear(self):
@@ -290,11 +334,10 @@ class StrategyDependencyManager:
         Returns:
             Tuple[bool, List[str]]: (是否成功, 执行顺序列表)
         """
-        valid, errors = self.graph.validate_dependencies(strategy_names)
+        valid, errors = self.validate_strategies(strategy_names)
         if not valid:
             logger.error(f"依赖验证失败: {errors}")
             return False, []
-        
         return self.graph.get_execution_order(strategy_names)
     
     def validate_strategies(self, strategy_names: List[str]) -> Tuple[bool, List[str]]:
@@ -306,7 +349,15 @@ class StrategyDependencyManager:
         Returns:
             Tuple[bool, List[str]]: (是否有效, 错误消息列表)
         """
-        return self.graph.validate_dependencies(strategy_names)
+        valid, errors = self.graph.validate_dependencies(strategy_names)
+        # 版本要求真校验:未知版本fail-closed不默认通过
+        for _s in strategy_names:
+            for _dep in self.graph.get_dependencies(_s):
+                if _dep.version_requirement:
+                    _ver=self._strategy_versions.get(_dep.dependency_name)
+                    if _ver is None or not _version_satisfies(_ver, _dep.version_requirement):
+                        errors.append(f"策略 {_s} 依赖版本不满足: {_dep.dependency_name} {_ver} !~ {_dep.version_requirement}")
+        return len(errors)==0, errors
     
     def get_dependency_tree(self, strategy_name: str) -> List[Tuple[int, str]]:
         """获取策略依赖树

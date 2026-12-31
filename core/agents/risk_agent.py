@@ -117,11 +117,14 @@ class RiskAssessmentAgent(BaseService):
             logger.debug(f"开始风险评估: {stock_code}")
             
             # 检查缓存
-            cache_key = f"risk_assessment_{stock_code}_{int(time.time() // self._cache_ttl)}"
+            import hashlib as _hl
+            _ctx = _hl.sha256(repr(sorted(context.items(), key=lambda x: str(x[0]))).encode()).hexdigest()[:12]
+            cache_key = f"risk_assessment_{stock_code}_{_ctx}_{int(time.time() // self._cache_ttl)}"
             if cache_key in self._risk_cache:
                 self._stats["cache_hits"] += 1
                 logger.debug(f"风险评估缓存命中: {stock_code}")
-                return self._risk_cache[cache_key]
+                import copy as _copy
+                return _copy.deepcopy(self._risk_cache[cache_key])
             
             # 获取价格和基本面数据
             price_data = await self._get_price_data(stock_code, context)
@@ -182,7 +185,10 @@ class RiskAssessmentAgent(BaseService):
             # 缓存结果
             self._risk_cache[cache_key] = {
                 "status": "success",
-                "degraded": bool(getattr(self, 'last_data_stale', False)),
+                # partial派生/基本面空/VaR未评估均降级,不入正缓存
+                "degraded": bool(getattr(self, 'last_data_stale', False))
+                or bool(getattr(self, 'last_data_partial', False))
+                or not fundamental_data or var_estimate is None,
                 "data_stale": bool(getattr(self, 'last_data_stale', False)),
                 "data_as_of": getattr(self, 'last_data_as_of', None),
                 "data_age_days": getattr(self, 'last_data_age_days', None),
@@ -194,7 +200,10 @@ class RiskAssessmentAgent(BaseService):
             
             logger.info(f"风险评估完成: {stock_code}, 风险等级: {overall_risk_level.value}, 耗时: {processing_time:.2f}s")
             
-            return self._risk_cache[cache_key]
+            _res = self._risk_cache[cache_key]
+            if _res.get('degraded'):
+                self._risk_cache.pop(cache_key, None)  # 降级/陈旧不毒化TTL窗口
+            return _res
             
         except Exception as e:
             logger.error(f"风险评估失败: {stock_code}, 错误: {str(e)}")
@@ -245,7 +254,13 @@ class RiskAssessmentAgent(BaseService):
             df = await self._fetch_real_price_data(stock_code)
             if df is not None and not df.empty and len(df) >= self.config["min_data_points"]:
                 self.has_real_data = True
-                self.last_data_stale = bool(getattr(df, 'attrs', {}).get('stale', False))
+                _at = getattr(df, 'attrs', {}) or {}
+                self.last_data_stale = bool(_at.get('stale', False))
+                # partial/降级/错误/不完整派生结果不得洗成非降级入正缓存
+                self.last_data_partial = bool(
+                    _at.get('partial') or _at.get('degraded')
+                    or _at.get('is_degraded') or _at.get('error')
+                    or _at.get('complete') is False)
                 self.last_data_as_of = getattr(df, 'attrs', {}).get('as_of')
                 self.last_data_age_days = getattr(df, 'attrs', {}).get('age_days')
                 logger.info(f"成功从真实数据源获取{stock_code}风险价格数据: {len(df)}条")

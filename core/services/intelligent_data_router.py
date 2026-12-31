@@ -10,6 +10,7 @@
 """
 
 import asyncio
+from core.cache_freshness import is_fresh_age
 import threading
 import time
 from datetime import datetime, timedelta
@@ -67,10 +68,16 @@ class DataSourceMetrics:
 
     # 成本信息（可选）
     cost_per_request: float = 0.0       # 每请求成本
+    quality_measured: bool = False      # 质量分是否真测过
     rate_limit: Optional[int] = None    # 速率限制（请求/分钟）
 
     def update_metrics(self, response_time: float, success: bool, quality_score: float = None):
-        """更新性能指标"""
+        """更新性能指标: NaN/负/越界拒绝污染EMA (迭代112)"""
+        import math as _m
+        if isinstance(response_time,bool) or not isinstance(response_time,(int,float)) or not _m.isfinite(response_time) or response_time<0:
+            response_time = None
+        if quality_score is not None and (isinstance(quality_score,bool) or not isinstance(quality_score,(int,float)) or not _m.isfinite(quality_score) or not 0<=quality_score<=1):
+            quality_score = None
         self.total_requests += 1
         self.last_request_time = datetime.now()
 
@@ -80,13 +87,15 @@ class DataSourceMetrics:
 
             # 更新平均响应时间（指数移动平均）
             alpha = 0.1  # 平滑因子
-            if self.avg_response_time == 0:
-                self.avg_response_time = response_time
-            else:
-                self.avg_response_time = alpha * response_time + (1 - alpha) * self.avg_response_time
+            if response_time is not None:
+                if self.avg_response_time == 0:
+                    self.avg_response_time = response_time
+                else:
+                    self.avg_response_time = alpha * response_time + (1 - alpha) * self.avg_response_time
 
             # 更新数据质量分数
             if quality_score is not None:
+                self.quality_measured = True
                 if self.total_requests <= 1:
                     self.data_quality_score = quality_score
                 else:
@@ -143,6 +152,7 @@ class IntelligentDataRouter:
         # 监控状态
         self._monitoring_active = False
         self._monitor_thread = None
+        self._stop_event = threading.Event()
         self._lock = threading.RLock()
 
         # 性能统计
@@ -198,7 +208,10 @@ class IntelligentDataRouter:
             if self._monitoring_active:
                 logger.warning("数据路由监控已在运行")
                 return
-
+            if self._monitor_thread is not None and self._monitor_thread.is_alive():
+                logger.error("数据路由监控旧线程未停止,拒绝双开")
+                return
+            self._stop_event.clear()
             self._monitoring_active = True
             self._monitor_thread = threading.Thread(target=self._monitoring_loop, daemon=True)
             self._monitor_thread.start()
@@ -208,17 +221,18 @@ class IntelligentDataRouter:
         except Exception as e:
             logger.error(f"启动数据路由监控失败: {e}")
 
-    def stop_monitoring(self):
-        """停止健康监控"""
-        try:
-            self._monitoring_active = False
-            if self._monitor_thread:
-                self._monitor_thread.join(timeout=5)
-
-            logger.info("数据路由监控已停止")
-
-        except Exception as e:
-            logger.error(f"停止数据路由监控失败: {e}")
+    def stop_monitoring(self) -> bool:
+        """停止健康监控; stop_event中断等待,join后查活,仍活返False保留引用。"""
+        self._monitoring_active = False
+        self._stop_event.set()
+        if self._monitor_thread:
+            self._monitor_thread.join(timeout=5)
+            if self._monitor_thread.is_alive():
+                logger.error("数据路由监控线程超时未停止,保留引用拒绝重启双开")
+                return False
+            self._monitor_thread = None
+        logger.info("数据路由监控已停止")
+        return True
 
     def _monitoring_loop(self):
         """监控循环"""
@@ -234,11 +248,11 @@ class IntelligentDataRouter:
                 self._cleanup_old_stats()
 
                 # 等待下一轮检查
-                threading.Event().wait(30)  # 每30秒检查一次
+                self._stop_event.wait(30)  # 每30秒检查一次
 
             except Exception as e:
                 logger.error(f"路由监控循环异常: {e}")
-                threading.Event().wait(10)
+                self._stop_event.wait(10)
 
     async def route_data_request(self, query: StandardQuery) -> Tuple[str, IDataSourcePlugin]:
         """
@@ -265,12 +279,13 @@ class IntelligentDataRouter:
             if not candidates:
                 raise Exception(f"无可用数据源: {query.data_type.value} - {query.asset_type.value}")
 
-            # 根据策略选择最优数据源
-            selected_plugin_id = self._select_optimal_plugin(candidates, rule)
-            selected_plugin = self.registered_plugins[selected_plugin_id]
-
-            # 更新负载计数
+            # 迭代112: 筛选复核+取对象+负载预留同临界区, 防并发超限/换对象串绑
             with self._lock:
+                candidates = [c for c in candidates if self._is_plugin_suitable(c, query, rule)]
+                if not candidates:
+                    raise Exception(f"无可用数据源: {query.data_type.value} - {query.asset_type.value}")
+                selected_plugin_id = self._select_optimal_plugin(candidates, rule)
+                selected_plugin = self.registered_plugins[selected_plugin_id]
                 self.plugin_metrics[selected_plugin_id].current_load += 1
 
             # 更新统计
@@ -307,7 +322,7 @@ class IntelligentDataRouter:
         key = (data_type, asset_type)
 
         if key in self.routing_rules:
-            return self.routing_rules[key]
+            return __import__('copy').deepcopy(self.routing_rules[key])
 
         # 返回默认规则
         return RoutingRule(
@@ -358,7 +373,7 @@ class IntelligentDataRouter:
                 return False
 
             # 检查性能指标
-            if metrics.data_quality_score < rule.min_quality_score:
+            if getattr(metrics, 'quality_measured', False) and metrics.data_quality_score < rule.min_quality_score:
                 return False
 
             if metrics.avg_response_time > rule.max_response_time:
@@ -441,7 +456,7 @@ class IntelligentDataRouter:
         with self._lock:
             for plugin_id in candidates:
                 metrics = self.plugin_metrics.get(plugin_id)
-                if metrics and metrics.avg_response_time < best_time:
+                if metrics and metrics.total_requests > 0 and metrics.avg_response_time > 0 and metrics.avg_response_time < best_time:
                     best_time = metrics.avg_response_time
                     best_plugin = plugin_id
 
@@ -505,7 +520,7 @@ class IntelligentDataRouter:
         with self._lock:
             for plugin_id in candidates:
                 metrics = self.plugin_metrics.get(plugin_id)
-                if metrics and metrics.cost_per_request < best_cost:
+                if metrics and metrics.total_requests > 0 and metrics.cost_per_request < best_cost:
                     best_cost = metrics.cost_per_request
                     best_plugin = plugin_id
 
@@ -549,7 +564,7 @@ class IntelligentDataRouter:
                         time_diff = (current_time - metrics.last_request_time).total_seconds()
 
                         # 如果超过1小时没有请求，重置一些指标
-                        if time_diff > 3600:
+                        if not is_fresh_age(time_diff, 3600):
                             metrics.current_load = 0
 
         except Exception as e:
@@ -586,9 +601,9 @@ class IntelligentDataRouter:
         try:
             with self._lock:
                 if plugin_id:
-                    return self.plugin_metrics.get(plugin_id)
+                    return __import__('copy').deepcopy(self.plugin_metrics.get(plugin_id))
                 else:
-                    return self.plugin_metrics.copy()
+                    return __import__('copy').deepcopy(self.plugin_metrics)
 
         except Exception as e:
             logger.error(f"获取插件性能指标失败: {e}")

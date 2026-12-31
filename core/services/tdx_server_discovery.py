@@ -407,7 +407,7 @@ class TdxServerDiscoveryService:
 
         available_servers.sort(key=lambda x: x['response_time'])
 
-        return available_servers[:limit]
+        return available_servers[:(limit if isinstance(limit,int) and not isinstance(limit,bool) and limit>0 else 0)]
 
     async def update_server_database(self, database_manager) -> int:
         """更新数据库中的服务器列表"""

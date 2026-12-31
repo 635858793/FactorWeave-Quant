@@ -54,7 +54,7 @@ class FundService(CacheableService, ConfigurableService):
         cache_key = f"fund_list_{fund_type}_{market}"
         cached_result = self.get_from_cache(cache_key)
         if cached_result is not None:
-            return cached_result
+            return __import__('copy').deepcopy(cached_result)  # 缓存副本防毒化
         
         try:
             if self._unified_data_manager:
@@ -69,7 +69,7 @@ class FundService(CacheableService, ConfigurableService):
                     self._fund_list = fund_list
                     self.last_error = None; self.last_list_degraded = False
                     logger.info(f"真实数据路径: 获取基金列表成功, 共 {len(fund_list)} 条")
-                    return fund_list
+                    return __import__('copy').deepcopy(fund_list)
                 self.last_error = (df.attrs.get('error') if df is not None else None) or 'empty_fund_list'
             else:
                 self.last_error = 'udm_unavailable'
@@ -98,7 +98,7 @@ class FundService(CacheableService, ConfigurableService):
                 _UDM._stamp_kdata_attrs(cached_result, count, period)
             except Exception:
                 pass
-            return cached_result
+            return __import__('copy').deepcopy(cached_result)  # 缓存副本防毒化
         
         if f'{fund_code}|{period}|{count}' in self._no_data_cache:
             _e = pd.DataFrame(); _e.attrs.update(error='negative_cached', stale=True)
@@ -113,10 +113,11 @@ class FundService(CacheableService, ConfigurableService):
                     asset_type='fund'
                 )
                 if df is not None and not df.empty:
-                    if not df.attrs.get('error') and not df.attrs.get('partial'):
+                    _deg = bool(df.attrs.get('error') or df.attrs.get('partial') or df.attrs.get('degraded') or df.attrs.get('is_degraded') or df.attrs.get('stale'))
+                    if not _deg:
                         self.set_to_cache(cache_key, df)
-                    self.last_error = None
-                    logger.info(f"真实数据路径: 获取基金 {fund_code} K线数据成功, {len(df)} 条")
+                    self.last_error = 'degraded_kline' if _deg else None
+                    logger.info(f"真实数据路径: 获取基金 {fund_code} K线数据{'降级' if _deg else '成功'}, {len(df)} 条")
                     return df
                 else:
                     self.last_error = (df.attrs.get('error') if df is not None else None) or 'empty_kline'
@@ -143,7 +144,7 @@ class FundService(CacheableService, ConfigurableService):
         cache_key = f"fund_info_{fund_code}"
         cached_result = self.get_from_cache(cache_key)
         if cached_result is not None:
-            return cached_result
+            return __import__('copy').deepcopy(cached_result)  # 缓存副本防毒化
         
         try:
             fund_list = self.get_fund_list()
@@ -187,7 +188,7 @@ class FundService(CacheableService, ConfigurableService):
         cache_key = f"fund_nav_{fund_code}_{start_date}_{end_date}"
         cached_result = self.get_from_cache(cache_key)
         if cached_result is not None:
-            return cached_result
+            return __import__('copy').deepcopy(cached_result)  # 缓存副本防毒化
         
         try:
             df = self.get_kline_data(fund_code, period='D', count=365)
@@ -200,7 +201,7 @@ class FundService(CacheableService, ConfigurableService):
             if end_date and not df.empty:
                 df = df[df['date'] <= end_date]
             
-            if not df.empty:
+            if not df.empty and not df.attrs.get('partial') and not df.attrs.get('degraded') and not df.attrs.get('error'):
                 self.set_to_cache(cache_key, df)
             elif getattr(self, 'last_error', None):
                 df = df.copy(); df.attrs.update(error=self.last_error, stale=True)
@@ -218,7 +219,7 @@ class FundService(CacheableService, ConfigurableService):
         cache_key = f"fund_holdings_{fund_code}_{date}"
         cached_result = self.get_from_cache(cache_key)
         if cached_result is not None:
-            return cached_result
+            return __import__('copy').deepcopy(cached_result)  # 缓存副本防毒化
         
         try:
             if self._unified_data_manager:

@@ -473,7 +473,7 @@ class AnalysisToolsPanel(BaseAnalysisPanel, EnhancedBatchAnalysisMixin):
 
     def get_analysis_results(self):
         """获取分析结果"""
-        return self.performance_metrics
+        import copy as _c; return _c.deepcopy(self.performance_metrics)
 
     def export_analysis_results(self):
         """导出分析结果"""

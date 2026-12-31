@@ -19,11 +19,13 @@ class RiskControlStrategy:
                             position: float, risk_metrics: Dict) -> float:
         """计算动态止损水平"""
         try:
-            market_risk = risk_metrics.get('market_risk', {})
+            if isinstance(price,bool) or isinstance(position,bool) or not math.isfinite(price) or not math.isfinite(position) or price <= 0:
+                raise ValueError(f"止损入参非法 price={price!r} position={position!r}")
+            market_risk = (risk_metrics or {}).get('market_risk', {})
             volatility = market_risk.get('volatility')
             beta = market_risk.get('beta')
-            if not (isinstance(volatility, (int, float)) and math.isfinite(volatility)
-                    and volatility >= 0 and isinstance(beta, (int, float))
+            if not (isinstance(volatility, (int, float)) and not isinstance(volatility,bool) and math.isfinite(volatility)
+                    and volatility >= 0 and isinstance(beta, (int, float)) and not isinstance(beta,bool)
                     and math.isfinite(beta)):
                 # 风险指标缺失不假设中性:按5%保守止损(与触发兜底同口径)
                 base_stop = price * 0.95 if position > 0 else price * 1.05 if position < 0 else price
@@ -61,17 +63,21 @@ class RiskControlStrategy:
 
         except Exception as e:
             logger.error(f"计算止损水平时出错: {str(e)}")
-            return price * 1.1 if position < 0 else price * 0.9
+            if isinstance(price,bool) or not isinstance(price,(int,float)) or not math.isfinite(price) or price <= 0:
+                raise
+            return price * 1.1 if (isinstance(position,(int,float)) and not isinstance(position,bool) and math.isfinite(position) and position < 0) else price * 0.9
 
     def calculate_take_profit(self, asset: str, price: float,
                               position: float, risk_metrics: Dict) -> float:
         """计算动态止盈水平 (R270: 对称于 calculate_stop_loss)"""
         try:
-            market_risk = risk_metrics.get('market_risk', {})
+            if isinstance(price,bool) or isinstance(position,bool) or not math.isfinite(price) or not math.isfinite(position) or price <= 0:
+                raise ValueError(f"止盈入参非法 price={price!r} position={position!r}")
+            market_risk = (risk_metrics or {}).get('market_risk', {})
             volatility = market_risk.get('volatility')
             beta = market_risk.get('beta')
-            if not (isinstance(volatility, (int, float)) and math.isfinite(volatility)
-                    and volatility >= 0 and isinstance(beta, (int, float))
+            if not (isinstance(volatility, (int, float)) and not isinstance(volatility,bool) and math.isfinite(volatility)
+                    and volatility >= 0 and isinstance(beta, (int, float)) and not isinstance(beta,bool)
                     and math.isfinite(beta)):
                 base_tp = price * 1.05 if position > 0 else price * 0.95 if position < 0 else price
                 self.take_profit_levels[asset] = base_tp
@@ -98,7 +104,9 @@ class RiskControlStrategy:
 
         except Exception as e:
             logger.error(f"计算止盈水平时出错: {str(e)}")
-            return price * 0.9 if position < 0 else price * 1.1
+            if isinstance(price,bool) or not isinstance(price,(int,float)) or not math.isfinite(price) or price <= 0:
+                raise
+            return price * 0.9 if (isinstance(position,(int,float)) and not isinstance(position,bool) and math.isfinite(position) and position < 0) else price * 1.1
 
     def check_stop_loss_trigger(self, asset: str, position: float,
                                  entry_price: float, current_price: float,
@@ -117,6 +125,8 @@ class RiskControlStrategy:
             Tuple[bool, str]: (是否触发止损, 触发原因)
         """
         try:
+            if any(isinstance(v,bool) or not isinstance(v,(int,float)) or not math.isfinite(v) for v in (position, entry_price, current_price)):
+                return True, "入参非有限,按触发处理需人工核查"
             if position == 0 or entry_price <= 0 or current_price <= 0:
                 return False, ""
 
@@ -156,6 +166,8 @@ class RiskControlStrategy:
             Tuple[bool, str]: (是否触发止盈, 触发原因)
         """
         try:
+            if any(isinstance(v,bool) or not isinstance(v,(int,float)) or not math.isfinite(v) for v in (position, entry_price, current_price)):
+                return True, "入参非有限,按触发处理需人工核查"
             if position == 0 or entry_price <= 0 or current_price <= 0:
                 return False, ""
 

@@ -32,7 +32,7 @@ class JITOptimizer:
         self._last_compile_time = 0.0
         self._cache_hits = 0
         self._cache_misses = 0
-        self._performance_boost = 0.0
+        self._performance_boost = None
         self._lock = threading.Lock()
 
         # JIT使用情况跟踪
@@ -210,9 +210,8 @@ class JITOptimizer:
 
         except Exception as e:
             logger.warning(f"性能基准测试失败: {e}")
-            # 使用估算值
             with self._lock:
-                self._performance_boost = 50.0
+                self._performance_boost = None  # 未测不得编造50%提升
 
     def _benchmark_python_backtest(self, prices: np.ndarray, signals: np.ndarray) -> float:
         """Python reference loop with identical CostModel math to the njit core."""
@@ -380,7 +379,7 @@ class JITOptimizer:
         """
         with self._lock:
             total_requests = self._cache_hits + self._cache_misses
-            hit_rate = (self._cache_hits / total_requests * 100) if total_requests > 0 else 0.0
+            hit_rate = (self._cache_hits / total_requests * 100) if total_requests > 0 else None  # 零样本未评估不报假0
 
         cache_size = 0
         cache_files = 0
@@ -424,15 +423,12 @@ class JITOptimizer:
             total_requests = self._cache_hits + self._cache_misses
             hit_rate = (self._cache_hits / total_requests * 100) if total_requests > 0 else 0.0
 
-        # 计算执行效率
-        # 基础效率10% + 缓存命中率贡献80% + 性能提升贡献10%
-        base_efficiency = 10.0
+        if total_requests == 0 and self._performance_boost is None:
+            return None  # 未测不得编造基础效率
         cache_efficiency = hit_rate * 0.8
-        performance_efficiency = min(self._performance_boost, 100.0) * 0.1
-
-        total_efficiency = base_efficiency + cache_efficiency + performance_efficiency
-
-        return min(total_efficiency, 100.0)
+        performance_efficiency = (min(self._performance_boost, 100.0) * 0.1
+                                  if self._performance_boost is not None else 0.0)
+        return min(cache_efficiency + performance_efficiency, 100.0)
 
     def clear_cache(self):
         """清理JIT编译缓存和重置统计信息
@@ -458,9 +454,10 @@ class JITOptimizer:
                 self._last_compile_time = 0.0
                 self._cache_hits = 0
                 self._cache_misses = 0
-                self._performance_boost = 0.0
+                self._performance_boost = None
                 self._jit_usage_stats = {}
-
+                self._compiled_functions = {}
+                # _jit_functions为名称映射保留,但已编译注册表清空后get_function不得返旧函数
                 logger.info("JIT缓存已清理，统计信息已重置")
 
             except Exception as e:
@@ -498,9 +495,9 @@ class JITOptimizer:
                     last_used = name
             
             return {
-                'functions': list(self._jit_functions.keys()),
-                'function_names': self._jit_functions,
-                'usage_stats': dict(self._jit_usage_stats),
+                'functions': list(self._compiled_functions.keys()),
+                'function_names': dict(self._jit_functions),  # 副本防活引用塞名
+                'usage_stats': __import__('copy').deepcopy(self._jit_usage_stats),
                 'total_calls': total_calls,
                 'most_used': most_used,
                 'most_used_name': self._jit_functions.get(most_used, most_used) if most_used else None,
@@ -520,6 +517,16 @@ class JITOptimizer:
             category: 函数分类
         """
         with self._lock:
+            # 裸名串扰防护: 同名不同函数不得覆写(含内置指标)
+            if name not in self._compiled_functions and len(self._compiled_functions)>=512:
+                raise ValueError('JIT注册表超512上限')
+            _existing = self._compiled_functions.get(name)
+            if _existing is not None and _existing is not func:
+                _qual = f"{getattr(func, '__module__', '?')}.{getattr(func, '__qualname__', name)}"
+                _base=f"{name}@{_qual}"; name=_base; _n=2
+                while name in self._compiled_functions and self._compiled_functions[name] is not func:
+                    name=f"{_base}#{_n}"; _n+=1
+                logger.warning(f"JITOptimizer名称冲突,已消歧注册为: {name}")
             self._compiled_functions[name] = func
             self._jit_functions[name] = description
             
@@ -533,7 +540,7 @@ class JITOptimizer:
             
             self._compile_count = len(self._compiled_functions)
             
-            logger.info(f"已注册AutoJIT函数: {name} ({category})")
+            logger.info(f"已注册AutoJIT函数: {name} ({category})"); return name
 
     def import_from_auto_jit(self):
         """从AutoJIT系统导入所有函数"""
@@ -545,14 +552,9 @@ class JITOptimizer:
             
             imported_count = 0
             for name, func_info in auto_jit_functions.items():
-                # 注册JIT版本
-                self.register_auto_jit_function(
-                    name=name,
-                    func=func_info['jit'],
-                    description=func_info['description'],
-                    category=func_info['category']
-                )
-                imported_count += 1
+                _before=set(self._compiled_functions)
+                _reg=self.register_auto_jit_function(name=name,func=func_info['jit'],description=func_info['description'],category=func_info['category'])
+                if _reg not in _before: imported_count += 1
             
             logger.info(f"从AutoJIT系统导入了 {imported_count} 个函数")
             
@@ -560,7 +562,8 @@ class JITOptimizer:
             
         except ImportError as e:
             logger.warning(f"无法导入AutoJIT系统: {e}")
-            return 0
+            self.last_import_error = str(e)
+            return -1  # 故障与导入0个区分
 
     def auto_discover_and_register(self, module_name: str, pattern: str = "calculate_") -> List[str]:
         """自动发现并注册模块中的函数
@@ -585,7 +588,8 @@ class JITOptimizer:
             
         except ImportError as e:
             logger.warning(f"无法使用AutoJIT自动发现功能: {e}")
-            return []
+            self.last_discover_error = str(e)
+            return None  # 故障与发现0个区分
 
 # 优化的回测核心函数
 @njit(cache=True, fastmath=True, parallel=False)  # 序列依赖，不能并行
@@ -743,6 +747,10 @@ def rsi_jit(prices: np.ndarray, window: int = 14) -> np.ndarray:
     deltas = np.diff(prices)
     gains = np.where(deltas > 0, deltas, 0.0)
     losses = np.where(deltas < 0, -deltas, 0.0)
+    # 非有限价格毒化:含NaN/Inf的窗口输出NaN,不冒充中性50
+    bad = np.zeros(n, dtype=np.bool_)
+    for i in range(n):
+        bad[i] = not (prices[i] == prices[i]) or prices[i] == np.inf or prices[i] == -np.inf
 
     avg_gain = np.mean(gains[:window])
     avg_loss = np.mean(losses[:window])
@@ -750,7 +758,16 @@ def rsi_jit(prices: np.ndarray, window: int = 14) -> np.ndarray:
         if i > window:
             avg_gain = (avg_gain * (window - 1) + gains[i - 1]) / window
             avg_loss = (avg_loss * (window - 1) + losses[i - 1]) / window
-        if avg_loss == 0.0:
+        _bad_win = False
+        for _j in range(i - window, i + 1):
+            if bad[_j]:
+                _bad_win = True
+                break
+        if _bad_win:
+            rsi[i] = np.nan
+            avg_gain = np.nan
+            avg_loss = np.nan
+        elif avg_loss == 0.0:
             rsi[i] = 100.0 if avg_gain > 0.0 else 50.0
         elif avg_gain == 0.0:
             rsi[i] = 0.0

@@ -1819,19 +1819,27 @@ class StrategyManagerDialog(BaseDialog):
             metadata = strategy_data.get('metadata', {})
             if not isinstance(metadata, dict): QMessageBox.warning(self, "警告", "元数据格式错误"); return
             existing = self.strategy_service.get_strategy_config(strategy_id)
-            enabled = strategy_data.get('enabled', True)
+            _raw_enabled = strategy_data.get('enabled', None)
+            if _raw_enabled is None:
+                enabled = bool(getattr(existing, 'enabled', False)) if existing else False
+            elif isinstance(_raw_enabled, bool):
+                enabled = _raw_enabled
+            elif isinstance(_raw_enabled, str):
+                enabled = _raw_enabled.strip().lower() in ('true', '1', 'yes')
+            elif isinstance(_raw_enabled, (int, float)):
+                enabled = _raw_enabled == 1
+            else:
+                QMessageBox.warning(self, "警告", "enabled字段格式不正确"); return
             if existing:
                 reply = QMessageBox.question(self, "确认", f"策略ID '{strategy_id}' 已存在，是否覆盖？", QMessageBox.Yes | QMessageBox.No)
                 if reply == QMessageBox.No: return
                 if existing.plugin_type != strategy_data['plugin_type']:
                     QMessageBox.warning(self, "警告", f"插件类型不同({existing.plugin_type} vs {strategy_data['plugin_type']})，不能覆盖导入"); return
                 # 覆盖走update(create对已存在恒False,此前确认后恒失败);enabled透传
-                success = self.strategy_service.update_strategy_config(strategy_id, parameters=parameters, enabled=bool(enabled), metadata=metadata)
+                success = self.strategy_service.update_strategy_config(strategy_id, parameters=parameters, enabled=enabled, metadata=metadata)
             else:
                 success = self.strategy_service.create_strategy_config(strategy_id=strategy_id, plugin_type=strategy_data['plugin_type'],
-                                                                      parameters=parameters, metadata=metadata)
-                if success and not enabled:
-                    success = self.strategy_service.update_strategy_config(strategy_id, enabled=False)
+                                                                      parameters=parameters, metadata=metadata, enabled=enabled)
             if success: QMessageBox.information(self, "成功", f"策略导入成功！\n策略ID: {strategy_id}"); self._load_strategies()
             else: QMessageBox.warning(self, "警告", "策略导入失败")
         except json.JSONDecodeError as e: show_user_error(self, "错误", e, context='JSON解析失败:', level='critical')
@@ -2096,8 +2104,10 @@ class StrategyManagerDialog(BaseDialog):
         try:
             equity_curve = []
             if hasattr(result, 'equity_curve') and result.equity_curve is not None:
-                base_date = datetime(2024, 1, 1)
-                for i, value in enumerate(result.equity_curve): equity_curve.append({'date': (base_date + timedelta(days=i)).strftime('%Y-%m-%d'), 'value': value})
+                _idx = getattr(result.equity_curve, 'index', None)
+                for i, value in enumerate(result.equity_curve):
+                    _d = _idx[i] if _idx is not None else None
+                    equity_curve.append({'date': _d.strftime('%Y-%m-%d') if hasattr(_d, 'strftime') else f'第{i}期', 'value': value})
             return equity_curve
         except Exception as e: logger.error(f"转换权益曲线数据失败: {e}"); return []
 
@@ -2105,8 +2115,10 @@ class StrategyManagerDialog(BaseDialog):
         try:
             drawdown_curve = []
             if hasattr(result, 'drawdown_curve') and result.drawdown_curve is not None:
-                base_date = datetime(2024, 1, 1)
-                for i, value in enumerate(result.drawdown_curve): drawdown_curve.append({'date': (base_date + timedelta(days=i)).strftime('%Y-%m-%d'), 'value': value})
+                _idx = getattr(result.drawdown_curve, 'index', None)
+                for i, value in enumerate(result.drawdown_curve):
+                    _d = _idx[i] if _idx is not None else None
+                    drawdown_curve.append({'date': _d.strftime('%Y-%m-%d') if hasattr(_d, 'strftime') else f'第{i}期', 'value': value})
             return drawdown_curve
         except Exception as e: logger.error(f"转换回撤曲线数据失败: {e}"); return []
 
@@ -2114,16 +2126,17 @@ class StrategyManagerDialog(BaseDialog):
         try:
             trades = []
             if hasattr(result, 'trades') and result.trades is not None:
-                for trade in result.trades: trades.append({'date': trade.entry_time.strftime('%Y-%m-%d') if hasattr(trade, 'entry_time') else '2024-01-01', 'pnl': trade.pnl if hasattr(trade, 'pnl') else 0})
+                for trade in result.trades: trades.append({'date': trade.entry_time.strftime('%Y-%m-%d') if getattr(trade, 'entry_time', None) is not None and hasattr(trade.entry_time, 'strftime') else '日期未知', 'pnl': getattr(trade, 'pnl', None)})
             return trades
         except Exception as e: logger.error(f"转换交易记录数据失败: {e}"); return []
 
     def _update_backtest_metrics(self, results: Dict[str, Any]):
         try:
-            self._update_metric_card(self.total_return_card, f"{results.get('total_return', 0):.2%}")
-            self._update_metric_card(self.sharpe_ratio_card, f"{results.get('sharpe_ratio', 0):.2f}")
-            self._update_metric_card(self.max_drawdown_card, f"{results.get('max_drawdown', 0):.2%}")
-            self._update_metric_card(self.win_rate_card, f"{results.get('win_rate', 0):.2%}")
+            _fmt = lambda v, spec: (format(v, spec) if isinstance(v, (int, float)) and v == v else '未评估')
+            self._update_metric_card(self.total_return_card, _fmt(results.get('total_return'), '.2%'))
+            self._update_metric_card(self.sharpe_ratio_card, _fmt(results.get('sharpe_ratio'), '.2f'))
+            self._update_metric_card(self.max_drawdown_card, _fmt(results.get('max_drawdown'), '.2%'))
+            self._update_metric_card(self.win_rate_card, _fmt(results.get('win_rate'), '.2%'))
         except Exception as e: logger.error(f"更新回测指标失败: {e}")
 
     def _update_metric_card(self, card: QWidget, value: str):

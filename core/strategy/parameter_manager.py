@@ -42,22 +42,37 @@ class ParameterRange:
     distribution: str = "uniform"  # uniform, normal, log_uniform
 
     def generate_values(self, count: int = 10) -> List[Any]:
-        """生成参数值列表"""
+        """生成参数值列表; 范围非有限/倒置抛错不生成NaN参数"""
+        for _b in (self.min_value, self.max_value, self.step):
+            if _b is not None and (isinstance(_b,bool) or not isinstance(_b,(int,float)) or _b!=_b or abs(_b)==float('inf')):
+                raise ValueError('ParameterRange bound nonfinite')
+        if self.min_value is not None and self.max_value is not None and self.min_value > self.max_value:
+            raise ValueError('ParameterRange min>max')
+        if isinstance(count,bool) or not isinstance(count,int) or count<1 or count>100000: raise ValueError('count无效')
         if self.values:
-            return self.values
+            import copy as _c
+            vals=self.values
+            if len(vals)<=count: return _c.deepcopy(vals)
+            step=len(vals)/count
+            return _c.deepcopy([vals[int(i*step)] for i in range(count)])
 
         if self.distribution == "uniform":
             if isinstance(self.min_value, int) and isinstance(self.max_value, int):
-                return list(np.random.randint(self.min_value, self.max_value + 1, count))
+                _vals = list(np.random.randint(self.min_value, self.max_value + 1, count))
             else:
-                return list(np.random.uniform(self.min_value, self.max_value, count))
+                _vals = list(np.random.uniform(self.min_value, self.max_value, count))
+            if self.step:
+                _vals = [min(self.max_value, self.min_value + round((v - self.min_value) / self.step) * self.step) for v in _vals]
+            return _vals
         elif self.distribution == "normal":
             mean = (self.min_value + self.max_value) / 2
             std = (self.max_value - self.min_value) / 6
             values = np.random.normal(mean, std, count)
             return list(np.clip(values, self.min_value, self.max_value))
         elif self.distribution == "log_uniform":
-            log_min = np.log(max(self.min_value, 1e-10))
+            if self.min_value is None or self.max_value is None or self.min_value<=0 or self.max_value<=0:
+                raise ValueError('log_uniform要求min/max为正')
+            log_min = np.log(self.min_value)
             log_max = np.log(self.max_value)
             log_values = np.random.uniform(log_min, log_max, count)
             return list(np.exp(log_values))
@@ -73,6 +88,7 @@ class ParameterOptimizationResult:
     total_evaluations: int = 0
     optimization_time: float = 0.0
     convergence_info: Dict[str, Any] = field(default_factory=dict)
+    error: Optional[str] = None  # 故障原因(迭代102: 不与无最优混同)
 
 class ParameterValidator:
     """高性能参数验证器"""
@@ -99,14 +115,16 @@ class ParameterValidator:
         Returns:
             (是否有效, 错误信息)
         """
-        # 生成缓存键
+        from core.bool_parsing import strict_bool as _sb
+        use_cache = _sb(use_cache)
         cache_key = None
         if use_cache:
             cache_key = self._generate_cache_key(param, value)
             with self._cache_lock:
-                if cache_key in self._validation_cache:
+                if cache_key and cache_key in self._validation_cache:
                     self._validation_stats['cache_hits'] += 1
-                    return self._validation_cache[cache_key], ""
+                    _v = self._validation_cache[cache_key]
+                    return _v if isinstance(_v, tuple) else (_v, "")
 
         self._validation_stats['total_validations'] += 1
 
@@ -114,25 +132,25 @@ class ParameterValidator:
             # 基本类型检查
             if not self._validate_type(param, value):
                 error_msg = f"Type mismatch: expected {param.param_type.__name__}, got {type(value).__name__}"
-                self._cache_result(cache_key, False, use_cache)
+                self._cache_result(cache_key, False, use_cache, error_msg)
                 return False, error_msg
 
             # 范围检查
             if not self._validate_range(param, value):
                 error_msg = f"Value {value} out of range [{param.min_value}, {param.max_value}]"
-                self._cache_result(cache_key, False, use_cache)
+                self._cache_result(cache_key, False, use_cache, error_msg)
                 return False, error_msg
 
             # 选择检查
             if not self._validate_choices(param, value):
                 error_msg = f"Value {value} not in allowed choices {param.choices}"
-                self._cache_result(cache_key, False, use_cache)
+                self._cache_result(cache_key, False, use_cache, error_msg)
                 return False, error_msg
 
             # 自定义验证
             if not self._validate_custom(param, value):
                 error_msg = f"Custom validation failed for value {value}"
-                self._cache_result(cache_key, False, use_cache)
+                self._cache_result(cache_key, False, use_cache, error_msg)
                 return False, error_msg
 
             self._cache_result(cache_key, True, use_cache)
@@ -141,14 +159,16 @@ class ParameterValidator:
         except Exception as e:
             self._validation_stats['validation_errors'] += 1
             error_msg = f"Validation error: {str(e)}"
-            self._cache_result(cache_key, False, use_cache)
+            # 异常结果不缓存,防瞬时故障毒化后续校验
             return False, error_msg
 
     def validate_parameters_batch(self, parameters: Dict[str, StrategyParameter],
                                   values: Dict[str, Any]) -> Tuple[bool, Dict[str, str]]:
         """批量验证参数"""
         errors = {}
-
+        for _k in values:
+            if _k not in parameters:
+                errors[_k] = f"Unknown parameter '{_k}'"
         for param_name, param in parameters.items():
             if param_name in values:
                 valid, error = self.validate_parameter(
@@ -166,12 +186,26 @@ class ParameterValidator:
             return True
 
         if param.param_type in (int, float) and isinstance(value, (int, float)):
+            if isinstance(value, bool):
+                return False
+            import math as _m
+            if not _m.isfinite(value):
+                return False
+            if param.param_type is int and int(value) != value:
+                return False  # int参数不接受1.5
             return True
 
-        return isinstance(value, param.param_type)
+        return isinstance(value, param.param_type) and not (
+            isinstance(value, bool) and param.param_type is not bool)
 
     def _validate_range(self, param: StrategyParameter, value: Any) -> bool:
         """验证范围"""
+        import math as _m
+        for _b in (param.min_value, param.max_value):
+            if _b is not None and (isinstance(_b,bool) or not isinstance(_b,(int,float)) or not _m.isfinite(_b)):
+                return False
+        if isinstance(value,(int,float)) and not _m.isfinite(value):
+            return False
         if param.min_value is not None and value < param.min_value:
             return False
         if param.max_value is not None and value > param.max_value:
@@ -185,20 +219,29 @@ class ParameterValidator:
         return True
 
     def _validate_custom(self, param: StrategyParameter, value: Any) -> bool:
-        """自定义验证 - 可扩展"""
-        # 这里可以添加更复杂的验证逻辑
-        return True
+        """自定义验证:有validator必须真跑,无validator才放行"""
+        validator = getattr(param, 'custom_validator', None)
+        if validator is None:
+            return True
+        result = validator(value)
+        return result is True
 
     def _generate_cache_key(self, param: StrategyParameter, value: Any) -> str:
-        """生成缓存键"""
-        key_data = f"{param.name}_{param.param_type.__name__}_{value}_{param.min_value}_{param.max_value}"
+        """生成缓存键;带custom_validator不缓存(id复用/闭包状态串号)"""
+        if getattr(param, 'custom_validator', None) is not None:
+            return ''
+        key_data = (f"{param.name}_{param.param_type.__name__}_{type(value).__name__}:{value!r}_"
+                    f"{param.min_value}_{param.max_value}_{getattr(param,'choices',None)!r}_"
+                    f"{getattr(param,'required',None)}")
         return hashlib.md5(key_data.encode(), usedforsecurity=False).hexdigest()[:16]
 
-    def _cache_result(self, cache_key: str, result: bool, use_cache: bool):
-        """缓存验证结果"""
+    def _cache_result(self, cache_key: str, result: bool, use_cache: bool, error: str = ""):
+        """缓存验证结果(含失败原因,命中不丢原因)"""
         if use_cache and cache_key:
             with self._cache_lock:
-                self._validation_cache[cache_key] = result
+                self._validation_cache[cache_key] = (result, error)
+                while len(self._validation_cache) > 10000:
+                    self._validation_cache.pop(next(iter(self._validation_cache)))
 
     def clear_cache(self):
         """清空缓存"""
@@ -208,7 +251,7 @@ class ParameterValidator:
     def get_validation_stats(self) -> Dict[str, Any]:
         """获取验证统计"""
         stats = self._validation_stats.copy()
-        total = stats['total_validations']
+        total = stats['total_validations'] + stats['cache_hits']  # total仅计未命中,分母须含命中否则>1
         if total > 0:
             stats['cache_hit_rate'] = stats['cache_hits'] / total
             stats['error_rate'] = stats['validation_errors'] / total
@@ -255,25 +298,31 @@ class StrategyParameterManager:
     def register_parameter_template(self, template_name: str,
                                     parameters: Dict[str, StrategyParameter]):
         """注册参数模板"""
+        if getattr(self, '_shutdown', False):
+            raise RuntimeError('参数管理器已关闭,拒绝注册复活')
         with self._lock:
-            self._parameter_templates[template_name] = parameters.copy()
+            self._parameter_templates[template_name] = __import__('copy').deepcopy(parameters)
             self._stats['templates_created'] += 1
 
     def get_parameter_template(self, template_name: str) -> Optional[Dict[str, StrategyParameter]]:
         """获取参数模板"""
         with self._lock:
-            return self._parameter_templates.get(template_name)
+            _v=self._parameter_templates.get(template_name)
+            return __import__('copy').deepcopy(_v) if _v is not None else None
 
     def save_parameter_preset(self, preset_name: str, parameters: Dict[str, Any]):
         """保存参数预设"""
+        if getattr(self, '_shutdown', False):
+            raise RuntimeError('参数管理器已关闭,拒绝保存复活')
         with self._lock:
-            self._parameter_presets[preset_name] = parameters.copy()
+            self._parameter_presets[preset_name] = __import__('copy').deepcopy(parameters)
             self._stats['presets_saved'] += 1
 
     def load_parameter_preset(self, preset_name: str) -> Optional[Dict[str, Any]]:
         """加载参数预设"""
         with self._lock:
-            return self._parameter_presets.get(preset_name)
+            _v=self._parameter_presets.get(preset_name)
+            return __import__('copy').deepcopy(_v) if _v is not None else None
 
     def validate_strategy_parameters(self, strategy: BaseStrategy,
                                      parameters: Dict[str, Any]) -> Tuple[bool, Dict[str, str]]:
@@ -282,8 +331,9 @@ class StrategyParameterManager:
         # 添加防御性编程，检查strategy是否有parameters属性
         if hasattr(strategy, 'parameters'):
             return self.validator.validate_parameters_batch(strategy.parameters, parameters)
-        # 如果strategy是字典类型，直接使用parameters参数
-        return self.validator.validate_parameters_batch({}, parameters)
+        if parameters:
+            return False, {k: 'strategy无参数定义,未知参数拒绝' for k in parameters}
+        return True, {}
 
     def optimize_parameters(self, strategy: BaseStrategy,
                             data: pd.DataFrame,
@@ -306,6 +356,13 @@ class StrategyParameterManager:
         Returns:
             优化结果
         """
+        if getattr(self, '_shutdown', False):
+            raise RuntimeError('ParameterManager已关停,拒绝优化(迭代109)')
+        if not isinstance(method, ParameterOptimizationMethod):
+            raise ValueError(f'未知优化方法: {method!r}')
+        if isinstance(max_evaluations,bool) or not isinstance(max_evaluations,int) or not (1<=max_evaluations<=100000):
+            raise ValueError('max_evaluations须1-100000整数')
+        parallel=__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(parallel)
         start_time = datetime.now()
         self._stats['optimizations_run'] += 1
 
@@ -336,28 +393,28 @@ class StrategyParameterManager:
                     max_evaluations, parallel
                 )
             else:
-                result = self._grid_search_optimization(
-                    strategy, data, parameter_ranges, objective_function,
-                    max_evaluations, parallel
-                )
+                raise ValueError(f'未知优化方法: {method!r}')
 
-            # 记录优化时间
+            if not result.best_parameters and result.error is None:
+                result.error='all_evaluations_failed_or_no_valid_best'
             result.optimization_time = (
                 datetime.now() - start_time).total_seconds()
 
             # 保存优化历史
             with self._lock:
                 self._optimization_history.append(result)
+                del self._optimization_history[:-100]
 
             return result
 
         except Exception as e:
-            # 返回错误结果
+            logger.error(f"参数优化失败: {e}")
             return ParameterOptimizationResult(
                 best_parameters={},
                 best_score=float('-inf'),
                 total_evaluations=0,
-                optimization_time=(datetime.now() - start_time).total_seconds()
+                optimization_time=(datetime.now() - start_time).total_seconds(),
+                error=str(e),
             )
 
     def _grid_search_optimization(self, strategy: BaseStrategy, data: pd.DataFrame,
@@ -722,13 +779,23 @@ class StrategyParameterManager:
         import itertools
 
         value_lists = [param_values[name] for name in param_names]
-        for combination in itertools.product(*value_lists):
-            if len(combinations) >= max_combinations:
-                break
-
-            param_dict = dict(zip(param_names, combination))
-            combinations.append(param_dict)
-
+        _total=1
+        for _l in value_lists: _total*=len(_l)
+        self.last_grid_total=_total
+        self.last_grid_truncated=_total>max_combinations
+        if self.last_grid_truncated:
+            # stride index decode without materializing product
+            _picked=[]
+            _step=_total/max_combinations
+            for i in range(max_combinations):
+                idx=int(i*_step); combo=[]
+                for _l in reversed(value_lists):
+                    combo.append(_l[idx%len(_l)]); idx//=len(_l)
+                _picked.append(tuple(reversed(combo)))
+        else:
+            _picked=list(itertools.product(*value_lists))
+        for combination in _picked:
+            combinations.append(dict(zip(param_names, combination)))
         return combinations[:max_combinations]
 
     def _evaluate_parameters(self, strategy: BaseStrategy, data: pd.DataFrame,
@@ -737,18 +804,21 @@ class StrategyParameterManager:
         strategy_copy = copy.deepcopy(strategy)
 
         for param_name, param_value in parameters.items():
-            strategy_copy.set_parameter(param_name, param_value)
-
+            if strategy_copy.set_parameter(param_name, param_value) is False:
+                raise ValueError(f'参数未生效不归因评分: {param_name}={param_value!r}')
         signals = strategy_copy.generate_signals(data)
-
         score = objective_function(signals, data)
-
-        return float(score)
+        if isinstance(score,bool):
+            raise ValueError('objective bool')
+        _s=float(score)
+        if _s!=_s or abs(_s)==float('inf'):
+            raise ValueError('objective nonfinite不得选优胜出')
+        return _s
 
     def get_optimization_history(self) -> List[ParameterOptimizationResult]:
-        """获取优化历史"""
+        """获取优化历史(深副本)"""
         with self._lock:
-            return self._optimization_history.copy()
+            return __import__('copy').deepcopy(self._optimization_history)
 
     def clear_optimization_history(self):
         """清空优化历史"""
@@ -759,9 +829,12 @@ class StrategyParameterManager:
                           parameters: Dict[str, Any]) -> bool:
         """导出参数到文件"""
         try:
-            with open(filepath, 'w', encoding='utf-8') as f:
-                json.dump(parameters, f, indent=2,
-                          ensure_ascii=False, default=str)
+            if not isinstance(parameters,dict): raise ValueError('parameters须dict')
+            _text = json.dumps(parameters, indent=2, ensure_ascii=False, allow_nan=False)  # 不可JSON/NaN拒绝,不静默转字符串
+            _tmp = str(filepath) + '.tmp'
+            with open(_tmp, 'w', encoding='utf-8') as f:
+                f.write(_text)
+            os.replace(_tmp, filepath)
             return True
         except Exception as e:
             warnings.warn(f"Failed to export parameters: {e}")
@@ -771,7 +844,16 @@ class StrategyParameterManager:
         """从文件导入参数"""
         try:
             with open(filepath, 'r', encoding='utf-8') as f:
-                return json.load(f)
+                _d=json.load(f, parse_constant=lambda c: (_ for _ in ()).throw(ValueError(f'非有限常量{c}')))
+            if not isinstance(_d,dict): raise ValueError('参数文件须dict')
+            import math as _m
+            def _chk(v):
+                if isinstance(v,float) and not _m.isfinite(v): raise ValueError('参数非有限')
+                if isinstance(v,dict):
+                    for x in v.values(): _chk(x)
+                if isinstance(v,list):
+                    for x in v: _chk(x)
+            _chk(_d); return _d
         except Exception as e:
             warnings.warn(f"Failed to import parameters: {e}")
             return None
@@ -791,6 +873,9 @@ class StrategyParameterManager:
 
     def shutdown(self):
         """关闭管理器"""
+        if getattr(self, '_shutdown', False):
+            return
+        self._shutdown = True
         self.executor.shutdown(wait=True)
         self.validator.clear_cache()
 
@@ -814,7 +899,7 @@ def get_parameter_manager() -> StrategyParameterManager:
     global _parameter_manager
 
     with _manager_lock:
-        if _parameter_manager is None:
+        if _parameter_manager is None or getattr(_parameter_manager, '_shutdown', False):
             _parameter_manager = StrategyParameterManager()
 
         return _parameter_manager
@@ -828,5 +913,9 @@ def initialize_parameter_manager() -> StrategyParameterManager:
     global _parameter_manager
 
     with _manager_lock:
+        _old=_parameter_manager
         _parameter_manager = StrategyParameterManager()
+        if _old is not None:
+            try: _old.shutdown()
+            except Exception: pass
         return _parameter_manager

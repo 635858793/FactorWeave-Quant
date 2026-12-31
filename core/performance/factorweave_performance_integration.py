@@ -89,14 +89,16 @@ class FactorWeavePerformanceIntegrator:
 
         logger.info("FactorWeave性能监控集成已启动")
 
-    def stop_integration(self):
-        """停止性能监控集成"""
+    def stop_integration(self) -> bool:
+        """停止性能监控集成;线程/子监控未真停返False。"""
         self.is_running = False
         if self.integration_thread:
             self.integration_thread.join(timeout=5)
-
-        self.unified_monitor.stop()
-        logger.info("FactorWeave性能监控集成已停止")
+        _ok = not (self.integration_thread and self.integration_thread.is_alive())
+        if self.unified_monitor.stop() is False: _ok=False
+        if not _ok:
+            logger.error("FactorWeave性能监控集成停止未确认"); return False
+        logger.info("FactorWeave性能监控集成已停止"); return True
 
     def _integration_loop(self):
         """集成主循环"""
@@ -186,9 +188,9 @@ class FactorWeavePerformanceIntegrator:
             if system_stats:
                 metrics.append({
                     'name': 'system_performance',
-                    'execution_time': system_stats.get('response_time', 0),
-                    'memory_usage': system_stats.get('memory_percent', 0),
-                    'cpu_usage': system_stats.get('cpu_percent', 0),
+                    'execution_time': system_stats.get('response_time'),
+                    'memory_usage': system_stats.get('memory_percent'),
+                    'cpu_usage': system_stats.get('cpu_percent'),
                     'overall_score': self._calculate_system_score(system_stats),
                     'conditions': {'type': 'system_monitoring'}
                 })
@@ -241,17 +243,19 @@ class FactorWeavePerformanceIntegrator:
             logger.error(f"获取策略性能统计失败: {e}")
             return []
 
-    def _calculate_system_score(self, stats: Dict[str, Any]) -> float:
-        """计算系统综合评分"""
+    def _calculate_system_score(self, stats: Dict[str, Any]):
+        """系统综合评分:只算实测项重归一,缺失不默认0得满分,全缺失None"""
         try:
-            cpu_score = max(0, 1 - stats.get('cpu_percent', 0) / 100)
-            memory_score = max(0, 1 - stats.get('memory_percent', 0) / 100)
-            response_score = max(0, 1 - min(stats.get('response_time', 0) / 1000, 1))
-
-            return (cpu_score + memory_score + response_score) / 3
-
+            parts = []
+            for key, conv in (('cpu_percent', lambda v: max(0, 1 - v / 100)),
+                              ('memory_percent', lambda v: max(0, 1 - v / 100)),
+                              ('response_time', lambda v: max(0, 1 - min(v / 1000, 1)))):
+                v = stats.get(key)
+                if isinstance(v, (int, float)) and v == v:
+                    parts.append(conv(float(v)))
+            return sum(parts) / len(parts) if parts else None
         except Exception:
-            return 0.0  # 评分失败不补中性0.5
+            return None
 
     def _calculate_strategy_score(self, row: pd.Series) -> float:
         """计算策略综合评分"""
@@ -448,7 +452,7 @@ class FactorWeavePerformanceIntegrator:
                 'cpu_percent': psutil.cpu_percent(interval=0.1),
                 'memory_percent': psutil.virtual_memory().percent,
                 'disk_percent': (disk_usage.used / disk_usage.total) * 100,
-                'response_time': 1.0  # 默认响应时间
+                'response_time': None  # 未实测,不编造1.0喂评分
             }
         except ImportError as e:
             # psutil不可用时记录错误并返回None
@@ -468,6 +472,20 @@ class FactorWeavePerformanceIntegrator:
             return stats.get('memory_percent', None) if stats else None
         except Exception:
             return None
+
+    @staticmethod
+    def _system_status(stats) -> str:
+        if not stats:
+            return 'unknown'
+        vals = [stats.get(k) for k in ('cpu_percent', 'memory_percent', 'disk_percent')]
+        vals = [v for v in vals if isinstance(v, (int, float)) and v == v]
+        if not vals:
+            return 'unknown'
+        if max(vals) >= 95:
+            return 'critical'
+        if max(vals) >= 90:
+            return 'degraded'
+        return 'healthy'
 
     def get_performance_dashboard_data(self) -> Dict[str, Any]:
         """获取性能仪表板数据"""
@@ -499,7 +517,7 @@ class FactorWeavePerformanceIntegrator:
                 'benchmarks': benchmarks,
                 'current_stats': current_stats,
                 'last_updated': datetime.now().isoformat(),
-                'system_status': 'healthy' if current_stats else 'unknown'  # 无统计不报健康
+                'system_status': self._system_status(current_stats)
             }
 
         except Exception as e:

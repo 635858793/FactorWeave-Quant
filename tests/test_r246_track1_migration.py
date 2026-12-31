@@ -368,6 +368,8 @@ def test_import_tdx_formula_regression():
                 cur.execute("DELETE FROM pattern_types WHERE english_name = ?", (unique_name,))
                 cur.execute("SELECT COUNT(*) FROM pattern_types WHERE english_name = ?", (unique_name,))
                 assert cur.fetchone()[0] == 0, "清理后测试数据仍残留"
+        except AssertionError:
+            raise
         except Exception as e:
             cleanup_errors.append(repr(e))
     assert not cleanup_errors, f"测试数据清理失败(污染存量库): {cleanup_errors}"

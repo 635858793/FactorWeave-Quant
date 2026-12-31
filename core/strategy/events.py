@@ -47,21 +47,36 @@ def _get_lock() -> threading.Lock:
         _metrics_lock = threading.Lock()
     return _metrics_lock
 
-def publish_strategy_event(event: BaseEvent) -> None:
-    """发布策略事件的便捷函数"""
+last_publish_error = None
+def publish_strategy_event(event: BaseEvent) -> bool:
+    """发布策略事件的便捷函数;失败返False+last_publish_error"""
+    global last_publish_error
     try:
         bus = get_event_bus()
-        if bus:
-            bus.publish(event)
-            _update_metrics(event)
+        if not bus:
+            last_publish_error = 'event_bus_unavailable'; return False
+        _r = bus.publish(event)
+        if _r is False or (isinstance(_r, dict) and (_r.get('published') is False or _r.get('errors'))):
+            last_publish_error = 'publish_rejected' if not isinstance(_r, dict) else f"publish_failed: published={_r.get('published')} errors={_r.get('errors')} deduplicated={_r.get('deduplicated')}"
+            return False
+        _update_metrics(event)
+        last_publish_error = None
+        return True
     except Exception as e:
+        last_publish_error = str(e)
         logger.warning(f"发布策略事件失败: {e}")
+        return False
 
 def _update_metrics(event: BaseEvent) -> None:
     """更新事件指标"""
     lock = _get_lock()
     with lock:
         if hasattr(event, 'strategy_id'):
+            _t = type(event).__name__
+            if _t == 'StrategyStartedEvent':
+                _event_metrics['strategy_starts'] += 1
+            if _t == 'StrategyStoppedEvent':
+                _event_metrics['strategy_stops'] += 1
             if hasattr(event, 'signals'):
                 _event_metrics['signals_generated'] += len(getattr(event, 'signals', []))
             if hasattr(event, 'trade_result'):

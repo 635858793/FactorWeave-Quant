@@ -231,14 +231,14 @@ class SelectionHistoryPanel(QWidget):
             self.history_table.setItem(row, 2, count_item)
             
             # 平均评分
-            avg_score = row_data.get('avg_score', 0)
-            score_item = QTableWidgetItem(f"{avg_score:.2f}")
+            avg_score = row_data.get('avg_score')
+            score_item = QTableWidgetItem(f"{avg_score:.2f}" if isinstance(avg_score,(int,float)) and avg_score==avg_score else "--")  # 缺失/NULL不填0不崩
             self.history_table.setItem(row, 3, score_item)
             
             # 评分范围
-            min_score = row_data.get('min_score', 0)
-            max_score = row_data.get('max_score', 0)
-            range_item = QTableWidgetItem(f"{min_score:.2f} - {max_score:.2f}")
+            min_score = row_data.get('min_score'); max_score = row_data.get('max_score')
+            _fmt = lambda v: f"{v:.2f}" if isinstance(v,(int,float)) and v==v else "--"
+            range_item = QTableWidgetItem(f"{_fmt(min_score)} - {_fmt(max_score)}")
             self.history_table.setItem(row, 4, range_item)
             
             # 策略类型（从策略ID推断）
@@ -310,50 +310,16 @@ class SelectionHistoryPanel(QWidget):
             start_datetime = datetime.combine(start_date, datetime.min.time())
             end_datetime = datetime.combine(end_date, datetime.max.time())
             
-            # 查询历史记录
-            results = self.db_service.get_selection_results_by_date_range(
+            # 查询历史记录:SQL整组聚合+策略类型真过滤,截断明示partial
+            grouped, _truncated = self.db_service.get_selection_history_by_date_range(
                 start_date=start_datetime,
                 end_date=end_datetime,
+                strategy_type=strategy_type or '',
                 limit=self.page_size
             )
-            
-            # 按result_id分组
-            grouped_results = {}
-            for result in results:
-                result_id = result['id'][:36]
-                if result_id not in grouped_results:
-                    grouped_results[result_id] = {
-                        'result_id': result_id,
-                        'strategy_id': result['strategy_id'],
-                        'selection_date': result['selection_date'],
-                        'stock_count': 0,
-                        'avg_score': 0,
-                        'min_score': float('inf'),
-                        'max_score': 0,
-                        'stocks': []
-                    }
-                
-                grouped_results[result_id]['stock_count'] += 1
-                grouped_results[result_id]['avg_score'] += result['score']
-                grouped_results[result_id]['min_score'] = min(
-                    grouped_results[result_id]['min_score'],
-                    result['score']
-                )
-                grouped_results[result_id]['max_score'] = max(
-                    grouped_results[result_id]['max_score'],
-                    result['score']
-                )
-                grouped_results[result_id]['stocks'].append(result)
-            
-            # 计算平均分
-            for result_id in grouped_results:
-                grouped_results[result_id]['avg_score'] /= grouped_results[result_id]['stock_count']
-            
-            # 更新表格
-            self._update_history_table(list(grouped_results.values()))
-            
-            # 更新状态
-            self.status_label.setText(f"查询到 {len(grouped_results)} 条记录")
+            self._update_history_table(grouped)
+            self.status_label.setText(
+                f"查询到 {len(grouped)} 条记录" + ("(还有更多,已截断)" if _truncated else ""))
             
         except Exception as e:
             logger.error(f"查询失败: {e}")
@@ -415,13 +381,15 @@ class SelectionHistoryPanel(QWidget):
                 return
             
             # 确认恢复
+            _avg = result_data.get('avg_score')
+            _avg_txt = f'{_avg:.2f}' if isinstance(_avg,(int,float)) and _avg==_avg else '--'
             reply = QMessageBox.question(
                 self,
                 "确认恢复",
                 f"是否恢复策略配置？\n\n"
                 f"选股日期: {result_data.get('selection_date', '')}\n"
                 f"股票数量: {result_data.get('stock_count', 0)}\n"
-                f"平均评分: {result_data.get('avg_score', 0):.2f}",
+                "平均评分: " + _avg_txt,
                 QMessageBox.Yes | QMessageBox.No
             )
             

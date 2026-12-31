@@ -13,6 +13,7 @@
 """
 
 import json
+import math
 import numpy as np
 import pandas as pd
 from typing import Dict, List, Any, Optional, Tuple, Union, Set
@@ -27,6 +28,7 @@ warnings.filterwarnings('ignore')
 
 from ..database.unified_sqlite_access import UnifiedSQLiteAccess
 from ..importdata.import_config_manager import ImportTaskConfig, DataFrequency, ImportMode
+from core.cache_freshness import is_fresh_dt
 
 class ImpactSeverity(Enum):
     """影响严重程度"""
@@ -337,9 +339,9 @@ class ConfigImpactAnalyzer:
                 if cache_key in self.analysis_cache:
                     cached_analysis = self.analysis_cache[cache_key]
                     cache_time = datetime.fromisoformat(cached_analysis.created_at)
-                    if (datetime.now() - cache_time).total_seconds() < self.cache_ttl:
+                    if is_fresh_dt(cache_time, self.cache_ttl):
                         logger.info("返回缓存的影响分析结果")
-                        return cached_analysis
+                        import copy as _c; return _c.deepcopy(cached_analysis)
             
             with self._analysis_lock:
                 # 生成分析ID
@@ -388,7 +390,9 @@ class ConfigImpactAnalyzer:
                 
                 # 缓存结果
                 with self._cache_lock:
-                    self.analysis_cache[cache_key] = analysis
+                    import copy as _c; self.analysis_cache[cache_key] = _c.deepcopy(analysis)
+                    while len(self.analysis_cache) > 128:
+                        self.analysis_cache.pop(next(iter(self.analysis_cache)))
                 
                 logger.info(f"配置变更影响分析完成: {analysis_id}, 整体风险分数: {overall_risk_score:.3f}")
                 return analysis
@@ -658,15 +662,15 @@ class ConfigImpactAnalyzer:
         """应用指标约束"""
         try:
             if metric == 'success_rate':
-                return max(0.0, min(1.0, value))
+                return max(0.0, min(1.0, value)) if math.isfinite(value) else 0.0
             elif metric == 'error_rate':
-                return max(0.0, min(1.0, value))
+                return max(0.0, min(1.0, value)) if math.isfinite(value) else 0.0
             elif metric == 'execution_time':
-                return max(1.0, value)  # 执行时间至少1秒
+                return max(1.0, value) if math.isfinite(value) else float('inf')
             elif metric == 'throughput':
-                return max(0.0, value)
+                return max(0.0, value) if math.isfinite(value) else 0.0
             elif metric in ['cpu_utilization', 'memory_utilization']:
-                return max(0.0, min(1.0, value))
+                return max(0.0, min(1.0, value)) if math.isfinite(value) else 0.0
             else:
                 return max(0.0, value)
                 
@@ -702,7 +706,7 @@ class ConfigImpactAnalyzer:
             
             # 综合置信度
             overall_confidence = np.mean(confidence_factors)
-            return max(0.1, min(1.0, overall_confidence))
+            return max(0.1, min(1.0, overall_confidence)) if math.isfinite(overall_confidence) else 0.0
             
         except Exception as e:
             logger.error(f"计算预测置信度失败: {e}")
@@ -845,7 +849,7 @@ class ConfigImpactAnalyzer:
                     failure_rate = len(similar_changes) / len(self.historical_changes)
                     probability += failure_rate * 0.3
             
-            return max(0.01, min(1.0, probability))
+            return max(0.01, min(1.0, probability)) if math.isfinite(probability) else 1.0  # NaN风险未知按最高
             
         except Exception as e:
             logger.error(f"计算风险概率失败: {e}")
@@ -863,7 +867,7 @@ class ConfigImpactAnalyzer:
                 ImpactSeverity.CRITICAL: 1.0
             }
             
-            base_score = severity_scores.get(prediction.impact_severity, 0.5)
+            base_score = severity_scores.get(prediction.impact_severity, 1.0)  # 未知严重度最高
             
             # 基于变化幅度调整分数
             change_magnitude = abs(prediction.change_percentage)
@@ -871,7 +875,7 @@ class ConfigImpactAnalyzer:
             
             impact_score = base_score * (0.7 + 0.3 * magnitude_factor)
             
-            return max(0.0, min(1.0, impact_score))
+            return max(0.0, min(1.0, impact_score)) if math.isfinite(impact_score) else 1.0
             
         except Exception as e:
             logger.error(f"计算影响分数失败: {e}")
@@ -1051,7 +1055,7 @@ class ConfigImpactAnalyzer:
         """计算整体风险分数"""
         try:
             if not risk_assessments:
-                return 0.0
+                return 1.0  # 无评估不冒充零风险
             
             # 计算加权风险分数
             total_weighted_score = 0.0
@@ -1065,12 +1069,11 @@ class ConfigImpactAnalyzer:
                 total_weighted_score += weighted_score
                 total_weight += weight
             
-            if total_weight > 0:
+            if total_weight > 0 and math.isfinite(total_weight):
                 overall_score = total_weighted_score / total_weight
             else:
-                overall_score = 0.0
-            
-            return max(0.0, min(1.0, overall_score))
+                return 1.0
+            return max(0.0, min(1.0, overall_score)) if math.isfinite(overall_score) else 1.0
             
         except Exception as e:
             logger.error(f"计算整体风险分数失败: {e}")

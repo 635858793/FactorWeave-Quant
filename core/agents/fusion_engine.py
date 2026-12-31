@@ -869,7 +869,9 @@ class SignalFusionEngine:
             
         except Exception as e:
             logger.error(f"解决冲突失败: {str(e)}")
-            return {"has_conflicts": False, "conflicts": [], "resolution_strategy": None, "signal_range": 0.0}
+            # 异常不得冒充无冲突: 未评估标记
+            return {"has_conflicts": None, "conflicts": [], "resolution_strategy": None,
+                    "signal_range": None, "assessed": False, "error": str(e)}
 
     def _determine_signal_strength(self, final_signal: float) -> SignalStrength:
         """确定信号强度"""

@@ -713,9 +713,9 @@ class RealTimeMetricsCollector:
                     if thread and thread.is_alive():
                         thread.join(timeout=5)
 
-                # 关闭线程池
+                if any(t and t.is_alive() for t in self.collection_threads.values()):
+                    logger.error("实时性能指标收集线程未真停"); return False
                 self.executor.shutdown(wait=True)
-
                 logger.info("实时性能指标收集器已停止")
                 return True
 

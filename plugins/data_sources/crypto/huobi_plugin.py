@@ -233,22 +233,27 @@ class HuobiPlugin(HTTPAPIPluginTemplate):
             # 检查缓存
             current_time = time.time()
             if not force_refresh and self._symbols_info:
-                if current_time - self._symbols_info_time < self._symbols_info_ttl:
-                    return self._symbols_info
+                from core.cache_freshness import is_fresh_ts
+                if is_fresh_ts(self._symbols_info_time, self._symbols_info_ttl, now=current_time):
+                    import copy as _c; return _c.deepcopy(self._symbols_info)
 
             # 获取交易对信息
             endpoint = self.config['api_endpoints']['symbols']
             response = self._request('GET', endpoint)
 
             if response and response.get('status') == 'ok':
-                self._symbols_info = response
+                import copy as _c
+                self._symbols_info = _c.deepcopy(response)
                 self._symbols_info_time = current_time
+                self.last_error = None
                 self.logger.info("获取火币交易对信息成功")
-                return response
+                return _c.deepcopy(response)
 
+            self.last_error = 'symbols_info_failed'
             return {}
 
         except Exception as e:
+            self.last_error = str(e)
             self.logger.error(f"获取交易对信息失败: {e}")
             return {}
 
@@ -452,9 +457,10 @@ class HuobiPlugin(HTTPAPIPluginTemplate):
                     tick = response.get('tick', {})
                     df = pd.DataFrame([{
                         'symbol': symbols[0],
-                        'price': tick.get('close', 0)
+                        'price': tick.get('close')
                     }])
                     df['price'] = pd.to_numeric(df['price'], errors='coerce')
+                    df=df[df['price'].notna() & (df['price']>0)]
                     return df
 
                 return pd.DataFrame()
@@ -501,6 +507,12 @@ class HuobiPlugin(HTTPAPIPluginTemplate):
                 'timestamp': tick.get('ts', 0)
             }
 
+            if not depth_data['bids'] or not depth_data['asks'] or any(
+                    not (p_ == p_ and abs(p_) != float('inf') and p_ > 0 and q_ == q_ and abs(q_) != float('inf') and q_ >= 0)
+                    for p_, q_ in depth_data['bids'] + depth_data['asks']):
+                self.logger.error(f"{symbol} 盘口空/非有限,不报成功")
+                self.last_error = 'empty_or_nonfinite_depth'
+                return {}
             self.logger.info(f"获取 {symbol} 市场深度成功")
             return depth_data
 

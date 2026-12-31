@@ -26,6 +26,7 @@ from sklearn.cluster import KMeans
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.preprocessing import StandardScaler, LabelEncoder
 import warnings
+from core.cache_freshness import is_fresh_ts
 warnings.filterwarnings('ignore')
 
 class UserActivityType(Enum):
@@ -688,7 +689,7 @@ class SmartChartRecommender:
         cache_key = f"{user_id}_{hash(str(data_context))}"
         if self.config['cache_recommendations'] and cache_key in self.user_recommendations:
             cached_result, timestamp = self.user_recommendations[cache_key]
-            if time.time() - timestamp < self.config['cache_ttl']:
+            if is_fresh_ts(timestamp, self.config['cache_ttl']):
                 return cached_result
         
         # 获取用户画像

@@ -42,6 +42,9 @@ class RiskManager:
 
     def initialize(self) -> bool:
         """初始化风险管理器"""
+        if getattr(self, '_disposed', False):
+            logger.error("风险管理器已dispose终态,拒绝复活初始化")
+            return False
         try:
             # 加载风险控制参数
             self._load_risk_params()
@@ -59,22 +62,12 @@ class RiskManager:
         try:
             risk_config = config_manager.get('risk', {})
 
-            self.max_position_size = risk_config.get(
-                'max_position_size',
-                self.max_position_size
-            )
-            self.max_single_position = risk_config.get(
-                'max_single_position',
-                self.max_single_position
-            )
-            self.stop_loss = risk_config.get(
-                'stop_loss',
-                self.stop_loss
-            )
-            self.max_drawdown = risk_config.get(
-                'max_drawdown',
-                self.max_drawdown
-            )
+            import math as _m
+            for _k in ('max_position_size','max_single_position','stop_loss','max_drawdown'):
+                _v = risk_config.get(_k, getattr(self, _k))
+                if isinstance(_v,bool) or not isinstance(_v,(int,float)) or not _m.isfinite(_v) or not (0 < _v <= 1):
+                    raise ValueError(f"风险参数非法拒绝初始化: {_k}={_v!r}")
+                setattr(self, _k, float(_v))
 
             logger.info(
                 f"风险控制参数加载成功: "
@@ -84,6 +77,8 @@ class RiskManager:
                 f"最大回撤={self.max_drawdown}"
             )
 
+        except ValueError:
+            raise  # 配置值非法不得静默回退默认冒充已加载
         except Exception as e:
             logger.error(f"加载风险控制参数失败: {str(e)}")
             logger.warning("使用默认风险控制参数")
@@ -110,14 +105,22 @@ class RiskManager:
             bool: 是否通过风险检查
         """
         try:
+            is_closing = __import__('core.bool_parsing', fromlist=['strict_bool']).strict_bool(is_closing)  # 字符串'false'不得冒充平仓放行
             if signal == 0:
                 return True
 
+            if getattr(self, '_disposed', False):
+                return bool(is_closing)  # dispose 终态不复活,平仓放行
             if not self.initialized:
-                self.initialized = True
+                # 未初始化先真初始化(加载校验参数),失败拒绝开仓
+                if not self.initialize():
+                    return bool(is_closing)
 
-            self.current_equity = current_equity
-            self.peak_equity = max(getattr(self,'peak_equity',0) or 0, current_equity)
+            import math as _mf
+            if isinstance(current_equity,(int,float)) and not isinstance(current_equity,bool) and _mf.isfinite(float(current_equity)):
+                self.current_equity = current_equity
+                _peak = getattr(self,'peak_equity',0) or 0
+                self.peak_equity = max(_peak, current_equity) if _mf.isfinite(float(_peak)) else current_equity
 
             # Q32: risk rules gate OPENING only. Blocking a close
             # (drawdown/stop-loss checks returning False on a sell)
@@ -173,8 +176,14 @@ class RiskManager:
             amount = abs(float(signal.get('amount', 0) or 0))
             if amount <= 0:
                 return False
+            import math as _m
             def _amt(pos):
-                return abs(float(pos.get('amount', 0) if isinstance(pos, dict) else pos or 0))
+                _v = abs(float(pos.get('amount', 0) if isinstance(pos, dict) else pos or 0))
+                if not _m.isfinite(_v):
+                    raise ValueError('持仓金额非有限,敞口未知拒绝开仓')
+                return _v
+            if not _m.isfinite(float(self.current_equity)) or not _m.isfinite(float(amount)):
+                return False
             total_existing = sum(_amt(pos) for pos in self.current_positions.values())
             if (total_existing + amount) / self.current_equity > self.max_position_size:
                 logger.warning("投后总仓超过最大持仓比例限制")
@@ -210,7 +219,8 @@ class RiskManager:
                 # 数值型持仓兼容旧格式: 数值即均价
                 avg_cost = float(pos_data) if pos_data else 0
                 pos_amount = avg_cost
-            if not avg_cost or avg_cost <= 0:
+            import math as _m
+            if isinstance(avg_cost,bool) or not isinstance(avg_cost,(int,float)) or not _m.isfinite(float(avg_cost)) or not isinstance(pos_amount,(int,float)) or isinstance(pos_amount,bool) or not _m.isfinite(float(pos_amount)) or avg_cost <= 0:
                 logger.warning(f"持仓成本未知,拒绝加仓: {stock_code}")
                 return False
             # 持仓符号与开仓方向不一致 = 反向开仓, 不受原仓止损线拦截
@@ -235,6 +245,10 @@ class RiskManager:
     def _check_drawdown(self) -> bool:
         """检查回撤"""
         try:
+            import math as _m
+            if not _m.isfinite(float(self.current_equity)) or not _m.isfinite(float(self.peak_equity)):
+                logger.warning("权益/峰值非有限,回撤未知拒绝开仓")
+                return False
             if self.current_equity > self.peak_equity:
                 self.peak_equity = self.current_equity
 
@@ -253,7 +267,7 @@ class RiskManager:
             logger.error(f"检查回撤失败: {str(e)}")
             return False
 
-    def dispose(self) -> None:
+    def dispose(self) -> bool:
         """释放资源 (HVD-241-P0-C-3, R78 4 链标准)
 
         Why: 纯内存状态类, 双宿主 (backtest 引擎 unified_backtest_engine.py:248 +
@@ -264,7 +278,7 @@ class RiskManager:
         TDD: tests/test_r241_p0c_dispose_chains_tools_cache.py T05/T06
         """
         if getattr(self, '_disposed', False):
-            return
+            return True
         try:
             self.current_positions = {}
             self.initialized = False
@@ -273,7 +287,8 @@ class RiskManager:
             logger.info("RiskManager disposed")
         except Exception as e:
             logger.warning(f"RiskManager dispose 失败: {e}")
-            self._disposed = True
+            return False
+        return True
 
 
 class TradeOrchestrator:

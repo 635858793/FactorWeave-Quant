@@ -231,6 +231,7 @@ class BaostockPlugin(IDataSourcePlugin):
             if lg.error_code == '0':
                 self._is_connected_flag = True
                 self._last_connection_time = datetime.now()
+                self._probe_ok_at = self._last_connection_time
                 self._login_error = None
                 self._connection_info = self._create_connection_info()
                 self._apply_socket_timeout()
@@ -267,19 +268,22 @@ class BaostockPlugin(IDataSourcePlugin):
             return False
 
     def is_connected(self) -> bool:
-        """检查连接状态"""
-        return self._is_connected_flag
+        """检查连接状态:标志+探活新鲜(300s),死源不恒真"""
+        if not self._is_connected_flag:
+            return False
+        from core.cache_freshness import is_fresh_dt as _ifd
+        return _ifd(getattr(self, '_probe_ok_at', None), 300)
 
     def get_connection_info(self) -> ConnectionInfo:
         """获取连接信息"""
         if self._connection_info:
-            return self._connection_info
+            return __import__('copy').deepcopy(self._connection_info)
         return self._create_connection_info()
 
     def _create_connection_info(self) -> ConnectionInfo:
         """创建连接信息"""
         return ConnectionInfo(
-            is_connected=self._is_connected_flag,
+            is_connected=self.is_connected(),
             connection_time=self._last_connection_time,
             last_activity=self._last_connection_time,
             connection_params={

@@ -14,6 +14,7 @@ import pandas as pd
 from loguru import logger
 
 from .base_service import BaseService
+from core.cache_freshness import is_fresh_ts
 
 
 @dataclass
@@ -108,15 +109,11 @@ class DividendDataService(BaseService):
         if not symbol:
             return []
         
-        symbol = symbol.strip().lower()
-        for _p in ('sh','sz','bj'):
-            if symbol.startswith(_p) and symbol[2:].isdigit(): symbol=symbol[2:]; break
-        symbol=symbol.split('.')[0]
-        
+        symbol = self._normalize_symbol(symbol)
         if symbol in self._memory_cache:
             cache_time = self._memory_cache_time.get(symbol, 0)
-            if time.time() - cache_time < self._cache_ttl:
-                return self._memory_cache[symbol]
+            if is_fresh_ts(cache_time, self._cache_ttl):
+                import copy as _c; return _c.deepcopy(list(self._memory_cache[symbol]))
 
         events = self._fetch_dividend_data(symbol)
 
@@ -127,10 +124,9 @@ class DividendDataService(BaseService):
             del self._memory_cache_time[oldest]
 
         if events and symbol not in self._incomplete and symbol not in self._errors:
-            self._memory_cache[symbol] = events
+            self._memory_cache[symbol] = list(events)
             self._memory_cache_time[symbol] = time.time()
-        
-        return events
+        return list(events)
     
     def _fetch_dividend_data(self, symbol: str) -> List[DividendEvent]:
         """按symbol记录错误/不完整,不用实例级last_error跨股清错"""
@@ -149,11 +145,15 @@ class DividendDataService(BaseService):
         self.last_error = self._errors.get(symbol) or self._incomplete.get(symbol)
         return events
 
-    def _symbol_error(self, symbol):
+    @staticmethod
+    def _normalize_symbol(symbol):
         sym = str(symbol).strip().lower()
         for _p in ('sh','sz','bj'):
             if sym.startswith(_p) and sym[2:].isdigit(): sym=sym[2:]; break
-        sym=sym.split('.')[0]
+        return sym.split('.')[0]
+
+    def _symbol_error(self, symbol):
+        sym = self._normalize_symbol(symbol)
         return self._errors.get(sym) or self._incomplete.get(sym)
     
     def _fetch_from_akshare(self, symbol: str):
@@ -291,6 +291,7 @@ class DividendDataService(BaseService):
             symbol: 股票代码，如果为None则清除所有缓存
         """
         if symbol:
+            symbol = self._normalize_symbol(symbol)  # 与get同口径,否则sh600519删不掉600519
             self._memory_cache.pop(symbol, None)
             self._memory_cache_time.pop(symbol, None)
             self._errors.pop(symbol, None); self._incomplete.pop(symbol, None)

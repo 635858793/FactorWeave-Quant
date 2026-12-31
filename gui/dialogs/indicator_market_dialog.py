@@ -119,8 +119,8 @@ class IndicatorCard(QFrame):
         info_layout.addStretch()
 
         # 评分（模拟星级评分）
-        rating = self.indicator_data.get('rating', 0)
-        rating_widget = StarRatingWidget(rating)
+        rating = self.indicator_data.get('rating')
+        rating_widget = StarRatingWidget(rating if isinstance(rating,(int,float)) and not isinstance(rating,bool) and rating==rating else 0)
         info_layout.addWidget(rating_widget)
 
         layout.addLayout(info_layout)
@@ -128,12 +128,12 @@ class IndicatorCard(QFrame):
         # 统计信息
         stats_layout = QHBoxLayout()
 
-        downloads = self.indicator_data.get('downloads', 0)
+        downloads = self.indicator_data.get('downloads', '--')
         downloads_label = QLabel(f"下载: {downloads}")
         downloads_label.setStyleSheet("color: #666; font-size: 10px;")
         stats_layout.addWidget(downloads_label)
 
-        likes = self.indicator_data.get('likes', 0)
+        likes = self.indicator_data.get('likes', '--')
         likes_label = QLabel(f"点赞: {likes}")
         likes_label.setStyleSheet("color: #666; font-size: 10px;")
         stats_layout.addWidget(likes_label)
@@ -141,13 +141,16 @@ class IndicatorCard(QFrame):
         stats_layout.addStretch()
 
         # 价格
-        price = self.indicator_data.get('price', 0)
-        if price > 0:
+        price = self.indicator_data.get('price')
+        if isinstance(price,(int,float)) and not isinstance(price,bool) and price==price and price > 0:
             price_label = QLabel(f"¥{price}")
             price_label.setStyleSheet("color: #e74c3c; font-weight: bold;")
-        else:
+        elif price == 0:
             price_label = QLabel("免费")
             price_label.setStyleSheet("color: #27ae60; font-weight: bold;")
+        else:
+            price_label = QLabel("价格未知")
+            price_label.setStyleSheet("color: #666; font-weight: bold;")
         stats_layout.addWidget(price_label)
 
         layout.addLayout(stats_layout)
@@ -460,10 +463,10 @@ class IndicatorMarketDialog(BaseDialog):
         stats_group = QGroupBox("统计信息")
         stats_layout = QFormLayout(stats_group)
 
-        self.total_downloads_label = QLabel("0")
-        self.total_income_label = QLabel("¥0")
-        self.avg_rating_label = QLabel("0.0")
-        self.total_indicators_label = QLabel("0")
+        self.total_downloads_label = QLabel("未接入")
+        self.total_income_label = QLabel("未接入")
+        self.avg_rating_label = QLabel("未接入")
+        self.total_indicators_label = QLabel("未接入")
 
         stats_layout.addRow("总下载量:", self.total_downloads_label)
         stats_layout.addRow("总收入:", self.total_income_label)

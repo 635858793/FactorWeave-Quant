@@ -389,8 +389,8 @@ class PluginTableManager:
                 [table_name]
             ).fetchone()
             return result is not None
-        except Exception:
-            return False
+        except Exception as e:
+            raise RuntimeError(f'表存在性查询失败,拒绝按不存在建表: {table_name}') from e
 
 
 class DataQualityMonitor:

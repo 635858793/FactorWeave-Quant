@@ -92,8 +92,14 @@ class TencentIntradayProvider:
                 logger.warning("腾讯分时响应无数据: %s", symbol)
                 return pd.DataFrame(columns=['price','vol','amount'], index=pd.DatetimeIndex([]))
 
-            base_date = cls._normalize_date(date) or trade_date or \
-                datetime.now().strftime('%Y%m%d')
+            _req = cls._normalize_date(date)
+            if date and not _req:
+                df = pd.DataFrame(columns=['price','vol','amount'], index=pd.DatetimeIndex([])); df.attrs['error']='invalid_date'; return df
+            if _req and trade_date and _req != trade_date:
+                df = pd.DataFrame(columns=['price','vol','amount'], index=pd.DatetimeIndex([])); df.attrs['error']='historical_date_unsupported'; df.attrs['trade_date']=trade_date; return df
+            if _req and not trade_date:
+                df = pd.DataFrame(columns=['price','vol','amount'], index=pd.DatetimeIndex([])); df.attrs['error']='trade_date_unknown'; return df
+            base_date = trade_date or datetime.now().strftime('%Y%m%d')
 
             records = []
             for hhmm, price_raw, vol_raw, amount_raw in rows:
@@ -306,7 +312,7 @@ class TencentStockPlugin(IDataSourcePlugin):
 
     def get_plugin_info(self) -> PluginInfo:
         """获取插件信息 (方法形式, PluginManager.load_plugin L1744 检测用)"""
-        return self.plugin_info
+        return __import__('copy').deepcopy(self.plugin_info)
 
     def connect(self, **kwargs) -> bool:
         """HTTP无状态:以真实探活结果为准,不恒成功"""
@@ -317,8 +323,11 @@ class TencentStockPlugin(IDataSourcePlugin):
         return True
 
     def is_connected(self) -> bool:
-        """未探活=False,不假设可用"""
-        return bool(getattr(self, '_last_health_ok', False))
+        """未探活/探活过期(300s)=False,不假设可用"""
+        if not getattr(self, '_last_health_ok', False):
+            return False
+        from core.cache_freshness import is_fresh_dt
+        return is_fresh_dt(getattr(self, '_last_health_time', None), 300)
 
     def get_connection_info(self) -> ConnectionInfo:
         """获取连接信息(时间无实测填None)"""

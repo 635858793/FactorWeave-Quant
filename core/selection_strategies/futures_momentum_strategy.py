@@ -86,7 +86,10 @@ class FuturesMomentumStrategy(SelectionStrategyBase):
             if not self.validate_criteria(criteria):
                 raise ValueError("选股标准无效")
 
-            scores = self.calculate_scores(fundamental_data_list)
+            _pool = fundamental_data_list
+            if getattr(criteria, 'custom_params', None):
+                _pool = [d for d in _pool if self.apply_custom_criteria(d, criteria.custom_params)]
+            scores = self.calculate_scores(_pool)
             filtered_scores = self.filter_by_score(scores, criteria.min_score)
             selected_assets = self.select_top_assets(filtered_scores, criteria.max_assets)
 
@@ -134,11 +137,11 @@ class FuturesMomentumStrategy(SelectionStrategyBase):
             logger.error(f"策略类型不匹配: 期望{StrategyType.MOMENTUM.value}, 实际{criteria.strategy_type.value}")
             return False
 
-        if criteria.max_assets <= 0:
+        if isinstance(criteria.max_assets, bool) or not isinstance(criteria.max_assets, int) or criteria.max_assets <= 0:
             logger.error(f"最大资产数量必须大于0: {criteria.max_assets}")
             return False
 
-        if criteria.min_score < 0 or criteria.min_score > 100:
+        if isinstance(criteria.min_score, bool) or not isinstance(criteria.min_score, (int, float)) or criteria.min_score != criteria.min_score or criteria.min_score in (float('inf'), float('-inf')) or criteria.min_score < 0 or criteria.min_score > 100:
             logger.error(f"最小评分必须在0-100之间: {criteria.min_score}")
             return False
 
@@ -167,6 +170,9 @@ class FuturesMomentumStrategy(SelectionStrategyBase):
             supply_demand_weight: 供需权重
             sentiment_weight: 情绪权重
         """
+        _ws = [v for k, v in locals().items() if k.endswith('_weight')]
+        if any(isinstance(w, bool) or not isinstance(w, (int, float)) or w != w or w in (float('inf'), float('-inf')) or w < 0 for w in _ws) or sum(_ws) <= 0:
+            raise ValueError('权重须有限非负且总和为正,拒绝且保留原权重')
         total_weight = liquidity_weight + supply_demand_weight + sentiment_weight
 
         if abs(total_weight - 1.0) > 0.01:
@@ -214,32 +220,60 @@ class FuturesMomentumStrategy(SelectionStrategyBase):
         """
         indicators = fundamental_data.get_key_indicators()
 
-        if 'min_open_interest' in custom_criteria and 'OPEN_INTEREST' in indicators:
-            if indicators['OPEN_INTEREST'] < custom_criteria['min_open_interest']:
+        if 'min_open_interest' in custom_criteria:
+            _v=indicators.get('OPEN_INTEREST')
+            import math as _m
+            if not isinstance(_v,(int,float)) or isinstance(_v,bool) or not _m.isfinite(_v):
+                return False
+            if _v < custom_criteria['min_open_interest']:
                 return False
 
-        if 'min_volume' in custom_criteria and 'VOLUME' in indicators:
-            if indicators['VOLUME'] < custom_criteria['min_volume']:
+        if 'min_volume' in custom_criteria:
+            _v=indicators.get('VOLUME')
+            import math as _m
+            if not isinstance(_v,(int,float)) or isinstance(_v,bool) or not _m.isfinite(_v):
+                return False
+            if _v < custom_criteria['min_volume']:
                 return False
 
-        if 'max_inventory' in custom_criteria and 'INVENTORY' in indicators:
-            if indicators['INVENTORY'] > custom_criteria['max_inventory']:
+        if 'max_inventory' in custom_criteria:
+            _v=indicators.get('INVENTORY')
+            import math as _m
+            if not isinstance(_v,(int,float)) or isinstance(_v,bool) or not _m.isfinite(_v):
+                return False
+            if _v > custom_criteria['max_inventory']:
                 return False
 
-        if 'min_supply_demand_ratio' in custom_criteria and 'SUPPLY_DEMAND_RATIO' in indicators:
-            if indicators['SUPPLY_DEMAND_RATIO'] < custom_criteria['min_supply_demand_ratio']:
+        if 'min_supply_demand_ratio' in custom_criteria:
+            _v=indicators.get('SUPPLY_DEMAND_RATIO')
+            import math as _m
+            if not isinstance(_v,(int,float)) or isinstance(_v,bool) or not _m.isfinite(_v):
+                return False
+            if _v < custom_criteria['min_supply_demand_ratio']:
                 return False
 
-        if 'max_supply_demand_ratio' in custom_criteria and 'SUPPLY_DEMAND_RATIO' in indicators:
-            if indicators['SUPPLY_DEMAND_RATIO'] > custom_criteria['max_supply_demand_ratio']:
+        if 'max_supply_demand_ratio' in custom_criteria:
+            _v=indicators.get('SUPPLY_DEMAND_RATIO')
+            import math as _m
+            if not isinstance(_v,(int,float)) or isinstance(_v,bool) or not _m.isfinite(_v):
+                return False
+            if _v > custom_criteria['max_supply_demand_ratio']:
                 return False
 
-        if 'min_basis' in custom_criteria and 'BASIS' in indicators:
-            if indicators['BASIS'] < custom_criteria['min_basis']:
+        if 'min_basis' in custom_criteria:
+            _v=indicators.get('BASIS')
+            import math as _m
+            if not isinstance(_v,(int,float)) or isinstance(_v,bool) or not _m.isfinite(_v):
+                return False
+            if _v < custom_criteria['min_basis']:
                 return False
 
-        if 'max_basis' in custom_criteria and 'BASIS' in indicators:
-            if indicators['BASIS'] > custom_criteria['max_basis']:
+        if 'max_basis' in custom_criteria:
+            _v=indicators.get('BASIS')
+            import math as _m
+            if not isinstance(_v,(int,float)) or isinstance(_v,bool) or not _m.isfinite(_v):
+                return False
+            if _v > custom_criteria['max_basis']:
                 return False
 
         return True

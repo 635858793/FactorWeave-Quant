@@ -69,7 +69,7 @@ class TradingApi(CtpbeeApi if CTP_AVAILABLE else object):
 
     def on_contract(self, contract: ContractData) -> None:
         """合约信息回调"""
-        self._contracts[contract.local_symbol] = contract
+        self._contracts[contract.local_symbol] = __import__('copy').deepcopy(contract)
         if self.parent:
             self.parent._on_contract_data(contract)
 
@@ -88,8 +88,8 @@ class TradingApi(CtpbeeApi if CTP_AVAILABLE else object):
         pass
 
     def get_contract(self, local_symbol: str) -> Optional[ContractData]:
-        """获取合约信息"""
-        return self._contracts.get(local_symbol)
+        """获取合约信息(深拷贝)"""
+        return __import__('copy').deepcopy(self._contracts.get(local_symbol))
 
 
 class CTPTradingInterface(TradingInterface):
@@ -118,13 +118,18 @@ class CTPTradingInterface(TradingInterface):
         self._orders: Dict[str, Order] = {}
         self._exchange_order_map: Dict[str, str] = {}
         self._order_lock = threading.RLock()
-        self._processed_trades: set = set()
+        from collections import OrderedDict as _OD
+        self._processed_trades = _OD()  # 有界去重集:长跑实盘不得无界增长
 
         self._app: Optional[CtpBee] = None
         self._api: Optional[TradingApi] = None
         self._init_complete = False
         self._account_snapshot_ready = False  # 资金快照到达前不报零资金
         self._position_snapshot_ready = False  # 持仓快照到达前不报空仓
+        self._account_snapshot_at = None; self._position_snapshot_at = None
+        self._account_snapshot_fp = None; self._position_snapshot_fp = None
+        self._last_activity_at = None
+        self._snapshot_stale_seconds = 600
         self._login_timeout = 10.0  # 等待初始化回调秒数,超时不冒充已登录
         self._contracts: Dict[str, ContractData] = {}
 
@@ -263,6 +268,7 @@ class CTPTradingInterface(TradingInterface):
             self._init_complete = False
             self._account_snapshot_ready = False
             self._position_snapshot_ready = False
+            self._account_snapshot_at=None; self._position_snapshot_at=None; self._account_snapshot_fp=None; self._position_snapshot_fp=None
             self._start_app()
             # 等初始化回调确认, 未等到不置已登录(防登录失败放行报单闸门)
             _deadline = time.time() + self._login_timeout
@@ -286,29 +292,26 @@ class CTPTradingInterface(TradingInterface):
             self._authenticated = False
             return False
 
-    def disconnect(self):
-        """断开CTP连接"""
-        try:
-            logger.info("正在断开CTP连接...")
-
-            if self._app:
-                try:
-                    self._app.stop()
-                except Exception as e:
-                    logger.warning(f"停止CTP应用失败: {e}")
-
-            self._authenticated = False
-            self._logged_in = False
-            self._connected = False
-            self._account_snapshot_ready = False
-            self._position_snapshot_ready = False
-            self._app = None
-            self._api = None
-
-            logger.info("CTP连接已断开")
-
-        except Exception as e:
-            logger.error(f"断开CTP连接失败: {e}")
+    def disconnect(self) -> bool:
+        """断开CTP连接; stop失败保留引用返False可重试,不假断开丢引用。"""
+        logger.info("正在断开CTP连接...")
+        if self._app:
+            try:
+                if self._app.stop() is False:
+                    logger.error("停止CTP应用返回失败,保留引用待重试")
+                    return False
+            except Exception as e:
+                logger.error(f"停止CTP应用失败,保留引用待重试: {e}")
+                return False
+        self._authenticated = False
+        self._logged_in = False
+        self._connected = False
+        self._account_snapshot_ready = False
+        self._position_snapshot_ready = False
+        self._app = None
+        self._api = None
+        logger.info("CTP连接已断开")
+        return True
 
     def submit_order(self, order: Order) -> ExecutionResult:
         """
@@ -322,6 +325,13 @@ class CTPTradingInterface(TradingInterface):
         """
         try:
             logger.info(f"提交订单到CTP: {order.order_id} ({order.stock_code})")
+            _bound = getattr(self, 'bound_account_id', None)
+            if _bound and getattr(order, 'account_id', None) and order.account_id != _bound:
+                return ExecutionResult(order_id=order.order_id, status=ExecutionStatus.FAILED,
+                                       message="订单账户与接口绑定账户不一致拒绝串号", error_code="ACCOUNT_MISMATCH")
+            if order.order_id in getattr(self, '_orders', {}):
+                return ExecutionResult(order_id=order.order_id, status=ExecutionStatus.FAILED,
+                                       message="同order_id已登记拒绝覆写重复报单", error_code="DUPLICATE_ORDER_ID")
 
             if not self._logged_in:
                 logger.error("未登录CTP账户")
@@ -352,14 +362,33 @@ class CTPTradingInterface(TradingInterface):
             # R261-P0-C: Order 模型无 order_direction 字段 (order_models.py:55-84),
             # 方向解析必须基于 order_type (BUY/SELL/SHORT/COVER)
             direction, offset = self._parse_order_direction(order.order_type)
+            if direction is None or offset is None:
+                return ExecutionResult(order_id=order.order_id, status=ExecutionStatus.REJECTED, message=f'未知订单方向拒绝默认买开: {order.order_type}', error_code='UNKNOWN_DIRECTION')
 
             # R261-P0-B: ctpbee send_order 在返回前会同步预发 SUBMITTING 回报
             # (td_api.py:550-551), 早于下方 map 写入. 先将本地订单登记并预置
             # SUBMITTED 状态, 使该竞态窗口内的首个回报不致命 (兜底日志)
+            if order.order_status not in (OrderStatus.PENDING, OrderStatus.SUBMITTED):
+                return ExecutionResult(order_id=order.order_id, status=ExecutionStatus.FAILED,
+                                       message=f"仅PENDING/SUBMITTED可提交,终态/活跃单不复活: {order.order_status.value}",
+                                       error_code="ORDER_NOT_PENDING")
             with self._order_lock:
-                self._orders[order.order_id] = order
-                if order.order_status in (OrderStatus.PENDING, OrderStatus.FAILED):
-                    order.order_status = OrderStatus.SUBMITTED
+                # 快照入表:回调线程与executor不得同对象竞态改写
+                _snap = __import__('copy').deepcopy(order)
+                _snap.order_status = OrderStatus.SUBMITTED
+                self._orders[order.order_id] = _snap
+                if len(self._orders) > 10000:
+                    # 扫描淘汰全部终态/模拟单(迭代109:只看队头非终态即break,
+                    # 模拟单恒SUBMITTED时超限后无界增长)
+                    for _k in list(self._orders):
+                        if len(self._orders) <= 10000: break
+                        _v=self._orders[_k]
+                        _st=str(getattr(getattr(_v,'order_status',None),'value',getattr(_v,'order_status',''))).lower()
+                        _sim=__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool((getattr(_v,'metadata',None) or {}).get('simulated')) if not isinstance(_v,dict) else __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(_v.get('simulated'))
+                        if _st in ('filled','cancelled','canceled','rejected','expired','failed') or _sim:
+                            self._orders.pop(_k,None)
+                            for _eid,_oid in list(getattr(self,'_exchange_order_map',{}).items()):
+                                if _oid==_k: self._exchange_order_map.pop(_eid,None)
 
             # R257-P0: 捕获 CTP 侧订单号 (ctpbee action 返回值), 供回报回调反查本地订单
             # 注意: 返回值可能是字符串/对象/None (ctpbee 版本差异), 用 try/except 保守处理,
@@ -415,21 +444,23 @@ class CTPTradingInterface(TradingInterface):
                 )
 
             except Exception as e:
-                logger.error(f"CTP报单失败: {e}")
+                logger.error(f"CTP报单异常结果未知待对账: {e}")
                 return ExecutionResult(
                     order_id=order.order_id,
-                    status=ExecutionStatus.FAILED,
-                    message=f"CTP报单失败: {str(e)}",
-                    error_code="CTP_ORDER_FAILED"
+                    status=ExecutionStatus.UNKNOWN,
+                    message=f"CTP报单异常,可能已受理待对账: {str(e)}",
+                    error_code="CTP_ORDER_UNKNOWN",
+                    details={"operation": "submit", "reconciliation_required": True}
                 )
 
         except Exception as e:
-            logger.error(f"提交订单到CTP失败: {e}")
+            logger.error(f"提交订单到CTP异常结果未知待对账: {e}")
             return ExecutionResult(
                 order_id=order.order_id,
-                status=ExecutionStatus.FAILED,
-                message=f"订单提交失败: {str(e)}",
-                error_code="SUBMIT_FAILED"
+                status=ExecutionStatus.UNKNOWN,
+                message=f"订单提交异常,可能已受理待对账: {str(e)}",
+                error_code="SUBMIT_UNKNOWN",
+                details={"operation": "submit", "reconciliation_required": True}
             )
 
     def cancel_order(self, order_id: str) -> ExecutionResult:
@@ -466,21 +497,28 @@ class CTPTradingInterface(TradingInterface):
             with self._order_lock:
                 if order_id in self._orders:
                     order = self._orders[order_id]
+                    _dispatched = False
                     try:
                         # R257-P1: 撤单必须传 CTP 侧订单号 (本地 UUID 与 CTP 订单号不相交)
                         # _exchange_order_map 语义为 exchange_id -> local_id, 此处按 local_id 反查;
                         # get(order_id) 兜底兼容直接命中场景
-                        ctpbee_id = order_id
+                        ctpbee_id = None
                         for _ex_id, _local_id in self._exchange_order_map.items():
                             if _local_id == order_id:
                                 ctpbee_id = _ex_id
                                 break
                         ctpbee_id = self._exchange_order_map.get(order_id, ctpbee_id)
+                        if ctpbee_id is None or str(ctpbee_id).strip() == '':
+                            return ExecutionResult(
+                                order_id=order_id, status=ExecutionStatus.FAILED,
+                                message="无券商委托号,无法撤单(不拿本地ID冒充)",
+                                error_code="NO_EXCHANGE_ORDER_ID")
                         # R261-P0-E: ctpbee level.py:310 cancel_order(cancel_req) 为单参,
                         # 需构造 CancelRequest(symbol/exchange/order_id), 而非传 (stock_code, ctpbee_id)
                         origin = self._resolve_origin(order.stock_code)
                         cancel_req = self._make_cancel_request(
                             order.stock_code, getattr(origin, 'exchange', 'SHFE'), ctpbee_id)
+                        _dispatched = True
                         self._api.action.cancel_order(cancel_req)
                         logger.info(f"CTP撤单请求已受理(未确认): {order_id} -> {ctpbee_id}")
                         return ExecutionResult(
@@ -491,6 +529,13 @@ class CTPTradingInterface(TradingInterface):
                         )
                     except Exception as e:
                         logger.error(f"CTP撤单失败: {e}")
+                        if _dispatched:
+                            return ExecutionResult(
+                                order_id=order_id, status=ExecutionStatus.UNKNOWN,
+                                message=f"撤单调用异常结果未知待对账,禁止重发: {e}",
+                                error_code="CANCEL_UNKNOWN",
+                                details={'operation': 'cancel', 'cancel_confirmed': False,
+                                         'reconciliation_required': True})
                         return ExecutionResult(
                             order_id=order_id,
                             status=ExecutionStatus.FAILED,
@@ -547,7 +592,9 @@ class CTPTradingInterface(TradingInterface):
                         details={'order_status': order.order_status.value,
                                  'filled_quantity': getattr(order, 'filled_quantity', 0),
                                  'avg_price': getattr(order, 'filled_price', None),
-                                 'source': 'local_record'}
+                                 'source': 'local', 'stale': True,
+                                 'degraded': True,
+                                 'reconciliation_required': True}
                     )
                 else:
                     return ExecutionResult(
@@ -567,6 +614,12 @@ class CTPTradingInterface(TradingInterface):
             )
 
     def query_fund_info(self, account_id: str):
+        _bound = getattr(self, 'bound_account_id', None)
+        if not _bound:
+            return None
+        if _bound and account_id != _bound:
+            logger.warning('查询账户与接口绑定账户不一致,拒绝串号')
+            return None
         """
         查询账户资金信息（基类接口适配）
 
@@ -595,16 +648,26 @@ class CTPTradingInterface(TradingInterface):
                 total_assets=total_assets,
                 profit_loss=0.0,
                 profit_loss_ratio=0.0,
-                margin_used=0.0,
+                margin_used=float(account_data.get('margin', 0) or 0),
                 margin_available=available,
-                maintenance_margin=0.0,
-                update_time=datetime.now()
+                maintenance_margin=float(account_data.get('margin', 0) or 0),
+                metadata={'margin_assessed': 'margin' in account_data,
+                          'frozen_margin': account_data.get('frozen_margin'),
+                          'market_value_assessed': False,
+                          'profit_loss_assessed': False},
+                update_time=getattr(self,'_account_snapshot_at',None) or datetime.now()
             )
         except Exception as e:
             logger.error(f"查询CTP账户资金信息失败: {e}")
             return None
 
     def query_positions(self, account_id: str):
+        _bound = getattr(self, 'bound_account_id', None)
+        if not _bound:
+            return None
+        if _bound and account_id != _bound:
+            logger.warning('查询账户与接口绑定账户不一致,拒绝串号')
+            return None
         """
         查询账户持仓信息（基类接口适配）
 
@@ -621,48 +684,91 @@ class CTPTradingInterface(TradingInterface):
             if raw_positions is None:
                 return None  # 未登录/查询失败 != 真空仓,防同步清仓
             positions = []
+            import math as _m
             for symbol, pos_data in raw_positions.items():
                 long_qty = pos_data.get('long_pos', 0)
                 short_qty = pos_data.get('short_pos', 0)
                 if long_qty > 0:
+                    _op = pos_data.get('long_price')
+                    if (isinstance(_op, bool) or not isinstance(_op, (int, float))
+                            or not _m.isfinite(_op) or _op <= 0):
+                        # 成本价未知不造0价持仓:快照不完整,同步中止保本地
+                        self.last_error = f'CTP持仓成本价未知快照不完整:{symbol}'
+                        logger.error(self.last_error)
+                        return None
+                    _cur = pos_data.get('last_price')
+                    _cur_ok = (isinstance(_cur, (int, float))
+                               and not isinstance(_cur, bool)
+                               and _m.isfinite(_cur) and _cur > 0)
+                    _fr = pos_data.get('long_frozen', 0)
+                    _fr_ok = isinstance(_fr,(int,float)) and not isinstance(_fr,bool) and _m.isfinite(_fr)
+                    _avail_raw = long_qty - _fr if _fr_ok else float('nan')
+                    _avail = max(0, min(long_qty, _avail_raw)) if _fr_ok else 0
                     positions.append(Position(
-                        position_id=f"{account_id}_{symbol}_L",
+                        position_id=f"{account_id}:futures:long:{symbol}",
                         account_id=account_id,
                         stock_code=symbol,
                         stock_name=symbol,
                         asset_type=AssetType.FUTURES,
                         side=PositionSide.LONG,
                         quantity=long_qty,
-                        available_quantity=long_qty - pos_data.get('long_frozen', 0),
-                        open_price=0.0,
-                        current_price=0.0,
-                        market_value=0.0,
-                        cost_price=0.0,
-                        cost_value=0.0,
+                        available_quantity=_avail,
+                        open_price=float(_op),
+                        current_price=float(_cur) if _cur_ok else float(_op),
+                        market_value=long_qty * (float(_cur) if _cur_ok else float(_op)),
+                        cost_price=float(_op),
+                        cost_value=long_qty * float(_op),
                         profit_loss=0.0,
                         profit_loss_ratio=0.0,
                         open_time=datetime.now(),
-                        update_time=datetime.now()
+                        update_time=datetime.now(),
+                        metadata={**({} if _cur_ok else
+                            {'current_price_unknown': True,
+                              'price_source': 'cost_fallback'}),
+                            **({} if _avail == _avail_raw else
+                            {'reconciliation_required': True,
+                              'available_clamped_from': _avail_raw})}
                     ))
                 if short_qty > 0:
+                    _op = pos_data.get('short_price')
+                    if (isinstance(_op, bool) or not isinstance(_op, (int, float))
+                            or not _m.isfinite(_op) or _op <= 0):
+                        # 成本价未知不造0价持仓:快照不完整,同步中止保本地
+                        self.last_error = f'CTP持仓成本价未知快照不完整:{symbol}'
+                        logger.error(self.last_error)
+                        return None
+                    _cur = pos_data.get('last_price')
+                    _cur_ok = (isinstance(_cur, (int, float))
+                               and not isinstance(_cur, bool)
+                               and _m.isfinite(_cur) and _cur > 0)
+                    _fr = pos_data.get('short_frozen', 0)
+                    _fr_ok = isinstance(_fr,(int,float)) and not isinstance(_fr,bool) and _m.isfinite(_fr)
+                    _avail_raw = short_qty - _fr if _fr_ok else float('nan')
+                    _avail = max(0, min(short_qty, _avail_raw)) if _fr_ok else 0
                     positions.append(Position(
-                        position_id=f"{account_id}_{symbol}_S",
+                        position_id=f"{account_id}:futures:short:{symbol}",
                         account_id=account_id,
                         stock_code=symbol,
                         stock_name=symbol,
                         asset_type=AssetType.FUTURES,
                         side=PositionSide.SHORT,
                         quantity=short_qty,
-                        available_quantity=short_qty - pos_data.get('short_frozen', 0),
-                        open_price=0.0,
-                        current_price=0.0,
-                        market_value=0.0,
-                        cost_price=0.0,
-                        cost_value=0.0,
+                        available_quantity=_avail,
+                        open_price=float(_op),
+                        current_price=float(_cur) if _cur_ok else float(_op),
+                        market_value=short_qty * (float(_cur) if _cur_ok else float(_op)),
+                        cost_price=float(_op),
+                        cost_value=short_qty * float(_op),
                         profit_loss=0.0,
                         profit_loss_ratio=0.0,
                         open_time=datetime.now(),
-                        update_time=datetime.now()
+                        update_time=datetime.now(),
+                        metadata={**({} if _cur_ok else
+                            {'current_price_unknown': True,
+                              'price_source': 'cost_fallback'}),
+                            **({} if _avail == _avail_raw else
+                            {'reconciliation_required': True,
+                              'available_clamped_from': _avail_raw})}
                     ))
             return positions
         except Exception as e:
@@ -687,11 +793,17 @@ class CTPTradingInterface(TradingInterface):
                 logger.error("CTP接口无center,持仓快照不可用")
                 return None
             _raw = getattr(self._api.center, 'positions', None)
+            _fp = repr(sorted((str(k), getattr(v,'long_pos',None), getattr(v,'short_pos',None), getattr(v,'long_frozen',None), getattr(v,'short_frozen',None)) for k,v in (_raw or {}).items())) if isinstance(_raw, dict) else repr(_raw)
+            if _fp != getattr(self,'_position_snapshot_fp',None):
+                self._position_snapshot_fp=_fp; self._position_snapshot_at=datetime.now()
             if _raw:
                 self._position_snapshot_ready = True
             elif not getattr(self, '_position_snapshot_ready', False):
                 logger.error("CTP持仓快照未就绪,不冒充空仓")
                 return None
+            _at=getattr(self,'_position_snapshot_at',None); _act=getattr(self,'_last_activity_at',None)
+            if _at and (datetime.now()-_at).total_seconds()>getattr(self,'_snapshot_stale_seconds',600):  # 迭代101: 任意回调活动不证明快照新鲜
+                logger.error("CTP持仓快照陈旧且无活动,不冒充新鲜"); return None
             positions = {}
             if True:
                 pos_manager = self._api.center
@@ -703,6 +815,9 @@ class CTPTradingInterface(TradingInterface):
                             'short_pos': pos.short_pos,
                             'long_frozen': pos.long_frozen,
                             'short_frozen': pos.short_frozen,
+                            'long_price': getattr(pos, 'long_price', getattr(pos, 'long_avg_price', None)),
+                            'short_price': getattr(pos, 'short_price', getattr(pos, 'short_avg_price', None)),
+                            'last_price': getattr(pos, 'last_price', getattr(pos, 'price', None)),
                         }
                 else:
                     for local_symbol, pos in pos_manager.positions.items():
@@ -711,6 +826,9 @@ class CTPTradingInterface(TradingInterface):
                             'short_pos': pos.short_pos,
                             'long_frozen': pos.long_frozen,
                             'short_frozen': pos.short_frozen,
+                            'long_price': getattr(pos, 'long_price', getattr(pos, 'long_avg_price', None)),
+                            'short_price': getattr(pos, 'short_price', getattr(pos, 'short_avg_price', None)),
+                            'last_price': getattr(pos, 'last_price', getattr(pos, 'price', None)),
                         }
 
             return positions
@@ -737,11 +855,17 @@ class CTPTradingInterface(TradingInterface):
             if not (hasattr(acc, 'balance') and hasattr(acc, 'available')):
                 logger.error("CTP资金字段缺失,不编造零资金")
                 return None
+            _fp=(acc.balance, acc.available, getattr(acc,'margin',0), getattr(acc,'frozen_margin',0), getattr(acc,'frozen_cash',0))
+            if _fp != getattr(self,'_account_snapshot_fp',None):
+                self._account_snapshot_fp=_fp; self._account_snapshot_at=datetime.now()
             if acc.balance or acc.available or getattr(acc, 'margin', 0) or getattr(acc, 'frozen_margin', 0):
                 self._account_snapshot_ready = True
             elif not getattr(self, '_account_snapshot_ready', False):
                 logger.error("CTP资金快照未就绪,不冒充零资金")
                 return None
+            _at=getattr(self,'_account_snapshot_at',None); _act=getattr(self,'_last_activity_at',None)
+            if _at and (datetime.now()-_at).total_seconds()>getattr(self,'_snapshot_stale_seconds',600):  # 迭代101: 任意回调活动不证明快照新鲜
+                logger.error("CTP资金快照陈旧且无活动,不冒充新鲜"); return None
             return {
                 'balance': acc.balance,
                 'available': acc.available,
@@ -802,7 +926,7 @@ class CTPTradingInterface(TradingInterface):
         elif direction_upper in ['SELL', 'SELL_CLOSE', 'SC']:
             return (Direction.SHORT, Offset.CLOSE)
         else:
-            return (Direction.LONG, Offset.OPEN)
+            return (None, None)  # 未知方向拒绝默认买开 (迭代112)
 
     def _resolve_origin(self, stock_code: str):
         """解析 ctpbee 合约对象 (action.buy/short/sell/cover 的 origin 参数)
@@ -874,6 +998,7 @@ class CTPTradingInterface(TradingInterface):
 
     def _on_api_init(self, init: bool):
         """API初始化回调"""
+        self._last_activity_at = datetime.now()
         self._init_complete = init
         if init:
             logger.info("CTP交易API初始化完成")
@@ -885,15 +1010,17 @@ class CTPTradingInterface(TradingInterface):
 
     def _on_tick_data(self, tick: TickData):
         """处理行情数据"""
+        self._last_activity_at = datetime.now()
         pass
 
     def _on_contract_data(self, contract: ContractData):
         """处理合约信息"""
-        self._contracts[contract.local_symbol] = contract
+        self._contracts[contract.local_symbol] = __import__('copy').deepcopy(contract)
         logger.debug(f"收到合约信息: {contract.local_symbol}")
 
     def _on_order_data(self, order: OrderData):
         """处理订单状态"""
+        self._last_activity_at = datetime.now()
         try:
             logger.debug(f"CTP订单状态回调: {order.order_id}, status={order.status}")
 
@@ -917,15 +1044,59 @@ class CTPTradingInterface(TradingInterface):
                     'PARTTRADED': OrderStatus.PARTIALLY_FILLED,
                     'ALLTRADED': OrderStatus.FILLED,
                     'CANCELLED': OrderStatus.CANCELLED,
-                    'NOTTRADED': OrderStatus.PENDING,
+                    'NOTTRADED': OrderStatus.SUBMITTED,  # 已报未成交,不得倒退PENDING
                     'REJECTED': OrderStatus.REJECTED,
                 }
 
-                # R257-P0: 默认值 OrderStatus.UNKNOWN 不存在于枚举, 改用 FAILED
-                new_status = status_map.get(order.status, OrderStatus.FAILED)
+                new_status = status_map.get(order.status)
                 old_status = local_order.order_status
-
-                if old_status != new_status:
+                if new_status is None:
+                    local_order.metadata['reconciliation_required'] = True
+                    local_order.metadata['last_unknown_ctp_status'] = str(order.status)
+                    logger.warning(f"CTP未知状态保留原状态待对账: {local_id} {order.status}")
+                    return
+                if old_status in (OrderStatus.FILLED, OrderStatus.CANCELLED, OrderStatus.REJECTED, OrderStatus.EXPIRED, OrderStatus.FAILED):
+                    logger.warning(f"CTP终态迟到回调不复活: {local_id}")
+                    return
+                _rank = {OrderStatus.PENDING: 0, OrderStatus.SUBMITTED: 1, OrderStatus.PARTIALLY_FILLED: 2}
+                if new_status in _rank and old_status in _rank and _rank[new_status] < _rank[old_status]:
+                    logger.warning(f"CTP迟到回调降级拒绝: {local_id} {old_status.value}->{new_status.value}")
+                    return
+                _traded = getattr(order, 'traded_volume', getattr(order, 'traded', None))
+                _qty_changed = False
+                # 记账单源:成交回调增量记账;订单回调累计量只对账,
+                # 非终态不直接改量(防两路同笔双计),终态才以累计量落定
+                # (终态后迟到成交回调已被终态守卫拒绝,不会再双计)。
+                _broker_cum = int(local_order.filled_quantity or 0)
+                if isinstance(_traded, int) and not isinstance(_traded, bool) and _traded >= 0:
+                    _broker_cum = min(_traded, local_order.order_quantity)
+                    if _traded > local_order.order_quantity:
+                        local_order.metadata['reconciliation_required'] = True
+                    if _traded < int(local_order.filled_quantity or 0):
+                        local_order.metadata['reconciliation_required'] = True
+                        logger.warning(f"CTP成交量倒退拒绝: {local_id}")
+                    elif new_status in (OrderStatus.FILLED, OrderStatus.CANCELLED,
+                                        OrderStatus.REJECTED, OrderStatus.EXPIRED):
+                        _qty_changed = _broker_cum != int(local_order.filled_quantity or 0)
+                        local_order.filled_quantity = _broker_cum
+                        local_order.metadata.pop('fill_pending_reconcile', None)
+                    elif _traded != int(local_order.filled_quantity or 0):
+                        local_order.metadata['broker_cumulative_filled'] = _traded
+                        local_order.metadata['fill_pending_reconcile'] = True
+                    else:
+                        local_order.metadata.pop('fill_pending_reconcile', None)
+                # 状态/数量一致性:以券商累计量判定,不一致标对账
+                _filled_now = max(int(local_order.filled_quantity or 0), _broker_cum)
+                if new_status == OrderStatus.FILLED and _filled_now < local_order.order_quantity:
+                    local_order.metadata['reconciliation_required'] = True
+                    logger.warning(f"CTP全成但成交量不足待对账: {local_id} {_filled_now}/{local_order.order_quantity}")
+                if new_status == OrderStatus.PARTIALLY_FILLED and _filled_now >= local_order.order_quantity:
+                    local_order.metadata['reconciliation_required'] = True
+                    logger.warning(f"CTP部分成交但已满量待对账: {local_id}")
+                if new_status == OrderStatus.CANCELLED and _qty_changed:
+                    local_order.metadata['reconciliation_required'] = True
+                    logger.warning(f"CTP撤单同时成交量增加待对账: {local_id}")
+                if old_status != new_status or _qty_changed:
                     local_order.order_status = new_status
                     logger.info(f"订单状态更新: {local_id} {old_status.value} -> {new_status.value}")
 
@@ -948,14 +1119,18 @@ class CTPTradingInterface(TradingInterface):
                 # R257-P2: 终态清理, 防止 _orders/_exchange_order_map 内存累积
                 if new_status in (OrderStatus.FILLED, OrderStatus.CANCELLED,
                                   OrderStatus.REJECTED, OrderStatus.EXPIRED):
-                    self._exchange_order_map.pop(ctpbee_id, None)
-                    self._orders.pop(local_id, None)
+                    if local_order.metadata.get('reconciliation_required'):
+                        logger.warning(f"CTP终态待对账保留本地订单/映射: {local_id}")
+                    else:
+                        self._exchange_order_map.pop(ctpbee_id, None)
+                        self._orders.pop(local_id, None)
 
         except Exception as e:
             logger.error(f"处理CTP订单状态回调失败: {e}")
 
     def _on_trade_data(self, trade: TradeData):
         """处理成交回报"""
+        self._last_activity_at = datetime.now()
         try:
             logger.debug(f"CTP成交回报回调: {trade.order_id}, price={trade.price}, volume={trade.volume}")
 
@@ -963,11 +1138,6 @@ class CTPTradingInterface(TradingInterface):
                 # R261-P1: 同一成交可能重复回调 (重连/查询补偿), 按 trade_id 去重;
                 # trade_id 缺失时 (None) 不去重, 兼容旧式回报
                 trade_id = getattr(trade, 'trade_id', None)
-                if trade_id is not None:
-                    if trade_id in self._processed_trades:
-                        logger.debug(f"重复成交回报已忽略: {trade_id}")
-                        return
-
                 # R257-P0: 同 _on_order_data, 经 _exchange_order_map 反查本地订单
                 # R261-P0-A: 归一化剥离 gateway 前缀
                 ctpbee_id = trade.order_id.split('.', 1)[-1]
@@ -979,9 +1149,25 @@ class CTPTradingInterface(TradingInterface):
                     self.last_error = f'成交回报未匹配本地订单:{ctpbee_id}'
                     return
 
+                _dedup_key = (local_id, str(trade_id)) if trade_id is not None else None
+                if _dedup_key is not None and _dedup_key in self._processed_trades:
+                    logger.debug(f"重复成交回报已忽略: {_dedup_key}")
+                    return
                 order = self._orders[local_id]
-
+                if order.is_completed:
+                    logger.warning(f"CTP终态订单成交回报拒绝记账: {local_id}")
+                    return
+                import math as _m
+                if isinstance(trade.volume, bool) or not isinstance(trade.volume, int) or trade.volume <= 0 or not _m.isfinite(trade.price) or trade.price <= 0:
+                    logger.warning(f"CTP成交回报参数无效拒绝: {local_id}")
+                    return
+                if order.filled_quantity + trade.volume > order.order_quantity:
+                    logger.warning(f"CTP成交超量拒绝: {local_id}")
+                    return
                 order.filled_quantity += trade.volume
+                _bc = order.metadata.get('broker_cumulative_filled')
+                if isinstance(_bc, int) and order.filled_quantity >= _bc:
+                    order.metadata.pop('fill_pending_reconcile', None)
                 if order.filled_quantity > 0:
                     total_amount = order.filled_price * (order.filled_quantity - trade.volume) + trade.price * trade.volume
                     order.filled_price = total_amount / order.filled_quantity
@@ -997,6 +1183,8 @@ class CTPTradingInterface(TradingInterface):
                         self.event_bus.publish(
                             'order_filled',
                             order_id=local_id,
+                            account_id=getattr(order, 'account_id', None) or getattr(self, 'bound_account_id', None),
+                            trade_id=str(trade_id) if trade_id is not None else None,
                             trade_price=trade.price,
                             trade_volume=trade.volume,
                             filled_quantity=order.filled_quantity,
@@ -1005,9 +1193,15 @@ class CTPTradingInterface(TradingInterface):
                     except Exception as e:
                         logger.error(f"发布成交事件失败: {e}")
                         self.last_error = f'成交事件发布失败:{local_id}:{e}'
-                # 处理完成才登记去重;此前异常重报可再处理不丢成交
-                if trade_id is not None:
-                    self._processed_trades.add(trade_id)
+                # 处理完成才登记去重;此前异常重报可再处理不丢成交。
+                # publish失败已记last_error待对账,本地已记账故仍登记防双计。
+                if _dedup_key is not None:
+                    try:
+                        self._processed_trades[_dedup_key] = True
+                        while len(self._processed_trades) > 50000:
+                            self._processed_trades.popitem(last=False)
+                    except TypeError:
+                        self._processed_trades.add(_dedup_key)
 
         except Exception as e:
             logger.error(f"处理CTP成交回报回调失败: {e}")

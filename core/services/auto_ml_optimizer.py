@@ -136,7 +136,11 @@ class AutoMLOptimizer:
         # gap=horizon+1 or train labels peek into the test fold.
         self.label_horizon = max(0, int(label_horizon))
         
-        self.param_space = self.SUPPORTED_ALGORITHMS.get(algorithm, {})
+        if algorithm not in self.SUPPORTED_ALGORITHMS:
+            raise ValueError(f'未知algorithm拒绝空空间假成功: {algorithm}')
+        if isinstance(n_iter,bool) or not isinstance(n_iter,int) or not 1<=n_iter<=10000:
+            raise ValueError('n_iter须1..10000整数')
+        self.param_space = self.SUPPORTED_ALGORITHMS[algorithm]
         self.trials: List[Dict[str, Any]] = []
         self.best_score = -float('inf') if objective == ObjectiveType.MAXIMIZE else float('inf')
         self.best_params: Dict[str, Any] = {}
@@ -174,7 +178,8 @@ class AutoMLOptimizer:
             # R7: returning best_score masked CV failure as success and
             # poisoned the search. Fail closed with -inf.
             logger.warning(f"交叉验证失败: {e}")
-            return float('-inf')
+            # 失败哨兵须与目标同向:MIN时-inf会被判最佳(编造)
+            return float('-inf') if self.objective==ObjectiveType.MAXIMIZE else float('inf')
     
     def _build_search_space(self):
         """构建 skopt 搜索空间"""
@@ -287,7 +292,8 @@ class AutoMLOptimizer:
                         except Exception as e:
                             logger.warning(f"回调函数执行失败: {e}")
 
-                return -score if self.objective == ObjectiveType.MAXIMIZE else score
+                _r = -score if self.objective == ObjectiveType.MAXIMIZE else score
+                return _r if _r==_r and abs(_r)!=float('inf') else 1e18
 
             res = gp_minimize(
                 objective,
@@ -303,9 +309,9 @@ class AutoMLOptimizer:
             logger.info(f"贝叶斯优化完成，最佳分数: {self.best_score:.4f}, 最佳参数: {self.best_params}")
 
             return OptimizationResult(
-                best_params=self.best_params,
+                best_params=copy.deepcopy(self.best_params),
                 best_score=self.best_score,
-                all_trials=self.trials,
+                all_trials=copy.deepcopy(self.trials),
                 method=self.method,
                 total_iterations=len(self.trials),
                 elapsed_time=elapsed_time
@@ -365,9 +371,9 @@ class AutoMLOptimizer:
         logger.info(f"优化完成，最佳分数: {self.best_score:.4f}, 最佳参数: {self.best_params}")
         
         return OptimizationResult(
-            best_params=self.best_params,
+            best_params=copy.deepcopy(self.best_params),
             best_score=self.best_score,
-            all_trials=self.trials,
+            all_trials=copy.deepcopy(self.trials),
             method=self.method,
             total_iterations=self.n_iter,
             elapsed_time=elapsed_time
@@ -395,10 +401,12 @@ class AutoMLOptimizer:
             elif space.type in ("uniform", "loguniform"):
                 value_lists.append(list(np.linspace(space.low, space.high, min(5, self.n_iter))))
 
-        combinations = list(product(*value_lists))
-        total = min(len(combinations), self.n_iter)
-
-        for i, combo in enumerate(combinations[:total]):
+        from itertools import islice
+        _total_combos=1
+        for _vl in value_lists: _total_combos*=len(_vl)
+        total = min(_total_combos, self.n_iter)
+        # 流式取前n个,禁全物化(默认空间171万组合)
+        for i, combo in enumerate(islice(product(*value_lists), total)):
             params = {name: val for name, val in zip(param_names, combo)}
             if any(space.type == "int_uniform" for space in self.param_space.values()):
                 params = {k: int(v) if self.param_space[k].type == "int_uniform" else v
@@ -437,9 +445,9 @@ class AutoMLOptimizer:
         logger.info(f"网格搜索完成，最佳分数: {self.best_score:.4f}, 最佳参数: {self.best_params}")
 
         return OptimizationResult(
-            best_params=self.best_params,
+            best_params=copy.deepcopy(self.best_params),
             best_score=self.best_score,
-            all_trials=self.trials,
+            all_trials=copy.deepcopy(self.trials),
             method=self.method,
             total_iterations=len(self.trials),
             elapsed_time=elapsed_time

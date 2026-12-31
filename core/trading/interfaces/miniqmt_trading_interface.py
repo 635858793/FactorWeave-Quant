@@ -112,6 +112,13 @@ class MiniQMTTradingInterface(TradingInterface):
     def connect(self) -> bool:
         """连接miniQMT: 官方形态 XtQuantTrader(userdata_path, session_id)
         -> start() -> connect()==0。无 userdata_path 直接失败不假连。"""
+        # 重连先断旧会话清登录态/账户缓存,防旧_logged_in冒充新连接已登录
+        if self._trader is not None and not self.disconnect():
+            self.logger.error("miniQMT旧会话断开未确认,拒绝重连防双会话")
+            return False
+        self._connected = False
+        self._logged_in = False
+        self._account = None
         try:
             _ensure_xttrader_loaded()
             if not XTTRADER_AVAILABLE:
@@ -140,23 +147,32 @@ class MiniQMTTradingInterface(TradingInterface):
             self._stop_trader()
             return False
 
-    def _stop_trader(self):
+    def _stop_trader(self) -> bool:
+        """stop失败保留trader引用返False,不置终态丢引用。"""
         try:
             if self._trader is not None:
                 stop = getattr(self._trader, 'stop', None)
-                if callable(stop):
-                    stop()
-        except Exception:
-            pass
+                if callable(stop) and stop() is False:
+                    self.logger.error("miniQMT trader stop返回失败,保留引用待重试")
+                    return False
+        except Exception as e:
+            self.logger.error(f"miniQMT trader stop异常,保留引用待重试: {e}")
+            return False
         self._trader = None
         self._connected = False
         self._logged_in = False
+        self._account = None
+        self._account_key = None
+        return True
 
     def _stock_account(self):
         """官方 StockAccount 对象(缓存); xttype 不可用时退回账号字符串
         仅供离线 mock, 真机 subscribe 会以返回值校验。"""
-        if self._account is not None:
+        _key = (str(getattr(self.config, 'account_id', '') or ''),
+                str(getattr(self.config, 'account_type', 'STOCK') or 'STOCK'))
+        if self._account is not None and getattr(self, '_account_key', None) == _key:
             return self._account
+        self._account_key = _key
         try:
             from xtquant.xttype import StockAccount
             self._account = StockAccount(
@@ -178,30 +194,47 @@ class MiniQMTTradingInterface(TradingInterface):
                 return False
             result = self._trader.subscribe(self._stock_account())
             if result != 0:
+                self._logged_in = False
                 self.logger.error(f"miniQMT订阅账户失败，错误代码: {result}")
                 return False
             self._logged_in = True
             self.logger.info("miniQMT账户订阅成功")
             return True
         except Exception as e:
+            self._logged_in = False
             self.logger.error(f"miniQMT订阅账户失败: {e}")
             return False
 
-    def disconnect(self):
-        """官方无 logout/disconnect: unsubscribe + stop()。"""
+    def disconnect(self) -> bool:
+        """官方无 logout/disconnect: unsubscribe(查返回码) + stop(), 任一失败返False。"""
+        ok = True
         try:
             if self._trader is not None and self._logged_in:
                 unsub = getattr(self._trader, 'unsubscribe', None)
                 if callable(unsub):
-                    unsub(self._stock_account())
+                    result = unsub(self._stock_account())
+                    if result not in (0, None, True):
+                        self.logger.error(f"miniQMT取消订阅失败,错误代码: {result}")
+                        ok = False
         except Exception as e:
-            self.logger.warning(f"miniQMT取消订阅异常: {e}")
-        self._stop_trader()
-        self.logger.info("miniQMT交易连接已断开")
+            self.logger.error(f"miniQMT取消订阅异常: {e}")
+            ok = False
+        if not self._stop_trader():
+            ok = False
+        if ok:
+            self.logger.info("miniQMT交易连接已断开")
+        return ok
 
     def submit_order(self, order: Order) -> ExecutionResult:
         """提交订单"""
         try:
+            _bound = getattr(self, 'bound_account_id', None)
+            if _bound and getattr(order, 'account_id', None) and order.account_id != _bound:
+                return ExecutionResult(order_id=order.order_id, status=ExecutionStatus.FAILED,
+                                       message="订单账户与接口绑定账户不一致拒绝串号", error_code="ACCOUNT_MISMATCH")
+            if order.order_id in getattr(self, '_orders', {}):
+                return ExecutionResult(order_id=order.order_id, status=ExecutionStatus.FAILED,
+                                       message="同order_id已登记拒绝覆写重复报单", error_code="DUPLICATE_ORDER_ID")
             if not self._logged_in:
                 return ExecutionResult(
                     order_id=order.order_id,
@@ -255,6 +288,8 @@ class MiniQMTTradingInterface(TradingInterface):
                 'exchange_order_id': order_result,
             }
 
+            while len(self._orders) > 10000:  # 容量上限淘汰最旧(迭代109)
+                self._orders.pop(next(iter(self._orders)), None)
             self._stats['total_orders'] += 1
             self._stats['successful_orders'] += 1
 
@@ -269,16 +304,18 @@ class MiniQMTTradingInterface(TradingInterface):
 
         except Exception as e:
             self._stats['failed_orders'] += 1
-            self.logger.error(f"提交订单异常: {e}")
+            self.logger.error(f"提交订单异常结果未知待对账: {e}")
             return ExecutionResult(
                 order_id=order.order_id,
-                status=ExecutionStatus.FAILED,
-                message=f"提交订单异常: {str(e)}",
-                error_code="EXCEPTION"
+                status=ExecutionStatus.UNKNOWN,
+                message=f"提交订单异常,可能已受理待对账: {str(e)}",
+                error_code="SUBMIT_UNKNOWN",
+                details={"operation": "submit", "reconciliation_required": True}
             )
 
     def cancel_order(self, order_id: str, exchange_order_id=None) -> ExecutionResult:
         """取消订单"""
+        _dispatched = False
         try:
             if not self._logged_in:
                 return ExecutionResult(
@@ -301,12 +338,17 @@ class MiniQMTTradingInterface(TradingInterface):
                     message="无券商委托号,无法撤单",
                     error_code="NO_EXCHANGE_ORDER_ID")
             try:
+                if isinstance(_ex, bool) or (isinstance(_ex, float) and _ex != int(_ex)):
+                    raise ValueError('bool/float委托号拒绝截断')
                 _ex_int = int(_ex)
-            except (TypeError, ValueError):
+                if isinstance(_ex, str) and str(_ex_int) != _ex.strip().lstrip('+'):
+                    raise ValueError('委托号格式异常')
+            except (TypeError, ValueError, OverflowError):
                 return ExecutionResult(
                     order_id=order_id, status=ExecutionStatus.FAILED,
                     message="券商委托号非整数,无法撤单",
                     error_code="NO_EXCHANGE_ORDER_ID")
+            _dispatched = True
             cancel_result = self._trader.cancel_order_stock(
                 account=self._stock_account(),
                 order_id=_ex_int
@@ -337,6 +379,13 @@ class MiniQMTTradingInterface(TradingInterface):
 
         except Exception as e:
             self.logger.error(f"取消订单异常: {e}")
+            if _dispatched:
+                return ExecutionResult(
+                    order_id=order_id, status=ExecutionStatus.UNKNOWN,
+                    message=f"撤单调用异常结果未知待对账,禁止重发: {e}",
+                    error_code="CANCEL_UNKNOWN",
+                    details={'operation': 'cancel', 'cancel_confirmed': False,
+                             'reconciliation_required': True})
             return ExecutionResult(
                 order_id=order_id,
                 status=ExecutionStatus.FAILED,
@@ -364,8 +413,12 @@ class MiniQMTTradingInterface(TradingInterface):
                     message="无券商委托号,无法查单",
                     error_code="NO_EXCHANGE_ORDER_ID")
             try:
+                if isinstance(_ex, bool) or (isinstance(_ex, float) and _ex != int(_ex)):
+                    raise ValueError('bool/float委托号拒绝截断')
                 _ex_int = int(_ex)
-            except (TypeError, ValueError):
+                if isinstance(_ex, str) and str(_ex_int) != _ex.strip().lstrip('+'):
+                    raise ValueError('委托号格式异常')
+            except (TypeError, ValueError, OverflowError):
                 return ExecutionResult(
                     order_id=order_id, status=ExecutionStatus.FAILED,
                     message="券商委托号非整数,无法查单",
@@ -393,27 +446,37 @@ class MiniQMTTradingInterface(TradingInterface):
                             return v
                     return default
                 _raw = _g(order_query, 'order_status', 'status')
-                _map = {48:'submitted',49:'submitted',50:'submitted',51:'submitted',
+                _map = {48:'pending',49:'pending',50:'submitted',51:'submitted',
                         52:'partially_filled',55:'partially_filled',
                         53:'cancelled',54:'cancelled',56:'filled',57:'rejected'}
                 try:
+                    if isinstance(_raw, bool) or (isinstance(_raw, float) and _raw != int(_raw)):
+                        raise ValueError('状态码非整数拒绝截断')
                     _mapped = _map.get(int(_raw)) if _raw is not None else None
-                except (TypeError, ValueError):
-                    _mapped = str(_raw) if _raw else None
+                except (TypeError, ValueError, OverflowError):
+                    _mapped = None  # 非数字状态不原样透传冒充成功
                 if _mapped is None:
                     return ExecutionResult(
                         order_id=order_id, status=ExecutionStatus.FAILED,
                         message=f"未知券商订单状态码: {_raw}",
                         error_code="UNKNOWN_ORDER_STATUS")
+                import math as _m
+                _fq = _g(order_query,'traded_volume','filled_qty')
+                _rq = _g(order_query,'remain_qty')
+                _ap = _g(order_query,'traded_price','avg_price')
+                def _num(v):
+                    return v if isinstance(v,(int,float)) and not isinstance(v,bool) and _m.isfinite(float(v)) else None
+                _fq, _rq, _ap = _num(_fq), _num(_rq), _num(_ap)
                 return ExecutionResult(
                     order_id=order_id,
                     status=ExecutionStatus.SUCCESS,
                     message="查询成功",
                     details={
                         'order_status': _mapped,
-                        'filled_quantity': _g(order_query,'traded_volume','filled_qty'),
-                        'remaining_quantity': _g(order_query,'remain_qty',default=0),
-                        'avg_price': _g(order_query,'traded_price','avg_price')
+                        'filled_quantity': int(_fq) if _fq is not None and float(_fq)==int(_fq) else _fq,
+                        'remaining_quantity': int(_rq) if _rq is not None and float(_rq)==int(_rq) else _rq,  # 缺失None不默认0冒充无剩余
+                        'avg_price': _ap,
+                        'cancel_pending': str(_raw) in ('51','52')
                     }
                 )
             else:
@@ -434,6 +497,11 @@ class MiniQMTTradingInterface(TradingInterface):
             )
 
     def query_fund_info(self, account_id: str) -> Dict[str, Any]:
+        _bound = getattr(self, 'bound_account_id', None)
+        if not _bound:
+            return {'error': 'unbound_account'}
+        if _bound and account_id != _bound:
+            return {'error': 'account_mismatch'}
         """查询账户资金信息"""
         try:
             if not self._logged_in:
@@ -475,6 +543,11 @@ class MiniQMTTradingInterface(TradingInterface):
             }
 
     def query_positions(self, account_id: str) -> List[Dict[str, Any]]:
+        _bound = getattr(self, 'bound_account_id', None)
+        if not _bound:
+            return None
+        if _bound and account_id != _bound:
+            return None
         """查询账户持仓信息"""
         try:
             if not self._logged_in:
@@ -495,13 +568,13 @@ class MiniQMTTradingInterface(TradingInterface):
                 return [
                     {
                         'symbol': _p(pos, 'stock_code'),
-                        'quantity': _p(pos, 'volume', 0),
-                        'available_quantity': _p(pos, 'can_use_volume', 0),
-                        'avg_price': _p(pos, 'open_price', 0),
-                        'current_price': _p(pos, 'last_price', 0),
-                        'market_value': _p(pos, 'market_value', 0),
-                        'profit_loss': _p(pos, 'profit_loss', 0),
-                        'profit_loss_ratio': _p(pos, 'profit_loss_ratio', 0)
+                        'quantity': _p(pos, 'volume'),
+                        'available_quantity': _p(pos, 'can_use_volume'),
+                        'avg_price': _p(pos, 'open_price'),
+                        'current_price': _p(pos, 'last_price'),
+                        'market_value': _p(pos, 'market_value'),
+                        'profit_loss': _p(pos, 'profit_loss'),
+                        'profit_loss_ratio': _p(pos, 'profit_loss_ratio')
                     }
                     for pos in positions
                 ]

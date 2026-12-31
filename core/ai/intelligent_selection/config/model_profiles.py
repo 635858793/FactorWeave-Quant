@@ -272,11 +272,11 @@ class ModelProfiles:
     
     def get_profile(self, model_type: str) -> ModelProfile:
         """获取模型档案"""
-        return self.profiles.get(model_type)
+        return __import__("copy").deepcopy(self.profiles.get(model_type))
     
     def get_all_profiles(self) -> Dict[str, ModelProfile]:
         """获取所有模型档案"""
-        return self.profiles.copy()
+        return __import__("copy").deepcopy(self.profiles)
     
     def get_suitable_models(self, market_condition: MarketCondition, 
                           data_quality: str) -> List[str]:

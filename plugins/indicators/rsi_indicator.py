@@ -58,9 +58,17 @@ class RSIIndicatorPlugin(IIndicatorPluginV2):
 
     def validate_config(self, config: Dict[str, Any]) -> bool:
         try:
-            period = int(config.get('period', 14))
-            overbought = float(config.get('overbought_level', 70.0))
-            oversold = float(config.get('oversold_level', 30.0))
+            if set(config) - {'period', 'overbought_level', 'oversold_level'}:
+                return False
+            period = config.get('period', 14)
+            if isinstance(period, bool) or not isinstance(period, int):
+                return False
+            overbought = config.get('overbought_level', 70.0)
+            oversold = config.get('oversold_level', 30.0)
+            if any(isinstance(v, bool) or not isinstance(v, (int, float))
+                   for v in (overbought, oversold)):
+                return False
+            overbought, oversold = float(overbought), float(oversold)
             if not (2 <= period <= 100):
                 return False
             if not (50.0 <= overbought <= 90.0):
@@ -90,16 +98,21 @@ class RSIIndicatorPlugin(IIndicatorPluginV2):
     def calculate(self, data: pd.DataFrame, **params) -> Dict[str, pd.Series]:
         if not self._initialized:
             raise RuntimeError("RSI 指标未初始化")
-        period = int(params.get('period', self._config['period']))
-        if period < 2:
-            raise ValueError("RSI周期必须大于等于2")
-        if len(data) < period + 1:
-            raise ValueError(f"数据长度不足，需要至少{period + 1}个数据点")
-
         unknown=set(params)-{'period','overbought_level','oversold_level'}
         if unknown: raise ValueError(f'未知参数: {sorted(unknown)}')
+        _merged = {**self._config, **params}
+        if not self.validate_config(_merged):
+            raise ValueError(f"RSI参数非法/超上限: {_merged}")
+        period = _merged['period']
+        if len(data) < period + 1:
+            raise ValueError(f"数据长度不足，需要至少{period + 1}个数据点")
         from core.indicators.indicators_algorithm import calc_rsi
-        return {'rsi':calc_rsi(data['close'].astype(float),period)}
+        _rsi = calc_rsi(data['close'].astype(float), period)
+        _signal = pd.Series('neutral', index=_rsi.index, dtype=object)
+        _signal[_rsi >= _merged['overbought_level']] = 'overbought'
+        _signal[_rsi <= _merged['oversold_level']] = 'oversold'
+        _signal[_rsi.isna()] = None
+        return {'rsi': _rsi, 'signal': _signal}
 
     def create_config_widget(self, parent: Optional[QWidget] = None) -> QWidget:
         widget = QWidget(parent)

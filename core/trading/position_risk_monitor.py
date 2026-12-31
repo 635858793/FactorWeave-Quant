@@ -99,8 +99,14 @@ class PositionRiskMonitor:
         """
         self.last_degraded = None
         self.last_components = []
-        if not math.isfinite(current_price) or current_price <= 0:
+        if getattr(self,'_disposed',False):
+            self.last_degraded = 'disposed'
+            return 0.0
+        if isinstance(current_price,bool) or not isinstance(current_price,(int,float)) or not math.isfinite(current_price) or current_price <= 0:
             self.last_degraded = 'invalid_price'
+            return 0.0
+        if isinstance(position,bool) or not isinstance(position,(int,float)) or not math.isfinite(position):
+            self.last_degraded = 'invalid_position'
             return 0.0
         pos_info = dict(position_info or {})
         if 'entry_price' not in pos_info:
@@ -124,6 +130,9 @@ class PositionRiskMonitor:
         self.last_degraded = 'stale_or_insufficient_kline'
         # 降级: 固定比例 (min_stop_loss 默认 2%)
         ratio = self._stop_loss.get_param('min_stop_loss', 0.02) if self._stop_loss else 0.02
+        if isinstance(ratio,bool) or not isinstance(ratio,(int,float)) or not math.isfinite(ratio) or not (0 < ratio < 1):
+            self.last_degraded = 'invalid_ratio'
+            return 0.0
         return current_price * (1 - ratio) if position >= 0 else current_price * (1 + ratio)
 
     # ---------------- 动态止盈 ----------------
@@ -138,8 +147,14 @@ class PositionRiskMonitor:
         """
         self.last_degraded = None
         self.last_components = []
-        if not math.isfinite(current_price) or current_price <= 0:
+        if getattr(self,'_disposed',False):
+            self.last_degraded = 'disposed'
+            return 0.0
+        if isinstance(current_price,bool) or not isinstance(current_price,(int,float)) or not math.isfinite(current_price) or current_price <= 0:
             self.last_degraded = 'invalid_price'
+            return 0.0
+        if isinstance(position,bool) or not isinstance(position,(int,float)) or not math.isfinite(position):
+            self.last_degraded = 'invalid_position'
             return 0.0
 
         if self._take_profit is not None:
@@ -160,6 +175,9 @@ class PositionRiskMonitor:
 
         self.last_degraded = self.last_degraded or 'stale_or_insufficient_kline'
         ratio = self._take_profit.get_param('min_take_profit', 0.02) if self._take_profit else 0.02
+        if isinstance(ratio,bool) or not isinstance(ratio,(int,float)) or not math.isfinite(ratio) or not (0 < ratio < 1):
+            self.last_degraded = 'invalid_ratio'
+            return 0.0
         return current_price * (1 + ratio) if position >= 0 else current_price * (1 - ratio)
 
     # ---------------- 资金管理 ----------------
@@ -169,15 +187,24 @@ class PositionRiskMonitor:
                                 position_info: Optional[Dict[str, Any]] = None,
                                 data: Optional[pd.DataFrame] = None) -> int:
         """基于每笔风险金额与止损距离计算建议下单量 (EnhancedMoneyManager)。"""
-        if (self._money_manager is None or current_price <= 0
-                or stop_loss_price <= 0 or available_cash <= 0):
-            return 0
+        if getattr(self, '_disposed', False):
+            self.last_sizing_error = 'disposed'; return 0
+        if self._money_manager is None or any(
+                isinstance(v, bool) or not isinstance(v, (int, float))
+                or not math.isfinite(v) or v <= 0
+                for v in (current_price, stop_loss_price, available_cash)):
+            self.last_sizing_error = 'invalid_input'; return 0
         try:
-            return int(self._money_manager.calculate_position_size(
+            _n = self._money_manager.calculate_position_size(
                 data, current_price, stop_loss_price, available_cash,
-                position_info or {}))
+                position_info or {})
+            if isinstance(_n, bool) or not isinstance(_n, (int, float)) or not math.isfinite(_n) or _n < 0:
+                self.last_sizing_error = 'invalid_result'; return 0
+            self.last_sizing_error = None
+            return int(_n)
         except Exception as e:
             logger.warning(f"资金管理计算异常, 返回 0: {e}")
+            self.last_sizing_error = str(e)
             return 0
 
     # ---------------- 多空敞口 ----------------
@@ -192,12 +219,15 @@ class PositionRiskMonitor:
             return {'long': 0.0, 'short': 0.0, 'net': 0.0, 'assessed': True}
         try:
             result = self._position_manager.calculate_exposure(positions)
-            return {
-                'long': float(result.get('long', 0.0) or 0.0),
-                'short': float(result.get('short', 0.0) or 0.0),
-                'net': float(result.get('net', 0.0) or 0.0),
-                'assessed': True,
-            }
+            import math as _m
+            _vals = {}
+            for _k in ('long', 'short', 'net'):
+                _v = result.get(_k) if isinstance(result, dict) else None
+                if isinstance(_v, bool) or not isinstance(_v, (int, float)) or not _m.isfinite(float(_v)):
+                    return {'long': None, 'short': None, 'net': None,
+                            'assessed': False, 'error': f'exposure_{_k}_missing_or_nonfinite'}
+                _vals[_k] = float(_v)
+            return {**_vals, 'assessed': True}
         except Exception as e:
             logger.warning(f"敞口计算异常, 未评估: {e}")
             return {'long': None, 'short': None, 'net': None,

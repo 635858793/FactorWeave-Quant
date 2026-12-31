@@ -72,7 +72,7 @@ class CTPConfigManager:
             name: 配置名称
             config: 配置对象
         """
-        self._configs[name] = config
+        self._configs[name] = __import__('copy').deepcopy(config)
     
     def get_config(self, name: str = "default") -> CTPConfig:
         """
@@ -85,8 +85,10 @@ class CTPConfigManager:
             CTPConfig: 配置对象
         """
         if name in self._configs:
-            return self._configs[name]
-        return self._default_config
+            return __import__('copy').deepcopy(self._configs[name])
+        if name == "default":
+            return __import__('copy').deepcopy(self._default_config)
+        return None  # 未知账户配置不得以默认配置冒充
     
     def set_default_config(self, config: CTPConfig):
         """
@@ -95,7 +97,7 @@ class CTPConfigManager:
         Args:
             config: 配置对象
         """
-        self._default_config = config
+        self._default_config = __import__('copy').deepcopy(config)
     
     def load_from_dict(self, config_dict: Dict[str, any]) -> CTPConfig:
         """
@@ -116,7 +118,7 @@ class CTPConfigManager:
             app_id=config_dict.get('app_id', ''),
             auth_code=config_dict.get('auth_code', ''),
             product_info=config_dict.get('product_info', ''),
-            use_simulation=config_dict.get('use_simulation', True)
+            use_simulation=__import__('core.bool_parsing', fromlist=['strict_bool']).strict_bool(config_dict.get('use_simulation', True))
         )
 
 

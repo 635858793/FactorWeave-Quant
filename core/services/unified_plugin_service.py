@@ -20,6 +20,9 @@ def get_unified_plugin_service(service_container=None):
     if container.is_registered(PluginService):
         return container.resolve(PluginService)
     else:
-        return PluginService(service_container=container)
+        _inst = PluginService(service_container=container)
+        try: container.register_instance(PluginService, _inst)
+        except Exception: pass
+        return _inst
 
 __all__ = ['PluginService', 'get_unified_plugin_service']

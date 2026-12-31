@@ -301,7 +301,7 @@ class RiskRuleConfigDialog(BaseDialog):
             if index >= 0:
                 self.priority_combo.setCurrentIndex(index)
 
-            self.enabled_checkbox.setChecked(self.rule_data.get('enabled', True))
+            self.enabled_checkbox.setChecked((self.rule_data.get('enabled') is True or (isinstance(self.rule_data.get('enabled'),(int,float)) and not isinstance(self.rule_data.get('enabled'),bool) and self.rule_data.get('enabled')==1) or (isinstance(self.rule_data.get('enabled'),str) and self.rule_data.get('enabled').strip().lower() in ('true','1'))))
             self.description_edit.setPlainText(self.rule_data.get('description', ''))
 
             # 触发条件
@@ -328,12 +328,12 @@ class RiskRuleConfigDialog(BaseDialog):
             self.max_alerts_spin.setValue(self.rule_data.get('max_alerts', 10))
 
             # 通知设置
-            self.email_checkbox.setChecked(self.rule_data.get('email_notification', False))
-            self.sms_checkbox.setChecked(self.rule_data.get('sms_notification', False))
-            self.desktop_checkbox.setChecked(self.rule_data.get('desktop_notification', True))
-            self.sound_checkbox.setChecked(self.rule_data.get('sound_notification', True))
-            self.webhook_checkbox.setChecked(self.rule_data.get('webhook_notification', False))
-            self.dingtalk_checkbox.setChecked(self.rule_data.get('dingtalk_notification', False))
+            self.email_checkbox.setChecked(__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(self.rule_data.get('email_notification', False),False))
+            self.sms_checkbox.setChecked(__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(self.rule_data.get('sms_notification', False),False))
+            self.desktop_checkbox.setChecked(__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(self.rule_data.get('desktop_notification', True),True))
+            self.sound_checkbox.setChecked(__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(self.rule_data.get('sound_notification', True),True))
+            self.webhook_checkbox.setChecked(__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(self.rule_data.get('webhook_notification', False),False))
+            self.dingtalk_checkbox.setChecked(__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(self.rule_data.get('dingtalk_notification', False),False))
 
             # 通知参数
             self.email_recipients_edit.setText(self.rule_data.get('email_recipients', ''))
@@ -489,4 +489,4 @@ class RiskRuleConfigDialog(BaseDialog):
 
     def get_rule_data(self) -> Dict:
         """获取规则数据"""
-        return self.rule_data
+        import copy as _c; return _c.deepcopy(self.rule_data)

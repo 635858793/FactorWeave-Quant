@@ -59,8 +59,10 @@ class RecommendationExplanationGenerator:
         try:
             from .ai_explainability_service import ExplanationLevel
             
-            # 获取股票数据（这里简化处理，实际应该从数据库获取）
-            stock_data = {}
+            # 无真实股票数据不喂空字典冒充AI解释:降级模板并标注
+            stock_data = getattr(recommendation, 'stock_data', None)
+            if not stock_data:
+                return self._generate_generic_explanation(recommendation) + "\n（模板解释:无股票数据,未经AI分析）"
             selection_data = {
                 'score': recommendation.score,
                 'confidence': recommendation.confidence
@@ -78,7 +80,7 @@ class RecommendationExplanationGenerator:
             
         except Exception as e:
             logger.warning(f"AI解释生成失败，使用通用解释: {e}")
-            return self._generate_generic_explanation(recommendation)
+            return self._generate_generic_explanation(recommendation) + "\n（模板解释:AI解释失败降级）"
     
     def _generate_generic_explanation(self, recommendation) -> str:
         """
@@ -103,13 +105,17 @@ class RecommendationExplanationGenerator:
         reason_key = recommendation.reason.value if hasattr(recommendation.reason, 'value') else str(recommendation.reason)
         base_reason = reason_map.get(reason_key, "为您推荐此内容")
         
-        # 添加置信度信息
-        if recommendation.confidence > 0.8:
-            confidence_text = "（高置信度）"
-        elif recommendation.confidence > 0.6:
-            confidence_text = "（中等置信度）"
+        # 添加置信度信息(未校准分数,非法值不标注等级)
+        _conf = getattr(recommendation, 'confidence', None)
+        import math as _math
+        if isinstance(_conf, bool) or not isinstance(_conf, (int, float)) or not _math.isfinite(float(_conf)) or not 0 <= float(_conf) <= 1:
+            confidence_text = "（置信度未知）"
+        elif _conf > 0.8:
+            confidence_text = "（高置信度,未校准）"
+        elif _conf > 0.6:
+            confidence_text = "（中等置信度,未校准）"
         else:
-            confidence_text = "（低置信度）"
+            confidence_text = "（低置信度,未校准）"
         
         explanation = f"{base_reason}{confidence_text}"
         

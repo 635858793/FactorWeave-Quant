@@ -20,6 +20,11 @@ from collections import defaultdict
 import json
 
 
+
+def _pct(v, digits=2):
+    """None=未评估显--,不格式化崩溃也不假0%"""
+    return "--" if v is None else f"{v:.{digits}%}"
+
 class AnalysisPeriod(Enum):
     """分析周期"""
     HOUR = "hour"
@@ -78,6 +83,8 @@ class SlippageAnalysis:
     avg_positive_slippage: float
     avg_negative_slippage: float
     avg_abs_slippage: float = 0.0
+    sample_count: int = 0
+    assessed: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
         """转换为字典"""
@@ -132,12 +139,16 @@ class OrderEfficiencyAnalysis:
     cost_efficiency: float
     time_efficiency: float
     overall_rating: str
+    assessed: bool = True
+    missing_components: tuple = ()
 
     def to_dict(self) -> Dict[str, Any]:
         """转换为字典"""
         return {
             'period': self.period,
             'efficiency_score': self.efficiency_score,
+            'assessed': self.assessed,
+            'missing_components': list(self.missing_components),
             'fill_efficiency': self.fill_efficiency,
             'cost_efficiency': self.cost_efficiency,
             'time_efficiency': self.time_efficiency,
@@ -163,24 +174,19 @@ class OrderAnalyzer:
         # R255-P2: 共用模块级单例, 保证 OrderCache 一致性
         self.repository = get_order_repository(self.service_container, self.event_bus)
 
-    def _query_orders_paged(self, start_time=None, end_time=None, stock_code=None):
-        """分页拉全订单(仓储单页钳1000):时间下推SQL,逐页拉取,
-        不以最新1000单冒充全量统计"""
-        orders = []
-        offset = 0
-        while True:
-            query = OrderQuery(limit=1000, offset=offset, stock_code=stock_code,
-                               start_time=start_time, end_time=end_time)
-            page = self.repository.query_orders(query)
-            orders.extend(page)
-            if len(page) < 1000:
-                break
-            offset += 1000
-        return orders
+    def _query_orders_paged(self, start_time=None, end_time=None, stock_code=None, max_orders=200000):
+        """分页拉订单:时间下推SQL;超上限显式报错不静默截断冒充全量,
+        也不无界全量进内存。"""
+        try:
+            return self.repository.iter_orders(OrderQuery(
+                stock_code=stock_code, start_time=start_time, end_time=end_time),
+                max_total=max_orders)
+        except RuntimeError as e:
+            raise ValueError(f"订单分析样本超上限{max_orders},请缩小时间范围") from e
 
     def analyze_order_execution(self, period: AnalysisPeriod = AnalysisPeriod.DAY,
                              start_time: Optional[datetime] = None,
-                             end_time: Optional[datetime] = None) -> OrderExecutionAnalysis:
+                             end_time: Optional[datetime] = None, _orders=None) -> OrderExecutionAnalysis:
         """分析订单执行"""
         try:
             if isinstance(period, str):
@@ -189,10 +195,12 @@ class OrderAnalyzer:
 
             # 1. 确定时间范围
             if start_time is None or end_time is None:
-                start_time, end_time = self._get_period_range(period)
+                _ps, _pe = self._get_period_range(period)
+                start_time = _ps if start_time is None else start_time
+                end_time = _pe if end_time is None else end_time
 
             # 2. 查询订单
-            orders = self._query_orders_paged(start_time, end_time)
+            orders = _orders if _orders is not None else self._query_orders_paged(start_time, end_time)
 
             # 3. 过滤时间范围内的订单
             period_orders = [o for o in orders if start_time <= o.create_time <= end_time]
@@ -215,13 +223,14 @@ class OrderAnalyzer:
                 (order.execute_time - order.create_time).total_seconds()
                 for order in period_orders
                 if order.execute_time and order.create_time
+                and order.execute_time >= order.create_time
             ]
 
-            avg_execution_time = statistics.mean(execution_times) if execution_times else 0
+            avg_execution_time = statistics.mean(execution_times) if execution_times else None
 
             # 7. 计算平均成交比例
             fill_ratios = [o.fill_ratio for o in period_orders]
-            avg_fill_ratio = statistics.mean(fill_ratios) if fill_ratios else 0
+            avg_fill_ratio = statistics.mean(fill_ratios) if fill_ratios else None
 
             # 8. 计算订单价值
             total_value = sum(o.total_value for o in period_orders)
@@ -229,7 +238,7 @@ class OrderAnalyzer:
             total_commission = sum(o.commission for o in period_orders)
 
             avg_order_value = total_value / total_orders if total_orders > 0 else 0
-            _n=len([o for o in period_orders if o.filled_quantity>0]); avg_fill_value = filled_value/_n if _n else 0
+            _n=len([o for o in period_orders if o.filled_quantity>0]); avg_fill_value = filled_value/_n if _n else None
 
             # 9. 生成分析结果
             analysis = OrderExecutionAnalysis(
@@ -256,7 +265,7 @@ class OrderAnalyzer:
 
     def analyze_slippage(self, period: AnalysisPeriod = AnalysisPeriod.DAY,
                        start_time: Optional[datetime] = None,
-                       end_time: Optional[datetime] = None) -> SlippageAnalysis:
+                       end_time: Optional[datetime] = None, _orders=None) -> SlippageAnalysis:
         """分析滑点"""
         try:
             if isinstance(period, str):
@@ -265,10 +274,12 @@ class OrderAnalyzer:
 
             # 1. 确定时间范围
             if start_time is None or end_time is None:
-                start_time, end_time = self._get_period_range(period)
+                _ps, _pe = self._get_period_range(period)
+                start_time = _ps if start_time is None else start_time
+                end_time = _pe if end_time is None else end_time
 
             # 2. 查询已成交订单
-            orders = self._query_orders_paged(start_time, end_time) if 'start_time' in locals() else self._query_orders_paged()
+            orders = _orders if _orders is not None else self._query_orders_paged(start_time, end_time)
 
             # 3. 过滤时间范围内的订单
             period_orders = [o for o in orders if start_time <= o.create_time <= end_time]
@@ -280,7 +291,7 @@ class OrderAnalyzer:
             # 4. 计算滑点（假设滑点 = (成交价格 - 订单价格) / 订单价格）
             def _slip(o):
                 raw=(o.filled_price-o.order_price)/o.order_price
-                return raw if o.order_type==OrderType.BUY else -raw  # 正=不利滑点
+                return raw if o.order_type in (OrderType.BUY, OrderType.COVER) else -raw  # 正=不利;COVER买回同BUY
             slippages=[_slip(o) for o in period_orders if o.filled_quantity>0 and o.order_price>0 and o.filled_price>0]
 
             if not slippages:
@@ -291,7 +302,7 @@ class OrderAnalyzer:
             avg_slippage = statistics.mean(slippages)
             max_slippage = max(slippages)
             min_slippage = min(slippages)
-            slippage_std = statistics.stdev(slippages) if len(slippages) > 1 else 0
+            slippage_std = statistics.stdev(slippages) if len(slippages) > 1 else None
 
             # 6. 分类滑点
             positive_slippages = [s for s in slippages if s > 0]
@@ -300,8 +311,8 @@ class OrderAnalyzer:
             positive_slippage_count = len(positive_slippages)
             negative_slippage_count = len(negative_slippages)
 
-            avg_positive_slippage = statistics.mean(positive_slippages) if positive_slippages else 0
-            avg_negative_slippage = statistics.mean(negative_slippages) if negative_slippages else 0
+            avg_positive_slippage = statistics.mean(positive_slippages) if positive_slippages else None
+            avg_negative_slippage = statistics.mean(negative_slippages) if negative_slippages else None
 
             # 7. 生成分析结果
             analysis = SlippageAnalysis(
@@ -314,7 +325,8 @@ class OrderAnalyzer:
                 negative_slippage_count=negative_slippage_count,
                 avg_positive_slippage=avg_positive_slippage,
                 avg_negative_slippage=avg_negative_slippage,
-                avg_abs_slippage=statistics.mean([abs(x) for x in slippages])
+                avg_abs_slippage=statistics.mean([abs(x) for x in slippages]),
+                sample_count=len(slippages), assessed=True
             )
 
             logger.info(f"滑点分析完成: {analysis.to_dict()}")
@@ -325,7 +337,7 @@ class OrderAnalyzer:
 
     def analyze_volume(self, period: AnalysisPeriod = AnalysisPeriod.DAY,
                     start_time: Optional[datetime] = None,
-                    end_time: Optional[datetime] = None) -> VolumeAnalysis:
+                    end_time: Optional[datetime] = None, _orders=None) -> VolumeAnalysis:
         """分析成交量"""
         try:
             if isinstance(period, str):
@@ -334,10 +346,12 @@ class OrderAnalyzer:
 
             # 1. 确定时间范围
             if start_time is None or end_time is None:
-                start_time, end_time = self._get_period_range(period)
+                _ps, _pe = self._get_period_range(period)
+                start_time = _ps if start_time is None else start_time
+                end_time = _pe if end_time is None else end_time
 
             # 2. 查询订单
-            orders = self._query_orders_paged(start_time, end_time) if 'start_time' in locals() else self._query_orders_paged()
+            orders = _orders if _orders is not None else self._query_orders_paged(start_time, end_time)
 
             # 3. 过滤时间范围内的订单
             period_orders = [o for o in orders if start_time <= o.create_time <= end_time]
@@ -354,17 +368,17 @@ class OrderAnalyzer:
             avg_volume = statistics.mean(volumes) if volumes else 0
             max_volume = max(volumes) if volumes else 0
             min_volume = min(volumes) if volumes else 0
-            volume_std = statistics.stdev(volumes) if len(volumes) > 1 else 0
+            volume_std = statistics.stdev(volumes) if len(volumes) > 1 else None
 
             # 6. 分类买卖成交量
-            buy_orders = [o for o in period_orders if o.order_type == OrderType.BUY]
-            sell_orders = [o for o in period_orders if o.order_type == OrderType.SELL]
+            buy_orders = [o for o in period_orders if o.order_type in (OrderType.BUY, OrderType.COVER)]
+            sell_orders = [o for o in period_orders if o.order_type in (OrderType.SELL, OrderType.SHORT)]
 
             buy_volume = sum(o.filled_quantity for o in buy_orders)
             sell_volume = sum(o.filled_quantity for o in sell_orders)
 
             # 7. 计算买卖比例
-            buy_sell_ratio = buy_volume/sell_volume if sell_volume>0 else (None if buy_volume>0 else 0)
+            buy_sell_ratio = buy_volume/sell_volume if sell_volume>0 else None
 
             # 8. 生成分析结果
             analysis = VolumeAnalysis(
@@ -387,7 +401,7 @@ class OrderAnalyzer:
 
     def analyze_order_efficiency(self, period: AnalysisPeriod = AnalysisPeriod.DAY,
                               start_time: Optional[datetime] = None,
-                              end_time: Optional[datetime] = None) -> OrderEfficiencyAnalysis:
+                              end_time: Optional[datetime] = None, _orders=None) -> OrderEfficiencyAnalysis:
         """分析订单效率"""
         try:
             if isinstance(period, str):
@@ -395,23 +409,32 @@ class OrderAnalyzer:
             logger.info(f"开始分析订单效率: {period.value}")
 
             # 1. 获取订单执行分析
-            execution_analysis = self.analyze_order_execution(period, start_time, end_time)
+            execution_analysis = self.analyze_order_execution(period, start_time, end_time, _orders=_orders)
             if execution_analysis.total_orders==0:
                 return self._empty_efficiency_analysis(period.value)
 
             # 2. 获取滑点分析
-            slippage_analysis = self.analyze_slippage(period, start_time, end_time)
+            slippage_analysis = self.analyze_slippage(period, start_time, end_time, _orders=_orders)
 
             # 3. 计算成交效率（成交率）
             fill_efficiency = execution_analysis.fill_rate
 
             # 4. 计算成本效率（基于滑点）
-            cost_efficiency = max(0, 1 - slippage_analysis.avg_abs_slippage * 10)
-
-            # 5. 计算时间效率（基于平均执行时间）
-            time_efficiency = max(0, 1 - execution_analysis.avg_execution_time / 300)
-
-            # 6. 计算综合效率分数
+            _missing = []
+            if getattr(slippage_analysis, 'assessed', False):
+                cost_efficiency = max(0, 1 - slippage_analysis.avg_abs_slippage * 10)
+            else:
+                cost_efficiency = None; _missing.append('slippage')
+            if execution_analysis.avg_execution_time is not None:
+                time_efficiency = min(1.0, max(0, 1 - execution_analysis.avg_execution_time / 300))
+            else:
+                time_efficiency = None; _missing.append('execution_time')
+            if _missing:
+                return OrderEfficiencyAnalysis(
+                    period=period.value, efficiency_score=None,
+                    fill_efficiency=fill_efficiency, cost_efficiency=cost_efficiency,
+                    time_efficiency=time_efficiency, overall_rating="未评估",
+                    assessed=False, missing_components=tuple(_missing))
             efficiency_score = (fill_efficiency * 0.4 +
                              cost_efficiency * 0.3 +
                              time_efficiency * 0.3)
@@ -451,11 +474,13 @@ class OrderAnalyzer:
                 period = AnalysisPeriod(period)
             logger.info(f"开始生成综合分析报告: {period.value}")
 
-            # 1. 执行各项分析
-            execution_analysis = self.analyze_order_execution(period)
-            slippage_analysis = self.analyze_slippage(period)
-            volume_analysis = self.analyze_volume(period)
-            efficiency_analysis = self.analyze_order_efficiency(period)
+            # 1. 固定窗口单次取数:此前5次全量分页且窗口漂移,分项样本不一致
+            _st, _et = self._get_period_range(period)
+            _orders = self._query_orders_paged(_st, _et)
+            execution_analysis = self.analyze_order_execution(period, _st, _et, _orders=_orders)
+            slippage_analysis = self.analyze_slippage(period, _st, _et, _orders=_orders)
+            volume_analysis = self.analyze_volume(period, _st, _et, _orders=_orders)
+            efficiency_analysis = self.analyze_order_efficiency(period, _st, _et, _orders=_orders)
 
             # 2. 生成综合报告
             report = {
@@ -512,28 +537,28 @@ class OrderAnalyzer:
             filled_orders=0,
             cancelled_orders=0,
             rejected_orders=0,
-            fill_rate=0,
-            avg_execution_time=0,
-            avg_fill_ratio=0,
+            fill_rate=None,
+            avg_execution_time=None,
+            avg_fill_ratio=None,
             total_value=0,
             filled_value=0,
             total_commission=0,
-            avg_order_value=0,
-            avg_fill_value=0
+            avg_order_value=None,
+            avg_fill_value=None
         )
 
     def _empty_slippage_analysis(self, period: str) -> SlippageAnalysis:
         """空滑点分析"""
         return SlippageAnalysis(
             period=period,
-            avg_slippage=0,
-            max_slippage=0,
-            min_slippage=0,
-            slippage_std=0,
+            avg_slippage=None,
+            max_slippage=None,
+            min_slippage=None,
+            slippage_std=None,
             positive_slippage_count=0,
             negative_slippage_count=0,
-            avg_positive_slippage=0,
-            avg_negative_slippage=0
+            avg_positive_slippage=None,
+            avg_negative_slippage=None
         )
 
     def _empty_volume_analysis(self, period: str) -> VolumeAnalysis:
@@ -541,24 +566,25 @@ class OrderAnalyzer:
         return VolumeAnalysis(
             period=period,
             total_volume=0,
-            avg_volume_per_order=0,
-            max_volume=0,
-            min_volume=0,
-            volume_std=0,
+            avg_volume_per_order=None,
+            max_volume=None,
+            min_volume=None,
+            volume_std=None,
             buy_volume=0,
             sell_volume=0,
-            buy_sell_ratio=0
+            buy_sell_ratio=None
         )
 
     def _empty_efficiency_analysis(self, period: str) -> OrderEfficiencyAnalysis:
         """空效率分析"""
         return OrderEfficiencyAnalysis(
             period=period,
-            efficiency_score=0,
-            fill_efficiency=0,
-            cost_efficiency=0,
-            time_efficiency=0,
-            overall_rating="无数据"
+            efficiency_score=None,
+            fill_efficiency=None,
+            cost_efficiency=None,
+            time_efficiency=None,
+            overall_rating="无数据", assessed=False,
+            missing_components=('orders',)
         )
 
     def _generate_recommendations(self, execution_analysis: OrderExecutionAnalysis,
@@ -567,30 +593,31 @@ class OrderAnalyzer:
         """生成建议"""
         recommendations = []
 
-        # 基于成交率的建议
-        if execution_analysis.fill_rate < 0.8:
+        if execution_analysis.fill_rate is None:
+            recommendations.append("无订单样本,执行情况未评估")
+        elif execution_analysis.fill_rate < 0.8:
             recommendations.append("成交率较低，建议检查订单价格设置和市场流动性")
 
         # 基于滑点的建议
-        if abs(slippage_analysis.avg_slippage) > 0.001:
+        if getattr(slippage_analysis,'assessed',False) and abs(slippage_analysis.avg_slippage) > 0.001:
             recommendations.append("平均滑点较大，建议优化订单执行策略")
 
         # 基于效率的建议
-        if efficiency_analysis.efficiency_score < 0.7:
+        if efficiency_analysis.efficiency_score is not None and efficiency_analysis.efficiency_score < 0.7:
             recommendations.append("订单效率较低，建议优化订单参数和执行时机")
 
         # 基于执行时间的建议
-        if execution_analysis.avg_execution_time > 10:
+        if execution_analysis.avg_execution_time is not None and execution_analysis.avg_execution_time > 10:
             recommendations.append("平均执行时间较长，建议优化交易接口连接")
 
         if not recommendations:
-            recommendations.append("订单执行情况良好，继续保持")
+            recommendations.append("订单执行情况良好，继续保持" if execution_analysis.fill_rate is not None else "无数据,未评估")
 
         return recommendations
 
     def analyze_by_asset_type(self, period: AnalysisPeriod = AnalysisPeriod.DAY,
                              start_time: Optional[datetime] = None,
-                             end_time: Optional[datetime] = None) -> Dict[str, OrderExecutionAnalysis]:
+                             end_time: Optional[datetime] = None, _orders=None) -> Dict[str, OrderExecutionAnalysis]:
         """按资产类型分析订单执行"""
         try:
             if isinstance(period, str):
@@ -599,17 +626,19 @@ class OrderAnalyzer:
 
             # 1. 确定时间范围
             if start_time is None or end_time is None:
-                start_time, end_time = self._get_period_range(period)
+                _ps, _pe = self._get_period_range(period)
+                start_time = _ps if start_time is None else start_time
+                end_time = _pe if end_time is None else end_time
 
             # 2. 查询订单
-            orders = self._query_orders_paged(start_time, end_time) if 'start_time' in locals() else self._query_orders_paged()
+            orders = _orders if _orders is not None else self._query_orders_paged(start_time, end_time)
 
             # 3. 过滤时间范围内的订单
             period_orders = [o for o in orders if start_time <= o.create_time <= end_time]
 
             if not period_orders:
                 logger.warning("时间范围内没有订单")
-                return {}
+                return {}  # 空dict=无资产数据,调用方判空;不得混入assessed键冒充资产
 
             # 4. 按资产类型分组
             asset_orders = defaultdict(list)
@@ -627,7 +656,7 @@ class OrderAnalyzer:
 
         except Exception as e:
             logger.error(f"按资产类型分析订单执行异常: {e}")
-            return {}
+            raise
 
     def _analyze_orders_for_asset(self, orders: List[Order], period: str, asset_type: str) -> OrderExecutionAnalysis:
         """分析特定资产类型的订单"""
@@ -642,22 +671,22 @@ class OrderAnalyzer:
         fill_rate = filled_orders / total_orders if total_orders > 0 else 0
 
         execution_times = [
-            (order.execute_time - order.create_time).total_seconds()
-            for order in orders
-            if order.execute_time and order.create_time
+            _t for order in orders if order.execute_time and order.create_time
+            for _t in [(order.execute_time - order.create_time).total_seconds()]
+            if _t >= 0
         ]
 
-        avg_execution_time = statistics.mean(execution_times) if execution_times else 0
+        avg_execution_time = statistics.mean(execution_times) if execution_times else None  # 无样本未评估不报假0
 
         fill_ratios = [o.fill_ratio for o in orders if o.filled_quantity > 0]
-        avg_fill_ratio = statistics.mean(fill_ratios) if fill_ratios else 0
+        avg_fill_ratio = statistics.mean(fill_ratios) if fill_ratios else None
 
         total_value = sum(o.total_value for o in orders)
         filled_value = sum(o.filled_value for o in orders)
         total_commission = sum(o.commission for o in orders)
 
         avg_order_value = total_value / total_orders if total_orders > 0 else 0
-        _n=len([o for o in period_orders if o.filled_quantity>0]); avg_fill_value = filled_value/_n if _n else 0
+        _n=len([o for o in orders if o.filled_quantity>0]); avg_fill_value = filled_value/_n if _n else None
 
         return OrderExecutionAnalysis(
             period=period,
@@ -677,17 +706,17 @@ class OrderAnalyzer:
 
     def compare_asset_performance(self, period: AnalysisPeriod = AnalysisPeriod.DAY,
                                 start_time: Optional[datetime] = None,
-                                end_time: Optional[datetime] = None) -> Dict[str, Any]:
+                                end_time: Optional[datetime] = None, _orders=None) -> Dict[str, Any]:
         """对比不同资产类型的性能"""
         try:
             logger.info(f"开始对比资产类型性能: {period.value}")
 
             # 1. 获取按资产类型的分析
-            asset_analyses = self.analyze_by_asset_type(period, start_time, end_time)
+            asset_analyses = self.analyze_by_asset_type(period, start_time, end_time, _orders=_orders)
 
             if not asset_analyses:
                 logger.warning("没有资产类型数据")
-                return {}
+                return {'assessed': False, 'sample_count': 0}
 
             # 2. 提取关键指标
             comparison = {
@@ -708,7 +737,7 @@ class OrderAnalyzer:
 
         except Exception as e:
             logger.error(f"对比资产类型性能异常: {e}")
-            return {}
+            return {'error': str(e), 'assessed': False}
 
     def _calculate_rankings(self, asset_analyses: Dict[str, OrderExecutionAnalysis]) -> Dict[str, List[str]]:
         """计算资产类型排名"""
@@ -717,7 +746,7 @@ class OrderAnalyzer:
         # 按成交率排名
         fill_rate_ranking = sorted(
             asset_analyses.items(),
-            key=lambda x: x[1].fill_rate,
+            key=lambda x: (x[1].fill_rate is not None, x[1].fill_rate or 0),
             reverse=True
         )
         rankings['fill_rate'] = [asset for asset, _ in fill_rate_ranking]
@@ -725,7 +754,7 @@ class OrderAnalyzer:
         # 按执行时间排名（越短越好）
         execution_time_ranking = sorted(
             asset_analyses.items(),
-            key=lambda x: x[1].avg_execution_time
+            key=lambda x: (x[1].avg_execution_time is None, x[1].avg_execution_time or 0)  # 无样本置底
         )
         rankings['execution_time'] = [asset for asset, _ in execution_time_ranking]
 
@@ -744,17 +773,19 @@ class OrderAnalyzer:
         try:
             logger.info(f"开始生成多资产综合分析报告: {period.value}")
 
-            # 1. 执行各项分析
-            execution_analysis = self.analyze_order_execution(period)
-            slippage_analysis = self.analyze_slippage(period)
-            volume_analysis = self.analyze_volume(period)
-            efficiency_analysis = self.analyze_order_efficiency(period)
+            # 1. 固定窗口单次取数(此前7次全量分页)
+            _st, _et = self._get_period_range(period)
+            _orders = self._query_orders_paged(_st, _et)
+            execution_analysis = self.analyze_order_execution(period, _st, _et, _orders=_orders)
+            slippage_analysis = self.analyze_slippage(period, _st, _et, _orders=_orders)
+            volume_analysis = self.analyze_volume(period, _st, _et, _orders=_orders)
+            efficiency_analysis = self.analyze_order_efficiency(period, _st, _et, _orders=_orders)
 
             # 2. 按资产类型分析
-            asset_analyses = self.analyze_by_asset_type(period)
+            asset_analyses = self.analyze_by_asset_type(period, _st, _et, _orders=_orders)
 
             # 3. 资产类型对比
-            asset_comparison = self.compare_asset_performance(period)
+            asset_comparison = self.compare_asset_performance(period, _st, _et, _orders=_orders)
 
             # 4. 生成综合报告
             report = {
@@ -795,7 +826,7 @@ class OrderAnalyzer:
 
         except Exception as e:
             logger.error(f"生成多资产综合分析报告异常: {e}")
-            return {}
+            return {'error': str(e), 'assessed': False}
 
     def _generate_multi_asset_recommendations(self, execution_analysis: OrderExecutionAnalysis,
                                              slippage_analysis: SlippageAnalysis,
@@ -804,22 +835,23 @@ class OrderAnalyzer:
         """生成多资产建议"""
         recommendations = []
 
-        # 基于整体成交率的建议
-        if execution_analysis.fill_rate < 0.8:
+        if execution_analysis.fill_rate is None:
+            recommendations.append("无订单样本,整体执行未评估")
+        elif execution_analysis.fill_rate < 0.8:
             recommendations.append("整体成交率较低，建议检查订单价格设置和市场流动性")
 
         # 基于整体滑点的建议
-        if abs(slippage_analysis.avg_slippage) > 0.001:
+        if getattr(slippage_analysis,'assessed',False) and abs(slippage_analysis.avg_slippage) > 0.001:
             recommendations.append("整体平均滑点较大，建议优化订单执行策略")
 
         # 基于整体效率的建议
-        if efficiency_analysis.efficiency_score < 0.7:
+        if efficiency_analysis.efficiency_score is not None and efficiency_analysis.efficiency_score < 0.7:
             recommendations.append("整体订单效率较低，建议优化订单参数和执行时机")
 
         # 基于资产类型差异的建议
         if asset_analyses:
-            fill_rates = [analysis.fill_rate for analysis in asset_analyses.values()]
-            if max(fill_rates) - min(fill_rates) > 0.3:
+            fill_rates = [a.fill_rate for a in asset_analyses.values() if getattr(a, 'fill_rate', None) is not None]
+            if fill_rates and max(fill_rates) - min(fill_rates) > 0.3:
                 recommendations.append("不同资产类型的成交率差异较大，建议针对特定资产类型优化策略")
 
             execution_times = [analysis.avg_execution_time for analysis in asset_analyses.values()]
@@ -827,7 +859,7 @@ class OrderAnalyzer:
                 recommendations.append("不同资产类型的执行时间差异较大，建议检查特定资产类型的交易接口性能")
 
         # 基于执行时间的建议
-        if execution_analysis.avg_execution_time > 10:
+        if execution_analysis.avg_execution_time is not None and execution_analysis.avg_execution_time > 10:
             recommendations.append("平均执行时间较长，建议优化交易接口连接")
 
         if not recommendations:
@@ -849,6 +881,8 @@ class OrderAnalyzer:
     def generate_execution_chart(self, report: Dict[str, Any], chart_type: str = 'bar') -> Optional[str]:
         """生成订单执行图表"""
         try:
+            if chart_type not in {'bar','pie'}:
+                logger.warning(f'未知图表类型拒绝空白图报成功: {chart_type}'); return None
             import matplotlib
             matplotlib.use('Agg')
             import matplotlib.pyplot as plt
@@ -885,7 +919,7 @@ class OrderAnalyzer:
                            ha='center', va='bottom', fontsize=10)
 
             elif chart_type == 'pie':
-                ax.pie(values, labels=categories, autopct='%1.1f%%', colors=colors)
+                ax.pie(values[1:], labels=categories[1:], autopct='%1.1f%%', colors=colors[1:])
                 ax.set_title('Order Execution Ratio', fontsize=14, fontweight='bold')
 
             plt.tight_layout()
@@ -894,20 +928,26 @@ class OrderAnalyzer:
             if not os.path.exists(charts_dir):
                 os.makedirs(charts_dir)
 
-            file_path = os.path.join(charts_dir, f"order_execution_{datetime.now().strftime('%Y%m%d_%H%M%S')}.png")
+            file_path = os.path.join(charts_dir, f"order_execution_{datetime.now().strftime('%Y%m%d_%H%M%S')+'_'+__import__('uuid').uuid4().hex[:8]}.png")
             plt.savefig(file_path, dpi=300, bbox_inches='tight')
-            plt.close()
+            plt.close(fig)
 
             logger.info(f"订单执行图表生成成功: {file_path}")
             return file_path
 
         except Exception as e:
             logger.error(f"生成订单执行图表失败: {e}")
+            try:
+                import matplotlib.pyplot as _plt; _plt.close('all')
+            except Exception:
+                pass
             return None
 
     def generate_slippage_chart(self, report: Dict[str, Any], chart_type: str = 'line') -> Optional[str]:
         """生成滑点分析图表"""
         try:
+            if chart_type not in {'line','bar'}:
+                logger.warning(f'未知图表类型拒绝空白图报成功: {chart_type}'); return None
             import matplotlib
             matplotlib.use('Agg')
             import matplotlib.pyplot as plt
@@ -958,20 +998,26 @@ class OrderAnalyzer:
             if not os.path.exists(charts_dir):
                 os.makedirs(charts_dir)
 
-            file_path = os.path.join(charts_dir, f"slippage_analysis_{datetime.now().strftime('%Y%m%d_%H%M%S')}.png")
+            file_path = os.path.join(charts_dir, f"slippage_analysis_{datetime.now().strftime('%Y%m%d_%H%M%S')+'_'+__import__('uuid').uuid4().hex[:8]}.png")
             plt.savefig(file_path, dpi=300, bbox_inches='tight')
-            plt.close()
+            plt.close(fig)
 
             logger.info(f"滑点分析图表生成成功: {file_path}")
             return file_path
 
         except Exception as e:
             logger.error(f"生成滑点分析图表失败: {e}")
+            try:
+                import matplotlib.pyplot as _plt; _plt.close('all')
+            except Exception:
+                pass
             return None
 
     def generate_volume_chart(self, report: Dict[str, Any], chart_type: str = 'bar') -> Optional[str]:
         """生成成交量分析图表"""
         try:
+            if chart_type not in {'bar'}:
+                logger.warning(f'未知图表类型拒绝空白图报成功: {chart_type}'); return None
             import matplotlib
             matplotlib.use('Agg')
             import matplotlib.pyplot as plt
@@ -1020,20 +1066,26 @@ class OrderAnalyzer:
             if not os.path.exists(charts_dir):
                 os.makedirs(charts_dir)
 
-            file_path = os.path.join(charts_dir, f"volume_analysis_{datetime.now().strftime('%Y%m%d_%H%M%S')}.png")
+            file_path = os.path.join(charts_dir, f"volume_analysis_{datetime.now().strftime('%Y%m%d_%H%M%S')+'_'+__import__('uuid').uuid4().hex[:8]}.png")
             plt.savefig(file_path, dpi=300, bbox_inches='tight')
-            plt.close()
+            plt.close(fig)
 
             logger.info(f"成交量分析图表生成成功: {file_path}")
             return file_path
 
         except Exception as e:
             logger.error(f"生成成交量分析图表失败: {e}")
+            try:
+                import matplotlib.pyplot as _plt; _plt.close('all')
+            except Exception:
+                pass
             return None
 
     def generate_efficiency_chart(self, report: Dict[str, Any], chart_type: str = 'radar') -> Optional[str]:
         """生成订单效率图表"""
         try:
+            if chart_type not in {'radar','bar'}:
+                logger.warning(f'未知图表类型拒绝空白图报成功: {chart_type}'); return None
             import matplotlib
             matplotlib.use('Agg')
             import matplotlib.pyplot as plt
@@ -1050,11 +1102,11 @@ class OrderAnalyzer:
             fig, ax = plt.subplots(figsize=(10, 8))
 
             categories = ['Fill Efficiency', 'Cost Efficiency', 'Time Efficiency']
-            values = [
-                efficiency_analysis.get('fill_efficiency', 0) * 100,
-                efficiency_analysis.get('cost_efficiency', 0) * 100,
-                efficiency_analysis.get('time_efficiency', 0) * 100
-            ]
+            _raw = [efficiency_analysis.get(k) for k in
+                    ('fill_efficiency', 'cost_efficiency', 'time_efficiency')]
+            if any(v is None for v in _raw):
+                logger.warning("效率分量未评估,拒绝画假零图"); plt.close(fig); return None
+            values = [v * 100 for v in _raw]
 
             if chart_type == 'radar':
                 N = len(categories)
@@ -1086,7 +1138,8 @@ class OrderAnalyzer:
                            f'{height:.1f}%',
                            ha='center', va='bottom', fontsize=10)
 
-                efficiency_score = efficiency_analysis.get('efficiency_score', 0) * 100
+                _es = efficiency_analysis.get('efficiency_score')
+                efficiency_score = _es * 100 if _es is not None else 0
                 overall_rating = efficiency_analysis.get('overall_rating', 'No Data')
                 ax.text(0.5, 0.95, f'Overall Efficiency: {efficiency_score:.1f}% ({overall_rating})',
                        transform=ax.transAxes, ha='center', va='top', fontsize=12,
@@ -1098,15 +1151,19 @@ class OrderAnalyzer:
             if not os.path.exists(charts_dir):
                 os.makedirs(charts_dir)
 
-            file_path = os.path.join(charts_dir, f"efficiency_analysis_{datetime.now().strftime('%Y%m%d_%H%M%S')}.png")
+            file_path = os.path.join(charts_dir, f"efficiency_analysis_{datetime.now().strftime('%Y%m%d_%H%M%S')+'_'+__import__('uuid').uuid4().hex[:8]}.png")
             plt.savefig(file_path, dpi=300, bbox_inches='tight')
-            plt.close()
+            plt.close(fig)
 
             logger.info(f"订单效率图表生成成功: {file_path}")
             return file_path
 
         except Exception as e:
             logger.error(f"生成订单效率图表失败: {e}")
+            try:
+                import matplotlib.pyplot as _plt; _plt.close('all')
+            except Exception:
+                pass
             return None
 
     def export_report_with_charts(self, report: Dict[str, Any], file_path: str, format: str = 'pdf') -> bool:
@@ -1166,9 +1223,9 @@ class OrderAnalyzer:
                     summary_data = [
                         ['Metric', 'Value'],
                         ['Total Orders', str(summary.get('total_orders', 0))],
-                        ['Fill Rate', f"{summary.get('fill_rate', 0):.2%}"],
-                        ['Avg Slippage', f"{summary.get('avg_slippage', 0):.4%}"],
-                        ['Efficiency Score', f"{summary.get('efficiency_score', 0):.2%}"],
+                        ['Fill Rate', (_pct(summary.get('fill_rate')))],
+                        ['Avg Slippage', (_pct(summary.get('avg_slippage'), 4))],
+                        ['Efficiency Score', (_pct(summary.get('efficiency_score')))],
                         ['Overall Rating', summary.get('overall_rating', 'No Data')]
                     ]
 
@@ -1255,9 +1312,9 @@ class OrderAnalyzer:
                     <table>
                         <tr><th>Metric</th><th>Value</th></tr>
                         <tr><td>Total Orders</td><td>{summary.get('total_orders', 0)}</td></tr>
-                        <tr><td>Fill Rate</td><td>{summary.get('fill_rate', 0):.2%}</td></tr>
-                        <tr><td>Avg Slippage</td><td>{summary.get('avg_slippage', 0):.4%}</td></tr>
-                        <tr><td>Efficiency Score</td><td>{summary.get('efficiency_score', 0):.2%}</td></tr>
+                        <tr><td>Fill Rate</td><td>{_pct(summary.get('fill_rate'))}</td></tr>
+                        <tr><td>Avg Slippage</td><td>{_pct(summary.get('avg_slippage'), 4)}</td></tr>
+                        <tr><td>Efficiency Score</td><td>{_pct(summary.get('efficiency_score'))}</td></tr>
                         <tr><td>Overall Rating</td><td>{summary.get('overall_rating', 'No Data')}</td></tr>
                     </table>
                     
@@ -1314,7 +1371,7 @@ class OrderAnalyzer:
             order = self.repository.get_order(order_id)
             if not order:
                 logger.error(f"订单不存在: {order_id}")
-                return {}
+                return {'error': 'order_not_found', 'assessed': False}
 
             # 2. 获取成交记录
             fills = self.repository.get_order_fills(order_id, order.asset_type)
@@ -1411,7 +1468,7 @@ class OrderAnalyzer:
 
         except Exception as e:
             logger.error(f"分析订单执行路径失败: {e}")
-            return {}
+            return {'error': str(e), 'assessed': False}
 
     def analyze_order_cost(self, order_id: str) -> Dict[str, Any]:
         """
@@ -1430,7 +1487,7 @@ class OrderAnalyzer:
             order = self.repository.get_order(order_id)
             if not order:
                 logger.error(f"订单不存在: {order_id}")
-                return {}
+                return {'error': 'order_not_found', 'assessed': False}
 
             # 2. 获取成交记录
             fills = self.repository.get_order_fills(order_id, order.asset_type)
@@ -1443,7 +1500,7 @@ class OrderAnalyzer:
                 'commission': 0,
                 'slippage_cost': 0,
                 'total_cost': 0,
-                'cost_ratio': 0,
+                'cost_ratio': None, 'assessed': False,
                 'fills': []
             }
 
@@ -1472,13 +1529,14 @@ class OrderAnalyzer:
             # 6. 计算成本比例
             if cost_analysis['filled_value'] > 0:
                 cost_analysis['cost_ratio'] = cost_analysis['total_cost'] / cost_analysis['filled_value']
+                cost_analysis['assessed'] = True
 
             logger.info(f"订单成本分析完成: {order_id}")
             return cost_analysis
 
         except Exception as e:
             logger.error(f"分析订单成本失败: {e}")
-            return {}
+            return {'error': str(e), 'assessed': False}
 
     def analyze_order_timing(self, period: AnalysisPeriod = AnalysisPeriod.DAY) -> Dict[str, Any]:
         """
@@ -1499,14 +1557,14 @@ class OrderAnalyzer:
             start_time, end_time = self._get_period_range(period)
 
             # 2. 查询订单
-            orders = self._query_orders_paged(start_time, end_time) if 'start_time' in locals() else self._query_orders_paged()
+            orders = _orders if _orders is not None else self._query_orders_paged(start_time, end_time)
 
             # 3. 过滤时间范围内的订单
             period_orders = [o for o in orders if start_time <= o.create_time <= end_time]
 
             if not period_orders:
                 logger.warning("时间范围内没有订单")
-                return {}
+                return {'assessed': False, 'sample_count': 0}
 
             # 4. 分析时间特征
             timing_analysis = {
@@ -1570,7 +1628,7 @@ class OrderAnalyzer:
 
         except Exception as e:
             logger.error(f"分析订单时间特征失败: {e}")
-            return {}
+            return {'error': str(e), 'assessed': False}
 
     def analyze_order_risk(self, order_id: str) -> Dict[str, Any]:
         """
@@ -1589,7 +1647,7 @@ class OrderAnalyzer:
             order = self.repository.get_order(order_id)
             if not order:
                 logger.error(f"订单不存在: {order_id}")
-                return {}
+                return {'error': 'order_not_found', 'assessed': False}
 
             # 2. 获取成交记录
             fills = self.repository.get_order_fills(order_id, order.asset_type)
@@ -1597,13 +1655,13 @@ class OrderAnalyzer:
             # 3. 计算风险指标
             risk_analysis = {
                 'order_id': order_id,
-                'risk_level': 'LOW',
-                'risk_score': 0,
+                'risk_level': 'UNKNOWN',
+                'risk_score': None,
                 'risk_factors': [],
-                'market_risk': 0,
-                'execution_risk': 0,
-                'liquidity_risk': 0,
-                'concentration_risk': 0
+                'market_risk': None,  # 无成交未评估,不计0判LOW
+                'execution_risk': None,  # 未执行未评估
+                'liquidity_risk': None,
+                'concentration_risk': None  # 无组合占比数据未评估,不计0
             }
 
             # 4. 市场风险（基于滑点）
@@ -1620,44 +1678,53 @@ class OrderAnalyzer:
                     risk_analysis['risk_factors'].append('高滑点风险')
 
             # 5. 执行风险（基于等待时间）
-            if order.execute_time:
+            if order.execute_time and order.create_time:
                 waiting_time = (order.execute_time - order.create_time).total_seconds()
-                if waiting_time > 30:
+                if waiting_time >= 0:
                     risk_analysis['execution_risk'] = min(waiting_time / 60, 100)
-                    risk_analysis['risk_factors'].append('执行延迟风险')
+                    if waiting_time > 30:
+                        risk_analysis['risk_factors'].append('执行延迟风险')
 
             # 6. 流动性风险（基于订单大小）
-            if order.order_quantity > 10000:
+            if isinstance(order.order_quantity, (int, float)) and order.order_quantity > 0:
                 risk_analysis['liquidity_risk'] = min(order.order_quantity / 100000, 100)
-                risk_analysis['risk_factors'].append('大额订单流动性风险')
+                if order.order_quantity > 10000:
+                    risk_analysis['risk_factors'].append('大额订单流动性风险')
 
             # 7. 集中度风险（基于资产类型）
             if order.asset_type in [AssetType.FUTURES, AssetType.OPTION]:
                 risk_analysis['concentration_risk'] = 30
                 risk_analysis['risk_factors'].append('衍生品集中度风险')
 
-            # 8. 计算综合风险评分
-            risk_analysis['risk_score'] = (
-                risk_analysis['market_risk'] * 0.3 +
-                risk_analysis['execution_risk'] * 0.3 +
-                risk_analysis['liquidity_risk'] * 0.25 +
-                risk_analysis['concentration_risk'] * 0.15
-            )
-
-            # 9. 确定风险等级
-            if risk_analysis['risk_score'] < 30:
-                risk_analysis['risk_level'] = 'LOW'
-            elif risk_analysis['risk_score'] < 60:
-                risk_analysis['risk_level'] = 'MEDIUM'
+            # 8. 综合评分只对已评估维度按权重归一,未评估不计0
+            _dims = [('market_risk', 0.3), ('execution_risk', 0.3),
+                     ('liquidity_risk', 0.25), ('concentration_risk', 0.15)]
+            _assessed = [(k, w) for k, w in _dims
+                         if isinstance(risk_analysis.get(k), (int, float))]
+            risk_analysis['assessed'] = bool(_assessed)
+            risk_analysis['coverage'] = len(_assessed) / len(_dims)
+            risk_analysis['unassessed'] = [k for k, _ in _dims
+                                           if k not in dict(_assessed)]
+            if _assessed:
+                _wsum = sum(w for _, w in _assessed)
+                risk_analysis['risk_score'] = sum(
+                    risk_analysis[k] * w for k, w in _assessed) / _wsum
+                if risk_analysis['risk_score'] < 30:
+                    risk_analysis['risk_level'] = 'LOW'
+                elif risk_analysis['risk_score'] < 60:
+                    risk_analysis['risk_level'] = 'MEDIUM'
+                else:
+                    risk_analysis['risk_level'] = 'HIGH'
             else:
-                risk_analysis['risk_level'] = 'HIGH'
+                risk_analysis['risk_score'] = None
+                risk_analysis['risk_level'] = 'UNKNOWN'
 
             logger.info(f"订单风险分析完成: {order_id} - 风险等级: {risk_analysis['risk_level']}")
             return risk_analysis
 
         except Exception as e:
             logger.error(f"分析订单风险失败: {e}")
-            return {}
+            return {'error': str(e), 'assessed': False}
 
     def predict_order_fill_probability(self, order_request: Dict[str, Any]) -> Dict[str, Any]:
         """
@@ -1673,7 +1740,10 @@ class OrderAnalyzer:
             logger.info("开始预测订单成交概率")
 
             # 1. 获取历史订单数据
-            orders = self._query_orders_paged(start_time, end_time) if 'start_time' in locals() else self._query_orders_paged()
+            _end = datetime.now(); _start = _end - timedelta(days=180)
+            orders = self._query_orders_paged(_start, _end,
+                                              stock_code=order_request.get('stock_code'),
+                                              max_orders=50000)
 
             # 2. 筛选相似订单
             similar_orders = []

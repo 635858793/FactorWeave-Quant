@@ -167,7 +167,7 @@ class EventCoordinator(BaseCoordinator):
             self._unregister_event_handlers()
             logger.info("EventCoordinator: 所有事件订阅已取消")
         except Exception as e:
-            logger.error(f"EventCoordinator: 取消事件订阅失败: {e}")
+            logger.error(f"EventCoordinator: 取消事件订阅失败: {e}"); raise
 
     def _do_dispose(self) -> None:
         """清理EventCoordinator内部资源"""
@@ -178,6 +178,7 @@ class EventCoordinator(BaseCoordinator):
             logger.info("EventCoordinator: 内部资源已清理")
         except Exception as e:
             logger.error(f"EventCoordinator: 清理内部资源失败: {e}")
+            raise  # 释放失败上抛,基类不置终态可重试
             
     def _handle_stock_selected_sync(self, event: StockSelectedEvent) -> None:
         """同步包装器：处理股票选择事件"""

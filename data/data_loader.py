@@ -107,8 +107,8 @@ class DataSourceValidator:
     
     @staticmethod
     def _validate_data_format(df: pd.DataFrame, context: str) -> pd.DataFrame:
-        """验证数据格式"""
-        # 确保数值列为正确类型
+        """验证数据格式(不改调用方)"""
+        df=df.copy()
         numeric_columns = ['open', 'high', 'low', 'close', 'volume']
         for col in numeric_columns:
             if col in df.columns:
@@ -193,11 +193,13 @@ def retry_on_failure(max_retries: int = 3, delay_seconds: int = 1):
     """重试装饰器"""
     def decorator(func):
         def wrapper(*args, **kwargs):
+            if not isinstance(max_retries, int) or isinstance(max_retries, bool) or max_retries <= 0:
+                raise ValueError(f"max_retries须正整数: {max_retries!r}")
             for attempt in range(max_retries):
                 try:
                     return func(*args, **kwargs)
                 except Exception as e:
-                    if attempt == max_retries - 1:
+                    if isinstance(e, (ValueError, TypeError, KeyError)) or attempt == max_retries - 1:
                         logger.error(f"函数 {func.__name__} 执行失败: {str(e)}")
                         raise
                     logger.warning(
@@ -220,11 +222,14 @@ def fetch_fundamental_data(stock, use_cache: bool = True) -> pd.DataFrame:
         DataFrame: 包含基本面数据的DataFrame
     """
     try:
-        cache_key = f"fundamental_{stock.code}"
+        from core.bool_parsing import strict_bool as _sb; use_cache=_sb(use_cache)
+        cache_key = f"fundamental_{getattr(stock, 'market', None) or getattr(stock, 'exchange', None) or 'unknown'}_{stock.code}"
         if use_cache and data_cache:
             cached_data = data_cache.get(cache_key, namespace="data_loader")
             if cached_data is not None:
-                return cached_data
+                _v=validate_fundamental_data(cached_data.copy() if hasattr(cached_data,'copy') else cached_data)
+                if _v.is_valid: return cached_data.copy()
+                logger.warning(f"基本面缓存毒化丢弃: {_v.errors}")
 
         # DEPRECATED: 不再注入模拟基本面数据（模拟数据会干扰真实场景）。
         # 改调真实 akshare 数据源；真实数据不可用时由下方校验显式报错。
@@ -248,9 +253,9 @@ def fetch_fundamental_data(stock, use_cache: bool = True) -> pd.DataFrame:
 
         if use_cache and data_cache:
             from datetime import timedelta
-            data_cache.set(cache_key, df, namespace="data_loader", ttl=timedelta(minutes=30))
+            data_cache.set(cache_key, df.copy(), namespace="data_loader", ttl=timedelta(minutes=30))
 
-        return df
+        return df.copy()  # 调用方改df不污染缓存
 
     except Exception as e:
         logger.error(f"获取基本面数据失败: {str(e)}")
@@ -258,8 +263,9 @@ def fetch_fundamental_data(stock, use_cache: bool = True) -> pd.DataFrame:
 
 def validate_fundamental_data(df: pd.DataFrame) -> DataValidationResult:
     """验证基本面数据"""
-    errors = []
-    warnings = []
+    errors = []; warnings = []
+    if df is None or len(df) == 0:
+        return DataValidationResult(is_valid=False, errors=['基本面数据为空'], warnings=[])
 
     # 检查必需的列
     required_columns = ['revenue', 'net_income', 'assets', 'liabilities']
@@ -268,20 +274,25 @@ def validate_fundamental_data(df: pd.DataFrame) -> DataValidationResult:
     if missing_columns:
         errors.append(f"缺少必需的列: {', '.join(missing_columns)}")
 
-    # 检查数据类型
-    for col in df.columns:
-        if not np.issubdtype(df[col].dtype, np.number):
+    # 检查数据类型:只查核心列,report_period/pit_known等元数据列白名单放行
+    for col in required_columns:
+        if col in df.columns and not np.issubdtype(df[col].dtype, np.number):
             errors.append(f"列 {col} 不是数值类型")
 
-    # 检查空值
     null_cols = df.columns[df.isnull().any()].tolist()
     if null_cols:
         warnings.append(f"以下列包含空值: {', '.join(null_cols)}")
+    for col in required_columns:
+        if col in df.columns:
+            _v=pd.to_numeric(df[col],errors='coerce')
+            if not np.isfinite(_v).all(): errors.append(f"核心列 {col} 含NaN/Inf")
 
     # 检查负值
     for col in ['revenue', 'assets']:
-        if (df[col] < 0).any():
+        if col in df.columns and (df[col] < 0).any():
             errors.append(f"列 {col} 包含负值")
+    if 'assets' in df.columns and len(df) and not (df['assets'] > 0).all():
+        errors.append('assets须>0,全零行非真实基本面')
 
     return DataValidationResult(
         is_valid=len(errors) == 0,
@@ -298,42 +309,42 @@ def handle_outliers(df: pd.DataFrame, method: str = 'zscore', threshold: float =
         method: 异常值检测方法 ('zscore' 或 'iqr')
         threshold: 异常值阈值
     """
-    df_clean = df.copy()
-
+    if method not in ('zscore','iqr'): raise ValueError(f'未知异常处理方法: {method}')
+    import math as _m
+    if isinstance(threshold,bool) or not isinstance(threshold,(int,float)) or not _m.isfinite(threshold) or threshold<=0: raise ValueError('threshold须有限正数')
+    df_clean = df.copy(); _replaced=0
     for col in df.select_dtypes(include=[np.number]).columns:
         if col in ('open', 'high', 'low', 'close', 'volume'):
             # Full-sample median replacement rewrites real prices (and
             # leaks the future). Price outliers are a validation issue,
             # not something to silently overwrite.
             continue
+        # 因果expanding统计(shift1):全样本统计让未来决定历史特征
+        _hist = df[col].expanding(min_periods=5)
         if method == 'zscore':
-            # Z-score方法
-            z_scores = np.abs((df[col] - df[col].mean()) / df[col].std())
-            mask = z_scores > threshold
+            _m, _sd = _hist.mean().shift(1), _hist.std().shift(1)
+            mask = (_sd>0) & ((df[col]-_m).abs() > threshold*_sd)
+            _repl = _m
         else:
-            # IQR方法
-            Q1 = df[col].quantile(0.25)
-            Q3 = df[col].quantile(0.75)
-            IQR = Q3 - Q1
-            mask = (df[col] < (Q1 - 1.5 * IQR)) | (df[col] > (Q3 + 1.5 * IQR))
-
+            Q1, Q3 = _hist.quantile(0.25).shift(1), _hist.quantile(0.75).shift(1)
+            IQR = Q3-Q1
+            mask = (IQR>0) & ((df[col] < Q1-threshold*IQR) | (df[col] > Q3+threshold*IQR))
+            _repl = _hist.median().shift(1)
+        mask = mask.fillna(False)
         if mask.any():
             logger.warning(f"列 {col} 发现 {mask.sum()} 个异常值")
-            # 使用中位数替换异常值
-            df_clean.loc[mask, col] = df[col].median()
-
+            _replaced+=int(mask.sum())
+            df_clean.loc[mask, col] = _repl[mask]
+    df_clean.attrs=dict(getattr(df,'attrs',{}) or {})
+    df_clean.attrs['outlier_replaced']=_replaced; df_clean.attrs['outlier_method']=method
+    if _replaced: df_clean.attrs['degraded']=True
     return df_clean
 
 @retry_on_failure(max_retries=3)
 def fetch_macroeconomic_data(use_cache: bool = True) -> pd.DataFrame:
     """获取宏观经济数据"""
     try:
-        cache_key = "macroeconomic"
-        if use_cache and data_cache:
-            cached_data = data_cache.get(cache_key, namespace="data_loader")
-            if cached_data is not None:
-                return cached_data
-
+        # 已下线模拟宏观:旧缓存不得绕过下线复活,先抛错不查缓存
         # DEPRECATED: 已移除模拟宏观经济数据注入（模拟数据会干扰真实场景）。
         # 请接入真实宏观经济数据源（如 akshare 宏观接口）后恢复本函数。
         raise NotImplementedError(
@@ -404,6 +415,8 @@ def integrate_multiple_data_sources(df_kdata: pd.DataFrame,
         sentiment_data: 市场情绪数据
         chunk_size: 数据分块大小
     """
+    if isinstance(chunk_size, bool) or not isinstance(chunk_size, int) or chunk_size <= 0:
+        raise ValueError(f"chunk_size须正整数: {chunk_size!r}")
     try:
         # 验证输入数据
         if df_kdata.empty:
@@ -425,9 +438,9 @@ def integrate_multiple_data_sources(df_kdata: pd.DataFrame,
             # PIT lags: quarterly reports disclose up to ~1 month after
             # period end (annual ~4 months); monthly macro ~2 weeks.
             fundamental_future = executor.submit(
-                align_and_process_data, fundamental_data, 'Q', 'ffill', 45)
+                align_and_process_data, fundamental_data, 'D', 'ffill', 45)
             macro_future = executor.submit(
-                align_and_process_data, macroeconomic_data, 'M', 'ffill', 15)
+                align_and_process_data, macroeconomic_data, 'D', 'ffill', 15)
             sentiment_future = executor.submit(
                 align_and_process_data, sentiment_data, 'D', 'ffill')
 
@@ -466,6 +479,13 @@ def integrate_multiple_data_sources(df_kdata: pd.DataFrame,
 
         # 处理缺失值
         result_df = handle_missing_data(result_df)
+        _missing = [name for name, _d in (('fundamental', fundamental_data),
+                    ('macroeconomic', macroeconomic_data), ('sentiment', sentiment_data))
+                    if _d is None or (hasattr(_d, 'empty') and _d.empty)]
+        result_df.attrs = dict(getattr(result_df, 'attrs', {}) or {})
+        if _missing:
+            result_df.attrs['missing_sources'] = _missing
+            result_df.attrs['degraded'] = True
 
         return result_df
 
@@ -495,14 +515,22 @@ def handle_missing_data(df: pd.DataFrame) -> pd.DataFrame:
 
     # Causal fill only. Linear interpolation uses the NEXT bar (lookahead
     # in any backtest) and 0-fill fabricates prices; both removed.
-    # Leading NaNs stay NaN.
+    # Leading NaNs stay NaN. 价格列不填,防陈旧价冒充真实close。
     df = df.copy()
-    df[numeric_cols] = df[numeric_cols].ffill()
-    df[categorical_cols] = df[categorical_cols].ffill()
+    _price_cols = {'open', 'high', 'low', 'close', 'volume'}
+    _num_fill = [c for c in numeric_cols if c not in _price_cols]
+    _filled = int(df[_num_fill].isna().sum().sum()) if _num_fill else 0
+    if _num_fill:
+        df[_num_fill] = df[_num_fill].ffill(limit=5)  # 陈旧值不无限冒充当前
+    df[categorical_cols] = df[categorical_cols].ffill(limit=5)
+    df.attrs = dict(getattr(df, 'attrs', {}) or {})
+    df.attrs['filled_cells'] = _filled
+    if _filled:
+        df.attrs['degraded'] = True
     return df
 
 @lru_cache(maxsize=100)
-def load_stock_data(file_path: str) -> pd.DataFrame:
+def _load_stock_data_cached(file_path: str, _mtime_ns: int, _size: int) -> pd.DataFrame:
     """
     加载股票数据（使用缓存）
 
@@ -526,10 +554,16 @@ def load_stock_data(file_path: str) -> pd.DataFrame:
         logger.error(f"加载股票数据失败: {str(e)}")
         raise DataLoadError(f"加载股票数据失败: {str(e)}")
 
+def load_stock_data(file_path: str) -> pd.DataFrame:
+    import os as _os
+    _st = _os.stat(file_path)
+    return _load_stock_data_cached(file_path, _st.st_mtime_ns, _st.st_size).copy()
+
 def validate_stock_data(df: pd.DataFrame) -> DataValidationResult:
     """验证股票数据"""
-    errors = []
-    warnings = []
+    errors = []; warnings = []
+    if df is None or len(df) == 0:
+        return DataValidationResult(is_valid=False, errors=['股票数据为空'], warnings=[])
 
     # 检查必需的列
     required_columns = ['open', 'high', 'low', 'close', 'volume']
@@ -543,7 +577,17 @@ def validate_stock_data(df: pd.DataFrame) -> DataValidationResult:
         if col in df.columns and not np.issubdtype(df[col].dtype, np.number):
             errors.append(f"列 {col} 不是数值类型")
 
-    # 检查数据有效性
+    for col in required_columns:
+        if col in df.columns:
+            _v=pd.to_numeric(df[col],errors='coerce')
+            if not np.isfinite(_v).all(): errors.append(f"{col}含NaN/Inf")
+            elif col!='volume' and (_v<=0).any(): errors.append(f"{col}含非正价")
+    if df.index.has_duplicates: errors.append('索引重复')
+    if not df.index.is_monotonic_increasing: errors.append('索引乱序')
+    try:
+        _idx=pd.to_datetime(df.index,errors='coerce')
+        if _idx.notna().any() and (_idx>pd.Timestamp.now()+pd.Timedelta(days=1)).any(): errors.append('索引含未来日期')
+    except Exception: pass
     if 'close' in df.columns:
         if (df['close'] <= 0).any():
             errors.append("收盘价包含无效值")
@@ -579,10 +623,19 @@ def align_and_process_data(kdata, freq='D', method='ffill',
     """
     if kdata is None or kdata.empty:
         return None
+    # 迭代112: 负lag制造未来泄漏/未知method静默/无界日网格全拒绝
+    if isinstance(availability_lag_days,bool) or not isinstance(availability_lag_days,int) or not 0<=availability_lag_days<=3650:
+        raise ValueError('availability_lag_days须0..3650整数')
+    if method not in ('ffill','none'):
+        raise ValueError(f'未知对齐method拒绝静默不填充: {method}')
+    if freq != 'D':
+        raise ValueError(f'仅支持日网格freq=D,拒绝忽略参数: {freq}')
     data = kdata.sort_index()
     if availability_lag_days:
         data = data.copy()
         data.index = data.index + pd.Timedelta(days=availability_lag_days)
+    if (data.index.max()-data.index.min()).days > 36500:
+        raise ValueError('对齐跨度超100年拒绝物化无界日网格')
     daily = pd.date_range(start=data.index.min(), end=data.index.max(),
                           freq='D')
     # ffill only: value known on day t comes from observations effective
@@ -600,9 +653,11 @@ def fetch_fundamental_data_akshare(stock_code: str, use_cache: bool = True) -> p
     try:
         import akshare as ak
         # 优先用stock_financial_abstract
+        _got=False
         if hasattr(ak, 'stock_financial_abstract'):
             df = ak.stock_financial_abstract(symbol=stock_code)
             if df is not None and not df.empty:
+                _got=True
                 # 字段映射
                 mapping = {
                     '营业总收入': 'revenue',
@@ -616,22 +671,42 @@ def fetch_fundamental_data_akshare(stock_code: str, use_cache: bool = True) -> p
                     '归属于母公司股东权益合计': 'equity',
                     '营业总收入同比增长': 'revenue_yoy',
                 }
-                # 取最新一行
-                row = df.iloc[0]
-                result = {}
-                for k, v in mapping.items():
-                    result[v] = row.get(k, 0)
+                # 按报告期排序取最新,无日期列才退回首行并标PIT未知
+                _dc0 = next((c for c in ('日期','报告期','REPORT_DATE','date') if c in df.columns), None)
+                if _dc0:
+                    _dates = pd.to_datetime(df[_dc0], errors='coerce')
+                    if _dates.notna().any():
+                        df = df.assign(_rd=_dates).sort_values('_rd')
+                row = df.iloc[-1]
+                result = {v: row.get(k) for k, v in mapping.items()}
+                # PIT标记(迭代102): 报告期取日期列,无则明示未知不冒充
+                _period = None
+                for _dc in ('日期', '报告期', 'REPORT_DATE', 'date'):
+                    if _dc in df.columns:
+                        _pv = row.get(_dc)
+                        _pd = pd.to_datetime(_pv, errors='coerce')
+                        _period = None if pd.isna(_pd) else str(_pd.date())
+                        break
+                result['report_period'] = _period
+                result['pit_known'] = _period is not None
+                _core = ('revenue', 'net_profit', 'assets', 'liabilities', 'equity')
+                import math as _m
+                for c in _core:
+                    try: result[c]=float(result[c])
+                    except Exception: raise ValueError('fundamental core fields missing, refuse zero-fill')
+                    if not _m.isfinite(result[c]): raise ValueError('fundamental core nonfinite')
+                if not (float(result['assets']) > 0):
+                    raise ValueError('fundamental assets<=0, refuse fabricated row')
                 return pd.DataFrame([result])
-        # 其次用stock_financial_analysis_indicator
-        elif hasattr(ak, 'stock_financial_analysis_indicator'):
+        if not _got and hasattr(ak, 'stock_financial_analysis_indicator'):
             df = ak.stock_financial_analysis_indicator(symbol=stock_code)
             if df is not None and not df.empty:
                 # 这里字段名需根据实际接口调整
                 row = df.iloc[0]
-                result = {k: row.get(k, 0) for k in df.columns}
+                result = {k: row.get(k) for k in df.columns}
                 return pd.DataFrame([result])
-        else:
-            raise ImportError("当前akshare版本不支持主流A股财报接口，请升级akshare >= 1.11.0")
+        if not _got:
+            raise ImportError("当前akshare版本不支持主流A股财报接口或返空，请升级akshare >= 1.11.0")
     except Exception as e:
         logger.info(f"akshare获取财务数据失败: {str(e)}")
         return pd.DataFrame()
@@ -662,8 +737,7 @@ def generate_quality_report(df: pd.DataFrame, context: str = "数据质量") -> 
         'errors': []
     }
     # 缺失字段统计
-    required_cols = ['open', 'high', 'low',
-                     'close', 'volume', 'datetime', 'code']
+    required_cols = ['open', 'high', 'low', 'close', 'volume']
     for col in required_cols:
         if col not in df.columns:
             report['missing_fields'][col] = '缺失'
@@ -722,7 +796,12 @@ def generate_quality_report(df: pd.DataFrame, context: str = "数据质量") -> 
         if col in df.columns:
             desc = df[col].describe().to_dict()
             report['field_distributions'][col] = desc
-    # 评分归一化
+    for _c in ('open','high','low','close'):
+        if _c in df.columns and len(df) and not np.isfinite(pd.to_numeric(df[_c],errors='coerce')).any():
+            report['quality_score']=min(report['quality_score'],10); report['errors'].append(f'{_c}_all_nonfinite')
+    if len(df) == 0:
+        report['quality_score'] = 0
+        report['errors'].append('empty_dataframe')
     report['quality_score'] = max(0, min(100, report['quality_score']))
     # 预处理修正记录（留空，后续补充）
     return report

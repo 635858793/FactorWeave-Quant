@@ -716,38 +716,39 @@ class IntelligentModelSelectionDialog(BaseDialog):
             result_text = f"模型类型: {model_type}\n"
             result_text += f"任务类型: {task_type}\n\n"
             
+            _fmt = lambda v: (f"{v:.4f}" if isinstance(v, (int, float)) and v == v else "未评估")
             result_text += "=== 基础指标 ===\n"
             if performance.basic_performance and performance.basic_performance.metrics:
                 metrics = performance.basic_performance.metrics
-                result_text += f"准确率: {metrics.accuracy:.4f}\n"
-                result_text += f"精确率: {metrics.precision:.4f}\n"
-                result_text += f"召回率: {metrics.recall:.4f}\n"
-                result_text += f"F1分数: {metrics.f1_score:.4f}\n"
-                result_text += f"MAPE: {metrics.mape:.4f}\n"
-                result_text += f"夏普比率: {metrics.sharpe_ratio:.4f}\n"
+                result_text += f"准确率: {_fmt(metrics.accuracy)}\n"
+                result_text += f"精确率: {_fmt(metrics.precision)}\n"
+                result_text += f"召回率: {_fmt(metrics.recall)}\n"
+                result_text += f"F1分数: {_fmt(metrics.f1_score)}\n"
+                result_text += f"MAPE: {_fmt(metrics.mape)}\n"
+                result_text += f"夏普比率: {_fmt(metrics.sharpe_ratio)}\n"
             
             result_text += "\n=== 增强指标 ===\n"
             if performance.enhanced_metrics:
                 if performance.enhanced_metrics.classification_metrics:
                     cls_metrics = performance.enhanced_metrics.classification_metrics
-                    result_text += f"ROC AUC: {performance.roc_auc:.4f}\n"
-                    result_text += f"PR AUC: {performance.pr_auc:.4f}\n"
-                    result_text += f"平衡准确率: {cls_metrics.get('balanced_accuracy', 0):.4f}\n"
-                    result_text += f"马修斯相关系数: {cls_metrics.get('mcc', 0):.4f}\n"
-                    result_text += f"Cohen's Kappa: {cls_metrics.get('cohen_kappa', 0):.4f}\n"
-                    result_text += f"特异性: {cls_metrics.get('specificity', 0):.4f}\n"
-                    result_text += f"敏感性: {cls_metrics.get('sensitivity', 0):.4f}\n"
+                    result_text += f"ROC AUC: {_fmt(performance.roc_auc)}\n"
+                    result_text += f"PR AUC: {_fmt(performance.pr_auc)}\n"
+                    result_text += f"平衡准确率: {_fmt(cls_metrics.get('balanced_accuracy'))}\n"
+                    result_text += f"马修斯相关系数: {_fmt(cls_metrics.get('mcc'))}\n"
+                    result_text += f"Cohen's Kappa: {_fmt(cls_metrics.get('cohen_kappa'))}\n"
+                    result_text += f"特异性: {_fmt(cls_metrics.get('specificity'))}\n"
+                    result_text += f"敏感性: {_fmt(cls_metrics.get('sensitivity'))}\n"
                 
                 if performance.enhanced_metrics.regression_metrics:
                     reg_metrics = performance.enhanced_metrics.regression_metrics
-                    result_text += f"R²分数: {reg_metrics.get('r2_score', 0):.4f}\n"
-                    result_text += f"调整R²分数: {reg_metrics.get('adjusted_r2_score', 0):.4f}\n"
-                    result_text += f"RMSE: {reg_metrics.get('rmse', 0):.4f}\n"
-                    result_text += f"MAPE: {reg_metrics.get('mape', 0):.4f}\n"
-                    result_text += f"中位数绝对误差: {reg_metrics.get('medae', 0):.4f}\n"
+                    result_text += f"R²分数: {_fmt(reg_metrics.get('r2_score'))}\n"
+                    result_text += f"调整R²分数: {_fmt(reg_metrics.get('adjusted_r2_score'))}\n"
+                    result_text += f"RMSE: {_fmt(reg_metrics.get('rmse'))}\n"
+                    result_text += f"MAPE: {_fmt(reg_metrics.get('mape'))}\n"
+                    result_text += f"中位数绝对误差: {_fmt(reg_metrics.get('medae'))}\n"
             
-            result_text += f"\n综合评分: {performance.basic_performance.composite_score:.4f}\n"
-            result_text += f"误差一致性/稳定性评分(未校准): {performance.basic_performance.reliability_score:.4f}\n"
+            result_text += f"\n综合评分: {_fmt(performance.basic_performance.composite_score)}\n"
+            result_text += f"误差一致性/稳定性评分(未校准): {_fmt(performance.basic_performance.reliability_score)}\n"
             result_text += f"样本数: {performance.basic_performance.sample_size}\n"
             
             self.eval_result_text.setText(result_text)

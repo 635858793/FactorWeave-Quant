@@ -144,6 +144,19 @@ class SectorDataService:
             logger.warning(f"解析板块数据库路径失败，使用默认路径: {e}")
             return "sector_data.duckdb"
 
+    @staticmethod
+    def _restore_cached(cached_data):
+        if isinstance(cached_data, dict) and 'records' in cached_data:
+            _df = pd.DataFrame(cached_data['records'])
+            _df.attrs.update(cached_data.get('attrs') or {})
+            return _df
+        return pd.DataFrame(cached_data)
+
+    def _cache_sector(self, cache_key, data, ttl):
+        if data.attrs.get('error') or data.attrs.get('partial') or data.attrs.get('degraded') or data.attrs.get('stale'):
+            return
+        self.cache_manager.set(cache_key, {'records': data.to_dict('records'), 'attrs': dict(data.attrs)}, ttl=ttl)
+
     def get_sector_fund_flow_ranking(self, date_range: str, sort_by: str = 'main_net_inflow') -> pd.DataFrame:
         """
         获取板块资金流排行榜
@@ -167,7 +180,7 @@ class SectorDataService:
                 cached_data = self.cache_manager.get(cache_key)
                 if cached_data is not None:
                     logger.debug(f"从缓存获取板块排行榜数据: {cache_key}")
-                    return pd.DataFrame(cached_data)
+                    return self._restore_cached(cached_data)
 
             # 缓存未命中，从数据库查询
             data = self._query_ranking_from_database(target_date, sort_by)
@@ -175,7 +188,7 @@ class SectorDataService:
             # 更新缓存
             if self.cache_manager and not data.empty:
                 ttl = SectorCacheKeys.TTL_CONFIG['realtime_ranking']; ttl = timedelta(seconds=ttl) if hasattr(self.cache_manager,'_l1_cache') else ttl
-                self.cache_manager.set(cache_key, data.to_dict('records'), ttl=ttl)
+                self._cache_sector(cache_key, data, ttl)
                 logger.debug(f"板块排行榜数据已缓存: {cache_key}")
 
             return data
@@ -198,14 +211,14 @@ class SectorDataService:
         """
         try:
             # 生成缓存键
-            cache_key = SectorCacheKeys.get_trend_key(sector_id, period)
+            cache_key = SectorCacheKeys.get_trend_key(sector_id, period) + ':' + datetime.now().strftime('%Y-%m-%d')
 
             # 先尝试从缓存获取
             if self.cache_manager:
                 cached_data = self.cache_manager.get(cache_key)
                 if cached_data is not None:
                     logger.debug(f"从缓存获取板块趋势数据: {cache_key}")
-                    return pd.DataFrame(cached_data)
+                    return self._restore_cached(cached_data)
 
             # 缓存未命中，从数据库查询
             data = self._query_trend_from_database(sector_id, period)
@@ -213,7 +226,7 @@ class SectorDataService:
             # 更新缓存
             if self.cache_manager and not data.empty:
                 ttl = SectorCacheKeys.TTL_CONFIG['daily_trend']; ttl = timedelta(seconds=ttl) if hasattr(self.cache_manager,'_l1_cache') else ttl
-                self.cache_manager.set(cache_key, data.to_dict('records'), ttl=ttl)
+                self._cache_sector(cache_key, data, ttl)
                 logger.debug(f"板块趋势数据已缓存: {cache_key}")
 
             return data
@@ -243,7 +256,7 @@ class SectorDataService:
                 cached_data = self.cache_manager.get(cache_key)
                 if cached_data is not None:
                     logger.debug(f"从缓存获取板块分时数据: {cache_key}")
-                    return pd.DataFrame(cached_data)
+                    return self._restore_cached(cached_data)
 
             # 缓存未命中，从数据库查询
             data = self._query_intraday_from_database(sector_id, date)
@@ -251,7 +264,7 @@ class SectorDataService:
             # 更新缓存
             if self.cache_manager and not data.empty:
                 ttl = SectorCacheKeys.TTL_CONFIG['intraday_detail']; ttl = timedelta(seconds=ttl) if hasattr(self.cache_manager,'_l1_cache') else ttl
-                self.cache_manager.set(cache_key, data.to_dict('records'), ttl=ttl)
+                self._cache_sector(cache_key, data, ttl)
                 logger.debug(f"板块分时数据已缓存: {cache_key}")
 
             return data
@@ -316,12 +329,14 @@ class SectorDataService:
             return today.strftime("%Y-%m-%d")
         elif date_range.lower() in ["3d"]:
             return (today - timedelta(days=3)).strftime("%Y-%m-%d")
+        elif date_range.lower() in ["7d"]:
+            return (today - timedelta(days=7)).strftime("%Y-%m-%d")
         elif date_range.lower() in ["5d"]:
             return (today - timedelta(days=5)).strftime("%Y-%m-%d")
         elif date_range.lower() in ["1m", "30d"]:
             return (today - timedelta(days=30)).strftime("%Y-%m-%d")
         else:
-            # 直接返回传入的日期字符串
+            datetime.strptime(date_range, "%Y-%m-%d")  # 非法口径抛错,不查空冒充暂无数据
             return date_range
 
     def _query_ranking_from_database(self, target_date: str, sort_by: str) -> pd.DataFrame:
@@ -562,13 +577,22 @@ class SectorDataService:
             logger.info(f"使用直接数据源导入: {source}")
 
             if source.lower() == "akshare":
+                # 直连源只有今日快照: 请求 end_date 非今日时落库即把今日数据
+                # 盖上历史日期毒化历史表, 拒绝并明示 degraded
+                _today = datetime.now().strftime('%Y-%m-%d')
+                _end = str(end_date or _today)[:10]
+                if _end != _today:
+                    return {"success": False, "status": "degraded",
+                            "error": f"直连源仅今日快照({_today}), 请求 end_date={_end} 历史区间无真实历史数据, 拒绝落库",
+                            "processed_count": 0, "failed_count": 1,
+                            "actual_date": _today}
                 from plugins.data_sources.stock.akshare_plugin import AKSharePlugin
                 from core.plugin_types import AssetType
 
                 akshare_plugin = AKSharePlugin()
                 akshare_plugin.initialize()
 
-                periods = ["今日", "3日", "5日", "10日", "20日"]
+                periods = ["今日"]  # 日度表无period列,多周期同表落库会重复毒化;5日/10日仅插件查询不落日度表
                 total_processed = 0
                 _failed_periods = []
 
@@ -579,8 +603,12 @@ class SectorDataService:
 
                         if df is not None and not df.empty:
                             processed_count = self._process_and_store_sector_data(df, period, start_date, end_date)
-                            total_processed += processed_count
-                            logger.info(f"{period}数据处理完成: {processed_count} 条")
+                            if processed_count < 0:
+                                _failed_periods.append(period)
+                                logger.error(f"{period}数据处理/入库失败")
+                            else:
+                                total_processed += processed_count
+                                logger.info(f"{period}数据处理完成: {processed_count} 条")
                         else:
                             logger.warning(f"{period}未获取到数据")
                             _failed_periods.append(period)
@@ -637,14 +665,14 @@ class SectorDataService:
             processed_df = self._standardize_sector_data(df, period, end_date=end_date)
 
             if processed_df.empty:
-                return 0
+                return -1  # 非空源标准化后为空=失败,不冒充成功0条
 
             # 插入数据库
             return self._batch_insert_sector_data(processed_df)
 
         except Exception as e:
             logger.error(f"处理和存储板块数据失败: {e}")
-            return 0
+            return -1  # 失败与真空0条区分,调用方记failed_periods
 
     def _standardize_sector_data(self, df: pd.DataFrame, period: str, end_date: str = None) -> pd.DataFrame:
         """
@@ -665,8 +693,15 @@ class SectorDataService:
             result['period'] = period
             result['created_at'] = datetime.now().isoformat()
 
-            result['sector_name'] = df['名称'].fillna('') if '名称' in df.columns else pd.Series('', index=df.index)
-            result['sector_code'] = df['代码'].fillna('') if '代码' in df.columns else pd.Series('', index=df.index)
+            _name_col = '名称' if '名称' in df.columns else ('sector_name' if 'sector_name' in df.columns else None)
+            _code_col = '代码' if '代码' in df.columns else ('sector_code' if 'sector_code' in df.columns else None)
+            if _name_col is None:
+                logger.error('板块数据缺名称列,拒绝落库空壳')
+                return pd.DataFrame()
+            result['sector_name'] = df[_name_col].fillna('')
+            result['sector_code'] = df[_code_col].fillna('') if _code_col else pd.Series('', index=df.index)
+            if 'data_source' in df.columns:
+                result['data_source'] = df['data_source'].fillna('unknown')
 
             float_field_map = {
                 '主力净流入': 'main_net_inflow',
@@ -680,13 +715,19 @@ class SectorDataService:
                 '成交量': 'volume',
                 '成交额': 'amount',
             }
+            _en_alias = {'main_net_inflow_ratio': 'main_net_inflow_pct'}
             for src_col, dst_col in float_field_map.items():
-                if src_col in df.columns:
-                    result[dst_col] = pd.to_numeric(df[src_col], errors='coerce')  # 缺失保持NaN,不编造0
+                _src = src_col if src_col in df.columns else (dst_col if dst_col in df.columns else _en_alias.get(dst_col))
+                if _src and _src in df.columns:
+                    result[dst_col] = pd.to_numeric(df[_src], errors='coerce')
                 else:
                     result[dst_col] = pd.Series(float('nan'), index=df.index)
-
-            return pd.DataFrame(result)
+            _out = pd.DataFrame(result)
+            _out = _out[_out['sector_name'].astype(str).str.strip() != '']
+            if _out.empty or _out['main_net_inflow'].isna().all():
+                logger.error('板块数据名称为空或主力净流入全NaN,拒绝落库')
+                return pd.DataFrame()
+            return _out
 
         except Exception as e:
             logger.error(f"标准化板块数据失败: {e}")
@@ -783,7 +824,17 @@ class SectorDataService:
 
             # 执行批量插入（get_connection 为上下文管理器，必须用 with 获取连接）
             with self.duckdb_manager.get_connection(self._get_sector_database_path()) as conn:
-                conn.executemany(insert_sql, records)
+                # 显式事务:中途失败整批回滚,不部分落盘报全失败/重试重复插入
+                conn.execute("BEGIN TRANSACTION")
+                try:
+                    conn.executemany(insert_sql, records)
+                    conn.execute("COMMIT")
+                except Exception:
+                    try:
+                        conn.execute("ROLLBACK")
+                    except Exception:
+                        pass
+                    raise
 
             logger.info(f"成功插入 {len(records)} 条板块资金流数据到表 {table_name}")
             return len(records)

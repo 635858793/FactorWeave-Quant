@@ -45,8 +45,8 @@ def load_settings():
             with open(SETTINGS_FILE, 'r', encoding='utf-8') as f:
                 return json.load(f)
         except Exception:
-            return DEFAULT_SETTINGS.copy()
-    return DEFAULT_SETTINGS.copy()
+            return __import__('copy').deepcopy(DEFAULT_SETTINGS)
+    return __import__('copy').deepcopy(DEFAULT_SETTINGS)
 
 def save_settings(settings) -> bool:
     try:

@@ -134,6 +134,8 @@ class RiskEventSubscriber:
             try:
                 cancelled = order_service.cancel_all_active_orders()
                 _detail['cancelled'] = cancelled
+                _detail['cancel_detail'] = getattr(
+                    order_service, 'last_cancel_all_detail', None)
                 if cancelled is None or cancelled < 0:
                     logger.critical("风控响应: 活跃订单查询失败, 取消结果未知")
                 else:
@@ -164,9 +166,18 @@ class RiskEventSubscriber:
         else:
             _detail['executor_error'] = 'executor_unavailable'
         _liq = _detail.get('liquidate') or {}
-        _ok = bool(_detail.get('halted')) and not _detail.get('liquidate_error') and \
-            isinstance(_detail.get('cancelled'), int) and _detail['cancelled'] >= 0 and \
-            not _liq.get('skipped')
+        _cd = _detail.get('cancel_detail') or {}
+        _cancel_ok = (isinstance(_detail.get('cancelled'), int)
+                      and _detail['cancelled'] >= 0
+                      and not _cd.get('unknown') and not _cd.get('failed')
+                      and (_cd.get('total') is None
+                           or _detail['cancelled'] >= _cd['total']))
+        _liq_ok = (bool(_liq) and not _liq.get('error')
+                   and not _liq.get('failed') and not _liq.get('pending_reconcile')
+                   and not _liq.get('skipped')
+                   and not (_liq.get('positions') and not _liq.get('submitted')))
+        _ok = bool(_detail.get('halted')) and not _detail.get('liquidate_error') \
+            and _cancel_ok and _liq_ok
         self._audit_logger._on_risk_emergency_liquidation(event, success=_ok, detail=_detail)
 
     def _resolve_executor(self):

@@ -538,30 +538,32 @@ class PanelCoordinator(BaseCoordinator):
 
     def _do_dispose(self) -> None:
         """清理面板资源"""
+        _errors=[]
         try:
             for panel_name, panel in list(self._panels.items()):
                 try:
                     if panel_name in ('right_dock', 'backtest_dock'):
                         continue
                     if hasattr(panel, 'dispose'):
-                        panel.dispose()
+                        if panel.dispose() is False: raise RuntimeError('panel dispose未确认')
+                        del self._panels[panel_name]
                         logger.debug(f"Panel '{panel_name}' disposed via dispose()")
                     elif hasattr(panel, 'deleteLater'):
                         panel.deleteLater()
                         logger.debug(f"Panel '{panel_name}' released via deleteLater()")
                 except Exception as e:
-                    logger.warning(f"Failed to dispose panel '{panel_name}': {e}")
+                    _errors.append(f"{panel_name}:{e}"); logger.warning(f"Failed to dispose panel '{panel_name}': {e}")
 
             if hasattr(self, '_backtest_widget') and self._backtest_widget is not None:
                 try:
                     if hasattr(self._backtest_widget, 'dispose'):
-                        self._backtest_widget.dispose()
+                        if self._backtest_widget.dispose() is False: raise RuntimeError('backtest dispose未确认')
                     if hasattr(self._backtest_widget, 'deleteLater'):
                         self._backtest_widget.deleteLater()
                     self._backtest_widget = None
                     logger.debug("Backtest widget properly released")
                 except Exception as e:
-                    logger.warning(f"Failed to release backtest widget: {e}")
+                    _errors.append(str(e)); logger.warning(f"Failed to release backtest widget: {e}")
 
             if hasattr(self, '_backtest_dock') and self._backtest_dock is not None:
                 try:
@@ -569,7 +571,7 @@ class PanelCoordinator(BaseCoordinator):
                         self._backtest_dock.deleteLater()
                     self._backtest_dock = None
                 except Exception as e:
-                    logger.warning(f"Failed to release backtest dock: {e}")
+                    _errors.append(str(e)); logger.warning(f"Failed to release backtest dock: {e}")
 
             for dock_name in ('right_dock',):
                 if dock_name in self._panels:
@@ -578,8 +580,10 @@ class PanelCoordinator(BaseCoordinator):
                         if hasattr(dock, 'deleteLater'):
                             dock.deleteLater()
                     except Exception as e:
-                        logger.warning(f"Failed to release {dock_name}: {e}")
+                        _errors.append(str(e)); logger.warning(f"Failed to release {dock_name}: {e}")
 
+            if _errors:
+                raise RuntimeError(f"Panel coordinator dispose未完成: {_errors}")
             self._panels.clear()
             self._main_window_coordinator = None
             self._main_window = None
@@ -588,3 +592,4 @@ class PanelCoordinator(BaseCoordinator):
 
         except Exception as e:
             logger.error(f"Failed to dispose panel coordinator: {e}")
+            raise  # 释放失败上抛,基类不置终态可重试

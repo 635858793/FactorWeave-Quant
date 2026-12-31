@@ -39,7 +39,7 @@ class BacktestPerformanceMetrics:
     memory_usage: float
     cpu_usage: float
     vectorization_ratio: float
-    parallel_efficiency: float
+    parallel_efficiency: Optional[float]
     optimization_level: BacktestOptimizationLevel
     timestamp: datetime
 
@@ -68,7 +68,7 @@ class VectorizedBacktestEngine:
                     lot_size=float(DEFAULT_COST_MODEL.lot_size),
                     lot_step=float(DEFAULT_COST_MODEL.lot_size),
                     prev_equity=0.0, init_pending=0.0, limit_up=None, limit_down=None,
-                    stamp_rates=None):
+                    stamp_rates=None, init_pending_age=0):
         """Stateful causal core: limit/suspension/T+1 gated, chunk-carryable.
         Costs mirror core.cost_model.CostModel (min commission, sell-only
         stamp, transfer fee, adverse slippage); A-share short opening is
@@ -78,14 +78,20 @@ class VectorizedBacktestEngine:
         positions = np.zeros(n); capital = np.zeros(n); returns = np.zeros(n)
         cash = init_cash; pos = init_position; buy_day = init_buy_day
         pending = init_pending  # R3/R5: blocked carried, incl. across chunks
+        pending_age = init_pending_age  # 跨块携带(迭代109:此前每块重置,小chunk永不过期)
         for i in range(n):
             price = prices[i]
             signal = prev_signal if i == 0 else signals[i-1]  # causal
             if signal == 0.0 and pending != 0.0:
-                signal = pending
+                pending_age += 1
+                if pending_age > 20:
+                    pending = 0.0; pending_age = 0  # 陈旧被挡信号过期
+                else:
+                    signal = pending
             elif signal != 0.0:
-                pending = 0.0
+                pending = 0.0; pending_age = 0
             unaffordable = False
+            _pos_before = pos
             # Slippage crossing limit price = no fill (pending retry),
             # not a clamped fill at limit (erased slippage, fake fill).
             _stamp = stamp_rates[i] if stamp_rates is not None else stamp_tax_pct
@@ -140,8 +146,11 @@ class VectorizedBacktestEngine:
                     value = abs(pos) * exec_price
                     fee = max(value * commission_pct, min_commission) + value * transfer_fee_pct
                     cash -= value + fee; pos = 0.0
-            if signal != 0.0 and ((pos > 0 and signal == -1) or (pos < 0 and signal == 1) or (pos == 0 and signal != 0.0)):
-                # desired transition did not happen (limit/suspension/T+1)
+            _closed_this_bar = (_pos_before != 0.0 and pos == 0.0)
+            if signal != 0.0 and not _closed_this_bar and ((pos > 0 and signal == -1) or (pos < 0 and signal == 1) or (pos == 0 and signal != 0.0)):
+                # desired transition did not happen (limit/suspension/T+1);
+                # successful close/cover must not auto-reverse next bar
+                # (aligns with risk kernel: no same-bar reversal)
                 # R6: capital/lot insufficiency is not a market block;
                 # do not ambush-buy later when price falls.
                 if not unaffordable and not (pos == 0 and signal == -1 and not allow_short):
@@ -154,7 +163,7 @@ class VectorizedBacktestEngine:
                 # Q27: first bar of a chunk earns vs the previous
                 # chunk's closing equity, not a fabricated 0.
                 returns[i] = (capital[i] - prev_equity) / prev_equity
-        return positions, capital, returns, cash, pos, buy_day, pending
+        return positions, capital, returns, cash, pos, buy_day, pending, pending_age
 
     @staticmethod
     def _tradeability_arrays(data, prices, code=None, prev_price=None):
@@ -222,6 +231,36 @@ class VectorizedBacktestEngine:
         if isinstance(data.index, pd.DatetimeIndex):
             return list(data.index)
         return None
+
+    @staticmethod
+    def _bar_days_approx(data) -> bool:
+        """无可解析日期时每bar独立日(T+1近似),须披露不得静默"""
+        for col in ('date', 'trade_date', 'datetime'):
+            if col in data.columns:
+                s = data[col]
+                if pd.api.types.is_numeric_dtype(s):
+                    return not (len(s.dropna())
+                                and s.dropna().between(19000101, 21001231).all())
+                try:
+                    pd.to_datetime(s)
+                    return False
+                except Exception:
+                    return True
+        if isinstance(data.index, pd.DatetimeIndex):
+            return False
+        try:
+            _iv = [int(x) for x in data.index]
+            if _iv and all(19000101 <= x <= 21001231 for x in _iv):
+                return False
+        except Exception:
+            pass
+        if pd.api.types.is_numeric_dtype(data.index):
+            return True
+        try:
+            pd.to_datetime(data.index)
+            return False
+        except Exception:
+            return True
 
     @staticmethod
     def _bar_days(data):
@@ -297,6 +336,7 @@ class VectorizedBacktestEngine:
         holding_days = 0
         buy_day = -1
         pending = 0.0  # R5: blocked signal carried (mirror _core_state)
+        pending_age = 0
         pending_risk_exit = False  # R5: blocked stop/take/holding exit intent
         pending_risk_reason = 0  # 台账 B7: 止损/止盈收盘触发, 次 bar 成交
         use_stop_loss = stop_loss_pct >= 0
@@ -306,9 +346,13 @@ class VectorizedBacktestEngine:
             price = prices[i]
             signal = signals[i-1]  # causal: signal from prior bar, execute this bar
             if signal == 0.0 and pending != 0.0:
-                signal = pending
+                pending_age += 1
+                if pending_age > 20:
+                    pending = 0.0; pending_age = 0  # 陈旧被挡信号过期
+                else:
+                    signal = pending
             elif signal != 0.0:
-                pending = 0.0
+                pending = 0.0; pending_age = 0
             exit_reason = 0
             unaffordable = False
             if current_position != 0:
@@ -479,6 +523,13 @@ class VectorizedBacktestEngine:
         try:
             prices = data[price_col].astype(float).values
             signals = data[signal_col].astype(float).values
+            if len(prices) == 0:
+                result = data.copy()
+                for _c in ('position','capital','returns','cumulative_returns','exit_reason','holding_periods'):
+                    result[_c] = np.zeros(0)
+                result.attrs['position_semantics'] = 'all_in_all_out'; result.attrs['pending_expiry_bars'] = 20
+                result.attrs['empty_data'] = True
+                return (result, (float(initial_capital if 'init_cash' not in dir() or init_cash is None else init_cash), 0.0, -1, 0.0, 0)) if locals().get('return_state') else result
 
             if np.any(np.isnan(prices)) or np.any(np.isinf(prices)):
                 raise ValueError("价格数据包含NaN或无穷大值")
@@ -488,13 +539,23 @@ class VectorizedBacktestEngine:
                 raise ValueError("价格必须为正")
             if not (0 < float(position_size) <= 1):
                 raise ValueError("position_size 必须在 (0,1]")
-            if float(initial_capital) <= 0:
-                raise ValueError("initial_capital 必须为正")
+            import math as _math
+            if isinstance(initial_capital,bool) or not _math.isfinite(float(initial_capital)) or float(initial_capital) <= 0:
+                raise ValueError("initial_capital 必须为有限正数")
             if not set(np.unique(signals)).issubset({-1.0, 0.0, 1.0}):
                 raise ValueError("信号只能为 -1/0/1")
 
+            import math as _math2
+            for _nm,_v in (('stop_loss_pct',stop_loss_pct),('take_profit_pct',take_profit_pct)):
+                if _v is not None and (isinstance(_v,bool) or not _math2.isfinite(float(_v)) or not (0 < float(_v) < 1)):
+                    raise ValueError(f"{_nm} 必须为(0,1)有限比例")
             sl_pct = -1.0 if stop_loss_pct is None else float(stop_loss_pct)
             tp_pct = -1.0 if take_profit_pct is None else float(take_profit_pct)
+            if max_holding_periods is not None and (
+                    isinstance(max_holding_periods, bool)
+                    or not isinstance(max_holding_periods, int)
+                    or max_holding_periods <= 0):
+                raise ValueError("max_holding_periods 必须为正整数或None")
             max_hp = -1 if max_holding_periods is None else int(max_holding_periods)
 
             cm = resolve_cost_model(cost_model, commission_pct=commission_pct,
@@ -522,6 +583,10 @@ class VectorizedBacktestEngine:
             # Stop/take semantics (台账 B7): close-triggered, filled
             # NEXT bar at its price_col. Intraday gaps through the
             # stop are NOT modelled. Labelled, not hidden.
+            result.attrs['position_semantics'] = 'all_in_all_out'; result.attrs['pending_expiry_bars'] = 20  # 无部分平仓/加仓披露
+            result.attrs['t_plus_1_day_semantics'] = (
+                'approx_each_bar_distinct_day_no_dates'
+                if self._bar_days_approx(data) else 'calendar_dates')
             result.attrs['stop_semantics'] = (
                 'close-triggered next-bar-fill; intraday gap-through-stop '
                 'not modelled')
@@ -546,7 +611,8 @@ class VectorizedBacktestEngine:
                                 transfer_fee_pct: float = None, allow_short: bool = None,
                                 lot_size: int = None, lot_step: int = None,
                                 prev_equity: float = None, cost_model=None,
-                                init_pending: float = 0.0, prev_price: float = None):
+                                init_pending: float = 0.0, prev_price: float = None,
+                                bar_day_offset: int = 0, init_pending_age: int = 0):
         """
         运行向量化回测
 
@@ -566,6 +632,13 @@ class VectorizedBacktestEngine:
             # 提取数据为NumPy数组，确保数据类型正确
             prices = data[price_col].astype(float).values
             signals = data[signal_col].astype(float).values
+            if len(prices) == 0:
+                result = data.copy()
+                for _c in ('position','capital','returns','cumulative_returns','exit_reason','holding_periods'):
+                    result[_c] = np.zeros(0)
+                result.attrs['position_semantics'] = 'all_in_all_out'; result.attrs['pending_expiry_bars'] = 20
+                result.attrs['empty_data'] = True
+                return (result, (float(initial_capital if 'init_cash' not in dir() or init_cash is None else init_cash), 0.0, -1, 0.0, 0)) if locals().get('return_state') else result
 
             # 检查数据有效性
             if np.any(np.isnan(prices)) or np.any(np.isinf(prices)):
@@ -576,18 +649,30 @@ class VectorizedBacktestEngine:
                 raise ValueError("价格必须为正")
             if not (0 < float(position_size) <= 1):
                 raise ValueError("position_size 必须在 (0,1]")
-            if float(initial_capital) <= 0:
-                raise ValueError("initial_capital 必须为正")
+            import math as _math
+            if isinstance(initial_capital,bool) or not _math.isfinite(float(initial_capital)) or float(initial_capital) <= 0:
+                raise ValueError("initial_capital 必须为有限正数")
             if not set(np.unique(signals)).issubset({-1.0, 0.0, 1.0}):
                 raise ValueError("信号只能为 -1/0/1")
 
+            for _nm,_v in (('init_cash',init_cash),('init_position',init_position),('prev_signal',prev_signal),('prev_equity',prev_equity),('init_pending',init_pending),('prev_price',prev_price)):
+                if _v is not None and (isinstance(_v,bool) or not _math.isfinite(float(_v))): raise ValueError(f'{_nm}须有限')
+            if prev_signal not in (-1.0,0.0,1.0) or init_pending not in (-1.0,0.0,1.0): raise ValueError('prev_signal/init_pending须-1/0/1')
+            if isinstance(init_buy_day,bool) or not isinstance(init_buy_day,int) or init_buy_day < -1: raise ValueError('init_buy_day非法')
+            if prev_equity is not None and float(prev_equity) < 0: raise ValueError('prev_equity不得为负')
+            if init_cash is not None and float(init_cash) < 0: raise ValueError('init_cash不得为负(负现金造空头)')
             can_buy, can_sell, limit_up, limit_down = self._tradeability_arrays(data, prices, code, prev_price=prev_price)
             cm = resolve_cost_model(cost_model, commission_pct=commission_pct,
                 slippage_pct=slippage_pct, min_commission=min_commission,
                 stamp_tax_pct=stamp_tax_pct, transfer_fee_pct=transfer_fee_pct,
                 allow_short=allow_short, lot_size=lot_size, lot_step=lot_step)
-            positions, capital, returns, end_cash, end_pos, end_buy_day, end_pending = self._core_state(
-                prices, signals, can_buy, can_sell, self._bar_days(data),
+            _bar_days = self._bar_days(data)
+            if bar_day_offset and self._bar_days_approx(data):
+                # 无日期 arange 每块从0重置:carry_buy_day 是上一块序号,
+                # 下一块 bar_day>buy_day 永假致持仓永不卖出(迭代109)
+                _bar_days = _bar_days + int(bar_day_offset)
+            positions, capital, returns, end_cash, end_pos, end_buy_day, end_pending, end_pending_age = self._core_state(
+                prices, signals, can_buy, can_sell, _bar_days,
                 float(initial_capital if init_cash is None else init_cash),
                 float(init_position), int(init_buy_day),
                 position_size, cm.commission_pct, cm.slippage_pct,
@@ -595,14 +680,19 @@ class VectorizedBacktestEngine:
                 cm.transfer_fee_pct, cm.allow_short, float(cm.lot_size),
                 cm.effective_lot_step, float(prev_equity or 0.0), float(init_pending), limit_up, limit_down,
                 stamp_tax_rates_for_dates(self._bar_dates(data),
-                                          cm.stamp_tax_pct))
-            self._last_state = (end_cash, end_pos, end_buy_day, end_pending)
+                                          cm.stamp_tax_pct),
+                init_pending_age=int(init_pending_age))
+            self._last_state = (end_cash, end_pos, end_buy_day, end_pending, int(end_pending_age))
             # 构建结果DataFrame
             result = data.copy()
             result['position'] = positions
             result['capital'] = capital
             result['returns'] = returns
             result['cumulative_returns'] = np.cumprod(1.0 + returns) - 1.0
+            result.attrs['position_semantics'] = 'all_in_all_out'; result.attrs['pending_expiry_bars'] = 20  # 无部分平仓/加仓披露
+            result.attrs['t_plus_1_day_semantics'] = (
+                'approx_each_bar_distinct_day_no_dates'
+                if self._bar_days_approx(data) else 'calendar_dates')
             if return_state:
                 return result, self._last_state
             return result
@@ -627,7 +717,8 @@ class ParallelBacktestEngine:
 
     def run_parallel_backtest(self, data_dict: Dict[str, pd.DataFrame],
                               strategy_func: Callable, param_combinations: List[Dict],
-                              use_processes: bool = False) -> Dict[str, Any]:
+                              use_processes: bool = False,
+                              max_workers: Optional[int] = None) -> Dict[str, Any]:
         """
         运行并行回测
 
@@ -644,40 +735,67 @@ class ParallelBacktestEngine:
             self.logger.info(
                 f"开始并行回测 - 股票数: {len(data_dict)}, 参数组合数: {len(param_combinations)}")
 
-            # 生成任务列表
-            tasks = []
-            for stock_code, data in data_dict.items():
-                for params in param_combinations:
-                    tasks.append((stock_code, data, strategy_func, params))
-
-            # 选择执行器
+            _workers = self.max_workers if max_workers is None else max_workers
+            if isinstance(_workers, bool) or not isinstance(_workers, int) or not (1 <= _workers <= 64):
+                raise ValueError('max_workers须1-64整数')
+            # 有界提交窗口:任务惰性生成,参数深拷贝快照防跨任务串扰
+            import copy as _copy
+            def _task_iter():
+                _idx = 0
+                for stock_code, data in data_dict.items():
+                    for params in param_combinations:
+                        yield (_idx, stock_code, data, strategy_func,
+                               _copy.deepcopy(params))
+                        _idx += 1
             executor_class = ProcessPoolExecutor if use_processes else ThreadPoolExecutor
-
             results = {}
-            with executor_class(max_workers=self.max_workers) as executor:
-                # 提交任务
-                future_to_task = {
-                    executor.submit(self._run_single_backtest, task): task
-                    for task in tasks
-                }
-
-                # 收集结果
-                for future in as_completed(future_to_task):
-                    task = future_to_task[future]
-                    stock_code, _, _, params = task
-
+            with executor_class(max_workers=_workers) as executor:
+                _it = _task_iter()
+                future_to_task = {}
+                for _ in range(_workers * 4):
                     try:
-                        result = future.result()
-                        import json as _json, hashlib as _hl; key = f"{stock_code}_{_hl.sha256(_json.dumps(params,sort_keys=True,default=str).encode()).hexdigest()[:16]}"
-                        results[key] = {
-                            'stock_code': stock_code,
-                            'params': params,
-                            'result': result
-                        }
-                    except Exception as e:
-                        self.logger.error(f"回测任务失败 {stock_code}: {e}")
+                        _t = next(_it)
+                    except StopIteration:
+                        break
+                    future_to_task[executor.submit(self._run_single_backtest, _t)] = _t
+                while future_to_task:
+                    _done = next(as_completed(list(future_to_task)))
+                    for future in [_done]:
+                        task = future_to_task[future]
+                        task_idx, stock_code, _, _, params = task
 
-            self.logger.info(f"并行回测完成 - 成功任务数: {len(results)}")
+                        try:
+                            result = future.result()
+                            import json as _json, hashlib as _hl; key = f"{stock_code}_{task_idx}_{_hl.sha256(_json.dumps(params,sort_keys=True,default=str).encode()).hexdigest()[:16]}"
+                            results[key] = {
+                                'stock_code': stock_code,
+                                'params': params,
+                                'result': result,
+                                'status': 'completed',
+                            }
+                        except Exception as e:
+                            # 失败不得消失: 落入结果带 error/status,
+                            # 调用方据此区分 partial 与全成功
+                            self.logger.error(f"回测任务失败 {stock_code}: {e}")
+                            import json as _json, hashlib as _hl; key = f"{stock_code}_{task_idx}_{_hl.sha256(_json.dumps(params,sort_keys=True,default=str).encode()).hexdigest()[:16]}"
+                            results[key] = {
+                                'stock_code': stock_code,
+                                'params': params,
+                                'result': None,
+                                'status': 'failed',
+                                'error': str(e),
+                            }
+
+                        future_to_task.pop(future, None)
+                        try:
+                            _t = next(_it)
+                            future_to_task[executor.submit(self._run_single_backtest, _t)] = _t
+                        except StopIteration:
+                            pass
+
+            _failed = sum(1 for v in results.values() if v.get('status') == 'failed')
+            self.logger.info(
+                f"并行回测完成 - 成功任务数: {len(results) - _failed}, 失败任务数: {_failed}")
             return results
 
         except Exception as e:
@@ -686,7 +804,7 @@ class ParallelBacktestEngine:
 
     def _run_single_backtest(self, task: Tuple) -> pd.DataFrame:
         """运行单个回测任务"""
-        stock_code, data, strategy_func, params = task
+        _idx, stock_code, data, strategy_func, params = task
 
         try:
             # 应用策略生成信号
@@ -733,10 +851,18 @@ class ParallelBacktestEngine:
             raise ValueError("purge_bars must be >= 0")
         if cv_folds < 1:
             raise ValueError("cv_folds must be >= 1")
+        if data is not None and len(data)>1:
+            _idx=data.index
+            if _idx.has_duplicates or not _idx.is_monotonic_increasing:
+                raise ValueError("walk-forward index must be strictly increasing, no duplicates")
         try:
             from itertools import product
             param_names = list(param_grid.keys())
             param_values = list(param_grid.values())
+            _total=1
+            for _v in param_values:
+                _total*=len(_v) if hasattr(_v,'__len__') else 1
+                if _total>100000: raise ValueError('参数组合超100000拒绝全物化')
             param_combinations = [
                 dict(zip(param_names, combo))
                 for combo in product(*param_values)
@@ -762,7 +888,7 @@ class ParallelBacktestEngine:
                 # segments are sliced from it (warmup/position carry).
                 try:
                     full = self.vectorized_engine.run_vectorized_backtest(
-                        strategy_func(data, **params))
+                        strategy_func(data.copy(), **params))
                 except Exception as e:
                     self.logger.warning(f"参数组合 {params} 失败: {e}")
                     failed_combinations += 1
@@ -794,8 +920,13 @@ class ParallelBacktestEngine:
                     test_seg = full.iloc[seg_start:test_end]
                     _ts = self._calculate_optimization_metric(
                         test_seg, optimization_metric)
-                    if _ts is not None:
+                    import math as _m
+                    if _ts is not None and _m.isfinite(_ts):
                         test_scores.append(_ts)
+                import math as _m
+                if train_score is not None and not _m.isfinite(train_score):
+                    failed_combinations += 1
+                    continue
                 if train_score is not None:
                     optimization_results.append({
                         'params': params,
@@ -832,29 +963,45 @@ class ParallelBacktestEngine:
             raise
 
     @staticmethod
-    def _closed_trade_win_rate(result: pd.DataFrame) -> float:
+    def _closed_trade_win_rate(result: pd.DataFrame):
         """Win rate over CLOSED trades (position -> flat transitions),
         PnL = equity change from the bar before entry to exit bar.
         No closed trades -> 0.0 with no fake wins. Open positions at
         segment end are not counted as wins/losses."""
         if 'position' not in result.columns or 'capital' not in result.columns:
-            return 0.0
+            return None  # 无样本未评估,0分可被选best冒充
         pos = result['position'].astype(float).values
         eq = result['capital'].astype(float).values
+        if not (np.isfinite(pos).all() and np.isfinite(eq).all()):
+            return None  # 非有限持仓/权益:平仓样本不可信未评估
         wins = losses = 0
         entry_eq = None
+        _unknown_entry = False
         for i in range(len(pos)):
             prev = pos[i - 1] if i > 0 else 0.0
             if prev == 0 and pos[i] != 0:
-                entry_eq = eq[i - 1] if i > 0 else eq[i]
-            elif prev != 0 and pos[i] == 0 and entry_eq is not None:
-                if eq[i] > entry_eq:
-                    wins += 1
-                elif eq[i] < entry_eq:
-                    losses += 1
-                entry_eq = None
+                if i == 0:
+                    _unknown_entry = True  # 首bar入场无入场前权益,不计数
+                    entry_eq = None
+                else:
+                    entry_eq = eq[i - 1]
+            elif prev != 0 and pos[i] == 0:
+                if entry_eq is not None and not _unknown_entry:
+                    if eq[i] > entry_eq:
+                        wins += 1
+                    elif eq[i] < entry_eq:
+                        losses += 1
+                entry_eq = None; _unknown_entry = False
+            elif prev != 0 and pos[i] != 0 and (prev > 0) != (pos[i] > 0):
+                # 多空直接反手=平旧开新,分开计数不并成一笔
+                if entry_eq is not None and not _unknown_entry:
+                    if eq[i] > entry_eq:
+                        wins += 1
+                    elif eq[i] < entry_eq:
+                        losses += 1
+                entry_eq = eq[i]; _unknown_entry = False
         total = wins + losses
-        return wins / total if total else 0.0
+        return wins / total if total else None
 
     def _calculate_optimization_metric(self, result: pd.DataFrame, metric: str) -> float:
         """计算优化指标"""
@@ -921,10 +1068,21 @@ class MemoryOptimizedBacktestEngine:
                 self.logger.info(
                     f"开始分块回测 - 数据长度: {len(data)}, 块大小: {self.chunk_size}")
 
+                if isinstance(self.chunk_size, bool) or not isinstance(self.chunk_size, int) or self.chunk_size <= 0:
+                    raise ValueError(f"chunk_size须正整数: {self.chunk_size!r}")
+                if data is None or len(data) == 0:
+                    raise ValueError('分块回测数据为空,拒绝空结果冒充完成')
+                _warm = kwargs.get('warmup', 250)
+                if isinstance(_warm, bool) or not isinstance(_warm, int) or _warm < 0:
+                    raise ValueError(f"warmup须非负整数: {_warm!r}")
+                _cap = kwargs.get('initial_capital', 100000)
+                if isinstance(_cap, bool) or not isinstance(_cap, (int, float)) or not np.isfinite(float(_cap)) or float(_cap) <= 0:
+                    raise ValueError(f"initial_capital须有限正数: {_cap!r}")
                 result_chunks = []
                 carry_cash = float(kwargs.pop('initial_capital', 100000))
                 carry_pos, carry_buy_day, prev_signal = 0.0, -1, 0.0
                 carry_pending = 0.0  # R5: chunk-tail blocked signal
+                carry_pending_age = 0
                 prev_equity = None  # Q27 chunk-boundary equity
                 carry_prev_price = None  # R6 chunk-head prev_close
                 warmup = int(kwargs.pop('warmup', 250))
@@ -939,8 +1097,11 @@ class MemoryOptimizedBacktestEngine:
                         data.iloc[warm_start:chunk_end], copy_strategy='smart')
                     warm_signals = strategy_func(warm_data, **kwargs)
                     # align by index, not position: strategy may drop warmup rows
+                    if warm_signals.index.has_duplicates or data.index.has_duplicates:
+                        # 重复索引 loc[intersection] 扩张行数静默重复计入(迭代109)
+                        raise ValueError('duplicate index rows; cannot align chunked backtest')
                     chunk_with_signals = warm_signals.loc[warm_signals.index.intersection(data.iloc[i:chunk_end].index)].copy()
-                    if len(chunk_with_signals) < chunk_end-i:
+                    if len(chunk_with_signals) != chunk_end-i:
                         raise ValueError('strategy_func dropped chunk rows; cannot align chunked backtest')
 
                     # 运行回测
@@ -953,12 +1114,13 @@ class MemoryOptimizedBacktestEngine:
                         cleanup_func=lambda x: setattr(x, '_cleanup_flag', True)
                     )
 
-                    chunk_result, (carry_cash, carry_pos, carry_buy_day, carry_pending) = \
+                    chunk_result, (carry_cash, carry_pos, carry_buy_day, carry_pending, carry_pending_age) = \
                         vectorized_engine.run_vectorized_backtest(
                             chunk_with_signals, init_cash=carry_cash,
                             init_position=carry_pos, init_buy_day=int(carry_buy_day),
                             prev_signal=prev_signal, prev_equity=prev_equity,
                             init_pending=carry_pending, prev_price=carry_prev_price,
+                            bar_day_offset=i, init_pending_age=carry_pending_age,
                             return_state=True, **{
                                 k: v for k, v in kwargs.items()
                                 if k in ('signal_col','price_col','position_size',
@@ -1012,7 +1174,8 @@ class MemoryOptimizedBacktestEngine:
                 # per-chunk returns each restart at 0 on their first
                 # bar, so cumprod(1+chunk_returns) dropped every
                 # chunk-boundary move.
-                result['returns'] = result['capital'].pct_change().fillna(0.0)
+                result['returns'] = result['capital'].pct_change()  # NaN段保留NaN不填0冒充零收益
+                result['returns'] = result['returns'].where(result['capital'].notna())
             if 'returns' in result.columns:
                 result['cumulative_returns'] = (1 + result['returns']).cumprod() - 1
 
@@ -1020,6 +1183,8 @@ class MemoryOptimizedBacktestEngine:
 
         except Exception as e:
             self.logger.error(f"重新计算累积指标失败: {e}")
+            result.attrs['degraded'] = True
+            result.attrs['cumulative_recalc_error'] = str(e)  # 陈旧口径披露不冒充全程
             return result
 
 class ProfessionalBacktestOptimizer:
@@ -1062,7 +1227,7 @@ class ProfessionalBacktestOptimizer:
             self.performance_optimizer.start_monitoring()
 
             # 自动选择最优引擎
-            if auto_select_engine:
+            if __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(auto_select_engine):
                 engine = self._select_optimal_engine(data)
             else:
                 engine = self.vectorized_engine
@@ -1092,7 +1257,7 @@ class ProfessionalBacktestOptimizer:
                 cpu_usage=perf_metrics.cpu_usage,
                 vectorization_ratio=self._calculate_vectorization_ratio(
                     result),
-                parallel_efficiency=1.0,  # 单线程执行
+                parallel_efficiency=None,  # 未测并行效率不编造1.0
                 optimization_level=self.optimization_level,
                 timestamp=datetime.now()
             )
@@ -1100,6 +1265,8 @@ class ProfessionalBacktestOptimizer:
             return result, backtest_metrics
 
         except Exception as e:
+            try: self.performance_optimizer.stop_monitoring()
+            except Exception: pass
             logger.error(f"优化回测执行失败: {e}")
             raise
 
@@ -1123,17 +1290,17 @@ class ProfessionalBacktestOptimizer:
             if len(result) == 0:
                 return 0.0
 
-            # 检查关键列的完整性
+            # 关键列非NaN占比(大面积NaN不冒充完整)
             key_columns = ['position', 'capital', 'returns']
             complete_ratio = sum(
-                1 for col in key_columns
-                if col in result.columns and not result[col].isna().all()
+                float(result[col].notna().mean()) if col in result.columns else 0.0
+                for col in key_columns
             ) / len(key_columns)
 
             return complete_ratio
 
         except Exception:
-            return 0.0
+            return None  # 异常未评估,不与真零混同
 
     def run_batch_optimization(self, data_dict: Dict[str, pd.DataFrame],
                                strategy_func: Callable, param_combinations: List[Dict],
@@ -1154,14 +1321,14 @@ class ProfessionalBacktestOptimizer:
             logger.info(
                 f"开始批量优化 - 股票数: {len(data_dict)}, 参数组合数: {len(param_combinations)}")
 
-            # 设置并行引擎的工作线程数
-            if max_workers:
-                self.parallel_engine.max_workers = max_workers
-
-            # 运行并行回测
+            if max_workers is not None and (
+                    isinstance(max_workers,bool) or not isinstance(max_workers,int)
+                    or not (1<=max_workers<=64)):
+                raise ValueError('max_workers须1-64整数')
+            # worker数按次传入,不改共享引擎防并发批量互相覆盖
             results = self.parallel_engine.run_parallel_backtest(
-                data_dict, strategy_func, param_combinations, use_processes=True
-            )
+                data_dict, strategy_func, param_combinations,
+                use_processes=True, max_workers=max_workers)
 
             # 分析结果
             analysis = self._analyze_batch_results(results)
@@ -1170,7 +1337,13 @@ class ProfessionalBacktestOptimizer:
                 'results': results,
                 'analysis': analysis,
                 'total_combinations': len(param_combinations) * len(data_dict),
-                'successful_runs': len(results)
+                'successful_runs': sum(1 for v in results.values() if v.get('status') in ('completed','success','succeeded')),
+                'failed_runs': sum(1 for v in results.values() if v.get('status') not in ('completed','success','succeeded')),
+                'unknown_runs': sum(1 for v in results.values() if v.get('status') not in ('completed','success','succeeded','failed')),
+                'status': ('no_data' if not results
+                           else 'failed' if all(v.get('status') not in ('completed','success','succeeded') for v in results.values())
+                           else 'partial' if any(v.get('status') not in ('completed','success','succeeded') for v in results.values())
+                           else 'completed'),
             }
 
         except Exception as e:
@@ -1185,37 +1358,56 @@ class ProfessionalBacktestOptimizer:
 
             # 提取性能指标
             performance_metrics = []
+            _skipped_empty = _skipped_nonfinite = 0
             for key, result_data in results.items():
-                result = result_data['result']
-                if 'returns' in result.columns:
-                    returns = result['returns'].dropna()
-                    if len(returns) > 0:
-                        sharpe = _rm.sharpe_ratio(returns.values)
-                        total_return = _rm.total_return(returns.values)
-
-                        performance_metrics.append({
-                            'key': key,
-                            'stock_code': result_data['stock_code'],
-                            'params': result_data['params'],
-                            'sharpe_ratio': sharpe,
-                            'total_return': total_return
-                        })
+                result = result_data.get('result')
+                if result is None or 'returns' not in getattr(result, 'columns', []):
+                    _skipped_empty += 1
+                    continue
+                _raw = pd.to_numeric(result['returns'], errors='coerce')
+                if len(_raw) == 0:
+                    _skipped_empty += 1
+                    continue
+                if not np.isfinite(_raw.values.astype(float)).all():
+                    _skipped_nonfinite += 1
+                    continue
+                _vals = _raw.values.astype(float)
+                sharpe = _rm.sharpe_ratio(_vals)
+                total_return = _rm.total_return(_vals)
+                if sharpe is None or not np.isfinite(sharpe) or not np.isfinite(total_return):
+                    _skipped_nonfinite += 1
+                    continue
+                performance_metrics.append({
+                    'key': key,
+                    'stock_code': result_data.get('stock_code'),
+                    'params': result_data.get('params'),
+                    'sharpe_ratio': sharpe,
+                    'total_return': total_return
+                })
 
             # 排序并分析
             performance_metrics.sort(
                 key=lambda x: x['sharpe_ratio'], reverse=True)
 
             return {
+                # 任一跳过即partial/degraded,幸存者偏差不冒充完整
+                'degraded': (not performance_metrics or _skipped_empty > 0
+                             or _skipped_nonfinite > 0),
+                'partial': _skipped_empty > 0 or _skipped_nonfinite > 0,
                 'best_performance': performance_metrics[0] if performance_metrics else None,
                 'worst_performance': performance_metrics[-1] if performance_metrics else None,
-                'avg_sharpe': np.mean([m['sharpe_ratio'] for m in performance_metrics]) if performance_metrics else 0,
-                'avg_return': np.mean([m['total_return'] for m in performance_metrics]) if performance_metrics else 0,
-                'total_analyzed': len(performance_metrics)
+                'avg_sharpe': float(np.mean([m['sharpe_ratio'] for m in performance_metrics])) if performance_metrics else None,
+                'avg_return': float(np.mean([m['total_return'] for m in performance_metrics])) if performance_metrics else None,
+                'total_analyzed': len(performance_metrics),
+                'total_results': len(results),
+                'skipped_empty': _skipped_empty,
+                'skipped_nonfinite': _skipped_nonfinite,
             }
 
         except Exception as e:
             logger.error(f"分析批量结果失败: {e}")
-            return {}
+            return {'degraded': True, 'error': str(e), 'best_performance': None,
+                    'total_analyzed': 0}
 
 # 装饰器函数
 

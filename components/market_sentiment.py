@@ -14,6 +14,7 @@ from utils.config_manager import ConfigManager
 from utils.template_manager import TemplateManager
 from gui.widgets.analysis_tabs.base_tab import BaseAnalysisTab
 from loguru import logger
+from core.cache_freshness import is_fresh_dt
 
 
 class DataUpdateThread(QThread):
@@ -401,8 +402,8 @@ class MarketSentimentWidget(BaseAnalysisTab):
                     max_age = 30   # 30秒
             else:
                 max_age = 60
-            if (now - self._sentiment_cache_time).total_seconds() < max_age:
-                return self._sentiment_cache
+            if is_fresh_dt(self._sentiment_cache_time, max_age, now=now):
+                import copy as _copy; return _copy.deepcopy(self._sentiment_cache)  # 活引用隔离
         return None
 
     def show_loading_skeleton(self):

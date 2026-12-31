@@ -241,7 +241,7 @@ class PluginService(BaseService):
             self._initialize_plugins()
 
             # 7. 激活插件
-            if self._config["auto_activate"]:
+            if __import__('core.bool_parsing', fromlist=['strict_bool']).strict_bool(self._config.get("auto_activate", False)):
                 self._activate_plugins()
 
             # 8. 启动后台任务
@@ -491,8 +491,12 @@ class PluginService(BaseService):
             with self._plugin_lock:
                 plugin_id = metadata.plugin_id
 
-                # 检查是否已经注册
+                # 检查是否已经注册:终态/停用不得被重注册覆盖复活
                 if plugin_id in self._plugins:
+                    _old_state = getattr(self._plugins[plugin_id],'state',None)
+                    if str(getattr(_old_state,'value',_old_state)).lower() in ('failed','deactivated','removed','inactive'):
+                        logger.warning(f"Plugin {plugin_id} 终态拒绝重注册复活: {_old_state}")
+                        return
                     logger.warning(f"Plugin {plugin_id} already registered, updating...")
 
                 # 注册插件
@@ -645,8 +649,10 @@ class PluginService(BaseService):
 
             if metadata.state == PluginLifecycle.FAILED:
                 return False
-            if metadata.state != PluginLifecycle.DISCOVERED:
+            if metadata.state in (PluginLifecycle.LOADED, PluginLifecycle.INITIALIZED, PluginLifecycle.ACTIVATED):
                 return True
+            if metadata.state != PluginLifecycle.DISCOVERED:
+                return False
 
             # 检查依赖
             for dependency in metadata.dependencies:
@@ -989,7 +995,7 @@ class PluginService(BaseService):
                     metadata.last_health_check = datetime.now()
 
                     if hasattr(health_result, 'is_healthy'):
-                        return bool(health_result.is_healthy)
+                        return __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(health_result.is_healthy)
                     if isinstance(health_result, bool):
                         return health_result
                     return None  # 结果无健康字段: 未验证, 不假设健康
@@ -1015,8 +1021,9 @@ class PluginService(BaseService):
         try:
             all_plugins = plugin_manager.get_all_plugins()
             for _name in list(self._plugin_instances):
-                if _name not in all_plugins and _name not in self._plugins:
-                    del self._plugin_instances[_name]  # 同步删除僵尸
+                if _name not in all_plugins:
+                    # manager可用列表已排除禁用:禁用后实例必须清,不因元数据保留
+                    del self._plugin_instances[_name]
             count = 0
             for plugin_name, plugin_instance in all_plugins.items():
                 if self._plugin_instances.get(plugin_name) is not plugin_instance:
@@ -1031,31 +1038,32 @@ class PluginService(BaseService):
 
     def get_plugins_from_manager(self) -> Dict[str, Any]:
         """尝试从PluginManager获取插件列表（优先使用统一注册源）"""
-        try:
-            from core.plugin_manager import PluginManager
-        except ImportError:
-            return self._plugin_instances
-        return self._plugin_instances
+        # 本地快照(容器副本),不得把内部dict活引用外泄;实例本身仍为活对象供调用
+        return dict(self._plugin_instances)
 
     # 公共接口方法
 
     def get_plugin(self, plugin_id: str) -> Optional[Any]:
         _m = self._plugins.get(plugin_id)
-        if _m is not None and _m.state == PluginLifecycle.FAILED:
+        if _m is not None and _m.state in (PluginLifecycle.FAILED,
+                PluginLifecycle.DEACTIVATED, PluginLifecycle.INACTIVE,
+                PluginLifecycle.REMOVED, PluginLifecycle.DESTROYED,
+                PluginLifecycle.ERROR):
             return None
         return self._plugin_instances.get(plugin_id)
 
     def get_plugins_by_type(self, plugin_type: PluginType) -> List[str]:
         """按类型获取插件"""
-        return self._plugins_by_type.get(plugin_type, [])
+        return list(self._plugins_by_type.get(plugin_type, []))
 
     def get_plugins_by_state(self, state: PluginLifecycle) -> List[str]:
         """按状态获取插件"""
-        return self._plugins_by_state.get(state, [])
+        return list(self._plugins_by_state.get(state, []))
 
     def get_plugin_metadata(self, plugin_id: str) -> Optional[PluginMetadata]:
-        """获取插件元数据"""
-        return self._plugins.get(plugin_id)
+        """获取插件元数据(副本,外部改state不得复活终态插件)"""
+        _m = self._plugins.get(plugin_id)
+        return __import__('copy').deepcopy(_m) if _m is not None else None
 
     def activate_plugin(self, plugin_id: str) -> bool:
         """激活插件"""
@@ -1096,12 +1104,14 @@ class PluginService(BaseService):
         """获取插件服务指标"""
         with self._plugin_lock:
             self._metrics.total_plugins = len(self._plugins)
-            self._metrics.last_update = datetime.now()
-            return self._metrics
+            # 读取不刷新last_update冒充新鲜;返回副本防外部毒化
+            return __import__('copy').deepcopy(self._metrics)
 
     def get_plugin_events(self, limit: int = 100) -> List[PluginEvent]:
-        """获取插件事件历史"""
-        return self._event_history[-limit:]
+        """获取插件事件历史(副本;limit<=0返回空不返全部)"""
+        if not isinstance(limit, int) or isinstance(limit, bool) or limit <= 0:
+            return []
+        return __import__('copy').deepcopy(self._event_history[-limit:])
 
     def _do_health_check(self) -> Dict[str, Any]:
         """执行健康检查"""
@@ -1135,8 +1145,8 @@ class PluginService(BaseService):
             logger.info("Disposing PluginService resources...")
 
             # 停用所有激活的插件
-            for plugin_id in list(self._plugins_by_state.get(PluginLifecycle.ACTIVATED, [])):
-                self.deactivate_plugin(plugin_id)
+            _failed=[pid for pid in list(self._plugins_by_state.get(PluginLifecycle.ACTIVATED, [])) if self.deactivate_plugin(pid) is False]
+            if _failed: raise RuntimeError(f"插件停用未确认保留实例: {_failed}")
 
             # 关闭线程池
             if self._load_executor:
@@ -1151,6 +1161,7 @@ class PluginService(BaseService):
 
         except Exception as e:
             logger.error(f"Error disposing PluginService: {e}")
+            raise  # 释放失败上抛,基类不置终态可重试
 
     @property
     def metrics(self) -> Dict[str, Any]:

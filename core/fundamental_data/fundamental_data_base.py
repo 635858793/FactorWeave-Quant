@@ -54,6 +54,8 @@ class FundamentalIndicator:
         """获取归一化后的值（0-1）;值/区间无效返回None未评估(NaN不得钳成满分1.0)"""
         try:
             if self.normalized_override is not None:
+                if not np.isfinite(self.normalized_override):
+                    return None  # NaN override不得钳制成满分
                 return max(0.0, min(1.0, float(self.normalized_override)))
             if (self.value is None or not np.isfinite(self.value)
                     or not np.isfinite(self.min_value) or not np.isfinite(self.max_value)
@@ -106,6 +108,7 @@ class FundamentalDataBase(ABC):
     def add_indicator(self, indicator: FundamentalIndicator):
         """添加指标"""
         self._indicators[indicator.name] = indicator
+        self._score = None  # 指标变更失效旧分
 
     def get_indicator(self, name: str) -> Optional[FundamentalIndicator]:
         """获取指标"""

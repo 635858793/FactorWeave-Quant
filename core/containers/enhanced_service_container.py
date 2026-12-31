@@ -5,6 +5,7 @@
 """
 
 import threading
+from core.cache_freshness import is_fresh_dt
 import time
 from datetime import datetime, timedelta
 from enum import Enum
@@ -386,7 +387,7 @@ class EnhancedServiceContainer(ServiceContainer):
                         health.status = ServiceStatus.FAILED
                         health.error_message = str(_e)
                         health.last_check = now
-                elif health.status == ServiceStatus.HEALTHY and (now - health.last_check).total_seconds() > 300:
+                elif health.status == ServiceStatus.HEALTHY and not is_fresh_dt(health.last_check, 300, now=now):
                     health.status = ServiceStatus.DEGRADED
                     health.error_message = '健康状态已过期未复探'
 
@@ -426,18 +427,19 @@ class EnhancedServiceContainer(ServiceContainer):
 
             return report
 
-    def dispose(self) -> None:
-        """释放服务容器"""
+    def dispose(self) -> bool:
+        """释放服务容器;任一失败不置DISPOSED返False。"""
         with self._health_lock:
             # 按依赖关系逆序释放服务
             disposal_order = self._calculate_disposal_order()
 
+            _failed=[]
             for service_type in disposal_order:
                 try:
                     if service_type in self._instances:
                         instance = self._instances[service_type]
                         if hasattr(instance, 'dispose') and callable(instance.dispose):
-                            instance.dispose()
+                            if instance.dispose() is False: raise RuntimeError('dispose returned False')
 
                         # 更新健康状态
                         if service_type in self._service_health:
@@ -446,10 +448,12 @@ class EnhancedServiceContainer(ServiceContainer):
                         self._record_lifecycle_event(service_type, "disposed")
 
                 except Exception as e:
-                    logger.error(f"Error disposing service {service_type.__name__}: {e}")
+                    _failed.append(service_type.__name__); logger.error(f"Error disposing service {service_type.__name__}: {e}")
 
-            super().dispose()
-            logger.info("Enhanced service container disposed")
+            _super_ok = super().dispose()
+            if _failed or _super_ok is False:
+                logger.error(f"Enhanced service container dispose未完成: {_failed}"); return False
+            logger.info("Enhanced service container disposed"); return True
 
     def _calculate_disposal_order(self) -> List[Type]:
         """

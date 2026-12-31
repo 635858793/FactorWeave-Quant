@@ -12,6 +12,7 @@ from typing import Dict, List, Any, Optional
 from datetime import datetime, timedelta
 import time
 from loguru import logger
+from core.cache_freshness import is_fresh_dt
 
 # 延迟导入pandas，避免在模块级别导入时调用matplotlib.get_backend()
 pd = None
@@ -107,6 +108,7 @@ class RealDataQualityProvider:
         self._ensure_services_initialized()
         try:
             if not self.data_manager:
+                self.last_quality_error = 'data_manager_unavailable'
                 return self._get_default_metrics()
 
             # 从数据管理器获取统计信息
@@ -136,6 +138,7 @@ class RealDataQualityProvider:
 
         except Exception as e:
             logger.error(f"获取质量指标失败: {e}")
+            self.last_quality_error = str(e)
             import traceback
             logger.error(traceback.format_exc())
             return self._get_default_metrics()
@@ -157,15 +160,34 @@ class RealDataQualityProvider:
             if total_expected == 0:
                 return None  # unknown, not a fabricated high score
             
+            import math as _m
+            if (isinstance(total_actual, bool) or isinstance(total_expected, bool)
+                    or not isinstance(total_actual, (int, float))
+                    or not isinstance(total_expected, (int, float))
+                    or not (_m.isfinite(total_actual) and _m.isfinite(total_expected))
+                    or total_actual < 0 or total_actual > total_expected):
+                return None  # NaN不得钳成满分,未知显未知
             return min(1.0, total_actual / total_expected)
         except Exception as e:
             logger.warning(f"完整性计算失败: {e}，返回默认值0.95")
             return None  # unknown, not a fabricated high score
 
+    @staticmethod
+    def _ratio_score(bad, total):
+        # 缺字段/负数/超总数/bool:未知None,不默认0错误满分不越界
+        import math as _math
+        if bad is None or total is None: return None
+        if isinstance(bad, bool) or isinstance(total, bool): return None
+        try: bad, total = float(bad), float(total)
+        except (TypeError, ValueError): return None
+        if not (_math.isfinite(bad) and _math.isfinite(total)) or total <= 0 or bad < 0 or bad > total:
+            return None
+        return max(0.0, min(1.0, 1.0 - bad / total))
+
     def _calculate_accuracy(self, stats: Dict) -> float:
         """计算准确性"""
         try:
-            error_count = stats.get('error_count', 0)
+            error_count = stats.get('error_count')
             total_count = stats.get('total_count')
             if not total_count:
                 return None
@@ -175,7 +197,7 @@ class RealDataQualityProvider:
                 logger.debug("准确性计算：无数据，返回默认值0.97")
                 return None  # unknown, not a fabricated high score
             
-            return 1.0 - (error_count / total_count)
+            return self._ratio_score(error_count, total_count)
         except Exception as e:
             logger.warning(f"准确性计算失败: {e}，返回默认值0.97")
             return None  # unknown, not a fabricated high score
@@ -186,13 +208,15 @@ class RealDataQualityProvider:
             last_update = stats.get('last_update_time')
             if last_update:
                 delay_seconds = (datetime.now() - last_update).total_seconds()
-                # 0-60秒: 1.0, 60-300秒: 线性衰减
+                if delay_seconds < -60:
+                    return None  # 未来时间戳未知,不满分
                 if delay_seconds <= 60:
                     return 1.0
                 elif delay_seconds <= 300:
                     return 1.0 - (delay_seconds - 60) / 240 * 0.2
                 else:
-                    return 0.80
+                    # 陈旧衰减到0(1小时),不保底0.80冒充新鲜
+                    return max(0.0, 0.80 * (1 - (delay_seconds - 300) / 3300))
             return None  # no last_update_time: unknown
         except Exception:
             return None
@@ -200,7 +224,7 @@ class RealDataQualityProvider:
     def _calculate_consistency(self, stats: Dict) -> float:
         """计算一致性"""
         try:
-            inconsistent_count = stats.get('inconsistent_records', 0)
+            inconsistent_count = stats.get('inconsistent_records')
             total_count = stats.get('total_count')
             if not total_count:
                 return None
@@ -210,7 +234,7 @@ class RealDataQualityProvider:
                 logger.debug("一致性计算：无数据，返回默认值0.92")
                 return None  # unknown, not a fabricated high score
             
-            return 1.0 - (inconsistent_count / total_count)
+            return self._ratio_score(inconsistent_count, total_count)
         except Exception as e:
             logger.warning(f"一致性计算失败: {e}，返回默认值0.92")
             return None  # unknown, not a fabricated high score
@@ -218,7 +242,7 @@ class RealDataQualityProvider:
     def _calculate_validity(self, stats: Dict) -> float:
         """计算有效性"""
         try:
-            invalid_count = stats.get('invalid_records', 0)
+            invalid_count = stats.get('invalid_records')
             total_count = stats.get('total_count')
             if not total_count:
                 return None
@@ -228,7 +252,7 @@ class RealDataQualityProvider:
                 logger.debug("有效性计算：无数据，返回默认值0.94")
                 return None  # unknown, not a fabricated high score
             
-            return 1.0 - (invalid_count / total_count)
+            return self._ratio_score(invalid_count, total_count)
         except Exception as e:
             logger.warning(f"有效性计算失败: {e}，返回默认值0.94")
             return None  # unknown, not a fabricated high score
@@ -236,7 +260,7 @@ class RealDataQualityProvider:
     def _calculate_uniqueness(self, stats: Dict) -> float:
         """计算唯一性"""
         try:
-            duplicate_count = stats.get('duplicate_records', 0)
+            duplicate_count = stats.get('duplicate_records')
             total_count = stats.get('total_count')
             if not total_count:
                 return None
@@ -246,7 +270,7 @@ class RealDataQualityProvider:
                 logger.debug("唯一性计算：无数据，返回默认值0.96")
                 return None  # unknown, not a fabricated high score
             
-            return 1.0 - (duplicate_count / total_count)
+            return self._ratio_score(duplicate_count, total_count)
         except Exception as e:
             logger.warning(f"唯一性计算失败: {e}，返回默认值0.96")
             return None  # unknown, not a fabricated high score
@@ -264,8 +288,8 @@ class RealDataQualityProvider:
 
             # 检查缓存是否有效
             if self._sources_cache and self._cache_time:
-                if datetime.now() - self._cache_time < timedelta(seconds=self._cache_ttl):
-                    return self._sources_cache
+                if is_fresh_dt(self._cache_time, self._cache_ttl):
+                    return __import__('copy').deepcopy(self._sources_cache)
 
             # 使用已初始化的插件管理器（避免重复加载）
             if not self.plugin_manager:
@@ -277,8 +301,8 @@ class RealDataQualityProvider:
             sources_data = []
             for plugin_name, plugin_info in plugins.items():
                 # 检查插件状态 - plugin_info是dataclass，使用属性访问
-                is_connected = (hasattr(plugin_info, 'enabled') and plugin_info.enabled) or \
-                    (hasattr(plugin_info, 'status') and plugin_info.status == PluginStatus.ENABLED)
+                # 启用≠连接:无探针证据连接状态未知
+                is_connected = None
 
                 # No per-source quality measurement is wired up:
                 # score stays None (未接入). The old hash(plugin_name)
@@ -294,7 +318,8 @@ class RealDataQualityProvider:
                     "score": score,
                     "completeness": completeness,
                     "accuracy": accuracy,
-                    "timeliness": timeliness
+                    "timeliness": timeliness,
+                    "last_update": None
                 }
                 sources_data.append(source_data)
 
@@ -305,11 +330,11 @@ class RealDataQualityProvider:
             # 更新缓存
             self._sources_cache = sources_data
             self._cache_time = datetime.now()
-
-            return sources_data
+            return __import__('copy').deepcopy(sources_data)
 
         except Exception as e:
             logger.error(f"获取数据源质量失败: {e}")
+            self.last_sources_error = str(e)
             return self._get_default_sources()
 
     def _get_default_sources(self) -> List[Dict[str, Any]]:
@@ -343,7 +368,7 @@ class RealDataQualityProvider:
                 current_time = time.time()
                 if (hasattr(self, '_stock_list_cache') and
                     hasattr(self, '_stock_list_timestamp') and
-                        current_time - self._stock_list_timestamp < 60):  # 缓存60秒
+                        __import__('core.cache_freshness', fromlist=['is_fresh_ts']).is_fresh_ts(self._stock_list_timestamp, 60, now=current_time)):
                     stock_list = self._stock_list_cache
                     logger.debug("使用缓存的股票列表数据")
                 else:

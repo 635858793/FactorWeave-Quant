@@ -2341,7 +2341,7 @@ class TechnicalAnalysisTab(BaseAnalysisTab):
         except Exception as e:
             logger.error(f"生成信号时出错: {str(e)}")
             signals.append(
-                {"type": "neutral", "strength": "weak", "reason": "信号计算错误"})
+                {"type": "error", "strength": "none", "reason": f"信号计算错误: {e}", "assessed": False})
 
         return signals
 
@@ -3257,7 +3257,7 @@ class TechnicalAnalysisTab(BaseAnalysisTab):
 
                 # 检查每个筛选条件
                 for column_name, filter_config in filters.items():
-                    if not filter_config.get('enabled', False):
+                    if not __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(filter_config.get('enabled', False), default=False):
                         continue
 
                     column_index = self._get_column_index_by_name(column_name)
@@ -3320,7 +3320,7 @@ class TechnicalAnalysisTab(BaseAnalysisTab):
 
             # 记录活跃的筛选条件
             for column_name, filter_config in filters.items():
-                if filter_config.get('enabled', False):
+                if __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(filter_config.get('enabled', False), default=False):
                     active_filters.append(column_name)
 
             # 更新UI状态

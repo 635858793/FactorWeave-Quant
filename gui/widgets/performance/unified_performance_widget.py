@@ -667,25 +667,29 @@ class ModernUnifiedPerformanceWidget(QWidget):
             if self._should_update_cache(cache_key, 3):  # 3秒缓存
                 try:
                     system_metrics = self.monitor.system_monitor.collect_metrics()
-                    if system_metrics:
-                        mapped_metrics = {
-                            "CPU使用率": system_metrics.get('cpu_usage', 0),
-                            "内存使用率": system_metrics.get('memory_usage', 0),
-                            "磁盘使用率": system_metrics.get('disk_usage', 0),
-                            "网络吞吐": system_metrics.get('网络吞吐', 0),
-                            "进程数量": system_metrics.get('进程数量', 0),
-                            "线程数量": system_metrics.get('线程数量', 0),
-                            "句柄数量": system_metrics.get('句柄数量', 0),
-                            "响应时间": system_metrics.get('响应时间', 0),
-                            "内存可用": system_metrics.get('memory_available', 0),
-                            "磁盘可用": system_metrics.get('disk_free', 0),
-                            "网络发送": system_metrics.get('network_bytes_sent', 0) / (1024**2),
-                            "网络接收": system_metrics.get('network_bytes_recv', 0) / (1024**2),
-                        }
+                    def _mb(v):
+                        return v / (1024**2) if isinstance(v,(int,float)) else None
+                    mapped_metrics = {
+                        "CPU使用率": system_metrics.get('cpu_usage'),
+                        "内存使用率": system_metrics.get('memory_usage'),
+                        "磁盘使用率": system_metrics.get('disk_usage'),
+                        "网络吞吐": system_metrics.get('网络吞吐'),
+                        "进程数量": system_metrics.get('进程数量'),
+                        "线程数量": system_metrics.get('线程数量'),
+                        "句柄数量": system_metrics.get('句柄数量'),
+                        "响应时间": system_metrics.get('响应时间'),
+                        "内存可用": system_metrics.get('memory_available'),
+                        "磁盘可用": system_metrics.get('disk_free'),
+                        "网络发送": _mb(system_metrics.get('network_bytes_sent')),
+                        "网络接收": _mb(system_metrics.get('network_bytes_recv')),
+                    } if system_metrics else {k: None for k in (
+                        "CPU使用率","内存使用率","磁盘使用率","网络吞吐","进程数量",
+                        "线程数量","句柄数量","响应时间","内存可用","磁盘可用","网络发送","网络接收")}
+                    if any(v is not None for v in mapped_metrics.values()):
                         self._data_cache[cache_key] = mapped_metrics
                         self._last_update_time[cache_key] = current_time
-                        if hasattr(self, 'system_tab'):
-                            self.system_tab.update_data(mapped_metrics)
+                    if hasattr(self, 'system_tab'):
+                        self.system_tab.update_data(mapped_metrics)
                 except Exception as e:
                     logger.error(f"异步更新系统监控数据失败: {e}")
             else:
@@ -752,30 +756,23 @@ class ModernUnifiedPerformanceWidget(QWidget):
                     from analysis.pattern_recognition import get_performance_monitor as get_pattern_monitor
                     pattern_monitor = get_pattern_monitor()
 
-                    algo_stats = {}
+                    _keys = ('执行时间','计算准确率','内存效率','并发度','错误率','吞吐量','缓存效率','算法复杂度')
+                    algo_stats = {k: None for k in _keys}
                     if hasattr(pattern_monitor, 'get_performance_summary'):
-                        perf_summary = pattern_monitor.get_performance_summary()
+                        perf_summary = pattern_monitor.get_performance_summary() or {}
+                        def _mul(v, f):
+                            return v * f if isinstance(v, (int, float)) else None
+                        _sr = perf_summary.get('recent_success_rate')
                         algo_stats.update({
-                            '计算速度': perf_summary.get('recent_avg_time', 0) * 1000,
-                            '准确率': perf_summary.get('recent_success_rate', 0) * 100,
-                            '吞吐量': perf_summary.get('total_recognitions', 0),
-                            '内存使用': perf_summary.get('memory_usage_mb', 0),
-                            '缓存命中率': perf_summary.get('cache_hit_rate', 0) * 100,
-                            '错误率': (1 - perf_summary.get('recent_success_rate', 1)) * 100,
-                            '平均延迟': perf_summary.get('recent_avg_time', 0) * 1000,
-                            '并发处理': 1
+                            '执行时间': _mul(perf_summary.get('recent_avg_time'), 1000),
+                            '计算准确率': _mul(_sr, 100),
+                            '内存效率': perf_summary.get('memory_usage_mb'),
+                            '并发度': perf_summary.get('concurrency'),
+                            '错误率': (1 - _sr) * 100 if isinstance(_sr, (int, float)) else None,
+                            '吞吐量': perf_summary.get('total_recognitions'),
+                            '缓存效率': _mul(perf_summary.get('cache_hit_rate'), 100),
+                            '算法复杂度': perf_summary.get('complexity'),
                         })
-                    else:
-                        algo_stats = {
-                            '计算速度': 0.0,
-                            '准确率': None,  # R6: no monitor != 50% accuracy
-                            '吞吐量': 0,
-                            '内存使用': 0,
-                            '缓存命中率': 0,
-                            '错误率': 0,
-                            '平均延迟': 0,
-                            '并发处理': 0
-                        }
 
                     combined_data = {
                         'performance_metrics': algo_stats,
@@ -784,20 +781,20 @@ class ModernUnifiedPerformanceWidget(QWidget):
                         # R6: no benchmark distribution exists; do not
                         # fabricate 基准=100 / 百分位=75.
                         'benchmark_metrics': {
-                            '当前性能': algo_stats.get('计算速度'),
+                            '当前性能': algo_stats.get('执行时间'),
                             '基准性能': None,
                             '性能比率': None,
                             '排名百分位': None,
                             '改进空间': None,
-                            '稳定性评分': algo_stats.get('缓存命中率'),
-                            '效率评级': algo_stats.get('准确率'),
+                            '稳定性评分': None,
+                            '效率评级': None,
                             '综合评分': None
                         }
                     }
 
                     self._data_cache[cache_key] = combined_data
                     self.algorithm_optimization_tab.update_data(combined_data)
-                    logger.debug(f"算法优化数据已刷新: 计算速度={algo_stats.get('计算速度', 0):.1f}ms")
+                    logger.debug(f"算法优化数据已刷新: 执行时间={algo_stats.get('执行时间')}ms")
 
                 except Exception as e:
                     logger.error(f"获取算法优化数据失败: {e}")
@@ -808,7 +805,8 @@ class ModernUnifiedPerformanceWidget(QWidget):
                     }
                     self.algorithm_optimization_tab.update_data(default_data)
                 else:
-                    self._last_update_time[cache_key] = current_time
+                    if any(v is not None for v in algo_stats.values()):
+                        self._last_update_time[cache_key] = current_time
             else:
                 cached_data = self._data_cache.get(cache_key, {})
                 if cached_data:
@@ -1027,49 +1025,43 @@ class ModernUnifiedPerformanceWidget(QWidget):
                             if db_service:
                                 stats = db_service.get_data_source_stats()
                                 if stats and stats.get('total', 0) > 0:
-                                    quality_metrics['validity'] = stats.get('active_rate', 0.0)
+                                    quality_metrics['validity'] = None  # active_rate不是数据有效性,不冒充
                                     logger.info(f"从DatabaseService获取数据源统计: {stats}")
                                 else:
                                     logger.debug("数据库中没有数据源数据，使用默认值")
-                                    quality_metrics['validity'] = 0
+                                    quality_metrics['validity'] = None
                             else:
                                 logger.debug("DatabaseService实例为None，使用默认值")
-                                quality_metrics['validity'] = 0
+                                quality_metrics['validity'] = None
                         else:
                             logger.warning("DatabaseService未在服务容器中注册，使用默认值")
-                            quality_metrics['validity'] = 0
+                            quality_metrics['validity'] = None
 
                     except Exception as e:
                         logger.error(f"DatabaseService数据获取失败: {e}")
-                        quality_metrics['validity'] = 0
+                        quality_metrics['validity'] = None
 
                     if not quality_metrics:
                         logger.warning("未获取到任何质量数据，使用默认值")
                         logger.debug(f"数据管理器健康状态: {getattr(data_manager, '_health_status', {})}")
                         logger.debug(f"缓存管理器: {hasattr(data_manager, 'cache_manager')}")
-                        quality_metrics = {
-                            'completeness': 0,
-                            'accuracy': 0,
-                            'timeliness': 0,
-                            'consistency': 0,
-                            'validity': 0,
-                            'uniqueness': 0
-                        }
+                        quality_metrics = {k: None for k in ('completeness','accuracy','timeliness','consistency','validity','uniqueness')}
 
                     required_metrics = ['completeness', 'accuracy', 'timeliness', 'consistency', 'validity', 'uniqueness']
                     for metric in required_metrics:
                         if metric not in quality_metrics:
                             logger.warning(f"缺少质量指标: {metric}，使用默认值")
-                            quality_metrics[metric] = 0
+                            quality_metrics[metric] = None  # 未评估不编0
 
                     self._data_cache[cache_key] = {'quality_metrics': quality_metrics}
                     self.data_quality_tab.update_data({'quality_metrics': quality_metrics})
-                    logger.debug(f"数据质量数据已刷新: 完整性={quality_metrics.get('completeness', 0):.1f}%")
+                    logger.debug(f"数据质量数据已刷新: {quality_metrics}")
 
                 except Exception as e:
                     logger.error(f"获取数据质量数据失败: {e}")
-
-                self._last_update_time[cache_key] = current_time
+                else:
+                    if any(v is not None for v in quality_metrics.values()):
+                        self._last_update_time[cache_key] = current_time
             else:
                 cached_data = self._data_cache.get(cache_key, {})
                 if cached_data:
@@ -1089,10 +1081,9 @@ class ModernUnifiedPerformanceWidget(QWidget):
                     logger.debug("策略性能UI更新完成（主线程）")
                 else:
                     logger.warning("策略标签页不存在，跳过UI更新")
+                self._last_update_time[cache_key] = current_time
             else:
                 logger.debug("收到空的策略数据，跳过UI更新")
-
-            self._last_update_time[cache_key] = current_time
 
         except Exception as e:
             logger.error(f"处理策略数据失败: {e}")

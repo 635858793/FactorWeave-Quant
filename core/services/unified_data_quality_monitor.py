@@ -349,12 +349,21 @@ class UnifiedDataQualityMonitor:
                 self._save_quality_report(report)
 
             # 缓存报告
-            cache_key = f"{data_source}_{table_name}_{int(time.time() // self._cache_ttl)}"
+            import hashlib as _hl, json as _json, uuid as _uuid
+            _fp = _hl.sha256(_json.dumps(
+                {'t': data_type, 'r': custom_rules, 'n': len(data),
+                 'c': list(getattr(data, 'columns', []))},
+                sort_keys=True, default=str).encode()).hexdigest()[:12]
+            cache_key = f"{data_source}_{table_name}_{data_type}_{_fp}"
+            import copy as _c
             with self._cache_lock:
-                self._quality_cache[cache_key] = report
+                self._quality_cache[cache_key] = _c.deepcopy(report)  # 只留最新,汇总不被历史稀释
+                while len(self._quality_cache) > 200:
+                    self._quality_cache.pop(next(iter(self._quality_cache)))
 
-            # 通知监听器
-            self._notify_quality_listeners(report)
+            # 通知监听器(副本,外部改分不毒化缓存汇总)
+            import copy as _c
+            self._notify_quality_listeners(_c.deepcopy(report))
 
             execution_time = time.time() - start_time
             logger.info(f"数据质量检查完成: {data_source}.{table_name}, "
@@ -888,7 +897,7 @@ class UnifiedDataQualityMonitor:
                     if isinstance(rule_result, bool):
                         rule_score = 1.0 if rule_result else 0.0
                     elif isinstance(rule_result, float):
-                        rule_score = max(0.0, min(1.0, rule_result))
+                        rule_score = max(0.0, min(1.0, rule_result)) if rule_result==rule_result and abs(rule_result)!=float('inf') else 0.0  # NaN规则分不冒充满分
                     else:
                         rule_score = 0.0  # 返回类型非法记0,不冒充满分
                     rule_checks.append(rule_score)
@@ -1222,7 +1231,20 @@ class UnifiedDataQualityMonitor:
         if not reports:
             return {'overall_score': None, **{d: None for d in dims},
                     'assessed': False, 'report_count': 0}
-        out = {'assessed': True, 'report_count': len(reports)}
+        # 陈旧报告不冒充当前评估:>1天或未来戳标stale
+        _now = datetime.now()
+        _ages = []
+        for r in reports:
+            _ts = getattr(r, 'check_timestamp', None)
+            _ages.append((_now - _ts).total_seconds() if isinstance(_ts, datetime) else None)
+        _stale = any(a is None or a < -60 or a > 86400 for a in _ages)
+        _finite = [r for r in reports if isinstance(r.overall_score,(int,float)) and r.overall_score == r.overall_score and abs(r.overall_score) != float('inf')]
+        if not _finite:
+            return {'overall_score': None, **{d: None for d in dims},
+                    'assessed': False, 'report_count': len(reports), 'stale': _stale}
+        reports = _finite
+        out = {'assessed': not _stale, 'stale': _stale, 'report_count': len(reports),
+               'oldest_age_seconds': max([a for a in _ages if a is not None], default=None)}
         out['overall_score'] = sum(float(r.overall_score) for r in reports) / len(reports)
         for d in dims:
             vals = []
@@ -1263,10 +1285,10 @@ class UnifiedDataQualityMonitor:
                 return False
 
             self._monitoring_active = False
-
             if self._monitoring_thread and self._monitoring_thread.is_alive():
                 self._monitoring_thread.join(timeout=5)
-
+            if self._monitoring_thread and self._monitoring_thread.is_alive():
+                logger.error("实时质量监控线程未真停"); return False
         logger.info("实时质量监控已停止")
         return True
 
@@ -1282,13 +1304,11 @@ class UnifiedDataQualityMonitor:
                 logger.error(f"质量监控循环出错: {e}")
                 time.sleep(60)  # 出错后等待1分钟再继续
 
-    def shutdown(self):
-        """关闭监控器"""
+    def shutdown(self) -> bool:
+        """关闭监控器;未真停返False保留监听器/缓存。"""
         try:
-            logger.info("关闭统一数据质量监控器...")
-
-            # 停止实时监控
-            self.stop_real_time_monitoring()
+            if self._monitoring_active and self.stop_real_time_monitoring() is False:
+                return False
 
             # 清理监听器
             with self._listener_lock:
@@ -1298,10 +1318,9 @@ class UnifiedDataQualityMonitor:
             with self._cache_lock:
                 self._quality_cache.clear()
 
-            logger.info("统一数据质量监控器已关闭")
-
+            logger.info("统一数据质量监控器已关闭"); return True
         except Exception as e:
-            logger.error(f"关闭质量监控器失败: {e}")
+            logger.error(f"关闭质量监控器失败: {e}"); return False
 
 # 全局单例实例
 _unified_quality_monitor: Optional[UnifiedDataQualityMonitor] = None

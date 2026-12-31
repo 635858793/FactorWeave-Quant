@@ -45,7 +45,10 @@ class TradingController(QObject):
         self._backtest_result_manager = None
 
         self.current_strategy = None
-        self.order_queue = []
+        from collections import deque as _dq
+        self._order_queue = _dq(maxlen=1000)
+        import threading as _th
+        self._order_queue_lock = _th.Lock()
 
         # 初始化服务
         self._initialize_services()
@@ -118,12 +121,19 @@ class TradingController(QObject):
         except Exception as e:
             logger.error(f"Failed to cleanup trading controller: {str(e)}")
 
+    @property
+    def order_queue(self):
+        # 只返快照:外部append未经check_risk信号/清空队列不得发生
+        with self._order_queue_lock:
+            return list(self._order_queue)
+
     def handle_signal(self, signal):
         """处理交易信号"""
         try:
             # 添加风险控制检查
             if self.check_risk(signal):
-                self.order_queue.append(signal)
+                with self._order_queue_lock:
+                    self._order_queue.append(signal)
                 self.execute_orders()
 
         except Exception as e:
@@ -172,8 +182,11 @@ class TradingController(QObject):
 
     def execute_orders(self):
         """执行订单"""
-        while self.order_queue:
-            order = self.order_queue.pop(0)
+        while True:
+            with self._order_queue_lock:
+                if not self._order_queue:
+                    break
+                order = self._order_queue.popleft()
             try:
                 if not self._trading_service:
                     self.log_updated.emit("执行订单失败: 交易服务不可用")
@@ -232,8 +245,11 @@ class TradingController(QObject):
                         )
                     
                     if kdata is not None and not kdata.empty:
+                        _sig = params.get('signal_series')
+                        if _sig is None:
+                            raise ValueError("降级回测缺策略信号,拒绝以全零信号冒充")
                         signal_data = kdata.copy()
-                        signal_data['signal'] = 0
+                        signal_data['signal'] = _sig
                         
                         engine = UnifiedBacktestEngine(backtest_level=BacktestLevel.PROFESSIONAL)
                         backtest_result = engine.run_backtest(
@@ -248,15 +264,13 @@ class TradingController(QObject):
                         else:
                             backtest_dict = backtest_result
                         
-                        results = {
-                            'backtest_result': backtest_dict,
-                            'trades': [],
-                            'positions': [],
-                            'performance': {
-                                'total_return': backtest_dict.get('returns', {}).iloc[-1] if isinstance(backtest_dict.get('returns'), pd.Series) else 0.0,
-                                'final_capital': backtest_dict.get('capital', {}).iloc[-1] if isinstance(backtest_dict.get('capital'), pd.Series) else initial_cash
-                            }
-                        }
+                        _trades = backtest_dict.get('trades') if isinstance(backtest_dict,dict) else None
+                        _perf = backtest_dict.get('performance') if isinstance(backtest_dict,dict) else None
+                        if _trades is None or not isinstance(_perf,dict):
+                            raise ValueError("回测引擎结果缺trades/performance,拒绝编造")
+                        results = {'backtest_result': backtest_dict,'trades': _trades,
+                            'positions': backtest_dict.get('positions',[]),'performance': _perf,
+                            'degraded': True,'degraded_reason': 'fallback_engine'}
                     else:
                         raise ValueError("无法获取K线数据")
                 except ImportError:
@@ -273,25 +287,7 @@ class TradingController(QObject):
                     if kdata is None or (hasattr(kdata, 'empty') and kdata.empty):
                         raise ValueError("无法获取K线数据")
 
-                    results = {
-                        'trades': [],
-                        'positions': [],
-                        'performance': {
-                            'total_return': 0.0,
-                            'annual_return': 0.0,
-                            'max_drawdown': 0.0,
-                            'win_rate': 0.0,
-                            'profit_factor': 1.0,
-                            'sharpe_ratio': 0.0
-                        },
-                        'risk': {
-                            'alpha': 0.0,
-                            'beta': 1.0,
-                            'information_ratio': 0.0,
-                            'tracking_error': 0.0,
-                            'var': 0.0
-                        }
-                    }
+                    raise ValueError("UnifiedBacktestEngine不可用,拒绝编造回测结果")
 
             # 检查结果是否为None
             if results is None:
@@ -321,7 +317,7 @@ class TradingController(QObject):
                     backtest_results=results,
                     trades=results.get('trades', []),
                     duration=results.get('duration', 0),
-                    is_professional=True
+                    is_professional=not results.get('degraded', False)
                 )
                 
                 # 添加到回测结果管理器
@@ -390,11 +386,13 @@ class TradingController(QObject):
                         'total_profit_loss_pct': portfolio.total_profit_loss_pct,
                         'trade_count': len(portfolio.trade_history)
                     }
-            return {}
+            self.last_statistics_error = 'portfolio_unavailable'
+            return {'error': 'portfolio_unavailable', 'assessed': False}
 
         except Exception as e:
             self.log_updated.emit(f"获取交易统计失败: {str(e)}")
-            return {}
+            self.last_statistics_error = str(e)
+            return {'error': str(e), 'assessed': False}
 
 def validate_backtest_params(params):
     """验证回测参数"""

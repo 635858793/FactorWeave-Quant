@@ -15,6 +15,7 @@ from core.services.alert_deduplication_service import (
     get_alert_deduplication_service, AlertMessage, AlertLevel
 )
 
+from core.cache_freshness import is_fresh_dt
 from core.services.external_alert_channels_service import (
     get_alert_manager, AlertMessage as ExternalAlertMessage
 )
@@ -73,13 +74,19 @@ class AlertEventHandler:
             # 记录发送结果
             success_count = sum(1 for success in results.values() if success)
             total_count = len(results)
-            logger.info(f"外部告警发送完成: {success_count}/{total_count} 渠道成功")
+            if total_count == 0 or success_count == 0:
+                logger.error(f"外部告警送达失败: {success_count}/{total_count} 渠道成功")
+                self.last_external_alert_error = f"delivered {success_count}/{total_count}"
+            else:
+                self.last_external_alert_error = None
+                logger.info(f"外部告警发送完成: {success_count}/{total_count} 渠道成功")
 
             return results
 
         except Exception as e:
             logger.error(f"发送外部告警失败: {e}")
-            return {}
+            self.last_external_alert_error = str(e)
+            return {'delivered': 0, 'error': str(e)}
 
     def _coerce_timestamp(self, value: Any) -> datetime:
         """将时间戳 (float/str/datetime) 统一为 datetime"""
@@ -105,6 +112,7 @@ class AlertEventHandler:
             asyncio.run(self._send_external_alert(alert))
         except Exception as e:
             logger.warning(f"发送外部告警失败: {e}")
+            self.last_external_alert_error = str(e)
 
     def _is_throttled(self, category: str, metric_name: str,
                       window_seconds: int = 300) -> bool:
@@ -113,7 +121,7 @@ class AlertEventHandler:
         now = datetime.now()
         with self._throttle_lock:
             last = self._alert_throttle.get(key)
-            if last is not None and (now - last).total_seconds() < window_seconds:
+            if last is not None and is_fresh_dt(last, window_seconds, now=now):
                 return True
             self._alert_throttle[key] = now
             return False

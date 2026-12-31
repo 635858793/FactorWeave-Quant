@@ -83,7 +83,7 @@ class DataAggregator:
     def aggregate_data(self, data: pd.DataFrame, target_points: int = None) -> pd.DataFrame:
         """聚合数据"""
         if len(data) == 0:
-            return data
+            return data.copy()
 
         if target_points is not None and target_points <= 0:
             logger.warning(f"无效的目标点数 {target_points}，使用默认值")
@@ -97,7 +97,7 @@ class DataAggregator:
             with self._cache_lock:
                 if cache_key in self._cache:
                     logger.debug("使用缓存的聚合数据")
-                    return self._cache[cache_key]
+                    return self._cache[cache_key].copy()
         
         # 目标点数
         if target_points is None:
@@ -105,7 +105,7 @@ class DataAggregator:
         
         # 选择采样策略
         if self.config.strategy == SamplingStrategy.NO_SAMPLING or len(data) <= target_points:
-            result = data
+            result = data.copy()
         elif self.config.strategy == SamplingStrategy.FIXED_STEP:
             result = self._fixed_step_sampling(data, target_points)
         elif self.config.strategy == SamplingStrategy.LTTB:
@@ -118,7 +118,7 @@ class DataAggregator:
         # 缓存结果
         if self.config.cache_enabled and len(result) < len(data):
             with self._cache_lock:
-                self._cache[cache_key] = result
+                self._cache[cache_key] = result.copy()
         
         process_time = time.time() - start_time
         logger.debug(f"数据聚合完成: {len(data)} -> {len(result)} 个数据点，耗时 {process_time*1000:.2f}ms")
@@ -219,7 +219,10 @@ class DataAggregator:
         """生成缓存键"""
         # 基于数据的内容哈希和目标点数生成缓存键
         try:
-            content_hash = hash(str(data.values.tobytes()))
+            import hashlib
+            _meta = f"{list(data.columns)}|{[str(d) for d in data.dtypes]}|{data.index.name}|{self.config.strategy}|{self.config.aggregation_method}"
+            content_hash = hashlib.sha256(_meta.encode()+data.values.tobytes()
+                + pd.util.hash_pandas_object(data.index).values.tobytes()).hexdigest()[:24]
             return f"{content_hash}_{target_points}"
         except Exception:
             return f"{id(data)}_{target_points}"

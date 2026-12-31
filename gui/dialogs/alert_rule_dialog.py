@@ -331,7 +331,7 @@ class AlertRuleDialog(BaseDialog):
             self.rule_name.setText(self.rule_data.get('name', ''))
             self.rule_type.setCurrentText(self.rule_data.get('rule_type', self.rule_data.get('type', '系统资源')))
             self.priority.setCurrentText(self.rule_data.get('priority', '中'))
-            self.enabled.setChecked(self.rule_data.get('enabled', True))
+            self.enabled.setChecked((self.rule_data.get('enabled') is True or (isinstance(self.rule_data.get('enabled'),(int,float)) and not isinstance(self.rule_data.get('enabled'),bool) and self.rule_data.get('enabled')==1) or (isinstance(self.rule_data.get('enabled'),str) and self.rule_data.get('enabled').strip().lower() in ('true','1'))))
             self.description.setText(self.rule_data.get('description', ''))
             self.tags.setText(self.rule_data.get('tags', ''))
 
@@ -360,12 +360,12 @@ class AlertRuleDialog(BaseDialog):
             # 通知设置
             if 'notifications' in self.rule_data:
                 notifications = self.rule_data.get('notifications', {})
-                self.email_notify.setChecked(notifications.get('email_notify', notifications.get('email_notification', True)))
-                self.sms_notify.setChecked(notifications.get('sms_notify', notifications.get('sms_notification', False)))
-                self.webhook_notify.setChecked(notifications.get('webhook_notify', notifications.get('webhook_notification', False)))
-                self.dingtalk_notify.setChecked(notifications.get('dingtalk_notify', notifications.get('dingtalk_notification', False)))
-                self.desktop_notify.setChecked(notifications.get('desktop_notify', notifications.get('desktop_notification', True)))
-                self.sound_notify.setChecked(notifications.get('sound_notify', notifications.get('sound_notification', False)))
+                self.email_notify.setChecked(__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(notifications.get('email_notify', notifications.get('email_notification', True))))
+                self.sms_notify.setChecked(__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(notifications.get('sms_notify', notifications.get('sms_notification', False))))
+                self.webhook_notify.setChecked(__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(notifications.get('webhook_notify', notifications.get('webhook_notification', False))))
+                self.dingtalk_notify.setChecked(__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(notifications.get('dingtalk_notify', notifications.get('dingtalk_notification', False))))
+                self.desktop_notify.setChecked(__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(notifications.get('desktop_notify', notifications.get('desktop_notification', True))))
+                self.sound_notify.setChecked(__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(notifications.get('sound_notify', notifications.get('sound_notification', False))))
                 self.email_recipients.setText(notifications.get('email_recipients', ''))
                 self.sms_recipients.setText(notifications.get('sms_recipients', ''))
                 self.webhook_url.setText(notifications.get('webhook_url', ''))
@@ -373,12 +373,12 @@ class AlertRuleDialog(BaseDialog):
                 self.message_template.setText(notifications.get('message_template', ''))
             else:
                 # 直接从扁平结构加载
-                self.email_notify.setChecked(self.rule_data.get('email_notification', True))
-                self.sms_notify.setChecked(self.rule_data.get('sms_notification', False))
-                self.webhook_notify.setChecked(self.rule_data.get('webhook_notification', False))
-                self.dingtalk_notify.setChecked(self.rule_data.get('dingtalk_notification', False))
-                self.desktop_notify.setChecked(self.rule_data.get('desktop_notification', True))
-                self.sound_notify.setChecked(self.rule_data.get('sound_notification', False))
+                self.email_notify.setChecked(__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(self.rule_data.get('email_notification', True)))
+                self.sms_notify.setChecked(__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(self.rule_data.get('sms_notification', False)))
+                self.webhook_notify.setChecked(__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(self.rule_data.get('webhook_notification', False)))
+                self.dingtalk_notify.setChecked(__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(self.rule_data.get('dingtalk_notification', False)))
+                self.desktop_notify.setChecked(__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(self.rule_data.get('desktop_notification', True)))
+                self.sound_notify.setChecked(__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(self.rule_data.get('sound_notification', False)))
                 self.email_recipients.setText(self.rule_data.get('email_recipients', ''))
                 self.sms_recipients.setText(self.rule_data.get('sms_recipients', ''))
                 self.webhook_url.setText(self.rule_data.get('webhook_url', ''))
@@ -573,7 +573,7 @@ class AlertRuleListWidget(QWidget):
         for rule in self.rules:
             item = QTreeWidgetItem([
                 rule.get('name', ''), rule.get('rule_type', ''),
-                "启用" if rule.get('enabled') else "禁用",
+                "启用" if __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(rule.get('enabled'),default=False) else "禁用",
                 str(rule.get('priority', '')),
                 f"{rule.get('threshold_value', '')}{rule.get('threshold_unit', '')}",
                 str(rule.get('updated_at', ''))[:19],

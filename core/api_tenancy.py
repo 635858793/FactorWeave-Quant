@@ -39,6 +39,11 @@ class Tenant:
     is_admin: bool = False
 
 
+def _snapshot(t: "Tenant") -> "Tenant":
+    # 活引用隔离:对外只给快照,调用方改 plan/is_admin/usage 不毒化权威对象
+    return Tenant(t.tenant_id, t.plan, t.key_hash, dict(t.usage), t.is_admin)
+
+
 class TenantStore:
     def __init__(self, db_path: Optional[str] = None):
         self._by_hash: Dict[str, Tenant] = {}
@@ -188,7 +193,7 @@ class TenantStore:
                     del self._by_hash[h]
             self._persist_tenant_locked(t)
             self._by_hash[t.key_hash] = t
-        return t, raw
+        return _snapshot(t), raw
 
     def _exists_locked(self, tenant_id: str) -> bool:
         if any(t.tenant_id == tenant_id for t in self._by_hash.values()):
@@ -271,7 +276,7 @@ class TenantStore:
                     del self._by_hash[h]
             self._persist_tenant_locked(t)
             self._by_hash[key_hash] = t
-        return t
+        return _snapshot(t)
 
     def authenticate(self, raw_key: Optional[str]) -> Optional[Tenant]:
         if not raw_key or not isinstance(raw_key, str):
@@ -296,9 +301,10 @@ class TenantStore:
                 else:
                     t.plan = row[1]
                     t.is_admin = bool(row[2])
-                return t
+                return _snapshot(t)
         with self._lock:
-            return self._by_hash.get(kh)
+            _t = self._by_hash.get(kh)
+            return _snapshot(_t) if _t is not None else None
 
     def _usage_info(self, tenant: Tenant, month: str, used: int) -> Dict:
         quota = PLANS[tenant.plan]["monthly_requests"]
@@ -307,18 +313,30 @@ class TenantStore:
 
     def check_quota(self, tenant: Tenant, now: Optional[datetime] = None) -> Tuple[bool, Dict]:
         month = (now or datetime.now(timezone.utc)).strftime("%Y-%m")
-        quota = PLANS[tenant.plan]["monthly_requests"]
+        with self._lock:
+            _canon = self._by_hash.get(tenant.key_hash)
+            if _canon is not None and _canon.tenant_id == tenant.tenant_id:
+                tenant = _canon  # 权威plan/usage,快照篡改不生效
+            elif not self._db_path:
+                return False, {"tenant": tenant.tenant_id, "plan": tenant.plan,
+                               "month": month, "used": 0, "quota": 0}
         if self._db_path:
             with self._conn() as c:
+                _prow = c.execute("SELECT plan FROM tenants WHERE tenant_id=? AND key_hash=?",
+                                  (tenant.tenant_id, tenant.key_hash)).fetchone()
+                if _prow is None or _prow[0] not in PLANS:
+                    return False, {"tenant": tenant.tenant_id, "plan": tenant.plan,
+                                   "month": month, "used": 0, "quota": 0}
+                tenant = Tenant(tenant.tenant_id, _prow[0], tenant.key_hash,
+                                dict(tenant.usage), tenant.is_admin)
                 row = c.execute(
                     "SELECT used FROM usage WHERE tenant_id=? AND month=?",
                     (tenant.tenant_id, month)).fetchone()
             used = max(0, int(row[0] or 0)) if row and str(row[0]).lstrip('-').isdigit() else 0
-            with self._lock:
-                tenant.usage[month] = used
         else:
             with self._lock:
                 used = tenant.usage.get(month, 0)
+        quota = PLANS[tenant.plan]["monthly_requests"]
         return used < quota, self._usage_info(tenant, month, used)
 
     @staticmethod
@@ -339,14 +357,23 @@ class TenantStore:
         """
         units = self._validate_units(units)
         month = (now or datetime.now(timezone.utc)).strftime("%Y-%m")
-        quota = PLANS[tenant.plan]["monthly_requests"]
         with self._lock:
+            # 权威对象解析:调用方快照被改 plan/usage 不生效,身份须与登记一致
+            _canon = self._by_hash.get(tenant.key_hash)
+            if _canon is None or _canon.tenant_id != tenant.tenant_id:
+                if not self._db_path:
+                    return False, self._usage_info(tenant, month, 0)
+            else:
+                tenant = _canon
+            quota = PLANS[tenant.plan]["monthly_requests"] if tenant.plan in PLANS else 0
             if self._db_path:
                 with self._conn() as c:
                     c.execute("BEGIN IMMEDIATE")
                     try:
-                        if c.execute("SELECT 1 FROM tenants WHERE tenant_id=? AND key_hash=?",(tenant.tenant_id,tenant.key_hash)).fetchone() is None:
+                        _prow = c.execute("SELECT plan FROM tenants WHERE tenant_id=? AND key_hash=?",(tenant.tenant_id,tenant.key_hash)).fetchone()
+                        if _prow is None or _prow[0] not in PLANS:
                             c.execute("COMMIT"); return False, self._usage_info(tenant, month, 0)
+                        quota = PLANS[_prow[0]]["monthly_requests"]  # DB权威plan,快照改plan不扩容
                         row = c.execute(
                             "SELECT used FROM usage WHERE tenant_id=? AND month=?",
                             (tenant.tenant_id, month)).fetchone()
@@ -366,9 +393,6 @@ class TenantStore:
                         raise
                 tenant.usage[month] = used + units
                 return True, self._usage_info(tenant, month, used + units)
-            # R6: 内存模式也验身份, 撤销后/伪造 Tenant 不放行
-            if self._by_hash.get(tenant.key_hash) is not tenant:
-                return False, self._usage_info(tenant, month, 0)
             used = tenant.usage.get(month, 0)
             if used + units > quota:
                 return False, self._usage_info(tenant, month, used)
@@ -406,8 +430,10 @@ class TenantStore:
                         raise
                 tenant.usage[month] = new_used
                 return
-            if self._by_hash.get(tenant.key_hash) is not tenant:
-                return  # R6: 身份不符不退款
+            _canon = self._by_hash.get(tenant.key_hash)
+            if _canon is None or _canon.tenant_id != tenant.tenant_id:
+                return  # 身份不符不退款
+            tenant = _canon
             used = tenant.usage.get(month, 0)
             if used > 0:
                 tenant.usage[month] = max(0, used - units)

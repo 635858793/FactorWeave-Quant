@@ -485,9 +485,9 @@ class UnifiedPerformanceCoordinator:
                     if thread and thread.is_alive():
                         thread.join(timeout=5)
 
-                # 关闭线程池
+                if any(t and t.is_alive() for t in threads):
+                    logger.error("统一性能协调器线程未真停"); return False
                 self.executor.shutdown(wait=True)
-
                 self.status = CoordinatorStatus.STOPPED
 
                 # 更新统计信息
@@ -971,6 +971,8 @@ class UnifiedPerformanceCoordinator:
 
     def get_alert_history(self, limit: int = 100) -> List[Dict[str, Any]]:
         """获取告警历史"""
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
+            return []
         return [alert.to_dict() for alert in self.alert_history[-limit:]]
 
     def acknowledge_alert(self, alert_key: str) -> bool:

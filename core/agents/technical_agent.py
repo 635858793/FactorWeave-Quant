@@ -127,11 +127,14 @@ class TechnicalAnalysisAgent(BaseService):
             logger.debug(f"开始技术分析: {stock_code}")
             
             # 检查缓存
-            cache_key = f"technical_analysis_{stock_code}_{int(time.time() // self._cache_ttl)}"
+            import hashlib as _hl
+            _ctx = _hl.sha256(repr(sorted(context.items(), key=lambda x: str(x[0]))).encode()).hexdigest()[:12]
+            cache_key = f"technical_analysis_{stock_code}_{_ctx}_{int(time.time() // self._cache_ttl)}"
             if cache_key in self._technical_cache:
                 self._stats["cache_hits"] += 1
                 logger.debug(f"技术分析缓存命中: {stock_code}")
-                return self._technical_cache[cache_key]
+                import copy as _copy
+                return _copy.deepcopy(self._technical_cache[cache_key])
             
             # 获取价格数据
             price_data = await self._get_price_data(stock_code, context)
@@ -144,6 +147,8 @@ class TechnicalAnalysisAgent(BaseService):
                     "stock_code": stock_code
                 }
             
+            self.last_indicators_error = None
+            self.last_patterns_error = None
             # 计算技术指标
             indicators = await self._calculate_indicators(price_data)
             
@@ -182,7 +187,15 @@ class TechnicalAnalysisAgent(BaseService):
             # 缓存结果
             self._technical_cache[cache_key] = {
                 "status": "success",
-                "degraded": bool(getattr(self, 'last_data_stale', False)) or support_resistance.get("status") == "error",
+                "degraded": bool(getattr(self, 'last_data_stale', False))
+                or bool(getattr(self, 'last_data_partial', False))
+                or support_resistance.get("status") == "error"
+                or not indicators or bool(getattr(self, 'last_indicators_error', None))
+                or bool(getattr(self, 'last_patterns_error', None)) or not volume_analysis,
+                "coverage": {"indicators": len(indicators), "patterns": len(patterns),
+                             "volume_assessed": bool(volume_analysis),
+                             "indicators_error": getattr(self, 'last_indicators_error', None),
+                             "patterns_error": getattr(self, 'last_patterns_error', None)},
                 "data_stale": bool(getattr(self, 'last_data_stale', False)),
                 "data_as_of": getattr(self, 'last_data_as_of', None),
                 "data_age_days": getattr(self, 'last_data_age_days', None),
@@ -204,7 +217,10 @@ class TechnicalAnalysisAgent(BaseService):
             
             logger.info(f"技术分析完成: {stock_code}, 耗时: {processing_time:.2f}s")
             
-            return self._technical_cache[cache_key]
+            _res = self._technical_cache[cache_key]
+            if _res.get('degraded'):
+                self._technical_cache.pop(cache_key, None)  # 降级/陈旧不毒化TTL窗口
+            return _res
             
         except Exception as e:
             logger.error(f"技术分析失败: {stock_code}, 错误: {str(e)}")
@@ -221,7 +237,13 @@ class TechnicalAnalysisAgent(BaseService):
             df = await self._fetch_real_price_data(stock_code)
             if df is not None and not df.empty and len(df) >= self.config["min_data_points"]:
                 self.has_real_data = True
-                self.last_data_stale = bool(getattr(df, 'attrs', {}).get('stale', False))
+                _at = getattr(df, 'attrs', {}) or {}
+                self.last_data_stale = bool(_at.get('stale', False))
+                # partial/降级/错误/不完整派生结果不得洗成非降级入正缓存
+                self.last_data_partial = bool(
+                    _at.get('partial') or _at.get('degraded')
+                    or _at.get('is_degraded') or _at.get('error')
+                    or _at.get('complete') is False)
                 self.last_data_as_of = getattr(df, 'attrs', {}).get('as_of')
                 self.last_data_age_days = getattr(df, 'attrs', {}).get('age_days')
                 logger.info(f"成功从真实数据源获取{stock_code}价格数据: {len(df)}条")
@@ -317,6 +339,7 @@ class TechnicalAnalysisAgent(BaseService):
             
         except Exception as e:
             logger.error(f"计算技术指标失败: {str(e)}")
+            self.last_indicators_error = str(e)
             return []
 
     def _calculate_moving_averages(self, close: pd.Series) -> List[TechnicalIndicator]:
@@ -579,14 +602,8 @@ class TechnicalAnalysisAgent(BaseService):
             )
             indicators.append(upper_indicator)
             
-            lower_indicator = TechnicalIndicator(
-                name="BB_Lower",
-                value=current_lower,
-                signal=signal,
-                score=score,
-                description=f"布林带下轨: {description}"
-            )
-            indicators.append(lower_indicator)
+            # 布林上下轨同一信号只建一条,防双计入均分;下轨值入描述
+            upper_indicator.description += f"; 下轨: {current_lower:.2f}"
             
             return indicators
             
@@ -721,6 +738,7 @@ class TechnicalAnalysisAgent(BaseService):
             
         except Exception as e:
             logger.error(f"识别图表形态失败: {str(e)}")
+            self.last_patterns_error = str(e)
             return []
 
     def _identify_double_pattern(self, close: pd.Series) -> Optional[ChartPattern]:
@@ -903,7 +921,7 @@ class TechnicalAnalysisAgent(BaseService):
             return {
                 "current_volume": current_volume,
                 "avg_volume": avg_volume,
-                "volume_ratio": current_volume / avg_volume if avg_volume > 0 else 1,
+                "volume_ratio": current_volume / avg_volume if avg_volume > 0 else None,
                 "volume_trend": "增加" if current_volume > avg_volume else "减少",
                 "volume_price_relation": volume_price_relation,
                 "volume_intensity": "高" if current_volume > avg_volume * 1.5 else "正常"

@@ -697,10 +697,17 @@ class SectorFlowTabPro(BaseAnalysisTab):
                 #     change_percent / super_large_net_inflow / ... / timestamp
                 #   - eastmoney_plugin (plugins/data_sources/stock/eastmoney_plugin.py:1239-1253):
                 #     change_pct / super_large_net_inflow / ... (无 timestamp)
+                _mni = row.get('main_net_inflow')
+                try:
+                    _mni = float(_mni)
+                    if _mni != _mni or _mni in (float('inf'), float('-inf')):
+                        _mni = None
+                except (TypeError, ValueError):
+                    _mni = None
                 sector_data = {
                     'sector_id': row.get('sector_id', row.get('sector_code', '')),
                     'sector_name': row.get('sector_name', ''),
-                    'main_net_inflow': row.get('main_net_inflow', 0),
+                    'main_net_inflow': _mni,
                     'super_large_inflow': row.get('super_large_net_inflow', 0),
                     'super_large_outflow': 0,  # 数据源无流入/流出拆分, 恒置 0
                     'large_inflow': row.get('large_net_inflow', 0),
@@ -719,7 +726,12 @@ class SectorFlowTabPro(BaseAnalysisTab):
 
                 # 计算资金流强度 (R254-P3): 数据源无流入/流出拆分,
                 # 改为基于主力净流入绝对值分级, 不再依赖流入-流出差值
-                abs_main_inflow = abs(sector_data['main_net_inflow'])
+                abs_main_inflow = abs(sector_data['main_net_inflow']) if sector_data['main_net_inflow'] is not None else None
+                if abs_main_inflow is None:
+                    sector_data['flow_strength'] = None
+                    sector_data['flow_status'] = '未知'
+                    monitor_data.append(sector_data)
+                    continue
                 if abs_main_inflow >= 100000000:  # >=1亿
                     sector_data['flow_strength'] = 100
                 elif abs_main_inflow >= 50000000:  # >=5000万
@@ -755,7 +767,7 @@ class SectorFlowTabPro(BaseAnalysisTab):
                                        for c in checked)]
 
             # 按主力净流入排序
-            monitor_data.sort(key=lambda x: x['main_net_inflow'], reverse=True)
+            monitor_data.sort(key=lambda x: (x['main_net_inflow'] is not None, x['main_net_inflow'] or 0), reverse=True)
 
             logger.info(f" [DEBUG] 处理新SectorDataService数据完成: {len(monitor_data)} 条")
             return monitor_data
@@ -979,6 +991,9 @@ class SectorFlowTabPro(BaseAnalysisTab):
                         # 获取净流入占比
                         net_ratio_str = str(row.get('今日主力净流入-净占比', '0%'))
                         net_ratio = self._parse_percentage(net_ratio_str)
+                        if net_inflow is None:
+                            continue
+                        net_ratio = net_ratio if net_ratio is not None else 0
 
                         # 判断事件类型和影响程度
                         if abs(net_inflow) > 100000000:  # 1亿以上
@@ -1035,7 +1050,7 @@ class SectorFlowTabPro(BaseAnalysisTab):
                 return float(amount_str)
         except (ValueError, TypeError) as e:
             logger.debug(f"金额解析失败: {amount_str}, {e}")
-            return 0
+            return None
 
     def _parse_percentage(self, percent_str):
         """解析百分比字符串"""
@@ -1043,7 +1058,7 @@ class SectorFlowTabPro(BaseAnalysisTab):
             return float(str(percent_str).replace('%', ''))
         except (ValueError, TypeError) as e:
             logger.debug(f"百分比解析失败: {percent_str}, {e}")
-            return 0
+            return None
 
     def flow_prediction(self):
         """资金流向预测 - 使用专用线程避免界面卡死"""
@@ -1102,7 +1117,7 @@ class SectorFlowTabPro(BaseAnalysisTab):
 
             logger.info(
                 f"资金流向预测完成: direction={forecast['direction']}, "
-                f"confidence={forecast['confidence']}")
+                f"score={forecast.get('score')}")
             return forecast
 
         except Exception as e:
@@ -1145,10 +1160,12 @@ class SectorFlowTabPro(BaseAnalysisTab):
             for item in ranking:
                 if isinstance(item, dict):
                     try:
-                        series.append(float(item.get(
-                            'net_inflow', item.get('main_net_inflow', 0.0))))
+                        _v = float(item.get('net_inflow', item.get('main_net_inflow')))
+                        import math as _m
+                        if _m.isfinite(_v):
+                            series.append(_v)  # 缺失/非有限剔除不填0冒充平盘
                     except (ValueError, TypeError):
-                        series.append(0.0)
+                        continue
             if series:
                 return series
         return []
@@ -1165,11 +1182,20 @@ class SectorFlowTabPro(BaseAnalysisTab):
                    'confidence': 0.x, 'model': 'ewma_trend'}
             数据不足 (<10 点) 时返回 {'insufficient': True, 'message': ...}
         """
-        values = list(values)
-        if len(values) < 10:
-            return {'insufficient': True, 'message': '数据不足，无法预测'}
-
-        series = pd.Series([float(v) for v in values], dtype='float64')
+        import math as _m
+        _clean = []
+        for _v in list(values):
+            try:
+                _fv = float(_v)
+            except (TypeError, ValueError):
+                continue
+            if _m.isfinite(_fv):
+                _clean.append(_fv)
+        _dropped = len(list(values)) - len(_clean)
+        if len(_clean) < 10:
+            return {'insufficient': True, 'message': '数据不足，无法预测',
+                    'dropped_nonfinite': _dropped}
+        series = pd.Series(_clean, dtype='float64')
         ewm = series.ewm(span=5).mean()
 
         last = float(ewm.iloc[-1])
@@ -1182,20 +1208,27 @@ class SectorFlowTabPro(BaseAnalysisTab):
         # 预测方向: 预测末值相对当前 EWMA 均线的升降
         direction = 'up' if forecast_values[-1] >= last else 'down'
 
-        # 置信度: 基于拟合残差相对量级, 夹在 [0.5, 0.95]
+        if not (_m.isfinite(last) and _m.isfinite(slope)):
+            return {'insufficient': True, 'message': '预测非有限, 不编造方向',
+                    'dropped_nonfinite': _dropped}
+        # 未校准分数: 基于拟合残差相对量级, 无0.5保底
         resid = float((series - ewm).abs().mean())
         scale = max(abs(last), 1e-9)
-        confidence = round(min(0.95, max(0.5, 0.85 - resid / scale)), 2)
-
-        base_date = datetime.now()
-        dates = [(base_date + timedelta(days=i)).strftime('%Y-%m-%d')
-                 for i in range(1, horizon + 1)]
+        confidence = round(min(0.95, max(0.0, 0.85 - resid / scale)), 2) if _m.isfinite(resid) else None
+        # 日期: 跳过周末的下一交易日近似(节假日未校准, 披露)
+        dates = []
+        _d = datetime.now()
+        while len(dates) < horizon:
+            _d += timedelta(days=1)
+            if _d.weekday() < 5:
+                dates.append(_d.strftime('%Y-%m-%d'))
 
         return {
             'dates': dates,
             'values': forecast_values,
             'direction': direction,
-            'confidence': confidence,
+            'confidence': None, 'score': confidence, 'confidence_calibrated': False,
+            'dropped_nonfinite': _dropped, 'dates_approx_trading_days': True,
             'model': 'ewma_trend',
         }
 
@@ -1209,9 +1242,9 @@ class SectorFlowTabPro(BaseAnalysisTab):
                 f"预测模型: {prediction.get('model', 'ewma_trend')} (EWMA 趋势外推)",
                 f"预测方向: {direction_text}",
             ]
-            confidence = prediction.get('confidence')
+            confidence = prediction.get('score')
             if confidence is not None:
-                lines.append(f"预测置信度: {confidence:.2f}")
+                lines.append(f"预测分数(未校准): {confidence:.2f}")
             lines.append("未来 3 日预测值:")
             for date, value in zip(prediction.get('dates', []),
                                    prediction.get('values', [])):
@@ -1298,8 +1331,10 @@ class SectorFlowTabPro(BaseAnalysisTab):
                 self.monitor_table.setItem(i, 0, QTableWidgetItem(data.get('trade_date', '')))
                 self.monitor_table.setItem(i, 1, QTableWidgetItem(data.get('sector_name', '')))
                 self.monitor_table.setItem(i, 2, QTableWidgetItem(data.get('sector_id', '')))
-                self.monitor_table.setItem(i, 3, QTableWidgetItem(f"{data.get('main_net_inflow', 0) / 10000:.0f}"))
-                self.monitor_table.setItem(i, 4, QTableWidgetItem(f"{data.get('flow_strength', 0):.0f}"))
+                _v = data.get('main_net_inflow')
+                self.monitor_table.setItem(i, 3, QTableWidgetItem(f"{_v / 10000:.0f}" if isinstance(_v,(int,float)) else "--"))
+                _fs = data.get('flow_strength')
+                self.monitor_table.setItem(i, 4, QTableWidgetItem(f"{_fs:.0f}" if isinstance(_fs,(int,float)) else "--"))
                 self.monitor_table.setItem(i, 5, QTableWidgetItem(data.get('flow_status', '')))
 
         except Exception as e:
@@ -2007,6 +2042,10 @@ class SectorFlowTabPro(BaseAnalysisTab):
                 if isinstance(activity, str):
                     activity = self._parse_percentage(activity)
 
+                if net_inflow is None:
+                    continue
+                intensity = intensity if intensity is not None else 0
+                activity = activity if activity is not None else 0
                 # 判断事件类型和影响程度
                 if abs(net_inflow) > 100000000:  # 1亿以上
                     event = '大额流入' if net_inflow > 0 else '大额流出'

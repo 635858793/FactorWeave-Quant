@@ -123,9 +123,17 @@ class EventBus:
                 if isinstance(v, (str, int, float, bool, type(None))):
                     key_parts.append(f"{k}={v}")
                 elif hasattr(v, 'shape'):
-                    key_parts.append(f"{k}=DataFrame({v.shape})")
+                    try:
+                        import hashlib as _h
+                        _cols=tuple(getattr(v,'columns',[])); _idx=(str(v.index[0]),str(v.index[-1])) if len(v) else ()
+                        _fp=_h.sha256(repr((_cols,_idx)).encode()).hexdigest()[:12]
+                    except Exception: _fp='?'
+                    key_parts.append(f"{k}=DataFrame({v.shape},{_fp})")
                 else:
-                    key_parts.append(f"{k}={type(v).__name__}")
+                    try:
+                        import hashlib as _h; _fp=_h.sha256(repr(v).encode()).hexdigest()[:12]
+                    except Exception: _fp='?'
+                    key_parts.append(f"{k}={type(v).__name__}:{_fp}")
             return ":".join(key_parts)
         else:
             event_name = event.__class__.__name__
@@ -173,9 +181,28 @@ class EventBus:
             # Business ids distinguish genuinely different work; event_id is
             # unique per instance and must NOT be in the key, or the dedup
             # window can never trigger (r2-verify regression fix).
-            for attr in ('request_id','user_id','task_id','order_id'):
+            for attr in ('request_id','user_id','task_id','order_id','strategy_id','symbol','account_id','trade_id','fill_id','portfolio_id','position_id','signal_id','backtest_id','execution_id','channel','metric_name','operation_name'):
                 v=getattr(event,attr,None)
                 if v: key_parts.append(f"{attr}:{v}")
+            # 嵌套业务对象标识:TradeExecutedEvent仅trade_record/PositionUpdatedEvent仅
+            # portfolio+updated_positions时key恒为类名,0.5s内不同成交/持仓更新被误吞。
+            _tr = getattr(event, 'trade_record', None)
+            if _tr is not None:
+                for _a in ('trade_id','fill_id','order_id','symbol','stock_code','account_id','quantity','price'):
+                    _v = _tr.get(_a) if isinstance(_tr, dict) else getattr(_tr, _a, None)
+                    if _v not in (None, ''):
+                        key_parts.append(f"tr.{_a}:{_v}")
+            _pf = getattr(event, 'portfolio', None)
+            if _pf is not None:
+                _pid = _pf.get('portfolio_id') if isinstance(_pf, dict) else getattr(_pf, 'portfolio_id', getattr(_pf, 'id', None))
+                if _pid:
+                    key_parts.append(f"pf:{_pid}")
+            _ups = getattr(event, 'updated_positions', None)
+            if _ups:
+                _syms = sorted(str((u.get('symbol') or u.get('stock_code')) if isinstance(u, dict)
+                                   else (getattr(u, 'symbol', None) or getattr(u, 'stock_code', None)))
+                               for u in _ups)
+                key_parts.append("ups:" + ",".join(_syms))
 
             return ":".join(key_parts)
 
@@ -483,7 +510,7 @@ class EventBus:
                 logger.debug(f"Unsubscribed {handler_name} from all events")
             return removed
 
-    def publish(self, event: Union[BaseEvent, str], **kwargs) -> None:
+    def publish(self, event: Union[BaseEvent, str], **kwargs) -> Dict[str, Any]:
         """
         发布事件
 
@@ -499,7 +526,8 @@ class EventBus:
                 f"Event deduplicated and skipped: {event_key} "
                 f"(window={self._deduplication_window}s, total_deduplicated={self._stats['events_deduplicated']})"
             )
-            return
+            return {'published': False, 'deduplicated': True, 'handlers': 0,
+                    'handled': 0, 'errors': 0, 'async_pending': 0}
 
         handlers_to_execute = []
         event_obj = None
@@ -546,6 +574,9 @@ class EventBus:
         if not handlers_to_execute:
             logger.debug(f"Event {event_name} published but has no registered handlers (orphan event)")
 
+        _handled = 0
+        _errors = 0
+        _async_pending = 0
         for handler_wrapper in handlers_to_execute:
             if not handler_wrapper.alive:
                 continue
@@ -578,9 +609,14 @@ class EventBus:
                     # 修复前直接 handler(event_obj) 位置调用 → TypeError → 业务静默失效
                     _sc=getattr(self,'_sig_cache',None)
                     if _sc is None: _sc=self._sig_cache={}
-                    params=_sc.get(id(handler_wrapper.handler))
-                    if params is None:
-                        params=list(inspect.signature(handler_wrapper.handler).parameters.values()); _sc[id(handler_wrapper.handler)]=params
+                    _cached=_sc.get(id(handler_wrapper.handler))
+                    # id()在handler被回收后可复用,必须校验对象同一性防签名串扰
+                    if len(_sc)>=512 and id(handler_wrapper.handler) not in _sc: _sc.clear()
+                    if _cached is None or _cached[0] is not handler_wrapper.handler:
+                        params=list(inspect.signature(handler_wrapper.handler).parameters.values())
+                        _sc[id(handler_wrapper.handler)]=(handler_wrapper.handler, params)
+                    else:
+                        params=_cached[1]
                     if not params:
                         handler_wrapper.handler()
                     elif any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params):
@@ -590,8 +626,13 @@ class EventBus:
 
                 # R238-P1-2: 统计写点归 _stats_lock 域
                 self._increment_stat('events_handled')
+                if asyncio.iscoroutinefunction(handler_wrapper.handler) or (self._async_execution and self._executor):
+                    _async_pending += 1  # 已投递未完成,不冒充已处理
+                else:
+                    _handled += 1
 
             except Exception as e:
+                _errors += 1
                 logger.error(
                     f"Error in event handler {handler_wrapper.name}: {e}")
                 self._increment_stat('errors')
@@ -610,12 +651,17 @@ class EventBus:
                     finally:
                         self._error_recursion_depth = max(0, self._error_recursion_depth - 1)
 
+        if _errors and _handled==0 and _async_pending==0:
+            with self._dedup_lock: self._recent_events.pop(event_key,None)
         self._cleanup_completed_futures()
 
         self._cleanup_counter += 1
         if self._cleanup_counter % self._CLEANUP_INTERVAL == 0:
             self.cleanup_orphan_handlers()
             self._cleanup_completed_futures()
+        return {'published': True, 'deduplicated': False,
+                'handlers': len(handlers_to_execute), 'handled': _handled,
+                'errors': _errors, 'async_pending': _async_pending}
 
     def publish_with_filter(self, event: BaseEvent, event_filter: EventFilter) -> None:
         """
@@ -649,14 +695,16 @@ class EventBus:
         Returns:
             事件历史列表
         """
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
+            return []
         with self._history_lock:
             if event_type:
                 filtered_history = [
                     h for h in self._event_history
                     if h['event_type'] == event_type
                 ]
-                return list(filtered_history)[-limit:]
-            return list(self._event_history)[-limit:]
+                return __import__('copy').deepcopy(list(filtered_history)[-limit:])
+            return __import__('copy').deepcopy(list(self._event_history)[-limit:])
 
     def clear_history(self) -> None:
         """清空事件历史"""
@@ -671,22 +719,22 @@ class EventBus:
         await loop.run_in_executor(self._executor, self.publish, event)
 
     def wait_for_completion(self, timeout: Optional[float] = None) -> bool:
-        """等待所有异步事件处理完成"""
-        if not self._async_execution or not self._executor:
-            return True
-
         try:
-            with self._futures_lock:
-                futures_snapshot = list(self._active_futures)
-            import concurrent.futures
+            with self._futures_lock: futures_snapshot=list(self._active_futures)
+            if not futures_snapshot: return True
+            import concurrent.futures, time as _t
+            deadline=None if timeout is None else _t.monotonic()+timeout
             for future in futures_snapshot:
                 if isinstance(future, concurrent.futures.Future):
-                    future.result(timeout=timeout)
+                    remain=None if deadline is None else max(0,deadline-_t.monotonic())
+                    future.result(timeout=remain)
+                elif hasattr(future,'done'):
+                    # asyncio Task: cannot block loop; pending != completed
+                    if not future.done(): return False
+                    if future.exception() is not None: return False
             return True
-
         except Exception as e:
-            logger.error(f"Error waiting for event completion: {e}")
-            return False
+            logger.error(f"Error waiting for event completion: {e}"); return False
 
     def get_stats(self) -> Dict[str, Any]:
         """获取性能统计信息"""

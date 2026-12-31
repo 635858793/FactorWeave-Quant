@@ -107,7 +107,7 @@ class AdaptivePoolMonitorWidget(QWidget):
         # Usage Rate
         usage_layout = QHBoxLayout()
         usage_layout.addWidget(QLabel("使用率:"))
-        self.usage_rate_label = QLabel("0%")
+        self.usage_rate_label = QLabel("--")
         self.usage_rate_label.setStyleSheet("font-weight: bold;")
         usage_layout.addWidget(self.usage_rate_label)
 
@@ -133,15 +133,15 @@ class AdaptivePoolMonitorWidget(QWidget):
         # Active Connections
         active_layout = QHBoxLayout()
         active_layout.addWidget(QLabel("活跃连接:"))
-        self.checked_out_label = QLabel("0")
+        self.checked_out_label = QLabel("--")
         active_layout.addWidget(self.checked_out_label)
 
         active_layout.addWidget(QLabel("  空闲连接:"))
-        self.checked_in_label = QLabel("0")
+        self.checked_in_label = QLabel("--")
         active_layout.addWidget(self.checked_in_label)
 
         active_layout.addWidget(QLabel("  溢出连接:"))
-        self.overflow_label = QLabel("0")
+        self.overflow_label = QLabel("--")
         active_layout.addWidget(self.overflow_label)
         active_layout.addStretch()
         layout.addLayout(active_layout)
@@ -221,6 +221,10 @@ class AdaptivePoolMonitorWidget(QWidget):
 
         except Exception as e:
             logger.error(f"更新显示失败: {e}")
+            self.status_label.setText("状态: ⚠️ 刷新失败(数据陈旧)")
+            for _l in (self.pool_size_label, self.usage_rate_label,
+                       self.checked_out_label, self.checked_in_label, self.overflow_label):
+                _l.setText("--")
 
     def _show_disabled_state(self):
         """显示禁用状态"""
@@ -245,8 +249,8 @@ class AdaptivePoolMonitorWidget(QWidget):
             self.status_label.setStyleSheet("font-size: 13px; font-weight: bold; color: #e74c3c;")
 
         # 调整次数
-        count = status.get('adjustment_count', 0)
-        self.adjustment_count_label.setText(f"调整次数: {count}")
+        count = status.get('adjustment_count')
+        self.adjustment_count_label.setText(f"调整次数: {count if count is not None else '--'}")
 
         # 最后调整时间
         last_adjustment = status.get('last_adjustment')
@@ -268,12 +272,12 @@ class AdaptivePoolMonitorWidget(QWidget):
         pool_size = status.get('current_pool_size', '-')
         self.pool_size_label.setText(str(pool_size))
 
-        min_size = config.get('min_pool_size', 3)
-        max_size = config.get('max_pool_size', 50)
+        min_size = config.get('min_pool_size', '--')
+        max_size = config.get('max_pool_size', '--')
         self.pool_config_label.setText(f"(min: {min_size}, max: {max_size})")
 
         # Usage Rate
-        usage_str = status.get('current_usage_rate', '0%')
+        usage_str = status.get('current_usage_rate', '--')
         self.usage_rate_label.setText(usage_str)
 
         try:
@@ -311,11 +315,12 @@ class AdaptivePoolMonitorWidget(QWidget):
                 db = get_analytics_db()
                 pool_status = db.get_pool_status()
 
-                self.checked_out_label.setText(str(pool_status.get('checked_out', 0)))
-                self.checked_in_label.setText(str(pool_status.get('checked_in', 0)))
-                self.overflow_label.setText(str(pool_status.get('overflow', 0)))
+                self.checked_out_label.setText(str(pool_status.get('checked_out', '--')))
+                self.checked_in_label.setText(str(pool_status.get('checked_in', '--')))
+                self.overflow_label.setText(str(pool_status.get('overflow', '--')))
             except Exception:
-                pass
+                for _l in (self.checked_out_label, self.checked_in_label, self.overflow_label):
+                    _l.setText("--")
 
     def _clear_history(self):
         """清空历史表"""

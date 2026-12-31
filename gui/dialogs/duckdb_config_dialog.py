@@ -989,7 +989,7 @@ class DuckDBConfigDialog(BaseDialog):
             success = self.config_manager.activate_profile(self.current_profile.id, "ui_user")
 
             if success:
-                QMessageBox.information(self, "成功", f"配置 '{self.current_profile.profile_name}' 已激活")
+                QMessageBox.information(self, "成功", f"配置 '{self.current_profile.profile_name}' 已设为默认标记（未注入业务连接池，点“应用”才生效）")
                 self.load_profiles()
                 # 重新加载当前配置以更新状态
                 updated_profile = self.config_manager.get_profile(self.current_profile.id)
@@ -1102,11 +1102,14 @@ class DuckDBConfigDialog(BaseDialog):
                     # DuckDBConnectionPool._apply_config 对每个池连接真正 SET。
                     applied = self._apply_profile_to_manager(self.current_profile)
 
-                    QMessageBox.information(
-                        self, "成功",
-                        f"配置 '{self.current_profile.profile_name}' 已应用并激活"
-                        + ("，已注入业务 DuckDB 连接池" if applied else "（业务连接池注入失败，请查看日志）")
-                    )
+                    if applied:
+                        QMessageBox.information(
+                            self, "成功",
+                            f"配置 '{self.current_profile.profile_name}' 已应用并激活，已注入业务 DuckDB 连接池")
+                    else:
+                        QMessageBox.warning(
+                            self, "部分成功",
+                            f"配置 '{self.current_profile.profile_name}' 已标记激活，但业务连接池注入失败，未生效")
 
                     self.load_profiles()
 

@@ -6,6 +6,7 @@
 完全重构以符合15个核心服务的架构精简目标。
 """
 
+from core.bool_parsing import strict_bool
 import threading
 import time
 import uuid
@@ -364,7 +365,7 @@ class AnalysisService(BaseService):
                 return []
 
             config = self._indicators[indicator_id]
-            if not getattr(config, 'enabled', True):
+            if not strict_bool(getattr(config, 'enabled', True)):
                 logger.warning(f"Indicator {indicator_id} disabled, refuse calculate")
                 self.last_calculate_error = f"indicator_disabled:{indicator_id}"
                 return []
@@ -703,6 +704,7 @@ class AnalysisService(BaseService):
 
         except Exception as e:
             logger.error(f"Failed to generate signals for {symbol}: {e}")
+            self.last_signal_error = str(e)
             return []
 
     # 数据管理接口
@@ -764,8 +766,7 @@ class AnalysisService(BaseService):
     def get_analysis_metrics(self) -> AnalysisMetrics:
         """获取分析指标"""
         with self._service_lock:
-            self._analysis_metrics.last_update = datetime.now()
-            return self._analysis_metrics
+            return __import__('copy').deepcopy(self._analysis_metrics)  # 读时不盖新鲜戳,副本防毒化
     
     async def cancel_previous_requests(self):
         """取消所有先前的分析请求（与ChartService保持接口一致）"""
@@ -1047,3 +1048,4 @@ class AnalysisService(BaseService):
 
         except Exception as e:
             logger.error(f"Error disposing AnalysisService: {e}")
+            raise  # 释放失败上抛,基类不置终态可重试

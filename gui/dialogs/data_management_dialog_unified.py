@@ -26,6 +26,7 @@
 - advanced_data_export_dialog.py
 """
 
+from core.bool_parsing import strict_bool
 import sys
 import os
 import json
@@ -129,7 +130,7 @@ class DataImportThread(QThread):
                 freq=self.import_config.get('freq', 'D'),
                 start_date=self.import_config.get('start_date') or None,
                 end_date=self.import_config.get('end_date') or None,
-                skip_existing=bool(self.import_config.get('skip_existing', True)),
+                skip_existing=strict_bool(self.import_config.get('skip_existing', True)),
                 progress_callback=_progress,
             )
             imported = int(results.get('imported_stocks', 0) or 0)
@@ -166,8 +167,8 @@ class DataExportThread(QThread):
             export_format = self.export_config.get('format', '')
             file_path = self.export_config.get('file_path', '')
             data = self.export_config.get('data', pd.DataFrame())
-            include_index = bool(self.export_config.get('include_index', False))
-            include_header = bool(self.export_config.get('include_header', True))
+            include_index = strict_bool(self.export_config.get('include_index', False))
+            include_header = strict_bool(self.export_config.get('include_header', True))
             row_limit = int(self.export_config.get('row_limit', 0) or 0)
 
             if export_format not in self.SUPPORTED_FORMATS:
@@ -1618,7 +1619,7 @@ class UnifiedDataManagementDialog(BaseDialog):
 
             sample_df = self._get_quality_sample_data()
             if sample_df is None or sample_df.empty:
-                self.quality_progress.setValue(0)
+                self.quality_progress.setValue(0); self.quality_progress.setFormat("数据质量: 未评估")
                 QMessageBox.information(self, "质量检查", "数据库中暂无K线数据可评估，请先导入/获取数据后再检查")
                 return
 
@@ -1628,22 +1629,21 @@ class UnifiedDataManagementDialog(BaseDialog):
             )
             score = report.get('quality_score')
             if score is None:
-                self.quality_progress.setValue(0)
-                score = 0
+                self.quality_progress.setValue(0); self.quality_progress.setFormat("数据质量: 未评估")
             else:
-                self.quality_progress.setValue(int(score))
+                self.quality_progress.setFormat("数据质量评分: %p%"); self.quality_progress.setValue(int(score))
             self.quality_progress.setStyleSheet(self.quality_progress.styleSheet().replace(
                 '#28a745',
-                '#28a745' if score >= 80 else ('#ffc107' if score >= 60 else '#dc3545')
+                '#28a745' if (score is not None and score >= 80) else ('#ffc107' if (score is not None and score >= 60) else '#dc3545')
             ))
 
             self.quality_table.setRowCount(0)
             checks = [
-                ("完整性", report.get('completeness', 0), report.get('issues', 0), "数据字段是否完整"),
-                ("准确性", report.get('accuracy', 0), report.get('issues', 0), "数据值是否在合理范围"),
-                ("时效性", report.get('timeliness', 0), report.get('issues', 0), "数据是否及时更新"),
-                ("一致性", report.get('consistency', 0), report.get('issues', 0), "多数据源数据是否一致"),
-                ("唯一性", report.get('uniqueness', 0), report.get('issues', 0), "是否存在重复数据"),
+                ("完整性", report.get('completeness'), report.get('issues', 0), "数据字段是否完整"),
+                ("准确性", report.get('accuracy'), report.get('issues', 0), "数据值是否在合理范围"),
+                ("时效性", report.get('timeliness'), report.get('issues', 0), "数据是否及时更新"),
+                ("一致性", report.get('consistency'), report.get('issues', 0), "多数据源数据是否一致"),
+                ("唯一性", report.get('uniqueness'), report.get('issues', 0), "是否存在重复数据"),
             ]
 
             for check_name, check_score, issues, detail in checks:
@@ -1657,10 +1657,10 @@ class UnifiedDataManagementDialog(BaseDialog):
 
             QMessageBox.information(
                 self, "质量检查",
-                f"数据质量检查完成，综合评分: {score:.0f}分（样本: {len(sample_df)} 条K线）")
+                f"数据质量检查完成，综合评分: {score:.0f}分（样本: {len(sample_df)} 条K线）" if score is not None else f"数据质量未评估（样本: {len(sample_df)} 条K线）")
         except Exception as e:
             logger.warning(f"数据质量检查失败: {e}")
-            self.quality_progress.setValue(0)
+            self.quality_progress.setValue(0); self.quality_progress.setFormat("数据质量: 检查失败未评估")
             show_user_error(self, "质量检查", e, context='数据质量检查失败:', level='warning')
 
     def _get_quality_sample_data(self):
@@ -1702,12 +1702,12 @@ class UnifiedDataManagementDialog(BaseDialog):
                 sample_df, 'kline',
                 {'source': 'data_management_dialog', 'sample_rows': len(sample_df)}
             )
-            score = report.get('quality_score', 0)
+            score = report.get('quality_score')
             issues = report.get('issues', 0)
             recommendations = report.get('recommendations', [])
 
             lines = [
-                f"数据质量综合评分: {score} 分（样本: {len(sample_df)} 条K线）",
+                f"数据质量综合评分: {score if score is not None else '未评估'} 分（样本: {len(sample_df)} 条K线）",
                 f"待处理问题数量: {issues} 个",
             ]
             if recommendations:
@@ -1764,11 +1764,11 @@ class UnifiedDataManagementDialog(BaseDialog):
                                         elif j == 2:
                                             value_label.setText(str(failed))
                                         elif j == 3:
-                                            value_label.setText("0")
+                                            value_label.setText("--")
                                         elif j == 4:
                                             value_label.setText(str(db_count))
                                         elif j == 5:
-                                            value_label.setText(f"{self.quality_progress.value()}%")
+                                            value_label.setText("--")  # 质量未评估不以进度条0冒充评分
 
             self.recent_list.clear()
             if total_runs > 0:

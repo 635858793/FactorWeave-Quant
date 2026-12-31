@@ -9,6 +9,7 @@
 日期: 2025-09-21
 """
 from __future__ import annotations
+from core.cache_freshness import is_fresh_age
 
 import asyncio
 import threading
@@ -93,7 +94,8 @@ class ComputeNode:
         """检查缓存是否有效"""
         if not self.cached_result or not self.cache_expiry:
             return False
-        return datetime.now() < self.cache_expiry
+        _remain = (self.cache_expiry - datetime.now()).total_seconds()
+        return 0 < _remain <= 7 * 86400  # 远未来到期不无限有效
 
 
 @dataclass
@@ -400,11 +402,18 @@ class IndicatorDependencyManager:
 
     @staticmethod
     def _cache_key(indicator_id, symbol, data_point=None):
-        # 键含 symbol+周期+数据时点: 节点单槽不校验 symbol 会跨股串值, 已弃用
+        # 键含 symbol+周期+数据时点+数据指纹/参数/源/复权:同股同日数据修订或
+        # 参数变化不得命中旧值(潜伏项,接线前先堵)
+        import hashlib as _hl
         dp = data_point or {}
         ts = dp.get('timestamp') or dp.get('datetime') or dp.get('date') or ''
         period = dp.get('period') or dp.get('frequency') or ''
-        return f"{indicator_id}_{symbol}_{period}_{ts}"
+        _fp_parts = []
+        for _k in ('data_fingerprint', 'source', 'adjustment', 'adj_type', 'params', 'parameters', 'version'):
+            if dp.get(_k) is not None:
+                _fp_parts.append(f"{_k}={dp[_k]!r}")
+        _fp = _hl.sha256('|'.join(_fp_parts).encode()).hexdigest()[:12] if _fp_parts else 'nofp'
+        return f"{indicator_id}_{symbol}_{period}_{ts}_{_fp}"
 
     def _get_cached_result(self, indicator_id: str, symbol: str,
                            data_point: Dict[str, Any] = None) -> Optional[IndicatorValue]:
@@ -418,8 +427,9 @@ class IndicatorDependencyManager:
                 # 简单的时间检查（实际中可能需要更复杂的失效策略）
                 if hasattr(cached_result, 'calculation_time'):
                     cache_age = datetime.now() - cached_result.calculation_time
-                    if cache_age < self.cache_ttl:
-                        return cached_result
+                    if -__import__('datetime').timedelta(seconds=60) <= cache_age < self.cache_ttl:
+                        import copy as _copy
+                        return _copy.deepcopy(cached_result)  # 活引用隔离
 
             return None
 
@@ -432,7 +442,8 @@ class IndicatorDependencyManager:
         """缓存计算结果(复合键; 节点单槽不再写, 防跨股串值)"""
         try:
             cache_key = self._cache_key(indicator_id, symbol, data_point)
-            self.compute_cache[cache_key] = result
+            import copy as _copy
+            self.compute_cache[cache_key] = _copy.deepcopy(result)
 
         except Exception as e:
             logger.error(f"缓存结果失败: {e}")
@@ -447,7 +458,12 @@ class IndicatorDependencyManager:
                 node.cache_expiry = None
 
             # 清理全局缓存
-            keys_to_remove = [key for key in self.compute_cache.keys() if key.startswith(f"{indicator_id}_")]
+            # 前缀碰撞防护: rsi 不得连带删除 rsi_14 的缓存
+            _longer = [oid for oid in self.compute_nodes
+                       if oid != indicator_id and oid.startswith(f"{indicator_id}_")]
+            keys_to_remove = [key for key in self.compute_cache.keys()
+                              if key.startswith(f"{indicator_id}_")
+                              and not any(key.startswith(f"{oid}_") for oid in _longer)]
             for key in keys_to_remove:
                 del self.compute_cache[key]
 
@@ -660,10 +676,11 @@ class IndicatorDependencyManager:
         """使缓存失效"""
         try:
             if indicator_id and symbol:
-                # 失效特定指标和股票的缓存
-                cache_key = f"{indicator_id}_{symbol}"
-                if cache_key in self.compute_cache:
-                    del self.compute_cache[cache_key]
+                # 复合键为 id_symbol_period_ts,旧精确键永远删不掉致陈旧续用
+                _prefix = f"{indicator_id}_{symbol}_"
+                for _k in [k for k in self.compute_cache
+                           if k.startswith(_prefix) or k == f"{indicator_id}_{symbol}"]:
+                    del self.compute_cache[_k]
 
                 if indicator_id in self.compute_nodes:
                     node = self.compute_nodes[indicator_id]

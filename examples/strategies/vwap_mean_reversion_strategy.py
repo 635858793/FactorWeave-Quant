@@ -111,9 +111,13 @@ class VWAPMeanReversionStrategy:
         self.min_turnover_rate = min_turnover_rate
 
     def set_parameters(self, **kwargs):
+        import math
         for key, value in kwargs.items():
-            if hasattr(self, key):
-                setattr(self, key, value)
+            if key not in {'deviation_threshold','hold_period','use_turnover_filter','min_turnover_rate'}: raise ValueError(f'未知参数:{key}')
+            if isinstance(value,bool) and key!='use_turnover_filter': raise ValueError(f'参数须数值:{key}')
+            if key=='use_turnover_filter' and not isinstance(value,bool): raise ValueError('use_turnover_filter须bool')
+            if isinstance(value,(int,float)) and not math.isfinite(value): raise ValueError(f'参数非有限:{key}')
+            setattr(self, key, value)
         
     def validate_vwap_data(self, df: pd.DataFrame) -> bool:
         """

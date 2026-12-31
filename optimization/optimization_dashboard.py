@@ -872,7 +872,12 @@ class OptimizationExecutor:
                     config=opt_config
                 )
                 
-                improvement = result.get("improvement_percentage", 0)
+                if result.get('status') in ('no_data', 'unknown', 'failed'):
+                    self.dashboard.log_message(
+                        f" {pattern_name} 优化未评估: {result.get('message', result.get('status'))}")
+                    self.dashboard.progress_label.setText("优化未评估")
+                    return
+                improvement = result.get("improvement_percentage") or 0
                 self.dashboard.log_message(
                     f" {pattern_name} 优化完成！性能提升: {improvement:.3f}%")
                 self.dashboard.progress_label.setText("优化完成")

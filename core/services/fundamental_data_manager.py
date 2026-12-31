@@ -81,7 +81,7 @@ class FundamentalDataManager:
             )
 
             # 通过TET框架调用插件
-            context = await self.uni_plugin_manager.create_request_context(query)
+            context = self.uni_plugin_manager.create_request_context(query)
             result = await self.uni_plugin_manager.execute_data_request(context)
 
             if result:
@@ -434,7 +434,8 @@ class FundamentalDataManager:
             _report_stale = True
             if _latest_report:
                 try:
-                    _report_stale = (datetime.now() - datetime.fromisoformat(_latest_report)).days > 270
+                    _age = (datetime.now() - datetime.fromisoformat(_latest_report)).days
+                    _report_stale = not (-1 <= _age <= 270)
                 except Exception:
                     _report_stale = True
             comprehensive_data['report_stale'] = _report_stale

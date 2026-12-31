@@ -12,6 +12,7 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 from dataclasses import dataclass, asdict
 from enum import Enum
 
+import heapq
 from loguru import logger
 
 from .base_service import BaseService
@@ -337,10 +338,11 @@ class AIExplainabilityService(BaseService):
             'SENTIMENT_SCORE': lambda x: (x + 1) / 2  # 情绪分数标准化到0-1
         }
         
-        if not isinstance(value, (int, float)) or isinstance(value, bool):
-            return 0.0  # SECTOR 等非数值不崩
+        if not isinstance(value, (int, float)) or isinstance(value, bool) or not math.isfinite(float(value)):
+            return 0.0  # SECTOR/NaN/Inf 不崩不冒充满分(max(0,min(1,NaN))=1)
         normalize_func = normalization_rules.get(factor_name, lambda x: x)
-        return max(0, min(1, normalize_func(value)))
+        _nv = normalize_func(value)
+        return max(0, min(1, _nv)) if isinstance(_nv,(int,float)) and math.isfinite(float(_nv)) else 0.0
 
     def _generate_summary_text(self, stock_code: str, contributions: List[FactorContribution], 
                              level: ExplanationLevel) -> str:
@@ -543,7 +545,7 @@ class AIExplainabilityService(BaseService):
                           consistency_score * 0.4 + 
                           importance_score * 0.3)
         
-        return max(0, min(1, confidence_score))
+        return max(0, min(1, confidence_score)) if math.isfinite(confidence_score) else 0.0  # NaN贡献不冒充满分置信
     
     def _calculate_category_consistency(self, contributions: List[FactorContribution]) -> float:
         """计算类别一致性"""
@@ -644,10 +646,10 @@ class AIExplainabilityService(BaseService):
             """
             
             with self._database_service.get_connection("analytics_duckdb") as conn:
-                rows = conn.execute(sql, (stock_code, selection_date)).fetchall()
+                rows = conn.execute(sql, (stock_code, selection_date))  # list[dict]
                 
                 if rows:
-                    return rows[0][0]
+                    return rows[0]['id'] if isinstance(rows[0], dict) else rows[0][0]
             
             # 如果没有找到匹配的记录，创建一条新的记录
             logger.info(f"为股票 {stock_code} 创建新的选股结果记录")
@@ -696,7 +698,7 @@ class AIExplainabilityService(BaseService):
             cutoff_date = datetime.now() - timedelta(days=days)
             
             with self._database_service.get_connection("analytics_duckdb") as conn:
-                rows = conn.execute(sql, (f"{stock_code}_%", cutoff_date)).fetchall()
+                rows = conn.execute(sql, (f"{stock_code}_%", cutoff_date))
                 
             return [dict(row) for row in rows]
             
@@ -732,9 +734,9 @@ class AIExplainabilityService(BaseService):
     def _do_dispose(self) -> None:
         """清理资源"""
         try:
-            logger.info("Disposing AI Explainability Service...")
-            # 清理缓存等资源
+            self._container = None; self._database_service = None; self._event_bus = None
             logger.info("AI Explainability Service disposed successfully")
             
         except Exception as e:
             logger.error(f"Error disposing AI Explainability Service: {e}")
+            raise  # 释放失败上抛,基类不置终态可重试

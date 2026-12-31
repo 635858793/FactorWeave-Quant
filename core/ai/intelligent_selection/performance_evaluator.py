@@ -5,6 +5,7 @@
 """
 
 import numpy as np
+import math
 import pandas as pd
 from datetime import datetime, timedelta
 from typing import Dict, Any, List, Optional, Union
@@ -19,12 +20,12 @@ from core.database.unified_sqlite_access import UnifiedSQLiteAccess
 @dataclass
 class ModelMetrics:
     """模型指标"""
-    accuracy: float
-    precision: float
-    recall: float
-    f1_score: float
-    mape: float  # Mean Absolute Percentage Error
-    sharpe_ratio: float
+    accuracy: Optional[float] = None  # 未测为None,不填0冒充实测
+    precision: Optional[float] = None
+    recall: Optional[float] = None
+    f1_score: Optional[float] = None
+    mape: Optional[float] = None  # Mean Absolute Percentage Error
+    sharpe_ratio: Optional[float] = None
     timestamp: datetime = field(default_factory=datetime.now)
 
 
@@ -34,10 +35,10 @@ class ModelPerformance:
     model_type: str
     metrics: ModelMetrics
     composite_score: float
-    reliability_score: float
-    sample_size: int
-    evaluation_timestamp: datetime
-    assessed: bool = True
+    reliability_score: Optional[float] = None  # 未测为None
+    sample_size: int = 0
+    evaluation_timestamp: datetime = field(default_factory=datetime.now)
+    assessed: bool = False  # 零证据不得默认已评估
     
     def to_dict(self) -> Dict[str, Any]:
         """转换为字典格式"""
@@ -47,7 +48,8 @@ class ModelPerformance:
             'composite_score': self.composite_score,
             'reliability_score': self.reliability_score,
             'sample_size': self.sample_size,
-            'evaluation_timestamp': self.evaluation_timestamp.isoformat()
+            'evaluation_timestamp': self.evaluation_timestamp.isoformat(),
+            'assessed': self.assessed
         }
 
 
@@ -59,7 +61,7 @@ class AccuracyCalculator:
         """计算准确率"""
         try:
             if len(predictions) != len(actuals) or len(predictions) == 0:
-                return 0.0
+                return None  # 无样本未评估,不报0准确率
             
             correct = 0
             total = len(predictions)
@@ -100,8 +102,10 @@ def _direction_counts(predictions, actuals):
     """方向分类计数: 正类=实际上涨, 预测正类=预测上涨。"""
     tp = fp = fn = 0
     for i in range(1, min(len(predictions), len(actuals))):
-        pred_up = predictions[i].get('value', 0) > predictions[i-1].get('value', 0)
-        act_up = actuals[i].get('value', 0) > actuals[i-1].get('value', 0)
+        _vals=[predictions[i].get('value'),predictions[i-1].get('value'),actuals[i].get('value'),actuals[i-1].get('value')]
+        if any(isinstance(v,bool) or not isinstance(v,(int,float)) or not math.isfinite(v) for v in _vals): continue
+        pred_up = _vals[0] > _vals[1]
+        act_up = _vals[2] > _vals[3]
         if pred_up and act_up: tp += 1
         elif pred_up and not act_up: fp += 1
         elif act_up and not pred_up: fn += 1
@@ -112,14 +116,14 @@ class PrecisionCalculator:
     """方向精确率 TP/(TP+FP) (此前 1-平均误差冒充)"""
     def calculate(self, predictions, actuals) -> float:
         tp, fp, _ = _direction_counts(predictions, actuals)
-        return tp / (tp + fp) if (tp + fp) else 0.0
+        return tp / (tp + fp) if (tp + fp) else None
 
 
 class RecallCalculator:
     """方向召回率 TP/(TP+FN) (此前样本数/100 冒充)"""
     def calculate(self, predictions, actuals) -> float:
         tp, _, fn = _direction_counts(predictions, actuals)
-        return tp / (tp + fn) if (tp + fn) else 0.0
+        return tp / (tp + fn) if (tp + fn) else None
 
 
 class F1ScoreCalculator:
@@ -135,8 +139,8 @@ class F1ScoreCalculator:
             precision = precision_calc.calculate(predictions, actuals)
             recall = recall_calc.calculate(predictions, actuals)
             
-            if precision + recall == 0:
-                return 0.0
+            if precision is None or recall is None or precision + recall == 0:
+                return None
             
             f1_score = 2 * (precision * recall) / (precision + recall)
             return f1_score
@@ -154,7 +158,7 @@ class MAPECalculator:
         """计算MAPE"""
         try:
             if len(predictions) != len(actuals) or len(predictions) == 0:
-                return 1.0  # 返回最差情况
+                return None  # 无样本未评估
             
             mape_sum = 0.0
             valid_count = 0
@@ -169,14 +173,14 @@ class MAPECalculator:
                     valid_count += 1
             
             if valid_count == 0:
-                return 1.0
+                return None
             
             mape = mape_sum / valid_count
             return mape
             
         except Exception as e:
             logger.error(f"MAPE计算失败: {e}")
-            return 1.0
+            return None
 
 
 class SharpeRatioCalculator:
@@ -187,7 +191,7 @@ class SharpeRatioCalculator:
         """计算夏普比率"""
         try:
             if len(predictions) < 2 or len(predictions) != len(actuals):
-                return 0.0
+                return None
             
             # 计算收益率
             returns = []
@@ -207,14 +211,14 @@ class SharpeRatioCalculator:
                     returns.append((1 if pred_return > 0 else -1 if pred_return < 0 else 0) * actual_return)
             
             if not returns:
-                return 0.0
+                return None
             
             # 假设无风险收益率为0
             mean_return = np.mean(returns)
             std_return = np.std(returns)
             
-            if std_return == 0:
-                return 0.0
+            if std_return == 0 or not np.isfinite(std_return):
+                return None
             
             sharpe_ratio = mean_return / std_return
             return sharpe_ratio  # 单期口径, 不钳制不年化冒充
@@ -251,13 +255,14 @@ class PerformanceDatabase:
                         model_type TEXT NOT NULL,
                         metrics TEXT NOT NULL,
                         composite_score REAL NOT NULL,
-                        reliability_score REAL NOT NULL,
+                        reliability_score REAL,
                         sample_size INTEGER NOT NULL,
                         evaluation_timestamp TEXT NOT NULL,
                         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
                     )
                 ''')
-            
+                try: cursor.execute('ALTER TABLE model_performance ADD COLUMN assessed INTEGER DEFAULT 0')
+                except Exception: pass
         except Exception as e:
             logger.error(f"数据库初始化失败: {e}")
     
@@ -268,21 +273,24 @@ class PerformanceDatabase:
             with db.get_connection() as conn:
                 cursor = conn.cursor()
                 
+                _md=asdict(performance.metrics); _md['timestamp']=performance.metrics.timestamp.isoformat()
                 cursor.execute('''
                     INSERT INTO model_performance 
-                    (model_type, metrics, composite_score, reliability_score, sample_size, evaluation_timestamp)
-                    VALUES (?, ?, ?, ?, ?, ?)
+                    (model_type, metrics, composite_score, reliability_score, sample_size, evaluation_timestamp, assessed)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
                 ''', (
                     performance.model_type,
-                    json.dumps(asdict(performance.metrics), default=str),
+                    json.dumps(_md),
                     performance.composite_score,
                     performance.reliability_score,
                     performance.sample_size,
-                    performance.evaluation_timestamp.isoformat()
+                    performance.evaluation_timestamp.isoformat(),
+                    1 if performance.assessed else 0
                 ))
+            return True
             
         except Exception as e:
-            logger.error(f"保存性能数据失败: {e}")
+            logger.error(f"保存性能数据失败: {e}"); return False
     
     def get_performance_history(self, model_type: str, 
                                days: int = 30) -> List[ModelPerformance]:
@@ -293,31 +301,31 @@ class PerformanceDatabase:
                 cursor = conn.cursor()
                 
                 since_date = (datetime.now() - timedelta(days=days)).isoformat()
-                
+                until_date = (datetime.now() + timedelta(seconds=60)).isoformat()
                 cursor.execute('''
                     SELECT model_type, metrics, composite_score, reliability_score, 
-                           sample_size, evaluation_timestamp
+                           sample_size, evaluation_timestamp, assessed
                     FROM model_performance
-                    WHERE model_type = ? AND evaluation_timestamp >= ?
+                    WHERE model_type = ? AND evaluation_timestamp >= ? AND evaluation_timestamp <= ?
                     ORDER BY evaluation_timestamp DESC
-                ''', (model_type, since_date))
+                ''', (model_type, since_date, until_date))
                 
                 results = cursor.fetchall()
                 
-                performances = []
+                performances = []; self.last_history_dropped=0
                 for row in results:
-                    metrics_dict = json.loads(row[1])
-                    metrics = ModelMetrics(**metrics_dict)
-                    
-                    performance = ModelPerformance(
-                        model_type=row[0],
-                        metrics=metrics,
-                        composite_score=row[2],
-                        reliability_score=row[3],
-                        sample_size=row[4],
-                        evaluation_timestamp=datetime.fromisoformat(row[5])
-                    )
-                    performances.append(performance)
+                    try:
+                        metrics_dict = json.loads(row[1])
+                        if isinstance(metrics_dict.get('timestamp'),str): metrics_dict['timestamp']=datetime.fromisoformat(metrics_dict['timestamp'])
+                        metrics = ModelMetrics(**metrics_dict)
+                        performance = ModelPerformance(
+                            model_type=row[0], metrics=metrics, composite_score=row[2],
+                            reliability_score=row[3], sample_size=row[4],
+                            evaluation_timestamp=datetime.fromisoformat(row[5]),
+                            assessed=bool(row[6]) if len(row)>6 and row[6] is not None else False)
+                        performances.append(performance)
+                    except Exception as _e:
+                        self.last_history_dropped+=1; logger.warning(f"性能历史坏行隔离: {_e}")
                 
                 return performances
             
@@ -373,7 +381,7 @@ class ModelPerformanceEvaluator:
                     )
                 except Exception as e:
                     logger.warning(f"计算{metric_name}指标失败: {e}")
-                    metrics[metric_name] = 0.0
+                    metrics[metric_name] = None
             
             # 计算综合评分
             composite_score = self._calculate_composite_score(metrics)
@@ -387,17 +395,19 @@ class ModelPerformanceEvaluator:
                 composite_score=composite_score,
                 reliability_score=reliability,
                 sample_size=len(prediction_results),
-                evaluation_timestamp=datetime.now()
+                evaluation_timestamp=datetime.now(),
+                assessed=bool(self.last_metric_coverage) and len(prediction_results) >= 5
             )
             
-            # 保存性能数据
-            self.performance_db.save_performance(performance)
+            if not self.performance_db.save_performance(performance):
+                performance.assessed=False; self.last_save_error='save_failed'
+                logger.error('性能保存失败,结果标未评估不报完成')
             
             # 添加到缓存
             self._recent_evaluations.append(performance)
             
             logger.info(f"模型{model_type}性能评估完成: 综合评分={composite_score:.3f}, "
-                       f"可靠性={reliability:.3f}, 样本数={len(prediction_results)}")
+                       f"可靠性={reliability if reliability is None else round(reliability,3)}, 样本数={len(prediction_results)}")
             
             return performance
             
@@ -419,8 +429,12 @@ class ModelPerformanceEvaluator:
         score = 0.0
         total_weight = 0.0
         
+        self.last_metric_coverage=[]
         for metric_name, weight in weights.items():
-            if metric_name in metrics:
+            if isinstance(weight,bool) or not isinstance(weight,(int,float)) or not math.isfinite(weight) or weight<0:
+                raise ValueError(f'指标权重非法: {metric_name}={weight!r}')
+            if metric_name in metrics and isinstance(metrics[metric_name],(int,float)) and not isinstance(metrics[metric_name],bool) and math.isfinite(metrics[metric_name]):
+                self.last_metric_coverage.append(metric_name)
                 # 标准化指标值
                 normalized_value = self._normalize_metric(metric_name, metrics[metric_name])
                 score += normalized_value * weight
@@ -429,7 +443,9 @@ class ModelPerformanceEvaluator:
         return score / total_weight if total_weight > 0 else 0.0
     
     def _normalize_metric(self, metric_name: str, value: float) -> float:
-        """标准化指标值"""
+        """标准化指标值;非有限记0不钳满分"""
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+            return 0.0
         if metric_name == 'mape':
             # MAPE越小越好，所以需要反转
             return max(0, 1 - value)
@@ -445,7 +461,7 @@ class ModelPerformanceEvaluator:
         """误差一致性/稳定性评分（未校准，非概率可靠性）"""
         try:
             if len(predictions) < 5:
-                return 0.0  # 样本太少不编造
+                return None  # 样本太少未评估
             
             # 计算预测一致性
             consistency_score = self._calculate_consistency(predictions, actuals)
@@ -456,7 +472,7 @@ class ModelPerformanceEvaluator:
             # 综合评分
             reliability = (consistency_score * 0.6 + stability_score * 0.4)
             
-            return max(0, min(1, reliability))
+            return max(0, min(1, reliability)) if math.isfinite(reliability) else 0.0
             
         except Exception as e:
             logger.error(f"稳定性评分失败: {e}")
@@ -519,7 +535,7 @@ class ModelPerformanceEvaluator:
                 return 0.0  # 无证据不编造
             
             stability = np.mean(differences)
-            return max(0, min(1, stability))
+            return max(0, min(1, stability)) if math.isfinite(stability) else 0.0
             
         except Exception as e:
             logger.error(f"稳定性计算失败: {e}")
@@ -559,6 +575,17 @@ class ModelPerformanceEvaluator:
                     'message': '暂无性能数据'
                 }
             
+            # 逐行校验:NaN/超界/负样本剔除计数,不进摘要冒充可用
+            import math as _m
+            _valid = [p for p in history
+                      if isinstance(p.composite_score,(int,float)) and _m.isfinite(p.composite_score) and 0 <= p.composite_score <= 1
+                      and isinstance(p.reliability_score,(int,float)) and _m.isfinite(p.reliability_score) and 0 <= p.reliability_score <= 1
+                      and isinstance(p.sample_size,int) and not isinstance(p.sample_size,bool) and p.sample_size >= 0]
+            _dropped = len(history) - len(_valid)
+            history = _valid
+            if not history:
+                return {'model_type': model_type, 'available': False,
+                        'message': '性能记录全部非法已剔除', 'dropped_invalid': _dropped}
             # 计算统计信息
             scores = [p.composite_score for p in history]
             reliabilities = [p.reliability_score for p in history]
@@ -567,6 +594,7 @@ class ModelPerformanceEvaluator:
             summary = {
                 'model_type': model_type,
                 'available': True,
+                'dropped_invalid': _dropped,
                 'evaluation_count': len(history),
                 'composite_score': {
                     'current': scores[0] if scores else 0.0,

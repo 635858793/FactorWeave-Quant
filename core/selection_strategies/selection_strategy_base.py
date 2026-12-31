@@ -14,6 +14,10 @@ from dataclasses import dataclass, field
 from enum import Enum
 
 from loguru import logger
+import copy as _copy
+import math as _math
+import time as _time
+from core.cache_freshness import is_fresh_ts
 
 from core.fundamental_data.fundamental_data_base import FundamentalDataBase as FundamentalData
 from core.plugin_types import AssetType
@@ -48,7 +52,7 @@ class SelectionCriteria:
             "selection_date": self.selection_date.isoformat(),
             "max_assets": self.max_assets,
             "min_score": self.min_score,
-            "custom_params": self.custom_params
+            "custom_params": _copy.deepcopy(self.custom_params)
         }
 
 
@@ -68,9 +72,9 @@ class SelectionResult:
             "asset_type": self.asset_type.value,
             "strategy_type": self.strategy_type.value,
             "selection_date": self.selection_date.isoformat(),
-            "selected_assets": self.selected_assets,
-            "scores": self.scores,
-            "metadata": self.metadata
+            "selected_assets": list(self.selected_assets),
+            "scores": dict(self.scores),
+            "metadata": _copy.deepcopy(self.metadata)
         }
 
 
@@ -80,7 +84,8 @@ class SelectionStrategyBase(ABC):
     def __init__(self, asset_type: AssetType, strategy_type: StrategyType):
         self.asset_type = asset_type
         self.strategy_type = strategy_type
-        self._fundamental_data_cache: Dict[str, FundamentalData] = {}
+        self._fundamental_data_cache: Dict[str, Any] = {}  # symbol -> (data, cached_at)
+        self._fundamental_cache_ttl = 7 * 86400  # 基本面接收年龄门
 
     @abstractmethod
     def calculate_score(self, fundamental_data: FundamentalData) -> float:
@@ -129,7 +134,7 @@ class SelectionStrategyBase(ABC):
         Args:
             fundamental_data: 基本面数据
         """
-        self._fundamental_data_cache[fundamental_data.symbol] = fundamental_data
+        self._fundamental_data_cache[fundamental_data.symbol] = (_copy.deepcopy(fundamental_data), _time.time())
         logger.debug(f"缓存基本面数据: {fundamental_data.symbol}")
 
     def get_cached_fundamental_data(self, symbol: str) -> Optional[FundamentalData]:
@@ -141,7 +146,14 @@ class SelectionStrategyBase(ABC):
         Returns:
             Optional[FundamentalData]: 基本面数据，如果不存在则返回None
         """
-        return self._fundamental_data_cache.get(symbol)
+        _entry = self._fundamental_data_cache.get(symbol)
+        if not _entry:
+            return None
+        _data, _ts = _entry if isinstance(_entry, tuple) else (_entry, 0)
+        if not is_fresh_ts(_ts, self._fundamental_cache_ttl):
+            del self._fundamental_data_cache[symbol]
+            return None  # 陈旧/未来时间戳基本面不冒充新鲜
+        return _copy.deepcopy(_data)
 
     def clear_cache(self):
         """清空缓存"""
@@ -164,8 +176,12 @@ class SelectionStrategyBase(ABC):
         self.last_failed_scores = []
         for fundamental_data in fundamental_data_list:
             try:
+                if fundamental_data.symbol in scores:
+                    self.last_failed_scores.append(fundamental_data.symbol)
+                    logger.warning(f"重复symbol评分跳过: {fundamental_data.symbol}")
+                    continue
                 score = self.calculate_score(fundamental_data)
-                if score is None:
+                if score is None or isinstance(score, bool) or not isinstance(score, (int, float)) or not _math.isfinite(score):
                     self.last_failed_scores.append(fundamental_data.symbol)
                     continue
                 scores[fundamental_data.symbol] = score
@@ -191,10 +207,13 @@ class SelectionStrategyBase(ABC):
         Returns:
             Dict[str, float]: 过滤后的评分字典
         """
+        if isinstance(min_score, bool) or not isinstance(min_score, (int, float)) or not _math.isfinite(min_score):
+            return {}
         return {
             symbol: score
             for symbol, score in scores.items()
-            if score is not None and score >= min_score
+            if isinstance(score, (int, float)) and not isinstance(score, bool)
+            and _math.isfinite(score) and 0 <= score <= 100 and score >= min_score
         }
 
     def select_top_assets(
@@ -211,8 +230,11 @@ class SelectionStrategyBase(ABC):
         Returns:
             List[str]: 选中的资产列表
         """
+        if isinstance(max_assets, bool) or not isinstance(max_assets, int) or max_assets <= 0:
+            return []
         sorted_assets = sorted(
-            ((k, v) for k, v in scores.items() if v is not None),
+            ((k, v) for k, v in scores.items()
+             if isinstance(v, (int, float)) and not isinstance(v, bool) and _math.isfinite(v)),
             key=lambda x: x[1],
             reverse=True
         )

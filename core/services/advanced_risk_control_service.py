@@ -180,7 +180,7 @@ class AdvancedRiskControlService:
     async def start_monitoring(self):
         """启动异步风险监控"""
         try:
-            if self._monitoring_task is None:
+            if self._monitoring_task is None or self._monitoring_task.done():
                 self._stop_event.clear()
                 self._monitoring_task = asyncio.create_task(self._monitoring_loop())
                 logger.info("高级风险控制监控已启动")
@@ -260,6 +260,8 @@ class AdvancedRiskControlService:
             
             # 保存到历史数据
             self.risk_data_history.append(risk_data)
+            if len(self.risk_data_history) > 2000:
+                del self.risk_data_history[:-2000]
             
             # 清理过期数据
             cutoff_date = datetime.now() - timedelta(days=self.data_retention_days)
@@ -326,15 +328,18 @@ class AdvancedRiskControlService:
 
             # 计算收益率
             returns = np.diff(np.log(prices))
+            if len(returns) < 20:
+                logger.warning("收益样本不足20(%s),基础风险未评估", len(returns))
+                return {}
             
             # 计算VaR
             var_1d = np.percentile(returns, 5)
-            var_5d = np.percentile(returns, 5) * np.sqrt(5)
+            var_5d = var_1d * np.sqrt(5)
             var_10d = np.percentile(returns, 5) * np.sqrt(10)
             
             # 计算ES (Expected Shortfall)
             es_1d = returns[returns <= var_1d].mean()
-            es_5d = returns[returns <= var_5d].mean()
+            es_5d = es_1d * np.sqrt(5)  # 与var_5d同口径缩放(迭代109:此前拿1日收益与5日VaR比较)
             
             basic_metrics = {
                 'var_1d': var_1d,
@@ -357,6 +362,11 @@ class AdvancedRiskControlService:
                                              basic_metrics: Dict[str, float]) -> AdvancedRiskMetrics:
         """计算高级风险指标"""
         try:
+            # 截面报价 diff 是股价高低差不是收益: 与 basic 同口径拒绝评估
+            if market_data.get('prices_basis') != 'time_series':
+                logger.warning("价格序列非时序口径(%s),高级风险未评估",
+                               market_data.get('prices_basis'))
+                return AdvancedRiskMetrics()
             prices = market_data.get('prices', [])
             returns = np.diff(np.log(prices)) if len(prices) > 1 else [0]
             
@@ -436,7 +446,7 @@ class AdvancedRiskControlService:
             _fields = ('cvar','drawdown_risk','tail_risk','correlation_breakdown',
                        'liquidity_at_risk','volatility_forecast','herding_risk',
                        'sentiment_risk','entropic_risk','spectral_risk')
-            advanced_metrics.assessed = all(
+            advanced_metrics.assessed = len(returns) >= 20 and all(
                 isinstance(getattr(advanced_metrics, f, None), (int, float))
                 and math.isfinite(getattr(advanced_metrics, f)) for f in _fields)
             return advanced_metrics
@@ -551,7 +561,7 @@ class AdvancedRiskControlService:
                     for v in risk_values.values()):
                 return 1.0  # 未评估/NaN 按最高风险
             # 计算加权风险评分
-            total_score = sum(weights[key] * min(risk_values[key], 1.0)
+            total_score = sum(weights[key] * min(max(risk_values[key], 0.0), 1.0)
                             for key in weights.keys())
             
             return min(total_score, 1.0)
@@ -767,8 +777,10 @@ class AdvancedRiskControlService:
             
             _assessed = bool(getattr(latest_data['advanced_risk_metrics'], 'assessed', False))
             _age = (datetime.now() - latest_data['timestamp']).total_seconds()
+            _fresh = 0 <= _age <= max(300, getattr(self,'monitoring_interval',60)*5)
             assessment = {
-                'status': 'success' if _assessed else 'degraded',
+                'status': 'success' if (_assessed and _fresh) else 'degraded',
+                'fresh': _fresh,
                 'assessed': _assessed,
                 'data_age_seconds': _age,
                 'timestamp': latest_data['timestamp'].isoformat(),
@@ -839,11 +851,15 @@ class AdvancedRiskControlService:
             
             # 进行预测
             prediction = self.ml_models['risk_prediction'].predict(X_scaled)[0]
+            import math as _m
+            if not _m.isfinite(float(prediction)):
+                logger.error(f"ML风险预测非有限拒绝: {prediction!r}")
+                return None
             
             # 计算置信度
             train_score = self.model_performance.get('risk_prediction', {}).get('test_score')
             # 无实测test_score不补0.5冒充置信,未知记0
-            confidence = max(0.0, min(0.95, train_score)) if train_score is not None else 0.0
+            confidence = max(0.0, min(0.95, train_score)) if isinstance(train_score,(int,float)) and train_score==train_score and abs(train_score)!=float('inf') else 0.0  # NaN不钳满格
             
             # 获取特征重要性
             feature_importance = dict(zip(
@@ -895,15 +911,21 @@ class AdvancedRiskControlService:
             return []
     
     def update_alert_thresholds(self, new_thresholds: Dict[str, float]):
-        """更新告警阈值"""
+        """更新告警阈值(整批校验,NaN不得关告警)"""
         try:
+            if not isinstance(new_thresholds, dict):
+                raise ValueError('thresholds非dict')
+            _pending = {}
             for key, value in new_thresholds.items():
-                if key in self.alert_thresholds:
-                    self.alert_thresholds[key] = value
-                    logger.info(f"更新告警阈值 {key}: {value}")
-            
+                if key not in self.alert_thresholds:
+                    raise ValueError(f'未知阈值键: {key}')
+                if isinstance(value,bool) or not isinstance(value,(int,float)) or not math.isfinite(value) or value < 0:
+                    raise ValueError(f'阈值非法: {key}={value!r}')
+                _pending[key] = float(value)
+            self.alert_thresholds.update(_pending)
         except Exception as e:
-            logger.error(f"更新告警阈值失败: {e}")
+            logger.error(f"更新告警阈值失败(未应用): {e}")
+            raise
     
     def get_model_performance(self) -> Dict[str, Any]:
         """获取模型性能"""

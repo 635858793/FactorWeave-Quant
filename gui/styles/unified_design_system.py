@@ -358,7 +358,7 @@ class DesignTokens:
     
     def get_component_size_config(self, size: ComponentSize) -> Dict[str, Any]:
         """获取组件尺寸配置"""
-        return self.size_mappings.get(size, self.size_mappings[ComponentSize.MEDIUM])
+        return __import__("copy").deepcopy(self.size_mappings.get(size, self.size_mappings[ComponentSize.MEDIUM]))
     
     def get_semantic_color(self, semantic_type: str, variant: str = "500") -> str:
         """获取语义化颜色"""
@@ -733,8 +733,8 @@ class UnifiedDesignSystem:
             logger.error(f"应用样式失败: {e}")
     
     def get_design_tokens(self) -> DesignTokens:
-        """获取设计令牌"""
-        return self.design_tokens
+        """获取设计令牌(副本,外部改动不毒化全局主题)"""
+        return __import__('copy').deepcopy(self.design_tokens)
     
     def export_tokens(self, file_path: str):
         """导出设计令牌到JSON文件"""

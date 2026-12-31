@@ -112,6 +112,12 @@ class SmartDataCacheAdapter(LegacyCacheAdapter):
                 self._stats['hits'] += 1
             else:
                 self._stats['misses'] += 1
+                # 条目已过期/淘汰:分组表摘除幽灵键防长跑无界
+                for _g in list(self._strategy_groups):
+                    if key in self._strategy_groups[_g]:
+                        self._strategy_groups[_g].remove(key)
+                    if not self._strategy_groups[_g]:
+                        del self._strategy_groups[_g]
             
             return value
 
@@ -223,6 +229,12 @@ class StrategyCacheAdapter(LegacyCacheAdapter):
                 self._stats['hits'] += 1
             else:
                 self._stats['misses'] += 1
+                # 条目已过期/淘汰:分组表摘除幽灵键防长跑无界
+                for _g in list(self._strategy_groups):
+                    if key in self._strategy_groups[_g]:
+                        self._strategy_groups[_g].remove(key)
+                    if not self._strategy_groups[_g]:
+                        del self._strategy_groups[_g]
             
             return value
 
@@ -252,13 +264,21 @@ class StrategyCacheAdapter(LegacyCacheAdapter):
             
             if strategy_name:
                 if strategy_name not in self._strategy_groups:
+                    if len(self._strategy_groups) >= 512:
+                        self._strategy_groups.pop(next(iter(self._strategy_groups)))
                     self._strategy_groups[strategy_name] = []
                 if key not in self._strategy_groups[strategy_name]:
                     self._strategy_groups[strategy_name].append(key)
+                    del self._strategy_groups[strategy_name][:-1000]
 
     def delete(self, key: str) -> bool:
         """删除缓存值"""
         with self._lock:
+            for _g in list(self._strategy_groups):
+                if key in self._strategy_groups[_g]:
+                    self._strategy_groups[_g].remove(key)
+                if not self._strategy_groups[_g]:
+                    del self._strategy_groups[_g]
             return self._cache_service.delete(key, namespace=self._namespace)
 
     def clear(self) -> None:
@@ -427,7 +447,12 @@ class AsyncIOManagerAdapter:
         import hashlib
         from pathlib import Path
         
-        cache_key = hashlib.md5(f"{file_path}:{dataset_name}".encode(), usedforsecurity=False).hexdigest()
+        try:
+            _st = Path(file_path).stat()
+            _ident = f"{file_path}:{dataset_name}:{_st.st_mtime_ns}:{_st.st_size}"
+        except OSError:
+            _ident = f"{file_path}:{dataset_name}:missing"
+        cache_key = hashlib.md5(_ident.encode(), usedforsecurity=False).hexdigest()
         
         cached_data = self.get_cached_data(cache_key)
         if cached_data is not None:
@@ -475,7 +500,8 @@ class AsyncIOManagerAdapter:
                         del f[dataset_name]
                     f.create_dataset(dataset_name, data=data)
                 
-                cache_key = hashlib.md5(f"{file_path}:{dataset_name}".encode(), usedforsecurity=False).hexdigest()
+                _st = Path(file_path).stat()
+                cache_key = hashlib.md5(f"{file_path}:{dataset_name}:{_st.st_mtime_ns}:{_st.st_size}".encode(), usedforsecurity=False).hexdigest()
                 self.cache_data(cache_key, data, ttl=3600)
                 self._stats['writes'] += 1
                 

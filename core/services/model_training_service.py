@@ -252,23 +252,20 @@ class ModelTrainingService(BaseService):
         try:
             # 1. join 并清空训练线程 (daemon 线程, 短超时避免阻塞关闭)
             threads = getattr(self, '_training_threads', None)
+            _alive=[]
             if threads:
                 for task_id, thread in list(threads.items()):
-                    try:
-                        if thread is not None and thread.is_alive():
-                            thread.join(timeout=2.0)
-                    except Exception:
-                        pass
-                threads.clear()
+                    if thread is not None and thread.is_alive():
+                        thread.join(timeout=2.0)
+                    if thread is not None and thread.is_alive(): _alive.append(task_id)
+                    else: del threads[task_id]
+            if _alive: raise RuntimeError(f"训练线程未真停保留引用: {_alive}")
 
             # 2. 清空训练任务/模型版本/训练日志
             for attr in ('_training_tasks', '_model_versions', '_training_logs'):
                 target = getattr(self, attr, None)
                 if target is not None:
-                    try:
-                        target.clear()
-                    except Exception:
-                        pass
+                    target.clear()
 
             # 3. 解除引用
             self._service_container = None
@@ -279,6 +276,7 @@ class ModelTrainingService(BaseService):
 
         except Exception as e:
             logger.warning(f"ModelTrainingService _do_dispose 失败: {e}")
+            raise  # 释放失败上抛,基类不置终态可重试
 
     def _do_initialize(self) -> None:
         """执行具体的初始化逻辑"""
@@ -378,11 +376,9 @@ class ModelTrainingService(BaseService):
                     return json.load(f)
         except Exception as e:
             logger.warning(f"加载训练元数据失败({task_id}): {e}")
-        return {
-            'val_history': [],
-            'best_val_loss': None,
-            'best_epoch': None
-        }
+            return {'val_history': [], 'best_val_loss': None, 'best_epoch': None,
+                    'metadata_load_error': str(e)}
+        return {'val_history': [], 'best_val_loss': None, 'best_epoch': None}
 
     def _load_existing_versions(self) -> None:
         """加载现有的模型版本"""
@@ -466,8 +462,12 @@ class ModelTrainingService(BaseService):
             with self._task_lock:
                 self._training_tasks[task_id] = task_data
 
-            # 保存到数据库
-            self._save_task_to_database(task_data)
+            try:
+                self._save_task_to_database(task_data)
+            except Exception:
+                with self._task_lock:
+                    self._training_tasks.pop(task_id, None)
+                raise
 
             # 发布事件
             self._event_bus.publish("training.task.created", task_id=task_id, task_name=task_name)
@@ -480,8 +480,12 @@ class ModelTrainingService(BaseService):
             raise
 
     def _save_task_to_database(self, task_data: Dict[str, Any]) -> None:
-        """保存任务到数据库"""
+        """保存任务到数据库;无DB标persisted=False明示降级"""
         try:
+            if not self._database_service:
+                task_data['persisted'] = False
+                logger.warning('数据库服务未初始化,训练任务仅内存未落盘')
+                return
             if self._database_service:
                 with self._database_service.get_connection("strategy_sqlite") as conn:
                     cursor = conn.cursor()
@@ -521,7 +525,7 @@ class ModelTrainingService(BaseService):
             任务信息字典，如果不存在返回None
         """
         with self._task_lock:
-            return self._training_tasks.get(task_id)
+            import copy as _c; _t=self._training_tasks.get(task_id); return _c.deepcopy(_t) if _t is not None else None
 
     def get_all_tasks(self, status: Optional[str] = None) -> List[Dict[str, Any]]:
         """
@@ -534,7 +538,8 @@ class ModelTrainingService(BaseService):
             任务列表
         """
         with self._task_lock:
-            tasks = list(self._training_tasks.values())
+            import copy as _c
+            tasks = _c.deepcopy(list(self._training_tasks.values()))
             if status:
                 tasks = [t for t in tasks if t['status'] == status]
             return tasks
@@ -557,6 +562,7 @@ class ModelTrainingService(BaseService):
                     raise ValueError(f"任务不存在: {task_id}")
 
                 task = self._training_tasks[task_id]
+                _snapshot = dict(task)
                 _terminal = {TrainingTaskStatus.COMPLETED.value, TrainingTaskStatus.FAILED.value, TrainingTaskStatus.CANCELLED.value}
                 if task.get('status') in _terminal and status.value != task.get('status'):
                     logger.warning(f"终态不可覆盖: {task_id} {task.get('status')} -> {status.value} 已拒绝")
@@ -579,9 +585,11 @@ class ModelTrainingService(BaseService):
 
                 if status in [TrainingTaskStatus.COMPLETED, TrainingTaskStatus.FAILED, TrainingTaskStatus.CANCELLED]:
                     task['completed_at'] = datetime.now().isoformat()
-
-            # 更新数据库
-            self._save_task_to_database(task)
+                try:
+                    self._save_task_to_database(__import__('copy').deepcopy(task))
+                except Exception:
+                    task.clear(); task.update(_snapshot)
+                    raise
 
             # 发布事件
             self._event_bus.publish("training.task.status_changed",
@@ -648,8 +656,12 @@ class ModelTrainingService(BaseService):
 
                 self._model_versions[version_id] = version_data
 
-            # 保存到数据库
-            self._save_version_to_database(version_data)
+            try:
+                self._save_version_to_database(version_data)
+            except Exception:
+                with self._version_lock:
+                    self._model_versions.pop(version_id, None)
+                raise
 
             # 发布事件
             self._event_bus.publish("model.version.created",
@@ -664,8 +676,12 @@ class ModelTrainingService(BaseService):
             raise
 
     def _save_version_to_database(self, version_data: Dict[str, Any]) -> None:
-        """保存版本到数据库"""
+        """保存版本到数据库;无DB标persisted=False"""
         try:
+            if not self._database_service:
+                version_data['persisted'] = False
+                logger.warning('数据库服务未初始化,模型版本仅内存未落盘')
+                return
             if self._database_service:
                 with self._database_service.get_connection("strategy_sqlite") as conn:
                     cursor = conn.cursor()
@@ -704,7 +720,8 @@ class ModelTrainingService(BaseService):
             版本信息字典，如果不存在返回None
         """
         with self._version_lock:
-            return self._model_versions.get(version_id)
+            import copy as _c; _v = self._model_versions.get(version_id)
+            return _c.deepcopy(_v) if _v is not None else None
 
     def get_all_versions(self, model_type: Optional[str] = None) -> List[Dict[str, Any]]:
         """
@@ -717,7 +734,7 @@ class ModelTrainingService(BaseService):
             版本列表
         """
         with self._version_lock:
-            versions = list(self._model_versions.values())
+            import copy as _c; versions = [_c.deepcopy(v) for v in self._model_versions.values()]
             if model_type:
                 versions = [v for v in versions if v['model_type'] == model_type]
             return versions
@@ -737,10 +754,16 @@ class ModelTrainingService(BaseService):
                 # 先激活模型文件，失败则不改当前标记，避免标记与文件不一致
                 if not self._activate_model_file(version_id):
                     raise RuntimeError(f"模型文件激活失败，未切换当前版本: {version_id}")
+                _prev = {k: v.get('is_current') for k, v in self._model_versions.items()}
                 for v in self._model_versions.values():
                     v['is_current'] = False
                 self._model_versions[version_id]['is_current'] = True
-                self._update_version_current_flag(version_id, True)
+                try:
+                    self._update_version_current_flag(version_id, True)
+                except Exception:
+                    for k, val in _prev.items():
+                        self._model_versions[k]['is_current'] = val
+                    raise
 
             self._event_bus.publish("model.version.current_changed",
                                     version_id=version_id)
@@ -753,15 +776,17 @@ class ModelTrainingService(BaseService):
     def _update_version_current_flag(self, version_id: str, is_current: bool) -> None:
         """更新版本的当前标记"""
         try:
-            if self._database_service:
-                with self._database_service.get_connection("strategy_sqlite") as conn:
-                    cursor = conn.cursor()
-                    # 先取消所有版本的当前标记
-                    cursor.execute("UPDATE model_versions SET is_current = 0")
-                    # 设置指定版本为当前
-                    cursor.execute("UPDATE model_versions SET is_current = ? WHERE version_id = ?",
-                                   (1 if is_current else 0, version_id))
-                    conn.commit()
+            if not self._database_service:
+                raise RuntimeError("无DB服务,当前版本标记无法落盘(仅本次运行)")
+            with self._database_service.get_connection("strategy_sqlite") as conn:
+                cursor = conn.cursor()
+                cursor.execute("UPDATE model_versions SET is_current = 0")
+                cursor.execute("UPDATE model_versions SET is_current = ? WHERE version_id = ?",
+                               (1 if is_current else 0, version_id))
+                if cursor.rowcount == 0:
+                    conn.rollback()
+                    raise RuntimeError(f"版本行不存在,当前标记零行: {version_id}")
+                conn.commit()
         except Exception as e:
             logger.error(f"更新版本当前标记失败: {e}")
             raise
@@ -1067,7 +1092,9 @@ class ModelTrainingService(BaseService):
                             break
 
                     metadata['updated_at'] = datetime.now().isoformat()
-                    self._persist_training_metadata(task_id, metadata)
+                    if not self._persist_training_metadata(task_id, metadata):
+                        metadata['metadata_persisted'] = False
+                        self.log_training_event(task_id, "WARNING", "训练元数据落盘失败,重启可能丢失best_epoch")
 
             if self._should_stop_training(task_id):
                 self.update_task_status(task_id, TrainingTaskStatus.CANCELLED)
@@ -1086,7 +1113,9 @@ class ModelTrainingService(BaseService):
             if best_val_loss < float('inf'):
                 task_metadata['best_val_loss'] = best_val_loss
                 task_metadata['best_epoch'] = best_epoch
-                self._persist_training_metadata(task_id, task_metadata)
+                if not self._persist_training_metadata(task_id, task_metadata):
+                    task_metadata['metadata_persisted'] = False
+                    self.log_training_event(task_id, "WARNING", "训练元数据终态落盘失败")
 
             metrics = self.evaluate_model(task_id, model, training_data, config)
             if not metrics or metrics.get('error') or metrics.get('validation_samples') == 0:
@@ -1352,7 +1381,7 @@ class ModelTrainingService(BaseService):
         -return (old code booked short profits). allow_short=True in
         config opts into margin/futures semantics explicitly."""
         raw = np.sign(np.asarray(predictions, dtype=np.float64))
-        if config.get('allow_short'):
+        if __import__('core.bool_parsing', fromlist=['strict_bool']).strict_bool(config.get('allow_short')):  # 字符串'false'不得启用做空
             return raw
         return np.where(raw > 0, 1.0, 0.0)
 
@@ -1419,7 +1448,7 @@ class ModelTrainingService(BaseService):
                 'cost_per_step': cost_per_step,
                 'entry_cost_pct': _entry,
                 'exit_cost_pct': _exit,
-                'allow_short': bool(config.get('allow_short')),
+                'allow_short': __import__('core.bool_parsing', fromlist=['strict_bool']).strict_bool(config.get('allow_short')),
                 # 单位仓位口径无名义金额,最低佣金无法计入,明示
                 'min_commission_applied': False,
                 'non_overlapping_horizon': horizon,
@@ -2052,8 +2081,11 @@ class ModelTrainingService(BaseService):
         """
         try:
             # 生成模型文件名
+            import re as _re, uuid as _uuid
+            if not _re.fullmatch(r'[A-Za-z0-9_.-]+', str(model_type)) or not _re.fullmatch(r'[A-Za-z0-9_.-]+', str(task_id)) or '..' in str(model_type)+str(task_id):
+                raise ValueError('model_type/task_id非法防路径穿越')
             timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
-            model_filename = f"{model_type}_{task_id}_{timestamp}.pkl"
+            model_filename = f"{model_type}_{task_id}_{timestamp}_{_uuid.uuid4().hex[:8]}.pkl"
             model_path = self._model_storage_path / model_filename
 
             # 这里应该保存实际的模型
@@ -2066,13 +2098,15 @@ class ModelTrainingService(BaseService):
                 'saved_at': datetime.now().isoformat()
             }
 
-            with open(model_path, 'wb') as f:
+            _tmp_path=str(model_path)+'.tmp'
+            with open(_tmp_path, 'wb') as f:
                 pickle.dump({
                     'model': model,
                     'metadata': model_metadata
                 }, f)
 
             self.log_training_event(task_id, "INFO", f"模型已保存: {model_path}")
+            import os as _os; _os.replace(_tmp_path, model_path)
             return str(model_path)
 
         except Exception as e:

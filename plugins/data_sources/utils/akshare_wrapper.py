@@ -90,7 +90,7 @@ class AKShareWrapper:
         min_interval = self.min_delay
         
         if elapsed < min_interval:
-            wait_time = min_interval - elapsed + random.uniform(0, self.max_delay - self.min_delay)
+            wait_time = max(0.0, min(min_interval, min_interval - elapsed)) + random.uniform(0, max(0.0, self.max_delay - self.min_delay))
             logger.debug(f"频率限制: 等待{wait_time:.2f}秒")
             time.sleep(wait_time)
         

@@ -608,7 +608,9 @@ class ModernSystemMonitorTab(QWidget):
             # 更新指标卡片（只更新有变化的）
             for name, value in system_metrics.items():
                 if name in self.cards:
-                    # 检查值是否有显著变化（避免微小变化导致的频繁更新）
+                    if value is None:
+                        self.cards[name].update_value("--", "neutral")
+                        continue
                     current_text = self.cards[name].value_label.text()
                     new_text = f"{value:.1f}"
                     if current_text != new_text:
@@ -621,7 +623,7 @@ class ModernSystemMonitorTab(QWidget):
             chart_metrics = ["CPU使用率", "内存使用率", "磁盘使用率", "网络吞吐", "响应时间"]
             chart_updated = False
             for name, value in system_metrics.items():
-                if name in chart_metrics:
+                if name in chart_metrics and value is not None:
                     # 对响应时间进行标准化处理（转换为百分比显示）
                     if name == "响应时间":
                         normalized_value = min(value / 10, 100)  # 将ms转换为百分比显示
@@ -833,10 +835,10 @@ class ModernSystemMonitorTab(QWidget):
             if "风险预警数量" in self.cards:
                 if risk_alerts is None:
                     self.cards["风险预警数量"].update_value("--", "neutral")
-                    risk_alerts = []
-                alert_count = len(risk_alerts)
-                trend = "up" if alert_count > 5 else "down" if alert_count == 0 else "neutral"
-                self.cards["风险预警数量"].update_value(str(alert_count), trend)
+                else:
+                    alert_count = len(risk_alerts)
+                    trend = "up" if alert_count > 5 else "down" if alert_count == 0 else "neutral"
+                    self.cards["风险预警数量"].update_value(str(alert_count), trend)
 
             # 更新风险等级
             if "风险等级" in self.cards and risk_status:
@@ -867,9 +869,12 @@ class ModernSystemMonitorTab(QWidget):
             # 更新异常检测数
             if "异常检测数" in self.cards:
                 # 从预警中统计异常类型的数量
-                anomaly_count = sum(1 for alert in risk_alerts if 'anomaly' in alert.get('category', '').lower())
-                trend = "up" if anomaly_count > 3 else "neutral"
-                self.cards["异常检测数"].update_value(str(anomaly_count), trend)
+                if risk_alerts is None:
+                    self.cards["异常检测数"].update_value("--", "neutral")
+                else:
+                    anomaly_count = sum(1 for alert in risk_alerts if 'anomaly' in alert.get('category', '').lower())
+                    trend = "up" if anomaly_count > 3 else "neutral"
+                    self.cards["异常检测数"].update_value(str(anomaly_count), trend)
 
             # 更新风险分析延迟
             if "风险分析延迟" in self.cards:
@@ -931,8 +936,8 @@ class ModernSystemMonitorTab(QWidget):
 
             # 关闭线程池
             if hasattr(self, 'executor') and self.executor is not None:
-                self.executor.shutdown(wait=False)
-                logger.debug("线程池已关闭")
+                self.executor.shutdown(wait=False, cancel_futures=True)
+                logger.debug("线程池已请求关闭(在跑任务未确认)")
 
             # 清理性能监控器
             if hasattr(self, 'performance_monitor') and self.performance_monitor is not None:

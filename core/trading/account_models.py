@@ -13,6 +13,44 @@ from enum import Enum
 from decimal import Decimal
 
 from core.plugin_types import AssetType
+import math as _math
+import json as _json
+
+
+def _finite(v, name, minimum=None):
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or not _math.isfinite(v):
+        raise ValueError(f"{name}非有限数值: {v!r}")
+    if minimum is not None and v < minimum:
+        raise ValueError(f"{name}低于下限{minimum}: {v!r}")
+    return float(v)
+
+
+def _int_nonneg(v, name):
+    if isinstance(v, bool) or not isinstance(v, int) or v < 0:
+        raise ValueError(f"{name}须非负整数: {v!r}")
+    return v
+
+
+def _parse_metadata(v):
+    if v is None or v == "":
+        return {}
+    if isinstance(v, str):
+        v = _json.loads(v)
+    if not isinstance(v, dict):
+        raise ValueError("metadata须为dict")
+    return __import__('copy').deepcopy(v)
+
+
+def _not_future(dt, name):
+    if not isinstance(dt, datetime):
+        raise ValueError(f"{name}须datetime")
+    try:
+        age = (datetime.now(dt.tzinfo) if dt.tzinfo else datetime.now()) - dt
+    except Exception as e:
+        raise ValueError(f"{name}时区不兼容") from e
+    if age.total_seconds() < -60:
+        raise ValueError(f"{name}在未来: {dt}")
+    return dt
 
 
 class InstitutionType(Enum):
@@ -200,7 +238,7 @@ class Account:
             'risk_level': self.risk_level,
             'margin_ratio': self.margin_ratio,
             'maintenance_margin': self.maintenance_margin,
-            'metadata': self.metadata,
+            'metadata': __import__('copy').deepcopy(self.metadata or {}),
             'institution_name': self.institution_name,
             'institution_type': self.institution_type.value,
             'trading_interface_type': self.trading_interface_type.value,
@@ -270,14 +308,19 @@ class Account:
         """从字典创建"""
         # metadata is persisted as a JSON string in SQLite; restore
         # the dict type on load (round-trip fidelity).
-        _metadata = data.get('metadata', {})
-        if isinstance(_metadata, str):
-            try:
-                import json as _json
-                _parsed = _json.loads(_metadata) if _metadata else {}
-                _metadata = _parsed if isinstance(_parsed, dict) else {}
-            except (ValueError, TypeError):
-                _metadata = {}
+        _metadata = _parse_metadata(data.get('metadata'))
+        for _k in ('balance','available_balance','frozen_balance','market_value','total_assets','maintenance_margin'):
+            _finite(data[_k], _k, 0)
+        for _k in ('profit_loss','profit_loss_ratio'):
+            _finite(data[_k], _k)
+        _finite(data.get('margin_ratio', 0.0), 'margin_ratio', 0)
+        _not_future(datetime.fromisoformat(data['create_time']), 'create_time')
+        _not_future(datetime.fromisoformat(data['update_time']), 'update_time')
+        if not str(data.get('account_id') or '').strip():
+            raise ValueError('account_id缺失')
+        for _k in ('user_id', 'risk_level', 'trading_interface_type'):
+            if not str(data.get(_k) or '').strip():
+                raise ValueError(f'{_k}缺失,拒绝编造默认归属/风险/接口')
         return cls(
             account_id=data['account_id'],
             account_name=data['account_name'],
@@ -292,15 +335,15 @@ class Account:
             profit_loss_ratio=data['profit_loss_ratio'],
             create_time=datetime.fromisoformat(data['create_time']),
             update_time=datetime.fromisoformat(data['update_time']),
-            user_id=data.get('user_id', 'system'),
+            user_id=data['user_id'],
             trading_day=data.get('trading_day', ''),
-            risk_level=data.get('risk_level', 'normal'),
+            risk_level=data['risk_level'],
             margin_ratio=data.get('margin_ratio', 0.0),
             maintenance_margin=data.get('maintenance_margin', 0.0),
             metadata=_metadata,
             institution_name=data.get('institution_name', ''),
             institution_type=InstitutionType(data.get('institution_type', InstitutionType.BROKER.value)),
-            trading_interface_type=TradingInterfaceType(data.get('trading_interface_type', TradingInterfaceType.MOCK.value)),
+            trading_interface_type=TradingInterfaceType(data['trading_interface_type']),
             ctp_broker_id=data.get('ctp_broker_id', ''),
             ctp_investor_id=data.get('ctp_investor_id', ''),
             ctp_password=data.get('ctp_password', ''),
@@ -357,8 +400,8 @@ class Account:
             bybit_ws_url=data.get('bybit_ws_url', 'wss://stream.bybit.com'),
             miniqmt_account_id=data.get('miniqmt_account_id', ''),
             miniqmt_password=data.get('miniqmt_password', ''),
-            miniqmt_ip=data.get('miniqmt_ip', '127.0.0.1'),
-            miniqmt_port=data.get('miniqmt_port', 58610),
+            miniqmt_ip=data.get('miniqmt_ip', ''),  # 缺地址不编造本机端点,连接层诚实失败
+            miniqmt_port=data.get('miniqmt_port', 0),
             trading_interface=data.get('trading_interface', '')
         )
 
@@ -429,12 +472,29 @@ class Position:
             'open_time': self.open_time.isoformat(),
             'update_time': self.update_time.isoformat(),
             'commission': self.commission,
-            'metadata': self.metadata
+            'metadata': __import__('copy').deepcopy(self.metadata or {})
         }
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> 'Position':
         """从字典创建"""
+        _q = _int_nonneg(data['quantity'], 'quantity')
+        _aq = _int_nonneg(data['available_quantity'], 'available_quantity')
+        if _aq > _q:
+            raise ValueError('available_quantity超过quantity')
+        for _k in ('open_price','current_price','market_value','cost_price','cost_value'):
+            if _k not in data or data[_k] is None:
+                raise ValueError(f'{_k}缺失,拒绝编造0成本/市值')
+            _finite(data[_k], _k, 0)
+        _finite(data.get('commission', 0.0), 'commission', 0)
+        if _q > 0 and float(data['cost_price']) <= 0:
+            raise ValueError('有持仓但cost_price为0,盈亏不可信拒绝加载')
+        for _k in ('profit_loss','profit_loss_ratio'):
+            _finite(data[_k], _k)
+        _not_future(datetime.fromisoformat(data['open_time']), 'open_time')
+        _not_future(datetime.fromisoformat(data['update_time']), 'update_time')
+        if not str(data.get('account_id') or '').strip():
+            raise ValueError('account_id缺失')
         return cls(
             position_id=data['position_id'],
             account_id=data['account_id'],
@@ -454,7 +514,7 @@ class Position:
             open_time=datetime.fromisoformat(data['open_time']),
             update_time=datetime.fromisoformat(data['update_time']),
             commission=data.get('commission', 0.0),
-            metadata=data.get('metadata', {})
+            metadata=_parse_metadata(data.get('metadata'))
         )
 
 
@@ -476,11 +536,14 @@ class FundInfo:
     metadata: Dict[str, Any] = field(default_factory=dict)
 
     @property
-    def margin_ratio(self) -> float:
-        """保证金比例"""
+    def margin_ratio(self):
+        """保证金比例;资产非正且有保证金占用=未评估None不假零"""
+        import math as _m
+        if not (_m.isfinite(self.total_assets) and _m.isfinite(self.margin_used)):
+            return None
         if self.total_assets > 0:
             return self.margin_used / self.total_assets
-        return 0.0
+        return None if self.margin_used>0 else 0.0
 
     def to_dict(self) -> Dict[str, Any]:
         """转换为字典"""
@@ -497,12 +560,19 @@ class FundInfo:
             'margin_available': self.margin_available,
             'maintenance_margin': self.maintenance_margin,
             'update_time': self.update_time.isoformat(),
-            'metadata': self.metadata
+            'metadata': __import__('copy').deepcopy(self.metadata or {})
         }
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> 'FundInfo':
         """从字典创建"""
+        for _k in ('total_balance','available_balance','frozen_balance','market_value','total_assets','margin_used','margin_available','maintenance_margin'):
+            _finite(data[_k], _k, 0)
+        for _k in ('profit_loss','profit_loss_ratio'):
+            _finite(data[_k], _k)
+        _not_future(datetime.fromisoformat(data['update_time']), 'update_time')
+        if not str(data.get('account_id') or '').strip():
+            raise ValueError('account_id缺失')
         return cls(
             account_id=data['account_id'],
             total_balance=data['total_balance'],
@@ -516,7 +586,7 @@ class FundInfo:
             margin_available=data['margin_available'],
             maintenance_margin=data['maintenance_margin'],
             update_time=datetime.fromisoformat(data['update_time']),
-            metadata=data.get('metadata', {})
+            metadata=_parse_metadata(data.get('metadata'))
         )
 
 

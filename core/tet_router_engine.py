@@ -20,6 +20,7 @@ import random
 
 from loguru import logger
 from core.plugin_types import AssetType, DataType
+from core.cache_freshness import is_fresh_dt, is_fresh_age
 
 logger = logger.bind(module=__name__)
 
@@ -103,6 +104,10 @@ class TETRouterEngine:
         # 路由决策缓存
         self.routing_decision_cache: Dict[str, Dict[str, Any]] = {}
         self.cache_ttl = 300  # 缓存5分钟
+        self._health_version = 0
+        self._config_version = 0
+        self.last_routing_error = None
+        self.last_routing_degraded = False
 
         logger.info("TET路由引擎增强版初始化完成")
 
@@ -119,18 +124,19 @@ class TETRouterEngine:
         """
         try:
             with self._lock:
+                _re = plugin_id in self.registered_plugins
                 self.registered_plugins[plugin_id] = plugin
-
-                # 初始化插件健康状态
-                self.plugin_health[plugin_id] = {
-                    'status': 'unknown',  # 注册未探针,不假设健康
-                    'last_check': None,
-                    'error_count': 0,
-                    'total_requests': 0,
-                    'success_requests': 0,
-                    'avg_response_time': 0.0,
-                    'circuit_breaker_until': None
-                }
+                if _re:
+                    # 重注册保留健康/熔断,防熔断洗白复活;旧决策缓存逐出
+                    self.routing_decision_cache = {
+                        k: v for k, v in self.routing_decision_cache.items()
+                        if v.get('plugin_id') != plugin_id}
+                    self._health_version += 1
+                else:
+                    self.plugin_health[plugin_id] = {
+                        'status': 'unknown', 'last_check': None, 'error_count': 0,
+                        'total_requests': 0, 'success_requests': 0,
+                        'avg_response_time': 0.0, 'circuit_breaker_until': None}
 
                 logger.info(f"插件注册成功: {plugin_id}")
                 return True
@@ -138,6 +144,15 @@ class TETRouterEngine:
         except Exception as e:
             logger.error(f"插件注册失败 {plugin_id}: {e}")
             return False
+
+    def unregister_plugin(self, plugin_id: str) -> bool:
+        with self._lock:
+            _existed = self.registered_plugins.pop(plugin_id, None) is not None
+            self.routing_decision_cache = {
+                k: v for k, v in self.routing_decision_cache.items()
+                if v.get('plugin_id') != plugin_id}
+            self._health_version += 1
+            return _existed
 
     def select_optimal_plugin(self, available_plugins: List[str],
                               context, plugin_center) -> Optional[str]:
@@ -154,7 +169,13 @@ class TETRouterEngine:
         """
         if not available_plugins:
             return None
-
+        # 熔断插件一律过滤(含智能路由/单插件),全熔断明示降级返None不复活
+        _open = [p for p in available_plugins if self._is_circuit_breaker_open(p)]
+        available_plugins = [p for p in available_plugins if p not in _open]
+        if not available_plugins:
+            self.last_routing_degraded = True
+            self.last_routing_error = f'全部候选熔断中: {_open}'
+            return None
         if len(available_plugins) == 1:
             return available_plugins[0]
 
@@ -162,7 +183,7 @@ class TETRouterEngine:
             # 检查路由决策缓存
             cache_key = self._generate_cache_key(available_plugins, context)
             cached_decision = self._get_cached_decision(cache_key)
-            if cached_decision and not self._is_circuit_breaker_open(cached_decision):
+            if cached_decision and cached_decision in available_plugins and not self._is_circuit_breaker_open(cached_decision):
                 return cached_decision
             if cached_decision:
                 self.routing_decision_cache.pop(cache_key, None)
@@ -202,8 +223,10 @@ class TETRouterEngine:
 
         except Exception as e:
             logger.error(f"插件选择失败: {e}")
-            # 失败时返回第一个可用插件
-            return available_plugins[0]
+            self.last_routing_error = str(e)
+            self.last_routing_degraded = True
+            return next((p for p in available_plugins
+                         if not self._is_circuit_breaker_open(p)), None)
 
     def _select_strategy(self, context, available_plugins: List[str]) -> RoutingStrategy:
         """
@@ -239,9 +262,8 @@ class TETRouterEngine:
         for plugin_id in available_plugins:
             score = self._calculate_health_score(plugin_id, plugin_center)
 
-            # 考虑熔断器状态
             if self._is_circuit_breaker_open(plugin_id):
-                score *= 0.1  # 熔断状态下大幅降低分数
+                continue  # 熔断不参与选择,全熔断返None
 
             if score > best_score:
                 best_score = score
@@ -375,7 +397,8 @@ class TETRouterEngine:
             if _m.total_requests > 0:
                 score *= _m.success_requests / _m.total_requests
 
-        return max(0.0, min(1.0, score))  # 确保分数在0-1之间
+        import math as _m
+        return max(0.0, min(1.0, score)) if _m.isfinite(score) else 0.0  # NaN钳制恒1.0满分,非有限记0
 
     def _is_circuit_breaker_open(self, plugin_id: str) -> bool:
         """检查熔断器是否开启"""
@@ -411,6 +434,7 @@ class TETRouterEngine:
                     }
 
                 health = self.plugin_health[plugin_id]
+                self._health_version += 1
                 health['last_check'] = datetime.now()
                 health['total_requests'] += 1
                 _outcome = 1.0 if success else 0.0
@@ -426,7 +450,10 @@ class TETRouterEngine:
                 if success:
                     health['success_requests'] += 1
                     health['error_count'] = max(0, health['error_count'] - 1)
-                    health['status'] = 'healthy'
+                    _ema2 = health.get('ema_success_rate')
+                    health['status'] = ('healthy' if _ema2 is not None and _ema2 >= 0.8
+                                        and health['total_requests'] >= self.circuit_breaker_thresholds['min_requests']
+                                        else 'degraded')
                 else:
                     health['error_count'] += 1
                     health['status'] = 'degraded'
@@ -444,26 +471,33 @@ class TETRouterEngine:
             logger.error(f"更新插件健康状态失败 {plugin_id}: {e}")
 
     def _check_circuit_breaker(self, plugin_id: str, health: Dict[str, Any]) -> None:
-        """检查是否需要触发熔断器"""
+        """熔断触发/半开恢复:超时前单次成功不提前解除。"""
+        _until = health.get('circuit_breaker_until')
+        if _until and datetime.now() < _until:
+            health['status'] = 'circuit_breaker'
+            return
+        if _until:  # 已超时进入半开,需连续成功达标才恢复
+            if health.get('status') != 'half_open':
+                health['status'] = 'half_open'; health['half_open_success'] = 0
+            _ema = health.get('ema_success_rate')
+            if _ema is not None and _ema < 1.0 - self.circuit_breaker_thresholds['error_rate']:
+                health['half_open_success'] = health.get('half_open_success', 0) + 1
+            else:
+                health['half_open_success'] = 0
+            if health['half_open_success'] >= self.circuit_breaker_thresholds['half_open_requests']:
+                health['circuit_breaker_until'] = None
+                health['status'] = 'healthy'; health['half_open_success'] = 0
+            return
         total_requests = health['total_requests']
-        success_requests = health['success_requests']
-
         if total_requests >= self.circuit_breaker_thresholds['min_requests']:
             _ema = health.get('ema_success_rate')
             error_rate = (1.0 - _ema if _ema is not None
-                          else 1.0 - (success_requests / total_requests))
-
+                          else 1.0 - (health['success_requests'] / total_requests))
             if error_rate >= self.circuit_breaker_thresholds['error_rate']:
-                # 触发熔断器
-                timeout_seconds = self.circuit_breaker_thresholds['timeout_seconds']
-                health['circuit_breaker_until'] = datetime.now() + timedelta(seconds=timeout_seconds)
+                health['circuit_breaker_until'] = datetime.now() + timedelta(
+                    seconds=self.circuit_breaker_thresholds['timeout_seconds'])
                 health['status'] = 'circuit_breaker'
-
                 logger.warning(f"插件 {plugin_id} 触发熔断器，错误率: {error_rate:.2%}")
-            else:
-                # 恢复正常状态
-                health['circuit_breaker_until'] = None
-                health['status'] = 'healthy'
 
     def get_plugin_status(self, plugin_id: str) -> Dict[str, Any]:
         """
@@ -476,10 +510,16 @@ class TETRouterEngine:
             Dict[str, Any]: 插件状态信息
         """
         health = self.plugin_health.get(plugin_id, {})
-
+        _lc = health.get('last_check')
+        _age = (datetime.now() - _lc).total_seconds() if _lc else None
+        _status = health.get('status', 'unknown')
+        if _status == 'healthy' and (_age is None or not is_fresh_age(_age, 300)):
+            _status = 'stale'  # 旧healthy不冒充新鲜健康
         return {
             'plugin_id': plugin_id,
-            'status': health.get('status', 'unknown'),
+            'status': _status,
+            'raw_status': health.get('status', 'unknown'),
+            'health_age_seconds': _age,
             'is_registered': plugin_id in self.registered_plugins,
             'is_circuit_breaker_open': self._is_circuit_breaker_open(plugin_id),
             'health_score': self._calculate_health_score(plugin_id, None),
@@ -520,7 +560,7 @@ class TETRouterEngine:
             plugin_scores = {}
 
             for plugin_id in available_plugins:
-                score = self._calculate_intelligent_score(plugin_id, context, plugin_center)
+                score = self._calculate_intelligent_score(plugin_id, context, plugin_center, available_plugins)
                 plugin_scores[plugin_id] = score
 
             # 选择评分最高的插件
@@ -534,7 +574,7 @@ class TETRouterEngine:
 
         return None
 
-    def _calculate_intelligent_score(self, plugin_id: str, context, plugin_center) -> float:
+    def _calculate_intelligent_score(self, plugin_id: str, context, plugin_center, available_plugins=None) -> float:
         """
         计算插件的智能评分
 
@@ -558,7 +598,7 @@ class TETRouterEngine:
             score += performance_score * 0.25
 
             # 3. 负载均衡分数 (权重: 0.2)
-            load_balance_score = self._calculate_load_balance_score(plugin_id, available_plugins=[plugin_id])
+            load_balance_score = self._calculate_load_balance_score(plugin_id, available_plugins=available_plugins or [plugin_id])
             score += load_balance_score * 0.2
 
             # 4. 上下文匹配分数 (权重: 0.15)
@@ -615,7 +655,7 @@ class TETRouterEngine:
 
         # 负载越低分数越高
         if avg_load == 0:
-            return 1.0
+            return 0.5  # 全零负载各源相等,不给满分冒充均衡优势
 
         load_ratio = current_load / avg_load
         return max(0.0, 1.0 - load_ratio * 0.5)
@@ -625,7 +665,7 @@ class TETRouterEngine:
         if not (hasattr(plugin_center, 'plugin_capabilities')
                 and plugin_id in plugin_center.plugin_capabilities):
             return 0.0
-        score = 0.5
+        score = 0.0
 
         try:
             # 检查插件能力匹配
@@ -645,6 +685,10 @@ class TETRouterEngine:
                         score += 0.2
                     else:
                         score -= 0.3
+                _markets = getattr(capability, 'supported_markets', None)
+                _mkt = getattr(context, 'market', None)
+                if _markets and _mkt:
+                    score += 0.2 if _mkt in _markets else -0.3
 
             # 检查优先级匹配
             if hasattr(context, 'priority'):
@@ -692,18 +736,23 @@ class TETRouterEngine:
         return max(-0.2, min(0.2, adjustment))  # 限制调整范围
 
     def _generate_cache_key(self, available_plugins: List[str], context) -> str:
-        """生成路由决策缓存键"""
-        plugins_key = "_".join(sorted(available_plugins))
-        context_key = ""
-
-        if hasattr(context, 'asset_type'):
-            context_key += f"asset_{context.asset_type.value}_"
-        if hasattr(context, 'data_type'):
-            context_key += f"data_{context.data_type.value}_"
-        if hasattr(context, 'priority'):
-            context_key += f"priority_{context.priority}_"
-
-        return f"{plugins_key}_{context_key}"
+        """结构化哈希键:含健康/配置版本与质量/市场,健康变化不被旧决策短路。"""
+        import hashlib, json as _json
+        def _v(x):
+            return getattr(x, 'value', x)
+        payload = {
+            'plugins': sorted(available_plugins),
+            'asset': _v(getattr(context, 'asset_type', None)),
+            'data': _v(getattr(context, 'data_type', None)),
+            'priority': getattr(context, 'priority', None),
+            'quality': round(float(getattr(context, 'quality_requirement', 0) or 0), 2),
+            'market': getattr(context, 'market', None),
+            'health_version': self._health_version,
+            'config_version': self._config_version,
+            'intelligent': self.intelligent_routing_enabled,
+            'learning_rate': self.learning_rate,
+        }
+        return hashlib.sha256(_json.dumps(payload, sort_keys=True, default=str).encode()).hexdigest()
 
     def _get_cached_decision(self, cache_key: str) -> Optional[str]:
         """获取缓存的路由决策"""
@@ -712,7 +761,7 @@ class TETRouterEngine:
             cache_time = cached_data.get('timestamp', datetime.min)
 
             # 检查缓存是否过期
-            if (datetime.now() - cache_time).total_seconds() < self.cache_ttl:
+            if is_fresh_dt(cache_time, self.cache_ttl):
                 return cached_data.get('plugin_id')
             else:
                 # 清理过期缓存
@@ -870,11 +919,13 @@ class TETRouterEngine:
     def enable_intelligent_routing(self, enabled: bool = True) -> None:
         """启用/禁用智能路由"""
         self.intelligent_routing_enabled = enabled
+        self._config_version += 1
         logger.info(f"智能路由已{'启用' if enabled else '禁用'}")
 
     def enable_adaptive_weights(self, enabled: bool = True) -> None:
         """启用/禁用自适应权重调整"""
         self.adaptive_weights_enabled = enabled
+        self._config_version += 1
         logger.info(f"自适应权重调整已{'启用' if enabled else '禁用'}")
 
     def clear_performance_history(self, plugin_id: Optional[str] = None) -> None:

@@ -217,10 +217,9 @@ class SentimentAnalysisAgent(BaseService):
             
             # 更新指标
             response_time = time.time() - start_time
-            self._update_metrics(response_time, True)
-            
-            # 发布分析完成事件
-            self.event_bus.publish('bettafish.sentiment.analysis.completed',
+            _assessed=sentiment_score is not None
+            self._update_metrics(response_time, _assessed)
+            self.event_bus.publish('bettafish.sentiment.analysis.completed' if _assessed else 'bettafish.sentiment.analysis.failed',
                 stock_code=stock_code,
                 sentiment_score=sentiment_score,
                 confidence=None,
@@ -278,9 +277,11 @@ class SentimentAnalysisAgent(BaseService):
             
             if df.empty or len(df) < 5:
                 logger.warning(f"新闻情绪代理: {stock_code} 无法获取足够K线数据")
-                return {'articles_count': 0, 'sentiment_distribution': {'positive': 0.0, 'negative': 0.0, 'neutral': 0.0}, 'keywords': [], 'trending_score': 0.0}
+                return {'articles_count': None, 'assessed': False, 'sentiment_distribution': {'positive': 0.0, 'negative': 0.0, 'neutral': 0.0}, 'keywords': [], 'trending_score': None}
             
             close = df['close'].values.astype(np.float64)
+            if not np.isfinite(close).all() or not (close>0).all():
+                return {'articles_count': None, 'assessed': False, 'sentiment_distribution': {'positive': 0.0, 'negative': 0.0, 'neutral': 0.0}, 'keywords': [], 'trending_score': None}
             n = len(close)
             
             pct_5d = float((close[-1] - close[-5]) / close[-5]) if n >= 5 else 0.0
@@ -333,7 +334,7 @@ class SentimentAnalysisAgent(BaseService):
             }
         except Exception as e:
             logger.warning(f"新闻情绪代理获取失败 {stock_code}: {e}")
-            return {'articles_count': 0, 'sentiment_distribution': {'positive': 0.0, 'negative': 0.0, 'neutral': 0.0}, 'keywords': [], 'trending_score': 0.0, 'data_source': 'price_proxy'}
+            return {'articles_count': None, 'assessed': False, 'sentiment_distribution': {'positive': 0.0, 'negative': 0.0, 'neutral': 0.0}, 'keywords': [], 'trending_score': None, 'data_source': 'price_proxy'}
 
     async def _fetch_social_sentiment(self, stock_code: str) -> Dict[str, Any]:
         """获取社交媒体舆情数据 (成交量情绪代理)"""
@@ -343,10 +344,15 @@ class SentimentAnalysisAgent(BaseService):
             
             if df.empty or len(df) < 5:
                 logger.warning(f"社交媒体情绪代理: {stock_code} 无法获取足够K线数据")
-                return {'posts_count': 0, 'sentiment_distribution': {'positive': 0.0, 'negative': 0.0, 'neutral': 0.0}, 'keywords': [], 'trending_score': 0.0}
+                return {'posts_count': None, 'assessed': False, 'sentiment_distribution': {'positive': 0.0, 'negative': 0.0, 'neutral': 0.0}, 'keywords': [], 'trending_score': None}
             
             close = df['close'].values.astype(np.float64)
+            if not np.isfinite(close).all() or not (close>0).all():
+                return {'articles_count': None, 'assessed': False, 'sentiment_distribution': {'positive': 0.0, 'negative': 0.0, 'neutral': 0.0}, 'keywords': [], 'trending_score': None}
             volume = df['volume'].values.astype(np.float64)
+            if (not np.isfinite(volume).all() or not (volume >= 0).all()
+                    or float(volume[-min(20, len(volume)):].mean()) <= 0):
+                return {'posts_count': None, 'assessed': False, 'sentiment_distribution': {'positive': 0.0, 'negative': 0.0, 'neutral': 0.0}, 'keywords': [], 'trending_score': None}
             n = len(close)
             
             price_chg = np.diff(close[-min(10, n):])
@@ -399,7 +405,7 @@ class SentimentAnalysisAgent(BaseService):
             }
         except Exception as e:
             logger.warning(f"社交媒体情绪代理获取失败 {stock_code}: {e}")
-            return {'posts_count': 0, 'sentiment_distribution': {'positive': 0.0, 'negative': 0.0, 'neutral': 0.0}, 'keywords': [], 'trending_score': 0.0, 'data_source': 'price_proxy'}
+            return {'posts_count': None, 'assessed': False, 'sentiment_distribution': {'positive': 0.0, 'negative': 0.0, 'neutral': 0.0}, 'keywords': [], 'trending_score': None, 'data_source': 'price_proxy'}
 
     async def _fetch_forum_sentiment(self, stock_code: str) -> Dict[str, Any]:
         """获取财经论坛舆情数据 (波动率情绪代理)"""
@@ -409,9 +415,11 @@ class SentimentAnalysisAgent(BaseService):
             
             if df.empty or len(df) < 5:
                 logger.warning(f"论坛情绪代理: {stock_code} 无法获取足够K线数据")
-                return {'threads_count': 0, 'sentiment_distribution': {'positive': 0.0, 'negative': 0.0, 'neutral': 0.0}, 'keywords': [], 'trending_score': 0.0}
+                return {'threads_count': None, 'assessed': False, 'sentiment_distribution': {'positive': 0.0, 'negative': 0.0, 'neutral': 0.0}, 'keywords': [], 'trending_score': None}
             
             close = df['close'].values.astype(np.float64)
+            if not np.isfinite(close).all() or not (close>0).all():
+                return {'articles_count': None, 'assessed': False, 'sentiment_distribution': {'positive': 0.0, 'negative': 0.0, 'neutral': 0.0}, 'keywords': [], 'trending_score': None}
             high = df['high'].values.astype(np.float64)
             low = df['low'].values.astype(np.float64)
             n = len(close)
@@ -468,7 +476,7 @@ class SentimentAnalysisAgent(BaseService):
             }
         except Exception as e:
             logger.warning(f"论坛情绪代理获取失败 {stock_code}: {e}")
-            return {'threads_count': 0, 'sentiment_distribution': {'positive': 0.0, 'negative': 0.0, 'neutral': 0.0}, 'keywords': [], 'trending_score': 0.0, 'data_source': 'price_proxy'}
+            return {'threads_count': None, 'assessed': False, 'sentiment_distribution': {'positive': 0.0, 'negative': 0.0, 'neutral': 0.0}, 'keywords': [], 'trending_score': None, 'data_source': 'price_proxy'}
 
     async def _fetch_analyst_sentiment(self, stock_code: str) -> Dict[str, Any]:
         """获取分析师报告舆情数据 (均线排列情绪代理)"""
@@ -477,17 +485,18 @@ class SentimentAnalysisAgent(BaseService):
             df = provider.get_real_kdata(stock_code, freq='D', count=120)
             
             if df.empty or len(df) < 60:
-                logger.warning(f"分析师情绪代理: {stock_code} 无法获取足够K线数据，尝试较少数据")
-                df = provider.get_real_kdata(stock_code, freq='D', count=30)
-                if df.empty or len(df) < 20:
-                    return {'reports_count': 0, 'sentiment_distribution': {'positive': 0.0, 'negative': 0.0, 'neutral': 0.0}, 'keywords': [], 'trending_score': 0.0}
+                # MA60须真60根:不足拒绝评估,不拿全样本均值冒充MA60
+                logger.warning(f"分析师情绪代理: {stock_code} K线不足60根,拒绝评估")
+                return {'reports_count': None, 'assessed': False, 'sentiment_distribution': {'positive': 0.0, 'negative': 0.0, 'neutral': 0.0}, 'keywords': [], 'trending_score': None}
             
             close = df['close'].values.astype(np.float64)
+            if not np.isfinite(close).all() or not (close>0).all():
+                return {'articles_count': None, 'assessed': False, 'sentiment_distribution': {'positive': 0.0, 'negative': 0.0, 'neutral': 0.0}, 'keywords': [], 'trending_score': None}
             n = len(close)
             
             ma5 = float(close[-min(5, n):].mean())
             ma20 = float(close[-min(20, n):].mean())
-            ma60 = float(close[-min(60, n):].mean()) if n >= 60 else float(close.mean())
+            ma60 = float(close[-60:].mean())
             
             if ma5 > ma20 > ma60:
                 pos, neg, neu = 0.55, 0.15, 0.30
@@ -533,7 +542,7 @@ class SentimentAnalysisAgent(BaseService):
             }
         except Exception as e:
             logger.warning(f"分析师情绪代理获取失败 {stock_code}: {e}")
-            return {'reports_count': 0, 'sentiment_distribution': {'positive': 0.0, 'negative': 0.0, 'neutral': 0.0}, 'keywords': [], 'trending_score': 0.0, 'data_source': 'price_proxy'}
+            return {'reports_count': None, 'assessed': False, 'sentiment_distribution': {'positive': 0.0, 'negative': 0.0, 'neutral': 0.0}, 'keywords': [], 'trending_score': None, 'data_source': 'price_proxy'}
 
     async def _analyze_sentiment_trend(self, sentiment_data: Dict[str, Any],
                                      context: Dict[str, Any]) -> Dict[str, Any]:
@@ -542,16 +551,18 @@ class SentimentAnalysisAgent(BaseService):
             stock_code = sentiment_data.get('stock_code', context.get('stock_code', ''))
             if not stock_code:
                 logger.warning("舆情趋势分析: 未提供股票代码")
-                return {'direction': 'stable', 'momentum': 0.0, 'volatility': None, 'peak_activity': datetime.now(), 'trend_strength': 0.0}
+                return {'direction': 'unknown', 'momentum': None, 'volatility': None, 'peak_activity': None, 'trend_strength': None, 'assessed': False}
             
             provider = self._get_data_provider()
             df = provider.get_real_kdata(stock_code, freq='D', count=60)
             
             if df.empty or len(df) < 26:
                 logger.warning(f"舆情趋势分析: {stock_code} 无法获取足够K线数据")
-                return {'direction': 'stable', 'momentum': 0.0, 'volatility': None, 'peak_activity': datetime.now(), 'trend_strength': 0.0}
+                return {'direction': 'unknown', 'momentum': None, 'volatility': None, 'peak_activity': None, 'trend_strength': None, 'assessed': False}
             
             close = df['close'].values.astype(np.float64)
+            if not np.isfinite(close).all() or not (close>0).all():
+                return {'articles_count': None, 'assessed': False, 'sentiment_distribution': {'positive': 0.0, 'negative': 0.0, 'neutral': 0.0}, 'keywords': [], 'trending_score': None}
             
             macd_line, signal, histogram = self._compute_macd(close)
             
@@ -582,12 +593,12 @@ class SentimentAnalysisAgent(BaseService):
                 'direction': direction,
                 'momentum': momentum,
                 'volatility': volatility,
-                'peak_activity': datetime.now(),
+                'peak_activity': None,
                 'trend_strength': trend_strength
             }
         except Exception as e:
             logger.warning(f"舆情趋势分析失败: {e}")
-            return {'direction': 'stable', 'momentum': 0.0, 'volatility': None, 'peak_activity': datetime.now(), 'trend_strength': 0.0}
+            return {'direction': 'unknown', 'momentum': None, 'volatility': None, 'peak_activity': None, 'trend_strength': None, 'assessed': False}
 
     def _calculate_sentiment_score(self, sentiment_data: Dict[str, Any],
                                  trend_analysis: Dict[str, Any]) -> float:
@@ -738,14 +749,12 @@ class SentimentAnalysisAgent(BaseService):
                 risk_factors.append(f'数据源{source}连接异常')
         
         # 检查数据量
-        total_volume = 0
-        for source_data in sentiment_data.get('raw_data', {}).values():
-            if 'posts_count' in source_data:
-                total_volume += source_data['posts_count'] or 0
-            elif 'articles_count' in source_data:
-                total_volume += source_data['articles_count'] or 0
-        
-        if total_volume < 10:
+        _counts = [source_data[k] for source_data in sentiment_data.get('raw_data', {}).values()
+                   for k in ('posts_count','articles_count','threads_count','reports_count')
+                   if isinstance(source_data.get(k), (int, float))]
+        if not _counts:
+            risk_factors.append('舆情计数未知（价格代理无真实文章/帖子数），分析可靠性较低')
+        elif sum(_counts) < 10:
             risk_factors.append('舆情数据量较少，分析可靠性较低')
         
         # 检查趋势波动性

@@ -313,7 +313,7 @@ class DPIOptimizer:
 
     def get_current_config(self) -> Optional[DPIConfig]:
         """获取当前配置"""
-        return self.current_config
+        return __import__('copy').deepcopy(self.current_config)
 
 class TouchOptimizer:
     """触摸优化器"""
@@ -424,7 +424,7 @@ class IconScaler:
             scaled_size = int(base_size * self.scale_factor)
 
             # 检查缓存
-            cache_key = f"{id(icon)}_{scaled_size}"
+            cache_key = f"{icon.cacheKey() if hasattr(icon,'cacheKey') else id(icon)}_{scaled_size}"
             if cache_key in self.icon_cache:
                 return self.icon_cache[cache_key]
 
@@ -433,6 +433,7 @@ class IconScaler:
             scaled_icon = QIcon(pixmap)
 
             # 缓存结果
+            if len(self.icon_cache)>=256: self.icon_cache.pop(next(iter(self.icon_cache)),None)
             self.icon_cache[cache_key] = scaled_icon
 
             return scaled_icon
@@ -445,7 +446,7 @@ class IconScaler:
         """缩放像素图"""
         try:
             # 检查缓存
-            cache_key = (str(id(pixmap)), target_width, target_height)
+            cache_key = (str(pixmap.cacheKey() if hasattr(pixmap,'cacheKey') else id(pixmap)), target_width, target_height)
             if cache_key in self.pixmap_cache:
                 return self.pixmap_cache[cache_key]
 
@@ -457,6 +458,7 @@ class IconScaler:
             )
 
             # 缓存结果
+            if len(self.pixmap_cache)>=256: self.pixmap_cache.pop(next(iter(self.pixmap_cache)),None)
             self.pixmap_cache[cache_key] = scaled_pixmap
 
             return scaled_pixmap
@@ -481,7 +483,7 @@ class FontScaler:
         """缩放字体"""
         try:
             # 检查缓存
-            cache_key = f"{font.family()}_{font.pointSize()}_{self.scale_factor}"
+            cache_key = f"{font.family()}_{font.pointSize()}_{font.pixelSize()}_{font.weight()}_{font.italic()}_{font.bold()}_{self.scale_factor}"
             if cache_key in self.font_cache:
                 return self.font_cache[cache_key]
 
@@ -734,7 +736,7 @@ class DisplayOptimizationManager(QObject):
 
     def get_current_config(self) -> Optional[DPIConfig]:
         """获取当前配置"""
-        return self.current_config
+        return __import__('copy').deepcopy(self.current_config)
 
     def get_optimization_statistics(self) -> Dict[str, Any]:
         """获取优化统计信息"""

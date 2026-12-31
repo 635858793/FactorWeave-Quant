@@ -33,6 +33,14 @@ except ImportError:
 from core.services.bettafish_monitoring_service import BettaFishMonitoringService
 
 
+def _fmt_metric(v, fmt, suffix=''):
+    """缺失/非有限显--不假0(迭代102)。"""
+    import math as _m
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or not _m.isfinite(v):
+        return '--'
+    return format(v, fmt) + suffix
+
+
 class MultiAgentStatusPanel(QWidget):
     """
     多智能体状态监控面板
@@ -353,9 +361,11 @@ class MultiAgentStatusPanel(QWidget):
     def _update_agents_data(self):
         """更新Agent数据"""
         try:
+            _fresh = False
             if self._monitoring_service and hasattr(self._monitoring_service, 'get_agents_status'):
                 agents_data = self._monitoring_service.get_agents_status()
                 if agents_data:
+                    _fresh = True
                     # 替换而非update:下线Agent不永久保留;非Agent键不进分母
                     _meta = {k: agents_data[k] for k in
                              ('performance_history', 'resource_history', 'logs')
@@ -396,11 +406,16 @@ class MultiAgentStatusPanel(QWidget):
             # 检查Agent告警
             self._check_agent_alerts()
             
-            # 发出更新信号
-            self.agent_update.emit(self._agents_data)
-            
+            self._data_stale = not _fresh
+            self._last_refresh_error = None if _fresh else 'no_agents_data'
+            if not _fresh:
+                self._agents_data = {}
+            else:
+                self.agent_update.emit(self._agents_data)
         except Exception as e:
             logger.error(f"更新Agent数据失败: {e}")
+            self._agents_data = {}
+            self._data_stale = True; self._last_refresh_error = str(e)
 
     def _update_agent_status_table(self):
         """更新Agent状态表格"""
@@ -492,23 +507,23 @@ class MultiAgentStatusPanel(QWidget):
             self.agent_performance_table.setItem(row, 0, name_item)
             
             # 响应时间
-            response_time_item = QTableWidgetItem(f"{agent_data.get('response_time', 0):.2f}秒")
+            response_time_item = QTableWidgetItem(_fmt_metric(agent_data.get('response_time'), '.2f', '秒'))
             self.agent_performance_table.setItem(row, 1, response_time_item)
             
             # 吞吐量
-            throughput_item = QTableWidgetItem(f"{agent_data.get('throughput', 0):.1f}/秒")
+            throughput_item = QTableWidgetItem(_fmt_metric(agent_data.get('throughput'), '.1f', '/秒'))
             self.agent_performance_table.setItem(row, 2, throughput_item)
             
             # 成功率
-            success_rate_item = QTableWidgetItem(f"{agent_data.get('success_rate', 0):.2f}%")
+            success_rate_item = QTableWidgetItem(_fmt_metric(agent_data.get('success_rate'), '.2f', '%'))
             self.agent_performance_table.setItem(row, 3, success_rate_item)
             
             # 错误数
-            error_count_item = QTableWidgetItem(str(agent_data.get('error_count', 0)))
+            error_count_item = QTableWidgetItem(_fmt_metric(agent_data.get('error_count'), '.0f'))
             self.agent_performance_table.setItem(row, 4, error_count_item)
             
             # 评分
-            score_item = QTableWidgetItem(f"{agent_data.get('performance_score', 0):.1f}")
+            score_item = QTableWidgetItem(_fmt_metric(agent_data.get('performance_score'), '.1f'))
             self.agent_performance_table.setItem(row, 5, score_item)
             
             # 设置行高
@@ -528,23 +543,23 @@ class MultiAgentStatusPanel(QWidget):
             self.resource_usage_table.setItem(row, 0, name_item)
             
             # CPU使用率
-            cpu_item = QTableWidgetItem(f"{agent_data.get('cpu_usage', 0):.1f}%")
+            cpu_item = QTableWidgetItem(_fmt_metric(agent_data.get('cpu_usage'), '.1f', '%'))
             self.resource_usage_table.setItem(row, 1, cpu_item)
             
             # 内存使用
-            memory_item = QTableWidgetItem(f"{agent_data.get('memory_usage', 0):.1f}MB")
+            memory_item = QTableWidgetItem(_fmt_metric(agent_data.get('memory_usage'), '.1f', 'MB'))
             self.resource_usage_table.setItem(row, 2, memory_item)
             
             # 磁盘I/O
-            disk_io_item = QTableWidgetItem(f"{agent_data.get('disk_io', 0):.1f}MB/s")
+            disk_io_item = QTableWidgetItem(_fmt_metric(agent_data.get('disk_io'), '.1f', 'MB/s'))
             self.resource_usage_table.setItem(row, 3, disk_io_item)
             
             # 网络I/O
-            network_io_item = QTableWidgetItem(f"{agent_data.get('network_io', 0):.1f}MB/s")
+            network_io_item = QTableWidgetItem(_fmt_metric(agent_data.get('network_io'), '.1f', 'MB/s'))
             self.resource_usage_table.setItem(row, 4, network_io_item)
             
             # 负载指数
-            load_index_item = QTableWidgetItem(f"{agent_data.get('load_index', 0):.2f}")
+            load_index_item = QTableWidgetItem(_fmt_metric(agent_data.get('load_index'), '.2f'))
             self.resource_usage_table.setItem(row, 5, load_index_item)
             
             # 设置行高
@@ -630,32 +645,32 @@ class MultiAgentStatusPanel(QWidget):
         # 检查每个Agent的状态
         for agent_name, agent_data in self._agents_data.items():
             # 检查CPU使用率
-            cpu_usage = agent_data.get('cpu_usage', 0)
-            if cpu_usage > 80:
+            cpu_usage = agent_data.get('cpu_usage')
+            if isinstance(cpu_usage,(int,float)) and cpu_usage == cpu_usage and cpu_usage > 80:
                 self.agent_alert.emit(
                     "warning", 
                     f"{self._get_agent_display_name(agent_name)} CPU使用率过高: {cpu_usage:.1f}%"
                 )
             
             # 检查内存使用
-            memory_usage = agent_data.get('memory_usage', 0)
-            if memory_usage > 1024:
+            memory_usage = agent_data.get('memory_usage')
+            if isinstance(memory_usage,(int,float)) and memory_usage == memory_usage and memory_usage > 1024:
                 self.agent_alert.emit(
                     "warning", 
                     f"{self._get_agent_display_name(agent_name)} 内存使用过高: {memory_usage:.1f}MB"
                 )
             
             # 检查响应时间
-            response_time = agent_data.get('response_time', 0)
-            if response_time > 2.0:
+            response_time = agent_data.get('response_time')
+            if isinstance(response_time,(int,float)) and response_time == response_time and response_time > 2.0:
                 self.agent_alert.emit(
                     "warning", 
                     f"{self._get_agent_display_name(agent_name)} 响应时间过长: {response_time:.2f}秒"
                 )
             
             # 检查错误率
-            error_rate = agent_data.get('error_rate', 0)
-            if error_rate > 0.05:
+            error_rate = agent_data.get('error_rate')
+            if isinstance(error_rate,(int,float)) and error_rate == error_rate and error_rate > 0.05:
                 self.agent_alert.emit(
                     "warning", 
                     f"{self._get_agent_display_name(agent_name)} 错误率过高: {error_rate:.2f}%"

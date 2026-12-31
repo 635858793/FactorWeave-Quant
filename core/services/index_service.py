@@ -65,7 +65,7 @@ class IndexService(CacheableService, ConfigurableService):
                         self.set_to_cache(cache_key, index_list)
                     self._index_list = index_list
                     self.last_error = None; self.last_list_degraded = False
-                    return index_list
+                    return __import__('copy').deepcopy(index_list)
                 self.last_error = (df.attrs.get('error') if df is not None else None) or 'empty_index_list'
             else:
                 self.last_error = 'udm_unavailable'
@@ -126,9 +126,10 @@ class IndexService(CacheableService, ConfigurableService):
                     asset_type='index'
                 )
                 if df is not None and not df.empty:
-                    if not df.attrs.get('error') and not df.attrs.get('partial'):
+                    if not (df.attrs.get('error') or df.attrs.get('partial') or df.attrs.get('degraded') or df.attrs.get('is_degraded') or df.attrs.get('stale')):
                         self.set_to_cache(cache_key, df)
-                    self.last_error = None
+                    _a=df.attrs
+                    self.last_error = None if not (_a.get('partial') or _a.get('degraded') or _a.get('is_degraded') or _a.get('stale')) else 'degraded_kline'
                     return df
                 else:
                     self.last_error = (df.attrs.get('error') if df is not None else None) or 'empty_kline'

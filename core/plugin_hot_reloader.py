@@ -447,11 +447,13 @@ class PluginHotReloader:
         Returns:
             List[ReloadResult]: 重载历史记录
         """
-        return self._reload_history[-limit:]
+        return (__import__('copy').deepcopy(self._reload_history[-limit:])
+                if isinstance(limit, int) and not isinstance(limit, bool)
+                and limit > 0 else [])
     
     def get_status(self) -> ReloadStatus:
         """获取当前状态"""
-        return self._status
+        return __import__('copy').deepcopy(self._status)
     
     def clear_history(self):
         """清空重载历史"""

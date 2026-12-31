@@ -17,6 +17,7 @@ from core.data_source_data_models import StockInfo, KlineData, MarketData, Query
 from core.data_source_extensions import IDataSourcePlugin, PluginInfo, HealthCheckResult, ConnectionInfo
 from core.plugin_types import AssetType, DataType, PluginType
 from plugins.plugin_interface import PluginLifecycle  # 添加PluginLifecycle导入
+from core.cache_freshness import is_fresh_dt
 
 
 class YahooFinanceDataSourcePlugin(IDataSourcePlugin):
@@ -86,6 +87,11 @@ class YahooFinanceDataSourcePlugin(IDataSourcePlugin):
             # 合并配置
             merged = self._config.copy()
             merged.update(config or {})
+            from core.bool_parsing import strict_bool as _sb
+            merged['cache_enabled'] = _sb(merged.get('cache_enabled'), default=False)
+            _cd = merged.get('cache_duration')
+            if isinstance(_cd, bool) or not isinstance(_cd, (int, float)) or not (0 < _cd <= 86400):
+                merged['cache_duration'] = 300
             self.config = merged
             self._config = merged.copy()
 
@@ -105,8 +111,8 @@ class YahooFinanceDataSourcePlugin(IDataSourcePlugin):
             return False
 
     def cleanup(self) -> None:
-        """清理插件资源"""
-        pass
+        """清理插件资源: 终态清健康防假连接 (迭代112)"""
+        self.shutdown()
 
     def shutdown(self) -> None:
         """关闭插件，释放资源（新接口要求）"""
@@ -115,6 +121,25 @@ class YahooFinanceDataSourcePlugin(IDataSourcePlugin):
                 self.session.close()
         except Exception:
             pass
+        self.session = None; self.initialized = False
+        self._connected_ok = False; self._probe_ok_at = None
+        self.connection_time = None
+        try: self._cache.clear()
+        except Exception: pass
+
+
+    @staticmethod
+    def _payload_ok(response) -> bool:
+        """HTTP200不等于可用:同意页HTML/空result/error payload均判不可用。"""
+        try:
+            body = response.json()
+        except Exception:
+            return False
+        fin = body.get('finance') if isinstance(body, dict) else None
+        if not isinstance(fin, dict) or fin.get('error'):
+            return False
+        result = fin.get('result')
+        return bool(result)
 
     def health_check(self) -> HealthCheckResult:
         """健康检查"""
@@ -125,8 +150,10 @@ class YahooFinanceDataSourcePlugin(IDataSourcePlugin):
             _t0 = _time.perf_counter()
             response = requests.get(url, timeout=self.config.get('api_timeout', 30))
             _ms = (_time.perf_counter() - _t0) * 1000
-            if response.status_code == 200:
+            if response.status_code == 200 and self._payload_ok(response):
                 return HealthCheckResult(is_healthy=True, message="API访问正常", response_time=_ms, status_code=200)
+            elif response.status_code == 200:
+                return HealthCheckResult(is_healthy=False, message="API返回200但payload为空/错误(同意页或限流)", response_time=_ms, status_code=200)
             else:
                 return HealthCheckResult(is_healthy=False, message=f"API不可用: HTTP {response.status_code}", response_time=_ms, status_code=response.status_code)
         except Exception as e:
@@ -166,8 +193,9 @@ class YahooFinanceDataSourcePlugin(IDataSourcePlugin):
             cache_key = f"{symbol}_{data_type}_{start_date}_{end_date}_{str(params)}"  # 日期须入键防串缓存
             if self._config['cache_enabled'] and cache_key in self._cache:
                 cache_time, cached_data = self._cache[cache_key]
-                if (datetime.now() - cache_time).total_seconds() < self._config['cache_duration']:
-                    return cached_data.copy() if hasattr(cached_data, 'copy') else cached_data
+                if is_fresh_dt(cache_time, self._config['cache_duration']):
+                    return cached_data.copy() if hasattr(cached_data, 'copy') else __import__('copy').deepcopy(cached_data)
+                self._cache.pop(cache_key, None)
 
             # 位置区间必须转发, 不得静默忽略
             _p = dict(params)
@@ -191,8 +219,17 @@ class YahooFinanceDataSourcePlugin(IDataSourcePlugin):
                     self.last_error = f"Yahoo无数据: {symbol} ({data_type})"
                 _df = pd.DataFrame(); _df.attrs['error'] = self.last_error
                 return _df
-            if self._config['cache_enabled']:
-                self._cache[cache_key] = (datetime.now(), data.copy())
+            _at = getattr(data, 'attrs', {}) or {}
+            if self._config['cache_enabled'] and not (
+                    _at.get('partial') or _at.get('degraded') or _at.get('error')):
+                # 有界缓存:扫过期+条目上限,过期幽灵不永久留存
+                _now = datetime.now()
+                for _k in [k for k, (t, _v) in list(self._cache.items())
+                           if not is_fresh_dt(t, self._config['cache_duration'])]:
+                    self._cache.pop(_k, None)
+                self._cache[cache_key] = (_now, data.copy())
+                while len(self._cache) > 256:
+                    self._cache.pop(next(iter(self._cache)), None)
             self.last_error = None
             return data
 
@@ -335,26 +372,36 @@ class YahooFinanceDataSourcePlugin(IDataSourcePlugin):
             import yfinance as yf
             indices = ['SPY', 'QQQ', 'IWM', 'DIA']
             summary_data = []
+            failed = []
             for symbol in indices:
                 try:
                     ticker = yf.Ticker(symbol)
                     info = ticker.info
+                    if not info:
+                        failed.append(symbol)  # 空info不整行填0冒充行情
+                        continue
                     summary_data.append({
                         'symbol': symbol,
                         'name': info.get('shortName', info.get('longName', symbol)),
-                        'price': info.get('regularMarketPrice', 0),
-                        'change': info.get('regularMarketChange', 0),
-                        'change_percent': info.get('regularMarketChangePercent', 0),
-                        'volume': info.get('regularMarketVolume', 0),
-                        'market_cap': info.get('marketCap', 0)
+                        'price': info.get('regularMarketPrice'),
+                        'change': info.get('regularMarketChange'),
+                        'change_percent': info.get('regularMarketChangePercent'),
+                        'volume': info.get('regularMarketVolume'),
+                        'market_cap': info.get('marketCap')
                     })
                 except Exception as e:
+                    failed.append(symbol)
                     logger.warning(f"Yahoo Finance: 获取 {symbol} 市场摘要失败: {e}")
             if not summary_data:
                 self.has_real_data = False
-                return pd.DataFrame()
+                self.last_error = f"Yahoo市场摘要全失败: {failed}"
+                _df = pd.DataFrame(); _df.attrs['error'] = self.last_error
+                return _df
             data = pd.DataFrame(summary_data)
             data.set_index('symbol', inplace=True)
+            if failed:
+                data.attrs['partial'] = True
+                data.attrs['failed_symbols'] = failed
             self.has_real_data = True
             return data
         except Exception as e:
@@ -551,16 +598,19 @@ class YahooFinanceDataSourcePlugin(IDataSourcePlugin):
             response = self.session.get(test_url, timeout=self.config.get('api_timeout', 30))
             # R248: 原实现将 403(地域封锁)/429(限流)/451 误判为成功，
             # 选中此类数据源后所有数据请求必失败（R247"验证过浅"教训的 HTTP 变体）
-            if response.status_code == 200:
+            if response.status_code == 200 and self._payload_ok(response):
                 self.connection_time = datetime.now()
                 self.last_activity = datetime.now()
+                self._probe_ok_at = self.last_activity
                 self._connected_ok = True
                 logger.info(f"{self.__class__.__name__} 连接成功")
                 return True
             else:
+                self._connected_ok = False; self._probe_ok_at = None; self.connection_time = None
                 logger.warning(f"{self.__class__.__name__} 连接失败: HTTP {response.status_code}")
                 return False
         except Exception as e:
+            self._connected_ok = False; self._probe_ok_at = None; self.connection_time = None
             logger.error(f"连接失败: {e}")
             self.last_error = str(e)
             return False
@@ -581,7 +631,10 @@ class YahooFinanceDataSourcePlugin(IDataSourcePlugin):
 
     def is_connected(self) -> bool:
         """检查连接状态: 以真实connect成功为准, initialized不算连接"""
-        return bool(getattr(self, '_connected_ok', False) and self.session and self.connection_time)
+        if not (getattr(self, '_connected_ok', False) and self.session and self.connection_time):
+            return False
+        from core.cache_freshness import is_fresh_dt as _ifd
+        return _ifd(getattr(self, '_probe_ok_at', None), 300)
 
     def get_connection_info(self):
         """获取连接信息"""
@@ -602,19 +655,24 @@ class YahooFinanceDataSourcePlugin(IDataSourcePlugin):
         try:
             url = f"{self.base_url}/v1/finance/trending/{market or 'US'}"
             response = self.session.get(url, timeout=self.config.get('api_timeout', 30))
-            if response.status_code == 200:
+            if response.status_code == 200 and self._payload_ok(response):
                 data = response.json()
+                _quotes = (((data.get('finance') or {}).get('result') or [{}])[0].get('quotes')
+                           if isinstance(data,dict) else None) or data.get('quotes', [])
                 result = []
-                for item in data.get('quotes', []):
+                for item in _quotes:
                     result.append({
                         'symbol': item.get('symbol'),
                         'name': item.get('shortName', item.get('longName', '')),
                         'type': 'stock',
                         'market': market or 'US'
                     })
+                self.last_error = None
                 return result
+            self.last_error = f"Yahoo资产列表失败: HTTP {response.status_code}"
             return []
         except Exception as e:
+            self.last_error = str(e)
             logger.error(f"获取资产列表失败: {e}")
             return []
 
@@ -638,8 +696,14 @@ class YahooFinanceDataSourcePlugin(IDataSourcePlugin):
             df = df.reset_index().rename(columns={'index':'date','Date':'date','Datetime':'date','Open':'open','High':'high','Low':'low','Close':'close','Volume':'volume'})
             _cols = [c for c in ['date','open','high','low','close','volume'] if c in df.columns]
             df = df[_cols]
-            if count:
-                df = df.tail(int(count)).reset_index(drop=True)
+            if count is not None:
+                if isinstance(count,bool) or not isinstance(count,int) or not 1<=count<=100000:
+                    raise ValueError('count须1..100000整数')
+                df = df.tail(count).reset_index(drop=True)
+            _num = [c for c in ('open','high','low','close') if c in df.columns]
+            if _num and df[_num].isna().any().any():
+                self.last_error = f"Yahoo K线含NaN OHLC拒绝交付: {symbol}"
+                _df = pd.DataFrame(); _df.attrs['error'] = self.last_error; return _df
             self.last_error = None
             return df
         except Exception as e:
@@ -651,6 +715,7 @@ class YahooFinanceDataSourcePlugin(IDataSourcePlugin):
         """获取实时行情"""
         try:
             import yfinance as yf
+            symbols = list(dict.fromkeys(str(s) for s in (symbols or []) if s))[:500]
             result = []
             tickers = yf.Tickers(' '.join(symbols))
             for symbol in symbols:
@@ -659,13 +724,18 @@ class YahooFinanceDataSourcePlugin(IDataSourcePlugin):
                     if ticker:
                         info = ticker.info
                         _price = info.get('currentPrice') or info.get('regularMarketPrice')
+                        import math as _m
+                        if not (isinstance(_price,(int,float)) and not isinstance(_price,bool) and _m.isfinite(_price) and _price>0):
+                            _price = None  # NaN/Inf/非正不冒充现价 (迭代112)
                         result.append({
                             'symbol': symbol,
                             'price': float(_price) if _price else None,  # 缺价不以0冒充现价
                             'change': info.get('regularMarketChange'),
                             'change_pct': info.get('regularMarketChangePercent'),
                             'volume': info.get('volume'),
-                            'timestamp': datetime.now(),
+                            'timestamp': info.get('regularMarketTime'),
+                            'received_at': datetime.now(),
+                            'stale_unknown': info.get('regularMarketTime') is None,
                             'stale': not bool(_price),
                             'error': None if _price else 'Yahoo无现价',
                         })

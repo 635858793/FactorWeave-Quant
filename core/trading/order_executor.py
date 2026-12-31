@@ -4,6 +4,7 @@
 负责订单执行与接口对接
 """
 
+import math
 import os
 import threading
 from loguru import logger
@@ -47,6 +48,7 @@ class MockTradingInterface(TradingInterface):
         self._trading_engine = None
         self._account_manager = None
         self._fill_records: List[Dict[str, Any]] = []
+        self._mock_lock = threading.RLock()
 
         self._init_real_components()
 
@@ -81,7 +83,19 @@ class MockTradingInterface(TradingInterface):
         self._connected = False
 
     def submit_order(self, order: Order) -> ExecutionResult:
+        with self.__dict__.setdefault('_mock_lock', threading.RLock()):
+            return self._submit_order_locked(order)
+
+    def _submit_order_locked(self, order: Order) -> ExecutionResult:
         """提交订单（整合真实计算：滑点 + 手续费 + TradingEngine同步）"""
+        if (isinstance(order.order_quantity, bool) or not isinstance(order.order_quantity, int) or order.order_quantity <= 0
+                or isinstance(order.order_price, bool) or not isinstance(order.order_price, (int, float))
+                or not math.isfinite(order.order_price) or order.order_price <= 0
+                or (order.stop_price is not None and (isinstance(order.stop_price, bool) or not isinstance(order.stop_price, (int, float)) or not math.isfinite(order.stop_price) or order.stop_price <= 0))):
+            return ExecutionResult(order_id=order.order_id, status=ExecutionStatus.FAILED,
+                                   message="订单价格/数量无效,拒绝模拟成交", error_code="INVALID_ORDER")
+        if order.order_id in self._orders:
+            return ExecutionResult(order_id=order.order_id, status=ExecutionStatus.FAILED, message='同order_id已登记拒绝覆写', error_code='DUPLICATE_ORDER_ID')
         try:
             self._order_counter += 1
             exchange_order_id = f"SIM-EXC{self._order_counter:08d}"
@@ -147,7 +161,11 @@ class MockTradingInterface(TradingInterface):
                 except Exception as e:
                     logger.warning(f"MockTradingInterface: TradingEngine同步失败: {e}")
 
-            self._orders[order.order_id] = order
+            self._orders[order.order_id] = __import__('copy').deepcopy(order)  # 快照防外部改写状态
+            while len(self._orders) > 10000:
+                self._orders.pop(next(iter(self._orders)))
+            if len(self._fill_records) > 10000:
+                del self._fill_records[:-10000]
 
             logger.info(
                 f"MockTradingInterface: 订单提交 | {order.order_id} -> {exchange_order_id} | "
@@ -200,40 +218,39 @@ class MockTradingInterface(TradingInterface):
         except Exception as e:
             logger.debug(f"获取模拟交易滑点配置失败: {e}")
 
+        import math as _m
+        for _n,_v,_d in (('commission',commission_pct,0.0003),('slippage',slippage_pct,0.0001)):
+            if isinstance(_v,bool) or not isinstance(_v,(int,float)) or not _m.isfinite(_v) or not (0 <= _v < 1):
+                logger.error(f"模拟{_n}配置非法回退默认: {_v!r}")
+                if _n=='commission': commission_pct=_d
+                else: slippage_pct=_d
         return commission_pct, slippage_pct
 
     def get_fill_records(self) -> List[Dict[str, Any]]:
         """获取Mock交易成交记录（模拟TradingEngine日志）"""
-        return self._fill_records.copy()
+        import copy as _c; return _c.deepcopy(self._fill_records)
 
     def cancel_order(self, order_id: str) -> ExecutionResult:
         """取消订单（模拟）"""
         try:
-            if order_id in self._orders:
+            with self._mock_lock:
+                if order_id not in self._orders:
+                    return ExecutionResult(order_id=order_id, status=ExecutionStatus.FAILED,
+                                           message="订单不存在", error_code="ORDER_NOT_FOUND")
+                if self._orders[order_id].is_completed:
+                    return ExecutionResult(order_id=order_id, status=ExecutionStatus.FAILED,
+                                           message="订单已终态,不可撤单", error_code="ORDER_TERMINAL")
+                from core.trading.order_models import OrderStatus as _OS
+                self._orders[order_id].order_status = _OS.CANCELLED
                 logger.info(f"模拟取消订单: {order_id}")
                 return ExecutionResult(
-                    order_id=order_id,
-                    status=ExecutionStatus.SIMULATED,
-                    message="模拟撤单（未真实下单/撤单）",
-                    simulated=True,
-                    details={'operation': 'cancel', 'simulated': True},
-                )
-            else:
-                return ExecutionResult(
-                    order_id=order_id,
-                    status=ExecutionStatus.FAILED,
-                    message="订单不存在",
-                    error_code="ORDER_NOT_FOUND"
-                )
-
+                    order_id=order_id, status=ExecutionStatus.SIMULATED,
+                    message="模拟撤单（未真实下单/撤单）", simulated=True,
+                    details={'operation': 'cancel', 'simulated': True})
         except Exception as e:
             logger.error(f"模拟取消订单失败: {e}")
-            return ExecutionResult(
-                order_id=order_id,
-                status=ExecutionStatus.FAILED,
-                message=f"订单取消失败: {str(e)}",
-                error_code="CANCEL_FAILED"
-            )
+            return ExecutionResult(order_id=order_id, status=ExecutionStatus.FAILED,
+                                   message=f"订单取消失败: {e}", error_code="CANCEL_FAILED")
 
     def query_order_status(self, order_id: str) -> ExecutionResult:
         """查询订单状态（模拟）"""
@@ -271,16 +288,20 @@ class MockTradingInterface(TradingInterface):
         try:
             from core.trading.account_models import FundInfo
 
+            if not account_id:
+                return None  # 空账户不回落default串号
             if self._account_manager:
-                account = self._account_manager.get_account(account_id or 'default')
+                account = self._account_manager.get_account(account_id)
+                if not account:
+                    return None  # 不存在账户不编造100万资金
                 if account:
-                    fund_info = self._account_manager.get_fund_info(account_id or 'default')
+                    fund_info = self._account_manager.get_fund_info(account_id)
                     if fund_info:
                         logger.info(f"MockTradingInterface: 使用真实AccountManager查询资金: {account_id}")
                         return fund_info
                     logger.info(f"MockTradingInterface: 使用真实AccountManager查询资金（从Account构建）: {account_id}")
                     return FundInfo(
-                        account_id=account_id or 'default',
+                        account_id=account_id,
                         total_balance=account.balance + account.frozen_balance,
                         available_balance=account.available_balance,
                         frozen_balance=account.frozen_balance,
@@ -317,8 +338,12 @@ class MockTradingInterface(TradingInterface):
     def query_positions(self, account_id: str):
         """查询账户持仓信息（整合真实AccountManager）"""
         try:
+            if not account_id:
+                return None  # 空账户不回落default串号
             if self._account_manager:
-                positions = self._account_manager.get_account_positions(account_id or 'default')
+                if not self._account_manager.get_account(account_id):
+                    return None  # 不存在账户不冒充空仓[]
+                positions = self._account_manager.get_account_positions(account_id)
                 logger.info(f"MockTradingInterface: 使用真实AccountManager查询持仓: {account_id}, 持仓数={len(positions)}")
                 return positions
 
@@ -346,6 +371,7 @@ class OrderExecutor:
         
         self._trading_interfaces: Dict[AssetType, TradingInterface] = {}
         self._account_interface_cache: Dict[str, TradingInterface] = {}
+        self._interface_bind_lock = threading.RLock()
 
         # R255-P0 模式闸门: 默认 paper, 绝不默认 live (真实资金安全铁律)
         self._trading_mode = 'paper'
@@ -363,12 +389,34 @@ class OrderExecutor:
         # 已处理成交键 (fill_id), 防重复 submit / 重复 fill 双记账。
         # 内存注册表 + 订单状态机 + 落盘 fills 查询三层 (重启后靠状态机
         # 与落盘 fill_id 兜底, 见 handle_order_fill)。
-        self._submitted_keys = set()
-        self._seen_fill_ids = set()
+        from collections import OrderedDict as _OD
+        self._submitted_keys = _OD()
+        self._seen_fill_ids = _OD()
+        import threading as _th0; self._submitted_keys_lock=_th0.Lock()
 
         self._initialize()
 
         logger.info("订单执行器初始化完成")
+
+    def _publish_safe(self, event_name, **kwargs):
+        """业务已提交后的通知发布:异常只记标记,不翻转成败防重试双下单。"""
+        try:
+            _bus = getattr(self, 'event_bus', None) or getattr(self, '_event_bus', None)
+            if _bus is None:
+                self.last_publish_error = f"{event_name}: no event bus"
+                return None
+            receipt = _bus.publish(event_name, **kwargs)
+            if isinstance(receipt, dict) and (receipt.get('errors') or receipt.get('published') is False):
+                self.last_publish_error = f"{event_name}: published={receipt.get('published')} errors={receipt.get('errors')} deduplicated={receipt.get('deduplicated')}"
+            elif receipt is False:
+                self.last_publish_error = f"{event_name}: publish_rejected"
+            else:
+                self.last_publish_error = None
+            return receipt
+        except Exception as e:
+            self.last_publish_error = f"{event_name}: {e}"
+            logger.error(f"事件发布失败(业务已提交不翻转): {event_name}: {e}")
+            return None
 
     def _initialize(self):
         """初始化"""
@@ -509,8 +557,20 @@ class OrderExecutor:
                 
                 if asset_type and asset_type in self._trading_interfaces:
                     trading_interface = self._trading_interfaces[asset_type]
-                    
-                    # 根据交易接口类型初始化账户信息
+                    _bound = getattr(trading_interface, 'bound_account_id', None)
+                    if _bound and _bound != account.account_id:
+                        logger.error(f"接口已绑定账户{_bound},拒绝覆写凭据串号:{account.account_id}")
+                        continue
+                    # 类型匹配确认后才绑定,防绑错接口后账户被拒
+                    _type_ok = (
+                        (account.trading_interface_type == TradingInterfaceType.XTP_PRO and isinstance(trading_interface, XTPProTradingInterface)) or
+                        (account.trading_interface_type == TradingInterfaceType.CTP and isinstance(trading_interface, CTPTradingInterface)) or
+                        (account.trading_interface_type == TradingInterfaceType.XTP and isinstance(trading_interface, XTPTradingInterface)))
+                    if not _type_ok:
+                        logger.error(f"账户接口类型与已装接口不匹配拒绝绑定: {account.account_id} {account.trading_interface_type}")
+                        continue
+                    trading_interface.bound_account_id = account.account_id
+
                     if account.trading_interface_type == TradingInterfaceType.XTP_PRO:
                         if isinstance(trading_interface, XTPProTradingInterface):
                             trading_interface.account_id = account.xtp_account_id
@@ -542,18 +602,29 @@ class OrderExecutor:
         except Exception as e:
             logger.error(f"加载账户信息到交易接口失败: {e}")
     def _get_asset_type_for_account(self, account):
-        """根据账户获取对应的资产类型"""
-        # 这里可以根据账户的股票代码前缀或其他信息判断资产类型
-        # 暂时默认返回STOCK_A
+        """根据账户元数据/接口类型推导资产类型,未知返None不硬编码STOCK_A"""
         from core.plugin_types import AssetType
-        return AssetType.STOCK_A
+        _meta = getattr(account, 'metadata', None) or {}
+        _raw = _meta.get('asset_type')
+        if _raw is not None:
+            try:
+                return _raw if isinstance(_raw, AssetType) else AssetType(str(_raw).lower())
+            except ValueError:
+                logger.error(f"账户资产类型未知拒绝猜测: {_raw!r}")
+                return None
+        _it = str(getattr(getattr(account, 'trading_interface_type', None), 'value',
+                          getattr(account, 'trading_interface_type', ''))).lower()
+        if 'ctp' in _it:
+            return AssetType.FUTURES
+        if 'xtp' in _it or 'miniqmt' in _it or 'qmt' in _it:
+            return AssetType.STOCK_A
+        return None
     
     def _setup_failover_mapping(self):
         """设置故障转移映射"""
         # 股票接口失败时，尝试使用模拟接口
-        self._interface_failover_map[AssetType.STOCK_A] = [AssetType.FUND]  # 备用接口
-        self._interface_failover_map[AssetType.STOCK_HK] = [AssetType.STOCK_A]  # 港股失败尝试A股接口
-        self._interface_failover_map[AssetType.STOCK_US] = [AssetType.STOCK_A]  # 美股失败尝试A股接口
+        # 跨资产故障转移会跨账户/跨市场报单,禁止;接口不可用如实返None
+        self._interface_failover_map.clear()
     
     def check_interface_health(self, asset_type: AssetType) -> Dict[str, Any]:
         """
@@ -574,16 +645,38 @@ class OrderExecutor:
         if not interface:
             health["connected"] = False
             health["last_error"] = "接口对象不存在"
-            return health
+            return dict(health)  # 副本防活引用改健康态
         
+        if self._interface_disconnected(interface):
+            health["connected"] = False
+            health["logged_in"] = False
+            health["last_error"] = "接口已断开/未登录(复查)"
+        elif health.get("connected") is False:
+            # 外部重连成功双向回写:须连接态明确为True,未知不翻假健康
+            def _explicit(n):
+                v = getattr(interface, n, None)
+                try: v = v() if callable(v) else v
+                except Exception: return False
+                return v is True
+            if any(_explicit(n) for n in ('is_connected','is_logged_in','_connected','_logged_in','connected')):
+                health["connected"] = True
+                health["last_error"] = None
         # 如果处于熔断状态，尝试恢复
         if health.get("circuit_breaker") and health.get("consecutive_failures", 0) >= self._max_retry_count:
             logger.warning(f"{asset_type.value} 接口处于熔断状态，尝试恢复连接")
             self._try_reconnect_interface(asset_type)
-        
+            if self._interface_disconnected(interface):
+                health["connected"] = False
+                health["logged_in"] = False
+
         from datetime import datetime
         health["last_health_check"] = datetime.now().isoformat()
-        return health
+        health["is_simulated"] = getattr(interface,'is_simulated',None)
+        health["is_real_broker"] = getattr(interface,'is_real_broker',None)
+        health["bound_account_id"] = getattr(interface,'bound_account_id',None)
+        _act=getattr(interface,'_last_activity_at',None)
+        health["last_activity_at"]=_act.isoformat() if hasattr(_act,'isoformat') else _act
+        return dict(health)  # 副本防活引用改健康态
     
     def _try_reconnect_interface(self, asset_type: AssetType):
         """
@@ -599,21 +692,27 @@ class OrderExecutor:
             logger.error(f"无法重新连接：{asset_type.value} 接口对象不存在")
             return
         
+        # 重连开始先清旧健康态:失败不得残留假健康放行
+        health["connected"] = False; health["logged_in"] = False
         try:
             logger.info(f"尝试重新连接 {asset_type.value} 交易接口...")
             health["retry_count"] += 1
-            
-            # 尝试重新连接和登录
-            if interface.connect():
+            if interface.connect() is True:
                 health["connected"] = True
-                if interface.login():
+                if interface.login() is True:
                     health["logged_in"] = True
                     health["consecutive_failures"] = 0
                     health["circuit_breaker"] = False
+                    health["last_error"] = None
                     logger.info(f"{asset_type.value} 接口重新连接成功")
                 else:
+                    health["logged_in"] = False
+                    health["last_error"] = "重新登录失败"
+                    health["consecutive_failures"] += 1
                     logger.warning(f"{asset_type.value} 接口重新登录失败")
             else:
+                health["connected"] = False; health["logged_in"] = False
+                health["last_error"] = "重新连接失败"
                 logger.error(f"{asset_type.value} 接口重新连接失败")
                 health["consecutive_failures"] += 1
                 
@@ -621,13 +720,14 @@ class OrderExecutor:
                 if health["consecutive_failures"] >= self._max_retry_count:
                     health["circuit_breaker"] = True
                     logger.error(f"{asset_type.value} 接口连续失败 {self._max_retry_count} 次，触发熔断")
-                    self.event_bus.publish('trading_interface_circuit_breaker',
+                    self._publish_safe('trading_interface_circuit_breaker',
                         asset_type=asset_type.value,
                         consecutive_failures=health["consecutive_failures"]
                     )
                     
         except Exception as e:
             logger.error(f"重新连接 {asset_type.value} 接口异常: {e}")
+            health["connected"] = False; health["logged_in"] = False
             health["last_error"] = str(e)
             health["consecutive_failures"] += 1
     def _get_trading_interface(self, asset_type: AssetType) -> TradingInterface:
@@ -701,10 +801,12 @@ class OrderExecutor:
                 if field_value is None:
                     return f"必要字段 {field_name} 为 None"
             # 验证数据类型和值
-            if not isinstance(order.order_price, (int, float)) or order.order_price <= 0:
+            if isinstance(order.order_price, bool) or not isinstance(order.order_price, (int, float)) or not math.isfinite(order.order_price) or order.order_price <= 0:
                 return f"订单价格无效: {order.order_price}"
-            if not isinstance(order.order_quantity, int) or order.order_quantity <= 0:
+            if isinstance(order.order_quantity, bool) or not isinstance(order.order_quantity, int) or order.order_quantity <= 0:
                 return f"订单数量无效: {order.order_quantity}"
+            if order.stop_price is not None and (isinstance(order.stop_price, bool) or not isinstance(order.stop_price, (int, float)) or not math.isfinite(order.stop_price) or order.stop_price <= 0):
+                return f"止损价格无效: {order.stop_price}"
             if not isinstance(order.stock_code, str) or len(order.stock_code) == 0:
                 return f"股票代码无效: {order.stock_code}"
             # 验证账号ID
@@ -745,12 +847,12 @@ class OrderExecutor:
                     logger.info(f"使用订单指定的账号: {account.account_id}")
                     return account
                 else:
-                    logger.warning(f"订单指定的账号不存在: {order.account_id}")
-                    logger.warning(f"订单详细信息: order_id={order.order_id}, stock_code={order.stock_code}")
+                    logger.error(f"订单显式指定账号不存在,拒绝串到策略默认账户: {order.account_id}")
+                    return None
             # 优先级2：策略级别
             if order.strategy_id and order.strategy_id != "default":
-                strategy = strategy_manager.get_strategy(order.strategy_id) if strategy_manager else None
-                if strategy and strategy.default_account_id:
+                strategy = strategy_manager.get_strategy(order.strategy_id, owner_id=getattr(order, 'user_id', None)) if strategy_manager else None
+                if strategy and getattr(strategy, 'enabled', False) and strategy.default_account_id:
                     account = account_manager.get_account(strategy.default_account_id)
                     if account:
                         logger.info(f"使用策略的默认账号: {account.account_id} (策略: {strategy.strategy_id})")
@@ -825,9 +927,14 @@ class OrderExecutor:
         except Exception as e:
             return False, 0, f"持仓数据不可用: {e}"
         want_short = side == 'cover'
+        _total = 0
         for pos in positions:
             if getattr(pos, 'stock_code', None) != order.stock_code:
                 continue
+            _pat = getattr(pos, 'asset_type', None)
+            _oat = getattr(order, 'asset_type', None)
+            if _pat is not None and _oat is not None and str(getattr(_pat,'value',_pat)).lower() != str(getattr(_oat,'value',_oat)).lower():
+                continue  # 同代码不同资产类型不串用可用量
             pos_side = str(getattr(getattr(pos, 'side', None), 'value',
                                    getattr(pos, 'side', 'long'))).lower()
             if want_short != (pos_side == 'short'):
@@ -836,8 +943,10 @@ class OrderExecutor:
             if avail is None:
                 avail = (0 if getattr(self, '_trading_mode', 'paper') == 'live'
                          else getattr(pos, 'quantity', 0))
-            return True, int(avail or 0), None
-        return True, 0, None
+            if isinstance(avail, bool) or not isinstance(avail, (int, float)) or not math.isfinite(float(avail)):
+                return True, 0, f"可用量非有限: {avail!r}"
+            _total += int(avail)
+        return True, _total, None
 
     def _closing_exempt_check(self, order, available_qty: int) -> Dict[str, Any]:
         """平仓豁免通道: 只查数量/T+1可用量/涨跌停 (批次7)。
@@ -846,10 +955,10 @@ class OrderExecutor:
         旧版四重拦截把亏损持仓锁死在仓内。
         """
         warnings = []
-        if order.order_quantity <= 0:
+        if isinstance(order.order_quantity, bool) or not isinstance(order.order_quantity, int) or order.order_quantity <= 0:
             return {'passed': False, 'reason': f"订单数量无效: {order.order_quantity}",
                     'warnings': warnings, 'error_code': 'INVALID_QUANTITY'}
-        if order.order_price <= 0:
+        if isinstance(order.order_price, bool) or not isinstance(order.order_price, (int, float)) or not math.isfinite(order.order_price) or order.order_price <= 0:
             return {'passed': False, 'reason': f"订单价格无效: {order.order_price}",
                     'warnings': warnings, 'error_code': 'INVALID_PRICE'}
         if order.order_quantity > available_qty:
@@ -864,7 +973,7 @@ class OrderExecutor:
             side = str(getattr(getattr(order, 'order_type', None), 'value', '')).lower()
             t = tradeability(order.stock_code, order.order_price,
                              prev_close=float(prev_close),
-                             is_st=bool(meta.get('is_st', False)))
+                             is_st=__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(meta.get('is_st', False)))
             # 跌停卖不出/涨停买不回是市场状态, 如实拒绝并标注, 不冒充已平仓
             if side == 'sell' and not t.can_sell and t.reason == 'limit_down':
                 return {'passed': False, 'reason': '跌停无法卖出平仓',
@@ -886,7 +995,8 @@ class OrderExecutor:
         熔断状态下仍可提交。
         """
         import uuid
-        result = {'orders': [], 'submitted': 0, 'skipped': []}
+        result = {'orders': [], 'submitted': 0, 'skipped': [], 'failed': 0,
+                  'pending_reconcile': 0, 'accounts': 0, 'positions': 0}
         try:
             from core.trading.account_manager import AccountManager
             account_manager = self.service_container.try_resolve(AccountManager)
@@ -894,46 +1004,99 @@ class OrderExecutor:
                 account_manager = self.service_container.resolve(AccountManager)
             accounts = ([account_manager.get_account(account_id)] if account_id
                         else account_manager.get_all_accounts())
-            for account in [a for a in accounts if a]:
+            _accts = [a for a in accounts if a]
+            result['accounts'] = len(_accts)
+            if not _accts:
+                result['error'] = 'no_accounts_found'
+            for account in _accts:
                 positions = account_manager.get_account_positions(account.account_id) or []
+                result['positions'] += len(positions)
                 for pos in positions:
-                    _avail = getattr(pos, 'available_quantity', None)
-                    if _avail is None and getattr(self, '_trading_mode', 'paper') == 'live':
-                        result['skipped'].append(
-                            {'stock_code': pos.stock_code, 'reason': '可用量未知(live不假设全可卖)'})
-                        continue
-                    avail = int(_avail if _avail is not None
-                                else getattr(pos, 'quantity', 0) or 0)
-                    price = float(getattr(pos, 'current_price', 0) or 0)
-                    if avail <= 0:
-                        result['skipped'].append(
-                            {'stock_code': pos.stock_code, 'reason': '可用量为0(T+1或已冻结)'})
-                        continue
-                    if price <= 0:
-                        result['skipped'].append(
-                            {'stock_code': pos.stock_code, 'reason': '现价缺失, 不编造平仓价'})
-                        continue
-                    side = str(getattr(getattr(pos, 'side', None), 'value',
-                                       getattr(pos, 'side', 'long'))).lower()
-                    order = Order(
-                        order_id=f"EMERG-{uuid.uuid4().hex[:12]}",
-                        strategy_id='emergency_liquidation',
-                        asset_type=getattr(pos, 'asset_type', AssetType.STOCK_A),
-                        stock_code=pos.stock_code,
-                        order_type=OrderType.COVER if side == 'short' else OrderType.SELL,
-                        order_category=OrderCategory.LIMIT,
-                        order_price=price, order_quantity=avail,
-                        order_status=OrderStatus.PENDING,
-                        create_time=datetime.now(), update_time=datetime.now(),
-                        account_id=account.account_id,
-                        metadata={'emergency_liquidation': True, 'reason': reason})
-                    exec_result = self.submit_order(order)
-                    result['orders'].append(
-                        {'order_id': order.order_id, 'stock_code': pos.stock_code,
-                         'quantity': avail, 'price': price,
-                         'status': str(getattr(getattr(exec_result, 'status', None),
-                                               'value', getattr(exec_result, 'status', '')))})
-                    result['submitted'] += 1
+                  try:
+                      _avail = getattr(pos, 'available_quantity', None)
+                      if _avail is None and getattr(self, '_trading_mode', 'paper') == 'live':
+                          result['skipped'].append(
+                              {'stock_code': pos.stock_code, 'reason': '可用量未知(live不假设全可卖)'})
+                          continue
+                      avail = int(_avail if _avail is not None
+                                  else getattr(pos, 'quantity', 0) or 0)
+                      # 扣在途平仓余量防重复紧急平仓双倍卖单
+                      try:
+                          _side0 = str(getattr(getattr(pos, 'side', None), 'value',
+                                               getattr(pos, 'side', 'long'))).lower()
+                          _want = 'cover' if _side0 == 'short' else 'sell'
+                          for _o in self.repository.get_active_orders(account.account_id) or []:
+                              if getattr(_o, 'stock_code', None) != pos.stock_code:
+                                  continue
+                              _os = str(getattr(getattr(_o, 'order_type', None), 'value',
+                                                getattr(_o, 'order_type', ''))).lower()
+                              if _os == _want:
+                                  avail -= max(0, int(_o.order_quantity or 0)
+                                               - int(_o.filled_quantity or 0))
+                      except Exception as _ie:
+                          result['skipped'].append(
+                              {'stock_code': pos.stock_code,
+                               'reason': f'在途平仓查询失败不假设为0: {_ie}'})
+                          continue
+                      price = float(getattr(pos, 'current_price', 0) or 0)
+                      if not math.isfinite(price):
+                          result['skipped'].append({'stock_code': pos.stock_code, 'reason': '现价非有限, 不编造平仓价'})
+                          continue
+                      if avail <= 0:
+                          result['skipped'].append(
+                              {'stock_code': pos.stock_code, 'reason': '可用量为0(T+1或已冻结)'})
+                          continue
+                      if price <= 0:
+                          result['skipped'].append(
+                              {'stock_code': pos.stock_code, 'reason': '现价缺失, 不编造平仓价'})
+                          continue
+                      side = str(getattr(getattr(pos, 'side', None), 'value',
+                                         getattr(pos, 'side', 'long'))).lower()
+                      order = Order(
+                          order_id=f"EMERG-{uuid.uuid4().hex[:12]}",
+                          strategy_id='emergency_liquidation',
+                          asset_type=getattr(pos, 'asset_type', AssetType.STOCK_A),
+                          stock_code=pos.stock_code,
+                          order_type=OrderType.COVER if side == 'short' else OrderType.SELL,
+                          order_category=OrderCategory.LIMIT,
+                          order_price=price, order_quantity=avail,
+                          order_status=OrderStatus.PENDING,
+                          create_time=datetime.now(), update_time=datetime.now(),
+                          account_id=account.account_id,
+                          metadata={'emergency_liquidation': True, 'reason': reason})
+                      # 迭代101 P0: 紧急平仓单此前从未落盘, submit的报单前
+                      # SUBMITTED落盘闸对不存在订单UPDATE零行必拒, 紧急平仓
+                      # 实际一笔都发不出去。先save_order并查返回值。
+                      _saved = False
+                      try:
+                          _saved = self.repository.save_order(order) is True
+                      except Exception as _se:
+                          logger.critical(f"紧急平仓单落盘异常 {order.order_id}: {_se}")
+                      if not _saved:
+                          result['skipped'].append(
+                              {'stock_code': pos.stock_code,
+                               'reason': '紧急平仓单落盘失败, 拒绝报单防重复/孤儿单'})
+                          result['failed'] += 1
+                          continue
+                      exec_result = self.submit_order(order)
+                      result['orders'].append(
+                          {'order_id': order.order_id, 'stock_code': pos.stock_code,
+                           'quantity': avail, 'price': price,
+                           'status': str(getattr(getattr(exec_result, 'status', None),
+                                                 'value', getattr(exec_result, 'status', '')))})
+                      _es = str(getattr(getattr(exec_result, 'status', None),
+                                        'value', getattr(exec_result, 'status', ''))).lower()
+                      if _es in ('success', 'simulated'):
+                          result['submitted'] += 1
+                      elif _es in ('failed', 'rejected', 'error'):
+                          result.setdefault('failed', 0)
+                          result['failed'] += 1
+                      else:
+                          result.setdefault('pending_reconcile', 0)
+                          result['pending_reconcile'] += 1
+                  except Exception as _pe:
+                      result['skipped'].append({'stock_code': getattr(pos,'stock_code',None), 'reason': f'单持仓异常隔离不中断其余平仓: {_pe}'})
+                      continue
             logger.critical(f"紧急平仓已生成{result['submitted']}笔平仓单, "
                             f"跳过{len(result['skipped'])}笔: {reason}")
         except Exception as e:
@@ -994,10 +1157,20 @@ class OrderExecutor:
                 if risk_monitor and hasattr(risk_monitor, 'check_order_risk'):
                     # R268-F1: 同步账户实时持仓 → 集中度检查数据源。
                     # 不打通则 _current_positions 恒空 → 集中度限制永不执行。
-                    if not self._sync_positions_to_risk_monitor(risk_monitor, order.account_id) and _is_live:
+                    # 迭代101: 同步+检查同一把锁, 防两账户并发串扰集中度
+                    _risk_lock = self.__dict__.setdefault('_risk_sync_lock', __import__('threading').RLock())
+                    _risk_lock.acquire()
+                    try:
+                        _sync_ok = self._sync_positions_to_risk_monitor(risk_monitor, order.account_id)
+                        _risk_result_holder = [None]
+                        if _sync_ok or not _is_live:
+                            _risk_result_holder[0] = risk_monitor.check_order_risk(order)
+                    finally:
+                        _risk_lock.release()
+                    if not _sync_ok and _is_live:
                         return {'passed': False, 'reason': '实盘持仓同步风控失败, 拒绝报单',
                                 'warnings': [], 'error_code': 'POSITION_SYNC_FAILED'}
-                    risk_result = risk_monitor.check_order_risk(order)
+                    risk_result = _risk_result_holder[0] if _risk_result_holder[0] is not None else risk_monitor.check_order_risk(order)
                     _warns = risk_result.get('warnings') or []
                     result['warnings'].extend(_warns)
                     if _is_live and any('concentration_unknown' in str(w) for w in _warns):
@@ -1049,10 +1222,12 @@ class OrderExecutor:
                         # dataclass 仅有 available_balance, account_models.py:72) → 校验整体跳过。
                         # 现双字段兼容: 属性存在 → 直接用 (None = 资金未知 → 告警);
                         # 属性不存在 → 回退 available_balance (真实 Account 路径)。
-                        if hasattr(account, 'available_cash'):
-                            available_funds = account.available_cash
-                        else:
-                            available_funds = getattr(account, 'available_balance', None)
+                        available_funds = getattr(account, 'available_balance', None)
+                        if available_funds is None:
+                            available_funds = getattr(account, 'available_cash', None)
+                        import math as _m
+                        if available_funds is not None and (isinstance(available_funds,bool) or not isinstance(available_funds,(int,float)) or not _m.isfinite(available_funds)):
+                            available_funds = None
                         if available_funds is None:
                             if _is_live:
                                 return {'passed': False,
@@ -1076,12 +1251,11 @@ class OrderExecutor:
                 logger.critical(f"账户风控检查异常，订单被拒绝: {order.order_id}, 错误: {e}")
                 return {'passed': False, 'reason': f'账户风控检查异常，订单被拒绝: {str(e)}', 'warnings': [], 'error_code': 'RISK_CHECK_FAILED'}
             
-            if order.order_quantity <= 0:
+            if isinstance(order.order_quantity, bool) or not isinstance(order.order_quantity, int) or order.order_quantity <= 0:
                 result['passed'] = False
                 result['reason'] = f"订单数量无效: {order.order_quantity}"
                 return result
-            
-            if order.order_price <= 0:
+            if isinstance(order.order_price, bool) or not isinstance(order.order_price, (int, float)) or not math.isfinite(order.order_price) or order.order_price <= 0:
                 result['passed'] = False
                 result['reason'] = f"订单价格无效: {order.order_price}"
                 return result
@@ -1090,7 +1264,7 @@ class OrderExecutor:
                 from core.risk_control import RiskControlStrategy
                 risk_ctrl = RiskControlStrategy()
                 entry_price = self._get_avg_entry_price(order.account_id, order.stock_code)
-                if getattr(self, '_entry_lookup_failed', False):
+                if getattr(self._tls(), 'entry_lookup_failed', False):
                     # 取数失败 != 无持仓: 实盘止损门不得静默消失
                     if _is_live:
                         return {'passed': False, 'reason': '实盘持仓入场价未知, 拒绝开仓',
@@ -1098,7 +1272,7 @@ class OrderExecutor:
                     result['warnings'].append('持仓入场价未知, 止损止盈检查未评估(paper)')
                 if entry_price is not None and entry_price > 0:
                     position = self._get_position(order.account_id, order.stock_code)
-                    if getattr(self, '_position_lookup_failed', False) and _is_live:
+                    if getattr(self._tls(), 'position_lookup_failed', False) and _is_live:
                         return {'passed': False, 'reason': '实盘持仓数量未知, 拒绝开仓',
                                 'warnings': [], 'error_code': 'POSITION_UNKNOWN'}
                     # R269-D3: 修复止损检查空转 —— 原 stop_loss_levels 唯一填充点
@@ -1285,26 +1459,35 @@ class OrderExecutor:
             account_manager = self.service_container.try_resolve(AccountManager)
             if not account_manager:
                 return False
-            positions = account_manager.get_account_positions(account_id) or []
+            positions = account_manager.get_account_positions(account_id)
+            if positions is None:
+                return False  # 持仓未知不冒充空仓同步成功
             account = account_manager.get_account(account_id)
+            if account is None:
+                return False  # 未知账户不报同步成功
+            import math as _math
             def _f(v):
-                try:
-                    return float(v or 0)
-                except (TypeError, ValueError):
-                    return 0.0
-            total_assets = _f(getattr(account, 'total_assets', 0)) if account else 0.0
-            cash = _f(getattr(account, 'available_balance', 0)) if account else 0.0
+                if isinstance(v, bool) or not isinstance(v, (int, float)) or not _math.isfinite(v) or v < 0:
+                    raise ValueError(f'账户资金非法: {v!r}')
+                return float(v)
+            for _p in positions:
+                _f(getattr(_p, 'current_price', None))
+                if not _p.current_price:
+                    return False  # 现价未知不以成本价冒充同步
+            total_assets = _f(getattr(account, 'total_assets', None))
+            cash = _f(getattr(account, 'available_balance', None))
             risk_monitor.update_portfolio_positions([
                 {
                     'stock_code': p.stock_code,
                     'quantity': p.quantity,
-                    'price': (p.current_price or p.open_price
-                              or getattr(p, 'cost_price', None)),
+                    'price': p.current_price,
+                    'price_stale': not (isinstance(p.current_price, (int, float)) and p.current_price > 0),
+                    'fallback_price': (p.open_price or getattr(p, 'cost_price', None)),
                     'side': str(getattr(getattr(p, 'side', None), 'value',
                                         getattr(p, 'side', 'long'))).lower(),
                 }
                 for p in positions
-            ], total_assets=total_assets or None, cash=cash,
+            ], total_assets=total_assets, cash=cash,
                 pending_orders=self._pending_exposures(account_id))
             return True
         except Exception as e:
@@ -1312,6 +1495,13 @@ class OrderExecutor:
             return False
 
     def _get_trading_interface_for_account(self, account: Account) -> Optional[TradingInterface]:
+        # 迭代101: per-account锁防并发首单双建双登录缓存互相覆盖
+        _locks = self.__dict__.setdefault('_interface_create_locks', {})
+        _lk = _locks.setdefault(account.account_id, __import__('threading').RLock())
+        with _lk:
+            return self._get_trading_interface_for_account_locked(account)
+
+    def _get_trading_interface_for_account_locked(self, account: Account) -> Optional[TradingInterface]:
         """
         根据账号获取交易接口（带缓存）
         Args:
@@ -1323,6 +1513,20 @@ class OrderExecutor:
             # 检查缓存(命中须复查连接态,已断开接口不得复用下单)
             if account.account_id in self._account_interface_cache:
                 cached = self._account_interface_cache[account.account_id]
+                _fp = self._account_interface_fingerprint(account)
+                _cfp = getattr(cached, '_account_fingerprint', None)
+                _atype = str(getattr(getattr(account,'trading_interface_type',None),'value',getattr(account,'trading_interface_type',''))).lower()
+                if _cfp is None and _atype not in ('mock','paper','simulated',''):
+                    logger.error(f"注入接口无指纹拒绝真实账户复用: {account.account_id}")
+                    self.clear_trading_interface(account.account_id); return None
+                if _cfp not in (None, _fp):
+                    logger.warning(f"账户 {account.account_id} 接口配置已变更,注销旧连接")
+                    self.clear_trading_interface(account.account_id)
+                    return None
+                _bound = getattr(cached, 'bound_account_id', None)
+                if _bound and _bound != account.account_id:
+                    logger.error(f"缓存接口绑定账户不匹配拒绝复用: {_bound}!={account.account_id}")
+                    return None
                 if self._interface_disconnected(cached):
                     logger.warning(f"账户 {account.account_id} 缓存交易接口已断开,注销")
                     self.clear_trading_interface(account.account_id)
@@ -1331,6 +1535,8 @@ class OrderExecutor:
             # 创建交易接口
             trading_interface = self._create_trading_interface_for_account(account)
             if trading_interface:
+                trading_interface._account_fingerprint = self._account_interface_fingerprint(account)
+                trading_interface.bound_account_id = account.account_id
                 # 缓存交易接口
                 self._account_interface_cache[account.account_id] = trading_interface
                 logger.info(f"为账号 {account.account_id} 创建并缓存交易接口")
@@ -1386,8 +1592,11 @@ class OrderExecutor:
                 config = MiniQMTConfig()
                 config.account_id = account.miniqmt_account_id if hasattr(account, 'miniqmt_account_id') else account.account_id
                 config.password = account.miniqmt_password if hasattr(account, 'miniqmt_password') else ""
-                config.ip = account.miniqmt_ip if hasattr(account, 'miniqmt_ip') else "127.0.0.1"
-                config.port = account.miniqmt_port if hasattr(account, 'miniqmt_port') else 58610
+                config.ip = getattr(account, 'miniqmt_ip', '') or ''
+                config.port = int(getattr(account, 'miniqmt_port', 0) or 0)
+                if not config.ip or config.port <= 0:
+                    logger.warning(f"账号 {account.account_id} miniQMT地址未配置,拒绝编造本机端点连接")
+                    return None
                 config.userdata_path = getattr(account, 'miniqmt_userdata_path', '') or ''
                 config.session_id = int(getattr(account, 'miniqmt_session_id', 0) or 0)
                 interface = MiniQMTTradingInterface(config)
@@ -1396,18 +1605,19 @@ class OrderExecutor:
                 logger.warning(f"未知的交易接口类型: {trading_interface_type.value}，无法创建交易接口")
                 return None
 
-            # 初始化交易接口
+            # 初始化交易接口:连接/登录失败不返回不缓存,首单不拿未登录接口报单
             try:
-                if interface.connect():
-                    logger.info(f"账号 {account.account_id} 的交易接口连接成功")
-                    if interface.login():
-                        logger.info(f"账号 {account.account_id} 的交易接口登录成功")
-                    else:
-                        logger.warning(f"账号 {account.account_id} 的交易接口登录失败")
-                else:
+                if not interface.connect():
                     logger.warning(f"账号 {account.account_id} 的交易接口连接失败")
+                    return None
+                logger.info(f"账号 {account.account_id} 的交易接口连接成功")
+                if not interface.login():
+                    logger.warning(f"账号 {account.account_id} 的交易接口登录失败")
+                    return None
+                logger.info(f"账号 {account.account_id} 的交易接口登录成功")
             except Exception as e:
                 logger.error(f"账号 {account.account_id} 的交易接口初始化失败: {e}")
+                return None
 
             return interface
 
@@ -1458,6 +1668,15 @@ class OrderExecutor:
                 error_code="NO_RESULT", details={"operation": "submit"})
         details = dict(getattr(result, 'details', None) or {})
         details.setdefault('operation', 'submit')
+        _rid = getattr(result, 'order_id', None)
+        if _rid and str(_rid) != str(order.order_id):
+            # 回执串单:他单单号/状态不得应用到本单,按UNKNOWN待对账
+            details.update({'reconciliation_required': True,
+                            'receipt_order_id_mismatch': str(_rid)})
+            return ExecutionResult(
+                order_id=order.order_id, status=ExecutionStatus.UNKNOWN,
+                message=f"报单回执order_id不匹配({_rid}!={order.order_id}),待对账",
+                error_code="RECEIPT_ORDER_ID_MISMATCH", details=details)
         simulated = (identity == 'simulated'
                      or getattr(result, 'simulated', False) is True
                      or details.get('simulated') is True)
@@ -1486,12 +1705,23 @@ class OrderExecutor:
     def _apply_submit_result(self, order, account, result) -> None:
         """结果→订单状态映射: PENDING/TIMEOUT/UNKNOWN 保持 SUBMITTED
         (结果未定, 禁止标 REJECTED 后重报); REJECTED/FAILED 才终态。"""
+        _term = (OrderStatus.FILLED, OrderStatus.CANCELLED, OrderStatus.REJECTED,
+                 OrderStatus.EXPIRED, OrderStatus.FAILED)
+        if order.order_status in _term:
+            # 回调已置终态:回执不得覆盖复活,只登记对账
+            order.metadata = dict(order.metadata or {})
+            order.metadata['reconciliation_required'] = True
+            order.metadata['submit_receipt_after_terminal'] = str(
+                getattr(result.status, 'value', result.status))
+            if result.exchange_order_id and not order.metadata.get('exchange_order_id'):
+                order.metadata['exchange_order_id'] = result.exchange_order_id
+            return
         order.update_time = datetime.now()
         order.metadata = dict(order.metadata or {})
         if result.exchange_order_id:
             order.metadata['exchange_order_id'] = result.exchange_order_id
         order.metadata['account_id'] = account.account_id
-        order.metadata['simulated'] = bool(getattr(result, 'simulated', False))
+        order.metadata['simulated'] = __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(getattr(result, 'simulated', False))
         # execution_boundary 生产接线: 回执分类落盘, UI 按此渲染不冒充
         try:
             from core.execution_boundary import receipt_for_result
@@ -1504,7 +1734,8 @@ class OrderExecutor:
         if result.status in (ExecutionStatus.SUCCESS, ExecutionStatus.SIMULATED,
                              ExecutionStatus.PENDING, ExecutionStatus.TIMEOUT,
                              ExecutionStatus.UNKNOWN):
-            order.order_status = OrderStatus.SUBMITTED
+            if order.order_status != OrderStatus.PARTIALLY_FILLED:
+                order.order_status = OrderStatus.SUBMITTED  # 部分成交回调已到,回执不降级
             order.execute_time = datetime.now()
             if result.status in (ExecutionStatus.PENDING, ExecutionStatus.TIMEOUT,
                                  ExecutionStatus.UNKNOWN):
@@ -1518,6 +1749,21 @@ class OrderExecutor:
             order.order_status = OrderStatus.FAILED
             order.error_message = result.message
             order.error_code = result.error_code
+
+
+    @staticmethod
+    def _remember_bounded(seen, keys, cap=50000):
+        """去重集有界(迭代102): OrderedDict LRU淘汰最旧,兼容旧set。"""
+        for _k in keys:
+            if isinstance(seen, dict):
+                seen[_k] = None
+                seen.move_to_end(_k)
+                while len(seen) > cap:
+                    seen.popitem(last=False)
+            else:
+                seen.add(_k)
+                while len(seen) > cap:
+                    seen.pop()
 
     def _submit_gate(self, order) -> Optional[ExecutionResult]:
         """状态机+幂等闸门: 仅 PENDING 可报; 同 order/client 键重复拒绝。"""
@@ -1541,14 +1787,14 @@ class OrderExecutor:
         with lock:  # check-add原子,防并发双报
             seen = getattr(self, '_submitted_keys', None)
             if seen is None:
-                seen = self._submitted_keys = set()
+                from collections import OrderedDict as _OD2; seen = self._submitted_keys = _OD2()
             if keys & seen:
                 return ExecutionResult(
                     order_id=order.order_id, status=ExecutionStatus.FAILED,
                     message="重复报单被幂等闸门拒绝（client_order_id/order_id 已报）",
                     error_code="DUPLICATE_SUBMIT",
                     details={"operation": "submit"})
-            seen |= keys
+            self._remember_bounded(seen, keys)
             order.metadata['_submit_keys'] = sorted(keys)
         return None
 
@@ -1559,14 +1805,24 @@ class OrderExecutor:
             return
         lock = getattr(self, '_submitted_keys_lock', None)
         seen = getattr(self, '_submitted_keys', set())
+        def _drop():
+            for _k in keys:
+                if isinstance(seen, dict):
+                    seen.pop(_k, None)
+                else:
+                    seen.discard(_k)
         if lock is not None:
             with lock:
-                seen -= set(keys)
+                _drop()
         else:
-            seen -= set(keys)
+            _drop()
 
     def submit_order(self, order: Order) -> ExecutionResult:
         """提交订单 (批次4 fail-closed: 账户/风控/接口身份/结果归一)"""
+        if getattr(self, '_disposed', False):
+            return ExecutionResult(order_id=order.order_id, status=ExecutionStatus.FAILED,
+                                   message='执行器已dispose拒绝复活下单', error_code='DISPOSED')
+        _dispatched = False
         try:
             logger.info(f"开始提交订单: {order.order_id} ({order.asset_type.value})")
 
@@ -1638,12 +1894,15 @@ class OrderExecutor:
                 order.order_status = OrderStatus.REJECTED
                 order.error_message = gate_error
                 order.update_time = datetime.now()
-                self.repository.update_order(order)
+                _persist_ok = self._persist_order(order)
                 return ExecutionResult(
                     order_id=order.order_id,
                     status=ExecutionStatus.FAILED,
                     message=gate_error,
-                    error_code="MODE_BLOCKED"
+                    error_code="MODE_BLOCKED",
+                    details=None if _persist_ok else {
+                        "degraded": True, "persist_pending": True,
+                        "reconciliation_required": True}
                 )
 
             health = self._interface_health.get(order.asset_type)
@@ -1665,6 +1924,7 @@ class OrderExecutor:
                     details={"degraded": True, "reconciliation_required": True})
 
             identity = self._interface_identity(trading_interface)
+            _dispatched = True  # 此后异常一律UNKNOWN待对账,禁止重报
             try:
                 raw_result = trading_interface.submit_order(order)
             except Exception as e:
@@ -1691,7 +1951,7 @@ class OrderExecutor:
                     f"simulated={result.simulated} -> {result.exchange_order_id}, "
                     f"账号: {account.account_id}")
                 # order.executed 只在真实成交记账时发布, 报单受理不冒充成交
-                self.event_bus.publish('order_submitted_success',
+                self._publish_safe('order_submitted_success',
                     order_id=order.order_id,
                     exchange_order_id=result.exchange_order_id,
                     asset_type=order.asset_type.value,
@@ -1707,24 +1967,33 @@ class OrderExecutor:
                     if health["consecutive_failures"] >= self._max_retry_count:
                         health["circuit_breaker"] = True
                         logger.error(f"{order.asset_type.value} 接口连续失败 {health['consecutive_failures']} 次，触发熔断")
-                        self.event_bus.publish('trading_interface_circuit_breaker',
+                        self._publish_safe('trading_interface_circuit_breaker',
                             asset_type=order.asset_type.value,
                             consecutive_failures=health["consecutive_failures"]
                         )
                 logger.error(f"订单报单未成功: {order.order_id} status={result.status.value} - {result.message}, 账号: {account.account_id}")
-                self.event_bus.publish('order_submitted_failed',
+                self._publish_safe('order_submitted_failed',
                     order_id=order.order_id,
                     error=result.message,
                     asset_type=order.asset_type.value,
                     account_id=account.account_id
                 )
                 if result.status in (ExecutionStatus.FAILED, ExecutionStatus.REJECTED):
-                    self._release_reserved_funds(order)
-                    self.repository.update_order(order)
+                    _rel_ok = self._release_reserved_funds(order)
+                    if not self._persist_order(order) or not _rel_ok:
+                        result.details = {**(result.details or {}),
+                                          'degraded': True, 'persist_pending': True,
+                                          'reconciliation_required': True}
             return result
 
         except Exception as e:
             logger.error(f"提交订单异常: {e}")
+            if _dispatched:
+                return ExecutionResult(
+                    order_id=order.order_id, status=ExecutionStatus.UNKNOWN,
+                    message=f"报单后置处理异常结果未知待对账,禁止重报: {e}",
+                    error_code="SUBMIT_UNKNOWN",
+                    details={'operation': 'submit', 'reconciliation_required': True})
             return ExecutionResult(
                 order_id=order.order_id,
                 status=ExecutionStatus.FAILED,
@@ -1738,17 +2007,26 @@ class OrderExecutor:
             logger.info(f"开始批量提交订单: {len(orders)} 个订单")
             if not orders:
                 return []
-            results = [self.submit_order(order) for order in orders]
+            results = []
+            for _o in orders:
+                try:
+                    results.append(self.submit_order(_o))
+                except Exception as _be:  # 已得结果保留,异常单UNKNOWN不整批翻FAILED
+                    results.append(ExecutionResult(
+                        order_id=_o.order_id, status=ExecutionStatus.UNKNOWN,
+                        message=f"批量报单异常结果未知待对账: {_be}",
+                        error_code="SUBMIT_UNKNOWN",
+                        details={'operation': 'submit', 'reconciliation_required': True}))
             success_orders = [r for r in results if r.status in
                               (ExecutionStatus.SUCCESS, ExecutionStatus.SIMULATED)]
             failed_orders = [r for r in results if r not in success_orders]
             if success_orders:
-                self.event_bus.publish('batch_orders_submitted_success',
+                self._publish_safe('batch_orders_submitted_success',
                     count=len(success_orders),
                     order_ids=[r.order_id for r in success_orders]
                 )
             if failed_orders:
-                self.event_bus.publish('batch_orders_submitted_failed',
+                self._publish_safe('batch_orders_submitted_failed',
                     count=len(failed_orders),
                     order_ids=[r.order_id for r in failed_orders]
                 )
@@ -1756,20 +2034,26 @@ class OrderExecutor:
             return results
         except Exception as e:
             logger.error(f"批量提交订单异常: {e}")
-            return [ExecutionResult(
-                order_id=order.order_id,
-                status=ExecutionStatus.FAILED,
-                message=f"批量提交异常: {str(e)}",
-                error_code="BATCH_EXECUTION_ERROR"
-            ) for order in orders]
+            # 发布/统计等后置异常: 已报出结果不得整批翻FAILED诱发重报
+            _done = {r.order_id: r for r in results} if 'results' in locals() else {}
+            return [_done.get(order.order_id) or ExecutionResult(
+                order_id=order.order_id, status=ExecutionStatus.UNKNOWN,
+                message=f"批量提交异常结果未知待对账: {e}",
+                error_code="BATCH_UNKNOWN",
+                details={'operation': 'submit', 'reconciliation_required': True})
+                for order in orders]
 
     def cancel_order(self, order_id: str) -> ExecutionResult:
         """取消订单"""
+        if getattr(self, '_disposed', False):
+            return ExecutionResult(order_id=order_id, status=ExecutionStatus.FAILED,
+                                   message='执行器已dispose拒绝撤单', error_code='DISPOSED')
+        _dispatched = False
         try:
             logger.info(f"开始取消订单: {order_id}")
 
             # 1. 获取订单（遍历所有数据池）
-            order = self.repository.get_order(order_id, asset_type=None, use_cache=False)
+            order = self.repository.get_order(order_id, asset_type=None, use_cache=False, raise_on_error=True)
             if not order:
                 logger.error(f"订单取消失败: {order_id} - 订单不存在，可能原因：")
                 logger.error(f"  1. 订单创建时保存失败但ID已生成")
@@ -1799,7 +2083,17 @@ class OrderExecutor:
             account = self._resolve_account_for_order(order)
             trading_interface = self._get_trading_interface_for_account(account) if account else None
             if trading_interface is None:
-                trading_interface = self._get_trading_interface(order.asset_type)
+                # 撤单禁止通用/failover接口兜底:模拟撤单成功会假标CANCELLED
+                return ExecutionResult(
+                    order_id=order_id, status=ExecutionStatus.FAILED,
+                    message="账户接口不可用,拒绝通用接口撤单",
+                    error_code="NO_ACCOUNT_INTERFACE")
+            _bound = getattr(trading_interface, 'bound_account_id', None)
+            if _bound and account and _bound != account.account_id:
+                return ExecutionResult(
+                    order_id=order_id, status=ExecutionStatus.FAILED,
+                    message=f"接口绑定账户不匹配({_bound}!={account.account_id}),拒绝撤单",
+                    error_code="INTERFACE_ACCOUNT_MISMATCH")
 
             # R252-F6: 无可用交易接口时显式返回, 避免 None.cancel_order 抛 AttributeError
             if trading_interface is None:
@@ -1820,6 +2114,7 @@ class OrderExecutor:
 
             # 5. 提交取消请求
             _ex_id = (order.metadata or {}).get('exchange_order_id')
+            _dispatched = True  # 此后异常UNKNOWN待对账不重发
             try:
                 import inspect as _insp
                 if 'exchange_order_id' in _insp.signature(
@@ -1828,8 +2123,51 @@ class OrderExecutor:
                         order_id, exchange_order_id=_ex_id)
                 else:
                     result = trading_interface.cancel_order(order_id)
-            except TypeError:
-                result = trading_interface.cancel_order(order_id)
+            except Exception as _cancel_exc:
+                # 签名适配已在调用前完成;调用后异常可能已发出撤单,禁止重发,
+                # 按UNKNOWN待对账,不落终态不解冻
+                logger.error(f"撤单调用异常结果未知待对账: {order_id}: {_cancel_exc}")
+                order.metadata = {**(order.metadata or {}),
+                                  'cancel_requested': True,
+                                  'cancel_confirmed': False,
+                                  'reconciliation_required': True}
+                order.update_time = datetime.now()
+                self._persist_order(order)
+                return ExecutionResult(
+                    order_id=order_id, status=ExecutionStatus.UNKNOWN,
+                    message=f"撤单结果未知待对账: {_cancel_exc}",
+                    error_code="CANCEL_UNKNOWN",
+                    details={'operation': 'cancel', 'cancel_confirmed': False,
+                             'reconciliation_required': True})
+            _rid = getattr(result, 'order_id', None)
+            if _rid and str(_rid) != str(order_id):
+                order.metadata = {**(order.metadata or {}),
+                                  'cancel_requested': True,
+                                  'cancel_confirmed': False,
+                                  'reconciliation_required': True}
+                order.update_time = datetime.now()
+                self._persist_order(order)
+                return ExecutionResult(
+                    order_id=order_id, status=ExecutionStatus.UNKNOWN,
+                    message=f"撤单回执order_id不匹配({_rid}!={order_id}),待对账",
+                    error_code="RECEIPT_ORDER_ID_MISMATCH",
+                    details={'operation': 'cancel', 'cancel_confirmed': False,
+                             'reconciliation_required': True})
+            if (getattr(self, '_trading_mode', 'paper') == 'live'
+                    and (getattr(result, 'simulated', False) is True
+                         or (result.details or {}).get('simulated') is True)):
+                order.metadata = {**(order.metadata or {}),
+                                  'cancel_requested': True,
+                                  'cancel_confirmed': False,
+                                  'reconciliation_required': True}
+                order.update_time = datetime.now()
+                self._persist_order(order)
+                return ExecutionResult(
+                    order_id=order_id, status=ExecutionStatus.UNKNOWN,
+                    message="实盘撤单收到模拟回执,不落终态不解冻待对账",
+                    error_code="SIMULATED_RECEIPT_IN_LIVE",
+                    details={'operation': 'cancel', 'cancel_confirmed': False,
+                             'reconciliation_required': True})
             if (self._interface_identity(trading_interface) == 'simulated'
                     and result.status == ExecutionStatus.SUCCESS):
                 result.status = ExecutionStatus.SIMULATED
@@ -1852,8 +2190,12 @@ class OrderExecutor:
                                   'cancel_requested': True,
                                   'cancel_confirmed': False}
                 order.update_time = datetime.now()
-                self.repository.update_order(order)
-                self.event_bus.publish('order_cancel_requested',
+                if not self._persist_order(order):
+                    result.details = {**(result.details or {}), 'degraded': True,
+                                      'persist_pending': True,
+                                      'reconciliation_required': True}
+                    result.message = (result.message + "（取消标记落盘失败,待对账）").strip()
+                self._publish_safe('order_cancel_requested',
                     order_id=order_id, account_id=order.account_id,
                     asset_type=order.asset_type.value)
                 logger.info(f"撤单请求已受理未确认: {order_id}")
@@ -1883,12 +2225,12 @@ class OrderExecutor:
                 logger.info(f"订单取消成功: {order_id} ({order.asset_type.value})")
 
                 # 发布订单终态事件，通知清理资源
-                self.event_bus.publish('order_terminal_state',
+                self._publish_safe('order_terminal_state',
                     order_id=order_id,
                     status=OrderStatus.CANCELLED.value
                 )
 
-                self.event_bus.publish('order_cancelled',
+                self._publish_safe('order_cancelled',
                     order_id=order_id,
                     account_id=order.account_id,
                     asset_type=order.asset_type.value
@@ -1898,7 +2240,7 @@ class OrderExecutor:
             else:
                 logger.error(f"订单取消失败: {order_id} ({order.asset_type.value}) - {result.message}")
 
-                self.event_bus.publish('order_cancel_failed',
+                self._publish_safe('order_cancel_failed',
                     order_id=order_id,
                     error=result.message,
                     asset_type=order.asset_type.value
@@ -1908,6 +2250,13 @@ class OrderExecutor:
 
         except Exception as e:
             logger.error(f"取消订单异常: {e}")
+            if _dispatched:
+                return ExecutionResult(
+                    order_id=order_id, status=ExecutionStatus.UNKNOWN,
+                    message=f"撤单后置处理异常结果未知待对账,禁止重发: {e}",
+                    error_code="CANCEL_UNKNOWN",
+                    details={'operation': 'cancel', 'cancel_confirmed': False,
+                             'reconciliation_required': True})
             return ExecutionResult(
                 order_id=order_id,
                 status=ExecutionStatus.FAILED,
@@ -1920,14 +2269,34 @@ class OrderExecutor:
         try:
             # R252-F6: 未配置真实交易接口时 (self.trading_interface=None) 显式返回,
             # 避免 None.query_order_status 抛 AttributeError 被误判为订单状态异常
-            order = self.repository.get_order(order_id)
+            order = self.repository.get_order(order_id, raise_on_error=True)
             _iface = self.trading_interface
+            _acct = None
             if order is not None:
                 _acct = self._resolve_account_for_order(order)
                 _resolved = (self._get_trading_interface_for_account(_acct)
                              if _acct else None)
                 if _resolved is not None:
                     _iface = _resolved
+                elif order.account_id and order.account_id != 'default':
+                    # 显式账户解析/接口失败禁止默认接口兜底查单:
+                    # 错账户回报会记账/落终态/误解冻(与撤单对齐)
+                    return ExecutionResult(
+                        order_id=order_id, status=ExecutionStatus.FAILED,
+                        message="账户接口不可用,拒绝通用接口查单对账",
+                        error_code="NO_ACCOUNT_INTERFACE")
+                _bound = getattr(_iface, 'bound_account_id', None) if _iface else None
+                if _bound and _acct and _bound != _acct.account_id:
+                    return ExecutionResult(
+                        order_id=order_id, status=ExecutionStatus.FAILED,
+                        message=f"接口绑定账户不匹配({_bound}!={_acct.account_id}),拒绝查单",
+                        error_code="INTERFACE_ACCOUNT_MISMATCH")
+                if getattr(self, '_trading_mode', 'paper') == 'live' and _iface is not None:
+                    _gate = self._mode_gate_error(_iface)
+                    if _gate:
+                        return ExecutionResult(
+                            order_id=order_id, status=ExecutionStatus.FAILED,
+                            message=_gate, error_code="MODE_BLOCKED")
             # None 闸门在账户接口解析之后: 默认接口缺失但账户缓存
             # 有可用接口(miniQMT)时仍可查单对账
             if _iface is None:
@@ -1951,6 +2320,32 @@ class OrderExecutor:
             except TypeError:
                 result = _iface.query_order_status(order_id)
 
+            _rid = getattr(result, 'order_id', None)
+            if _rid and str(_rid) != str(order_id):
+                return ExecutionResult(
+                    order_id=order_id, status=ExecutionStatus.UNKNOWN,
+                    message=f"查单回执order_id不匹配({_rid}!={order_id}),不记账待对账",
+                    error_code="RECEIPT_ORDER_ID_MISMATCH",
+                    details={'operation': 'query',
+                             'reconciliation_required': True,
+                             'receipt_order_id_mismatch': str(_rid)})
+            if (getattr(self, '_trading_mode', 'paper') == 'live'
+                    and result.status == ExecutionStatus.SUCCESS
+                    and (getattr(result, 'simulated', False) is True
+                         or (result.details or {}).get('simulated') is True)):
+                result.details = {**(result.details or {}), 'degraded': True,
+                                  'reconciliation_required': True,
+                                  'simulated_receipt_in_live': True}
+                return result
+            if result.status == ExecutionStatus.SUCCESS and (
+                    (result.details or {}).get('stale')
+                    or str((result.details or {}).get('source') or '')
+                    .startswith('local')):
+                # 本地陈旧快照只展示,不记账不迁移不解冻防自证对账
+                result.details = {**(result.details or {}), 'degraded': True,
+                                  'reconciliation_required': True,
+                                  'stale_local_snapshot': True}
+                return result
             if result.status == ExecutionStatus.SUCCESS:
                 if order:
                     # L11 对账先于状态迁移: 累计成交量增量记账,
@@ -1958,19 +2353,22 @@ class OrderExecutor:
                     _cum = (result.details or {}).get('filled_quantity')
                     _avg = (result.details or {}).get('avg_price')
                     if _cum is not None:
-                        try:
-                            _cum_i = int(_cum)
-                        except (TypeError, ValueError):
+                        if isinstance(_cum, bool) or int(_cum) != _cum:
                             _cum_i = -1
+                        else:
+                            _cum_i = int(_cum)
                         _delta = _cum_i - int(order.filled_quantity or 0)
-                        if _cum_i < 0 or _cum_i > order.order_quantity:
+                        if _cum_i < 0 or _cum_i > order.order_quantity or _delta < 0:
+                            result.details = {**(result.details or {}), 'degraded': True,
+                                              'reconciliation_required': True}
                             logger.warning(
-                                f"查单累计成交量异常, 不记账: {order_id} cum={_cum!r}")
+                                f"查单累计成交量异常/倒退, 不记账: {order_id} cum={_cum!r}")
                         elif _delta > 0:
                             _prev_q = int(order.filled_quantity or 0)
                             _prev_v = float(order.filled_price or 0) * _prev_q
                             _inc_price = None
-                            if _avg and float(_avg) > 0:
+                            if (isinstance(_avg, (int, float)) and not isinstance(_avg, bool)
+                                    and _avg == _avg and abs(_avg) != float('inf') and float(_avg) > 0):
                                 _inc_price = (float(_avg) * _cum_i
                                               - _prev_v) / _delta
                             if _inc_price and _inc_price > 0:
@@ -1983,7 +2381,10 @@ class OrderExecutor:
                                 order.metadata = dict(order.metadata or {})
                                 order.metadata['reconcile_pending'] = {
                                     'cum_filled': _cum_i, 'avg_price': _avg}
-                                self.repository.update_order(order)
+                                if not self._persist_order(order):
+                                    result.details = {**(result.details or {}),
+                                                      'degraded': True, 'persist_pending': True,
+                                                      'reconciliation_required': True}
                                 logger.warning(
                                     f"查单成交量{_cum_i}但均价不可用, 待对账: {order_id}")
                 if order and 'order_status' in result.details:
@@ -1992,6 +2393,8 @@ class OrderExecutor:
                     if (new_status == OrderStatus.FILLED
                             and int(order.filled_quantity or 0)
                             < order.order_quantity):
+                        result.details = {**(result.details or {}), 'degraded': True,
+                                          'reconciliation_required': True}
                         logger.warning(
                             f"查单报filled但本地成交量"
                             f"{order.filled_quantity}/{order.order_quantity}, "
@@ -1999,6 +2402,9 @@ class OrderExecutor:
                         return result
                     if order.order_status != new_status:
                         if not order.can_transition_to(new_status):
+                            result.details = {**(result.details or {}), 'degraded': True,
+                                              'reconciliation_required': True,
+                                              'illegal_transition': f"{order.order_status.value}->{new_status.value}"}
                             logger.warning(
                                 f"非法订单状态迁移已拦截: {order_id} "
                                 f"{order.order_status.value}->{new_status.value}")
@@ -2021,7 +2427,10 @@ class OrderExecutor:
                                                       'funds_settlement_pending': True,
                                                       'reconciliation_required': True,
                                                       'degraded': True}
-                                self._persist_order(order)
+                                if not self._persist_order(order):
+                                    result.details = {**(result.details or {}),
+                                                      'degraded': True, 'persist_pending': True,
+                                                      'reconciliation_required': True}
 
             return result
 
@@ -2037,10 +2446,10 @@ class OrderExecutor:
     def handle_order_fill(self, order_id: str, fill_price: float,
                           fill_quantity: int, fill_id: str = None) -> bool:
         # per-order 锁: 并发查单/回报读同一本地量双计增量
-        _locks = self.__dict__.setdefault('_fill_locks', {})
-        _guard = self.__dict__.setdefault('_fill_locks_guard', threading.Lock())
-        with _guard:
-            _lock = _locks.setdefault(order_id, threading.RLock())
+        # 条带锁(迭代102): per-order锁表无界改256条带,碰撞仅多串行
+        _stripes = self.__dict__.setdefault(
+            '_fill_stripes', [threading.RLock() for _ in range(256)])
+        _lock = _stripes[hash(str(order_id)) % len(_stripes)]
         with _lock:
             return self._handle_order_fill_locked(
                 order_id, fill_price, fill_quantity, fill_id)
@@ -2058,17 +2467,19 @@ class OrderExecutor:
         try:
             logger.info(f"处理订单成交: {order_id} - 价格: {fill_price}, 数量: {fill_quantity}, fill_id={fill_id}")
             if (isinstance(fill_quantity, bool) or not isinstance(fill_quantity, int)
-                    or fill_quantity <= 0 or not (fill_price and fill_price > 0)):
+                    or fill_quantity <= 0 or isinstance(fill_price, bool) or not isinstance(fill_price, (int, float)) or not math.isfinite(fill_price) or fill_price <= 0):
                 logger.error(f"成交参数无效: qty={fill_quantity!r} price={fill_price!r}")
                 return False
             seen = getattr(self, '_seen_fill_ids', None)
             if seen is None:
-                seen = self._seen_fill_ids = set()
-            if fill_id and fill_id in seen:
+                from collections import OrderedDict as _OD3; seen = self._seen_fill_ids = _OD3()
+            # 迭代101: 去重键带order_id, 不同订单同成交编号不误去重漏记
+            _seen_key = (order_id, fill_id) if fill_id else None
+            if _seen_key and _seen_key in seen:
                 logger.warning(f"重复成交回报已去重: fill_id={fill_id}")
                 return False
 
-            order = self.repository.get_order(order_id)
+            order = self.repository.get_order(order_id, raise_on_error=True)
             if not order:
                 logger.error(f"订单不存在: {order_id}")
                 return False
@@ -2087,7 +2498,7 @@ class OrderExecutor:
                 try:
                     existing = self.repository.get_order_fills(order_id, order.asset_type, raise_on_error=True) or []
                     if any(getattr(fl, 'fill_id', None) == fill_id for fl in existing):
-                        seen.add(fill_id)
+                        self._remember_bounded(seen, [_seen_key])
                         logger.warning(f"落盘已存在成交, 去重: fill_id={fill_id}")
                         return False
                 except Exception as e:
@@ -2130,7 +2541,7 @@ class OrderExecutor:
             if saved is False:
                 logger.error(f"成交落盘失败: {fill.fill_id}")
                 return False
-            seen.add(fill.fill_id)
+            self._remember_bounded(seen, [(order_id, fill.fill_id)])
             _booked_fill_id = fill.fill_id
             order.commission = float(order.commission or 0) + fill_commission
             order.filled_quantity += fill_quantity
@@ -2138,17 +2549,28 @@ class OrderExecutor:
             order.order_status = (OrderStatus.FILLED
                                   if order.filled_quantity >= order.order_quantity
                                   else OrderStatus.PARTIALLY_FILLED)
-            if self.repository.update_order(order) is False:
+            if self.repository.update_order(order) is not True:
                 logger.error(f"成交已落盘但订单更新失败, 待对账: {order_id} {fill.fill_id}")
+                # 登记待结算队列:此前直接return跳过结算且无重试登记,
+                # fill去重又拒绝重试,冻结永久泄漏。retry_persist_pending补跑。
+                _pend = self.__dict__.setdefault('_pending_settlements', {})
+                if len(_pend) >= 10000:
+                    # 待结算资金事件禁止静默淘汰:保留全部+强告警待对账
+                    logger.critical(f"待结算队列已满{len(_pend)}保留不淘汰: {fill.fill_id}")
+                    self.last_pending_settlement_overflow = fill.fill_id
+                _pend[fill.fill_id] = (order, fill_price, fill_quantity,
+                                       fill_commission, prev_qty)
+                self._mark_funds_pending(order, 'order_update_failed_settle_pending')
                 self.last_fill_result = {'status': 'booked_pending_reconciliation',
                                          'fill_id': fill.fill_id, 'degraded': True,
-                                         'reason': 'order_update_failed'}
-                return True  # 已记账勿重试,待对账
+                                         'reason': 'order_update_failed',
+                                         'funds_settlement_pending': True}
+                return True  # 已记账勿重试,待对账补结算
             # L11 成交结算: 买入扣冻结预留片(差额退可用), 卖出款入可用。
             # 此前成交只记账不结算, 冻结永久泄漏、卖出款不入账。
             settled_ok = self._settle_fill_funds(order, fill_price, fill_quantity,
                                     fill_commission, prev_qty)
-            self.event_bus.publish('order.executed',
+            self._publish_safe('order.executed',
                 order_id=order_id, account_id=order.account_id,
                 stock_code=order.stock_code,
                 filled_price=fill_price, filled_quantity=fill_quantity,
@@ -2158,14 +2580,14 @@ class OrderExecutor:
 
             logger.info(f"订单成交处理完成: {order_id} ({order.asset_type.value}) - 已成交: {order.filled_quantity}/{order.order_quantity}")
             if order.order_status == OrderStatus.FILLED:
-                self.event_bus.publish('order_terminal_state',
+                self._publish_safe('order_terminal_state',
                     order_id=order_id, status=OrderStatus.FILLED.value)
-                self.event_bus.publish('order_filled',
+                self._publish_safe('order_filled',
                     order_id=order_id, account_id=order.account_id,
                     fill_price=fill_price,
                     fill_quantity=fill_quantity, asset_type=order.asset_type.value)
             else:
-                self.event_bus.publish('order_partially_filled',
+                self._publish_safe('order_partially_filled',
                     order_id=order_id, account_id=order.account_id,
                     fill_price=fill_price,
                     fill_quantity=fill_quantity, asset_type=order.asset_type.value)
@@ -2182,7 +2604,36 @@ class OrderExecutor:
             self.last_fill_result = {'status': 'not_booked', 'degraded': False, 'reason': str(e)}
             return False
 
+    @staticmethod
+    def _account_interface_fingerprint(account) -> str:
+        import hashlib
+        # 迭代101: 指纹须含全部连接身份字段, 否则改miniQMT/XTP/CTP
+        # 地址/账号/密码后仍复用旧连接串号。只存哈希不存明文。
+        _fields = ('xtp_account_id','xtp_password','xtp_server_address','xtp_client_id',
+                   'xtp_td_ip','xtp_td_port','xtp_md_ip','xtp_md_port',
+                   'ctp_investor_id','ctp_broker_id','ctp_password','ctp_trade_front',
+                   'ctp_quote_front','ctp_app_id','ctp_auth_code','ctp_product_info',
+                   'miniqmt_account_id','miniqmt_password','miniqmt_ip','miniqmt_port',
+                   'miniqmt_path','miniqmt_session_id','xtp_protocol','xtp_software_key',
+                   'xtp_software_version','auth_code','product_info','protocol',
+                   'software_key','session_path','userdata_path')
+        _parts = [str(getattr(getattr(account, 'trading_interface_type', None), 'value',
+                              getattr(account, 'trading_interface_type', '')))]
+        _parts += [str(getattr(account, _f, '') or '') for _f in _fields]
+        try:
+            for _k in sorted(vars(account)):
+                if any(_w in _k.lower() for _w in ('auth','protocol','software','session','path','front','server','password')) and _k not in _fields:
+                    _parts.append(f"{_k}={getattr(account,_k,'') or ''}")
+        except Exception: pass
+        return hashlib.sha256('|'.join(_parts).encode()).hexdigest()[:16]
+
     def set_trading_interface(self, trading_interface: TradingInterface,
+                              account_id: Optional[str] = None):
+        # 迭代112: 扫描-绑定同临界区防并发串绑 TOCTOU
+        with self.__dict__.setdefault('_interface_bind_lock', threading.RLock()):
+            return self._set_trading_interface_locked(trading_interface, account_id)
+
+    def _set_trading_interface_locked(self, trading_interface: TradingInterface,
                               account_id: Optional[str] = None):
         """设置交易接口 (R255-P0: 支持按账户注入, 双实例打通)
 
@@ -2191,16 +2642,43 @@ class OrderExecutor:
             account_id: 可选账户ID, 提供时同时写入账户接口缓存,
                         下单路径 _get_trading_interface_for_account 优先复用
         """
+        if getattr(self, '_disposed', False):
+            logger.error('执行器已dispose拒绝注入接口复活'); return False
         if trading_interface is None:
-            # 显式注销:此前直接 return 无法清除已注入接口
-            self.clear_trading_interface(account_id)
-            return
-        self.trading_interface = trading_interface
+            self.clear_trading_interface(account_id); return True
+        _bound = getattr(trading_interface, 'bound_account_id', None)
+        if not account_id and _bound:
+            logger.error('已绑账户接口拒绝覆写全局默认串绑'); return False
+        if not account_id and any(i is trading_interface for i in getattr(self,'_account_interface_cache',{}).values()):
+            logger.error('已绑账户接口拒绝成全局默认'); return False
+        if account_id and _bound and _bound != account_id:
+            logger.error(f"注入接口绑定账户不匹配拒绝缓存: {_bound}!={account_id}"); return False
+        # same object already cached for another account -> cross-account
+        for _aid,_iface in list(getattr(self,'_account_interface_cache',{}).items()):
+            if _iface is trading_interface and account_id and _aid!=account_id:
+                logger.error('同一接口对象已绑其他账户拒绝串绑'); return False
+        _old = self._account_interface_cache.get(account_id) if account_id else self.trading_interface
+        if _old is not None and _old is not trading_interface:
+            # don't disconnect if old still used by other account
+            _others=[a for a,i in getattr(self,'_account_interface_cache',{}).items() if i is _old and a!=account_id]
+            if not _others:
+                try:
+                    _d=getattr(_old,'disconnect',None)
+                    if callable(_d) and _d() is False:
+                        logger.error('旧接口断开未确认中止注入'); return False
+                except Exception as e:
+                    logger.error(f"旧接口断开失败中止注入: {e}"); return False
         if account_id:
+            trading_interface.bound_account_id = account_id
             self._account_interface_cache[account_id] = trading_interface
+            # only set default if none or same account; don't hijack default
+            if self.trading_interface is None:
+                self.trading_interface = trading_interface
             logger.info(f"交易接口已更新并注入账户缓存: {account_id}")
         else:
+            self.trading_interface = trading_interface
             logger.info("交易接口已更新")
+        return True
 
     @staticmethod
     def _interface_disconnected(iface) -> bool:
@@ -2213,7 +2691,7 @@ class OrderExecutor:
                         return True
                 except Exception:
                     return True
-        for name in ('_connected', '_logged_in'):
+        for name in ('_connected', '_logged_in', 'is_connected', 'is_logged_in', 'connected'):
             if hasattr(iface, name) and getattr(iface, name) is False:
                 return True
         return False
@@ -2227,7 +2705,7 @@ class OrderExecutor:
             order.metadata = {k: v for k, v in order.metadata.items()
                               if k != 'persist_pending'}
         try:
-            ok = self.repository.update_order(order) is not False
+            ok = self.repository.update_order(order) is True
         except Exception as e:
             logger.error(f"订单落盘异常 {order.order_id}: {e}")
             ok = False
@@ -2241,21 +2719,80 @@ class OrderExecutor:
             logger.error(f"订单落盘失败待对账: {order.order_id} status={order.order_status}")
         return ok
 
+    def _persist_ledger(self, order) -> bool:
+        """资金台账落盘: 先普通落盘, 终态被metadata冻结挡时走台账通道。"""
+        if self._persist_order(order):
+            return True
+        _fn = getattr(self.repository, 'update_order_ledger_metadata', None)
+        if _fn is None:
+            return False
+        try:
+            if _fn(order) is True:
+                pending = self.__dict__.setdefault('_persist_pending_orders', {})
+                pending.pop(order.order_id, None)
+                if order.metadata and order.metadata.get('persist_pending'):
+                    order.metadata = {k: v for k, v in order.metadata.items()
+                                      if k != 'persist_pending'}
+                return True
+        except Exception as e:
+            logger.error(f"台账通道落盘异常 {order.order_id}: {e}")
+        return False
+
     def retry_persist_pending(self) -> dict:
-        """补写落盘失败订单,返回 {order_id: bool}"""
+        """补写落盘失败订单,返回 {order_id: bool};顺带补跑待结算成交"""
         pending = self.__dict__.setdefault('_persist_pending_orders', {})
-        return {oid: self._persist_order(o) for oid, o in list(pending.items())}
+        result = {oid: self._persist_order(o) for oid, o in list(pending.items())}
+        _settles = self.__dict__.setdefault('_pending_settlements', {})
+        for _fid, (_o, _p, _q, _c, _prev) in list(_settles.items()):
+            if _o.order_id in pending:
+                continue  # 订单仍落不下去,结算台账同样不可信,继续待对账
+            if self._settle_fill_funds(_o, _p, _q, _c, _prev):
+                _settles.pop(_fid, None)
+                if (_o.metadata or {}).get('funds_settlement_pending'):
+                    _o.metadata = {k: v for k, v in _o.metadata.items()
+                                   if k not in ('funds_settlement_pending',
+                                                'funds_pending_reason')}
+                    self._persist_order(_o)
+        return result
 
     def clear_trading_interface(self, account_id: Optional[str] = None) -> bool:
+        with self.__dict__.setdefault('_interface_bind_lock', threading.RLock()):
+            return self._clear_trading_interface_locked(account_id)
+
+    def _clear_trading_interface_locked(self, account_id: Optional[str] = None) -> bool:
         """注销已注入交易接口(账户缓存+默认接口),断开后防复用"""
+        # 先断开确认再移除登记:断开失败保留登记防孤儿会话+重复登录
+        cached = (self._account_interface_cache.get(account_id)
+                  if account_id else None)
+        _default_iface = self.trading_interface
+        _target = cached
+        if _target is None and account_id is not None and _default_iface is not None \
+                and getattr(_default_iface, 'bound_account_id', None) == account_id:
+            _target = _default_iface
+        if _target is None and account_id is None:
+            _target = _default_iface
+        _shared_elsewhere = _target is not None and any(
+            i is _target for k, i in self._account_interface_cache.items()
+            if k != account_id)
+        if _target is not None and not _shared_elsewhere:
+            try:
+                _d = getattr(_target, 'disconnect', None)
+                if callable(_d) and _d() is False:
+                    logger.error(f"接口断开未确认,保留登记待重试: account={account_id}")
+                    self.last_interface_disconnect_error = account_id
+                    return False
+            except Exception as e:
+                logger.error(f"接口断开异常,保留登记待重试: {e}")
+                self.last_interface_disconnect_error = str(e)
+                return False
         removed = False
-        cached = None
         if account_id and account_id in self._account_interface_cache:
-            cached = self._account_interface_cache.pop(account_id)
+            self._account_interface_cache.pop(account_id)
             removed = True
         if self.trading_interface is not None and (
-                account_id is None or cached is not None
-                and self.trading_interface is cached):
+                account_id is None or (cached is not None
+                and self.trading_interface is cached)
+                or getattr(self.trading_interface, 'bound_account_id', None) == account_id):
             self.trading_interface = None
             removed = True
         if removed:
@@ -2276,7 +2813,9 @@ class OrderExecutor:
             if normalized in ('live', 'paper'):
                 self._risk_control_enabled = True
             elif enable_risk_control is not None:
-                self._risk_control_enabled = bool(enable_risk_control)
+                from core.bool_parsing import strict_bool as _sb
+                # 字符串"false"不得启用;非法值 fail-closed 保持开启
+                self._risk_control_enabled = _sb(enable_risk_control, default=True)
             logger.info(
                 f"交易模式设置为: {normalized}, 风控={self._risk_control_enabled}")
         else:
@@ -2294,35 +2833,59 @@ class OrderExecutor:
         未声明身份的接口在 _mode_gate_error 处 fail-closed 拒绝)。"""
         return self._interface_identity(trading_interface) == 'real'
 
+    def _tls(self):
+        # 单次调用状态(查询失败标志/成交记账结果)走线程本地,
+        # 并发报单不得互相覆盖清掉对方的失败标志
+        _t = self.__dict__.get('_call_tls')
+        if _t is None:
+            _t = threading.local()
+            self.__dict__['_call_tls'] = _t
+        return _t
+
+    @property
+    def last_fill_result(self):
+        return getattr(self._tls(), 'last_fill_result', None)
+
+    @last_fill_result.setter
+    def last_fill_result(self, value):
+        self._tls().last_fill_result = value
+
     def _get_position(self, account_id: str, stock_code: str) -> int:
-        self._position_lookup_failed = False
+        self._tls().position_lookup_failed = False
         try:
             from core.trading.account_manager import AccountManager
             account_manager = self.service_container.resolve(AccountManager)
             positions = account_manager.get_account_positions(account_id)
+            _net = 0
             for pos in positions:
                 if pos.stock_code == stock_code:
-                    if pos.side.value == 'short':
-                        return -pos.quantity
-                    return pos.quantity
-            return 0
+                    _q = pos.quantity
+                    if isinstance(_q,bool) or not isinstance(_q,(int,float)) or not math.isfinite(float(_q)):
+                        raise ValueError(f'持仓量非有限: {_q!r}')
+                    _net += -int(_q) if str(getattr(getattr(pos,'side',None),'value',getattr(pos,'side','long'))).lower()=='short' else int(_q)
+            return _net
         except Exception as e:
-            self._position_lookup_failed = True
+            self._tls().position_lookup_failed = True
             logger.warning(f"获取持仓数量失败: {e}")
             return 0
 
     def _get_avg_entry_price(self, account_id: str, stock_code: str) -> Optional[float]:
-        self._entry_lookup_failed = False
+        self._tls().entry_lookup_failed = False
         try:
             from core.trading.account_manager import AccountManager
             account_manager = self.service_container.resolve(AccountManager)
             positions = account_manager.get_account_positions(account_id)
+            _num = _den = 0.0
             for pos in positions:
-                if pos.stock_code == stock_code:
-                    return pos.cost_price if pos.cost_price else pos.open_price
-            return None
+                if pos.stock_code != stock_code:
+                    continue
+                _c = pos.cost_price if pos.cost_price else None  # 成本未知不回落open_price掩盖
+                _q = abs(float(pos.quantity)) if isinstance(pos.quantity,(int,float)) and math.isfinite(float(pos.quantity)) else 0.0
+                if _c is not None and isinstance(_c,(int,float)) and math.isfinite(float(_c)) and float(_c) > 0 and _q > 0:
+                    _num += float(_c) * _q; _den += _q
+            return (_num / _den) if _den > 0 else None
         except Exception as e:
-            self._entry_lookup_failed = True
+            self._tls().entry_lookup_failed = True
             logger.warning(f"获取平均入场价失败: {e}")
             return None
 
@@ -2331,18 +2894,27 @@ class OrderExecutor:
         try:
             from core.config import config_manager
             trading_cfg = config_manager.get('trading', {})
-            return trading_cfg.get('commission_rate', 0.0003)
+            _r = trading_cfg.get('commission_rate', 0.0003)
+            if isinstance(_r,bool) or not isinstance(_r,(int,float)) or not math.isfinite(_r) or not 0 <= _r <= 0.1:
+                self.last_commission_rate_error = f'invalid:{_r!r}'
+                logger.error(f"佣金率配置非法回退默认并标记: {_r!r}")
+                return 0.0003
+            self.last_commission_rate_error = None
+            return float(_r)
         except Exception as e:
+            self.last_commission_rate_error = str(e)
             logger.warning(f"读取佣金率配置失败，回退默认 0.0003，成本测算可能偏差: {e}")
             return 0.0003
 
     def _reserve_order_funds(self, order, account) -> Optional[str]:
         """买入开仓冻结预留; 返回错误信息或 None。卖出/平仓不冻结。"""
         side = str(getattr(order.order_type, 'value', order.order_type)).lower()
-        if side not in ('buy', 'open_long', 'long'):
+        if side not in ('buy', 'open_long', 'long', 'cover', 'close_short'):
             return None
-        if (order.metadata or {}).get('reserved_amount'):
-            return None  # 已预留, 防重复冻结
+        _meta = order.metadata or {}
+        _res = _meta.get('reserved_amount')
+        if _meta.get('funds_reserved_verified') is True and isinstance(_res,(int,float)) and not isinstance(_res,bool) and _res==_res and abs(_res)!=float('inf') and _res>0:
+            return None  # 本执行器真冻结过,防重复冻结;伪造/陈旧reserved_amount不认
         try:
             from core.cost_model import CostModel
             value = float(order.order_price) * int(order.order_quantity)
@@ -2355,11 +2927,13 @@ class OrderExecutor:
                 if getattr(self, '_trading_mode', 'paper') == 'live':
                     return "实盘资金冻结不可用, 拒绝报单"
                 order.metadata = {**(order.metadata or {}), 'reserved_amount': 0.0,
+                                  'funds_reserved_verified': False,
                                   'reserve_skipped': 'account_manager_unavailable_paper'}
                 return None
             if not mgr.freeze_cash(account.account_id, amount):
                 return f"资金冻结失败: 需要{amount:.2f}(含预估费用{fees.total:.2f})"
             order.metadata = {**(order.metadata or {}), 'reserved_amount': amount,
+                              'funds_reserved_verified': True,
                               'reserved_released': 0.0}
             return None
         except Exception as e:
@@ -2389,25 +2963,41 @@ class OrderExecutor:
                 return False
             side = str(getattr(order.order_type, 'value', order.order_type)).lower()
             value = float(fill_price) * int(fill_quantity)
-            if side in ('buy', 'open_long', 'long'):
+            if side in ('buy', 'open_long', 'long', 'cover', 'close_short'):
                 meta = dict(order.metadata or {})
                 reserved = float(meta.get('reserved_amount') or 0)
                 released = float(meta.get('reserved_released') or 0)
                 settled = float(meta.get('reserved_settled') or 0)
                 remaining = max(0.0, reserved - released - settled)
                 if remaining <= 0:
-                    return True
+                    if reserved > 0:
+                        return True  # 已全额结算/释放
+                    self._mark_funds_pending(order, 'no_reserved_amount_to_settle')
+                    return False
                 if prev_filled + fill_quantity >= order.order_quantity:
                     slice_amt = remaining
                 else:
                     slice_amt = min(remaining, reserved * fill_quantity
                                     / max(1, order.order_quantity))
+                # 迭代101: 先落盘结算台账再动钱。此前先结算后落盘, 落盘
+                # 失败时下一笔成交从DB重载旧settled重复结算同一片冻结。
+                meta['reserved_settled'] = settled + slice_amt
+                order.metadata = meta
+                if not self._persist_ledger(order):
+                    # 台账未落盘: 不动钱, 回滚内存台账, 待对账重试
+                    meta['reserved_settled'] = settled
+                    order.metadata = meta
+                    self._mark_funds_pending(order, 'settle_ledger_persist_failed')
+                    return False
                 if hasattr(mgr, 'settle_frozen_cash') and mgr.settle_frozen_cash(
                         order.account_id, slice_amt, value + fill_commission):
-                    meta['reserved_settled'] = settled + slice_amt
-                    order.metadata = meta
-                    # 迭代71: 结算台账落盘失败返False带降级,防重启重复结算
-                    return self._persist_order(order)
+                    return True
+                # 动钱失败: 回滚台账并落盘, 防已结算假账
+                meta['reserved_settled'] = settled
+                order.metadata = meta
+                if not self._persist_ledger(order):
+                    self._mark_funds_pending(order, 'settle_rollback_persist_failed')
+                    return False
                 self._mark_funds_pending(order, 'settle_frozen_cash_failed')
                 return False
             elif side in ('sell', 'close_long', 'short', 'open_short'):
@@ -2416,7 +3006,8 @@ class OrderExecutor:
                     return True
                 self._mark_funds_pending(order, 'update_available_balance_failed')
                 return False
-            return True
+            self._mark_funds_pending(order, f'unknown_side:{side}')
+            return False
         except Exception as e:
             logger.warning(f"成交资金结算失败, 待对账: {e}")
             self._mark_funds_pending(order, f'settle_exception:{e}')
@@ -2426,8 +3017,16 @@ class OrderExecutor:
         """只释放本单预留的未释放部分; 无预留记录绝不解冻(防挪用他单冻结)。"""
         try:
             meta = order.metadata or {}
+            if any(isinstance(meta.get(k), bool) for k in ('reserved_amount','reserved_released')) or isinstance(fraction, bool):
+                self._mark_funds_pending(order, 'reserved_bool_rejected')
+                return False
             reserved = float(meta.get('reserved_amount') or 0)
             released = float(meta.get('reserved_released') or 0)
+            if not (math.isfinite(reserved) and math.isfinite(released) and reserved >= 0
+                    and 0 <= released <= reserved
+                    and isinstance(fraction,(int,float)) and math.isfinite(float(fraction))):
+                self._mark_funds_pending(order, 'reserved_amount_nonfinite')
+                return False  # NaN比例不得全额释放,NaN预留不得假成功
             remaining = max(0.0, reserved - released)
             amount = remaining * max(0.0, min(1.0, fraction))
             if amount <= 0 or not order.account_id or order.account_id == 'default':
@@ -2438,9 +3037,34 @@ class OrderExecutor:
             if mgr is None or not hasattr(mgr, 'unfreeze_cash'):
                 self._mark_funds_pending(order, 'unfreeze_unavailable')
                 return False
-            if mgr.unfreeze_cash(order.account_id, amount):
+            # 迭代101: 先落盘解冻台账再动钱。此前先解冻后落盘, 落盘失败
+            # 重试撤单从DB重载旧released再解冻一遍, 挪用他单冻结。
+            _reg = self.__dict__.setdefault('_released_ledger_registry', {})
+            _reg_key = (order.order_id, round(released + amount, 6))
+            if _reg_key in _reg:
                 order.metadata = {**meta, 'reserved_released': released + amount}
+                return True  # 本进程已解冻过同一片, 幂等不重复动钱
+            order.metadata = {**meta, 'reserved_released': released + amount}
+            if not self._persist_ledger(order):
+                _exists = None
+                try:
+                    _exists = self.repository.get_order(order.order_id, order.asset_type)
+                except Exception:
+                    _exists = None
+                if _exists is not None:
+                    # DB有此单但台账落不下去: 不动钱, 回滚内存台账待对账
+                    order.metadata = dict(meta)
+                    self._mark_funds_pending(order, 'release_ledger_persist_failed')
+                    return False
+                # DB无此单(未落盘路径): 靠进程内登记防重复, 继续解冻
+            if mgr.unfreeze_cash(order.account_id, amount):
+                _reg[_reg_key] = True
+                if len(_reg) > 10000:
+                    _reg.pop(next(iter(_reg)), None)
                 return True
+            # 动钱失败: 回滚台账并落盘
+            order.metadata = dict(meta)
+            self._persist_ledger(order)
             self._mark_funds_pending(order, 'unfreeze_cash_failed')
             return False
         except Exception as e:
@@ -2465,50 +3089,51 @@ class OrderExecutor:
             return False
 
     # R238-D-001 修复: 4 链 dispose (R233 §13.4 业务核心 P0 必修 + R78 铁律 #6 幂等短路)
-    def dispose(self) -> None:
-        """释放订单执行器资源"""
+    def dispose(self) -> bool:
+        """释放订单执行器资源; disconnect 失败保留接口引用可重试,
+        全成才置 _disposed 并报释放完成。"""
         if self._disposed:
-            return
+            return True
+        _failed = []
+
+        for asset_type, interface in list(self._trading_interfaces.items()):
+            try:
+                if interface is not None and hasattr(interface, 'disconnect'):
+                    if interface.disconnect() is False:
+                        raise RuntimeError('disconnect返回失败')
+                del self._trading_interfaces[asset_type]
+            except Exception as e:
+                label = getattr(asset_type, 'value', asset_type)
+                _failed.append(str(label))
+                logger.warning(f"{label} 交易接口释放失败(保留引用可重试): {e}")
+
+        if self.trading_interface is not None and hasattr(self.trading_interface, 'disconnect'):
+            try:
+                if self.trading_interface.disconnect() is False:
+                    raise RuntimeError('disconnect返回失败')
+                self.trading_interface = None
+            except Exception as e:
+                _failed.append('default')
+                logger.warning(f"默认交易接口释放失败(保留引用可重试): {e}")
+        elif self.trading_interface is not None:
+            self.trading_interface = None
+
+        for _acct, _iface in list(getattr(self,'_account_interface_cache',{}).items()):
+            try:
+                if _iface is not None and hasattr(_iface,'disconnect') and _iface.disconnect() is False:
+                    raise RuntimeError('disconnect返回失败')
+                del self._account_interface_cache[_acct]
+            except Exception as e:
+                _failed.append(f'account:{_acct}')
+                logger.warning(f"账户接口释放失败(保留可重试): {_acct} {e}")
+        if _failed:
+            logger.error(f"订单执行器释放未完成,失败接口: {_failed}")
+            return False
+        self._account_interface_cache.clear()
+        self._interface_health.clear()
+        self._interface_failover_map.clear()
+        self.repository = None
         self._disposed = True
+        logger.info("订单执行器资源已释放")
+        return True
 
-        try:
-            # 1. 释放全部交易接口连接 (XTPProTradingInterface ×5 + CTP ×2 + Mock ×7)
-            for asset_type, interface in list(self._trading_interfaces.items()):
-                try:
-                    if interface is not None and hasattr(interface, 'disconnect'):
-                        interface.disconnect()
-                except Exception as e:
-                    # key 形态异常时日志格式化不得逃出内层 except 阻断其余释放
-                    label = getattr(asset_type, 'value', asset_type)
-                    logger.warning(f"{label} 交易接口释放失败: {e}")
-
-            # 2. 释放默认交易接口 (MockTradingInterface, 不在 _trading_interfaces 中)
-            if self.trading_interface is not None and hasattr(self.trading_interface, 'disconnect'):
-                try:
-                    self.trading_interface.disconnect()
-                except Exception as e:
-                    logger.warning(f"默认交易接口释放失败: {e}")
-
-            # 3. 清空接口缓存与健康跟踪
-            self._trading_interfaces.clear()
-            self._account_interface_cache.clear()
-            self._interface_health.clear()
-            self._interface_failover_map.clear()
-
-            # 4. 清空子组件引用
-            self.repository = None
-            self.trading_interface = None
-
-            logger.info("订单执行器资源已释放")
-        except Exception as e:
-            logger.warning(f"订单执行器释放失败: {e}")
-        finally:
-            # 异常路径也必须清缓存/引用, 不得半释放
-            for cache in (getattr(self, '_trading_interfaces', None),
-                          getattr(self, '_account_interface_cache', None),
-                          getattr(self, '_interface_health', None),
-                          getattr(self, '_interface_failover_map', None)):
-                if isinstance(cache, dict):
-                    cache.clear()
-            self.repository = None
-            self.trading_interface = None

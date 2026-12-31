@@ -41,9 +41,7 @@ class LoguruQtHandler(QObject):
 
         def ui_sink(message):
             """UI专用sink - 将消息放入队列异步处理"""
-            if _self._processing:
-                return
-            _self._processing = True
+            # 队列线程安全,不用布尔门静默丢日志
             try:
                 if not _self.is_active:
                     return

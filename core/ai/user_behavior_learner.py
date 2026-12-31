@@ -19,6 +19,7 @@ import sqlite3
 import pickle
 import os
 from ..database.unified_sqlite_access import UnifiedSQLiteAccess
+from core.cache_freshness import is_fresh_dt
 
 class ActionType(Enum):
     """用户行为类型"""
@@ -307,7 +308,7 @@ class UserBehaviorStorage:
 
         except Exception as e:
             logger.error(f"获取用户行为记录失败: {e}")
-            return []
+            raise  # 读失败与真无行为区分,禁止空分析入缓存
 
     def save_user_profile(self, profile: UserProfile) -> bool:
         """保存用户画像"""
@@ -370,7 +371,7 @@ class UserBehaviorStorage:
 
         except Exception as e:
             logger.error(f"获取用户画像失败: {e}")
-            return None
+            raise  # 读失败禁止当新用户REPLACE覆盖真实画像
 
 
 class BehaviorAnalyzer:
@@ -384,7 +385,7 @@ class BehaviorAnalyzer:
         """分析用户行为"""
         try:
             if not actions:
-                return {}
+                return {'assessed': False, 'total_actions': 0}
 
             # 基础统计
             total_actions = len(actions)
@@ -407,6 +408,7 @@ class BehaviorAnalyzer:
             efficiency_analysis = self._analyze_efficiency(actions)
 
             return {
+                'assessed': True,
                 'total_actions': total_actions,
                 'action_distribution': dict(action_types),
                 'success_rate': success_rate,
@@ -420,7 +422,7 @@ class BehaviorAnalyzer:
 
         except Exception as e:
             logger.error(f"用户行为分析失败: {e}")
-            return {}
+            return {'assessed': False, 'error': str(e)}
 
     def _analyze_time_patterns(self, actions: List[UserAction]) -> Dict[str, Any]:
         """分析时间模式"""
@@ -1040,6 +1042,7 @@ class UserBehaviorLearner:
     """用户行为学习器主类（基于规则引擎，非ML模型）"""
 
     def __init__(self, storage_path: Optional[str] = None):
+        self.storage_path = storage_path
         self.storage = UserBehaviorStorage(storage_path)
         self.analyzer = BehaviorAnalyzer()
         self.classifier = UserSegmentClassifier()
@@ -1097,8 +1100,8 @@ class UserBehaviorLearner:
             # 检查缓存
             if not force_refresh and user_id in self.profile_cache:
                 cached_profile, cache_time = self.profile_cache[user_id]
-                if datetime.now() - cache_time < self.cache_ttl:
-                    return cached_profile
+                if is_fresh_dt(cache_time, self.cache_ttl):
+                    return __import__('copy').deepcopy(cached_profile)
 
             # 从存储获取
             profile = self.storage.get_user_profile(user_id)
@@ -1112,7 +1115,9 @@ class UserBehaviorLearner:
 
             # 更新缓存
             with self._lock:
-                self.profile_cache[user_id] = (profile, datetime.now())
+                self.profile_cache[user_id] = (__import__('copy').deepcopy(profile), datetime.now())
+                while len(self.profile_cache) > 512:
+                    self.profile_cache.pop(next(iter(self.profile_cache)))
 
             return profile
 
@@ -1144,7 +1149,7 @@ class UserBehaviorLearner:
                 if not rec.expires_at or rec.expires_at > current_time
             ]
 
-            return valid_recommendations[:limit]
+            return valid_recommendations[:(limit if isinstance(limit,int) and not isinstance(limit,bool) and limit>0 else 0)]
 
         except Exception as e:
             logger.error(f"获取用户推荐失败: {e}")
@@ -1157,8 +1162,8 @@ class UserBehaviorLearner:
             cache_key = f"{user_id}_{days}"
             if cache_key in self.analysis_cache:
                 cached_analysis, cache_time = self.analysis_cache[cache_key]
-                if datetime.now() - cache_time < self.cache_ttl:
-                    return cached_analysis
+                if is_fresh_dt(cache_time, self.cache_ttl):
+                    return __import__('copy').deepcopy(cached_analysis)
 
             # 获取行为数据
             end_date = datetime.now()
@@ -1168,15 +1173,17 @@ class UserBehaviorLearner:
             # 分析行为
             analysis = self.analyzer.analyze_user_behavior(actions)
 
-            # 更新缓存
-            with self._lock:
-                self.analysis_cache[cache_key] = (analysis, datetime.now())
+            if analysis and analysis.get('assessed'):
+                with self._lock:
+                    self.analysis_cache[cache_key] = (__import__('copy').deepcopy(analysis), datetime.now())
+                    while len(self.analysis_cache) > 512:
+                        self.analysis_cache.pop(next(iter(self.analysis_cache)))
 
             return analysis
 
         except Exception as e:
             logger.error(f"获取用户行为分析失败: {e}")
-            return {}
+            return {'assessed': False, 'error': str(e)}
 
     def update_recommendation_feedback(self, recommendation_id: str, is_accepted: bool = False, is_dismissed: bool = False) -> bool:
         """更新推荐反馈"""
@@ -1197,6 +1204,8 @@ class UserBehaviorLearner:
                     'is_dismissed': is_dismissed,
                     'timestamp': datetime.now()
                 }
+                while len(self._recommendation_feedback) > 10000:
+                    self._recommendation_feedback.pop(next(iter(self._recommendation_feedback)))
                 return True
 
         except Exception as e:
@@ -1232,8 +1241,9 @@ class UserBehaviorLearner:
             if not actions:
                 return profile
 
-            # 更新基础统计
-            profile.total_actions = len(actions)
+            # 更新基础统计(截断样本数不冒充全量:满1000时只升不降)
+            profile.total_actions = (max(profile.total_actions or 0, len(actions))
+                                     if len(actions) >= 1000 else len(actions))
             profile.last_active = max(action.timestamp for action in actions)
 
             # 计算会话数
@@ -1322,7 +1332,7 @@ class UserBehaviorLearner:
             # 时间因子
             if profile.last_active:
                 days_since_active = (datetime.now() - profile.last_active).days
-                time_score = max(0, 1.0 - days_since_active / 30.0)  # 30天为周期
+                time_score = min(1.0, max(0, 1.0 - max(0, days_since_active) / 30.0))  # 未来last_active不超上限
             else:
                 time_score = 0.0
 
@@ -1355,11 +1365,20 @@ class UserBehaviorLearner:
             except Exception as e:
                 logger.error(f"异步更新用户画像失败: {e}")
 
-        # 在实际应用中，这里应该使用线程池或任务队列
-        import threading
-        thread = threading.Thread(target=update_task)
-        thread.daemon = True
-        thread.start()
+        # 有界线程池+同用户合并,禁每记录新建线程爆炸
+        pool = getattr(self,'_profile_pool',None)
+        if pool is None:
+            from concurrent.futures import ThreadPoolExecutor
+            pool = self._profile_pool = ThreadPoolExecutor(max_workers=2,thread_name_prefix='behavior-profile')
+            self._profile_pending=set()
+        with self._lock:
+            if user_id in self._profile_pending: return
+            self._profile_pending.add(user_id)
+        def _run():
+            try: update_task()
+            finally:
+                with self._lock: self._profile_pending.discard(user_id)
+        pool.submit(_run)
 
     def _clear_user_cache(self, user_id: str):
         """清除用户相关缓存"""
@@ -1384,7 +1403,7 @@ class UserBehaviorLearner:
                 'active_users_today': self._calculate_active_users_today(),
                 'cache_size': len(self.profile_cache) + len(self.analysis_cache),
                 'user_segments_cached': {
-                    seg: sum(1 for pr in self.profile_cache.values()
+                    seg: sum(1 for pr, _t in self.profile_cache.values()
                              if getattr(pr.segment, 'value', pr.segment) == seg)
                     for seg in ('beginner', 'intermediate', 'advanced',
                                 'power_user', 'analyst', 'developer')
@@ -1426,7 +1445,8 @@ class UserBehaviorLearner:
                 return self.storage.get_action_statistics()
             else:
                 return {}  # 无统计数据源，不返回模拟热门操作
-        except Exception:
+        except Exception as e:
+            self._last_stats_error = str(e)
             return {}
 
     def _calculate_recommendation_acceptance_rate(self) -> float:
@@ -1452,10 +1472,13 @@ user_behavior_learner = None
 def get_user_behavior_learner(storage_path: Optional[str] = None) -> UserBehaviorLearner:
     """获取用户行为学习器实例"""
     global user_behavior_learner
-
-    if user_behavior_learner is None:
-        user_behavior_learner = UserBehaviorLearner(storage_path)
-
+    import threading as _t
+    _lock = globals().setdefault('_learner_lock', _t.Lock())
+    with _lock:
+        if user_behavior_learner is None:
+            user_behavior_learner = UserBehaviorLearner(storage_path)
+        elif storage_path is not None and getattr(user_behavior_learner,'storage_path',None) not in (None,storage_path):
+            raise ValueError('behavior learner已绑定其他storage_path,拒绝静默串绑旧库')
     return user_behavior_learner
 
 

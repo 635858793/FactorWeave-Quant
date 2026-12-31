@@ -207,7 +207,7 @@ class PerformanceMonitor(QObject):
         self.config = config or {}
         self.analyzer = PerformanceAnalyzer()
         self.monitoring_enabled = True
-        self.auto_report_enabled = self.config.get('auto_report', True)
+        self.auto_report_enabled = __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(self.config.get('auto_report', True), default=True)
 
         # R78 幂等规范 (HVD-241-P0-C-1): 显式初始化, 与 dispose() 的 _disposed 短路对齐
         self._disposed = False
@@ -250,7 +250,7 @@ class PerformanceMonitor(QObject):
         self.monitoring_enabled = False
         logger.info("性能监控已禁用")
 
-    def dispose(self) -> None:
+    def dispose(self) -> bool:
         """释放资源 (R239-P0-004, 2026-08-02)
 
         Why: QObject, 2 个 QTimer (monitoring_timer L210-212 每 5 秒 +
@@ -261,7 +261,7 @@ class PerformanceMonitor(QObject):
         TDD: tests/test_r239_p0_dispose_chains.py
         """
         if getattr(self, '_disposed', False):
-            return
+            return True
         try:
             self.monitoring_enabled = False
 
@@ -269,10 +269,10 @@ class PerformanceMonitor(QObject):
             for timer_name in ('monitoring_timer', 'report_timer'):
                 timer = getattr(self, timer_name, None)
                 if timer is not None and getattr(timer, 'isActive', lambda: False)():
-                    try:
-                        timer.stop()
-                    except Exception:
-                        pass
+                    timer.stop()
+                    if getattr(timer, 'isActive', lambda: False)():
+                        logger.warning(f"PerformanceMonitor {timer_name}仍active,dispose未确认")
+                        return False
 
             # 2. 清空回调与统计
             callbacks = getattr(self, 'performance_callbacks', None)
@@ -291,7 +291,8 @@ class PerformanceMonitor(QObject):
 
         except Exception as e:
             logger.warning(f"PerformanceMonitor dispose 失败: {e}")
-            self._disposed = True
+            return False
+        return True
     
     def _connect_alert_system(self) -> None:
         """连接告警系统"""

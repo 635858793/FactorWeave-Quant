@@ -95,7 +95,7 @@ class DataCompletenessChecker:
 
             # Calculate missing dates
             missing_dates = expected_dates - existing_dates
-            completeness_percentage = (len(expected_dates) - len(missing_dates)) / len(expected_dates) * 100 if expected_dates else None
+            completeness_percentage = ((len(expected_dates) - len(missing_dates)) / len(expected_dates) * 100 if expected_dates and calendar_coverage=='full' and not unknown_dates else None)
 
             # Determine status
             if not expected_dates:

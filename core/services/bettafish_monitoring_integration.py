@@ -28,11 +28,19 @@ class BettaFishMonitoringIntegration:
         
         logger.info("BettaFishMonitoringIntegration initialized")
     
-    def configure(self, config: Dict[str, Any]):
-        """配置监控服务"""
-        self.integration_config = config
-        
+    def configure(self, config: Dict[str, Any]) -> bool:
+        """配置监控服务:已初始化时不假装已应用,须重启。"""
+        if not isinstance(config,dict):
+            raise ValueError('config须dict')
+        import copy as _c
+        if self.is_initialized:
+            self.last_configure_error='already_initialized_requires_restart'
+            logger.warning("BettaFish已初始化,新配置未应用(需重启)")
+            return False
+        self.integration_config = _c.deepcopy(config)
+        self.last_configure_error=None
         logger.info("BettaFish monitoring integration configured")
+        return True
     
     async def initialize(self):
         """初始化监控服务"""
@@ -72,7 +80,7 @@ class BettaFishMonitoringIntegration:
             alert_config = self.integration_config.get("external_alerts", {})
             
             # 邮件告警配置
-            if alert_config.get("email", {}).get("enabled", False):
+            if __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(alert_config.get("email", {}).get("enabled", False), default=False):
                 email_config = alert_config["email"]
                 email_channel = EmailAlertChannel(
                     smtp_server=email_config["smtp_server"],
@@ -85,7 +93,7 @@ class BettaFishMonitoringIntegration:
                 self.advanced_monitoring_service.register_external_alert_channel(email_channel)
             
             # 短信告警配置
-            if alert_config.get("sms", {}).get("enabled", False):
+            if __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(alert_config.get("sms", {}).get("enabled", False), default=False):
                 sms_config = alert_config["sms"]
                 sms_channel = SMSAlertChannel(
                     api_key=sms_config["api_key"],
@@ -96,7 +104,7 @@ class BettaFishMonitoringIntegration:
                 self.advanced_monitoring_service.register_external_alert_channel(sms_channel)
             
             # Webhook告警配置
-            if alert_config.get("webhook", {}).get("enabled", False):
+            if __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(alert_config.get("webhook", {}).get("enabled", False), default=False):
                 webhook_config = alert_config["webhook"]
                 webhook_channel = WebhookAlertChannel(
                     webhook_url=webhook_config["webhook_url"],

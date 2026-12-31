@@ -449,12 +449,12 @@ class PerformanceHistoryManager:
                 'partial_orders': partial_orders,
                 'cancelled_orders': cancelled_orders,
                 'fill_rate': (filled_orders / len(records)) * 100 if records else 0,
-                'avg_latency': sum(latencies) / len(latencies) if latencies else 0,
-                'max_latency': max(latencies) if latencies else 0,
-                'avg_slippage': sum(slippages) / len(slippages) if slippages else 0,
-                'max_slippage': max(slippages) if slippages else 0,
-                'avg_cost': sum(costs) / len(costs) if costs else 0,
-                'avg_quality_score': sum(quality_scores) / len(quality_scores) if quality_scores else 0,
+                'avg_latency': sum(latencies) / len(latencies) if latencies else None,  # 未记录指标None未评估,不填0冒充满分
+                'max_latency': max(latencies) if latencies else None,  # 未记录指标None未评估,不填0冒充满分
+                'avg_slippage': sum(slippages) / len(slippages) if slippages else None,  # 未记录指标None未评估,不填0冒充满分
+                'max_slippage': max(slippages) if slippages else None,  # 未记录指标None未评估,不填0冒充满分
+                'avg_cost': sum(costs) / len(costs) if costs else None,  # 未记录指标None未评估,不填0冒充满分
+                'avg_quality_score': sum(quality_scores) / len(quality_scores) if quality_scores else None,  # 未记录指标None未评估,不填0冒充满分
                 'period_days': days
             }
 

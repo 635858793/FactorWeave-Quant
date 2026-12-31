@@ -1097,11 +1097,19 @@ class StrategyConfigsLoadedEvent(BaseEvent):
     当从数据库加载完所有策略配置时触发
     """
     config_count: int = 0
-    
+    degraded: bool = False
+    load_error: str = None
+    default_generated: bool = False
+    skipped_rows: int = 0
+
     def __post_init__(self):
         super().__post_init__()
         self.data.update({
-            'config_count': self.config_count
+            'config_count': self.config_count,
+            'degraded': self.degraded,
+            'load_error': self.load_error,
+            'default_generated': self.default_generated,
+            'skipped_rows': self.skipped_rows,
         })
 
 

@@ -24,6 +24,7 @@ from loguru import logger
 
 from .base_plugin_template import BasePluginTemplate
 from core.plugin_types import AssetType, DataType
+from core.cache_freshness import is_fresh_ts
 
 
 class HTTPAPIPluginTemplate(BasePluginTemplate):
@@ -238,8 +239,8 @@ class HTTPAPIPluginTemplate(BasePluginTemplate):
             url = f"{self.config['base_url']}{endpoint}"
 
             # 缓存检查（仅GET请求）
-            if method.upper() == 'GET' and use_cache:
-                cached_data = self._get_cached(url, params)
+            if method.upper() == 'GET' and use_cache and __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(self.config.get('cache_enabled', True),default=True):
+                cached_data = self._get_cached(url, params, method=method, headers=headers, data=data)
                 if cached_data is not None:
                     return cached_data
 
@@ -272,12 +273,18 @@ class HTTPAPIPluginTemplate(BasePluginTemplate):
             # 解析响应
             result = response.json()
 
-            # 缓存（仅GET请求）
-            if method.upper() == 'GET' and use_cache and self.config.get('cache_enabled', True):
-                self._set_cached(url, params, result)
+            _is_err = isinstance(result, dict) and bool(
+                result.get('error') or result.get('success') is False
+                or (result.get('code') is not None and str(result.get('code')) not in ('0','200','00000'))
+                or (result.get('status') is not None and str(result.get('status')).lower() not in ('ok','success','200'))
+                or (result.get('retCode') is not None and str(result.get('retCode')) != '0'))
+            if (method.upper() == 'GET' and use_cache and not _is_err
+                    and __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(self.config.get('cache_enabled', True),default=True)
+                    and result):
+                self._set_cached(url, params, result, method=method, headers=headers, data_body=data)
 
-            # 记录统计
-            self._record_request(success=True, response_time=response_time)
+            # 记录统计:业务错误体不记成功
+            self._record_request(success=not _is_err, response_time=response_time)
 
             return result
 
@@ -357,7 +364,7 @@ class HTTPAPIPluginTemplate(BasePluginTemplate):
         if status_code == 429:
             # 限流错误
             self.logger.warning("API限流，降低健康度")
-            self._health_score = max(0.0, self._health_score - 0.3)
+            self._health_score = max(0.0, (self._health_score or 0.0) - 0.3)
 
         elif status_code == 401 or status_code == 403:
             # 认证错误
@@ -367,19 +374,19 @@ class HTTPAPIPluginTemplate(BasePluginTemplate):
         elif status_code >= 500:
             # 服务器错误
             self.logger.error("API服务器错误")
-            self._health_score = max(0.0, self._health_score - 0.2)
+            self._health_score = max(0.0, (self._health_score or 0.0) - 0.2)
 
-    def _get_cached(self, url: str, params: Optional[Dict] = None) -> Optional[Dict]:
+    def _get_cached(self, url: str, params: Optional[Dict] = None, method='GET', headers=None, data=None) -> Optional[Dict]:
         """获取缓存数据"""
-        cache_key = self._generate_cache_key(url, params)
+        cache_key = self._generate_cache_key(url, params, method, headers, data)
 
         if cache_key in self._cache:
             timestamp = self._cache_timestamps.get(cache_key, 0)
             cache_ttl = self.config.get('cache_ttl', 300)
 
-            if time.time() - timestamp < cache_ttl:
+            if is_fresh_ts(timestamp, cache_ttl):
                 self.logger.debug(f"缓存命中: {cache_key}")
-                return self._cache[cache_key]
+                return __import__('copy').deepcopy(self._cache[cache_key])
             else:
                 # 缓存过期
                 del self._cache[cache_key]
@@ -387,10 +394,10 @@ class HTTPAPIPluginTemplate(BasePluginTemplate):
 
         return None
 
-    def _set_cached(self, url: str, params: Optional[Dict], data: Dict):
+    def _set_cached(self, url: str, params: Optional[Dict], data: Dict, method='GET', headers=None, data_body=None, **kw):
         """设置缓存"""
-        cache_key = self._generate_cache_key(url, params)
-        self._cache[cache_key] = data
+        cache_key = self._generate_cache_key(url, params, method, headers, data_body)
+        self._cache[cache_key] = __import__('copy').deepcopy(data)
         self._cache_timestamps[cache_key] = time.time()
 
         # 限制缓存大小（LRU）
@@ -404,12 +411,15 @@ class HTTPAPIPluginTemplate(BasePluginTemplate):
                 del self._cache[key]
                 del self._cache_timestamps[key]
 
-    def _generate_cache_key(self, url: str, params: Optional[Dict] = None) -> str:
-        """生成缓存键"""
-        if params:
-            param_str = '&'.join(f"{k}={v}" for k, v in sorted(params.items()))
-            return f"{url}?{param_str}"
-        return url
+    def _generate_cache_key(self, url: str, params: Optional[Dict] = None, method='GET', headers=None, data=None) -> str:
+        """缓存键含method/headers摘要/body,剔除签名时变字段防查写不一致"""
+        import hashlib as _hl, json as _json
+        _p = {k: v for k, v in (params or {}).items()
+              if str(k).lower() not in ('signature', 'sign', 'timestamp', 'recvwindow')}
+        _h = _hl.sha256(_json.dumps(headers or {}, sort_keys=True, default=str).encode()).hexdigest()[:12]
+        _b = _hl.sha256(_json.dumps(data, sort_keys=True, default=str).encode()).hexdigest()[:12] if data else ''
+        param_str = '&'.join(f"{k}={v}" for k, v in sorted(_p.items()))
+        return f"{method.upper()} {url}?{param_str}#h={_h}#b={_b}"
 
     def _generate_signature(self, message: str, secret: str) -> str:
         """

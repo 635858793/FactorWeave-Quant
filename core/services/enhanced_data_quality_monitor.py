@@ -152,6 +152,7 @@ class EnhancedDataQualityMonitor:
         # 监控状态
         self._monitoring_active = False
         self._monitor_thread = None
+        self._stop_event = threading.Event()
         self._lock = threading.RLock()
 
         # R286 修复2：预注册数据质量告警规则（此前 alert_engine 仅存不用，告警链路断）
@@ -165,7 +166,10 @@ class EnhancedDataQualityMonitor:
             if self._monitoring_active:
                 logger.warning("数据质量监控已在运行")
                 return
-
+            if self._monitor_thread is not None and self._monitor_thread.is_alive():
+                logger.error("数据质量监控旧线程未停止,拒绝双开")
+                return
+            self._stop_event.clear()
             self._monitoring_active = True
             self._monitor_thread = threading.Thread(target=self._monitoring_loop, daemon=True)
             self._monitor_thread.start()
@@ -175,17 +179,18 @@ class EnhancedDataQualityMonitor:
         except Exception as e:
             logger.error(f"启动数据质量监控失败: {e}")
 
-    def stop_monitoring(self):
-        """停止质量监控"""
-        try:
-            self._monitoring_active = False
-            if self._monitor_thread:
-                self._monitor_thread.join(timeout=5)
-
-            logger.info("数据质量监控已停止")
-
-        except Exception as e:
-            logger.error(f"停止数据质量监控失败: {e}")
+    def stop_monitoring(self) -> bool:
+        """停止质量监控; stop_event中断等待,join后查活,仍活返False保留引用。"""
+        self._monitoring_active = False
+        self._stop_event.set()
+        if self._monitor_thread:
+            self._monitor_thread.join(timeout=5)
+            if self._monitor_thread.is_alive():
+                logger.error("数据质量监控线程超时未停止,保留引用拒绝重启双开")
+                return False
+            self._monitor_thread = None
+        logger.info("数据质量监控已停止")
+        return True
 
     def _monitoring_loop(self):
         """监控循环"""
@@ -204,11 +209,11 @@ class EnhancedDataQualityMonitor:
                 self._cleanup_old_data()
 
                 # 等待下一轮检查
-                threading.Event().wait(60)  # 每分钟检查一次
+                self._stop_event.wait(60)  # 每分钟检查一次
 
             except Exception as e:
                 logger.error(f"质量监控循环异常: {e}")
-                threading.Event().wait(10)  # 异常时等待10秒
+                self._stop_event.wait(10)  # 异常时等待10秒
 
     def monitor_data_quality(self, data_source: str, data_type: str, data: 'pd.DataFrame',
                              symbol: str = None) -> QualityMetrics:
@@ -286,7 +291,11 @@ class EnhancedDataQualityMonitor:
             with self._lock:
                 key = f"{data_source}_{data_type}_{symbol or 'all'}"
                 self._quality_metrics[key] = metrics
+                while len(self._quality_metrics) > 1024:
+                    self._quality_metrics.pop(next(iter(self._quality_metrics)))
                 self._quality_history.append(metrics)
+                if len(self._quality_history) > 5000:
+                    del self._quality_history[:-5000]
 
             # R286 修复1：把本次质量评估写入 DataQualityRiskManager 风险历史，
             # 使 get_source_risk_profile 具备按数据源聚合的真实质量画像，
@@ -351,6 +360,10 @@ class EnhancedDataQualityMonitor:
                 return None  # 无数值列可查,未知不给满分
             accuracy_score = 1.0
             for col in numeric_columns:
+                _s=pd.to_numeric(data[col],errors='coerce')
+                _nonfinite=int((~_s.map(lambda x: x==x and abs(x)!=float('inf'))).sum())
+                if _nonfinite:
+                    accuracy_score -= (_nonfinite/len(data))*0.5  # NaN/Inf不得满分
                 if col in ['price', 'volume', 'amount']:
                     # 价格、成交量、金额应为正数
                     negative_count = (data[col] < 0).sum()
@@ -400,6 +413,8 @@ class EnhancedDataQualityMonitor:
                 return 0.0
 
             delay_minutes = (current_time - latest_time).total_seconds() / 60
+            if delay_minutes < -1:  # 未来时间戳=陈旧/时钟异常未知,不给满分
+                return None
 
             # 根据数据类型设置不同的延迟容忍度
             if data_type in ['realtime_quote', 'tick_data']:
@@ -477,7 +492,8 @@ class EnhancedDataQualityMonitor:
 
                 # 价格有效性检查
                 if 'price' in data.columns:
-                    invalid_prices = ((data['price'] <= 0) | (data['price'] > 10000)).sum()
+                    _pr=pd.to_numeric(data['price'],errors='coerce')
+                    invalid_prices = ((_pr <= 0) | (_pr > 10000) | ~_pr.map(lambda x: x==x and abs(x)!=float('inf'))).sum()
                     invalid_count += invalid_prices
 
             elif data_type == 'kline_data':
@@ -485,10 +501,12 @@ class EnhancedDataQualityMonitor:
                 required_cols = ['open', 'high', 'low', 'close', 'volume']
                 for col in required_cols:
                     if col in data.columns:
+                        _cv=pd.to_numeric(data[col],errors='coerce')
+                        _nf=~_cv.map(lambda x: x==x and abs(x)!=float('inf'))
                         if col == 'volume':
-                            invalid_count += (data[col] < 0).sum()
+                            invalid_count += ((_cv < 0) | _nf).sum()
                         else:
-                            invalid_count += (data[col] <= 0).sum()
+                            invalid_count += ((_cv <= 0) | _nf).sum()
 
                 # 价格关系检查 (high >= low, high >= open, high >= close, low <= open, low <= close)
                 if all(col in data.columns for col in ['open', 'high', 'low', 'close']):
@@ -554,11 +572,14 @@ class EnhancedDataQualityMonitor:
                 QualityDimension.UNIQUENESS: 0.05
             }
 
-            known = {d: v for d, v in dimension_scores.items() if v is not None}
+            known = {d: v for d, v in dimension_scores.items()
+                     if v is not None and not isinstance(v,bool) and v==v and abs(v)!=float('inf')}
             coverage = sum(weights[d] for d in known)
             if coverage < 0.6:
                 return 0.0  # 可查维度权重不足,综合分未知按0不冒充高分
             weighted_sum = sum(v * weights[d] for d, v in known.items()) / coverage
+            if weighted_sum!=weighted_sum or abs(weighted_sum)==float('inf'):
+                return 0.0
             return max(0.0, min(1.0, weighted_sum))
 
         except Exception as e:
@@ -761,13 +782,11 @@ class EnhancedDataQualityMonitor:
                     ]
                 elif data_source:
                     # 获取特定数据源的所有指标
-                    return [
+                    return __import__('copy').deepcopy([
                         metrics for metrics in self._quality_metrics.values()
-                        if metrics.data_source == data_source
-                    ]
+                        if metrics.data_source == data_source])
                 else:
-                    # 获取所有指标
-                    return list(self._quality_metrics.values())
+                    return __import__('copy').deepcopy(list(self._quality_metrics.values()))
 
         except Exception as e:
             logger.error(f"获取质量指标失败: {e}")

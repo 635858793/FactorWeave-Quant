@@ -144,7 +144,7 @@ class BreakpointManager:
 
     def get_breakpoints(self, file_path: str) -> Set[int]:
         """获取文件的所有断点"""
-        return self.breakpoints.get(file_path, set())
+        return set(self.breakpoints.get(file_path, set()))
 
     def clear_all_breakpoints(self):
         """清除所有断点"""

@@ -34,11 +34,38 @@ from plugins.templates.standard_data_source_plugin import (
 )
 from core.plugin_types import AssetType, DataType
 from core.data_source_extensions import PluginInfo, HealthCheckResult, ConnectionInfo
+from core.cache_freshness import is_fresh_dt
 
 # R246 修复: xtquant (miniQMT) 延迟导入。
 # 原顶层 import xtquant.xtdata 会加载原生 .pyd, 触发 0xC0000005 (ACCESS_VIOLATION)
 # 原生进程级崩溃, 且无法被 try/except ImportError 捕获, 会拖垮后续所有插件加载。
 # 参照 core/trading/interfaces/miniqmt_trading_interface.py 模式, 延迟到首次使用时才导入。
+
+def _src_ts(obj, *keys):
+    """解析源行情时间;无源时间返None,不盖当前时间冒充新鲜。"""
+    for k in keys:
+        try:
+            v = obj.get(k) if hasattr(obj,'get') else None
+        except Exception:
+            v = None
+        if v in (None,'',0):
+            continue
+        try:
+            if isinstance(v,(int,float)):
+                # xtdata timetag 毫秒 epoch
+                return datetime.fromtimestamp(v/1000 if v>1e11 else v)
+            s=str(v).strip()
+            for fmt in ('%Y%m%d%H%M%S','%Y-%m-%d %H:%M:%S','%Y-%m-%dT%H:%M:%S','%H:%M:%S'):
+                try:
+                    d=datetime.strptime(s,fmt)
+                    return d.replace(year=datetime.now().year,month=datetime.now().month,day=datetime.now().day) if fmt=='%H:%M:%S' else d
+                except ValueError:
+                    continue
+            return datetime.fromisoformat(s)
+        except Exception:
+            continue
+    return None
+
 xtdata = None
 XTQUANT_AVAILABLE = False
 _xtdata_import_attempted = False
@@ -61,8 +88,6 @@ def _ensure_xtdata_loaded():
     return XTQUANT_AVAILABLE
 
 
-@dataclass
-
 def _pos(v):
     """正价或None:缺失/零价是填充,不得以0.000冒充真实报价。"""
     try:
@@ -72,6 +97,7 @@ def _pos(v):
     import math as _m
     return v if _m.isfinite(v) and v > 0 else None
 
+@dataclass
 class MiniQMTConfig(PluginConfig):
     """miniQMT插件配置"""
 
@@ -153,8 +179,8 @@ class MiniQMTPlugin(StandardDataSourcePlugin):
             version="1.0.0",
             author="FactorWeave-Quant团队",
             description="提供miniQMT实时行情数据接入",
-            supported_asset_types=self.config.supported_asset_types,
-            supported_data_types=self.config.supported_data_types,
+            supported_asset_types=list(self.config.supported_asset_types),
+            supported_data_types=list(self.config.supported_data_types),
             capabilities={}
         )
 
@@ -195,55 +221,63 @@ class MiniQMTPlugin(StandardDataSourcePlugin):
         return self._internal_disconnect()
 
     def is_connected(self) -> bool:
-        """检查连接状态"""
-        return self._connected and self._is_connected
+        """检查连接状态:标志+探活新鲜(300s)"""
+        if not (self._connected and self._is_connected):
+            return False
+        from core.cache_freshness import is_fresh_dt as _ifd
+        return _ifd(getattr(self, '_probe_ok_at', None), 300)
 
     def subscribe_realtime_data(self, symbols: List[str], callback: Callable) -> bool:
-        """订阅实时数据"""
+        """订阅实时数据:未连接不报成功;查subscribe_quote回执才登记。"""
         try:
             self.logger.info(f"订阅实时数据: {symbols}")
+            if not symbols or not self._xtdata:
+                self.logger.warning("miniQMT未连接或空订阅,拒绝(不假成功)")
+                return False
 
+            ok_any = False
             for symbol in symbols:
-                if symbol not in self._callbacks:
-                    self._callbacks[symbol] = []
+                seq = self._xtdata.subscribe_quote(
+                    stock_code=symbol,
+                    period='tick',
+                    callback=self._on_quote_update
+                )
+                # xtquant:成功返回订阅序号(>=0 int),失败为负数/None
+                if seq is None or (isinstance(seq, (int, float)) and seq < 0):
+                    self.logger.error(f"miniQMT订阅被拒 {symbol}: {seq!r}")
+                    continue
+                ok_any = True
+                cbs = self._callbacks.setdefault(symbol, [])
+                if callback not in cbs:
+                    cbs.append(callback)
+                subs = self._subscriptions.setdefault(symbol, [])
+                if 'quote' not in subs:
+                    subs.append('quote')
 
-                self._callbacks[symbol].append(callback)
-
-                # 订阅实时行情
-                if self._xtdata:
-                    self._xtdata.subscribe_quote(
-                        stock_code=symbol,
-                        period='tick',
-                        callback=self._on_quote_update
-                    )
-
-                    if symbol not in self._subscriptions:
-                        self._subscriptions[symbol] = []
-                    self._subscriptions[symbol].append('quote')
-
-            # 启动数据推送线程
-            if not self._push_running:
+            if ok_any and not self._push_running:
                 self._start_push_thread()
-
-            return True
+            return ok_any
 
         except Exception as e:
             self.logger.error(f"订阅实时数据失败: {e}")
             return False
 
     def unsubscribe_realtime_data(self, symbols: List[str]) -> bool:
-        """取消订阅实时数据"""
+        """取消订阅:先远端确认再清本地;未订阅不报成功。"""
         try:
             self.logger.info(f"取消订阅实时数据: {symbols}")
-
-            for symbol in symbols:
-                if symbol in self._callbacks:
-                    del self._callbacks[symbol]
-
+            if not symbols:
+                return False
+            known = [s for s in symbols
+                     if s in self._subscriptions or s in self._callbacks]
+            if not known:
+                return False
+            for symbol in known:
                 if self._xtdata and symbol in self._subscriptions:
+                    # 远端抛错则保留本地登记,不假装已退订
                     self._xtdata.unsubscribe_quote(symbol, 'tick')
                     del self._subscriptions[symbol]
-
+                self._callbacks.pop(symbol, None)
             return True
 
         except Exception as e:
@@ -260,7 +294,7 @@ class MiniQMTPlugin(StandardDataSourcePlugin):
             # 从缓存获取(读时判TTL, 过期回源)
             if self.config.enable_cache and symbol in self._quote_cache:
                 _fetched, _val = self._quote_cache[symbol]
-                if _val and (datetime.now() - _fetched).total_seconds() <= self.config.cache_ttl:
+                if _val and is_fresh_dt(_fetched, self.config.cache_ttl):
                     return dict(_val)
                 del self._quote_cache[symbol]
 
@@ -277,7 +311,7 @@ class MiniQMTPlugin(StandardDataSourcePlugin):
                 quote_dict = self._convert_quote_to_dict(_src, symbol)
                 if quote_dict:
                     if self.config.enable_cache:
-                        self._quote_cache[symbol] = (datetime.now(), quote_dict)
+                        self._quote_cache[symbol] = (datetime.now(), quote_dict); self._cap_cache(self._quote_cache)
                     self.last_error = None
                     return dict(quote_dict)
             self.last_error = f"miniQMT无行情数据: {symbol}"
@@ -287,6 +321,16 @@ class MiniQMTPlugin(StandardDataSourcePlugin):
             self.last_error = str(e)
             self.logger.error(f"获取实时行情失败: {symbol}, {e}")
             return None
+
+    @staticmethod
+    def _cap_cache(cache, cap=512):
+        """缓存条目上限:超限淘汰最旧(push未开时清理不跑也不无界涨)。"""
+        while len(cache) > cap:
+            try:
+                _oldest = min(cache, key=lambda k: cache[k][0] if isinstance(cache[k], tuple) else datetime.min)
+            except Exception:
+                _oldest = next(iter(cache))
+            del cache[_oldest]
 
     def get_tick_data(
         self,
@@ -298,7 +342,9 @@ class MiniQMTPlugin(StandardDataSourcePlugin):
         """获取tick数据（兼容 EnhancedRealtimeDataManager 接口）"""
         try:
             if not self._xtdata:
-                return pd.DataFrame()
+                _df = pd.DataFrame(); _df.attrs.update(error='miniqmt_not_connected', stale=True)
+                self.last_error = 'miniqmt_not_connected'
+                return _df
 
             # 从缓存获取
             if symbol in self._tick_cache:
@@ -310,8 +356,10 @@ class MiniQMTPlugin(StandardDataSourcePlugin):
                     if start_time <= tick['timestamp'] <= end_time
                 ]
 
-                # 部分缓存不冒充全区间: 须覆盖区间起点才可 served
-                if filtered_ticks and tick_list and min(t['timestamp'] for t in tick_list) <= start_time:
+                # 部分缓存不冒充全区间: 须覆盖起止两端才可 served(缺口tick不当完整)
+                if filtered_ticks and tick_list \
+                        and min(t['timestamp'] for t in tick_list) <= start_time \
+                        and max(t['timestamp'] for t in tick_list) >= end_time:
                     return pd.DataFrame(filtered_ticks)
 
             # 从miniQMT获取
@@ -322,11 +370,17 @@ class MiniQMTPlugin(StandardDataSourcePlugin):
                 end_time=end_time
             )
 
-            return tick_data if tick_data is not None else pd.DataFrame()
+            if tick_data is None or (hasattr(tick_data, 'empty') and tick_data.empty):
+                _df = pd.DataFrame(); _df.attrs.update(error='empty_tick', stale=True)
+                self.last_error = 'empty_tick'
+                return _df
+            return tick_data
 
         except Exception as e:
             self.logger.error(f"获取tick数据失败: {symbol}, {e}")
-            return pd.DataFrame()
+            self.last_error = str(e)
+            _df = pd.DataFrame(); _df.attrs.update(error=str(e), stale=True)
+            return _df
 
     def get_kline_data(
         self,
@@ -339,7 +393,9 @@ class MiniQMTPlugin(StandardDataSourcePlugin):
         """获取K线数据"""
         try:
             if not self._xtdata:
-                return pd.DataFrame()
+                _df = pd.DataFrame(); _df.attrs.update(error='miniqmt_not_connected', stale=True)
+                self.last_error = 'miniqmt_not_connected'
+                return _df
 
             # R251 修复: 系统频率 -> xtquant period 转换（xtdata 不识别 'D'/'W'/'M' 等）
             period = self._FREQ_MAP.get(period, period)
@@ -348,7 +404,7 @@ class MiniQMTPlugin(StandardDataSourcePlugin):
             cache_key = f"{symbol}_{period}_{start_time}_{end_time}_{count}"
             if self.config.enable_cache and cache_key in self._kline_cache:
                 _fetched, _val = self._kline_cache[cache_key]
-                if (datetime.now() - _fetched).total_seconds() <= self.config.cache_ttl:
+                if is_fresh_dt(_fetched, self.config.cache_ttl):
                     return _val.copy()
                 del self._kline_cache[cache_key]
 
@@ -363,11 +419,12 @@ class MiniQMTPlugin(StandardDataSourcePlugin):
                 kline_data = kline_data.get(symbol)
             if kline_data is not None and hasattr(kline_data, 'empty') and not kline_data.empty:
                 if self.config.enable_cache:
-                    self._kline_cache[cache_key] = (datetime.now(), kline_data.copy())
+                    self._kline_cache[cache_key] = (datetime.now(), kline_data.copy()); self._cap_cache(self._kline_cache)
                 self.last_error = None
                 return kline_data.copy()
             self.last_error = f"miniQMT无K线数据: {symbol}"
-            return pd.DataFrame()
+            _df = pd.DataFrame(); _df.attrs.update(error=self.last_error, stale=True)
+            return _df
 
         except Exception as e:
             self.last_error = str(e)
@@ -407,13 +464,15 @@ class MiniQMTPlugin(StandardDataSourcePlugin):
                 if not quote_dict:
                     continue  # 空转换不入缓存毒化
                 if self.config.enable_cache:
-                    self._quote_cache[symbol] = (datetime.now(), quote_dict)
+                    import copy as _copy
+                    self._quote_cache[symbol] = (datetime.now(), _copy.deepcopy(quote_dict)); self._cap_cache(self._quote_cache)
 
                 # 触发回调
                 if symbol in self._callbacks:
                     for callback in self._callbacks[symbol]:
                         try:
-                            callback(quote_dict)
+                            import copy as _copy
+                            callback(_copy.deepcopy(quote_dict))  # 回调改动不毒化缓存/其他回调
                         except Exception as e:
                             self.logger.error(f"行情回调失败: {e}")
 
@@ -459,7 +518,7 @@ class MiniQMTPlugin(StandardDataSourcePlugin):
                         'high': _pos(row.get('high')),
                         'low': _pos(row.get('low')),
                         'pre_close': _pos(row.get('preClose')),
-                        'timestamp': datetime.now()
+                        'timestamp': _src_ts(row,'time','timetag','timestamp','datetime'), 'received_at': datetime.now(), 'stale_unknown': _src_ts(row,'time','timetag','timestamp','datetime') is None
                     }
             elif isinstance(quote_data, dict):
                 return {
@@ -475,7 +534,7 @@ class MiniQMTPlugin(StandardDataSourcePlugin):
                     'high': _pos(quote_data.get('high')),
                     'low': _pos(quote_data.get('low')),
                     'pre_close': _pos(quote_data.get('preClose')),
-                    'timestamp': datetime.now()
+                    'timestamp': _src_ts(quote_data,'time','timetag','timestamp','datetime'), 'received_at': datetime.now(), 'stale_unknown': _src_ts(quote_data,'time','timetag','timestamp','datetime') is None
                 }
 
             return {}
@@ -500,7 +559,7 @@ class MiniQMTPlugin(StandardDataSourcePlugin):
                             {'price': _pos(row.get(f'askPrice{i}')), 'volume': float(row.get(f'askVol{i}', 0) or 0)}
                             for i in range(1, 6) if _pos(row.get(f'askPrice{i}')) is not None
                         ],
-                        'timestamp': datetime.now()
+                        'timestamp': _src_ts(row,'time','timetag','timestamp','datetime'), 'received_at': datetime.now(), 'stale_unknown': _src_ts(row,'time','timetag','timestamp','datetime') is None
                     }
 
             return {}
@@ -554,12 +613,13 @@ class MiniQMTPlugin(StandardDataSourcePlugin):
     @property
     def plugin_info(self) -> PluginInfo:
         """获取插件信息"""
-        return self._plugin_info
+        return __import__('copy').deepcopy(self._plugin_info)
 
     def get_connection_info(self) -> ConnectionInfo:
         """获取连接信息"""
+        from core.cache_freshness import is_fresh_dt as _ifd
         return ConnectionInfo(
-            is_connected=self._connected,
+            is_connected=bool(self._connected and _ifd(getattr(self, '_probe_ok_at', None), 300)),
             connection_time=self._last_connection_time,
             last_activity=self._stats.get('last_update_time'),
             connection_params={
@@ -633,11 +693,11 @@ class MiniQMTPlugin(StandardDataSourcePlugin):
 
     def get_supported_asset_types(self) -> List[AssetType]:
         """获取支持的资产类型"""
-        return self.config.supported_asset_types
+        return list(self.config.supported_asset_types)  # 副本防活引用
 
     def get_supported_data_types(self) -> List[DataType]:
         """获取支持的数据类型"""
-        return self.config.supported_data_types
+        return list(self.config.supported_data_types)
 
     def health_check(self) -> HealthCheckResult:
         """健康检查"""
@@ -655,7 +715,8 @@ class MiniQMTPlugin(StandardDataSourcePlugin):
                 self._quote_cache.pop(test_symbol, None)  # 探活绕缓存, 陈旧不证健康
                 quote = self.get_realtime_quote(test_symbol)
 
-                if quote:
+                _qts = quote.get('timestamp') if isinstance(quote,dict) else None
+                if quote and _qts and is_fresh_dt(_qts, 300):
                     return HealthCheckResult(
                         is_healthy=True,
                         message="miniQMT连接正常",
@@ -690,7 +751,7 @@ class MiniQMTPlugin(StandardDataSourcePlugin):
 
     def get_plugin_info(self) -> PluginInfo:
         """获取插件信息"""
-        return self._plugin_info
+        return __import__('copy').deepcopy(self._plugin_info)
 
     def initialize(self, config: Dict[str, Any] = None) -> bool:
         """初始化插件"""
@@ -711,7 +772,7 @@ class MiniQMTPlugin(StandardDataSourcePlugin):
                 if 'session_id' in config:
                     self.config.session_id = config['session_id']
                 if 'enable_cache' in config:
-                    self.config.enable_cache = config['enable_cache']
+                    from core.bool_parsing import strict_bool as _sb; self.config.enable_cache = _sb(config['enable_cache'])
                 if 'cache_ttl' in config:
                     self.config.cache_ttl = config['cache_ttl']
 
@@ -745,6 +806,7 @@ class MiniQMTPlugin(StandardDataSourcePlugin):
             self._connected = True
             self._is_connected = True
             self._last_connection_time = datetime.now()
+            self._probe_ok_at = self._last_connection_time
 
             self.logger.info("miniQMT连接成功")
             return True
@@ -762,6 +824,10 @@ class MiniQMTPlugin(StandardDataSourcePlugin):
                 self._push_running = False
                 if self._push_thread:
                     self._push_thread.join(timeout=5)
+                    if self._push_thread.is_alive():
+                        # 推送线程未停不得断xtdata后报断开成功:保留连接态可重试
+                        self.logger.error("miniQMT推送线程停止未确认,拒绝假断开")
+                        return False
 
             if self._xtdata:
                 self._xtdata.disconnect()
@@ -813,7 +879,9 @@ class MiniQMTPlugin(StandardDataSourcePlugin):
         """内部获取K线数据实现"""
         try:
             if not self._xtdata:
-                return pd.DataFrame()
+                _df = pd.DataFrame(); _df.attrs.update(error='miniqmt_not_connected', stale=True)
+                self.last_error = 'miniqmt_not_connected'
+                return _df
 
             # R251 修复: 系统频率 -> xtquant period 转换（xtdata 不识别 'D'/'W'/'M' 等）
             period = self._FREQ_MAP.get(freq, freq)
@@ -821,7 +889,7 @@ class MiniQMTPlugin(StandardDataSourcePlugin):
             cache_key = f"{symbol}_{period}_{start_date}_{end_date}_{count}"
             if self.config.enable_cache and cache_key in self._kline_cache:
                 _fetched, _val = self._kline_cache[cache_key]
-                if (datetime.now() - _fetched).total_seconds() <= self.config.cache_ttl:
+                if is_fresh_dt(_fetched, self.config.cache_ttl):
                     return _val.copy()
                 del self._kline_cache[cache_key]
             kline_data = self._xtdata.get_market_data(
@@ -831,11 +899,12 @@ class MiniQMTPlugin(StandardDataSourcePlugin):
                 kline_data = kline_data.get(symbol)
             if kline_data is not None and hasattr(kline_data, 'empty') and not kline_data.empty:
                 if self.config.enable_cache:
-                    self._kline_cache[cache_key] = (datetime.now(), kline_data.copy())
+                    self._kline_cache[cache_key] = (datetime.now(), kline_data.copy()); self._cap_cache(self._kline_cache)
                 self.last_error = None
                 return kline_data.copy()
             self.last_error = f"miniQMT无K线数据: {symbol}"
-            return pd.DataFrame()
+            _df = pd.DataFrame(); _df.attrs.update(error=self.last_error, stale=True)
+            return _df
         except Exception as e:
             self.last_error = str(e)
             self.logger.error(f"获取K线数据失败: {symbol}, {e}")

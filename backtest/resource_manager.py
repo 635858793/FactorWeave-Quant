@@ -29,9 +29,14 @@ class BacktestResourceManager:
         self._memory_snapshots = []
         self._cleanup_callbacks = []
         self._lock = threading.Lock()
+        self._cleaned = False
+        self._cleaning=False
+        self.last_cleanup_errors = []
 
     def __enter__(self):
         """进入上下文，开始资源管理"""
+        if getattr(self, '_cleaned', False):
+            raise RuntimeError('资源管理器已清理,拒绝复用复活')
         with self._lock:
             # 记录初始内存状态
             initial_memory = psutil.virtual_memory().used
@@ -40,13 +45,15 @@ class BacktestResourceManager:
                 'memory_used': initial_memory,
                 'type': 'enter'
             })
+            del self._memory_snapshots[:-100]
             logger.info(f"资源管理器启动 - 初始内存: {initial_memory / 1024 / 1024:.2f}MB")
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb):
         """退出上下文，清理所有资源"""
         try:
-            self.cleanup_all()
+            if self.cleanup_all() is False and exc_type is None:
+                raise RuntimeError('资源清理失败,不得假装已释放')
 
             # 记录最终内存状态
             final_memory = psutil.virtual_memory().used
@@ -75,6 +82,7 @@ class BacktestResourceManager:
     def register_resource(self, resource: Any, cleanup_func: Optional[Callable] = None):
         """注册需要管理的资源"""
         with self._lock:
+            if getattr(self,'_cleaned',False) or getattr(self,'_cleaning',False): raise RuntimeError('资源管理器已清理/清理中拒绝注册')
             self._resources.append({
                 'resource': resource,
                 'cleanup_func': cleanup_func,
@@ -84,20 +92,34 @@ class BacktestResourceManager:
     def register_temp_file(self, file_path: Path):
         """注册临时文件"""
         with self._lock:
+            if getattr(self,'_cleaned',False) or getattr(self,'_cleaning',False): raise RuntimeError('资源管理器已清理/清理中拒绝注册')
             self._temp_files.append(file_path)
 
     def register_thread(self, thread: threading.Thread):
         """注册线程"""
         with self._lock:
+            if getattr(self,'_cleaned',False) or getattr(self,'_cleaning',False): raise RuntimeError('资源管理器已清理/清理中拒绝注册')
             self._threads.append(thread)
 
     def register_cleanup_callback(self, callback: Callable):
         """注册清理回调函数"""
         with self._lock:
+            if getattr(self,'_cleaned',False) or getattr(self,'_cleaning',False): raise RuntimeError('资源管理器已清理/清理中拒绝注册')
             self._cleanup_callbacks.append(callback)
 
-    def cleanup_all(self):
-        """清理所有资源"""
+    def cleanup_all(self, force_retry=False):
+        """清理所有资源;失败记last_cleanup_errors并返回False,不冒充完成;失败可重试"""
+        with self._lock:
+            if getattr(self,'_cleaned',False) and not force_retry:
+                return not self.last_cleanup_errors
+            if getattr(self,'_cleaning',False): return False
+            self._cleaning=True
+        try:
+            return self._cleanup_all_inner()
+        finally:
+            with self._lock: self._cleaning=False
+    def _cleanup_all_inner(self):
+        self.last_cleanup_errors = []
         logger.info("开始清理所有资源...")
 
         # 1. 执行清理回调
@@ -115,56 +137,83 @@ class BacktestResourceManager:
         # 5. 强制垃圾回收
         self._force_garbage_collection()
 
+        if self.last_cleanup_errors:
+            # 部分失败:不置终态,保留失败回调供重试(成功项已在回调执行中移除)
+            self._cleaned = False
+        else:
+            self._cleaned = True
+            self._cleanup_callbacks = []; self._threads = []; self._temp_files = []; self._resources = []
+        if self.last_cleanup_errors:
+            logger.error(f"资源清理未完全成功: {self.last_cleanup_errors}")
+            return False
         logger.info("资源清理完成")
+        return True
 
     def _cleanup_callbacks_safe(self):
         """安全执行清理回调"""
-        for callback in self._cleanup_callbacks:
+        _failed = []
+        for callback in list(self._cleanup_callbacks):
             try:
-                callback()
+                if callback() is False: raise RuntimeError('callback returned False')
             except Exception as e:
+                _failed.append(callback)
+                self.last_cleanup_errors.append(f'callback:{e}')
                 logger.error(f"清理回调执行失败: {e}")
+        self._cleanup_callbacks = _failed  # 仅失败项保留可重试
 
     def _cleanup_threads(self):
-        """清理线程"""
-        for thread in self._threads:
+        """清理线程:成功项摘除,重试不重复join已结束线程"""
+        _failed = []
+        for thread in list(self._threads):
             try:
                 if thread.is_alive():
                     logger.info(f"等待线程结束: {thread.name}")
                     thread.join(timeout=5.0)
                     if thread.is_alive():
+                        _failed.append(thread)
+                        self.last_cleanup_errors.append(f'thread_alive:{thread.name}')
                         logger.warning(f"线程未能正常结束: {thread.name}")
             except Exception as e:
+                _failed.append(thread)
+                self.last_cleanup_errors.append(f'thread:{e}')
                 logger.error(f"清理线程失败: {e}")
+        self._threads = _failed
 
     def _cleanup_temp_files(self):
-        """清理临时文件"""
-        for file_path in self._temp_files:
+        """清理临时文件:成功项摘除"""
+        _failed = []
+        for file_path in list(self._temp_files):
             try:
                 if file_path.exists():
                     file_path.unlink()
                     logger.debug(f"删除临时文件: {file_path}")
             except Exception as e:
+                _failed.append(file_path)
+                self.last_cleanup_errors.append(f'temp_file:{file_path}:{e}')
                 logger.error(f"删除临时文件失败 {file_path}: {e}")
+        self._temp_files = _failed
 
     def _cleanup_resources(self):
-        """清理注册的资源"""
-        for resource_info in self._resources:
+        """清理注册的资源:成功项摘除,重试不重复close"""
+        _failed = []
+        for resource_info in list(self._resources):
             try:
                 resource = resource_info['resource']
                 cleanup_func = resource_info['cleanup_func']
 
-                if cleanup_func:
-                    cleanup_func(resource)
-                elif hasattr(resource, 'cleanup'):
-                    resource.cleanup()
-                elif hasattr(resource, 'close'):
-                    resource.close()
+                _r=None
+                if cleanup_func: _r=cleanup_func(resource)
+                elif hasattr(resource, 'cleanup'): _r=resource.cleanup()
+                elif hasattr(resource, 'close'): _r=resource.close()
+                if _r is False: raise RuntimeError('cleanup returned False')
                 elif hasattr(resource, '__del__'):
                     del resource
 
             except Exception as e:
+                _failed.append(resource_info)
+                self.last_cleanup_errors.append(f'resource:{e}')
                 logger.error(f"清理资源失败: {e}")
+        self._resources = _failed
 
     def _force_garbage_collection(self):
         """强制垃圾回收"""
@@ -187,7 +236,7 @@ class BacktestResourceManager:
             'available': memory_info.available,
             'used': memory_info.used,
             'percentage': memory_info.percent,
-            'snapshots': self._memory_snapshots.copy()
+            'snapshots': __import__('copy').deepcopy(self._memory_snapshots)
         }
 
 
@@ -198,7 +247,7 @@ def managed_backtest_resources():
     try:
         yield manager
     finally:
-        manager.cleanup_all()
+        if manager.cleanup_all() is False: raise RuntimeError('资源清理失败')
 
 
 class SmartDataManager:
@@ -207,10 +256,33 @@ class SmartDataManager:
     减少不必要的数据复制，优化内存使用
     """
 
-    def __init__(self, max_cache_size: int = 100):
+    def __init__(self, max_cache_size: int = 100, max_cache_bytes: int = 256 * 1024 * 1024):
+        if isinstance(max_cache_size, bool) or not isinstance(max_cache_size, int) or max_cache_size <= 0:
+            raise ValueError(f"max_cache_size须正整数: {max_cache_size!r}")
+        if isinstance(max_cache_bytes, bool) or not isinstance(max_cache_bytes, int) or max_cache_bytes <= 0:
+            raise ValueError(f"max_cache_bytes须正整数: {max_cache_bytes!r}")
         self._cache = {}
         self._max_cache_size = max_cache_size
+        self._max_cache_bytes = max_cache_bytes
+        self._cache_bytes = 0
+        self._entry_bytes = {}
         self._access_count = {}
+        self._lock = threading.Lock()
+
+    @staticmethod
+    def _estimate_bytes(data) -> int:
+        if hasattr(data, 'memory_usage'):
+            try:
+                return int(data.memory_usage(deep=True).sum())
+            except Exception:
+                pass
+        _nb = getattr(data, 'nbytes', None)
+        if isinstance(_nb, int):
+            return _nb
+        if isinstance(data, (bytes, bytearray, str)):
+            return len(data)
+        import sys as _sys
+        return _sys.getsizeof(data)
 
     def get_data_copy(self, data, copy_strategy: str = 'smart'):
         """
@@ -225,7 +297,7 @@ class SmartDataManager:
             if hasattr(data, 'memory_usage'):
                 memory_usage = data.memory_usage(deep=True).sum()
                 if memory_usage > 100 * 1024 * 1024:  # 100MB
-                    return data.copy(deep=False)  # 浅复制
+                    return data.copy(deep=True)  # get_data_copy语义深复制,大表也不浅拷贝毒化源
                 else:
                     return data.copy()  # 深复制
             else:
@@ -245,27 +317,41 @@ class SmartDataManager:
             return data.copy()
 
     def cache_data(self, key: str, data: Any):
-        """缓存数据"""
-        if len(self._cache) >= self._max_cache_size:
-            # LRU淘汰策略
-            least_used_key = min(self._access_count, key=self._access_count.get)
-            del self._cache[least_used_key]
-            del self._access_count[least_used_key]
-
-        self._cache[key] = data
-        self._access_count[key] = 0
+        """缓存数据:条数+字节双上限"""
+        _size = self._estimate_bytes(data)
+        if _size > self._max_cache_bytes:
+            return  # 单条超预算不入缓存
+        with self._lock:
+            if key in self._cache:
+                self._cache_bytes -= self._entry_bytes.pop(key, 0)
+                del self._cache[key]; self._access_count.pop(key, None)
+            while self._cache and (len(self._cache) >= self._max_cache_size
+                                   or self._cache_bytes + _size > self._max_cache_bytes):
+                least_used_key = min(self._access_count, key=self._access_count.get)
+                self._cache_bytes -= self._entry_bytes.pop(least_used_key, 0)
+                del self._cache[least_used_key]
+                del self._access_count[least_used_key]
+            import copy as _copy
+            self._cache[key] = _copy.deepcopy(data)
+            self._entry_bytes[key] = _size
+            self._cache_bytes += _size
+            self._access_count[key] = 0
 
     def get_cached_data(self, key: str):
         """获取缓存数据"""
-        if key in self._cache:
-            self._access_count[key] += 1
-            return self._cache[key]
+        with self._lock:
+            if key in self._cache:
+                self._access_count[key] = self._access_count.get(key, 0) + 1
+                import copy as _copy
+                return _copy.deepcopy(self._cache[key])
         return None
 
     def clear_cache(self):
         """清理缓存"""
-        self._cache.clear()
-        self._access_count.clear()
+        with self._lock:
+            self._cache.clear()
+            self._access_count.clear()
+            self._entry_bytes.clear(); self._cache_bytes = 0
         gc.collect()
 
 

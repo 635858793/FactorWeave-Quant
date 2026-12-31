@@ -69,8 +69,7 @@ def main():
     save = input("\n是否保存此配置？ (y/n): ").strip().lower()
     if save == 'y':
         config_file = "distributed_node/node_config.json"
-        config.save_to_file(config_file)
-        print(f"配置已保存到: {config_file}")
+        print(f"配置已保存到: {config_file}" if config.save_to_file(config_file) else "配置保存失败")
     
     print("\n正在启动节点服务器...")
     print(f"节点名称: {config.node_name}")

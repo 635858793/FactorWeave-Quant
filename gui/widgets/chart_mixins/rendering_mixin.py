@@ -63,23 +63,29 @@ class IndicatorPerformanceOptimizer:
     
     def get_precomputed_indicators(self, kdata_hash, required_indicators):
         """获取预计算的指标"""
-        cache_key = f"{kdata_hash}_{hash(str(required_indicators))}"
-        return self._precomputed_indicators.get(cache_key, {})
+        import hashlib as _hl
+        cache_key = f"{kdata_hash}_{_hl.sha256(repr(sorted(map(str, required_indicators or []))).encode()).hexdigest()[:16]}"
+        return __import__('copy').deepcopy(self._precomputed_indicators.get(cache_key, {}))
     
     def cache_indicators(self, kdata_hash, required_indicators, results):
         """缓存指标计算结果"""
-        cache_key = f"{kdata_hash}_{hash(str(required_indicators))}"
-        self._precomputed_indicators[cache_key] = results
+        import hashlib as _hl
+        cache_key = f"{kdata_hash}_{_hl.sha256(repr(sorted(map(str, required_indicators or []))).encode()).hexdigest()[:16]}"
+        self._precomputed_indicators[cache_key] = __import__('copy').deepcopy(results)
+        while len(self._precomputed_indicators) > 256:
+            self._precomputed_indicators.pop(next(iter(self._precomputed_indicators)))
     
     def get_cached_style(self, name, index, theme_version):
         """获取缓存的样式"""
         cache_key = f"{name}_{index}_{theme_version}"
-        return self._style_cache.get(cache_key)
+        return __import__('copy').deepcopy(self._style_cache.get(cache_key))
     
     def cache_style(self, name, index, theme_version, style):
         """缓存样式"""
         cache_key = f"{name}_{index}_{theme_version}"
-        self._style_cache[cache_key] = style
+        self._style_cache[cache_key] = __import__('copy').deepcopy(style)
+        while len(self._style_cache) > 512:
+            self._style_cache.pop(next(iter(self._style_cache)))
     
     @property
     def talib(self):
@@ -99,7 +105,8 @@ class IndicatorPerformanceOptimizer:
                 self._pattern_cache[pattern_name] = re.compile(r'^MA(\d+)?$')
             elif pattern_name == 'builtin':
                 self._pattern_cache[pattern_name] = {'MA', 'MACD', 'RSI', 'BOLL'}
-        return self._pattern_cache[pattern_name]
+        _v = self._pattern_cache[pattern_name]
+        return set(_v) if isinstance(_v, set) else _v
 
 
 class RenderingMixin:

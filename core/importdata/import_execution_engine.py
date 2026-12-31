@@ -47,6 +47,7 @@ from ..data_validator import ValidationLevel, ValidationResult
 from ..events import EventBus, get_event_bus, EventPriority
 from ..async_management.enhanced_async_manager import TaskPriority, ResourceRequirement
 from ..performance.cache_manager import MultiLevelCacheManager, CacheLevel
+from core.cache_freshness import is_fresh_dt
 
 
 class DataImportExecutionEngine(QObject):
@@ -1308,7 +1309,8 @@ class DataImportExecutionEngine(QObject):
                 'healthy_ips': 0,
                 'limited_ips': 0,
                 'failed_ips': 0,
-                'ip_stats': []
+                'ip_stats': [],
+                'error_message': str(e)
             }
 
     def _init_auto_tuner(self) -> Optional[AlgorithmAutoTuner]:
@@ -1547,7 +1549,7 @@ class DataImportExecutionEngine(QObject):
             if cache_key in self._quality_score_cache:
                 cached_data = self._quality_score_cache[cache_key]
                 # 检查缓存是否过期
-                if (datetime.now() - cached_data['timestamp']).total_seconds() < self._quality_cache_ttl:
+                if is_fresh_dt(cached_data['timestamp'], self._quality_cache_ttl):
                     quality_score = cached_data['score']
                     logger.info(f"[质量评分缓存] 使用缓存评分: {quality_score:.3f} (数据源: {data_source})")
                     # 即使使用缓存，也要检查是否需要增量更新
@@ -1678,16 +1680,17 @@ class DataImportExecutionEngine(QObject):
                     for asset_type, records in quality_records_by_asset.items():
                         try:
                             with asset_manager.get_connection(asset_type) as conn:
-                                # 使用executemany批量插入
-                                conn.executemany("""
+                                # 双写同事务:monitor_latest失败整批回滚,不计全成功
+                                conn.execute("BEGIN TRANSACTION")
+                                try:
+                                    conn.executemany("""
                                     INSERT OR REPLACE INTO data_quality_monitor 
                                     (monitor_id, symbol, data_source, check_date, frequency, quality_score, 
                                      anomaly_count, missing_count, completeness_score, details)
                                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                                 """, records)
-                                # R287 P0-2：同步维护 monitor_latest 物化表（每 symbol+data_source+
-                                # frequency 仅保留最近一次评估，替代视图内全表 GROUP BY 子查询）
-                                try:
+                                    # R287 P0-2：同步维护 monitor_latest 物化表（每 symbol+data_source+
+                                    # frequency 仅保留最近一次评估，替代视图内全表 GROUP BY 子查询）
                                     conn.execute("""
                                         CREATE TABLE IF NOT EXISTS monitor_latest (
                                             symbol VARCHAR NOT NULL,
@@ -1712,7 +1715,13 @@ class DataImportExecutionEngine(QObject):
                                         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                                     """, [[r[1], r[2], r[4], r[3], r[5], r[6], r[7], r[8], r[9]] for r in records])
                                 except Exception as ml_error:
-                                    logger.warning(f"[质量评分写入] 同步维护monitor_latest失败: {ml_error}")
+                                    try:
+                                        conn.execute("ROLLBACK")
+                                    except Exception:
+                                        pass
+                                    raise RuntimeError(
+                                        f"monitor_latest同步失败整批回滚: {ml_error}")
+                                conn.execute("COMMIT")
                                 total_written += len(records)
                                 logger.debug(f"[质量评分写入] 批量写入{asset_type.value}: {len(records)}条记录")
                         except Exception as e:
@@ -2463,9 +2472,13 @@ class DataImportExecutionEngine(QObject):
                     # 修复：即使任务不在运行中，也检查任务状态，可能任务已完成或已取消
                     if task_id in self._task_results:
                         result = self._task_results[task_id]
-                        if result.status in (TaskExecutionStatus.CANCELLING, TaskExecutionStatus.CANCELLED):
-                            logger.info(f"任务已处于取消状态: {task_id}")
+                        if result.status == TaskExecutionStatus.CANCELLED:
+                            logger.info(f"任务已取消: {task_id}")
                             return True
+                        if result.status == TaskExecutionStatus.CANCELLING:
+                            # 取消未确认不得报停止成功
+                            logger.info(f"任务取消中(未确认): {task_id}")
+                            return False
                         elif result.status == TaskExecutionStatus.COMPLETED:
                             logger.info(f"任务已完成,不能报停止成功: {task_id}")
                             return False
@@ -2491,7 +2504,7 @@ class DataImportExecutionEngine(QObject):
                     # 运行中未确认停止: 保留跟踪防双写, 不写 end_time/
                     # 不发取消信号, 线程检查点真退出后由执行路径落终态
                     logger.info(f"任务停止已请求(运行中未确认): {task_id}")
-                    return True
+                    return False
                 if task_id in self._task_results:
                     self._task_results[task_id].status = TaskExecutionStatus.CANCELLED
                     self._task_results[task_id].end_time = datetime.now()
@@ -2532,7 +2545,8 @@ class DataImportExecutionEngine(QObject):
             TaskExecutionResult: 任务执行结果
         """
         with self._task_lock:
-            return self._task_results.get(task_id)
+            _r = self._task_results.get(task_id)
+            return __import__('copy').deepcopy(_r) if _r is not None else None
 
     def get_running_tasks(self) -> List[str]:
         """获取正在运行的任务列表"""
@@ -2693,7 +2707,12 @@ class DataImportExecutionEngine(QObject):
                             error_message=(f"恢复判定: 失败{result.failed_records}条" if result.failed_records else None),
                             processed_symbols_list=saved_progress.processed_symbols_list
                         )
-                        self.config_manager.update_progress(progress)
+                        if not self.config_manager.update_progress(progress):
+                            result.progress_persisted = False
+                            if result.success:
+                                result.success = False
+                                result.status = TaskExecutionStatus.PARTIAL
+                            result.error_message = (result.error_message or '') + ' 进度落盘失败'
                         self.task_completed.emit(task_config.task_id, result)
                         return
                 else:
@@ -2728,7 +2747,12 @@ class DataImportExecutionEngine(QObject):
                                 error_message=(f"恢复判定: 失败{result.failed_records}条" if result.failed_records else None),
                                 processed_symbols_list=[]
                             )
-                            self.config_manager.update_progress(progress)
+                            if not self.config_manager.update_progress(progress):
+                                result.progress_persisted = False
+                                if result.success:
+                                    result.success = False
+                                    result.status = TaskExecutionStatus.PARTIAL
+                                result.error_message = (result.error_message or '') + ' 进度落盘失败'
                             self.task_completed.emit(task_config.task_id, result)
                             return
 
@@ -2741,6 +2765,7 @@ class DataImportExecutionEngine(QObject):
                 result.end_time = datetime.now()
                 if result.start_time:
                     result.execution_time = (result.end_time - result.start_time).total_seconds()
+                self._persist_terminal_progress(task_config, result, ImportStatus.CANCELLED)
                 self.task_cancelled.emit(task_config.task_id)
                 return
 
@@ -2917,6 +2942,14 @@ class DataImportExecutionEngine(QObject):
             if not self.config_manager.update_progress(progress):
                 logger.error("终态进度落盘失败, 任务结果不可作恢复依据")
                 result.error_message = (result.error_message or '') + ' 进度落盘失败'
+                # 进度未落盘不得报完成:重启恢复会重跑/状态不一致,降级明示
+                result.progress_persisted = False
+                if result.success:
+                    result.success = False
+                    result.status = (TaskExecutionStatus.PARTIAL if result.processed_records
+                                     else TaskExecutionStatus.FAILED)
+            else:
+                result.progress_persisted = True
 
             # 停止性能监控并检测异常
             execution_time = (result.end_time - result.start_time).total_seconds()
@@ -2940,6 +2973,7 @@ class DataImportExecutionEngine(QObject):
                 # 取消终态不被异常覆盖, 不发 failed
                 result.status = TaskExecutionStatus.CANCELLED
                 result.end_time = datetime.now()
+                self._persist_terminal_progress(task_config, result, ImportStatus.CANCELLED)
                 return
             # 更新任务状态
             result.status = TaskExecutionStatus.FAILED
@@ -2951,6 +2985,7 @@ class DataImportExecutionEngine(QObject):
                 execution_time = (result.end_time - result.start_time).total_seconds()
                 self._stop_performance_monitoring(task_config.task_id, execution_time)
 
+            self._persist_terminal_progress(task_config, result, ImportStatus.FAILED)
             # 发送失败信号
             self.task_failed.emit(task_config.task_id, str(e))
 
@@ -4210,7 +4245,10 @@ class DataImportExecutionEngine(QObject):
                         # 检查取消状态
                         if result.status in (TaskExecutionStatus.CANCELLING, TaskExecutionStatus.CANCELLED):
                             logger.info("⚠️ [任务取消] 停止导入")
-                            executor.shutdown(wait=False)
+                            # 取消排队future,否则with退出仍把全部排队导入跑完(取消假停)
+                            for _f in future_to_symbol:
+                                _f.cancel()
+                            executor.shutdown(wait=False, cancel_futures=True)
                             break
 
                         try:
@@ -4241,7 +4279,9 @@ class DataImportExecutionEngine(QObject):
                                 processed_symbols_list=[],  # 入队未确认落盘, 不得作恢复跳过依据
                                 enqueued_symbols_list=list(processed_symbols_set)
                             )
-                            self.config_manager.update_progress(progress)
+                            if not self.config_manager.update_progress(progress):
+                                result.progress_persisted = False
+                                result.progress_persist_failures = getattr(result, 'progress_persist_failures', 0) + 1
 
                             # 更新进度
                             progress_ratio = (result.processed_records + result.failed_records) / result.total_records
@@ -4314,7 +4354,9 @@ class DataImportExecutionEngine(QObject):
                         processed_symbols_list=[],
                         enqueued_symbols_list=list(processed_symbols_set)
                     )
-                    self.config_manager.update_progress(progress)
+                    if not self.config_manager.update_progress(progress):
+                        result.progress_persisted = False
+                        result.progress_persist_failures = getattr(result, 'progress_persist_failures', 0) + 1
 
                     # 修复：在进度消息中包含错误信息（如果失败），以便UI可以提取并记录到错误表
                     if import_result['success']:
@@ -4361,7 +4403,7 @@ class DataImportExecutionEngine(QObject):
                         data_source=task_config.data_source
                     )
 
-                    if fundamental_data:
+                    if fundamental_data and not (isinstance(fundamental_data,dict) and fundamental_data.get('_error')):
                         import pandas as pd
                         fund_df=pd.DataFrame([fundamental_data]) if isinstance(fundamental_data,dict) else pd.DataFrame(fundamental_data)
                         if fund_df.empty or not self._save_fundamental_data_to_database(symbol, fund_df, task_config):
@@ -4380,6 +4422,30 @@ class DataImportExecutionEngine(QObject):
 
         except Exception as e:
             raise Exception(f"基本面数据导入失败: {e}")
+
+    def _persist_terminal_progress(self, task_config, result, status):
+        """取消/异常终态落进度,DB不残留RUNNING;失败明示。"""
+        try:
+            progress = ImportProgress(
+                task_id=task_config.task_id, status=status,
+                total_symbols=len(getattr(task_config, 'symbols', []) or []),
+                processed_symbols=result.processed_records + result.failed_records,
+                total_records=result.total_records,
+                imported_records=result.processed_records,
+                error_count=result.failed_records,
+                failed_rows=getattr(result, 'failed_rows', 0),
+                start_time=result.start_time.isoformat() if result.start_time else datetime.now().isoformat(),
+                end_time=(result.end_time or datetime.now()).isoformat(),
+                error_message=result.error_message,
+                processed_symbols_list=list(getattr(result, 'processed_symbols_list', []) or []))
+            if not self.config_manager.update_progress(progress):
+                result.progress_persisted = False
+                result.error_message = (result.error_message or '') + ' 进度落盘失败'
+            else:
+                result.progress_persisted = True
+        except Exception as e:
+            result.progress_persisted = False
+            logger.error(f"终态进度落盘异常: {e}")
 
     def _update_progress(self):
         """更新任务进度"""
@@ -4442,7 +4508,8 @@ class DataImportExecutionEngine(QObject):
                 data_source=task_config.data_source
             )
 
-            if fundamental_data and len(fundamental_data) > 0:
+            if (isinstance(fundamental_data, dict) and fundamental_data
+                    and not fundamental_data.get('_error')):
                 import pandas as pd
                 fund_df = pd.DataFrame([fundamental_data])
 
@@ -4457,6 +4524,9 @@ class DataImportExecutionEngine(QObject):
                 logger.info(f"[基本面] {symbol} | 数据已入队保存")
                 return True
             else:
+                if task_config.data_source:
+                    logger.error(f"[基本面] {symbol} 指定源{task_config.data_source}无数据,不静默换源冒充溯源")
+                    return False
                 logger.debug(f"⚠️  [基本面] {symbol} | 未获取到基本面数据，尝试降级获取...")
                 fundamental_data = self._get_fundamental_data_fallback(symbol, task_config)
                 if fundamental_data is not None:
@@ -4464,7 +4534,9 @@ class DataImportExecutionEngine(QObject):
                 return False
 
         except Exception as e:
-            logger.error(f"❌ [基本面] {symbol} | 下载失败: {e}，尝试降级获取...")
+            logger.error(f"❌ [基本面] {symbol} | 下载失败: {e}")
+            if task_config.data_source:
+                return False
             import traceback
             logger.debug(traceback.format_exc())
             try:
@@ -4536,7 +4608,7 @@ class DataImportExecutionEngine(QObject):
 
                 if hasattr(plugin, 'get_fundamental_data'):
                     data = plugin.get_fundamental_data(symbol)
-                    if data and isinstance(data, dict) and len(data) > 0:
+                    if data and isinstance(data, dict) and len(data) > 0 and not data.get('_error'):
                         fund_df = pd.DataFrame([data])
                         logger.info(f"[基本面降级] {symbol} | 从 {plugin_id} 获取成功")
                         return fund_df
@@ -4621,10 +4693,19 @@ class DataImportExecutionEngine(QObject):
         try:
             import pandas as pd
 
-            # 确保symbol字段存在，如果不存在则添加
+            if fund_df is None or fund_df.empty:
+                raise ValueError('基本面数据为空,拒绝落库')
+            if '_error' in fund_df.columns and fund_df['_error'].notna().any():
+                raise ValueError('基本面为错误标记,拒绝落库冒充数据')
+            # 确保symbol字段存在，如果不存在则添加;存在但与请求标的不符=跨股串扰拒绝
             if 'symbol' not in fund_df.columns:
                 logger.warning("基本面数据缺少symbol字段，自动填充")
                 fund_df['symbol'] = symbol
+            else:
+                _syms = {str(v).strip() for v in fund_df['symbol'].dropna().unique()}
+                if _syms and _syms != {str(symbol).strip()}:
+                    raise ValueError(f'基本面symbol串扰: 请求{symbol} 实际{_syms},拒绝落库')
+                fund_df['symbol'] = str(symbol).strip()
 
             # 字段映射（将插件返回的字段名映射到数据库表结构）
             # 数据库表结构（来自AssetSeparatedDatabaseManager）：
@@ -4676,9 +4757,7 @@ class DataImportExecutionEngine(QObject):
 
         except Exception as e:
             logger.error(f"基本面数据字段标准化失败: {e}")
-            import traceback
-            logger.debug(traceback.format_exc())
-            return fund_df
+            raise
 
     # ==================== 智能配置管理功能 ====================
 
@@ -4888,7 +4967,10 @@ class DataImportExecutionEngine(QObject):
             return False
 
         try:
-            self.enhanced_performance_bridge.stop_enhanced_monitoring()
+            _ok = self.enhanced_performance_bridge.stop_enhanced_monitoring()
+            if _ok is False:
+                logger.warning("增强版性能监控停止未确认")
+                return False
             logger.info("增强版性能监控已停止")
             return True
         except Exception as e:

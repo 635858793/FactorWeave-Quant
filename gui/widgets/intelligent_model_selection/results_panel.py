@@ -268,7 +268,7 @@ class PredictionResultsPanel(QWidget):
             ("平均误差", "error", "%", "0.0%"),
             ("预测时间", "time", "ms", "0"),
             ("模型数量", "models", "个", "0"),
-            ("未校准评分", "confidence", "", "0.000"),
+            ("未校准评分", "confidence", "", "未评估"),
             ("风险评分", "risk", "分", "0")
         ]
         
@@ -328,7 +328,7 @@ class PredictionResultsPanel(QWidget):
         # 预测数值
         self.predicted_value_label = QLabel("预测值: 0.00")
         self.actual_value_label = QLabel("实际值: 暂无")
-        self.confidence_label = QLabel("未校准评分: 0.000")
+        self.confidence_label = QLabel("未校准评分: 未评估")
         
         layout.addWidget(QLabel("预测数值:"), 0, 2)
         layout.addWidget(self.predicted_value_label, 0, 3)
@@ -642,7 +642,7 @@ class PredictionResultsPanel(QWidget):
         # 总体统计
         self.total_predictions_label = QLabel("总预测数: 0")
         self.correct_predictions_label = QLabel("正确预测数: 0")
-        self.overall_accuracy_label = QLabel("总体准确率: 0.0%")
+        self.overall_accuracy_label = QLabel("总体准确率: 未评估")
         
         overview_layout.addWidget(QLabel("统计信息:"), 0, 0)
         overview_layout.addWidget(self.total_predictions_label, 0, 1)
@@ -899,7 +899,8 @@ class PredictionResultsPanel(QWidget):
         
         for result in reversed(list(self.historical_results)[-10:]):  # 最近10条
             item = QListWidgetItem()
-            item.setText(f"{result['id']} - {result['type']} - {result['predicted_value']:.2f}")
+            _pv = result.get('predicted_value')
+            item.setText(f"{result['id']} - {result['type']} - {_pv:.2f}" if isinstance(_pv, (int, float)) else f"{result['id']} - {result['type']} - 未评估")
             item.setData(Qt.UserRole, result['id'])
             item.setToolTip(f"时间: {result['timestamp'].strftime('%Y-%m-%d %H:%M:%S')}\n"
                           f"模型: {', '.join(result['models_used'])}")
@@ -923,10 +924,10 @@ class PredictionResultsPanel(QWidget):
                 result['id'],
                 result['timestamp'].strftime('%H:%M:%S'),
                 result['type'],
-                f"{result['predicted_value']:.4f}",
-                f"{result['actual_value']:.4f}" if result.get('actual_value') else "暂无",
-                f"{result.get('error', 0):.4f}",
-                f"{result.get('accuracy', 0)*100:.1f}%" if result.get('accuracy') else "暂无",
+                f"{result['predicted_value']:.4f}" if isinstance(result.get('predicted_value'), (int, float)) else "未评估",
+                f"{result['actual_value']:.4f}" if isinstance(result.get('actual_value'), (int, float)) else "暂无",
+                f"{result['error']:.4f}" if isinstance(result.get('error'), (int, float)) else "未评估",
+                f"{result['accuracy']*100:.1f}%" if isinstance(result.get('accuracy'), (int, float)) else "暂无",
                 ', '.join(result['models_used'])
             ]
             
@@ -1017,6 +1018,10 @@ class PredictionResultsPanel(QWidget):
                 f"已完成: {total_predictions}（未完成 {_unfinished}）")
             self.correct_predictions_label.setText(f"accuracy>0.8 数: {correct_predictions}")
             self.overall_accuracy_label.setText(f">0.8 占比: {overall_accuracy:.1%}")
+        else:
+            self.total_predictions_label.setText(f"已完成: 0（未完成 {_unfinished}）")
+            self.correct_predictions_label.setText("accuracy>0.8 数: --")
+            self.overall_accuracy_label.setText(">0.8 占比: 未评估")
         
         # 更新模型准确性表格
         self._update_model_accuracy_table()
@@ -1265,7 +1270,7 @@ class PredictionResultsPanel(QWidget):
 类型: {result['type']}
 预测值: {result['predicted_value']:.4f}
 实际值: {result['actual_value']:.4f}" if result.get('actual_value') else "实际值: 暂无"
-未校准评分(非概率): {(result.get('score') or 0):.3f}
+未校准评分(非概率): {('%.3f' % result['score']) if isinstance(result.get('score'),(int,float)) and result['score']==result['score'] else '未评估'}
 使用模型: {', '.join(result['models_used'])}
 模型权重: {', '.join([f"{k}:{v:.3f}" for k, v in result.get('model_weights', {}).items()])}
 误差: {result.get('error', 0):.4f}
@@ -1288,7 +1293,7 @@ class PredictionResultsPanel(QWidget):
         self.prediction_type_label.setText(f"类型: {result['type']}")
         self.predicted_value_label.setText(f"预测值: {result['predicted_value']:.4f}")
         self.actual_value_label.setText(f"实际值: {result.get('actual_value', '暂无'):.4f}" if result.get('actual_value') else "实际值: 暂无")
-        self.confidence_label.setText(f"未校准评分(非概率): {(result.get('score') or 0):.3f}")
+        self.confidence_label.setText(f"未校准评分(非概率): {('%.3f' % result['score']) if isinstance(result.get('score'),(int,float)) and result['score']==result['score'] else '未评估'}")
         self.models_used_label.setText(f"使用模型: {', '.join(result['models_used'])}")
         
         # 更新概览指标
@@ -1299,7 +1304,7 @@ class PredictionResultsPanel(QWidget):
             error_pct = abs(result['error']) / result['predicted_value'] * 100
             self.overview_metrics['error'].metric_value_label.setText(f"{error_pct:.2f}%")
         
-        self.overview_metrics['confidence'].metric_value_label.setText(f"{(result.get('score') or 0):.3f}")
+        self.overview_metrics['confidence'].metric_value_label.setText(f"{result['score']:.3f}" if isinstance(result.get('score'),(int,float)) and result['score']==result['score'] else "未评估")
         self.overview_metrics['models'].metric_value_label.setText(f"{len(result['models_used'])}")
         
         # 风险评分 (基于误差和未校准评分, 规则分)

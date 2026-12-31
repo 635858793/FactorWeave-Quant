@@ -11,6 +11,7 @@ from loguru import logger
 """
 
 import requests
+import math
 import json
 import pandas as pd
 from datetime import datetime, timedelta
@@ -169,7 +170,7 @@ class MultiSourceSentimentPlugin(BaseSentimentPlugin):
         else:
             return None  # 权重全零(置信缺失)不补中性分
 
-        return max(0.0, min(100.0, round(composite_score, 2)))
+        return max(0.0, min(100.0, round(composite_score, 2))) if math.isfinite(composite_score) else None
 
     def get_api_usage_info(self) -> Dict[str, Any]:
         """获取API使用情况信息"""

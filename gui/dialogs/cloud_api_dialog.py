@@ -298,8 +298,8 @@ class CloudApiDialog(BaseDialog):
         # 状态信息
         status_info_layout = QFormLayout()
         self.last_sync_label = QLabel("从未")
-        self.sync_count_label = QLabel("0")
-        self.sync_errors_label = QLabel("0")
+        self.sync_count_label = QLabel("未接入")
+        self.sync_errors_label = QLabel("未接入")
 
         status_info_layout.addRow("最后同步:", self.last_sync_label)
         status_info_layout.addRow("同步次数:", self.sync_count_label)
@@ -349,10 +349,10 @@ class CloudApiDialog(BaseDialog):
         api_stats_group = QGroupBox("API统计")
         api_stats_layout = QFormLayout(api_stats_group)
 
-        self.total_requests_label = QLabel("0")
-        self.successful_requests_label = QLabel("0")
-        self.failed_requests_label = QLabel("0")
-        self.avg_response_time_label = QLabel("0 ms")
+        self.total_requests_label = QLabel("未接入")
+        self.successful_requests_label = QLabel("未接入")
+        self.failed_requests_label = QLabel("未接入")
+        self.avg_response_time_label = QLabel("未接入")
 
         api_stats_layout.addRow("总请求数:", self.total_requests_label)
         api_stats_layout.addRow("成功请求:", self.successful_requests_label)

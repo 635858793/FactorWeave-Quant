@@ -227,7 +227,14 @@ class ComplianceRuleEngine:
                 if rule_result:
                     flags.extend(rule_result if isinstance(rule_result, list) else [rule_result])
             except Exception as e:
+                # 规则崩溃不得等于无标志=账面合规, 记CRITICAL未评估标志
                 logger.warning(f"合规规则检查失败 {rule_name}: {e}")
+                flags.append(ComplianceFlag(
+                    regulation="INTERNAL",
+                    requirement=f"rule_check_failed:{rule_name}",
+                    compliance_level=ComplianceLevel.CRITICAL,
+                    mandatory=True,
+                    description=f"合规规则执行失败, 本记录未完整评估: {e}"))
         
         return flags
     
@@ -889,6 +896,8 @@ class ComplianceAuditLogger:
                     self._record_cache.append(record)
                     if len(self._record_cache) >= self.cache_size:
                         self._flush_cache()
+                        if any(r.event_id == record.event_id for r in self._record_cache):
+                            raise RuntimeError(f"审计记录落盘失败仍在缓存: {record.event_id}")
                 else:
                     self._save_record(record)
                 
@@ -972,21 +981,23 @@ class ComplianceAuditLogger:
         if not self._record_cache:
             return
         
+        _failed = []
         try:
             with self._get_connection() as conn:
                 cursor = conn.cursor()
-                
-                for record in self._record_cache:
+                for record in list(self._record_cache):
                     try:
                         self._save_record_with_cursor(cursor, record)
                     except Exception as e:
                         self.logger.error(f"保存缓存记录失败 {record.event_id}: {e}")
-                
+                        _failed.append(record)
                 conn.commit()
-                self._record_cache.clear()
-                
+            # 失败记录保留缓存重试,不假装落盘
+            self._record_cache = _failed
+            self.last_flush_error = (f"{len(_failed)}条审计记录落盘失败" if _failed else None)
         except Exception as e:
             self.logger.error(f"刷新缓存失败: {e}")
+            self.last_flush_error = str(e)
     
     def _save_record_with_cursor(self, cursor, record: AuditRecord) -> None:
         """使用游标保存记录"""
@@ -1071,9 +1082,14 @@ class ComplianceAuditLogger:
         Returns:
             List[Dict[str, Any]]: 审计记录列表
         """
+        with self._lock:
+            self._flush_cache()  # 先落盘,近期记录可查
+            # 落盘失败时查询结果不完整, 标记供调用方判读
+            self.last_query_incomplete = bool(
+                getattr(self, 'last_flush_error', None) or self._record_cache)
         conditions = []
         params = []
-        
+
         if start_time:
             conditions.append("timestamp >= ?")
             params.append(start_time.isoformat())
@@ -1213,7 +1229,12 @@ class ComplianceAuditLogger:
                 "compliance_statistics": compliance_stats,
                 "event_type_statistics": event_type_stats,
                 "generated_at": datetime.now().isoformat(),
-                "regulation_filter": regulation
+                "regulation_filter": regulation,
+                # 落盘失败的近期记录不在DB内, 报告须披露不完整
+                "degraded": bool(getattr(self, 'last_flush_error', None)
+                                 or self._record_cache),
+                "pending_records": len(self._record_cache),
+                "last_flush_error": getattr(self, 'last_flush_error', None)
             }
     
     def cleanup_old_records(self, older_than_days: int = None) -> int:
@@ -1287,12 +1308,18 @@ class ComplianceAuditLogger:
             "status": "failed" if integrity_issues else "unverified"
         }
     
-    def close(self) -> None:
-        """关闭审计日志记录器"""
+    def close(self) -> bool:
+        """关闭审计日志记录器; 落盘失败返False不报已关闭"""
         with self._lock:
             self._unsubscribe_all()
             self._flush_cache()
+            if getattr(self, 'last_flush_error', None) or self._record_cache:
+                self.logger.error(
+                    f"审计日志关闭时仍有{len(self._record_cache)}条记录未落盘: "
+                    f"{self.last_flush_error}")
+                return False
             self.logger.info("合规性审计日志系统已关闭")
+            return True
 
     def _unsubscribe_all(self) -> None:
         for event_type, handler in self._event_subscriptions:

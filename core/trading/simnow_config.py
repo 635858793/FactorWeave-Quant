@@ -61,6 +61,8 @@ class SimNowConfig:
         Args:
             environment: 环境类型
         """
+        if not isinstance(environment, SimNowEnvironment):
+            raise ValueError('environment无效,拒绝留旧前置不一致')
         self.environment = environment
         self._update_front_addresses()
     
@@ -72,7 +74,7 @@ class SimNowConfig:
             'app_id': self.app_id,
             'auth_code': self.auth_code,
             'investor_id': self.investor_id,
-            'password': self.password,
+            'password': '***' if self.password else '',  # 导出脱敏 (迭代112)
             'product_info': self.product_info,
             'trade_front': self.trade_front,
             'quote_front': self.quote_front
@@ -102,6 +104,10 @@ class SimNowAccountCreator:
             Account: 账户对象
         """
         from core.trading.account_models import Account, AccountStatus, TradingInterfaceType
+        if not isinstance(investor_id,str) or not investor_id.strip():
+            raise ValueError('investor_id不能为空')
+        if not isinstance(environment, SimNowEnvironment):
+            raise ValueError('environment无效')
         
         config = SimNowConfig(
             environment=environment,
@@ -110,15 +116,15 @@ class SimNowAccountCreator:
         )
         
         account = Account(
-            account_id=f"simnow_{investor_id}",
+            account_id=f"simnow_{environment.value}_{investor_id.strip()}",
             account_name=account_name,
             account_type="futures",
-            status=AccountStatus.ACTIVE,
-            balance=20000000.0,
-            available_balance=20000000.0,
+            status=AccountStatus.INACTIVE,  # 未登录未同步不冒充激活 (迭代112)
+            balance=0.0,  # 未同步不编造资金
+            available_balance=0.0,
             frozen_balance=0.0,
             market_value=0.0,
-            total_assets=20000000.0,
+            total_assets=0.0,
             profit_loss=0.0,
             profit_loss_ratio=0.0,
             create_time=datetime.now(),
@@ -228,7 +234,7 @@ class SimNowEnvironmentInfo:
         Returns:
             dict: 环境信息
         """
-        return cls.ENVIRONMENT_INFO.get(environment, {})
+        import copy as _c; return _c.deepcopy(cls.ENVIRONMENT_INFO.get(environment, {}))
     
     @classmethod
     def get_all_environments_info(cls) -> dict:
@@ -238,7 +244,7 @@ class SimNowEnvironmentInfo:
         Returns:
             dict: 所有环境信息
         """
-        return cls.ENVIRONMENT_INFO
+        import copy as _c; return _c.deepcopy(cls.ENVIRONMENT_INFO)
 
 
 def get_simnow_config(investor_id: str, password: str, environment: SimNowEnvironment = SimNowEnvironment.GROUP_1) -> SimNowConfig:

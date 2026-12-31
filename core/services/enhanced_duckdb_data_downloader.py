@@ -178,7 +178,7 @@ class EnhancedDuckDBDataDownloader:
                     extra_params={'period': period}
                 )
 
-                context = await self.uni_plugin_manager.create_request_context(query)
+                context = self.uni_plugin_manager.create_request_context(query)
                 data = await self.uni_plugin_manager.execute_data_request(context)
 
                 if data is not None and not data.empty:
@@ -245,7 +245,7 @@ class EnhancedDuckDBDataDownloader:
                         extra_params={'periods': 4}  # 获取最近4期数据
                     )
 
-                    context = await self.uni_plugin_manager.create_request_context(query)
+                    context = self.uni_plugin_manager.create_request_context(query)
                     data = await self.uni_plugin_manager.execute_data_request(context)
 
                     if data is not None and not (hasattr(data, 'empty') and data.empty) \
@@ -290,7 +290,7 @@ class EnhancedDuckDBDataDownloader:
                 extra_params={'market': market}
             )
 
-            context = await self.uni_plugin_manager.create_request_context(query)
+            context = self.uni_plugin_manager.create_request_context(query)
             data = await self.uni_plugin_manager.execute_data_request(context)
 
             if data is not None and not data.empty:
@@ -717,14 +717,14 @@ class EnhancedDuckDBDataDownloader:
             )
 
             if self.data_source_router:
-                context = await self.uni_plugin_manager.create_request_context(query)
+                context = self.uni_plugin_manager.create_request_context(query)
                 data = await self._retry_async_with_backoff(
                     lambda ctx=context: self.uni_plugin_manager.execute_data_request(ctx),
                     max_retries=self.config.get('retry_count', 3),
                     timeout=self.config.get('timeout', 30.0)
                 )
             else:
-                context = await self.uni_plugin_manager.create_request_context(query)
+                context = self.uni_plugin_manager.create_request_context(query)
                 data = await self._retry_async_with_backoff(
                     lambda ctx=context: self.uni_plugin_manager.execute_data_request(ctx),
                     max_retries=self.config.get('retry_count', 3),
@@ -988,13 +988,13 @@ class EnhancedDuckDBDataDownloader:
                 if not self.tet_pipeline:
                     raise RuntimeError("tet_pipeline 未配置")
                 # 无健康可用源：降级走插件管理器统一执行
-                context = await self.uni_plugin_manager.create_request_context(query)
+                context = self.uni_plugin_manager.create_request_context(query)
                 data = await self.uni_plugin_manager.execute_data_request(context)
             else:
                 data = await self.tet_pipeline.process_request(query, data_source)
         else:
             # 通过插件管理器获取
-            context = await self.uni_plugin_manager.create_request_context(query)
+            context = self.uni_plugin_manager.create_request_context(query)
             data = await self.uni_plugin_manager.execute_data_request(context)
 
         return data if data is not None else pd.DataFrame()
@@ -1213,11 +1213,12 @@ class EnhancedDuckDBDataDownloader:
             from ..plugin_types import Period
             frequency = Period.to_duckdb_frequency(period)
             placeholders = ','.join(['?' for _ in symbols])
+            # 按adj_type分组取最差覆盖:跨复权并集密度达标会误判完整跳过下载
             query = f"""
                 SELECT symbol, MAX(timestamp), MIN(timestamp), COUNT(DISTINCT timestamp)
                 FROM historical_kline_data
                 WHERE symbol IN ({placeholders}) AND frequency = ?
-                GROUP BY symbol
+                GROUP BY symbol, adj_type
             """
             result = self.duckdb_operations.execute_query(
                 db_path, query, symbols + [frequency])
@@ -1226,8 +1227,9 @@ class EnhancedDuckDBDataDownloader:
                 return {}
             out = {}
             for row in df.itertuples(index=False):
-                out[row[0]] = (pd.to_datetime(row[1]), pd.to_datetime(row[2]),
-                               int(row[3]))
+                _v = (pd.to_datetime(row[1]), pd.to_datetime(row[2]), int(row[3]))
+                if row[0] not in out or _v[2] < out[row[0]][2]:
+                    out[row[0]] = _v  # 最差复权口径
             return out
         except Exception as e:
             logger.warning(f"批量覆盖统计失败, 不跳过下载: {e}")
@@ -1518,20 +1520,34 @@ class EnhancedDuckDBDataDownloader:
 
         return stats
 
-    def set_config(self, config: Dict[str, Any]):
-        """更新下载配置"""
-        self.config.update(config)
-
-        # 更新线程池大小
+    def set_config(self, config: Dict[str, Any]) -> bool:
+        """更新下载配置:整批校验,新池建好才替换,失败不半应用。"""
+        if not isinstance(config, dict):
+            raise ValueError('config须dict')
+        import copy as _copy, math as _math
+        def _finite(v):
+            if isinstance(v,dict): return all(_finite(x) for x in v.values())
+            if isinstance(v,(list,tuple)): return all(_finite(x) for x in v)
+            return not (isinstance(v,float) and not _math.isfinite(v))
+        if not _finite(config):
+            raise ValueError('config含非有限数值')
+        _new_executor=None
         if 'max_workers' in config:
-            self.executor.shutdown(wait=True)
-            self.executor = ThreadPoolExecutor(max_workers=config['max_workers'])
-
+            _mw=config['max_workers']
+            if isinstance(_mw,bool) or not isinstance(_mw,int) or not (1<=_mw<=64):
+                raise ValueError('max_workers须1-64整数')
+            _new_executor=ThreadPoolExecutor(max_workers=_mw)
+        _old_executor=self.executor
+        self.config.update(_copy.deepcopy(config))
+        if _new_executor is not None:
+            self.executor=_new_executor
+            _old_executor.shutdown(wait=True)
         logger.info(f"下载配置已更新: {config}")
+        return True
 
     def get_config(self) -> Dict[str, Any]:
         """获取当前配置"""
-        return self.config.copy()
+        import copy as _c; return _c.deepcopy(self.config)
 
     def get_download_cache_stats(self) -> Dict:
         """获取下载缓存统计"""

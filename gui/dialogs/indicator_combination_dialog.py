@@ -524,7 +524,10 @@ class IndicatorCombinationDialog(BaseDialog):
                     file_path, overwrite)
 
                 if success:
-                    QMessageBox.information(self, "成功", "组合导入成功")
+                    _r = getattr(self.manager, 'last_import_result', {}) or {}
+                    QMessageBox.information(
+                        self, "部分成功" if _r.get('partial') else "成功",
+                        f"组合导入: 成功{_r.get('imported', '?')}个, 跳过同名{_r.get('skipped', 0)}个")
                     self._on_refresh()
                 else:
                     QMessageBox.critical(self, "错误", "导入组合失败")

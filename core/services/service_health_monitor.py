@@ -5,6 +5,7 @@
 """
 
 import json
+from core.cache_freshness import is_fresh_age
 import threading
 import time
 from datetime import datetime, timedelta
@@ -151,22 +152,25 @@ class ServiceHealthMonitor(QObject):
 
             logger.info("Service health monitoring started")
 
-    def stop_monitoring(self) -> None:
-        """停止健康监控"""
+    def stop_monitoring(self) -> bool:
+        """停止健康监控; 线程未确认退出返 False 不报已停"""
         with self._monitor_lock:
             if not self._monitoring_active:
-                return
+                return True
 
             self._monitoring_active = False
 
-            # 停止UI定时器
-            self._ui_timer.stop()
+            if getattr(self, '_ui_timer', None) is not None:
+                self._ui_timer.stop()
 
-            # 等待监控线程结束
             if self._monitor_thread and self._monitor_thread.is_alive():
                 self._monitor_thread.join(timeout=5)
+                if self._monitor_thread.is_alive():
+                    logger.warning("Service health monitoring stop unconfirmed (thread alive)")
+                    return False
 
             logger.info("Service health monitoring stopped")
+            return True
 
     def register_service(self, service_name: str, health_check_func: Optional[Callable] = None) -> None:
         """
@@ -179,6 +183,10 @@ class ServiceHealthMonitor(QObject):
         if service_name not in self._service_metrics:
             self._service_metrics[service_name] = ServiceMetrics(service_name=service_name)
             logger.info(f"Service {service_name} registered for health monitoring")
+        if health_check_func is not None:
+            if not hasattr(self, '_health_check_funcs'):
+                self._health_check_funcs = {}
+            self._health_check_funcs[service_name] = health_check_func
 
     def update_service_metrics(self, service_name: str, metrics: Dict[str, Any]) -> None:
         """
@@ -209,7 +217,10 @@ class ServiceHealthMonitor(QObject):
         if 'uptime_seconds' in metrics:
             service_metrics.uptime_seconds = metrics['uptime_seconds']
 
-        service_metrics.timestamp = datetime.now()
+        _known = ('response_time_ms','memory_usage_mb','cpu_usage_percent','request_count',
+                  'error_count','last_error','uptime_seconds')
+        if any(k in metrics and metrics[k] is not None for k in _known):
+            service_metrics.timestamp = datetime.now()
 
         # 发出更新信号
         self.metrics_updated.emit(service_name, asdict(service_metrics))
@@ -266,13 +277,28 @@ class ServiceHealthMonitor(QObject):
             # 更新指标
             if service_name in self._service_metrics:
                 metrics = self._service_metrics[service_name]
-                if 'initialization_time_ms' in service_data:
-                    metrics.response_time_ms = service_data['initialization_time_ms']
-                metrics.timestamp = datetime.now()
+                # initialization_time不是响应时间,不名实错位填充
+                if service_data:
+                    metrics.timestamp = datetime.now()
 
     def _check_service_health(self, service_name: str, metrics: ServiceMetrics) -> None:
         """检查单个服务健康状态"""
         try:
+            # 自定义探针优先真调用: True/healthy dict 判健康, False/异常判失败
+            _probe = getattr(self, '_health_check_funcs', {}).get(service_name)
+            if _probe is not None:
+                try:
+                    _r = _probe()
+                    _ok = _r.get('healthy', _r.get('is_healthy')) if isinstance(_r, dict) else bool(_r)
+                    self._update_service_health_status(
+                        service_name,
+                        ServiceStatus.HEALTHY.value if _ok else ServiceStatus.FAILED.value,
+                        None if _ok else f"Custom probe reported unhealthy: {_r!r}")
+                except Exception as _e:
+                    self._update_service_health_status(
+                        service_name, ServiceStatus.FAILED.value,
+                        f"Custom probe raised: {_e}")
+                return
             # 检查服务是否在容器中注册
             if hasattr(self._container, 'is_registered'):
                 # 尝试通过服务名获取服务类型
@@ -285,12 +311,9 @@ class ServiceHealthMonitor(QObject):
                     registered = False
 
                 if not registered:
-                    self._update_service_health_status(
-                        service_name,
-                        ServiceStatus.FAILED.value,
-                        "Service not registered in container"
-                    )
-                    return
+                    # 注册状态未知: 不直接判 UNKNOWN 截断, 继续走指标判定
+                    # (指标样本陈旧/零样本下方仍判 UNKNOWN, 不假健康)
+                    pass
 
             # 检查响应时间
             if metrics.response_time_ms > 5000:  # 5秒超时
@@ -316,8 +339,13 @@ class ServiceHealthMonitor(QObject):
                     f"High memory usage: {metrics.memory_usage_mb:.2f}MB"
                 )
 
+            _age = (datetime.now() - metrics.timestamp).total_seconds() if metrics.timestamp else None
+            if _age is None or not is_fresh_age(_age, 300):
+                self._update_service_health_status(
+                    service_name, ServiceStatus.UNKNOWN.value,
+                    f"Metric sample stale/unverified age={_age}")
             # 无指标样本(request_count=0)不得判健康
-            if metrics.request_count <= 0:
+            elif metrics.request_count <= 0:
                 self._update_service_health_status(
                     service_name, ServiceStatus.UNKNOWN.value,
                     "No metric samples, health unverified")
@@ -410,6 +438,9 @@ class ServiceHealthMonitor(QObject):
     def _trigger_alert_object(self, alert: HealthAlert) -> None:
         """触发告警对象"""
         self._alerts[alert.id] = alert
+        # 容量上限(迭代109:秒级id只增不删长驻无界),淘汰最旧
+        while len(self._alerts) > 1000:
+            self._alerts.pop(next(iter(self._alerts)))
 
         # 发出告警信号
         self.alert_triggered.emit(alert.service_name, alert.level.value, alert.message)
@@ -626,9 +657,11 @@ class ServiceHealthMonitor(QObject):
         unhealthy_services = 0
 
         unknown_services = 0
+        _now = datetime.now()
         for metrics in self._service_metrics.values():
-            if not metrics.request_count:
-                unknown_services += 1  # 零样本未评估, 不计健康
+            _age = (_now - metrics.timestamp).total_seconds() if metrics.timestamp else None
+            if not metrics.request_count or _age is None or not is_fresh_age(_age, 2 * self._check_interval):
+                unknown_services += 1  # 零样本/陈旧未评估, 不计健康
             elif metrics.error_count == 0 and metrics.response_time_ms < 5000:
                 healthy_services += 1
             else:

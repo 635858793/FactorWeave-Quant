@@ -1231,6 +1231,7 @@ class RightPanel(BasePanel):
         调用链: BasePanel.dispose() → self._do_dispose()
         (panel_coordinator._do_dispose 遍历 _panels 调用 dispose(), 'right' 不在跳过名单)
         """
+        _errors = []
         # 1. 取消 EventBus 订阅 (在停止一切工作之前, 避免事件回调产生新任务)
         try:
             if self.event_bus:
@@ -1238,7 +1239,7 @@ class RightPanel(BasePanel):
                 self.event_bus.unsubscribe(AnalysisCompleteEvent, self._on_analysis_complete)
                 logger.info("RightPanel EventBus订阅已取消")
         except Exception as e:
-            logger.error(f"RightPanel 取消 EventBus 订阅失败: {e}")
+            logger.error(f"RightPanel 取消 EventBus 订阅失败: {e}"); _errors.append(str(e))
 
         # 2. 停止 QTimer
         try:
@@ -1246,7 +1247,7 @@ class RightPanel(BasePanel):
                 self._tab_update_timer.stop()
                 logger.debug("RightPanel _tab_update_timer 已停止")
         except Exception as timer_exc:
-            logger.debug(f"停止 _tab_update_timer 失败: {timer_exc}")
+            logger.debug(f"停止 _tab_update_timer 失败: {timer_exc}"); _errors.append(str(timer_exc))
 
         # 3. 关闭线程池, 避免后台任务在 dispose 后仍提交
         for executor_name in ('_tab_update_executor', '_industry_executor'):
@@ -1254,9 +1255,14 @@ class RightPanel(BasePanel):
                 executor = getattr(self, executor_name, None)
                 if executor is not None:
                     executor.shutdown(wait=False, cancel_futures=True)
-                    logger.debug(f"RightPanel {executor_name} 已关闭")
+                    _alive=[th for th in (getattr(executor,'_threads',[]) or []) if th.is_alive()]
+                    if _alive:
+                        _errors.append(f"{executor_name}在跑任务未结束")
+                        logger.warning(f"RightPanel {executor_name} 关闭未确认: {len(_alive)}线程存活")
+                    else:
+                        logger.debug(f"RightPanel {executor_name} 已关闭")
             except Exception as exec_exc:
-                logger.debug(f"关闭 {executor_name} 失败: {exec_exc}")
+                logger.debug(f"关闭 {executor_name} 失败: {exec_exc}"); _errors.append(str(exec_exc))
 
         # 3.5 释放内部 TradingPanel 资源
         # R252-F5: TradingPanel.dispose() 退订 StockSelectedEvent/TradeExecutedEvent/
@@ -1265,16 +1271,19 @@ class RightPanel(BasePanel):
         try:
             trading_panel = getattr(self, '_trading_panel', None)
             if trading_panel is not None and hasattr(trading_panel, 'dispose'):
-                trading_panel.dispose()
+                if trading_panel.dispose() is False:
+                    _errors.append('trading_panel dispose未确认')
                 logger.debug("RightPanel _trading_panel 已释放")
         except Exception as tp_exc:
-            logger.debug(f"RightPanel 释放 _trading_panel 失败: {tp_exc}")
+            logger.debug(f"RightPanel 释放 _trading_panel 失败: {tp_exc}"); _errors.append(str(tp_exc))
 
         # 4. 调用父类释放
         try:
             super()._do_dispose()
         except Exception as super_exc:
-            logger.debug(f"RightPanel 父类 _do_dispose 失败: {super_exc}")
+            logger.debug(f"RightPanel 父类 _do_dispose 失败: {super_exc}"); _errors.append(str(super_exc))
+        if _errors:
+            raise RuntimeError(f"RightPanel dispose未完成: {_errors}")
 
     def _safe_float_convert(self, value_str: str, default=None) -> Optional[float]:
         """安全地将字符串转换为 float"""
@@ -1804,6 +1813,11 @@ class RightPanel(BasePanel):
 
     def _populate_professional_backtest_table(self, table: QTableWidget, backtest_data: Dict[str, Any]) -> None:
         """填充专业回测结果表格"""
+        def _fmt(d, k, spec):
+            v = d.get(k) if isinstance(d, dict) else None
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or v != v:
+                return 'N/A'  # 缺失/未评估不显0冒充低风险,Beta不编造1.0
+            return format(v, spec)
         try:
             # 基础信息
             basic_info = backtest_data.get('basic_info', {})
@@ -1812,39 +1826,39 @@ class RightPanel(BasePanel):
                 self._add_table_section(table, "回测信息")
                 self._add_table_row(table, "回测引擎", basic_info.get('engine', 'N/A'))
                 self._add_table_row(table, "计算时间", basic_info.get('timestamp', 'N/A'))
-                self._add_table_row(table, "回测期间", basic_info.get('period_days', 0))
+                self._add_table_row(table, "回测期间", basic_info.get('period_days', 'N/A'))
                 
                 # 收益指标
                 returns = backtest_data.get('returns', {})
                 self._add_table_section(table, "📈 收益指标")
-                self._add_table_row(table, "总收益率", f"{returns.get('total_return', 0):.2%}")
-                self._add_table_row(table, "年化收益率", f"{returns.get('annualized_return', 0):.2%}")
+                self._add_table_row(table, "总收益率", _fmt(returns, 'total_return', '.2%'))
+                self._add_table_row(table, "年化收益率", _fmt(returns, 'annualized_return', '.2%'))
 
                 # 风险指标
                 risks = backtest_data.get('risks', {})
                 self._add_table_section(table, "📉 风险指标")
-                self._add_table_row(table, "波动率", f"{risks.get('volatility', 0):.2%}")
-                self._add_table_row(table, "最大回撤", f"{risks.get('max_drawdown', 0):.2%}")
+                self._add_table_row(table, "波动率", _fmt(risks, 'volatility', '.2%'))
+                self._add_table_row(table, "最大回撤", _fmt(risks, 'max_drawdown', '.2%'))
 
                 # 风险调整收益
                 risk_adjusted = backtest_data.get('risk_adjusted', {})
                 self._add_table_section(table, "风险调整收益")
-                self._add_table_row(table, "夏普比率", f"{risk_adjusted.get('sharpe_ratio', 0):.3f}")
-                self._add_table_row(table, "Sortino比率", f"{risk_adjusted.get('sortino_ratio', 0):.3f}")
-                self._add_table_row(table, "Calmar比率", f"{risk_adjusted.get('calmar_ratio', 0):.3f}")
+                self._add_table_row(table, "夏普比率", _fmt(risk_adjusted, 'sharpe_ratio', '.3f'))
+                self._add_table_row(table, "Sortino比率", _fmt(risk_adjusted, 'sortino_ratio', '.3f'))
+                self._add_table_row(table, "Calmar比率", _fmt(risk_adjusted, 'calmar_ratio', '.3f'))
 
                 # 交易统计
                 trading = backtest_data.get('trading_stats', {})
                 self._add_table_section(table, "交易统计")
-                self._add_table_row(table, "总交易次数", trading.get('total_trades', 0))
-                self._add_table_row(table, "胜率", f"{trading.get('win_rate', 0):.1%}")
-                self._add_table_row(table, "盈亏比", f"{trading.get('profit_factor', 0):.2f}:1")
+                self._add_table_row(table, "总交易次数", trading.get('total_trades', 'N/A'))
+                self._add_table_row(table, "胜率", _fmt(trading, 'win_rate', '.1%'))
+                self._add_table_row(table, "盈亏比", _fmt(trading, 'profit_factor', '.2f') + ':1')
 
                 # Alpha/Beta
                 benchmark = backtest_data.get('benchmark', {})
                 self._add_table_section(table, "基准表现")
-                self._add_table_row(table, "Alpha", f"{benchmark.get('alpha', 0):.3f}")
-                self._add_table_row(table, "Beta", f"{benchmark.get('beta', 1.0):.3f}")
+                self._add_table_row(table, "Alpha", _fmt(benchmark, 'alpha', '.3f'))
+                self._add_table_row(table, "Beta", _fmt(benchmark, 'beta', '.3f'))
                 
         except Exception as e:
             logger.error(f"填充专业回测表格失败: {e}")

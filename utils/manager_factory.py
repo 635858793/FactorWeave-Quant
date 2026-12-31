@@ -57,13 +57,11 @@ class ManagerFactory:
                     self._instances[cache_key] = ConfigManager()
                 except ImportError as e:
                     warnings.warn(f"无法导入ConfigManager: {e}")
-                    # 创建简化版配置管理器
-                    self._instances[cache_key] = self._create_simple_config_manager(
-                    )
+                    # 降级实例不入单例缓存:下次调用重试真创建,不永久假落盘
+                    return self._create_simple_config_manager()
                 except Exception as e:
                     warnings.warn(f"创建ConfigManager失败: {e}")
-                    self._instances[cache_key] = self._create_simple_config_manager(
-                    )
+                    return self._create_simple_config_manager()
 
             return self._instances[cache_key]
 
@@ -366,6 +364,8 @@ class ManagerFactory:
     def _create_simple_config_manager(self):
         """创建简化版配置管理器"""
         class SimpleConfigManager:
+            is_available = False
+            degraded = True
             def __init__(self):
                 self._config = {
                     'theme': {'theme_name': 'light'},
@@ -386,6 +386,8 @@ class ManagerFactory:
                 return value
 
             def set(self, key: str, value):
+                # 降级内存版无持久化:明示失败不冒充落盘
+                warnings.warn("SimpleConfigManager降级模式,set未持久化")
                 keys = key.split('.')
                 config = self._config
                 for k in keys[:-1]:
@@ -393,6 +395,7 @@ class ManagerFactory:
                         config[k] = {}
                     config = config[k]
                 config[keys[-1]] = value
+                return False
 
             def get_all(self):
                 return self._config.copy()
@@ -421,9 +424,9 @@ class ManagerFactory:
                 return self.get(plugin_key, default)
 
             def save_plugin_config(self, plugin_name: str, config):
-                """保存插件配置"""
+                """保存插件配置(降级内存版未持久化,返False)"""
                 plugin_key = f"plugins.{plugin_name}"
-                self.set(plugin_key, config)
+                return self.set(plugin_key, config)
 
         return SimpleConfigManager()
 
@@ -498,7 +501,6 @@ def get_manager_factory() -> ManagerFactory:
 # 便捷函数
 # =============================================================================
 
-@lru_cache(maxsize=1)
 def get_config_manager(force_new: bool = False) -> 'ConfigManager':
     """
     获取配置管理器实例
@@ -553,7 +555,6 @@ def get_industry_manager(force_new: bool = False) -> 'IndustryManager':
     """
     return get_manager_factory().get_industry_manager(force_new)
 
-@lru_cache(maxsize=1)
 def get_performance_monitor(force_new: bool = False) -> 'UnifiedPerformanceMonitor':
     """
     获取统一性能监控器实例

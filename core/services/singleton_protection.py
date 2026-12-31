@@ -57,6 +57,12 @@ class InitializationTracker:
     """
     _initialized_components: Dict[str, bool] = {}
     _lock = threading.Lock()
+    _component_locks: Dict[str, threading.Lock] = {}
+
+    @classmethod
+    def component_lock(cls, component_name: str) -> threading.Lock:
+        with cls._lock:
+            return cls._component_locks.setdefault(component_name, threading.Lock())
 
     @classmethod
     def mark_initialized(cls, component_name: str):
@@ -93,15 +99,18 @@ def ensure_single_initialization(component_name: str):
     """
     def decorator(func):
         def wrapper(*args, **kwargs):
-            if InitializationTracker.is_initialized(component_name):
-                logger.warning(f" 组件 {component_name} 已初始化，跳过重复初始化")
-                return None
-
-            logger.info(f"开始初始化组件: {component_name}")
-            result = func(*args, **kwargs)
-            InitializationTracker.mark_initialized(component_name)
-            logger.info(f"组件初始化完成: {component_name}")
-            return result
+            with InitializationTracker.component_lock(component_name):
+                if InitializationTracker.is_initialized(component_name):
+                    logger.warning(f" 组件 {component_name} 已初始化，跳过重复初始化")
+                    return None
+                logger.info(f"开始初始化组件: {component_name}")
+                result = func(*args, **kwargs)
+                if result is False:
+                    logger.error(f"组件初始化失败不标记: {component_name}")
+                    return result
+                InitializationTracker.mark_initialized(component_name)
+                logger.info(f"组件初始化完成: {component_name}")
+                return result
         return wrapper
     return decorator
 

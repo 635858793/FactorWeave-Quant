@@ -1,3 +1,4 @@
+import math
 from loguru import logger
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
@@ -379,13 +380,13 @@ class NewsSentimentPlugin(BaseSentimentPlugin, ConfigurablePlugin):
             else:
                 return None  # 零权重无数据不补中性50
 
-            return max(0.0, min(100.0, round(composite_score, 2)))
+            return max(0.0, min(100.0, round(composite_score, 2))) if math.isfinite(composite_score) else None
 
         except Exception as e:
             self._safe_log("warning", f"计算新闻综合指数失败: {e}")
             # 使用简单平均作为备选
             avg_score = sum(data.value for data in sentiment_data) / len(sentiment_data)
-            return max(0.0, min(100.0, round(avg_score, 2)))
+            return max(0.0, min(100.0, round(avg_score, 2))) if math.isfinite(avg_score) else None
 
 # 插件工厂函数
 def create_news_sentiment_plugin() -> NewsSentimentPlugin:

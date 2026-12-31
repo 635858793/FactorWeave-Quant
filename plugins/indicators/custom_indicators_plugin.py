@@ -140,11 +140,11 @@ class CustomIndicatorsPlugin(IIndicatorPlugin):
         """获取指标元数据"""
         indicator = self._custom_indicators.get(indicator_name.upper())
         if indicator:
-            return indicator.metadata
+            return __import__('copy').deepcopy(indicator.metadata)
 
         builtin = self._builtin_indicators.get(indicator_name.upper())
         if builtin:
-            return builtin.metadata
+            return __import__('copy').deepcopy(builtin.metadata)
 
         return None
 
@@ -203,17 +203,23 @@ class CustomIndicatorsPlugin(IIndicatorPlugin):
 
     def reload_custom_indicators(self) -> int:
         """重新加载所有自定义指标"""
+        _old = self._custom_indicators
         try:
-            # 清除现有的自定义指标
-            self._custom_indicators.clear()
-
-            # 重新加载
+            self._custom_indicators = {}
             count = self._load_custom_indicators()
+            if count == 0 and _old:
+                # 加载全失败保留旧表,不与"本无指标"混同
+                self._custom_indicators = _old
+                self.last_reload_error = 'reload_zero_kept_old'
+                logger.error("重新加载0个指标,保留旧表")
+                return -1
             logger.info(f"重新加载了 {count} 个自定义指标")
             return count
         except Exception as e:
+            self._custom_indicators = _old
+            self.last_reload_error = str(e)
             logger.error(f"重新加载自定义指标失败: {e}")
-            return 0
+            return -1
 
     def _load_custom_indicators(self) -> int:
         """从目录加载自定义指标"""
@@ -271,7 +277,7 @@ class CustomIndicatorsPlugin(IIndicatorPlugin):
         try:
             # 检查函数是否有元数据属性
             if hasattr(func, 'metadata') and isinstance(func.metadata, IndicatorMetadata):
-                return func.metadata
+                return __import__('copy').deepcopy(func.metadata)
 
             # 从函数文档字符串解析元数据
             if func.__doc__:

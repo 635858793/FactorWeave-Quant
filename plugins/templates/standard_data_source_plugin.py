@@ -18,6 +18,7 @@ from dataclasses import dataclass, field
 from loguru import logger
 from core.data_source_extensions import IDataSourcePlugin, PluginInfo, HealthCheckResult, ConnectionInfo
 from core.plugin_types import AssetType, DataType, PluginType
+from core.cache_freshness import is_fresh_ts
 
 
 @dataclass
@@ -200,8 +201,8 @@ class StandardDataSourcePlugin(IDataSourcePlugin, ABC):
             "rate_limit_period": self.config.rate_limit_period,
             "enable_cache": self.config.enable_cache,
             "cache_ttl": self.config.cache_ttl,
-            "supported_markets": self.config.supported_markets,
-            "supported_frequencies": self.config.supported_frequencies
+            "supported_markets": list(self.config.supported_markets or []),
+            "supported_frequencies": list(self.config.supported_frequencies or [])
         }
 
     # IDataSourcePlugin接口实现
@@ -241,6 +242,8 @@ class StandardDataSourcePlugin(IDataSourcePlugin, ABC):
                 self._is_connected = False
                 self._last_connection_verify_time = None
                 self._connection_info = None
+                self._last_health_result = None
+                self._last_health_check = None
                 self.logger.info(f"数据源断开成功: {self.plugin_name}")
             else:
                 self.logger.error(f"数据源断开失败: {self.plugin_name}")
@@ -261,7 +264,9 @@ class StandardDataSourcePlugin(IDataSourcePlugin, ABC):
             return False
         now = datetime.now()
         if self._last_connection_verify_time is not None:
-            if now - self._last_connection_verify_time < self._connection_verify_interval:
+            _age=(now - self._last_connection_verify_time).total_seconds()
+            _iv=self._connection_verify_interval.total_seconds() if hasattr(self._connection_verify_interval,'total_seconds') else float(self._connection_verify_interval)
+            if -60 <= _age < _iv:
                 return True
         try:
             verified = self._test_connection()
@@ -279,9 +284,17 @@ class StandardDataSourcePlugin(IDataSourcePlugin, ABC):
         return False
 
     def get_connection_info(self) -> ConnectionInfo:
-        """获取连接信息"""
-        return self._connection_info or ConnectionInfo(
-            is_connected=self._is_connected,
+        _live = self.is_connected()
+        if self._connection_info is not None:
+            import copy as _c
+            _info = _c.deepcopy(self._connection_info)
+            try:
+                _info.is_connected = _live
+            except Exception:
+                pass
+            return _info
+        return ConnectionInfo(
+            is_connected=_live,
             connection_time=self._last_connection_time,
             last_activity=getattr(self, '_last_activity', None),
             connection_params={
@@ -297,7 +310,7 @@ class StandardDataSourcePlugin(IDataSourcePlugin, ABC):
 
             # 检查是否需要进行健康检查
             if (self._last_health_check and
-                    current_time - self._last_health_check < self._health_check_interval):
+                    __import__('core.cache_freshness', fromlist=['is_fresh_dt']).is_fresh_dt(self._last_health_check, self._health_check_interval, now=current_time)):
                 # 使用缓存的健康检查结果
                 return self._create_cached_health_result()
 
@@ -307,6 +320,8 @@ class StandardDataSourcePlugin(IDataSourcePlugin, ABC):
             return health_result
 
         except Exception as e:
+            self._last_health_result = None
+            self._last_health_check = None
             self.logger.error(f"健康检查异常: {self.plugin_name} - {e}")
             return HealthCheckResult(
                 is_healthy=False,
@@ -345,17 +360,44 @@ class StandardDataSourcePlugin(IDataSourcePlugin, ABC):
         )
 
     def update_config(self, config: Dict[str, Any]) -> bool:
-        """更新插件配置"""
+        """更新插件配置:整批校验后原子应用,未知键/类型错拒绝不半应用"""
         try:
-            # 更新配置
+            import math as _math
+            from core.bool_parsing import strict_bool as _sb
+            _bool_fields = {'enable_cache','enable_data_validation','enable_anomaly_detection'}
+            _num_fields = {'timeout','retry_count','rate_limit_requests','rate_limit_period','cache_ttl','min_data_quality_score'}
+            _validated = {}
             for key, value in config.items():
-                if hasattr(self.config, key):
-                    setattr(self.config, key, value)
-                    self.logger.debug(f"配置已更新: {key} = {value}")
-
+                if not hasattr(self.config, key):
+                    self.logger.error(f"未知配置键拒绝: {key}")
+                    return False
+                if key in _bool_fields:
+                    if isinstance(value, str) or not isinstance(value, (bool, int)):
+                        self.logger.error(f"布尔配置类型非法拒绝: {key}={value!r}")
+                        return False
+                    value = _sb(value)
+                elif key in _num_fields:
+                    if isinstance(value, bool) or not isinstance(value, (int, float)) or not _math.isfinite(float(value)) or float(value) < 0:
+                        self.logger.error(f"数值配置非法拒绝: {key}={value!r}")
+                        return False
+                    if key in ('timeout', 'rate_limit_period') and float(value) <= 0:
+                        self.logger.error(f"配置{key}须>0拒绝"); return False
+                    if key == 'min_data_quality_score' and float(value) > 1:
+                        self.logger.error("min_data_quality_score须<=1拒绝"); return False
+                elif key in ('api_endpoint', 'api_key'):
+                    if value is not None and not isinstance(value, str):
+                        self.logger.error(f"配置{key}须字符串拒绝"); return False
+                elif key in ('supported_markets', 'supported_frequencies'):
+                    if not isinstance(value, list) or not all(isinstance(x, str) for x in value):
+                        self.logger.error(f"配置{key}须字符串列表拒绝"); return False
+                    value = list(value)
+                _validated[key] = value
+            for key, value in _validated.items():
+                setattr(self.config, key, value)
+            self._last_health_check = None  # 配置变化失效健康缓存
+            self._last_health_result = None
             self.logger.info(f"插件配置更新成功: {self.plugin_name}")
             return True
-
         except Exception as e:
             self.logger.error(f"插件配置更新失败: {self.plugin_name} - {e}")
             return False
@@ -375,14 +417,24 @@ class StandardDataSourcePlugin(IDataSourcePlugin, ABC):
             # 执行方法
             result = method_func(**kwargs)
 
-            # 数据质量验证
+            # 数据质量验证:空/None/低质量不计成功(健康成功率不得灌水)
+            _empty = result is None or (hasattr(result, '__len__') and len(result) == 0)
+            _quality_ok = True
             if self.config.enable_data_validation:
                 quality_score = self._validate_data_quality(result)
-                self._update_quality_stats(quality_score, True)
-
-            # 更新成功统计
+                _quality_ok = (not _empty) and quality_score is not None and quality_score >= self.config.min_data_quality_score
+                self._update_quality_stats(quality_score, _quality_ok)
+                if not _quality_ok:
+                    _qs = f"{quality_score:.3f}" if quality_score is not None else "unknown"
+                    self.last_quality_error = f"{method_name}:quality={_qs}<{self.config.min_data_quality_score} empty={_empty}"
+            elif _empty:
+                _quality_ok = False
+                self.last_quality_error = f"{method_name}:empty_result"
             execution_time = (datetime.now() - start_time).total_seconds()
-            self._stats["successful_requests"] += 1
+            if _quality_ok:
+                self._stats["successful_requests"] += 1
+            else:
+                self._stats["degraded_requests"] = self._stats.get("degraded_requests", 0) + 1
             self._update_avg_response_time(execution_time)
 
             self.logger.debug(f"方法执行成功: {method_name}, 用时: {execution_time:.3f}s")
@@ -426,7 +478,11 @@ class StandardDataSourcePlugin(IDataSourcePlugin, ABC):
         # 计算完整性分数
         total_cells = df.shape[0] * df.shape[1]
         null_cells = df.isnull().sum().sum()
-        completeness_score = 1.0 - (null_cells / total_cells) if total_cells > 0 else 0.0
+        # Inf不算空值但非有限: 计入不完整, 整表Inf不得高质通过质量门
+        _num = df.select_dtypes(include='number')
+        _inf_cells = int((~_num.apply(lambda c: c.map(lambda x: x == x and abs(x) != float('inf')))).sum().sum()) if not _num.empty else 0
+        completeness_score = 1.0 - ((null_cells + _inf_cells) / total_cells) if total_cells > 0 else 0.0
+        completeness_score = max(0.0, completeness_score)
 
         # 类型一致性实测:每列非空值类型种数
         _cons = []
@@ -435,7 +491,8 @@ class StandardDataSourcePlugin(IDataSourcePlugin, ABC):
             if len(vals):
                 _cons.append(1.0 / vals.map(lambda x: type(x).__name__).nunique())
         consistency_score = sum(_cons) / len(_cons) if _cons else 0.0
-        anomaly_score = 0.1 if self._detect_anomalies(df) else 0.0
+        _anom = self._detect_anomalies(df)
+        anomaly_score = 0.1 if _anom else (0.05 if _anom is None else 0.0)  # 检测失败未知不加满分
         quality_score = (completeness_score * 0.5 +
                          consistency_score * 0.3 +
                          (1 - anomaly_score) * 0.2)
@@ -456,7 +513,7 @@ class StandardDataSourcePlugin(IDataSourcePlugin, ABC):
     def _detect_anomalies(self, df: pd.DataFrame) -> bool:
         """简单的异常检测"""
         if not self.config.enable_anomaly_detection:
-            return False
+            return None  # 未检测=未知,不冒充无异常
 
         try:
             # 检查数值列的异常值
@@ -475,7 +532,7 @@ class StandardDataSourcePlugin(IDataSourcePlugin, ABC):
             return False
 
         except Exception:
-            return False
+            return None
 
     def _update_quality_stats(self, quality_score: float, success: bool) -> None:
         """更新质量统计;quality_score=None为未知,不进均值"""
@@ -584,8 +641,8 @@ class StandardDataSourcePlugin(IDataSourcePlugin, ABC):
     def get_stats(self) -> Dict[str, Any]:
         """获取插件统计信息"""
         return {
-            "performance": self._stats.copy(),
-            "quality": self._quality_stats.copy(),
+            "performance": __import__("copy").deepcopy(self._stats),
+            "quality": __import__("copy").deepcopy(self._quality_stats),
             "connection": {
                 "is_connected": self.is_connected(),
                 "last_connection_time": self._last_connection_time

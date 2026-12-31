@@ -291,9 +291,9 @@ class AdaptivePoolConfigWidget(QWidget):
                 config = config_manager.load_adaptive_pool_config(self.current_pool_name)
 
                 # 应用到UI
-                self.enabled_checkbox.setChecked(config.get('enabled', False))
+                self.enabled_checkbox.setChecked(__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(config.get('enabled', False),default=False))
 
-                if config.get('enabled', False):
+                if __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(config.get('enabled', False),default=False):
                     # 启用了自适应，显示自适应参数
                     self.min_pool_spin.setValue(config.get('min_pool_size', 3))
                     self.max_pool_spin.setValue(config.get('max_pool_size', 50))
@@ -383,7 +383,7 @@ class AdaptivePoolConfigWidget(QWidget):
                 db_service.stop_adaptive_manager(self.current_pool_name)
 
                 # 启用新的管理器
-                if config['enabled']:
+                if __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(config.get('enabled'),default=False):
                     new_config = {
                         'enabled': True,
                         'min_pool_size': config['min_pool_size'],
@@ -468,9 +468,9 @@ class AdaptivePoolConfigWidget(QWidget):
                 config = config_manager.load_adaptive_pool_config(self.current_pool_name)
 
                 # 应用到UI
-                self.enabled_checkbox.setChecked(config.get('enabled', False))
+                self.enabled_checkbox.setChecked(__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(config.get('enabled', False),default=False))
 
-                if config.get('enabled', False):
+                if __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(config.get('enabled', False),default=False):
                     # 启用了自适应，显示自适应参数
                     self.min_pool_spin.setValue(config.get('min_pool_size', 3))
                     self.max_pool_spin.setValue(config.get('max_pool_size', 50))

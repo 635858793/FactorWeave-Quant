@@ -356,6 +356,7 @@ class MarketService(BaseService):
                 stock_list = provider.get_real_stock_list()
                 
                 if stock_list:
+                    _new_stocks = {}
                     with self._stock_lock:
                         for stock_data in stock_list:
                             code = stock_data.get('code', '')
@@ -369,7 +370,9 @@ class MarketService(BaseService):
                             elif market_str in ('BJ', 'bj', '北京', 'BEIJING'):
                                 market = MarketType.BEIJING
                             else:
-                                market = MarketType.SHANGHAI
+                                continue  # 未知市场不默认沪市
+                            if not code:
+                                continue
                             
                             industry_code = stock_data.get('industry_code', None)
                             stock = StockInfo(
@@ -380,14 +383,19 @@ class MarketService(BaseService):
                                 industry_code=industry_code,
                                 industry_name=self._industries.get(industry_code, IndustryInfo('', '', IndustryLevel.LEVEL1)).industry_name if industry_code and industry_code in self._industries else None
                             )
-                            self._stocks[code] = stock
-                            self._market_metrics.total_stocks += 1
-                            self._market_metrics.active_stocks += 1
+                            _new_stocks[code] = stock
                             
-                            if industry_code:
-                                self._industry_stocks[industry_code].add(code)
+                            pass  # 行业映射在整表替换时统一重建,防幽灵键
                         
-                        logger.info(f"真实数据路径: 加载 {len(stock_list)} 只股票成功")
+                        if _new_stocks:
+                            self._stocks = _new_stocks
+                            self._industry_stocks = defaultdict(set)
+                            for _c,_s in _new_stocks.items():
+                                if _s.industry_code:
+                                    self._industry_stocks[_s.industry_code].add(_c)
+                            self._market_metrics.total_stocks = len(self._stocks)
+                            self._market_metrics.active_stocks = sum(1 for x in self._stocks.values() if getattr(x, 'is_active', True))
+                        logger.info(f"真实数据路径: 加载 {len(_new_stocks)} 只股票成功")
                         return
                 
                 logger.warning("RealDataProvider 返回空列表")
@@ -421,13 +429,16 @@ class MarketService(BaseService):
                 self._market_metrics.cache_hits += 1
             else:
                 self._market_metrics.cache_misses += 1
-            return stock
+            import copy as _c; return _c.deepcopy(stock)
 
     def search_stocks(self, keyword: str = "", market: Optional[MarketType] = None,
                       industry_code: Optional[str] = None, stock_type: Optional[StockType] = None,
                       limit: int = 100) -> List[StockInfo]:
         """搜索股票"""
         try:
+            if isinstance(limit,bool) or not isinstance(limit,int) or limit<=0:
+                return []
+            limit=min(limit,10000)
             results = []
 
             with self._stock_lock:
@@ -456,7 +467,7 @@ class MarketService(BaseService):
                         break
 
             logger.info(f"Found {len(results)} stocks for search: {keyword}")
-            return results
+            import copy as _c; return _c.deepcopy(results)
 
         except Exception as e:
             logger.error(f"Failed to search stocks: {e}")
@@ -465,11 +476,16 @@ class MarketService(BaseService):
     def add_stock(self, stock: StockInfo) -> bool:
         """添加股票"""
         try:
+            import copy as _c; stock=_c.deepcopy(stock)
+            from core.bool_parsing import strict_bool as _sb
+            stock.is_active=_sb(stock.is_active); stock.is_favorite=_sb(stock.is_favorite)
             with self._stock_lock:
+                _old=self._stocks.get(stock.symbol)
+                if _old is not None and _old.industry_code:
+                    self._industry_stocks[_old.industry_code].discard(stock.symbol)
                 self._stocks[stock.symbol] = stock
-                self._market_metrics.total_stocks += 1
-                if stock.is_active:
-                    self._market_metrics.active_stocks += 1
+                self._market_metrics.total_stocks = len(self._stocks)
+                self._market_metrics.active_stocks = sum(1 for x in self._stocks.values() if getattr(x, 'is_active', True))
 
                 # 更新行业股票映射
                 if stock.industry_code:
@@ -490,10 +506,23 @@ class MarketService(BaseService):
                     return False
 
                 stock = self._stocks[symbol]
-                for key, value in kwargs.items():
-                    if hasattr(stock, key):
-                        setattr(stock, key, value)
-
+                _allowed={'name','industry_code','industry_name','sector','listing_date','delisting_date','is_active','is_favorite','market_cap','circulating_shares','total_shares','pe_ratio','pb_ratio','dividend_yield','metadata'}
+                _unknown=set(kwargs)-_allowed
+                if _unknown:
+                    self.last_update_error=f'unknown_fields:{sorted(_unknown)}'; return False
+                import copy as _c
+                _vals=_c.deepcopy(kwargs)
+                from core.bool_parsing import strict_bool as _sb
+                for _bk in ('is_active','is_favorite'):
+                    if _bk in _vals: _vals[_bk]=_sb(_vals[_bk])
+                _old_industry=stock.industry_code
+                for key, value in _vals.items():
+                    setattr(stock, key, value)
+                if stock.industry_code != _old_industry:
+                    if _old_industry: self._industry_stocks[_old_industry].discard(symbol)
+                    if stock.industry_code: self._industry_stocks[stock.industry_code].add(symbol)
+                self._market_metrics.total_stocks=len(self._stocks)
+                self._market_metrics.active_stocks=sum(1 for x in self._stocks.values() if x.is_active is True)
                 stock.last_update = datetime.now()
 
             logger.info(f"Stock info updated: {symbol}")
@@ -508,7 +537,7 @@ class MarketService(BaseService):
     def get_industry_info(self, industry_code: str) -> Optional[IndustryInfo]:
         """获取行业信息"""
         with self._industry_lock:
-            return self._industries.get(industry_code)
+            return __import__('copy').deepcopy(self._industries.get(industry_code))
 
     def get_industry_stocks(self, industry_code: str) -> List[StockInfo]:
         """获取行业内股票"""
@@ -521,7 +550,7 @@ class MarketService(BaseService):
                     if symbol in self._stocks:
                         stocks.append(self._stocks[symbol])
 
-            return stocks
+            return __import__('copy').deepcopy(stocks)
 
         except Exception as e:
             logger.error(f"Failed to get industry stocks {industry_code}: {e}")
@@ -533,7 +562,7 @@ class MarketService(BaseService):
             industries = list(self._industries.values())
             if level:
                 industries = [ind for ind in industries if ind.level == level]
-            return industries
+            import copy as _c; return _c.deepcopy(industries)
 
     def update_industry_stats(self, industry_code: str) -> bool:
         """更新行业统计数据"""
@@ -576,25 +605,48 @@ class MarketService(BaseService):
     # 实时行情接口
 
     def get_quote(self, symbol: str) -> Optional[MarketQuote]:
-        """获取实时行情"""
+        """获取实时行情: 超60秒陈旧报价不冒充实时, 返回副本防活引用毒化"""
+        import copy as _copy
         with self._quote_lock:
-            return self._quotes.get(symbol)
+            q = self._quotes.get(symbol)
+            if q is None:
+                return None
+            _age = (datetime.now() - q.timestamp).total_seconds() if q.timestamp else None
+            if _age is None or _age < 0 or _age > 60:
+                self.last_quote_stale = {symbol: _age}
+                return None
+            return _copy.deepcopy(q)
 
     def update_quote(self, quote: MarketQuote) -> bool:
         """更新实时行情"""
         try:
+            # 非有限价/旧盖新拒绝
+            try:
+                _p = float(quote.current_price)
+            except (TypeError, ValueError):
+                return False
+            import math as _m
+            if not _m.isfinite(_p) or _p <= 0:
+                return False
+            from datetime import timedelta as _td
+            if quote.timestamp and quote.timestamp > datetime.now(quote.timestamp.tzinfo) + _td(seconds=60):
+                return False  # 未来行情拒绝
             with self._quote_lock:
-                self._quotes[quote.symbol] = quote
+                _old = self._quotes.get(quote.symbol)
+                if _old is not None and quote.timestamp and _old.timestamp and quote.timestamp < _old.timestamp:
+                    return False
+                import copy as _copy
+                self._quotes[quote.symbol] = _copy.deepcopy(quote)  # 活引用毒化隔离
                 self._market_metrics.quote_updates += 1
-
-            # 如果有事件总线，发布行情更新事件
             if hasattr(self, '_event_bus'):
-                self._event_bus.publish("market.quote_updated",
-                                        symbol=quote.symbol,
-                                        price=float(quote.current_price),
-                                        change_percent=quote.change_percent
-                                        )
-
+                try:
+                    self._event_bus.publish("market.quote_updated",
+                                            symbol=quote.symbol,
+                                            price=float(quote.current_price),
+                                            change_percent=quote.change_percent)
+                except Exception as _pe:
+                    # 已入库,发布失败单独标记不报整体失败诱发重复计数
+                    self.last_quote_publish_error = str(_pe)
             return True
 
         except Exception as e:
@@ -602,12 +654,12 @@ class MarketService(BaseService):
             return False
 
     def subscribe_quote(self, symbol: str) -> bool:
-        """订阅行情"""
+        """订阅行情: 无真实上游订阅通道时明示 local_only, 不假报已订阅实时源"""
         try:
             with self._quote_lock:
                 self._quote_subscriptions.add(symbol)
-
-            logger.info(f"Quote subscribed: {symbol}")
+            self.last_subscribe_local_only = True
+            logger.warning(f"Quote subscribed local-only (no upstream feed): {symbol}")
             return True
 
         except Exception as e:
@@ -717,12 +769,12 @@ class MarketService(BaseService):
         """获取自选股列表"""
         watchlist_id = watchlist_id or self._default_watchlist_id
         with self._watchlist_lock:
-            return self._watchlists.get(watchlist_id)
+            return __import__('copy').deepcopy(self._watchlists.get(watchlist_id))
 
     def get_all_watchlists(self) -> List[WatchlistInfo]:
         """获取所有自选股列表"""
         with self._watchlist_lock:
-            return list(self._watchlists.values())
+            return __import__('copy').deepcopy(list(self._watchlists.values()))
 
     def get_watchlist_stocks(self, watchlist_id: str = None) -> List[StockInfo]:
         """获取自选股列表中的股票"""
@@ -738,14 +790,14 @@ class MarketService(BaseService):
                         if symbol in self._stocks:
                             stocks.append(self._stocks[symbol])
 
-        return stocks
+        return __import__('copy').deepcopy(stocks)
 
     # 市场统计接口
 
     def get_market_snapshot(self, market: MarketType) -> Optional[MarketSnapshot]:
         """获取市场快照"""
         with self._snapshot_lock:
-            return self._market_snapshots.get(market)
+            return __import__('copy').deepcopy(self._market_snapshots.get(market))
 
     def update_market_snapshot(self, snapshot: MarketSnapshot) -> bool:
         """更新市场快照"""
@@ -765,8 +817,7 @@ class MarketService(BaseService):
     def get_market_metrics(self) -> MarketMetrics:
         """获取市场服务指标"""
         with self._service_lock:
-            self._market_metrics.last_update = datetime.now()
-            return self._market_metrics
+            return __import__('copy').deepcopy(self._market_metrics)  # 读时不盖戳+副本防毒化
 
     def refresh_data(self, force: bool = False) -> bool:
         """刷新数据 - 从真实数据源重新加载"""
@@ -779,8 +830,12 @@ class MarketService(BaseService):
                 stock_list = provider.get_real_stock_list()
                 
                 if stock_list:
+                    # 半池不得覆盖全池:已有大池时新列表骤减拒绝替换
+                    if len(self._stocks) > 100 and len(stock_list) < len(self._stocks) * 0.5:
+                        logger.warning("刷新列表疑似截断,保留旧池不覆盖")
+                        return False
+                    _new_stocks = {}
                     with self._stock_lock:
-                        self._stocks.clear()
                         for stock_data in stock_list:
                             code = stock_data.get('code', '')
                             name = stock_data.get('name', '')
@@ -793,7 +848,9 @@ class MarketService(BaseService):
                             elif market_str in ('BJ', 'bj', '北京', 'BEIJING'):
                                 market = MarketType.BEIJING
                             else:
-                                market = MarketType.SHANGHAI
+                                continue  # 未知市场不默认沪市
+                            if not code:
+                                continue
                             
                             industry_code = stock_data.get('industry_code', None)
                             stock = StockInfo(
@@ -804,14 +861,19 @@ class MarketService(BaseService):
                                 industry_code=industry_code,
                                 industry_name=self._industries.get(industry_code, IndustryInfo('', '', IndustryLevel.LEVEL1)).industry_name if industry_code and industry_code in self._industries else None
                             )
-                            self._stocks[code] = stock
+                            _new_stocks[code] = stock
                             
                             if industry_code:
                                 self._industry_stocks[industry_code].add(code)
                     
+                    if not _new_stocks:
+                        return False
+                    with self._stock_lock:
+                        self._stocks = _new_stocks
+                    self._market_metrics.last_update = datetime.now()
                     self._market_metrics.data_refresh_count += 1
                     self._market_metrics.total_stocks = len(self._stocks)
-                    self._market_metrics.active_stocks = len(self._stocks)
+                    self._market_metrics.active_stocks = sum(1 for x in self._stocks.values() if getattr(x, 'is_active', True))
                     logger.info(f"真实数据路径: 市场数据刷新完成, 共 {len(self._stocks)} 只股票")
                     return True
                 
@@ -873,3 +935,4 @@ class MarketService(BaseService):
 
         except Exception as e:
             logger.error(f"Error disposing MarketService: {e}")
+            raise  # 释放失败上抛,基类不置终态可重试

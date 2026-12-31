@@ -32,6 +32,7 @@ from ..events import EventBus, get_event_bus
 from ..containers import ServiceContainer, get_service_container
 from ..network.universal_network_config import UniversalNetworkConfig, PluginNetworkConfig, NetworkEndpoint
 from .metrics_base import add_dict_interface
+from core.cache_freshness import is_fresh_dt, is_fresh_ts
 
 
 class RequestMethod(Enum):
@@ -222,7 +223,7 @@ class RateLimiter:
                 self.requests.popleft()
 
             # 检查每秒限制
-            recent_requests = sum(1 for req_time in self.requests if now - req_time <= 1.0)
+            recent_requests = sum(1 for req_time in self.requests if is_fresh_ts(req_time, 1.0, now=now))
             if recent_requests >= self.config.requests_per_second:
                 return False
 
@@ -702,7 +703,7 @@ class NetworkService(BaseService):
             cached_entry = self._unified_cache.get(url, namespace=self._cache_namespace)
             if cached_entry is not None:
                 response, timestamp = cached_entry
-                if datetime.now() - timestamp < self._cache_ttl:
+                if is_fresh_dt(timestamp, self._cache_ttl):
                     import copy as _copy; response=_copy.deepcopy(response); response.is_from_cache=True; return response
 
             return None
@@ -819,8 +820,7 @@ class NetworkService(BaseService):
     def get_metrics(self) -> NetworkMetrics:
         """获取网络服务指标"""
         with self._service_lock:
-            self._network_metrics.last_update = datetime.now()
-            return self._network_metrics
+            return __import__('copy').deepcopy(self._network_metrics)  # 读时不盖新鲜戳,副本防毒化
 
     @property
     def metrics(self) -> Dict[str, Any]:
@@ -900,7 +900,13 @@ class NetworkService(BaseService):
                 logger.info("HTTP session closed")
 
             if self._async_session:
-                asyncio.create_task(self._async_session.close())
+                try:
+                    asyncio.get_running_loop()
+                except RuntimeError:
+                    asyncio.run(self._async_session.close())
+                else:
+                    raise RuntimeError('异步会话需在事件循环内await关闭,同步dispose未确认')
+                self._async_session = None
                 logger.info("Async session closed")
 
             # 清理缓存
@@ -916,6 +922,7 @@ class NetworkService(BaseService):
 
         except Exception as e:
             logger.error(f"Error disposing NetworkService: {e}")
+            raise  # 释放失败上抛,基类不置终态可重试
 
 
 # 便利函数

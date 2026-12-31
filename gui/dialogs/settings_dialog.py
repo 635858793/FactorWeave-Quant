@@ -546,7 +546,7 @@ class SettingsDialog(BaseDialog):
                 cache_config = config.get('cache_config', {})
 
                 status_text = (
-                    f"缓存: {'启用' if cache_config.get('enable_cache', True) else '禁用'} | "
+                    f"缓存: {'启用' if __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(cache_config.get('enable_cache', True), True) else '禁用'} | "
                     f"TTL: {cache_config.get('cache_ttl', 300)}秒 | "
                     f"最大条目: {cache_config.get('max_cache_size', 1000)}"
                 )
@@ -579,7 +579,9 @@ class SettingsDialog(BaseDialog):
 
                 gpu_info = gpu_status.get('gpu_info', {})
                 self.gpu_name_label.setText(gpu_info.get('name', '未知'))
-                self.gpu_memory_label.setText(f"{gpu_info.get('memory_total', 0)} MB")
+                _mt = gpu_info.get('memory_total')
+                self.gpu_memory_label.setText(
+                    f"{_mt} MB" if isinstance(_mt, (int, float)) and _mt > 0 else "未知")
 
                 tf_info = gpu_status.get('tensorflow_info', {})
                 self.gpu_driver_label.setText(tf_info.get('cuda_version', '未知'))
@@ -588,7 +590,7 @@ class SettingsDialog(BaseDialog):
             else:
                 self.gpu_enabled_label.setText("⚠️ 服务未初始化")
                 self.gpu_name_label.setText("未知")
-                self.gpu_memory_label.setText("0 MB")
+                self.gpu_memory_label.setText("未知")
                 self.gpu_driver_label.setText("未知")
                 self.gpu_status_label.setText("状态: AI预测服务未启动")
 
@@ -886,10 +888,9 @@ class SettingsDialog(BaseDialog):
                 behavior_config = config.get('behavior', {})
                 self.language_combo.setCurrentText(
                     behavior_config.get('language', '简体中文'))
-                self.auto_save_checkbox.setChecked(
-                    behavior_config.get('auto_save', True))
-                self.auto_load_checkbox.setChecked(
-                    behavior_config.get('auto_load', False))
+                from core.bool_parsing import strict_bool as _sb
+                self.auto_save_checkbox.setChecked(_sb(behavior_config.get('auto_save', True), True))
+                self.auto_load_checkbox.setChecked(_sb(behavior_config.get('auto_load', False), False))
 
                 data_config = config.get('data', {})
                 self.update_interval_spin.setValue(

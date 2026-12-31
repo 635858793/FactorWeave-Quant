@@ -19,6 +19,7 @@ import pandas as pd
 import re
 
 from loguru import logger
+from core.bool_parsing import strict_bool
 from core.plugin_types import AssetType, DataType, PluginType
 from core.data_source_extensions import IDataSourcePlugin, PluginInfo, HealthCheckResult
 from core.tet_data_pipeline import TETDataPipeline, StandardQuery, StandardData
@@ -93,6 +94,7 @@ class UniPluginDataManager:
         self._unified_cache = None
         self._cache_namespace = 'uni_plugin_data'
         self._cache_sources = {}  # cache_key->产出plugin_id,禁用后不交付其缓存
+        self._cache_sources_loaded = False
         from datetime import timedelta as _td
         self._cache_ttl = _td(seconds=300)  # CacheEntry.ttl须timedelta,int致is_expired恒TypeError恒miss
         self._init_unified_cache()
@@ -139,7 +141,7 @@ class UniPluginDataManager:
 
             for plugin_id, plugin_instance in data_source_plugins.items():
                 _st = self.plugin_center.plugin_status.get(plugin_id)
-                if str(getattr(_st, 'value', _st)).lower() in ('disabled', 'error') or getattr(plugin_instance, 'enabled', True) is False:
+                if str(getattr(_st, 'value', _st)).lower() in ('disabled', 'error') or not strict_bool(getattr(plugin_instance, 'enabled', True)):
                     logger.info(f"禁用/错误插件不注册到路由器: {plugin_id}")
                     continue
                 try:
@@ -566,7 +568,7 @@ class UniPluginDataManager:
                     symbol=symbol
                 )
                 cache_key = self._generate_cache_key(context, 'get_fundamental_data', symbol=symbol, **params)
-                self._cache_result(cache_key, fundamental_data)
+                self._cache_result(cache_key, fundamental_data, source_plugin_id='database')
                 result[symbol] = fundamental_data
                 db_loaded_symbols.append(symbol)
             
@@ -633,7 +635,7 @@ class UniPluginDataManager:
                 # 指定源时禁止 DB 优先截胡: 库里任意源/复权行冒充所选源
                 db_kline = self._load_kline_from_database(context, params)
                 if db_kline is not None and not db_kline.empty:
-                    self._cache_result(cache_key, db_kline)
+                    self._cache_result(cache_key, db_kline, source_plugin_id='database')
                     self.stats["cache_hits"] += 1
                     logger.info(f"[DATABASE-SUCCESS] K线DB优先命中: {context.symbol}, 已缓存")
                     return db_kline
@@ -655,7 +657,7 @@ class UniPluginDataManager:
                         db_result = None
                     if db_result:
                         # 缓存数据库结果
-                        self._cache_result(cache_key, db_result)
+                        self._cache_result(cache_key, db_result, source_plugin_id='database')
                         self.stats["cache_hits"] += 1
                         logger.info(f"[DATABASE-SUCCESS] 从数据库加载基本面数据成功: {symbol}, 已缓存")
                         return db_result
@@ -796,8 +798,18 @@ class UniPluginDataManager:
 
             # 9. 缓存结果（仅当数据有效时）
             _cache_floor = max(0.6, min(1.0, float(getattr(context, 'quality_requirement', 0.6) or 0.6)))
+            _is_partial = (getattr(context, 'partial_delivery', False)
+                           or (isinstance(result, pd.DataFrame)
+                               and (result.attrs.get('partial') or result.attrs.get('complete') is False
+                                    or result.attrs.get('degraded') or result.attrs.get('is_degraded')
+                                    or result.attrs.get('stale') or result.attrs.get('error')))
+                           or (isinstance(result, dict) and (result.get('_degraded') or result.get('_error')
+                                    or result.get('degraded') or result.get('error') or result.get('partial'))))
             if getattr(context, 'persist_state', None) == 'failed_error':
                 logger.warning("[PERSIST] 落库失败,不写缓存不计成功,交付明示未落库")
+            elif _is_partial:
+                # partial/degraded入正缓存后命中会被洗成正常完整结果,禁止入缓存
+                logger.warning("[CACHE] partial/degraded结果不入正缓存,防命中洗白")
             elif validation_result.is_valid and validation_result.quality_score >= _cache_floor and (context.data_type != DataType.HISTORICAL_KLINE or not isinstance(result, pd.DataFrame) or self._kline_quality_ok(result)):
                 self._cache_result(cache_key, result, source_plugin_id=actual_plugin_id)
                 logger.info(f"[CACHE] TET数据缓存 - 质量分数: {validation_result.quality_score:.3f} >= 0.6，结果已缓存")
@@ -866,7 +878,7 @@ class UniPluginDataManager:
         context.end_date = query.end_date
         context.period = getattr(query, 'period', None) or extra.get('period') or extra.get('freq')
         context.count = extra.get('count')
-        context.data_source = getattr(query, 'provider', None) or extra.get('data_source')
+        context.data_source = getattr(query, 'source_plugin_id', None) or getattr(query, 'provider', None) or extra.get('data_source') or extra.get('source_plugin_id')
         context.adjustment = extra.get('adjustment', 'none')
         return context
 
@@ -879,12 +891,15 @@ class UniPluginDataManager:
         2. execute_data_request(context, 'get_kline_data', symbol=..., start_date=...) - 显式参数
         """
         if not params:
+            _extra = dict(getattr(getattr(context, 'query', None), 'extra_params', None) or {})
             params = {
+                **_extra,
                 'symbol': getattr(context, 'symbol', None),
                 'start_date': getattr(context, 'start_date', None),
                 'end_date': getattr(context, 'end_date', None),
                 'count': getattr(context, 'count', None),
                 'data_source': getattr(context, 'data_source', None),
+                'market': getattr(context, 'market', None),
             }
             freq = getattr(context, 'period', None)
             if freq:
@@ -921,26 +936,44 @@ class UniPluginDataManager:
             context.asset_type.value if context.asset_type else "unknown",
             context.data_type.value if context.data_type else "unknown",
             context.market or "all",
-            context.symbol or "all"
+            context.symbol or "all",
+            # 质量要求入键:低要求缓存不得交付高要求请求
+            f"q{getattr(context, 'quality_requirement', None)}",
+            f"u{getattr(context, 'user_id', None) or 'anon'}",
         ]
 
         # 添加参数hash
         if params:
             # 排序参数以确保一致性
             # 重要：将 adjustment 参数加入 hash 计算，确保不同复权类型缓存独立
-            sorted_params = sorted(params.items())
+            sorted_params = sorted((k, repr(v)) for k, v in params.items() if v is not None)
             param_str = str(sorted_params)
-            param_hash = hashlib.md5(param_str.encode(), usedforsecurity=False).hexdigest()[:8]
+            param_hash = hashlib.sha256(param_str.encode()).hexdigest()[:16]
             key_parts.append(param_hash)
 
         return ":".join(key_parts)
+
+    def _load_cache_sources(self):
+        if getattr(self, '_cache_sources_loaded', False) or self._unified_cache is None:
+            return
+        self._cache_sources_loaded = True
+        try:
+            _reg = self._unified_cache.get('__cache_sources__', namespace=self._cache_namespace)
+            if isinstance(_reg, dict):
+                self._cache_sources = {**_reg, **self._cache_sources}
+        except Exception as e:
+            logger.warning(f"缓存源登记加载失败,无登记条目不交付: {e}")
+            self._cache_sources = {}
 
     def _get_from_cache(self, cache_key: str) -> Optional[Any]:
         """从缓存获取数据 - 使用统一缓存服务"""
         if self._unified_cache is None:
             return None
+        self._load_cache_sources()
         _src = self._cache_sources.get(cache_key)
-        if _src and not self.plugin_center._is_plugin_available(_src):
+        if not _src:
+            return None  # 无产出源登记(重启前旧条目)不交付,防禁用源缓存复活
+        if _src != 'database' and not self.plugin_center._is_plugin_available(_src):
             logger.warning(f"[CACHE] 产出源 {_src} 已禁用/不可用,不交付其缓存")
             return None
         return self._unified_cache.get(cache_key, namespace=self._cache_namespace)
@@ -950,11 +983,28 @@ class UniPluginDataManager:
         try:
             if self._unified_cache is None:
                 return
+            _a = getattr(result,'attrs',{}) or {}
+            if (result is None or (hasattr(result,'empty') and result.empty)
+                    or _a.get('partial') or _a.get('degraded') or _a.get('is_degraded')
+                    or _a.get('stale') or _a.get('error') or _a.get('complete') is False
+                    or (isinstance(result,dict) and (result.get('_degraded') or result.get('_error')
+                        or result.get('degraded') or result.get('error') or result.get('partial')))):
+                return
             if source_plugin_id:
                 self._cache_sources[cache_key] = source_plugin_id
             else:
                 self._cache_sources.pop(cache_key, None)
+            self._load_cache_sources()
+            if source_plugin_id:
+                self._cache_sources[cache_key] = source_plugin_id
+            while len(self._cache_sources) > 512:
+                self._cache_sources.pop(next(iter(self._cache_sources)))
             self._unified_cache.set(cache_key, result, ttl=self._cache_ttl, namespace=self._cache_namespace)
+            try:
+                self._unified_cache.set('__cache_sources__', dict(self._cache_sources),
+                                        ttl=self._cache_ttl, namespace=self._cache_namespace)
+            except Exception:
+                pass
 
         except Exception as e:
             logger.warning(f"缓存结果失败: {e}")
@@ -1069,10 +1119,32 @@ class UniPluginDataManager:
 
             logger.info(f"[DATABASE-QUERY] 开始查询K线数据: {symbol}, asset_type={context.asset_type.value}, "
                         f"frequency={frequency}, range=({start_date}, {end_date})")
-            df = self._asset_db_manager.load_kline_data(
-                symbol, context.asset_type,
-                start_date=start_date, end_date=end_date, frequency=frequency
-            )
+            _adj = getattr(context,'adjustment',None) or params.get('adjustment')
+            try:
+                df = self._asset_db_manager.load_kline_data(
+                    symbol, context.asset_type,
+                    start_date=start_date, end_date=end_date, frequency=frequency,
+                    adjustment=_adj)
+            except TypeError:
+                df = self._asset_db_manager.load_kline_data(
+                    symbol, context.asset_type,
+                    start_date=start_date, end_date=end_date, frequency=frequency)
+                if _adj and 'adj_type' in df.columns:
+                    _want={'forward':'qfq','backward':'hfq'}.get(str(_adj).lower(),str(_adj).lower())
+                    df = df[df['adj_type'].astype(str).str.lower()==_want]
+            _count = params.get('count') or getattr(context,'count',None)
+            if _count and not (start_date or end_date):
+                if df is None or len(df) < int(_count):
+                    logger.info(f"[DATABASE-COVERAGE] DB条数不足 count={_count} have={0 if df is None else len(df)}: {symbol}")
+                    return None
+                df = df.tail(int(_count)).reset_index(drop=True)
+            if df is not None and not df.empty and end_date is None:
+                _tscol = 'timestamp' if 'timestamp' in df.columns else 'datetime'
+                _last = pd.to_datetime(df[_tscol], errors='coerce').max()
+                _tol = float(params.get('kline_stale_tolerance_days', 10))
+                if pd.isna(_last) or _last < pd.Timestamp.now() - pd.Timedelta(days=_tol):
+                    logger.info(f"[DATABASE-STALE] DB K线陈旧 last={_last}: {symbol}")
+                    return None
 
             if df is None or df.empty:
                 logger.info(f"[DATABASE-EMPTY] ⚠️ 数据库中未找到K线数据: {symbol}，将调用插件获取")
@@ -1184,22 +1256,22 @@ class UniPluginDataManager:
             if hasattr(plugin, 'is_connected'):
                 return plugin.is_connected()
             elif hasattr(plugin, 'connected'):
-                return plugin.connected
+                return __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(plugin.connected)
             elif hasattr(plugin, '_connected'):
-                return plugin._connected
+                return __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(plugin._connected)
             elif hasattr(plugin, 'connection_status'):
-                return plugin.connection_status
+                return __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(plugin.connection_status)
             else:
                 # 如果没有连接状态方法，尝试调用一个轻量级方法来测试
                 if hasattr(plugin, 'health_check'):
                     result = plugin.health_check()
                     if isinstance(result, dict):
                         if 'is_healthy' in result:
-                            return bool(result['is_healthy'])
+                            return __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(result['is_healthy'])
                         if 'healthy' in result:
-                            return bool(result['healthy'])
+                            return __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(result['healthy'])
                         return str(result.get('status', '')).lower() in ('healthy', 'ok', 'connected')
-                    return bool(getattr(result, 'is_healthy', False))
+                    return __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(getattr(result, 'is_healthy', False))
                 else:
                     # R248: 原实现默认认为插件可用（恒 True），是无连接状态检查能力插件的
                     # 隐性"恒已连接"通道。改为判定未连接（宁缺毋滥，宁可触发重连也不误判可用）。
@@ -1228,7 +1300,7 @@ class UniPluginDataManager:
 
     def _attempt_plugin_connection(self, plugin, plugin_id: str) -> bool:
         """尝试连接单个插件"""
-        if getattr(plugin, 'enabled', True) is False:
+        if not strict_bool(getattr(plugin, 'enabled', True)):
             logger.warning(f"插件 {plugin_id} 已禁用, 拒绝重连复活")
             return False
         try:
@@ -1358,9 +1430,11 @@ class UniPluginDataManager:
                 # quality_requirement 真执行:声明的质量下限此前无人读,
                 # is_valid 只看风险等级,低于要求的源也照常交付。
                 _req = getattr(context, 'quality_requirement', None)
-                _req = max(0.0, min(1.0, float(_req))) if _req is not None else 0.0
+                import math as _qm
+                _req = max(0.0, min(1.0, float(_req))) if isinstance(_req,(int,float)) and _qm.isfinite(float(_req)) else (1.0 if _req is not None else 0.0)  # 非有限要求fail-closed不关门
                 _score = getattr(validation_result, 'quality_score', None)
-                if validation_result.is_valid and (_score is None or float(_score) < _req):
+                _score_ok = isinstance(_score,(int,float)) and _qm.isfinite(float(_score))
+                if validation_result.is_valid and (not _score_ok or float(_score) < _req):
                     logger.warning(
                         f" 插件 {plugin_id} 质量分 {_score} 低于要求 {_req},换源")
                     failed_plugins.append(plugin_id)
@@ -1452,16 +1526,17 @@ class UniPluginDataManager:
         except Exception:
             return False
 
-    def clear_cache(self):
+    def clear_cache(self) -> bool:
         try:
             cache = getattr(self, '_unified_cache', None)
             if cache is not None:
                 if hasattr(cache, 'clear_namespace'):
-                    cache.clear_namespace(getattr(self, '_cache_namespace', 'uni_plugin_data'))
+                    return cache.clear_namespace(getattr(self, '_cache_namespace', 'uni_plugin_data')) is not False
                 elif hasattr(cache, 'delete_namespace'):
-                    cache.delete_namespace(getattr(self, '_cache_namespace', 'uni_plugin_data'))
+                    return cache.delete_namespace(getattr(self, '_cache_namespace', 'uni_plugin_data')) is not False
+            return True
         except Exception:
-            pass
+            return False
 
     def _persist_fetched_data(self, context: RequestContext, params: Dict[str, Any],
                               result: Any, validation_result: Any) -> None:
@@ -1530,8 +1605,14 @@ class UniPluginDataManager:
                         persist_df['timestamp'] = pd.to_datetime(persist_df['date'])
                         persist_df = persist_df.drop(columns=['date'])
                 # 补齐关键列，保证落库后可按symbol/frequency查询
+                _req_sym = str(getattr(context, 'symbol', '') or '').strip()
                 if 'symbol' not in persist_df.columns:
-                    persist_df['symbol'] = getattr(context, 'symbol', None) or ''
+                    persist_df['symbol'] = _req_sym
+                elif _req_sym:
+                    _syms = {str(v).strip() for v in persist_df['symbol'].dropna().unique()}
+                    if _syms and _syms != {_req_sym}:
+                        logger.error(f"K线symbol串扰: 请求{_req_sym} 实际{_syms},拒绝落库")
+                        return 'rejected_quality'
                 if 'frequency' not in persist_df.columns:
                     try:
                         from core.plugin_types import Period
@@ -1540,9 +1621,14 @@ class UniPluginDataManager:
                     except Exception as e:
                         logger.warning(f"插件K线落库 frequency 补齐失败 period={period}: {e}")
             elif data_type == DataType.FUNDAMENTAL:
-                # 基本面落库：补 symbol 列（fundamentals 表主键）
+                _req_sym = str(getattr(context, 'symbol', '') or '').strip()
                 if 'symbol' not in persist_df.columns:
-                    persist_df['symbol'] = getattr(context, 'symbol', None) or ''
+                    persist_df['symbol'] = _req_sym
+                elif _req_sym:
+                    _syms = {str(v).strip() for v in persist_df['symbol'].dropna().unique()}
+                    if _syms and _syms != {_req_sym}:
+                        logger.error(f"基本面symbol串扰: 请求{_req_sym} 实际{_syms},拒绝落库")
+                        return 'rejected_quality'
                 # 写新鲜戳:此前updated_time无人写,_stale_days恒None陈旧冒充当前
                 persist_df['updated_time'] = datetime.now()
 

@@ -15,6 +15,7 @@
 """
 
 import time
+from core.cache_freshness import is_fresh_dt
 import threading
 import json
 import numpy as np
@@ -159,14 +160,18 @@ class EnhancedPerformanceBridge:
 
         logger.info("增强版性能监控已启动")
 
-    def stop_enhanced_monitoring(self):
-        """停止增强监控"""
+    def stop_enhanced_monitoring(self) -> bool:
+        """停止增强监控;未确认返False保留引用"""
         self.is_enhanced_running = False
 
         if self.enhancement_thread and self.enhancement_thread.is_alive():
             self.enhancement_thread.join(timeout=10)
+            if self.enhancement_thread.is_alive():
+                logger.warning("增强版性能监控停止未确认,线程仍存活")
+                return False
 
         logger.info("增强版性能监控已停止")
+        return True
 
     def _enhanced_monitoring_loop(self):
         """增强监控主循环"""
@@ -840,7 +845,7 @@ class EnhancedPerformanceBridge:
             # 异常统计
             recent_anomalies = [
                 a for a in self.anomalies
-                if (current_time - a.detected_at).total_seconds() < 3600  # 最近1小时
+                if is_fresh_dt(a.detected_at, 3600, now=current_time)  # 最近1小时
             ]
 
             anomaly_stats = {

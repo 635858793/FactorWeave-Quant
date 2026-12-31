@@ -219,21 +219,28 @@ class ServiceContainer:
         """
         return ServiceScopeContext(self, scope_name)
 
-    def dispose(self) -> None:
-        """释放所有资源"""
+    def dispose(self) -> bool:
+        """释放所有资源; 失败实例保留引用可重试, 全成才清表返True。"""
         with self._lock:
-            # 释放单例实例
-            for instance in self._instances.values():
-                self._dispose_instance(instance)
-            self._instances.clear()
-
-            # 释放作用域实例
-            for scope_instances in self._scoped_instances.values():
-                for instance in scope_instances.values():
-                    self._dispose_instance(instance)
-            self._scoped_instances.clear()
-
+            _failed = []
+            for _k, instance in list(self._instances.items()):
+                if self._dispose_instance(instance):
+                    del self._instances[_k]
+                else:
+                    _failed.append(str(_k))
+            for _scope, scope_instances in list(self._scoped_instances.items()):
+                for _k, instance in list(scope_instances.items()):
+                    if self._dispose_instance(instance):
+                        del scope_instances[_k]
+                    else:
+                        _failed.append(f"{_scope}:{_k}")
+                if not scope_instances:
+                    del self._scoped_instances[_scope]
+            if _failed:
+                logger.error(f"Service container dispose未完成,失败保留: {_failed}")
+                return False
             logger.debug("Service container disposed")
+            return True
 
     def get_all_services(self) -> List[ServiceInfo]:
         """
@@ -326,25 +333,29 @@ class ServiceContainer:
             return False
 
         service_type = service_info.service_type
-        success = self._registry.unregister(service_type)
-        if success:
-            with self._lock:
-                _inst = self._instances.pop(service_type, None)
-                if _inst is not None:
-                    self._dispose_instance(_inst)
+        with self._lock:
+            _inst = self._instances.get(service_type)
+            if _inst is not None and not self._dispose_instance(_inst):
+                logger.error(f"Remove service '{name}' dispose未确认,保留注册与引用"); return False
+            for _scope_instances in self._scoped_instances.values():
+                _sinst = _scope_instances.get(service_type)
+                if _sinst is not None and _sinst is not _inst and not self._dispose_instance(_sinst):
+                    logger.error(f"Remove service '{name}' scope dispose未确认"); return False
+            success = self._registry.unregister(service_type)
+            if success:
+                self._instances.pop(service_type, None)
                 for _scope_instances in self._scoped_instances.values():
-                    _sinst = _scope_instances.pop(service_type, None)
-                    if _sinst is not None and _sinst is not _inst:
-                        self._dispose_instance(_sinst)
-            logger.debug(f"Removed service '{name}' ({service_type.__name__})")
-        return success
+                    _scope_instances.pop(service_type, None)
+                logger.debug(f"Removed service '{name}' ({service_type.__name__})")
+            return success
 
-    def clear(self) -> None:
+    def clear(self) -> bool:
         """
         清空所有服务（兼容旧API）:dispose实例+清注册表,防终态后resolve复活
         """
-        self.dispose()
-        self._registry.clear()
+        if self.dispose() is False:
+            logger.error("Service container clear未完成,注册表保留"); return False
+        self._registry.clear(); return True
 
     def get_service_names(self) -> List[str]:
         """
@@ -476,24 +487,30 @@ class ServiceContainer:
 
         return constructor(**kwargs)
 
-    def _dispose_instance(self, instance: Any) -> None:
+    def _dispose_instance(self, instance: Any) -> bool:
         """释放实例资源
 
         R238-P1-4: 扩展支持 cleanup/shutdown 4 链 (R233 §13.4 P0 必修 + R234 子组件释放 4 步法).
         修复前仅认 dispose/close, TradingEngine/TradingController 只有 cleanup → 容器关闭时永不清理.
         按序调用所有存在的清理方法, 每个失败仅 warning 不抛 (R78 幂等防御).
         """
+        _ok = True
         for method_name in ('dispose', 'close', 'shutdown', 'cleanup'):
             if hasattr(instance, method_name):
                 try:
                     method = getattr(instance, method_name)
                     # R222-B-2: classmethod descriptor 处理 (raw classmethod 在 __dict__ 中)
                     if isinstance(instance, type) and isinstance(method, classmethod):
-                        method.__func__(instance)
+                        _r = method.__func__(instance)
                     else:
-                        method()
+                        _r = method()
+                    if _r is False:
+                        _ok = False
+                        logger.error(f"{method_name} on instance returned False")
                 except Exception as e:
+                    _ok = False
                     logger.error(f"Error calling {method_name} on instance: {e}")
+        return _ok
 
     def _enter_scope(self, scope_name: str) -> None:
         self._scope_stack.append(self._scope_var.get())
@@ -501,15 +518,19 @@ class ServiceContainer:
         if scope_name not in self._scoped_instances:
             self._scoped_instances[scope_name] = {}
 
-    def _exit_scope(self, scope_name: str) -> None:
-        """退出作用域"""
+    def _exit_scope(self, scope_name: str) -> bool:
+        """退出作用域;释放失败保留实例返False。"""
+        _ok=True
         if scope_name in self._scoped_instances:
-            # 释放作用域内的所有实例
-            for instance in self._scoped_instances[scope_name].values():
-                self._dispose_instance(instance)
-            del self._scoped_instances[scope_name]
+            for _k, instance in list(self._scoped_instances[scope_name].items()):
+                if self._dispose_instance(instance):
+                    del self._scoped_instances[scope_name][_k]
+                else: _ok=False
+            if not self._scoped_instances[scope_name]:
+                del self._scoped_instances[scope_name]
 
         self._scope_var.set(self._scope_stack.pop() if self._scope_stack else None)
+        return _ok
 
     def __enter__(self):
         return self

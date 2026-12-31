@@ -40,7 +40,8 @@ class AdaptivePandasStrategy(BaseStrategy):
         super().__init__(name, StrategyType.CUSTOM)
         self._init_default_parameters()
         self._ta_lib_available = TALIB_AVAILABLE
-        self._calculation_history = []
+        from collections import deque as _dq
+        self._calculation_history = _dq(maxlen=500)
         
         # 添加plugin_info属性以实现IStrategyPlugin接口
         self._plugin_info = {
@@ -60,7 +61,7 @@ class AdaptivePandasStrategy(BaseStrategy):
     @property
     def plugin_info(self) -> Dict[str, Any]:
         """获取插件基本信息"""
-        return self._plugin_info
+        return __import__('copy').deepcopy(self._plugin_info)
 
     def _init_default_parameters(self):
         """初始化默认参数"""
@@ -135,8 +136,8 @@ class AdaptivePandasStrategy(BaseStrategy):
         try:
             # 根据模式调整信号生成逻辑
             if self.mode_context and self.mode_context.mode.is_live:
-                # 实盘模式：使用更严格的信号条件和性能优化
-                logger.info("实盘模式：启用严格信号条件和性能优化")
+                # is_live含PAPER(语义统一需主人决策):日志按真实模式区分,不冒充实盘
+                logger.info("实盘模式：启用严格信号条件和性能优化" if self.mode_context.mode.is_real_trading else "模拟模式：启用严格信号条件(非实盘,不实际下单)")
                 check_mode = 'live'
                 lookback_window = max(50, self.get_parameter('lookback_window', 50))
                 signal_threshold = self.get_parameter('signal_threshold_live', 0.6)  # 实盘信号阈值（可配置）
@@ -223,16 +224,17 @@ class AdaptivePandasStrategy(BaseStrategy):
     def _calculate_adaptive_stop_loss(self, atr: float, price: float) -> float:
         """计算自适应止损百分比"""
         try:
-            atr_pct = atr / price if price > 0 else 0.02
-            atr_multiplier = self.get_parameter("atr_multiplier", 2.0)
-            volatility_factor = self.get_parameter("volatility_factor", 0.5)
-            
-            adaptive_stop = min(
-                max(atr_pct * atr_multiplier, self.get_parameter("min_stop_loss", 0.01)),
-                self.get_parameter("max_stop_loss", 0.1)
-            )
-            
-            return adaptive_stop * (1 + volatility_factor)
+            import math as _m
+            _lo=float(self.get_parameter("min_stop_loss",0.01)); _hi=float(self.get_parameter("max_stop_loss",0.1))
+            if not (_m.isfinite(atr) and _m.isfinite(price) and price>0):
+                return min(max(float(self.get_parameter("fixed_stop_loss",0.05)),_lo),_hi)
+            atr_pct = atr / price
+            atr_multiplier = float(self.get_parameter("atr_multiplier", 2.0))
+            volatility_factor = float(self.get_parameter("volatility_factor", 0.5))
+            if not all(_m.isfinite(v) for v in (atr_multiplier,volatility_factor,_lo,_hi)):
+                return min(max(0.05,_lo if _m.isfinite(_lo) else 0.01),_hi if _m.isfinite(_hi) else 0.1)
+            adaptive_stop = max(atr_pct * atr_multiplier, _lo) * (1 + volatility_factor)
+            return min(max(adaptive_stop,_lo),_hi)  # 放大后终钳,不突破上限
             
         except Exception as e:
             logger.error(f"自适应止损计算失败: {e}")
@@ -358,12 +360,13 @@ class AdaptivePandasStrategy(BaseStrategy):
         参数回显冒充回测结果)。返回全零, total_trades=0 表示未实测。"""
         from core.strategy_extensions import TradingPerformanceMetrics
         return TradingPerformanceMetrics(
-            total_return=0.0, annual_return=0.0, sharpe_ratio=0.0,
-            max_drawdown=0.0, win_rate=0.0, profit_factor=0.0,
+            total_return=None, annual_return=None, sharpe_ratio=None,
+            max_drawdown=None, win_rate=None, profit_factor=None,
             total_trades=0, winning_trades=0, losing_trades=0,
-            avg_win=0.0, avg_loss=0.0,
+            avg_win=None, avg_loss=None,
             start_date=getattr(context, 'start_date', None),
-            end_date=getattr(context, 'end_date', None))
+            end_date=getattr(context, 'end_date', None),
+            metadata={'assessed': False})
 
     def _vectorized_generate_signals(
         self, 

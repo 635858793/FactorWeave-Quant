@@ -405,6 +405,7 @@ class IndustryService(CacheableService, ConfigurableService):
 
         except Exception as e:
             logger.error(f"Error disposing industry service: {e}")
+            raise  # 释放失败上抛,基类不置终态可重试
 
     def clear_cache(self, cache_type: str = 'all') -> None:
         """

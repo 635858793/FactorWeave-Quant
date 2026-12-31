@@ -123,18 +123,21 @@ class IntelligentSignalCalculatorOptimized:
                     symbol = str(kdata[c].iloc[index]); break
             return f"{symbol}_{date_str}_{index}_{digest}"
         except Exception:
-            return str(index)
+            return None  # 键生成失败禁用缓存,裸index会跨标的串趋势
     
     def _get_cached_trend(self, cache_key: str, kdata: pd.DataFrame, index: int) -> Dict:
         """获取缓存的趋势信息"""
-        with self._cache_lock:
-            if cache_key in self._trend_cache:
-                return self._trend_cache[cache_key]
-        
+        if cache_key is not None:
+            with self._cache_lock:
+                if cache_key in self._trend_cache:
+                    import copy as _c
+                    return _c.deepcopy(self._trend_cache[cache_key])
         trend_info = self._analyze_trend(kdata, index)
-        
+        if cache_key is None or trend_info.get('direction') == 'unknown':
+            return trend_info  # 未知结果不入正缓存毒化
         with self._cache_lock:
-            self._trend_cache[cache_key] = trend_info
+            import copy as _c
+            self._trend_cache[cache_key] = _c.deepcopy(trend_info)
             
             if len(self._trend_cache) > 1000:
                 keys = list(self._trend_cache.keys())[:500]
@@ -218,7 +221,7 @@ class IntelligentSignalCalculatorOptimized:
             }
             
         except Exception as e:
-            return {'trend': 'unknown', 'strength': 0.0, 'direction': 'sideways'}
+            return {'trend': 'unknown', 'strength': None, 'direction': 'unknown', 'assessed': False}
     
     def _analyze_position(self, kdata: pd.DataFrame, index: int) -> Dict[str, Any]:
         """分析形态出现的位置（优化版）"""

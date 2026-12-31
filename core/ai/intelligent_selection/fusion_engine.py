@@ -61,7 +61,9 @@ def _valid_predictions(predictions):
     for pred in predictions or []:
         md = pred.metadata if isinstance(getattr(pred, 'metadata', None), dict) else {}
         score = getattr(pred, 'score', None)
-        ok = (md.get('is_real') is not False and not md.get('using_fallback')
+        from core.bool_parsing import strict_bool as _sb
+        ok = ((_sb(md.get('is_real'), default=True) if 'is_real' in md else True)
+              and not _sb(md.get('using_fallback'))
               and isinstance(score, (int, float)) and not isinstance(score, bool)
               and math.isfinite(score) and score > 0
               and isinstance(pred.prediction_value, (int, float))
@@ -90,6 +92,12 @@ class WeightedAverageFusion:
         """加权平均融合"""
         try:
             predictions, excluded = _valid_predictions(predictions)
+            # 同model_type重复权重折叠会放大:每模型只保留最高分一条
+            _best={}
+            for _p in predictions:
+                if _p.model_type not in _best or _p.score>_best[_p.model_type].score: _best[_p.model_type]=_p
+            excluded = excluded + [p for p in predictions if _best[p.model_type] is not p]
+            predictions=list(_best.values())
             if not predictions:
                 return _no_signal_result(FusionMethod.WEIGHTED_AVERAGE.value, predictions, excluded)
             # 计算动态权重
@@ -154,7 +162,8 @@ class WeightedAverageFusion:
                 return 0.0  # 无权重不编造
             
             confidence = sum(weighted_confidences) / total_weight
-            return min(max(confidence, 0.0), 1.0)  # 限制在[0,1]范围内
+            import math as _m
+            return min(max(confidence, 0.0), 1.0) if _m.isfinite(confidence) else 0.0  # NaN不传播
             
         except Exception as e:
             logger.warning(f"计算融合置信度失败: {e}")
@@ -354,7 +363,9 @@ class PredictionFusionEngine:
                 )
             
             if len(predictions) == 1:
-                # 只有一个预测结果，直接返回
+                _valid, _excluded = _valid_predictions(predictions)
+                if not _valid:
+                    return _no_signal_result(method.value + "_single", predictions, _excluded)
                 pred = predictions[0]
                 return EnsemblePredictionResult(
                     final_prediction=pred.prediction_value,
@@ -406,7 +417,9 @@ class PredictionFusionEngine:
     
     def get_fusion_history(self, limit: int = 10) -> List[EnsemblePredictionResult]:
         """获取融合历史记录"""
-        return self.fusion_history[-limit:] if self.fusion_history else []
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
+            return []
+        return __import__('copy').deepcopy(self.fusion_history[-limit:]) if self.fusion_history else []
     
     def get_fusion_statistics(self) -> Dict[str, Any]:
         """获取融合统计信息"""

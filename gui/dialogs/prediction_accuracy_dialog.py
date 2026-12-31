@@ -271,11 +271,11 @@ class PredictionAccuracyDialog(BaseDialog):
                 # 正确预测数
                 self.statistics_table.setItem(row, 4, QTableWidgetItem(str(stat.get('correct_predictions', 0))))
                 # 准确率
-                accuracy = stat.get('accuracy_rate', 0.0)
-                accuracy_item = QTableWidgetItem(f"{accuracy:.2%}")
-                if accuracy >= 0.8:
+                accuracy = stat.get('accuracy_rate')
+                accuracy_item = QTableWidgetItem(f"{accuracy:.2%}" if isinstance(accuracy, (int, float)) else "--")
+                if isinstance(accuracy, (int, float)) and accuracy >= 0.8:
                     accuracy_item.setForeground(QColor(0, 128, 0))
-                elif accuracy >= 0.6:
+                elif isinstance(accuracy, (int, float)) and accuracy >= 0.6:
                     accuracy_item.setForeground(QColor(255, 165, 0))
                 else:
                     accuracy_item.setForeground(QColor(255, 0, 0))

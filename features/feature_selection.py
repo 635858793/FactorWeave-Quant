@@ -199,13 +199,15 @@ def enhanced_feature_selection(X, y, label_horizon=1):
         k = min(50, X_values.shape[1])  # 设置一个合理的特征数量上限
 
         # 确定阈值：选择得分至少为最高得分的30%的特征
-        threshold = max(0.3 * feature_importance['final_score'].max(), 0.05)
-        selected_features = feature_importance[feature_importance['final_score'] >= threshold]
-
-        if len(selected_features) < 5:
-            # 如果选择的特征太少，至少保留5个或所有特征
-            k = min(5, X_values.shape[1])
-            selected_features = feature_importance.head(k)
+        _max_final = feature_importance['final_score'].max()
+        if not np.isfinite(_max_final) or _max_final <= 0:
+            raise RuntimeError("特征选择无正有限分数,拒绝凑数冒充选中")
+        threshold = max(0.3 * _max_final, 0.05)
+        selected_features = feature_importance[
+            np.isfinite(feature_importance['final_score'])
+            & (feature_importance['final_score'] >= threshold)]
+        if selected_features.empty:
+            raise RuntimeError("特征选择无达标特征,拒绝凑满冒充选中")
 
         logger.info(f"特征选择完成！从{X_values.shape[1]}个特征中选择了{len(selected_features)}个")
         logger.info("选择的前10个特征:")
@@ -219,9 +221,9 @@ def enhanced_feature_selection(X, y, label_horizon=1):
         return selected_indices, feature_importance
 
     except Exception as e:
-        logger.info(f"特征选择过程出错: {e}")
-        # 发生错误时返回所有特征的索引（相当于不进行选择）
-        return list(range(X.shape[1])), None
+        logger.error(f"特征选择过程出错: {e}")
+        # 失败不得等价全特征入选冒充正常选择
+        raise RuntimeError(f"enhanced_feature_selection failed: {e}") from e
 
 def integrate_enhanced_features(df):
     """
@@ -329,8 +331,15 @@ def select_features_importance(X, y, n_features=20, model_type='random_forest', 
     if not isinstance(X, pd.DataFrame):
         raise ValueError("X必须是pandas DataFrame")
 
-    # 处理缺失值
+    # 处理缺失值(全NaN列均值仍NaN,后续分数非有限一律剔除不入选)
     X = X.fillna(X.mean())
+    def _pick(scores):
+        scores = np.asarray(scores, dtype=float)
+        order = [i for i in np.argsort(np.where(np.isfinite(scores), scores, -np.inf))[::-1]
+                 if np.isfinite(scores[i]) and scores[i] > 0]
+        if not order:
+            raise RuntimeError("特征选择无正有限分数,拒绝NaN/零分冒充选中")
+        return order[:max(0, int(n_features))], scores
 
     # 选择特征选择方法
     if model_type == 'random_forest':
@@ -340,11 +349,8 @@ def select_features_importance(X, y, n_features=20, model_type='random_forest', 
         model.fit(X, y)
 
         # 获取特征重要性
-        importances = model.feature_importances_
-        indices = np.argsort(importances)[::-1]
-
-        # 选择前n个特征
-        selected_features = [X.columns[i] for i in indices[:n_features]]
+        indices, importances = _pick(model.feature_importances_)
+        selected_features = [X.columns[i] for i in indices]
 
         # 打印特征重要性
         logger.info("特征重要性排名:")
@@ -357,13 +363,8 @@ def select_features_importance(X, y, n_features=20, model_type='random_forest', 
         selector.fit(X, y)
 
         # 获取分数和索引
-        scores = selector.scores_
-        indices = np.argsort(scores)[::-1]
-
-        # 选择前n个特征
-        selected_features = [X.columns[i] for i in indices[:n_features]]
-
-        # 打印特征重要性
+        indices, scores = _pick(selector.scores_)
+        selected_features = [X.columns[i] for i in indices]
         logger.info("互信息排名:")
         for i, feature in enumerate(selected_features[:10]):  # 只显示前10个
             logger.info(f"{i+1}. {feature}: {scores[indices[i]]:.4f}")
@@ -374,13 +375,8 @@ def select_features_importance(X, y, n_features=20, model_type='random_forest', 
         selector.fit(X, y)
 
         # 获取分数和索引
-        scores = selector.scores_
-        indices = np.argsort(scores)[::-1]
-
-        # 选择前n个特征
-        selected_features = [X.columns[i] for i in indices[:n_features]]
-
-        # 打印特征重要性
+        indices, scores = _pick(selector.scores_)
+        selected_features = [X.columns[i] for i in indices]
         logger.info("F统计量排名:")
         for i, feature in enumerate(selected_features[:10]):  # 只显示前10个
             logger.info(f"{i+1}. {feature}: {scores[indices[i]]:.4f}")

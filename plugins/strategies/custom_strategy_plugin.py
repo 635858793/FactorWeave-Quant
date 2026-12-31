@@ -43,7 +43,8 @@ class CustomStrategyBase:
 
     def initialize(self, config: dict = None) -> bool:
         """初始化策略"""
-        self.parameters = parameters
+        import copy as _copy
+        self.parameters = _copy.deepcopy(config or {})
         return True
 
     def on_bar(self, market_data: StandardMarketData, context: StrategyContext) -> List[Signal]:
@@ -486,10 +487,21 @@ class CustomStrategyPlugin(IStrategyPlugin):
             else:
                 action = TradeAction.ADJUST
 
-            # 计算交易数量
-            position_size = 100  # 默认仓位
+            # 计算交易数量:显式参数须过资金门,无参数按资金10%整手
+            import math as _m
+            if not (_m.isfinite(signal.price) and signal.price > 0):
+                raise ValueError(f"信号价格非法: {signal.price!r}")
+            _explicit = None
             if self.strategy_instance and hasattr(self.strategy_instance, 'parameters'):
-                position_size = self.strategy_instance.parameters.get('position_size', 100)
+                _explicit = self.strategy_instance.parameters.get('position_size')
+            if _explicit is not None:
+                position_size = int(_explicit)
+                if position_size <= 0 or position_size * signal.price > (context.initial_capital or 0):
+                    raise ValueError(f"显式仓位超资金: {position_size}股x{signal.price}")
+            else:
+                position_size = int((context.initial_capital or 0) * 0.1 / signal.price // 100) * 100
+                if position_size < 100:
+                    raise ValueError("资金不足一手,拒绝编造100股成交")
 
             # 计算手续费
             commission = signal.price * position_size * context.commission_rate
@@ -552,7 +564,9 @@ class CustomStrategyPlugin(IStrategyPlugin):
                 avg_price = total_cost / quantity if quantity > 0 else 0
             elif trade_result.action == TradeAction.CLOSE_LONG:
                 # 减仓
-                quantity = max(0, current_position.quantity - trade_result.quantity)
+                if trade_result.quantity > current_position.quantity:
+                    raise ValueError('平多超持仓,拒绝钳零掩盖超卖')
+                quantity = current_position.quantity - trade_result.quantity
                 avg_price = current_position.avg_price
             else:
                 quantity = current_position.quantity
@@ -582,73 +596,54 @@ class CustomStrategyPlugin(IStrategyPlugin):
         return position
 
     def calculate_performance(self, context: StrategyContext) -> TradingPerformanceMetrics:
-        """计算策略性能"""
-        try:
-            if not self.trade_history:
-                return TradingPerformanceMetrics(
-                    total_return=0.0, annual_return=0.0, sharpe_ratio=0.0,
-                    max_drawdown=0.0, win_rate=0.0, profit_factor=0.0,
-                    total_trades=0, winning_trades=0, losing_trades=0,
-                    avg_win=0.0, avg_loss=0.0,
-                    start_date=context.start_date, end_date=context.end_date
-                )
-
-            # 计算基本统计
-            total_trades = len(self.trade_history)
-
-            # 计算盈亏（简化计算）
-            profits = []
-            for i in range(0, len(self.trade_history), 2):  # 假设买卖成对
-                if i + 1 < len(self.trade_history):
-                    buy_trade = self.trade_history[i]
-                    sell_trade = self.trade_history[i + 1]
-                    if (buy_trade.action == TradeAction.OPEN_LONG and
-                            sell_trade.action == TradeAction.CLOSE_LONG):
-                        profit = (sell_trade.price - buy_trade.price) * buy_trade.quantity
-                        profits.append(profit)
-
-            if not profits:
-                profits = [0.0]
-
-            winning_trades = len([p for p in profits if p > 0])
-            losing_trades = len([p for p in profits if p < 0])
-
-            total_profit = sum(profits)
-            total_return = total_profit / context.initial_capital
-
-            win_rate = winning_trades / len(profits) if profits else 0.0
-
-            avg_win = np.mean([p for p in profits if p > 0]) if winning_trades > 0 else 0.0
-            avg_loss = abs(np.mean([p for p in profits if p < 0])) if losing_trades > 0 else 0.0
-
-            profit_factor = (avg_win * winning_trades) / (avg_loss * losing_trades) if avg_loss > 0 else 0.0
-
-            return TradingPerformanceMetrics(
-                total_return=total_return,
-                annual_return=total_return,  # 简化计算
-                sharpe_ratio=0.0,  # 需要更复杂的计算
-                max_drawdown=0.0,  # 需要更复杂的计算
-                win_rate=win_rate,
-                profit_factor=profit_factor,
-                total_trades=total_trades,
-                winning_trades=winning_trades,
-                losing_trades=losing_trades,
-                avg_win=avg_win,
-                avg_loss=avg_loss,
-                start_date=context.start_date,
-                end_date=context.end_date,
-                metadata={'custom_strategy': True, 'template': self.strategy_type}
-            )
-
-        except Exception as e:
-            logger.error(f"自定义策略性能计算失败: {e}")
-            return TradingPerformanceMetrics(
-                total_return=0.0, annual_return=0.0, sharpe_ratio=0.0,
-                max_drawdown=0.0, win_rate=0.0, profit_factor=0.0,
-                total_trades=0, winning_trades=0, losing_trades=0,
-                avg_win=0.0, avg_loss=0.0,
-                start_date=context.start_date, end_date=context.end_date
-            )
+        """按标的FIFO开平配对真算;无配对/无净值曲线指标未评估None,不编造全零"""
+        trades = list(self.trade_history or [])
+        from collections import defaultdict, deque
+        queues = defaultdict(deque)
+        profits = []
+        for tr in trades:
+            act = getattr(tr, 'action', None)
+            sym = getattr(tr, 'symbol', None)
+            qty = getattr(tr, 'quantity', 0) or 0
+            price = getattr(tr, 'price', 0) or 0
+            if act in (TradeAction.OPEN_LONG, TradeAction.OPEN_SHORT):
+                queues[(sym, act)].append([qty, price])
+            elif act in (TradeAction.CLOSE_LONG, TradeAction.CLOSE_SHORT):
+                open_act = TradeAction.OPEN_LONG if act == TradeAction.CLOSE_LONG else TradeAction.OPEN_SHORT
+                q = queues[(sym, open_act)]
+                remaining = qty
+                while remaining > 0 and q:
+                    lot = q[0]
+                    take = min(remaining, lot[0])
+                    if act == TradeAction.CLOSE_LONG:
+                        profits.append((price - lot[1]) * take)
+                    else:
+                        profits.append((lot[1] - price) * take)
+                    lot[0] -= take; remaining -= take
+                    if lot[0] <= 0:
+                        q.popleft()
+                if remaining > 0:
+                    raise ValueError(f"平仓无对应开仓配对: {sym} 超{remaining}")
+            else:
+                raise ValueError(f"未知交易动作: {act!r}")
+        wins = [p for p in profits if p > 0]
+        losses = [p for p in profits if p < 0]
+        flats = [p for p in profits if p == 0]
+        capital = getattr(context, 'initial_capital', None)
+        assessed = bool(profits)
+        return TradingPerformanceMetrics(
+            total_return=(sum(profits) / capital) if (assessed and capital) else None,
+            annual_return=None, sharpe_ratio=None, max_drawdown=None,
+            win_rate=(len(wins) / len(profits)) if assessed else None,
+            profit_factor=(sum(wins) / abs(sum(losses))) if losses else None,
+            total_trades=len(profits), winning_trades=len(wins),
+            losing_trades=len(losses),
+            avg_win=(sum(wins) / len(wins)) if wins else None,
+            avg_loss=(sum(losses) / len(losses)) if losses else None,
+            start_date=context.start_date, end_date=context.end_date,
+            metadata={'assessed': assessed, 'pairing': 'fifo_per_symbol',
+                      'recorded_trades': len(trades), 'flat_trades': len(flats),
+                      'realized_pnl': sum(profits) if assessed else None})
 
     def cleanup(self) -> None:
         """清理资源"""

@@ -180,12 +180,7 @@ class StockService(CacheableService, ConfigurableService):
         cache_key = f"stock_list_{market}_{industry}"
         cached_result = self.get_from_cache(cache_key)
         if cached_result is not None:
-            cached_result = cached_result.copy()
-            try:
-                from core.services.unified_data_manager import UnifiedDataManager as _UDM
-                _UDM._stamp_kdata_attrs(cached_result, count, period)
-            except Exception: pass
-            return cached_result
+            return [dict(x) if isinstance(x,dict) else x for x in cached_result]
 
         try:
             # 使用股票管理器获取股票列表
@@ -203,12 +198,11 @@ class StockService(CacheableService, ConfigurableService):
                 }
                 stock_list.append(stock_dict)
 
-            # 缓存结果
-            if stock_list:  # 空不入缓存防毒化
-                self.put_to_cache(cache_key, stock_list)
-
             self.last_stock_list_error = getattr(
                 self._stock_manager, 'last_stock_list_error', None)
+            _degraded = getattr(self._stock_manager, 'last_list_degraded', False)
+            if stock_list and not self.last_stock_list_error and not _degraded:
+                self.put_to_cache(cache_key, [dict(x) for x in stock_list])
             return stock_list
 
         except Exception as e:
@@ -246,11 +240,17 @@ class StockService(CacheableService, ConfigurableService):
         last_query_key = f"{stock_code}_{period}_{count}_{asset_type}"
         if last_query_key in self._last_query_time:
             time_diff = current_time - self._last_query_time[last_query_key]
-            if time_diff < 0.1:
+            if 0 <= time_diff < 0.1:  # 未来戳重置,不永久throttled
                 self.last_error = f"throttled:{stock_code}"
                 return None
 
         self._last_query_time[last_query_key] = current_time
+        if len(self._last_query_time) > 10000:
+            for _k in [k for k, t in self._last_query_time.items()
+                       if current_time - t > 60]:
+                self._last_query_time.pop(_k, None)
+            while len(self._last_query_time) > 10000:
+                self._last_query_time.pop(next(iter(self._last_query_time)))
 
         try:
             kdata = self._data_access.get_kdata(stock_code, period, count, asset_type=asset_type)
@@ -383,7 +383,7 @@ class StockService(CacheableService, ConfigurableService):
         Returns:
             当前股票信息
         """
-        return self._current_stock
+        return __import__('copy').deepcopy(self._current_stock)
 
     def add_to_favorites(self, stock_code: str) -> bool:
         """
@@ -478,7 +478,9 @@ class StockService(CacheableService, ConfigurableService):
         cache_key = f"search_{keyword}"
         cached_result = self.get_from_cache(cache_key)
         if cached_result is not None:
-            return cached_result
+            # 收藏态现算(迭代102: 缓存烘焙False收藏后300s仍显未收藏)
+            return [{**r, 'is_favorite': r.get('code') in self._favorites}
+                    if isinstance(r, dict) else r for r in cached_result]
 
         try:
             # 使用股票管理器搜索股票
@@ -497,9 +499,12 @@ class StockService(CacheableService, ConfigurableService):
                 results.append(stock_dict)
 
             _search_err = getattr(self._stock_manager, 'last_search_error', None)
-            if results:
-                self.put_to_cache(cache_key, results, ttl=300)
+            if results and not _search_err:
+                # is_favorite不烘焙进缓存:命中时由调用方刷新;缓存副本去收藏态
+                self.put_to_cache(cache_key, [{**r,'is_favorite':False} for r in results], ttl=300)
                 self.last_error = None
+            elif results and _search_err:
+                self.last_error = f"search_partial:{_search_err}"
             elif _search_err:
                 self.last_error = f"search_failed:{_search_err}"
             else:
@@ -598,9 +603,14 @@ class StockService(CacheableService, ConfigurableService):
         except Exception as e:
             logger.error(f"Failed to load favorites: {e}")
             self._favorites = set()
+            self._favorites_load_failed = True  # 禁止覆盖写毒化原文件
+            self.last_error = str(e)
 
     def _save_favorites(self) -> bool:
         """保存收藏列表到落盘文件(原子写),返回是否真持久化。"""
+        if getattr(self, '_favorites_load_failed', False):
+            logger.error("收藏加载失败,拒绝覆盖写原文件")
+            return False
         try:
             f = self._favorites_file()
             f.parent.mkdir(parents=True, exist_ok=True)
@@ -743,24 +753,38 @@ class StockService(CacheableService, ConfigurableService):
                             getattr(self, '_advanced_search_missing_realtime', 0) + 1
                         continue
 
-                    latest_price = asset_data.get('price', 0)
+                    latest_price = asset_data.get('price')
+                    # NaN 比较恒 False 会穿透全部筛选: 非有限价计缺失剔除
+                    if not isinstance(latest_price, (int, float)) or not np.isfinite(latest_price):
+                        self._advanced_search_missing_realtime += 1
+                        continue
                     if latest_price < conditions.get("min_price", 0) or latest_price > conditions.get("max_price", 10000):
                         continue
 
                     metric_type = asset_data.get('metric_type', 'market_cap')
                     if metric_type == 'market_cap':
-                        market_cap = asset_data.get('market_cap', 0)
+                        market_cap = asset_data.get('market_cap')
+                        if not isinstance(market_cap, (int, float)) or not np.isfinite(market_cap):
+                            self._advanced_search_missing_realtime += 1
+                            continue
                         if market_cap < conditions.get("min_cap", 0) or market_cap > conditions.get("max_cap", 1000000):
                             continue
                     else:
                         logger.debug(f"资产 {code} 使用替代指标: {metric_type}")
 
-                    volume = asset_data.get('volume', 0) / 10000
+                    _vol = asset_data.get('volume')
+                    if not isinstance(_vol, (int, float)) or not np.isfinite(_vol):
+                        self._advanced_search_missing_realtime += 1
+                        continue
+                    volume = _vol / 10000
                     if volume < conditions.get("min_volume", 0) or volume > conditions.get("max_volume", 1000000):
                         continue
 
                     if 'stock' in asset_type.value:
-                        turnover_rate = asset_data.get('turnover_rate', 0)
+                        turnover_rate = asset_data.get('turnover_rate')
+                        if not isinstance(turnover_rate, (int, float)) or not np.isfinite(turnover_rate):
+                            self._advanced_search_missing_realtime += 1
+                            continue
                         if turnover_rate < conditions.get("min_turnover", 0) or turnover_rate > conditions.get("max_turnover", 100):
                             continue
 
@@ -855,15 +879,35 @@ class StockService(CacheableService, ConfigurableService):
             # 获取最新一条数据
             latest = kdata.iloc[-1]
             _close = latest.get('close')
-            if _close is None or float(_close) <= 0:
+            try:
+                _close_f = float(_close)
+            except (TypeError, ValueError):
+                _close_f = float('nan')
+            if not np.isfinite(_close_f) or _close_f <= 0:
                 self.last_error = f"no_valid_close:{stock_code}"
                 return None
             _bar = kdata.index[-1]
+            # 陈旧日线冒充实时: 年龄超10日(与选股新鲜度门一致)拒绝交付
+            try:
+                _bar_ts = pd.Timestamp(_bar)
+                _stale_days = (pd.Timestamp.now().normalize() - _bar_ts.normalize()).days
+            except Exception:
+                _stale_days = None
+            if _stale_days is None or _stale_days < 0 or _stale_days > 10:
+                self.last_error = f"stale_bar:{stock_code}:days={_stale_days}"
+                return None
+            def _fin(v):
+                try:
+                    x = float(v)
+                except (TypeError, ValueError):
+                    return None
+                return x if np.isfinite(x) else None
             realtime_data = {
-                'price': float(_close),
-                'volume': float(latest.get('volume', 0) or 0),
-                'turnover_rate': float(latest.get('turnover', 0) or 0) if 'turnover' in latest else None,
+                'price': _close_f,
+                'volume': _fin(latest.get('volume')),
+                'turnover_rate': _fin(latest.get('turnover')) if 'turnover' in latest else None,
                 'bar_date': str(_bar), 'stale': True, 'delayed': True,
+                'stale_days': _stale_days,
             }
 
             # 使用市值计算器计算市值
@@ -957,11 +1001,11 @@ class StockService(CacheableService, ConfigurableService):
             if not shares_data.get('total_shares'):
                 stock_info = self._stock_manager.get_stock_info(stock_code) if self._stock_manager else None
                 if stock_info and hasattr(stock_info, 'total_shares'):
-                    shares_data['total_shares'] = getattr(stock_info, 'total_shares', 0)
-                    shares_data['circulating_shares'] = getattr(stock_info, 'circulating_shares', 0)
+                    _ts=getattr(stock_info,'total_shares',None); _cs=getattr(stock_info,'circulating_shares',None)
+                    if _ts: shares_data['total_shares']=_ts
+                    if _cs: shares_data['circulating_shares']=_cs
             
-            # 缓存结果
-            if shares_data:
+            if shares_data.get('total_shares'):
                 self.put_to_cache(cache_key, shares_data)
             
             return shares_data
@@ -1071,7 +1115,9 @@ class StockService(CacheableService, ConfigurableService):
             asset_db_manager = _mgr
             if True:
                 with asset_db_manager.get_connection(AssetType.STOCK_A) as conn:
-                    _cur = conn.executemany("""
+                    conn.execute("BEGIN TRANSACTION")
+                    try:
+                        _cur = conn.executemany("""
                         INSERT INTO stock_shares 
                         (stock_code, stock_name, total_shares, circulating_shares, 
                          total_market_cap, circulating_market_cap, update_date)
@@ -1084,9 +1130,25 @@ class StockService(CacheableService, ConfigurableService):
                             total_market_cap = excluded.total_market_cap,
                             circulating_market_cap = excluded.circulating_market_cap
                     """, batch_data)
+                        conn.execute("COMMIT")
+                    except Exception:
+                        try:
+                            conn.execute("ROLLBACK")
+                        except Exception:
+                            pass
+                        raise
                     _rc = _cur.rowcount if _cur is not None else -1
         logger.info(f"批量写入 {len(records)} 条股本数据完成 rowcount={_rc}")
-        return len(batch_data) if _rc in (-1, len(batch_data)) else _rc
+        if _rc == -1:
+            # 行数未知不冒充全成:按主键回读实数
+            with asset_db_manager.get_connection(AssetType.STOCK_A) as conn:
+                _codes = [r[0] for r in batch_data]
+                _ph = ','.join(['?'] * len(_codes))
+                _row = conn.execute(
+                    f"SELECT COUNT(*) FROM stock_shares WHERE stock_code IN ({_ph})"
+                    " AND update_date = ?", _codes + [update_date]).fetchone()
+                return int(_row[0]) if _row else 0
+        return _rc
     
     def _get_crypto_supply_data(self, crypto_code: str) -> Dict[str, Any]:
         """
@@ -1240,7 +1302,7 @@ class StockService(CacheableService, ConfigurableService):
 
         # 断开数据访问层连接
         if self._data_access:
-            self._data_access.disconnect()
+            if self._data_access.disconnect() is False: raise RuntimeError('数据访问层断开未确认')
 
         self._current_stock = None
         self._stock_list = []

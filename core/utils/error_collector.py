@@ -174,7 +174,7 @@ class ErrorCollector:
         Returns:
             错误列表
         """
-        errors = self._errors
+        errors = list(self._errors)
         
         if error_type:
             errors = [e for e in errors if e.error_type == error_type]
@@ -185,10 +185,12 @@ class ErrorCollector:
         if stock_code:
             errors = [e for e in errors if e.stock_code == stock_code]
         
-        if limit:
+        if isinstance(limit, int) and not isinstance(limit, bool) and limit > 0:
             errors = errors[-limit:]
+        elif limit is not None:
+            errors = []
         
-        return errors
+        return __import__('copy').deepcopy(errors)
     
     def get_summary(self) -> Dict[str, Any]:
         """获取错误摘要

@@ -70,7 +70,7 @@ class AsyncDataProcessor(QObject):
             return 1000  # 小内存系统，使用较小的块
 
     def process_data(self, data: pd.DataFrame, indicators: List[str], params: Dict[str, Any]):
-        """异步处理数据和计算指标
+        """处理数据和计算指标(同步执行,名async为历史命名;调用方勿假设不阻塞)
 
         Args:
             data: K线数据
@@ -170,6 +170,7 @@ class AsyncDataProcessor(QObject):
             for future in as_completed(futures):
                 try:
                     chunk_result = future.result()
+                    _errors.extend(chunk_result.pop('_errors', []) if isinstance(chunk_result, dict) else [])
                     results.update(chunk_result)
                 except Exception as e:
                     _errors.append(str(e))
@@ -179,6 +180,7 @@ class AsyncDataProcessor(QObject):
             self.calculation_progress.emit(95, "合并计算结果...")
             final_results = self._merge_results(results, data.index)
             if isinstance(final_results, dict):
+                _errors = _errors + list(final_results.pop('_errors', []) or [])
                 final_results['_status'] = 'partial' if _errors else 'ok'
                 final_results['_errors'] = _errors
             self.calculation_complete.emit(final_results)
@@ -240,15 +242,11 @@ class AsyncDataProcessor(QObject):
                         results[key] = result
 
                 except Exception as e:
-                    # 记录错误但继续处理其他指标
-                    logger.info(f"计算指标 {indicator} 在块 {chunk_idx} 中失败: {str(e)}")
+                    results.setdefault('_errors', []).append(f"{indicator}@{chunk_idx}: {e}")
                     continue
-
             return results
-
         except Exception as e:
-            logger.info(f"处理数据块 {chunk_idx} 失败: {str(e)}")
-            return {}
+            return {'_errors': [f"chunk{chunk_idx}: {e}"]}
 
     def _calculate_indicator(self, data: pd.DataFrame, indicator: str, params: Dict[str, Any]) -> Any:
         """计算单个指标
@@ -265,15 +263,18 @@ class AsyncDataProcessor(QObject):
             # 生成缓存键
             # 键含数据指纹: 同指标同参数同行数的不同股票/时段不得串用指标
             import hashlib as _hl
-            _cols = [c for c in ('date', 'datetime', 'close', 'volume') if c in data.columns]
-            _fp = _hl.sha256(pd.util.hash_pandas_object(
-                data[_cols] if _cols else data, index=True).values.tobytes()).hexdigest()[:16]
-            cache_key = f"{indicator}_{hash(str(sorted(params.items())))}_{len(data)}_{_fp}"
+            _fp = _hl.sha256((repr(list(map(str, data.columns))) + repr([str(d) for d in data.dtypes])).encode()
+                + pd.util.hash_pandas_object(data, index=True).values.tobytes()).hexdigest()[:16]
+            _pfp = _hl.sha256(repr(sorted(params.items())).encode()).hexdigest()[:12]
+            cache_key = f"{indicator}_{_pfp}_{len(data)}_{_fp}"
 
             # 检查缓存
+            self._cache_lookups = getattr(self, '_cache_lookups', 0) + 1
             with self._cache_lock:
                 if cache_key in self._cache:
-                    return self._cache[cache_key]
+                    self._cache_hits = getattr(self, '_cache_hits', 0) + 1
+                    _hit=self._cache[cache_key]
+                    return _hit.copy() if hasattr(_hit,'copy') else __import__('copy').deepcopy(_hit)
 
             # 使用新的指标服务计算（模块级函数为 **params 签名，需关键字传参）
             result = calculate_indicator(indicator, data, **params)
@@ -282,7 +283,7 @@ class AsyncDataProcessor(QObject):
             with self._cache_lock:
                 if len(self._cache) >= 512:
                     self._cache.pop(next(iter(self._cache)))
-                self._cache[cache_key] = result
+                self._cache[cache_key] = result.copy() if hasattr(result,'copy') else __import__('copy').deepcopy(result)
 
             return result
 
@@ -338,20 +339,17 @@ class AsyncDataProcessor(QObject):
             # 合并每个指标的结果
             for indicator_name, chunks in indicator_groups.items():
                 try:
-                    # 将所有块合并
-                    merged_series = pd.concat(chunks, ignore_index=True)
-                    # 重新设置索引
-                    merged_series.index = original_index[:len(merged_series)]
+                    # 按原索引对齐合并:缺块留NaN标partial,不截断贴回错位
+                    merged_series = pd.concat(chunks).reindex(original_index)
+                    if merged_series.isna().all() and len(original_index):
+                        merged_results.setdefault('_errors', []).append(f"merge {indicator_name}: all missing")
                     merged_results[indicator_name] = merged_series
                 except Exception as e:
-                    logger.info(f"合并指标 {indicator_name} 失败: {str(e)}")
+                    merged_results.setdefault('_errors', []).append(f"merge {indicator_name}: {e}")
                     continue
-
             return merged_results
-
         except Exception as e:
-            logger.info(f"合并结果失败: {str(e)}")
-            return {}
+            return {'_errors': [f"merge: {e}"]}
 
     def clear_cache(self):
         """清除缓存"""
@@ -373,10 +371,9 @@ class AsyncDataProcessor(QObject):
                     self._processing_stats['total_processed']
 
             # 更新缓存命中率
-            if self._processing_stats['total_processed'] > 0:
-                cache_hits = sum(1 for _ in self._cache.values())
-                self._processing_stats['cache_hit_rate'] = cache_hits / \
-                    self._processing_stats['total_processed']
+            _lookups = getattr(self, '_cache_lookups', 0)
+            self._processing_stats['cache_hit_rate'] = (
+                getattr(self, '_cache_hits', 0) / _lookups) if _lookups else None
 
             # 更新系统资源使用情况
             self._processing_stats['memory_usage'] = psutil.virtual_memory(

@@ -414,7 +414,7 @@ class PluginConfigDialog(QDialog):
         try:
             if field.field_type == "boolean":
                 widget = QCheckBox()
-                widget.setChecked(bool(value))
+                widget.setChecked(__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(value,False))
                 return widget
             elif field.field_type == "number":
                 if field.min_value is not None and field.max_value is not None and isinstance(field.default_value, int):
@@ -464,7 +464,7 @@ class PluginConfigDialog(QDialog):
 
             if isinstance(value, bool):
                 widget = QCheckBox()
-                widget.setChecked(value)
+                widget.setChecked(__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(value,False))
             elif isinstance(value, int):
                 widget = QSpinBox()
                 widget.setRange(-999999, 999999)
@@ -1707,6 +1707,8 @@ class PluginManagerDialogUnified(BaseDialog):
             min_resp = "{:.2f} ms".format(response_times['min']) if response_times['min'] is not None else '\u6682\u65e0\u6570\u636e'
             max_resp = "{:.2f} ms".format(response_times['max']) if response_times['max'] is not None else '\u6682\u65e0\u6570\u636e'
 
+            def _mem(v):
+                return f"{v:.2f} MB" if isinstance(v, (int, float)) else "未评估"
             perf_info = f""" \u63d2\u4ef6\u6027\u80fd\u76d1\u63a7\u62a5\u544a
 {'='*40}
 
@@ -1719,9 +1721,9 @@ class PluginManagerDialogUnified(BaseDialog):
 \u2514\u2500 \u9519\u8bef: {status_counts[PluginStatus.ERROR]} \u4e2a
 
  \u5185\u5b58\u4f7f\u7528:
-\u251c\u2500 \u63d2\u4ef6\u603b\u5185\u5b58: {memory_info['plugin_memory']:.2f} MB
-\u251c\u2500 \u5e73\u5747\u6bcf\u63d2\u4ef6: {memory_info['avg_per_plugin']:.2f} MB
-\u2514\u2500 \u7cfb\u7edf\u53ef\u7528: {memory_info['available']:.2f} MB
+\u251c\u2500 \u63d2\u4ef6\u603b\u5185\u5b58: {_mem(memory_info['plugin_memory'])}
+\u251c\u2500 \u5e73\u5747\u6bcf\u63d2\u4ef6: {_mem(memory_info['avg_per_plugin'])}
+\u2514\u2500 \u7cfb\u7edf\u53ef\u7528: {_mem(memory_info['available'])}
 
  \u6027\u80fd\u6307\u6807:
 \u251c\u2500 \u5e73\u5747\u54cd\u5e94\u65f6\u95f4: {avg_resp}
@@ -1752,12 +1754,10 @@ class PluginManagerDialogUnified(BaseDialog):
                 'avg_per_plugin': avg_per_plugin,
                 'available': available
             }
-        except Exception:
-            return {
-                'plugin_memory': 0.0,
-                'avg_per_plugin': 0.0,
-                'available': 0.0
-            }
+        except Exception as e:
+            self._last_memory_error = str(e)
+            return {'plugin_memory': None, 'avg_per_plugin': None,
+                    'available': None}
 
     def _get_plugin_response_times(self) -> dict:
         return {

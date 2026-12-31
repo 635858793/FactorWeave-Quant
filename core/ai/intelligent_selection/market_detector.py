@@ -123,12 +123,12 @@ class MarketState:
                 'regime': self.market_regime.regime.value,
                 'confidence': None, 'score': self.market_regime.score, 'confidence_calibrated': False, 'status': self.market_regime.status,
                 'duration': self.market_regime.duration,
-                'characteristics': self.market_regime.characteristics
+                'characteristics': __import__('copy').deepcopy(self.market_regime.characteristics)
             },
             'liquidity': {
                 'level': self.liquidity.level.value,
                 'score': self.liquidity.score,
-                'factors': self.liquidity.factors, 'status': self.liquidity.status
+                'factors': __import__('copy').deepcopy(self.liquidity.factors), 'status': self.liquidity.status
             },
             'timestamp': self.timestamp.isoformat()
         }
@@ -149,14 +149,20 @@ class VolatilityAnalyzer:
             if len(kdata) < self.window_size:
                 return self._get_default_analysis()
             
+            # 迭代101: NaN/Inf收盘价不得判NORMAL measured
+            _close = pd.to_numeric(kdata['close'], errors='coerce')
+            if not np.isfinite(_close.to_numpy(dtype=float)).all() or (_close <= 0).any():
+                return self._get_default_analysis()
             # 计算收益率
-            returns = kdata['close'].pct_change().dropna()
+            returns = _close.pct_change().dropna()
             
             # 计算历史波动率
             historical_vol = returns.std() * np.sqrt(252)
             
             # 计算实现波动率（短期）
             realized_vol = returns.tail(self.window_size).std() * np.sqrt(252)
+            if not (np.isfinite(historical_vol) and np.isfinite(realized_vol)):
+                return self._get_default_analysis()
             
             # 波动率状态分类
             if historical_vol > self.high_threshold:
@@ -204,8 +210,9 @@ class TrendStrengthAnalyzer:
             if len(kdata) < self.lookback_period:
                 return self._get_default_analysis()
             
-            close_prices = kdata['close']
-            
+            close_prices = pd.to_numeric(kdata['close'], errors='coerce')
+            if not np.isfinite(close_prices.to_numpy(dtype=float)).all() or (close_prices <= 0).any():
+                return self._get_default_analysis()
             # 计算线性回归斜率
             x = np.arange(len(close_prices))
             y = close_prices.values
@@ -280,6 +287,8 @@ class MarketRegimeClassifier:
             
             # 计算总收益率
             total_return = (close_prices.iloc[-1] - close_prices.iloc[0]) / close_prices.iloc[0]
+            if not np.isfinite(total_return):
+                return self._get_default_analysis()
             
             # 分析特征
             characteristics = {
@@ -349,7 +358,9 @@ class LiquidityStateAssessor:
                     avg_volume = np.mean(volume)
                     recent_volume = volume[-1] if len(volume) > 0 else avg_volume
                     
-                    volume_ratio = recent_volume / avg_volume if avg_volume > 0 else 1.0
+                    if not (np.isfinite(avg_volume) and np.isfinite(recent_volume)) or avg_volume <= 0 or recent_volume < 0:
+                        return self._get_default_analysis()
+                    volume_ratio = recent_volume / avg_volume
                     volume_score = min(volume_ratio, 2.0) / 2.0  # 归一化到0-1
                     factors['volume_ratio'] = volume_ratio
                     _scores.append((volume_score, 0.6))
@@ -357,6 +368,8 @@ class LiquidityStateAssessor:
             # 基于价差的评估（如果有相关数据）
             if 'spread' in market_data:
                 spread = market_data['spread']
+                if isinstance(spread, bool) or not isinstance(spread, (int, float)) or not np.isfinite(spread) or spread < 0:
+                    return self._get_default_analysis()
                 spread_score = max(0, 1 - spread * 10)  # 假设价差越小流动性越好
                 factors['spread_score'] = spread_score
                 _scores.append((spread_score, 0.4))
@@ -364,6 +377,8 @@ class LiquidityStateAssessor:
             if not _scores:
                 return self._get_default_analysis()
             score = sum(s * w for s, w in _scores) / sum(w for _, w in _scores)
+            if not np.isfinite(score):
+                return self._get_default_analysis()
             # 流动性状态分类
             if score < self.low_threshold:
                 level = LiquidityState.LOW

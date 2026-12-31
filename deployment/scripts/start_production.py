@@ -558,6 +558,12 @@ class ProductionServer:
             if self.monitoring_thread and self.monitoring_thread.is_alive():
                 self.monitoring_thread.join(timeout=5)
 
+            _alive = [n for n, th in (('health', self.health_check_thread),
+                                      ('monitoring', self.monitoring_thread))
+                      if th is not None and th.is_alive()]
+            if _alive:
+                logger.warning(f"清理未完成,线程仍存活: {_alive}")
+
             # 关闭服务
             for service_name, service in self.services.items():
                 try:
@@ -569,7 +575,7 @@ class ProductionServer:
                 except Exception as e:
                     logger.error(f"关闭服务 {service_name} 失败: {e}")
 
-            logger.info("资源清理完成")
+            logger.info("资源清理完成" if not _alive else "资源清理未完成(线程仍存活)")
 
         except Exception as e:
             logger.error(f"资源清理失败: {e}")

@@ -20,6 +20,9 @@ def get_unified_network_service(service_container=None):
     if container.is_registered(NetworkService):
         return container.resolve(NetworkService)
     else:
-        return NetworkService(service_container=container)
+        _inst = NetworkService(service_container=container)
+        try: container.register_instance(NetworkService, _inst)
+        except Exception: pass
+        return _inst
 
 __all__ = ['NetworkService', 'get_unified_network_service']

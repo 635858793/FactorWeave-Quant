@@ -67,7 +67,7 @@ class DialogCoordinator(BaseCoordinator):
             self._ensure_not_disposed()
             
             # 检查缓存
-            cache_key = f"{dialog_type}_{str(kwargs)}"
+            cache_key = f"{dialog_type}_{dialog_class.__module__}.{dialog_class.__qualname__}_{sorted((k,repr(v)) for k,v in kwargs.items() if k!='parent')}"
             
             if cache_key in self._dialog_cache:
                 dialog = self._dialog_cache[cache_key]
@@ -137,9 +137,9 @@ class DialogCoordinator(BaseCoordinator):
             是否成功关闭
         """
         try:
-            cache_key = f"{dialog_type}_{str(kwargs)}"
-            
-            if cache_key in self._active_dialogs:
+            _suffix = str(sorted((k,repr(v)) for k,v in kwargs.items() if k!='parent'))
+            cache_key = next((k for k in self._active_dialogs if k.startswith(dialog_type+'_') and k.endswith(_suffix)), None)
+            if cache_key:
                 dialog = self._active_dialogs[cache_key]
                 dialog.close()
                 logger.info(f"Dialog {dialog_type} closed")
@@ -160,21 +160,18 @@ class DialogCoordinator(BaseCoordinator):
             关闭的对话框数量
         """
         try:
-            count = 0
+            count = 0; _failed=0
             for cache_key, dialog in list(self._active_dialogs.items()):
                 try:
-                    dialog.close()
-                    count += 1
+                    if dialog.close() is False: raise RuntimeError('close False')
+                    del self._active_dialogs[cache_key]; count += 1
                 except Exception as e:
-                    logger.error(f"Failed to close dialog {cache_key}: {e}")
-            
-            self._active_dialogs.clear()
+                    _failed+=1; logger.error(f"Failed to close dialog {cache_key}: {e}")
             logger.info(f"Closed {count} dialogs")
-            return count
-            
+            return -1 if _failed else count
         except Exception as e:
             logger.error(f"Failed to close all dialogs: {e}")
-            return 0
+            return -1
 
     def center_dialog(self, dialog: QDialog, parent: Optional[QWidget] = None, offset_y: int = 50) -> None:
         """
@@ -230,9 +227,9 @@ class DialogCoordinator(BaseCoordinator):
         Returns:
             对话框是否已打开且可见
         """
-        cache_key = f"{dialog_type}_{str(kwargs)}"
-        
-        if cache_key in self._active_dialogs:
+        _suffix = str(sorted((k,repr(v)) for k,v in kwargs.items() if k!='parent'))
+        cache_key = next((k for k in self._active_dialogs if k.startswith(dialog_type+'_') and k.endswith(_suffix)), None)
+        if cache_key:
             dialog = self._active_dialogs[cache_key]
             return dialog.isVisible()
         
@@ -270,9 +267,10 @@ class DialogCoordinator(BaseCoordinator):
         清理对话框协调器资源
         """
         try:
-            self.close_all_dialogs()
+            if self.close_all_dialogs() < 0: raise RuntimeError('对话框关闭未确认保留引用')
             self._dialog_cache.clear()
             logger.info("Dialog coordinator disposed")
             
         except Exception as e:
             logger.error(f"Failed to dispose dialog coordinator: {e}")
+            raise  # 释放失败上抛,基类不置终态可重试

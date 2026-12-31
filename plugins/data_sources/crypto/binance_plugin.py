@@ -254,22 +254,24 @@ class BinancePlugin(HTTPAPIPluginTemplate):
             # 检查缓存
             current_time = time.time()
             if not force_refresh and self._exchange_info:
-                if current_time - self._exchange_info_time < self._exchange_info_ttl:
-                    return self._exchange_info
+                if 0 <= current_time - self._exchange_info_time < self._exchange_info_ttl:
+                    return __import__('copy').deepcopy(self._exchange_info)
 
             # 获取交易所信息
             endpoint = self.config['api_endpoints']['exchange_info']
             response = self._request('GET', endpoint)
 
-            if response:
-                self._exchange_info = response
+            if isinstance(response,dict) and isinstance(response.get('symbols'),list) and not response.get('code'):
+                self._exchange_info = __import__('copy').deepcopy(response)
                 self._exchange_info_time = current_time
+                self.last_error = None
                 self.logger.info("获取币安交易所信息成功")
-                return response
-
+                return __import__('copy').deepcopy(response)
+            self.last_error = f"binance_exchange_info_error:{response.get('code') if isinstance(response,dict) else type(response).__name__}"
             return {}
 
         except Exception as e:
+            self.last_error = str(e)
             self.logger.error(f"获取交易所信息失败: {e}")
             return {}
 
@@ -523,9 +525,15 @@ class BinancePlugin(HTTPAPIPluginTemplate):
                 'symbol': symbol,
                 'bids': [[float(price), float(qty)] for price, qty in response.get('bids', [])],
                 'asks': [[float(price), float(qty)] for price, qty in response.get('asks', [])],
-                'timestamp': response.get('lastUpdateId', 0)
+                'last_update_id': response.get('lastUpdateId', 0), 'timestamp': None
             }
 
+            if not depth_data['bids'] or not depth_data['asks'] or any(
+                    not (p_ == p_ and abs(p_) != float('inf') and p_ > 0 and q_ == q_ and abs(q_) != float('inf') and q_ >= 0)
+                    for p_, q_ in depth_data['bids'] + depth_data['asks']):
+                self.logger.error(f"{symbol} 盘口空/非有限,不报成功")
+                self.last_error = 'empty_or_nonfinite_depth'
+                return {}
             self.logger.info(f"获取 {symbol} 市场深度成功")
             return depth_data
 

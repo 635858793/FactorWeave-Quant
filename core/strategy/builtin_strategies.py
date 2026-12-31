@@ -48,9 +48,11 @@ class MAStrategy(BaseStrategy):
         data['ma_long'] = data['close'].rolling(window=long_period).mean()
 
         # 计算信号
-        data['signal'] = 0
+        data['signal'] = 0.0
         data.loc[data['ma_short'] > data['ma_long'], 'signal'] = 1
         data.loc[data['ma_short'] < data['ma_long'], 'signal'] = -1
+        data.loc[~(data['ma_short'].notna() & data['ma_long'].notna()
+                   & data['close'].notna()), 'signal'] = float('nan')
 
         # 信号变化点
         data['signal_change'] = data['signal'].diff()
@@ -67,6 +69,9 @@ class MAStrategy(BaseStrategy):
             if i < long_period - 1:  # first valid long-MA bar
                 continue
             row = data.iloc[i]
+            import math as _m
+            if not _m.isfinite(row['close']) or row['close'] <= 0:
+                continue
             sc = row['signal_change']
             confidence = self.calculate_confidence(data, i)
             if confidence < min_confidence:
@@ -110,7 +115,8 @@ class MAStrategy(BaseStrategy):
         # 综合置信度: 旧式 (0.04+0.3+0.05)/3≈0.13 恒 < min_confidence 0.6 永不发信号。
         # 基准 0.45 + 趋势/量能/分离度增量, 强信号可达 >0.6, 弱信号仍被过滤。
         confidence = 0.45 + min(price_change * 2, 0.2) + min(max(volume_ratio - 1, 0) * 0.15, 0.15) + min(ma_separation * 5, 0.15)
-        return min(0.9, max(0.1, confidence))
+        import math as _m
+        return min(0.9, max(0.1, confidence)) if _m.isfinite(confidence) else 0.0
 
 @register_strategy("MACD策略", {
     "category": "技术分析",
@@ -147,9 +153,11 @@ class MACDStrategy(BaseStrategy):
             data['close'], fast=fast_period, slow=slow_period, signal=signal_period)
 
         # 计算信号
-        data['macd_signal'] = 0
+        data['macd_signal'] = 0.0
         data.loc[data['macd'] > data['signal_line'], 'macd_signal'] = 1
         data.loc[data['macd'] < data['signal_line'], 'macd_signal'] = -1
+        data.loc[~(data['macd'].notna() & data['signal_line'].notna()
+                   & data['close'].notna()), 'macd_signal'] = float('nan')
 
         # 信号变化点
         data['signal_change'] = data['macd_signal'].diff()
@@ -166,6 +174,9 @@ class MACDStrategy(BaseStrategy):
             if i < start_pos:
                 continue
             row = data.iloc[i]
+            import math as _m
+            if not _m.isfinite(row['close']) or row['close'] <= 0:
+                continue
             sc = row['signal_change']
             confidence = self.calculate_confidence(data, i)
             if confidence < min_confidence:
@@ -205,7 +216,8 @@ class MACDStrategy(BaseStrategy):
                        recent_data['close'].iloc[-5]) / recent_data['close'].iloc[-5]
 
         confidence = 0.45 + min(macd_strength * 20, 0.2) + min(abs(price_trend) * 2, 0.2)
-        return min(0.9, max(0.1, confidence))
+        import math as _m
+        return min(0.9, max(0.1, confidence)) if _m.isfinite(confidence) else 0.0
 
 @register_strategy("RSI策略", {
     "category": "技术分析",
@@ -294,7 +306,8 @@ class RSIStrategy(BaseStrategy):
         ) if recent_data['volume'].mean() > 0 else 1
 
         confidence = 0.52 + rsi_extreme * 0.30  # 穿越点 RSI≈30, extreme≈0.4 + min(abs(price_change) * 2, 0.15)
-        return min(0.9, max(0.1, confidence))
+        import math as _m
+        return min(0.9, max(0.1, confidence)) if _m.isfinite(confidence) else 0.0
 
 @register_strategy("KDJ策略", {
     "category": "技术分析",
@@ -387,7 +400,8 @@ class KDJStrategy(BaseStrategy):
                        recent_data['close'].iloc[-5]) / recent_data['close'].iloc[-5]
 
         confidence = 0.45 + min(kd_separation * 2, 0.15) + max(j_extreme, 0) * 0.3 + min(abs(price_trend) * 2, 0.1)
-        return min(0.9, max(0.1, confidence))
+        import math as _m
+        return min(0.9, max(0.1, confidence)) if _m.isfinite(confidence) else 0.0
 
 @register_strategy("布林带策略", {
     "category": "技术分析",
@@ -479,7 +493,8 @@ class BollingerBandsStrategy(BaseStrategy):
         ) if recent_data['volume'].mean() > 0 else 1
 
         confidence = 0.45 + min(bb_width * 2, 0.15) + min(abs(0.5 - price_position), 0.5) * 0.3
-        return min(0.9, max(0.1, confidence))
+        import math as _m
+        return min(0.9, max(0.1, confidence)) if _m.isfinite(confidence) else 0.0
 
 @register_strategy("形态分析策略", {
     "category": "形态识别",
@@ -524,10 +539,16 @@ class PatternAnalysisStrategy(BaseStrategy):
                         SignalType.SELL if 'sell' in raw or 'bear' in raw else SignalType.HOLD)
             if sig_type == SignalType.HOLD:
                 continue
+            _px = float(data['close'].iloc[pos])
+            _cf = getattr(result, 'confidence', 0.0)
+            if not (_px == _px and abs(_px) != float('inf') and _px > 0):
+                continue
+            if isinstance(_cf, bool) or not isinstance(_cf, (int, float)) or _cf != _cf or abs(_cf) == float('inf'):
+                continue
             signals.append(StrategySignal(
                 timestamp=data.index[pos], signal_type=sig_type,
-                price=float(data['close'].iloc[pos]),
-                confidence=float(getattr(result, 'confidence', 0.0) or 0.0),
+                price=_px,
+                confidence=max(0.0, min(1.0, float(_cf))),
                 strategy_name=self.name,
                 reason=str(getattr(result, 'pattern_name', '未知形态'))))
         return signals

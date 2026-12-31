@@ -90,12 +90,13 @@ class BaseService(ABC):
         """获取服务指标 - 支持字典和对象类型"""
         with self._lock:
             # 支持多种metrics类型
+            import copy as _c
             if isinstance(self._metrics, dict):
-                return self._metrics.copy()
+                return _c.deepcopy(self._metrics)
             elif hasattr(self._metrics, 'to_dict'):
-                return self._metrics.to_dict()
+                return _c.deepcopy(self._metrics.to_dict())
             elif hasattr(self._metrics, '__dict__'):
-                return vars(self._metrics).copy()
+                return _c.deepcopy(vars(self._metrics))
             else:
                 return {'metrics': str(self._metrics)}
 
@@ -106,9 +107,13 @@ class BaseService(ABC):
         子类可以重写此方法来执行初始化逻辑。
         为架构精简重构提供增强的初始化流程。
         """
-        if self._initialized:
+        if self._initialized and not self._disposed:
             logger.warning(f"Service {self._name} is already initialized")
             return
+        # dispose后复活须真重初始化(迭代109:此前_disposed与_initialized
+        # 并存,子类线程/事件未重置致假活跃);失败恢复终态
+        _was_disposed = self._disposed
+        self._disposed = False
 
         start_time = time.time()
 
@@ -144,6 +149,8 @@ class BaseService(ABC):
                                     )
 
         except Exception as e:
+            self._disposed = _was_disposed
+            self._initialized = False
             with self._lock:
                 self._metrics["error_count"] += 1
                 self._metrics["last_error"] = str(e)
@@ -194,7 +201,7 @@ class BaseService(ABC):
 
     def _ensure_initialized(self) -> None:
         """确保服务已初始化"""
-        if not self._initialized:
+        if not self._initialized or self._disposed:
             raise RuntimeError(f"Service {self._name} is not initialized")
 
     def _ensure_not_disposed(self) -> None:
@@ -325,16 +332,19 @@ class AsyncBaseService(BaseService):
         """
         异步初始化服务
         """
-        if self._initialized:
+        if self._initialized and not self._disposed:
             logger.warning(f"Service {self._name} is already initialized")
             return
-
+        _was_disposed = self._disposed
+        self._disposed = False
         try:
             await self._do_initialize_async()
             self._initialized = True
             logger.info(
                 f"Service {self._name} initialized successfully (async)")
         except Exception as e:
+            self._disposed = _was_disposed
+            self._initialized = False
             logger.error(
                 f"Failed to initialize service {self._name} (async): {e}")
             raise
@@ -397,12 +407,12 @@ class ConfigurableService(BaseService):
             event_bus: 事件总线
         """
         super().__init__(event_bus)
-        self._config = config or {}
+        self._config = __import__('copy').deepcopy(config) if config else {}
 
     @property
     def config(self) -> Dict[str, Any]:
         """获取服务配置"""
-        return self._config.copy()
+        return __import__('copy').deepcopy(self._config)
 
     def update_config(self, config: Dict[str, Any]) -> None:
         """
@@ -411,8 +421,13 @@ class ConfigurableService(BaseService):
         Args:
             config: 新的配置
         """
-        self._config.update(config)
-        self._on_config_updated()
+        if not isinstance(config, dict): raise TypeError('config必须dict')
+        _old=__import__('copy').deepcopy(self._config)
+        self._config.update(__import__('copy').deepcopy(config))
+        try:
+            self._on_config_updated()
+        except Exception:
+            self._config=_old; raise  # 回调失败回滚不半应用
         logger.debug(f"Updated config for service {self._name}")
 
     def get_config_value(self, key: str, default: Any = None) -> Any:
@@ -426,7 +441,7 @@ class ConfigurableService(BaseService):
         Returns:
             配置值
         """
-        return self._config.get(key, default)
+        return __import__('copy').deepcopy(self._config.get(key, default))
 
     def _on_config_updated(self) -> None:
         """

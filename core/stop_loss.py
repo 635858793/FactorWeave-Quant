@@ -31,7 +31,11 @@ class StopLossStrategy(ABC):
         return getattr(self, f"_{key}", default)
     
     def set_param(self, key: str, value: Any) -> None:
-        """设置参数"""
+        if isinstance(value,(int,float)) and not isinstance(value,bool):
+            import math
+            if not math.isfinite(value): raise ValueError(f'{key}须有限')
+            if any(s in key for s in ('pct','ratio','loss','profit','lock')) and not (0 <= float(value) < 1):
+                raise ValueError(f'{key}比例须[0,1)')
         setattr(self, f"_{key}", value)
 
 class AdaptiveStopLoss(StopLossStrategy):
@@ -216,10 +220,11 @@ class AdaptiveStopLoss(StopLossStrategy):
                     'last_update': None
                 }
 
-            return self.positions[position_key]
+            return __import__('copy').deepcopy(self.positions[position_key])
 
         except Exception as e:
             logger.error(f"获取持仓信息错误: {str(e)}")
+            self.last_position_info_error = str(e)
             return {}
 
     def _calculate_atr_stop(self, price: float, atr: Optional[float], trend: int) -> Optional[float]:

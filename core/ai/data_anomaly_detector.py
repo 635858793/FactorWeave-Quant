@@ -351,7 +351,7 @@ class DataAnomalyDetector:
                 if data.empty:
                     self.last_detection_status = 'no_data'
                     self.last_detection_error = 'empty_input'
-                    return detected_anomalies
+                    return __import__('copy').deepcopy(detected_anomalies)  # 副本防改写内部记录
                 
                 # 数据缺失检测
                 if self.config.enable_missing_data_detection:
@@ -419,7 +419,7 @@ class DataAnomalyDetector:
                 missing_ratio = data[column].isnull().sum() / len(data)
                 
                 if missing_ratio > self.config.missing_threshold:
-                    anomaly_id = f"missing_{data_source}_{symbol}_{column}_{datetime.now().strftime('%Y%m%d%H%M%S')}"
+                    anomaly_id = f"missing_{data_source}_{symbol}_{column}_{datetime.now().strftime('%Y%m%d%H%M%S')}_{__import__('uuid').uuid4().hex[:8]}"
                     
                     severity = AnomalySeverity.CRITICAL if missing_ratio > 0.5 else \
                               AnomalySeverity.HIGH if missing_ratio > 0.2 else \
@@ -465,7 +465,7 @@ class DataAnomalyDetector:
             duplicate_ratio = duplicate_rows.sum() / len(data)
             
             if duplicate_ratio > self.config.duplicate_threshold:
-                anomaly_id = f"duplicate_{data_source}_{symbol}_{datetime.now().strftime('%Y%m%d%H%M%S')}"
+                anomaly_id = f"duplicate_{data_source}_{symbol}_{datetime.now().strftime('%Y%m%d%H%M%S')}_{__import__('uuid').uuid4().hex[:8]}"
                 
                 severity = AnomalySeverity.HIGH if duplicate_ratio > 0.1 else \
                           AnomalySeverity.MEDIUM if duplicate_ratio > 0.05 else \
@@ -538,7 +538,7 @@ class DataAnomalyDetector:
                 outlier_ratio = len(outlier_indices) / len(data)
                 
                 if outlier_ratio > self.config.outlier_threshold:
-                    anomaly_id = f"outlier_{data_source}_{symbol}_{datetime.now().strftime('%Y%m%d%H%M%S')}"
+                    anomaly_id = f"outlier_{data_source}_{symbol}_{datetime.now().strftime('%Y%m%d%H%M%S')}_{__import__('uuid').uuid4().hex[:8]}"
                     
                     severity = AnomalySeverity.HIGH if outlier_ratio > 0.2 else \
                               AnomalySeverity.MEDIUM if outlier_ratio > 0.1 else \
@@ -615,7 +615,7 @@ class DataAnomalyDetector:
                             anomaly_ratio = len(anomalous_intervals) / len(time_diffs)
                             
                             if anomaly_ratio > 0.05:  # 超过5%的时间间隔异常
-                                anomaly_id = f"temporal_{data_source}_{symbol}_{time_col}_{datetime.now().strftime('%Y%m%d%H%M%S')}"
+                                anomaly_id = f"temporal_{data_source}_{symbol}_{time_col}_{datetime.now().strftime('%Y%m%d%H%M%S')}_{__import__('uuid').uuid4().hex[:8]}"
                                 
                                 severity = AnomalySeverity.HIGH if anomaly_ratio > 0.2 else \
                                           AnomalySeverity.MEDIUM if anomaly_ratio > 0.1 else \
@@ -691,7 +691,7 @@ class DataAnomalyDetector:
                 noise_ratio = len(noise_points) / len(data)
                 
                 if noise_ratio > 0.1:  # 超过10%的噪声点
-                    anomaly_id = f"pattern_{data_source}_{symbol}_{datetime.now().strftime('%Y%m%d%H%M%S')}"
+                    anomaly_id = f"pattern_{data_source}_{symbol}_{datetime.now().strftime('%Y%m%d%H%M%S')}_{__import__('uuid').uuid4().hex[:8]}"
                     
                     severity = AnomalySeverity.HIGH if noise_ratio > 0.3 else \
                               AnomalySeverity.MEDIUM if noise_ratio > 0.2 else \
@@ -1364,7 +1364,7 @@ class DataAnomalyDetector:
             # 按检测时间排序
             recent_anomalies.sort(key=lambda x: x.detection_time, reverse=True)
             
-            return recent_anomalies[:limit]
+            return __import__('copy').deepcopy(recent_anomalies[:limit])
             
         except Exception as e:
             logger.error(f"获取最近异常记录失败: {e}")

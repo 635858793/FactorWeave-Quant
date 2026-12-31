@@ -98,20 +98,23 @@ class MetricsCollector:
         self._thread.start()
         logger.info(f"指标收集器已启动，采集间隔={self.interval}秒")
 
-    def stop(self):
-        """停止指标收集"""
+    def stop(self) -> bool:
+        """停止指标收集;未真停返False。"""
         self._running = False
         if self._thread:
             self._thread.join(timeout=5)
-        logger.info("⏸️ 指标收集器已停止")
+        if self._thread and self._thread.is_alive():
+            logger.error("指标收集器线程未真停"); return False
+        logger.info("⏸️ 指标收集器已停止"); return True
 
     def _collect_loop(self):
         """指标收集循环"""
         while self._running:
             try:
                 metrics = self._collect_metrics()
-                with self._lock:
-                    self.metrics_history.append(metrics)
+                if not metrics.get('error'):
+                    with self._lock:
+                        self.metrics_history.append(metrics)
             except Exception as e:
                 logger.error(f"指标收集失败: {e}")
 
@@ -138,14 +141,8 @@ class MetricsCollector:
             }
         except Exception as e:
             logger.error(f"收集指标失败: {e}")
-            return {
-                'timestamp': datetime.now(),
-                'pool_size': 0,
-                'checked_out': 0,
-                'checked_in': 0,
-                'overflow': 0,
-                'usage_rate': 0.0
-            }
+            return {'timestamp': datetime.now(), 'pool_size': None, 'checked_out': None,
+                    'checked_in': None, 'overflow': None, 'usage_rate': None, 'error': str(e)}
 
     def get_recent_metrics(self, window_seconds: int = 60) -> List[Dict]:
         """
@@ -305,15 +302,16 @@ class AdaptiveConnectionPoolManager:
 
         logger.info(f"自适应连接池管理已启动 (min={self.config.min_pool_size}, max={self.config.max_pool_size})")
 
-    def stop(self):
-        """停止自适应管理"""
+    def stop(self) -> bool:
+        """停止自适应管理;任一线程未真停返False。"""
         self._running = False
-        self.collector.stop()
-
+        _ok = self.collector.stop() is not False
         if self._thread:
             self._thread.join(timeout=5)
-
-        logger.info("⏸️ 自适应连接池管理已停止")
+        if self._thread and self._thread.is_alive(): _ok=False
+        if not _ok:
+            logger.error("自适应连接池管理停止未确认"); return False
+        logger.info("⏸️ 自适应连接池管理已停止"); return True
 
     def set_enabled(self, enabled: bool):
         """动态启用/禁用自适应管理"""
@@ -335,9 +333,12 @@ class AdaptiveConnectionPoolManager:
             if self._running:
                 logger.info("⏸️ 禁用自适应管理器...")
                 self._running = False
-                self.collector.stop()
+                _ok = self.collector.stop() is not False
                 if self._thread:
                     self._thread.join(timeout=5)
+                if (self._thread and self._thread.is_alive()) or not _ok:
+                    self.config.enabled = True  # 未真停不报已禁用,恢复启用态可重试
+                    logger.error("自适应管理器禁用未确认"); return False
                 logger.info(f"自适应管理器已禁用")
 
     def get_enabled(self) -> bool:

@@ -232,17 +232,23 @@ class AutoTrainingPipeline:
             # 保存到历史
             with self._history_lock:
                 self._training_history.append(result)
+                if len(self._training_history) > 500:
+                    del self._training_history[:-500]
             
-            # 发布事件
-            self._event_bus.publish("auto_training.completed",
+            # 发布事件: 评估失败不得发 completed + progress 满格假完成
+            _failed = result.status == AutoTrainingStatus.FAILED
+            self._event_bus.publish(
+                "auto_training.failed" if _failed else "auto_training.completed",
                 training_id=training_id,
                 status=result.status.value,
                 metrics=metrics,
                 deployed=result.deployed
             )
-            
             if progress_callback:
-                progress_callback("训练完成！", 1.0)
+                if _failed:
+                    progress_callback(f"训练失败: {result.error_message}", 0.7)
+                else:
+                    progress_callback("训练完成！", 1.0)
             
             logger.info(f"自动化训练完成: {training_id}, 耗时 {result.duration_seconds:.2f} 秒")
             
@@ -624,7 +630,7 @@ class AutoTrainingPipeline:
     def get_current_training(self) -> Optional[AutoTrainingResult]:
         """获取当前训练任务"""
         with self._training_lock:
-            return self._current_training
+            import copy as _c; return _c.deepcopy(self._current_training)
     
     def get_training_history(self, limit: int = 10) -> List[AutoTrainingResult]:
         """获取训练历史
@@ -636,12 +642,14 @@ class AutoTrainingPipeline:
             训练历史列表
         """
         with self._history_lock:
-            return self._training_history[-limit:]
+            if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
+                return []
+            import copy as _c; return _c.deepcopy(self._training_history[-limit:])
     
     def get_model_versions(self) -> Dict[str, Dict[str, Any]]:
         """获取所有模型版本"""
         with self._version_lock:
-            return self._model_versions.copy()
+            import copy as _c; return _c.deepcopy(self._model_versions)
     
     async def rollback_model(self, training_id: str) -> bool:
         """回滚到指定模型版本

@@ -99,7 +99,7 @@ class EmailChannelConfigWidget(QWidget):
         """加载配置"""
         self.smtp_server.setText(self.config.get('smtp_server', ''))
         self.smtp_port.setValue(self.config.get('smtp_port', 587))
-        self.use_tls.setChecked(self.config.get('use_tls', True))
+        self.use_tls.setChecked(__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(self.config.get('use_tls', True)))
         self.username.setText(self.config.get('username', ''))
         self.password.setText(self.config.get('password', ''))
         self.from_email.setText(self.config.get('from_email', ''))
@@ -388,7 +388,7 @@ class DingTalkChannelConfigWidget(QWidget):
         self.webhook_url.setText(self.config.get('webhook_url', ''))
         self.secret.setText(self.config.get('secret', ''))
         self.at_mobiles.setText(self.config.get('at_mobiles', ''))
-        self.is_at_all.setChecked(self.config.get('is_at_all', False))
+        self.is_at_all.setChecked(__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(self.config.get('is_at_all', False)))
 
     def get_config(self) -> Dict:
         """获取配置"""
@@ -567,7 +567,7 @@ class SoundChannelConfigWidget(QWidget):
 
     def load_config(self):
         """加载配置"""
-        self.use_system_sound.setChecked(self.config.get('use_system_sound', True))
+        self.use_system_sound.setChecked(__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(self.config.get('use_system_sound', True)))
         self.volume_slider.setValue(self.config.get('volume', 0.8))
         self.sound_type.setCurrentText(self.config.get('sound_type', '默认提示音'))
         self.custom_sound_path.setText(self.config.get('custom_sound_path', ''))
@@ -671,14 +671,14 @@ class DesktopChannelConfigWidget(QWidget):
 
     def load_config(self):
         """加载配置"""
-        self.show_icon.setChecked(self.config.get('show_icon', True))
-        self.auto_dismiss.setChecked(self.config.get('auto_dismiss', True))
+        self.show_icon.setChecked(__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(self.config.get('show_icon', True)))
+        self.auto_dismiss.setChecked(__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(self.config.get('auto_dismiss', True)))
         self.dismiss_timeout.setValue(self.config.get('dismiss_timeout', 5))
-        self.show_title.setChecked(self.config.get('show_title', True))
-        self.show_content.setChecked(self.config.get('show_content', True))
+        self.show_title.setChecked(__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(self.config.get('show_title', True)))
+        self.show_content.setChecked(__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(self.config.get('show_content', True)))
         self.max_content_length.setValue(self.config.get('max_content_length', 200))
-        self.critical_popup.setChecked(self.config.get('critical_popup', True))
-        self.sound_with_desktop.setChecked(self.config.get('sound_with_desktop', True))
+        self.critical_popup.setChecked(__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(self.config.get('critical_popup', True)))
+        self.sound_with_desktop.setChecked(__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(self.config.get('sound_with_desktop', True)))
 
     def get_config(self) -> Dict:
         """获取配置"""
@@ -736,7 +736,7 @@ class ExternalAlertChannelConfigDialog(BaseDialog):
         button_box.rejected.connect(self.reject)
 
         # 添加测试按钮
-        self.test_button = QPushButton("测试连接")
+        self.test_button = QPushButton("校验格式（未实连）")
         self.test_button.clicked.connect(self.test_connection)
         button_box.addButton(self.test_button, QDialogButtonBox.ActionRole)
 
@@ -782,10 +782,9 @@ class ExternalAlertChannelConfigDialog(BaseDialog):
 
         QMessageBox.information(
             self,
-            "测试连接",
-            f"测试{self._get_channel_name()}告警渠道连接...\n\n"
-            "注意：此功能需要实际的服务器配置才能正常工作。\n"
-            "当前仅验证配置格式是否正确。"
+            "校验格式（未实连）",
+            f"{self._get_channel_name()}告警渠道配置格式校验通过。\n\n"
+            "未实际连接服务器,不能据此认为渠道可用;请发送一条真实告警验证。"
         )
 
     def accept_config(self):
@@ -1002,6 +1001,17 @@ class ExternalAlertChannelManagerDialog(BaseDialog):
         dialog.channel_configured.connect(self.on_channel_configured)
         dialog.exec_()
 
+
+    def _hot_reload_alert_manager(self) -> bool:
+        """保存/删除/导入后热对账运行中渠道,失败明示未生效。"""
+        try:
+            from core.services.external_alert_channels_service import get_alert_manager
+            mgr = get_alert_manager()
+            return bool(mgr.load_all_configs())
+        except Exception as e:
+            logger.error(f"告警渠道热重载失败: {e}")
+            return False
+
     def on_channel_configured(self, channel_type: str, config: dict):
         """渠道配置完成. Persistence failure is reported and the
         channel is NOT marked configured (old code ignored the save
@@ -1017,6 +1027,8 @@ class ExternalAlertChannelManagerDialog(BaseDialog):
                 self, "保存失败", "渠道配置保存失败，请查看日志")
             return
         self.channel_configs[channel_type] = config
+        if channel_type in ['email', 'sms', 'webhook', 'dingtalk'] and not self._hot_reload_alert_manager():
+            QMessageBox.warning(self, "部分保存失败", "渠道配置已保存，但运行中渠道热重载失败，未生效，请重启或重试")
         if channel_type in ['desktop', 'sound'] and not self._save_to_database(channel_type, config):
             QMessageBox.warning(self, "部分保存失败", "渠道配置已保存，但数据库同步失败，桌面/声音通知可能未生效")
 
@@ -1089,6 +1101,9 @@ class ExternalAlertChannelManagerDialog(BaseDialog):
                 return
             if channel_type in self.channel_configs:
                 del self.channel_configs[channel_type]
+            if channel_type in ['email', 'sms', 'webhook', 'dingtalk'] and not self._hot_reload_alert_manager():
+                QMessageBox.warning(self, "部分删除失败", "渠道配置已删除，但运行中渠道注销失败，可能仍在发送，请重启")
+            if True:
                 
                 if channel_type in ['desktop', 'sound'] and not self._disable_in_database(channel_type):
                     QMessageBox.warning(self, "部分删除失败", "渠道配置已删除，但数据库禁用失败")
@@ -1174,11 +1189,10 @@ class ExternalAlertChannelManagerDialog(BaseDialog):
                 if self.config_persistence:
                     success = self.config_persistence.import_config(file_path)
                     if success:
-                        QMessageBox.information(
-                            self,
-                            "导入成功",
-                            "配置已成功导入"
-                        )
+                        if not self._hot_reload_alert_manager():
+                            QMessageBox.warning(self, "部分导入失败", "配置已导入，但运行中渠道热重载失败，未生效，请重启或重试")
+                        else:
+                            QMessageBox.information(self, "导入成功", "配置已成功导入并生效")
                         # 重新加载配置
                         self.load_channels()
                     else:
@@ -1200,4 +1214,4 @@ class ExternalAlertChannelManagerDialog(BaseDialog):
 
     def get_channel_configs(self) -> Dict:
         """获取所有渠道配置"""
-        return self.channel_configs
+        import copy as _c; return _c.deepcopy(self.channel_configs)

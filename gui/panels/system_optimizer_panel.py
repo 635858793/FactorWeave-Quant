@@ -304,6 +304,9 @@ class SystemOptimizerPanel(QWidget):
 
     def _start_optimization(self):
         """开始维护"""
+        if not getattr(self, '_service_ready', False):
+            self._log_message("维护服务尚未初始化完成,请稍后再试", "error") if hasattr(self, '_log_message') else None
+            return
         if self.worker and self.worker.isRunning():
             return
 
@@ -366,6 +369,11 @@ class SystemOptimizerPanel(QWidget):
 
     def _analyze_system(self):
         """分析系统 (async off UI thread with timeout)."""
+        if not getattr(self, '_service_ready', False):
+            self._log_message("维护服务尚未初始化完成,请稍后再试", "error")
+            return
+        self._analyze_generation = getattr(self, '_analyze_generation', 0) + 1
+        _gen = self._analyze_generation
         self._log_message("正在分析系统状态...")
         from gui.async_call_worker import run_async
 
@@ -378,6 +386,8 @@ class SystemOptimizerPanel(QWidget):
             return analysis, suggestions
 
         def _done(pair):
+            if _gen != getattr(self, '_analyze_generation', None):
+                return  # 过期回调不覆盖新结果
             analysis, suggestions = pair
             self._log_message(
                 f"系统分析完成：\n- 总文件数: {analysis['total_files']}\n"

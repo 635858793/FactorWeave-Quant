@@ -422,8 +422,11 @@ class OrderBookWidget(QWidget):
             symbol = data.get('symbol')
 
             if symbol:
+                if self.current_symbol and symbol != self.current_symbol:
+                    self.clear_data()  # 换股全清防旧盘口挂新股名下/指标跨股混合
                 self.current_symbol = symbol
-                self.order_book_data = data
+                import copy as _copy
+                self.order_book_data = _copy.deepcopy(data)
 
                 # 保存历史快照
                 self._save_snapshot(data)
@@ -438,9 +441,11 @@ class OrderBookWidget(QWidget):
 
     def _save_snapshot(self, data: Dict):
         """保存订单簿快照"""
+        import copy as _copy
+        _ts = data.get('timestamp') or data.get('update_time')
         snapshot = {
-            'timestamp': datetime.now(),
-            'data': data.copy()
+            'timestamp': _ts if hasattr(_ts, 'strftime') else datetime.now(),
+            'data': _copy.deepcopy(data)
         }
 
         self.historical_snapshots.append(snapshot)
@@ -591,6 +596,8 @@ class OrderBookWidget(QWidget):
         asks = self.order_book_data.get('asks', [])
 
         if not bids or not asks:
+            for label in self.metrics_labels.values():
+                label.setText("--")  # 空盘口清旧指标不挂陈旧值
             return
 
         try:
@@ -721,9 +728,11 @@ class OrderBookWidget(QWidget):
         self.weighted_ask_price.setText(
             f"加权卖价: {weighted_ask_price:.{self.price_precision}f}" if weighted_ask_price else "加权卖价: --")
 
-        # 更新时间
-        current_time = datetime.now().strftime("%H:%M:%S")
-        self.update_time.setText(f"更新时间: {current_time}")
+        # 更新时间用源时间戳,缺失显--不造新鲜
+        _ts = self.order_book_data.get('timestamp') or self.order_book_data.get('update_time')
+        self.update_time.setText(
+            f"更新时间: {_ts.strftime('%H:%M:%S')}" if hasattr(_ts, 'strftime')
+            else f"更新时间: {_ts}" if _ts else "更新时间: --")
 
     def _perform_depth_analysis(self):
         """执行深度分析"""
@@ -1006,15 +1015,13 @@ class OrderBookWidget(QWidget):
             logger.error(f"导出订单簿数据失败: {e}")
 
     def set_symbol(self, symbol: str):
-        """设置当前股票代码"""
+        """设置当前股票代码:全清表格/指标防旧股残留"""
         self.current_symbol = symbol
-        # 清空历史数据
-        self.historical_snapshots.clear()
-        self.order_book_data.clear()
+        self.clear_data()
 
     def get_current_data(self) -> Dict:
         """获取当前订单簿数据"""
-        return self.order_book_data.copy()
+        import copy as _c; return _c.deepcopy(self.order_book_data)
 
     def clear_data(self):
         """清空数据"""

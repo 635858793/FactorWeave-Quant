@@ -100,16 +100,16 @@ class PerformanceDataBridge:
 
         logger.info("性能数据主动收集已启动")
 
-    def stop_active_collection(self):
-        """停止主动数据收集"""
-        if not self._running:
-            return
-
+    def stop_active_collection(self) -> bool:
+        """停止主动数据收集;未真停返False。"""
+        if not self._running and not (self._collection_thread and self._collection_thread.is_alive()):
+            return True
         self._running = False
         if self._collection_thread and self._collection_thread.is_alive():
             self._collection_thread.join(timeout=5)
-
-        logger.info("性能数据主动收集已停止")
+        if self._collection_thread and self._collection_thread.is_alive():
+            logger.error("性能数据收集线程未真停"); return False
+        logger.info("性能数据主动收集已停止"); return True
 
     def _collection_loop(self):
         """数据收集循环"""

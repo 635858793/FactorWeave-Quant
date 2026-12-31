@@ -293,9 +293,9 @@ class AIStatusWidget(QWidget):
                 except (TypeError, ValueError):
                     return None
             acc = _num('prediction_accuracy')
-            self._service_accuracy = max(0.0, min(1.0, acc)) if acc is not None else None
+            self._service_accuracy = max(0.0, min(1.0, acc)) if acc is not None and acc==acc and abs(acc)!=float('inf') else None  # NaN不钳满分
             total = _num('total_predictions')
-            self._service_total_predictions = int(total) if total is not None else None
+            self._service_total_predictions = int(total) if total is not None and total==total and abs(total)!=float('inf') else None
             failed = _num('failed_predictions')
             err = (failed / total) if (failed is not None and total) else None
             for name in info.get('available_models') or []:
@@ -717,9 +717,12 @@ class PredictionDisplayWidget(QWidget):
                 confidence = prediction_result.get('score', prediction_result.get('confidence'))
                 if confidence is not None:
                     try:
-                        confidence = max(0.0, min(1.0, float(confidence)))
+                        if isinstance(confidence, bool):
+                            raise ValueError('bool')
+                        _cf=float(confidence)
+                        confidence = max(0.0, min(1.0, _cf)) if _cf==_cf and abs(_cf)!=float('inf') else None
                     except (ValueError, TypeError):
-                        confidence = None  # 非数值不编造0分
+                        confidence = None  # 非数值/NaN不编造满分
 
                 # 格式化结果
                 if prediction_type == PredictionType.EXECUTION_TIME:
@@ -825,8 +828,8 @@ class PredictionDisplayWidget(QWidget):
         """更新统计信息"""
         if not self.predictions:
             self.daily_predictions_label.setText("0")
-            self.avg_confidence_label.setText("0%")
-            self.success_rate_label.setText("0%")
+            self.avg_confidence_label.setText("--")
+            self.success_rate_label.setText("--")
             return
 
         # 今日预测次数
@@ -834,17 +837,18 @@ class PredictionDisplayWidget(QWidget):
         daily_count = sum(1 for p in self.predictions if p.timestamp.date() == today)
         self.daily_predictions_label.setText(str(daily_count))
 
-        _scored = [p.confidence for p in self.predictions if p.confidence is not None]
+        _scored = [p.confidence for p in self.predictions if isinstance(p.confidence,(int,float)) and not isinstance(p.confidence,bool) and p.confidence==p.confidence and abs(p.confidence)!=float('inf')]
         if _scored:
             avg_confidence = max(0.0, min(1.0, sum(_scored) / len(_scored)))
             self.avg_confidence_label.setText(f"{avg_confidence:.3f}")
         else:
             self.avg_confidence_label.setText("不适用")
 
-        success_count = sum(1 for c in _scored if c >= 0.7)
-        success_rate = (success_count / len(_scored)) if _scored else 0.0
-        success_rate = max(0.0, min(1.0, success_rate))  # 限制在0-1之间
-        self.success_rate_label.setText(f"{success_rate:.1%}")
+        if _scored:
+            success_rate = max(0.0, min(1.0, sum(1 for c in _scored if c >= 0.7) / len(_scored)))
+            self.success_rate_label.setText(f"{success_rate:.1%}")
+        else:
+            self.success_rate_label.setText("不适用")  # 无已评分不冒充0.0%实测
 
     def simulate_predictions(self):
         """修复：移除自动模拟预测（不再使用随机数据）"""
@@ -1550,7 +1554,7 @@ class AIFeaturesControlPanel(QWidget):
             if self.ai_prediction_service:
                 cache_config = getattr(self.ai_prediction_service, 'cache_config', None)
                 if cache_config:
-                    self.ai_cache_enabled_check.setChecked(cache_config.get('enable_cache', True))
+                    self.ai_cache_enabled_check.setChecked(__import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(cache_config.get('enable_cache', True),True))
                     self.ai_cache_ttl_spin.setValue(cache_config.get('cache_ttl', 300))
                     self.ai_cache_max_size_spin.setValue(cache_config.get('max_cache_size', 1000))
 

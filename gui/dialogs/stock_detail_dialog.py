@@ -95,9 +95,12 @@ class StockDataWorker(QThread):
 
     def get_basic_info(self) -> Dict[str, Any]:
         try:
+            from core.quant_rules import infer_market as _infer_market
+            _mkt = _infer_market(str(self.stock_code))
             info = {
                 'code': self.stock_code,
-                'market': '深圳' if self.stock_code.startswith('00') else '上海',
+                'market': {'sz': '深圳', 'sh': '上海', 'bj': '北京'}.get(
+                    str(_mkt).lower() if _mkt else '', '--'),
             }
 
             try:
@@ -106,12 +109,12 @@ class StockDataWorker(QThread):
                 quote = provider.get_real_quote(self.stock_code)
                 if quote:
                     info['name'] = quote.get('name', '')
-                    info['price'] = quote.get('price', 0)
-                    info['change_pct'] = quote.get('change_pct', 0)
-                    info['change'] = quote.get('change', 0)
-                    info['volume'] = quote.get('volume', 0)
-                    info['amount'] = quote.get('amount', 0)
-                    cap = quote.get('market_cap') or quote.get('total_market_cap', 0)
+                    info['price'] = quote.get('price')
+                    info['change_pct'] = quote.get('change_pct')
+                    info['change'] = quote.get('change')
+                    info['volume'] = quote.get('volume')
+                    info['amount'] = quote.get('amount')
+                    cap = quote.get('market_cap') or quote.get('total_market_cap')
                     if cap:
                         info['market_cap'] = cap
             except Exception as e:
@@ -748,22 +751,21 @@ class StockDetailDialog(BaseDialog):
                 if 'D' in kdata:
                     daily_data = kdata['D']
                     price = daily_data.get('latest_price', 0)
-                    if price > 0:
-                        self.price_label.setText(f"{price:.2f}")
+                    self.price_label.setText(f"{price:.2f}" if isinstance(price,(int,float)) and price > 0 else "--")
 
                 # 更新市值信息
                 market_cap = basic_info.get('market_cap', 0)
-                if market_cap > 0:
+                if isinstance(market_cap,(int,float)) and market_cap > 0:
                     cap_text = f"{market_cap / 100000000:.2f}亿" if market_cap > 100000000 else f"{market_cap / 10000:.2f}万"
                     self.market_cap_label.setText(f"市值: {cap_text}")
+                else:
+                    self.market_cap_label.setText("市值: --")
 
                 pe_ratio = basic_info.get('pe_ratio', 0)
-                if pe_ratio > 0:
-                    self.pe_label.setText(f"PE: {pe_ratio:.2f}")
+                self.pe_label.setText(f"PE: {pe_ratio:.2f}" if isinstance(pe_ratio,(int,float)) and pe_ratio > 0 else "PE: --")
 
                 pb_ratio = basic_info.get('pb_ratio', 0)
-                if pb_ratio > 0:
-                    self.pb_label.setText(f"PB: {pb_ratio:.2f}")
+                self.pb_label.setText(f"PB: {pb_ratio:.2f}" if isinstance(pb_ratio,(int,float)) and pb_ratio > 0 else "PB: --")
 
         except Exception as e:
             self.logger.error(f"更新头部信息失败: {e}")
