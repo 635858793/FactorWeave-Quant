@@ -677,7 +677,7 @@ class BettaFishAdvancedMonitoringService(BettaFishMonitoringService):
             self.anomaly_detection_results = [
                 result for result in self.anomaly_detection_results
                 if result.detection_time > cutoff_time
-            ]
+            ][-5000:]  # 条数硬顶,24h窗内不无界积压
             
         except Exception as e:
             logger.error(f"Failed to cleanup old detection results: {e}")
@@ -1156,7 +1156,7 @@ class BettaFishAdvancedMonitoringService(BettaFishMonitoringService):
                 },
                 "avg_anomaly_score": statistics.mean([
                     r.anomaly_score for r in self.anomaly_detection_results
-                ]) if self.anomaly_detection_results else 0
+                ]) if self.anomaly_detection_results else None
             }
             
             # 添加外部告警渠道信息

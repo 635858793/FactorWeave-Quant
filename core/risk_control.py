@@ -32,9 +32,9 @@ class RiskControlStrategy:
                 self.stop_loss_levels[asset] = base_stop
                 return base_stop
             if position > 0:
-                base_stop = max(price * (1 - volatility * beta), price * 0.80)
+                base_stop = max(price * (1 - volatility * abs(beta)), price * 0.80)
             elif position < 0:
-                base_stop = min(price * (1 + volatility * beta), price * 1.20)
+                base_stop = min(price * (1 + volatility * abs(beta)), price * 1.20)
             else:
                 base_stop = price
 
@@ -55,6 +55,7 @@ class RiskControlStrategy:
                         (direction > 0 and market_regime == 'bear') or \
                         (direction < 0 and market_regime == 'bull'):
                     distance *= 0.8  # 状态未知按逆势收紧,不假设中性
+                distance = max(distance, price * 0.01)  # 距离地板1%,防零距离入场即触发
                 base_stop = price - direction * distance
 
             self.stop_loss_levels[asset] = base_stop
@@ -83,9 +84,9 @@ class RiskControlStrategy:
                 self.take_profit_levels[asset] = base_tp
                 return base_tp
             if position > 0:
-                base_tp = min(price * (1 + volatility * beta), price * 1.20)
+                base_tp = min(price * (1 + volatility * abs(beta)), price * 1.20)
             elif position < 0:
-                base_tp = max(price * (1 - volatility * beta), price * 0.80)
+                base_tp = max(price * (1 - volatility * abs(beta)), price * 0.80)
             else:
                 base_tp = price
 
@@ -96,6 +97,7 @@ class RiskControlStrategy:
                 if (direction > 0 and market_regime == 'bull') or \
                         (direction < 0 and market_regime == 'bear'):
                     distance *= 1.05  # 顺势放宽止盈距离
+                distance = max(distance, price * 0.01)
                 base_tp = price + direction * distance
 
             self.take_profit_levels[asset] = base_tp

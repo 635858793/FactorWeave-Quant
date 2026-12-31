@@ -9,8 +9,12 @@ from typing import Tuple, Dict, Any
 import hashlib
 import time
 
-# 指标缓存
-_indicator_cache = {}
+# 指标缓存:有界LRU+字节预算,进出深拷贝防活引用毒化
+from collections import OrderedDict as _OrderedDict
+_indicator_cache = _OrderedDict()
+_cache_bytes = 0
+_CACHE_MAX_ENTRIES = 256
+_CACHE_MAX_BYTES = 64 * 1024 * 1024
 _cache_lock = None
 try:
     import threading
@@ -18,51 +22,70 @@ try:
 except ImportError:
     _cache_lock = None
 
+def _value_nbytes(value) -> int:
+    if isinstance(value, tuple):
+        return sum(_value_nbytes(v) for v in value)
+    return int(getattr(value, 'nbytes', 0) or 0)
+
+def _copy_value(value):
+    if isinstance(value, tuple):
+        return tuple(_copy_value(v) for v in value)
+    return value.copy() if hasattr(value, 'copy') else value
+
 def _get_cache_key(data: 'np.ndarray', indicator_type: str, params: Dict[str, Any]) -> str:
-    """生成缓存键"""
-    data_hash = hashlib.md5(data.tobytes(), usedforsecurity=False).hexdigest()
+    """生成缓存键(dtype/shape入键,同字节不同dtype/shape不串号)"""
+    arr = np.asarray(data)
+    data_hash = hashlib.md5(arr.tobytes(), usedforsecurity=False).hexdigest()
     params_str = str(sorted(params.items()))
-    return f"{indicator_type}_{data_hash}_{params_str}"
+    return f"{indicator_type}_{arr.dtype.str}_{arr.shape}_{data_hash}_{params_str}"
 
 def _get_from_cache(cache_key: str) -> Any:
-    """从缓存获取结果"""
     if _cache_lock is None:
-        return _indicator_cache.get(cache_key)
-    
+        v = _indicator_cache.get(cache_key)
+        return _copy_value(v) if v is not None else None
     with _cache_lock:
-        return _indicator_cache.get(cache_key)
+        v = _indicator_cache.get(cache_key)
+        if v is None:
+            return None
+        _indicator_cache.move_to_end(cache_key)
+        return _copy_value(v)
 
 def _set_cache(cache_key: str, value: Any):
-    """设置缓存"""
-    if _cache_lock is None:
-        _indicator_cache[cache_key] = value
+    global _cache_bytes
+    nbytes = _value_nbytes(value)
+    if nbytes > _CACHE_MAX_BYTES:
         return
-    
+    stored = _copy_value(value)
+    if _cache_lock is None:
+        _indicator_cache[cache_key] = stored
+        return
     with _cache_lock:
-        _indicator_cache[cache_key] = value
+        if cache_key in _indicator_cache:
+            _cache_bytes -= _value_nbytes(_indicator_cache[cache_key])
+        _indicator_cache[cache_key] = stored
+        _indicator_cache.move_to_end(cache_key)
+        _cache_bytes += nbytes
+        while _indicator_cache and (len(_indicator_cache) > _CACHE_MAX_ENTRIES
+                                     or _cache_bytes > _CACHE_MAX_BYTES):
+            _k, _v = _indicator_cache.popitem(last=False)
+            _cache_bytes -= _value_nbytes(_v)
+        if _cache_bytes < 0:
+            _cache_bytes = 0
 
 def clear_indicator_cache():
-    """清理指标缓存"""
+    global _cache_bytes
     if _cache_lock is None:
-        _indicator_cache.clear()
-        return
-    
+        _indicator_cache.clear(); _cache_bytes = 0; return
     with _cache_lock:
-        _indicator_cache.clear()
+        _indicator_cache.clear(); _cache_bytes = 0
 
 def get_cache_stats() -> Dict[str, Any]:
-    """获取缓存统计信息"""
     if _cache_lock is None:
-        return {
-            'cache_size': len(_indicator_cache),
-            'cache_enabled': False
-        }
-    
+        return {'cache_size': len(_indicator_cache), 'cache_bytes': _cache_bytes,
+                'cache_enabled': False}
     with _cache_lock:
-        return {
-            'cache_size': len(_indicator_cache),
-            'cache_enabled': True
-        }
+        return {'cache_size': len(_indicator_cache), 'cache_bytes': _cache_bytes,
+                'cache_enabled': True}
 
 @njit(cache=True)
 def calculate_sma_jit(prices: 'np.ndarray', period: int) -> 'np.ndarray':
@@ -86,7 +109,7 @@ def calculate_sma_jit(prices: 'np.ndarray', period: int) -> 'np.ndarray':
     running_sum = 0.0
     nan_count = 0
     for i in range(period):
-        if np.isnan(prices[i]):
+        if np.isnan(prices[i]) or np.isinf(prices[i]):
             nan_count += 1
         else:
             running_sum += prices[i]
@@ -94,12 +117,12 @@ def calculate_sma_jit(prices: 'np.ndarray', period: int) -> 'np.ndarray':
         sma[period - 1] = running_sum / period
     for i in range(period, n):
         out_v = prices[i - period]
-        if np.isnan(out_v):
+        if np.isnan(out_v) or np.isinf(out_v):
             nan_count -= 1
         else:
             running_sum -= out_v
         in_v = prices[i]
-        if np.isnan(in_v):
+        if np.isnan(in_v) or np.isinf(in_v):
             nan_count += 1
         else:
             running_sum += in_v
@@ -128,8 +151,8 @@ def calculate_ema_jit(prices: 'np.ndarray', period: int) -> 'np.ndarray':
     state = np.nan
     valid = 0
     for i in range(n):
-        if np.isnan(prices[i]):
-            continue  # NaN bar 输出 NaN, 状态不毒化
+        if np.isnan(prices[i]) or np.isinf(prices[i]):
+            continue  # 非有限 bar 输出 NaN, 状态不毒化
         if np.isnan(state):
             state = prices[i]
         else:
@@ -163,7 +186,7 @@ def calculate_rsi_jit(prices: 'np.ndarray', period: int = 14) -> 'np.ndarray':
     seed_count = 0
     seeded = False
     for i in range(1, n):
-        if np.isnan(prices[i]) or np.isnan(prices[i - 1]):
+        if np.isnan(prices[i]) or np.isinf(prices[i]) or np.isnan(prices[i - 1]) or np.isinf(prices[i - 1]):
             continue
         delta = prices[i] - prices[i - 1]
         gain = delta if delta > 0 else 0.0
@@ -197,6 +220,9 @@ def calculate_macd_jit(prices: 'np.ndarray', fast_period: int = 12, slow_period:
     Returns:
         (MACD, Signal, Histogram)
     """
+    if fast_period <= 0 or slow_period <= 0 or signal_period <= 0 or fast_period >= slow_period:
+        _nan = np.full(len(prices), np.nan, dtype=np.float64)
+        return _nan, _nan.copy(), _nan.copy()
     fast_ema = calculate_ema_jit(prices, fast_period)
     slow_ema = calculate_ema_jit(prices, slow_period)
     macd = fast_ema - slow_ema
@@ -214,39 +240,53 @@ def calculate_macd_jit(prices: 'np.ndarray', fast_period: int = 12, slow_period:
         histogram[:_warm] = np.nan
     return macd, signal, histogram
 
-@njit(cache=True, parallel=True)
+@njit(cache=True)
 def calculate_bollinger_bands_jit(prices: 'np.ndarray', period: int = 20, num_std: float = 2.0) -> Tuple['np.ndarray', 'np.ndarray', 'np.ndarray']:
-    """
-    计算布林带（JIT优化版 - 并行化窗口计算）
-    Args:
-        prices: 价格数组
-        period: 计算周期
-        num_std: 标准差倍数
-
-    Returns:
-        (Upper, Middle, Lower)
-    """
+    """布林带:前缀和O(n)(原O(n*period)逐窗重算);含NaN窗口输出NaN。"""
     n = len(prices)
     upper = np.full(n, np.nan, dtype=np.float64)
     middle = np.full(n, np.nan, dtype=np.float64)
     lower = np.full(n, np.nan, dtype=np.float64)
-    
-    for i in prange(period - 1, n):
-        window = prices[i - period + 1:i + 1]
-        middle[i] = np.mean(window)
-        # numba np.std has no ddof kwarg; sample std (ddof=1, pandas) by hand.
-        # The ddof version never compiled, so JIT precompile always failed.
+    if period <= 0 or n < period or np.isnan(num_std) or np.isinf(num_std) or num_std < 0:
+        return upper, middle, lower
+    # 平移基准(首个有限价)降前缀和相消;方差平移不变
+    ref = 0.0
+    for i in range(n):
+        if not (np.isnan(prices[i]) or np.isinf(prices[i])):
+            ref = prices[i]; break
+    pref = np.zeros(n + 1, dtype=np.float64)
+    pref_sq = np.zeros(n + 1, dtype=np.float64)
+    pref_nan = np.zeros(n + 1, dtype=np.int64)
+    for i in range(n):
+        v = prices[i]
+        if np.isnan(v) or np.isinf(v):
+            pref[i + 1] = pref[i]; pref_sq[i + 1] = pref_sq[i]
+            pref_nan[i + 1] = pref_nan[i] + 1
+        else:
+            dv = v - ref
+            pref[i + 1] = pref[i] + dv
+            pref_sq[i + 1] = pref_sq[i] + dv * dv
+            pref_nan[i + 1] = pref_nan[i]
+    for i in range(period - 1, n):
+        lo = i - period + 1
+        if pref_nan[i + 1] - pref_nan[lo] > 0:
+            continue
+        ssum = pref[i + 1] - pref[lo]
+        mean_d = ssum / period
+        mean = ref + mean_d
         if period > 1:
-            var = 0.0
-            for k in range(period):
-                d = window[k] - middle[i]
-                var += d * d
-            std = np.sqrt(var / (period - 1))
+            var = (pref_sq[i + 1] - pref_sq[lo] - ssum * mean_d) / (period - 1)
+            if var < 0.0:
+                # 超浮点容忍的负方差=数值不稳定,未评估不钳假零波动
+                if var < -1e-9 * (1.0 + (pref_sq[i + 1] - pref_sq[lo]) / period):
+                    continue
+                var = 0.0
+            std = np.sqrt(var)
         else:
             std = 0.0
-        upper[i] = middle[i] + num_std * std
-        lower[i] = middle[i] - num_std * std
-    
+        middle[i] = mean
+        upper[i] = mean + num_std * std
+        lower[i] = mean - num_std * std
     return upper, middle, lower
 
 @njit(cache=True)
@@ -264,12 +304,14 @@ def calculate_atr_jit(high: 'np.ndarray', low: 'np.ndarray', close: 'np.ndarray'
     """
     n = len(close)
     atr = np.full(n, np.nan, dtype=np.float64)
+    if period <= 0:
+        return atr
     # 流式 Wilder ATR: NaN TR 跳过 (旧版 atr[i-1] NaN 后永久 NaN)
     state = 0.0
     seed_count = 0
     seeded = False
     for i in range(1, n):
-        if np.isnan(high[i]) or np.isnan(low[i]) or np.isnan(close[i]) or np.isnan(close[i - 1]):
+        if np.isnan(high[i]) or np.isinf(high[i]) or np.isnan(low[i]) or np.isinf(low[i]) or np.isnan(close[i]) or np.isinf(close[i]) or np.isnan(close[i - 1]) or np.isinf(close[i - 1]):
             continue
         tr = max(high[i] - low[i], abs(high[i] - close[i - 1]), abs(low[i] - close[i - 1]))
         if not seeded:
@@ -282,65 +324,104 @@ def calculate_atr_jit(high: 'np.ndarray', low: 'np.ndarray', close: 'np.ndarray'
         atr[i] = state
     return atr
 
-@njit(cache=True, parallel=True)
-def calculate_stochastic_jit(high: 'np.ndarray', low: 'np.ndarray', close: 'np.ndarray', k_period: int = 14, d_period: int = 3, smooth_period: int = 3) -> Tuple['np.ndarray', 'np.ndarray']:
-    """
-    计算随机指标（JIT优化版）
-    Args:
-        high: 最高价数组
-        low: 最低价数组
-        close: 收盘价数组
-        k_period: K值周期
-        d_period: D值周期
-        smooth_period: 平滑周期
+@njit(cache=True)
+def _rolling_min_max(high, low, period):
+    """单调队列滚动最高/最低O(n);窗口含NaN/Inf输出NaN。"""
+    n = len(high)
+    rmax = np.full(n, np.nan, dtype=np.float64)
+    rmin = np.full(n, np.nan, dtype=np.float64)
+    if period <= 0 or n < period:
+        return rmax, rmin
+    dq_max = np.empty(n, dtype=np.int64)
+    dq_min = np.empty(n, dtype=np.int64)
+    head_max = 0; tail_max = 0; head_min = 0; tail_min = 0
+    bad = 0
+    for i in range(n):
+        hv = high[i]; lv = low[i]
+        if np.isnan(hv) or np.isinf(hv) or np.isnan(lv) or np.isinf(lv):
+            bad += 1
+        else:
+            while tail_max > head_max and high[dq_max[tail_max - 1]] <= hv:
+                tail_max -= 1
+            dq_max[tail_max] = i; tail_max += 1
+            while tail_min > head_min and low[dq_min[tail_min - 1]] >= lv:
+                tail_min -= 1
+            dq_min[tail_min] = i; tail_min += 1
+        out = i - period
+        if out >= 0:
+            if np.isnan(high[out]) or np.isinf(high[out]) or np.isnan(low[out]) or np.isinf(low[out]):
+                bad -= 1
+        while tail_max > head_max and dq_max[head_max] <= out:
+            head_max += 1
+        while tail_min > head_min and dq_min[head_min] <= out:
+            head_min += 1
+        if i >= period - 1 and bad == 0 and tail_max > head_max and tail_min > head_min:
+            rmax[i] = high[dq_max[head_max]]
+            rmin[i] = low[dq_min[head_min]]
+    return rmax, rmin
 
-    Returns:
-        (K, D)
-    """
+@njit(cache=True)
+def calculate_stochastic_jit(high: 'np.ndarray', low: 'np.ndarray', close: 'np.ndarray', k_period: int = 14, d_period: int = 3, smooth_period: int = 3) -> Tuple['np.ndarray', 'np.ndarray']:
+    """随机指标:单调队列O(n);平窗中性50,含NaN窗口NaN。
+    smooth_period>1 时对K做SMA平滑(慢速随机)后再算D;原参数被忽略是假配置。"""
     n = len(close)
     k = np.full(n, np.nan, dtype=np.float64)
     d = np.full(n, np.nan, dtype=np.float64)
-
-    for i in prange(k_period - 1, n):
-        window_high = np.max(high[i - k_period + 1:i + 1])
-        window_low = np.min(low[i - k_period + 1:i + 1])
-
-        if window_high == window_low:
-            k[i] = 50.0  # flat window: neutral, not 100
+    if k_period <= 0 or d_period <= 0 or smooth_period <= 0 or n < k_period:
+        return k, d
+    rmax, rmin = _rolling_min_max(high, low, k_period)
+    for i in range(k_period - 1, n):
+        if np.isnan(rmax[i]) or np.isnan(close[i]):
+            continue
+        if rmax[i] == rmin[i]:
+            k[i] = 50.0
         else:
-            k[i] = 100.0 * (close[i] - window_low) / (window_high - window_low)
-
-    # D averages only valid K (warmup zeros used to drag it down)
-    for i in prange(k_period + d_period - 2, n):
-        d[i] = np.mean(k[i - d_period + 1:i + 1])
-    
+            k[i] = 100.0 * (close[i] - rmin[i]) / (rmax[i] - rmin[i])
+    if smooth_period > 1:
+        _ks = np.full(n, np.nan, dtype=np.float64)
+        _run = 0.0; _bad = 0
+        for i in range(n):
+            if np.isnan(k[i]):
+                _bad += 1
+            else:
+                _run += k[i]
+            _out = i - smooth_period
+            if _out >= 0:
+                if np.isnan(k[_out]):
+                    _bad -= 1
+                else:
+                    _run -= k[_out]
+            if i >= smooth_period - 1 and _bad == 0:
+                _ks[i] = _run / smooth_period
+        k = _ks
+    pref = np.zeros(n + 1, dtype=np.float64)
+    pref_nan = np.zeros(n + 1, dtype=np.int64)
+    for i in range(n):
+        if np.isnan(k[i]):
+            pref[i + 1] = pref[i]; pref_nan[i + 1] = pref_nan[i] + 1
+        else:
+            pref[i + 1] = pref[i] + k[i]; pref_nan[i + 1] = pref_nan[i]
+    for i in range(k_period + d_period - 2, n):
+        lo = i - d_period + 1
+        if pref_nan[i + 1] - pref_nan[lo] == 0:
+            d[i] = (pref[i + 1] - pref[lo]) / d_period
     return k, d
 
-@njit(cache=True, parallel=True)
+@njit(cache=True)
 def calculate_williams_r_jit(high: 'np.ndarray', low: 'np.ndarray', close: 'np.ndarray', period: int = 14) -> 'np.ndarray':
-    """
-    计算威廉指标（JIT优化版 - 并行化窗口计算）
-    Args:
-        high: 最高价数组
-        low: 最低价数组
-        close: 收盘价数组
-        period: 计算周期
-
-    Returns:
-        Williams %R数组
-    """
+    """Williams %R:单调队列O(n);平窗中性-50。"""
     n = len(close)
     williams_r = np.full(n, np.nan, dtype=np.float64)
-    
-    for i in prange(period - 1, n):
-        window_high = np.max(high[i - period + 1:i + 1])
-        window_low = np.min(low[i - period + 1:i + 1])
-        
-        if window_high == window_low:
-            williams_r[i] = -50.0  # flat window: neutral
+    if period <= 0 or n < period:
+        return williams_r
+    rmax, rmin = _rolling_min_max(high, low, period)
+    for i in range(period - 1, n):
+        if np.isnan(rmax[i]) or np.isnan(close[i]):
+            continue
+        if rmax[i] == rmin[i]:
+            williams_r[i] = -50.0
         else:
-            williams_r[i] = -100.0 * (window_high - close[i]) / (window_high - window_low)
-    
+            williams_r[i] = -100.0 * (rmax[i] - close[i]) / (rmax[i] - rmin[i])
     return williams_r
 
 @njit(cache=True)

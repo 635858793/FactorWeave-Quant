@@ -497,6 +497,7 @@ class DataService(BaseService):
             _d = response.data if response else None
             _cacheable = (response and response.error is None and _d is not None
                           and not (hasattr(_d, 'empty') and _d.empty)
+                          and not (isinstance(_d, (list, dict, tuple, set)) and len(_d) == 0)
                           and not (response.metadata or {}).get('degraded') and not (response.metadata or {}).get('stale'))
             if _cacheable and self._config["enable_cache"]:
                 self._update_cache(request, response)
@@ -521,7 +522,11 @@ class DataService(BaseService):
             with self._request_lock:
                 if request.request_id in self._pending_requests:
                     del self._pending_requests[request.request_id]
-                self._completed_requests[request.request_id] = response
+                import copy as _cp
+                _summary = _cp.copy(response); _summary.data = None
+                self._completed_requests[request.request_id] = _summary
+                while len(self._completed_requests) > 1000:
+                    self._completed_requests.pop(next(iter(self._completed_requests)))
 
             return response
 
@@ -537,6 +542,8 @@ class DataService(BaseService):
                 if request.request_id in self._pending_requests:
                     del self._pending_requests[request.request_id]
                 self._completed_requests[request.request_id] = error_response
+                while len(self._completed_requests) > 1000:
+                    self._completed_requests.pop(next(iter(self._completed_requests)))
 
             logger.error(f"Failed to get data for request {request.request_id}: {e}")
             return error_response
@@ -560,7 +567,7 @@ class DataService(BaseService):
                         quality=quality,
                         cached=True,
                         timestamp=timestamp,
-                        metadata=(self._cache_metadata.get(cache_key, {}).get('meta', {}) if isinstance(self._cache_metadata.get(cache_key), dict) and 'meta' in self._cache_metadata.get(cache_key, {}) else {})
+                        metadata=__import__('copy').deepcopy(self._cache_metadata.get(cache_key, {}).get('meta', {}) if isinstance(self._cache_metadata.get(cache_key), dict) and 'meta' in self._cache_metadata.get(cache_key, {}) else {})
                     )
 
             return None
@@ -703,7 +710,7 @@ class DataService(BaseService):
             if not self._unified_cache.set(cache_key, cache_entry, ttl=ttl, namespace=self._cache_namespace):
                 logger.error(f"缓存写入失败,不登记: {cache_key}")
                 return
-            self._cache_metadata[cache_key] = {'meta': response.metadata.copy(), 'ts': datetime.now()}
+            self._cache_metadata[cache_key] = {'meta': __import__('copy').deepcopy(response.metadata or {}), 'ts': datetime.now()}
 
         except Exception as e:
             logger.error(f"Error updating cache: {e}")
@@ -715,8 +722,8 @@ class DataService(BaseService):
             str(request.data_type.value if hasattr(request.data_type, 'value') else request.data_type),
             request.symbol,
             request.frequency,
-            str(request.start_date.date() if request.start_date else ""),
-            str(request.end_date.date() if request.end_date else "")
+            request.start_date.isoformat() if request.start_date else "",
+            request.end_date.isoformat() if request.end_date else ""
         ]
 
         if request.parameters:

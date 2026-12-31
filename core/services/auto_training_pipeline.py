@@ -69,6 +69,14 @@ class AutoTrainingConfig:
     enable_rollback: bool = True
     rollback_window: int = 3  # 版本数
 
+    def __post_init__(self):
+        # 迭代121: 部署/pickle/调度开关 "false" 不得真值启用
+        from core.bool_parsing import strict_bool
+        for _f in ('auto_deploy', 'allow_unsafe_pickle_deploy',
+                   'allow_cross_sectional_deploy', 'schedule_enabled'):
+            setattr(self, _f, strict_bool(getattr(self, _f), default=False))
+        self.enable_rollback = strict_bool(self.enable_rollback, default=True)
+
 
 @dataclass
 class AutoTrainingResult:
@@ -370,7 +378,7 @@ class AutoTrainingPipeline:
         )
         
         # 训练模型
-        selector.train_model(X, y)
+        await asyncio.to_thread(selector.train_model, X, y)  # 迭代129: 不阻塞事件循环
         
         # 评估模型
         metrics = {}
@@ -382,7 +390,7 @@ class AutoTrainingPipeline:
             
             splits = self._temporal_cv_splits(dataset)
             if splits:
-                cv_scores = cross_val_score(selector.model, X, y, cv=splits, scoring='accuracy')
+                cv_scores = await asyncio.to_thread(cross_val_score, selector.model, X, y, cv=splits, scoring='accuracy')
                 metrics['cv_basis'] = 'temporal_date_purged'
                 metrics['cv_accuracy'] = float(cv_scores.mean())
                 metrics['cv_accuracy_std'] = float(cv_scores.std())
@@ -574,9 +582,10 @@ class AutoTrainingPipeline:
                 'metadata': metadata
             }
         
-        # 回滚旧版本（如果启用）
-        if config.enable_rollback:
-            await self._cleanup_old_models(config.rollback_window)
+        # 迭代121: 版本保留硬顶与回滚开关解耦,关回滚不无界增长
+        _keep = max(1, int(getattr(config, 'rollback_window', 3) or 3)) \
+            if config.enable_rollback else 10
+        await self._cleanup_old_models(_keep)
         
         logger.info(f"模型已部署: {model_path}")
         
@@ -644,7 +653,7 @@ class AutoTrainingPipeline:
         with self._history_lock:
             if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
                 return []
-            import copy as _c; return _c.deepcopy(self._training_history[-limit:])
+            import copy as _c; return _c.deepcopy(self._training_history[-limit:] if isinstance(limit,int) and not isinstance(limit,bool) and limit>0 else [])
     
     def get_model_versions(self) -> Dict[str, Dict[str, Any]]:
         """获取所有模型版本"""

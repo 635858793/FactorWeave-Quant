@@ -44,12 +44,11 @@ def infer_market(code: str) -> Optional[str]:
     for suf, mkt in ((".SH", "SH"), (".SZ", "SZ"), (".BJ", "BJ")):
         if raw.endswith(suf):
             raw = raw[: -len(suf)]
-            digits = "".join(ch for ch in raw if ch.isdigit())
-            return mkt if len(digits) == 6 else None
+            return mkt if len(raw) == 6 and raw.isdigit() else None
     for pre, mkt in (("SH", "SH"), ("SZ", "SZ"), ("BJ", "BJ")):
         if raw.startswith(pre):
-            digits = "".join(ch for ch in raw[2:] if ch.isdigit())
-            return mkt if len(digits) == 6 else None
+            rest = raw[2:]
+            return mkt if len(rest) == 6 and rest.isdigit() else None
     digits = "".join(ch for ch in raw if ch.isdigit())
     if len(digits) != 6 or digits != raw:
         return None
@@ -80,7 +79,11 @@ def parse_is_st(value) -> bool:
     text = str(value).strip().lower()
     if text in ("", "0", "0.0", "false", "no", "n", "nan", "none", "否"):
         return False
-    return text in ("1", "true", "yes", "y", "是") or "st" in text
+    if text in ("1", "true", "yes", "y", "是"):
+        return True
+    # ST 标记须在词首(*ST康美/ST股),子串命中(BEST)不算
+    import re as _re
+    return bool(_re.match(r"\*?st(?![a-z])", text)) or "st股" in text
 
 
 

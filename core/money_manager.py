@@ -95,9 +95,15 @@ class EnhancedMoneyManager(MoneyManagerStrategy):
             return isinstance(v,(int,float)) and not isinstance(v,bool) and _m.isfinite(v)
         if peak_equity is not None and _fin(peak_equity) and peak_equity > 0:
             self.peak_equity = max(float(peak_equity), self.peak_equity)
+        _bad = False
         if equity is not None and not _fin(equity):
             equity = None
             self._state_unknown = True
+            _bad = True
+        if equity is not None and equity <= 0:
+            # 权益非正=已爆仓/状态异常,不得按满格风险预算给新仓
+            self._state_unknown = True
+            _bad = True
         if equity is not None and equity > 0:
             equity = float(equity)
             self.peak_equity = max(self.peak_equity, equity)
@@ -124,6 +130,7 @@ class EnhancedMoneyManager(MoneyManagerStrategy):
                     mv = float(pos or 0)
                 if not _m.isfinite(mv):
                     self._state_unknown = True
+                    _bad = True
                     mv = 0.0
                 if mv != 0:
                     self.positions[code] = mv
@@ -137,6 +144,11 @@ class EnhancedMoneyManager(MoneyManagerStrategy):
                 self.risk_budget_used = max(0.0, float(risk_budget_used))
             else:
                 self._state_unknown = True
+                _bad = True
+        # 恢复路径:一次完整合法全量状态(正权益+持仓+预算均有限)清未知位,
+        # 否则 fail-closed 变永久假死
+        if not _bad and equity is not None and equity > 0 and positions is not None:
+            self._state_unknown = False
         return {
             'peak_equity': self.peak_equity,
             'current_drawdown': self.current_drawdown,
@@ -190,13 +202,17 @@ class EnhancedMoneyManager(MoneyManagerStrategy):
                 return 0
             _max_pos = min(max(float(_max_pos), 0.0), 1.0)
             _rpt = self.get_param("risk_per_trade")
-            if isinstance(_rpt,bool) or not isinstance(_rpt,(int,float)) or not _m.isfinite(_rpt) or _rpt <= 0:
+            if isinstance(_rpt,bool) or not isinstance(_rpt,(int,float)) or not _m.isfinite(_rpt) or not (0 < _rpt <= 1):
                 return 0
             float_size = min(float_size,
                              available_cash * _max_pos / current_price)
 
             # 3. 获取最小交易单位（支持不同市场：A股100、科创板200、美股1等）
+            # 负/分数单位会向上取整突破现金上限或返回 float 股数,非法返0
             min_trade_unit = self.get_param("min_trade_unit", 100)
+            if isinstance(min_trade_unit,bool) or not isinstance(min_trade_unit,int) or min_trade_unit <= 0:
+                self.last_position_size_error = f'min_trade_unit非法: {min_trade_unit!r}'
+                return 0
 
             # 4. 按最小交易单位取整，不足1手则不交易
             if float_size < min_trade_unit:

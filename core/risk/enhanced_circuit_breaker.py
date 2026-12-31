@@ -10,6 +10,7 @@
 """
 
 import time
+import math
 import threading
 from datetime import datetime, timedelta
 from typing import Dict, List, Any, Optional, Callable, Union
@@ -160,6 +161,9 @@ class EnhancedCircuitBreaker:
         self.half_open_calls = 0
         self.consecutive_successes = 0
         self.consecutive_failures = 0
+        self._generation = 0  # 世代:状态迁移/reset递增,陈旧在途完成不驱动新世代
+        self._half_open_reserved = 0
+        self._anon_tokens = []  # can_execute公开预留队列(世代),record只消费自己的
         
         # 指标和历史
         self.metrics = CircuitBreakerMetrics()
@@ -170,12 +174,12 @@ class EnhancedCircuitBreaker:
         self._cooldown_override: Optional[float] = None
         # 计数窗口结果 (success, slow)，window_max_calls>0 时启用
         self._recent_results: deque = deque(
-            maxlen=self.config.window_max_calls if self.config.window_max_calls > 0 else None)
+            maxlen=self.config.window_max_calls if self.config.window_max_calls > 0 else 1000)
 
         # 时间窗口统计
-        self.window_calls: deque = deque()
-        self.window_failures: deque = deque()
-        self.window_slow_calls: deque = deque()
+        self.window_calls: deque = deque(maxlen=10000)
+        self.window_failures: deque = deque(maxlen=10000)
+        self.window_slow_calls: deque = deque(maxlen=10000)
         
         # 降级管理
         self.current_degradation_level = DegradationLevel.NONE
@@ -203,8 +207,11 @@ class EnhancedCircuitBreaker:
                 raise CircuitBreakerOpenException(
                     f"熔断器 {self.name} 处于打开状态，降级级别: {self.current_degradation_level.name}"
                 )
-            if self.state == CircuitState.HALF_OPEN:
+            _gen = self._generation
+            _reserved = self.state == CircuitState.HALF_OPEN
+            if _reserved:
                 self.half_open_calls += 1
+                self._half_open_reserved = getattr(self,'_half_open_reserved',0)+1
         start_time = time.time()
         call_record = {"timestamp": datetime.now(), "start_time": start_time}
         try:
@@ -212,14 +219,14 @@ class EnhancedCircuitBreaker:
         except Exception as e:
             try:
                 with self._lock:
-                    self._record_failure(e, time.time() - start_time, call_record)
+                    self._record_failure(e, time.time() - start_time, call_record, _reserved=_reserved, _generation=_gen)
             except Exception as _rec_exc:
                 self.last_record_error = str(_rec_exc)
                 logger.error(f"熔断失败记录异常(不掩盖原异常): {_rec_exc}")
             raise
         try:
             with self._lock:
-                self._record_success(time.time() - start_time, call_record, _reserved=True)
+                self._record_success(time.time() - start_time, call_record, _reserved=_reserved, _generation=_gen)
         except Exception as _rec_exc:
             # 业务已成功,记录异常不翻转成败防重试双执行
             self.last_record_error = str(_rec_exc)
@@ -233,8 +240,11 @@ class EnhancedCircuitBreaker:
                 if not self._can_proceed():
                     self._handle_circuit_open()
                     raise CircuitBreakerOpenException(f"熔断器 {self.name} 处于打开状态")
-                if self.state == CircuitState.HALF_OPEN:
+                _gen = self._generation
+                _reserved = self.state == CircuitState.HALF_OPEN
+                if _reserved:
                     self.half_open_calls += 1
+                    self._half_open_reserved = getattr(self,'_half_open_reserved',0)+1
             start_time = time.time()
             call_record = {"timestamp": datetime.now(), "start_time": start_time}
             try:
@@ -242,14 +252,14 @@ class EnhancedCircuitBreaker:
             except Exception as e:
                 try:
                     with self._lock:
-                        self._record_failure(e, time.time() - start_time, call_record)
+                        self._record_failure(e, time.time() - start_time, call_record, _reserved=_reserved, _generation=_gen)
                 except Exception as _rec_exc:
                     self.last_record_error = str(_rec_exc)
                     logger.error(f"熔断失败记录异常(不掩盖原异常): {_rec_exc}")
                 raise
             try:
                 with self._lock:
-                    self._record_success(time.time() - start_time, call_record, _reserved=True)
+                    self._record_success(time.time() - start_time, call_record, _reserved=_reserved, _generation=_gen)
             except Exception as _rec_exc:
                 self.last_record_error = str(_rec_exc)
                 logger.error(f"熔断成功记录异常(业务已成功不翻转): {_rec_exc}")
@@ -270,20 +280,34 @@ class EnhancedCircuitBreaker:
                 return True
             return False
         elif self.state == CircuitState.HALF_OPEN:
-            # 半开状态下限制调用数
-            return self.half_open_calls < self.config.half_open_max_calls
+            if self.half_open_calls < self.config.half_open_max_calls:
+                return True
+            # 名额耗尽且无在途预留:冷却后再试探,不永久卡死
+            if getattr(self, '_half_open_reserved', 0) <= 0 and self.last_failure_time and \
+                    current_time - self.last_failure_time >= timedelta(
+                        seconds=self._cooldown_override if self._cooldown_override is not None else self.adaptive_timeout):
+                self.half_open_calls = 0
+                self.last_failure_time = current_time
+                return True
+            return False
         
         return False
     
-    def _record_success(self, response_time: float, call_record: Dict, _reserved: bool = False) -> None:
+    def _record_success(self, response_time: float, call_record: Dict, _reserved: bool = False, _generation=None) -> None:
         """记录成功调用"""
+        if isinstance(response_time,bool) or not isinstance(response_time,(int,float)) or not math.isfinite(response_time) or response_time<0:
+            response_time = 0.0
+        _stale = _generation is not None and _generation != self._generation
+        if _reserved and not _stale:
+            self._half_open_reserved = max(0, getattr(self,'_half_open_reserved',0)-1)
         current_time = datetime.now()
         
         # 更新基本指标
         self.metrics.total_calls += 1
         self.metrics.successful_calls += 1
-        self.consecutive_successes += 1
-        self.consecutive_failures = 0
+        if not _stale:
+            self.consecutive_successes += 1
+            self.consecutive_failures = 0
         
         # 更新响应时间
         self._update_average_response_time(response_time)
@@ -304,11 +328,12 @@ class EnhancedCircuitBreaker:
         
         self._recent_results.append((True, response_time > self.config.slow_call_threshold))
 
+        if _stale:
+            self._cleanup_window_data(); self._update_rates(); return
         # 状态转换逻辑（call() 路径已在预留时计数，公开 record_success 路径在此计数）
         if self.state == CircuitState.HALF_OPEN:
-            if not _reserved:
-                self.half_open_calls += 1
-            if self.consecutive_successes >= self.config.success_threshold:
+            # 无预留的公开record不得推进半开恢复(防偷名额/假探针关断)
+            if _reserved and self.consecutive_successes >= self.config.success_threshold:
                 self._transition_to_closed()
         
         # 清理窗口数据
@@ -323,7 +348,12 @@ class EnhancedCircuitBreaker:
         if self.config.enable_adaptive_threshold:
             self._adapt_thresholds()
     
-    def _record_failure(self, exception: Exception, response_time: float, call_record: Dict) -> None:
+    def _record_failure(self, exception: Exception, response_time: float, call_record: Dict, _reserved: bool = False, _generation=None) -> None:
+        if isinstance(response_time,bool) or not isinstance(response_time,(int,float)) or not math.isfinite(response_time) or response_time<0:
+            response_time = 0.0
+        _stale = _generation is not None and _generation != self._generation
+        if _reserved and not _stale:
+            self._half_open_reserved = max(0, getattr(self,'_half_open_reserved',0)-1)
         """记录失败调用"""
         current_time = datetime.now()
         
@@ -347,9 +377,10 @@ class EnhancedCircuitBreaker:
         self.metrics.total_calls += 1
         self.metrics.failed_calls += 1
         self.metrics.failure_by_type[failure_type] += 1
-        self.consecutive_failures += 1
-        self.consecutive_successes = 0
-        self.last_failure_time = current_time
+        if not _stale:
+            self.consecutive_failures += 1
+            self.consecutive_successes = 0
+            self.last_failure_time = current_time
         
         # 添加到历史记录
         self.failure_history.append(failure_record)
@@ -373,6 +404,8 @@ class EnhancedCircuitBreaker:
         # 更新速率统计
         self._update_rates()
 
+        if _stale:
+            self._trigger_failure_callbacks(failure_record); return
         # 半开试探失败立即重新熔断
         if self.state == CircuitState.HALF_OPEN:
             self._transition_to_open(f"半开试探失败: {failure_type.value}")
@@ -470,6 +503,8 @@ class EnhancedCircuitBreaker:
         if self.state != CircuitState.OPEN:
             previous_state = self.state
             self.state = CircuitState.OPEN
+            self._generation += 1
+            self._half_open_reserved = 0
             self.half_open_calls = 0
             self.metrics.state_changes += 1
             self.metrics.last_state_change = datetime.now()
@@ -485,6 +520,8 @@ class EnhancedCircuitBreaker:
         if self.state != CircuitState.HALF_OPEN:
             previous_state = self.state
             self.state = CircuitState.HALF_OPEN
+            self._generation += 1
+            self._half_open_reserved = 0
             self.half_open_calls = 0
             self.consecutive_successes = 0
             self.metrics.state_changes += 1
@@ -501,6 +538,8 @@ class EnhancedCircuitBreaker:
         if self.state != CircuitState.CLOSED:
             previous_state = self.state
             self.state = CircuitState.CLOSED
+            self._generation += 1
+            self._half_open_reserved = 0
             self.half_open_calls = 0
             self.consecutive_failures = 0
             self._cooldown_override = None
@@ -588,7 +627,11 @@ class EnhancedCircuitBreaker:
             self.metrics.current_slow_call_rate = 0.0
     
     def _update_average_response_time(self, response_time: float) -> None:
-        """更新平均响应时间"""
+        """更新平均响应时间;非有限/负/bool不进EMA毒化均值"""
+        import math as _m
+        if isinstance(response_time, bool) or not isinstance(response_time, (int, float)) \
+                or not _m.isfinite(response_time) or response_time < 0:
+            return
         if self.metrics.total_calls == 1:
             self.metrics.average_response_time = response_time
         else:
@@ -653,11 +696,11 @@ class EnhancedCircuitBreaker:
     # 公共接口方法
     def add_state_change_callback(self, callback: Callable) -> None:
         """添加状态变更回调"""
-        self.state_change_callbacks.append(callback)
+        if callback not in self.state_change_callbacks and len(self.state_change_callbacks)<128: self.state_change_callbacks.append(callback)
     
     def add_failure_callback(self, callback: Callable) -> None:
         """添加故障回调"""
-        self.failure_callbacks.append(callback)
+        if callback not in self.failure_callbacks and len(self.failure_callbacks)<128: self.failure_callbacks.append(callback)
     
     def register_degradation_handler(self, level: DegradationLevel, handler: Callable) -> None:
         """注册降级处理器"""
@@ -666,14 +709,30 @@ class EnhancedCircuitBreaker:
     
     def force_open(self, reason: str = "手动打开", cooldown_seconds: Optional[float] = None) -> None:
         """强制打开熔断器（确定性故障即时熔断，可指定冷却时长）"""
+        if cooldown_seconds is not None:
+            import math as _m
+            if isinstance(cooldown_seconds,bool) or not _m.isfinite(float(cooldown_seconds)) or float(cooldown_seconds) < 0:
+                raise ValueError(f"cooldown非法: {cooldown_seconds!r}")
         with self._lock:
+            self._generation += 1
+            self._anon_tokens=[]
             self.last_failure_time = datetime.now()
             if cooldown_seconds is not None:
-                import math as _m
-                if isinstance(cooldown_seconds,bool) or not _m.isfinite(float(cooldown_seconds)) or float(cooldown_seconds) < 0:
-                    raise ValueError(f"cooldown非法: {cooldown_seconds!r}")
                 self._cooldown_override = float(cooldown_seconds)
             self._transition_to_open(reason)
+
+    def peek_can_execute(self) -> bool:
+        """纯查询:不迁移状态/不重置计数/不预留名额"""
+        with self._lock:
+            if self.state == CircuitState.CLOSED:
+                return True
+            if self.state == CircuitState.OPEN:
+                return bool(self.last_failure_time and datetime.now() - self.last_failure_time >= timedelta(seconds=self._cooldown_override if self._cooldown_override is not None else self.adaptive_timeout))
+            if self.state == CircuitState.HALF_OPEN:
+                if self.half_open_calls < self.config.half_open_max_calls:
+                    return True
+                return bool(getattr(self,'_half_open_reserved',0) <= 0 and self.last_failure_time and datetime.now() - self.last_failure_time >= timedelta(seconds=self._cooldown_override if self._cooldown_override is not None else self.adaptive_timeout))
+            return False
 
     def can_execute(self) -> bool:
         """是否放行;HALF_OPEN原子预留名额,并发询问不超半开限额"""
@@ -683,15 +742,31 @@ class EnhancedCircuitBreaker:
             if self.state == CircuitState.HALF_OPEN:
                 self.half_open_calls += 1
                 self._half_open_reserved = getattr(self, '_half_open_reserved', 0) + 1
+                if not hasattr(self,'_anon_tokens'): self._anon_tokens=[]
+                self._anon_tokens.append(self._generation)
             return True
+
+    def release_reservation(self) -> None:
+        """未真正执行的预留(限流拒绝等)归还名额,不泄漏半开探针。"""
+        with self._lock:
+            toks=getattr(self,'_anon_tokens',[])
+            if toks:
+                toks.pop(0)
+                self._half_open_reserved=max(0,getattr(self,'_half_open_reserved',0)-1)
+                self.half_open_calls=max(0,self.half_open_calls-1)
+
+    def _pop_anon_token(self):
+        toks=getattr(self,'_anon_tokens',[])
+        if not toks: return None
+        gen=toks.pop(0)
+        return gen
 
     def record_success(self, response_time: float = 0.0) -> None:
         """记录一次成功（路由层等外部计数路径使用）"""
         with self._lock:
-            _res = getattr(self, '_half_open_reserved', 0)
-            if _res > 0:
-                self._half_open_reserved = _res - 1
-                self._record_success(response_time, {"timestamp": datetime.now()}, _reserved=True)
+            _gen = self._pop_anon_token()
+            if _gen is not None:
+                self._record_success(response_time, {"timestamp": datetime.now()}, _reserved=True, _generation=_gen)
             else:
                 self._record_success(response_time, {"timestamp": datetime.now()})
 
@@ -700,10 +775,15 @@ class EnhancedCircuitBreaker:
         exc = error if isinstance(error, BaseException) else RuntimeError(str(error)) if error else RuntimeError("unknown failure")
         failure_type = self.classify_failure(error if error is not None else exc)
         with self._lock:
-            _res = getattr(self, '_half_open_reserved', 0)
-            if _res > 0:
-                self._half_open_reserved = _res - 1
-            self._record_failure(exc, response_time, {"timestamp": datetime.now()})
+            _gen = self._pop_anon_token()
+            if _gen is not None:
+                self._record_failure(exc, response_time, {"timestamp": datetime.now()}, _reserved=True, _generation=_gen)
+            else:
+                # 无预留失败:HALF_OPEN下不得驱动重新熔断(防旧结果偷名额)
+                if self.state == CircuitState.HALF_OPEN:
+                    self._record_failure(exc, response_time, {"timestamp": datetime.now()}, _generation=-1)
+                else:
+                    self._record_failure(exc, response_time, {"timestamp": datetime.now()})
             if (failure_type == FailureType.RATE_LIMIT
                     and self.config.rate_limit_cooldown_seconds is not None
                     and self.state == CircuitState.OPEN):
@@ -713,11 +793,16 @@ class EnhancedCircuitBreaker:
     def force_close(self, reason: str = "手动关闭") -> None:
         """强制关闭熔断器"""
         with self._lock:
+            self._generation += 1
+            self._anon_tokens=[]
             self._transition_to_closed()
     
     def reset(self) -> None:
         """重置熔断器"""
         with self._lock:
+            self._generation += 1
+            self._anon_tokens=[]
+            self._half_open_reserved=0
             self.state = CircuitState.CLOSED
             self.metrics = CircuitBreakerMetrics()
             self.failure_history.clear()
@@ -752,6 +837,11 @@ class EnhancedCircuitBreaker:
     
     def get_health_report(self) -> Dict[str, Any]:
         """获取健康报告"""
+        with self._lock:
+            if self.state == CircuitState.OPEN:
+                self._can_proceed()  # 冷却已过迁移半开,不报陈旧OPEN
+            return self._health_report_locked()
+    def _health_report_locked(self) -> Dict[str, Any]:
         return {
             "name": self.name,
             "state": self.state.value,
@@ -805,9 +895,12 @@ class CircuitBreakerManager:
         """获取或创建熔断器"""
         with self._lock:
             if name not in self.circuit_breakers:
+                if len(self.circuit_breakers) >= 4096:
+                    raise ValueError('熔断器登记超4096上限拒绝')
                 self.circuit_breakers[name] = EnhancedCircuitBreaker(name, config)
                 self.logger.info(f"创建新熔断器: {name}")
-            
+            elif config is not None and config != self.circuit_breakers[name].config:
+                raise ValueError(f'熔断器 {name} 已存在且配置不一致,拒绝静默忽略新配置')
             return self.circuit_breakers[name]
     
     def get_circuit_breaker(self, name: str) -> Optional[EnhancedCircuitBreaker]:
@@ -816,8 +909,10 @@ class CircuitBreakerManager:
     
     def get_all_health_reports(self) -> Dict[str, Dict[str, Any]]:
         """获取所有熔断器的健康报告"""
+        with self._lock:
+            _items = list(self.circuit_breakers.items())
         reports = {}
-        for name, breaker in self.circuit_breakers.items():
+        for name, breaker in _items:
             reports[name] = breaker.get_health_report()
         return reports
     
@@ -831,13 +926,16 @@ class CircuitBreakerManager:
 
 # 全局熔断器管理器实例
 _circuit_breaker_manager: Optional[CircuitBreakerManager] = None
+_manager_lock = threading.Lock()
 
 
 def get_circuit_breaker_manager() -> CircuitBreakerManager:
     """获取全局熔断器管理器"""
     global _circuit_breaker_manager
     if _circuit_breaker_manager is None:
-        _circuit_breaker_manager = CircuitBreakerManager()
+        with _manager_lock:
+            if _circuit_breaker_manager is None:
+                _circuit_breaker_manager = CircuitBreakerManager()
     return _circuit_breaker_manager
 
 

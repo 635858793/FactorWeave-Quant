@@ -53,6 +53,7 @@ class PluginReloadInfo:
     dependencies: List[str] = field(default_factory=list)
     instance: Any = None
     plugin_class: Any = None
+    loaded_source: Any = field(default=None, repr=False)  # 加载时源码快照,回滚真旧版
 
 
 class PluginHotReloader:
@@ -60,7 +61,8 @@ class PluginHotReloader:
     
     def __init__(self, backup_dir=None):
         self._plugins: Dict[str, PluginReloadInfo] = {}
-        self._reload_history: List[ReloadResult] = []
+        from collections import deque as _dq
+        self._reload_history = _dq(maxlen=1000)
         self._reload_listeners: List[Callable[[ReloadResult], None]] = []
         self._lock = threading.RLock()
         self._status = ReloadStatus.IDLE
@@ -82,7 +84,8 @@ class PluginHotReloader:
         import re as _re
         n=_re.sub(r'[^A-Za-z0-9_.-]','_',str(name))
         if not n or n in ('.','..'): raise ValueError('非法插件名')
-        return n
+        import hashlib as _h
+        return f"{n}__{_h.md5(str(name).encode(),usedforsecurity=False).hexdigest()[:8]}"
     def register_plugin(self, plugin_name: str, module_path: str, 
                      class_name: str, version: str = "1.0.0",
                      dependencies: List[str] = None):
@@ -96,8 +99,15 @@ class PluginHotReloader:
             dependencies: 依赖列表
         """
         with self._lock:
+            if plugin_name in self._plugins:
+                raise ValueError(f"插件已注册拒绝覆盖: {plugin_name}")
+            if len(self._plugins) >= 4096:
+                raise ValueError('插件登记超4096上限拒绝')
+            if dependencies is not None and (isinstance(dependencies,(str,bytes)) or not isinstance(dependencies,(list,tuple)) or len(dependencies)>64 or any(not isinstance(d,str) or not d or d==plugin_name for d in dependencies) or len(set(dependencies))!=len(dependencies)):
+                raise ValueError('dependencies须<=64不重复非自依赖字符串列表')
             file_path = self._resolve_file(module_path)
             file_hash = self._calculate_file_hash(file_path) if file_path.exists() else None
+            _src = file_path.read_bytes() if file_path.exists() and file_path.stat().st_size <= 8*1024*1024 else None
             
             info = PluginReloadInfo(
                 plugin_name=plugin_name,
@@ -108,7 +118,7 @@ class PluginHotReloader:
                 reloaded_count=0,
                 is_active=False,
                 file_hash=file_hash,
-                dependencies=dependencies or []
+                dependencies=list(dependencies or []), loaded_source=_src
             )
             self._plugins[plugin_name] = info
             logger.info(f"注册插件: {plugin_name} v{version}"); return True
@@ -121,10 +131,20 @@ class PluginHotReloader:
         """
         with self._lock:
             if plugin_name in self._plugins:
+                self._unload_plugin(plugin_name)
                 del self._plugins[plugin_name]
                 logger.info(f"取消注册插件: {plugin_name}")
+                return True
+            return False
     
     def reload_plugin(self, plugin_name: str, force: bool = False) -> ReloadResult:
+        if not hasattr(self,'_plugin_locks'): self._plugin_locks={}
+        import threading as _th
+        with self._lock:
+            _lk=self._plugin_locks.setdefault(plugin_name,_th.RLock())
+        with _lk:
+            return self._reload_plugin_inner(plugin_name, force=force)
+    def _reload_plugin_inner(self, plugin_name: str, force: bool = False) -> ReloadResult:
         """重载单个插件
         
         Args:
@@ -151,6 +171,7 @@ class PluginHotReloader:
             old_version = info.version
             old_hash = info.file_hash
             
+            force = __import__('core.bool_parsing', fromlist=['strict_bool']).strict_bool(force)
             step1_result = self._check_file_changed(plugin_name)
             if not force and not step1_result:
                 return ReloadResult(
@@ -257,7 +278,18 @@ class PluginHotReloader:
                                     message=f"插件文件不存在，无法备份: {file_path}")
             
             backup_path = self._backup_dir / f"{self._safe_name(plugin_name)}_{datetime.now().strftime('%Y%m%d_%H%M%S_%f')}.py"
-            backup_path.write_text(file_path.read_text(encoding='utf-8'), encoding='utf-8')
+            # 备份已加载版本快照,不是已改坏的当前文件;无快照且文件已变则拒绝假备份
+            if info.loaded_source is not None:
+                backup_path.write_bytes(info.loaded_source)
+            elif self._calculate_file_hash(file_path) == info.file_hash:
+                backup_path.write_bytes(file_path.read_bytes())
+            else:
+                return ReloadResult(plugin_name=plugin_name, status=ReloadStatus.FAILED,
+                                    message='无已加载版本快照且文件已变化,拒绝把新文件冒充备份')
+            _olds = sorted(self._backup_dir.glob(f"{self._safe_name(plugin_name)}_*.py"), key=lambda q: q.stat().st_mtime)
+            for _o in _olds[:-10]:
+                try: _o.unlink()
+                except Exception: pass
             
             logger.debug(f"插件备份成功: {plugin_name} -> {backup_path}")
             
@@ -288,10 +320,14 @@ class PluginHotReloader:
             info = self._plugins[plugin_name]
             module_name = info.module_path.replace('/', '.').replace('\\', '.')
             
-            modules_to_remove = [module_name]
-            for mod_name in list(sys.modules.keys()):
-                if mod_name==module_name or mod_name.startswith(module_name+'.'):
-                    modules_to_remove.append(mod_name)
+            _shared = any(n != plugin_name and i.module_path == info.module_path
+                          for n, i in self._plugins.items())
+            modules_to_remove = [] if _shared else [module_name]
+            if not _shared:
+                for mod_name in list(sys.modules.keys()):
+                    if mod_name==module_name or mod_name.startswith(module_name+'.'):
+                        modules_to_remove.append(mod_name)
+            info.is_active = False; info.instance = None; info.plugin_class = None
             
             for mod_name in modules_to_remove:
                 if mod_name in sys.modules:
@@ -315,17 +351,32 @@ class PluginHotReloader:
     def _load_plugin(self, plugin_name: str) -> ReloadResult:
         try:
             info = self._plugins[plugin_name]
+            _shared=any(n!=plugin_name and i.module_path==info.module_path for n,i in self._plugins.items())
             module = importlib.import_module(info.module_path)
+            if _shared:
+                module = importlib.reload(module)  # 共享模块真重载,旧类不冒充新版
+                for _n,_i in self._plugins.items():
+                    if _n!=plugin_name and _i.module_path==info.module_path and _i.is_active:
+                        _c=getattr(module,_i.class_name,None)
+                        if isinstance(_c,type):
+                            _i.plugin_class=_c
+                            try: _i.instance=_c()
+                            except Exception: _i.is_active=False; _i.instance=None
             plugin_class = getattr(module, info.class_name)
+            info.version=str(getattr(module,'__version__',info.version))
             if not isinstance(plugin_class,type):
                 raise TypeError(f"{info.class_name} 不是类")
             instance = plugin_class()  # 旧版只 import+getattr 就报成功, 实例从未替换
             info.plugin_class=plugin_class; info.instance=instance; info.is_active=True
             fp=self._resolve_file(info.module_path)
-            if fp.exists(): info.file_hash=self._calculate_file_hash(fp)
+            if fp.exists():
+                info.file_hash=self._calculate_file_hash(fp)
+                if fp.stat().st_size <= 8*1024*1024:
+                    info.loaded_source = fp.read_bytes()
             return ReloadResult(plugin_name=plugin_name,status=ReloadStatus.SUCCESS,
                                 message=f"插件 {plugin_name} 加载成功")
         except Exception as e:
+            info.is_active=False; info.instance=None; info.plugin_class=None
             return ReloadResult(plugin_name=plugin_name,status=ReloadStatus.FAILED,
                                 message=f"插件 {plugin_name} 加载失败: {e}",error=e)
 
@@ -338,8 +389,11 @@ class PluginHotReloader:
         Returns:
             str: 文件哈希值
         """
-        content = file_path.read_text(encoding='utf-8')
-        return hashlib.md5(content.encode('utf-8'), usedforsecurity=False).hexdigest()
+        h = hashlib.md5(usedforsecurity=False)
+        with open(file_path, 'rb') as fh:
+            for chunk in iter(lambda: fh.read(65536), b''):
+                h.update(chunk)
+        return h.hexdigest()
     
     def reload_all_plugins(self, force: bool = False) -> List[ReloadResult]:
         """重载所有插件
@@ -351,12 +405,26 @@ class PluginHotReloader:
             List[ReloadResult]: 重载结果列表
         """
         results = []
-        plugin_names = list(self._plugins.keys())
-        
+        # 依赖拓扑:依赖先行,依赖失败则依赖方跳过标失败
+        _names=list(self._plugins.keys()); _order=[]; _seen=set(); _temp=set()
+        def _visit(n):
+            if n in _seen: return True
+            if n in _temp: return False
+            _temp.add(n)
+            for d in self._plugins[n].dependencies:
+                if d in self._plugins and not _visit(d): return False
+            _temp.discard(n); _seen.add(n); _order.append(n); return True
+        _ok=all(_visit(n) for n in _names)
+        plugin_names=_order if _ok else _names
         logger.info(f"开始重载所有插件: {len(plugin_names)} 个")
-        
+        _failed=set()
         for plugin_name in plugin_names:
-            result = self.reload_plugin(plugin_name, force=force)
+            _bad=[d for d in self._plugins[plugin_name].dependencies if d in _failed or d not in self._plugins]
+            if _bad:
+                result=ReloadResult(plugin_name=plugin_name,status=ReloadStatus.FAILED,message=f"依赖未就绪跳过: {_bad}")
+            else:
+                result = self.reload_plugin(plugin_name, force=force)
+            if result.status!=ReloadStatus.SUCCESS: _failed.add(plugin_name)
             results.append(result)
         
         success_count = sum(1 for r in results if r.status == ReloadStatus.SUCCESS)
@@ -397,6 +465,10 @@ class PluginHotReloader:
             listener: 重载监听器函数
         """
         with self._lock:
+            if listener in self._reload_listeners:
+                return
+            if len(self._reload_listeners) >= 256:
+                raise ValueError('重载监听器超256上限拒绝')
             self._reload_listeners.append(listener)
             logger.debug(f"添加重载监听器: {listener.__name__}")
     
@@ -417,9 +489,9 @@ class PluginHotReloader:
         Args:
             result: 重载结果
         """
-        for listener in self._reload_listeners:
+        for listener in list(self._reload_listeners):
             try:
-                listener(result)
+                listener(__import__('copy').deepcopy(result))
             except Exception as e:
                 logger.error(f"重载监听器执行失败: {str(e)}")
     
@@ -432,7 +504,15 @@ class PluginHotReloader:
         Returns:
             Optional[PluginReloadInfo]: 插件重载信息，如果不存在则返回None
         """
-        return self._plugins.get(plugin_name)
+        with self._lock:
+            _info = self._plugins.get(plugin_name)
+            if _info is None:
+                return None
+            import copy as _copy
+            _out = _copy.copy(_info)
+            _out.dependencies = list(_info.dependencies)
+            _out.loaded_source = None; _out.instance=None; _out.plugin_class=None
+            return _out
     
     def get_all_plugins(self) -> List[str]:
         """获取所有注册的插件名称"""
@@ -447,7 +527,7 @@ class PluginHotReloader:
         Returns:
             List[ReloadResult]: 重载历史记录
         """
-        return (__import__('copy').deepcopy(self._reload_history[-limit:])
+        return (__import__('copy').deepcopy(self._reload_history[-limit:] if isinstance(limit,int) and not isinstance(limit,bool) and limit>0 else [])
                 if isinstance(limit, int) and not isinstance(limit, bool)
                 and limit > 0 else [])
     
@@ -541,8 +621,11 @@ class PluginHotReloader:
             )
 
 
+_reloader_lock = threading.Lock()
 def get_plugin_hot_reloader() -> PluginHotReloader:
     """获取插件热重载器单例"""
     if not hasattr(get_plugin_hot_reloader, '_instance'):
-        get_plugin_hot_reloader._instance = PluginHotReloader()
+        with _reloader_lock:
+            if not hasattr(get_plugin_hot_reloader, '_instance'):
+                get_plugin_hot_reloader._instance = PluginHotReloader()
     return get_plugin_hot_reloader._instance

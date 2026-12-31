@@ -231,6 +231,7 @@ class AutoMLOptimizer:
         logger.info(f"开始{self.algorithm}超参数优化，方法: {self.method.value}, 迭代次数: {self.n_iter}")
         
         self.trials = []
+        self.best_params = {}  # 二次优化不残留上一轮参数配本轮失败分数
         self.best_score = -float('inf') if self.objective == ObjectiveType.MAXIMIZE else float('inf')
 
         if self.method == OptimizationMethod.BAYESIAN:
@@ -473,10 +474,11 @@ class AutoMLOptimizer:
     @classmethod
     def get_algorithm_params(cls, algorithm: str) -> Dict[str, ParameterSpace]:
         """获取指定算法的参数空间"""
-        return cls.SUPPORTED_ALGORITHMS.get(algorithm, {})
+        import copy as _c; return _c.deepcopy(cls.SUPPORTED_ALGORITHMS.get(algorithm, {}))
     
     @classmethod
     def register_algorithm(cls, name: str, param_space: Dict[str, ParameterSpace]):
         """注册新算法"""
-        cls.SUPPORTED_ALGORITHMS[name] = param_space
+        if name not in cls.SUPPORTED_ALGORITHMS and len(cls.SUPPORTED_ALGORITHMS)>=256: raise ValueError('算法表容量耗尽')
+        import copy as _c; cls.SUPPORTED_ALGORITHMS[name] = _c.deepcopy(param_space)
         logger.info(f"已注册新算法: {name}")

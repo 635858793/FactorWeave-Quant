@@ -205,7 +205,10 @@ class BacktestResultManager:
             
             if sql.strip().upper().startswith('SELECT'):
                 columns = [desc[0] for desc in cursor.description]
-                data = cursor.fetchall()
+                _cap = 200000
+                data = cursor.fetchmany(_cap + 1)
+                if len(data) > _cap:
+                    raise ValueError(f'回测结果查询超{_cap}行上限,请分页/加条件')
                 result = (columns, data)
             else:
                 conn.commit()

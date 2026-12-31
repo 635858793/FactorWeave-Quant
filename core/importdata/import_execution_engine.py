@@ -337,7 +337,7 @@ class DataImportExecutionEngine(QObject):
                     prediction_data
                 )
 
-            if prediction_result and prediction_result.get('success'):
+            if prediction_result and __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(prediction_result.get('success')):
                 predicted_time = prediction_result.get('predicted_time', 0)
                 self._ai_optimization_stats['predictions_made'] += 1
                 logger.info(f"AI预测任务执行时间: {predicted_time:.2f}秒")
@@ -372,7 +372,7 @@ class DataImportExecutionEngine(QObject):
                     }
                 )
 
-                if optimization_result and optimization_result.get('success'):
+                if optimization_result and __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(optimization_result.get('success')):
                     optimized_params = optimization_result.get('optimized_parameters', {})
 
                     # 应用优化建议
@@ -1380,7 +1380,7 @@ class DataImportExecutionEngine(QObject):
             # 执行自动调优
             tuning_result = self._execute_auto_tuning(tuning_task, parameter_space, task_config)
 
-            if tuning_result and tuning_result.get('success'):
+            if tuning_result and __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(tuning_result.get('success')):
                 optimized_params = tuning_result.get('optimized_parameters', {})
 
                 # 应用优化参数
@@ -3892,7 +3892,7 @@ class DataImportExecutionEngine(QObject):
             sub.end_date = seg_end.isoformat()
             r = self._import_single_symbol_kline(symbol, index, total, sub)
             total_records += r.get('record_count', 0)
-            if not r.get('success'):
+            if not __import__('core.bool_parsing',fromlist=['strict_bool']).strict_bool(r.get('success')):
                 errors.append(f"{seg_start}..{seg_end}: {r.get('error')}")
         if errors:
             return {'symbol': symbol, 'success': False, 'record_count': total_records,

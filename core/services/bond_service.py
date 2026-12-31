@@ -65,7 +65,7 @@ class BondService(CacheableService, ConfigurableService):
                     if bond_type:
                         bond_list = [b for b in bond_list if b.get('type') == bond_type]
                     self.last_list_attrs = dict(df.attrs)
-                    if bond_list and not df.attrs.get('partial') and not df.attrs.get('degraded'):
+                    if bond_list and __import__('core.cache_freshness',fromlist=['attrs_cacheable']).attrs_cacheable(df.attrs):
                         self.set_to_cache(cache_key, bond_list)
                     self._bond_list = bond_list
                     _deg = bool(df.attrs.get('partial') or df.attrs.get('degraded') or df.attrs.get('error'))

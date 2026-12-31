@@ -177,8 +177,10 @@ class DataQualityMonitor:
                 _rep = self._evaluate_dict_quality(data, data_type, context)
             else:
                 _rep = self._evaluate_generic_quality(data, data_type, context)
-            # 空/错误报告也计统计历史(此前绕过);DataFrame正常路径已计,避免双计
-            if not (isinstance(data, pd.DataFrame) and not data.empty):
+            # 空/错误报告也计统计历史;DataFrame及list-of-dicts内层已计,避免双计
+            _inner_recorded = (isinstance(data, pd.DataFrame) and not data.empty) or \
+                (isinstance(data, list) and bool(data) and all(isinstance(i, dict) for i in data))
+            if not _inner_recorded:
                 self._update_quality_stats(_rep.quality_level)
                 self._record_quality_history(data_type, _rep)
             return _rep
@@ -290,8 +292,9 @@ class DataQualityMonitor:
         
         # 计算综合评分:准确性/有效性硬封顶——整表零价/OHLC倒挂时
         # accuracy=0,加权平均仍可达67-87分蒙混60分门,必须封顶。
-        overall_score = min(self._calculate_overall_score(metrics),
-                            accuracy_score, validity_score, uniqueness_score)
+        _caps = [accuracy_score, validity_score, uniqueness_score, completeness_score, consistency_score]
+        if timeliness_score is not None: _caps.append(timeliness_score)
+        overall_score = min([self._calculate_overall_score(metrics)] + _caps)
         quality_level = self._determine_quality_level(overall_score)
         
         # 生成建议
@@ -357,21 +360,17 @@ class DataQualityMonitor:
             return 0.0  # 缺必需字段=不可评估,不给半分
         
         total_checks = len(df)
-
-        nan_mask = df[available_fields].isna().any(axis=1)
-        accuracy_issues += nan_mask.sum()
-
-        valid_mask = ~nan_mask
+        import numpy as _np
+        _vals = df[available_fields].apply(pd.to_numeric, errors='coerce')
+        _bad = (~_np.isfinite(_vals.astype(float))).any(axis=1) | (_vals <= 0).any(axis=1)
+        valid_mask = ~_bad
         if valid_mask.any():
-            max_oc = df.loc[valid_mask, ['open', 'close']].max(axis=1)
-            min_oc = df.loc[valid_mask, ['open', 'close']].min(axis=1)
-            ohlc_issue = (df.loc[valid_mask, 'high'] < max_oc) | (df.loc[valid_mask, 'low'] > min_oc)
-            accuracy_issues += ohlc_issue.sum()
-
-            neg_price = (df.loc[valid_mask, available_fields] <= 0).any(axis=1)  # 零价同为坏数据
-            accuracy_issues += neg_price.sum()
-
-        return 1.0 - (accuracy_issues / total_checks) if total_checks > 0 else 0.0  # 空表未评估不给满分
+            max_oc = _vals.loc[valid_mask, ['open', 'close']].max(axis=1)
+            min_oc = _vals.loc[valid_mask, ['open', 'close']].min(axis=1)
+            ohlc_issue = (_vals.loc[valid_mask, 'high'] < max_oc) | (_vals.loc[valid_mask, 'low'] > min_oc)
+            _bad.loc[valid_mask] = ohlc_issue.values
+        accuracy_issues = int(_bad.sum())  # 按行去重,Inf/NaN/零价不重复计数
+        return max(0.0, min(1.0, 1.0 - (accuracy_issues / total_checks))) if total_checks > 0 else 0.0
     
     def _assess_quote_accuracy(self, df: pd.DataFrame) -> float:
         """评估行情数据准确性"""
@@ -379,7 +378,9 @@ class DataQualityMonitor:
         total_checks = len(df)
         
         if 'price' in df.columns:
-            price_issue = df['price'].isna() | (df['price'] <= 0)
+            import numpy as _np
+            _pv = pd.to_numeric(df['price'], errors='coerce')
+            price_issue = (~_np.isfinite(_pv.astype(float))) | (_pv <= 0)
         else:
             price_issue = pd.Series(True, index=df.index)
         accuracy_issues += price_issue.sum()
@@ -387,10 +388,12 @@ class DataQualityMonitor:
         valid_price_mask = ~price_issue
         if valid_price_mask.any() and 'change_pct' in df.columns:
             change_pct = df.loc[valid_price_mask, 'change_pct']
-            change_issue = change_pct.notna() & (change_pct.abs() > 20)
-            accuracy_issues += change_issue.sum()
+            import numpy as _np
+            _cv = pd.to_numeric(change_pct, errors='coerce')
+            change_issue = (~_np.isfinite(_cv.astype(float))) | (_cv.abs() > 20)
+            accuracy_issues += int(change_issue.sum())
 
-        return 1.0 - (accuracy_issues / total_checks) if total_checks > 0 else 0.0  # 空表未评估不给满分
+        return max(0.0, min(1.0, 1.0 - (accuracy_issues / total_checks))) if total_checks > 0 else 0.0
     
     def _assess_generic_accuracy(self, df: pd.DataFrame) -> float:
         """通用准确性评估"""
@@ -403,9 +406,10 @@ class DataQualityMonitor:
         
         for col in numeric_columns:
             # 检查无穷大和NaN
-            inf_count = np.isinf(df[col]).sum()
-            if inf_count > 0:
-                accuracy_score *= 0.9
+            _bad = int((~np.isfinite(df[col].to_numpy(dtype=float, na_value=np.nan))).sum())
+            if _bad > 0:
+                # NaN/Inf按坏行比例扣分,全NaN不得满分
+                accuracy_score *= max(0.0, 1.0 - _bad / max(len(df), 1))
             
             # 检查负数（对于应该为正数的字段）
             if col.lower() in ['volume', 'amount', 'quantity']:
@@ -490,8 +494,16 @@ class DataQualityMonitor:
             return 0.0
 
     def _assess_timeliness(self, df: pd.DataFrame, context: Dict[str, Any]) -> float:
-        """评估数据时效性"""
+        """评估数据时效性(多标的拼批按标的分组取最差,一只新鲜不掩盖其余陈旧)"""
         try:
+            _sym = next((c for c in ('symbol','stock_code','code') if c in df.columns), None)
+            _keys=[c for c in (_sym,'frequency','period','data_source','source','adj_type') if c and c in df.columns]
+            if _keys and not context.get('_timeliness_grouped') and (len(_keys)>1 or df[_sym].nunique(dropna=False)>1):
+                _ctx = dict(context); _ctx['_timeliness_grouped'] = True
+                _scores = [self._assess_timeliness(g, _ctx)
+                           for _, g in df.groupby(_keys, dropna=False)]
+                _scores = [s for s in _scores if s is not None]
+                return min(_scores) if _scores else None
             current_time = datetime.now()
             # 只认数据自身时间列;context 的 fetch_time 是取数时刻,
             # 此前优先用它算时效,十年前的旧数据刚抓回即 timeliness=1.0。
@@ -511,7 +523,8 @@ class DataQualityMonitor:
                         # 历史回填:最新日早于当天是补齐正常状态,不能按
                         # 分钟阈值降分;但恒给0.8是编造。给了期望截止日
                         # 按实际差距评分,没给返回None未评估(不进综合分)。
-                        if context.get('backfill'):
+                        from core.bool_parsing import strict_bool as _sb
+                        if _sb(context.get('backfill'), default=False):
                             expected = (context.get('expected_end')
                                         or context.get('end_date'))
                             if expected is None:
@@ -549,7 +562,9 @@ class DataQualityMonitor:
                     validity_issues += price_issue.sum()
 
                 if 'volume' in df.columns:
-                    volume_issue = df['volume'].notna() & (df['volume'] < 0)
+                    import numpy as _np2
+                    _v = pd.to_numeric(df['volume'], errors='coerce')
+                    volume_issue = df['volume'].notna() & (~_np2.isfinite(_v) | (_v < 0))
                     validity_issues += volume_issue.sum()
             
             elif data_type.lower() in ["quote", "real_time"]:
@@ -574,8 +589,7 @@ class DataQualityMonitor:
                 total_checks = int(_num.size)
                 if total_checks:
                     validity_issues = int((~_np.isfinite(
-                        _num.to_numpy(dtype=float, na_value=_np.nan))).sum()
-                        - int(_num.isna().sum().sum()))
+                        _num.to_numpy(dtype=float, na_value=_np.nan))).sum())
             validity_score = (1.0 - (validity_issues / total_checks)
                               if total_checks else 0.0)
             
@@ -731,6 +745,9 @@ class DataQualityMonitor:
             if metrics.get('accuracy', 1.0) < 0.9:
                 recommendations.append("检查K线数据的OHLC逻辑关系")
         
+        for _k in ('completeness','accuracy','consistency','validity'):
+            if _k not in metrics:
+                recommendations.append(f"{_k}未评估,不得判数据质量良好")
         # 基于问题严重性的建议
         critical_issues = [issue for issue in issues if issue.severity == "critical"]
         if critical_issues:
@@ -751,9 +768,12 @@ class DataQualityMonitor:
             self.quality_stats[level_key] += 1
     
     def _record_quality_history(self, data_type: str, report: QualityReport) -> None:
-        """记录质量历史"""
+        """记录质量历史;data_type键数上限防任意键无界"""
         if data_type not in self.quality_history:
-            self.quality_history[data_type] = deque(maxlen=self.max_history_size)
+            if len(self.quality_history) >= 128:
+                data_type = 'other'
+            if data_type not in self.quality_history:
+                self.quality_history[data_type] = deque(maxlen=self.max_history_size)
         
         self.quality_history[data_type].append({
             "timestamp": report.timestamp,
@@ -791,11 +811,13 @@ class DataQualityMonitor:
                                      and not (isinstance(item,(int,float)) and not _m.isfinite(item)))
                 completeness = non_none_count / len(data)
                 
+                _score = completeness * 0.4  # 迭代129: 仅完整性已评估,封顶不冒充FAIR
                 return QualityReport(
-                    overall_score=completeness * 0.8,
-                    quality_level=self._determine_quality_level(completeness * 0.8),
-                    metrics={"completeness": completeness},
-                    issues=[],
+                    overall_score=_score,
+                    quality_level=self._determine_quality_level(_score),
+                    metrics={"completeness": completeness, "assessed": 0.0},
+                    issues=[QualityIssue(QualityMetric.VALIDITY, "warning",
+                            "有效性/时效性未评估", 0.0, 0.5, "结构化数据后详细评估")],
                     recommendations=["将数据结构化以获得更详细的质量评估"],
                     data_info={"type": "List", "length": len(data), "data_type": data_type}
                 )
@@ -826,14 +848,13 @@ class DataQualityMonitor:
                               and not (isinstance(value,(int,float)) and not _m.isfinite(value)))
         completeness = non_none_values / len(data)
         
-        # 简单的质量评估
-        overall_score = completeness * 0.8
-        
+        overall_score = completeness * 0.4  # 迭代129: 仅完整性已评估封顶
         return QualityReport(
             overall_score=overall_score,
             quality_level=self._determine_quality_level(overall_score),
-            metrics={"completeness": completeness},
-            issues=[],
+            metrics={"completeness": completeness, "assessed": 0.0},
+            issues=[QualityIssue(QualityMetric.VALIDITY, "warning",
+                    "有效性/时效性未评估", 0.0, 0.5, "结构化数据后详细评估")],
             recommendations=["转换为结构化数据以获得更详细的质量分析"],
             data_info={
                 "type": "Dict", 

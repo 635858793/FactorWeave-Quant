@@ -402,23 +402,17 @@ class AdvancedRiskControlService:
             tail_returns = returns[returns <= tail_5pct]
             advanced_metrics.tail_risk = np.std(tail_returns)
             
-            # 相关性破裂
-            if len(prices) > 2:
-                try:
-                    correlation_matrix = np.corrcoef(np.array(prices).reshape(-1, 1).T)
-                    avg_correlation = np.mean(correlation_matrix[np.triu_indices_from(correlation_matrix, k=1)])
-                    advanced_metrics.correlation_breakdown = 1 - avg_correlation
-                except Exception:
-                    advanced_metrics.correlation_breakdown = 1.0  # 未知按最高
-            else:
-                advanced_metrics.correlation_breakdown = 1.0  # 样本不足未知按最高
+            # 相关性破裂:单序列无跨资产相关性,未知按最高(此前1x1矩阵上三角空集mean=NaN毒化assessed)
+            advanced_metrics.correlation_breakdown = 1.0
             
             # 流动性风险
             volumes = market_data.get('volumes', [])
             if volumes:
                 avg_volume = np.mean(volumes)
-                volume_volatility = np.std(volumes) / avg_volume
+                volume_volatility = np.std(volumes) / avg_volume if avg_volume else 1.0
                 advanced_metrics.liquidity_at_risk = volume_volatility
+            else:
+                advanced_metrics.liquidity_at_risk = 1.0  # 缺量能未知按最高,不假零
             
             # 市场冲击成本
             if len(volumes) > 0 and len(prices) > 1:
@@ -446,7 +440,7 @@ class AdvancedRiskControlService:
             _fields = ('cvar','drawdown_risk','tail_risk','correlation_breakdown',
                        'liquidity_at_risk','volatility_forecast','herding_risk',
                        'sentiment_risk','entropic_risk','spectral_risk')
-            advanced_metrics.assessed = len(returns) >= 20 and all(
+            advanced_metrics.assessed = bool(volumes) and len(returns) >= 20 and all(
                 isinstance(getattr(advanced_metrics, f, None), (int, float))
                 and math.isfinite(getattr(advanced_metrics, f)) for f in _fields)
             return advanced_metrics
@@ -594,7 +588,7 @@ class AdvancedRiskControlService:
             
             # 更新风险预测模型
             if 'risk_prediction' in self.ml_models:
-                self.ml_models['risk_prediction'].fit(X_train_scaled, y_train)
+                await asyncio.to_thread(self.ml_models['risk_prediction'].fit, X_train_scaled, y_train)
                 
                 # 评估模型性能
                 train_score = self.ml_models['risk_prediction'].score(X_train_scaled, y_train)
@@ -613,7 +607,7 @@ class AdvancedRiskControlService:
             if len(_vol) > 21 and len(X_train) > 20:
                 _y_next = _vol[1:len(X_train) + 1]
                 if len(_y_next) == len(X_train):
-                    self.ml_models['volatility_forecast'].fit(X_train_scaled, _y_next)
+                    await asyncio.to_thread(self.ml_models['volatility_forecast'].fit, X_train_scaled, _y_next)
             
             logger.info("机器学习模型更新完成")
             
@@ -891,7 +885,7 @@ class AdvancedRiskControlService:
                         'timestamp': data['timestamp'].isoformat(),
                         'risk_score': data['risk_score'],
                         'market_regime': data['market_regime'].value,
-                        'basic_metrics': data['basic_risk_metrics'],
+                        'basic_metrics': __import__('copy').deepcopy(data['basic_risk_metrics']),
                         'advanced_metrics': {
                             'cvar': data['advanced_risk_metrics'].cvar,
                             'drawdown_risk': data['advanced_risk_metrics'].drawdown_risk,
@@ -908,7 +902,8 @@ class AdvancedRiskControlService:
             
         except Exception as e:
             logger.error(f"导出风险数据失败: {e}")
-            return []
+            self.last_export_error = str(e)
+            return None  # 故障与真无数据区分
     
     def update_alert_thresholds(self, new_thresholds: Dict[str, float]):
         """更新告警阈值(整批校验,NaN不得关告警)"""
@@ -929,7 +924,7 @@ class AdvancedRiskControlService:
     
     def get_model_performance(self) -> Dict[str, Any]:
         """获取模型性能"""
-        return self.model_performance.copy()
+        import copy as _c; return _c.deepcopy(self.model_performance)
     
     def save_models(self, filepath: str):
         """保存机器学习模型"""

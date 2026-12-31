@@ -715,7 +715,7 @@ class ChartService(CacheableService, ConfigurableService):
     def _get_current_theme(self) -> Dict[str, Any]:
         """获取当前主题"""
         theme_name = self.get_config_value('theme', 'default')
-        return self._chart_themes.get(theme_name, self._get_default_theme())
+        return __import__('copy').deepcopy(self._chart_themes.get(theme_name, self._get_default_theme()))
 
     def _get_default_theme(self) -> Dict[str, Any]:
         """获取默认主题"""

@@ -259,6 +259,8 @@ class MemoryCache:
 
     def set(self, key: str, value: Any, ttl: Optional[timedelta] = None) -> bool:
         """设置缓存值,返回是否真存入"""
+        if isinstance(self.config.max_size,bool) or not isinstance(self.config.max_size,int) or self.config.max_size<=0:
+            return False
         with self._lock:
             try:
                 if isinstance(value,(str,bytes,bytearray)):
@@ -480,6 +482,10 @@ class DiskCache:
                     self._stats.misses += 1
                     return None
 
+                _exp_size = entry_info.get('size')
+                if isinstance(_exp_size, int) and cache_path.stat().st_size != _exp_size:
+                    # 索引与文件不一致(回滚失败残留)不交付毒化值
+                    self.delete(key); self._stats.misses += 1; return None
                 with open(cache_path, 'rb') as f:
                     value = safe_load(f)
 
@@ -496,6 +502,28 @@ class DiskCache:
                 self._stats.misses += 1
                 return None
 
+    def _rollback_disk_entry(self, key, cache_path, old_info, old_bytes) -> bool:
+        """回滚失败则失效条目: 旧索引配新内容毒化比丢缓存更危险。"""
+        try:
+            if old_info is not None and old_bytes is not None:
+                cache_path.write_bytes(old_bytes)
+                self._index[key] = old_info
+                return True
+            # 无旧值或旧字节不可恢复: 删除索引+文件,不交付新值
+            self._index.pop(key, None)
+            self.__dict__.setdefault('_index_deleted', set()).add(key)
+            try: cache_path.unlink()
+            except Exception: pass
+            return old_info is None
+        except Exception as e:
+            logger.error(f"磁盘缓存回滚失败失效条目 {key}: {e}")
+            self._index.pop(key, None)
+            self.__dict__.setdefault('_index_deleted', set()).add(key)
+            try: cache_path.unlink()
+            except Exception: pass
+            return False
+
+
     def set(self, key: str, value: Any, ttl: Optional[timedelta] = None) -> bool:
         """设置缓存值,返回是否真存入"""
         with self._lock:
@@ -507,9 +535,14 @@ class DiskCache:
                 try: _old_bytes = cache_path.read_bytes()
                 except Exception: _old_bytes = None
             try:
+                # 迭代121: set 前试序列化+safe_load 回读校验,
+                # 自定义类写入成功读出必丢不得报成功
+                _blob = pickle.dumps(value)
+                from utils.safe_pickle import safe_loads as _safe_loads
+                _safe_loads(_blob)
                 # 写入文件
                 _tmp=cache_path.with_name(cache_path.name+f'.{__import__("os").getpid()}.tmp')
-                with open(_tmp,'wb') as f: pickle.dump(value,f)
+                with open(_tmp,'wb') as f: f.write(_blob)
                 _tmp.replace(cache_path)
 
                 # 获取文件大小
@@ -531,15 +564,8 @@ class DiskCache:
                 _budget=self.config.max_memory_mb*1024*1024
                 if size > _budget:
                     # 超预算拒绝不得销毁旧有效值
-                    if _old_info is not None:
-                        self._index[key] = _old_info
-                        if _old_bytes is not None:
-                            try: cache_path.write_bytes(_old_bytes)
-                            except Exception: pass
-                    else:
-                        self._index.pop(key,None)
-                        try: cache_path.unlink()
-                        except Exception: pass
+                    if not self._rollback_disk_entry(key, cache_path, _old_info, _old_bytes):
+                        self.last_set_degraded = True
                     self.last_set_degraded = True
                     logger.error(f"单条缓存超预算拒绝写入: {key}")
                     return False
@@ -559,21 +585,21 @@ class DiskCache:
 
                 if not self._save_index():
                     # 索引未落盘回滚:恢复旧值,不销毁旧有效缓存
-                    if _old_info is not None:
-                        self._index[key] = _old_info
-                        if _old_bytes is not None:
-                            try: cache_path.write_bytes(_old_bytes)
-                            except Exception: pass
-                    else:
-                        self._index.pop(key, None)
-                        try: cache_path.unlink()
-                        except Exception: pass
+                    if not self._rollback_disk_entry(key, cache_path, _old_info, _old_bytes):
+                        self.last_set_degraded = True
                     self._stats.entry_count = len(self._index)
                     return False
                 return key in self._index and cache_path.exists()
 
             except Exception as e:
                 logger.error(f"Failed to write disk cache {key}: {e}")
+                # 已替换文件后异常同样回滚,被拒绝新值不得可读
+                try:
+                    if not self._rollback_disk_entry(key, cache_path, _old_info, _old_bytes):
+                        self.last_set_degraded = True
+                except Exception:
+                    self._index.pop(key, None)
+                    self.__dict__.setdefault('_index_deleted', set()).add(key)
                 return False
 
     def delete(self, key: str) -> bool:
@@ -970,7 +996,10 @@ class CacheService(BaseService):
         priority = (max(0, min(10, priority)) if isinstance(priority, (int, float))
                     and not isinstance(priority, bool) and _m.isfinite(priority) else 5)
         if isinstance(ttl, (int, float)) and not isinstance(ttl, bool):
+            if not _m.isfinite(ttl) or ttl<=0: return False
             ttl = timedelta(seconds=float(ttl))  # 秒数口径统一,防int TTL恒miss
+        elif isinstance(ttl,timedelta) and ttl.total_seconds()<=0:
+            return False
         elif ttl is not None and not isinstance(ttl, timedelta):
             logger.error(f"非法TTL类型拒绝写入: {type(ttl)}")
             return False
@@ -1032,11 +1061,13 @@ class CacheService(BaseService):
                 stored = False  # 请求层不可用只写其他层,不报请求层成功
             if stored:
                 with self._namespace_lock:
+                    if namespace not in self._namespaces and len(self._namespaces)>=1024:
+                        return False
                     if namespace not in self._namespaces:
                         self._namespaces[namespace] = NamespaceMetadata(name=namespace)
                     ns_meta = self._namespaces[namespace]
                     ns_meta.keys.add(namespaced_key)
-                    if group:
+                    if group and (group in ns_meta.groups or len(ns_meta.groups)<1024):
                         ns_meta.groups[group].add(namespaced_key)
                 with self._service_lock:
                     self._priority_queue[priority].add(namespaced_key)
@@ -1132,7 +1163,7 @@ class CacheService(BaseService):
             logger.error(f"Error clearing cache: {e}")
             return False
 
-    def exists(self, key: str) -> bool:
+    def exists(self, key: str, namespace: str = None) -> bool:
         """
         检查缓存键是否存在
 
@@ -1142,7 +1173,7 @@ class CacheService(BaseService):
         Returns:
             是否存在
         """
-        return self.get(key) is not None
+        return self.get(key, namespace=namespace) is not None
 
     def get_size(self, level: Optional[CacheLevel] = None) -> int:
         """
@@ -1213,6 +1244,10 @@ class CacheService(BaseService):
                         "total_size": l2_stats.total_size
                     }
 
+            stats["max_cache_size"] = (self._l1_config.max_size + self._l2_config.max_size
+                                       if level is None else
+                                       (self._l1_config.max_size if level == CacheLevel.L1_MEMORY
+                                        else self._l2_config.max_size))
             # 添加访问模式统计
             if level is None:
                 with self._pattern_lock:
@@ -1226,7 +1261,7 @@ class CacheService(BaseService):
 
         except Exception as e:
             logger.error(f"Error getting cache stats: {e}")
-            return {}
+            return {'error': str(e), 'degraded': True}
 
     def get_hot_keys(self, limit: int = 10) -> List[str]:
         """获取热键列表"""
@@ -1731,7 +1766,7 @@ class CacheService(BaseService):
 
         except Exception as e:
             logger.error(f"Error getting namespace stats for '{name}': {e}")
-            return {}
+            return {'error': str(e), 'degraded': True}
 
     def list_namespaces(self) -> List[str]:
         """
@@ -1962,7 +1997,7 @@ class CacheService(BaseService):
 
         except Exception as e:
             logger.error(f"Error getting unified stats: {e}")
-            return {}
+            return {'error': str(e), 'degraded': True}
 
     def get_optimization_recommendations(self) -> List[Dict[str, Any]]:
         """
@@ -2234,4 +2269,4 @@ class _AsyncNamespaceCache:
             return self._cache_service.get_namespace_keys(self._namespace)
         except Exception as e:
             logger.warning(f"_AsyncNamespaceCache[{self._namespace}] get_keys 失败: {e}")
-            return []
+            raise  # 查键失败不得当无键可删假成功
